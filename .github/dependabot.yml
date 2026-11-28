@@ -7,7 +7,7 @@
 # group + `cooldown.semver-major-days: 30` below is the closest legal expression.
 version: 2
 updates:
-  - package-ecosystem: pip
+  - package-ecosystem: uv
     directory: "/"
     schedule:
       interval: weekly
@@ -23,7 +23,7 @@ updates:
           - major
 
   # NOTE: no cooldown here — Dependabot rejects cooldown.semver-major-days for
-  # the github-actions ecosystem (semver cooldown keys are per-ecosystem; pip
+  # the github-actions ecosystem (semver cooldown keys are per-ecosystem; uv
   # supports them, actions does not — validated live 2026-07-16). The majors
   # group alone carries the I2734 grouping intent for actions.
   - package-ecosystem: github-actions
