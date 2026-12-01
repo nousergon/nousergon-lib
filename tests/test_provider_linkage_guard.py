@@ -168,6 +168,8 @@ def test_retains_openrouter_parity_with_the_predecessor_guard(tmp_path):
     [
         ("a.py", 'H = "api.deepseek.com"\n', "deepseek:base_url"),
         ("a.py", 'H = "api.x.ai"\n', "xai:base_url"),
+        ("a.py", 'H = "api.deepinfra.com"\n', "deepinfra:base_url"),
+        ("a.py", 'K = os.environ["DEEPINFRA_API_KEY"]\n', "deepinfra:env_key"),
         ("a.py", 'H = "generativelanguage.googleapis.com"\n', "google:base_url"),
         ("a.py", 'H = "api.groq.com"\n', "groq:base_url"),
         ("a.py", 'H = "api.mistral.ai"\n', "mistral:base_url"),
@@ -1195,6 +1197,7 @@ _HIT_LINES = (
     "generativelanguage.googleapis.com", "google-genai", "GROQ_API_KEY", "api.groq.com", "groq",
     "MISTRAL_API_KEY", "api.mistral.ai", "mistralai", "GLM_API_KEY", "ZHIPU_API_KEY",
     "open.bigmodel.cn", "zhipuai", "bedrock-runtime", "@ai-sdk/", "api.Kimi.example",
+    "DEEPINFRA_API_KEY", "api.deepinfra.com",
 )
 
 
