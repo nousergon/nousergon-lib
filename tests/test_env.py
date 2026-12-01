@@ -61,7 +61,7 @@ def test_derived_values_compose_from_declared_parts():
     assert e.topic_arn("pages") == f"arn:aws:sns:{e.region}:{e.account}:{e.topic('pages')}"
     assert e.s3_uri("crucible") == f"s3://{e.bucket('crucible')}/crucible"
     assert e.universe_uri.startswith(f"s3://{e.bucket('research')}/")
-    assert e.schedule_et("weekly") == ("DAILY", "07:00")
+    assert e.schedule_et("weekly") == ("SAT", "07:00")
     assert e.neon_branch == "main"
     assert env.resolve("staging").neon_branch == "staging"
     assert e.llm_cap_usd == 5.0
@@ -91,9 +91,10 @@ def test_staging_writes_only_its_own_bucket_and_reads_prod_data():
     # the data of record is prod's, read-only: same research bucket and ArcticDB root
     assert staging.bucket("research") == prod.bucket("research")
     assert staging.s3_uri("arcticdb") == prod.s3_uri("arcticdb")
-    # staging's universe lives in its own bucket, and is a subset
-    assert staging.universe_scope == "subset"
-    assert staging.universe_uri.startswith(f"s3://{staging.bucket('crucible')}/")
+    # staging serves prod's full universe, read-only (alpha-engine-config-I13900,
+    # 2026-11-29): the same pointer prod reads, never a staging copy
+    assert staging.universe_scope == "full"
+    assert staging.universe_uri == prod.universe_uri
 
 
 def test_staging_pages_are_muted_and_land_in_the_staging_account():
