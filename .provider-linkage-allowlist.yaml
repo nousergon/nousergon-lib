@@ -126,53 +126,53 @@ entries:
     reason: >-
       The predecessor single-vendor guard's own detection patterns and
       rationale. A guard implementation is not a call site.
-    expires: 2026-11-30
-    tracking: alpha-engine-config-I9263
+    expires: 2026-12-31
+    tracking: alpha-engine-config-I15056
 
   - path: scripts/openrouter_guard.py
     pattern: openrouter:env_key
     reason: >-
       Same as above -- the predecessor guard's own patterns.
-    expires: 2026-11-30
-    tracking: alpha-engine-config-I9263
+    expires: 2026-12-31
+    tracking: alpha-engine-config-I15056
 
   - path: tests/test_openrouter_guard.py
     pattern: openrouter:base_url
     reason: >-
       Fixture repos the predecessor guard's tests construct to assert it
       detects linkage. No network call is made.
-    expires: 2026-11-30
-    tracking: alpha-engine-config-I9263
+    expires: 2026-12-31
+    tracking: alpha-engine-config-I15056
 
   - path: tests/test_openrouter_guard.py
     pattern: openrouter:env_key
     reason: >-
       Same as above -- guard test fixtures.
-    expires: 2026-11-30
-    tracking: alpha-engine-config-I9263
+    expires: 2026-12-31
+    tracking: alpha-engine-config-I15056
 
   - path: .github/workflows/openrouter-guard.yml
     pattern: openrouter:base_url
     reason: >-
       The predecessor guard's reusable-workflow header describing what it
       scans for.
-    expires: 2026-11-30
-    tracking: alpha-engine-config-I9263
+    expires: 2026-12-31
+    tracking: alpha-engine-config-I15056
 
   - path: .github/workflows/openrouter-guard.yml
     pattern: openrouter:env_key
     reason: >-
       Same as above -- workflow header prose.
-    expires: 2026-11-30
-    tracking: alpha-engine-config-I9263
+    expires: 2026-12-31
+    tracking: alpha-engine-config-I15056
 
   - path: .openrouter-allowlist.yaml
     pattern: openrouter:base_url
     reason: >-
       The predecessor guard's own baseline file, whose `reason` prose names
       the strings it clears.
-    expires: 2026-11-30
-    tracking: alpha-engine-config-I9263
+    expires: 2026-12-31
+    tracking: alpha-engine-config-I15056
 
   # -- a secret-scanner's name list --
 
