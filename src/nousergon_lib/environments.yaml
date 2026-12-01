@@ -102,9 +102,7 @@ environments:
       serve_daily_m: {days: MON-FRI, time_et: "22:15"}
       serve_daily_u: {days: MON-FRI, time_et: "22:15"}
       serve_daily_s: {days: MON-FRI, time_et: "22:30"}
-      # DAILY since alpha-engine-config-I13712: Saturday runs the arc, every
-      # other morning is a resume-or-no-op retry of that week (`--skip-if-ok`).
-      weekly: {days: DAILY, time_et: "07:00"}
+      weekly: {days: SAT, time_et: "07:00"}
       alerts_sweep: {days: DAILY, time_et: "21:00"}
       heartbeat: {days: SAT, time_et: "17:00"}
       # Not a stack schedule: prod's trader session is crucible-executor's
@@ -174,12 +172,18 @@ environments:
     trader:
       routing_allowed: []
 
-    # The fixed adversarial ~100-name subset (splits, restatements, delistings,
-    # symbol changes). A declared list in staging's own bucket, written by S-17.
+    # PROD's full universe, read-only through S-08 (Brian 2026-11-29, decision
+    # card on alpha-engine-config-I13900). It was the fixed adversarial ~100-name
+    # subset (S-17), but a non-random subset made the M slot's one-sided guard
+    # refuse on staging alone: the champion scored every subset name positive
+    # while prod's cross-section stayed two-sided, so serve m and the weekly
+    # failed every day from 11-20. Staging now refuses exactly when prod would.
+    # The hard-case list stays committed (infrastructure/tofu/staging/
+    # staging_subset.json) and uploaded, for a follow-up union.
     universe:
-      scope: subset
-      bucket: crucible
-      key: universe/staging_subset.json
+      scope: full
+      bucket: research
+      key: market_data/latest_weekly.json
 
     # Light runs, offset AFTER the prod chain so they read that day's prod data
     # and never compete with prod for spot capacity. S-21 (I12509) owns the
@@ -189,7 +193,7 @@ environments:
       serve_daily_m: {days: MON-FRI, time_et: "23:30"}
       serve_daily_u: {days: MON-FRI, time_et: "23:30"}
       serve_daily_s: {days: MON-FRI, time_et: "23:45"}
-      weekly: {days: DAILY, time_et: "15:00"}
+      weekly: {days: SAT, time_et: "15:00"}
       # The staging trader session (S-21, I12509): simulated fills, never
       # routes. Prod's runs from the executor box's timer, not the stack, so
       # nous-ergon-ops crucible_v2_staging_schedules.py declares this schedule.
