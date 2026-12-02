@@ -386,6 +386,17 @@ PROVIDERS: tuple[Provider, ...] = (
         dist=_dist_boundary("zhipuai"),
     ),
     Provider(
+        # DeepInfra hosts the private-repository sweep's DeepSeek models
+        # (alpha-engine-config-I14908). It was the one provider a fleet lane
+        # called directly with no row here, so a new direct call to it was
+        # invisible (alpha-engine-config-I14953 S6).
+        # No `dist`: reached via the openai-compatible client, no dedicated
+        # PyPI package of its own.
+        name="deepinfra",
+        env_key=r"DEEPINFRA_API_KEY",
+        base_url=r"api\.deepinfra\.com",
+    ),
+    Provider(
         # Bedrock is a rented provider like any other under
         # model-portability-policy: an SDK client constructed at a call site
         # is linkage even when the vendor is AWS. AWS is an accepted fleet
