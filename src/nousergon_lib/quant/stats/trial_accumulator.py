@@ -152,21 +152,35 @@ def _get_with_etag(
     # Defensive defaults so a hand-edited or partially-written artifact
     # cannot pass untyped values into the merge below.
     if not isinstance(parsed, dict):
-        return _empty_state(), etag
+        return _invalid_state(bucket, key, etag)
     raw_state = cast("dict[object, object]", parsed)
     raw_total = raw_state.get("total", 0)
     raw_updated = raw_state.get("last_updated", "")
     raw_by_producer = raw_state.get("by_producer", {})
-    if not isinstance(raw_total, int) or not isinstance(raw_updated, str) or not isinstance(raw_by_producer, dict):
-        return _empty_state(), etag
+    # ``type(...) is int``: a JSON ``true`` is a bool, which is an int subclass but not a count.
+    if type(raw_total) is not int or not isinstance(raw_updated, str) or not isinstance(raw_by_producer, dict):
+        return _invalid_state(bucket, key, etag)
     by_producer_items = cast("dict[object, object]", raw_by_producer)
-    if not all(isinstance(name, str) and isinstance(count, int) for name, count in by_producer_items.items()):
-        return _empty_state(), etag
-    return {
+    if not all(isinstance(name, str) and type(count) is int for name, count in by_producer_items.items()):
+        return _invalid_state(bucket, key, etag)
+    # Unknown keys ride along on a read (JSON object keys are always str); an increment
+    # writes only the normalized document.
+    return cast("CumulativeTrialCount", {
+        **raw_state,
         "total": raw_total,
         "last_updated": raw_updated,
-        "by_producer": cast("dict[str, int]", raw_by_producer),
-    }, etag
+        "by_producer": raw_by_producer,
+    }), etag
+
+
+def _invalid_state(bucket: str, key: str, etag: str | None) -> tuple[CumulativeTrialCount, str | None]:
+    """Empty state for a stored document that is not a valid counter; the existing ETag is kept
+    so a following increment still updates conditionally on what it read."""
+    logger.warning(
+        "trial_accumulator: invalid state at s3://%s/%s — treating as empty",
+        bucket, key,
+    )
+    return _empty_state(), etag
 
 
 def read_cumulative_trial_count(
@@ -203,6 +217,9 @@ def increment_trial_count(
     "*"`` if the artifact doesn't exist yet) with bounded retry so concurrent
     incrementers (two producers landing in the same run) merge correctly
     instead of a last-write-wins clobber.
+
+    Unknown keys in stored state are returned by reads, but are dropped by
+    the normalized document written by a subsequent increment.
     """
     if n_trials <= 0:
         logger.info(
