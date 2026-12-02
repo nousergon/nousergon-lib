@@ -471,6 +471,45 @@ def test_cli_exit_codes(tmp_path, capsys):
     assert plg.main(["--repo", str(repo)]) == 0
 
 
+_SWEEP_ALLOWLIST = (
+    # The shape nous-ergon-ops carries for its sweep lanes (alpha-engine-config-I14953 S6):
+    # one entry per path and class, for the existing literals only.
+    "entries:\n"
+    "  - path: bin/deepseek_draft.py\n"
+    "    pattern: deepinfra:base_url\n"
+    "    reason: the loopback proxy routes by this host\n"
+    "    expires: 2099-01-01\n"
+    "  - path: bin/deepseek_draft.py\n"
+    "    pattern: deepseek:base_url\n"
+    "    reason: the loopback proxy routes by this host\n"
+    "    expires: 2099-01-01\n"
+)
+
+
+@pytest.mark.parametrize("url,klass", [
+    ("https://api.deepinfra.com/v1/openai/chat/completions", "deepinfra:base_url"),
+    ("https://api.deepseek.com/chat/completions", "deepseek:base_url"),
+    ("https://generativelanguage.googleapis.com/v1beta/models", "google:base_url"),
+])
+def test_a_new_direct_provider_url_fails_ci_beside_the_sweep_allowlist(tmp_path, capsys, url, klass):
+    """Negative test for alpha-engine-config-I14953 S6, run with the exact arguments the
+    consumer repos' PR guard passes (`--repo <tree> --include-dist`). The allowlisted
+    literals pass; a NEW file addressing a provider URL directly fails the check, whatever
+    the allowlist already clears elsewhere."""
+    repo = _git_repo(tmp_path)
+    _add(repo, "bin/deepseek_draft.py",
+         'HOSTS = ("api.deepinfra.com", "api.deepseek.com")  # X-Upstream-Host values\n')
+    _allowlist(repo, _SWEEP_ALLOWLIST)
+    assert plg.main(["--repo", str(repo), "--include-dist"]) == 0
+    _ = capsys.readouterr()
+
+    _add(repo, "bin/new_lane.py", f'URL = "{url}"\n')
+    assert plg.main(["--repo", str(repo), "--include-dist"]) == 1
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "bin/new_lane.py" in text and klass in text
+
+
 def test_cli_returns_2_when_the_check_cannot_complete(tmp_path):
     """A broken check is an infrastructure fault, never a silent pass."""
     not_a_repo = tmp_path / "plain"
