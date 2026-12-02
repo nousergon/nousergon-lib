@@ -48,8 +48,8 @@ import logging
 from datetime import datetime, timezone
 from typing import Literal, Protocol, cast
 
-import boto3  # pyright: ignore[reportMissingTypeStubs] -- boto3 ships no inline types
-from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs] -- botocore ships no inline types
+import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no inline types.
+from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no inline types.
     BotoCoreError,
     ClientError,
 )
@@ -57,6 +57,21 @@ from krepis.model_metadata import ModelMetadata
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = logging.getLogger(__name__)
+
+
+class _S3Client(Protocol):
+    def put_object(
+        self,
+        *,
+        Bucket: str,
+        Key: str,
+        Body: bytes,
+        ContentType: str,
+    ) -> object: ...
+
+
+class _Boto3(Protocol):
+    def client(self, service_name: str) -> object: ...
 
 
 # ── Cross-cutting metadata ────────────────────────────────────────────────
@@ -209,14 +224,6 @@ def _serialized_size(payload: dict[str, object]) -> int:
     return len(json.dumps(payload, default=str).encode("utf-8"))
 
 
-def _is_truncation_marker(value: object) -> bool:
-    """Return whether an opaque snapshot value is our truncation marker."""
-    if not isinstance(value, dict):
-        return False
-    marker = cast(dict[object, object], value)
-    return marker.get("_truncated") is True
-
-
 def truncate_snapshot(
     payload: dict[str, object],
     cap_bytes: int = _INPUT_SNAPSHOT_DEFAULT_CAP_BYTES,
@@ -255,7 +262,10 @@ def truncate_snapshot(
         sized_fields = [
             (k, _serialized_size({k: v}))
             for k, v in truncated.items()
-            if not _is_truncation_marker(v)
+            if not (
+                isinstance(v, dict)
+                and cast("dict[object, object]", v).get("_truncated") is True
+            )
         ]
         if not sized_fields:
             # Every field is already a truncation marker; pathological case.
@@ -297,19 +307,6 @@ class DecisionCaptureWriteError(RuntimeError):
     exception explicitly at the call site (and add a CloudWatch metric
     so silent capture loss is observable).
     """
-
-
-class _S3Client(Protocol):
-    """Structural type for the only S3 operation capture requires."""
-
-    def put_object(
-        self,
-        *,
-        Bucket: str,
-        Key: str,
-        Body: bytes,
-        ContentType: str,
-    ) -> object: ...
 
 
 def _build_s3_key(
@@ -461,11 +458,7 @@ def capture_decision(
     client = (
         s3_client
         if s3_client is not None
-        # boto3's dynamic service factory has no inline return type.
-        else cast(
-            _S3Client,
-            boto3.client("s3"),  # pyright: ignore[reportUnknownMemberType]
-        )
+        else cast(_S3Client, cast(_Boto3, boto3).client("s3"))
     )
     try:
         client.put_object(
