@@ -168,6 +168,8 @@ def test_retains_openrouter_parity_with_the_predecessor_guard(tmp_path):
     [
         ("a.py", 'H = "api.deepseek.com"\n', "deepseek:base_url"),
         ("a.py", 'H = "api.x.ai"\n', "xai:base_url"),
+        ("a.py", 'H = "api.deepinfra.com"\n', "deepinfra:base_url"),
+        ("a.py", 'K = os.environ["DEEPINFRA_API_KEY"]\n', "deepinfra:env_key"),
         ("a.py", 'H = "generativelanguage.googleapis.com"\n', "google:base_url"),
         ("a.py", 'H = "api.groq.com"\n', "groq:base_url"),
         ("a.py", 'H = "api.mistral.ai"\n', "mistral:base_url"),
@@ -467,6 +469,45 @@ def test_cli_exit_codes(tmp_path, capsys):
         "    expires: 2099-01-01\n"
     ))
     assert plg.main(["--repo", str(repo)]) == 0
+
+
+_SWEEP_ALLOWLIST = (
+    # The shape nous-ergon-ops carries for its sweep lanes (alpha-engine-config-I14953 S6):
+    # one entry per path and class, for the existing literals only.
+    "entries:\n"
+    "  - path: bin/deepseek_draft.py\n"
+    "    pattern: deepinfra:base_url\n"
+    "    reason: the loopback proxy routes by this host\n"
+    "    expires: 2099-01-01\n"
+    "  - path: bin/deepseek_draft.py\n"
+    "    pattern: deepseek:base_url\n"
+    "    reason: the loopback proxy routes by this host\n"
+    "    expires: 2099-01-01\n"
+)
+
+
+@pytest.mark.parametrize("url,klass", [
+    ("https://api.deepinfra.com/v1/openai/chat/completions", "deepinfra:base_url"),
+    ("https://api.deepseek.com/chat/completions", "deepseek:base_url"),
+    ("https://generativelanguage.googleapis.com/v1beta/models", "google:base_url"),
+])
+def test_a_new_direct_provider_url_fails_ci_beside_the_sweep_allowlist(tmp_path, capsys, url, klass):
+    """Negative test for alpha-engine-config-I14953 S6, run with the exact arguments the
+    consumer repos' PR guard passes (`--repo <tree> --include-dist`). The allowlisted
+    literals pass; a NEW file addressing a provider URL directly fails the check, whatever
+    the allowlist already clears elsewhere."""
+    repo = _git_repo(tmp_path)
+    _add(repo, "bin/deepseek_draft.py",
+         'HOSTS = ("api.deepinfra.com", "api.deepseek.com")  # X-Upstream-Host values\n')
+    _allowlist(repo, _SWEEP_ALLOWLIST)
+    assert plg.main(["--repo", str(repo), "--include-dist"]) == 0
+    _ = capsys.readouterr()
+
+    _add(repo, "bin/new_lane.py", f'URL = "{url}"\n')
+    assert plg.main(["--repo", str(repo), "--include-dist"]) == 1
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "bin/new_lane.py" in text and klass in text
 
 
 def test_cli_returns_2_when_the_check_cannot_complete(tmp_path):
@@ -1195,6 +1236,7 @@ _HIT_LINES = (
     "generativelanguage.googleapis.com", "google-genai", "GROQ_API_KEY", "api.groq.com", "groq",
     "MISTRAL_API_KEY", "api.mistral.ai", "mistralai", "GLM_API_KEY", "ZHIPU_API_KEY",
     "open.bigmodel.cn", "zhipuai", "bedrock-runtime", "@ai-sdk/", "api.Kimi.example",
+    "DEEPINFRA_API_KEY", "api.deepinfra.com",
 )
 
 

@@ -45,16 +45,33 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Literal, Protocol, cast
 
-import boto3
-from botocore.exceptions import BotoCoreError, ClientError
+import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no inline types.
+from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no inline types.
+    BotoCoreError,
+    ClientError,
+)
 from krepis.model_metadata import ModelMetadata
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = logging.getLogger(__name__)
+
+
+class _S3Client(Protocol):
+    def put_object(
+        self,
+        *,
+        Bucket: str,
+        Key: str,
+        Body: bytes,
+        ContentType: str,
+    ) -> object: ...
+
+
+class _Boto3(Protocol):
+    def client(self, service_name: str) -> object: ...
 
 
 # ── Cross-cutting metadata ────────────────────────────────────────────────
@@ -201,16 +218,16 @@ def is_llm_decision(artifact: DecisionArtifact) -> bool:
 # ── Truncation helper for the 1MB cap ─────────────────────────────────────
 
 
-def _serialized_size(payload: dict) -> int:
+def _serialized_size(payload: dict[str, object]) -> int:
     """JSON-serialize and return the byte length. Used as the size metric
     for the cap check (matches what S3 will actually store)."""
     return len(json.dumps(payload, default=str).encode("utf-8"))
 
 
 def truncate_snapshot(
-    payload: dict,
+    payload: dict[str, object],
     cap_bytes: int = _INPUT_SNAPSHOT_DEFAULT_CAP_BYTES,
-) -> tuple[dict, int | None]:
+) -> tuple[dict[str, object], int | None]:
     """Truncate ``payload`` to fit under ``cap_bytes`` when serialized to JSON.
 
     Strategy:
@@ -245,17 +262,23 @@ def truncate_snapshot(
         sized_fields = [
             (k, _serialized_size({k: v}))
             for k, v in truncated.items()
-            if not (isinstance(v, dict) and v.get("_truncated") is True)
+            if not (
+                isinstance(v, dict)
+                and cast("dict[object, object]", v).get("_truncated") is True
+            )
         ]
         if not sized_fields:
             # Every field is already a truncation marker; pathological case.
             # Replace whole payload with a single marker.
-            truncated = {
-                "_truncated": True,
-                "reason": "exceeded_cap_after_full_field_drop",
-                "original_size_bytes": original_size,
-                "cap_bytes": cap_bytes,
-            }
+            truncated = cast(
+                dict[str, object],
+                {
+                    "_truncated": True,
+                    "reason": "exceeded_cap_after_full_field_drop",
+                    "original_size_bytes": original_size,
+                    "cap_bytes": cap_bytes,
+                },
+            )
             break
         sized_fields.sort(key=lambda x: -x[1])  # largest first
         largest_field, largest_size = sized_fields[0]
@@ -315,8 +338,8 @@ def capture_decision(
     agent_id: str,
     model_metadata: ModelMetadata | None,
     full_prompt_context: FullPromptContext | None,
-    input_data_snapshot: Mapping[str, object],
-    agent_output: Mapping[str, object],
+    input_data_snapshot: dict[str, object],
+    agent_output: dict[str, object],
     input_data_summary: str | None = None,
     code_sha: str | None = None,
     data_snapshot_id: str | None = None,
@@ -324,7 +347,7 @@ def capture_decision(
     span_id: str | None = None,
     s3_bucket: str = _DEFAULT_S3_BUCKET,
     s3_prefix: str = _DEFAULT_S3_PREFIX,
-    s3_client: Any | None = None,
+    s3_client: _S3Client | None = None,
     timestamp: datetime | None = None,
     snapshot_cap_bytes: int = _INPUT_SNAPSHOT_DEFAULT_CAP_BYTES,
 ) -> str:
@@ -402,7 +425,7 @@ def capture_decision(
 
     # 1. Apply truncation cap on the snapshot.
     snapshot_for_artifact, truncated_at = truncate_snapshot(
-        dict(input_data_snapshot), cap_bytes=snapshot_cap_bytes,
+        input_data_snapshot, cap_bytes=snapshot_cap_bytes,
     )
 
     # 2. Construct the artifact (Pydantic validates).
@@ -415,7 +438,7 @@ def capture_decision(
         input_data_snapshot=snapshot_for_artifact,
         input_data_summary=input_data_summary,
         input_data_truncated_at=truncated_at,
-        agent_output=dict(agent_output),
+        agent_output=agent_output,
         code_sha=code_sha,
         data_snapshot_id=data_snapshot_id,
         trace_id=trace_id,
@@ -432,7 +455,11 @@ def capture_decision(
     body = artifact.model_dump_json().encode("utf-8")
 
     # 4. Write to S3 — hard-fail on any error.
-    client = s3_client if s3_client is not None else boto3.client("s3")
+    client = (
+        s3_client
+        if s3_client is not None
+        else cast(_S3Client, cast(_Boto3, boto3).client("s3"))
+    )
     try:
         client.put_object(
             Bucket=s3_bucket,
