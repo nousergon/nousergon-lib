@@ -180,7 +180,7 @@ jobs:
   notify-main-failure:
     needs: [test, pyright, uv-lock]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
-    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@4193735c2417b4f5c2f7b73694b6da250e41fa0d # main
+    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@6ba98ef933b8f5d70b538a0312f51ddbf050721c # main
     secrets: inherit
 
   # Rejects any dependency extra written with an underscore. pip <23.3 does not
