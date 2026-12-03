@@ -42,6 +42,25 @@ allowlist entry is specific about which vendor linkage it is clearing:
                    (``ANTHROPIC_BASE_URL``, ``OPENAI_BASE_URL``). Addressing
                    a model by base URL is a principle-8 violation in its own
                    right even when the URL happens to be the router's.
+  ``attr_key``     a provider credential name in any case OTHER than the
+                   exact literal ``env_key`` already covers, as an attribute or
+                   variable (``settings.openrouter_api_key``). Derived from
+                   ``env_key``; no per-provider row needed
+                   (alpha-engine-config-I15056, ported from the OpenRouter
+                   guard's pattern 4).
+  ``provider_literal``
+                   a ``provider: <name>`` / ``provider="<name>"`` ASSIGNMENT
+                   naming the vendor (case-insensitive). Derived from the
+                   provider's ``name`` (I15056, OpenRouter guard pattern 3).
+  ``provider_comparison``
+                   a ``== "<name>"`` / ``!= "<name>"`` comparison that GUARDS
+                   A CONSTRUCTION -- the test of a branch whose code names a
+                   credential, base URL, headers, HTTP client or model-spec
+                   constructor. Python only, non-test files only, decided by
+                   an AST discriminator (see "PROVIDER COMPARISON" below), not
+                   by the regex alone (I15056, ported from the OpenRouter
+                   guard's pattern 5 / I9111; the shape of the vires coach
+                   ``spec.provider == "openrouter"`` branch, I9092).
   ``dist``         a PEP 503 distribution name in a dependency file
                    (``anthropic==0.34.0`` in ``requirements.txt``, a ``name =
                    "anthropic"`` package table in ``uv.lock``, a bare
@@ -184,6 +203,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as _dt
 import re
 import shutil
@@ -201,8 +221,14 @@ CLASS_ENV_KEY = "env_key"
 CLASS_BASE_URL = "base_url"
 CLASS_BASE_URL_ENV = "base_url_env"
 CLASS_DIST = "dist"
+CLASS_ATTR_KEY = "attr_key"
+CLASS_PROVIDER_LITERAL = "provider_literal"
+CLASS_PROVIDER_COMPARISON = "provider_comparison"
 
-PATTERN_CLASSES = (CLASS_SDK_CLIENT, CLASS_ENV_KEY, CLASS_BASE_URL, CLASS_BASE_URL_ENV, CLASS_DIST)
+PATTERN_CLASSES = (
+    CLASS_SDK_CLIENT, CLASS_ENV_KEY, CLASS_BASE_URL, CLASS_BASE_URL_ENV, CLASS_DIST,
+    CLASS_ATTR_KEY, CLASS_PROVIDER_LITERAL, CLASS_PROVIDER_COMPARISON,
+)
 
 # Pattern classes scanned by DEFAULT, without `--include-dist`. `dist` is
 # excluded here -- see the module docstring's DEPENDENCY FILES /
@@ -296,6 +322,30 @@ class Provider:
     base_url: str | None = None
     base_url_env: str | None = None
     dist: str | None = None
+
+    @property
+    def attr_key(self) -> str | None:
+        """Case-insensitive credential name, minus the exact ``env_key`` literal.
+
+        The leading case-sensitive negative lookahead hands an exact-case
+        ``env_key`` hit to the ``env_key`` class alone, so one line is never
+        flagged under two classes (and no existing ``env_key`` allowlist entry
+        needs a twin). Every other casing -- ``settings.openrouter_api_key`` --
+        is this class's finding. I15056, from openrouter_guard.py pattern 4.
+        """
+        if self.env_key is None:
+            return None
+        return rf"(?!(?-i:{self.env_key}))(?:{self.env_key})"
+
+    @property
+    def provider_literal(self) -> str:
+        """``provider: <name>`` / ``provider = "<name>"`` -- an ASSIGNMENT."""
+        return rf"""provider["']?\s*[:=]\s*["']?{re.escape(self.name)}["']?\b"""
+
+    @property
+    def provider_comparison(self) -> str:
+        """Candidate regex for ``== "<name>"``; AST-narrowed in ``scan``."""
+        return rf"""[!=]=\s*["']{re.escape(self.name)}["']"""
 
 
 PROVIDERS: tuple[Provider, ...] = (
@@ -449,7 +499,11 @@ def compile_patterns(
             # case-sensitive), and so does `dist` (PEP 503 normalization
             # lowercases a distribution name); env-var names and SDK symbols
             # match EXACTLY, because case is meaning there.
-            flags = re.IGNORECASE if klass in (CLASS_BASE_URL, CLASS_DIST) else 0
+            flags = (
+                re.IGNORECASE
+                if klass in (CLASS_BASE_URL, CLASS_DIST, CLASS_ATTR_KEY, CLASS_PROVIDER_LITERAL)
+                else 0
+            )
             out.append((pattern_class(name, klass), re.compile(raw, flags)))
     return tuple(out)
 
@@ -872,6 +926,163 @@ def _is_asserts_absence(text: str) -> bool:
     return bool(_ASSERTS_ABSENCE_RE.search(text))
 
 
+# -- provider_comparison: data handling vs. linkage -------------------------
+#
+# Ported from openrouter_guard.py (alpha-engine-config-I9111, I9092) and
+# generalised to every declared provider (I15056). An ``==`` against a
+# provider's name is not linkage by itself: it is data handling in the vast
+# majority of places the fleet does it (a registry row, a config value, a
+# table cell, a routing decision the router already made). What is banned is a
+# call site SHAPED AROUND a vendor, so a comparison is a finding only when BOTH
+# hold:
+#
+#   1. it is the TEST of a branch (`if` / `elif` / conditional expression /
+#      `while`) rather than a value being computed; and
+#   2. the branch it guards CONSTRUCTS: its code (identifiers only -- never a
+#      string literal or a comment) names a credential, a base URL, request
+#      headers, an HTTP client, or a model-spec constructor/mutator.
+#
+# Python only: there is no honest AST for the other extensions, and a
+# line-scoped guess over YAML or TypeScript would reintroduce the over-match.
+# Test files are exempt for this class alone (a test asserts a fixture value;
+# the other classes stay test-covered, since a URL or key literal in a test can
+# still construct a real call).
+
+_CONSTRUCTION_IDENT_RE = re.compile(
+    r"base_url|api_base|api_key|apikey|auth|header|credential|token|secret"
+    r"|endpoint|httpx|requests|urllib",
+    re.IGNORECASE,
+)
+# Bare-callable constructors/mutators of a request or a model spec. Call-position
+# and case-exact: `x.replace("-", "_")` is a string method, while
+# `replace(spec, ...)` is `dataclasses.replace` on a resolved ModelSpec.
+_CONSTRUCTION_CALLS = frozenset({
+    "replace", "ModelSpec", "OpenAI", "AsyncOpenAI", "Anthropic",
+    "AsyncAnthropic", "Client", "AsyncClient", "urlopen",
+})
+
+# Test-path shapes, fleet-wide (I9111). Kept broad: a test NOT recognised as one
+# is the safe failure mode, since the class then stays strict on that file.
+_TEST_PATH_RE = re.compile(
+    r"(^|/)(tests?|__tests__)/|(^|/)test_[^/]+\.py$|_test\.py$|\.(test|spec)\.[jt]sx?$"
+)
+
+
+def _is_test_path(rel: str) -> bool:
+    return bool(_TEST_PATH_RE.search(rel))
+
+
+def _compares_literal(test: ast.AST, literal: str) -> tuple[bool, bool]:
+    """``(has_eq, has_noteq)`` for comparisons against ``literal`` in ``test``."""
+    has_eq = has_noteq = False
+    for node in ast.walk(test):
+        if not isinstance(node, ast.Compare):
+            continue
+        operands = [node.left, *node.comparators]
+        names_literal = any(
+            isinstance(o, ast.Constant) and isinstance(o.value, str) and o.value == literal
+            for o in operands
+        )
+        if not names_literal:
+            continue
+        for op in node.ops:
+            if isinstance(op, ast.Eq):
+                has_eq = True
+            elif isinstance(op, ast.NotEq):
+                has_noteq = True
+    return has_eq, has_noteq
+
+
+def _constructs(body: list[ast.AST]) -> bool:
+    """Does this branch build a provider-specific outbound path?
+
+    Identifiers only. String literals and comments are excluded on purpose: a
+    message that NAMES the thing being rejected is documentation, not
+    construction.
+    """
+    for stmt in body:
+        for node in ast.walk(stmt):
+            name = None
+            if isinstance(node, ast.Name):
+                name = node.id
+            elif isinstance(node, ast.Attribute):
+                name = node.attr
+            elif isinstance(node, ast.keyword):
+                name = node.arg
+            elif isinstance(node, ast.arg):
+                name = node.arg
+            if name and _CONSTRUCTION_IDENT_RE.search(name):
+                return True
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in _CONSTRUCTION_CALLS
+            ):
+                return True
+    return False
+
+
+def _linkage_comparison_lines(tree: ast.AST, literal: str) -> frozenset[int]:
+    """Lines carrying a ``literal`` comparison that GUARDS a construction."""
+    lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.If, ast.IfExp)):
+            test = node.test
+            eq_body: list[ast.AST] = (
+                list(node.body) if isinstance(node, ast.If) else [node.body]
+            )
+            noteq_body: list[ast.AST] = (
+                list(node.orelse) if isinstance(node, ast.If) else [node.orelse]
+            )
+        elif isinstance(node, ast.While):
+            test, eq_body, noteq_body = node.test, list(node.body), []
+        else:
+            continue
+
+        has_eq, has_noteq = _compares_literal(test, literal)
+        if not (has_eq or has_noteq):
+            continue
+        # An `==` puts the provider-specific work in the branch body; a `!=`
+        # puts it in the else (`if provider != "x": return` is an early-out
+        # guard, and its empty else constructs nothing).
+        if not ((has_eq and _constructs(eq_body)) or (has_noteq and _constructs(noteq_body))):
+            continue
+        for sub in ast.walk(test):
+            if isinstance(sub, ast.Compare):
+                lines.add(sub.lineno)
+    return frozenset(lines)
+
+
+class _ComparisonLines:
+    """Per-file, per-provider reportable ``provider_comparison`` lines.
+
+    ``lines_for`` returns ``None`` for "no restriction" (report every regex
+    match) -- the strict fallback when a Python file does not parse -- and an
+    empty set for a file the class does not apply to (non-Python, or a test).
+    """
+
+    def __init__(self, rel: str, text: str) -> None:
+        self._tree: ast.AST | None = None
+        self._applies = rel.endswith(".py") and not _is_test_path(rel)
+        self._unparsed = False
+        if self._applies:
+            try:
+                self._tree = ast.parse(text)
+            except (SyntaxError, ValueError):
+                self._unparsed = True
+        self._cache: dict[str, frozenset[int]] = {}
+
+    def lines_for(self, provider: str) -> frozenset[int] | None:
+        if not self._applies:
+            return frozenset()
+        if self._unparsed or self._tree is None:
+            return None
+        if provider not in self._cache:
+            self._cache[provider] = _linkage_comparison_lines(self._tree, provider)
+        return self._cache[provider]
+
+
+
 def _registry_filenames(repo: Path, extensions: frozenset[str]) -> frozenset[str]:
     """Basenames of every declared registry tracked in the repo.
 
@@ -1066,6 +1277,7 @@ def scan(
     # pattern class still applies to the full `extensions`-selected set, same
     # as before this class existed.
     dist_suffix = f":{CLASS_DIST}"
+    comparison_suffix = f":{CLASS_PROVIDER_COMPARISON}"
     other_patterns = tuple((k, r) for k, r in patterns if not k.endswith(dist_suffix))
     dist_patterns = tuple((k, r) for k, r in patterns if k.endswith(dist_suffix))
     # (class, regex, is_dist, body-prefilter-safe, required literals),
@@ -1120,11 +1332,18 @@ def scan(
             applicable.append((klass, regex, is_dist))
         if not applicable:
             continue
+        comparison_lines: _ComparisonLines | None = None
         for lineno, line in enumerate(body.splitlines(), 1):
             router_spans = (
                 _router_dist_spans(line) if (router_aware and is_dependency_file) else ()
             )
             for klass, regex, is_dist in applicable:
+                if klass.endswith(comparison_suffix):
+                    if comparison_lines is None:
+                        comparison_lines = _ComparisonLines(rel, text)
+                    allowed = comparison_lines.lines_for(klass.split(":", 1)[0])
+                    if allowed is not None and lineno not in allowed:
+                        continue  # data handling, not linkage -- see the discriminator
                 hit = False
                 for m in regex.finditer(line):
                     if is_dist and router_spans and _inside(m.span(), router_spans):
