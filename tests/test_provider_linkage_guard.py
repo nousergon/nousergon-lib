@@ -1244,6 +1244,7 @@ _HIT_LINES = (
 _HIT_LINES += tuple(
     line
     for _p in plg.PROVIDERS
+    if _p.predecessor_shapes
     for line in (
         f'provider="{_p.name}"', f'x == "{_p.name}"',
         *((_p.env_key.split("|")[0].lower(),) if _p.env_key else ()),
@@ -1406,8 +1407,8 @@ def test_the_i15056_probe_is_caught_in_all_three_shapes(tmp_path):
     }
 
 
-@pytest.mark.parametrize("provider", [p.name for p in plg.PROVIDERS])
-def test_provider_literal_assignment_is_detected_for_every_provider(tmp_path, provider):
+@pytest.mark.parametrize("provider", [p.name for p in plg.PROVIDERS if p.predecessor_shapes])
+def test_provider_literal_assignment_is_detected_for_every_opted_in_provider(tmp_path, provider):
     repo = _git_repo(tmp_path)
     _add(repo, "config/models.yaml", f"provider: {provider}\n")
     _add(repo, "src/a.py", f'cfg = dict(provider="{provider.upper()}")\n')
@@ -1428,8 +1429,8 @@ def test_provider_literal_in_a_comment_is_not_linkage(tmp_path):
     assert "openrouter:provider_literal" not in _classes(_scan(repo))
 
 
-@pytest.mark.parametrize("provider", [p.name for p in plg.PROVIDERS if p.env_key])
-def test_lowercase_credential_attribute_is_detected_for_every_provider(tmp_path, provider):
+@pytest.mark.parametrize("provider", [p.name for p in plg.PROVIDERS if p.predecessor_shapes])
+def test_lowercase_credential_attribute_is_detected_for_every_opted_in_provider(tmp_path, provider):
     env = plg.PROVIDERS_BY_NAME[provider].env_key.split("|")[0]
     repo = _git_repo(tmp_path)
     _add(repo, "src/a.py", f"key = settings.{env.lower()}\n")
@@ -1445,10 +1446,15 @@ def test_exact_case_env_var_is_env_key_only_never_also_attr_key(tmp_path):
     assert _classes(_scan(repo)) == {"openrouter:env_key"}
 
 
-def test_xai_second_credential_name_gets_the_attr_key_shape(tmp_path):
+def test_the_three_shapes_are_openrouter_only(tmp_path):
+    """Like-for-like with the retired guard: no other vendor gets them."""
+    assert [p.name for p in plg.PROVIDERS if p.predecessor_shapes] == ["openrouter"]
     repo = _git_repo(tmp_path)
-    _add(repo, "src/a.py", "k = settings.grok_api_key\n")
-    assert "xai:attr_key" in _classes(_scan(repo))
+    _add(repo, "src/a.py", 'cfg = dict(provider="anthropic")\n')
+    _add(repo, "config/m.yaml", "provider: openai\n")
+    _add(repo, "src/b.py", "k = settings.anthropic_api_key\nj = settings.grok_api_key\n")
+    _add(repo, "src/c.py", _CMP_EQ_CONSTRUCTS.format(p="anthropic"))
+    assert _classes(_scan(repo)) == set()
 
 
 def test_credential_attr_in_a_comment_is_not_linkage(tmp_path):
@@ -1468,8 +1474,8 @@ def f(spec):
 """
 
 
-@pytest.mark.parametrize("provider", [p.name for p in plg.PROVIDERS])
-def test_comparison_guarding_a_construction_is_detected_for_every_provider(tmp_path, provider):
+@pytest.mark.parametrize("provider", [p.name for p in plg.PROVIDERS if p.predecessor_shapes])
+def test_comparison_guarding_a_construction_is_detected_for_every_opted_in_provider(tmp_path, provider):
     repo = _git_repo(tmp_path)
     _add(repo, "src/a.py", _CMP_EQ_CONSTRUCTS.format(p=provider))
     assert {(m.pattern_class, m.line) for m in _scan(repo)} == {
@@ -1537,10 +1543,10 @@ def test_unparseable_python_falls_back_to_every_regex_match(tmp_path):
     assert "openrouter:provider_comparison" in _classes(_scan(repo))
 
 
-def test_comparison_against_another_providers_name_is_not_crossed(tmp_path):
+def test_comparison_against_another_providers_name_is_not_a_finding(tmp_path):
     repo = _git_repo(tmp_path)
     _add(repo, "src/a.py", _CMP_EQ_CONSTRUCTS.format(p="openai"))
-    assert _classes(_scan(repo)) == {"openai:provider_comparison"}
+    assert _classes(_scan(repo)) == set()
 
 
 def test_staleness_for_a_comparison_entry_follows_the_ast_decision(tmp_path):
@@ -1559,4 +1565,4 @@ def test_new_classes_are_valid_allowlist_patterns():
     known = plg.all_pattern_classes()
     for cls in ("attr_key", "provider_literal", "provider_comparison"):
         assert f"openrouter:{cls}" in known
-    assert "bedrock:attr_key" not in known  # no env_key, so no derived shape
+    assert "anthropic:attr_key" not in known  # not opted in

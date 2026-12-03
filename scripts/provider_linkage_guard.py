@@ -42,6 +42,10 @@ allowlist entry is specific about which vendor linkage it is clearing:
                    (``ANTHROPIC_BASE_URL``, ``OPENAI_BASE_URL``). Addressing
                    a model by base URL is a principle-8 violation in its own
                    right even when the URL happens to be the router's.
+  The next three classes exist for the ``openrouter`` provider ONLY
+  (``Provider.predecessor_shapes``): they are the retired openrouter_guard.py's
+  patterns 3-5, ported like-for-like (I15056). Generalising them is not done.
+
   ``attr_key``     a provider credential name in any case OTHER than the
                    exact literal ``env_key`` already covers, as an attribute or
                    variable (``settings.openrouter_api_key``). Derived from
@@ -322,6 +326,11 @@ class Provider:
     base_url: str | None = None
     base_url_env: str | None = None
     dist: str | None = None
+    #: Opt in to the three predecessor shapes (``attr_key``, ``provider_literal``,
+    #: ``provider_comparison``). Scoped to OpenRouter only, like-for-like with
+    #: the retired openrouter_guard.py (alpha-engine-config-I15056); extending
+    #: them to other vendors is a separate decision, not made here.
+    predecessor_shapes: bool = False
 
     @property
     def attr_key(self) -> str | None:
@@ -333,18 +342,22 @@ class Provider:
         needs a twin). Every other casing -- ``settings.openrouter_api_key`` --
         is this class's finding. I15056, from openrouter_guard.py pattern 4.
         """
-        if self.env_key is None:
+        if self.env_key is None or not self.predecessor_shapes:
             return None
         return rf"(?!(?-i:{self.env_key}))(?:{self.env_key})"
 
     @property
-    def provider_literal(self) -> str:
+    def provider_literal(self) -> str | None:
         """``provider: <name>`` / ``provider = "<name>"`` -- an ASSIGNMENT."""
+        if not self.predecessor_shapes:
+            return None
         return rf"""provider["']?\s*[:=]\s*["']?{re.escape(self.name)}["']?\b"""
 
     @property
-    def provider_comparison(self) -> str:
+    def provider_comparison(self) -> str | None:
         """Candidate regex for ``== "<name>"``; AST-narrowed in ``scan``."""
+        if not self.predecessor_shapes:
+            return None
         return rf"""[!=]=\s*["']{re.escape(self.name)}["']"""
 
 
@@ -387,6 +400,7 @@ PROVIDERS: tuple[Provider, ...] = (
         name="openrouter",
         env_key=r"OPENROUTER_API_KEY",
         base_url=r"openrouter\.ai",
+        predecessor_shapes=True,
     ),
     Provider(
         # No `dist`: same reasoning as openrouter -- reached via the

@@ -151,6 +151,27 @@ entries:
     expires: 2026-12-31
     tracking: alpha-engine-config-I15056
 
+  - path: scripts/openrouter_guard.py
+    pattern: openrouter:attr_key
+    reason: >-
+      predecessor guard files, removed by alpha-engine-config-I15056
+    expires: 2026-12-31
+    tracking: alpha-engine-config-I15056
+
+  - path: tests/test_openrouter_guard.py
+    pattern: openrouter:attr_key
+    reason: >-
+      predecessor guard files, removed by alpha-engine-config-I15056
+    expires: 2026-12-31
+    tracking: alpha-engine-config-I15056
+
+  - path: tests/test_openrouter_guard.py
+    pattern: openrouter:provider_literal
+    reason: >-
+      predecessor guard files, removed by alpha-engine-config-I15056
+    expires: 2026-12-31
+    tracking: alpha-engine-config-I15056
+
   - path: .github/workflows/openrouter-guard.yml
     pattern: openrouter:base_url
     reason: >-
