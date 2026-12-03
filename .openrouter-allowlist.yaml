@@ -68,3 +68,17 @@ entries:
     expires: 2026-12-31
     tracking: alpha-engine-config-I15056
 
+
+  - path: tests/test_provider_linkage_guard.py
+    pattern: attr_key
+    reason: >-
+      provider-linkage guard test fixtures for the predecessor's shapes, alpha-engine-config-I15056
+    expires: 2026-12-31
+    tracking: alpha-engine-config-I15056
+
+  - path: tests/test_provider_linkage_guard.py
+    pattern: provider_literal
+    reason: >-
+      provider-linkage guard test fixtures for the predecessor's shapes, alpha-engine-config-I15056
+    expires: 2026-12-31
+    tracking: alpha-engine-config-I15056
