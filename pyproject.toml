@@ -185,7 +185,7 @@ where = ["src"]
 "nousergon_lib.gates" = ["schemas/*.json"]
 # The derived, prefix-only cost SSoT the gate grades against. GENERATED in
 # the private repo and published by PR — see cost_gate/data/README.md.
-"nousergon_lib.cost_gate" = ["data/*.yaml"]
+"nousergon_lib.cost_gate" = ["data/*.yaml", "data/*.txt"]
 "nousergon_lib.rag" = ["schema.sql", "migrations/*.sql"]
 "nousergon_lib.egress" = ["gitleaks-egress.toml", "gitleaks-custom.toml", "routes.v1.json", "routes.schema.v1.json"]
 

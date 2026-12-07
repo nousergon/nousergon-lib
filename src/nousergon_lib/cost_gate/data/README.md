@@ -8,6 +8,11 @@ single-source-of-truth and published here by pull request:
 | `budget_prefixes.yaml` | Cloud service names and the billing prefixes each covers, plus the set of prefixes declared free. **No amounts.** |
 | `resource_map.yaml` | `AWS::Service::Type` &rarr; billing prefix, and the two schedule bounds (`max_retry_attempts`, `min_gha_cron_interval_minutes`). |
 
+`aws_iam_prefixes.txt` is the one exception: public AWS data, not derived from the private SSoT. It lists every
+IAM service prefix AWS publishes in its Policy Generator service map (the URL is in its header; regenerate it from
+there). The grader reads it only to tell a glob on a real AWS service (graded) from a glob on a word AWS does not
+publish, such as a Slack audience pattern (not an entitlement).
+
 ## Why they exist here and not behind a fetch
 
 The gate has to run in every repo where spend is *created*, not only in the
