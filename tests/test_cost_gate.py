@@ -1758,6 +1758,41 @@ def test_a_slack_target_id_is_not_an_entitlement(line):
 
 
 @pytest.mark.parametrize("line", [
+    "    REFRESH_WAIVER_AUDIENCES = frozenset({'channel:*'})",
+    '    audiences = ["channel:*", "dm:*"]',
+    '    ANY = "user:?*"',
+])
+def test_a_glob_on_a_prefix_aws_does_not_publish_is_not_an_entitlement(line):
+    """alpha-engine-config-I15209: `channel:*` in nous-ergon-ops
+    scripts/native_router/qualification.py was reported as an unbudgeted
+    `channel` service. A bare glob names no action, and `channel` is no AWS
+    IAM service prefix, so nothing is granted."""
+    issues, counts = gate.findings(_diff("scripts/native_router/qualification.py", line), DOC)
+    assert issues == []
+    assert counts["actions"] == 0
+
+
+@pytest.mark.parametrize(("line", "needle"), [
+    ("    GRANT = 'textract:*'", "textract"),
+    ('    ACTIONS = ["s3:*"]', "s3"),
+    ("    GRANT = 'newservice:StartThing'", "newservice"),
+    ('    stmt = {"Effect": "Allow", "Action": "channel:*"}', "channel"),
+])
+def test_a_real_service_glob_or_a_named_action_on_an_unknown_prefix_still_fails(line, needle):
+    """The glob exception covers only prefixes AWS does not publish: an AWS
+    service's glob, any named action, and anything under IAM's own `Action`
+    key stay graded."""
+    issues, _ = gate.findings(_diff("scripts/build_policy.py", line), DOC)
+    assert any(needle in i for i in issues), issues
+
+
+def test_the_aws_prefix_list_is_the_published_one():
+    prefixes = gate.aws_iam_prefixes()
+    assert {"s3", "textract", "bedrock", "sagemaker", "ce", "budgets"} <= prefixes
+    assert not {"channel", "dm"} & prefixes and len(prefixes) > 400
+
+
+@pytest.mark.parametrize("line", [
     '    {"action": "close", "key": key, "number": number}',
     '    {"action": "keep", "key": key, "number": number}',
     '    {"Action": "close"}',

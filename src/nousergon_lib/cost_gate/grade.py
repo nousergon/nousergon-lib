@@ -161,9 +161,34 @@ _CLIENT = re.compile(r"""boto3\s*\.\s*(?:client|resource)\s*\(\s*["']([a-z0-9-]+
 #: The SERVICE half stays any plausible prefix (lower-case alnum and hyphen),
 #: not a closed list of AWS services: an unknown prefix is exactly what this
 #: gate exists to catch, so pinning it to the services the SSoT already names
-#: would blind it to the next new one.
+#: would blind it to the next new one. One exception (I15209): an unkeyed
+#: match whose action half is a bare glob (colon then star) on a prefix that
+#: is not an AWS IAM service prefix (``aws_iam_prefixes``) names no action of
+#: any service, so it is not graded; a Slack audience pattern (``channel``
+#: colon star) has exactly that shape. A named action under an unknown prefix
+#: is still graded, and every prefix AWS publishes keeps its glob graded.
 _ACTION_NAME = r"(?=[A-Za-z0-9*?]*[a-z*?])[A-Z*?][A-Za-z0-9*?]*"
 _IAM_ACTION = re.compile(r"""["']([a-z0-9-]+):""" + _ACTION_NAME + r"""["']""")
+
+#: Every AWS IAM service prefix, as AWS publishes it (``data/aws_iam_prefixes.txt``).
+AWS_IAM_PREFIXES_PATH = Path(__file__).parent / "data" / "aws_iam_prefixes.txt"
+
+
+@cache
+def aws_iam_prefixes() -> frozenset[str]:
+    """The AWS IAM service prefixes; a missing or empty list fails loudly, never open."""
+    lines = AWS_IAM_PREFIXES_PATH.read_text().splitlines()
+    found = frozenset(x.strip() for x in lines if x.strip() and not x.startswith("#"))
+    if len(found) < 100:
+        raise ValueError(f"{AWS_IAM_PREFIXES_PATH} lists {len(found)} prefixes; expected hundreds")
+    return found
+
+
+def _names_an_action(value: str) -> bool:
+    """An unkeyed ``prefix:action`` token names an IAM action unless its action half is
+    only glob characters and its prefix is no AWS IAM service (see ``_IAM_ACTION``)."""
+    service, action = value.split(":", 1)
+    return service in aws_iam_prefixes() or any(c.isalnum() for c in action)
 
 #: The same shape over an already-isolated value: ``*`` or ``prefix:Action``.
 _IAM_ACTION_VALUE = re.compile(r"^(?:\*|[a-z0-9-]+:" + _ACTION_NAME + r")$")
@@ -874,10 +899,12 @@ def _grade_actions_by_line(
         for m in _IAM_ACTION.finditer(line):
             if any(s0 <= m.start() + 1 < e0 for s0, e0 in keyed_spans):
                 continue
+            value = m.group(0)[1:-1]
+            if not _names_an_action(value):
+                continue
             counts["actions"] += 1
             if _is_keyed_by_non_action(line, m.start()):
                 continue
-            value = m.group(0)[1:-1]
             issue, svc = grade_action_pattern(value, approval)
             if issue is not None:
                 k, msg = _action_finding(path, value, issue, svc, approval)
