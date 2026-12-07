@@ -1734,3 +1734,107 @@ def test_the_iam_glob_helpers_match_the_private_resolver():
     assert not gate.pattern_within("codebuild:*", "codebuild:List*")
     assert gate.is_wildcard_pattern("*") and gate.is_wildcard_pattern("*:Get*")
     assert not gate.is_wildcard_pattern("s3:*")
+
+
+# -- non-IAM `word:Id` targets and `action` fields (alpha-engine-config-I14905) --
+#
+# Three false positives raised on one nous-ergon-ops diff. Each must stay
+# quiet, and each neighbouring real grant must still fail.
+
+
+@pytest.mark.parametrize("line", [
+    '    AUDIENCE = "dm:U0CK3S979JP"',
+    "    TARGETS = frozenset({'channel:C0CP7ST4THD'})",
+    '    route = {"to": "dm:D0AB12CD34E"}',
+    '    targets = ["channel:C0CP7ST4THD", "dm:U0CK3S979JP"]',
+])
+def test_a_slack_target_id_is_not_an_entitlement(line):
+    """An all-upper-case id after the colon is an opaque identifier, not a
+    PascalCase IAM action, so `dm:`/`channel:` read as services nobody
+    budgeted until I14905."""
+    issues, counts = gate.findings(_diff("scripts/notify.py", line), DOC)
+    assert issues == []
+    assert counts["actions"] == 0
+
+
+@pytest.mark.parametrize("line", [
+    '    {"action": "close", "key": key, "number": number}',
+    '    {"action": "keep", "key": key, "number": number}',
+    '    {"Action": "close"}',
+    '    {"actions": "keep"}',
+])
+def test_a_plain_word_under_an_action_key_is_not_a_grant(line):
+    """`keep` was reported as 'a wildcard across services' because it had
+    no colon. A word is not an IAM action under any spelling of the key."""
+    issues, counts = gate.findings(_diff("scripts/sweep.py", line), DOC)
+    assert issues == []
+    assert counts["actions"] == 0
+
+
+def test_a_slack_id_under_a_lowercase_action_key_is_not_a_grant():
+    issues, _ = gate.findings(
+        _diff("scripts/notify.py", '    {"action": "dm:U0CK3S979JP"}'), DOC)
+    assert issues == []
+
+
+@pytest.mark.parametrize(("line", "needle"), [
+    ('    stmt = {"Effect": "Allow", "Action": ["textract:DetectDocumentText"]}', "textract"),
+    ('    stmt = {"Effect": "Allow", "Action": "textract:DetectDocumentText"}', "textract"),
+    ('    stmt = {"Effect": "Allow", "Action": "s3:*"}', "s3"),
+    ('    stmt = {"Effect": "Allow", "Action": "*"}', "wildcard"),
+    ('    stmt = {"Effect": "Allow", "Action": "SAGEMAKER:createendpoint"}', "sagemaker"),
+    ('    stmt = {"Effect": "Allow", "Action": "*:Get*"}', "wildcard"),
+    ('    {"action": "textract:DetectDocumentText"}', "textract"),
+    ('    {"action": "*"}', "wildcard"),
+    ('        "textract:Detect*",', "textract"),
+    ('    "Action": ["bedrock:InvokeModel", "textract:DetectDocumentText"],', "textract"),
+    ('    "Action": ["bedrock:InvokeModel"],', "bedrock"),
+])
+def test_a_real_grant_beside_the_i14905_shapes_still_fails(line, needle):
+    """Graded and failing: the unbudgeted prefix in `needle` is reported
+    (``bedrock`` has no line in the packaged SSoT, so a list naming it and
+    ``textract`` reports both)."""
+    issues, counts = gate.findings(_diff("scripts/build_policy.py", line), DOC)
+    assert counts["actions"] >= 1
+    assert any(needle in i.lower() for i in issues), issues
+
+
+def test_a_slack_target_beside_a_real_grant_flags_only_the_grant():
+    issues, counts = gate.findings(_diff(
+        "scripts/build_policy.py",
+        '    AUDIENCE = "dm:U0CK3S979JP"',
+        '    stmt = {"Effect": "Allow", "Action": "textract:DetectDocumentText"}',
+    ), DOC)
+    assert len(issues) == 1 and "textract" in issues[0]
+    assert counts["actions"] == 1
+
+
+def test_a_boto3_policy_document_still_fails(tmp_path):
+    text = (
+        "import json\n"
+        "POLICY = json.dumps({\n"
+        '    "Version": "2012-10-17",\n'
+        '    "Statement": [{\n'
+        '        "Effect": "Allow",\n'
+        '        "Action": [\n'
+        '            "bedrock:InvokeModel",\n'
+        '            "sagemaker:CreateEndpoint",\n'
+        "        ],\n"
+        '        "Resource": "*",\n'
+        "    }],\n"
+        "})\n"
+    )
+    issues, _ = gate.findings(_whole_file_diff("scripts/policy.py", text), DOC)
+    assert any("sagemaker" in i for i in issues), issues
+
+
+def test_a_json_policy_action_list_still_fails_beside_slack_targets(tmp_path):
+    issues, _ = _graded(tmp_path, "infra/policy.json", (
+        '{\n'
+        '  "audience": "dm:U0CK3S979JP",\n'
+        '  "Statement": [\n'
+        '    {"Effect": "Allow", "Action": ["s3:GetObject", "sagemaker:CreateEndpoint"]}\n'
+        '  ]\n'
+        '}\n'
+    ))
+    assert len(issues) == 1 and "sagemaker" in issues[0]

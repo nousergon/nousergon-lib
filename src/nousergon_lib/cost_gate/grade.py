@@ -149,14 +149,42 @@ _CLIENT = re.compile(r"""boto3\s*\.\s*(?:client|resource)\s*\(\s*["']([a-z0-9-]+
 #:      way: a real grant is written as a bare list element or as the value of
 #:      an Action-shaped key, never as the value of ``Name``/``Key``/``id``/
 #:      any other field name. See ``_is_keyed_by_non_action``.
-_IAM_ACTION = re.compile(r"""["']([a-z0-9-]+):[A-Z*?][A-Za-z0-9*?]*["']""")
+#:
+#: The ACTION half must look like an IAM action name: PascalCase (it starts
+#: upper-case and holds at least one lower-case letter), or a glob. An
+#: all-upper-case alphanumeric id after the colon is an opaque identifier, not
+#: an action — a Slack DM or channel target (``dm`` colon ``U0…``, ``channel``
+#: colon ``C0…``) has exactly the ``word:Upper`` shape and read as a grant on
+#: ``dm``/``channel`` until alpha-engine-config-I14905. No real IAM action is
+#: all upper-case, so the lower-case-or-glob requirement costs no coverage.
+#:
+#: The SERVICE half stays any plausible prefix (lower-case alnum and hyphen),
+#: not a closed list of AWS services: an unknown prefix is exactly what this
+#: gate exists to catch, so pinning it to the services the SSoT already names
+#: would blind it to the next new one.
+_ACTION_NAME = r"(?=[A-Za-z0-9*?]*[a-z*?])[A-Z*?][A-Za-z0-9*?]*"
+_IAM_ACTION = re.compile(r"""["']([a-z0-9-]+):""" + _ACTION_NAME + r"""["']""")
+
+#: The same shape over an already-isolated value: ``*`` or ``prefix:Action``.
+_IAM_ACTION_VALUE = re.compile(r"^(?:\*|[a-z0-9-]+:" + _ACTION_NAME + r")$")
+
+#: IAM's own action grammar, case-insensitive: ``*``, or ``service:action``
+#: where either half may hold globs. Applied to a value keyed by IAM's own,
+#: case-sensitive ``Action``/``NotAction`` key, where the key already says it
+#: is an action, so ``"SAGEMAKER:createendpoint"`` and ``"*:Get*"`` are graded.
+_IAM_ACTION_GRAMMAR = re.compile(r"^(?:\*|[A-Za-z0-9*?-]+:[A-Za-z0-9*?]+)$")
 
 #: A quoted value directly keyed by ``Action``/``NotAction`` on the same line
-#: (I11674). Graded as a GRANT whatever its shape — ``"*"``,
-#: ``"CodeBuild:StartBuild"``, ``"ce:Get?ostAndUsage"`` — because the key says
-#: what it is. The unkeyed ``_IAM_ACTION`` shape stays narrow (lower-case
-#: prefix), since without a key a mixed-case ``Word:Word`` string is far more
-#: often not a grant.
+#: (I11674). Under IAM's own case-sensitive key spelling the value is graded
+#: as a GRANT in any case and glob form — ``"*"``, ``"CodeBuild:StartBuild"``,
+#: ``"ce:Get?ostAndUsage"`` — because the key says what it is, but only when
+#: it fits IAM's action grammar at all (``_IAM_ACTION_GRAMMAR``). Under any
+#: other spelling (``action``, ``actions``, ``Actions``) the key is an ordinary
+#: field name — ``{"action": "close", "number": 12}``, a GitHub token's
+#: ``actions: read`` — so the value is graded only when it has the strict
+#: ``_IAM_ACTION_VALUE`` shape. A plain word under such a key is not an
+#: action; until alpha-engine-config-I14905 ``"keep"`` read as "a wildcard
+#: across services" because it had no colon.
 _KEYED_ACTION = re.compile(
     r"""["'](?P<key>Action|NotAction|Actions)["']\s*:\s*["'](?P<value>[^"']+)["']""",
     re.IGNORECASE,
@@ -164,11 +192,6 @@ _KEYED_ACTION = re.compile(
 
 #: A same-line ``"Effect": "Deny"`` — a Deny grants nothing.
 _DENY_ON_LINE = re.compile(r"""["']Effect["']\s*:\s*["']Deny["']""", re.IGNORECASE)
-
-#: The same shape, unquoted — matched against an already-isolated Action
-#: VALUE pulled out of a parsed document, where quoting has already been
-#: stripped by the YAML/JSON loader.
-_ACTION_VALUE = re.compile(r"^([A-Za-z0-9-]+):[A-Za-z*?][A-Za-z0-9*?]*$")
 
 #: A line that plausibly touches a schedule. CHEAP PRE-FILTER ONLY — a hit
 #: makes the gate read and parse the head file, where the real grading happens.
@@ -803,6 +826,16 @@ def _is_keyed_by_non_action(line: str, match_start: int) -> bool:
     return m is not None and m.group("key").lower() not in _ACTION_KEY_NAMES
 
 
+def _is_keyed_action_value(key: str, value: str) -> bool:
+    """Is *value*, quoted under the same-line key *key*, an IAM action? See
+    the ``_KEYED_ACTION`` docstring: IAM's own ``Action``/``NotAction`` key
+    admits the whole action grammar; any other spelling only the strict
+    ``prefix:Action`` shape."""
+    if key in ("Action", "NotAction"):
+        return _IAM_ACTION_GRAMMAR.match(value) is not None
+    return _IAM_ACTION_VALUE.match(value) is not None
+
+
 def _grade_actions_by_line(
     path: str,
     lines: list[str],
@@ -824,14 +857,12 @@ def _grade_actions_by_line(
         keyed_spans: list[tuple[int, int]] = []
         for m in _KEYED_ACTION.finditer(line):
             keyed_spans.append(m.span("value"))
-            if m.group("key") == "actions" and m.group("value").lower() in {"read", "write"}:
-                # GitHub token permission maps use the lower-case `actions`
-                # scope; this is not an IAM `Action` grant.
+            value = m.group("value")
+            if not _is_keyed_action_value(m.group("key"), value):
                 continue
             counts["actions"] += 1
             if deny:
                 continue
-            value = m.group("value")
             if m.group("key").lower() == "notaction":
                 k, msg = _not_action_finding(path, [value])
                 found[k] = msg
