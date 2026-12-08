@@ -54,8 +54,12 @@ import sys
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+#: Raw JSON: the records this writes and the hook events harnesses send, both open-ended
+#: objects read field by field with a type check at each use.
+Json = dict[str, Any]  # pyright: ignore[reportExplicitAny]  # raw JSON records and hook events
+JsonMap = Mapping[str, Any]  # pyright: ignore[reportExplicitAny]  # raw JSON records and hook events
 UTC = timezone.utc  # noqa: UP017 - datetime.UTC is 3.11+; hooks load this file under 3.9
 
 SCHEMA_VERSION = 1
@@ -116,7 +120,7 @@ def issue_ref(text: object, aliases: Mapping[str, str] | None = None) -> str:
     aliases = aliases or {}
     for name, _, num in _REF.findall(str(text or "")):
         name = aliases.get(name, name)
-        if "-" in name:
+        if name and "-" in name:
             return f"{name}#{num}"
     return ""
 
@@ -127,7 +131,7 @@ def _part(value: str) -> str:
 
 def record(*, harness: str, session_id: str, status: str, at: datetime, started_at: str = "",
            agent_id: str = "", agent_type: str = "", model: str = "", host: str = "", repo: str = "",
-           doing: str = "", step: str = "", ref: str = "", url: str = "") -> dict[str, Any]:
+           doing: str = "", step: str = "", ref: str = "", url: str = "") -> Json:
     """Pure. The one heartbeat record."""
     if status not in STATUSES or not harness or not session_id:
         raise ValueError("a heartbeat needs a harness, a session and a known status")
@@ -137,7 +141,7 @@ def record(*, harness: str, session_id: str, status: str, at: datetime, started_
             "issue_ref": ref, "url": url, "started_at": started_at or iso(at), "at": iso(at)}
 
 
-def key(rec: Mapping[str, Any]) -> str:
+def key(rec: JsonMap) -> str:
     """Pure. The record's path under its destination: a request record's under ``REQUEST_PREFIX``,
     named ``<kind>-<ref>``."""
     where = (str(rec["at"])[:10], _part(str(rec["harness"])), _part(str(rec["session_id"])))
@@ -185,7 +189,7 @@ class RequestRules:
     the session's thread (``tool_input.resolved`` true). A plain class: a hook loads this file by
     path, outside ``sys.modules``, where a dataclass cannot be built."""
 
-    def __init__(self, rules: Mapping[str, Any] | None = None) -> None:
+    def __init__(self, rules: JsonMap | None = None) -> None:
         rules = rules or {}
         commands = dict(rules.get("work_commands") or {})
         fields = dict(rules.get("promise_fields") or {})
@@ -194,7 +198,7 @@ class RequestRules:
         self.promise_fields = tuple((str(t), str(f)) for t, f in fields.items())
         self.resolve_tools = frozenset(str(t) for t in rules.get("resolve_tools") or ())
 
-    def is_work(self, name: str, tool: str, tool_input: Mapping[str, Any]) -> bool:
+    def is_work(self, name: str, tool: str, tool_input: JsonMap) -> bool:
         if name in self.work_tools:
             return True
         if name != "PostToolUse":
@@ -202,7 +206,7 @@ class RequestRules:
         command = str(tool_input.get("command") or "")
         return tool in self.work_tools or any(t == tool and p.search(command) for t, p in self.work_commands)
 
-    def reply(self, tool: str, tool_input: Mapping[str, Any]) -> str:
+    def reply(self, tool: str, tool_input: JsonMap) -> str:
         return " ".join(str(tool_input.get(f) or "") for t, f in self.promise_fields if t == tool)
 
 
@@ -214,7 +218,7 @@ def request_ref(session_id: str, ask: Mapping[str, str]) -> str:
 
 def request_record(kind: str, *, harness: str, session_id: str, at: datetime, ref: str, thread_id: str = "",
                    author: str = "", sent_at: str = "", quote: str = "", host: str = "", repo: str = "",
-                   url: str = "") -> dict[str, Any]:
+                   url: str = "") -> Json:
     """Pure. One request record: an ask received (``request``), the session's thread resolved
     (``resolved``, ``ref`` the thread or ``session``) or an explicit close (``done``)."""
     if kind not in REQUEST_KINDS or not harness or not session_id or not ref:
@@ -224,15 +228,15 @@ def request_record(kind: str, *, harness: str, session_id: str, at: datetime, re
             "quote": scrub(quote, QUOTE_MAX), "host": host, "repo": repo, "url": url, "at": iso(at)}
 
 
-def done_record(*, harness: str, session_id: str, ref: str, at: datetime, note: str = "") -> dict[str, Any]:
+def done_record(*, harness: str, session_id: str, ref: str, at: datetime, note: str = "") -> Json:
     """Pure. An explicit close of request ``ref``, ``note`` its one-line reason."""
     return request_record("done", harness=harness, session_id=session_id, at=at, ref=ref, quote=note)
 
 
-def from_event(state: dict[str, Any], event: Mapping[str, Any], now: datetime, *, harness: str,
+def from_event(state: Json, event: JsonMap, now: datetime, *, harness: str,
                model: str = "", host: str = "", url: str = "",
                aliases: Mapping[str, str] | None = None,
-               request_rules: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+               request_rules: JsonMap | None = None) -> list[Json]:
     """Pure but for ``state`` (one session's, which it updates). The records one hook event
     writes: its request records (``request_events``, never throttled) and the heartbeat, which is
     none when a tool event is inside the throttle window."""
@@ -240,7 +244,7 @@ def from_event(state: dict[str, Any], event: Mapping[str, Any], now: datetime, *
     if not sid or not name:
         return []
     agent = str(event.get("agent_id") or "")
-    agents: dict[str, dict[str, Any]] = state.setdefault("agents", {})
+    agents: dict[str, Json] = state.setdefault("agents", {})
     pending: list[dict[str, str]] = state.setdefault("pending", [])
     stamp, epoch = iso(now), now.timestamp()
     if name == "SubagentStart":
@@ -254,17 +258,17 @@ def from_event(state: dict[str, Any], event: Mapping[str, Any], now: datetime, *
         agents.setdefault(agent, {"type": str(event.get("agent_type") or ""), "doing": "", "started": stamp})
     status = {"SubagentStop": "ended", "SessionEnd": "ended", "Stop": "idle" if not agent else "working"}.get(
         name, "working")
-    me: dict[str, Any] = agents[agent] if agent else state.setdefault("main", {"started": stamp, "doing": ""})
+    me: Json = agents[agent] if agent else state.setdefault("main", {"started": stamp, "doing": ""})
     repo = Path(str(event.get("cwd") or "")).name
     raw_input = event.get("tool_input")
-    tin: dict[str, Any] = raw_input if isinstance(raw_input, dict) else {}
+    tin: Json = cast(Json, raw_input) if isinstance(raw_input, dict) else {}
     if name == "UserPromptSubmit" and not agent:
         prompt = event.get("prompt") or ""
         asks = asks_in(prompt)
         me["doing"] = clip(asks[0]["text"] if asks else prompt) or me.get("doing", "")
         state["ref"] = issue_ref(prompt, aliases) or state.get("ref", "")
 
-    def make(kind: str, ref: str, **kw: str) -> dict[str, Any]:
+    def make(kind: str, ref: str, **kw: str) -> Json:
         return request_record(kind, harness=harness, session_id=sid, at=now, ref=ref, host=host, repo=repo,
                               url=url, **kw)
     asked = request_events(state, event, RequestRules(request_rules), make, tin)
@@ -284,16 +288,16 @@ def from_event(state: dict[str, Any], event: Mapping[str, Any], now: datetime, *
                            doing=doing, step=me.get("step", ""), ref=state.get("ref", ""), url=url)]
 
 
-def request_events(state: dict[str, Any], event: Mapping[str, Any], rules: RequestRules,
-                   make: Callable[..., dict[str, Any]],
-                   tool_input: Mapping[str, Any]) -> list[dict[str, Any]]:
+def request_events(state: Json, event: JsonMap, rules: RequestRules,
+                   make: Callable[..., Json],
+                   tool_input: JsonMap) -> list[Json]:
     """Pure but for ``state``. The request records one hook event makes (``make(kind, ref, **fields)``
     builds one). ``state["candidates"]`` holds this turn's undecided asks, oldest first."""
     name, agent = str(event.get("hook_event_name") or ""), str(event.get("agent_id") or "")
     tool = str(event.get("tool_name") or "")
     sid = str(event.get("session_id") or "")
     open_asks: list[str] = state.setdefault("candidates", [])
-    out: list[dict[str, Any]] = []
+    out: list[Json] = []
     if name == "UserPromptSubmit" and not agent:
         for ask in asks_in(event.get("prompt") or ""):
             state["thread"] = ask["thread_id"] or state.get("thread", "")
@@ -319,7 +323,7 @@ def request_events(state: dict[str, Any], event: Mapping[str, Any], rules: Reque
 
 # ---- the writer ----------------------------------------------------------------------------------
 
-def send(rec: Mapping[str, Any], destination: str) -> str:
+def send(rec: JsonMap, destination: str) -> str:
     """Write one record to ``destination``; ``ok`` or ``refused: <why>``. Never raises."""
     body = json.dumps(rec, separators=(",", ":")).encode()
     try:
@@ -338,8 +342,8 @@ def send(rec: Mapping[str, Any], destination: str) -> str:
 
 def _s3_put(bucket: str, name: str, body: bytes) -> str:  # pragma: no cover - live
     try:
-        import boto3  # type: ignore[import-not-found]
-        from botocore.config import Config  # type: ignore[import-not-found]
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no inline types.
+        from botocore.config import Config  # pyright: ignore[reportMissingTypeStubs]  # nor botocore.
     except ImportError:
         import subprocess
         import tempfile
@@ -355,12 +359,13 @@ def _s3_put(bucket: str, name: str, body: bytes) -> str:  # pragma: no cover - l
             os.unlink(f.name)
         return "ok" if done.returncode == 0 else f"refused: {done.stderr.strip()[:200]}"
     config = Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 2})
-    client = boto3.client("s3", config=config)
-    client.put_object(Bucket=bucket, Key=name, Body=body, ContentType="application/json")
+    client = boto3.client("s3", config=config)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # untyped SDK
+    client.put_object(Bucket=bucket, Key=name, Body=body,  # pyright: ignore[reportUnknownMemberType]  # untyped SDK
+                      ContentType="application/json")
     return "ok"
 
 
-def send_detached(records: list[dict[str, Any]], destination: str, spool: Path) -> None:
+def send_detached(records: list[Json], destination: str, spool: Path) -> None:
     """Hand ``records`` to a detached child of this file and return at once. The child writes one
     outcome line to ``spool/last_send.json``."""
     import subprocess

@@ -1,10 +1,12 @@
 """The agent heartbeat: the one record, its key, the hook-event mapping and the writer."""
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from nousergon_lib import agent_heartbeat as hb
+
+UTC = timezone.utc
 
 T0 = datetime(2026, 12, 8, 1, 40, tzinfo=UTC)
 
