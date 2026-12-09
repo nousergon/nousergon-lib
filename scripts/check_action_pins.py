@@ -245,6 +245,7 @@ def check_dir(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Check workflow action pins in a directory and report unpinned or unresolvable refs."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dir", default=".github/workflows", help="workflow directory to check")
     args = parser.parse_args(argv)

@@ -578,6 +578,22 @@ def test_vetoed_challengers_are_named_when_none_can_be_compared():
     assert "predictive_std" not in decision.reason
 
 
+def test_eligible_challengers_are_still_compared_when_another_is_vetoed():
+    inc = _series("inc", [0.00] * 60)
+    good = _series("good", [0.09] * 60)
+    bad = _series("bad", [0.08] * 60)
+    decision = decide_pointer(
+        _config(),
+        AS_OF,
+        "inc",
+        {"inc": inc, "good": good, "bad": bad},
+        preconditions={"bad": [ServingPrecondition("behavioral_veto", False, "vetoed")]},
+    )
+    assert [c.challenger for c in decision.comparisons] == ["good"]
+    assert decision.status != "unmeasurable"
+    assert "bad" in decision.ineligible
+
+
 def test_an_ineligible_incumbent_forces_the_pointer_to_move():
     inc = _series("inc", [0.09] * 60)
     chal = _series("chal", [0.00] * 60)
