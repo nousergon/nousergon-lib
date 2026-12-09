@@ -173,6 +173,7 @@ def collection_keys(path: Path, name: str) -> list[str] | None:
 
 
 def offline_problems(rows: list[Row], today: dt.date, root: Path = REPO_ROOT) -> list[str]:
+    """Return problems found checking rows against local collections and expiry dates."""
     problems: list[str] = []
     for row in rows:
         actual = collection_keys(root / row.path, row.name)
