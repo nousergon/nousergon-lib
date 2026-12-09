@@ -49,6 +49,7 @@ _LOCK_RE = re.compile(
 
 
 def read_version(text: str, pattern: re.Pattern[str], path: Path) -> tuple[int, int, int]:
+    """Extract a version tuple from file text using a regex pattern."""
     matches = pattern.findall(text)
     if len(matches) != 1:
         raise SystemExit(
