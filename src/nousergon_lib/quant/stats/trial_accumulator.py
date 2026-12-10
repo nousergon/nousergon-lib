@@ -32,6 +32,11 @@ Persisted artifact (single shared JSON, NOT per-date):
       }
     }
 
+Unknown keys: only ``total``, ``last_updated`` and ``by_producer`` are read.
+Any other key present in the stored JSON is ignored on read and DROPPED by a
+subsequent :func:`increment_trial_count` write, which rewrites the object from
+those three fields alone.
+
 Concurrency: multiple producers can finish in the same cycle (or even the
 same second, if run_date's phases are parallelized later), so increments use
 an S3-ETag conditional PUT (read-modify-write, ``IfMatch``) with bounded
@@ -151,16 +156,26 @@ def _get_with_etag(
         return _empty_state(), etag
     # Defensive defaults so a hand-edited or partially-written artifact
     # cannot pass untyped values into the merge below.
+    invalid_msg = "trial_accumulator: wrongly typed %s at s3://%s/%s — treating as empty"
     if not isinstance(parsed, dict):
+        logger.warning(invalid_msg, "state (not a JSON object)", bucket, key)
         return _empty_state(), etag
     raw_state = cast("dict[object, object]", parsed)
     raw_total = raw_state.get("total", 0)
     raw_updated = raw_state.get("last_updated", "")
     raw_by_producer = raw_state.get("by_producer", {})
-    if not isinstance(raw_total, int) or not isinstance(raw_updated, str) or not isinstance(raw_by_producer, dict):
+    if not isinstance(raw_total, int):
+        logger.warning(invalid_msg, "total", bucket, key)
+        return _empty_state(), etag
+    if not isinstance(raw_updated, str):
+        logger.warning(invalid_msg, "last_updated", bucket, key)
+        return _empty_state(), etag
+    if not isinstance(raw_by_producer, dict):
+        logger.warning(invalid_msg, "by_producer", bucket, key)
         return _empty_state(), etag
     by_producer_items = cast("dict[object, object]", raw_by_producer)
     if not all(isinstance(name, str) and isinstance(count, int) for name, count in by_producer_items.items()):
+        logger.warning(invalid_msg, "by_producer entries", bucket, key)
         return _empty_state(), etag
     return {
         "total": raw_total,
