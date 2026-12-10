@@ -190,6 +190,7 @@ Getter = Callable[[str], Any]
 
 
 def api_getter(token: str | None) -> Getter:
+    """Return a function that GETs a GitHub API path and returns the decoded JSON."""
     def get(path: str) -> Any:
         req = urllib.request.Request(f"{_API}/{path}")  # noqa: S310 -- literal https host
         req.add_header("Accept", "application/vnd.github+json")
