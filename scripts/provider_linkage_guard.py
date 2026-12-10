@@ -1140,6 +1140,7 @@ def scan(
 
 
 def load_allowlist(path: Path, known_classes: frozenset[str]) -> list[AllowlistEntry]:
+    """Load and validate allowlist entries from a YAML file, returning [] if it is missing."""
     if not path.exists():
         return []
     doc = yaml.safe_load(path.read_text()) or {}

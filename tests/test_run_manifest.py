@@ -344,7 +344,9 @@ def test_guard_verdicts_ride_on_the_manifest_including_passes():
     assert contracts.conformance_errors("data_run_manifest", manifest) == []
 
 
-def test_numeric_stack_compute_details_serialize_and_validate():
+def test_numeric_stack_compute_details_serialize_and_validate(monkeypatch):
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
     sink = RecordingSink()
 
     def body(ctx: UnitRun):

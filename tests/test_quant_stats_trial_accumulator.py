@@ -48,6 +48,50 @@ class TestReadEmpty:
         assert state == {"total": 0, "last_updated": "", "by_producer": {}}
 
 
+class TestStoredStateShape:
+    def _put(self, s3, payload):
+        return s3.put_object(
+            Bucket=BUCKET, Key=DEFAULT_KEY, Body=json.dumps(payload).encode(),
+        )["ETag"]
+
+    def test_wrongly_typed_total_warns_and_returns_empty(self, s3, caplog):
+        self._put(s3, {"total": "12", "last_updated": "2026-07-01", "by_producer": {}})
+        etag = s3.get_object(Bucket=BUCKET, Key=DEFAULT_KEY)["ETag"]
+        from nousergon_lib.quant.stats.trial_accumulator import _get_with_etag
+
+        with caplog.at_level("WARNING"):
+            state, got_etag = _get_with_etag(s3, BUCKET, DEFAULT_KEY)
+        assert state == {"total": 0, "last_updated": "", "by_producer": {}}
+        assert got_etag == etag
+        assert f"s3://{BUCKET}/{DEFAULT_KEY}" in caplog.text
+
+    def test_missing_fields_use_defaults(self, s3):
+        self._put(s3, {})
+        state = read_cumulative_trial_count(BUCKET, s3_client=s3)
+        assert state == {"total": 0, "last_updated": "", "by_producer": {}}
+
+    def test_malformed_json_warns_and_returns_empty(self, s3, caplog):
+        s3.put_object(Bucket=BUCKET, Key=DEFAULT_KEY, Body=b"{not json")
+        with caplog.at_level("WARNING"):
+            state = read_cumulative_trial_count(BUCKET, s3_client=s3)
+        assert state == {"total": 0, "last_updated": "", "by_producer": {}}
+        assert "malformed JSON" in caplog.text
+
+    def test_extra_key_ignored_on_read_and_dropped_on_increment(self, s3):
+        self._put(s3, {
+            "total": 3, "last_updated": "2026-07-01",
+            "by_producer": {"gamma_sweep": 3}, "note": "hi",
+        })
+        state = read_cumulative_trial_count(BUCKET, s3_client=s3)
+        assert state == {
+            "total": 3, "last_updated": "2026-07-01", "by_producer": {"gamma_sweep": 3},
+        }
+        increment_trial_count("gamma_sweep", 2, "2026-07-08", bucket=BUCKET, s3_client=s3)
+        on_disk = json.loads(s3.get_object(Bucket=BUCKET, Key=DEFAULT_KEY)["Body"].read())
+        assert "note" not in on_disk
+        assert on_disk["total"] == 5
+
+
 class TestIncrement:
     def test_first_increment_creates_artifact(self, s3):
         state = increment_trial_count(
