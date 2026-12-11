@@ -264,7 +264,7 @@ def truncate_snapshot(
             for k, v in truncated.items()
             if not (
                 isinstance(v, dict)
-                and cast("dict[object, object]", v).get("_truncated") is True
+                and cast(dict[str, object], v).get("_truncated") is True
             )
         ]
         if not sized_fields:
