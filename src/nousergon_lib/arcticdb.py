@@ -161,6 +161,45 @@ BITEMPORAL_COLS: tuple[str, ...] = (
 HISTORICAL_CONSTITUENTS_KEY = "market_data/historical_constituents.json"
 
 
+# Trailing slashes are stripped before validation so ``http://minio:9000/``
+# (the shape most operators naturally write in a compose/.env file) is the
+# same endpoint as ``http://minio:9000`` rather than a "has a path" error.
+# Any OTHER path component is still rejected — see ``_parse_endpoint_url``.
+S3_ENDPOINT_ENV = "CRUCIBLE_S3_ENDPOINT_URL"
+
+
+def _parse_endpoint_url(endpoint_url: str) -> tuple[str, str, int | None]:
+    """Validate an S3-compatible endpoint URL.
+
+    Returns ``(scheme, hostname, port)`` where ``scheme`` is the ArcticDB
+    scheme (``s3`` for an ``http://`` endpoint, ``s3s`` for ``https://``).
+    Raises ``ValueError`` for anything that is not a bare
+    ``http[s]://host[:port]`` — never falls back to the AWS default, because
+    a malformed endpoint means the operator *thought* it was pointing at a
+    local store and silently talking to AWS instead would read or write the
+    wrong data.
+    """
+    candidate = endpoint_url.strip()
+    while candidate.endswith("/"):
+        candidate = candidate[:-1]
+    parsed = urlsplit(candidate)
+    try:
+        port = parsed.port
+    except ValueError as exc:  # non-numeric / out-of-range port
+        raise ValueError(f"Invalid S3 endpoint URL: {endpoint_url!r}") from exc
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(f"Invalid S3 endpoint URL: {endpoint_url!r}")
+    return ("s3" if parsed.scheme == "http" else "s3s", parsed.hostname, port)
+
+
 def arctic_uri(
     bucket: str,
     *,
@@ -169,37 +208,32 @@ def arctic_uri(
 ) -> str:
     """Return the canonical ArcticDB S3 URI for ``bucket``.
 
-    Format: ``s3s://s3.{region}.amazonaws.com:{bucket}?path_prefix=arcticdb&aws_auth=true``
+    Default (no endpoint) format:
+    ``s3s://s3.{region}.amazonaws.com:{bucket}?path_prefix=arcticdb&aws_auth=true``
 
     ``region`` defaults to ``AWS_REGION`` env var, then ``us-east-1``.
-    ``endpoint_url`` overrides ``CRUCIBLE_S3_ENDPOINT_URL`` when supplied.
-    An empty endpoint selects the default AWS URI.
+
+    ``endpoint_url`` selects an S3-compatible store (MinIO, LocalStack, ...)
+    instead of AWS — the same seam ``crucible.store.S3Store`` exposes
+    (``CRUCIBLE_S3_ENDPOINT_URL``, crucible#429). It overrides
+    ``CRUCIBLE_S3_ENDPOINT_URL`` when supplied; unset or empty selects the
+    AWS URI, byte for byte. A custom endpoint yields
+    ``s3://host:{bucket}?port=port&path_prefix=arcticdb&aws_auth=true`` for
+    ``http://`` and ``s3s://host:{bucket}?...`` for ``https://`` (the
+    ``port=`` parameter only when the URL names one). The region is NOT
+    interpolated into a custom host. A malformed endpoint raises
+    ``ValueError``.
     """
     endpoint_url = (
         endpoint_url
         if endpoint_url is not None
-        else os.environ.get("CRUCIBLE_S3_ENDPOINT_URL")
+        else os.environ.get(S3_ENDPOINT_ENV)
     )
-    if endpoint_url:
-        parsed = urlsplit(endpoint_url)
-        if (
-            parsed.scheme not in {"http", "https"}
-            or parsed.hostname is None
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.path
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError(f"Invalid S3 endpoint URL: {endpoint_url!r}")
-        try:
-            port = parsed.port
-        except ValueError as exc:
-            raise ValueError(f"Invalid S3 endpoint URL: {endpoint_url!r}") from exc
-        scheme = "s3" if parsed.scheme == "http" else "s3s"
+    if endpoint_url and endpoint_url.strip():
+        scheme, hostname, port = _parse_endpoint_url(endpoint_url)
         port_query = f"port={port}&" if port is not None else ""
         return (
-            f"{scheme}://{parsed.hostname}:{bucket}?{port_query}"
+            f"{scheme}://{hostname}:{bucket}?{port_query}"
             "path_prefix=arcticdb&aws_auth=true"
         )
 
@@ -301,7 +335,13 @@ def open_arctic(
 ) -> _OpenedArctic:
     """Return an ``arcticdb.Arctic`` instance pointed at ``bucket``.
 
-    Raises ``RuntimeError`` if ``arcticdb`` is not installed.
+    ``region`` / ``endpoint_url`` forward to :func:`arctic_uri`, so an
+    S3-compatible endpoint is picked up either explicitly or through
+    ``CRUCIBLE_S3_ENDPOINT_URL`` — every ``open_*_lib`` helper here calls
+    this and therefore gains the same seam without a signature change.
+
+    Raises ``RuntimeError`` if ``arcticdb`` is not installed, and
+    ``ValueError`` for a malformed endpoint URL (see :func:`arctic_uri`).
     """
     adb = _import_arcticdb()
     return adb.Arctic(arctic_uri(bucket, region=region, endpoint_url=endpoint_url))
