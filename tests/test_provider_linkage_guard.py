@@ -1239,6 +1239,18 @@ _HIT_LINES = (
     "DEEPINFRA_API_KEY", "api.deepinfra.com",
 )
 
+# I15056: the three derived classes have a hit line per provider, generated from
+# the table so a new provider cannot silently skip the exactness proofs.
+_HIT_LINES += tuple(
+    line
+    for _p in plg.PROVIDERS
+    if _p.predecessor_shapes
+    for line in (
+        f'provider="{_p.name}"', f'x == "{_p.name}"',
+        *((_p.env_key.split("|")[0].lower(),) if _p.env_key else ()),
+    )
+)
+
 
 def _all_patterns_all_classes():
     return plg.compile_patterns(plg.ALL_PROVIDER_NAMES, plg.PATTERN_CLASSES)
@@ -1325,8 +1337,13 @@ def _reference_scan(repo: Path, patterns, *, strip: bool = True):
         is_dep = plg.DEPENDENCY_FILENAME_RE.match(fp.name) is not None
         applicable = [(k, r) for k, r in patterns if is_dep or not k.endswith(dist_suffix)]
         body = plg.strip_comments(rel, text) if strip else text
+        cmp_lines = plg._ComparisonLines(rel, text)
         for lineno, line in enumerate(body.splitlines(), 1):
             for klass, regex in applicable:
+                if klass.endswith(f":{plg.CLASS_PROVIDER_COMPARISON}"):
+                    allowed = cmp_lines.lines_for(klass.split(":", 1)[0])
+                    if allowed is not None and lineno not in allowed:
+                        continue
                 if regex.search(line):
                     out.append((rel, lineno, klass, line.strip()))
     return out
@@ -1353,3 +1370,199 @@ def test_prefiltered_scan_equals_the_plain_per_line_loop(tmp_path):
     assert as_tuples(got) == _reference_scan(repo, patterns)
     assert as_tuples(raw) == _reference_scan(repo, patterns, strip=False)
     assert len(got) > 100
+
+
+# -- the three shapes only the predecessor guard caught (alpha-engine-config-I15056)
+#
+# openrouter_guard.py patterns 3, 4 and 5, generalised to every declared
+# provider: `provider: <name>` assignments (provider_literal), the credential
+# name in any case but the exact env-var literal (attr_key), and a `==`/`!=`
+# comparison against the provider name that GUARDS a construction
+# (provider_comparison, decided by an AST discriminator).
+
+#: The probe from the I15056 comparison: 3 findings from the predecessor, 0 from
+#: this guard before the port.
+_PROBE = """\
+import httpx
+
+
+def build(settings, spec):
+    key = settings.openrouter_api_key
+    cfg = dict(provider="openrouter")
+    if spec.provider == "openrouter":
+        client = httpx.Client(base_url=spec.url)
+        return client, key, cfg
+    return None
+"""
+
+
+def test_the_i15056_probe_is_caught_in_all_three_shapes(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "src/app.py", _PROBE)
+    got = {(m.pattern_class, m.line) for m in _scan(repo)}
+    assert got == {
+        ("openrouter:attr_key", 5),
+        ("openrouter:provider_literal", 6),
+        ("openrouter:provider_comparison", 7),
+    }
+
+
+@pytest.mark.parametrize("provider", [p.name for p in plg.PROVIDERS if p.predecessor_shapes])
+def test_provider_literal_assignment_is_detected_for_every_opted_in_provider(tmp_path, provider):
+    repo = _git_repo(tmp_path)
+    _add(repo, "config/models.yaml", f"provider: {provider}\n")
+    _add(repo, "src/a.py", f'cfg = dict(provider="{provider.upper()}")\n')
+    got = {m.pattern_class for m in _scan(repo)}
+    assert f"{provider}:provider_literal" in got
+
+
+def test_provider_literal_is_not_a_prefix_match_or_a_comparison(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "config/a.yaml", "provider: openrouter_shadow_retired\n")
+    _add(repo, "config/b.yaml", "provider_name: other\nrouter: openrouter\n")
+    assert "openrouter:provider_literal" not in _classes(_scan(repo))
+
+
+def test_provider_literal_in_a_comment_is_not_linkage(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "config/a.yaml", "# provider: openrouter\nx: 1\n")
+    assert "openrouter:provider_literal" not in _classes(_scan(repo))
+
+
+@pytest.mark.parametrize("provider", [p.name for p in plg.PROVIDERS if p.predecessor_shapes])
+def test_lowercase_credential_attribute_is_detected_for_every_opted_in_provider(tmp_path, provider):
+    env = plg.PROVIDERS_BY_NAME[provider].env_key.split("|")[0]
+    repo = _git_repo(tmp_path)
+    _add(repo, "src/a.py", f"key = settings.{env.lower()}\n")
+    _add(repo, "src/b.py", f"key = settings.{env.title()}\n")
+    got = {(m.path, m.pattern_class) for m in _scan(repo)}
+    assert ("src/a.py", f"{provider}:attr_key") in got
+    assert ("src/b.py", f"{provider}:attr_key") in got
+
+
+def test_exact_case_env_var_is_env_key_only_never_also_attr_key(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "src/a.py", 'k = os.environ["OPENROUTER_API_KEY"]\n')
+    assert _classes(_scan(repo)) == {"openrouter:env_key"}
+
+
+def test_the_three_shapes_are_openrouter_only(tmp_path):
+    """Like-for-like with the retired guard: no other vendor gets them."""
+    assert [p.name for p in plg.PROVIDERS if p.predecessor_shapes] == ["openrouter"]
+    repo = _git_repo(tmp_path)
+    _add(repo, "src/a.py", 'cfg = dict(provider="anthropic")\n')
+    _add(repo, "config/m.yaml", "provider: openai\n")
+    _add(repo, "src/b.py", "k = settings.anthropic_api_key\nj = settings.grok_api_key\n")
+    _add(repo, "src/c.py", _CMP_EQ_CONSTRUCTS.format(p="anthropic"))
+    assert _classes(_scan(repo)) == set()
+
+
+def test_credential_attr_in_a_comment_is_not_linkage(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "src/a.py", "x = 1  # settings.openrouter_api_key\n")
+    assert _classes(_scan(repo)) == set()
+
+
+_CMP_EQ_CONSTRUCTS = """\
+import httpx
+
+
+def f(spec):
+    if spec.provider == "{p}":
+        return httpx.Client()
+    return None
+"""
+
+
+@pytest.mark.parametrize("provider", [p.name for p in plg.PROVIDERS if p.predecessor_shapes])
+def test_comparison_guarding_a_construction_is_detected_for_every_opted_in_provider(tmp_path, provider):
+    repo = _git_repo(tmp_path)
+    _add(repo, "src/a.py", _CMP_EQ_CONSTRUCTS.format(p=provider))
+    assert {(m.pattern_class, m.line) for m in _scan(repo)} == {
+        (f"{provider}:provider_comparison", 5),
+    }
+
+
+def test_noteq_comparison_whose_else_constructs_is_detected(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "src/a.py", (
+        "def f(p, settings):\n"
+        '    if p != "openrouter":\n'
+        "        return None\n"
+        "    else:\n"
+        "        return settings.api_key\n"
+    ))
+    assert "openrouter:provider_comparison" in _classes(_scan(repo))
+
+
+def test_ifexp_and_while_comparisons_are_decided_like_if(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "src/a.py", (
+        "def f(p, make):\n"
+        '    return make.base_url if p == "openrouter" else None\n'
+    ))
+    assert "openrouter:provider_comparison" in _classes(_scan(repo))
+
+
+@pytest.mark.parametrize("src", [
+    # Early-out guard: the construction is on the other side of a `!=`.
+    'def f(p, c):\n    if p != "openrouter":\n        return c.api_key\n',
+    # Branch constructs nothing: data handling.
+    'def f(p):\n    if p == "openrouter":\n        return "or"\n    return "x"\n',
+    # Comparison used as a value: assertion, filter, assignment.
+    'ok = row["Provider"] == "openrouter"\n',
+    'rows = [r for r in rows if r.provider == "openrouter"]\n',
+    # The construction is named only in a string or comment, never in code.
+    'def f(p):\n    if p == "openrouter":\n        raise ValueError("no api_key allowed")  # token\n',
+    # A string method, not a bare construction call.
+    'def f(p, s):\n    if p == "openrouter":\n        return s.replace("-", "_")\n',
+])
+def test_comparison_that_guards_no_construction_is_not_a_finding(tmp_path, src):
+    repo = _git_repo(tmp_path)
+    _add(repo, "src/a.py", src)
+    assert "openrouter:provider_comparison" not in _classes(_scan(repo))
+
+
+def test_comparison_in_a_test_file_is_exempt_but_other_classes_are_not(tmp_path):
+    repo = _git_repo(tmp_path)
+    body = _CMP_EQ_CONSTRUCTS.format(p="openrouter") + 'k = settings.openrouter_api_key\n'
+    _add(repo, "tests/test_x.py", body)
+    assert _classes(_scan(repo)) == {"openrouter:attr_key"}
+
+
+def test_comparison_is_python_only(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "src/a.ts", 'if (p == "openrouter") { client = new Client(apiKey) }\n')
+    _add(repo, "config/a.yaml", 'when: x == "openrouter"\n')
+    assert "openrouter:provider_comparison" not in _classes(_scan(repo))
+
+
+def test_unparseable_python_falls_back_to_every_regex_match(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "src/a.py", 'if x == "openrouter":\n  def (\n')
+    assert "openrouter:provider_comparison" in _classes(_scan(repo))
+
+
+def test_comparison_against_another_providers_name_is_not_a_finding(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "src/a.py", _CMP_EQ_CONSTRUCTS.format(p="openai"))
+    assert _classes(_scan(repo)) == set()
+
+
+def test_staleness_for_a_comparison_entry_follows_the_ast_decision(tmp_path):
+    """An entry for a comparison that guards nothing is stale, like any other."""
+    repo = _git_repo(tmp_path)
+    _add(repo, "src/a.py", 'ok = p == "openrouter"\n')
+    _allowlist(repo, (
+        "schema_version: 1\nentries:\n"
+        "  - path: src/a.py\n    pattern: openrouter:provider_comparison\n"
+        f"    reason: r\n    expires: {FUTURE}\n"
+    ))
+    assert plg.main(["--repo", str(repo)]) == 1
+
+
+def test_new_classes_are_valid_allowlist_patterns():
+    known = plg.all_pattern_classes()
+    for cls in ("attr_key", "provider_literal", "provider_comparison"):
+        assert f"openrouter:{cls}" in known
+    assert "anthropic:attr_key" not in known  # not opted in
