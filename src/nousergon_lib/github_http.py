@@ -1,0 +1,249 @@
+"""GitHub REST over ``urllib``: https enforcement, a bounded timeout, and transient retry.
+
+The retry loop, backoff and jitter come from :func:`krepis.http_retry.call_with_retry`.
+This module adds only the rules that are specific to GitHub's API:
+
+* ``429`` and ``5xx`` are retried, honouring ``Retry-After``.
+* A ``403`` is retried only on positive evidence of a rate limit: an
+  ``x-ratelimit-remaining: 0`` header, a ``Retry-After`` header, or a body that
+  says "rate limit". The wait honours ``Retry-After``, else ``x-ratelimit-reset``
+  minus now. Any other 403 is a permissions fault and is raised at once, unchanged.
+* A ``404`` on a sub-resource of ``/repos/{owner}/{name}`` is retried only while
+  the repository itself still answers 200 with the same credentials. During a
+  GitHub incident the API can 404 a sub-resource of a repository that exists; a
+  404 on the repository itself is a real not-found and is not retried.
+* Connection-level failures (``URLError``, ``ConnectionError`` such as
+  ``RemoteDisconnected``) are retried.
+
+Every sleep is capped by :data:`MAX_SLEEP`. A failure is never turned into a
+success: after the last attempt the error propagates. A persistent rate-limit 403
+is raised as :class:`GitHubRateLimitFault`, and a persistent 404 on a sub-resource
+of a repository that resolves as :class:`GitHubApiFault`, so the message says the
+cause is not the token's scope. Both subclass ``urllib.error.HTTPError``.
+
+Stdlib + ``krepis`` only.
+"""
+
+from __future__ import annotations
+
+import http.client
+import io
+import json
+import logging
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Mapping
+from email.message import Message
+from typing import cast
+
+from krepis.http_retry import call_with_retry
+
+logger = logging.getLogger(__name__)
+
+GITHUB_API = "https://api.github.com"
+
+#: Seconds any single attempt may take. ``urlopen`` has no timeout by default, so a
+#: stalled connection would never raise and the retry policy would never run.
+DEFAULT_TIMEOUT_SECONDS = float(os.environ.get("GH_HTTP_TIMEOUT_SECONDS", "30"))
+
+#: Attempts including the first: 4 means one call plus three retries.
+MAX_ATTEMPTS = int(os.environ.get("GH_HTTP_MAX_ATTEMPTS", "4"))
+
+#: Base backoff in seconds; attempt N (from 0) waits ``BACKOFF_BASE * 2**N`` plus jitter.
+BACKOFF_BASE = float(os.environ.get("GH_HTTP_BACKOFF_BASE", "1.0"))
+
+#: Ceiling on any single sleep, including one asked for by ``Retry-After`` or a
+#: rate-limit reset, so a mistaken header cannot park a job for an hour.
+MAX_SLEEP = float(os.environ.get("GH_HTTP_MAX_SLEEP", "30"))
+
+_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+
+_REPO_SUBRESOURCE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/.+")
+
+#: Bytes of a 403 body read when looking for "rate limit".
+_BODY_PEEK_BYTES = 65536
+
+_Headers = Mapping[str, str] | Message
+
+
+class GitHubApiFault(urllib.error.HTTPError):
+    """A persistent 404 on a sub-resource of a repository that itself resolves."""
+
+
+class GitHubRateLimitFault(GitHubApiFault):
+    """A persistent 403 that carried rate-limit evidence."""
+
+
+def _header(headers: _Headers | None, name: str) -> str | None:
+    """Case-insensitive header read over an ``HTTPMessage`` or a plain dict."""
+    if not headers:
+        return None
+    value = headers.get(name)
+    if value is not None:
+        return value
+    lowered = name.lower()
+    for key in headers:
+        if key.lower() == lowered:
+            return headers[key]
+    return None
+
+
+def _read_body_and_restore(exc: urllib.error.HTTPError) -> str:
+    """Read an error body, then leave ``exc`` readable for whoever catches it.
+
+    A body that cannot be read counts as empty: no evidence, never a retry trigger.
+    """
+    try:
+        raw = exc.read(_BODY_PEEK_BYTES) or b""
+    except Exception:  # noqa: BLE001 - an unreadable or closed body is "no evidence"
+        return ""
+    buf = io.BytesIO(raw)
+    # The tempfile wrapper caches read/readline on the instance, so rebind them too.
+    exc.fp = buf
+    for name in ("read", "readline", "readlines"):
+        setattr(exc, name, getattr(buf, name))
+    return raw.decode("utf-8", errors="replace")
+
+
+def _is_rate_limit_403(exc: urllib.error.HTTPError) -> bool:
+    """True only on positive evidence that a 403 is a rate limit."""
+    if exc.code != 403:
+        return False
+    if _header(exc.headers, "x-ratelimit-remaining") == "0":
+        return True
+    if _header(exc.headers, "retry-after") is not None:
+        return True
+    return "rate limit" in _read_body_and_restore(exc).lower()
+
+
+def _retry_after_seconds(exc: BaseException) -> float | None:
+    """Server wait hint: ``Retry-After``, else (rate-limit 403) reset minus now plus 1s."""
+    if not isinstance(exc, urllib.error.HTTPError):
+        return None
+    retry_after = _header(exc.headers, "retry-after")
+    if retry_after:
+        try:
+            return float(retry_after)
+        except ValueError:
+            return None
+    reset = _header(exc.headers, "x-ratelimit-reset") if exc.code == 403 else None
+    if reset:
+        try:
+            return max(float(reset) - time.time(), 0.0) + 1.0
+        except ValueError:
+            return None
+    return None
+
+
+def _repo_root_of(url: str) -> str | None:
+    m = _REPO_SUBRESOURCE.match(url)
+    return f"{GITHUB_API}/repos/{m.group(1)}/{m.group(2)}" if m else None
+
+
+def _repo_root_resolves(url: str, req: urllib.request.Request) -> bool:
+    """True when the parent ``/repos/{owner}/{name}`` answers 2xx with the same headers."""
+    root = _repo_root_of(url)
+    if root is None:
+        return False
+    # S310: root is rebuilt from the literal https GITHUB_API prefix.
+    probe = urllib.request.Request(root, method="GET", headers=dict(req.headers))  # noqa: S310
+    try:
+        with cast(http.client.HTTPResponse, urllib.request.urlopen(probe, timeout=15)) as resp:  # noqa: S310
+            return 200 <= resp.status < 300
+    except Exception:  # noqa: BLE001 - a failed probe means "cannot establish"
+        return False
+
+
+def _sharpen(exc: urllib.error.HTTPError, url: str, req: str | urllib.request.Request,
+             attempts: int) -> urllib.error.HTTPError:
+    """Name the cause of a persistent rate-limit 403 or sub-resource 404; else return ``exc``."""
+    if _is_rate_limit_403(exc):
+        return GitHubRateLimitFault(
+            url, exc.code,
+            f"GitHub returned 403 for {url} after {attempts} attempt(s) with rate-limit "
+            "evidence (x-ratelimit-remaining: 0, Retry-After, or a 'rate limit' body). "
+            "This is RATE LIMITING, NOT a permissions fault: do not widen the token's "
+            "scope; reduce request volume or retry later.",
+            exc.headers, exc.fp)
+    if exc.code != 404 or not isinstance(req, urllib.request.Request):
+        return exc
+    root = _repo_root_of(url)
+    if root is None or not _repo_root_resolves(url, req):
+        return exc
+    return GitHubApiFault(
+        url, exc.code,
+        f"GitHub returned 404 for {url} after {attempts} attempt(s), but {root} "
+        "resolved with the same credentials. This is a GitHub API fault, NOT a "
+        "permissions fault: do not start by widening the token's scope.",
+        exc.headers, exc.fp)
+
+
+def safe_urlopen(req: str | urllib.request.Request, *, timeout: float | None = None,
+                 absent_ok: bool = False) -> http.client.HTTPResponse:
+    """``urlopen`` with https enforcement, a default timeout, and GitHub transient retry.
+
+    ``timeout`` defaults to :data:`DEFAULT_TIMEOUT_SECONDS`. ``absent_ok=True`` is
+    for existence checks: a 404 is the answer, so it is raised at once, without the
+    repository probe or retries. 5xx and rate limits are still retried.
+    """
+    url = req.full_url if isinstance(req, urllib.request.Request) else req
+    if not url.startswith("https://"):
+        raise ValueError(f"refusing non-https URL: {url!r}")
+    bound = DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout
+    attempts = 0
+
+    def _once() -> http.client.HTTPResponse:
+        nonlocal attempts
+        attempts += 1
+        return cast(http.client.HTTPResponse,
+                    urllib.request.urlopen(req, timeout=bound))  # noqa: S310 - scheme validated
+
+    def _retryable(exc: BaseException) -> bool:
+        if isinstance(exc, urllib.error.HTTPError):
+            if exc.code in _RETRYABLE_STATUS:
+                return True
+            if exc.code == 404:
+                return (not absent_ok and isinstance(req, urllib.request.Request)
+                        and _repo_root_resolves(url, req))
+            return _is_rate_limit_403(exc)
+        return isinstance(exc, (urllib.error.URLError, ConnectionError))
+
+    try:
+        return call_with_retry(
+            _once, is_retryable=_retryable, retry_after=_retry_after_seconds,
+            max_attempts=MAX_ATTEMPTS, backoff_base=BACKOFF_BASE, backoff_cap=MAX_SLEEP,
+            label=f"github {url}", logger=logger,
+            # Looked up per call so tests can patch ``time.sleep``.
+            sleep=lambda seconds: time.sleep(seconds),
+        )
+    except urllib.error.HTTPError as exc:
+        if absent_ok and exc.code == 404:
+            raise
+        raise _sharpen(exc, url, req, attempts) from None
+
+
+def api_json(method: str, path: str, token: str,
+             body: Mapping[str, object] | None = None) -> tuple[object, str]:
+    """One GitHub REST call through :func:`safe_urlopen`.
+
+    ``path`` is an API path (``/repos/o/r``) or an absolute https URL such as a
+    pagination ``Link``. Returns ``(decoded JSON or None, Link header or "")``.
+    """
+    url = path if path.startswith("https://") else GITHUB_API + path
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(  # noqa: S310 - opened by safe_urlopen, which checks the scheme
+        url, data=data, method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+            "User-Agent": "nousergon-lib-github-http",
+        })
+    with safe_urlopen(req) as resp:
+        raw = resp.read()
+        link = resp.headers.get("Link") or ""
+    return (json.loads(raw.decode()) if raw else None), link
