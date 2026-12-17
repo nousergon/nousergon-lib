@@ -5,6 +5,7 @@ import urllib.error
 import urllib.request
 from contextlib import nullcontext
 from email.message import Message
+from http.client import BadStatusLine, IncompleteRead
 from types import SimpleNamespace
 
 import pytest
@@ -67,6 +68,19 @@ def test_permission_403_never_retries_and_remains_readable(transport):
     assert transport.sleeps == []
 
 
+def test_unreadable_permission_response_keeps_the_original_403(transport):
+    def failed_read(size):
+        raise IncompleteRead(b"")
+
+    error = _error(403)
+    error.read = failed_read
+    transport.outcomes.append(error)
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        github_http.safe_urlopen(_URL)
+    assert caught.value is error
+    assert transport.sleeps == []
+
+
 @pytest.mark.parametrize(
     ("headers", "body"),
     [
@@ -100,10 +114,13 @@ def test_rate_limit_retry_uses_exact_server_wait(transport, monkeypatch, headers
     assert transport.sleeps == [wait]
 
 
-@pytest.mark.parametrize("absent_ok", [True, False])
-def test_absent_resource_stops_without_retry(transport, absent_ok):
+@pytest.mark.parametrize(
+    ("absent_ok", "probe_error"),
+    [(True, None), (False, _error(404)), (False, BadStatusLine("malformed response"))],
+)
+def test_absent_resource_stops_without_retry(transport, absent_ok, probe_error):
     error = _error(404)
-    transport.outcomes.extend([error, _error(404)])
+    transport.outcomes.extend([error, probe_error])
     with pytest.raises(urllib.error.HTTPError) as caught:
         github_http.safe_urlopen(urllib.request.Request(_URL), absent_ok=absent_ok)  # noqa: S310 - fixed HTTPS fixture
     assert caught.value is error

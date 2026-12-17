@@ -51,7 +51,7 @@ def _is_rate_limit_403(exc: urllib.error.HTTPError) -> bool:
         return True
     try:
         raw = exc.read(_BODY_PEEK_BYTES) or b""
-    except (AttributeError, OSError, ValueError):
+    except Exception:  # An unreadable body supplies no rate-limit evidence.
         return False
     # Keep the inspected body readable for callers that catch the HTTPError.
     exc.close()
@@ -102,7 +102,7 @@ def _resolving_repo_root(url: str, req: urllib.request.Request) -> str | None:
     except urllib.error.HTTPError as exc:
         exc.close()
         return None
-    except (urllib.error.URLError, OSError, ValueError):
+    except Exception:  # A failed probe cannot establish that the parent is accessible.
         return None
 
 
