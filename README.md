@@ -470,6 +470,12 @@ from nousergon_lib.quant.risk_measures import historical_cvar
 from nousergon_lib.quant.factor_risk import estimate_factor_model, portfolio_risk
 ```
 
+### `github_http` / `github_repos` — GitHub REST with GitHub-specific retry, and truncation-safe org reads
+
+`github_http.safe_urlopen(req, *, timeout=None, absent_ok=False)` enforces https, bounds every call with a default timeout, and retries on top of `krepis.http_retry.call_with_retry` using GitHub's own rules: 429/5xx and dropped connections; a 403 only on rate-limit evidence (`x-ratelimit-remaining: 0`, `Retry-After`, or a "rate limit" body), waiting until `Retry-After` or `x-ratelimit-reset`, capped; a 404 on a `/repos/{owner}/{name}/…` sub-resource only while the repository itself resolves. A persistent rate-limit 403 raises `GitHubRateLimitFault` and a persistent sub-resource 404 raises `GitHubApiFault` (both `HTTPError`s), so the message says the token's scope is not the cause. `api_json(method, path, token, body)` is one REST call returning `(json, Link)`.
+
+`github_repos` takes the organisation as an argument: `list_org_repos(org, token)` and `list_org_repos_archived_flags(org, token)` page `/orgs/{org}/repos` live; `search_prs_org_wide(org, query_suffix, token, ...)` and `gh_search_prs_org_wide(org, gh_json_fn, search_args, ...)` search open PRs org-wide and fall back to a per-repository loop; `open_issues(repo, fields=...)`, `open_issue_count(repo)` and `search_issues(repo, search, fields=...)` raise rather than return a truncated listing. Each accepts an injected transport (`rest_fn` / `gh_json_fn`). Stdlib + `krepis` only.
+
 ## How it's used
 
 All six Nous Ergon module repos depend on this lib:

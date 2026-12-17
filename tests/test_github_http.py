@@ -1,0 +1,208 @@
+"""GitHub-specific retry rules in ``nousergon_lib.github_http``.
+
+The generic loop, backoff and jitter belong to ``krepis.http_retry`` and are tested
+there. These tests hold only what this module adds. No network: ``urlopen`` and the
+sleep are stubbed.
+"""
+
+from __future__ import annotations
+
+import http.client
+import io
+import urllib.error
+import urllib.request
+
+import pytest
+
+from nousergon_lib import github_http as gh
+
+_URL = "https://api.github.com/repos/o/r/pulls/1/files"
+_ROOT = "https://api.github.com/repos/o/r"
+
+
+def _req(url: str = _URL) -> urllib.request.Request:
+    return urllib.request.Request(url, headers={"Authorization": "Bearer x"})  # noqa: S310
+
+
+def _http_error(code: int, url: str = _URL, headers: dict[str, str] | None = None,
+                body: bytes = b"") -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(url, code, "boom", headers or {}, io.BytesIO(body))
+
+
+class _Resp:
+    status = 200
+
+    def __init__(self, body: bytes = b"{}", headers: dict[str, str] | None = None) -> None:
+        self._body = body
+        self.headers = headers or {}
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> _Resp:
+        return self
+
+    def __exit__(self, *a: object) -> bool:
+        return False
+
+
+@pytest.fixture
+def slept(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    out: list[float] = []
+    monkeypatch.setattr(gh.time, "sleep", out.append)
+    return out
+
+
+def _urlopen_raising(monkeypatch: pytest.MonkeyPatch, errors: list[BaseException],
+                     root_ok: bool = False) -> list[str]:
+    """``urlopen`` raising each of ``errors`` in turn, then succeeding."""
+    calls: list[str] = []
+
+    def fake(req: urllib.request.Request | str, **kwargs: object) -> _Resp:
+        url = req.full_url if isinstance(req, urllib.request.Request) else req
+        if url == _ROOT and root_ok:
+            return _Resp()
+        calls.append(url)
+        if len(calls) <= len(errors):
+            raise errors[len(calls) - 1]
+        return _Resp()
+
+    monkeypatch.setattr(gh.urllib.request, "urlopen", fake)
+    return calls
+
+
+def test_a_stalled_connection_cannot_hang_a_caller_that_passes_no_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def fake(req: object, **kwargs: object) -> str:
+        seen.update(kwargs)
+        return "response"
+
+    monkeypatch.setattr(gh.urllib.request, "urlopen", fake)
+    gh.safe_urlopen("https://api.github.com/rate_limit")
+    assert seen["timeout"] == gh.DEFAULT_TIMEOUT_SECONDS
+
+
+def test_a_non_https_url_is_refused() -> None:
+    with pytest.raises(ValueError, match="refusing non-https"):
+        gh.safe_urlopen("http://api.github.com/repos/a/b")
+
+
+def test_a_transient_5xx_or_dropped_connection_does_not_fail_the_call(
+        monkeypatch: pytest.MonkeyPatch, slept: list[float]) -> None:
+    # RemoteDisconnected is a ConnectionError, not a URLError: urllib does not wrap it.
+    calls = _urlopen_raising(monkeypatch, [_http_error(503), http.client.RemoteDisconnected("closed")])
+    with gh.safe_urlopen(_req()) as resp:
+        assert resp.status == 200
+    assert len(calls) == 3
+
+
+def test_a_persistent_dropped_connection_is_raised_after_the_last_attempt(
+        monkeypatch: pytest.MonkeyPatch, slept: list[float]) -> None:
+    calls = _urlopen_raising(monkeypatch, [http.client.RemoteDisconnected("closed")] * gh.MAX_ATTEMPTS)
+    with pytest.raises(http.client.RemoteDisconnected):
+        gh.safe_urlopen(_req())
+    assert len(calls) == gh.MAX_ATTEMPTS
+
+
+def test_a_subresource_404_during_a_github_incident_is_retried(
+        monkeypatch: pytest.MonkeyPatch, slept: list[float]) -> None:
+    calls = _urlopen_raising(monkeypatch, [_http_error(404)], root_ok=True)
+    with gh.safe_urlopen(_req()) as resp:
+        assert resp.status == 200
+    assert len(calls) == 2
+
+
+def test_a_persistent_subresource_404_is_not_reported_as_a_permissions_fault(
+        monkeypatch: pytest.MonkeyPatch, slept: list[float]) -> None:
+    _urlopen_raising(monkeypatch, [_http_error(404)] * gh.MAX_ATTEMPTS, root_ok=True)
+    with pytest.raises(gh.GitHubApiFault) as excinfo:
+        gh.safe_urlopen(_req())
+    assert excinfo.value.code == 404
+    assert "NOT a permissions fault" in str(excinfo.value)
+
+
+def test_a_real_not_found_is_neither_retried_nor_relabelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _urlopen_raising(monkeypatch, [_http_error(404, url=_ROOT)] * gh.MAX_ATTEMPTS)
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        gh.safe_urlopen(_req(_ROOT))
+    assert len(calls) == 1
+    assert not isinstance(excinfo.value, gh.GitHubApiFault)
+
+
+def test_an_existence_check_404_is_answered_at_once_without_probe_or_retry(
+        monkeypatch: pytest.MonkeyPatch, slept: list[float]) -> None:
+    calls = _urlopen_raising(monkeypatch, [_http_error(404)], root_ok=True)
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        gh.safe_urlopen(_req(), absent_ok=True)
+    assert calls == [_URL]
+    assert not isinstance(excinfo.value, gh.GitHubApiFault)
+    calls = _urlopen_raising(monkeypatch, [_http_error(503)])
+    with gh.safe_urlopen(_req(), absent_ok=True):
+        pass
+    assert len(calls) == 2
+
+
+def test_a_permissions_403_is_raised_at_once_with_its_body_intact(monkeypatch: pytest.MonkeyPatch) -> None:
+    err = _http_error(403, body=b'{"message": "Resource not accessible by integration"}')
+    calls = _urlopen_raising(monkeypatch, [err] * gh.MAX_ATTEMPTS)
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        gh.safe_urlopen(_req())
+    assert len(calls) == 1
+    assert excinfo.value is err
+    assert b"Resource not accessible" in excinfo.value.read()
+
+
+@pytest.mark.parametrize(("headers", "body"), [
+    ({"x-ratelimit-remaining": "0"}, b""),
+    ({"Retry-After": "7"}, b""),
+    ({}, b'{"message": "You have exceeded a secondary rate limit."}'),
+])
+def test_a_rate_limit_403_is_retried_not_raised_as_a_permissions_fault(
+        monkeypatch: pytest.MonkeyPatch, slept: list[float], headers: dict[str, str], body: bytes) -> None:
+    calls = _urlopen_raising(monkeypatch, [_http_error(403, headers=headers, body=body)])
+    with gh.safe_urlopen(_req()) as resp:
+        assert resp.status == 200
+    assert len(calls) == 2
+
+
+def test_a_rate_limit_wait_honours_reset_and_retry_after_but_is_capped(
+        monkeypatch: pytest.MonkeyPatch, slept: list[float]) -> None:
+    monkeypatch.setattr(gh.time, "time", lambda: 1000.0)
+    _urlopen_raising(monkeypatch, [
+        _http_error(403, headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1010"}),
+        _http_error(403, headers={"Retry-After": "7"}),
+        _http_error(403, headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "999999"}),
+    ])
+    with gh.safe_urlopen(_req()):
+        pass
+    # krepis adds up to BACKOFF_BASE of jitter on top of the server's hint.
+    assert 11.0 <= slept[0] <= 11.0 + gh.BACKOFF_BASE
+    assert 7.0 <= slept[1] <= 7.0 + gh.BACKOFF_BASE
+    assert slept[2] == gh.MAX_SLEEP
+
+
+def test_an_exhausted_rate_limit_is_named_as_rate_limiting(
+        monkeypatch: pytest.MonkeyPatch, slept: list[float]) -> None:
+    calls = _urlopen_raising(monkeypatch, [_http_error(403, headers={"x-ratelimit-remaining": "0"})] * 9)
+    with pytest.raises(gh.GitHubRateLimitFault) as excinfo:
+        gh.safe_urlopen(_req())
+    assert len(calls) == gh.MAX_ATTEMPTS
+    assert excinfo.value.code == 403
+    assert "RATE LIMITING, NOT a permissions fault" in str(excinfo.value)
+
+
+def test_api_json_returns_the_body_and_the_pagination_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[urllib.request.Request] = []
+
+    def fake(req: urllib.request.Request, **kwargs: object) -> _Resp:
+        seen.append(req)
+        return _Resp(b'{"a": 1}', {"Link": '<https://api.github.com/x?page=2>; rel="next"'})
+
+    monkeypatch.setattr(gh.urllib.request, "urlopen", fake)
+    data, link = gh.api_json("POST", "/graphql", "tok", {"query": "q"})
+    assert data == {"a": 1}
+    assert 'rel="next"' in link
+    assert seen[0].full_url == "https://api.github.com/graphql"
+    assert seen[0].get_method() == "POST"
+    assert seen[0].data == b'{"query": "q"}'
