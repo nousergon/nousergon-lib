@@ -95,7 +95,10 @@ RULES = {
     ),
 }
 # Managed-hosting suffixes whose hostnames name one deployment. Organisation domains are catalog input.
-HOSTING_SUFFIXES = ("neon.tech", "compute.internal", "rds.amazonaws.com", "ts.net")
+HOSTING_SUFFIXES = ("neon.tech", "compute.internal", "rds.amazonaws.com")
+# A Tailscale MagicDNS name is <host>.<tailnet>.ts.net: only a host inside a named tailnet is a deployment.
+# A bare <label>.ts.net (Tailscale's own site, a docs example) names no deployment.
+TAILNET_SUFFIX = r"[a-z0-9-]+\.ts\.net"
 SETTING_RULES = {
     "prices or budgets": re.compile(
         r"(?:[A-Z0-9]+_)*(?:PRICE|PRICING|BUDGET|COST|SPEND|RATE).*"
@@ -158,8 +161,10 @@ class Facts:
             "SSM parameter path or prefix": pattern(
                 prefixes, r"(?<![\w/-])/(?:{})(?:/[A-Za-z0-9_.-]+)*(?:/|(?=['\"}}\s]|$))"
             ),
-            "deployment hostname": pattern(
-                (*HOSTING_SUFFIXES, *self.hostname_suffixes), r"\b[a-z0-9][a-z0-9.-]*\.(?:{})\b", re.IGNORECASE
+            "deployment hostname": re.compile(
+                rf"\b[a-z0-9][a-z0-9.-]*\.(?:{_alternatives((*HOSTING_SUFFIXES, *self.hostname_suffixes))}"
+                rf"|{TAILNET_SUFFIX})\b",
+                re.IGNORECASE,
             ),
             "registered AWS resource name": pattern(resources, r"(?<![\w.-])(?:{})(?![\w.-])"),
             "private ruling": pattern(

@@ -439,6 +439,20 @@ change how a label is classified. `gate_date()` reads calendar dates from
 qualifiers, and `sf_gate_label()` builds scheduled-run labels using Saturday
 or weekday cadence.
 
+### `gates.console_ruling` / `gates.gate_comment_ask_contract` — ruling and Ask comments
+
+`nousergon_lib.gates.console_ruling` recognises an operator's console ruling
+comment (`**Operator decision <YYYY-MM-DD>: <option>**`). `is_console_ruling_body()`
+discriminates structurally: a ruling quoted on a `>` line is not a ruling, so an
+echo of a ruling cannot itself be read as one, whoever posted it. It also holds
+the `gate-retired` marker label and the ruling-override marker readers share.
+
+`nousergon_lib.gates.gate_comment_ask_contract` grades the legacy gating-comment
+contract: `classify_ask_block()` returns an `AskStatus` for the newest
+`**Ask:**` comment among the last ten, requiring an `**Options:**` block with
+one option marked `(recommended)`. New callers should grade the item body
+instead.
+
 ### `gates.report` / `gates.tracker` — the daily accountability report core
 
 `nousergon_lib.gates.report` is the system-agnostic half of a daily report that reads artifacts it
@@ -514,6 +528,12 @@ Every function takes the roster path first; the lib holds no roster and no defau
 ### `scan_exclusions` / `yaml_cache` — helpers for checks that read a checkout
 
 `scan_exclusions.EXCLUDED_DIR_NAMES` is the one set of directory names a repo-tree scanner never walks (`.worktrees`, `.git`, virtualenvs, `node_modules`, tool caches, `build`/`dist`); `is_excluded(path, root)` tests only directory components, and `iter_files(root, pattern)` yields matching files in sorted order with those directories skipped, so a count never includes a second checkout of the same repo. `yaml_cache.safe_load(text)` is `yaml.safe_load` parsed once per text per process, returning a deep copy and never caching an error. Stdlib + PyYAML.
+
+### `workflow_oidc_permissions` / `prompt_shape` — static lints over a checkout
+
+`python -m nousergon_lib.workflow_oidc_permissions [--dir .github/workflows] [--changed FILE ...]` fails when a job uses `aws-actions/configure-aws-credentials` without `id-token: write` granted at workflow level, or in its own job-level `permissions:` block (which replaces the workflow-level one). Without that grant the action falls back to the runner's ambient credentials and fails later with an `sts:TagSession` denial that reads as an IAM problem. A `# oidc-permissions: exempt -- <reason>` comment in the file opts it out; an unparseable file is a violation. `check_workflow(path)` returns the findings. PyYAML only.
+
+`python -m nousergon_lib.prompt_shape --prompts-dir DIR --baseline FILE [--report | --update-baseline]` is a one-way ratchet on prompt-cache shape: for each `*.txt` template it counts the static lines stranded below the first volatile placeholder (`VOLATILE_PLACEHOLDERS`: dates, run ids, per-item fan-out fields), and fails when a prefix template's count rises above its baseline entry, a new prefix template has no entry, or an entry names a deleted template. `*_user.txt` templates are the post-breakpoint user turn and are never gated. Stdlib only.
 
 ## How it's used
 
