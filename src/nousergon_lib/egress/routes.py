@@ -6,7 +6,7 @@ startup. A request naming a host absent from that table is refused with
 ``unknown upstream host '<h>'`` — it cannot be served, ever. Anything that
 decides *which model rows are servable* therefore has to know the table.
 
-The table is configured in a launcher that lives in a private repo. This module
+The table is configured in route files that lives in a private repo. This module
 publishes the part of it that is a **contract** — which upstream hosts a
 deployment serves, and how each is authenticated — so a consumer can read it
 with **no credential**. Nothing here is a secret: no key-environment names, no
@@ -15,7 +15,7 @@ listen ports, no host of ours (see ``routes.schema.v1.json``).
 Producer / consumer
 -------------------
 * Producer: ``claude-code-config/llm-routing/publish_egress_routes.py`` derives
-  :data:`CONTRACT_PATH` from the launchers and fails that repo's CI when the two
+  :data:`CONTRACT_PATH` from the route files and fails that repo's CI when the two
   diverge. A stale published contract is worse than none, because it is green
   while wrong.
 * Reference consumer: ``alpha-engine-config/scripts/egress_proxy_routes.py``,

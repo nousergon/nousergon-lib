@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/nousergon/nousergon-lib/blob/main/src/nousergon_lib/egress/routes.schema.v1.json",
   "title": "LLM egress proxy route contract, v1",
-  "description": "The set of upstream hosts a multi-tenant LLM egress proxy deployment serves, and how each is authenticated. Produced from the proxy's own launcher; a consumer reads this artifact and never restates it. Carries no credential, no key-environment name, no listen port, and no host of ours.",
+  "description": "The set of upstream hosts a multi-tenant LLM egress proxy deployment serves, and how each is authenticated. Produced from the proxy's route declarations; a consumer reads this artifact and never restates it. Carries no credential, no key-environment name, no listen port, and no host of ours.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "produced_by", "produced_from", "consumer_note", "tables"],
@@ -13,12 +13,12 @@
       "const": 1
     },
     "produced_by": {
-      "description": "Repo-relative path of the generator that derives this file. Its --check mode fails the producer's CI when the launchers and this file diverge.",
+      "description": "Repo-relative path of the generator that derives this file. Its --check mode fails the producer's CI when the route declarations and this file diverge.",
       "type": "string",
       "minLength": 1
     },
     "produced_from": {
-      "description": "Table name to the repo-relative launcher it was derived from, in the private producer repo.",
+      "description": "Table name to the repo-relative route file it was derived from, in the private producer repo.",
       "type": "object",
       "minProperties": 1,
       "additionalProperties": {"type": "string", "minLength": 1}
@@ -52,6 +52,10 @@
                   "description": "keyed: the proxy substitutes a credential it holds. passthrough: the client's own credential is forwarded unchanged.",
                   "type": "string",
                   "enum": ["keyed", "passthrough"]
+                },
+                "conditional": {
+                  "description": "Present and true when the proxy serves this route only if a startup condition is met.",
+                  "const": true
                 },
                 "path_prefix": {
                   "description": "The upstream's API path root, prepended by the proxy. null when the upstream is addressed at its bare root.",

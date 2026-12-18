@@ -47,10 +47,11 @@ def test_an_unknown_version_raises_rather_than_being_read_partially(monkeypatch)
 def test_both_deployments_are_published_and_are_not_the_same_table():
     contract = routes.load_contract()
     assert set(contract["tables"]) == {"box", "laptop"}
-    # The laptop table is deliberately WIDER. Unioning them restores the exact
-    # blindness invariants 18/19 exist to remove (alpha-engine-config-I7897):
-    # a row naming a laptop-only host would read as servable by the router.
-    assert routes.laptop_upstream_hosts() > routes.box_upstream_hosts()
+    assert "api.deepinfra.com" in routes.box_upstream_hosts() - routes.laptop_upstream_hosts()
+    box = {row["upstream_host"]: row for row in routes.table("box")}
+    laptop = {row["upstream_host"]: row for row in routes.table("laptop")}
+    assert box["api.anthropic.com"]["auth_mode"] == "keyed"
+    assert laptop["api.anthropic.com"]["auth_mode"] == "passthrough"
 
 
 def test_an_unknown_table_raises_rather_than_reading_as_empty():
@@ -77,4 +78,5 @@ def test_the_contract_carries_no_credential_material():
     for forbidden in ("_API_KEY", "api_key", "SSM", "/nous-ergon/", "/symposion/", "/alpha-engine/"):
         assert forbidden not in raw, f"published route contract leaks {forbidden!r}"
     for record in routes.table("box") + routes.table("laptop"):
-        assert set(record) == {"upstream_host", "auth_mode", "path_prefix"}
+        assert set(record) - {"conditional"} == {"upstream_host", "auth_mode", "path_prefix"}
+        assert record.get("conditional", True) is True
