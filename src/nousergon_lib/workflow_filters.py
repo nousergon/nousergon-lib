@@ -74,6 +74,7 @@ def _admitted(value: str, rules: list[tuple[re.Pattern[str], bool]], *, default:
 
 
 def push_covers_branch(options: dict[str, object], branch: str, *, key: str = "push") -> bool:
+    """Return whether the push trigger options run on the given branch."""
     fields = {"branches", "branches-ignore"} & options.keys()
     if len(fields) > 1:
         raise AssertionError(f"{key}: use either branches or branches-ignore")
