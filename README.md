@@ -408,6 +408,15 @@ the data collector. Needs the `gates` extra (`jsonschema`) for ladder validation
 from nousergon_lib.gates import Clause, GateResult, Phase, build_ladder, ladder_payload
 ```
 
+### `gates.labels` — gate label grammar
+
+`nousergon_lib.gates.labels` parses `gate:<family>[:<qualifier>]` labels and
+builds date-qualified labels for scheduled runs. Use `gate_families()` for
+label sets or `match_family()` for individual labels so a qualifier does not
+change how a label is classified. `gate_date()` reads calendar dates from
+qualifiers, and `sf_gate_label()` builds scheduled-run labels using Saturday
+or weekday cadence.
+
 ### `gates.report` / `gates.tracker` — the daily accountability report core
 
 `nousergon_lib.gates.report` is the system-agnostic half of a daily report that reads artifacts it
