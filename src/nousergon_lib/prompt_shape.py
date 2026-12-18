@@ -61,6 +61,7 @@ class Arguments(argparse.Namespace):
     baseline: Path
     report: bool
     update_baseline: bool
+    rule: str | None
 
 
 #: The ``_comment`` written into a baseline by :func:`update_baseline`.
@@ -182,6 +183,7 @@ def check(
     current: dict[str, PromptShape],
     baseline: dict[str, PromptShape],
     baseline_name: str,
+    rule: str | None = None,
 ) -> int:
     """Grade ``current`` against ``baseline``: 0 when no prefix template
     regressed, 1 otherwise. ``baseline_name`` is named in the advice."""
@@ -225,7 +227,8 @@ def check(
         print()
 
     if failures:
-        print("Prompt-shape lint FAILED:\n", file=sys.stderr)
+        cited = f" ({rule})" if rule else ""
+        print(f"Prompt-shape lint FAILED{cited}:\n", file=sys.stderr)
         for f in failures:
             print(f"  ✗ {f}\n", file=sys.stderr)
         return 1
@@ -267,6 +270,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="the JSON baseline file")
     ap.add_argument("--report", action="store_true", help="ranked table, no gate")
     ap.add_argument("--update-baseline", action="store_true")
+    ap.add_argument("--rule", default=None,
+                    help="the operator's rule this gate enforces, cited in the failure line")
     args = ap.parse_args(argv, namespace=Arguments())
 
     if not args.prompts_dir.exists():
@@ -276,7 +281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return report(scan(args.prompts_dir))
     if args.update_baseline:
         return update_baseline(scan(args.prompts_dir), args.baseline)
-    return check(scan(args.prompts_dir), load_baseline(args.baseline), args.baseline.name)
+    return check(scan(args.prompts_dir), load_baseline(args.baseline), args.baseline.name, args.rule)
 
 
 if __name__ == "__main__":
