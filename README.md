@@ -220,6 +220,17 @@ cannot disagree. Stdlib + `pyyaml` only.
 workflow-health-semantics --workflow-dir .github/workflows
 ```
 
+### `workflow_filters` — GitHub Actions filter grammar and trigger-scope audit
+
+Evaluates `branches`/`paths` filters with GitHub's documented pattern grammar (`*` stops at
+`/`, `?`/`+` act on the preceding character, ordered `!` exclusions, last match wins) on
+concrete inputs. `audit_workflow_scope(root, exemptions, min_push_triggers=N)` returns every
+push-to-main or pull-request trigger that is neither path-scoped nor exempt with a written
+reason and an `EXEMPT(` signpost. Scope is graded by effect against `git ls-files`: a `paths`
+allow-list may not admit a new file of an unseen type at the root or in a new top-level
+directory, and no filter may admit more than `MAX_ADMITTED_SHARE` (85%) of tracked files.
+Each consumer keeps only its exemptions and one test asserting the audit returns `[]`.
+
 ### `private_repo_check` — refuse new generic modules in a private repository (console entry: `nousergon-private-repo-check`)
 
 Grades the three-dot `base...head` set a pull request shows. Each changed Python file or

@@ -5,10 +5,12 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import cast
+
+import yaml
 
 # GitHub's filter patterns differ from fnmatch: ? and + repeat the
 # preceding character, and a single * does not cross a slash.
@@ -114,9 +116,33 @@ def git_tracked_paths(root: Path) -> tuple[str, ...]:
     return tuple(item.decode("utf-8", errors="surrogateescape") for item in raw.split(b"\0") if item)
 
 
+# A scope that admits most of the tree adds no scope. Measured on 2026-12-18:
+# the widest legitimate filter in the fleet admitted 0.746 of tracked files
+# (a paths-ignore list); a catch-all extension list admitted 0.896-0.916.
+MAX_ADMITTED_SHARE = 0.85
+
+# Paths no repo tracks: a new file of an unseen type at the root, and one in a
+# new top-level directory. An allow-list that admits either names nothing.
+_UNSEEN_PATHS = (
+    "unscoped-probe-7f3a.unscoped-probe-7f3a",
+    "unscoped-probe-7f3a/unscoped-probe-7f3a.unscoped-probe-7f3a",
+)
+
+
 def assert_scoped_trigger(
     key: str, options: dict[str, object], *, exempt: bool, tracked: Iterable[str],
 ) -> None:
+    """Fail unless a scoped trigger has a path filter that narrows what runs it.
+
+    Two effect rules, so no spelling of a catch-all passes:
+
+    * a ``paths`` allow-list must name what it covers: it may not admit a new
+      file of an unseen type at the root or in a new top-level directory
+      (``['*']``, ``['**', '!README.md']``). Write a deny-list as
+      ``paths-ignore`` so the share rule grades it;
+    * a filter of either kind may not admit more than ``MAX_ADMITTED_SHARE``
+      of the tracked files (an extension list naming every common type).
+    """
     fields = {"paths", "paths-ignore"} & options.keys()
     if len(fields) > 1:
         raise AssertionError(f"{key}: use either paths or paths-ignore")
@@ -128,5 +154,73 @@ def assert_scoped_trigger(
         raise AssertionError(f"{key} needs an Actions path filter or a written exemption")
     field, = fields
     rules = _compile_filter(options, key, field)
-    if all(_admitted(path, rules, default=field == "paths-ignore") for path in tracked):
-        raise AssertionError(f"{key}: {field} admits every tracked file and adds no scope")
+    ignore = field == "paths-ignore"
+    if not ignore:
+        unseen = [path for path in _UNSEEN_PATHS if _admitted(path, rules, default=False)]
+        if unseen:
+            raise AssertionError(
+                f"{key}: paths admits files it does not name (e.g. {unseen[0]!r}); "
+                "list what the job reads, or write the exclusions as paths-ignore"
+            )
+    files = tuple(tracked)
+    if not files:
+        raise AssertionError(f"{key}: no tracked files to grade the filter against")
+    admitted = sum(_admitted(path, rules, default=ignore) for path in files)
+    if admitted > MAX_ADMITTED_SHARE * len(files):
+        raise AssertionError(
+            f"{key}: {field} admits {admitted} of {len(files)} tracked files "
+            f"(over {MAX_ADMITTED_SHARE:.0%}) and adds no scope"
+        )
+
+
+def workflow_triggers(workflow_dir: Path) -> dict[str, dict[str, object]]:
+    """Map ``<file>:<event>`` to the options of every push-to-main and PR trigger."""
+    triggers: dict[str, dict[str, object]] = {}
+    for path in sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")]):
+        document = yaml.safe_load(path.read_text())
+        if not isinstance(document, dict):
+            raise AssertionError(f"{path.name}: workflow is not a mapping")
+        for event, options in scoped_workflow_events(
+            cast(dict[object, object], document), source=path.name,
+        ).items():
+            triggers[f"{path.name}:{event}"] = options
+    return triggers
+
+
+def audit_workflow_scope(
+    root: Path,
+    exemptions: Mapping[str, str],
+    *,
+    min_push_triggers: int,
+    workflow_dir: str = ".github/workflows",
+    signpost: str = "EXEMPT(",
+) -> list[str]:
+    """Every reason a repo's push-to-main and PR triggers are not scoped.
+
+    A trigger is scoped when its path filter passes ``assert_scoped_trigger``,
+    or it is exempt with a written reason and a ``signpost`` in its own file.
+    ``min_push_triggers`` is the repo's non-vacuity floor: a scan that finds
+    fewer push triggers has read the wrong directory, not a clean repo.
+    """
+    directory = root / workflow_dir
+    triggers = workflow_triggers(directory)
+    problems: list[str] = []
+    pushes = sum(key.endswith(":push") for key in triggers)
+    if pushes < min_push_triggers:
+        problems.append(f"{directory}: found {pushes} push-to-main triggers, expected at least {min_push_triggers}")
+    tracked = git_tracked_paths(root)
+    for key, options in sorted(triggers.items()):
+        try:
+            assert_scoped_trigger(key, options, exempt=key in exemptions, tracked=tracked)
+        except AssertionError as exc:
+            problems.append(str(exc))
+    for key in sorted(exemptions):
+        if key not in triggers:
+            problems.append(f"{key}: stale exemption, no such scoped trigger")
+            continue
+        if not exemptions[key].strip():
+            problems.append(f"{key}: record why every event must run")
+        name = key.rsplit(":", 1)[0]
+        if signpost not in (directory / name).read_text():
+            problems.append(f"{key}: add a {signpost} signpost beside the trigger")
+    return problems
