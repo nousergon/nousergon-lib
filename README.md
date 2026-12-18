@@ -439,6 +439,20 @@ change how a label is classified. `gate_date()` reads calendar dates from
 qualifiers, and `sf_gate_label()` builds scheduled-run labels using Saturday
 or weekday cadence.
 
+### `gates.console_ruling` / `gates.gate_comment_ask_contract` — ruling and Ask comments
+
+`nousergon_lib.gates.console_ruling` recognises an operator's console ruling
+comment (`**Operator decision <YYYY-MM-DD>: <option>**`). `is_console_ruling_body()`
+discriminates structurally: a ruling quoted on a `>` line is not a ruling, so an
+echo of a ruling cannot itself be read as one, whoever posted it. It also holds
+the `gate-retired` marker label and the ruling-override marker readers share.
+
+`nousergon_lib.gates.gate_comment_ask_contract` grades the legacy gating-comment
+contract: `classify_ask_block()` returns an `AskStatus` for the newest
+`**Ask:**` comment among the last ten, requiring an `**Options:**` block with
+one option marked `(recommended)`. New callers should grade the item body
+instead.
+
 ### `gates.report` / `gates.tracker` — the daily accountability report core
 
 `nousergon_lib.gates.report` is the system-agnostic half of a daily report that reads artifacts it
