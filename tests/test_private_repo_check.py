@@ -62,6 +62,7 @@ def facts(registry: Path, tmp_path: Path) -> check.Facts:
         ("client.py", 'def target():\n    return "fixture-dispatcher"\n', "split", "registered AWS resource name"),
         ("client.py", 'def target():\n    return "single"\n', "generic", ""),
         ("client.py", 'def host():\n    return "db.fixture.example"\n', "split", "deployment hostname"),
+        ("client.py", 'def host():\n    return "box.sample-tailnet.ts.net"\n', "split", "deployment hostname"),
         ("client.py", 'def account():\n    return "210987654321"\n', "split", "account ID"),
         ("client.py", 'def bucket():\n    return "fixture-org-data"\n', "split", "deployment bucket name"),
         ("experiments/audit.py", "W1_TARGET_MEAN = 0.14\ndef compare():\n    return 1\n",
@@ -81,6 +82,12 @@ def test_classification_names_the_private_fact(
     assert parsed
     assert classification == expected
     assert (fact in {finding.fact for finding in findings}) if fact else not findings
+
+
+def test_a_bare_ts_net_label_names_no_deployment(facts: check.Facts) -> None:
+    # A Tailscale host is <host>.<tailnet>.ts.net; one label before ts.net is Tailscale's own domain.
+    source = 'def docs():\n    return "https://login.ts.net/start"\n'
+    assert check.private_findings("client.py", source, facts) == ("generic", [], True)
 
 
 def test_a_credential_line_makes_the_file_private(facts: check.Facts) -> None:
