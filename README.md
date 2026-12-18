@@ -511,6 +511,10 @@ from nousergon_lib.quant.factor_risk import estimate_factor_model, portfolio_ris
 
 Every function takes the roster path first; the lib holds no roster and no default location, so a consumer binds its own path. `backlog_repos(path)`, `code_repos(path)` and `all_repos(path)` return repositories in file order; `excluded_repos(path)` returns role-less rows with their mandatory `exclusion_reason` and ISO `reexam` date; `mirrors(path)` returns the declared literal copies held by consumers that cannot read the roster, and `expected_mirror_entries(path, row)` the exact list each must equal (`qualified` `owner/name` or `bare` `name`). `load_rows(path)` and `repos_with_role(path, role)` expose the validated rows. A missing file, invalid YAML, a malformed or duplicate row, an unknown role or form, or a role-less row without its reason and date raises `RepoRosterError`; there is no fallback list. Parses are cached per resolved path; `cache_clear()` drops them. PyYAML only.
 
+### `scan_exclusions` / `yaml_cache` — helpers for checks that read a checkout
+
+`scan_exclusions.EXCLUDED_DIR_NAMES` is the one set of directory names a repo-tree scanner never walks (`.worktrees`, `.git`, virtualenvs, `node_modules`, tool caches, `build`/`dist`); `is_excluded(path, root)` tests only directory components, and `iter_files(root, pattern)` yields matching files in sorted order with those directories skipped, so a count never includes a second checkout of the same repo. `yaml_cache.safe_load(text)` is `yaml.safe_load` parsed once per text per process, returning a deep copy and never caching an error. Stdlib + PyYAML.
+
 ## How it's used
 
 All six Nous Ergon module repos depend on this lib:
