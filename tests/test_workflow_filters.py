@@ -120,6 +120,21 @@ def test_invalid_ref_filters_fail_with_a_guard_message(options: dict[str, object
         ("recursive glob after a narrow include", {"paths": ["scripts/**", "**/*"]}),
         ("later reinclusion restores all files", {"paths": ["**", "!docs/**", "docs/**"]}),
         ("allow-list spelled as a deny-list", {"paths": ["**", "!docs/**"]}),
+        (
+            "exclusions name both old probes and the first fresh-name candidate",
+            {
+                "paths": [
+                    "**",
+                    "!docs/**",
+                    "!unscoped-probe-7f3a.unscoped-probe-7f3a",
+                    "!unscoped-probe-7f3a/unscoped-probe-7f3a.unscoped-probe-7f3a",
+                    "!\ue000*",
+                    "!\ue000/**",
+                ],
+            },
+        ),
+        ("excludes dotted names but admits dotless files", {"paths": ["**", "!**/*.*", "!docs/**"]}),
+        ("excludes root and depth-two files only", {"paths": ["**", "!*", "!*/*", "!docs/**"]}),
     ],
 )
 def test_catch_all_filters_are_rejected(failure: str, options: dict[str, object]) -> None:

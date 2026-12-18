@@ -121,12 +121,25 @@ def git_tracked_paths(root: Path) -> tuple[str, ...]:
 # (a paths-ignore list); a catch-all extension list admitted 0.896-0.916.
 MAX_ADMITTED_SHARE = 0.85
 
-# Paths no repo tracks: a new file of an unseen type at the root, and one in a
-# new top-level directory. An allow-list that admits either names nothing.
-_UNSEEN_PATHS = (
-    "unscoped-probe-7f3a.unscoped-probe-7f3a",
-    "unscoped-probe-7f3a/unscoped-probe-7f3a.unscoped-probe-7f3a",
-)
+def _unnamed_paths(patterns: list[str], tracked: tuple[str, ...]) -> Iterable[str]:
+    """Probe wildcard matches independent of any name in the allow-list.
+
+    A fresh non-ASCII character cannot occur in a literal or match one of the
+    Actions grammar's ASCII character ranges. Test both dotless filenames and
+    unnamed extensions, and go deeper than any fixed-depth exclusion.
+    """
+    used = set("".join((*patterns, *tracked)))
+    for codepoint in range(0xE000, 0x110000):
+        name = chr(codepoint)
+        if name not in used:
+            break
+    else:
+        raise AssertionError("no unused character for the unnamed-path check")
+    filename = f"{name}.{name}"
+    for depth in range(max(pattern.count("/") for pattern in patterns) + 2):
+        prefix = f"{name}/" * depth
+        yield prefix + name
+        yield prefix + filename
 
 
 def assert_scoped_trigger(
@@ -136,8 +149,8 @@ def assert_scoped_trigger(
 
     Two effect rules, so no spelling of a catch-all passes:
 
-    * a ``paths`` allow-list must name what it covers: it may not admit a new
-      file of an unseen type at the root or in a new top-level directory
+    * a ``paths`` allow-list must name what it covers: it may not admit an
+      unnamed root file or a file in an unnamed top-level directory
       (``['*']``, ``['**', '!README.md']``). Write a deny-list as
       ``paths-ignore`` so the share rule grades it;
     * a filter of either kind may not admit more than ``MAX_ADMITTED_SHARE``
@@ -155,16 +168,16 @@ def assert_scoped_trigger(
     field, = fields
     rules = _compile_filter(options, key, field)
     ignore = field == "paths-ignore"
-    if not ignore:
-        unseen = [path for path in _UNSEEN_PATHS if _admitted(path, rules, default=False)]
-        if unseen:
-            raise AssertionError(
-                f"{key}: paths admits files it does not name (e.g. {unseen[0]!r}); "
-                "list what the job reads, or write the exclusions as paths-ignore"
-            )
     files = tuple(tracked)
     if not files:
         raise AssertionError(f"{key}: no tracked files to grade the filter against")
+    if not ignore:
+        for path in _unnamed_paths(cast(list[str], options[field]), files):
+            if _admitted(path, rules, default=False):
+                raise AssertionError(
+                    f"{key}: paths admits files it does not name (e.g. {path!r}); "
+                    "list what the job reads, or write the exclusions as paths-ignore"
+                )
     admitted = sum(_admitted(path, rules, default=ignore) for path in files)
     if admitted > MAX_ADMITTED_SHARE * len(files):
         raise AssertionError(
