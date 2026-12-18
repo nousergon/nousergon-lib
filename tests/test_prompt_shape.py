@@ -105,3 +105,19 @@ def test_a_missing_prompts_dir_fails_rather_than_passing_empty(tmp_path: Path) -
 
 def test_an_absent_baseline_file_is_empty() -> None:
     assert ps.load_baseline(Path("/nonexistent/baseline.json")) == {}
+
+
+def test_a_failure_cites_the_operators_rule_so_the_gate_names_its_policy(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    (prompts / "a_system.txt").write_text(_STRANDS_3)
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text('{"files": {}}')
+    args = ["--prompts-dir", str(prompts), "--baseline", str(baseline)]
+
+    assert ps.main([*args, "--rule", "policy R1"]) == 1
+    assert capsys.readouterr().err.splitlines()[0] == "Prompt-shape lint FAILED (policy R1):"
+    assert ps.main(args) == 1
+    assert capsys.readouterr().err.splitlines()[0] == "Prompt-shape lint FAILED:"
