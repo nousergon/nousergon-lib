@@ -6,7 +6,7 @@ startup. A request naming a host absent from that table is refused with
 ``unknown upstream host '<h>'`` — it cannot be served, ever. Anything that
 decides *which model rows are servable* therefore has to know the table.
 
-The table is configured in route files that lives in a private repo. This module
+The table is configured in route files that live in a private repo. This module
 publishes the part of it that is a **contract** — which upstream hosts a
 deployment serves, and how each is authenticated — so a consumer can read it
 with **no credential**. Nothing here is a secret: no key-environment names, no
