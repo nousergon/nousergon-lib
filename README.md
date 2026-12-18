@@ -220,6 +220,28 @@ cannot disagree. Stdlib + `pyyaml` only.
 workflow-health-semantics --workflow-dir .github/workflows
 ```
 
+### `private_repo_check` — refuse new generic modules in a private repository (console entry: `nousergon-private-repo-check`)
+
+Grades the three-dot `base...head` set a pull request shows. Each changed Python file or
+top-level workflow is classified `private`, `split` or `generic` by named private-fact rules
+(credential values found by `gitleaks` with the packaged config, account IDs, buckets, SSM
+prefixes, ARNs, instance IDs, hostnames, budgets, strategy settings and similar). A generic
+module the change **adds** is refused; an edited, renamed, test or `__init__.py` file is only
+warned. A reviewed exemption file read at the head (`--exemptions`, default
+`governance/private-code-exemptions.json`, each entry a `reason` and a `reexam` date) turns a
+refusal into a notice; a malformed or stale entry cannot be graded.
+
+Deployment facts are inputs, never constants: account IDs, buckets and SSM prefixes come from
+the packaged environment registry (or `--environments`); registered resource names,
+organisation hostname suffixes and ruling authors come from `--resource-catalog` (JSON with
+`resource_names`, `hostname_suffixes`, `ruling_authors`). Without a catalog those three checks
+are skipped and the run prints a notice. Exit **0** nothing refused, **1** a new generic module,
+**2** could not grade. Needs `git` and `gitleaks` on `PATH`; stdlib + `pyyaml`.
+
+```bash
+nousergon-private-repo-check --base origin/main --head HEAD --resource-catalog catalog.json
+```
+
 ### `agent_schemas` — canonical LLM-output Pydantic schemas
 
 Shared contract surface for the 14 LLM-output classes used in `with_structured_output(...)` calls across the research pipeline (sector quant + qual + peer review, macro economist + critic, held-stock thesis update, CIO, eval-judge rubric). Lives here so downstream tooling — replay harness in alpha-engine-backtester, future cheap-model-concordance signals — can validate against the canonical contract without a heavy cross-repo dep on research.
