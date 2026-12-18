@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
+from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable
+from typing import cast
 
 # GitHub's filter patterns differ from fnmatch: ? and + repeat the
 # preceding character, and a single * does not cross a slash.
@@ -41,21 +43,24 @@ def matches_filter(pattern: str, value: str) -> bool:
     return _compile(pattern).fullmatch(value) is not None
 
 
-def _compile_filter(options: dict[str, Any], key: str, field: str) -> list[tuple[re.Pattern[str], bool]]:
+def _compile_filter(options: dict[str, object], key: str, field: str) -> list[tuple[re.Pattern[str], bool]]:
     patterns = options[field]
-    assert isinstance(patterns, list) and patterns and all(
-        isinstance(pattern, str) and pattern.strip() for pattern in patterns
-    ), f"{key}: {field} needs at least one nonempty pattern"
+    if not isinstance(patterns, list) or not patterns or not all(
+        isinstance(pattern, str) and pattern.strip() for pattern in cast(list[object], patterns)
+    ):
+        raise AssertionError(f"{key}: {field} needs at least one nonempty pattern")
     include = not field.endswith("-ignore")
-    rules = []
-    for pattern in patterns:
+    rules: list[tuple[re.Pattern[str], bool]] = []
+    for pattern in cast(list[str], patterns):
         negative = pattern.startswith("!")
-        assert include or not negative, f"{key}: {field} does not support ! exclusion"
+        if not include and negative:
+            raise AssertionError(f"{key}: {field} does not support ! exclusion")
         try:
             rules.append((_compile(pattern.removeprefix("!")), include and not negative))
         except AssertionError as exc:
             raise AssertionError(f"{key}: {field}: {exc}") from exc
-    assert not include or any(rule[1] for rule in rules), f"{key}: {field} needs a positive pattern"
+    if include and not any(rule[1] for rule in rules):
+        raise AssertionError(f"{key}: {field} needs a positive pattern")
     return rules
 
 
@@ -66,30 +71,35 @@ def _admitted(value: str, rules: list[tuple[re.Pattern[str], bool]], *, default:
     return default
 
 
-def push_covers_branch(options: dict[str, Any], branch: str, *, key: str = "push") -> bool:
+def push_covers_branch(options: dict[str, object], branch: str, *, key: str = "push") -> bool:
     fields = {"branches", "branches-ignore"} & options.keys()
-    assert len(fields) <= 1, f"{key}: use either branches or branches-ignore"
+    if len(fields) > 1:
+        raise AssertionError(f"{key}: use either branches or branches-ignore")
     if not fields:
         return not {"tags", "tags-ignore"} & options.keys()
     field, = fields
     return _admitted(branch, _compile_filter(options, key, field), default=field == "branches-ignore")
 
 
-def scoped_workflow_events(document: dict[str, Any], *, source: str = "workflow") -> dict[str, dict[str, Any]]:
+def scoped_workflow_events(document: dict[object, object], *, source: str = "workflow") -> dict[str, dict[str, object]]:
     """Return push-to-main and PR triggers to which the scope guard applies."""
     # PyYAML interprets the bare YAML 1.1 workflow key "on" as boolean True.
     events = document.get("on", document.get(True))
     if isinstance(events, str):
         events = {events: None}
     elif isinstance(events, list):
-        events = dict.fromkeys(events)
-    assert isinstance(events, dict), f"{source}: workflow has no valid on trigger"
-    scoped = {}
+        events = dict.fromkeys(cast(list[str], events))
+    if not isinstance(events, dict):
+        raise AssertionError(f"{source}: workflow has no valid on trigger")
+    triggers = cast(dict[str, object], events)
+    scoped: dict[str, dict[str, object]] = {}
     for event in ("push", "pull_request"):
-        if event not in events:
+        if event not in triggers:
             continue
-        options = events[event] or {}
-        assert isinstance(options, dict), f"{source}:{event}: trigger must be a mapping"
+        raw_options = triggers[event]
+        if raw_options is not None and not isinstance(raw_options, dict):
+            raise AssertionError(f"{source}:{event}: trigger must be a mapping")
+        options = {} if raw_options is None else cast(dict[str, object], raw_options)
         if event != "push" or push_covers_branch(options, "main", key=f"{source}:{event}"):
             scoped[event] = options
     return scoped
@@ -97,21 +107,26 @@ def scoped_workflow_events(document: dict[str, Any], *, source: str = "workflow"
 
 def git_tracked_paths(root: Path) -> tuple[str, ...]:
     """Read tracked paths, preserving names with whitespace or non-UTF-8 bytes."""
-    raw = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"])
+    git = shutil.which("git")
+    if git is None:
+        raise RuntimeError("git is required to evaluate tracked paths")
+    raw = subprocess.check_output([git, "-C", str(root), "ls-files", "-z"])
     return tuple(item.decode("utf-8", errors="surrogateescape") for item in raw.split(b"\0") if item)
 
 
 def assert_scoped_trigger(
-    key: str, options: dict[str, Any], *, exempt: bool, tracked: Iterable[str],
+    key: str, options: dict[str, object], *, exempt: bool, tracked: Iterable[str],
 ) -> None:
     fields = {"paths", "paths-ignore"} & options.keys()
-    assert len(fields) <= 1, f"{key}: use either paths or paths-ignore"
+    if len(fields) > 1:
+        raise AssertionError(f"{key}: use either paths or paths-ignore")
     if exempt:
-        assert not fields, f"{key}: remove stale exemption"
+        if fields:
+            raise AssertionError(f"{key}: remove stale exemption")
         return
-    assert fields, f"{key} needs an Actions path filter or a written exemption"
+    if not fields:
+        raise AssertionError(f"{key} needs an Actions path filter or a written exemption")
     field, = fields
     rules = _compile_filter(options, key, field)
-    assert any(not _admitted(path, rules, default=field == "paths-ignore") for path in tracked), (
-        f"{key}: {field} admits every tracked file and adds no scope"
-    )
+    if all(_admitted(path, rules, default=field == "paths-ignore") for path in tracked):
+        raise AssertionError(f"{key}: {field} admits every tracked file and adds no scope")
