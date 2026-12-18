@@ -47,7 +47,7 @@ def test_an_unknown_version_raises_rather_than_being_read_partially(monkeypatch)
 def test_both_deployments_are_published_and_are_not_the_same_table():
     contract = routes.load_contract()
     assert set(contract["tables"]) == {"box", "laptop"}
-    assert "api.deepinfra.com" in routes.box_upstream_hosts() - routes.laptop_upstream_hosts()
+    assert routes.box_upstream_hosts() - routes.laptop_upstream_hosts() == {"api.deepinfra.com"}
     box = {row["upstream_host"]: row for row in routes.table("box")}
     laptop = {row["upstream_host"]: row for row in routes.table("laptop")}
     assert box["api.anthropic.com"]["auth_mode"] == "keyed"
