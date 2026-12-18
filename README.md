@@ -529,6 +529,12 @@ Every function takes the roster path first; the lib holds no roster and no defau
 
 `scan_exclusions.EXCLUDED_DIR_NAMES` is the one set of directory names a repo-tree scanner never walks (`.worktrees`, `.git`, virtualenvs, `node_modules`, tool caches, `build`/`dist`); `is_excluded(path, root)` tests only directory components, and `iter_files(root, pattern)` yields matching files in sorted order with those directories skipped, so a count never includes a second checkout of the same repo. `yaml_cache.safe_load(text)` is `yaml.safe_load` parsed once per text per process, returning a deep copy and never caching an error. Stdlib + PyYAML.
 
+### `workflow_oidc_permissions` / `prompt_shape` — static lints over a checkout
+
+`python -m nousergon_lib.workflow_oidc_permissions [--dir .github/workflows] [--changed FILE ...]` fails when a job uses `aws-actions/configure-aws-credentials` without `id-token: write` granted at workflow level, or in its own job-level `permissions:` block (which replaces the workflow-level one). Without that grant the action falls back to the runner's ambient credentials and fails later with an `sts:TagSession` denial that reads as an IAM problem. A `# oidc-permissions: exempt -- <reason>` comment in the file opts it out; an unparseable file is a violation. `check_workflow(path)` returns the findings. PyYAML only.
+
+`python -m nousergon_lib.prompt_shape --prompts-dir DIR --baseline FILE [--report | --update-baseline]` is a one-way ratchet on prompt-cache shape: for each `*.txt` template it counts the static lines stranded below the first volatile placeholder (`VOLATILE_PLACEHOLDERS`: dates, run ids, per-item fan-out fields), and fails when a prefix template's count rises above its baseline entry, a new prefix template has no entry, or an entry names a deleted template. `*_user.txt` templates are the post-breakpoint user turn and are never gated. Stdlib only.
+
 ## How it's used
 
 All six Nous Ergon module repos depend on this lib:
