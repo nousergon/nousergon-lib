@@ -142,6 +142,7 @@ def build(
 
 
 def key_for(check_id: str) -> str:
+    """Return the S3 key of the check's latest result."""
     return f"{CHECKS_PREFIX}{check_id}/latest.json"
 
 
