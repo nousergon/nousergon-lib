@@ -1195,6 +1195,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "requests" },
+    { name = "typing-extensions" },
 ]
 
 [package.optional-dependencies]
@@ -1282,7 +1283,7 @@ requires-dist = [
     { name = "hnswlib", marker = "extra == 'rag-local-ann'", specifier = ">=0.8" },
     { name = "jsonschema", marker = "extra == 'contracts'", specifier = ">=4.21" },
     { name = "jsonschema", marker = "extra == 'gates'", specifier = ">=4.21" },
-    { name = "krepis", specifier = ">=0.59.52" },
+    { name = "krepis", specifier = ">=0.59.116" },
     { name = "krepis", extras = ["flow-doctor"], marker = "extra == 'flow-doctor'" },
     { name = "moto", marker = "extra == 'dev'", specifier = ">=5.0" },
     { name = "mypy-boto3-stepfunctions", marker = "extra == 'type-check'", specifier = ">=1.43" },
@@ -1313,6 +1314,7 @@ requires-dist = [
     { name = "scipy", marker = "extra == 'quant-stats'", specifier = ">=1.7" },
     { name = "sentence-transformers", marker = "python_full_version >= '3.11' and extra == 'rerank'", specifier = ">=5.6.0" },
     { name = "tomli", marker = "python_full_version < '3.11' and extra == 'dev'", specifier = ">=2.0" },
+    { name = "typing-extensions", specifier = ">=4.4" },
 ]
 provides-extras = ["arcticdb", "quant", "quant-xs", "series-contract", "quant-stats", "flow-doctor", "github-app", "contracts", "gates", "rag", "rag-parquet", "rag-local-ann", "rerank", "artifact-completeness-parquet", "dev", "type-check"]
 
