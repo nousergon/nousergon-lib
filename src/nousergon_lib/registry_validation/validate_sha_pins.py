@@ -37,7 +37,6 @@ _USES_SHA_RE = re.compile(
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
-GH_TOKEN = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
 _API_BASE = "https://api.github.com"
 
 # Limit scheduled resolution retries.
@@ -101,8 +100,10 @@ def resolve_pin(owner: str, repo_part: str, sha: str) -> Resolution:
     shape the fleet has been burned by before).
     """
     import requests  # imported lazily so `shape` mode needs no HTTP stack
+    from krepis.secrets import get_secret
 
-    headers = {"Authorization": f"Bearer {GH_TOKEN}"} if GH_TOKEN else {}
+    token = os.environ.get("GH_TOKEN") or get_secret("GITHUB_TOKEN", required=False)
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     commit_url = f"{_API_BASE}/repos/{quote(owner)}/{quote(repo_part)}/commits/{sha}"
     tag_url = f"{_API_BASE}/repos/{quote(owner)}/{quote(repo_part)}/git/tags/{sha}"
 

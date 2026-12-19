@@ -180,3 +180,28 @@ def test_registry_reachability_counts_missing_contexts(tmp_path, capsys, monkeyp
         "transparency_gap": 1,
     }
     assert output["lanes"][1]["unarmed_reason"] == "Deployment pending"
+
+
+def test_sha_pin_resolve_uses_the_shared_secret_provider(monkeypatch):
+    from types import SimpleNamespace
+
+    import requests
+    from krepis import secrets
+
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    lookups = []
+    recorded = []
+
+    def get_secret(name, *, required):
+        lookups.append((name, required))
+        return "synthetic-token"
+
+    def get(_url, *, headers: dict[str, str], timeout):
+        recorded.append(headers)
+        return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(secrets, "get_secret", get_secret)
+    monkeypatch.setattr(requests, "get", get)
+    assert validate_sha_pins.resolve_pin("example", "build", "1" * 40).status == validate_sha_pins.COMMIT
+    assert lookups == [("GITHUB_TOKEN", False)]
+    assert recorded == [{"Authorization": "Bearer synthetic-token"}]
