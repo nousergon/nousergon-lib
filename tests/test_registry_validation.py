@@ -1,8 +1,12 @@
 """Exercise registry console entry functions with synthetic inputs."""
 
+import urllib.error
+import urllib.request
+
 import pytest
 import yaml
 
+from nousergon_lib import action_pins
 from nousergon_lib.registry_validation import (
     validate_observation_registry,
     validate_pipeline_contract,
@@ -19,12 +23,12 @@ def test_sha_pin_cli_offline_reports_relative_location(tmp_path, capsys, monkeyp
     def unexpected_resolution(*args):
         raise AssertionError(f"Unexpected API call: {args}")
 
-    monkeypatch.setattr(validate_sha_pins, "resolve_pin", unexpected_resolution)
+    monkeypatch.setattr(action_pins, "get_github_object", unexpected_resolution)
     workflow = tmp_path / "build.yml"
-    workflow.write_text("- uses: example/build@v1\n", encoding="utf-8")
+    workflow.write_text("# uses: example/ignored@v2\n- uses: example/build@v1\n", encoding="utf-8")
     args = ["--dir", str(tmp_path), "--root", str(tmp_path)]
     assert validate_sha_pins.main(args) == 1
-    assert "build.yml" in capsys.readouterr().err
+    assert "build.yml:2" in capsys.readouterr().err
 
     workflow.write_text(f"- uses: example/build@{'1' * 40}\n", encoding="utf-8")
     assert validate_sha_pins.main(args) == 0
@@ -34,13 +38,66 @@ def test_sha_pin_cli_offline_reports_relative_location(tmp_path, capsys, monkeyp
 def test_sha_pin_cli_distinguishes_unmeasured_resolution(tmp_path, capsys, monkeypatch):
     workflow = tmp_path / "build.yml"
     workflow.write_text(f"- uses: example/build@{'1' * 40}\n", encoding="utf-8")
-    monkeypatch.setattr(
-        validate_sha_pins,
-        "resolve_pin",
-        lambda *args: validate_sha_pins.Resolution(validate_sha_pins.UNMEASURED),
-    )
+    monkeypatch.setenv("GH_TOKEN", "synthetic-token")
+
+    def unavailable(request, *, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, 503, "synthetic-token", None, None
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", unavailable)
     assert validate_sha_pins.main(["--dir", str(tmp_path), "--mode", "resolve"]) == 3
-    assert "RESOLUTION UNMEASURED" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "RESOLUTION UNMEASURED" in err
+    assert "HTTP 503" in err
+    assert "synthetic-token" not in err
+
+
+@pytest.mark.parametrize(
+    ("object_type", "message"),
+    [
+        ("tag", "is an annotated tag object"),
+        ("blob", "the SHA names a blob object"),
+        ("missing", "no such object in that repository"),
+        ("unreadable", "the repository is not visible to this token"),
+    ],
+)
+def test_sha_pin_resolve_reports_shared_object_verdicts(tmp_path, object_type, message):
+    sha = "1" * 40
+    target_sha = "2" * 40
+    workflow = tmp_path / "build.yml"
+    workflow.write_text(
+        f"# uses: example/ignored@{sha}\n"
+        f"- uses: example/build/path@{sha}\n"
+        f"- uses: example/build@{sha}-mutable\n",
+        encoding="utf-8",
+    )
+    repository = "repos/example/build"
+    commit_path = f"{repository}/commits/{sha}"
+    tag_path = f"{repository}/git/tags/{sha}"
+    blob_path = f"{repository}/git/blobs/{sha}"
+    responses = {
+        commit_path: (404, None),
+        tag_path: (404, None),
+        blob_path: (404, None),
+        repository: (404, None) if object_type == "unreadable" else (200, {}),
+    }
+    if object_type == "tag":
+        responses[tag_path] = (200, {"tag": "v1", "object": {"sha": target_sha}})
+    if object_type == "blob":
+        responses[blob_path] = (200, {})
+
+    findings = validate_sha_pins.check_workflow_file(workflow, responses.__getitem__, root=tmp_path)
+    resolved, shape = findings
+    assert (resolved["file"], resolved["line"], resolved["ref"]) == (
+        "build.yml", 2, "example/build/path"
+    )
+    assert resolved["severity"] == "violation"
+    assert message in resolved["error"]
+    if object_type == "tag":
+        assert resolved["target_commit"] == target_sha
+    assert shape["line"] == 3
+    assert "supply-chain risk" in shape["error"]
 
 
 def test_pipeline_contract_resolves_synthetic_artifact(tmp_path, capsys):
@@ -182,12 +239,14 @@ def test_registry_reachability_counts_missing_contexts(tmp_path, capsys, monkeyp
     assert output["lanes"][1]["unarmed_reason"] == "Deployment pending"
 
 
-def test_sha_pin_resolve_uses_the_shared_secret_provider(monkeypatch):
-    from types import SimpleNamespace
+def test_sha_pin_resolve_uses_the_shared_secret_provider(tmp_path, capsys, monkeypatch):
+    from io import BytesIO
 
-    import requests
     from krepis import secrets
 
+    sha = "1" * 40
+    workflow = tmp_path / "build.yml"
+    workflow.write_text(f"- uses: example/build@{sha}\n", encoding="utf-8")
     monkeypatch.delenv("GH_TOKEN", raising=False)
     lookups = []
     recorded = []
@@ -196,12 +255,21 @@ def test_sha_pin_resolve_uses_the_shared_secret_provider(monkeypatch):
         lookups.append((name, required))
         return "synthetic-token"
 
-    def get(_url, *, headers: dict[str, str], timeout):
-        recorded.append(headers)
-        return SimpleNamespace(status_code=200)
+    class Response(BytesIO):
+        status = 200
+
+    def urlopen(request, *, timeout):
+        recorded.append((request.full_url, request.get_header("Authorization")))
+        return Response(b"{}")
 
     monkeypatch.setattr(secrets, "get_secret", get_secret)
-    monkeypatch.setattr(requests, "get", get)
-    assert validate_sha_pins.resolve_pin("example", "build", "1" * 40).status == validate_sha_pins.COMMIT
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    assert validate_sha_pins.main(["--dir", str(tmp_path), "--mode", "resolve"]) == 0
     assert lookups == [("GITHUB_TOKEN", False)]
-    assert recorded == [{"Authorization": "Bearer synthetic-token"}]
+    assert recorded == [
+        (f"https://api.github.com/repos/example/build/commits/{sha}", "Bearer synthetic-token")
+    ]
+    out, err = capsys.readouterr()
+    assert "All SHA pins validated" in out
+    assert not err
+    assert "synthetic-token" not in out
