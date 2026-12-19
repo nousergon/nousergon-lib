@@ -88,6 +88,7 @@ ships the freshness-monitor Lambda that wires the two together.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -97,6 +98,8 @@ from datetime import date, datetime, timedelta, timezone
 from datetime import time as dt_time
 from typing import Any, Final, Literal, Protocol, TypeAlias, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from nousergon_lib.github_repos import gh_json
 
 # Imported from krepis directly: ``nousergon_lib.trading_calendar`` is a
 # sys.modules rebind shim to this same module object (so runtime is
@@ -182,6 +185,57 @@ def _sf_anchor_utc(local_time: dt_time, on_date: date) -> datetime:
     return datetime.combine(
         on_date, local_time, tzinfo=_SF_ANCHOR_ZONE,
     ).astimezone(timezone.utc)
+
+WorkflowFreshnessState = Literal["fresh", "stale", "failing", "unobserved"]
+
+
+def check_workflow_freshness(
+    workflow: str,
+    max_age: timedelta,
+    *,
+    now: datetime,
+    excluded_events: frozenset[str] = frozenset(),
+    fetch: Callable[[str], object] | None = None,
+) -> tuple[WorkflowFreshnessState, str]:
+    """Grade the newest eligible completed run of an owner/repo/workflow.
+
+    Uses the unfiltered GitHub Actions REST listing so queued runs and a lagging
+    server-side completion index cannot hide recent completions. Scan up to
+    ten completed runs from the first page, newest first.
+    """
+    parts = workflow.split("/")
+    if len(parts) != 3 or not all(parts):
+        return "unobserved", f"expected owner/repo/workflow, got {workflow!r}"
+    endpoint = f"repos/{parts[0]}/{parts[1]}/actions/workflows/{parts[2]}/runs?per_page=30"
+    try:
+        document = fetch(endpoint) if fetch else gh_json(["api", endpoint])
+    except (OSError, RuntimeError, json.JSONDecodeError):
+        return "unobserved", f"could not read runs for {workflow}"
+    runs = document.get("workflow_runs") if isinstance(document, dict) else None
+    if not isinstance(runs, list):
+        return "unobserved", f"no workflow run listing for {workflow}"
+    completed = [
+        run for run in runs if isinstance(run, dict) and run.get("status") == "completed"
+    ][:10]
+    run = next((run for run in completed if run.get("event") not in excluded_events), None)
+    if run is None:
+        return "unobserved", f"{workflow} has no eligible completed run"
+    updated_at = run.get("updated_at")
+    if not isinstance(updated_at, str):
+        return "unobserved", f"{workflow} latest eligible run has no updated_at"
+    try:
+        updated = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+    except ValueError:
+        return "unobserved", f"{workflow} has invalid updated_at={updated_at!r}"
+    age = _utc(now) - _utc(updated)
+    detail = f"{workflow} latest {run.get('event')}-triggered run ({age.total_seconds() / 3600:.1f}h old)"
+    conclusion = run.get("conclusion")
+    if conclusion != "success":
+        return "failing", f"{detail} concluded {conclusion!r}"
+    if age > max_age:
+        return "stale", f"{detail} exceeds max age of {max_age.total_seconds() / 3600:g}h"
+    return "fresh", f"{detail} succeeded"
+
 
 CheckState = Literal["fresh", "stale", "missing", "probe_failed", "grace_period"]
 
