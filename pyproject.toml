@@ -25,6 +25,7 @@ dependencies = [
     "pydantic>=2.0",
     "pyyaml>=6.0",
     "requests>=2.31",
+    "typing-extensions>=4.4",
     # The generic, edge-free primitives (logging, secrets, alerts, retry,
     # locks, cost telemetry, dates, AWS plumbing) were relocated to the MIT
     # ``krepis`` package in v0.66.0; ``nousergon_lib.<module>`` now
@@ -40,6 +41,10 @@ dependencies = [
 ]
 
 [project.scripts]
+validate-sha-pins = "nousergon_lib.registry_validation.validate_sha_pins:main"
+validate-port-registry = "nousergon_lib.registry_validation.validate_port_registry:main"
+validate-pipeline-contract = "nousergon_lib.registry_validation.validate_pipeline_contract:main"
+validate-observation-registry = "nousergon_lib.registry_validation.validate_observation_registry:main"
 llm-egress-proxy = "nousergon_lib.egress.proxy:main"
 universe-scope-lint = "nousergon_lib.contracts.universe_scope_lint:main"
 # Pre-merge cost gate (alpha-engine-config-I11228). Shipped as a console entry
