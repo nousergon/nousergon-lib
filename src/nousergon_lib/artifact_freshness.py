@@ -211,13 +211,17 @@ def check_workflow_freshness(
         document = fetch(endpoint) if fetch else gh_json(["api", endpoint])
     except (OSError, RuntimeError, json.JSONDecodeError):
         return "unobserved", f"could not read runs for {workflow}"
-    runs = document.get("workflow_runs") if isinstance(document, dict) else None
+    if not isinstance(document, dict):
+        return "unobserved", f"no workflow run listing for {workflow}"
+    runs = cast("Mapping[str, object]", document).get("workflow_runs")
     if not isinstance(runs, list):
         return "unobserved", f"no workflow run listing for {workflow}"
-    completed = [
-        run for run in runs if isinstance(run, dict) and run.get("status") == "completed"
-    ][:10]
-    run = next((run for run in completed if run.get("event") not in excluded_events), None)
+    run_mappings = (
+        cast("Mapping[str, object]", run) for run in cast("list[object]", runs)
+        if isinstance(run, dict)
+    )
+    completed = [run for run in run_mappings if run.get("status") == "completed"][:10]
+    run = next((run for run in completed if str(run.get("event")) not in excluded_events), None)
     if run is None:
         return "unobserved", f"{workflow} has no eligible completed run"
     updated_at = run.get("updated_at")
