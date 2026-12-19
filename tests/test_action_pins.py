@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import urllib.error
+import urllib.request
+from io import BytesIO
+from unittest.mock import Mock
+
 import pytest
 
 from nousergon_lib.action_pins import (
@@ -10,6 +15,7 @@ from nousergon_lib.action_pins import (
     ResolutionError,
     UsesKind,
     classify_object,
+    get_github_object,
     parse_uses,
     ref_shape,
 )
@@ -118,3 +124,55 @@ def test_a_commit_costs_one_request() -> None:
     get = _Table({f"repos/o/r/commits/{SHA_A}": (200, {})})
     classify_object(get, "o/r", SHA_A)
     assert get.calls == [f"repos/o/r/commits/{SHA_A}"]
+
+
+# Coverage for consumers migrating from a standalone SHA pin validator:
+# - Plain and reusable uses, line numbers, local actions and missing refs:
+#   this file's parse tests and test_check_action_pins.py's directory, line
+#   annotation, reusable-workflow and legacy-verdict tests.
+# - Comments, default offline mode, valid and mutable CLI input, annotated
+#   tag and unresolved-object findings: tests/test_registry_validation.py.
+# - Commit, tag target, 404 and unreadable repository: object tests above.
+# - Usage, clean/invalid exit and unreachable API: test_check_action_pins.py
+#   covers its guard contract. The shared console command's exit 3 and
+#   missing directory are covered in tests/test_registry_validation.py.
+# - Recovery, exhausted timeout and rate limits: transport tests below.
+
+
+def test_transient_github_failure_retries_before_reporting_a_pin_unmeasured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Response(BytesIO):
+        status = 200
+
+    urlopen = Mock(side_effect=[
+        urllib.error.HTTPError("https://example.test", 502, "unavailable", None, None),
+        Response(b"{}"),
+    ])
+    delay = Mock()
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr("time.sleep", delay)
+    assert get_github_object("repos/example/action/commits/" + "a" * 40, None) == (200, {})
+    assert urlopen.call_count == 2
+    delay.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (TimeoutError(), "TimeoutError"),
+        (urllib.error.HTTPError("https://example.test", 403, "rate limited", None, None), "HTTP 403"),
+        (urllib.error.HTTPError("https://example.test", 429, "rate limited", None, None), "HTTP 429"),
+    ],
+)
+def test_exhausted_github_reads_never_become_invalid_pin_findings(
+    monkeypatch: pytest.MonkeyPatch, error: OSError, message: str
+) -> None:
+    urlopen = Mock(side_effect=error)
+    delay = Mock()
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr("time.sleep", delay)
+    with pytest.raises(ResolutionError, match=message):
+        get_github_object("repos/example/action/commits/" + "a" * 40, None)
+    assert urlopen.call_count == 3
+    assert [call.args for call in delay.call_args_list] == [(1,), (2,)]

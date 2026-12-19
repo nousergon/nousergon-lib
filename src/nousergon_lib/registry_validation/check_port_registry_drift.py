@@ -37,8 +37,14 @@ class _PortRow(TypedDict):
 
 
 def _load_registry(path: Path) -> list[_PortRow]:
-    data = yaml.safe_load(path.read_text())
-    return cast("list[_PortRow]", data["services"])
+    data: object = yaml.safe_load(path.read_text())
+    rows = cast("dict[str, object]", data).get("services") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not rows:
+        _cannot_measure(f"{path} has no non-empty `services:` list this parser can read.")
+    for row in cast("list[object]", rows):
+        if not isinstance(row, dict) or "service" not in row or "port" not in row:
+            _cannot_measure(f"{path} contains a service row without a service or port.")
+    return cast("list[_PortRow]", rows)
 
 
 def _parse_box_health_arrays(text: str) -> tuple[list[str], list[str]]:
@@ -84,7 +90,11 @@ def _load_budget_services(path: Path) -> dict[str, str]:
         port = svc.get("port")
         if port is None or str(port) == "none":
             continue
-        out[str(svc["unit"])] = str(port)
+        unit = str(svc["unit"])
+        port_text = str(port)
+        if unit in out and out[unit] != port_text:
+            _fail(f"budget.yaml declares conflicting ports for {unit!r}: {out[unit]} and {port_text}.")
+        out[unit] = port_text
     if not out:
         _cannot_measure(
             f"{path} declared no port-bearing services — a comparison against "
@@ -138,8 +148,12 @@ def check(registry_path: Path, box_health_path: Path, budget_path: Path, owner: 
             f"means that comparison did not run"
         )
 
-    services = _load_registry(registry_path)
-    watchdog_services, watchdog_ports = _parse_box_health_arrays(box_health_path.read_text())
+    try:
+        services = _load_registry(registry_path)
+        watchdog_services, watchdog_ports = _parse_box_health_arrays(box_health_path.read_text())
+        budget_services = _load_budget_services(budget_path)
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        _cannot_measure(f"could not read comparison inputs: {exc}")
 
     # 1. Every active row for the watchdog owner must be watched.
     for entry in services:
@@ -174,7 +188,6 @@ def check(registry_path: Path, box_health_path: Path, budget_path: Path, owner: 
             )
 
     # 3. budget.yaml — the box's own service registry — must agree.
-    budget_services = _load_budget_services(budget_path)
     _check_budget_agreement(services, budget_services)
 
     print(

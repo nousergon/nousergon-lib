@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
@@ -100,17 +101,23 @@ def get_github_object(path: str, token: str | None) -> tuple[int, object]:
         req.add_header("Authorization", f"Bearer {token}")
 
     # Keep diagnostic messages independent of request headers and response bodies.
-    try:
-        with urllib.request.urlopen(req, timeout=30) as response:  # noqa: S310 -- fixed HTTPS host
-            return response.status, json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        if exc.code in (404, 422):
-            return exc.code, None
-        raise ResolutionError(f"GET /{path} -> HTTP {exc.code}") from exc
-    except OSError as exc:
-        raise ResolutionError(f"GET /{path} -> {type(exc).__name__}") from exc
-    except ValueError as exc:
-        raise ResolutionError(f"GET /{path} -> invalid JSON") from exc
+    for attempt, delay in enumerate((0, 1, 2)):
+        if delay:
+            time.sleep(delay)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:  # noqa: S310 -- fixed HTTPS host
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            if exc.code in (404, 422):
+                return exc.code, None
+            if attempt == 2 or (exc.code not in (403, 429) and exc.code < 500):
+                raise ResolutionError(f"GET /{path} -> HTTP {exc.code}") from exc
+        except OSError as exc:
+            if attempt == 2:
+                raise ResolutionError(f"GET /{path} -> {type(exc).__name__}") from exc
+        except ValueError as exc:
+            raise ResolutionError(f"GET /{path} -> invalid JSON") from exc
+    raise AssertionError("GitHub request exhausted retries without a result")
 
 
 # ── parsing ──────────────────────────────────────────────────────────────────
