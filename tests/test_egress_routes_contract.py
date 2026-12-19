@@ -12,6 +12,7 @@ version it is, and it carries nothing it must not carry.
 
 alpha-engine-config-I8337.
 """
+
 from __future__ import annotations
 
 import json
@@ -79,4 +80,16 @@ def test_the_contract_carries_no_credential_material():
         assert forbidden not in raw, f"published route contract leaks {forbidden!r}"
     for record in routes.table("box") + routes.table("laptop"):
         assert set(record) - {"conditional"} == {"upstream_host", "auth_mode", "path_prefix"}
-        assert record.get("conditional", True) is True
+
+
+def test_only_the_box_startup_routes_are_marked_conditional() -> None:
+    conditional = {
+        (table, row["upstream_host"])
+        for table in ("box", "laptop")
+        for row in routes.table(table)
+        if "conditional" in row
+    }
+    assert conditional == {("box", "api.anthropic.com"), ("box", "api.deepinfra.com")}
+    for row in routes.table("box"):
+        if ("box", row["upstream_host"]) in conditional:
+            assert row["conditional"] is True
