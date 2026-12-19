@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import NoReturn, cast
 
 import yaml
+from typing_extensions import TypeGuard
 
 ALLOWED_PHASES = frozenset({"substrate", "observe", "cutover", "promoted"})
 ALLOWED_STATES = frozenset({"always-on", "gated-on", "gated-off"})
@@ -47,7 +49,7 @@ REQUIRED_KEYS = frozenset(
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
-def _fail(msg: str) -> None:
+def _fail(msg: str) -> NoReturn:
     print(
         f"❌ OBSERVATION_REGISTRY.yaml validation failure:\n   {msg}",
         file=sys.stderr,
@@ -55,19 +57,11 @@ def _fail(msg: str) -> None:
     sys.exit(1)
 
 
-def _apply_defaults(entry: dict, defaults: dict) -> dict:
-    merged = dict(defaults)
-    merged.update(entry)
-    return merged
+def _is_mapping(value: object) -> TypeGuard[dict[str, object]]:
+    return isinstance(value, dict)
 
 
-def _validate_entry(entry: Any, index: int, known_artifact_ids: set[str] | None) -> str:
-    if not isinstance(entry, dict):
-        _fail(
-            f"observations[{index}] is not a mapping "
-            f"(got {type(entry).__name__})"
-        )
-
+def _validate_entry(entry: dict[str, object], index: int) -> str:
     missing = REQUIRED_KEYS - entry.keys()
     if missing:
         _fail(
@@ -127,21 +121,11 @@ def _validate_entry(entry: Any, index: int, known_artifact_ids: set[str] | None)
                 f"{flip_date!r} must be ISO date (YYYY-MM-DD) or one of "
                 f"{sorted(SENTINEL_FLIP_DATES)}"
             )
-    else:
-        # PyYAML auto-converts unquoted ISO dates to datetime.date.
-        try:
-            import datetime as _dt
-            if not isinstance(flip_date, _dt.date):
-                _fail(
-                    f"observations[{index}] (id={oid}) earliest_flip_date "
-                    f"must be a string or ISO date (got "
-                    f"{type(flip_date).__name__})"
-                )
-        except ImportError:  # pragma: no cover
-            _fail(
-                f"observations[{index}] (id={oid}) earliest_flip_date "
-                f"type={type(flip_date).__name__} unexpected"
-            )
+    elif not isinstance(flip_date, date):
+        _fail(
+            f"observations[{index}] (id={oid}) earliest_flip_date "
+            f"must be a string or ISO date (got {type(flip_date).__name__})"
+        )
 
     roadmap_ref = entry["roadmap_ref"]
     if not isinstance(roadmap_ref, str) or not roadmap_ref.strip():
@@ -159,7 +143,7 @@ def _validate_entry(entry: Any, index: int, known_artifact_ids: set[str] | None)
     # Empty evidence list is allowed for entries that are pure
     # memory-only references with no current code wiring (the
     # roadmap_ref is the sole pointer in that case).
-    for j, ev in enumerate(evidence):
+    for j, ev in enumerate(cast("list[object]", evidence)):
         if not isinstance(ev, str) or not ev.strip():
             _fail(
                 f"observations[{index}] (id={oid}) evidence[{j}] must be "
@@ -173,7 +157,7 @@ def _validate_entry(entry: Any, index: int, known_artifact_ids: set[str] | None)
                 f"observations[{index}] (id={oid}) composes_with must be "
                 f"a list when present (got {type(composes_with).__name__})"
             )
-        for j, ref in enumerate(composes_with):
+        for j, ref in enumerate(cast("list[object]", composes_with)):
             if not isinstance(ref, str) or not ref.strip():
                 _fail(
                     f"observations[{index}] (id={oid}) composes_with[{j}] "
@@ -198,18 +182,18 @@ def _load_artifact_ids(artifact_registry: Path | None) -> set[str] | None:
     if artifact_registry is None or not artifact_registry.exists():
         return None
     try:
-        data = yaml.safe_load(artifact_registry.read_text())
+        data: object = yaml.safe_load(artifact_registry.read_text())
     except yaml.YAMLError:
         return None
-    if not isinstance(data, dict):
+    if not _is_mapping(data):
         return None
     artifacts = data.get("artifacts", [])
     if not isinstance(artifacts, list):
         return None
     return {
-        a["artifact_id"]
-        for a in artifacts
-        if isinstance(a, dict) and isinstance(a.get("artifact_id"), str)
+        artifact_id
+        for row in cast("list[object]", artifacts)
+        if _is_mapping(row) and isinstance(artifact_id := row.get("artifact_id"), str)
     }
 
 
@@ -217,7 +201,7 @@ _STATES_REQUIRING_FRESHNESS_COVERAGE = frozenset({"always-on", "gated-on"})
 
 
 def _validate_freshness_cross_link(
-    observations: list[dict],
+    observations: list[dict[str, object]],
     artifact_ids: set[str] | None,
     freshness_prefix: str,
 ) -> None:
@@ -232,9 +216,7 @@ def _validate_freshness_cross_link(
         producer = entry.get("producer_artifact", "")
         if not isinstance(producer, str) or not producer.startswith(freshness_prefix):
             continue
-        composes = entry.get("composes_with") or []
-        if not isinstance(composes, list):
-            continue  # already failed earlier in _validate_entry
+        composes = cast("list[str]", entry.get("composes_with") or [])
         resolved_in_artifact_registry = [
             ref for ref in composes if ref in artifact_ids
         ]
@@ -251,14 +233,14 @@ def _validate_freshness_cross_link(
             )
 
 
-def _audit_failure_surface(observations: list[dict]) -> None:
+def _audit_failure_surface(observations: list[dict[str, object]]) -> None:
     """Report missing or non-actionable failure surfaces on always-on entries."""
     missing: list[str] = []
     debt: list[str] = []
     for entry in observations:
         if entry.get("state") != "always-on":
             continue
-        oid = entry.get("observation_id", "<unknown>")
+        oid = cast(str, entry["observation_id"])
         fs = entry.get("failure_surface")
         if not isinstance(fs, str) or not fs.strip():
             missing.append(oid)
@@ -278,7 +260,7 @@ def _audit_failure_surface(observations: list[dict]) -> None:
 
 
 def _validate_cross_registry_refs(
-    observations: list[dict],
+    observations: list[dict[str, object]],
     observation_ids: set[str],
     artifact_ids: set[str] | None,
 ) -> None:
@@ -292,7 +274,7 @@ def _validate_cross_registry_refs(
     known = observation_ids | artifact_ids
     for index, entry in enumerate(observations):
         oid = entry.get("observation_id", "<unknown>")
-        for ref in entry.get("composes_with", []) or []:
+        for ref in cast("list[str]", entry.get("composes_with") or []):
             if ref not in known:
                 _fail(
                     f"observations[{index}] (id={oid}) composes_with "
@@ -311,11 +293,11 @@ def validate(
         _fail(f"registry file not found at {path}")
 
     try:
-        data = yaml.safe_load(path.read_text())
+        data: object = yaml.safe_load(path.read_text())
     except yaml.YAMLError as e:
         _fail(f"YAML parse error: {e}")
 
-    if not isinstance(data, dict):
+    if not _is_mapping(data):
         _fail(
             f"top-level YAML must be a mapping (got {type(data).__name__})"
         )
@@ -330,18 +312,21 @@ def validate(
     if not isinstance(observations, list) or not observations:
         _fail("'observations' must be a non-empty list")
 
-    defaults = data.get("defaults", {}) or {}
-    if not isinstance(defaults, dict):
+    defaults = data.get("defaults") or cast("dict[str, object]", {})
+    if not _is_mapping(defaults):
         _fail("'defaults' must be a mapping when present")
 
     artifact_ids = _load_artifact_ids(artifact_registry)
 
-    merged: list[dict] = []
+    merged: list[dict[str, object]] = []
     seen_ids: set[str] = set()
     duplicates: set[str] = set()
-    for i, entry in enumerate(observations):
-        merged_entry = _apply_defaults(entry, defaults) if isinstance(entry, dict) else entry
-        oid = _validate_entry(merged_entry, i, artifact_ids)
+    rows = cast("list[object]", observations)
+    for i, entry in enumerate(rows):
+        if not _is_mapping(entry):
+            _fail(f"observations[{i}] is not a mapping (got {type(entry).__name__})")
+        merged_entry = {**defaults, **entry}
+        oid = _validate_entry(merged_entry, i)
         if oid in seen_ids:
             duplicates.add(oid)
         seen_ids.add(oid)
@@ -357,7 +342,7 @@ def validate(
     artifact_id_count = len(artifact_ids) if artifact_ids is not None else "skipped"
     print(
         f"✅ OBSERVATION_REGISTRY.yaml validated: "
-        f"{len(observations)} observations "
+        f"{len(rows)} observations "
         f"(cross-validation against ARTIFACT_REGISTRY.yaml: "
         f"{artifact_id_count})"
     )

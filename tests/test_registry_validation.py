@@ -98,3 +98,85 @@ def test_observation_requires_freshness_link_under_configured_prefix(tmp_path, c
     write_yaml(registry_path, registry)
     assert validate_observation_registry.main(args) == 0
     assert "1 observations" in capsys.readouterr().out
+
+
+def test_port_registry_drift_compares_watchdog_and_budget(tmp_path, capsys):
+    from nousergon_lib.registry_validation import check_port_registry_drift
+
+    registry = write_yaml(
+        tmp_path / "ports.yml",
+        {"services": [{"service": "demo.service", "port": 8123, "status": "active", "owner_repo": "demo"}]},
+    )
+    budget = write_yaml(tmp_path / "budget.yml", {"services": [{"unit": "demo.service", "port": 8123}]})
+    watchdog = tmp_path / "watchdog.sh"
+    watchdog.write_text("  SERVICES=(demo.service)\n  PORTS=(8123)\n", encoding="utf-8")
+    args = ["--registry", registry, "--budget", budget, "--watchdog", str(watchdog), "--owner", "demo"]
+    assert check_port_registry_drift.main(args) == 0
+    assert "no drift" in capsys.readouterr().out
+
+    watchdog.write_text("SERVICES=(demo.service)\nPORTS=(8124)\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as raised:
+        check_port_registry_drift.main(args)
+    assert raised.value.code == 1
+    assert "array does not include 8123" in capsys.readouterr().err
+
+
+def test_cadence_drift_uses_configured_symbols_and_artifact_ids(tmp_path, capsys):
+    import json
+
+    from nousergon_lib.registry_validation import check_exercise_cadence_registry_drift
+
+    artifacts_path = tmp_path / "artifacts.yml"
+    registry = write_yaml(artifacts_path, {"artifacts": [{"artifact_id": "report", "cadence": "daily_job"}]})
+    manifest = tmp_path / "cadence.json"
+    manifest.write_text(json.dumps({"exercise_cadence": [{"effective_from": "2000-01-01", "value": "daily"}]}))
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({
+        "declared_cadence": "daily",
+        "cadence_to_symbol": {"daily": "daily_job"},
+        "anchored_ids": ["report"],
+    }))
+    args = ["--registry", registry, "--cadence-manifest", str(manifest), "--policy", str(policy)]
+    assert check_exercise_cadence_registry_drift.main(args) == 0
+    assert "daily_job on 1 producer-anchored rows" in capsys.readouterr().out
+
+    write_yaml(artifacts_path, {"artifacts": [{"artifact_id": "report", "cadence": "intermittent"}]})
+    assert check_exercise_cadence_registry_drift.main(args) == 1
+    assert "report" in capsys.readouterr().err
+
+
+def test_registry_reachability_counts_missing_contexts(tmp_path, capsys, monkeypatch):
+    import json
+    from datetime import datetime, timezone
+
+    from nousergon_lib.registry_validation import check_registry_active_reachability as reachability
+
+    path = write_yaml(tmp_path / "models.yml", {"models": [{"id": "demo", "status": "active"}]})
+    config = tmp_path / "probe.json"
+    config.write_text(json.dumps({
+        "contexts": ["worker", "scheduler"],
+        "bucket": "example-bucket",
+        "prefix": "probes",
+        "staleness_minutes": 60,
+        "cadence_minutes": 30,
+        "unarmed_lanes": {"scheduler": "Deployment pending"},
+    }))
+    record = {
+        "ran_at": datetime.now(timezone.utc).isoformat(),
+        "entries": [{"model": "demo", "verdict": "servable"}],
+    }
+
+    def read_lane(context, probe_config):
+        assert probe_config.bucket == "example-bucket"
+        return record if context == "worker" else None
+
+    monkeypatch.setattr(reachability, "read_lane", read_lane)
+    assert reachability.main(["--registry", path, "--probe-config", str(config), "--json"]) == 1
+    output = json.loads(capsys.readouterr().out)
+    assert output["status"] == "attention"
+    assert output["population_completeness"] == {
+        "declared_pairs": 2,
+        "measured_pairs": 1,
+        "transparency_gap": 1,
+    }
+    assert output["lanes"][1]["unarmed_reason"] == "Deployment pending"
