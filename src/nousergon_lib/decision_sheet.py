@@ -8,11 +8,10 @@ recommended option is the SOTA option unless a delta is recorded, and a
 recorded delta is ``principles.md`` §2.4's four fields, marked ``(a)`` to
 ``(d)``, inline in the item's Delta field.
 
-ONE HOME. This module is the single definition of the grade. Before it, the
-grader lived in nous-ergon-ops ``scripts/decision_sheet_lint.py`` and
-alpha-engine-config carried a verbatim copy of ``grade_delta`` held equal by
-a hash pinned in both repos (alpha-engine-config-I12310). Both now import it
-from here (plan row CL-10).
+ONE HOME. This module is the single definition of the grade. Consumers
+import it (or run ``python -m nousergon_lib.decision_sheet``) instead of
+carrying a copy; a vendored copy held equal by a pinned hash is the failure
+this replaces.
 
 WHAT THIS CHECKS (the decidable half). An item is one ``**Recommendation:**``
 field (or a ``## Recommendation`` heading) together with the fields around it,
