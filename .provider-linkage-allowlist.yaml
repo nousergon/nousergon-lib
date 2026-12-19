@@ -184,3 +184,21 @@ entries:
     expires: 2027-02-28
     tracking: alpha-engine-config-I9263
 
+
+  - path: src/nousergon_lib/egress/routes.v1.json
+    pattern: deepinfra:base_url
+    reason: Generated public proxy route contract. The field identifies a provider endpoint.
+    expires: "2027-02-28"
+    tracking: alpha-engine-config-I11792
+
+  - path: tests/test_egress_routes_contract.py
+    pattern: anthropic:base_url
+    reason: Contract assertion for a provider endpoint. The test reads the packaged artifact.
+    expires: "2027-02-28"
+    tracking: alpha-engine-config-I11792
+
+  - path: tests/test_egress_routes_contract.py
+    pattern: deepinfra:base_url
+    reason: Contract assertion for a provider endpoint. The test reads the packaged artifact.
+    expires: "2027-02-28"
+    tracking: alpha-engine-config-I11792
