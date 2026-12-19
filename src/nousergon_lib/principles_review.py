@@ -1,18 +1,22 @@
-"""Compare deterministic review tools on two prepared, read-only source trees."""
+"""Compare deterministic review tools across Git commits or prepared source trees."""
 
 import argparse
+import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Optional
 
 import yaml
+
+_DEFAULTS = Path(__file__).with_name("principles")
 
 
 @dataclass(frozen=True)
@@ -57,15 +61,27 @@ def _semgrep(tree: Path, rules: Path) -> Iterator[Observation]:
         )
 
 
-def _vulture(tree: Path, changed: Iterable[str], confidence: int, scratch: Path) -> Iterator[Observation]:
+def _vulture(
+    tree: Path,
+    changed: Iterable[str],
+    confidence: int,
+    scratch: Path,
+    exclude: Sequence[str],
+    report: Optional[Sequence[str]],
+) -> Iterator[Observation]:
     python = [str(tree / path) for path in sorted(changed) if path.endswith(".py") and (tree / path).is_file()]
     if not python:
         return
-    for row in _run(["vulture", "--min-confidence", str(confidence), *python], scratch, (0, 3)).splitlines():
+    scope = ["--exclude", ",".join(exclude)] if exclude else []
+    argv = ["vulture", "--min-confidence", str(confidence), *scope, *python]
+    for row in _run(argv, scratch, (0, 3)).splitlines():
         match = re.fullmatch(r"(.+):(\d+): (.+) \(\d+% confidence\)", row)
         if match is None:
             raise RuntimeError(f"Unexpected vulture output: {row}")
         name, line, reason = match.groups()
+        kind = reason.removeprefix("unused ").split(" ", 1)[0]
+        if report is not None and ("unreachable_code" if kind == "unreachable" else kind) not in report:
+            continue
         path = (scratch / name).resolve().relative_to(tree).as_posix()
         yield Observation(Finding("delete_unused", path, int(line), reason), (path, reason))
 
@@ -117,6 +133,8 @@ def compare(
     references: Sequence[Path],
     jscpd: Mapping[str, object],
     vulture_confidence: int,
+    vulture_exclude: Sequence[str] = (),
+    vulture_report: Optional[Sequence[str]] = None,
 ) -> list[Finding]:
     """Run each tool independently on identical inputs apart from the candidate tree.
 
@@ -133,30 +151,128 @@ def compare(
         duplicates = _new(_jscpd(base, references, jscpd, scratch), _jscpd(head, references, jscpd, scratch))
         findings = [row for row in duplicates if row.file in changed_set]
         findings.extend(_new(_semgrep(base, rules), _semgrep(head, rules)))
-        findings.extend(_new(*(_vulture(tree, changed_set, vulture_confidence, scratch) for tree in (base, head))))
+        findings.extend(
+            _new(
+                *(
+                    _vulture(tree, changed_set, vulture_confidence, scratch, vulture_exclude, vulture_report)
+                    for tree in (base, head)
+                )
+            )
+        )
     return sorted(findings, key=lambda row: (row.file, row.line, row.condition, row.reason))
+
+
+def _git_command(repo: Path) -> list[str]:
+    git = shutil.which("git")
+    if git is None:
+        raise FileNotFoundError("git")
+    return [git, "--no-replace-objects", "-C", str(repo)]
+
+
+def snapshot(repo: Path, sha: str, root: Path) -> None:
+    """Export regular tracked blobs without running checkout filters or hooks."""
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        raise ValueError("Snapshot requires a full Git commit SHA")
+    command = _git_command(repo)
+    listing = subprocess.check_output([*command, "ls-tree", "--full-tree", "-rz", sha], timeout=120)
+    root.mkdir()
+    with subprocess.Popen([*command, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        stdin, stdout = process.stdin, process.stdout
+        if stdin is None or stdout is None:
+            raise RuntimeError("Could not open Git batch pipes")
+        try:
+            for entry in filter(None, listing.split(b"\0")):
+                header, raw = entry.split(b"\t", 1)
+                mode, _, oid = header.split()
+                if mode not in (b"100644", b"100755"):
+                    continue
+                rel = PurePosixPath(os.fsdecode(raw))
+                if rel.is_absolute() or any(part.casefold() in {"..", ".git"} for part in rel.parts):
+                    raise ValueError("Unsafe path in candidate tree")
+                stdin.write(oid + b"\n")
+                stdin.flush()
+                object_id, kind, size = stdout.readline().split()
+                if object_id != oid or kind != b"blob":
+                    raise RuntimeError("Unexpected Git object while exporting source")
+                file = root / rel
+                file.parent.mkdir(parents=True, exist_ok=True)
+                with file.open("xb") as output:
+                    remaining = int(size)
+                    while remaining:
+                        data = stdout.read(min(remaining, 1024 * 1024))
+                        if not data:
+                            raise RuntimeError("Truncated Git object")
+                        output.write(data)
+                        remaining -= len(data)
+                if stdout.read(1) != b"\n":
+                    raise RuntimeError("Unexpected Git batch separator")
+            stdin.close()
+            if process.wait(timeout=30):
+                raise RuntimeError("Git could not export the candidate tree")
+        except BaseException:
+            process.kill()
+            raise
+
+
+def _reference_paths(names: Sequence[str]) -> list[Path]:
+    references: list[Path] = []
+    for name in names:
+        spec = importlib.util.find_spec(name)
+        if spec is None or not spec.submodule_search_locations:
+            raise RuntimeError(f"Missing reference package {name}")
+        references.extend(Path(location) for location in spec.submodule_search_locations)
+    return references
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("base", type=Path)
-    parser.add_argument("head", type=Path)
-    parser.add_argument("--changed", type=Path, required=True, help="NUL-delimited changed paths")
-    parser.add_argument("--rules", type=Path, required=True)
-    parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--reference", type=Path, action="append", required=True)
+    parser.add_argument("base_tree", nargs="?", type=Path)
+    parser.add_argument("head_tree", nargs="?", type=Path)
+    parser.add_argument("--changed", type=Path, help="NUL-delimited changed paths for prepared trees")
+    parser.add_argument("--repo", type=Path, help="Git repository with both commits and their merge base")
+    parser.add_argument("--base", help="Full Git base commit SHA")
+    parser.add_argument("--head", help="Full Git head commit SHA")
+    parser.add_argument("--rules", type=Path, default=_DEFAULTS / "rules.semgrep.yaml")
+    parser.add_argument("--config", type=Path, default=_DEFAULTS / "config.yaml")
+    parser.add_argument("--reference", type=Path, action="append", help="Override reference_packages from the config")
     args = parser.parse_args(argv)
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-    changed = filter(None, args.changed.read_text(encoding="utf-8").split("\0"))
-    findings = compare(
-        args.base,
-        args.head,
-        changed=changed,
-        rules=args.rules,
-        references=args.reference,
-        jscpd=config["jscpd"],
-        vulture_confidence=config["vulture"]["min_confidence"],
-    )
+    references = args.reference if args.reference is not None else _reference_paths(config["reference_packages"])
+
+    def scan(base: Path, head: Path, changed: Iterable[str]) -> list[Finding]:
+        return compare(
+            base,
+            head,
+            changed=changed,
+            rules=args.rules,
+            references=references,
+            jscpd=config["jscpd"],
+            vulture_confidence=config["vulture"]["min_confidence"],
+            vulture_exclude=config["vulture"].get("exclude", ()),
+            vulture_report=config["vulture"].get("report"),
+        )
+
+    if args.repo is None:
+        if args.base is not None or args.head is not None or not all((args.base_tree, args.head_tree, args.changed)):
+            parser.error("Provide base_tree, head_tree and --changed, or use --repo, --base and --head")
+        changed = os.fsdecode(args.changed.read_bytes()).split("\0")
+        findings = scan(args.base_tree, args.head_tree, filter(None, changed))
+    else:
+        if not args.base or not args.head or any((args.base_tree, args.head_tree, args.changed)):
+            parser.error("Git mode requires --repo, --base and --head, without prepared-tree arguments")
+        if not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) for sha in (args.base, args.head)):
+            parser.error("--base and --head require full Git commit SHAs")
+        repo = args.repo.resolve(strict=True)
+        git = _git_command(repo)
+        base_sha = subprocess.check_output([*git, "merge-base", args.base, args.head], timeout=120).decode().strip()
+        paths = subprocess.check_output(
+            [*git, "diff", "--name-only", "-z", "--no-renames", base_sha, args.head, "--"], timeout=120
+        )
+        with TemporaryDirectory(prefix="principles-scan-") as temporary:
+            base_tree, head_tree = (Path(temporary) / name for name in ("base", "head"))
+            snapshot(repo, base_sha, base_tree)
+            snapshot(repo, args.head, head_tree)
+            findings = scan(base_tree, head_tree, filter(None, os.fsdecode(paths).split("\0")))
     print(json.dumps([asdict(row) for row in findings]))
     return int(bool(findings))
 
