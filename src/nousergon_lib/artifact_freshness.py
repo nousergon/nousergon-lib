@@ -99,8 +99,6 @@ from datetime import time as dt_time
 from typing import Any, Final, Literal, Protocol, TypeAlias, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from nousergon_lib.github_repos import gh_json
-
 # Imported from krepis directly: ``nousergon_lib.trading_calendar`` is a
 # sys.modules rebind shim to this same module object (so runtime is
 # unchanged), and pyright cannot see through the rebind.
@@ -110,6 +108,8 @@ from krepis.trading_calendar import (
     previous_trading_day,
     subtract_trading_days,
 )
+
+from nousergon_lib.github_repos import gh_json
 
 # ── Cadence symbols ──────────────────────────────────────────────────────────
 # Plan §4 PR 2 commits the registry to a closed set of cadence symbols
