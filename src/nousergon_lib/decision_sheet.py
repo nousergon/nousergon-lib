@@ -49,11 +49,14 @@ input could not be read.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import sys
+from collections.abc import Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 #: The fields a decision-sheet item is made of. Only these start a field; any
 #: other bold label (``**Options:**``, ``**Closes when:**``) ends the previous
@@ -225,10 +228,204 @@ def grade_delta(delta: str) -> str | None:
         return f"the delta markers are out of order ({' '.join(f'({k})' for k in order)}); write (a), (b), (c), (d)"
     bounds = [m.end() for m in seq]
     starts = [m.start() for m in seq[1:]] + [len(delta)]
-    for k, begin, end in zip("abcd", bounds, starts, strict=True):
-        if len(re.findall(r"\w+", delta[begin:end])) < _MIN_FIELD_WORDS:
+    for i, k in enumerate("abcd"):
+        if len(re.findall(r"\w+", delta[bounds[i] : starts[i]])) < _MIN_FIELD_WORDS:
             return f"delta field ({k}) has no content"
     return None
+
+
+class _AskBlockMetadata(TypedDict, total=False):
+    body: str | None
+    labels: Sequence[str] | None
+    author: str | None
+    created_at: str | None
+    state: str | None
+
+
+class AskBlockItem(_AskBlockMetadata):
+    """Decision item with its full body and routing metadata."""
+
+    id: str
+
+
+class AskBlockGrade(TypedDict):
+    """Structured grade for a single decision item body."""
+
+    id: str
+    state: str | None
+    labels: list[str]
+    author: str | None
+    created_at: str | None
+    body_chars: int
+    body_sha256: str
+    automated: bool
+    grandfathered: bool
+    fields: dict[str, str | None]
+    missing: list[str]
+    plain_label_only: list[str]
+    delta_finding: str | None
+    compliant: bool
+
+
+class _FieldForm(TypedDict):
+    form: str | None
+    plain_only: bool
+    content: bool
+
+
+_FENCE_RE = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.M | re.S)
+
+
+def _label_re(label: str) -> str:
+    # "Closes when" also matches "Closes-when" / "Closes  when".
+    return r"[\s-]+".join(re.escape(w) for w in label.split())
+
+
+def _field_forms(body: str, ask_fields: Sequence[str]) -> dict[str, _FieldForm]:
+    """For each field: the accepted form found (bold / heading / combined heading),
+    whether only a non-canonical plain ``Label:`` line exists, and whether content follows."""
+    text = _FENCE_RE.sub("", body or "")
+    lines = text.splitlines()
+    out: dict[str, _FieldForm] = {}
+    for field in ask_fields:
+        lab = _label_re(field)
+        # "**Ask:**", "**Ask**:", "**Ask (operator action):**", "**Recommendation: (a).** ..."
+        bold = re.compile(rf"\*\*\s*{lab}\s*(?:\([^)\n]*\))?\s*(?::\s*\*\*|\*\*\s*:|:)(.*)$", re.I)
+        plain = re.compile(rf"^\s*(?:[-*]\s+)?`?{lab}`?\s*:(.*)$", re.I)
+        heading = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$")
+        found: _FieldForm = {"form": None, "plain_only": False, "content": False}
+        for i, line in enumerate(lines):
+            m = bold.search(line)
+            form = None
+            rest = ""
+            if m:
+                form, rest = "bold", m.group(1)
+            else:
+                h = heading.match(line)
+                if h:
+                    htext = re.sub(r"\s*\([^)]*\)?\s*$", "", h.group(1))  # "## Ask (operator, ...)"
+                    parts = [p.strip() for p in re.split(r"\s*(?:/|,|&|\+|\band\b)\s*", htext)]
+                    names = [re.sub(r"[:*_`]", "", p).strip() for p in parts]
+                    hits = [n for n in names if re.fullmatch(lab, n, re.I)]
+                    if hits:
+                        form = "heading" if len(names) == 1 else "heading_combined"
+            if form is None:
+                if plain.match(line) and found["form"] is None:
+                    found["plain_only"] = True
+                continue
+            content = bool(re.search(r"[A-Za-z0-9]", rest))
+            if not content:
+                for nxt in lines[i + 1 : i + 6]:
+                    if not nxt.strip():
+                        continue
+                    starts_field = heading.match(nxt) or any(
+                        re.search(rf"^\W*\*\*\s*{_label_re(f)}\b", nxt, re.I) for f in ask_fields
+                    )
+                    content = not starts_field and bool(re.search(r"[A-Za-z0-9]", nxt))
+                    break
+            if found["form"] is None or (content and not found["content"]):
+                found = {"form": form, "plain_only": False, "content": content}
+            if found["content"]:
+                break
+        out[field] = found
+    return out
+
+
+_DELTA_BOLD = re.compile(r"\*\*\s*Delta\s*(?:\([^)\n]*\))?\s*(?::\s*\*\*|\*\*\s*:|:)(.*)$", re.I)
+_DELTA_LINE_START = re.compile(r"^\s*(?:[-*]\s+)?\*\*\s*Delta\b", re.I)
+_DELTA_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+\**Delta\**\s*(?:\([^)\n]*\))?\s*:?\s*#*\s*$", re.I)
+_SOFT_WRAP = re.compile(r"[ \t]*\n[ \t]*(?=\S)")
+#: A line that ends a field: a bold label opening a line (not indented or
+#: bulleted, which is a sub-label inside the field), a heading, or a rule.
+_FIELD_END = re.compile(r"^(?:\*\*[A-Za-z][^*\n]*?(?::\s*\*\*|\*\*\s*:)|\s{0,3}#{1,6}\s|\s*(?:---+|___+)\s*$)")
+
+
+def delta_text(body: str, *, ask_fields: Sequence[str]) -> str | None:
+    """The full text of the item's Delta field (all its lines), or None when the
+    field is absent or only appears under a combined heading (``## SOTA / Delta``),
+    where the Delta's own text cannot be told apart. Pure."""
+    lines = _FENCE_RE.sub("", body or "").splitlines()
+    # A field that opens its line wins over a mention mid-line (prose quoting
+    # "`**Delta:**`"); a mid-line field ("**SOTA:** x. **Delta:** none.") is
+    # the fallback.
+    starts = [i for i, ln in enumerate(lines) if _DELTA_LINE_START.match(ln) or _DELTA_HEADING.match(ln)]
+    starts = starts or [i for i, ln in enumerate(lines) if _DELTA_BOLD.search(ln)]
+    for i in starts[:1]:
+        line = lines[i]
+        m = _DELTA_BOLD.search(line)
+        parts = [m.group(1)] if m and not _DELTA_HEADING.match(line) else []
+        for nxt in lines[i + 1 :]:
+            if _FIELD_END.match(nxt):
+                break
+            parts.append(nxt)
+        text = "\n".join(parts)
+        # The next item-shape field ends the Delta even mid-line, as in a
+        # one-paragraph body ("... **Delta:** none. **Closes when:** ...").
+        other_fields = "|".join(_label_re(field) for field in ask_fields if field != "Delta")
+        nxt_field = (
+            re.search(
+                r"\*\*\s*(?:" + other_fields + r")\b[^*\n]*?(?::\s*\*\*|\*\*\s*:)",
+                text,
+                re.I,
+            )
+            if other_fields
+            else None
+        )
+        if nxt_field:
+            text = text[: nxt_field.start()]
+        # A single newline inside a paragraph is a soft wrap in Markdown, not a
+        # sentence or line boundary the grade should see.
+        return _SOFT_WRAP.sub(" ", text).strip()
+    return None
+
+
+def grade_ask_block(
+    item: AskBlockItem,
+    *,
+    ask_fields: Sequence[str],
+    decision_labels: Set[str],
+    automated_authors: Set[str],
+    automated_markers: Sequence[str],
+    grandfather_before: str,
+    delta_grade_from: str,
+) -> AskBlockGrade:
+    """Grade the full item body and return the field forms and findings.
+
+    The caller supplies its field names, label vocabulary, automation signals,
+    and ISO date cutoffs. Bold labels and headings count when they have content.
+    Automated items may omit Recommendation and Delta. The Delta content grade
+    applies on and after its cutoff, and grandfathered items pass regardless.
+    """
+    labels = sorted(set(item.get("labels") or ()) & decision_labels)
+    body = item.get("body") or ""
+    forms = _field_forms(body, ask_fields)
+    automated = item.get("author") in automated_authors or any(m in body for m in automated_markers)
+    created = (item.get("created_at") or "")[:10]
+    grandfathered = bool(created) and created < grandfather_before
+    required = [f for f in ask_fields if not (automated and f in ("Recommendation", "Delta"))]
+    missing = [f for f in required if not (forms[f]["form"] and forms[f]["content"])]
+    plain_only = [f for f in missing if forms[f]["plain_only"]]
+    delta_finding = None
+    if "Delta" not in missing and bool(created) and created >= delta_grade_from:
+        delta = delta_text(body, ask_fields=ask_fields)
+        if delta is not None:
+            delta_finding = grade_delta(delta)
+    return {
+        "id": item["id"],
+        "state": item.get("state"),
+        "labels": labels,
+        "author": item.get("author"),
+        "created_at": item.get("created_at"),
+        "body_chars": len(body),
+        "body_sha256": hashlib.sha256(body.encode()).hexdigest(),
+        "automated": automated,
+        "grandfathered": grandfathered,
+        "fields": {f: forms[f]["form"] for f in ask_fields},
+        "missing": missing,
+        "plain_label_only": plain_only,
+        "delta_finding": delta_finding,
+        "compliant": grandfathered or not (missing or delta_finding),
+    }
 
 
 def _grade_item(where: str, item: Item) -> list[str]:
