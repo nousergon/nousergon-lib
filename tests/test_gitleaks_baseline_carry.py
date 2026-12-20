@@ -1,4 +1,4 @@
-"""Pins the squash-surviving baseline match in gitleaks-scan.yml (alpha-engine-config-I12293).
+"""Pins the squash-surviving baseline match in the Gitleaks action.
 
 gitleaks matches a baseline record on its commit (Commit, Date, Author,
 Message and line). A record accepted at a branch commit therefore stopped
@@ -7,8 +7,8 @@ builds an effective baseline: the committed records, plus every current finding
 whose commit-independent identity (rule, file, start and end column, entropy)
 equals a committed record's.
 
-The helper is executed straight out of the workflow file, so these tests cover
-exactly the text the workflow runs. They do not run gitleaks itself; the
+The helper is executed straight out of the composite, so these tests cover
+exactly the text the action runs. They do not run gitleaks itself; the
 end-to-end squash repro is recorded in the PR body.
 """
 
@@ -25,11 +25,12 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "gitleaks-scan.yml"
+ACTION = REPO_ROOT / ".github" / "actions" / "gitleaks" / "action.yml"
 
 
 def _detect_run() -> str:
-    doc = yaml.safe_load(WORKFLOW.read_text())
-    steps = doc["jobs"]["scan"]["steps"]
+    doc = yaml.safe_load(ACTION.read_text())
+    steps = doc["runs"]["steps"]
     return next(s for s in steps if s.get("id") == "detect")["run"]
 
 
@@ -120,7 +121,23 @@ def test_malformed_baseline_fails_closed(tmp_path, bad):
 
 
 def test_detect_step_shape():
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    steps = workflow["jobs"]["scan"]["steps"]
+    assert steps[0]["with"]["fetch-depth"] == 0
+    assert steps[-2]["with"]["ref"] == "${{ steps.source.outputs.sha }}"
+    assert steps[-1]["uses"].endswith("/.github/actions/gitleaks")
+    assert steps[-1]["with"]["force_sarif_upload"] == "${{ inputs.force_sarif_upload }}"
+    action = yaml.safe_load(ACTION.read_text())
+    assert action["inputs"]["force_sarif_upload"]["default"] == "false"
+    artifact = next(s for s in action["runs"]["steps"] if "upload-artifact" in s.get("uses", ""))
+    assert artifact["if"] == "always()"
+    assert artifact["with"]["name"] == "gitleaks-sarif"
+    code_scanning = next(s for s in action["runs"]["steps"] if s.get("id") == "sarif_upload")
+    assert code_scanning["if"] == (
+        "always() && (inputs.force_sarif_upload == 'true' || github.event.repository.private == false)"
+    )
     run = _detect_run()
+    assert "git rev-parse --is-shallow-repository" in run
     pass1, _, rest = run.partition("<<'PY'")
     # Pass 1 is redacted and never fails on findings; its report stays on the runner.
     assert re.search(r"gitleaks detect --source \. --redact --exit-code 0", pass1)
