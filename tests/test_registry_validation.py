@@ -2,6 +2,7 @@
 
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
 import yaml
@@ -45,6 +46,7 @@ def test_sha_pin_cli_distinguishes_unmeasured_resolution(tmp_path, capsys, monke
             request.full_url, 503, "synthetic-token", None, None
         )
 
+    monkeypatch.setattr("time.sleep", lambda _delay: None)
     monkeypatch.setattr(urllib.request, "urlopen", unavailable)
     assert validate_sha_pins.main(["--dir", str(tmp_path), "--mode", "resolve"]) == 3
     err = capsys.readouterr().err
@@ -273,3 +275,27 @@ def test_sha_pin_resolve_uses_the_shared_secret_provider(tmp_path, capsys, monke
     assert "All SHA pins validated" in out
     assert not err
     assert "synthetic-token" not in out
+
+
+def test_sha_pin_cli_exits_with_usage_error_for_missing_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert validate_sha_pins.main(["--dir", str(tmp_path / "absent")]) == 2
+    assert "directory not found" in capsys.readouterr().err
+
+
+def test_sha_pin_shape_skips_local_steps_and_reports_bad_external_references(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    workflow = tmp_path / "build.yml"
+    workflow.write_text(
+        "- uses: ./local-action\n- uses: example/build\n- uses: invalid@v1\n",
+        encoding="utf-8",
+    )
+    assert validate_sha_pins.main(["--dir", str(tmp_path), "--root", str(tmp_path / "different-root")]) == 1
+    message = capsys.readouterr().err
+    assert "local-action" not in message
+    assert f"{workflow.resolve()}:2" in message
+    assert "carries no" in message
+    assert "not a parseable" in message

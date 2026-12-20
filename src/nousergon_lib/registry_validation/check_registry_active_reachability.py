@@ -264,7 +264,7 @@ def _lane_state(record: _LaneRecord | None, now: datetime, staleness: timedelta)
     try:
         timestamp = ran_at[:-1] + "+00:00" if ran_at.endswith("Z") else ran_at
         ts = datetime.fromisoformat(timestamp)
-    except (TypeError, ValueError):
+    except ValueError:
         return "stale", f"record carries an unreadable ran_at ({ran_at!r})"
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
