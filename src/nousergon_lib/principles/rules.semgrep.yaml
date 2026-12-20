@@ -1,0 +1,20 @@
+rules:
+  - id: fleet-dependency-pin-home
+    languages: [generic]
+    severity: ERROR
+    message: Put fleet Python dependency revisions in the owning requirements or pin file.
+    pattern-regex: '(?i)(?:nousergon[-_]lib|krepis|praxis[-_]sweep)\s*(?:==\s*v?\d+(?:\.\d+)+|@\s*git\+[^\s''"]+@(?:[0-9a-f]{7,40}|v?[0-9]+(?:\.[0-9]+)+)(?=[\s''"#;]|$))'
+    paths:
+      include: ['*.sh', '*.py', '*.yaml', '*.yml', 'Containerfile*', 'Dockerfile*']
+      exclude:
+        - '**/tests/**'
+        - '**/test_*.py'
+        - '**/fixtures/**'
+  - id: workflow-cron-location
+    languages: [generic]
+    severity: ERROR
+    message: Put GitHub Actions cron declarations in a workflow under .github/workflows.
+    pattern-regex: '(?m)^[ \t]*-[ \t]+cron:[ \t]*["'']?[0-9*/,-]+(?:[ \t]+[0-9*/,-]+){4}(?=[ \t"''#]|$)'
+    paths:
+      include: ['*.yaml', '*.yml']
+      exclude: ['.github/workflows/**', '**/tests/**', '**/fixtures/**']

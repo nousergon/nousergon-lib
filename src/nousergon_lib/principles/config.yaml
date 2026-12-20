@@ -1,0 +1,11 @@
+# Reserved rollout record. The existing GitHub Actions checks publish Principles verdicts.
+enabled_at: null
+reference_packages: [nousergon_lib, krepis]
+jscpd:
+  minLines: 12
+  minTokens: 100
+  mode: weak
+vulture:
+  min_confidence: 80
+  exclude: ['*/tests/*', '*/test/*', '*/test_*.py', '*/*_test.py', '*/conftest.py']
+  report: [import, function, class, method, property, unreachable_code]
