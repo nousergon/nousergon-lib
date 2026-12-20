@@ -559,6 +559,30 @@ All six Nous Ergon module repos depend on this lib:
 | Backtester | [`alpha-engine-backtester`](https://github.com/nousergon/crucible-backtester) | `logging`, `preflight`, `arcticdb`, `dates`, `agent_schemas` (replay-harness Pydantic validation), `ec2_spot` + `ssm_log_capture` + `ssm_dispatcher` (spot launcher) |
 | Dashboard | [`alpha-engine-dashboard`](https://github.com/nousergon/crucible-dashboard) | `logging`, `arcticdb`, `dates`, hosts the SSM-target `.venv` that `ssm_dispatcher` invokes via `python -m` |
 
+### Shared Principles scan
+
+Run the same scan locally and through the [Principles action](.github/actions/principles/action.yml).
+
+```bash
+python -m nousergon_lib.principles_review --repo . --base origin/main --head HEAD
+```
+
+Commit either opt-in rule in your repository's `.principles.yaml`. The scan reads the file at the head revision.
+
+```yaml
+net_growth:
+  max_added_lines: 100
+  exclude: ['vendor/**', 'generated/**']
+new_tests:
+  suite: [tests]
+  marker_expr: "not nightly"
+```
+
+- `net_growth` compares added and deleted Python, shell, TypeScript, JavaScript and SQL lines from the merge base. Excludes use Git glob pathspec syntax. A commit trailer such as `Principles-Net-Growth: live-break restore the broken build` waives the limit and appears in the scan log.
+- `new_tests` collects the selected pytest suite at both revisions and requires each added test to own at least one source line or branch during its test body. The scan reports a skip when the key is absent.
+
+Install the pinned [scanner requirements](.github/actions/principles/requirements.txt) and jscpd for local runs. For suites with extra dependencies, set `PRINCIPLES_TEST_PYTHON` to the absolute path of a Python interpreter with the suite dependencies, pytest, pytest-cov and coverage installed. Use the action's test execution in a job with read-only permissions, no secrets and no persisted checkout credentials.
+
 ## Development
 
 ```bash

@@ -209,3 +209,173 @@ def test_git_mode_fails_on_new_duplicate_in_commit_even_with_clean_working_copy(
 def test_git_mode_passes_clean_diff_even_with_duplicate_in_working_copy(git_scan, capsys):
     assert git_scan("changed = True\n", "duplicated = True\n") == 0
     assert json.loads(capsys.readouterr().out) == []
+
+
+@pytest.fixture
+def rules_repo(tmp_path, monkeypatch):
+    repo = tmp_path.resolve()
+    git = shutil.which("git")
+    assert git
+
+    def command(*args):
+        return subprocess.check_output(
+            [
+                git,
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                *args,
+            ],
+            text=True,
+        ).strip()
+
+    def commit(message):
+        command("add", "-A")
+        command("commit", "-m", message)
+
+    def scan(base="main"):
+        return principles_review.main(["--repo", str(repo), "--base", base, "--head", "HEAD", "--reference", str(repo)])
+
+    command("init", "-b", "main")
+    monkeypatch.setattr(principles_review, "compare", lambda *_args, **_kwargs: [])
+    return repo, command, commit, scan
+
+
+def test_net_growth_prevents_unexplained_code_expansion(rules_repo, capsys):
+    repo, git, commit, scan = rules_repo
+    (repo / "old.sh").write_text("obsolete\nsecond\n")
+    commit("base")
+    git("switch", "-c", "candidate")
+    (repo / "old.sh").unlink()
+    (repo / "source.py").write_text("one\ntwo\nthree\n")
+    (repo / "vendor").mkdir()
+    (repo / "vendor" / "generated.ts").write_text("extra\n" * 10)
+    (repo / "notes.md").write_text("extra\n" * 10)
+    (repo / "binary.js").write_bytes(b"\0\xff")
+    commit("unconfigured")
+    assert scan() == 0
+    assert "net_growth:" not in capsys.readouterr().err
+
+    config = repo / ".principles.yaml"
+    config.write_text("net_growth: {max_added_lines: 1, exclude: ['vendor/**']}\n")
+    commit("opt in")
+    assert scan() == 0
+    assert "net_growth: +1 code lines (limit +1)" in capsys.readouterr().err
+
+    git("switch", "main")
+    (repo / "upstream.sql").write_text("extra\n" * 10)
+    commit("advance base independently")
+    git("switch", "candidate")
+    (repo / "more\tcode.sql").write_text("extra\n")
+    commit("exceed the limit\n\nPrinciples-Net-Growth: live-break")
+    assert scan() == 1
+    assert json.loads(capsys.readouterr().out) == [
+        {
+            "condition": "net_growth",
+            "rule": "net_growth",
+            "file": ".principles.yaml",
+            "line": 0,
+            "reason": "Net code growth +2 exceeds limit +1",
+        }
+    ]
+
+    (repo / "notes.md").write_text("describe the break\n")
+    commit("record an exception\n\nPrinciples-Net-Growth: live-break replace the broken runtime")
+    (repo / "notes.md").write_text("document the replacement\n")
+    commit("follow-up")
+    assert scan() == 0
+    result = capsys.readouterr()
+    assert json.loads(result.out) == []
+    assert "live-break replace the broken runtime" in result.err
+
+
+def test_new_test_rule_prevents_tests_that_add_no_unique_line_or_branch(rules_repo, monkeypatch, capsys):
+    repo, git, commit, scan = rules_repo
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    (repo / "code_under_test.py").write_text(
+        "def choose(values):\n"
+        "    for value in values:\n"
+        "        if value:\n"
+        "            break\n"
+        "    return 1\n\n"
+        "def extra():\n"
+        "    return 2\n\n"
+        "def shared():\n"
+        "    return 3\n"
+    )
+    (repo / "pytest.ini").write_text("[pytest]\nmarkers = nightly: long run\n")
+    suite = repo / "test_cases.py"
+    original = "import pytest\nfrom code_under_test import choose, extra, shared\n\ndef test_old():\n    assert choose([True]) == 1\n"
+    suite.write_text(original)
+    commit("base")
+    git("switch", "-c", "candidate")
+    assert scan() == 0
+    assert "new_tests: skipped" in capsys.readouterr().err
+
+    config = repo / ".principles.yaml"
+    config.write_text("new_tests: {suite: [test_cases.py], marker_expr: 'not nightly'}\n")
+    commit("opt in")
+    assert scan() == 0
+    assert "no new node IDs" in capsys.readouterr().err
+
+    good = (
+        "\ndef test_branch():\n    assert choose([]) == 1\n"
+        "\ndef test_line():\n    assert extra() == 2\n"
+        "\n@pytest.mark.nightly\ndef test_excluded():\n    assert False\n"
+    )
+    suite.write_text(
+        original
+        + good
+        + "\ndef test_duplicate_old():\n    assert choose([True]) == 1\n"
+        + "\ndef test_duplicate_new_a():\n    assert shared() == 3\n"
+        + "\ndef test_duplicate_new_b():\n    assert shared() == 3\n"
+    )
+    commit("add new cases")
+    assert scan() == 1
+    result = capsys.readouterr()
+    assert "new_tests: 2/5 add coverage" in result.err
+    assert json.loads(result.out) == [
+        {
+            "condition": "new_tests",
+            "rule": "new_tests",
+            "file": "test_cases.py",
+            "line": 0,
+            "reason": f"New test adds no unique line or branch coverage: test_cases.py::{name}",
+        }
+        for name in ("test_duplicate_new_a", "test_duplicate_new_b", "test_duplicate_old")
+    ]
+
+    suite.write_text(original + good)
+    commit("keep unique cases")
+    assert scan() == 0
+    assert "new_tests: 2/2 add coverage" in capsys.readouterr().err
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+    with pytest.raises(RuntimeError, match="requires an unprivileged test job"):
+        scan()
+    monkeypatch.delenv("GITHUB_ACTIONS")
+    config.write_text("new_tests: {suite: [../outside]}\n")
+    commit("invalid suite path")
+    with pytest.raises(ValueError, match="checkout-relative paths"):
+        scan()
+
+    config.write_text("new_tests: {suite: [new_cases.py]}\n")
+    (repo / "new_cases.py").write_text(
+        "from code_under_test import extra\n\ndef test_new_file():\n    assert extra() == 2\n"
+    )
+    commit("add a suite absent on base")
+    assert scan() == 0
+    assert "new_tests: 1/1 add coverage" in capsys.readouterr().err
+
+    (repo / "new_cases.py").write_text("def test_failing():\n    assert False\n")
+    commit("broken suite")
+    with pytest.raises(RuntimeError, match="Principles test command exited 1"):
+        scan()

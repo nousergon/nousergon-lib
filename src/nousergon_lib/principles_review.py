@@ -7,14 +7,17 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from typing import Optional
+from typing import Optional, cast
 
 import yaml
+
+from nousergon_lib.principles_checks import RepositoryRules, check_repository_rules
 
 _DEFAULTS = Path(__file__).with_name("principles")
 
@@ -25,6 +28,11 @@ class Finding:
     file: str
     line: int
     reason: str
+
+
+@dataclass(frozen=True)
+class RuleFinding(Finding):
+    rule: str
 
 
 @dataclass(frozen=True)
@@ -230,8 +238,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("head_tree", nargs="?", type=Path)
     parser.add_argument("--changed", type=Path, help="NUL-delimited changed paths for prepared trees")
     parser.add_argument("--repo", type=Path, help="Git repository with both commits and their merge base")
-    parser.add_argument("--base", help="Full Git base commit SHA")
-    parser.add_argument("--head", help="Full Git head commit SHA")
+    parser.add_argument("--base", help="Git base commit or ref")
+    parser.add_argument("--head", help="Git head commit or ref")
     parser.add_argument("--rules", type=Path, default=_DEFAULTS / "rules.semgrep.yaml")
     parser.add_argument("--config", type=Path, default=_DEFAULTS / "config.yaml")
     parser.add_argument("--reference", type=Path, action="append", help="Override reference_packages from the config")
@@ -257,22 +265,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             parser.error("Provide base_tree, head_tree and --changed, or use --repo, --base and --head")
         changed = os.fsdecode(args.changed.read_bytes()).split("\0")
         findings = scan(args.base_tree, args.head_tree, filter(None, changed))
+        print("new_tests: skipped (requires Git mode)", file=sys.stderr)
     else:
         if not args.base or not args.head or any((args.base_tree, args.head_tree, args.changed)):
             parser.error("Git mode requires --repo, --base and --head, without prepared-tree arguments")
-        if not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) for sha in (args.base, args.head)):
-            parser.error("--base and --head require full Git commit SHAs")
         repo = args.repo.resolve(strict=True)
         git = _git_command(repo)
-        base_sha = subprocess.check_output([*git, "merge-base", args.base, args.head], timeout=120).decode().strip()
+
+        def git_output(options: Sequence[str]) -> str:
+            return os.fsdecode(subprocess.check_output([*git, *options], timeout=120))
+
+        base_ref, head_sha = (
+            git_output(["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"]).strip()
+            for ref in (args.base, args.head)
+        )
+        base_sha = git_output(["merge-base", base_ref, head_sha]).strip()
         paths = subprocess.check_output(
-            [*git, "diff", "--name-only", "-z", "--no-renames", base_sha, args.head, "--"], timeout=120
+            [*git, "diff", "--name-only", "-z", "--no-renames", base_sha, head_sha, "--"], timeout=120
         )
         with TemporaryDirectory(prefix="principles-scan-") as temporary:
-            base_tree, head_tree = (Path(temporary) / name for name in ("base", "head"))
+            base_tree, head_tree = (Path(temporary).resolve() / name for name in ("base", "head"))
             snapshot(repo, base_sha, base_tree)
-            snapshot(repo, args.head, head_tree)
+            snapshot(repo, head_sha, head_tree)
             findings = scan(base_tree, head_tree, filter(None, os.fsdecode(paths).split("\0")))
+            settings = head_tree / ".principles.yaml"
+            rules: RepositoryRules = (
+                cast(RepositoryRules, yaml.safe_load(settings.read_text(encoding="utf-8")) or {})
+                if settings.is_file()
+                else {}
+            )
+            for rule, file, reason in check_repository_rules(
+                rules, git_output, base_sha, head_sha, base_tree, head_tree
+            ):
+                findings.append(RuleFinding(rule, file, 0, reason, rule))
     print(json.dumps([asdict(row) for row in findings]))
     return int(bool(findings))
 

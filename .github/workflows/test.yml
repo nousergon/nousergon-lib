@@ -91,6 +91,73 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/publish_coverage_badge.sh
 
+  principles:
+    name: Principles scan smoke and timing
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          enable-cache: 'false'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          package-manager-cache: 'false'
+      - name: Install the candidate scanner and action dependencies
+        working-directory: ${{ runner.temp }}
+        run: bash "$GITHUB_WORKSPACE/.github/actions/principles/install.sh" "$RUNNER_TEMP/principles-tools" "$GITHUB_WORKSPACE"
+      - name: Measure the Principles scan on a small PR
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/principles-tools"
+          export PATH="$tools/venv/bin:$tools/node_modules/.bin:$PATH"
+          export SEMGREP_LOG_FILE="$tools/semgrep.log" SEMGREP_SETTINGS_FILE="$tools/semgrep-settings.yml"
+          repo="$(mktemp -d)"
+          trap 'rm -rf -- "$repo"' EXIT
+          git -C "$repo" init --quiet
+          git -C "$repo" config user.name 'Principles smoke test'
+          git -C "$repo" config user.email principles@example.invalid
+          cat > "$repo/choice.py" <<'PY'
+          def choose(use_default):
+              if use_default:
+                  return "default"
+              return "custom"
+          PY
+          cat > "$repo/test_code.py" <<'PY'
+          from choice import choose
+
+          def test_default():
+              assert choose(True) == "default"
+          PY
+          git -C "$repo" add .
+          git -C "$repo" commit --quiet -m base
+          base="$(git -C "$repo" rev-parse HEAD)"
+          cat >> "$repo/test_code.py" <<'PY'
+
+          def test_custom():
+              assert choose(False) == "custom"
+          PY
+          git -C "$repo" add .
+          git -C "$repo" commit --quiet -m 'Add a test'
+          printf '\nBaseline scan\n'
+          time -p python -I -m nousergon_lib.principles_review --repo "$repo" --base "$base" --head HEAD
+          cat > "$repo/.principles.yaml" <<'YAML'
+          net_growth: {max_added_lines: 5, exclude: []}
+          new_tests: {suite: [test_code.py], marker_expr: "not nightly"}
+          YAML
+          git -C "$repo" add .
+          git -C "$repo" commit --quiet -m 'Enable the opt-in rules'
+          printf '\nScan with both rules\n'
+          time -p python -I -m nousergon_lib.principles_review --repo "$repo" --base "$base" --head HEAD 2>&1 | tee "$repo/results"
+          rg -F 'net_growth: +3 code lines (limit +5)' "$repo/results"
+          rg -F 'new_tests: 1/1 add coverage' "$repo/results"
+
   # STRICT basedpyright, pinned to the declared floor (alpha-engine-config-I12607;
   # was basic-mode pyright, config#2534). One pinned run rather than a full
   # matrix: the floor is where PEP604-class regressions actually surface (see
