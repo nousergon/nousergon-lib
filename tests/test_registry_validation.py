@@ -282,3 +282,20 @@ def test_sha_pin_cli_exits_with_usage_error_for_missing_directory(
 ) -> None:
     assert validate_sha_pins.main(["--dir", str(tmp_path / "absent")]) == 2
     assert "directory not found" in capsys.readouterr().err
+
+
+def test_sha_pin_shape_skips_local_steps_and_reports_bad_external_references(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    workflow = tmp_path / "build.yml"
+    workflow.write_text(
+        "- uses: ./local-action\n- uses: example/build\n- uses: invalid@v1\n",
+        encoding="utf-8",
+    )
+    assert validate_sha_pins.main(["--dir", str(tmp_path), "--root", str(tmp_path / "different-root")]) == 1
+    message = capsys.readouterr().err
+    assert "local-action" not in message
+    assert f"{workflow.resolve()}:2" in message
+    assert "carries no" in message
+    assert "not a parseable" in message

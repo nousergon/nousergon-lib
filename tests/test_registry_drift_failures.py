@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -224,3 +225,256 @@ def test_chaos_records_count_and_native_routes_do_not_create_transparency_gaps(
     args = ["--registry", str(registry), "--probe-config", str(probe_config)]
     assert reachability.main(args) == 0
     assert "native@worker" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("declaration", "message"),
+    [
+        pytest.param("weekly", "effective cadence: 'weekly', registry cadence: 'daily'", id="weekly-only-knob"),
+        pytest.param("unknown", "not a value this registry knows", id="unknown-knob"),
+        pytest.param(None, "cadence manifest not found", id="missing-manifest"),
+        pytest.param("{", "could not read the declared exercise cadence", id="unreadable-manifest"),
+    ],
+)
+def test_drift_or_unmeasurable_cadence_exits_nonzero(
+    tmp_path: Path,
+    declaration: str | None,
+    message: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registry = tmp_path / "artifacts.yml"
+    registry.write_text("artifacts: [{artifact_id: report, cadence: daily_job}]\n", encoding="utf-8")
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "declared_cadence": "daily",
+                "cadence_to_symbol": {"daily": "daily_job", "weekly": "weekly_job"},
+                "anchored_ids": ["report"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = tmp_path / "manifest.json"
+    if declaration is not None:
+        text = declaration if declaration == "{" else json.dumps({"exercise_cadence": declaration})
+        manifest.write_text(text, encoding="utf-8")
+    assert (
+        cadence.main(["--registry", str(registry), "--policy", str(policy), "--cadence-manifest", str(manifest)]) == 1
+    )
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("source", "contents", "exit_code", "message"),
+    [
+        pytest.param(
+            2,
+            "services: [{unit: demo.service, port: 8124}]",
+            1,
+            "is port 8124 in budget.yaml and port 8123",
+            id="budget-port-disagrees",
+        ),
+        pytest.param(
+            0,
+            "services: [{service: demo.service, status: active, port: 8123}, {service: extra.service, status: active, port: 8124}]",
+            1,
+            "budget.yaml declares no such service",
+            id="active-service-absent-from-budget",
+        ),
+        pytest.param(0, "services: []", 2, "no non-empty", id="empty-registry"),
+        pytest.param(0, "services: [{service: demo.service}]", 2, "without a service or port", id="row-without-port"),
+        pytest.param(
+            2,
+            "services: [null, {unit: batch.service, port: none}]",
+            2,
+            "declared no port-bearing services",
+            id="budget-without-ports",
+        ),
+        pytest.param(1, "SERVICES=()\nPORTS=(8123)\n", 1, "array does not watch it", id="watchdog-omits-service"),
+        pytest.param(
+            1,
+            "SERVICES=(demo.service)\nPORTS=(8123 8124)\n",
+            1,
+            "array watches port 8124",
+            id="watchdog-port-unregistered",
+        ),
+    ],
+)
+def test_port_comparison_rejects_drift_and_vacuous_inputs(
+    port_inputs: tuple[Path, Path, Path],
+    source: int,
+    contents: str,
+    exit_code: int,
+    message: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    port_inputs[source].write_text(contents, encoding="utf-8")
+    with pytest.raises(SystemExit) as error:
+        ports.check(*port_inputs, owner="demo")
+    assert error.value.code == exit_code
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("verdict", "chaos", "status", "summary", "finding"),
+    [
+        pytest.param("unfunded", False, "error", "MEASURED NOT TO SERVE", "unfunded", id="false-active-claim"),
+        pytest.param("servable", True, "error", "SERVED", "always-fail seam", id="chaos-serves"),
+        pytest.param(
+            "cooled_down", False, "attention", "TRANSIENTLY unavailable", "transient this cycle", id="cooldown"
+        ),
+        pytest.param(None, False, "attention", "worker reported nothing usable", "no_lane", id="missing-lane"),
+    ],
+)
+def test_reachability_preserves_distinct_failure_classes(
+    probe_config: Path,
+    verdict: str | None,
+    chaos: bool,
+    status: str,
+    summary: str,
+    finding: str,
+) -> None:
+    now = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    models = {
+        "models": [
+            {"id": "demo", "status": "active", "chaos_probe": chaos},
+            {"id": "healthy", "status": "active"},
+        ]
+    }
+    record: reachability._LaneRecord | None = None
+    if verdict is not None:
+        record = {
+            "ran_at": now.isoformat(),
+            "entries": [
+                {"model": "demo", "verdict": verdict},
+                {"model": "healthy", "verdict": "servable"},
+            ],
+        }
+    result = reachability.evaluate(models, {"worker": record}, reachability.ProbeConfig.load(probe_config), now)
+    reported_status, details = reachability.summarize(result)
+    assert reported_status == status
+    assert summary in details
+    assert any(finding in row["detail"] for row in reachability.findings(result))
+
+
+@pytest.mark.parametrize(
+    ("stamp", "state"),
+    [
+        pytest.param(None, "stale", id="missing-timestamp"),
+        pytest.param("yesterday", "stale", id="malformed-timestamp"),
+        pytest.param("2024-12-31T00:00:00Z", "stale", id="expired-record"),
+        pytest.param("2025-01-01T00:00:00", "live", id="legacy-naive-utc"),
+    ],
+)
+def test_lane_freshness_uses_the_probe_timestamp(
+    probe_config: Path,
+    stamp: str | None,
+    state: str,
+) -> None:
+    record: reachability._LaneRecord = {}
+    if stamp is not None:
+        record["ran_at"] = stamp
+    now = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    result = reachability.evaluate(
+        {"models": [{"id": "drill", "status": "active", "chaos_probe": True}]},
+        {"worker": record},
+        reachability.ProbeConfig.load(probe_config),
+        now,
+    )
+    assert result["lanes"][0]["state"] == state
+    assert result["cells"][0]["outcome"] == ("unmeasured" if state == "live" else "stale")
+
+
+@pytest.mark.parametrize(
+    ("replacement", "message"),
+    [
+        pytest.param({"contexts": []}, "non-empty list", id="no-contexts"),
+        pytest.param({"contexts": ["worker", 7]}, "non-empty names", id="bad-context"),
+        pytest.param({"contexts": ["worker", "worker"]}, "unique", id="duplicate-context"),
+        pytest.param({"prefix": ""}, "bucket and prefix", id="missing-prefix"),
+        pytest.param({"cadence_minutes": 0}, "must be positive", id="zero-cadence"),
+    ],
+)
+def test_invalid_probe_configuration_is_an_unmeasured_run(
+    tmp_path: Path,
+    probe_config: Path,
+    replacement: dict[str, object],
+    message: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = json.loads(probe_config.read_text(encoding="utf-8"))
+    config.update(replacement)
+    probe_config.write_text(json.dumps(config), encoding="utf-8")
+    assert reachability.main(["--registry", str(tmp_path / "unused.yml"), "--probe-config", str(probe_config)]) == 2
+    assert message in capsys.readouterr().err
+
+
+def test_native_transport_and_other_contexts_do_not_enter_the_denominator() -> None:
+    registry = {
+        "models": [
+            {"id": "local", "status": "active", "execution_transport": "native"},
+            {"id": "remote", "status": "active", "reachable_from": ["worker"]},
+        ]
+    }
+    assert reachability.declared_pairs(registry, ("worker", "scheduler")) == {"worker": ["remote"], "scheduler": []}
+
+
+def test_read_lane_requests_the_configured_key_and_decodes_the_response(
+    probe_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Mock()
+    client.get_object.return_value = {"Body": BytesIO(b'{"entries": []}')}
+    open_client = Mock(return_value=client)
+    monkeypatch.setattr("boto3.client", open_client)
+    config = reachability.ProbeConfig.load(probe_config)
+    assert reachability.read_lane("worker", config) == {"entries": []}
+    open_client.assert_called_once_with("s3", region_name=config.region)
+    client.get_object.assert_called_once_with(Bucket=config.bucket, Key="probes/hosts/worker/latest.json")
+
+
+def test_cli_emits_the_result_when_requested(
+    tmp_path: Path,
+    probe_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = tmp_path / "models.yml"
+    registry.write_text("models: []", encoding="utf-8")
+    monkeypatch.setattr(reachability, "read_lane", Mock(return_value=None))
+    emit = Mock()
+    monkeypatch.setattr(reachability, "emit", emit)
+    assert (
+        reachability.main(
+            [
+                "--registry",
+                str(registry),
+                "--probe-config",
+                str(probe_config),
+                "--emit-check-result",
+            ]
+        )
+        == 1
+    )
+    emit.assert_called_once()
+    assert emit.call_args.args[1] == "attention"
+
+
+@pytest.mark.parametrize("failure", [None, OSError("transport unavailable"), ValueError("bad envelope")])
+def test_check_envelope_reports_transport_failures_without_swallowing_schema_errors(
+    probe_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: Exception | None,
+) -> None:
+    config = reachability.ProbeConfig.load(probe_config)
+    publisher = Mock(side_effect=failure)
+    monkeypatch.setattr(reachability.fleet_check_result, "emit_result", publisher)
+    result = reachability.evaluate({}, {}, config)
+    if isinstance(failure, ValueError):
+        with pytest.raises(ValueError, match="bad envelope"):
+            reachability.emit(result, "attention", "empty", config)
+    else:
+        reachability.emit(result, "attention", "empty", config)
+        publisher.assert_called_once()
+        assert ("REGISTRY_ACTIVE_REACHABILITY_ENVELOPE_FAILED" in caplog.text) == (failure is not None)

@@ -155,3 +155,76 @@ def test_decommissioned_entry_requires_reason(tmp_registry):
     with pytest.raises(SystemExit) as exc:
         v.validate(path)
     assert exc.value.code == 1
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        pytest.param("- port: 8501", "- port: true", "port must be an int", id="boolean-port"),
+        pytest.param("- port: 8501", "- port: '8501'", "port must be an int", id="string-port"),
+        pytest.param("    service: test.service", "    service: ''", "service must be", id="empty-service"),
+        pytest.param("    owner_repo: test-repo", "    owner_repo: ''", "owner_repo must be", id="empty-owner"),
+        pytest.param(
+            "    health_check_path: /health",
+            "    health_check_path: false",
+            "health_check_path must be",
+            id="bad-health",
+        ),
+        pytest.param("    proxy_domain: null", "    proxy_domain: []", "proxy_domain must be", id="bad-proxy"),
+        pytest.param("  - port: 8501", "  - bad\n    port: 8501", "YAML parse error", id="invalid-yaml"),
+        pytest.param("  instance_id: i-test", "  instance_id: ''", "'box' must be a mapping", id="missing-instance"),
+    ],
+)
+def test_malformed_port_fields_exit_with_a_diagnostic(
+    tmp_registry,
+    old: str,
+    new: str,
+    message: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_registry(_wrap(_entry()).replace(old, new))
+    with pytest.raises(SystemExit) as error:
+        v.main(["--registry", str(path)])
+    assert error.value.code == 1
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        pytest.param("[]", "top-level YAML", id="non-mapping"),
+        pytest.param(
+            "schema_version: 1\nbox: {instance_id: i-test}\nservices: {}",
+            "must be a non-empty list",
+            id="non-list-services",
+        ),
+        pytest.param("schema_version: 1\nbox: []", "'box' must be a mapping", id="non-mapping-box"),
+        pytest.param(
+            "schema_version: 1\nbox: {instance_id: i-test}\nservices: [bad]",
+            "services[0] is not a mapping",
+            id="non-mapping-service",
+        ),
+        pytest.param(_wrap(_entry()) + "decommissioned: bad", "must be a list", id="non-list-decommissioned"),
+        pytest.param(
+            _wrap(_entry()) + "decommissioned: [bad]", "is not a mapping", id="non-mapping-decommissioned-row"
+        ),
+    ],
+)
+def test_invalid_port_registry_structure_exits_nonzero(
+    tmp_registry,
+    text: str,
+    message: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as error:
+        v.validate(tmp_registry(text))
+    assert error.value.code == 1
+    assert message in capsys.readouterr().err
+
+
+def test_decommissioned_port_does_not_collide_with_active_port(tmp_registry) -> None:
+    path = tmp_registry(
+        _wrap(_entry(), _entry(service="old.service", status="decommissioned"))
+        + "decommissioned: [{service: old.service, reason: replaced}]\n"
+    )
+    assert v.main(["--registry", str(path)]) == 0

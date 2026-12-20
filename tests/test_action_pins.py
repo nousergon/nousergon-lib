@@ -176,3 +176,30 @@ def test_exhausted_github_reads_never_become_invalid_pin_findings(
         get_github_object("repos/example/action/commits/" + "a" * 40, None)
     assert urlopen.call_count == 3
     assert [call.args for call in delay.call_args_list] == [(1,), (2,)]
+
+
+def test_invalid_github_json_is_unmeasured_without_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Response(BytesIO):
+        status = 200
+
+    urlopen = Mock(return_value=Response(b"{"))
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    with pytest.raises(ResolutionError, match="invalid JSON"):
+        get_github_object("repos/example/action/commits/" + "a" * 40, None)
+    urlopen.assert_called_once()
+
+
+def test_permanent_github_http_error_does_not_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    urlopen = Mock(side_effect=urllib.error.HTTPError("https://example.test", 401, "unauthorized", None, None))
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    with pytest.raises(ResolutionError, match="HTTP 401"):
+        get_github_object("repos/example/action/commits/" + "a" * 40, None)
+    urlopen.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [404, 422])
+def test_missing_github_objects_are_definitive_without_retry(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    urlopen = Mock(side_effect=urllib.error.HTTPError("https://example.test", status, "missing", None, None))
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    assert get_github_object("repos/example/action/commits/" + "a" * 40, None) == (status, None)
+    urlopen.assert_called_once()

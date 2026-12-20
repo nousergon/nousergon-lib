@@ -101,9 +101,10 @@ def get_github_object(path: str, token: str | None) -> tuple[int, object]:
         req.add_header("Authorization", f"Bearer {token}")
 
     # Keep diagnostic messages independent of request headers and response bodies.
-    for attempt, delay in enumerate((0, 1, 2)):
-        if delay:
-            time.sleep(delay)
+    attempt = 0
+    while True:
+        if attempt:
+            time.sleep(attempt)
         try:
             with urllib.request.urlopen(req, timeout=30) as response:  # noqa: S310 -- fixed HTTPS host
                 return response.status, json.loads(response.read())
@@ -117,7 +118,7 @@ def get_github_object(path: str, token: str | None) -> tuple[int, object]:
                 raise ResolutionError(f"GET /{path} -> {type(exc).__name__}") from exc
         except ValueError as exc:
             raise ResolutionError(f"GET /{path} -> invalid JSON") from exc
-    raise AssertionError("GitHub request exhausted retries without a result")
+        attempt += 1
 
 
 # ── parsing ──────────────────────────────────────────────────────────────────
