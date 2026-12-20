@@ -109,7 +109,12 @@ jobs:
           package-manager-cache: 'false'
       - name: Install the candidate scanner and action dependencies
         working-directory: ${{ runner.temp }}
-        run: bash "$GITHUB_WORKSPACE/.github/actions/principles/install.sh" "$RUNNER_TEMP/principles-tools" "$GITHUB_WORKSPACE"
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv build --wheel --out-dir "$RUNNER_TEMP/principles-dist" "$GITHUB_WORKSPACE"
+          bash "$GITHUB_WORKSPACE/.github/actions/principles/install.sh" \
+            "$RUNNER_TEMP/principles-tools" "$RUNNER_TEMP"/principles-dist/nousergon_lib-*.whl
       - name: Measure the Principles scan on a small PR
         working-directory: ${{ runner.temp }}
         shell: bash
@@ -155,8 +160,8 @@ jobs:
           git -C "$repo" commit --quiet -m 'Enable the opt-in rules'
           printf '\nScan with both rules\n'
           time -p python -I -m nousergon_lib.principles_review --repo "$repo" --base "$base" --head HEAD 2>&1 | tee "$repo/results"
-          rg -F 'net_growth: +3 code lines (limit +5)' "$repo/results"
-          rg -F 'new_tests: 1/1 add coverage' "$repo/results"
+          grep -Fqx 'net_growth: +3 code lines (limit +5)' "$repo/results"
+          grep -Fqx 'new_tests: 1/1 add coverage' "$repo/results"
 
   # STRICT basedpyright, pinned to the declared floor (alpha-engine-config-I12607;
   # was basic-mode pyright, config#2534). One pinned run rather than a full
