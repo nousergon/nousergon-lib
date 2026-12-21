@@ -207,6 +207,18 @@ caller: every repo runs the same grader from the library it already pins. Stdlib
 nousergon-cost-gate --base origin/main --head HEAD --repo-visibility public
 ```
 
+### `host_health` — what no systemd unit can report about itself (console entry: `nousergon-host-health`)
+
+One scheduled check of a systemd host, from outside its units: timers that are late or will never
+fire, long-running services that are down, failed units that do not call a run-outcome recorder,
+expiring certificates, and a count of unit files still on a retired path. An input it cannot read is
+an error, never healthy. The module docstring has the signals; `Config` has the config file's fields.
+Needs `[host-health]`.
+
+```bash
+nousergon-host-health --config host-health.yaml --dry-run
+```
+
 ### `workflow_health_semantics` — finding-surface declaration guard (console entry: `workflow-health-semantics`)
 
 A workflow can declare, in its own file, that a named step's non-zero exit is a
