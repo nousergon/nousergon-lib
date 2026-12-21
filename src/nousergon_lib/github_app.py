@@ -23,8 +23,10 @@ request burst rather than store the string long-term.
 
 from __future__ import annotations
 
+import argparse
+import http.client
 import json
-import logging
+import sys
 import threading
 import time
 import urllib.error
@@ -32,8 +34,9 @@ import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Annotated, ClassVar, Literal, NoReturn, TextIO
 
-logger = logging.getLogger(__name__)
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 GITHUB_API = "https://api.github.com"
 JWT_TTL_SECONDS = 9 * 60  # GitHub caps App JWTs at 10 minutes
@@ -59,7 +62,7 @@ _cache: dict[tuple[str, str, str], InstallationToken] = {}
 _cache_lock = threading.Lock()
 
 
-def _safe_urlopen(req: urllib.request.Request, **kwargs):
+def _safe_urlopen(req: urllib.request.Request, *, timeout: float) -> http.client.HTTPResponse:
     """urlopen wrapper that fails loudly on any non-https scheme (S310:
     bandit cannot statically prove the URL's scheme — mirrors
     ``preflight._safe_urlopen``; the only call site builds the URL from the
@@ -67,11 +70,43 @@ def _safe_urlopen(req: urllib.request.Request, **kwargs):
     makes the https guarantee enforced at runtime)."""
     if not req.full_url.startswith("https://"):
         raise GitHubAppTokenError(f"refusing non-https URL: {req.full_url!r}")
-    return urllib.request.urlopen(req, **kwargs)  # noqa: S310 -- scheme validated above
+    return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 -- scheme validated above
 
 
-class GitHubAppTokenError(RuntimeError):
-    """An installation token could not be minted (fail loud, no fallback here)."""
+class CredentialError(Exception):
+    """Any App credential failure, typed for one alarm in every mode (worker push, tracker, deploy).
+
+    ``outcome`` and ``reason`` are the sanitized form: fixed codes, safe to log and to page on, the
+    same pair the credential helper's event carries. ``str(exc)`` may carry a provider error body,
+    so a consumer publishes these two, never the message.
+    """
+
+    outcome: ClassVar[Literal["refused", "mint_failed"]]
+    status: int | None = None
+
+    @property
+    def reason(self) -> str:
+        return "mint"
+
+
+class GitHubAppTokenError(CredentialError, RuntimeError):
+    """An installation token could not be minted (fail loud, no fallback here).
+
+    ``reason`` is ``mint`` (the provider was unavailable or refused), ``malformed`` (it answered
+    with no usable token), ``secret_unavailable`` (the App key could not be read) or
+    ``unexpected_<ExceptionClass>`` (see :func:`_provider_token`).
+    """
+
+    outcome = "mint_failed"
+
+    def __init__(self, message: str, *, status: int | None = None, reason: str = "mint") -> None:
+        super().__init__(message)
+        self.status = status  # the mint's HTTP status, when GitHub answered
+        self._reason: str = reason
+
+    @property
+    def reason(self) -> str:
+        return self._reason
 
 
 def normalize_pem(pem: str) -> str:
@@ -172,28 +207,28 @@ def mint_installation_token(
     )
     try:
         with _safe_urlopen(req, timeout=30) as resp:
-            body = json.loads(resp.read().decode())
+            raw = resp.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")
-        raise GitHubAppTokenError(f"GitHub App token mint failed: HTTP {exc.code}: {detail}") from exc
+        raise GitHubAppTokenError(f"GitHub App token mint failed: HTTP {exc.code}: {detail}", status=exc.code) from exc
     except urllib.error.URLError as exc:
         raise GitHubAppTokenError(f"GitHub App token mint failed: {exc}") from exc
-    token = body.get("token")
-    if not token:
-        raise GitHubAppTokenError(f"token-mint response missing 'token': {body!r}")
-    expires_at = _parse_expiry(body.get("expires_at"))
-    return InstallationToken(token=str(token), expires_at=expires_at)
+    try:
+        parsed = _TokenResponse.model_validate_json(raw)
+    except ValidationError:  # bad JSON, not an object, or no usable token; the body is never echoed
+        raise GitHubAppTokenError("token-mint response missing 'token' or malformed", reason="malformed") from None
+    # A missing expiry degrades to +55 min (safe: an early expiry only causes a premature re-mint).
+    expires_at = parsed.expires_at or datetime.now(timezone.utc) + timedelta(minutes=55)
+    return InstallationToken(token=parsed.token, expires_at=expires_at)
 
 
-def _parse_expiry(raw: str | None) -> datetime:
-    """GitHub returns ISO-8601 Zulu; a missing/odd value degrades to +55 min
-    (safe: earlier-than-real expiry only causes a premature re-mint)."""
-    if raw:
-        try:
-            return datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
-            logger.warning("github_app: unparseable expires_at %r — assuming 55min", raw)
-    return datetime.now(timezone.utc) + timedelta(minutes=55)
+class _TokenResponse(BaseModel):
+    """GitHub's "Create an installation access token" response, the fields this module reads."""
+
+    model_config = ConfigDict(strict=True, extra="ignore")
+
+    token: Annotated[str, StringConstraints(pattern=r"^\S+$")]
+    expires_at: AwareDatetime | None = None  # ISO-8601 with a zone; anything else is malformed
 
 
 def _read_credential(name: str, ssm_prefix: str, region: str | None) -> str:
@@ -214,10 +249,11 @@ def _read_credential(name: str, ssm_prefix: str, region: str | None) -> str:
         value = resp["Parameter"]["Value"].strip()
     except (BotoCoreError, ClientError) as exc:
         raise GitHubAppTokenError(
-            f"App credential unreadable at SSM {ssm_prefix}{name} (and no ${env_name} env override): {exc}"
+            f"App credential unreadable at SSM {ssm_prefix}{name} (and no ${env_name} env override): {exc}",
+            reason="secret_unavailable",
         ) from exc
     if not value:
-        raise GitHubAppTokenError(f"App credential empty at SSM {ssm_prefix}{name}")
+        raise GitHubAppTokenError(f"App credential empty at SSM {ssm_prefix}{name}", reason="secret_unavailable")
     return value
 
 
@@ -275,3 +311,217 @@ def clear_cache() -> None:
     """Drop cached tokens (tests / credential rotation)."""
     with _cache_lock:
         _cache.clear()
+
+
+# ── Git credential helper ────────────────────────────────────────────────────
+#
+# One helper for every host that pushes or calls the API as the App
+# (`git-credential-github-app`). It implements Git's credential-helper protocol
+# (https://git-scm.com/docs/gitcredentials, "Custom helpers") and nothing else:
+# no token is cached on disk, so no secret outlives the process that asked.
+#
+# Every grant is DATA. A mode names its permissions and the repositories it may
+# be minted for; the operator's private config declares the modes, this module
+# holds none. The config names where the App credentials live (an SSM parameter
+# *name* prefix), never their values.
+
+_HELPER = "git-credential-github-app"
+_REPO_NAME = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+
+#: The repository permissions GitHub documents for a narrowed installation token
+#: (REST "Create an installation access token", ``permissions`` object). Tokens here
+#: are always narrowed to repositories, so organization and account permissions are
+#: refused, as is ``admin`` (only ``read``/``write`` are accepted).
+RepositoryPermission = Literal[
+    "actions",
+    "administration",
+    "attestations",
+    "checks",
+    "codespaces",
+    "contents",
+    "dependabot_secrets",
+    "deployments",
+    "discussions",
+    "environments",
+    "issues",
+    "merge_queues",
+    "metadata",
+    "packages",
+    "pages",
+    "pull_requests",
+    "repository_custom_properties",
+    "repository_hooks",
+    "repository_projects",
+    "secret_scanning_alerts",
+    "secrets",
+    "security_events",
+    "single_file",
+    "statuses",
+    "vulnerability_alerts",
+    "workflows",
+]
+
+
+class CredentialMode(BaseModel):
+    """One token shape: exact permissions, for an explicit repository allow-list."""
+
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+    permissions: dict[RepositoryPermission, Literal["read", "write"]] = Field(min_length=1)
+    repositories: list[Annotated[str, StringConstraints(pattern=_REPO_NAME)]] = Field(min_length=1)
+
+
+class CredentialConfig(BaseModel):
+    """The ``github_app`` section of an operator's config file."""
+
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+    owner: Annotated[str, StringConstraints(pattern=_REPO_NAME)]
+    ssm_prefix: Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_./-]*/$")]
+    region: str | None = None
+    modes: dict[Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*$")], CredentialMode] = Field(min_length=1)
+
+    @classmethod
+    def load(cls, path: str) -> CredentialConfig:
+        """Read the ``github_app`` mapping of a YAML config file.
+
+        Every failure is a :class:`CredentialRefused` with a stable reason code.
+        """
+        import yaml
+        from pydantic import ValidationError
+
+        from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
+
+        try:
+            with open(path, encoding="utf-8") as handle:
+                document = safe_load_unique(handle.read())
+        except OSError as exc:
+            raise CredentialRefused("config_unreadable") from exc
+        except DuplicateKeyError as exc:  # a repeated mode or grant would silently override the first
+            raise CredentialRefused("config_duplicate_key") from exc
+        except yaml.YAMLError as exc:
+            raise CredentialRefused("config_not_yaml") from exc
+        if not isinstance(document, dict) or "github_app" not in document:
+            raise CredentialRefused("config_no_github_app")
+        try:
+            return cls.model_validate(document["github_app"])
+        except ValidationError as exc:
+            raise CredentialRefused("config_invalid") from exc
+
+
+class CredentialRefused(CredentialError, ValueError):
+    """The request is outside the configured grants (fail closed, mint nothing).
+
+    The message is a stable reason code, safe to log and to alarm on.
+    """
+
+    outcome = "refused"
+
+    @property
+    def reason(self) -> str:
+        return str(self)
+
+
+def mode_token(config: CredentialConfig, mode: str, repo: str) -> str:
+    """An installation token narrowed to ``repo`` and exactly ``mode``'s permissions."""
+    grant = config.modes.get(mode)
+    if grant is None:
+        raise CredentialRefused("unknown_mode")
+    if repo not in grant.repositories:
+        raise CredentialRefused("repo_not_allowed")
+    return _provider_token(config, {str(name): str(level) for name, level in grant.permissions.items()}, repo)
+
+
+def _provider_token(config: CredentialConfig, permissions: dict[str, str], repo: str) -> str:
+    """The one caller of the credential provider (SSM key read, JWT signing, HTTP mint, response
+    parse): a token, or a :class:`GitHubAppTokenError` with a sanitized pair.
+
+    Total by construction: it catches every ``Exception``, so no provider failure reaches either
+    entry point (the helper or :func:`mode_token`) untyped. The reason is chosen by exception class
+    only (:func:`_failure_reason`), never by its text, and the new error carries no provider text
+    and no cause (``from None``). Signals that are only ``BaseException`` pass through.
+    """
+    try:
+        return installation_token(
+            ssm_prefix=config.ssm_prefix, region=config.region, permissions=permissions, repositories=[repo]
+        )
+    except Exception as exc:  # noqa: BLE001 -- the total boundary; classified by class below
+        status = exc.status if isinstance(exc, CredentialError) else None
+        raise GitHubAppTokenError("credential provider failed", status=status, reason=_failure_reason(exc)) from None
+
+
+def _failure_reason(exc: Exception) -> str:
+    """A provider failure's reason code, by exception class only.
+
+    Each provider call classifies its own failure classes where it catches them, into a
+    :class:`GitHubAppTokenError` reason: the SSM read's SDK errors (``BotoCoreError``,
+    ``ClientError``) as ``secret_unavailable``, the mint's ``HTTPError``/``URLError`` as ``mint``, the
+    response model's ``ValidationError`` as ``malformed``. Anything that escapes them: an ``OSError``
+    (a network error or timeout during the read) is ``mint``; any other class is
+    ``unexpected_<ExceptionClass>``.
+    """
+    if isinstance(exc, GitHubAppTokenError):
+        return exc.reason
+    if isinstance(exc, OSError):
+        return "mint"
+    return f"unexpected_{type(exc).__name__}"[:64]
+
+
+def _requested_repo(stdin: TextIO, owner: str) -> str:
+    """The repository name a Git ``get`` request names, or a refusal."""
+    fields = dict(line.split("=", 1) for line in stdin.read().splitlines() if "=" in line)
+    if fields.get("protocol") != "https" or fields.get("host") != "github.com":
+        raise CredentialRefused("not_github_https")
+    parts = fields.get("path", "").strip("/").removesuffix(".git").split("/")
+    if len(parts) != 2 or parts[0] != owner or not parts[1]:
+        raise CredentialRefused("path_not_owner_repo")  # also: credential.useHttpPath unset
+    return parts[1]
+
+
+def _log(**fields: object) -> None:
+    """The one structured event per request, on stderr. Git forwards it; the token never enters it.
+
+    ``outcome=refused|mint_failed reason=<code>`` is what a host's alarm keys on; an in-process
+    caller of :func:`mode_token` reads the same pair from :class:`CredentialError`.
+    """
+    sys.stderr.write(_HELPER + ": " + " ".join(f"{k}={v}" for k, v in fields.items()) + "\n")
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise CredentialRefused("bad_arguments")  # one event path; argparse's text is not logged
+
+
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = _Parser(prog=_HELPER)
+    parser.add_argument("--config", required=True, help="YAML file with a top-level github_app mapping")
+    parser.add_argument("--mode", required=True, help="a mode declared under github_app.modes")
+    parser.add_argument("operation", choices=("get", "store", "erase", "token"))
+    parser.add_argument("repo", nargs="?", help="repository name (token operation only)")
+    return parser.parse_args(argv)
+
+
+def git_credential_main(argv: Sequence[str] | None = None, stdin: TextIO | None = None) -> int:
+    """``git-credential-github-app --config PATH --mode MODE get|store|erase`` and ``... token REPO``.
+
+    Every request ends in exactly one ``_log`` event, whatever fails.
+    """
+    op = mode = repo = ""
+    try:
+        args = _parse_args(argv)
+        op, mode, repo = str(args.operation), str(args.mode), str(args.repo or "")
+        if op in ("store", "erase"):
+            return 0  # nothing is stored, so nothing to store or erase
+        config = CredentialConfig.load(str(args.config))
+        if op == "token" and not repo:
+            raise CredentialRefused("repo_missing")
+        if op == "get":
+            repo = _requested_repo(stdin or sys.stdin, config.owner)
+        token = mode_token(config, mode, repo)
+    except CredentialError as exc:  # the typed pair only: a provider error body is never echoed
+        status = {} if exc.status is None else {"status": exc.status}
+        _log(op=op or "-", mode=mode or "-", repo=repo or "-", outcome=exc.outcome, reason=exc.reason, **status)
+        return 1
+    sys.stdout.write(token + "\n" if op == "token" else "username=x-access-token\npassword=" + token + "\n")
+    _log(op=op, mode=mode, repo=repo, outcome="issued")
+    return 0

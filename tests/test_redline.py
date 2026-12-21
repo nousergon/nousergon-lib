@@ -20,6 +20,7 @@ from pydantic import ValidationError
 from nousergon_lib import redline as rl
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import cli, diff
+from nousergon_lib.yaml_strict import DuplicateKeyError
 
 POLICY_FILE = Path(__file__).parent / "fixtures" / "redline" / "policy.yaml"
 POLICY = rl.load_policy(POLICY_FILE)
@@ -305,13 +306,16 @@ def test_a_red_line_trailer_always_counts_and_a_bare_one_is_red_line_3() -> None
     assert lines(declared={2}) == [2]
 
 
-def test_policy_reads_ruleset_contexts_and_refuses_unknown_keys(tmp_path: Path) -> None:
+def test_policy_reads_ruleset_contexts_and_refuses_unknown_and_repeated_keys(tmp_path: Path) -> None:
     assert POLICY.required_contexts == ["required / merge check"]
     bad = tmp_path / "p.yaml"
     bad.write_text("schema_version: 1\nguard_paths: [x]\n")
     with pytest.raises(ValidationError):
         rl.load_policy(bad)
-
+    # A repeated key would let a later, empty list silently replace the guard code paths.
+    bad.write_text("schema_version: 1\nguard_code: [src/hold/]\nguard_code: []\n")
+    with pytest.raises(DuplicateKeyError):
+        rl.load_policy(bad)
 
 
 @pytest.mark.parametrize("text", [None, "{", "- not a mapping"])
@@ -322,6 +326,7 @@ def test_an_unreadable_or_invalid_policy_file_refuses_rather_than_classifying_wi
         policy.write_text(text)
     with pytest.raises((OSError, yaml.YAMLError, ValidationError)):
         rl.load_policy(policy)
+
 
 @pytest.mark.parametrize("ruleset", [
     None,  # the glob matches nothing

@@ -500,6 +500,35 @@ token minted through `nousergon_lib.github_app` narrowed to `issues: write`.
 headline, because the headline's indispensable content is that comment's permalink. Both tracker
 calls raise, so a failed post means the job's manifest is `failed` and no message is sent.
 
+### `github_app` — App installation tokens and the Git credential helper (console entry: `git-credential-github-app`)
+
+`installation_token()` mints a short-lived token narrowed by permissions and repositories. The helper
+puts it behind Git's credential-helper protocol. Every grant is a **mode** in the operator's own
+config: exact permissions (GitHub's documented repository permission names, `read`/`write` only) and an
+explicit repository allow-list. The library holds no grant. The config names the SSM parameter *name*
+prefix that holds the App credentials, never their values. Nothing is cached on disk. Each request writes one `key=value` line to stderr
+(`op`, `mode`, `repo`, `outcome=issued|refused|mint_failed`, a stable `reason` code, `status`), never the
+token. Every failure, a bad config file included, ends in that one event; a host alarms on
+`outcome=refused|mint_failed`. `mode_token()` raises the same pair as `CredentialError` (`outcome`,
+`reason`: `secret_unavailable` when the App key cannot be read, `mint` when the provider is unavailable,
+`malformed` when it returns no usable token, else `unexpected_<ExceptionClass>`); both entry points reach
+the provider through one boundary that catches every exception, so no failure leaves either untyped.
+
+```yaml
+github_app:                      # top-level key of the operator's YAML config
+  owner: <org>
+  ssm_prefix: <ssm-name-prefix>   # a parameter NAME prefix; reads <prefix>github_app_id, _installation_id, _private_key
+  modes:
+    <mode>: {permissions: {<repository-permission>: read|write}, repositories: [<repo>]}
+```
+
+`git config credential.https://github.com.helper "github-app --config <file> --mode <mode>"` and
+`credential.https://github.com.useHttpPath true`. `git-credential-github-app --config <file> --mode <mode>
+token <repo>` prints a token for API calls. In-process callers use `CredentialConfig.load()` and
+`mode_token(config, mode, repo)`. A repository or owner outside the mode exits 1 with nothing minted. The file is
+read with `nousergon_lib.yaml_strict.safe_load_unique` (`UniqueKeyLoader`: PyYAML's safe loader refusing a
+repeated key at any depth), the one duplicate-refusing loader for fleet config readers.
+
 ### `egress.routes` — published LLM egress-proxy route contract
 
 `nousergon_lib.egress.routes` publishes, as a versioned artifact with a JSON Schema beside it, **which upstream hosts a multi-tenant LLM egress-proxy deployment serves and how each is authenticated** — `box_upstream_hosts()`, `laptop_upstream_hosts()`, `upstream_hosts(table)`, `table(name)`, `load_contract()`, `load_schema()`. A request naming a host absent from the table is refused by the proxy with `unknown upstream host`, so anything deciding which model rows are *servable* has to know the table; publishing it here is what lets a consumer read it with **no credential** instead of checking out the private repo that configures the proxy (alpha-engine-config-I8337). The artifact carries upstream host, path prefix and auth mode only — no key-environment names, no ports, no host of ours — and `tests/test_egress_routes_contract.py` asserts that. Deployments are never unioned: `box` and `laptop` are different tables. Stdlib only.
