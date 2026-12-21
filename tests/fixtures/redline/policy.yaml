@@ -8,3 +8,8 @@ generated: [generated/]
 decommission: [decommission.d/]
 template_roots: [infrastructure/, iam/]
 ruleset_globs: [rulesets/*.json]
+issue_labels:
+- {pattern: "lane:red-line(-(?P<line>[1-5]))?.*"}
+- {pattern: "area:.*sizing.*", line: 2}
+issue_text:
+- {pattern: "irreversibl\\w*\\s+(?:\\w+\\s+){0,2}delet", line: 4}

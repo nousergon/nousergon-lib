@@ -682,6 +682,52 @@ def authority_globs(globs: Iterable[str]) -> Authority:
     return hit
 
 
+def _whole_file(path: str, paths: list[str], policy: RedLinePolicy, authority: Authority | None) -> Finding | None:
+    """The finding for a file any change to which is a red line, whatever it changes."""
+    if any(p.startswith(tuple(policy.core)) for p in paths):
+        return Finding(3, path, "authority-card", "the authority card and core rules")
+    if is_test(path):
+        return None
+    if any(p.startswith(tuple(policy.guard_code)) for p in paths):
+        return Finding(3, path, "guard-code", "the hold and approval code itself: graded by a person")
+    hit = authority(paths) if authority else None
+    return Finding(3, path, "guard-code", f"authority-bearing ({hit})") if hit else None
+
+
+def classify_paths(repo: str, paths: Iterable[str], policy: RedLinePolicy, *,
+                   authority: Authority | None = None) -> list[Finding]:
+    """The red lines a change to ``paths`` may be on before its content exists (an issue's declared
+    files): every file :func:`classify` puts on a red line whatever it changes, and every file it
+    grades only by a red-line rule (IAM documents, workflows, alarms, infrastructure templates, trading
+    configuration, decommission manifests, check scripts). Files graded only by the general content
+    rules are not findings here; :func:`classify` grades their change at landing."""
+    if authority is None and policy.authority_paths:
+        authority = authority_globs(policy.authority_paths)
+    trading, templates = tuple(policy.trading_paths.get(repo, ())), tuple(policy.template_roots)
+    out: list[Finding] = []
+    for path in paths:
+        whole = _whole_file(path, [path], policy, authority)
+        if whole:
+            out.append(whole)
+        elif path.startswith(tuple(policy.generated)) or is_doc(path) or path.lower().endswith(OPAQUE_SUFFIXES):
+            continue
+        elif path.startswith(tuple(policy.decommission)):
+            out.append(Finding(4, path, "decommission", "a decommission manifest deletes components"))
+        elif _is_iam_json(path):
+            out.append(Finding(1, path, "iam-policy", "an IAM document: its change may widen access"))
+        elif is_workflow(path):
+            out.append(Finding(3, path, "workflow", "a workflow: its change may skip a check or grant a token"))
+        elif "/cloudwatch/alarms/" in f"/{path}" and path.endswith(".json"):
+            out.append(Finding(3, path, "alarm", "an alarm: its change may loosen it"))
+        elif path.startswith(templates) and path.endswith(TEMPLATE_SUFFIXES) and not is_test(path):
+            out.append(Finding(1, path, "template", "an infrastructure template: its change may grant access"))
+        elif path.startswith(trading):
+            out.append(Finding(2, path, "trading-config", "trading configuration"))
+        elif _CHECK_SCRIPT.search(PurePosixPath(path).name) and not is_test(path):
+            out.append(Finding(3, path, "check-script", "a check script: its change may remove a check"))
+    return dedupe(out)
+
+
 def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authority: Authority | None = None,
              declared: Iterable[int] = ()) -> list[Finding]:
     """Every red-line finding of one change set. Empty: not on a red line. ``repo`` selects the policy's
@@ -690,7 +736,7 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
     count."""
     out = [Finding(n, "(commit message)", "declared", f"Red-line: {n}") for n in sorted(set(declared))]
     trading = tuple(policy.trading_paths.get(repo, ()))
-    core, guard_code, generated = tuple(policy.core), tuple(policy.guard_code), tuple(policy.generated)
+    generated = tuple(policy.generated)
     decommission, templates = tuple(policy.decommission), tuple(policy.template_roots)
     labels = list(policy.required_contexts)
     if authority is None and policy.authority_paths:
@@ -702,15 +748,9 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
     )
     for c in changes:
         paths = [p for p in (c.path, c.old_path) if p]
-        if any(p.startswith(core) for p in paths):
-            out.append(Finding(3, c.path, "authority-card", "the authority card and core rules"))
-            continue
-        if any(p.startswith(guard_code) for p in paths) and not is_test(c.path):
-            out.append(Finding(3, c.path, "guard-code", "the hold and approval code itself: graded by a person"))
-            continue
-        hit = authority(paths) if authority and not is_test(c.path) else None
-        if hit:
-            out.append(Finding(3, c.path, "guard-code", f"authority-bearing ({hit})"))
+        whole = _whole_file(c.path, paths, policy, authority)
+        if whole:
+            out.append(whole)
             continue
         if c.path.startswith(generated) or is_doc(c.path) or c.path.lower().endswith(OPAQUE_SUFFIXES):
             continue

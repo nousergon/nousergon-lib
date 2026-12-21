@@ -428,3 +428,40 @@ def test_parity_selects_base_head_and_window_and_a_single_mismatch_turns_it_red(
 def test_parity_that_cannot_compare_every_commit_exits_2(
         clone: Path, tmp_path: Path, mode: str, head: str, window: str) -> None:
     assert _parity(clone, tmp_path, mode, head=head, window=window) == 2
+
+
+# ── issues: red lines before any change exists ────────────────────────────────
+
+
+@pytest.mark.parametrize(("path", "repo", "expected"), [
+    ("ci/gate.py", REPO, [3]),
+    ("governance/core.md", REPO, [3]),
+    (".github/workflows/ci.yml", REPO, [3]),
+    ("infrastructure/iam/r/p.json", REPO, [1]),
+    ("infrastructure/stack.yaml", REPO, [1]),
+    ("decommission.d/x.yaml", REPO, [4]),
+    ("executor/limits.yaml", "trading-repo", [2]),
+    ("scripts/check_drift.py", REPO, [3]),
+    ("executor/limits.yaml", REPO, []),
+    ("src/app.py", REPO, []),
+    ("tests/ci/gate.py", REPO, []),
+    ("docs/iam.md", REPO, []),
+])
+def test_an_issue_declaring_a_red_line_path_is_marked_before_a_weaker_drafter_takes_it(
+        path: str, repo: str, expected: list[int]) -> None:
+    assert rl.lines_of(rl.classify_issue(repo, [path], POLICY)) == expected
+
+
+def test_issue_labels_and_text_name_their_red_line_and_ordinary_issues_name_none() -> None:
+    def issue(title: str = "", body: str = "", labels: tuple[str, ...] = ()) -> list[int]:
+        return rl.lines_of(rl.classify_issue(REPO, ["src/app.py"], POLICY, title=title, body=body, labels=labels))
+    assert issue(labels=("lane:red-line-5",)) == [5]
+    assert issue(labels=("lane:red-line",)) == [3]
+    assert issue(labels=("Area:position-sizing",)) == [2]
+    assert issue(body="an irreversible table delete") == [4]
+    assert issue(title="tidy", body="delete a stale cache", labels=("area:docs",)) == []
+
+
+def test_an_issue_topic_that_is_not_a_regular_expression_refuses_the_policy() -> None:
+    with pytest.raises(ValidationError):
+        rl.RedLinePolicy.model_validate({"schema_version": 1, "issue_text": [{"pattern": "("}]})

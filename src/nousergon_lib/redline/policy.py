@@ -14,11 +14,31 @@ repository-ruleset JSON exports; a glob that matches nothing or a file that cann
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Literal, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class Topic(BaseModel):
+    """An issue topic that is a red line: ``pattern`` is a case-insensitive regular expression. A named
+    group ``line`` in it, when it matches a digit 1-5, names the line instead of ``line``."""
+
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+    pattern: str
+    line: int = Field(default=3, ge=1, le=5)
+
+    @field_validator("pattern")
+    @classmethod
+    def _compiles(cls, pattern: str) -> str:
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"not a regular expression: {exc}") from None
+        return pattern
 
 
 class RedLinePolicy(BaseModel):
@@ -45,6 +65,10 @@ class RedLinePolicy(BaseModel):
     ruleset_globs: list[str] = Field(default_factory=lambda: list[str]())
     #: Globs naming authority-bearing paths (another repository's data, copied in by the caller).
     authority_paths: list[str] = Field(default_factory=lambda: list[str]())
+    #: Issue labels (matched whole) that put an issue on a red line before any change exists.
+    issue_labels: list[Topic] = Field(default_factory=lambda: list[Topic]())
+    #: Issue title or body text (searched) that puts an issue on a red line before any change exists.
+    issue_text: list[Topic] = Field(default_factory=lambda: list[Topic]())
 
 
 class PolicyError(ValueError):
