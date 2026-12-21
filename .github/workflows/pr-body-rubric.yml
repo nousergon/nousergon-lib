@@ -11,15 +11,13 @@ on:
   pull_request_target:
     branches: [main]
     types: [opened, reopened, edited, synchronize, ready_for_review, labeled, unlabeled]
-  merge_group:
-    types: [checks_requested]
 
 permissions:
   contents: read
   pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
@@ -28,21 +26,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Pass the merge queue
-        if: github.event_name == 'merge_group'
-        run: echo "not checked here, the body was checked on the pull request"
-      - if: github.event_name == 'pull_request_target'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           persist-credentials: false
-      - if: github.event_name == 'pull_request_target'
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7
         with:
           enable-cache: 'false'
       # The body and labels are read now, not from the event, so a rerun judges
       # the current text. They travel as a file, never through an expression.
       - name: Every rubric line is answered
-        if: github.event_name == 'pull_request_target'
         env:
           GH_TOKEN: ${{ github.token }}
           PULL: ${{ github.repository }}/pulls/${{ github.event.pull_request.number }}

@@ -15,28 +15,14 @@ Before opening, confirm (do not paste into the body):
 -->
 
 
-Rubric: src/nousergon_lib/review-rubric.md
-- 1a:
-- 1b:
-- 1c:
-- 1d:
-- 1e:
-- 2a:
-- 2b:
-- 2c:
-- 2d:
-- 3a:
-- 3b:
-- 4a:
-- 4b:
-- 4c:
+Rubric: answer every line of src/nousergon_lib/review-rubric.md
 
 Tracker: alpha-engine-config-I
 Deploy-mechanism: N/A
 Merge: auto · Operator: none
 
 <!--
-Rubric: answer every id: how the change meets that line of the file, or `n/a, <reason>`.
+Rubric: below it, one `- <id>: <answer>` line per id: how the change meets that line, or `n/a, <reason>`.
   With the label complexity:low, one line `- rest: n/a, <reason>` may cover all the ids that do not apply.
 Tracker: always. Add ` · Closes #<N>` only for an issue in THIS repo (the keyword is inert across repos).
 Deploy-mechanism: the workflow the merge triggers, or N/A. Machine-read keys (Tracker, Deploy-mechanism,

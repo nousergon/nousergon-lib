@@ -60,11 +60,11 @@ from __future__ import annotations
 import json
 import re
 import sys
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from importlib.resources import files
 from pathlib import Path
+from string import ascii_lowercase
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
@@ -74,7 +74,7 @@ from nousergon_lib.review_policy import Complexity, complexity_of
 from nousergon_lib.yaml_strict import safe_load_unique
 
 if TYPE_CHECKING:
-    from markdown_it.token import Token
+    from markdown_it.tree import SyntaxTreeNode
 
 #: The paragraph limit this check enforces. The policy's target is 120.
 MAX_PROSE_WORDS = 150
@@ -116,7 +116,7 @@ _FURNITURE = re.compile(
 RUBRIC_FILE = "review-rubric.md"
 #: The one answer that may stand for every id that does not apply.
 _REST = "rest"
-_RUBRIC_LINE = re.compile(r"^(?:\*\*)?Rubric:", re.MULTILINE)
+_RUBRIC_LINE = re.compile(r"^\s*Rubric:", re.MULTILINE)
 _NOT_APPLICABLE = re.compile(r"\W*(?:n[/.]?a|not applicable|none)\b", re.IGNORECASE)
 _UNANSWERED = re.compile(r"\W*(?:<.*>|todo|tbd|fixme)?\W*", re.IGNORECASE | re.DOTALL)
 
@@ -159,93 +159,82 @@ def prose_word_count(body: str) -> int:
     return words
 
 
-def _markdown(text: str) -> list[Token]:
-    """``text`` as CommonMark, so comments, code and wrapped lines count as GitHub renders them."""
+def _markdown(text: str) -> list[SyntaxTreeNode]:
+    """The blocks of ``text`` as CommonMark, so comments, code and wrapped lines count as GitHub renders them."""
     from markdown_it import MarkdownIt  # only [pr-body] installs it
+    from markdown_it.tree import SyntaxTreeNode
 
-    return MarkdownIt("commonmark").parse(text)
+    return SyntaxTreeNode(MarkdownIt("commonmark").parse(text)).children
 
 
-def _list_items(tokens: Iterable[Token]) -> list[str]:
-    """The rendered text of each outermost list item, its nested lines included."""
-    items: list[str] = []
-    for token in tokens:
-        if token.type == "list_item_open" and token.level == 1:
-            items.append("")
-        elif token.type == "inline" and token.level >= 3 and items:
-            shown = (c.content if c.type in ("text", "code_inline") else " " for c in token.children or [])
-            items[-1] += " " + "".join(shown)
-    return [" ".join(item.split()) for item in items]
+def _shown(block: SyntaxTreeNode) -> str:
+    """The text a reader sees in ``block``."""
+    shown = ("text", "code_inline", "code_block", "fence")
+    breaks = ("softbreak", "hardbreak", "paragraph")
+    return "".join(n.content if n.type in shown else "\n" if n.type in breaks else "" for n in block.walk()).strip()
 
 
 def _rubric_ids() -> list[str]:
-    """The packaged rubric's ids. A line without its own id, or no line at all,
-    raises: a check that lost part of its list must not pass."""
+    """The packaged rubric's ids. The file says how many lines it has, and each
+    ``##`` section letters its own from a; anything else means part of it is lost."""
     text = files("nousergon_lib").joinpath(RUBRIC_FILE).read_text(encoding="utf-8")
-    ids = [match[0] if (match := re.match(r"\d+[a-z]\b", item)) else "" for item in _list_items(_markdown(text))]
-    if not ids or "" in ids or len(set(ids)) != len(ids):
-        raise ValueError(f"{RUBRIC_FILE} does not give every line its own id")
+    ids: list[str] = []
+    sizes: list[int] = []
+    for block in _markdown(text):
+        if block.tag == "h2":
+            sizes.append(0)
+        elif block.type == "bullet_list" and sizes:
+            sizes[-1] += len(block.children)
+            ids += [_shown(item).split(maxsplit=1)[0] for item in block.children]
+    expected = [f"{number}{letter}" for number, size in enumerate(sizes, 1) for letter in ascii_lowercase[:size]]
+    if ids != expected or 0 in sizes or f"This rubric has {len(ids)} lines." not in text:
+        raise ValueError(f"{RUBRIC_FILE} is incomplete")
     return ids
 
 
-def _split_rubric(body: str) -> tuple[str, int, list[str]]:
-    """``body`` without its Rubric sections, how many it has, and their list
-    items. A section is a ``Rubric:`` line or ``Rubric`` heading, any text up
-    to its list, and the list."""
-    tokens = _markdown(body)
-    lines = body.replace("\r\n", "\n").split("\n")
+def _split_rubric(body: str) -> tuple[str, list[str]]:
+    """``body`` without its Rubric sections, and their list items. A section
+    runs from a ``Rubric:`` line or ``Rubric`` heading through the next list."""
+    lines = body.splitlines()
     items: list[str] = []
-    sections, inside, listed = 0, False, False
-    for at, token in enumerate(tokens):
-        if token.level or token.map is None:
-            continue
-        first, end = token.map
-        if token.type == "bullet_list_open" and inside:
-            close = next(
-                i for i in range(at, len(tokens)) if tokens[i].type == "bullet_list_close" and not tokens[i].level
-            )
-            items += _list_items(tokens[at:close])
-            listed = True
-        elif token.type in ("paragraph_open", "heading_open"):
-            text, heading = tokens[at + 1].content, token.type == "heading_open"
-            start = _RUBRIC_LINE.search(text)
-            waiting = inside and not listed
-            if start or (heading and text.strip(" :").lower() == "rubric"):
-                sections += not waiting
-                inside, listed = True, False
-                first += text[: start.start()].count("\n") if start else 0
-            else:
-                inside = waiting and not heading
-        elif token.type != "html_block":
+    inside = False
+    for block in _markdown(body):
+        if block.type == "heading":
+            inside = _shown(block).strip(" :").lower() == "rubric"
+        elif block.type == "paragraph":
+            inside = inside or bool(_RUBRIC_LINE.search(_shown(block)))
+        if inside and block.map:
+            lines[slice(*block.map)] = [""] * (block.map[1] - block.map[0])
+        if inside and block.type == "bullet_list":
+            items += [_shown(item) for item in block.children]
             inside = False
-        if inside:
-            lines[first:end] = [""] * (end - first)
-    return "\n".join(lines), sections, items
+    return "\n".join(lines), items
 
 
-def _check_rubric(sections: int, items: list[str], complexity: Complexity | None) -> list[str]:
+def _check_rubric(items: list[str], complexity: Complexity | None) -> list[str]:
+    """Problems name a list item by its position, never by its text."""
     ids = _rubric_ids()
-    if sections != 1:
-        return [f"{sections} lines starting `Rubric:`; one is needed, then `- <id>: <answer>` per id in {RUBRIC_FILE}"]
+    if not items:
+        return [f"no line starting `Rubric:` followed by one `- <id>: <answer>` line per line of {RUBRIC_FILE}"]
     problems: list[str] = []
     given: list[str] = []
-    for item in items:
-        match = re.match(r"(\w{1,8})\s*:(.*)", item)
-        if match is None:
-            problems.append("a Rubric list line is not written as `- <id>: <answer>`")
-            continue
-        name, answer = match.groups()
+    for position, item in enumerate(items, 1):
+        name, _, answer = item.partition(":")
+        name = name.strip()
         not_applicable = _NOT_APPLICABLE.match(answer)
+        why = ""
         if name not in ids and name != _REST:
-            problems.append(f"Rubric {name} is not an id in {RUBRIC_FILE}")
+            why = f"does not start with an id from {RUBRIC_FILE} and a colon"
         elif name in given:
-            problems.append(f"Rubric {name} is answered more than once")
+            why = "answers an id that is already answered"
         elif _UNANSWERED.fullmatch(answer):
-            problems.append(f"Rubric {name} has no answer, or only a placeholder")
+            why = "has no answer, or only a placeholder"
         elif not_applicable and _UNANSWERED.fullmatch(answer, not_applicable.end()):
-            problems.append(f"Rubric {name} says n/a without a reason")
+            why = "says n/a without a reason"
         elif name == _REST and (complexity != "low" or not not_applicable):
-            problems.append(f"Rubric {_REST} must be `n/a, <reason>` on a pull request labelled complexity:low")
+            why = f"must be `{_REST}: n/a, <reason>` on a pull request labelled complexity:low"
+        if why:
+            problems.append(f"Rubric list item {position} {why}")
         given.append(name)
     if _REST not in given or complexity != "low":
         problems += [f"Rubric {name} is missing" for name in ids if name not in given]
@@ -270,8 +259,8 @@ def check_body(
     file raises.
     """
     if rubric:
-        rest, sections, items = _split_rubric(body)
-        found = _check_rubric(sections, items, complexity)
+        rest, items = _split_rubric(body)
+        found = _check_rubric(items, complexity)
         shape = check_body(rest, author_login, author_type)
         return ShapeResult(shape.ok and not found, shape.scope, shape.problems, shape.prose_words, found)
     if author_type.lower() == "bot" or (author_login and _BOT_LOGINS.search(author_login)):

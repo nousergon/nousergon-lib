@@ -2,7 +2,7 @@
 
 Builders and reviewers read this same file. The author answers every line in the pull request body; the reviewer checks every line against the code. "n/a" needs a reason.
 
-Each line has a stable id. A new kind of finding adds a line. A kind that repeats also gets an automated check.
+Each line has a stable id. This rubric has 14 lines. A new kind of finding adds a line. A kind that repeats also gets an automated check.
 
 **What blocks.** A finding fails the change only if it breaks a numbered line on a path production uses. The reviewer cites the line id, the input and the result. Everything else is a note for later and does not fail the change.
 

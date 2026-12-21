@@ -87,9 +87,8 @@ def test_explain_names_the_policy():
     assert explain(check_body(good())).startswith("PR body shape OK")
 
 
-GITHUB = Path(__file__).parents[1] / ".github"
-TEMPLATE = (GITHUB / "pull_request_template.md").read_text(encoding="utf-8")
-RUBRIC = re.sub(r"(?m)^(- \w+:)$", r"\1 met, a test shows it", TEMPLATE[TEMPLATE.index("Rubric:") :].split("\n\n")[0])
+EXEMPT = Path(__file__).parents[1] / ".github" / "pr-rubric-exempt.yaml"
+RUBRIC = "Rubric:\n" + "\n".join(f"- {name}: met, a test shows it" for name in pr_body_shape._rubric_ids())
 
 
 def answered(line: str) -> str:
@@ -101,32 +100,26 @@ def rubric_problems(section: str, complexity: str | None = None) -> list[str]:
     return check_body(PARA + section + "\n\n" + FIELDS, rubric=True, complexity=complexity).rubric_problems
 
 
-def test_template_ids_drifting_from_the_rubric_file_refuse_every_new_pr():
-    problems = check_body(TEMPLATE, rubric=True).rubric_problems
-    assert problems == [f"Rubric {name} has no answer, or only a placeholder" for name in pr_body_shape._rubric_ids()]
-
-
 @pytest.mark.parametrize(
     ("section", "problem"),
     [
-        ("", "0 lines starting `Rubric:`"),
+        ("", "no line starting `Rubric:`"),
+        ("<!--\n" + RUBRIC, "no line starting `Rubric:`"),
+        ("~~~\n" + RUBRIC + "\n~~~", "no line starting `Rubric:`"),
         (answered("  - 1b: nested"), "Rubric 1b is missing"),
-        (RUBRIC + "\n- 1b: again", "Rubric 1b is answered more than once"),
-        (RUBRIC + "\n- 9z: met", "Rubric 9z is not an id"),
-        (RUBRIC + "\n- met", "not written as"),
-        (RUBRIC + "\n\n" + RUBRIC, "2 lines starting `Rubric:`"),
-        (answered("- 1b: **N/A**."), "Rubric 1b says n/a without a reason"),
-        (answered("- 1b: n/a, <reason>"), "Rubric 1b says n/a without a reason"),
-        (answered("- 1b: <how this change meets it, or n/a with the reason>"), "Rubric 1b has no answer"),
-        (answered("- 1b: TBD"), "Rubric 1b has no answer"),
-        (answered("- 1b: <!-- met -->"), "Rubric 1b has no answer"),
-        ("<!--\n" + RUBRIC, "0 lines starting `Rubric:`"),
-        ("~~~\n" + RUBRIC + "\n~~~", "0 lines starting `Rubric:`"),
+        (RUBRIC + "\n\n" + RUBRIC, "item 15 answers an id that is already answered"),
+        (answered("- s3cret: met"), "item 2 does not start with an id"),
+        (answered("- 1b: **N/A**."), "item 2 says n/a without a reason"),
+        (answered("- 1b: n/a, <reason>"), "item 2 says n/a without a reason"),
+        (answered("- 1b: <how this change meets it, or n/a with the reason>"), "item 2 has no answer"),
+        (answered("- 1b: TBD"), "item 2 has no answer"),
+        (answered("- 1b: <!-- met -->"), "item 2 has no answer"),
     ],
 )
 def test_unanswered_rubric_line_reaches_review(section: str, problem: str):
     found = rubric_problems(section)
     assert any(problem in p for p in found), found
+    assert "s3cret" not in "".join(found)
 
 
 @pytest.mark.parametrize(
@@ -136,8 +129,8 @@ def test_unanswered_rubric_line_reaches_review(section: str, problem: str):
         RUBRIC.replace("\n", "\r\n"),
         RUBRIC.replace("- ", "* "),
         re.sub(r"- (\w+):", r"- **\1**:", RUBRIC),
-        re.sub("Rubric:.*", "## Rubric\n\nAnswers to `review-rubric.md`.\n", RUBRIC),
-        "## Rubric\n" + RUBRIC,
+        "## **Rubric**\n\nAnswers to the file.\n" + RUBRIC,
+        answered("- 1b:\n  ```\n  pytest -q\n  ```"),
         answered("- 1b: a failed deploy goes back\n  rollback: the old release\n  merge: auto"),
         answered("- 1b: strips `<!--` and `~~~` from the body"),
     ],
@@ -151,8 +144,8 @@ def test_rest_line_lets_only_a_low_complexity_pr_skip_ids():
     assert rubric_problems(rest, "low") == []
     assert any("complexity:low" in p for p in rubric_problems(rest, "mid"))
     assert any("Rubric 1b is missing" in p for p in rubric_problems(rest))
-    assert rubric_problems("Rubric:\n- rest: n/a", "low") == ["Rubric rest says n/a without a reason"]
-    assert any("must be `n/a" in p for p in rubric_problems("Rubric:\n- rest: all met", "low"))
+    assert rubric_problems("Rubric:\n- rest: n/a", "low") == ["Rubric list item 1 says n/a without a reason"]
+    assert any("must be `rest: n/a" in p for p in rubric_problems("Rubric:\n- rest: all met", "low"))
 
 
 def test_long_wrapped_answers_do_not_push_a_body_over_the_word_limit():
@@ -175,7 +168,7 @@ def run(tmp_path, monkeypatch, capsys):
         document = {"body": RUBRIC, "user": {"login": "someone"}, "head": {"ref": "fix"}, "labels": []} | pull
         (tmp_path / "pull.json").write_text(json.dumps(document))
         monkeypatch.setattr(pr_body_shape, "datetime", Clock)
-        monkeypatch.setattr("sys.argv", ["x", str(tmp_path / "pull.json"), str(GITHUB / "pr-rubric-exempt.yaml")])
+        monkeypatch.setattr("sys.argv", ["x", str(tmp_path / "pull.json"), str(EXEMPT)])
         return main(), capsys.readouterr().out
 
     return _run
@@ -192,7 +185,20 @@ def test_unlisted_author_skips_the_rubric_and_shows_green(run):
     assert run("2027-02-01", body="", user=groomer, head={"ref": "praxis/1"})[0] == 1
 
 
-@pytest.mark.parametrize("text", [None, "# Rubric\n", "- **1a One.** x\n- Two. x\n", "- **1a A.** x\n- **1a B.** x\n"])
+WHOLE = "This rubric has 3 lines.\n## 1. A\n- **1a A.** x\n- **1b B.** x\n## 2. B\n- **2a C.** x\n"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        None,
+        "# Rubric\n",
+        WHOLE.replace("- **2a C.** x\n", ""),
+        WHOLE.replace("- **1b B.** x\n", ""),
+        WHOLE.replace("3", "2").replace("- **1a A.** x\n", ""),
+        WHOLE.replace("3", "2").replace("- **2a C.** x\n", ""),
+    ],
+)
 def test_damaged_rubric_file_or_pull_request_never_passes(run, tmp_path, monkeypatch, text):
     assert run(labels=None)[0] == 2
     if text is not None:
