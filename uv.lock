@@ -1195,6 +1195,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "requests" },
+    { name = "tomli", marker = "python_full_version < '3.11'" },
     { name = "typing-extensions" },
 ]
 
@@ -1313,6 +1314,7 @@ requires-dist = [
     { name = "scikit-learn", marker = "extra == 'quant-xs'", specifier = ">=1.0" },
     { name = "scipy", marker = "extra == 'quant-stats'", specifier = ">=1.7" },
     { name = "sentence-transformers", marker = "python_full_version >= '3.11' and extra == 'rerank'", specifier = ">=5.6.0" },
+    { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0" },
     { name = "tomli", marker = "python_full_version < '3.11' and extra == 'dev'", specifier = ">=2.0" },
     { name = "typing-extensions", specifier = ">=4.4" },
 ]
