@@ -37,6 +37,10 @@ pip install "nousergon-lib[arcticdb] @ git+https://github.com/nousergon/nousergo
 | `[rag-local-ann]` | `pandas`, `pyarrow`, `hnswlib` | `rag.local_ann` — in-process HNSW index over the parquet tier for batch consumers (no Neon egress) |
 | `[dev]` | `pytest`, lint tooling | Local development |
 
+## Shared policy
+
+`nousergon_lib.review_policy` resolves PR complexity labels and determines whether a cross-family review is required. A single `complexity:low` label allows landing on passing checks. Mid, high, missing, unknown, and ambiguous complexity require an exact-head cross-family PASS. Red-line approval remains a separate gate.
+
 ## Modules
 
 ### `logging` — structured logging + flow-doctor attach
