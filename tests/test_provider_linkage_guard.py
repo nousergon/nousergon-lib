@@ -184,10 +184,112 @@ def test_every_vendor_in_the_table_is_detected(tmp_path, rel, content, expected)
     assert expected in _classes(_scan(repo))
 
 
-def test_near_miss_names_are_not_linkage(tmp_path):
-    repo = _git_repo(tmp_path)
-    _add(repo, "a.py", 'K = "DISCO_API_KEY"\nU = "https://huggingface.co/datasets/x"\n')
-    assert _scan(repo) == []
+# For each row: signal -> (lines that are linkage, lines that only look like it).
+_THREE_SIGNAL_ROWS = {
+    "voyage": {
+        "sdk_client": (["import voyageai", "from voyageai import AsyncClient", "voyageai.Client(",
+                        "VoyageAIEmbeddings(", 'import V from "voyageai"'],
+                       ["import voyageai_fixtures", "Client("]),
+        "env_key": (["VOYAGE_API_KEY"], ["VOYAGE_API_URL"]),
+        "base_url": (["api.voyageai.com"], ["api.voyageai.community"]),
+    },
+    "cohere": {
+        "sdk_client": (["import os, cohere", "from cohere import ClientV2", "cohere.AsyncClientV2(",
+                        "CohereRerank(", 'require("cohere-ai")'],
+                       ["import coherence", "ClientV2("]),
+        "env_key": (["COHERE_API_KEY", "CO_API_KEY"], ["DISCO_API_KEY"]),
+        "base_url": (["api.cohere.ai", "api.cohere.com"], ["api.cohere.com.example.test"]),
+    },
+    "jina": {
+        "sdk_client": (["JinaEmbeddings(", "JinaRerank("], ["Embeddings("]),
+        "env_key": (["JINA_API_KEY"], ["JINA_API_URL"]),
+        "base_url": (["api.jina.ai"], ["api.jina.aid"]),
+    },
+    "moonshot": {
+        "sdk_client": (["MoonshotChat("], ["MoonshotChatter("]),
+        "env_key": (["MOONSHOT_API_KEY", "KIMI_API_KEY"], ["MOONSHOT_API_URL"]),
+        "base_url": (["api.moonshot.ai", "api.moonshot.cn"], ["api.moonshot.ai-example.test"]),
+    },
+    "zai": {
+        "sdk_client": (["from zai import ZaiClient", "zai.ZaiClient("], ["from zaire import x"]),
+        "env_key": (["ZAI_API_KEY"], ["BANZAI_API_KEY"]),
+        "base_url": (["api.z.ai", "https://api.z.ai/api"], ["api.z.air.example"]),
+    },
+    "cursor": {
+        "sdk_client": (['await import("@cursor/sdk")'], ["db.cursor("]),
+        "env_key": (["CURSOR_API_KEY"], ["CURSOR_API_URL"]),
+        "base_url": (["api2.cursor.sh"], ["api.cursor.shop"]),
+    },
+    "together": {
+        "sdk_client": (["from together import AsyncTogether", "import together",
+                        'import T from "together-ai"'],
+                       ['"import these together"', "from .together import x"]),
+        "env_key": (["TOGETHER_API_KEY"], ["TOGETHER_API_URL"]),
+        "base_url": (["api.together.xyz"], ["api.together.aid"]),
+    },
+    "fireworks": {
+        "sdk_client": (["from fireworks.client import Fireworks", "ChatFireworks("],
+                       ["from fireworks_display import x"]),
+        "env_key": (["FIREWORKS_API_KEY"], ["FIREWORKS_API_URL"]),
+        "base_url": (["api.fireworks.ai"], ["api.fireworks.aid"]),
+    },
+    "perplexity": {
+        "sdk_client": (["from perplexity import Perplexity", "ChatPerplexity("],
+                       ["from perplexity import compute_score"]),
+        "env_key": (["PERPLEXITY_API_KEY", "PPLX_API_KEY"], ["PERPLEXITY_API_URL"]),
+        "base_url": (["api.perplexity.ai"], ["api.perplexity.aid"]),
+    },
+    "cerebras": {
+        "sdk_client": (["from cerebras.cloud.sdk import Cerebras", "ChatCerebras("],
+                       ["from cerebras.modelzoo import x"]),
+        "env_key": (["CEREBRAS_API_KEY"], ["CEREBRAS_API_URL"]),
+        "base_url": (["api.cerebras.ai"], ["api.cerebras.aid"]),
+    },
+    "replicate": {
+        "sdk_client": (["import replicate", "from replicate.client import Client",
+                        "python3 -c 'import replicate'", 'import R from "replicate"'],
+                       ["from .replicate import copy", "replicate(", "import replicate_rows"]),
+        "env_key": (["REPLICATE_API_TOKEN"], ["REPLICATE_API_URL"]),
+        "base_url": (["api.replicate.com"], ["api.replicate.company"]),
+    },
+    "huggingface": {
+        "sdk_client": (["from huggingface_hub import hf_hub_download, AsyncInferenceClient",
+                        "huggingface_hub.InferenceClient(", '"@huggingface/inference"'],
+                       ["InferenceClient(", "from local_models import InferenceClient",
+                        "from huggingface_hub import hf_hub_download"]),
+        "env_key": (["HUGGINGFACEHUB_API_TOKEN"], ["HF_TOKEN"]),
+        "base_url": (["router.huggingface.co"],
+                     ["router.huggingface.com", "huggingface.co/datasets"]),
+    },
+    "azure_openai": {
+        "sdk_client": (["from openai import AsyncAzureOpenAI", "AzureChatOpenAI("],
+                       ["from openai import OpenAI"]),
+        "env_key": (["AZURE_OPENAI_API_KEY"], ["AZURE_OPENAI_API_VERSION"]),
+        "base_url": (["example.openai.azure.com"], ["example.openai.azure.community"]),
+    },
+}
+
+#: Rows older than the three-signal rule. Never add to this list.
+_ROWS_BEFORE_THREE_SIGNALS = {
+    "anthropic", "openai", "openrouter", "deepseek", "xai", "google", "groq",
+    "mistral", "zhipu", "deepinfra", "bedrock", "vercel_ai_sdk",
+}
+
+
+def test_every_row_carries_all_three_call_signals():
+    """A row matching part of its evidence misses calls that show only the rest."""
+    assert set(_THREE_SIGNAL_ROWS) == set(plg.ALL_PROVIDER_NAMES) - _ROWS_BEFORE_THREE_SIGNALS
+    signals = {"sdk_client", "env_key", "base_url"}
+    for name, row in _THREE_SIGNAL_ROWS.items():
+        assert set(row) == signals, name
+        for signal, (hits, misses) in row.items():
+            raw = getattr(plg.PROVIDERS_BY_NAME[name], signal)
+            assert raw is not None and hits and misses, (name, signal)
+            regex = dict(plg.compile_patterns((name,)))[f"{name}:{signal}"]
+            for line in hits:
+                assert regex.search(line), (name, signal, line)
+            for line in misses:
+                assert regex.search(line) is None, (name, signal, line)
 
 
 def test_a_new_row_does_not_redden_a_repo_before_its_start_date(tmp_path, capsys):
@@ -1264,16 +1366,9 @@ _HIT_LINES = (
     "generativelanguage.googleapis.com", "google-genai", "GROQ_API_KEY", "api.groq.com", "groq",
     "MISTRAL_API_KEY", "api.mistral.ai", "mistralai", "GLM_API_KEY", "ZHIPU_API_KEY",
     "open.bigmodel.cn", "zhipuai", "bedrock-runtime", "@ai-sdk/", "api.Kimi.example",
-    "DEEPINFRA_API_KEY", "api.deepinfra.com", "voyageai.Client(", "from voyageai import AsyncClient",
-    "VoyageAIEmbeddings(", "VOYAGE_API_KEY", "api.voyageai.com", "voyageai", "langchain_voyageai",
-    "cohere.AsyncClientV2(", "from cohere import ClientV2", "CohereRerank(", "COHERE_API_KEY",
-    "CO_API_KEY", "api.cohere.ai", "cohere", "JINA_API_KEY", "api.jina.ai", "MOONSHOT_API_KEY",
-    "KIMI_API_KEY", "api.moonshot.cn", "ZAI_API_KEY", "api.z.ai", "@cursor/sdk", "CURSOR_API_KEY",
-    "api2.cursor.sh", "from together import AsyncTogether", "TOGETHER_API_KEY", "api.together.xyz",
-    "FIREWORKS_API_KEY", "api.fireworks.ai", "fireworks-ai", "PPLX_API_KEY", "api.perplexity.ai",
-    "CEREBRAS_API_KEY", "api.cerebras.ai", "cerebras_cloud_sdk", "REPLICATE_API_TOKEN",
-    "api.replicate.com", "AsyncInferenceClient(", "router.huggingface.co", "AzureChatOpenAI(",
-    "example.openai.azure.com",
+    "DEEPINFRA_API_KEY", "api.deepinfra.com",
+    "voyageai", "cohere", "zai-sdk", "fireworks-ai", "perplexityai", "cerebras_cloud_sdk",
+    *(line for row in _THREE_SIGNAL_ROWS.values() for hits, _ in row.values() for line in hits),
 )
 
 

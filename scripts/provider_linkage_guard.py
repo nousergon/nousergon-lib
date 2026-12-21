@@ -236,6 +236,29 @@ def _dist_name_core(name: str) -> str:
     return "[-_.]".join(re.escape(p) for p in parts)
 
 
+def _host(pattern: str) -> str:
+    """A hostname regex that ends where the domain ends.
+
+    ``api.example.ai`` must not match ``api.example.aircraft`` or
+    ``api.example.ai.other.test``. A trailing sentence dot still matches. No
+    leading bound: any label in front stays inside the provider's own domain.
+    """
+    return rf"(?:{pattern})(?![\w-]|\.\w)"
+
+
+def _py_import(module: str) -> str:
+    """A Python import of ``module``: a statement, or one inside a ``-c`` string."""
+    return (
+        rf"(?:^|[\"';])\s*(?:from\s+{module}(?:\.\w+)*\s+import\b"
+        rf"|import\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*{module}\b)"
+    )
+
+
+def _npm_import(package: str) -> str:
+    """A JavaScript import or require of exactly ``package`` or its subpaths."""
+    return rf"(?:\bfrom\s+|\bimport\s*\(?\s*|\brequire\(\s*)[\"']{package}[\"'/]"
+
+
 # -- the router package itself ----------------------------------------------
 
 #: The router distribution. A dependency on THIS package -- with any extras,
@@ -406,99 +429,135 @@ PROVIDERS: tuple[Provider, ...] = (
         env_key=r"DEEPINFRA_API_KEY",
         base_url=r"api\.deepinfra\.com",
     ),
+    # Every row from here to `azure_openai` carries all three call signals: the
+    # SDK (import or vendor-named class), the credential and the endpoint. A
+    # row with fewer misses the calls that show only the absent one; the test
+    # `test_every_row_carries_all_three_call_signals` refuses it.
     # -- embedding and rerank APIs: rented models too, though not chat ones --
     Provider(
         name="voyage",
-        sdk_client=(
-            r"voyageai\.(?:Async)?Client\("
-            r"|from\s+voyageai\s+import\s+(?:Async)?Client\b"
-            r"|\bVoyageAI(?:Embeddings|Rerank)\("
-        ),
+        sdk_client="|".join((
+            _py_import("voyageai"), _npm_import("voyageai"),
+            r"\bvoyageai\.(?:Async)?Client\(", r"\bVoyageAI(?:Embeddings|Rerank)\(",
+        )),
         env_key=r"VOYAGE_API_KEY",
-        base_url=r"api\.voyageai\.com",
+        base_url=_host(r"api\.voyageai\.com"),
         dist=_dist_boundary("voyageai", "langchain-voyageai"),
         enforce_from=_FLEET_BASELINE_DATE,
     ),
     Provider(
         name="cohere",
-        sdk_client=(
-            r"cohere\.(?:Async)?Client(?:V2)?\("
-            r"|from\s+cohere\s+import\s+(?:Async)?Client(?:V2)?\b"
-            r"|\b(?:ChatCohere|CohereEmbeddings|CohereRerank)\("
-        ),
+        sdk_client="|".join((
+            _py_import("cohere"), _npm_import("cohere-ai"),
+            r"\bcohere\.(?:Async)?Client(?:V2)?\(",
+            r"\b(?:ChatCohere|CohereEmbeddings|CohereRerank)\(",
+        )),
         # The SDK reads CO_API_KEY; the anchor keeps e.g. DISCO_API_KEY out.
         env_key=r"COHERE_API_KEY|\bCO_API_KEY",
-        base_url=r"api\.cohere\.(?:com|ai)",
+        base_url=_host(r"api\.cohere\.(?:com|ai)"),
         dist=_dist_boundary("cohere", "langchain-cohere"),
     ),
     Provider(
+        # No API SDK of its own: the framework classes are how code calls it.
         name="jina",
+        sdk_client=r"\b(?:JinaEmbeddings?|JinaRerank)\(",
         env_key=r"JINA_API_KEY",
-        base_url=r"api\.jina\.ai",
+        base_url=_host(r"(?:api|deepsearch)\.jina\.ai"),
     ),
     # -- chat and hosted-inference APIs; no `dist` where the package name is
     #    absent or an ordinary word ("together", "replicate") --
     Provider(
+        # No SDK of its own (openai-compatible): the framework class is.
         name="moonshot",
+        sdk_client=r"\b(?:MoonshotChat|ChatMoonshot)\(",
         env_key=r"MOONSHOT_API_KEY|KIMI_API_KEY",
-        base_url=r"api\.moonshot\.(?:ai|cn)",
+        base_url=_host(r"api\.moonshot\.(?:ai|cn)"),
         enforce_from=_FLEET_BASELINE_DATE,
     ),
     Provider(
         # Zhipu's international endpoint. Its own row, not a wider `zhipu`
         # one, so it can carry its own `enforce_from`.
         name="zai",
+        sdk_client="|".join((
+            _py_import("zai"), r"\bzai\.Zai(?:Client|ClientAsync)?\(",
+        )),
         env_key=r"\bZAI_API_KEY",
-        base_url=r"api\.z\.ai",
+        base_url=_host(r"api\.z\.ai"),
+        dist=_dist_boundary("zai-sdk"),
         enforce_from=_FLEET_BASELINE_DATE,
     ),
     Provider(
         name="cursor",
         sdk_client=r"@cursor/sdk\b",
         env_key=r"CURSOR_API_KEY",
-        base_url=r"api\d?\.cursor\.(?:com|sh)",
+        base_url=_host(r"api\d?\.cursor\.(?:com|sh)"),
         enforce_from=_FLEET_BASELINE_DATE,
     ),
     Provider(
         name="together",
-        sdk_client=r"from\s+together\s+import\s+(?:Async)?Together\b",
+        sdk_client="|".join((
+            _py_import("together"), _npm_import("together-ai"), r"\bChatTogether\(",
+        )),
         env_key=r"TOGETHER_API_KEY",
-        base_url=r"api\.together\.(?:xyz|ai)",
+        base_url=_host(r"api\.together\.(?:xyz|ai)"),
     ),
     Provider(
         name="fireworks",
+        sdk_client="|".join((_py_import("fireworks"), r"\bChatFireworks\(")),
         env_key=r"FIREWORKS_API_KEY",
-        base_url=r"api\.fireworks\.ai",
+        base_url=_host(r"api\.fireworks\.ai"),
         dist=_dist_boundary("fireworks-ai"),
     ),
     Provider(
         name="perplexity",
+        sdk_client="|".join((
+            _py_import("perplexity") + r"[^#]*\b(?:Async)?Perplexity\b",
+            r"\bperplexity\.(?:Async)?Perplexity\(",
+            r"\bChatPerplexity\(", r"@perplexity-ai/perplexity_ai\b",
+        )),
         env_key=r"PERPLEXITY_API_KEY|PPLX_API_KEY",
-        base_url=r"api\.perplexity\.ai",
+        base_url=_host(r"api\.perplexity\.ai"),
+        dist=_dist_boundary("perplexityai"),
     ),
     Provider(
         name="cerebras",
+        sdk_client="|".join((
+            _py_import(r"cerebras\.cloud"), r"\bChatCerebras\(",
+            r"@cerebras/cerebras_cloud_sdk\b",
+        )),
         env_key=r"CEREBRAS_API_KEY",
-        base_url=r"api\.cerebras\.ai",
+        base_url=_host(r"api\.cerebras\.ai"),
         dist=_dist_boundary("cerebras-cloud-sdk"),
     ),
     Provider(
+        # The SDK finds its credential by itself, so the import is often the
+        # only sign of a call.
         name="replicate",
+        sdk_client="|".join((_py_import("replicate"), _npm_import("replicate"))),
         env_key=r"REPLICATE_API_TOKEN",
-        base_url=r"api\.replicate\.com",
+        base_url=_host(r"api\.replicate\.com"),
     ),
     Provider(
         # Hosted inference only. Downloading weights or a dataset from the
-        # hub (and its HF_TOKEN / huggingface-hub) is not a model call.
+        # hub (and its HF_TOKEN / huggingface-hub) is not a model call, so
+        # the client class counts only when it is tied to the SDK.
         name="huggingface",
-        sdk_client=r"\b(?:Async)?InferenceClient\(",
-        base_url=r"(?:api-inference|router)\.huggingface\.co",
+        sdk_client="|".join((
+            _py_import("huggingface_hub") + r"[^#]*\b(?:Async)?InferenceClient\b",
+            r"\bhuggingface_hub\.(?:Async)?InferenceClient\(",
+            r"@huggingface/inference\b",
+        )),
+        env_key=r"HUGGINGFACEHUB_API_TOKEN|HUGGINGFACE_API_KEY",
+        base_url=_host(r"(?:api-inference|router)\.huggingface\.co"),
     ),
     Provider(
-        # AZURE_OPENAI_API_KEY already matches the `openai` env_key row.
         name="azure_openai",
-        sdk_client=r"\b(?:Async)?Azure(?:Chat)?OpenAI\(",
-        base_url=r"\.openai\.azure\.com",
+        sdk_client=(
+            _py_import("openai") + r"[^#]*\b(?:Async)?AzureOpenAI\b"
+            r"|\b(?:Async)?Azure(?:Chat)?OpenAI\("
+        ),
+        env_key=r"AZURE_OPENAI_(?:API_KEY|AD_TOKEN)",
+        base_url=_host(r"\.openai\.azure\.com"),
     ),
     Provider(
         # Bedrock is a rented provider like any other under
