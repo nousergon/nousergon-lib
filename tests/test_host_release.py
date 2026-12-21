@@ -36,7 +36,7 @@ class Host:
         self.deploy_unit, self.timer = f"{product}-deploy.service", f"{product}-deploy.timer"
         self.beat, self.beat_timer = f"{product}-beat.service", f"{product}-beat.timer"
         self.root, self.units_dir = tmp_path / product, tmp_path / "units"
-        self.checkout = tmp_path / "source"
+        self.checkout = self.root / "source"
         self.config_path = Path(product) / "config.yaml"
         self.units_dir.mkdir()
         self.commit, self.lock = "a" * 40, b"lock-1"
@@ -95,7 +95,6 @@ class Host:
             root=self.root,
             python="/usr/bin/python3",
             source_repo="example/host-config",
-            checkout=self.checkout,
             config_path=self.config_path,
             worker_unit=self.worker,
             timer_units=(self.timer, self.beat_timer),
@@ -782,3 +781,121 @@ def test_units_a_release_installed_are_disabled_stopped_and_unlinked_when_the_ne
     assert not linked & {HEALTH_TIMER, "example-health.service"}
     assert all((host.units_dir / name).exists() for name in linked)  # no dangling link left behind
     assert not deploy.Activation.path(host.root).exists()
+
+
+class Source:
+    """A real configuration repository shared by several products, so the ids are Git's own."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        path.mkdir()
+        _ = self.git("init", "--quiet", "--initial-branch=main")
+
+    def git(self, *argv: str) -> str:
+        identity = ("-c", "user.name=example", "-c", "user.email=example@example.invalid")
+        return deploy.run_command(["git", "-C", str(self.path), *identity, *argv])
+
+    def commit(self, name: str, text: str) -> str:
+        path = self.path / name
+        path.parent.mkdir(exist_ok=True)
+        _ = path.write_text(text)
+        _ = self.git("add", "--all")
+        commit = self.git("commit-tree", "-m", name, self.git("write-tree"))
+        _ = self.git("update-ref", "refs/heads/main", commit)
+        return commit
+
+
+class SourcedHost(Host):
+    """A host whose configuration comes from `Source` through real Git commands."""
+
+    def __init__(self, tmp_path: Path, source: Source, *, product: str = PRODUCT) -> None:
+        tmp_path.mkdir(exist_ok=True)
+        super().__init__(tmp_path, product=product)
+        self.source = source
+
+    @property
+    def config(self) -> deploy.ReleaseSpec:
+        return replace(super().config, source_repo=str(self.source.path), credential_helper=None)
+
+    def run(self, argv: Sequence[str]) -> str:
+        if argv[0] != "git":
+            return super().run(argv)
+        self.calls.append(" ".join(argv))
+        return deploy.run_command(argv)
+
+    def pin(self, version: str = "1.0") -> str:
+        return json.dumps({"version": version, "lock_sha256": hashlib.sha256(self.lock).hexdigest()})
+
+
+def test_a_commit_that_changes_only_another_product_neither_rebuilds_nor_restarts_this_one(tmp_path: Path) -> None:
+    source = Source(tmp_path / "source")
+    host = SourcedHost(tmp_path, source)
+    _ = source.commit("example/config.yaml", host.pin())
+    status, restarts, first = host.deploy()
+    assert (status, restarts) == ("ok", "1")
+    _ = source.commit("other/config.yaml", "unrelated")
+    assert host.deploy() == ("ok", "0", first)
+    assert not any("--render" in call for call in host.calls)
+    _ = source.commit("example/config.yaml", host.pin("1.1"))
+    status, restarts, second = host.deploy()
+    assert (status, restarts) == ("ok", "1") and second != first
+
+
+def test_a_link_out_of_the_products_folder_is_refused_because_its_content_would_change_unseen(tmp_path: Path) -> None:
+    source = Source(tmp_path / "source")
+    host = SourcedHost(tmp_path, source)
+    _ = source.commit("shared/limits.conf", "one")
+    (source.path / "example").mkdir()
+    (source.path / "example/limits.conf").symlink_to("../shared/limits.conf")
+    _ = source.commit("example/config.yaml", host.pin())
+    with pytest.raises(ValueError, match="limits.conf links outside"):
+        _ = host.deploy()
+    assert not (host.root / "current").exists()
+
+
+def test_another_products_fetch_between_this_ones_fetch_and_build_does_not_change_what_is_built(
+    tmp_path: Path,
+) -> None:
+    source = Source(tmp_path / "source")
+    host = SourcedHost(tmp_path / "first", source)
+    other = SourcedHost(tmp_path / "second", source, product="other")
+    _ = source.commit("other/config.yaml", other.pin())
+    _ = source.commit("example/config.yaml", host.pin())
+    deployer = host.deployer()
+    release = host.root / "releases" / deployer.fetch()
+    _ = source.commit("example/config.yaml", host.pin("2.0"))
+    _ = other.deployer().fetch()
+    deployer.build(release)
+    assert json.loads((release / "config/config.yaml").read_text())["version"] == "1.0"
+
+
+@pytest.mark.parametrize("unit", [WORKER, BEAT_TIMER])
+@pytest.mark.parametrize("change", ["overwritten", "removed"])
+def test_a_unit_link_something_else_replaced_turns_the_deploy_red_and_is_repaired(
+    tmp_path: Path, unit: str, change: str
+) -> None:
+    """The release proved healthy while systemd ran someone else's file. Only the worker's own
+    unit may restart the worker."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    link = host.units_dir / unit
+    link.unlink()
+    if change == "overwritten":
+        _ = link.write_text("[Service]\nExecStart=/other\n")
+    with pytest.raises(CommandFailed, match=unit):
+        _ = host.deployer().live(host.root / "releases" / host.commit)
+    assert host.deploy() == ("error", "1" if unit == WORKER else "0", host.commit)
+    assert "systemctl daemon-reload" in host.calls
+    assert link.resolve() == host.root / "releases" / host.commit / "systemd" / unit
+    assert host.deploy() == ("ok", "0", host.commit)
+
+
+def test_a_replaced_unit_link_is_repaired_while_the_head_is_held(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    first, host.commit = host.commit, "b" * 40
+    (host.root / "releases" / host.commit).mkdir()
+    (host.root / "releases" / host.commit / ".held").touch()
+    (host.units_dir / BEAT_TIMER).unlink()
+    assert host.deploy() == ("error", "0", first)
+    assert (host.units_dir / BEAT_TIMER).exists()

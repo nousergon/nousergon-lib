@@ -1,6 +1,11 @@
 # Adapted from nousergon/praxis (src/praxis/deploy.py and src/praxis/process.py).
 # Modified to support multiple products. See NOTICE and LICENSE-praxis.
-"""Reconcile a systemd host to a configuration commit and its hash-locked release.
+"""Reconcile a systemd host to its product's configuration and hash-locked release.
+
+A release is named by the Git tree id of the product's folder in the configuration
+repository, so a commit that changes only another product's files builds and restarts
+nothing. Every read of a release goes through its path, never its name: a release that
+an earlier version named by commit still runs and is still rolled back to.
 
 The activation record is written before either link moves. It is the source of truth
 for rollback and interrupted activation recovery. Every successful run proves, through
@@ -56,6 +61,8 @@ class ReleasePin:
     version: str
     lock_sha256: str
     staged: bool = False
+    #: This release's worker, when the configuration rather than the spec names it.
+    worker_unit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,7 +95,10 @@ class ReleaseSpec:
     `worker_unit` names a long-running service restarted on every activation and proven
     to be the process the probe observed. Without one, an activation reloads and enables
     units only, and liveness rests on the probe resolving the activated release's
-    configuration.
+    configuration. A `ReleasePin.worker_unit` takes precedence for that release.
+
+    The configuration checkout is `<root>/source`: it is this product's own, so no other
+    product's deploy can move it between the fetch and the build.
 
     With `timer_units` left None, the units to enable are those of the activated release
     that carry installation config in their `[Install]` section (systemd.unit(5)), and
@@ -109,7 +119,6 @@ class ReleaseSpec:
     root: Path
     python: str
     source_repo: str
-    checkout: Path
     config_path: Path
     load_pin: Callable[[Path], ReleasePin]
     render_units: Callable[[Path, Path, Run], None]
@@ -134,6 +143,10 @@ class ReleaseSpec:
             raise ValueError("a release spec takes exactly one lock source: lock_asset with its URL, or lock_path")
         if self.lock_path is not None and (self.lock_path.is_absolute() or ".." in self.lock_path.parts):
             raise ValueError(f"lock_path {self.lock_path} must be relative to the configuration checkout")
+
+    @property
+    def checkout(self) -> Path:
+        return self.root / "source"
 
 
 class ContractMetric(TypedDict):
@@ -572,7 +585,8 @@ class Deployer:
         return target
 
     def fetch(self) -> str:
-        """Check out the source branch's head; create the checkout on first use."""
+        """Check out the source branch's head, creating the checkout on first use; the release id
+        of the product's folder in it."""
         repo = str(self.spec.checkout)
         helper = self.spec.credential_helper
         auth = ["-c", "credential.helper=", "-c", "credential.useHttpPath=true"]
@@ -582,11 +596,18 @@ class Deployer:
             _ = self.run(["git", "init", "--quiet", repo])
         _ = self.run(["git", "-C", repo, *auth, "fetch", "--quiet", self.spec.source_repo, self.spec.source_branch])
         _ = self.run(["git", "-C", repo, "checkout", "--quiet", "--force", "--detach", "FETCH_HEAD"])
-        return self.run(["git", "-C", repo, "rev-parse", "HEAD"])
+        folder = self.spec.config_path.parent
+        release = self.run(["git", "-C", repo, "rev-parse", f"HEAD:{'' if folder == Path() else folder.as_posix()}"])
+        self.log("fetch", "ok", commit=self.run(["git", "-C", repo, "rev-parse", "HEAD"]), release=release)
+        return release
 
     def build(self, release: Path) -> None:
         """Stage configuration and units with the release's own tooling."""
         config = self.spec.checkout / self.spec.config_path
+        folder = config.parent.resolve()
+        for path in folder.rglob("*"):  # copied content the folder's tree id would not cover
+            if path.is_symlink() and not path.resolve().is_relative_to(folder):
+                raise ValueError(f"{path.relative_to(folder)} links outside the product's folder")
         staged = release.with_name(release.name + ".new")
         shutil.rmtree(staged, ignore_errors=True)
         _ = shutil.copytree(config.parent, staged / "config")
@@ -612,9 +633,10 @@ class Deployer:
         """What activating `release` does to systemd, from that release's own configuration and
         rendered units, never from the running deployer's."""
         spec = self.spec
-        if spec.load_pin(release / "config" / spec.config_path.name).staged:
+        pin = spec.load_pin(release / "config" / spec.config_path.name)
+        if pin.staged:
             return Plan(staged=True)
-        worker = spec.worker_unit
+        worker = pin.worker_unit or spec.worker_unit
         if spec.timer_units is None:
             enable = installable(release / "systemd")
             start = tuple(unit for unit in enable if unit != worker)
@@ -622,6 +644,20 @@ class Deployer:
             enable, start = tuple(unit for unit in (worker, *spec.timer_units) if unit), spec.timer_units
         stop = (worker, *spec.rollback_stop_units, *(enable if spec.timer_units is None else ()))
         return Plan(False, worker, enable, start, tuple(dict.fromkeys(unit for unit in stop if unit)))
+
+    def owned(self, name: str) -> bool:
+        """Whether the installed unit is this deployer's link through `current`."""
+        link = self.units_dir / name
+        return link.is_symlink() and os.readlink(link) == str(self.spec.root / "current" / "systemd" / name)
+
+    def drifted(self, release: Path) -> list[str]:
+        """The release's units whose installed link was overwritten or removed."""
+        if self.plan(release).staged:
+            return []
+        drifted = [name for name in sorted(p.name for p in (release / "systemd").iterdir()) if not self.owned(name)]
+        if drifted:
+            self.log("links", "drifted", release=release.name, units=drifted)
+        return drifted
 
     def retire(self, release: Path, plan: Plan, leaving: Path | None) -> bool:
         """Undo what `leaving` installed that `release` does not: disable and stop the units it
@@ -632,13 +668,10 @@ class Deployer:
         if leaving is None or (old := self.plan(leaving)).staged:
             return False
         kept: set[str] = set() if plan.staged else {p.name for p in (release / "systemd").iterdir()}
-        current = self.spec.root / "current" / "systemd"
         dropped = [
             name
             for name in sorted(p.name for p in (leaving / "systemd").iterdir())
-            if name not in kept
-            and (link := self.units_dir / name).is_symlink()
-            and os.readlink(link) == str(current / name)
+            if name not in kept and self.owned(name)
         ]
         for name in dropped:
             swap(self.units_dir / name, leaving / "systemd" / name)
@@ -664,22 +697,35 @@ class Deployer:
         if plan.staged:
             if retired:
                 _ = self.run(["systemctl", "daemon-reload"])
-            self.log("units", "staged", commit=release.name)
+            self.log("units", "staged", release=release.name)
             return
+        self.install(plan, sorted(p.name for p in (release / "systemd").iterdir()), plan.worker)
+
+    def repair(self, release: Path, drifted: Sequence[str]) -> None:
+        """Reinstall the current release's drifted unit links. The worker restarts only when its
+        own unit was the one replaced."""
+        plan = self.plan(release)
+        self.install(plan, drifted, plan.worker if plan.worker in drifted else None)
+
+    def install(self, plan: Plan, units: Sequence[str], restart: str | None) -> None:
+        """Link `units` through `current`, reload, enable, restart the worker if asked, start the rest."""
         current = self.spec.root / "current"
-        for unit in sorted(p.name for p in (release / "systemd").iterdir()):
+        for unit in units:
             swap(self.units_dir / unit, current / "systemd" / unit)
         _ = self.run(["systemctl", "daemon-reload"])
         if plan.enable:
             _ = self.run(["systemctl", "enable", *plan.enable])
-        if plan.worker:
-            _ = self.run(["systemctl", "restart", plan.worker])
+        if restart:
+            _ = self.run(["systemctl", "restart", restart])
         if plan.start:
             _ = self.run(["systemctl", "start", *plan.start])
 
     def live(self, release: Path) -> str | None:
-        """Prove that the probe reports ready on the expected release and, with a worker, that the
-        systemd main process is the one it observed; the worker's main PID, if any."""
+        """Prove that every installed unit link names the current release, that the probe reports
+        ready on the expected release and, with a worker, that the systemd main process is the one
+        it observed; the worker's main PID, if any."""
+        if drifted := self.drifted(release):
+            raise CommandFailed("unit-links", 1, f"overwritten or missing: {', '.join(drifted)}")
         current = self.spec.root / "current"
         worker = self.plan(release).worker
         pid = None
@@ -706,7 +752,7 @@ class Deployer:
         first = self.live(release)
         self.sleep(window)
         if self.live(release) != first:
-            raise CommandFailed(self.spec.worker_unit or "", 1, "the worker restarted during the health window")
+            raise CommandFailed(self.plan(release).worker or "", 1, "the worker restarted during the health window")
 
     def restore(self, record: Activation) -> list[str]:
         """Hold `record.target`, then put both links back as the record found them, the restored
@@ -770,24 +816,29 @@ class Deployer:
         """One reconciliation to the fetched head: the envelope status and summary. An open
         activation record is settled first; it never ends the run, which then reconciles to the
         head. The one `ok` is returned only for the head's release observed live."""
-        commit = self.fetch()
+        head = self.fetch()
         root = self.spec.root
         if (open_record := Activation.read(root)) is not None:
             self.log(
                 "activation",
                 "recover",
-                commit=open_record.target.name,
+                release=open_record.target.name,
                 started_at=open_record.started_at,
                 origin=open_record.origin.name if open_record.origin else None,
             )
             _ = self.settle(open_record)
             if Activation.read(root) is not None:
                 return "error", (f"activation of {open_record.target.name[:12]} still open: rollback incomplete")
-        release = root / "releases" / commit
-        if (release / ".held").exists():
-            self.log("release", "held", commit=commit)
-            return "error", f"{commit[:12]} held after a failed activation"
-        if (current := linked(root / "current")) != release:
+        release = root / "releases" / head
+        current = linked(root / "current")
+        drifted = self.drifted(current) if current else []
+        held = (release / ".held").exists()
+        if current and drifted and (held or current == release):  # a new release links its own units
+            self.repair(current, drifted)
+        if held:
+            self.log("release", "held", release=head)
+            return "error", f"{head[:12]} held after a failed activation"
+        if current != release:
             if not release.exists():
                 self.build(release)
             self.qualify(release)
@@ -795,15 +846,17 @@ class Deployer:
                 release, current, linked(root / "previous"), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             )
             record.write(root)
-            self.log("activation", "begin", commit=commit, origin=current.name if current else None)
+            self.log("activation", "begin", release=head, origin=current.name if current else None)
             if not self.settle(record):
-                return "error", f"{commit[:12]} failed activation and is held" + (
+                return "error", f"{head[:12]} failed activation and is held" + (
                     "; rollback incomplete" if Activation.read(root) is not None else ""
                 )
         _ = self.live(release)  # the head's release live: the only success
+        if drifted:  # red once: something else on the host writes this product's units
+            return "error", f"{head[:12]} running; repaired unit links: {', '.join(drifted)}"
         self.prune()
-        self.log("release", "running", commit=commit)
-        return "ok", f"{commit[:12]} running"
+        self.log("release", "running", release=head)
+        return "ok", f"{head[:12]} running"
 
     def settle(self, record: Activation) -> bool:
         """Carry an open record to a consistent host and report whether its target is active: link
@@ -812,19 +865,18 @@ class Deployer:
         once that rollback is complete, so an incomplete one is retried by the next run. Never the
         run's result: that is `deploy`'s, against the head it fetched."""
         root, release = self.spec.root, record.target
-        commit = release.name
         if not (release / ".held").exists():
             try:
                 point(root / "previous", record.origin)
                 point(root / "current", release)
-                self.log("swap", "ok", commit=commit, previous=record.origin.name if record.origin else None)
+                self.log("swap", "ok", release=release.name, previous=record.origin.name if record.origin else None)
                 self.activate(release, record.origin)
                 self.health(release)
             except (CommandFailed, OSError) as failure:
-                self.log("activate", "failed", commit=commit, reason=failure_summary(failure))
+                self.log("activate", "failed", release=release.name, reason=failure_summary(failure))
             else:
                 Activation.close(root)
-                self.log("activate", "ok", commit=commit)
+                self.log("activate", "ok", release=release.name)
                 return True
         if not self.restore(record):
             Activation.close(root)

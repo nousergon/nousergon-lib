@@ -1,0 +1,149 @@
+"""A product deploys from its `deploy:` section and static units, with no product code."""
+
+import hashlib
+import json
+import os
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from nousergon_lib import host_deploy, host_release
+
+LOCK = b"example-lock"
+WORKER, TIMER = "example-apply.service", "example-deploy.timer"
+INSTALL = "[Install]\nWantedBy=multi-user.target\n"
+
+
+class Host:
+    """A fake host whose configuration repository holds one product folder."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.root, self.units = tmp_path / "example", tmp_path / "units"
+        self.units.mkdir()
+        self.tree = "a" * 40
+        self.calls: list[str] = []
+        self.inactive: set[str] = set()
+        self.unit_content = {
+            WORKER: f"[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/true\n{INSTALL}",
+            "example-deploy.service": "[Service]\nType=oneshot\n",
+            TIMER: f"[Timer]\nOnCalendar=hourly\n{INSTALL}",
+        }
+        self.block: dict[str, Any] = {
+            "product": "example",
+            "user": "root",
+            "group": "root",
+            "home": "/root",
+            "root": str(self.root),
+            "python": "/usr/bin/python3",
+            "release": {"version": "1.0", "lock_sha256": hashlib.sha256(LOCK).hexdigest()},
+            "source": {"repository": "example/host-config", "config": "example/config.yaml"},
+            "lock_path": "example/host.lock",
+            "worker_unit": WORKER,
+            "health": {"seconds": 0, "commands": [["{release}/config/probe", "--ready"]]},
+            "metric": {"namespace": "Example/Infra", "region": "example-region"},
+        }
+
+    def write(self, folder: Path) -> Path:
+        (folder / "units").mkdir(parents=True, exist_ok=True)
+        for name, text in self.unit_content.items():
+            _ = (folder / "units" / name).write_text(text)
+        _ = (folder / "host.lock").write_bytes(LOCK)
+        config = folder / "config.yaml"
+        _ = config.write_text(yaml.safe_dump({"product_settings": {"any": 1}, "deploy": self.block}))
+        return config
+
+    def run(self, argv: Sequence[str]) -> str:
+        self.calls.append(" ".join(argv))
+        if "FETCH_HEAD" in argv:
+            _ = self.write(self.root / "source/example")
+        elif "rev-parse" in argv:
+            return self.tree
+        elif argv[1:3] == ["-m", "venv"]:
+            (Path(argv[3]) / "bin").mkdir(parents=True)
+        elif "is-active" in argv and argv[-1] in self.inactive:
+            raise host_release.CommandFailed("systemctl", 3, "")
+        elif "MainPID" in argv:
+            return "0"
+        elif "report" in argv:
+            return json.dumps({"pid": 0, "release": os.path.realpath(self.root / "current/config/config.yaml")})
+        return ""
+
+    def deploy(self, running: host_deploy.Deploy) -> str:
+        self.calls.clear()
+        deployer = host_release.Deployer(
+            host_deploy.spec(running), run=self.run, units_dir=self.units, sleep=lambda _: None
+        )
+        with deployer.locked():
+            return deployer.deploy()[0]
+
+
+@pytest.fixture
+def host(tmp_path: Path) -> Host:
+    return Host(tmp_path)
+
+
+def test_a_product_deploys_from_its_section_and_static_units_alone(host: Host, tmp_path: Path) -> None:
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert host.deploy(running) == "ok"
+    release = host.root / "releases" / host.tree
+    assert (host.units / WORKER).resolve() == release / "systemd" / WORKER
+    assert f"systemctl enable {WORKER} {TIMER}" in host.calls
+    assert f"systemctl restart {WORKER}" in host.calls and f"systemctl start {TIMER}" in host.calls
+    assert f"{release}/config/probe --ready" in host.calls
+    own_check = f"{release}/venv/bin/python -I -m nousergon_lib.host_deploy --config {release}/config/config.yaml check"
+    assert any(call.startswith("setpriv ") and call.endswith(own_check) for call in host.calls)
+
+
+def test_a_stopped_timer_fails_health_although_the_products_other_timer_is_active(host: Host, tmp_path: Path) -> None:
+    """`systemctl is-active A B` exits 0 when either is active, so one call hid a stopped timer."""
+    host.unit_content["example-beat.timer"] = host.unit_content[TIMER]
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    host.inactive = {TIMER}
+    assert host.deploy(running) == "error"
+    assert not (host.root / "current").exists()
+
+
+def test_a_running_deployer_moves_to_a_release_whose_worker_and_keys_it_does_not_know(
+    host: Host, tmp_path: Path
+) -> None:
+    """Reading the new release strictly, or taking the worker from the running section, left the
+    host unable to ever leave the old release."""
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert host.deploy(running) == "ok"
+    host.tree = "b" * 40
+    host.block |= {"worker_unit": "example-next.service", "key_of_a_newer_version": 1}
+    host.block["health"] = {"seconds": 0, "report": ["report"]}
+    host.unit_content["example-next.service"] = host.unit_content.pop(WORKER)
+    for stale in (host.root / "source/example/units").iterdir():
+        stale.unlink()
+    assert host.deploy(running) == "ok"
+    assert "systemctl restart example-next.service" in host.calls
+    assert f"systemctl disable --now {WORKER}" in host.calls
+
+
+@pytest.mark.parametrize("section", [None, "release", "source", "health", "metric"])
+def test_a_misspelled_deploy_key_is_refused_not_ignored(host: Host, tmp_path: Path, section: str | None) -> None:
+    (host.block if section is None else host.block[section])["stagd"] = True
+    config = host.write(tmp_path / "product")
+    with pytest.raises(ValueError, match="unknown keys: stagd"):
+        _ = host_deploy.main(["--config", str(config), "check"])
+
+
+def test_a_private_source_is_read_with_a_grant_the_credential_helper_accepts(host: Host, tmp_path: Path) -> None:
+    from nousergon_lib.github_app import CredentialConfig
+
+    host.block["credentials"] = {"ssm_prefix": "/example/app/", "region": "example-region"}
+    assert host.deploy(host_deploy.load(host.write(tmp_path / "bootstrap"))) == "ok"
+    grant = CredentialConfig.load(str(host.root / "github-app.yaml")).modes["deploy"]
+    assert (grant.permissions, grant.repositories) == ({"contents": "read"}, ["host-config"])
+    assert any("credential.helper=!" in call and "--mode deploy" in call for call in host.calls if " fetch " in call)
+
+
+def test_a_product_with_both_or_neither_unit_source_is_refused(host: Host, tmp_path: Path) -> None:
+    host.block["render"] = ["{release}/venv/bin/example", "--render", "{units}"]
+    config = host.write(tmp_path / "product")
+    with pytest.raises(ValueError, match="exactly one unit source"):
+        _ = host_deploy.main(["--config", str(config), "check"])
