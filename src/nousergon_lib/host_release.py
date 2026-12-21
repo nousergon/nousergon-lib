@@ -623,11 +623,47 @@ class Deployer:
         stop = (worker, *spec.rollback_stop_units, *(enable if spec.timer_units is None else ()))
         return Plan(False, worker, enable, start, tuple(dict.fromkeys(unit for unit in stop if unit)))
 
-    def activate(self, release: Path) -> None:
-        """Link the release's units through `current`, reload, enable them, restart the worker if
-        there is one and start the rest; a staged release changes nothing in systemd."""
+    def retire(self, release: Path, plan: Plan, leaving: Path | None) -> bool:
+        """Undo what `leaving` installed that `release` does not: disable and stop the units it
+        enabled (and its worker) that `release` does not enable, stop the units whose files
+        `release` drops, and unlink those files' links. Called with `current` already on
+        `release`; a dropped link is first pointed at `leaving`'s copy so systemctl still resolves
+        it. Only links that name `current` are this deployer's. Whether any link was removed."""
+        if leaving is None or (old := self.plan(leaving)).staged:
+            return False
+        kept: set[str] = set() if plan.staged else {p.name for p in (release / "systemd").iterdir()}
+        current = self.spec.root / "current" / "systemd"
+        dropped = [
+            name
+            for name in sorted(p.name for p in (leaving / "systemd").iterdir())
+            if name not in kept
+            and (link := self.units_dir / name).is_symlink()
+            and os.readlink(link) == str(current / name)
+        ]
+        for name in dropped:
+            swap(self.units_dir / name, leaving / "systemd" / name)
+        disable = [unit for unit in old.enable if unit not in plan.enable]
+        stop = [name for name in dropped if "@." not in name]
+        stop += [old.worker] if old.worker and old.worker != plan.worker else []
+        if disable:
+            _ = self.run(["systemctl", "disable", "--now", *disable])
+        if rest := [unit for unit in dict.fromkeys(stop) if unit not in disable]:
+            _ = self.run(["systemctl", "stop", *rest])
+        for name in dropped:
+            (self.units_dir / name).unlink()
+        if dropped:
+            sync(self.units_dir)
+        return bool(dropped)
+
+    def activate(self, release: Path, leaving: Path | None = None) -> None:
+        """Retire what `leaving` installed and `release` does not, link the release's units through
+        `current`, reload, enable them, restart the worker if there is one and start the rest; a
+        staged release installs nothing in systemd."""
         plan = self.plan(release)
+        retired = self.retire(release, plan, leaving)
         if plan.staged:
+            if retired:
+                _ = self.run(["systemctl", "daemon-reload"])
             self.log("units", "staged", commit=release.name)
             return
         current = self.spec.root / "current"
@@ -685,7 +721,11 @@ class Deployer:
             lambda: point(root / "previous", record.prior),
         ]
         if origin is not None:  # restored only when the same health proof holds for it
-            steps += [lambda: swap(current, origin), lambda: self.activate(origin), lambda: self.health(origin)]
+            steps += [
+                lambda: swap(current, origin),
+                lambda: self.activate(origin, record.target),
+                lambda: self.health(origin),
+            ]
         else:
             try:
                 plan = self.plan(record.target)
@@ -778,7 +818,7 @@ class Deployer:
                 point(root / "previous", record.origin)
                 point(root / "current", release)
                 self.log("swap", "ok", commit=commit, previous=record.origin.name if record.origin else None)
-                self.activate(release)
+                self.activate(release, record.origin)
                 self.health(release)
             except (CommandFailed, OSError) as failure:
                 self.log("activate", "failed", commit=commit, reason=failure_summary(failure))

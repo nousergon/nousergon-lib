@@ -661,6 +661,7 @@ class WorkerlessHost(Host):
     def __init__(self, tmp_path: Path) -> None:
         super().__init__(tmp_path)
         self.staged = False
+        self.failing: str | None = None
         self.unit_content = {
             SLOT_TIMER: f"[Timer]\nOnCalendar=hourly\n{INSTALL}DefaultInstance=agent\n",
             "example-swap@.service": "[Service]\nType=oneshot\n",
@@ -678,7 +679,7 @@ class WorkerlessHost(Host):
         return out
 
     def probe(self, current: Path, run: deploy.Run) -> deploy.HealthObservation:
-        if self.unhealthy:
+        if self.unhealthy or current.resolve().name == self.failing:
             raise CommandFailed(self.product, 1, "unready")
         return deploy.HealthObservation(None, os.path.realpath(current / "config/config.yaml"))
 
@@ -753,3 +754,31 @@ def test_a_committed_lock_that_does_not_match_its_pinned_digest_is_never_install
     host.served = b"tampered"
     assert host.published() == ["error"]
     assert not any("pip" in line for line in host.calls) and not (host.root / "current").exists()
+
+
+@pytest.mark.parametrize("change", ["rollback to a staged release", "a later release drops a unit"])
+def test_units_a_release_installed_are_disabled_stopped_and_unlinked_when_the_next_release_lacks_them(
+    tmp_path: Path, change: str
+) -> None:
+    """Rolling back a failed cutover to a staged release, or deploying a release that drops a unit,
+    left the departed release's units linked, enabled and running beside the units' new owner."""
+    host = WorkerlessHost(tmp_path)
+    host.unit_content[HEALTH_TIMER] += INSTALL
+    first = host.commit
+    host.staged = change == "rollback to a staged release"
+    _ = host.deploy()
+    host.commit, host.staged = "b" * 40, False
+    if change == "rollback to a staged release":
+        host.failing = host.commit
+        assert host.deploy() == ("error", "0", first)
+        assert (host.root / "releases" / host.commit / ".held").exists()
+        departed = ["example-health.timer", "example-slot@agent.timer"]
+    else:
+        del host.unit_content[HEALTH_TIMER], host.unit_content["example-health.service"]
+        assert host.deploy() == ("ok", "0", host.commit)
+        departed = [HEALTH_TIMER]
+    assert f"systemctl disable --now {' '.join(departed)}" in host.calls
+    linked = {link.name for link in host.units_dir.iterdir()}
+    assert not linked & {HEALTH_TIMER, "example-health.service"}
+    assert all((host.units_dir / name).exists() for name in linked)  # no dangling link left behind
+    assert not deploy.Activation.path(host.root).exists()
