@@ -17,11 +17,17 @@ These tests drive ``main()`` with every AWS client stubbed:
 from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from nousergon_lib import transparency
+from nousergon_lib.env import EnvRegistryError
+
+
+def _example_environment() -> SimpleNamespace:
+    return SimpleNamespace(topic_arn=lambda role: f"arn:aws:sns:us-east-1:123456789012:example-{role}")
 
 
 @pytest.fixture
@@ -34,6 +40,8 @@ def clients(monkeypatch):
     import boto3
 
     monkeypatch.setattr(boto3, "client", fake_client)
+    monkeypatch.setattr(transparency, "resolve_environment", _example_environment)
+    monkeypatch.setattr(transparency, "load_inventory", lambda path: {"inventory": []})
     monkeypatch.setattr(
         transparency,
         "check_inventory",
@@ -84,7 +92,22 @@ def test_production_still_emits_and_pages(clients, monkeypatch, token):
     assert failed["Value"] == 1.0
     pages = _calls(clients, "sns", "publish")
     assert len(pages) == 1
-    assert pages[0].kwargs["TopicArn"] == transparency.DEFAULT_SNS_TOPIC
+    assert pages[0].kwargs["TopicArn"] == "arn:aws:sns:us-east-1:123456789012:example-alerts"
+
+
+def test_an_explicit_topic_wins_over_the_registry(clients, monkeypatch):
+    monkeypatch.setenv("SNS_TOPIC_ARN", "arn:aws:sns:us-east-1:123456789012:example-explicit")
+    transparency.main(["--cadence", "weekly", "--alert"])
+    assert _calls(clients, "sns", "publish")[0].kwargs["TopicArn"].endswith(":example-explicit")
+
+
+def test_no_registry_stops_the_run_instead_of_losing_the_page(clients, monkeypatch):
+    def unconfigured():
+        raise EnvRegistryError("no environment registry")
+
+    monkeypatch.setattr(transparency, "resolve_environment", unconfigured)
+    with pytest.raises(EnvRegistryError):
+        transparency.main(["--cadence", "weekly", "--alert"])
 
 
 @pytest.mark.parametrize(

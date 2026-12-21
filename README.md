@@ -94,7 +94,7 @@ Pure-Python NYSE calendar through 2030. No `pandas-market-calendars` dependency.
 
 ### `env` — environment registry resolver (environment is one setting)
 
-The only reader of the fleet environment registry (`environments.yaml`, a packaged copy of the governance file). Resolves the environment from `NE_ENV` (default `prod`) and returns its account, region, buckets, stores, stacks, topics, instances, SSM prefixes, LLM cap, universe and schedule times (ET) by role, so code never names a literal. Unknown environments, roles and registry keys raise. `NE_ENV_REGISTRY` points it at another registry file. CLI: `python -m nousergon_lib.env check|parity|show`.
+The only reader of the fleet environment registry (the operator's private YAML file; this library ships the schema and the loader, no values). Resolves the environment from `NE_ENV` (default `prod`) and returns its account, region, buckets, stores, stacks, topics, instances, SSM prefixes, LLM cap, universe and schedule times (ET) by role, so code never names a literal. Unknown environments, roles and registry keys raise. `NE_ENV_REGISTRY` (or `registry=`) names the file and is required: with neither, it raises. CLI: `python -m nousergon_lib.env check|show`; `check --registry <path>` also exits 1 when a non-default environment is not isolated from the default one (shared account or bucket, order routes, unmuted pages, fixed instances, same start times).
 
 ```python
 from nousergon_lib import env
@@ -247,14 +247,14 @@ warned. A reviewed exemption file read at the head (`--exemptions`, default
 refusal into a notice; a malformed or stale entry cannot be graded.
 
 Deployment facts are inputs, never constants: account IDs, buckets and SSM prefixes come from
-the packaged environment registry (or `--environments`); registered resource names,
+the operator's environment registry (`--environments`); registered resource names,
 organisation hostname suffixes and ruling authors come from `--resource-catalog` (JSON with
-`resource_names`, `hostname_suffixes`, `ruling_authors`). Without a catalog those three checks
-are skipped and the run prints a notice. Exit **0** nothing refused, **1** a new generic module,
-**2** could not grade. Needs `git` and `gitleaks` on `PATH`; stdlib + `pyyaml`.
+`resource_names`, `hostname_suffixes`, `ruling_authors`). Without either file its three
+checks are skipped and the run prints a notice. Exit **0** nothing refused, **1** a new generic
+module, **2** could not grade. Needs `git` and `gitleaks` on `PATH`; stdlib + `pyyaml`.
 
 ```bash
-nousergon-private-repo-check --base origin/main --head HEAD --resource-catalog catalog.json
+nousergon-private-repo-check --base origin/main --head HEAD --environments environments.yaml --resource-catalog catalog.json
 ```
 
 ### `agent_schemas` — canonical LLM-output Pydantic schemas

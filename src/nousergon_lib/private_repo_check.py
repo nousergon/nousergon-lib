@@ -99,6 +99,49 @@ HOSTING_SUFFIXES = ("neon.tech", "compute.internal", "rds.amazonaws.com")
 # A Tailscale MagicDNS name is <host>.<tailnet>.ts.net: only a host inside a named tailnet is a deployment.
 # A bare <label>.ts.net (Tailscale's own site, a docs example) names no deployment.
 TAILNET_SUFFIX = r"[a-z0-9-]+\.ts\.net"
+
+# What a PUBLIC repository must not publish: the shapes above, minus documentation placeholders. This
+# is their one home; the tests that scan this package and this repository read them from here. They
+# are shapes, never a deployment's own names: a public pattern that spelled a name would publish it.
+_PLACEHOLDER_NAME = r"(?!(?:example|test|dummy)(?![a-z0-9]))"
+IDENTIFIER_SHAPES = {
+    # AWS documents 123456789012; one repeated digit is no real account either. The last group of a
+    # UUID is 12 characters too, and can be all digits.
+    "account ID": re.compile(
+        r"(?<![0-9A-Za-z.])(?<![0-9a-f]{4}-)(?!123456789012|210987654321|(\d)\1{11})\d{12}(?![0-9A-Za-z])"
+    ),
+    "S3 bucket ARN": re.compile(rf"\barn:aws[a-z-]*:s3:::{_PLACEHOLDER_NAME}[a-z0-9]"),
+    "S3 bucket URI": re.compile(rf"(?!s3://(?:b|bucket|other-bucket|test|minio)(?![\w-])){RULES['S3 bucket URI'].pattern}"),
+    "S3 bucket setting": re.compile(
+        r"bucket(?:_?name)?['\"]?\s*(?::\s*(?:str|Final\[str\])\s*=|[:=])\s*['\"]?"
+        rf"{_PLACEHOLDER_NAME}[a-z0-9][a-z0-9.]*-[a-z0-9.-]+",
+        re.IGNORECASE,
+    ),
+    "EC2 instance ID": re.compile(rf"(?!i-0(?:123456789|abc1234)){RULES['EC2 instance ID'].pattern}"),
+    "AWS resource ID": re.compile(rf"(?![a-z]+-0123456789){RULES['AWS resource ID'].pattern}"),
+    # A path set on an ssm-named key, or a whole value that is a path prefix (`role: /team/`).
+    "SSM parameter path": re.compile(
+        rf"ssm[\w-]*['\"]?\s*(?::\s*(?:str|Final\[str\])\s*=|[:=])\s*['\"]?/{_PLACEHOLDER_NAME}[a-z][\w.-]*/"
+        rf"|^\s*[\w-]+['\"]?:\s*['\"]?/{_PLACEHOLDER_NAME}[a-z][\w./-]*/['\"]?,?\s*(?:#.*)?$",
+        re.IGNORECASE,
+    ),
+    "private network IP": RULES["private network IP"],
+    "deployment hostname": re.compile(
+        rf"\b[a-z0-9][a-z0-9.-]*\.(?:{'|'.join(map(re.escape, HOSTING_SUFFIXES))}|{TAILNET_SUFFIX})\b", re.IGNORECASE
+    ),
+}
+
+
+def published_identifiers(text: str) -> list[tuple[int, str]]:
+    """``(line, kind)`` of every deployment identifier in ``text``. The value is never returned."""
+    return [
+        (number, kind)
+        for number, line in enumerate(text.splitlines(), 1)
+        for kind, shape in IDENTIFIER_SHAPES.items()
+        for _ in shape.finditer(line)
+    ]
+
+
 SETTING_RULES = {
     "prices or budgets": re.compile(
         r"(?:[A-Z0-9]+_)*(?:PRICE|PRICING|BUDGET|COST|SPEND|RATE).*"

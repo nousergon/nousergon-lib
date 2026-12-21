@@ -29,7 +29,7 @@ Nothing is guessed and nothing falls back to a literal.
 
 CLI (what the private repo's CI runs)::
 
-    python -m nousergon_lib.env check PATH   # schema-validate a registry file
+    python -m nousergon_lib.env check [--registry PATH]  # schema and isolation
     python -m nousergon_lib.env show [NAME]  # print the resolved environment
 """
 
@@ -40,7 +40,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypeVar, cast
@@ -67,6 +67,7 @@ __all__ = [
     "current_name",
     "registry_path",
     "resolve",
+    "isolation_errors",
 ]
 
 #: Selects the environment. Unset means the registry's ``default``.
@@ -401,6 +402,110 @@ def resolve(name: str | None = None, *, registry: str | os.PathLike[str] | None 
     )
 
 
+# ----------------------------------------------------------------- isolation
+
+
+def isolation_errors(
+    registry: str | os.PathLike[str] | None = None,
+    *,
+    default_routes: Collection[str] | None = None,
+    default_only: Collection[str] = (),
+    same_time: Collection[str] = (),
+) -> list[str]:
+    """How the non-default environments fail to be isolated from the default one.
+
+    The default environment is production: it owns the data, routes orders and
+    pages. Every other environment runs in its own account, writes only its own
+    buckets, reads the default's data of record in place, never routes, never
+    pages, holds no fixed instance, spends less on models, and starts its jobs
+    at other times. The schema cannot say this, because each environment is
+    valid on its own.
+
+    ``default_routes`` is exactly what the default environment may route to.
+    ``default_only`` names ``section.role`` entries only the default may have.
+    ``same_time`` names schedules allowed to start at the default's own time.
+    """
+    reg = load_registry(registry)
+    default = reg.environments[reg.default]
+    errors: list[str] = []
+    if default_routes is not None and sorted(default.trader.routing_allowed) != sorted(default_routes):
+        errors.append(f"{reg.default}: trader.routing_allowed is not exactly {sorted(default_routes)}")
+    others = {name: spec for name, spec in reg.environments.items() if name != reg.default}
+    if not others:
+        errors.append(f"no environment besides the default {reg.default!r} is declared")
+    entries = [entry.partition(".")[::2] for entry in default_only]
+    for section, role in entries:
+        if role not in _roles(default, section):
+            errors.append(f"{reg.default}: default-only {section}.{role} is not declared")
+
+    data_bucket = default.buckets[default.universe.bucket]
+
+    def uri(spec: _Environment, store: _Store | _Universe) -> tuple[str, str]:
+        return spec.buckets[store.bucket], store.prefix if isinstance(store, _Store) else store.key
+
+    for name, spec in others.items():
+        expected = [
+            (spec.account != default.account, "account is the default environment's"),
+            (spec.region == default.region, "region differs from the default environment's"),
+            (not spec.trader.routing_allowed, "trader.routing_allowed must be empty: only the default environment routes"),
+            (spec.alert_routing == ALERT_ROUTING_DIGEST, f"alert_routing must be {ALERT_ROUTING_DIGEST}"),
+            (not spec.instances, "instances must be empty: a fixed instance belongs to the default environment"),
+            (0 < spec.llm_cap_usd < default.llm_cap_usd, "llm_cap_usd must be above 0 and below the default environment's"),
+            (spec.state_store.neon_branch != default.state_store.neon_branch, "state_store is the default environment's"),
+            (
+                (spec.universe.scope, uri(spec, spec.universe)) == (default.universe.scope, uri(default, default.universe)),
+                "universe must be the one the default environment reads",
+            ),
+        ]
+        errors += [f"{name}: {message}" for holds, message in expected if not holds]
+
+        muted = spec.topics.get("pages_muted", "")
+        if not muted.endswith("-muted"):
+            errors.append(f"{name}: topics.pages_muted must be declared and end in -muted")
+        errors += [f"{name}: topics.{role} is not the muted topic" for role, topic in spec.topics.items() if topic != muted]
+
+        borrowed = set(default.buckets.values()) - {data_bucket}
+        errors += [
+            f"{name}: buckets.{role} is a bucket the default environment writes"
+            for role, bucket in spec.buckets.items()
+            if bucket in borrowed
+        ]
+        for role, store in spec.stores.items():
+            theirs = default.stores.get(role)
+            in_data = theirs is not None and default.buckets[theirs.bucket] == data_bucket
+            if spec.buckets[store.bucket] == data_bucket or in_data:
+                if theirs is None or uri(spec, store) != uri(default, theirs):
+                    errors.append(f"{name}: stores.{role} must be exactly the default environment's data of record")
+
+        for section in ("buckets", "stores", "stacks", "topics", "ssm_prefixes", "schedules_et"):
+            for role in sorted(_roles(spec, section) - _roles(default, section)):
+                errors.append(f"{name}: {section}.{role} has no counterpart in {reg.default}")
+        errors += [
+            f"{name}: {section}.{role} belongs to {reg.default} only"
+            for section, role in entries
+            if role in _roles(spec, section)
+        ]
+        errors += [
+            f"{name}: stacks.{role} is not the stack {reg.default} runs"
+            for role, stack in spec.stacks.items()
+            if stack != default.stacks.get(role, stack)
+        ]
+        errors += [
+            f"{name}: schedules_et.{role} starts at the same time as {reg.default}"
+            for role, schedule in spec.schedules_et.items()
+            if role not in same_time
+            and role in default.schedules_et
+            and schedule.time_et == default.schedules_et[role].time_et
+        ]
+    return errors
+
+
+def _roles(spec: _Environment, section: str) -> set[str]:
+    """The role names of one section; empty for a name that is not a role section."""
+    mapping = cast(object, getattr(spec, section, None))
+    return set(cast(dict[str, object], mapping)) if isinstance(mapping, dict) else set()
+
+
 # ----------------------------------------------------------------------- CLI
 
 
@@ -409,15 +514,31 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m nousergon_lib.env", description="Fleet environment registry: validate, resolve."
     )
     sub = p.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("check", help="schema-validate a registry file")
-    c.add_argument("path")
+    c = sub.add_parser("check", help="validate a registry file and the isolation of its non-default environments")
+    c.add_argument("--registry", help=f"the registry file (default: ${REGISTRY_VAR})")
+    c.add_argument("--default-route", action="append", metavar="ROUTE",
+                   help="an order route the default environment allows; it must allow exactly these (repeatable)")
+    c.add_argument("--default-only", action="append", default=[], metavar="SECTION.ROLE",
+                   help="a role only the default environment may declare (repeatable)")
+    c.add_argument("--same-time", action="append", default=[], metavar="ROLE",
+                   help="a schedule that may start at the default environment's time (repeatable)")
     s = sub.add_parser("show", help="print one resolved environment as JSON")
     s.add_argument("name", nargs="?")
     args = p.parse_args(argv)
     try:
         if args.cmd == "check":
-            reg = load_registry(args.path)
-            print(f"OK: {args.path} declares {', '.join(reg.environments)} (default {reg.default})")
+            path = registry_path(args.registry)
+            errors = isolation_errors(
+                path, default_routes=args.default_route, default_only=args.default_only, same_time=args.same_time
+            )
+            if args.default_route is None:
+                print("NOTICE: no --default-route given, so the default environment's order routes were not checked")
+            for error in errors:
+                print(f"ERROR: {error}", file=sys.stderr)
+            if errors:
+                return 1
+            reg = load_registry(path)
+            print(f"OK: {path} declares {', '.join(reg.environments)} (default {reg.default}); isolation holds")
             return 0
         print(json.dumps(resolve(args.name).as_dict(), indent=2, sort_keys=True))
         return 0

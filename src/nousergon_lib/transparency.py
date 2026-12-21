@@ -1,9 +1,11 @@
 """
 Transparency inventory substrate health checker.
 
-Reads ``transparency_inventory.yaml``, validates that each row's
-expected artifact exists with the expected cadence and content, and
-returns per-row results. The Saturday and weekday Step Functions both
+Reads the caller's inventory file (``--inventory``, else
+``$NE_TRANSPARENCY_INVENTORY``), validates that each row's expected
+artifact exists with the expected cadence and content, and returns
+per-row results. The library ships no inventory: which pipelines,
+schedules and artifacts exist is the operator's private configuration. The Saturday and weekday Step Functions both
 invoke this checker; the cadence flag determines which subset of rows
 runs.
 
@@ -49,20 +51,23 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, Callable, Literal, cast
+
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+from nousergon_lib.env import resolve as resolve_environment
 
 if TYPE_CHECKING:  # pragma: no cover
     import pandas as pd
 
 log = logging.getLogger(__name__)
 
-INVENTORY_PATH = Path(__file__).parent / "transparency_inventory.yaml"
+#: The path of the operator's private inventory file. Required: there is no default.
+INVENTORY_VAR = "NE_TRANSPARENCY_INVENTORY"
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_BUCKET = "alpha-engine-research"
 DEFAULT_NAMESPACE_OUT = "AlphaEngine/Substrate"
-DEFAULT_SNS_TOPIC = "arn:aws:sns:us-east-1:711398986525:alpha-engine-alerts"
 
 
 def _rehearsal_token(env: Mapping[str, str] | None = None) -> str | None:
@@ -138,24 +143,90 @@ class CheckResult:
     sub_failures: list[str] = field(default_factory=list)
 
 
-def load_inventory(path: Path | None = None) -> dict:
-    """Load and parse the inventory YAML.
+class InventoryError(ValueError):
+    """The inventory is not configured, or a row in it cannot be checked."""
+
+
+class _Source(BaseModel):
+    """The part of a source every handler needs; the rest is the handler's own."""
+
+    kind: str
+
+    @field_validator("kind")
+    @classmethod
+    def _supported(cls, value: str) -> str:
+        if value not in _SOURCE_HANDLERS:
+            raise ValueError(f"unsupported source kind {value!r}")
+        return value
+
+
+class _Row(BaseModel):
+    """What a row needs so the checker neither skips nor misreads it."""
+
+    id: str = Field(min_length=1)
+    cadence: Literal["daily", "weekly", "per_event"]
+    effective_date: date
+    producer: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+    sources: list[_Source] = Field(min_length=1)
+
+
+class _Inventory(BaseModel):
+    version: Literal[1]
+    inventory: list[_Row] = Field(min_length=1)
+
+
+def load_inventory(path: Path | None = None) -> dict[str, object]:
+    """Load and validate the inventory (``path``, else ``$NE_TRANSPARENCY_INVENTORY``).
+
+    Rows name things by role; the environment registry (``nousergon_lib.env``)
+    supplies the rest. An S3 source without ``bucket`` reads the ``research``
+    bucket. A cloudwatch source lists ``StateMachineName``, and each becomes
+    the full ``StateMachineArn`` the metric is keyed on.
+
+    Every fault raises here, before any row is checked: resolved inside a row,
+    a configuration fault would only read as a "degraded" row.
 
     Imports yaml lazily so the rest of the lib stays import-light for
     consumers that don't use this module.
     """
     import yaml
 
-    p = path or INVENTORY_PATH
-    with p.open() as fh:
-        return yaml.safe_load(fh)
+    configured = path or os.environ.get(INVENTORY_VAR, "").strip()
+    if not configured:
+        raise InventoryError(
+            f"no transparency inventory: pass --inventory or set ${INVENTORY_VAR} to the operator's private file"
+        )
+    document = cast(object, yaml.safe_load(Path(configured).read_text(encoding="utf-8")))
+    try:
+        _Inventory.model_validate(document)
+    except ValidationError as exc:
+        raise InventoryError(f"{configured}: {exc}") from exc
+    inventory = cast(dict[str, object], document)
+    environment = resolve_environment()
+    for row in cast(list[dict[str, object]], inventory["inventory"]):
+        for source in cast(list[dict[str, object]], row["sources"]):
+            if source["kind"] != "cloudwatch":
+                source.setdefault("bucket", environment.bucket("research"))
+            dimensions = cast(dict[str, list[str]], source.get("dimensions", {}))
+            names = dimensions.pop("StateMachineName", None)
+            if names:
+                dimensions["StateMachineArn"] = [
+                    f"arn:aws:states:{environment.region}:{environment.account}:stateMachine:{name}" for name in names
+                ]
+    return inventory
+
+
+def _alert_topic() -> str:
+    """``$SNS_TOPIC_ARN`` if set, else the environment registry's ``alerts`` topic."""
+    return os.environ.get("SNS_TOPIC_ARN") or resolve_environment().topic_arn("alerts")
 
 
 def check_inventory(
     cadence: str,
     *,
     today: date | None = None,
-    inventory: dict | None = None,
+    inventory: dict[str, object] | None = None,
     s3_client: Any = None,
     cloudwatch_client: Any = None,
     events_client: Any = None,
@@ -174,7 +245,7 @@ def check_inventory(
     today = today or _today_utc()
     inv = inventory or load_inventory()
 
-    rows = list(_filter_rows(inv["inventory"], cadence))
+    rows = list(_filter_rows(cast(list[dict[str, object]], inv["inventory"]), cadence))
     results: list[CheckResult] = []
 
     for row in rows:
@@ -189,7 +260,7 @@ def _today_utc() -> date:
     return datetime.now(timezone.utc).date()
 
 
-def _filter_rows(rows: Iterable[dict], cadence: str) -> Iterable[dict]:
+def _filter_rows(rows: Iterable[dict[str, object]], cadence: str) -> Iterable[dict[str, object]]:
     """Pick rows that the given run should validate.
 
     Saturday (cadence='weekly') validates everything; weekday
@@ -417,7 +488,7 @@ def _resolve_and_age(
     src: dict, today: date, s3_client: Any
 ) -> tuple[str | None, int | None, str]:
     """Locate the artifact key + report its age. Common to all S3 kinds."""
-    bucket = src.get("bucket", DEFAULT_BUCKET)
+    bucket = src["bucket"]
     key, mode = _resolve_key(src, today)
     max_age = src.get("max_age_days", 8)
     if mode == "fixed":
@@ -446,7 +517,7 @@ def _resolve_and_age(
 def _check_s3_json(
     src: dict, today: date, s3_client: Any, _cw: Any
 ) -> tuple[bool, str, str | None] | tuple[bool, str, str | None, str | None]:
-    bucket = src.get("bucket", DEFAULT_BUCKET)
+    bucket = src["bucket"]
     key, age, status = _resolve_and_age(src, today, s3_client)
     if key is None:
         # Companion fallback for "ok_if_companion_present"
@@ -506,7 +577,7 @@ def _check_s3_json(
 def _check_s3_csv(
     src: dict, today: date, s3_client: Any, _cw: Any
 ) -> tuple[bool, str, str | None]:
-    bucket = src.get("bucket", DEFAULT_BUCKET)
+    bucket = src["bucket"]
     key, age, status = _resolve_and_age(src, today, s3_client)
     if key is None or status != "ok":
         return False, status, key
@@ -583,7 +654,7 @@ def _check_s3_csv(
 def _check_s3_parquet(
     src: dict, today: date, s3_client: Any, _cw: Any
 ) -> tuple[bool, str, str | None]:
-    bucket = src.get("bucket", DEFAULT_BUCKET)
+    bucket = src["bucket"]
     key, age, status = _resolve_and_age(src, today, s3_client)
     if key is None or status != "ok":
         return False, status, key
@@ -616,7 +687,7 @@ def _check_s3_parquet(
 def _check_sqlite_via_s3(
     src: dict, today: date, s3_client: Any, _cw: Any
 ) -> tuple[bool, str, str | None]:
-    bucket = src.get("bucket", DEFAULT_BUCKET)
+    bucket = src["bucket"]
     key, age, status = _resolve_and_age(src, today, s3_client)
     if key is None or status != "ok":
         return False, status, key
@@ -919,12 +990,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--alert", action="store_true", help="Publish SNS on failure.")
     parser.add_argument("--no-emit", action="store_true", help="Skip CloudWatch emission.")
     parser.add_argument(
-        "--inventory", type=Path, default=None, help="Override inventory path."
+        "--inventory", type=Path, default=None, help=f"Inventory file (default: ${INVENTORY_VAR})."
     )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.WARNING)
-    inv = load_inventory(args.inventory) if args.inventory else None
+    inv = load_inventory(args.inventory)
+    rehearsal = _rehearsal_token()
+    # Resolved before any check runs: a missing topic stops the run instead of losing its page.
+    topic = _alert_topic() if args.alert and not rehearsal else None
 
     import boto3
 
@@ -940,7 +1014,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(format_report(results))
 
-    rehearsal = _rehearsal_token()
     if rehearsal:
         # The exit code is unchanged, so the SF still records the failure on
         # the rehearsal's own execution (SubstrateHealthCheckDegraded).
@@ -956,10 +1029,9 @@ def main(argv: list[str] | None = None) -> int:
             log.warning("CloudWatch emission failed: %s", exc)
 
     failures = [r for r in results if r.status == "fail"]
-    if failures and args.alert and not rehearsal:
+    if failures and topic:
         try:
             sns = boto3.client("sns", region_name="us-east-1")
-            topic = os.environ.get("SNS_TOPIC_ARN", DEFAULT_SNS_TOPIC)
             sns.publish(
                 TopicArn=topic,
                 Subject=(

@@ -198,7 +198,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 # No deployment values here: the environment registry's values are the operator's
 # private file, read through NE_ENV_REGISTRY (nousergon_lib.env).
-"nousergon_lib" = ["transparency_inventory.yaml", "principles/*.yaml", "py.typed"]
+"nousergon_lib" = ["principles/*.yaml", "py.typed"]
 "nousergon_lib.contracts" = ["*.schema.json"]
 "nousergon_lib.gates" = ["schemas/*.json"]
 # The derived, prefix-only cost SSoT the gate grades against. GENERATED in

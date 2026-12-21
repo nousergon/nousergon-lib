@@ -8,12 +8,14 @@ import sqlite3
 import textwrap
 from datetime import date, datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from nousergon_lib.transparency import (
-    INVENTORY_PATH,
     CheckResult,
+    InventoryError,
     check_inventory,
     emit_cloudwatch_metrics,
     format_report,
@@ -86,141 +88,71 @@ class StubCloudWatch:
 # ---------------------------------------------------------------------------
 
 
-def test_inventory_yaml_loads_and_is_well_formed():
-    inv = load_inventory()
-    assert inv["version"] == 1
-    assert isinstance(inv["inventory"], list)
-    assert len(inv["inventory"]) == 10
-    ids = {row["id"] for row in inv["inventory"]}
-    expected = {
-        "pipeline_execution",
-        "agent_decisions",
-        "predictor_decisions",
-        "trade_execution_lineage",
-        "risk_events",
-        "pnl_attribution",
-        "config_changes",
-        "data_quality",
-        "agent_quality",
-        "cost_telemetry",
+@pytest.fixture
+def registry(monkeypatch):
+    monkeypatch.setattr(
+        "nousergon_lib.transparency.resolve_environment",
+        lambda: SimpleNamespace(account="123456789012", region="us-east-1", bucket=lambda role: f"example-{role}"),
+    )
+
+
+def _inventory(**changes) -> dict:
+    row = {
+        "id": "runs",
+        "cadence": "weekly",
+        "effective_date": "2026-04-01",
+        "producer": "example service",
+        "description": "the pipeline ran",
+        "sources": [
+            {"kind": "cloudwatch", "dimensions": {"StateMachineName": ["example-weekly", "example-daily"]}},
+            {"kind": "s3_json", "key": "a.json"},
+            {"kind": "s3_json", "key": "a.json", "bucket": "other"},
+        ],
+        **changes,
     }
-    assert ids == expected
+    return {"version": 1, "inventory": [{k: v for k, v in row.items() if v is not None}]}
 
 
-def test_every_row_has_required_fields():
-    inv = load_inventory()
-    for row in inv["inventory"]:
-        assert "id" in row
-        assert "cadence" in row
-        assert row["cadence"] in {"daily", "weekly", "per_event"}
-        assert "effective_date" in row
-        # parseable
-        date.fromisoformat(str(row["effective_date"]))
-        assert "description" in row
-        assert "sources" in row and len(row["sources"]) >= 1
-        for src in row["sources"]:
-            assert "kind" in src
+def _file(tmp_path: Path, doc: object) -> Path:
+    path = tmp_path / "inventory.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    return path
 
 
-def test_inventory_yaml_is_packaged():
-    """The YAML must live next to the module so the wheel ships it."""
-    assert INVENTORY_PATH.is_file()
-    assert INVENTORY_PATH.parent.name == "nousergon_lib"
-
-
-def test_data_quality_row_matches_actual_parquet_columns():
-    """Regression for the 2026-05-06 first-substrate-exercise drift —
-    inventory expected ``ticker`` (which is the parquet *index*, not a
-    column) and lowercase ``close`` (actual column is ``Close``). Pin the
-    fix so the row's column-presence assertions match the
-    daily_closes producer contract: parquet has columns ``date``,
-    ``Open/High/Low/Close``, ``Adj_Close``, ``Volume``, ``VWAP``,
-    ``source``; ``ticker`` is the index name. The producer contract has
-    been stable since the staging-prefix migration (data #112,
-    2026-04-29) and shouldn't move; future drift on this side
-    indicates an inventory bug, not a producer bug."""
-    inv = load_inventory()
-    row = next(r for r in inv["inventory"] if r["id"] == "data_quality")
-    src = row["sources"][0]
-    assert src["kind"] == "s3_parquet"
-    cols = src["assert_columns_present"]
-    assert "Close" in cols, (
-        "data_quality must check the canonical capital-C ``Close`` column "
-        "the daily_closes parquet actually emits"
-    )
-    assert "close" not in cols, (
-        "lowercase ``close`` is not a column on daily_closes parquet — "
-        "regression of the 2026-05-06 inventory drift"
-    )
-    assert "ticker" not in cols, (
-        "``ticker`` is the parquet *index*, not a column — "
-        "regression of the 2026-05-06 inventory drift"
-    )
-    assert "source" in cols  # core attribution column from data #159
-
-
-def test_cost_telemetry_row_pins_producer_contract():
-    """Cost telemetry was added 2026-05-10 as a substrate row so the
-    backtester's cost_report.detect_anomaly can read the registry's
-    effective_date as the anomaly-baseline floor (rather than infer it
-    from S3 listing). Pin the row's producer contract so a producer
-    schema drift surfaces at the substrate check, not silently in
-    downstream baseline classification.
-    """
-    inv = load_inventory()
-    row = next(
-        (r for r in inv["inventory"] if r["id"] == "cost_telemetry"), None,
-    )
-    assert row is not None, (
-        "cost_telemetry row is required; consumers (backtester "
-        "detect_anomaly) read effective_date from this registry"
-    )
-    assert row["cadence"] == "weekly"
-    # Weekly Freshness SF cron produces the parquet — first capture was 5/2.
-    assert str(row["effective_date"]) == "2026-05-02"
-    src = row["sources"][0]
-    assert src["kind"] == "s3_parquet"
-    assert src["bucket"] == "alpha-engine-research"
-    assert src["key_pattern"] == (
-        "decision_artifacts/_cost/{date}/cost.parquet"
-    )
-    cols = src["assert_columns_present"]
-    # Producer contract surface from llm_cost_tracker._PER_CALL_SCHEMA
-    # — a missing column on this list means the row was edited but the
-    # producer contract drifted.
-    for required in ("schema_version", "run_id", "agent_id",
-                     "model_name", "cost_usd"):
-        assert required in cols, f"cost_telemetry must check {required!r}"
-    assert "cost_usd" in src["assert_column_non_null"]
-
-
-def test_pipeline_execution_row_uses_full_state_machine_arns():
-    """Regression for the 2026-05-08 drift surfaced by the lib v0.5.3
-    Period fix: AWS/States dimension Value is the full ARN, not the
-    short SF name. GetMetricStatistics filters by exact dimension-value
-    match, so short names returned zero datapoints and the row reported
-    ``no datapoints in window`` for all three pipelines despite the SFs
-    succeeding."""
-    inv = load_inventory()
-    row = next(r for r in inv["inventory"] if r["id"] == "pipeline_execution")
-    src = row["sources"][0]
-    assert src["kind"] == "cloudwatch"
-    arns = src["dimensions"]["StateMachineArn"]
-    assert len(arns) == 4
-    expected_suffixes = {
-        "ne-weekly-freshness-pipeline",
-        "ne-preopen-trading-pipeline",
-        "ne-postclose-trading-pipeline",
-        "ne-postclose-reconcile-pipeline",
+def test_the_registry_fills_in_the_account_the_region_and_the_bucket(tmp_path, registry, monkeypatch):
+    """AWS/States is keyed on the full ARN: a short name returns no datapoints and reads as a gap."""
+    monkeypatch.setenv("NE_TRANSPARENCY_INVENTORY", str(_file(tmp_path, _inventory())))
+    cloudwatch, default, named = load_inventory()["inventory"][0]["sources"]
+    assert cloudwatch["dimensions"] == {
+        "StateMachineArn": [
+            "arn:aws:states:us-east-1:123456789012:stateMachine:example-weekly",
+            "arn:aws:states:us-east-1:123456789012:stateMachine:example-daily",
+        ]
     }
-    for arn in arns:
-        assert arn.startswith("arn:aws:states:"), (
-            f"StateMachineArn must be a full ARN, got {arn!r} — short SF "
-            "names return zero datapoints from GetMetricStatistics"
-        )
-        assert ":stateMachine:" in arn
-    suffixes = {arn.rsplit(":", 1)[-1] for arn in arns}
-    assert suffixes == expected_suffixes
+    assert (default["bucket"], named["bucket"]) == ("example-research", "other")
+
+
+def test_an_unconfigured_inventory_raises(monkeypatch):
+    monkeypatch.delenv("NE_TRANSPARENCY_INVENTORY", raising=False)
+    with pytest.raises(InventoryError, match="NE_TRANSPARENCY_INVENTORY"):
+        check_inventory("weekly")
+
+
+@pytest.mark.parametrize(
+    ("doc", "needle"),
+    [
+        ({"version": 1, "inventory": []}, "at least 1 item"),
+        ([], "valid dictionary"),
+        (_inventory(producer=None), "producer"),
+        (_inventory(sources=[]), "sources"),
+        (_inventory(cadence="monthly"), "cadence"),
+        (_inventory(effective_date="soon"), "effective_date"),
+        (_inventory(sources=[{"kind": "s3_xml"}]), "unsupported source kind"),
+    ],
+)
+def test_a_row_the_checker_would_skip_or_misread_is_refused(doc, needle, tmp_path, registry):
+    with pytest.raises(InventoryError, match=needle):
+        load_inventory(_file(tmp_path, doc))
 
 
 # ---------------------------------------------------------------------------
@@ -1084,19 +1016,6 @@ def test_a_clean_report_has_no_exit_cause_line():
     assert "EXIT 1" not in format_report(results)
 
 
-def test_real_inventory_pipeline_execution_is_non_fatal():
-    inv = load_inventory()
-    row = next(r for r in inv["inventory"] if r["id"] == "pipeline_execution")
-    assert row.get("non_fatal") is True
-
-
-def test_real_inventory_agent_decisions_degrades_on_no_recent_sf_run():
-    inv = load_inventory()
-    row = next(r for r in inv["inventory"] if r["id"] == "agent_decisions")
-    src = next(s for s in row["sources"] if s["kind"] == "s3_json")
-    assert "no_recent_sf_run" in src.get("non_fatal_statuses", [])
-
-
 from unittest.mock import MagicMock  # noqa: E402
 
 from nousergon_lib import transparency  # noqa: E402
@@ -1206,81 +1125,3 @@ class TestGatedRows:
         gated = next(m for m in published
                      if m["MetricName"] == "SubstrateChecksGated")
         assert gated["Value"] == 1.0
-
-
-def test_the_cost_telemetry_row_is_NOT_gated_because_it_has_a_live_producer():
-    """alpha-engine-config-I7420 — the inverse of what this test asserted for
-    a few hours on 2026-08-15.
-
-    The row was gated on `alpha-research-thinktank-daily` (config-I7412) on the
-    premise that the Think Tank was the parquet's only remaining producer. That
-    premise expired the same day: config-I7179 merged three PRs making the
-    weekly SF's own LLM stages producers (crucible-research#614,
-    crucible-backtester#648, crucible-evaluator#197), and the weekly cadence is
-    not paused.
-
-    A row gated on a RETIRED producer while a LIVE one exists renders GATED —
-    excluded from the denominator, not a fault — for a genuine cost-capture
-    failure. That is the silencing direction config-I7412's own deliverable 4
-    calls worse than the noise it removes.
-
-    Asserted as an explicit NEGATIVE so re-adding the gate is a deliberate act
-    that has to argue with this docstring.
-    """
-    inv = transparency.load_inventory()
-    row = next(r for r in inv["inventory"] if r["id"] == "cost_telemetry")
-    assert "gated_on_events_rule" not in row, (
-        "cost_telemetry has live producers on the weekly cadence (config-I7179); "
-        "gating it on the retired Think Tank schedule would render a real "
-        "capture failure as GATED"
-    )
-
-
-def test_every_row_declares_a_producer():
-    """alpha-engine-config-I7412 class guard, cheap half.
-
-    Five detectors were found alarming on a research graph retired
-    2026-07-12 with nothing in the alarming surface saying so — each row
-    described what it measured, never who was supposed to be writing it.
-    A `producer:` field is the minimum a human (or a future sweep) needs to
-    answer "is this row's producer still alive?" without re-deriving it from
-    `sources:` + institutional memory.
-
-    This does NOT check that a named producer still exists in its owning
-    repo — that requires cross-repo static analysis nousergon-lib's own test
-    suite has no way to perform (the producers live in crucible-predictor,
-    crucible-executor, crucible-backtester, crucible-research, nousergon-data
-    — none of them a dependency of this repo). That half is filed as
-    alpha-engine-config-I7412's follow-up rather than faked here.
-    """
-    inv = transparency.load_inventory()
-    missing = [
-        r["id"] for r in inv["inventory"]
-        if not (r.get("producer") or "").strip()
-    ]
-    assert not missing, (
-        f"rows with no `producer:` field: {missing} — every row must name "
-        "its producer so a retired one is documented, not rediscovered"
-    )
-
-
-def test_predictor_decisions_is_gated_on_the_retired_v1_saturday_schedule():
-    """alpha-engine-config-I13597: `predictor/metrics/latest.json` was written
-    only by the v1 weekly pass (trigger `alpha-engine-saturday`, DISABLED since
-    2026-10-28; v1 retired 2026-11-10). With the rule DISABLED the row is
-    GATED and costs no S3 call; if it were re-enabled the real freshness check
-    runs again."""
-    inv = transparency.load_inventory()
-    row = next(r for r in inv["inventory"] if r["id"] == "predictor_decisions")
-    assert row["gated_on_events_rule"] == "alpha-engine-saturday"
-    assert row["gate_reason"]
-    s3 = MagicMock()
-    gated = transparency._check_row(
-        dict(row), date(2026, 11, 12), s3, MagicMock(), _events("DISABLED"),
-    )
-    assert gated.status == "gated"
-    s3.get_object.assert_not_called()
-    live = transparency._check_row(
-        dict(row), date(2026, 11, 12), MagicMock(), MagicMock(), _events("ENABLED"),
-    )
-    assert live.status != "gated"

@@ -228,6 +228,76 @@ def test_registry_override_path_must_exist(monkeypatch, tmp_path):
         env.resolve()
 
 
+# --------------------------------------------------------------- isolation
+
+
+def _isolated() -> dict:
+    """A production environment and one that is isolated from it."""
+    doc = _doc()
+    prod, staging = doc["environments"]["prod"], doc["environments"]["staging"]
+    data = {"bucket": "research", "prefix": "library"}
+    prod["stores"]["library"] = dict(data)
+    prod["stacks"]["orchestration"] = "example-orchestration"
+    prod["schedules_et"]["session"] = {"days": "MON-FRI", "time_et": "09:30"}
+    staging["stores"]["library"] = dict(data)
+    staging["buckets"]["crucible"] = "example-crucible-staging"
+    staging["state_store"]["neon_branch"] = "staging"
+    staging["topics"]["pages"] = staging["topics"]["pages_muted"]
+    staging["llm_cap_usd"] = 0.5
+    staging["schedules_et"] = {
+        "weekly": {"days": "SAT", "time_et": "15:00"},
+        "session": {"days": "MON-FRI", "time_et": "09:30"},
+    }
+    return doc
+
+
+_ISOLATION = {"default_routes": ["ib_paper"], "default_only": ["stacks.orchestration"], "same_time": ["session"]}
+
+
+def test_an_isolated_environment_passes(tmp_path):
+    assert env.isolation_errors(_write(tmp_path, _isolated()), **_ISOLATION) == []
+
+
+@pytest.mark.parametrize(
+    "mutate, needle",
+    [
+        (lambda p, s: s.update(account=p["account"]), "account is the default"),
+        (lambda p, s: s.update(region="eu-west-1"), "region differs"),
+        (lambda p, s: s["trader"].update(routing_allowed=["ib_paper"]), "only the default environment routes"),
+        (lambda p, s: p["trader"].update(routing_allowed=["ib_paper", "ib_live"]), "is not exactly ['ib_paper']"),
+        (lambda p, s: s.update(alert_routing="page"), "alert_routing must be digest"),
+        (lambda p, s: s["topics"].update(pages=p["topics"]["pages"]), "topics.pages is not the muted topic"),
+        (lambda p, s: s["topics"].pop("pages_muted"), "pages_muted must be declared"),
+        (lambda p, s: s["topics"].update(pages="loud", pages_muted="loud"), "end in -muted"),
+        (lambda p, s: s.update(instances=dict(p["instances"])), "instances must be empty"),
+        (lambda p, s: s.update(llm_cap_usd=5.0), "llm_cap_usd"),
+        (lambda p, s: s.update(llm_cap_usd=0.0), "llm_cap_usd"),
+        (lambda p, s: s["state_store"].update(neon_branch="main"), "state_store"),
+        (lambda p, s: s["buckets"].update(crucible=p["buckets"]["crucible"]), "buckets.crucible is a bucket the default"),
+        (lambda p, s: s["buckets"].update(research="example-copy"), "universe must be the one"),
+        (lambda p, s: s["universe"].update(scope="subset"), "universe must be the one"),
+        (lambda p, s: s["stores"]["library"].update(bucket="crucible"), "stores.library must be exactly"),
+        (lambda p, s: s["stores"]["library"].update(prefix="scratch"), "stores.library must be exactly"),
+        (lambda p, s: s["stores"]["crucible"].update(bucket="research"), "stores.crucible must be exactly"),
+        (lambda p, s: s["stacks"].update(orchestration="example-orchestration"), "belongs to prod only"),
+        (lambda p, s: p["stacks"].pop("orchestration"), "default-only stacks.orchestration is not declared"),
+        (lambda p, s: s["stacks"].update(extra="example-extra"), "stacks.extra has no counterpart"),
+        (lambda p, s: s["stacks"].update(crucible="example-other"), "is not the stack prod runs"),
+        (lambda p, s: s["schedules_et"]["weekly"].update(time_et="07:00"), "weekly starts at the same time"),
+    ],
+)
+def test_each_lost_isolation_is_reported(mutate, needle, tmp_path):
+    doc = _isolated()
+    mutate(doc["environments"]["prod"], doc["environments"]["staging"])
+    assert any(needle in error for error in env.isolation_errors(_write(tmp_path, doc), **_ISOLATION))
+
+
+def test_a_registry_that_lost_its_isolated_environment_does_not_pass(tmp_path):
+    doc = _isolated()
+    doc["environments"].pop("staging")
+    assert env.isolation_errors(_write(tmp_path, doc)) == ["no environment besides the default 'prod' is declared"]
+
+
 # ----------------------------------------------------------------------- CLI
 
 
@@ -237,9 +307,18 @@ def _cli(*args: str) -> subprocess.CompletedProcess:
     )
 
 
+def test_cli_check_exits_nonzero_when_isolation_is_lost(tmp_path):
+    flags = ["--default-route", "ib_paper", "--default-only", "stacks.orchestration", "--same-time", "session"]
+    path = _write(tmp_path, _isolated())
+    assert _cli("check", "--registry", str(path), *flags).returncode == 0
+    without_exception = _cli("check", "--registry", str(path), *flags[:4])
+    assert without_exception.returncode == 1 and "schedules_et.session" in without_exception.stderr
+    assert _cli("check", "--registry", str(tmp_path / "missing.yaml")).returncode == 2
+
+
 def test_cli_check_and_show(tmp_path):
     good = _write(tmp_path, _doc())
-    assert _cli("check", str(good)).returncode == 0
+    assert _cli("check", "--registry", str(good)).returncode == 1, "the fixture's environments share buckets"
     shown = _cli("show")
     assert shown.returncode == 0 and '"name": "prod"' in shown.stdout
     assert _cli("show", "nope").returncode == 2

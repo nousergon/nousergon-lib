@@ -9,9 +9,9 @@ of that may reach an AGPL repo on a public remote.
 Two independent assertions, because each catches what the other cannot:
 
 * **over the serialised bytes** — what leaks is what is written to a file, not
-  what a dict happens to hold. Regexes for a digit-dollar amount, a 12-digit
-  account id and an ARN, plus a blocklist of the private document's field
-  names.
+  what a dict happens to hold. A regex for a digit-dollar amount, the shared
+  identifier shapes (``private_repo_check``), and a blocklist of the private
+  document's field names.
 * **over the key shape** — a blocklist only catches the fields someone thought
   of. Every key in both documents must be one of a CLOSED set, so a field
   added to the private source tomorrow cannot appear here at all: it is absent
@@ -33,6 +33,7 @@ import yaml
 
 from nousergon_lib.cost_gate import grade
 from nousergon_lib.cost_gate import resource_map as crm
+from nousergon_lib.private_repo_check import published_identifiers
 
 BUDGETS_PATH = grade.BUDGET_PREFIXES_PATH
 RMAP_PATH = crm.RESOURCE_MAP_PATH
@@ -41,15 +42,6 @@ PACKAGED = [BUDGETS_PATH, RMAP_PATH]
 #: A currency amount in any of the spellings the private document uses:
 #: `$100`, `100 USD`, `monthly_budget_usd: 12.5`.
 _DOLLAR = re.compile(r"\$\s*\d|\d\s*(?:usd|USD)\b")
-
-#: An AWS account id.
-_ACCOUNT_ID = re.compile(r"(?<!\d)\d{12}(?!\d)")
-
-#: Any ARN — it names a live resource, a region and an account at once.
-_ARN = re.compile(r"arn:[a-z0-9-]*:", re.IGNORECASE)
-
-#: An EC2 instance id.
-_INSTANCE_ID = re.compile(r"\bi-[0-9a-f]{8,17}\b")
 
 #: Field names from the private document. Every one of these is a tier-3 fact.
 _BANNED_SUBSTRINGS = (
@@ -87,9 +79,7 @@ def test_no_amount_or_identifier_survives_into_the_packaged_bytes():
     for path in PACKAGED:
         text = path.read_text()
         assert not _DOLLAR.search(text), f"{path}: currency amount"
-        assert not _ACCOUNT_ID.search(text), f"{path}: 12-digit account id"
-        assert not _ARN.search(text), f"{path}: ARN"
-        assert not _INSTANCE_ID.search(text), f"{path}: instance id"
+        assert published_identifiers(text) == [], path
         lowered = text.lower()
         for banned in _BANNED_SUBSTRINGS:
             assert banned.lower() not in lowered, f"{path}: {banned}"
@@ -147,13 +137,8 @@ def test_the_shipped_bounds_match_this_packages_defaults():
     )
 
 
-def test_the_leak_patterns_actually_fire():
-    """A detector nobody has seen fire is unverified. Each pattern is proven
-    against the exact shape it exists to catch."""
+def test_the_amount_pattern_actually_fires():
+    """A detector nobody has seen fire is unverified. The identifier shapes are
+    proven in ``test_published_identifiers.py``."""
     assert _DOLLAR.search("monthly ceiling $100")
     assert _DOLLAR.search("limit: 100 USD")
-    assert _ACCOUNT_ID.search("account 123456789012 owns it")
-    assert not _ACCOUNT_ID.search("updated: 2026-09-20")
-    assert _ARN.search("arn:aws:sns:us-east-1:1:alerts")
-    assert _INSTANCE_ID.search("box i-0abc1234def567890")
-    assert not _INSTANCE_ID.search("i-am-not-an-instance")
