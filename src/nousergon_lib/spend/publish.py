@@ -34,7 +34,7 @@ class DocumentStore:
         self._prefix = f"{prefix}shadow/" if config.mode == "shadow" else prefix
         self._client = client or cast(S3Client, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
 
-    def _load(self, period: str) -> Document | None:
+    def _load(self, period: str, now: datetime) -> Document | None:
         try:
             found = self._client.get_object(Bucket=self._bucket, Key=f"{self._prefix}{period}.json")
         except ClientError as exc:
@@ -46,6 +46,9 @@ class DocumentStore:
         document = Document.model_validate_json(found["Body"].read())
         if (document.period, document.mode) != (period, self._mode):
             raise SpendError(f"the object for {period} ({self._mode}) holds another period's or mode's document")
+        times = [document.as_of, *(row.last_read.at for row in document.providers if row.last_read)]
+        if max(times) > now:
+            raise SpendError(f"the {period} document holds a time in the future")
         return document
 
     def previous(self, now: datetime) -> Document | None:
@@ -53,7 +56,7 @@ class DocumentStore:
         object raises, so a document that was not understood is never written over. Without list
         permission on the prefix S3 answers a missing object with AccessDenied, which raises."""
         last_month = now.date().replace(day=1) - timedelta(days=1)
-        return self._load(now.strftime("%Y-%m")) or self._load(last_month.strftime("%Y-%m"))
+        return self._load(now.strftime("%Y-%m"), now) or self._load(last_month.strftime("%Y-%m"), now)
 
     def save(self, document: Document) -> None:
         self._client.put_object(
