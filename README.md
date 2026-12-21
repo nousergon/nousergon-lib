@@ -567,7 +567,7 @@ from nousergon_lib.quant.factor_risk import estimate_factor_model, portfolio_ris
 
 ### `actions_billing` — daily GitHub Actions minutes against a daily cap
 
-`python -m nousergon_lib.actions_billing --org ORG --repo NAME [--repo NAME] --daily-cap N [--days 7] [--check-id ID] [--dry-run]` reads the organization's billing usage report, upserts one `gha_billing_daily` row per completed UTC day (existing `report` fields it does not own are kept) and publishes a `fleet_check_result`: `attention` over the cap or on pace to pass it, `error` when a day is missing or the read or write failed. Rerunning is safe; the last `--days` days are rewritten while GitHub settles them. The token and database come from `GITHUB_BILLING_TOKEN` and `DATABASE_URL`. `month_spend(items, today)` returns the month-to-date net dollars and last completed day from the same report, for a spend monitor; it is not stored or graded here. Needs the `[postgres]` extra.
+`python -m nousergon_lib.actions_billing --org ORG --repo NAME [--repo NAME] --daily-cap N [--days 7] [--check-id ID] [--dry-run]` reads the organization's billing usage report, upserts one `gha_billing_daily` row per completed UTC day (existing `report` fields it does not own are kept) and publishes a `fleet_check_result`: `attention` over the cap or on pace to pass it, `error` when a day is missing, holds an Actions line that cannot be counted, or the read or write failed. Rerunning is safe; the last `--days` days are rewritten while GitHub settles them. The token and database come from `GITHUB_BILLING_TOKEN` and `DATABASE_URL`. Needs the `[postgres]` extra.
 
 ### `repo_roster` — a validated YAML roster that classifies an organisation's repositories by role
 

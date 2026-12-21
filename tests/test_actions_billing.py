@@ -24,7 +24,7 @@ YESTERDAY, DAY_BEFORE = date(2030, 3, 1), date(2030, 2, 28)
 ARGS = ["--org", "example", "--repo", "private-a", "--daily-cap", "100"]
 
 
-def item(day: str, quantity: float, repo: str = "private-a", **changes: object) -> dict[str, object]:
+def item(day: str, quantity: float, repo: str | None = "private-a", **changes: object) -> dict[str, object]:
     return {"date": f"{day}T00:00:00Z", "product": "actions", "sku": "Actions Linux", "quantity": quantity,
             "unitType": "Minutes", "pricePerUnit": 1, "grossAmount": 1, "discountAmount": 1, "netAmount": 0,
             "organizationName": "example", "repositoryName": repo, **changes}
@@ -93,25 +93,46 @@ def test_a_run_keeps_fields_another_writer_stored_and_ignores_an_older_run(
     assert json.loads(capsys.readouterr().out.splitlines()[0])["uncounted_repos"] == ["public-b"]
 
 
-def test_a_missing_day_or_fractional_minute_is_never_graded_healthy():
-    def graded(*rows):
-        items = actions_billing.UsageReport.model_validate({"usageItems": rows}).items
-        return actions_billing.grade(actions_billing.daily_minutes(items, ["private-a"])[0], 100, NOW)[0]
-
-    settled = [item("2030-02-28", 60), item("2030-03-01", 70)]
-    assert graded(*settled) == "ok"
-    assert graded(*settled, item("2030-03-02", 51)) == "attention"  # half the day gone: on pace for 102
-    assert graded(settled[0], item("2030-03-01", 3.5, unitType="GigabyteHours")) == "error"
-    with pytest.raises(actions_billing.BillingError):
-        graded(*settled, item("2030-03-02", 1.5))
-
-
-def test_month_spend_excludes_last_month_and_an_empty_report_is_unknown_not_free():
-    rows = [item("2030-02-28", 1, netAmount=9), item("2030-03-01", 1, "public-b", product="copilot", netAmount=0.5),
-            item("2030-03-02", 1, netAmount=0.25)]
+def graded(*rows: dict[str, object], now: datetime = NOW) -> tuple[str, list[str]]:
     items = actions_billing.UsageReport.model_validate({"usageItems": rows}).items
-    assert actions_billing.month_spend(items, NOW.date()) == (0.75, YESTERDAY)
-    assert actions_billing.month_spend(items[:1], NOW.date()) is None
+    days, invalid, _ = actions_billing.daily_minutes(items, ["private-a"])
+    status, _, findings = actions_billing.grade(days, invalid, 100, now)
+    return status, [finding["key"] for finding in findings]
+
+
+SETTLED = [item("2030-02-28", 60), item("2030-03-01", 70)]
+
+
+def test_a_missing_day_is_unknown_and_storage_is_not_minutes():
+    assert graded(*SETTLED) == ("ok", [])
+    storage = item("2030-03-01", 3.5, None, sku="Actions storage", unitType="GigabyteHours")
+    assert graded(SETTLED[0], storage) == ("error", ["unknown:2030-03-01"])
+
+
+def test_minutes_just_after_midnight_do_not_page_as_an_over_cap_pace():
+    assert graded(*SETTLED, item("2030-03-02", 51)) == ("attention", ["pace:2030-03-02"])  # noon: on pace for 102
+    assert graded(*SETTLED, item("2030-03-02", 20), now=NOW.replace(hour=0, minute=5)) == ("ok", [])
+
+
+@pytest.mark.parametrize("bad", [
+    pytest.param({"repositoryName": None}, id="unattributed-minutes-are-dropped"),
+    pytest.param({"quantity": -40}, id="negative-minutes-cancel-real-usage"),
+    pytest.param({"quantity": 1.5}, id="fractional-minutes-are-truncated"),
+    pytest.param({"unitType": "Seconds"}, id="a-changed-unit-is-dropped"),
+    pytest.param({"sku": ""}, id="minutes-without-a-sku-are-stored"),
+])
+def test_a_line_that_cannot_be_counted_is_an_error_and_keeps_the_stored_total(bad, published, monkeypatch):
+    rows = [*SETTLED, item("2030-03-01", 5) | bad]
+    stored: list[date] = []
+    by_month = {2: rows[:1], 3: rows[1:]}
+    monkeypatch.setattr(actions_billing, "api_json",
+                        lambda _method, path, _token: ({"usageItems": by_month[int(path.rpartition("=")[2])]}, ""))
+    monkeypatch.setattr(actions_billing, "store", lambda _url, reports, *_: stored.extend(reports))
+    monkeypatch.setenv("DATABASE_URL", "unused")
+    assert actions_billing.main(ARGS) == 1
+    assert stored == [DAY_BEFORE]
+    assert published[0]["status"] == "error"
+    assert [finding["key"] for finding in published[0]["findings"]] == ["invalid:2030-03-01"]
 
 
 def test_a_denied_read_or_a_database_failure_is_an_error_and_leaks_no_host(published, monkeypatch, capsys):

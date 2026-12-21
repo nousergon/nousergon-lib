@@ -4,8 +4,10 @@ Each run reads GitHub's billing usage report and upserts one ``gha_billing_daily
 completed UTC day. The report settles for some hours after a day ends, so every run rewrites the
 last ``--days`` days (default 7): a rerun or a missed run needs nothing special. It then publishes
 one fleet check: ``attention`` for a recent day over the cap or a day on pace to pass it, ``error``
-when a figure is missing. A day GitHub does not report is unknown: it gets no row, and it never
-reads as zero.
+when a figure is missing. A day GitHub does not report is unknown: it never reads as zero. A day
+with any Actions line this module cannot account for (no repository, an unexpected unit, a negative
+or fractional quantity) is invalid: a partial total could look healthy. Neither gets a row, and a
+total already stored for it stays.
 
 Minutes are GitHub's own figures: whole job minutes on GitHub-hosted runners, every SKU at face
 value. GitHub no longer weights minutes by operating system (its plans count cost instead), so no
@@ -50,6 +52,10 @@ DATABASE_URL_ENV = "DATABASE_URL"
 #: Completed days the check grades. The older one catches minutes that settled after its own run.
 GRADED_DAYS = 2
 
+#: Smallest share of a day used to project it, so a few minutes just after midnight UTC do not
+#: extrapolate to an over-cap day.
+MIN_PACE_SHARE = 0.25
+
 DDL = """CREATE TABLE IF NOT EXISTS gha_billing_daily (
     day date PRIMARY KEY,
     observed_at timestamptz NOT NULL,
@@ -78,9 +84,8 @@ class UsageItem(BaseModel):
     product: str
     sku: str
     quantity: float
-    net_amount: float = Field(alias="netAmount")
     unit_type: str = Field(alias="unitType")
-    repository: str = Field(default="", alias="repositoryName")
+    repository: str | None = Field(default=None, alias="repositoryName")
 
 
 class UsageReport(BaseModel):
@@ -101,37 +106,35 @@ def fetch_usage(org: str, months: Sequence[date], token: str) -> list[UsageItem]
     return items
 
 
-def daily_minutes(items: Sequence[UsageItem], repos: Sequence[str]) -> tuple[DailyMinutes, list[str]]:
-    """Actions minutes per day for ``repos``, and the other repositories that had any."""
+def daily_minutes(items: Sequence[UsageItem], repos: Sequence[str]) -> tuple[DailyMinutes, dict[date, str], list[str]]:
+    """``(minutes, invalid, uncounted)`` for ``repos``.
+
+    ``invalid`` maps a day to why its total cannot be trusted; such a day is not in ``minutes``.
+    ``uncounted`` names the other repositories that had Actions minutes.
+    """
     wanted = {repo.casefold(): repo for repo in repos}
     days: defaultdict[date, Counter[tuple[str, str]]] = defaultdict(Counter)
+    invalid: dict[date, str] = {}
     uncounted: set[str] = set()
     for item in items:
-        if item.product.casefold() != "actions" or item.unit_type.casefold() != "minutes":
+        # Every Actions SKU is runner time except the storage ones, which GitHub names "storage".
+        if item.product.casefold() != "actions" or "storage" in item.sku.casefold():
             continue
+        day = date.fromisoformat(item.date[:10])
         # GitHub's documented example is "owner/name"; live reports have carried the bare name.
-        name = item.repository.rpartition("/")[2]
+        name = (item.repository or "").rpartition("/")[2]
         repo = wanted.get(name.casefold())
-        if repo is None:
+        if not name:
+            invalid[day] = "an Actions line names no repository"
+        elif repo is None:
             uncounted.add(name)
-            continue
-        if not item.quantity.is_integer():
-            raise BillingError("GitHub billing usage reported a fractional Actions minute")
-        days[date.fromisoformat(item.date[:10])][repo, item.sku.casefold()] += int(item.quantity)
-    return days, sorted(uncounted)
-
-
-def month_spend(items: Sequence[UsageItem], today: date) -> tuple[float, date | None] | None:
-    """Net dollars this month across every GitHub product, and the last completed day reported.
-
-    ``None`` when GitHub reports nothing for the month: unknown, not zero. The day is ``None``
-    when only today is reported. GitHub does not mark a day as final, so recent days may still grow.
-    """
-    month = [(day, item.net_amount) for item in items
-             if (day := date.fromisoformat(item.date[:10])).replace(day=1) == today.replace(day=1)]
-    if not month:
-        return None
-    return math.fsum(net for _, net in month), max((day for day, _ in month if day < today), default=None)
+        elif not item.sku or item.unit_type.casefold() != "minutes":
+            invalid[day] = "an Actions line has no SKU or is not in minutes"
+        elif item.quantity < 0 or not item.quantity.is_integer():
+            invalid[day] = "an Actions line has a negative or fractional quantity"
+        else:
+            days[day][repo, item.sku.casefold()] += int(item.quantity)
+    return {day: usage for day, usage in days.items() if day not in invalid}, invalid, sorted(uncounted)
 
 
 def day_report(day: date, usage: Mapping[tuple[str, str], int], daily_cap: int) -> dict[str, object]:
@@ -157,8 +160,10 @@ def store(database_url: str, reports: Mapping[date, Mapping[str, object]], run_i
             cursor.execute(UPSERT, (day, observed_at, run_id, json.dumps(report)))
 
 
-def grade(days: DailyMinutes, daily_cap: int, now: datetime) -> tuple[str, str, list[dict[str, str]]]:
-    """``(status, summary, findings)`` for the last completed days and today's pace.
+def grade(
+    days: DailyMinutes, invalid: Mapping[date, str], daily_cap: int, now: datetime
+) -> tuple[str, str, list[dict[str, str]]]:
+    """``(status, summary, findings)`` for the last completed days, today's pace and every invalid day.
 
     Today's pace is the linear run rate of the minutes GitHub has reported so far. The report lags,
     so it can miss an over-cap day but the next run grades the real total. Today being absent is
@@ -166,20 +171,22 @@ def grade(days: DailyMinutes, daily_cap: int, now: datetime) -> tuple[str, str, 
     """
     today = now.date()
     status = fleet_check_result.STATUS_OK
-    parts: list[str] = []
-    findings: list[dict[str, str]] = []
+    parts: list[str] = [f"{day} invalid" for day in sorted(invalid)]
+    findings = [{"key": f"invalid:{day}", "detail": why} for day, why in sorted(invalid.items())]
     if today in days:
         so_far = sum(days[today].values())
-        elapsed = max(now - datetime.combine(today, time(), timezone.utc), timedelta(minutes=1))
-        projected = math.ceil(so_far * (timedelta(days=1) / elapsed))
+        share = (now - datetime.combine(today, time(), timezone.utc)) / timedelta(days=1)
+        projected = math.ceil(so_far / max(share, MIN_PACE_SHARE))
         parts.append(f"today {so_far:,} so far, on pace for {projected:,}")
         if projected > daily_cap:
             status = fleet_check_result.STATUS_ATTENTION
             findings.append({"key": f"pace:{today}", "detail": f"on pace for {projected:,} minutes, cap {daily_cap:,}"})
-    else:
+    elif today not in invalid:
         parts.append("today not reported yet")
     completed = [today - timedelta(days=back) for back in range(1, GRADED_DAYS + 1)]
     for day in completed:
+        if day in invalid:
+            continue
         if day not in days:
             findings.append({"key": f"unknown:{day}", "detail": "GitHub reports no Actions minutes for this day"})
             parts.append(f"{day} unknown")
@@ -189,7 +196,7 @@ def grade(days: DailyMinutes, daily_cap: int, now: datetime) -> tuple[str, str, 
         if minutes > daily_cap:
             status = fleet_check_result.STATUS_ATTENTION
             findings.append({"key": f"over-cap:{day}", "detail": f"{minutes:,} minutes, cap {daily_cap:,}"})
-    if any(day not in days for day in completed):
+    if invalid or any(day not in days for day in completed):
         status = fleet_check_result.STATUS_ERROR
     return status, f"Actions minutes against a daily cap of {daily_cap:,}: " + "; ".join(parts), findings
 
@@ -205,18 +212,20 @@ def _env(name: str) -> str:
     return value
 
 
-def _collect(args: argparse.Namespace, run_id: str, now: datetime) -> DailyMinutes:
+def _collect(args: argparse.Namespace, run_id: str, now: datetime) -> tuple[DailyMinutes, dict[date, str]]:
     today = now.date()
     window = [today - timedelta(days=back) for back in range(args.days, -1, -1)]
     items = fetch_usage(args.org, sorted({day.replace(day=1) for day in window}), _env(TOKEN_ENV))
-    days, uncounted = daily_minutes(items, args.repo)
+    days, found_invalid, uncounted = daily_minutes(items, args.repo)
+    invalid = {day: why for day, why in found_invalid.items() if day in window}
     reports = {day: day_report(day, days[day], args.daily_cap) for day in window[:-1] if day in days}
     _log("read", run_id, minutes={str(day): report["github_billed_minutes"] for day, report in reports.items()},
-         unknown_days=[str(day) for day in window[:-1] if day not in days], uncounted_repos=uncounted)
+         unknown_days=[str(day) for day in window[:-1] if day not in days and day not in invalid],
+         invalid_days={str(day): why for day, why in invalid.items()}, uncounted_repos=uncounted)
     if not args.dry_run:
         store(_env(DATABASE_URL_ENV), reports, run_id, now)
         _log("store", run_id, days=len(reports))
-    return days
+    return days, invalid
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -243,7 +252,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_id = os.environ.get("INVOCATION_ID") or str(uuid4())
     findings: list[dict[str, str]] = []
     try:
-        status, summary, findings = grade(_collect(args, run_id, now), args.daily_cap, now)
+        status, summary, findings = grade(*_collect(args, run_id, now), args.daily_cap, now)
     except Exception as exc:  # noqa: BLE001 - every failure must reach the check as an error
         # Only our own messages are published: a driver's can carry the database host or user.
         reason = str(exc) if isinstance(exc, BillingError) else type(exc).__name__
