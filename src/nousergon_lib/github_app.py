@@ -35,7 +35,7 @@ import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Literal, TextIO
+from typing import Annotated, ClassVar, Literal, TextIO
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -76,8 +76,25 @@ def _safe_urlopen(req: urllib.request.Request, *, timeout: float) -> http.client
     return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 -- scheme validated above
 
 
-class GitHubAppTokenError(RuntimeError):
+class CredentialError(Exception):
+    """Any App credential failure, typed for one alarm in every mode (worker push, tracker, deploy).
+
+    ``outcome`` and ``reason`` are the sanitized form: fixed codes, safe to log and to page on, the
+    same pair the credential helper's event carries. ``str(exc)`` may carry a provider error body,
+    so a consumer publishes these two, never the message.
+    """
+
+    outcome: ClassVar[Literal["refused", "mint_failed"]]
+
+    @property
+    def reason(self) -> str:
+        return "mint"
+
+
+class GitHubAppTokenError(CredentialError, RuntimeError):
     """An installation token could not be minted (fail loud, no fallback here)."""
+
+    outcome = "mint_failed"
 
     def __init__(self, message: str, *, status: int | None = None) -> None:
         super().__init__(message)
@@ -383,11 +400,17 @@ class CredentialConfig(BaseModel):
             raise CredentialRefused("config_invalid") from exc
 
 
-class CredentialRefused(ValueError):
+class CredentialRefused(CredentialError, ValueError):
     """The request is outside the configured grants (fail closed, mint nothing).
 
     The message is a stable reason code, safe to log and to alarm on.
     """
+
+    outcome = "refused"
+
+    @property
+    def reason(self) -> str:
+        return str(self)
 
 
 def mode_token(config: CredentialConfig, mode: str, repo: str) -> str:
@@ -422,7 +445,8 @@ def _requested_repo(stdin: TextIO, owner: str) -> str:
 def _log(**fields: object) -> None:
     """The one structured event per request, on stderr. Git forwards it; the token never enters it.
 
-    ``outcome=refused|mint_failed`` is what a host's log alarm keys on.
+    ``outcome=refused|mint_failed reason=<code>`` is what a host's alarm keys on; an in-process
+    caller of :func:`mode_token` reads the same pair from :class:`CredentialError`.
     """
     sys.stderr.write(_HELPER + ": " + " ".join(f"{k}={v}" for k, v in fields.items()) + "\n")
 
@@ -459,11 +483,11 @@ def git_credential_main(argv: Sequence[str] | None = None, stdin: TextIO | None 
             repo = _requested_repo(stdin or sys.stdin, config.owner)
         token = mode_token(config, mode, repo)
     except CredentialRefused as exc:
-        _log(op=op, mode=mode, repo=repo or "-", outcome="refused", reason=str(exc))
+        _log(op=op, mode=mode, repo=repo or "-", outcome=exc.outcome, reason=exc.reason)
         return 1
     except GitHubAppTokenError as exc:
         # Status only: a provider error body is never echoed.
-        _log(op=op, mode=mode, repo=repo, outcome="mint_failed", reason="mint", status=exc.status or "-")
+        _log(op=op, mode=mode, repo=repo, outcome=exc.outcome, reason=exc.reason, status=exc.status or "-")
         return 1
     except Exception as exc:  # noqa: BLE001 -- fail closed with the event; the message may carry provider text
         _log(op=op, mode=mode, repo=repo or "-", outcome="mint_failed", reason=type(exc).__name__)

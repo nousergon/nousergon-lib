@@ -80,7 +80,7 @@ def test_issues_mode_token_with_exact_scope_and_never_logs_it(config_path, mints
     assert "outcome=issued" in err and TOKEN not in err and TOKEN not in caplog.text
 
 
-def test_mint_failure_logs_status_not_provider_body(config_path, monkeypatch, capsys) -> None:
+def test_mint_failure_logs_status_not_provider_body_and_types_it_for_in_process_callers(config_path, monkeypatch, capsys) -> None:
     def fail(**_: Any) -> str:
         raise github_app.GitHubAppTokenError("HTTP 422: body-with-detail", status=422)
 
@@ -89,6 +89,11 @@ def test_mint_failure_logs_status_not_provider_body(config_path, monkeypatch, ca
     out, err = capsys.readouterr()
     assert (code, out) == (1, "")
     assert "outcome=mint_failed reason=mint status=422" in err and "body-with-detail" not in err
+    # An in-process caller (a worker's tracker or push token) gets the same sanitized pair to page on.
+    for repo, pair in ((f"r{REPO}", ("mint_failed", "mint")), ("other", ("refused", "repo_not_allowed"))):
+        with pytest.raises(github_app.CredentialError) as raised:
+            github_app.mode_token(github_app.CredentialConfig.load(config_path), "push", repo)
+        assert (raised.value.outcome, raised.value.reason) == pair
 
 
 @pytest.mark.parametrize(
