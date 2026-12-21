@@ -10,6 +10,7 @@ import json
 import subprocess
 import sys
 from difflib import unified_diff
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -401,6 +402,7 @@ def test_cli_prints_one_row_per_commit_and_exits_by_the_contract(
 
 _REFERENCE = """\
 import json, sys
+from importlib.metadata import version
 from pathlib import Path
 from nousergon_lib import redline as rl
 policy = rl.load_policy(Path(sys.argv[1]))
@@ -427,7 +429,11 @@ def _parity(clone: Path, tmp_path: Path, mode: str, *, head: str = "HEAD", windo
 def test_parity_selects_base_head_and_window_and_a_single_mismatch_turns_it_red(
         clone: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert _parity(clone, tmp_path, "agree") == 0
-    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"commits": 3, "drift": 0, "red": 2}
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {
+        "commits": 3, "drift": 0, "red": 2,
+        "classifier_version": version("nousergon-lib"),
+        "policy_loader": "nousergon_lib.redline.policy.load_policy",
+    }
     assert _parity(clone, tmp_path, "red") == 0, "the reference's own red-line exit 1 is a verdict, not an error"
     capsys.readouterr()
     assert _parity(clone, tmp_path, "drift") == 1
@@ -531,3 +537,8 @@ def test_issue_topic_capture_is_limited_to_the_static_line_domain(captured: str,
     policy = rl.RedLinePolicy.model_validate(
         {"schema_version": 1, "issue_labels": [{"pattern": r"red-(?P<line>[0-9]+)", "line": 3}]})
     assert rl.lines_of(rl.classify_issue(REPO, [], policy, labels=[f"red-{captured}"])) == [expected]
+def test_parity_refuses_an_installed_version_other_than_the_pin(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["parity", "--policy", str(POLICY_FILE), "--repo", REPO, "--base", "HEAD",
+                     "--head", "0" * 40, "--expected-version", "0.0.0",
+                     "--reference-cmd", "unused"]) == 2
+    assert "expected classifier 0.0.0, installed" in capsys.readouterr().err

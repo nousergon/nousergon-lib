@@ -25,7 +25,8 @@ string alone), and exit 0 or 1. It classifies each SHA here and compares the red
 (line, path, rule) set. Exit 0: every commit agrees; 1: drift, one JSON line per disagreeing commit;
 2: could not compare (bad refs, a failed or short reference run, a malformed row). A summary ends stdout::
 
-    {"commits": 52, "drift": 0, "red": 3}
+    {"commits": 52, "drift": 0, "red": 3,
+     "classifier_version": "<version>", "policy_loader": "<qualified name>"}
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Sequence
+from importlib.metadata import version
 from pathlib import Path
 from typing import cast
 
@@ -48,10 +50,17 @@ from nousergon_lib.redline.git import classify_git, commits, git_changes, recent
 from nousergon_lib.redline.policy import PolicyError, RedLinePolicy, load_policy
 
 
+def _artifact() -> dict[str, str]:
+    return {
+        "classifier_version": version("nousergon-lib"),
+        "policy_loader": f"{load_policy.__module__}.{load_policy.__qualname__}",
+    }
+
+
 def _row(sha: str, base: str | None, found: list[Finding]) -> str:
     findings = [{"line": f.line, "path": f.path, "rule": f.rule, "detail": f.detail, "text": f.text()}
                 for f in found]
-    return json.dumps({"sha": sha, "base": base, "red_lines": lines_of(found), "findings": findings})
+    return json.dumps({"sha": sha, "base": base, "red_lines": lines_of(found), "findings": findings, **_artifact()})
 
 
 Key = tuple[int, str, str]
@@ -112,7 +121,7 @@ def _parity(root: Path, repo: str, policy: RedLinePolicy, shas: list[str], comma
             drift += 1
             print(json.dumps({"sha": sha, "reference": {"red_lines": theirs[0], "findings": theirs[1]},
                               "ours": {"red_lines": ours[0], "findings": ours[1]}}))
-    print(json.dumps({"commits": len(shas), "drift": drift, "red": red}))
+    print(json.dumps({"commits": len(shas), "drift": drift, "red": red, **_artifact()}))
     return 1 if drift else 0
 
 
@@ -124,6 +133,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cl.add_argument("--against", metavar="BASE",
                     help="also grade the delta from BASE to each REV's last commit as one change set, trailers excluded")
     pa = sub.add_parser("parity", help="run another classifier beside this one (exit 1: drift, 2: could not compare)")
+    pa.add_argument("--expected-version", help="required installed nousergon-lib version")
     pa.add_argument("--base", required=True, help="the trusted ref (e.g. origin/main)")
     pa.add_argument("--head", required=True, help="the exact head SHA under test")
     pa.add_argument("--window", type=int, default=50, help="newest commits on --base also compared (default 50)")
@@ -137,6 +147,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     root: Path = args.root
     repo: str = args.repo
     try:
+        if args.cmd == "parity" and args.expected_version is not None:
+            installed = _artifact()["classifier_version"]
+            if installed != args.expected_version:
+                raise ValueError(f"expected classifier {args.expected_version}, installed {installed}")
         policy = load_policy(args.policy)
         if args.cmd == "parity":
             shas = comparison_set(root, str(args.base), str(args.head), int(args.window))
