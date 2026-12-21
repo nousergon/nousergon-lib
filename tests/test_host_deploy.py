@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from nousergon_lib import host_deploy, host_release
+from tests.test_host_release import Systemd
 
 LOCK = b"example-lock"
 WORKER, TIMER = "example-apply.service", "example-deploy.timer"
@@ -23,6 +24,8 @@ class Host:
     def __init__(self, tmp_path: Path) -> None:
         self.root, self.units = tmp_path / "example", tmp_path / "units"
         self.units.mkdir()
+        self.systemd = Systemd(self.units)
+        self.failing = ""
         self.tree = "a" * 40
         self.calls: list[str] = []
         self.inactive: set[str] = set()
@@ -57,6 +60,8 @@ class Host:
 
     def run(self, argv: Sequence[str]) -> str:
         self.calls.append(" ".join(argv))
+        if self.failing and self.failing in " ".join(argv):
+            raise host_release.CommandFailed(Path(argv[0]).name, 1, "output of the command")
         if "FETCH_HEAD" in argv:
             _ = self.write(self.root / "source/example")
         elif "rev-parse" in argv:
@@ -67,6 +72,8 @@ class Host:
             raise host_release.CommandFailed("systemctl", 3, "")
         elif "MainPID" in argv:
             return "0"
+        elif argv[0] == "systemctl":
+            return self.systemd(*argv[1:])
         elif "report" in argv:
             return json.dumps({"pid": 0, "release": os.path.realpath(self.root / "current/config/config.yaml")})
         return ""
@@ -147,3 +154,15 @@ def test_a_product_with_both_or_neither_unit_source_is_refused(host: Host, tmp_p
     config = host.write(tmp_path / "product")
     with pytest.raises(ValueError, match="exactly one unit source"):
         _ = host_deploy.main(["--config", str(config), "check"])
+
+
+def test_a_failed_health_command_is_named_in_the_log_with_its_secrets_masked_and_no_output(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Two commands of one program were indistinguishable: the log said only CommandFailed."""
+    host.block["health"]["commands"] = [["test", "/first"], ["test", "/second", "token=hunter2"]]
+    host.failing = "test /second"
+    assert host.deploy(host_deploy.load(host.write(tmp_path / "bootstrap"))) == "error"
+    log = capsys.readouterr().out
+    assert "health probe failed: test /second token=[REDACTED] exited 1" in log
+    assert "hunter2" not in log and "output of the command" not in log

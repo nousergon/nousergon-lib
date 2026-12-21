@@ -28,7 +28,7 @@ from typing_extensions import Self
 
 from nousergon_lib import host_release
 from nousergon_lib.github_app import CredentialConfig
-from nousergon_lib.host_release import HealthObservation, ReleasePin, ReleaseSpec, Run
+from nousergon_lib.host_release import CommandFailed, HealthObservation, ReleasePin, ReleaseSpec, Run
 from nousergon_lib.yaml_strict import safe_load_unique
 
 Argv = tuple[str, ...]
@@ -74,7 +74,7 @@ class Metric(_Section):
 
 
 class Health(_Section):
-    """What proves a release live, beyond its unit links, its worker and its active timers."""
+    """What proves a release live, beyond its installed units, its active timers and its worker."""
 
     seconds: float = 120
     #: Each must exit 0.
@@ -153,13 +153,17 @@ def spec(block: Deploy) -> ReleaseSpec:
         stated, config = release_block(release), str(release / "config" / name)
         if stated.release.staged:  # its units are not installed; it was qualified before activation
             return HealthObservation(None, config)
-        for unit in host_release.installable(release / "systemd"):
-            if unit.endswith(".timer"):  # one call each: `is-active` passes when any one unit is active
-                _ = run(["systemctl", "is-active", "--quiet", unit])
+
+        def passes(argv: Sequence[str]) -> str:
+            try:
+                return run(argv)
+            except CommandFailed as failure:  # the program alone does not tell two `test` commands apart
+                raise CommandFailed(shlex.join(argv), failure.returncode, "") from failure
+
         for argv in stated.health.commands:
-            _ = run(filled(argv, release))
+            _ = passes(filled(argv, release))
         if stated.health.report:
-            state = cast(dict[str, object], json.loads(run(filled(stated.health.report, release))))
+            state = cast(dict[str, object], json.loads(passes(filled(stated.health.report, release))))
             return HealthObservation(str(state["pid"]), str(state["release"]))
         worker = stated.worker_unit
         pid = run(["systemctl", "show", worker, "-p", "MainPID", "--value"]) if worker else None

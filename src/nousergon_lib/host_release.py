@@ -31,9 +31,12 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Final, Protocol, TypedDict, cast
+
+from pydantic import TypeAdapter
 
 from nousergon_lib.fleet_check_result import (
     RESEARCH_BUCKET,
@@ -296,7 +299,8 @@ def failure_summary(exc: BaseException) -> str:
     """Log structured failure facts and mask any forwarded diagnostics.
 
     Free-form messages are forwarded only from failures originating in this
-    module. Probe failures report the recognized class of their cause alone.
+    module. A probe failure reports the command that failed, masked and without its output, or
+    else the recognized class of its cause alone.
     """
     kind = type(exc).__name__
     if kind not in _KNOWN_FAILURES:
@@ -304,6 +308,8 @@ def failure_summary(exc: BaseException) -> str:
     if isinstance(exc, json.JSONDecodeError):
         return f"{kind} line={exc.lineno} column={exc.colno}"
     if isinstance(exc, CommandFailed) and exc.program == "health-probe" and exc.__cause__ is not None:
+        if isinstance(exc.__cause__, CommandFailed):
+            return f"health probe failed: {failure_tail(exc.__cause__.program)} exited {exc.__cause__.returncode}"
         cause = type(exc.__cause__).__name__
         return f"health probe failed: {cause if cause in _KNOWN_FAILURES else 'unclassified child failure'}"
     if isinstance(exc, CommandFailed) and _PROGRAM.fullmatch(exc.program):
@@ -430,12 +436,40 @@ def point(link: Path, target: Path | None) -> None:
         swap(link, target)
 
 
-def sync(directory: Path) -> None:
-    descriptor = os.open(directory, os.O_RDONLY)
+def links_to(link: Path, *targets: Path) -> bool:
+    """Whether `link` is a symlink whose own text is one of `targets`."""
+    return link.is_symlink() and os.readlink(link) in {str(target) for target in targets}
+
+
+def copy(source: Path, target: Path) -> None:
+    """Copy a file, or a symlink as itself, over `target` atomically and durably."""
+    staged = target.with_name(target.name + ".new")
+    staged.unlink(missing_ok=True)
+    _ = shutil.copy2(source, staged, follow_symlinks=False)
+    if not staged.is_symlink():
+        sync(staged)
+    _ = staged.replace(target)
+    sync(target.parent)
+
+
+def sync(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
     try:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+@dataclass(frozen=True)
+class Displaced:
+    """Another owner's unit files that an activation replaces, by name, and which of their units
+    were enabled and active. The files are kept in `<root>/displaced` until the record closes:
+    the release is then proven and later rollbacks go to releases that own the units, or the
+    rollback has put the files back."""
+
+    files: tuple[str, ...] = ()
+    enabled: tuple[str, ...] = ()
+    active: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -449,6 +483,7 @@ class Activation:
     origin: Path | None
     prior: Path | None
     started_at: str
+    displaced: Displaced = Displaced()
 
     @staticmethod
     def path(root: Path) -> Path:
@@ -458,16 +493,20 @@ class Activation:
     def read(cls, root: Path) -> Activation | None:
         """The open record, or None. An unreadable record raises: never guessed around."""
         try:
-            data = cast(dict[str, str | None], json.loads(cls.path(root).read_text()))
+            data = cast(dict[str, object], json.loads(cls.path(root).read_text()))
         except FileNotFoundError:
             return None
 
         def release(key: str) -> Path | None:
-            value = data[key]
+            value = cast("str | None", data[key])
             return None if value is None else Path(value)
 
         try:
-            return cls(Path(cast(str, data["to"])), release("from"), release("previous"), str(data["started_at"]))
+            # Absent from a record written before this field existed.
+            displaced = TypeAdapter(Displaced).validate_python(data.get("displaced", {}))
+            return cls(
+                Path(cast(str, data["to"])), release("from"), release("previous"), str(data["started_at"]), displaced
+            )
         except (KeyError, TypeError) as malformed:
             raise ValueError(f"{cls.path(root)} is not an activation record: {malformed!r}") from malformed
 
@@ -480,6 +519,7 @@ class Activation:
             "to": str(self.target),
             "previous": self.prior and str(self.prior),
             "started_at": self.started_at,
+            "displaced": asdict(self.displaced),
         }
         with staged.open("w") as handle:
             _ = handle.write(json.dumps(body, sort_keys=True))
@@ -492,6 +532,7 @@ class Activation:
     def close(cls, root: Path) -> None:
         cls.path(root).unlink()
         sync(root)
+        shutil.rmtree(root / "displaced", ignore_errors=True)
 
 
 def linked(link: Path) -> Path | None:
@@ -645,37 +686,123 @@ class Deployer:
         stop = (worker, *spec.rollback_stop_units, *(enable if spec.timer_units is None else ()))
         return Plan(False, worker, enable, start, tuple(dict.fromkeys(unit for unit in stop if unit)))
 
-    def owned(self, name: str) -> bool:
-        """Whether the installed unit is this deployer's link through `current`."""
-        link = self.units_dir / name
-        return link.is_symlink() and os.readlink(link) == str(self.spec.root / "current" / "systemd" / name)
+    def links(self, release: Path, plan: Plan) -> dict[str, str]:
+        """Every name `release` installs in the unit directory, with the unit file it names: each
+        file, and each enabled instance of a template. Left to itself `systemctl enable` links an
+        instance to the release it resolved, which keeps running that release's file after `current`
+        moves and dangles once it is pruned."""
+        if plan.staged:
+            return {}
+        links = {name: name for name in sorted(p.name for p in (release / "systemd").iterdir())}
+        for unit in plan.enable:
+            template = f"{unit.partition('@')[0]}@{Path(unit).suffix}"
+            if unit not in links and template in links:
+                links[unit] = template
+        return links
 
-    def drifted(self, release: Path) -> list[str]:
-        """The release's units whose installed link was overwritten or removed."""
-        if self.plan(release).staged:
-            return []
-        drifted = [name for name in sorted(p.name for p in (release / "systemd").iterdir()) if not self.owned(name)]
+    def drifted(self, release: Path) -> dict[str, str]:
+        """Each unit of the current release that is no longer installed as the release installs it,
+        and why: its link overwritten, masked or removed, its enablement gone, or its timer not
+        running. Units are asked about one at a time: systemctl answers yes for several when any
+        one of them is."""
+        plan = self.plan(release)
+        links = self.links(release, plan)
+        current = self.spec.root / "current" / "systemd"
+        drifted = {
+            name: "link overwritten or missing"
+            for name, file in links.items()
+            if not links_to(self.units_dir / name, current / file)
+        }
+        enabled = [] if plan.staged else [unit for unit in installable(release / "systemd") if unit in plan.enable]
+        queries = [("is-enabled", unit, "not enabled") for unit in enabled]
+        queries += [("is-active", unit, "timer not active") for unit in plan.enable if unit.endswith(".timer")]
+        for query, unit, reason in queries:
+            try:
+                _ = self.run(["systemctl", query, "--quiet", unit])
+            except CommandFailed:
+                _ = drifted.setdefault(unit, reason)
         if drifted:
-            self.log("links", "drifted", release=release.name, units=drifted)
+            self.log("units", "drifted", release=release.name, units=drifted)
         return drifted
+
+    def show(self, unit: str, *properties: str) -> list[str]:
+        """The unit's systemd properties; one that systemd does not report is an error, not a default."""
+        output = self.run(["systemctl", "show", unit, *(f"--property={name}" for name in properties)])
+        found = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        if missing := [name for name in properties if name not in found]:
+            raise CommandFailed("systemctl", 1, f"no {', '.join(missing)} for {unit}")
+        return [found[name] for name in properties]
+
+    def restarted(self, worker: str) -> bool:
+        """Whether systemd restarted the worker by itself within one contract interval. A worker in
+        a restart loop is active, with a consistent process, whenever a run happens to look between
+        two crashes; a single recovered crash clears after the interval. An activation's own restart
+        resets the count."""
+        restarts, started = self.show(worker, "NRestarts", "ExecMainStartTimestampMonotonic")
+        if not (restarts.isdecimal() and started.isdecimal()):
+            raise CommandFailed("systemctl", 1, f"unreadable restart count for {worker}")
+        age = time.clock_gettime(time.CLOCK_MONOTONIC) - int(started) / 1_000_000
+        return int(restarts) > 0 and age < INTERVAL_MINUTES * 60
+
+    def displace(self, release: Path, current: Path | None) -> Displaced:
+        """Save the unit files that activating `release` will replace and neither it nor `current`
+        installed, with the state of their units, so that a rollback gives them back."""
+        saved = self.spec.root / "displaced"
+        shutil.rmtree(saved, ignore_errors=True)  # left by a run that stopped before its record
+        links = self.links(release, self.plan(release))
+        own = self.links(current, self.plan(current)) if current else {}
+        files = [
+            name
+            for name, file in links.items()
+            if name not in own
+            and os.path.lexists(link := self.units_dir / name)
+            and not links_to(link, self.spec.root / "current" / "systemd" / file)
+        ]
+        if not files:
+            return Displaced()
+        saved.mkdir()
+        for name in files:
+            copy(self.units_dir / name, saved / name)
+        units = [name for name, file in links.items() if "@." not in name and (name in files or file in files)]
+        states = {unit: self.show(unit, "UnitFileState", "ActiveState") for unit in units}
+        displaced = Displaced(
+            tuple(files),
+            tuple(unit for unit, (enabled, _) in states.items() if enabled == "enabled"),
+            tuple(unit for unit, (_, active) in states.items() if active == "active"),
+        )
+        self.log("units", "displaced", release=release.name, **asdict(displaced))
+        return displaced
+
+    def reinstate(self, name: str) -> None:
+        """Put a displaced unit file back, unless its owner already has."""
+        installed = self.units_dir / name
+        if installed.is_symlink() or not installed.exists():
+            copy(self.spec.root / "displaced" / name, installed)
 
     def retire(self, release: Path, plan: Plan, leaving: Path | None) -> bool:
         """Undo what `leaving` installed that `release` does not: disable and stop the units it
         enabled (and its worker) that `release` does not enable, stop the units whose files
         `release` drops, and unlink those files' links. Called with `current` already on
         `release`; a dropped link is first pointed at `leaving`'s copy so systemctl still resolves
-        it. Only links that name `current` are this deployer's. Whether any link was removed."""
+        it. `systemctl disable` also removes the link of a unit whose file lies outside systemd's
+        own directories (systemctl(1)), so a link may be gone at any later step, and an interrupted
+        run is repeated by first restoring the links of the units to disable. Only links that name
+        `current` or `leaving` are this deployer's. Whether any link was removed."""
         if leaving is None or (old := self.plan(leaving)).staged:
             return False
-        kept: set[str] = set() if plan.staged else {p.name for p in (release / "systemd").iterdir()}
-        dropped = [
-            name
-            for name in sorted(p.name for p in (leaving / "systemd").iterdir())
-            if name not in kept and self.owned(name)
-        ]
-        for name in dropped:
-            swap(self.units_dir / name, leaving / "systemd" / name)
+        kept, current = self.links(release, plan), self.spec.root / "current"
         disable = [unit for unit in old.enable if unit not in plan.enable]
+        dropped: list[str] = []
+        for name, file in self.links(leaving, old).items():
+            link, own = self.units_dir / name, leaving / "systemd" / file
+            if not os.path.lexists(link):
+                needed = name in disable
+            else:
+                needed = name not in kept and links_to(link, own, current / "systemd" / file)
+            if needed:
+                swap(link, own)
+                if name not in kept:
+                    dropped.append(name)
         stop = [name for name in dropped if "@." not in name]
         stop += [old.worker] if old.worker and old.worker != plan.worker else []
         if disable:
@@ -683,7 +810,7 @@ class Deployer:
         if rest := [unit for unit in dict.fromkeys(stop) if unit not in disable]:
             _ = self.run(["systemctl", "stop", *rest])
         for name in dropped:
-            (self.units_dir / name).unlink()
+            (self.units_dir / name).unlink(missing_ok=True)
         if dropped:
             sync(self.units_dir)
         return bool(dropped)
@@ -699,19 +826,24 @@ class Deployer:
                 _ = self.run(["systemctl", "daemon-reload"])
             self.log("units", "staged", release=release.name)
             return
-        self.install(plan, sorted(p.name for p in (release / "systemd").iterdir()), plan.worker)
+        self.install(plan, self.links(release, plan), plan.worker)
 
-    def repair(self, release: Path, drifted: Sequence[str]) -> None:
-        """Reinstall the current release's drifted unit links. The worker restarts only when its
-        own unit was the one replaced."""
+    def repair(self, release: Path, drifted: Mapping[str, str]) -> None:
+        """Reinstall the current release's drifted units. The worker restarts only when its own
+        unit file was the one replaced."""
         plan = self.plan(release)
-        self.install(plan, drifted, plan.worker if plan.worker in drifted else None)
+        links = {name: file for name, file in self.links(release, plan).items() if name in drifted}
+        worker = plan.worker
+        replaced = worker in links and not links_to(
+            self.units_dir / worker, self.spec.root / "current" / "systemd" / worker
+        )
+        self.install(plan, links, worker if replaced else None)
 
-    def install(self, plan: Plan, units: Sequence[str], restart: str | None) -> None:
-        """Link `units` through `current`, reload, enable, restart the worker if asked, start the rest."""
+    def install(self, plan: Plan, links: Mapping[str, str], restart: str | None) -> None:
+        """Install `links` through `current`, reload, enable, restart the worker if asked, start the rest."""
         current = self.spec.root / "current"
-        for unit in units:
-            swap(self.units_dir / unit, current / "systemd" / unit)
+        for name, file in links.items():
+            swap(self.units_dir / name, current / "systemd" / file)
         _ = self.run(["systemctl", "daemon-reload"])
         if plan.enable:
             _ = self.run(["systemctl", "enable", *plan.enable])
@@ -721,17 +853,20 @@ class Deployer:
             _ = self.run(["systemctl", "start", *plan.start])
 
     def live(self, release: Path) -> str | None:
-        """Prove that every installed unit link names the current release, that the probe reports
+        """Prove that every unit is installed as the release installs it, that the probe reports
         ready on the expected release and, with a worker, that the systemd main process is the one
-        it observed; the worker's main PID, if any."""
+        it observed and is not in a restart loop; the worker's main PID, if any."""
         if drifted := self.drifted(release):
-            raise CommandFailed("unit-links", 1, f"overwritten or missing: {', '.join(drifted)}")
+            raise CommandFailed("installed-units", 1, f"drifted: {', '.join(drifted)}")
         current = self.spec.root / "current"
         worker = self.plan(release).worker
         pid = None
         if worker:
             _ = self.run(["systemctl", "is-active", "--quiet", worker])
             pid = self.run(["systemctl", "show", worker, "-p", "MainPID", "--value"])
+            if self.restarted(worker):
+                self.log("worker", "restarting", release=release.name, unit=worker)
+                raise CommandFailed(worker, 1, "systemd restarted the worker within the last interval")
         try:
             observation = self.spec.health_probe(current, self.run)
         except BaseException as failure:  # A product CLI can exit from inside its probe.
@@ -756,12 +891,20 @@ class Deployer:
 
     def restore(self, record: Activation) -> list[str]:
         """Hold `record.target`, then put both links back as the record found them, the restored
-        release proven healthy as an activation is, or remove a first install. Every step is
+        release proven healthy as an activation is, or remove a first install; and give back the
+        unit files the target displaced, enabled and active as they were. Every step is
         attempted even when an earlier one fails; the failures are returned, and any failure is an
         incomplete rollback."""
         root = self.spec.root
-        current, origin = root / "current", record.origin
+        current, origin, displaced = root / "current", record.origin, record.displaced
         errors: list[str] = []
+        put_back: list[Callable[[], object]] = [partial(self.reinstate, name) for name in displaced.files]
+        resume: list[Callable[[], object]] = [
+            partial(self.run, ["systemctl", verb, *units])
+            for verb, units in (("enable", displaced.enabled), ("start", displaced.active))
+            if units
+        ]
+        reload = partial(self.run, ["systemctl", "daemon-reload"])
         steps: list[Callable[[], object]] = [
             (record.target / ".held").touch,
             lambda: point(root / "previous", record.prior),
@@ -770,6 +913,7 @@ class Deployer:
             steps += [
                 lambda: swap(current, origin),
                 lambda: self.activate(origin, record.target),
+                *([*put_back, reload, *resume] if put_back else []),
                 lambda: self.health(origin),
             ]
         else:
@@ -779,18 +923,28 @@ class Deployer:
                 errors.append(failure_summary(failure))
                 explicit = (self.spec.worker_unit, *self.spec.rollback_stop_units)
                 plan = Plan(False, stop=tuple(unit for unit in explicit if unit))
+            links: dict[str, str] = {}
+            try:
+                links = self.links(record.target, plan)
+            except OSError as failure:
+                errors.append(failure_summary(failure))
+
+            def relink(name: str) -> None:  # systemctl refuses a unit an earlier attempt unlinked
+                if not os.path.lexists(link := self.units_dir / name):
+                    swap(link, record.target / "systemd" / links[name])
+
+            def unlink(name: str) -> None:  # `disable` may have removed it already
+                if (link := self.units_dir / name).is_symlink():
+                    link.unlink()
+
             stop = plan.stop
             if stop:
+                steps += [partial(relink, name) for name in stop if name in links]
                 steps.append(lambda: self.run(["systemctl", "disable", "--now", *stop]))
+            steps += [partial(unlink, name) for name in links]
+            steps += [*put_back, lambda: point(current, None)]
             if not plan.staged:
-                try:
-                    units = sorted((record.target / "systemd").iterdir())
-                    steps += [link.unlink for unit in units if (link := self.units_dir / unit.name).is_symlink()]
-                except OSError as failure:
-                    errors.append(failure_summary(failure))
-            steps.append(lambda: point(current, None))
-            if not plan.staged:
-                steps.append(lambda: self.run(["systemctl", "daemon-reload"]))
+                steps += [reload, *resume]
         for step in steps:
             try:
                 _ = step()
@@ -831,7 +985,7 @@ class Deployer:
                 return "error", (f"activation of {open_record.target.name[:12]} still open: rollback incomplete")
         release = root / "releases" / head
         current = linked(root / "current")
-        drifted = self.drifted(current) if current else []
+        drifted = self.drifted(current) if current else {}
         held = (release / ".held").exists()
         if current and drifted and (held or current == release):  # a new release links its own units
             self.repair(current, drifted)
@@ -843,7 +997,11 @@ class Deployer:
                 self.build(release)
             self.qualify(release)
             record = Activation(
-                release, current, linked(root / "previous"), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                release,
+                current,
+                linked(root / "previous"),
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                self.displace(release, current),
             )
             record.write(root)
             self.log("activation", "begin", release=head, origin=current.name if current else None)
@@ -853,7 +1011,7 @@ class Deployer:
                 )
         _ = self.live(release)  # the head's release live: the only success
         if drifted:  # red once: something else on the host writes this product's units
-            return "error", f"{head[:12]} running; repaired unit links: {', '.join(drifted)}"
+            return "error", f"{head[:12]} running; repaired units: {', '.join(drifted)}"
         self.prune()
         self.log("release", "running", release=head)
         return "ok", f"{head[:12]} running"
