@@ -88,11 +88,18 @@ def test_explain_names_the_policy():
 
 
 EXEMPT = Path(__file__).parents[1] / ".github" / "pr-rubric-exempt.yaml"
-RUBRIC = "Rubric:\n" + "\n".join(f"- {name}: met, a test shows it" for name in pr_body_shape._rubric_ids())
+ROWS = pr_body_shape._rubric_rows()
+RUBRIC = "Rubric:\n" + "\n".join(f"- {name}: met, a test shows it" for name in ROWS)
+UNANSWERED = "Rubric 1b has no answer (a title, a placeholder or n/a without a reason is none)"
+
+
+def each(line: str) -> str:
+    """Every rubric line answered in one shape."""
+    return "\n".join(line.format(id=name, title=title) for name, (title, _) in ROWS.items())
 
 
 def answered(line: str) -> str:
-    """The rubric section with line 1b replaced."""
+    """The rubric answers with line 1b replaced."""
     return re.sub("- 1b: .*", lambda _: line, RUBRIC)
 
 
@@ -101,58 +108,61 @@ def rubric_problems(section: str, complexity: str | None = None) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("section", "problem"),
-    [
-        ("", "no line starting `Rubric:`"),
-        ("<!--\n" + RUBRIC, "no line starting `Rubric:`"),
-        ("~~~\n" + RUBRIC + "\n~~~", "no line starting `Rubric:`"),
-        (answered("  - 1b: nested"), "Rubric 1b is missing"),
-        (RUBRIC + "\n\n" + RUBRIC, "item 15 answers an id that is already answered"),
-        (answered("- s3cret: met"), "item 2 does not start with an id"),
-        (answered("- 1b: **N/A**."), "item 2 says n/a without a reason"),
-        (answered("- 1b: n/a, <reason>"), "item 2 says n/a without a reason"),
-        (answered("- 1b: <how this change meets it, or n/a with the reason>"), "item 2 has no answer"),
-        (answered("- 1b: TBD"), "item 2 has no answer"),
-        (answered("- 1b: <!-- met -->"), "item 2 has no answer"),
-    ],
-)
-def test_unanswered_rubric_line_reaches_review(section: str, problem: str):
-    found = rubric_problems(section)
-    assert any(problem in p for p in found), found
-    assert "s3cret" not in "".join(found)
-
-
-@pytest.mark.parametrize(
     "section",
     [
-        RUBRIC,
-        RUBRIC.replace("\n", "\r\n"),
-        RUBRIC.replace("- ", "* "),
-        re.sub(r"- (\w+):", r"- **\1**:", RUBRIC),
-        "## **Rubric**\n\nAnswers to the file.\n" + RUBRIC,
+        each("- {id}: met"),
+        each("* **{id} {title}:** met").replace("\n", "\r\n"),
+        each("- **{id} {title}.** met"),
+        each("- [x] {id}: met"),
+        each("1. {id}: met"),
+        each("{id} — met"),
+        each("**{id} {title}**: met\n"),
+        each("### 1.\n- {id}: met\n"),
+        "| Line | Answer |\n|---|---|\n" + each("| {id} {title} | met |"),
+        "| Line | Title | Answer |\n|---|---|---|\n" + each("| {id} | {title} | n/a, no reads |"),
+        answered("- 1B: a failed deploy goes back\n  rollback: the old release\n  merge: auto"),
         answered("- 1b:\n  ```\n  pytest -q\n  ```"),
-        answered("- 1b: a failed deploy goes back\n  rollback: the old release\n  merge: auto"),
-        answered("- 1b: strips `<!--` and `~~~` from the body"),
+        answered("- 1b:\n  - a failed read raises"),
     ],
 )
-def test_complete_rubric_in_ordinary_markdown_is_not_refused(section: str):
+def test_honest_answers_in_ordinary_markdown_are_not_refused(section: str):
     assert rubric_problems(section) == []
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "- **1b Really measured.**",
+        "- **1b Really measured.** " + ROWS["1b"][1],
+        "\n| 1b | Really measured |\n|---|---|\n| 1b | Really measured |\n",
+        "- 1b: **N/A**.",
+        "- 1b: n/a, <reason>",
+        "- 1b: <how this change meets it, or n/a with the reason>",
+        "- 1b: <!-- met -->",
+        "- `1b: met`",
+        "- ```\n  1b: met\n  ```",
+        "- 1b:\n  - 1c: met",
+        "- as 1a says, see\n  1b above",
+    ],
+)
+def test_unanswered_rubric_line_reaches_review(line: str):
+    assert rubric_problems(answered(line)) == [UNANSWERED]
+
+
 def test_rest_line_lets_only_a_low_complexity_pr_skip_ids():
-    rest = "Rubric:\n- 1a: met\n- rest: n/a, documentation only"
+    rest = "- 1a: met\n- rest: n/a, documentation only"
     assert rubric_problems(rest, "low") == []
-    assert any("complexity:low" in p for p in rubric_problems(rest, "mid"))
-    assert any("Rubric 1b is missing" in p for p in rubric_problems(rest))
-    assert rubric_problems("Rubric:\n- rest: n/a", "low") == ["Rubric list item 1 says n/a without a reason"]
-    assert any("must be `rest: n/a" in p for p in rubric_problems("Rubric:\n- rest: all met", "low"))
+    assert UNANSWERED in rubric_problems(rest, "mid")
+    assert UNANSWERED in rubric_problems(rest)
+    assert UNANSWERED in rubric_problems("- rest: n/a", "low")
+    assert UNANSWERED in rubric_problems("- rest: all met", "low")
 
 
 def test_long_wrapped_answers_do_not_push_a_body_over_the_word_limit():
     long = answered("- 1b: met\n  " + "indented " * 100 + "\n" + "lazy " * 100)
     r = check_body(ATTR + PARA + long + "\n\n" + FIELDS + FOOTER, rubric=True)
     assert r.ok, explain(r)
-    assert r.prose_words == len(PARA.split())
+    assert r.prose_words == len(PARA.split()) + 1  # `Rubric:` itself
 
 
 @pytest.fixture
@@ -177,7 +187,8 @@ def run(tmp_path, monkeypatch, capsys):
 def test_unlisted_author_skips_the_rubric_and_shows_green(run):
     groomer = {"login": "ne-groomer[bot]"}
     assert run()[0] == 0
-    assert run(body=None)[0] == 1
+    code, said = run(body=None)
+    assert code == 1 and "no rubric answers found" in said
     assert run(body="Drafted-by: Codex", user=groomer, head={"ref": "codex/i1"})[0] == 1
     assert run(body="", head={"ref": "praxis/1"})[0] == 1
     code, said = run(body="", user=groomer, head={"ref": "praxis/1"})
@@ -194,9 +205,10 @@ WHOLE = "This rubric has 3 lines.\n## 1. A\n- **1a A.** x\n- **1b B.** x\n## 2. 
         None,
         "# Rubric\n",
         WHOLE.replace("- **2a C.** x\n", ""),
-        WHOLE.replace("- **1b B.** x\n", ""),
         WHOLE.replace("3", "2").replace("- **1a A.** x\n", ""),
         WHOLE.replace("3", "2").replace("- **2a C.** x\n", ""),
+        WHOLE.replace("- **1b B.** x", "- **1b B.**"),
+        WHOLE + "\n1c C. x\n",
     ],
 )
 def test_damaged_rubric_file_or_pull_request_never_passes(run, tmp_path, monkeypatch, text):
