@@ -18,3 +18,120 @@ rules:
     paths:
       include: ['*.yaml', '*.yml']
       exclude: ['.github/workflows/**', '**/tests/**', '**/fixtures/**']
+  # Each rule below comes from code a reviewer rejected. tests/fixtures/principles/rules.semgrep.py
+  # holds that code and the accepted code next to it.
+  - id: hand-written-metric-beside-check-record
+    languages: [python]
+    severity: ERROR
+    message: The check record already carries this result. Publish it once, through nousergon_lib.fleet_check_result.
+    paths:
+      exclude: [src/nousergon_lib/**, '**/tests/**', '**/test_*.py']
+    patterns:
+      # Only a module that publishes checks: it loads the publisher and calls it.
+      - pattern-inside: &publishes_checks
+          patterns:
+            - pattern-regex: >-
+                (?smx)\A
+                (?=.*(?:
+                    ^\s*from\s+nousergon_lib\s+import\s+(?:\([^)]*|[^\n]*)\bfleet_check_result\b
+                  | ^\s*(?:from|import)\s+nousergon_lib\.fleet_check_result\b
+                  | import_module\(\s*["']nousergon_lib\.fleet_check_result["']
+                  | \.publish_check\(
+                ))
+                (?=.*(?:\bemit\(|\b(?:emit_result|run_check|publish_check)\b))
+                .*\Z
+      - pattern: $CLIENT.put_metric_data(...)
+  - id: library-error-text-in-published-check
+    languages: [python]
+    severity: ERROR
+    message: A library's error text can quote a credential, a header or a rejected value. Report the exception type and code location only.
+    metadata: {condition: no_leaks}
+    paths:
+      exclude: ['**/tests/**', '**/test_*.py']
+    patterns:
+      - pattern-inside: *publishes_checks
+      - pattern-either:
+          - pattern: traceback.format_exc(...)
+          - patterns:
+              - pattern-either:
+                  - patterns:
+                      # The four forms of try; semgrep matches each one separately.
+                      - pattern-either:
+                          - pattern-inside: |
+                              try:
+                                  ...
+                              except $TYPES as $E:
+                                  ...
+                          - pattern-inside: |
+                              try:
+                                  ...
+                              except $TYPES as $E:
+                                  ...
+                              else:
+                                  ...
+                          - pattern-inside: |
+                              try:
+                                  ...
+                              except $TYPES as $E:
+                                  ...
+                              finally:
+                                  ...
+                          - pattern-inside: |
+                              try:
+                                  ...
+                              except $TYPES as $E:
+                                  ...
+                              else:
+                                  ...
+                              finally:
+                                  ...
+                      # Not a module's own error class, whose text its author wrote.
+                      - metavariable-regex:
+                          metavariable: $TYPES
+                          regex: (?s).*\b(?:Exception|BaseException|OSError|ValidationError|YAMLError|ClientError|BotoCoreError|RequestException)\b
+                  - patterns:
+                      - pattern-inside: |
+                          def $FUNCTION(..., $E: $TYPE, ...):
+                              ...
+                      - metavariable-regex:
+                          metavariable: $TYPE
+                          regex: ^(?:Base)?Exception$
+              - pattern-either:
+                  - patterns:
+                      - pattern-either:
+                          - pattern: str($E)
+                          - pattern: repr($E)
+                      - pattern-not-inside: str($E) if isinstance($E, ...) else $OTHER
+                      - pattern-not-inside: $TEXT in str($E)
+                      - pattern-not-inside: failure_tail(...)
+                  - pattern: f"...{$E}..."
+                  - pattern: f"...{$E!r}..."
+                  - pattern: print(..., $E, ...)
+                  - patterns:
+                      - pattern: $LOGGER.$LEVEL(..., $E, ...)
+                      - metavariable-regex:
+                          metavariable: $LEVEL
+                          regex: ^(?:debug|info|warning|error|exception|critical|log)$
+              - pattern-not-inside: |
+                  if isinstance($E, ...):
+                      ...
+  - id: rejected-config-value-in-traceback
+    languages: [python]
+    severity: ERROR
+    message: An uncaught pydantic or YAML error prints the rejected value. Catch it and report the field and error type only.
+    metadata: {condition: no_leaks}
+    paths:
+      exclude: ['**/tests/**', '**/test_*.py']
+    patterns:
+      - pattern-inside: |
+          def main(...):
+              ...
+      - pattern: $MODEL.model_validate($LOAD(...), ...)
+      - metavariable-regex:
+          metavariable: $LOAD
+          regex: .*load
+      - pattern-not-inside: |
+          try:
+              ...
+          except ...:
+              ...

@@ -1,0 +1,148 @@
+"""Input for `semgrep scan --test`: `ruleid` marks code a review rejected, `ok` marks accepted code."""
+
+import argparse
+import json
+import logging
+import traceback
+
+import boto3
+import yaml
+from botocore.exceptions import ClientError
+from pydantic import BaseModel
+
+from nousergon_lib.fleet_check_result import emit_result
+from nousergon_lib.host_release import failure_tail
+
+logger = logging.getLogger(__name__)
+parser = argparse.ArgumentParser()
+
+
+class Config(BaseModel):
+    check_id: str
+
+
+class Unmeasured(Exception):
+    """Our own error: its author wrote the text."""
+
+
+def publish_metric(namespace, healthy):
+    # ruleid: hand-written-metric-beside-check-record
+    boto3.client("cloudwatch").put_metric_data(
+        Namespace=namespace, MetricData=[{"MetricName": "host_healthy", "Value": int(healthy), "Unit": "Count"}]
+    )
+
+
+def probe(load_registry, io):
+    try:
+        load_registry()
+    except Exception as exc:
+        # ruleid: library-error-text-in-published-check
+        problem = f"population unknown: {type(exc).__name__}: {exc}"[:300]
+        io.publish_check(status="error", summary=f"NOT MEASURED: {problem}")
+
+
+def write_rows(connect, rows):
+    connection = None
+    try:
+        connection = connect()
+    except Exception as exc:
+        # ruleid: library-error-text-in-published-check
+        return {"rows": len(rows), "error": f"{type(exc).__name__}: {exc}"[:300].replace("\n", " ")}
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def report(measure):
+    try:
+        summary = measure()
+    except Exception as exc:
+        # ruleid: library-error-text-in-published-check
+        summary = str(exc) if isinstance(exc, Unmeasured) else f"{type(exc).__name__}: {exc}"[:400]
+    emit_result(summary=summary)
+
+
+def load_settings(load):
+    try:
+        return load()
+    except (OSError, ValueError) as exc:
+        # ruleid: library-error-text-in-published-check
+        parser.error(str(exc))
+
+
+def reason(exc: BaseException) -> str:
+    # ruleid: library-error-text-in-published-check
+    return f"{type(exc).__name__}: {exc}".splitlines()[0][:200]
+
+
+def envelope_landed(read, key):
+    try:
+        return read(key)
+    except ClientError as exc:
+        # ruleid: library-error-text-in-published-check
+        logger.error("check envelope not readable at %s: %s", key, exc)
+        return False
+
+
+def log_failure(measure):
+    try:
+        measure()
+    except Exception:
+        # ruleid: library-error-text-in-published-check
+        emit_result(summary=traceback.format_exc())
+
+
+def safe_report(measure):
+    try:
+        summary = measure()
+    except Exception as exc:
+        # ok: library-error-text-in-published-check
+        reason = str(exc) if isinstance(exc, Unmeasured) else type(exc).__name__
+        summary = f"not recorded: {reason}"
+    emit_result(summary=summary)
+
+
+def safe_reason(exc: BaseException) -> str:
+    if isinstance(exc, Unmeasured):
+        # ok: library-error-text-in-published-check
+        return str(exc)
+    return type(exc).__name__
+
+
+def own_error(measure):
+    try:
+        measure()
+    except Unmeasured as exc:
+        # ok: library-error-text-in-published-check
+        parser.error(str(exc))
+
+
+def absent(read):
+    try:
+        read()
+    except Exception as exc:
+        # ok: library-error-text-in-published-check
+        return "NoSuchKey" in str(exc)
+
+
+def masked_summary(run):
+    try:
+        run()
+    except Exception as exc:
+        # ok: library-error-text-in-published-check
+        return failure_tail(str(exc))[:200]
+
+
+def main(argv=None):
+    args = parser.parse_args(argv)
+    # ruleid: rejected-config-value-in-traceback
+    config = Config.model_validate(yaml.safe_load(args.config.read_text()))
+    try:
+        # ok: rejected-config-value-in-traceback
+        config = Config.model_validate(yaml.safe_load(args.config.read_text()))
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        logger.error("config refused: %s", type(exc).__name__)
+        return 2
+    # ok: rejected-config-value-in-traceback
+    print(json.dumps(Config.model_validate(config).model_dump()))
+    return 0

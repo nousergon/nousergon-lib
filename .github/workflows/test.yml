@@ -76,6 +76,15 @@ jobs:
       - name: Run pytest
         run: python -m pytest -q --cov --cov-report=term-missing
 
+      # Semgrep and its version are the scanner's own, in a venv away from the package's dependencies.
+      - name: Test the principles rules against reviewed code
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m venv "$RUNNER_TEMP/semgrep"
+          "$RUNNER_TEMP/semgrep/bin/pip" install --quiet --only-binary :all: --requirement .github/actions/principles/requirements.txt
+          PATH="$RUNNER_TEMP/semgrep/bin:$PATH" semgrep scan --test --metrics=off --disable-version-check \
+            --config src/nousergon_lib/principles/rules.semgrep.yaml tests/fixtures/principles/rules.semgrep.py
+
       # repository-baseline-policy.md §5.1 — a badge whose value is written by
       # a human is forbidden: it renders identically to a real one and becomes
       # false the moment reality moves without anyone editing a file. The
