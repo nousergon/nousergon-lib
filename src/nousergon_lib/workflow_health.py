@@ -20,8 +20,8 @@ new         file changed recently, first run still due: reported, not a fault
 
 Only ``event=schedule`` runs count, so a manual run does not clear a finding; the next
 scheduled one does. The token (``GH_TOKEN``) needs read access to Actions and
-contents. Exit code: 0 no faults, 1 faults or unknowns, 2 nothing could be
-measured or the result was not published.
+contents. Exit code: 0 no faults, 1 faults or unknowns, 2 no schedule
+was graded (all unknown, disabled or new, or none at all) or the result was not published.
 """
 
 from __future__ import annotations
@@ -52,10 +52,12 @@ logger = logging.getLogger(__name__)
 
 State = Literal["ok", "failing", "stopped", "never_ran", "unknown", "disabled", "new"]
 FAULTS: tuple[State, ...] = ("failing", "stopped", "never_ran", "unknown")
+MEASURED: tuple[State, ...] = ("ok", "failing", "stopped", "never_ran")
 
 CHECK_ID = "scheduled_workflow_health"
 WORKFLOW_DIR = ".github/workflows"
 RUNS_READ = 10
+LISTING_CAP = 1000  # GitHub lists no more than this in a directory, without saying so
 #: GitHub starts scheduled runs hours late under load, so a fast cron gets at least this.
 START_DELAY = timedelta(hours=6)
 DAY, WEEK = timedelta(days=1), timedelta(days=7)
@@ -79,12 +81,14 @@ class _WorkflowPage(BaseModel):
 
 
 class _Run(BaseModel):
-    status: str
+    event: Literal["schedule"]  # what the query asked for; anything else is a wrong answer
+    status: Literal["completed"]
     conclusion: str | None
     created_at: datetime
 
 
 class _RunPage(BaseModel):
+    total_count: int
     workflow_runs: list[_Run]
 
 
@@ -119,40 +123,6 @@ class Verdict:
     detail: str
 
 
-def _declared_crons(text: str) -> list[str]:
-    """The crons a workflow file declares; raises if it has a schedule but no readable cron."""
-    loaded: object = yaml.safe_load(text)
-    if not isinstance(loaded, dict):
-        raise ValueError("the workflow file is not a YAML mapping")
-    doc = cast("dict[object, object]", loaded)
-    trigger = doc.get("on", doc.get(True))  # YAML 1.1 reads a bare `on` key as True
-    if not isinstance(trigger, dict) or "schedule" not in trigger:
-        return []
-    crons = schedule_crons(text)
-    if not crons:
-        raise ValueError("the file declares a schedule, but no cron could be read from it")
-    return crons
-
-
-def _interval(crons: Sequence[str]) -> timedelta:
-    """The longest gap to expect between runs.
-
-    ``cron_interval_minutes`` is exact for a cron that repeats weekly and an average for
-    the rest, which would call ``0 8 1-3 * *`` stopped every month. Those get a whole
-    month, or a year when they name a month.
-    """
-    fields = [cron.split() for cron in crons]
-    if any(len(field) != 5 for field in fields):
-        raise ValueError(f"unreadable cron in {list(crons)}")
-    weekly = [cron for cron, field in zip(crons, fields) if field[2] == field[3] == "*"]
-    if weekly:
-        minutes = cron_interval_minutes(weekly)
-        if minutes is None:
-            raise ValueError(f"no interval for {weekly}")
-        return timedelta(minutes=minutes)
-    return timedelta(days=31 if any(field[3] == "*" for field in fields) else 366)
-
-
 def _failing(results: Sequence[bool], interval: timedelta) -> bool:
     """Whether ``results`` (True = success, newest first, not empty) is a failing workflow.
 
@@ -174,27 +144,28 @@ def _span(delta: timedelta) -> str:
 
 def grade(state: str, crons: Sequence[str], runs: Sequence[_Run], declared_at: datetime,
           now: datetime) -> tuple[State, str]:
-    """State and one-line reason, from the schedule and its newest runs (newest first)."""
+    """State and one-line reason, from the schedule and its newest completed runs (newest first)."""
     if state == "disabled_manually":
         return "disabled", "switched off by a person; the file still declares a schedule"
     if state.startswith("disabled_"):
         return "stopped", f"GitHub switched the schedule off ({state}); re-enable it or remove the schedule"
     if state != "active":
         return "unknown", f"unrecognised workflow state {state!r}"
-    interval = _interval(crons)
+    minutes = cron_interval_minutes(crons)
+    if minutes is None:
+        return "unknown", f"no interval can be read from the cron: {', '.join(crons)}"
+    interval = timedelta(minutes=minutes)
     limit = max(2 * interval, interval + START_DELAY)
-    completed = [run for run in runs if run.status == "completed"]
-    if not completed:
+    if not runs:
         age = now - declared_at
-        counted = f"{len(runs)} scheduled runs, none completed" if runs else "no scheduled run"
-        reason = f"{counted}; the file last changed {_span(age)} ago and a run is due every {_span(interval)}"
+        reason = f"no completed scheduled run; the file last changed {_span(age)} ago and a run is due every {_span(interval)}"
         return ("new" if age <= limit else "never_ran"), reason
-    age = now - completed[0].created_at
+    age = now - runs[0].created_at
     if age > limit:
         return "stopped", f"last completed scheduled run started {_span(age)} ago; one is due every {_span(interval)}"
-    results = [run.conclusion == "success" for run in completed if run.conclusion in FAILED | {"success"}]
+    results = [run.conclusion == "success" for run in runs if run.conclusion in FAILED | {"success"}]
     if not results:
-        return "unknown", f"none of the last {len(completed)} scheduled runs ended in success or failure"
+        return "unknown", f"none of the last {len(runs)} scheduled runs ended in success or failure"
     counted = f"{results.count(False)} of the last {len(results)} scheduled runs failed"
     if _failing(results, interval):
         return "failing", f"{counted}, newest run {'succeeded' if results[0] else 'failed'}"
@@ -202,14 +173,27 @@ def grade(state: str, crons: Sequence[str], runs: Sequence[_Run], declared_at: d
 
 
 def _list_workflows(repo: str, get: Get) -> dict[str, _Workflow]:
-    found: dict[str, _Workflow] = {}
+    found: dict[int, _Workflow] = {}
     page = 1
     while True:
+        before = len(found)
         batch = _WorkflowPage.model_validate(get(f"/repos/{repo}/actions/workflows?per_page=100&page={page}"))
-        found.update((item.path, item) for item in batch.workflows)
-        if page * 100 >= batch.total_count:
-            return found
+        found.update((item.id, item) for item in batch.workflows)
+        if len(found) >= batch.total_count or len(found) == before:
+            break
         page += 1
+    if len(found) != batch.total_count:
+        raise ValueError(f"GitHub listed {len(found)} workflows but counts {batch.total_count}")
+    return {item.path: item for item in found.values()}
+
+
+def _completed_runs(repo: str, workflow: _Workflow, get: Get) -> list[_Run]:
+    """The newest completed scheduled runs. An empty list is GitHub's own count of zero."""
+    query = f"event=schedule&status=completed&per_page={RUNS_READ}&exclude_pull_requests=true"
+    page = _RunPage.model_validate(get(f"/repos/{repo}/actions/workflows/{workflow.id}/runs?{query}"))
+    if len(page.workflow_runs) != min(RUNS_READ, page.total_count):
+        raise ValueError(f"GitHub sent {len(page.workflow_runs)} runs but counts {page.total_count}")
+    return page.workflow_runs
 
 
 def _list_files(repo: str, get: Get, registered: dict[str, _Workflow]) -> list[str]:
@@ -221,23 +205,22 @@ def _list_files(repo: str, get: Get, registered: dict[str, _Workflow]) -> list[s
             return []
         raise
     entries = TypeAdapter(list[_Entry]).validate_python(listing)
-    return [entry.path for entry in entries if entry.type == "file" and entry.path.endswith((".yml", ".yaml"))]
+    if len(entries) >= LISTING_CAP:
+        raise ValueError(f"{WORKFLOW_DIR} has {LISTING_CAP} entries or more, which GitHub cuts short")
+    return [entry.path for entry in entries if entry.type != "dir" and entry.path.endswith((".yml", ".yaml"))]
 
 
 def _check_file(repo: str, path: str, workflow: _Workflow | None, get: Get, now: datetime) -> tuple[State, str] | None:
     """One workflow file's state, or None when it declares no schedule."""
     blob = _File.model_validate(get(f"/repos/{repo}/contents/{urllib.parse.quote(path)}"))
-    crons = _declared_crons(base64.b64decode(blob.content).decode())
+    crons = schedule_crons(base64.b64decode(blob.content).decode())
     if not crons:
         return None
     if workflow is None:
         return "unknown", "the file declares a schedule, but GitHub has no workflow registered for it"
-    runs: list[_Run] = []
-    if workflow.state == "active":
-        query = f"event=schedule&per_page={RUNS_READ}&exclude_pull_requests=true"
-        runs = _RunPage.model_validate(get(f"/repos/{repo}/actions/workflows/{workflow.id}/runs?{query}")).workflow_runs
+    runs = _completed_runs(repo, workflow, get) if workflow.state == "active" else []
     declared_at = workflow.created_at
-    if workflow.state == "active" and not any(run.status == "completed" for run in runs):
+    if workflow.state == "active" and not runs:
         # The schedule may be newer than the workflow, so its clock starts at the file's last change.
         commits = get(f"/repos/{repo}/commits?path={urllib.parse.quote(path)}&per_page=1")
         declared_at = TypeAdapter(list[_Commit]).validate_python(commits)[0].commit.committer.date
@@ -273,7 +256,7 @@ def build_envelope(verdicts: Sequence[Verdict], *, check_id: str, cadence_minute
     counts = Counter(verdict.state for verdict in verdicts)
     faults = sum(counts[state] for state in FAULTS)
     status = fleet_check_result.STATUS_ATTENTION if faults else fleet_check_result.STATUS_OK
-    if len(verdicts) == counts["unknown"]:  # also true of an empty list: nothing was measured
+    if not any(counts[state] for state in MEASURED):  # nothing was graded, so nothing is healthy
         status = fleet_check_result.STATUS_ERROR
     listed = ", ".join(f"{count} {state}" for state, count in counts.most_common())
     findings = sorted((v for v in verdicts if v.state != "ok"), key=lambda v: (v.state not in FAULTS, v.key))

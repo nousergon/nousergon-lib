@@ -1,205 +1,133 @@
-"""Read GitHub Actions cron schedules and derive the cadence they keep.
+"""Read a GitHub Actions workflow's cron schedule and the longest gap it leaves.
 
-Lifted from nous-ergon-ops ``scripts/authority_surface.py``
-(``schedule_crons`` / ``cron_interval_minutes`` and their helpers) so that
-consumers can share one implementation. The behaviour is the ops contract,
-unchanged: ``tests/test_cron.py`` carries that repo's parametrized cases
-verbatim, and a divergence from them is a defect here, not an improvement.
-
-The interval answers "how long until this SHOULD have fired once" — the
-input to a staleness threshold. It is not a scheduler.
+The gap answers "how long until this SHOULD have fired once" — the input to a
+staleness threshold. It is not a scheduler. Both readers are exact or refuse:
+a schedule that cannot be read is never reported as absent or estimated.
 """
 
 from __future__ import annotations
 
-import re
+from collections.abc import Mapping, Sequence
+from datetime import date, timedelta
+from typing import cast
+
+import yaml
 
 __all__ = ["cron_interval_hours", "cron_interval_minutes", "schedule_crons"]
 
-# A cron LINE, with the expression left to `_cron_expr` to unwrap. "The rest of
-# the line" rather than a character class: a class excluding `#` silently
-# drops every cron carrying a trailing comment.
-_CRON_RE = re.compile(r"^\s*-\s*cron:\s*(.+?)\s*$", re.M)
-_SCHEDULE_RE = re.compile(r"^\s*schedule:\s*$", re.M)
-_CRON_ENTRY_RE = re.compile(r"^\s*-\s*cron:", re.M)
+_MONTHS = {name: n for n, name in enumerate("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(), start=1)}
+_WEEKDAYS = {name: n for n, name in enumerate("SUN MON TUE WED THU FRI SAT".split())}
 
-_WEEK_MINUTES = 10080
-
-
-def _has_schedule(text: str) -> bool:
-    """True when the workflow declares a cron trigger.
-
-    Deliberately textual: parsing the YAML resolves ``on:`` to True in some
-    documents (the Norway problem), which drops the trigger block entirely.
-    """
-    return bool(_SCHEDULE_RE.search(text)) and bool(_CRON_ENTRY_RE.search(text))
-
-
-def _cron_expr(raw: str) -> str:
-    """One cron field value, unquoted and stripped of a trailing comment.
-
-    A comment is only stripped OUTSIDE quotes: ``'0 7 * * *'  # daily`` loses
-    the comment, ``"0 7 * * *"`` keeps its five fields intact, and an unquoted
-    ``0 7 * * * # daily`` loses everything from the hash.
-    """
-    raw = raw.strip()
-    if raw[:1] in ("'", '"'):
-        quote = raw[0]
-        end = raw.find(quote, 1)
-        if end != -1:
-            return raw[1:end]
-        return raw[1:]
-    return raw.split("#", 1)[0].strip()
+#: Eight years from a leap year: every weekday/date combination, and 29 February twice.
+_CALENDAR = [date(2024, 1, 1) + timedelta(days=n) for n in range(8 * 366)]
 
 
 def schedule_crons(text: str) -> list[str]:
-    """Every cron expression a workflow file declares.
+    """Every cron expression a workflow file declares; ``[]`` when it has no schedule.
 
-    Returns ``[]`` when the file declares no schedule at all. A file that does
-    declare ``schedule:`` but whose crons are unreadable is a different
-    condition; callers check for it separately.
+    Raises ``ValueError`` or ``yaml.YAMLError`` when the file, or a schedule in it, cannot
+    be read: that is a different condition from having none.
     """
-    if not _has_schedule(text):
+    loaded: object = yaml.safe_load(text)
+    if not isinstance(loaded, dict):
+        raise ValueError("the workflow file is not a YAML mapping")
+    doc = cast("dict[object, object]", loaded)
+    trigger = doc.get("on", doc.get(True))  # YAML 1.1 reads a bare `on` key as True
+    if trigger == "schedule" or (isinstance(trigger, list) and "schedule" in trigger):
+        raise ValueError("the file declares a schedule without a cron")
+    if not isinstance(trigger, dict) or "schedule" not in trigger:
         return []
-    return [expr for expr in (_cron_expr(match.group(1)) for match in _CRON_RE.finditer(text)) if expr]
+    entries = cast("dict[object, object]", trigger)["schedule"]
+    crons = [cast("dict[object, object]", entry).get("cron") if isinstance(entry, dict) else None
+             for entry in cast("list[object]", entries)] if isinstance(entries, list) else []
+    readable = [cron for cron in crons if isinstance(cron, str)]
+    if not readable or len(readable) != len(crons):
+        raise ValueError("the file declares a schedule with an entry that has no readable cron")
+    return readable
 
 
-def _field_fires(field: str, period: int) -> int:
-    """How many times one cron field fires across its full period (60/24/31/7).
+def _field_values(field: str, low: int, high: int, names: Mapping[str, int] | None = None) -> set[int] | None:
+    """The exact values one cron field selects in ``[low, high]``, or None when it cannot be read.
 
-    Handles ``*``, ``*/N``, comma lists, ranges and a bare value. Unparseable
-    input counts as ONE fire, which overstates the interval; that is the answer
-    only where the expression could not be read at all.
+    Handles ``*``, ``*/N``, ``a``, ``a-b``, ``a-b/N``, ``a/N`` and comma lists of those,
+    with month or weekday names where ``names`` gives them.
     """
-    field = field.strip()
-    if field == "*":
-        return period
-    if "," in field:
-        return sum(_field_fires(part, period) for part in field.split(","))
-    base, _, step_text = field.partition("/")
-    step = 1
-    if step_text:
-        try:
-            step = max(1, int(step_text))
-        except ValueError:
-            return 1
-    if base == "*":
-        span = period
-    elif "-" in base:
-        low, _, high = base.partition("-")
-        try:
-            span = max(1, int(high) - int(low) + 1)
-        except ValueError:
-            return 1
-    else:
-        return 1
-    return max(1, span // step)
+    def number(token: str) -> int:
+        return (names or {}).get(token.upper(), -1) if token.isalpha() else int(token)
 
-
-def _field_values(field: str, low: int, high: int) -> set[int] | None:
-    """The exact values one cron field selects in ``[low, high]``, or None when
-    the field cannot be read exactly (a name like ``MON``, a malformed step).
-
-    Handles ``*``, ``*/N``, ``a``, ``a-b``, ``a-b/N`` and comma lists of those.
-    None is never guessed into a value: the caller falls back to the coarse
-    average for the whole workflow instead.
-    """
     values: set[int] = set()
-    for part in field.strip().split(","):
-        base, _, step_text = part.partition("/")
+    for part in field.split(","):
+        base, slash, step_text = part.partition("/")
         try:
-            step = int(step_text) if step_text else 1
-            if step < 1:
-                return None
+            step = int(step_text) if slash else 1
             if base == "*":
                 first, last = low, high
             elif "-" in base:
                 start, _, end = base.partition("-")
-                first, last = int(start), int(end)
+                first, last = number(start), number(end)
             else:
-                first = int(base)
-                last = high if step_text else first
+                first = number(base)
+                last = high if slash else first
         except ValueError:
             return None
-        if first < low or last > high or first > last:
+        if step < 1 or first < low or last > high or first > last:
             return None
         values.update(range(first, last + 1, step))
-    return values or None
+    return values
 
 
-def _week_fires(expr: str) -> list[int] | None:
-    """Every fire of one cron expression as a minute-of-week (Sunday 00:00 = 0),
-    or None when the expression is not exactly expandable over a week.
+class _Cron:
+    """One expression: the minutes of the day it fires, and on which dates."""
 
-    Only expressions whose day-of-month and month are ``*`` repeat weekly, so
-    only those expand; a monthly cron returns None and takes the average.
-    """
-    fields = expr.split()
-    if len(fields) != 5:
-        return None
-    minute, hour, day_of_month, month, day_of_week = fields
-    if day_of_month != "*" or month != "*":
-        return None
-    minutes = _field_values(minute, 0, 59)
-    hours = _field_values(hour, 0, 23)
-    days = _field_values(day_of_week, 0, 7)
-    if minutes is None or hours is None or days is None:
-        return None
-    days = {day % 7 for day in days}  # cron's 7 is Sunday, same as 0
-    return sorted(day * 1440 + hour_value * 60 + minute_value for day in days for hour_value in hours for minute_value in minutes)
-
-
-def _cron_average_interval_minutes(crons: list[str]) -> int | None:
-    """The coarse fallback: the AVERAGE interval of the fastest expression.
-
-    Exact only for evenly spaced crons. For an irregular one it understates the
-    longest gap (``0 3,6,8 * * *`` averages 480 min but goes 19 h overnight),
-    so it is used only where `_week_fires` cannot expand an expression.
-    """
-    best: int | None = None
-    for expr in crons:
+    def __init__(self, expr: str) -> None:
         fields = expr.split()
         if len(fields) != 5:
-            continue
-        minute, hour, day_of_month, _month, day_of_week = fields
-        per_day = _field_fires(minute, 60) * _field_fires(hour, 24)
-        if day_of_week != "*":
-            interval = 10080.0 / (per_day * _field_fires(day_of_week, 7))
-        elif day_of_month != "*":
-            interval = 43200.0 / (per_day * _field_fires(day_of_month, 31))
-        else:
-            interval = 1440.0 / per_day
-        rounded = max(1, int(round(interval)))
-        best = rounded if best is None else min(best, rounded)
-    return best
+            raise ValueError(f"not a five-field cron: {expr!r}")
+        minutes, hours = _field_values(fields[0], 0, 59), _field_values(fields[1], 0, 23)
+        days, months = _field_values(fields[2], 1, 31), _field_values(fields[3], 1, 12, _MONTHS)
+        weekdays = _field_values(fields[4], 0, 7, _WEEKDAYS)
+        if minutes is None or hours is None or days is None or months is None or weekdays is None:
+            raise ValueError(f"unreadable cron: {expr!r}")
+        self.minutes = frozenset(hour * 60 + minute for hour in hours for minute in minutes)
+        self._days, self._months = days, months
+        self._weekdays = {weekday % 7 for weekday in weekdays}  # cron's 7 is Sunday, same as 0
+        # POSIX: when both day fields are restricted, either one matching is enough.
+        self._either_day = not fields[2].startswith("*") and not fields[4].startswith("*")
+
+    def fires_on(self, day: date) -> bool:
+        in_month, in_week = day.day in self._days, day.isoweekday() % 7 in self._weekdays
+        return day.month in self._months and (in_month or in_week if self._either_day else in_month and in_week)
 
 
-def cron_interval_minutes(crons: list[str]) -> int | None:
-    """The LONGEST gap between consecutive fires across a workflow's cron
-    expressions, in whole minutes, or None when nothing parseable was given.
+def cron_interval_minutes(crons: Sequence[str]) -> int | None:
+    """The LONGEST gap between consecutive fires of a workflow's crons together, in minutes.
 
-    The fires of every expression are unioned over one week (wrapping into the
-    next week) before the gaps are measured, so interleaving expressions are
-    read together and ``*/N`` fires every N minutes. If ANY expression does not
-    repeat weekly (day-of-month or month restricted) or cannot be read exactly
-    (for example a day name), the whole workflow falls back to the minimum of
-    the per-expression average intervals.
+    Measured by walking the calendar, so weekday names, days of the month and months are
+    exact. None when there is no expression, when any one is unreadable, or when they
+    never fire (30 February).
     """
-    fires: set[int] = set()
-    for expr in crons:
-        week = _week_fires(expr)
-        if week is None:
-            return _cron_average_interval_minutes(crons)
-        fires.update(week)
-    if not fires:
+    try:
+        parsed = [_Cron(expr) for expr in crons]
+    except ValueError:
         return None
-    ordered = sorted(fires)
-    gaps = [later - earlier for earlier, later in zip(ordered, ordered[1:])]
-    gaps.append(ordered[0] + _WEEK_MINUTES - ordered[-1])
-    return max(gaps)
+    longest = 0
+    previous: int | None = None
+    shapes: dict[tuple[bool, ...], tuple[int, int, int] | None] = {}  # first, last, longest gap in one day
+    for index, day in enumerate(_CALENDAR):
+        firing = tuple(cron.fires_on(day) for cron in parsed)
+        if firing not in shapes:
+            fires = sorted({minute for cron, on in zip(parsed, firing) if on for minute in cron.minutes})
+            gaps = (later - earlier for earlier, later in zip(fires, fires[1:]))
+            shapes[firing] = (fires[0], fires[-1], max(gaps, default=0)) if fires else None
+        shape = shapes[firing]
+        if shape is not None:
+            first, last, inside = shape
+            across = 0 if previous is None else index * 1440 + first - previous
+            longest, previous = max(longest, inside, across), index * 1440 + last
+    return longest or None
 
 
-def cron_interval_hours(crons: list[str]) -> float | None:
-    """Compatibility wrapper: :func:`cron_interval_minutes` in hours."""
+def cron_interval_hours(crons: Sequence[str]) -> float | None:
+    """:func:`cron_interval_minutes` in hours."""
     minutes = cron_interval_minutes(crons)
     return minutes / 60 if minutes is not None else None
