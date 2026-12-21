@@ -106,6 +106,14 @@ def test_a_missing_day_or_fractional_minute_is_never_graded_healthy():
         graded(*settled, item("2030-03-02", 1.5))
 
 
+def test_month_spend_excludes_last_month_and_an_empty_report_is_unknown_not_free():
+    rows = [item("2030-02-28", 1, netAmount=9), item("2030-03-01", 1, "public-b", product="copilot", netAmount=0.5),
+            item("2030-03-02", 1, netAmount=0.25)]
+    items = actions_billing.UsageReport.model_validate({"usageItems": rows}).items
+    assert actions_billing.month_spend(items, NOW.date()) == (0.75, YESTERDAY)
+    assert actions_billing.month_spend(items[:1], NOW.date()) is None
+
+
 def test_a_denied_read_or_a_database_failure_is_an_error_and_leaks_no_host(published, monkeypatch, capsys):
     def denied(method, path, token):
         raise urllib.error.HTTPError(path, 403, "Forbidden", Message(), io.BytesIO())

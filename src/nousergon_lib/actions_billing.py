@@ -78,6 +78,7 @@ class UsageItem(BaseModel):
     product: str
     sku: str
     quantity: float
+    net_amount: float = Field(alias="netAmount")
     unit_type: str = Field(alias="unitType")
     repository: str = Field(default="", alias="repositoryName")
 
@@ -118,6 +119,19 @@ def daily_minutes(items: Sequence[UsageItem], repos: Sequence[str]) -> tuple[Dai
             raise BillingError("GitHub billing usage reported a fractional Actions minute")
         days[date.fromisoformat(item.date[:10])][repo, item.sku.casefold()] += int(item.quantity)
     return days, sorted(uncounted)
+
+
+def month_spend(items: Sequence[UsageItem], today: date) -> tuple[float, date | None] | None:
+    """Net dollars this month across every GitHub product, and the last completed day reported.
+
+    ``None`` when GitHub reports nothing for the month: unknown, not zero. The day is ``None``
+    when only today is reported. GitHub does not mark a day as final, so recent days may still grow.
+    """
+    month = [(day, item.net_amount) for item in items
+             if (day := date.fromisoformat(item.date[:10])).replace(day=1) == today.replace(day=1)]
+    if not month:
+        return None
+    return math.fsum(net for _, net in month), max((day for day, _ in month if day < today), default=None)
 
 
 def day_report(day: date, usage: Mapping[tuple[str, str], int], daily_cap: int) -> dict[str, object]:
