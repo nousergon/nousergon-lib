@@ -51,9 +51,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, cast
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from nousergon_lib.env import resolve as resolve_environment
 
@@ -147,10 +147,29 @@ class InventoryError(ValueError):
     """The inventory is not configured, or a row in it cannot be checked."""
 
 
+class _Dimensions(BaseModel):
+    """The state machines a metric covers: by name, or by full ARN. An empty list would grade nothing."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    StateMachineName: list[Annotated[str, Field(min_length=1)]] | None = Field(default=None, min_length=1)
+    StateMachineArn: list[Annotated[str, Field(pattern="^arn:")]] | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _one(self) -> _Dimensions:
+        if (self.StateMachineName is None) == (self.StateMachineArn is None):
+            raise ValueError("dimensions need StateMachineName or StateMachineArn, not both")
+        return self
+
+
 class _Source(BaseModel):
     """The part of a source every handler needs; the rest is the handler's own."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     kind: str
+    bucket: Annotated[str, Field(min_length=1)] | None = None
+    dimensions: _Dimensions | None = None
 
     @field_validator("kind")
     @classmethod
@@ -163,6 +182,8 @@ class _Source(BaseModel):
 class _Row(BaseModel):
     """What a row needs so the checker neither skips nor misreads it."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     id: str = Field(min_length=1)
     cadence: Literal["daily", "weekly", "per_event"]
     effective_date: date
@@ -172,6 +193,8 @@ class _Row(BaseModel):
 
 
 class _Inventory(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     version: Literal[1]
     inventory: list[_Row] = Field(min_length=1)
 
@@ -180,8 +203,8 @@ def load_inventory(path: Path | None = None) -> dict[str, object]:
     """Load and validate the inventory (``path``, else ``$NE_TRANSPARENCY_INVENTORY``).
 
     Rows name things by role; the environment registry (``nousergon_lib.env``)
-    supplies the rest. An S3 source without ``bucket`` reads the ``research``
-    bucket. A cloudwatch source lists ``StateMachineName``, and each becomes
+    supplies the rest, and is read only for a value the inventory leaves out.
+    An S3 source without ``bucket`` reads the ``research`` bucket. A cloudwatch source lists ``StateMachineName``, and each becomes
     the full ``StateMachineArn`` the metric is keyed on.
 
     Every fault raises here, before any row is checked: resolved inside a row,
@@ -197,20 +220,23 @@ def load_inventory(path: Path | None = None) -> dict[str, object]:
         raise InventoryError(
             f"no transparency inventory: pass --inventory or set ${INVENTORY_VAR} to the operator's private file"
         )
-    document = cast(object, yaml.safe_load(Path(configured).read_text(encoding="utf-8")))
+    try:
+        document = cast(object, yaml.safe_load(Path(configured).read_text(encoding="utf-8")))
+    except yaml.YAMLError:
+        raise InventoryError(f"{configured} is not valid YAML") from None
     try:
         _Inventory.model_validate(document)
     except ValidationError as exc:
-        raise InventoryError(f"{configured}: {exc}") from exc
+        raise InventoryError(f"{configured}: {exc}") from None
     inventory = cast(dict[str, object], document)
-    environment = resolve_environment()
     for row in cast(list[dict[str, object]], inventory["inventory"]):
         for source in cast(list[dict[str, object]], row["sources"]):
-            if source["kind"] != "cloudwatch":
-                source.setdefault("bucket", environment.bucket("research"))
-            dimensions = cast(dict[str, list[str]], source.get("dimensions", {}))
+            if source["kind"] != "cloudwatch" and source.get("bucket") is None:
+                source["bucket"] = resolve_environment().bucket("research")
+            dimensions = cast(dict[str, list[str]], source.get("dimensions") or {})
             names = dimensions.pop("StateMachineName", None)
             if names:
+                environment = resolve_environment()
                 dimensions["StateMachineArn"] = [
                     f"arn:aws:states:{environment.region}:{environment.account}:stateMachine:{name}" for name in names
                 ]

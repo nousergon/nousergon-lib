@@ -132,6 +132,16 @@ def test_the_registry_fills_in_the_account_the_region_and_the_bucket(tmp_path, r
     assert (default["bucket"], named["bucket"]) == ("example-research", "other")
 
 
+def test_the_registry_is_read_only_for_what_the_inventory_leaves_out(tmp_path, monkeypatch):
+    def unavailable():
+        raise AssertionError("the registry was read")
+
+    monkeypatch.setattr("nousergon_lib.transparency.resolve_environment", unavailable)
+    machine = {"StateMachineArn": ["arn:aws:states:us-east-1:123456789012:stateMachine:example"]}
+    sources = [{"kind": "s3_json", "key": "a.json", "bucket": "own"}, {"kind": "cloudwatch", "dimensions": machine}]
+    assert load_inventory(_file(tmp_path, _inventory(sources=sources)))["inventory"][0]["sources"] == sources
+
+
 def test_an_unconfigured_inventory_raises(monkeypatch):
     monkeypatch.delenv("NE_TRANSPARENCY_INVENTORY", raising=False)
     with pytest.raises(InventoryError, match="NE_TRANSPARENCY_INVENTORY"):
@@ -148,6 +158,9 @@ def test_an_unconfigured_inventory_raises(monkeypatch):
         (_inventory(cadence="monthly"), "cadence"),
         (_inventory(effective_date="soon"), "effective_date"),
         (_inventory(sources=[{"kind": "s3_xml"}]), "unsupported source kind"),
+        (_inventory(sources=[{"kind": "cloudwatch", "dimensions": {"StateMachineName": []}}]), "StateMachineName"),
+        (_inventory(sources=[{"kind": "cloudwatch", "dimensions": {"StateMachineName": "one"}}]), "StateMachineName"),
+        (_inventory(sources=[{"kind": "cloudwatch", "dimensions": {"StateMachine": ["one"]}}]), "StateMachine"),
     ],
 )
 def test_a_row_the_checker_would_skip_or_misread_is_refused(doc, needle, tmp_path, registry):

@@ -122,7 +122,7 @@ _ROLE_RE = re.compile(_ROLE)
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
 
 
 class _Store(_Strict):
@@ -200,12 +200,12 @@ class _Environment(_Strict):
                 if not _ROLE_RE.match(role):
                     raise ValueError(f"{section}: role {role!r} must match {_ROLE}")
                 if value_re is not None and (not isinstance(value, str) or not re.match(value_re, value)):
-                    raise ValueError(f"{section}.{role}: {value!r} must match {value_re}")
+                    raise ValueError(f"{section}.{role} must match {value_re}")
         for role, store in self.stores.items():
             if store.bucket not in self.buckets:
-                raise ValueError(f"stores.{role}.bucket: {store.bucket!r} is not a declared bucket role")
+                raise ValueError(f"stores.{role}.bucket is not a declared bucket role")
         if self.universe.bucket not in self.buckets:
-            raise ValueError(f"universe.bucket: {self.universe.bucket!r} is not a declared bucket role")
+            raise ValueError("universe.bucket is not a declared bucket role")
         return self
 
 
@@ -244,7 +244,7 @@ def validate_registry(doc: object) -> _Registry:
     try:
         return _Registry.model_validate(dict(cast(Mapping[object, object], doc)))
     except ValidationError as exc:
-        raise RegistrySchemaError(f"environment registry does not match the schema:\n{exc}") from exc
+        raise RegistrySchemaError(f"environment registry does not match the schema:\n{exc}") from None
 
 
 # ------------------------------------------------------------------- loading
@@ -271,7 +271,10 @@ def _read(path: Path) -> object:
     try:
         return yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        raise RegistrySchemaError(f"environment registry {path} is not valid YAML: {exc}") from exc
+        # The parser's own message quotes the file, so only the position is repeated.
+        mark = exc.problem_mark if isinstance(exc, yaml.MarkedYAMLError) else None
+        where = f" at line {mark.line + 1}" if mark else ""
+        raise RegistrySchemaError(f"environment registry {path} is not valid YAML{where}") from None
 
 
 def load_registry(path: str | os.PathLike[str] | None = None) -> _Registry:
@@ -408,8 +411,9 @@ def resolve(name: str | None = None, *, registry: str | os.PathLike[str] | None 
 def isolation_errors(
     registry: str | os.PathLike[str] | None = None,
     *,
-    default_routes: Collection[str] | None = None,
+    default_routes: Collection[str] = (),
     default_only: Collection[str] = (),
+    shared_stores: Collection[str] = (),
     same_time: Collection[str] = (),
 ) -> list[str]:
     """How the non-default environments fail to be isolated from the default one.
@@ -421,24 +425,30 @@ def isolation_errors(
     at other times. The schema cannot say this, because each environment is
     valid on its own.
 
+    Resources are compared by the name AWS sees, under whatever role either
+    environment gives it: two roles can point at one bucket. An exception is
+    therefore always named by the caller or by a role, never by a value.
+
     ``default_routes`` is exactly what the default environment may route to.
     ``default_only`` names ``section.role`` entries only the default may have.
+    ``shared_stores`` names the stores the others read from the default's bucket.
     ``same_time`` names schedules allowed to start at the default's own time.
     """
     reg = load_registry(registry)
     default = reg.environments[reg.default]
     errors: list[str] = []
-    if default_routes is not None and sorted(default.trader.routing_allowed) != sorted(default_routes):
-        errors.append(f"{reg.default}: trader.routing_allowed is not exactly {sorted(default_routes)}")
+    if sorted(default.trader.routing_allowed) != sorted(default_routes):
+        errors.append(f"{reg.default}: trader.routing_allowed is not exactly the expected {sorted(default_routes)}")
     others = {name: spec for name, spec in reg.environments.items() if name != reg.default}
     if not others:
         errors.append(f"no environment besides the default {reg.default!r} is declared")
     entries = [entry.partition(".")[::2] for entry in default_only]
-    for section, role in entries:
-        if role not in _roles(default, section):
-            errors.append(f"{reg.default}: default-only {section}.{role} is not declared")
-
-    data_bucket = default.buckets[default.universe.bucket]
+    named = [*entries, *(("stores", role) for role in shared_stores), *(("schedules_et", role) for role in same_time)]
+    errors += [
+        f"{reg.default}: {section}.{role} is named as an exception but not declared"
+        for section, role in named
+        if role not in _roles(default, section)
+    ]
 
     def uri(spec: _Environment, store: _Store | _Universe) -> tuple[str, str]:
         return spec.buckets[store.bucket], store.prefix if isinstance(store, _Store) else store.key
@@ -460,31 +470,35 @@ def isolation_errors(
         errors += [f"{name}: {message}" for holds, message in expected if not holds]
 
         muted = spec.topics.get("pages_muted", "")
-        if not muted.endswith("-muted"):
-            errors.append(f"{name}: topics.pages_muted must be declared and end in -muted")
+        heard = {topic for role, topic in default.topics.items() if role != "pages_muted"}
+        if not muted.endswith("-muted") or muted in heard:
+            errors.append(f"{name}: topics.pages_muted must end in -muted and be no other topic of {reg.default}")
         errors += [f"{name}: topics.{role} is not the muted topic" for role, topic in spec.topics.items() if topic != muted]
 
-        borrowed = set(default.buckets.values()) - {data_bucket}
+        # The one shared pair is the bucket role both environments read the universe from.
         errors += [
-            f"{name}: buckets.{role} is a bucket the default environment writes"
+            f"{name}: buckets.{role} is {reg.default}'s buckets.{theirs}"
             for role, bucket in spec.buckets.items()
-            if bucket in borrowed
+            for theirs, taken in default.buckets.items()
+            if bucket == taken and not (role == theirs == default.universe.bucket)
         ]
         for role, store in spec.stores.items():
-            theirs = default.stores.get(role)
-            in_data = theirs is not None and default.buckets[theirs.bucket] == data_bucket
-            if spec.buckets[store.bucket] == data_bucket or in_data:
-                if theirs is None or uri(spec, store) != uri(default, theirs):
+            if role in shared_stores:
+                if role in default.stores and uri(spec, store) != uri(default, default.stores[role]):
                     errors.append(f"{name}: stores.{role} must be exactly the default environment's data of record")
+            elif spec.buckets[store.bucket] in default.buckets.values():
+                errors.append(f"{name}: stores.{role} is in a bucket of {reg.default} and is not a shared store")
 
         for section in ("buckets", "stores", "stacks", "topics", "ssm_prefixes", "schedules_et"):
-            for role in sorted(_roles(spec, section) - _roles(default, section)):
+            for role in sorted(_roles(spec, section).keys() - _roles(default, section).keys()):
                 errors.append(f"{name}: {section}.{role} has no counterpart in {reg.default}")
-        errors += [
-            f"{name}: {section}.{role} belongs to {reg.default} only"
-            for section, role in entries
-            if role in _roles(spec, section)
-        ]
+        for section, only in entries:
+            value = _roles(default, section).get(only)
+            errors += [
+                f"{name}: {section}.{role} is {section}.{only}, which belongs to {reg.default} only"
+                for role, theirs in _roles(spec, section).items()
+                if role == only or theirs == value
+            ]
         errors += [
             f"{name}: stacks.{role} is not the stack {reg.default} runs"
             for role, stack in spec.stacks.items()
@@ -500,10 +514,10 @@ def isolation_errors(
     return errors
 
 
-def _roles(spec: _Environment, section: str) -> set[str]:
-    """The role names of one section; empty for a name that is not a role section."""
+def _roles(spec: _Environment, section: str) -> dict[str, object]:
+    """One section's role -> value mapping; empty for a name that is not a role section."""
     mapping = cast(object, getattr(spec, section, None))
-    return set(cast(dict[str, object], mapping)) if isinstance(mapping, dict) else set()
+    return cast(dict[str, object], mapping) if isinstance(mapping, dict) else {}
 
 
 # ----------------------------------------------------------------------- CLI
@@ -516,10 +530,12 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check", help="validate a registry file and the isolation of its non-default environments")
     c.add_argument("--registry", help=f"the registry file (default: ${REGISTRY_VAR})")
-    c.add_argument("--default-route", action="append", metavar="ROUTE",
-                   help="an order route the default environment allows; it must allow exactly these (repeatable)")
+    c.add_argument("--default-route", action="append", default=[], metavar="ROUTE",
+                   help="an order route the default environment allows; it must allow exactly these, none if unset (repeatable)")
     c.add_argument("--default-only", action="append", default=[], metavar="SECTION.ROLE",
                    help="a role only the default environment may declare (repeatable)")
+    c.add_argument("--shared-store", action="append", default=[], metavar="ROLE",
+                   help="a store the others read from the default environment's bucket (repeatable)")
     c.add_argument("--same-time", action="append", default=[], metavar="ROLE",
                    help="a schedule that may start at the default environment's time (repeatable)")
     s = sub.add_parser("show", help="print one resolved environment as JSON")
@@ -529,10 +545,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "check":
             path = registry_path(args.registry)
             errors = isolation_errors(
-                path, default_routes=args.default_route, default_only=args.default_only, same_time=args.same_time
+                path,
+                default_routes=args.default_route,
+                default_only=args.default_only,
+                shared_stores=args.shared_store,
+                same_time=args.same_time,
             )
-            if args.default_route is None:
-                print("NOTICE: no --default-route given, so the default environment's order routes were not checked")
             for error in errors:
                 print(f"ERROR: {error}", file=sys.stderr)
             if errors:
