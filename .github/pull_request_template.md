@@ -36,7 +36,7 @@ Deploy-mechanism: N/A
 Merge: auto · Operator: none
 
 <!--
-Rubric: agent-authored PRs answer every id: how the change meets that line of the file, or `n/a, <reason>`.
+Rubric: answer every id: how the change meets that line of the file, or `n/a, <reason>`.
   With the label complexity:low, one line `- rest: n/a, <reason>` may cover all the ids that do not apply.
 Tracker: always. Add ` · Closes #<N>` only for an issue in THIS repo (the keyword is inert across repos).
 Deploy-mechanism: the workflow the merge triggers, or N/A. Machine-read keys (Tracker, Deploy-mechanism,

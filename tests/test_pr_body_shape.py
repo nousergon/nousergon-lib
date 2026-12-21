@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -86,42 +87,63 @@ def test_explain_names_the_policy():
     assert explain(check_body(good())).startswith("PR body shape OK")
 
 
-TEMPLATE = (Path(__file__).parents[1] / ".github" / "pull_request_template.md").read_text(encoding="utf-8")
+GITHUB = Path(__file__).parents[1] / ".github"
+TEMPLATE = (GITHUB / "pull_request_template.md").read_text(encoding="utf-8")
 RUBRIC = re.sub(r"(?m)^(- \w+:)$", r"\1 met, a test shows it", TEMPLATE[TEMPLATE.index("Rubric:") :].split("\n\n")[0])
 
 
+def answered(line: str) -> str:
+    """The rubric section with line 1b replaced."""
+    return re.sub("- 1b: .*", lambda _: line, RUBRIC)
+
+
 def rubric_problems(section: str, complexity: str | None = None) -> list[str]:
-    body = ATTR + PARA + section + "\n\n" + FIELDS + FOOTER
-    return check_body(body, rubric=True, complexity=complexity).rubric_problems  # type: ignore[arg-type]
+    return check_body(PARA + section + "\n\n" + FIELDS, rubric=True, complexity=complexity).rubric_problems
 
 
 def test_template_ids_drifting_from_the_rubric_file_refuse_every_new_pr():
-    problems = check_body(ATTR + TEMPLATE, rubric=True).rubric_problems
-    assert problems == [f"Rubric {name} has no answer" for name in pr_body_shape._rubric_ids()]
-    assert rubric_problems(RUBRIC) == []
+    problems = check_body(TEMPLATE, rubric=True).rubric_problems
+    assert problems == [f"Rubric {name} has no answer, or only a placeholder" for name in pr_body_shape._rubric_ids()]
 
 
 @pytest.mark.parametrize(
     ("section", "problem"),
     [
-        ("", "no line starting `Rubric:`"),
-        (RUBRIC.replace("- 1b:", "  - 1b:"), "Rubric 1b is missing"),
+        ("", "0 lines starting `Rubric:`"),
+        (answered("  - 1b: nested"), "Rubric 1b is missing"),
         (RUBRIC + "\n- 1b: again", "Rubric 1b is answered more than once"),
         (RUBRIC + "\n- 9z: met", "Rubric 9z is not an id"),
         (RUBRIC + "\n- met", "not written as"),
-        (RUBRIC + "\n\n" + RUBRIC, "more than one line starting `Rubric:`"),
-        (re.sub("- 1b: .*", "- 1b: **N/A**.", RUBRIC), "Rubric 1b says n/a without a reason"),
-        (re.sub("- 1b: .*", "- 1b: n/a, <reason>", RUBRIC), "Rubric 1b says n/a without a reason"),
-        (re.sub("- 1b: .*", "- 1b: <how this change meets it>", RUBRIC), "Rubric 1b is template placeholder text"),
-        (re.sub("- 1b: .*", "- 1b: TBD", RUBRIC), "Rubric 1b is template placeholder text"),
-        (re.sub("- 1b: .*", "- 1b: <!-- met -->", RUBRIC), "Rubric 1b has no answer"),
-        ("<!--\n" + RUBRIC, "no line starting `Rubric:`"),
-        ("~~~\n" + RUBRIC + "\n~~~", "no line starting `Rubric:`"),
+        (RUBRIC + "\n\n" + RUBRIC, "2 lines starting `Rubric:`"),
+        (answered("- 1b: **N/A**."), "Rubric 1b says n/a without a reason"),
+        (answered("- 1b: n/a, <reason>"), "Rubric 1b says n/a without a reason"),
+        (answered("- 1b: <how this change meets it, or n/a with the reason>"), "Rubric 1b has no answer"),
+        (answered("- 1b: TBD"), "Rubric 1b has no answer"),
+        (answered("- 1b: <!-- met -->"), "Rubric 1b has no answer"),
+        ("<!--\n" + RUBRIC, "0 lines starting `Rubric:`"),
+        ("~~~\n" + RUBRIC + "\n~~~", "0 lines starting `Rubric:`"),
     ],
 )
 def test_unanswered_rubric_line_reaches_review(section: str, problem: str):
     found = rubric_problems(section)
     assert any(problem in p for p in found), found
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        RUBRIC,
+        RUBRIC.replace("\n", "\r\n"),
+        RUBRIC.replace("- ", "* "),
+        re.sub(r"- (\w+):", r"- **\1**:", RUBRIC),
+        re.sub("Rubric:.*", "## Rubric\n\nAnswers to `review-rubric.md`.\n", RUBRIC),
+        "## Rubric\n" + RUBRIC,
+        answered("- 1b: a failed deploy goes back\n  rollback: the old release\n  merge: auto"),
+        answered("- 1b: strips `<!--` and `~~~` from the body"),
+    ],
+)
+def test_complete_rubric_in_ordinary_markdown_is_not_refused(section: str):
+    assert rubric_problems(section) == []
 
 
 def test_rest_line_lets_only_a_low_complexity_pr_skip_ids():
@@ -130,35 +152,51 @@ def test_rest_line_lets_only_a_low_complexity_pr_skip_ids():
     assert any("complexity:low" in p for p in rubric_problems(rest, "mid"))
     assert any("Rubric 1b is missing" in p for p in rubric_problems(rest))
     assert rubric_problems("Rubric:\n- rest: n/a", "low") == ["Rubric rest says n/a without a reason"]
-    assert rubric_problems("Rubric:\n- rest: all met", "low") == ["Rubric rest must be `n/a, <reason>`"]
+    assert any("must be `n/a" in p for p in rubric_problems("Rubric:\n- rest: all met", "low"))
 
 
 def test_long_wrapped_answers_do_not_push_a_body_over_the_word_limit():
-    wrapped = RUBRIC.replace("it\n", "it\r\n  " + "indented " * 100 + "\r\n" + "lazy " * 100 + "\r\n")
-    r = check_body(ATTR + PARA + wrapped + "\n\n" + FIELDS + FOOTER, rubric=True)
+    long = answered("- 1b: met\n  " + "indented " * 100 + "\n" + "lazy " * 100)
+    r = check_body(ATTR + PARA + long + "\n\n" + FIELDS + FOOTER, rubric=True)
     assert r.ok, explain(r)
     assert r.prose_words == len(PARA.split())
 
 
-def test_callers_that_did_not_opt_in_are_not_failed_by_a_missing_rubric():
-    assert check_body(good()).ok
-    assert not check_body(good(), rubric=True).ok
+@pytest.fixture
+def run(tmp_path, monkeypatch, capsys):
+    """Run the workflow's command on one pull request document, on a given day."""
+
+    def _run(day: str = "2027-01-31", **pull: object) -> tuple[int, str]:
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.fromisoformat(day).replace(tzinfo=tz or timezone.utc)
+
+        document = {"body": RUBRIC, "user": {"login": "someone"}, "head": {"ref": "fix"}, "labels": []} | pull
+        (tmp_path / "pull.json").write_text(json.dumps(document))
+        monkeypatch.setattr(pr_body_shape, "datetime", Clock)
+        monkeypatch.setattr("sys.argv", ["x", str(tmp_path / "pull.json"), str(GITHUB / "pr-rubric-exempt.yaml")])
+        return main(), capsys.readouterr().out
+
+    return _run
 
 
-@pytest.mark.parametrize("text", [None, "# Rubric\n", "- **1a One.** x\n- 1b Two. x\n", "- **1a A.** x\n- **1a B.** x\n"])
-def test_damaged_rubric_file_or_event_never_passes_a_pr(tmp_path, monkeypatch, capsys, text):
-    pull = {"number": 7, "body": good() + RUBRIC, "user": {"login": "someone", "type": "User"}, "labels": []}
-    event = tmp_path / "event.json"
-    event.write_text(json.dumps({"pull_request": pull}))
-    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
-    assert main() == 0
-    event.write_text(json.dumps({"pull_request": pull | {"body": good()}}))
-    assert main() == 1
-    event.write_text(json.dumps({"merge_group": {}}))
-    assert main() == 2
-    event.write_text(json.dumps({"pull_request": pull}))
+def test_unlisted_author_skips_the_rubric_and_shows_green(run):
+    groomer = {"login": "ne-groomer[bot]"}
+    assert run()[0] == 0
+    assert run(body=None)[0] == 1
+    assert run(body="Drafted-by: Codex", user=groomer, head={"ref": "codex/i1"})[0] == 1
+    assert run(body="", head={"ref": "praxis/1"})[0] == 1
+    code, said = run(body="", user=groomer, head={"ref": "praxis/1"})
+    assert code == 0 and "not checked: Praxis draft" in said and "problem(s)" not in said
+    assert run("2027-02-01", body="", user=groomer, head={"ref": "praxis/1"})[0] == 1
+
+
+@pytest.mark.parametrize("text", [None, "# Rubric\n", "- **1a One.** x\n- Two. x\n", "- **1a A.** x\n- **1a B.** x\n"])
+def test_damaged_rubric_file_or_pull_request_never_passes(run, tmp_path, monkeypatch, text):
+    assert run(labels=None)[0] == 2
     if text is not None:
         (tmp_path / pr_body_shape.RUBRIC_FILE).write_text(text)
     monkeypatch.setattr(pr_body_shape, "files", lambda _package: tmp_path)
-    assert main() == 2
-    assert "could not run" in capsys.readouterr().out
+    code, said = run()
+    assert code == 2 and "could not run" in said

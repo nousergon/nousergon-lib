@@ -1,26 +1,25 @@
 name: PR body rubric
 
-# Every agent-written pull request answers each line of
-# src/nousergon_lib/review-rubric.md in its body (nousergon_lib.pr_body_shape).
+# Every pull request answers each line of src/nousergon_lib/review-rubric.md in
+# its body, except those listed in .github/pr-rubric-exempt.yaml.
 #
 # pull_request_target: GitHub takes this file and the checkout below from the
 # default branch, so a pull request cannot weaken its own check. Never check
-# out or run the pull request's code here. Its text is read only from the
-# event file, never through an expression in `run:`.
-#
-# Not a required check, so it does not report in the merge queue. Requiring it
-# needs a `merge_group` trigger first.
+# out or run the pull request's code here.
 
 on:
   pull_request_target:
     branches: [main]
     types: [opened, reopened, edited, synchronize, ready_for_review, labeled, unlabeled]
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -29,15 +28,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - name: Pass the merge queue
+        if: github.event_name == 'merge_group'
+        run: echo "not checked here, the body was checked on the pull request"
+      - if: github.event_name == 'pull_request_target'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7
+      - if: github.event_name == 'pull_request_target'
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7
         with:
           enable-cache: 'false'
+      # The body and labels are read now, not from the event, so a rerun judges
+      # the current text. They travel as a file, never through an expression.
       - name: Every rubric line is answered
+        if: github.event_name == 'pull_request_target'
         env:
+          GH_TOKEN: ${{ github.token }}
+          PULL: ${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
           PYTHONPATH: src
         run: |
-          uv sync --quiet --frozen --no-dev --no-install-project
-          .venv/bin/python -m nousergon_lib.pr_body_shape
+          gh api "repos/$PULL" > "$RUNNER_TEMP/pull.json"
+          uv sync --quiet --frozen --no-dev --no-install-project --extra pr-body
+          .venv/bin/python -m nousergon_lib.pr_body_shape "$RUNNER_TEMP/pull.json" .github/pr-rubric-exempt.yaml

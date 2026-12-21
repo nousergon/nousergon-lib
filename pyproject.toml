@@ -174,7 +174,11 @@ rerank = [
 # Kept as its own extra so json_count_field/csv_row_count-only consumers of
 # check_completeness don't pull it.
 artifact-completeness-parquet = ["pyarrow>=14.0"]
+# The Rubric section check (nousergon_lib.pr_body_shape) reads a pull request
+# body with a CommonMark parser.
+pr-body = ["markdown-it-py>=3.0"]
 dev = [
+    "nousergon-lib[pr-body]",
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "moto>=5.0",

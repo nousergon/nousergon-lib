@@ -1,0 +1,13 @@
+# Pull requests the "PR body rubric" check skips. Every other one is checked,
+# whoever wrote it. A rule matches the author's exact login and a branch prefix,
+# and stops applying after `until` (UTC).
+- reason: dependency update by Dependabot
+  login: dependabot[bot]
+  branch_prefix: dependabot/
+- reason: scheduled republish of the public cost map
+  login: ne-groomer[bot]
+  branch_prefix: auto/publish-public-cost-map
+- reason: Praxis draft, exempt until 2027-01-31 while its drafter learns the rubric
+  login: ne-groomer[bot]
+  branch_prefix: praxis/
+  until: 2027-01-31
