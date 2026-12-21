@@ -23,6 +23,7 @@ request burst rather than store the string long-term.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import sys
@@ -63,7 +64,7 @@ _cache: dict[tuple[str, str, str], InstallationToken] = {}
 _cache_lock = threading.Lock()
 
 
-def _safe_urlopen(req: urllib.request.Request, **kwargs):
+def _safe_urlopen(req: urllib.request.Request, *, timeout: float) -> http.client.HTTPResponse:
     """urlopen wrapper that fails loudly on any non-https scheme (S310:
     bandit cannot statically prove the URL's scheme — mirrors
     ``preflight._safe_urlopen``; the only call site builds the URL from the
@@ -71,7 +72,7 @@ def _safe_urlopen(req: urllib.request.Request, **kwargs):
     makes the https guarantee enforced at runtime)."""
     if not req.full_url.startswith("https://"):
         raise GitHubAppTokenError(f"refusing non-https URL: {req.full_url!r}")
-    return urllib.request.urlopen(req, **kwargs)  # noqa: S310 -- scheme validated above
+    return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 -- scheme validated above
 
 
 class GitHubAppTokenError(RuntimeError):

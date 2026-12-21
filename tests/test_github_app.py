@@ -168,7 +168,7 @@ def test_repo_narrowed_token_is_rejected_outside_its_granted_repos(rsa_keys):
     )
     with mock.patch.object(github_app.urllib.request, "urlopen", side_effect=sibling_404):
         with pytest.raises(urllib.error.HTTPError) as exc_info:
-            github_app._safe_urlopen(sibling_req)
+            github_app._safe_urlopen(sibling_req, timeout=30)
     assert exc_info.value.code == 404
 
 
