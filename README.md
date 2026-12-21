@@ -522,7 +522,9 @@ github_app:                      # top-level key of the operator's YAML config
 `git config credential.https://github.com.helper "github-app --config <file> --mode <mode>"` and
 `credential.https://github.com.useHttpPath true`. `git-credential-github-app --config <file> --mode <mode>
 token <repo>` prints a token for API calls. In-process callers use `CredentialConfig.load()` and
-`mode_token(config, mode, repo)`. A repository or owner outside the mode exits 1 with nothing minted.
+`mode_token(config, mode, repo)`. A repository or owner outside the mode exits 1 with nothing minted. The file is
+read with `nousergon_lib.yaml_strict.safe_load_unique` (`UniqueKeyLoader`: PyYAML's safe loader refusing a
+repeated key at any depth), the one duplicate-refusing loader for fleet config readers.
 
 ### `egress.routes` — published LLM egress-proxy route contract
 

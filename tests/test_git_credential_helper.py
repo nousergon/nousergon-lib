@@ -7,7 +7,11 @@ Each test names the failure it prevents. No network: the mint is faked at
 from __future__ import annotations
 
 import io
+import os
 import secrets
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -95,8 +99,9 @@ def test_mint_failure_logs_status_not_provider_body(config_path, monkeypatch, ca
         (CONFIG.replace("checks: read", "checks: admin"), "config_invalid"),
         (CONFIG.replace("checks: read", "organization_secrets: read"), "config_invalid"),
         (CONFIG.replace("checks: read", "chekcs: read"), "config_invalid"),
+        (CONFIG + "  owner: someone-else\n", "config_duplicate_key"),
     ],
-    ids=["missing-file", "bad-yaml", "admin-level", "org-permission", "unknown-permission"],
+    ids=["missing-file", "bad-yaml", "admin-level", "org-permission", "unknown-permission", "repeated-key"],
 )
 def test_bad_config_is_one_refused_event_before_any_mint(tmp_path, mints, capsys, config, reason) -> None:
     path = tmp_path / "config.yaml"
@@ -106,3 +111,43 @@ def test_bad_config_is_one_refused_event_before_any_mint(tmp_path, mints, capsys
     out, err = capsys.readouterr()
     assert (code, out, mints) == (1, "", [])
     assert err.count("\n") == 1 and f"outcome=refused reason={reason}" in err
+
+
+GIT = shutil.which("git")
+
+
+@pytest.mark.skipif(GIT is None, reason="needs git")
+@pytest.mark.parametrize(
+    ("repo", "outcome"), [("other", "outcome=refused"), (f"r{REPO}", "outcome=mint_failed")], ids=["refused", "mint"]
+)
+def test_failed_request_fails_git_with_event_and_no_key_material(tmp_path: Path, repo: str, outcome: str) -> None:
+    """A credential failure must fail the Git command (so the calling unit fails and pages), not pass silently."""
+    config = tmp_path / "config.yaml"
+    config.write_text(CONFIG)
+    key, app_id = "KEY" + secrets.token_hex(16), secrets.token_hex(6)
+    program = "import sys; from nousergon_lib.github_app import git_credential_main as m; sys.exit(m())"
+    helper = f"!'{sys.executable}' -c '{program}' --config '{config}' --mode push"
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GROOM_GH_APP_ID": app_id,
+        "GROOM_GH_APP_INSTALLATION_ID": "1",
+        "GROOM_GH_APP_PRIVATE_KEY": key,  # not a PEM: signing fails before any network call
+    }
+    for name, value in (("helper", helper), ("useHttpPath", "true")):
+        subprocess.run(
+            [str(GIT), "config", "--global", f"credential.https://github.com.{name}", value], env=env, check=True
+        )
+    result = subprocess.run(
+        [str(GIT), "credential", "fill"],
+        input=f"url=https://github.com/o{OWNER}/{repo}.git\n\n",
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0 and "password=" not in result.stdout
+    assert outcome in result.stderr
+    assert key not in result.stderr and app_id not in result.stderr

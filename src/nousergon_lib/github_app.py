@@ -364,11 +364,15 @@ class CredentialConfig(BaseModel):
         import yaml
         from pydantic import ValidationError
 
+        from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
+
         try:
             with open(path, encoding="utf-8") as handle:
-                document: object = yaml.safe_load(handle)
+                document = safe_load_unique(handle.read())
         except OSError as exc:
             raise CredentialRefused("config_unreadable") from exc
+        except DuplicateKeyError as exc:  # a repeated mode or grant would silently override the first
+            raise CredentialRefused("config_duplicate_key") from exc
         except yaml.YAMLError as exc:
             raise CredentialRefused("config_not_yaml") from exc
         if not isinstance(document, dict) or "github_app" not in document:
