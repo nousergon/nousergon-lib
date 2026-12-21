@@ -524,3 +524,10 @@ def test_issue_labels_and_text_name_their_red_line_and_ordinary_issues_name_none
 def test_an_issue_topic_that_is_not_a_regular_expression_refuses_the_policy() -> None:
     with pytest.raises(ValidationError):
         rl.RedLinePolicy.model_validate({"schema_version": 1, "issue_text": [{"pattern": "("}]})
+
+
+@pytest.mark.parametrize(("captured", "expected"), [("5", 5), ("12", 3), ("6", 3), ("0", 3)])
+def test_issue_topic_capture_is_limited_to_the_static_line_domain(captured: str, expected: int) -> None:
+    policy = rl.RedLinePolicy.model_validate(
+        {"schema_version": 1, "issue_labels": [{"pattern": r"red-(?P<line>[0-9]+)", "line": 3}]})
+    assert rl.lines_of(rl.classify_issue(REPO, [], policy, labels=[f"red-{captured}"])) == [expected]

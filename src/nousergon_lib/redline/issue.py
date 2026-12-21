@@ -16,7 +16,7 @@ from nousergon_lib.redline.policy import RedLinePolicy, Topic
 
 def _line(topic: Topic, match: re.Match[str]) -> int:
     named = match.groupdict().get("line")
-    return int(named) if named and named in "12345" else topic.line
+    return int(named) if named is not None and named in {"1", "2", "3", "4", "5"} else topic.line
 
 
 def classify_issue(
