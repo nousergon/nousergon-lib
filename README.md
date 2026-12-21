@@ -209,13 +209,14 @@ nousergon-cost-gate --base origin/main --head HEAD --repo-visibility public
 
 ### `components` — component registry rows and their static check
 
-One YAML file per component that runs on its own (a systemd service, a Lambda, a scheduled rule, a
-workflow), stating only what has no other home; metric, envelope, log and alert facts are derived
-or read from the rendered unit and the alarm file. The module docstring has the format. The check
-fails when a row, a rendered unit and an alarm file disagree, and makes no network call.
+One YAML file per systemd component, stating only what has no other home; metric, envelope, log and
+alert facts are derived or read from the rendered unit and the alarm file. The module docstring has
+the format. The check fails when a row, a rendered unit and an alarm file disagree, or when the alarm
+could not fire on what the unit sends. It makes no network call.
 
 ```bash
-python -m nousergon_lib.components check components --units rendered --alarms . --namespace Example/Infra
+python -m nousergon_lib.components check components --units rendered --alarms . \
+  --namespace Example/Infra --bucket example-bucket
 ```
 
 ### `workflow_health_semantics` — finding-surface declaration guard (console entry: `workflow-health-semantics`)

@@ -1,8 +1,7 @@
-"""One file per component that runs on its own, and one static check that its four signals exist.
+"""One file per systemd component, and one static check that its signals would work in fact.
 
-A component is a systemd service (with the timer that starts it), a Lambda, a scheduled rule, a
-workflow or a launchd agent. Its row is ``<component_id>.yaml`` and states only what has no other
-home::
+A component is a systemd service with the timer that starts it. Its row is ``<component_id>.yaml``
+and states only what has no other home::
 
     component_id: example_nightly
     owning_repo: example
@@ -10,23 +9,26 @@ home::
     cadence_minutes: 1500
     alert: {alarm: example/nightly-alarm.json}   # or {none: why nobody must act}
 
-Everything else is read from where it already lives:
+``cadence_minutes`` is not the schedule, which the timer owns. It is the longest a healthy component
+goes between two metric points, so it includes the run itself; null means only an event starts it.
+A file means the component is in service; to retire a component, delete its file.
 
-- metric: ``<component_id>_ok``, unless the component writes another one (``metric: {name: ...}``);
-- envelope: ``fleet_check_result.key_for(component_id)``, stale after ``cadence_minutes``;
-- a host deploy (``<product>_deploy``): metric and interval come from ``host_release.contract``;
-- logs: the unit's journal, the Lambda's log group or the workflow's runs, unless stated;
-- alert wording, targets and window: the alarm file;
-- the schedule: the timer. ``cadence_minutes`` is not the schedule but the longest a healthy
-  component goes between two metric points, so it includes the run itself.
+Everything else is derived, and the check accepts only what it can prove from the rendered files:
 
-A file means the component is in service; to retire a component, delete its file. A helper whose
-only job is another component's signal (a heartbeat writer) names it as ``parent_component`` and
-has no signals of its own. A unit that another component writes on the host at run time, so that
-no render contains it, names that component as ``installed_by``.
+- Default: the unit's ``ExecStopPost=`` runs ``nousergon_lib.unit_outcome``, one point per run, 1 or
+  0, in ``<component_id>_ok``. Its alarm is Minimum over one period longer than the cadence, so a
+  single failed run fires it whatever else ran in that period.
+- ``metric: {name: ...}``, a heartbeat sent only while healthy, and ``<product>_deploy``, a
+  reconciler (``host_release.contract`` has its metric and interval) whose next success repairs the
+  last failure. The unit cannot show who writes these, so an alarm is required: a Sum below 1 in
+  every period, which fires when nothing succeeded for the whole window.
+- ``none:`` proves only that each run is recorded. Its reason must also say where a stop would show.
+- Logs: the unit's journal. A unit that logs elsewhere is refused.
+- ``parent_component``: a helper whose only job is that component's signal; it has none of its own.
+- ``installed_by``: the component, itself rendered, that writes this unit on the host at run time.
 
-``python -m nousergon_lib.components check ROWS --units RENDERED --alarms DIR --namespace NS``
-prints every problem and exits 1 when there is one. It makes no network call.
+``python -m nousergon_lib.components check ROWS --units RENDERED --alarms DIR --namespace NS
+--bucket B`` prints every problem and exits 1 when there is one. It makes no network call.
 """
 
 from __future__ import annotations
@@ -38,12 +40,12 @@ import shlex
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Annotated, Final, cast
+from typing import Annotated, Final, Literal, cast
 
 import yaml
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
-from nousergon_lib.fleet_check_result import RESEARCH_BUCKET, key_for
+from nousergon_lib.fleet_check_result import key_for
 from nousergon_lib.host_release import Contract, alarm_mismatches, contract
 from nousergon_lib.systemd_install_guard import Sections, Units, load_units, triggered_service
 from nousergon_lib.yaml_strict import safe_load_unique
@@ -57,23 +59,20 @@ def _declared(value: str) -> str:
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True), AfterValidator(_declared)]
 ComponentId = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")]
-#: The origin forms an alert's runtime resource can be matched to. A systemd origin names the
-#: service, never its timer, and a template's service by instance: that is what an alert reports.
-Origin = Annotated[
-    str,
-    StringConstraints(
-        pattern=r"^(systemd:[\w:.-]+(@[\w:.-]+)?\.service"
-        r"|aws:(lambda|events|states):[\w./-]+"
-        r"|[\w.-]+/\.github/workflows/[\w.-]+\.ya?ml"
-        r"|~/Library/LaunchAgents/[\w.-]+\.plist)$"
-    ),
-]
+#: Names the service, never its timer, and a template's service by instance: what an alert reports.
+Origin = Annotated[str, StringConstraints(pattern=r"^systemd:[\w:.-]+(@[\w:.-]+)?\.service$")]
 
 DEPLOY_SUFFIX: Final = "_deploy"
 ALARM_GLOB: Final = "*-alarm.json"
 OUTCOME_WRITER: Final = "nousergon_lib.unit_outcome"
-#: StandardOutput= values that reach the unit's journal; unset inherits the manager's default, the journal.
-_JOURNAL: Final = frozenset({"", "journal", "journal+console", "inherit"})
+_PYTHON: Final = re.compile(r"[-:+!@]*\S*/python[\d.]*")
+#: What keeps a unit's output in its own journal: the first value is systemd's default. Standard
+#: output's `inherit` is absent on purpose: it copies standard input, which is /dev/null.
+_JOURNAL: Final = {
+    "StandardOutput": ("journal", "journal+console"),
+    "StandardError": ("inherit", "journal", "journal+console"),
+    "LogNamespace": ("",),
+}
 
 
 class _Row(BaseModel):
@@ -81,10 +80,9 @@ class _Row(BaseModel):
 
 
 class Metric(_Row):
-    """A metric the component writes itself, in the operator's namespace unless it names one."""
+    """A metric the component sends only while it is healthy."""
 
     name: Text
-    namespace: Text | None = None
 
 
 class Alert(_Row):
@@ -100,8 +98,31 @@ class Alert(_Row):
         return self
 
 
+class Alarm(_Row):
+    """The alarm shapes accepted, as PutMetricAlarm input. Any other key or value is refused; the
+    fields typed loosely here are compared with the component's contract by `alarm_mismatches`."""
+
+    AlarmName: Text
+    AlarmDescription: Text  # what to do when it fires: the action's one home
+    Namespace: str
+    MetricName: str
+    Dimensions: Annotated[list[object], Field(max_length=0)] = []  # the writers send none
+    Statistic: Literal["Minimum", "Sum"]
+    Period: Annotated[int, Field(ge=60)]
+    EvaluationPeriods: Annotated[int, Field(ge=1)]
+    DatapointsToAlarm: int | None = None
+    ComparisonOperator: Literal["LessThanThreshold"]
+    Threshold: Annotated[float, Field(gt=0, le=1)]  # 0 is below it, 1 is not
+    Unit: Literal["Count"] = "Count"
+    TreatMissingData: str
+    ActionsEnabled: bool
+    AlarmActions: list[Text]
+    OKActions: list[str] = []
+    InsufficientDataActions: list[str] = []
+
+
 class Component(_Row):
-    """One registry row. `log_location` is always set once validated."""
+    """One registry row."""
 
     component_id: ComponentId
     owning_repo: Text
@@ -109,7 +130,6 @@ class Component(_Row):
     cadence_minutes: Annotated[int, Field(gt=0)] | None = None
     metric: Metric | None = None
     alert: Alert | None = None
-    log_location: Text = ""
     runbook: Text | None = None
     parent_component: ComponentId | None = None
     installed_by: ComponentId | None = None
@@ -117,55 +137,57 @@ class Component(_Row):
     @model_validator(mode="after")
     def _signals_have_one_home(self) -> Component:
         stated = self.model_fields_set
-        own = sorted({"cadence_minutes", "metric", "alert"} & stated)
         if self.parent_component is not None:
-            if own:
+            if own := sorted({"cadence_minutes", "metric", "alert"} & stated):
                 raise ValueError(f"{', '.join(own)}: part of {self.parent_component}, which carries the signals")
-        elif self.alert is None:
+            return self
+        if self.alert is None:
             raise ValueError("alert: missing; name its alarm file, or `none:` with the reason")
-        elif self.is_deploy:
+        if self.is_deploy:
             if restated := sorted({"cadence_minutes", "metric"} & stated):
                 raise ValueError(f"{', '.join(restated)}: a host deploy's are set by host_release.contract")
         elif "cadence_minutes" not in stated:
             raise ValueError("cadence_minutes: missing; null only when nothing but an event starts it")
         elif self.alert.alarm is not None and self.cadence_minutes is None:
             raise ValueError("cadence_minutes: a missing-data alarm needs the longest healthy gap, not null")
-        if self.installed_by is not None and self.service is None:
-            raise ValueError("installed_by: only a systemd origin can be written at run time")
-        if not self.log_location:
-            object.__setattr__(self, "log_location", self._derived_log())
+        if self.per_run and self.installed_by is not None:
+            raise ValueError("installed_by: no rendered unit shows its outcome; name a parent_component or metric")
+        if not self.per_run and self.alert.alarm is None:
+            raise ValueError("alert: only an alarm can show that this metric is sent, so `none:` is not accepted")
         return self
 
-    def _derived_log(self) -> str:
-        if self.service is not None:
-            return f"journald:{self.service}"
-        if self.origin.startswith("aws:lambda:"):
-            return f"cloudwatch-logs:/aws/lambda/{self.origin.removeprefix('aws:lambda:')}"
-        if "/.github/workflows/" in self.origin:
-            return f"github-actions:{self.origin}"
-        raise ValueError(f"log_location: missing, and nothing derives it for {self.origin}")
+    @property
+    def service(self) -> str:
+        return self.origin.removeprefix("systemd:")
 
     @property
-    def service(self) -> str | None:
-        return self.origin.removeprefix("systemd:") if self.origin.startswith("systemd:") else None
+    def log_location(self) -> str:
+        return f"journald:{self.service}"
 
     @property
     def is_deploy(self) -> bool:
         return self.component_id.endswith(DEPLOY_SUFFIX)
 
-    def signals(self, namespace: str) -> Contract | None:
+    @property
+    def per_run(self) -> bool:
+        """Whether its metric is the outcome writer's: one point per run, 1 or 0."""
+        return self.parent_component is None and self.metric is None and not self.is_deploy
+
+    def signals(self, namespace: str, bucket: str) -> Contract | None:
         """The identities the component publishes under, in `host_release.contract`'s shape, or None
         when it is part of another component or only an event starts it."""
         if self.is_deploy:
             return contract(self.component_id.removesuffix(DEPLOY_SUFFIX), namespace)
         if self.cadence_minutes is None:
             return None
-        metric = self.metric or Metric(name=f"{self.component_id}_ok")
         return {
             "component_id": self.component_id,
-            "envelope": f"s3://{RESEARCH_BUCKET}/{key_for(self.component_id)}",
+            "envelope": f"s3://{bucket}/{key_for(self.component_id)}",
             "interval_minutes": self.cadence_minutes,
-            "metric": {"namespace": metric.namespace or namespace, "name": metric.name},
+            "metric": {
+                "namespace": namespace,
+                "name": self.metric.name if self.metric else f"{self.component_id}_ok",
+            },
         }
 
 
@@ -226,94 +248,116 @@ def _template(unit: str) -> tuple[str, str]:
     return (f"{base}@.{rest.rpartition('.')[2]}", rest.rpartition(".")[0]) if at else (unit, "")
 
 
-def _assigned(sections: Sections, key: str) -> list[str]:
-    pairs = (line.partition("=") for line in sections.get("Service", []))
-    return [value.strip() for name, _, value in pairs if name.strip() == key]
+def _effective(sections: Sections) -> dict[str, list[str]]:
+    """The [Service] assignments systemd acts on: continued lines joined, and an empty value clearing
+    what was assigned before it (systemd.syntax(7))."""
+    settings: dict[str, list[str]] = {}
+    lines = "\n".join(sections.get("Service", [])).replace("\\\n", " ").splitlines()
+    for key, _, value in (line.partition("=") for line in lines):
+        settings[key.strip()] = [*settings.get(key.strip(), []), value.strip()] if value.strip() else []
+    return settings
 
 
-def _outcome_problem(row: Component, service: str, sections: Sections, namespace: str) -> str | None:
-    """Why the unit's ExecStopPost= does not write this row's metric as the row declares it."""
-    _, instance = _template(service)
-    for command in _assigned(sections, "ExecStopPost"):
-        words = re.split(r"[\s=]+", " ".join(shlex.split(command)).replace("%i", instance).replace("%I", instance))
-        if OUTCOME_WRITER not in words or row.component_id not in words:
-            continue
-        stated = dict(zip(words, words[1:], strict=False))
-        expected = {"--namespace": namespace, "--cadence-minutes": str(row.cadence_minutes or "")}
-        wrong = [
-            f"{flag} {stated.get(flag, '')!r}" for flag, value in expected.items() if stated.get(flag, "") != value
-        ]
-        return f"its ExecStopPost= says {', '.join(wrong)}; the row says otherwise" if wrong else None
-    return f"no ExecStopPost= runs {OUTCOME_WRITER} for {row.component_id}, and the row names no other metric"
+def _outcome_problem(row: Component, service: dict[str, list[str]], namespace: str, bucket: str) -> str | None:
+    """Why the unit would not record each run as the row declares it."""
+    if service.get("Type", [])[-1:] != ["oneshot"] or service.get("RemainAfterExit"):
+        return "only a plain Type=oneshot run ends and is recorded; a long-running service names a `metric`"
+    _, instance = _template(row.service)
+    commands = [shlex.split(line.replace("%i", instance)) for line in service.get("ExecStopPost", [])]
+    writers = [words for words in commands if OUTCOME_WRITER in words]
+    if len(writers) != 1:
+        return f"{len(writers)} ExecStopPost= lines run {OUTCOME_WRITER}, not one"
+    at = writers[0].index(OUTCOME_WRITER)
+    interpreter, *options = writers[0][:at]
+    if not _PYTHON.fullmatch(interpreter) or options not in (["-m"], ["-I", "-m"]):
+        return f"its ExecStopPost= does not run `python -m {OUTCOME_WRITER}`"
+    component, *arguments = writers[0][at + 1 :] or [""]
+    stated = dict(zip(arguments[::2], arguments[1::2], strict=False))
+    cadence = None if row.cadence_minutes is None else str(row.cadence_minutes)
+    expected = {"--namespace": namespace, "--bucket": bucket, "--cadence-minutes": cadence}
+    wrong = [f"{flag} {stated.get(flag)}, not {value}" for flag, value in expected.items() if stated.get(flag) != value]
+    if component != row.component_id:
+        wrong.insert(0, f"component {component!r}, not {row.component_id!r}")
+    return f"its ExecStopPost= says {'; '.join(wrong)}" if wrong else None
 
 
-def _unit_problems(rows: Mapping[str, Component], units: Units, namespace: str) -> Iterable[str]:
-    described: set[str] = set()
-    for name, row in rows.items():
-        if row.service is None:
-            continue
-        file, _ = _template(row.service)
-        described.add(file)
-        sections = units.get(file)
-        if (sections is None) == (row.installed_by is None):
-            yield (
-                f"{name}.yaml: no rendered unit {file} for {row.origin}"
-                if sections is None
-                else f"{name}.yaml: {file} is rendered, so installed_by does not apply"
-            )
-        if sections is None:
-            continue
-        output = _assigned(sections, "StandardOutput")
-        if output and output[-1] not in _JOURNAL and row.log_location == f"journald:{row.service}":
-            yield f"{name}.yaml: log_location: {file} logs to {output[-1]}, not its journal; state where"
-        shared_writer = row.parent_component is None and row.metric is None and not row.is_deploy
-        if shared_writer and (problem := _outcome_problem(row, row.service, sections, namespace)):
-            yield f"{name}.yaml: metric {name}_ok: {file}: {problem}"
+def _unit_problems(rows: Mapping[str, Component], units: Units, namespace: str, bucket: str) -> Iterable[str]:
+    timed: set[str] = set()
     for unit, sections in units.items():
-        if unit.endswith(".service") and unit not in described:
-            yield f"{unit}: rendered, but no component file has origin systemd:{unit.replace('@.', '@<instance>.')}"
         if unit.endswith(".timer"):
             target, _ = _template(triggered_service(unit, sections))
+            timed.add(target)
             if target not in units:
                 yield f"{unit}: starts {target}, which is not rendered"
+    for name, row in rows.items():
+        file, _ = _template(row.service)
+        if file not in units:
+            if row.installed_by is None:
+                yield f"{name}.yaml: no rendered unit {file} for {row.origin}"
+            elif _template(rows[row.installed_by].service)[0] not in units:
+                yield f"{name}.yaml: installed_by {row.installed_by}, which has no rendered unit itself"
+            continue
+        if row.installed_by is not None:
+            yield f"{name}.yaml: {file} is rendered, so installed_by does not apply"
+        service = _effective(units[file])
+        if not service.get("ExecStart"):
+            yield f"{name}.yaml: {file} starts nothing: it has no ExecStart="
+        for key, allowed in _JOURNAL.items():
+            if (value := (service.get(key) or [allowed[0]])[-1]) not in allowed:
+                yield f"{name}.yaml: {file} sets {key}={value}, so its logs are not in {row.log_location}"
+        if row.per_run and (problem := _outcome_problem(row, service, namespace, bucket)):
+            yield f"{name}.yaml: metric {name}_ok: {file}: {problem}"
+        if row.per_run and row.cadence_minutes is None and file in timed:
+            yield f"{name}.yaml: cadence_minutes: a timer starts {file}, so null would hide that it stopped"
+    described = {_template(row.service)[0] for row in rows.values()}
+    for unit in units:
+        if unit.endswith(".service") and unit not in described:
+            yield f"{unit}: rendered, but no component file has origin systemd:{unit.replace('@.', '@<instance>.')}"
 
 
-def _alarm_problems(rows: Mapping[str, Component], alarms: Path, namespace: str) -> Iterable[str]:
+def _shape_problem(row: Component, alarm: Alarm, cadence_minutes: int) -> str | None:
+    """Why the alarm would miss a failure, or page for a healthy component, given how the metric is sent."""
+    if row.per_run:
+        # One period holds every run between two points, so Minimum sees any 0 and a gap is a full period.
+        if (alarm.Statistic, alarm.EvaluationPeriods, alarm.DatapointsToAlarm or 1) != ("Minimum", 1, 1):
+            return "one failed run must fire it: use Minimum with EvaluationPeriods 1"
+    elif alarm.Statistic != "Sum" or (alarm.DatapointsToAlarm or alarm.EvaluationPeriods) != alarm.EvaluationPeriods:
+        return f"it must fire when nothing succeeds for over {cadence_minutes} min: use Sum with every period breaching"
+    return None
+
+
+def _alarm_problems(rows: Mapping[str, Component], alarms: Path, namespace: str, bucket: str) -> Iterable[str]:
     found = {path.relative_to(alarms).as_posix() for path in alarms.rglob(ALARM_GLOB)}
     named: dict[str, str] = {}
+    titles: dict[str, str] = {}
     for name, row in rows.items():
-        if row.alert is None or (file := row.alert.alarm) is None:
+        declared = row.signals(namespace, bucket)
+        if row.alert is None or (file := row.alert.alarm) is None or declared is None:
             continue
+        where = f"{name}.yaml: alarm {file}"
         if other := named.get(file):
-            yield f"{name}.yaml: alarm {file} already pages for {other}; a second row needs its own or `none:`"
+            yield f"{where} already pages for {other}; each component needs its own"
         named[file] = name
         if file not in found:
-            yield f"{name}.yaml: alarm {file}: no such {ALARM_GLOB} file"
+            yield f"{where}: no such {ALARM_GLOB} file"
             continue
         try:
-            loaded = cast(object, json.loads((alarms / file).read_text(encoding="utf-8")))
-        except (OSError, ValueError) as error:
-            yield f"{name}.yaml: alarm {file}: unreadable: {type(error).__name__}"
+            text = (alarms / file).read_text(encoding="utf-8")
+            alarm = Alarm.model_validate_json(text)
+        except ValidationError as error:
+            yield from (f"{where}: {reason}" for reason in _reasons(error))
             continue
-        declared = row.signals(namespace)
-        if not isinstance(loaded, dict) or declared is None:
-            yield f"{name}.yaml: alarm {file}: not an alarm definition"
-            continue
-        alarm = cast(dict[str, object], loaded)
-        for problem in alarm_mismatches(alarm, declared):
-            yield f"{name}.yaml: alarm {file}: {problem}"
-        # The writer sends 0 for a failed run: an alarm on missing data alone would call that healthy.
-        threshold = alarm.get("Threshold")
-        below = alarm.get("ComparisonOperator") == "LessThanThreshold" and alarm.get("Statistic") != "SampleCount"
-        if not (below and isinstance(threshold, (int, float)) and threshold > 0):
-            yield f"{name}.yaml: alarm {file}: a failed run's 0 does not fire it; use LessThanThreshold above 0"
-        if not str(alarm.get("AlarmDescription") or "").strip():
-            yield f"{name}.yaml: alarm {file}: AlarmDescription is empty; it must name the action"
+        for problem in alarm_mismatches(cast(dict[str, object], json.loads(text)), declared):
+            yield f"{where}: {problem}"
+        if problem := _shape_problem(row, alarm, declared["interval_minutes"]):
+            yield f"{where}: {problem}"
+        if (other := titles.setdefault(alarm.AlarmName, file)) != file:
+            yield f"{where}: AlarmName {alarm.AlarmName} is also {other}'s, so one would overwrite the other"
     for file in sorted(found - named.keys()):
         yield f"{file}: no component file names this alarm"
 
 
-def check(directory: Path, units: Sequence[Path], alarms: Path, namespace: str) -> list[str]:
+def check(directory: Path, units: Sequence[Path], alarms: Path, namespace: str, bucket: str) -> list[str]:
     """Every way the rows, the rendered units and the alarm files disagree, one line each."""
     problems: list[str] = []
     rendered: Units = {}
@@ -321,6 +365,8 @@ def check(directory: Path, units: Sequence[Path], alarms: Path, namespace: str) 
         found = load_units(path)
         if not found:
             problems.append(f"{path}: no rendered units")
+        problems += [f"{path / unit}: rendered twice" for unit in found if unit in rendered]
+        problems += [f"{drop_in}: drop-ins are not read; render the whole unit" for drop_in in path.glob("*.d")]
         rendered.update(found)
     if not alarms.is_dir():
         problems.append(f"{alarms}: not a directory")
@@ -328,7 +374,8 @@ def check(directory: Path, units: Sequence[Path], alarms: Path, namespace: str) 
         rows = load(directory)
     except RegistryError as error:  # against a partial registry every other finding would be noise
         return problems + error.problems
-    return [*problems, *_unit_problems(rows, rendered, namespace), *_alarm_problems(rows, alarms, namespace)]
+    problems += _unit_problems(rows, rendered, namespace, bucket)
+    return [*problems, *_alarm_problems(rows, alarms, namespace, bucket)]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -340,9 +387,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--alarms", type=Path, required=True, help=f"searched for {ALARM_GLOB}; rows name files relative to it"
     )
     _ = command.add_argument("--namespace", required=True, help="the CloudWatch namespace the components write to")
+    _ = command.add_argument("--bucket", required=True, help="the bucket that holds the fleet-check envelopes")
     args = parser.parse_args(argv)
     problems = check(
-        cast(Path, args.directory), cast(list[Path], args.units), cast(Path, args.alarms), cast(str, args.namespace)
+        cast(Path, args.directory),
+        cast(list[Path], args.units),
+        cast(Path, args.alarms),
+        cast(str, args.namespace),
+        cast(str, args.bucket),
     )
     for problem in problems:
         print(problem, file=sys.stderr)
