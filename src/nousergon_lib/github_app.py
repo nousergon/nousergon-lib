@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import threading
 import time
 import urllib.error
@@ -32,6 +33,9 @@ import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Annotated, Literal, TextIO
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +76,10 @@ def _safe_urlopen(req: urllib.request.Request, **kwargs):
 
 class GitHubAppTokenError(RuntimeError):
     """An installation token could not be minted (fail loud, no fallback here)."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status: int | None = status  # the mint's HTTP status, when GitHub answered
 
 
 def normalize_pem(pem: str) -> str:
@@ -175,7 +183,7 @@ def mint_installation_token(
             body = json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")
-        raise GitHubAppTokenError(f"GitHub App token mint failed: HTTP {exc.code}: {detail}") from exc
+        raise GitHubAppTokenError(f"GitHub App token mint failed: HTTP {exc.code}: {detail}", status=exc.code) from exc
     except urllib.error.URLError as exc:
         raise GitHubAppTokenError(f"GitHub App token mint failed: {exc}") from exc
     token = body.get("token")
@@ -275,3 +283,128 @@ def clear_cache() -> None:
     """Drop cached tokens (tests / credential rotation)."""
     with _cache_lock:
         _cache.clear()
+
+
+# ── Git credential helper ────────────────────────────────────────────────────
+#
+# One helper for every host that pushes or calls the API as the App
+# (`git-credential-github-app`). It implements Git's credential-helper protocol
+# (https://git-scm.com/docs/gitcredentials, "Custom helpers") and nothing else:
+# no token is cached on disk, so no secret outlives the process that asked.
+#
+# Every grant is DATA. A mode names its permissions and the repositories it may
+# be minted for; the operator's private config declares the modes, this module
+# holds none. The config names where the App credentials live (an SSM parameter
+# *name* prefix), never their values.
+
+_HELPER = "git-credential-github-app"
+_REPO_NAME = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+
+
+class CredentialMode(BaseModel):
+    """One token shape: exact permissions, for an explicit repository allow-list."""
+
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+    permissions: dict[Annotated[str, StringConstraints(pattern=r"^[a-z_]+$")], Literal["read", "write"]] = Field(
+        min_length=1
+    )
+    repositories: list[Annotated[str, StringConstraints(pattern=_REPO_NAME)]] = Field(min_length=1)
+
+
+class CredentialConfig(BaseModel):
+    """The ``github_app`` section of an operator's config file."""
+
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+    owner: Annotated[str, StringConstraints(pattern=_REPO_NAME)]
+    ssm_prefix: Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_./-]*/$")]
+    region: str | None = None
+    modes: dict[Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*$")], CredentialMode] = Field(min_length=1)
+
+    @classmethod
+    def load(cls, path: str) -> CredentialConfig:
+        """Read the ``github_app`` mapping of a YAML config file."""
+        import yaml
+
+        with open(path, encoding="utf-8") as handle:
+            document: object = yaml.safe_load(handle)
+        if not isinstance(document, dict) or "github_app" not in document:
+            raise ValueError(f"{path}: no top-level 'github_app' mapping")
+        return cls.model_validate(document["github_app"])
+
+
+class CredentialRefused(ValueError):
+    """The request is outside the configured grants (fail closed, mint nothing)."""
+
+
+def mode_token(config: CredentialConfig, mode: str, repo: str) -> str:
+    """An installation token narrowed to ``repo`` and exactly ``mode``'s permissions."""
+    grant = config.modes.get(mode)
+    if grant is None:
+        raise CredentialRefused(f"unknown mode {mode!r}")
+    if repo not in grant.repositories:
+        raise CredentialRefused(f"repository {repo!r} is not allow-listed for mode {mode!r}")
+    token = installation_token(
+        ssm_prefix=config.ssm_prefix,
+        region=config.region,
+        permissions=dict(grant.permissions),
+        repositories=[repo],
+    )
+    if not token or any(c.isspace() for c in token):
+        raise GitHubAppTokenError("minted token is empty or malformed")
+    return token
+
+
+def _requested_repo(fields: dict[str, str], owner: str) -> str:
+    """The repository name a Git ``get`` request names, or a refusal."""
+    if fields.get("protocol") != "https" or fields.get("host") != "github.com":
+        raise CredentialRefused("not an https://github.com request")
+    path = fields.get("path", "").strip("/").removesuffix(".git")
+    parts = path.split("/")
+    if len(parts) != 2 or parts[0] != owner or not parts[1]:
+        raise CredentialRefused(f"path {path!r} is not one {owner} repository (set credential.useHttpPath)")
+    return parts[1]
+
+
+def _log(**fields: object) -> None:
+    """One structured line per request on stderr. Git forwards it; the token never enters it."""
+    sys.stderr.write(_HELPER + ": " + " ".join(f"{k}={v}" for k, v in fields.items()) + "\n")
+
+
+def git_credential_main(argv: Sequence[str] | None = None, stdin: TextIO | None = None) -> int:
+    """``git-credential-github-app --config PATH --mode MODE get|store|erase`` and ``... token REPO``."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog=_HELPER)
+    parser.add_argument("--config", required=True, help="YAML file with a top-level github_app mapping")
+    parser.add_argument("--mode", required=True, help="a mode declared under github_app.modes")
+    parser.add_argument("operation", choices=("get", "store", "erase", "token"))
+    parser.add_argument("repo", nargs="?", help="repository name (token operation only)")
+    args = parser.parse_args(argv)
+    if args.operation in ("store", "erase"):
+        return 0  # nothing is stored, so nothing to store or erase
+    config = CredentialConfig.load(args.config)
+    repo = args.repo or ""
+    try:
+        if args.operation == "token":
+            if not args.repo:
+                raise CredentialRefused("token needs a repository name")
+        else:
+            lines = (stdin or sys.stdin).read().splitlines()
+            fields = dict(line.split("=", 1) for line in lines if "=" in line)
+            repo = _requested_repo(fields, config.owner)
+        token = mode_token(config, args.mode, repo)
+    except CredentialRefused as exc:
+        _log(op=args.operation, mode=args.mode, repo=repo or "-", outcome="refused", reason=json.dumps(str(exc)))
+        return 1
+    except GitHubAppTokenError as exc:
+        # Class and HTTP status only: a provider error body is never echoed.
+        _log(op=args.operation, mode=args.mode, repo=repo, outcome="mint_failed", status=exc.status or "-")
+        return 1
+    if args.operation == "token":
+        sys.stdout.write(token + "\n")
+    else:
+        sys.stdout.write("username=x-access-token\npassword=" + token + "\n")
+    _log(op=args.operation, mode=args.mode, repo=repo, outcome="issued")
+    return 0

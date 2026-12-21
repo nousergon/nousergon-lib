@@ -500,6 +500,28 @@ token minted through `nousergon_lib.github_app` narrowed to `issues: write`.
 headline, because the headline's indispensable content is that comment's permalink. Both tracker
 calls raise, so a failed post means the job's manifest is `failed` and no message is sent.
 
+### `github_app` — App installation tokens and the Git credential helper (console entry: `git-credential-github-app`)
+
+`installation_token()` mints a short-lived token narrowed by permissions and repositories. The helper
+puts it behind Git's credential-helper protocol. Every grant is a **mode** in the operator's own
+config: exact permissions (`read`/`write` only) and an explicit repository allow-list. The library
+holds no grant. The config names the SSM parameter *name* prefix that holds the App credentials,
+never their values. Nothing is cached on disk. Each request writes one `key=value` line to stderr
+(`op`, `mode`, `repo`, `outcome=issued|refused|mint_failed`, `status`), never the token.
+
+```yaml
+github_app:                      # top-level key of the operator's YAML config
+  owner: example-org
+  ssm_prefix: /example/github-app/   # reads <prefix>github_app_id, _installation_id, _private_key
+  modes:
+    push: {permissions: {contents: write}, repositories: [widget]}
+```
+
+`git config credential.https://github.com.helper "github-app --config <file> --mode push"` and
+`credential.https://github.com.useHttpPath true`. `git-credential-github-app --config <file> --mode <mode>
+token <repo>` prints a token for API calls. In-process callers use `CredentialConfig.load()` and
+`mode_token(config, mode, repo)`. A repository or owner outside the mode exits 1 with nothing minted.
+
 ### `egress.routes` — published LLM egress-proxy route contract
 
 `nousergon_lib.egress.routes` publishes, as a versioned artifact with a JSON Schema beside it, **which upstream hosts a multi-tenant LLM egress-proxy deployment serves and how each is authenticated** — `box_upstream_hosts()`, `laptop_upstream_hosts()`, `upstream_hosts(table)`, `table(name)`, `load_contract()`, `load_schema()`. A request naming a host absent from the table is refused by the proxy with `unknown upstream host`, so anything deciding which model rows are *servable* has to know the table; publishing it here is what lets a consumer read it with **no credential** instead of checking out the private repo that configures the proxy (alpha-engine-config-I8337). The artifact carries upstream host, path prefix and auth mode only — no key-environment names, no ports, no host of ours — and `tests/test_egress_routes_contract.py` asserts that. Deployments are never unioned: `box` and `laptop` are different tables. Stdlib only.
