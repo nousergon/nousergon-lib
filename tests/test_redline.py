@@ -439,6 +439,8 @@ def test_parity_that_cannot_compare_every_commit_exits_2(
     (".github/workflows/ci.yml", REPO, [3]),
     ("infrastructure/iam/r/p.json", REPO, [1]),
     ("infrastructure/stack.yaml", REPO, [1]),
+    ("infrastructure/bin/apply.py", REPO, [1]),
+    ("config/allowlist.yaml", REPO, [3]),
     ("decommission.d/x.yaml", REPO, [4]),
     ("executor/limits.yaml", "trading-repo", [2]),
     ("scripts/check_drift.py", REPO, [3]),
@@ -450,6 +452,24 @@ def test_parity_that_cannot_compare_every_commit_exits_2(
 def test_an_issue_declaring_a_red_line_path_is_marked_before_a_weaker_drafter_takes_it(
         path: str, repo: str, expected: list[int]) -> None:
     assert rl.lines_of(rl.classify_issue(repo, [path], POLICY)) == expected
+
+
+def test_every_path_class_the_commit_classifier_finds_was_a_potential_red_line_of_its_path() -> None:
+    """One table, two evaluators: a change graded red by a path class was flagged at intake."""
+    changes = [change("ci/gate.py", added="x = 1"), change("decommission.d/a.yaml", added="name: a"),
+               change("executor/limits.yaml", added="max_position: 3"),
+               change("scripts/check_drift.py", removed="    raise SystemExit(1)"),
+               change("config/allowlist.yaml", added="- repo-a"),
+               change("infrastructure/role.yaml", added="  Effect: Allow"),
+               iam(IAM, _edited(Action=["s3:*"]))]
+    content_rules = {"irreversible-delete", "iam-grant-in-script", "exemption-added", "check-skipped",
+                     "unreadable", "declared"}
+    for c in changes:
+        repo = "trading-repo" if c.path.startswith("executor/") else REPO
+        actual = {f.path for f in rl.classify(repo, [c], POLICY) if f.rule not in content_rules or
+                  f.path == "config/allowlist.yaml"}
+        assert actual == {c.path}, c.path
+        assert rl.classify_paths(repo, [c.path], POLICY), c.path
 
 
 def test_issue_labels_and_text_name_their_red_line_and_ordinary_issues_name_none() -> None:
