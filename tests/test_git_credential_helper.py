@@ -13,10 +13,13 @@ import secrets
 import shutil
 import subprocess
 import sys
+import traceback
 from pathlib import Path
 from typing import Any
 
+import boto3
 import pytest
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 from nousergon_lib import github_app
 
@@ -95,35 +98,72 @@ def test_mint_failure_logs_status_not_provider_body(config_path, monkeypatch, ca
 SECRET = "ghs_" + secrets.token_hex(8)
 
 
-def _unavailable(**_: Any) -> str:
-    raise TimeoutError(f"read timed out after sending {SECRET}")
+def _ssm(error: Exception) -> object:
+    class Client:
+        def get_parameter(self, **_: Any) -> dict[str, Any]:
+            raise error
+
+    return lambda *_, **__: Client()
 
 
-def _bad_json(**_: Any) -> str:
-    raise json.JSONDecodeError(f"Expecting value near {SECRET}", "", 0)
+def _answer(body: bytes) -> Any:
+    return lambda *_, **__: io.BytesIO(body)
+
+
+def _raise(error: Exception) -> Any:
+    def call(*_: Any, **__: Any) -> Any:
+        raise error
+
+    return call
+
+
+# Each failure is injected at the real provider call it stands for: the SSM read (boto3), or the
+# HTTP mint (``_safe_urlopen``) after the key read and JWT signing. Every one carries the secret.
+PROVIDER_FAILURES = [
+    ("boto3.client", _ssm(ClientError({"Error": {"Code": "AccessDenied", "Message": SECRET}}, "GetParameter")),
+     "secret_unavailable"),
+    ("boto3.client", _ssm(EndpointConnectionError(endpoint_url=f"https://{SECRET}.invalid")), "secret_unavailable"),
+    ("_safe_urlopen", _raise(TimeoutError(f"timed out after {SECRET}")), "mint"),
+    ("_safe_urlopen", _answer(f"not json {SECRET}".encode()), "malformed"),
+    ("_safe_urlopen", _answer(json.dumps([SECRET]).encode()), "malformed"),
+    ("_safe_urlopen", _answer(json.dumps({"detail": SECRET}).encode()), "malformed"),
+    ("_safe_urlopen", _raise(RuntimeError(SECRET)), "unexpected_RuntimeError"),
+]
 
 
 @pytest.mark.parametrize(
-    ("provider", "reason"),
-    [(_unavailable, "mint"), (_bad_json, "malformed"), (lambda **_: f"{SECRET} trailing", "malformed")],
-    ids=["unavailable", "bad-json", "malformed-token"],
+    ("target", "failure", "reason"),
+    PROVIDER_FAILURES,
+    ids=["ssm-client-error", "botocore-error", "timeout", "bad-json", "json-array", "no-token", "runtime-error"],
 )
 @pytest.mark.parametrize("entry", ["helper", "mode_token"])
 def test_provider_failure_is_one_typed_pair_at_both_entry_points_without_provider_text(
-    config_path, monkeypatch, capsys, provider, reason, entry
+    config_path, monkeypatch, capsys, caplog, target, failure, reason, entry
 ) -> None:
-    """An untyped provider failure used to escape mode_token (paging nothing) or become an ad hoc CLI event."""
-    monkeypatch.setattr(github_app, "installation_token", provider)
+    """A provider failure of any class used to escape mode_token untyped (paging nothing) or reach the CLI's own fallback."""
+    github_app.clear_cache()
+    if target == "boto3.client":
+        for name in ("GROOM_GH_APP_ID", "GROOM_GH_APP_INSTALLATION_ID", "GROOM_GH_APP_PRIVATE_KEY"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr(boto3, "client", failure)
+    else:
+        for name in ("GROOM_GH_APP_ID", "GROOM_GH_APP_INSTALLATION_ID", "GROOM_GH_APP_PRIVATE_KEY"):
+            monkeypatch.setenv(name, "1")
+        monkeypatch.setattr(github_app, "build_app_jwt", lambda *_: "jwt")
+        monkeypatch.setattr(github_app, "_safe_urlopen", failure)
     if entry == "helper":
         code = github_app.git_credential_main(["--config", config_path, "--mode", "push", "token", f"r{REPO}"])
         out, err = capsys.readouterr()
-        assert (code, out) == (1, "") and f"outcome=mint_failed reason={reason}\n" in err
-        assert SECRET not in err
-        return
-    with pytest.raises(github_app.CredentialError) as raised:
-        github_app.mode_token(github_app.CredentialConfig.load(config_path), "push", f"r{REPO}")
-    assert (raised.value.outcome, raised.value.reason) == ("mint_failed", reason)
-    assert raised.value.__cause__ is None and SECRET not in str(raised.value)
+        assert (code, out) == (1, "") and err.count("\n") == 1
+        assert f"outcome=mint_failed reason={reason}" in err
+        seen = err + caplog.text
+    else:
+        with pytest.raises(github_app.CredentialError) as raised:
+            github_app.mode_token(github_app.CredentialConfig.load(config_path), "push", f"r{REPO}")
+        assert (raised.value.outcome, raised.value.reason) == ("mint_failed", reason)
+        assert raised.value.__cause__ is None and raised.value.__suppress_context__
+        seen = "".join(traceback.format_exception(raised.value)) + caplog.text
+    assert SECRET not in seen
 
 
 @pytest.mark.parametrize(

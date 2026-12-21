@@ -35,9 +35,9 @@ import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, ClassVar, Literal, TextIO
+from typing import Annotated, ClassVar, Literal, NoReturn, TextIO
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -95,13 +95,14 @@ class CredentialError(Exception):
 class GitHubAppTokenError(CredentialError, RuntimeError):
     """An installation token could not be minted (fail loud, no fallback here).
 
-    ``reason`` is ``mint`` (the provider was unavailable or refused) or ``malformed`` (it answered
-    with no usable token).
+    ``reason`` is ``mint`` (the provider was unavailable or refused), ``malformed`` (it answered
+    with no usable token), ``secret_unavailable`` (the App key could not be read) or
+    ``unexpected_<ExceptionClass>`` (see :func:`_provider_token`).
     """
 
     outcome = "mint_failed"
 
-    def __init__(self, message: str, *, status: int | None = None, reason: Literal["mint", "malformed"] = "mint") -> None:
+    def __init__(self, message: str, *, status: int | None = None, reason: str = "mint") -> None:
         super().__init__(message)
         self.status = status  # the mint's HTTP status, when GitHub answered
         self._reason: str = reason
@@ -209,17 +210,26 @@ def mint_installation_token(
     )
     try:
         with _safe_urlopen(req, timeout=30) as resp:
-            body = json.loads(resp.read().decode())
+            raw = resp.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")
         raise GitHubAppTokenError(f"GitHub App token mint failed: HTTP {exc.code}: {detail}", status=exc.code) from exc
     except urllib.error.URLError as exc:
         raise GitHubAppTokenError(f"GitHub App token mint failed: {exc}") from exc
-    token = body.get("token")
-    if not token:
-        raise GitHubAppTokenError(f"token-mint response missing 'token': {body!r}")
-    expires_at = _parse_expiry(body.get("expires_at"))
-    return InstallationToken(token=str(token), expires_at=expires_at)
+    try:
+        parsed = _TokenResponse.model_validate_json(raw)
+    except ValidationError:  # bad JSON, not an object, or no usable token; the body is never echoed
+        raise GitHubAppTokenError("token-mint response missing 'token' or malformed", reason="malformed") from None
+    return InstallationToken(token=parsed.token, expires_at=_parse_expiry(parsed.expires_at))
+
+
+class _TokenResponse(BaseModel):
+    """GitHub's "Create an installation access token" response, the fields this module reads."""
+
+    model_config = ConfigDict(strict=True, extra="ignore")
+
+    token: Annotated[str, StringConstraints(pattern=r"^\S+$")]
+    expires_at: str | None = None
 
 
 def _parse_expiry(raw: str | None) -> datetime:
@@ -251,10 +261,11 @@ def _read_credential(name: str, ssm_prefix: str, region: str | None) -> str:
         value = resp["Parameter"]["Value"].strip()
     except (BotoCoreError, ClientError) as exc:
         raise GitHubAppTokenError(
-            f"App credential unreadable at SSM {ssm_prefix}{name} (and no ${env_name} env override): {exc}"
+            f"App credential unreadable at SSM {ssm_prefix}{name} (and no ${env_name} env override): {exc}",
+            reason="secret_unavailable",
         ) from exc
     if not value:
-        raise GitHubAppTokenError(f"App credential empty at SSM {ssm_prefix}{name}")
+        raise GitHubAppTokenError(f"App credential empty at SSM {ssm_prefix}{name}", reason="secret_unavailable")
     return value
 
 
@@ -434,26 +445,38 @@ def mode_token(config: CredentialConfig, mode: str, repo: str) -> str:
 
 
 def _provider_token(config: CredentialConfig, permissions: dict[str, str], repo: str) -> str:
-    """The one caller of the credential provider: a token, or a :class:`CredentialError`.
+    """The one caller of the credential provider (SSM key read, JWT signing, HTTP mint, response
+    parse): a token, or a :class:`GitHubAppTokenError` with a sanitized pair.
 
-    Fixes the class "a credential failure that reaches a caller untyped": an unavailable provider
-    (network, timeout, HTTP error) is ``mint_failed/mint``; a response with no usable token (bad
-    JSON, a missing or malformed token) is ``mint_failed/malformed``. No provider text is chained
-    (``from None``), so nothing it echoed can reach a log through the exception.
+    Total by construction: it catches every ``Exception``, so no provider failure reaches either
+    entry point (the helper or :func:`mode_token`) untyped. The reason is chosen by exception class
+    only (:func:`_failure_reason`), never by its text, and the new error carries no provider text
+    and no cause (``from None``). Signals that are only ``BaseException`` pass through.
     """
     try:
-        token = installation_token(
+        return installation_token(
             ssm_prefix=config.ssm_prefix, region=config.region, permissions=permissions, repositories=[repo]
         )
-    except CredentialError:
-        raise
-    except OSError:  # network and timeouts the provider did not wrap
-        raise GitHubAppTokenError("credential provider unavailable") from None
-    except (ValueError, KeyError, TypeError):  # a response the provider could not parse
-        raise GitHubAppTokenError("credential provider response malformed", reason="malformed") from None
-    if not token or any(c.isspace() for c in token):
-        raise GitHubAppTokenError("minted token is empty or malformed", reason="malformed")
-    return token
+    except Exception as exc:  # noqa: BLE001 -- the total boundary; classified by class below
+        status = exc.status if isinstance(exc, CredentialError) else None
+        raise GitHubAppTokenError("credential provider failed", status=status, reason=_failure_reason(exc)) from None
+
+
+def _failure_reason(exc: Exception) -> str:
+    """A provider failure's reason code, by exception class only.
+
+    Each provider call classifies its own failure classes where it catches them, into a
+    :class:`GitHubAppTokenError` reason: the SSM read's SDK errors (``BotoCoreError``,
+    ``ClientError``) as ``secret_unavailable``, the mint's ``HTTPError``/``URLError`` as ``mint``, the
+    response model's ``ValidationError`` as ``malformed``. Anything that escapes them: an ``OSError``
+    (a network error or timeout during the read) is ``mint``; any other class is
+    ``unexpected_<ExceptionClass>``.
+    """
+    if isinstance(exc, GitHubAppTokenError):
+        return exc.reason
+    if isinstance(exc, OSError):
+        return "mint"
+    return f"unexpected_{type(exc).__name__}"[:64]
 
 
 def _requested_repo(stdin: TextIO, owner: str) -> str:
@@ -476,8 +499,13 @@ def _log(**fields: object) -> None:
     sys.stderr.write(_HELPER + ": " + " ".join(f"{k}={v}" for k, v in fields.items()) + "\n")
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise CredentialRefused("bad_arguments")  # one event path; argparse's text is not logged
+
+
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog=_HELPER)
+    parser = _Parser(prog=_HELPER)
     parser.add_argument("--config", required=True, help="YAML file with a top-level github_app mapping")
     parser.add_argument("--mode", required=True, help="a mode declared under github_app.modes")
     parser.add_argument("operation", choices=("get", "store", "erase", "token"))
@@ -490,17 +518,12 @@ def git_credential_main(argv: Sequence[str] | None = None, stdin: TextIO | None 
 
     Every request ends in exactly one ``_log`` event, whatever fails.
     """
+    op = mode = repo = ""
     try:
         args = _parse_args(argv)
-    except SystemExit as exc:
-        if exc.code in (0, None):
-            return 0  # --help
-        _log(op="-", mode="-", repo="-", outcome="refused", reason="bad_arguments")
-        return 2
-    op, mode, repo = str(args.operation), str(args.mode), str(args.repo or "")
-    if op in ("store", "erase"):
-        return 0  # nothing is stored, so nothing to store or erase
-    try:
+        op, mode, repo = str(args.operation), str(args.mode), str(args.repo or "")
+        if op in ("store", "erase"):
+            return 0  # nothing is stored, so nothing to store or erase
         config = CredentialConfig.load(str(args.config))
         if op == "token" and not repo:
             raise CredentialRefused("repo_missing")
@@ -509,7 +532,7 @@ def git_credential_main(argv: Sequence[str] | None = None, stdin: TextIO | None 
         token = mode_token(config, mode, repo)
     except CredentialError as exc:  # the typed pair only: a provider error body is never echoed
         status = {} if exc.status is None else {"status": exc.status}
-        _log(op=op, mode=mode, repo=repo or "-", outcome=exc.outcome, reason=exc.reason, **status)
+        _log(op=op or "-", mode=mode or "-", repo=repo or "-", outcome=exc.outcome, reason=exc.reason, **status)
         return 1
     sys.stdout.write(token + "\n" if op == "token" else "username=x-access-token\npassword=" + token + "\n")
     _log(op=op, mode=mode, repo=repo, outcome="issued")
