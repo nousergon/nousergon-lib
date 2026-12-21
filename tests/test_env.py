@@ -168,16 +168,16 @@ def _mutated(mutate) -> dict:
 @pytest.mark.parametrize(
     "mutate, needle",
     [
-        (lambda d: d.update(surprise=1), "surprise"),
-        (lambda d: d["environments"]["prod"].update(colour="blue"), "colour"),
-        (lambda d: d["environments"]["prod"]["state_store"].update(extra="x"), "extra"),
+        (lambda d: d.update(surprise=1), "top level: has a key the schema does not know"),
+        (lambda d: d["environments"]["prod"].update(colour="blue"), "environments.prod: has a key"),
+        (lambda d: d["environments"]["prod"]["state_store"].update(extra="x"), "state_store: has a key"),
         (lambda d: d["environments"]["prod"].pop("region"), "region"),
         (lambda d: d["environments"]["prod"]["state_store"].pop("neon_branch"), "neon_branch"),
         (lambda d: d["environments"]["prod"].update(account="12345"), "account"),
         (lambda d: d["environments"]["prod"].update(account=123456789012), "account"),
         (lambda d: d["environments"]["prod"].update(region="US-EAST-1"), "region"),
         (lambda d: d["environments"]["prod"]["buckets"].update(bad="Not_A_Bucket"), "buckets.bad"),
-        (lambda d: d["environments"]["prod"]["buckets"].update({"Bad-Role": "ok-bucket"}), "Bad-Role"),
+        (lambda d: d["environments"]["prod"]["buckets"].update({"Bad-Role": "ok-bucket"}), "buckets: every role must match"),
         (lambda d: d["environments"]["prod"]["instances"].update(box="vm-1"), "instances.box"),
         (lambda d: d["environments"]["prod"]["ssm_prefixes"].update(x="no-slash"), "ssm_prefixes.x"),
         (lambda d: d["environments"]["prod"]["stores"]["crucible"].update(bucket="nope"), "not a declared bucket"),
@@ -190,14 +190,14 @@ def _mutated(mutate) -> dict:
         (lambda d: d["environments"]["prod"].update(alert_routing="telegram"), "alert_routing"),
         (lambda d: d["environments"]["prod"].pop("trader"), "trader"),
         (lambda d: d["environments"]["prod"]["trader"].pop("routing_allowed"), "routing_allowed"),
-        (lambda d: d["environments"]["prod"]["trader"].update(routing_allowed=["IB-Paper"]), "IB-Paper"),
+        (lambda d: d["environments"]["prod"]["trader"].update(routing_allowed=["IB-Paper"]), "every route must match"),
         (lambda d: d["environments"]["prod"]["trader"].update(routing_allowed=["ib_paper", "ib_paper"]), "repeats"),
         (lambda d: d["environments"]["prod"]["trader"].update(routing_allowed="ib_paper"), "routing_allowed"),
-        (lambda d: d["environments"]["prod"]["trader"].update(extra="x"), "extra"),
+        (lambda d: d["environments"]["prod"]["trader"].update(extra="x"), "trader: has a key"),
         (lambda d: d.update(default="qa"), "default"),
         (lambda d: d.update(schema_version=2), "schema_version"),
         (lambda d: d.update(environments={}), "environments"),
-        (lambda d: d["environments"].update({"Prod": d["environments"]["prod"]}), "Prod"),
+        (lambda d: d["environments"].update({"Prod": d["environments"]["prod"]}), "every name must match"),
     ],
 )
 def test_schema_rejects(mutate, needle, tmp_path):
@@ -222,17 +222,37 @@ def test_invalid_yaml_and_missing_file_raise(tmp_path):
         env.load_registry(tmp_path / "missing.yaml")
 
 
-def test_a_rejected_registry_never_prints_its_values(tmp_path):
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda d: d.update({"secret-key": 1}),
+        lambda d: d.update(default="secret"),
+        lambda d: d["environments"].update({"Secret": d["environments"]["prod"]}),
+        lambda d: d["environments"].update({"secret-env": {}}),
+        lambda d: d["environments"]["prod"].update(account="secret"),
+        lambda d: d["environments"]["prod"].update(alert_routing="secret"),
+        lambda d: d["environments"]["prod"]["buckets"].update(research="Secret_Bucket"),
+        lambda d: d["environments"]["prod"]["buckets"].update({"Secret-Role": "ok-bucket"}),
+        lambda d: d["environments"]["prod"]["buckets"].update({"secret-role": 1}),
+        lambda d: d["environments"]["prod"]["stores"]["crucible"].update(bucket="secret"),
+        lambda d: d["environments"]["prod"]["universe"].update(bucket="secret"),
+        lambda d: d["environments"]["prod"]["trader"].update(routing_allowed=["Secret"]),
+        lambda d: d["environments"]["prod"]["trader"].update(routing_allowed=["secret", "secret"]),
+    ],
+)
+def test_a_rejected_registry_never_prints_its_values(mutate, tmp_path):
     """The registry is private and these messages reach CI logs."""
-    doc = registry_document()
-    doc["environments"]["prod"]["buckets"]["research"] = "Secret_Bucket"
-    doc["environments"]["prod"]["account"] = "secret-account"
+    with pytest.raises(env.RegistrySchemaError) as raised:
+        env.load_registry(_write(tmp_path, _mutated(mutate)))
+    assert "secret" not in str(raised.value).lower()
+
+
+def test_a_registry_that_is_not_yaml_never_prints_its_text(tmp_path):
     broken = tmp_path / "broken.yaml"
     broken.write_text("account: secret-account: x\n")
-    for path in (_write(tmp_path, doc), broken):
-        with pytest.raises(env.RegistrySchemaError) as raised:
-            env.load_registry(path)
-        assert "secret" not in str(raised.value).lower()
+    with pytest.raises(env.RegistrySchemaError, match="line 1") as raised:
+        env.load_registry(broken)
+    assert "secret" not in str(raised.value)
 
 
 def test_registry_override_path_must_exist(monkeypatch, tmp_path):

@@ -249,8 +249,9 @@ refusal into a notice; a malformed or stale entry cannot be graded.
 Deployment facts are inputs, never constants: account IDs, buckets and SSM prefixes come from
 the operator's environment registry (`--environments`); registered resource names,
 organisation hostname suffixes and ruling authors come from `--resource-catalog` (JSON with
-`resource_names`, `hostname_suffixes`, `ruling_authors`). Without either file its three
-checks are skipped and the run prints a notice. Exit **0** nothing refused, **1** a new generic
+`resource_names`, `hostname_suffixes`, `ruling_authors`). Without a
+catalog its three checks are skipped; without a registry those facts are recognised by shape,
+which misses some. Either way the run prints a notice. Exit **0** nothing refused, **1** a new generic
 module, **2** could not grade. Needs `git` and `gitleaks` on `PATH`; stdlib + `pyyaml`.
 
 ```bash

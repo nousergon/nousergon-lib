@@ -53,9 +53,10 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from nousergon_lib.env import resolve as resolve_environment
+from nousergon_lib.env import schema_errors
 
 if TYPE_CHECKING:  # pragma: no cover
     import pandas as pd
@@ -147,56 +148,155 @@ class InventoryError(ValueError):
     """The inventory is not configured, or a row in it cannot be checked."""
 
 
-class _Dimensions(BaseModel):
-    """The state machines a metric covers: by name, or by full ARN. An empty list would grade nothing."""
+_Text = Annotated[str, Field(min_length=1)]
+_Names = Annotated[list[_Text], Field(min_length=1)]
+_Number = Annotated[float, Field(allow_inf_nan=False)]
+_Op = Literal["gte", "gt", "lte", "lt", "eq"]
 
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    StateMachineName: list[Annotated[str, Field(min_length=1)]] | None = Field(default=None, min_length=1)
-    StateMachineArn: list[Annotated[str, Field(pattern="^arn:")]] | None = Field(default=None, min_length=1)
+class _Strict(BaseModel):
+    """A key the checker does not read is a check nobody runs, so it is refused."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+
+class _PathAssert(_Strict):
+    path: _Text
+    op: _Op
+    value: _Number
+
+
+class _S3Source(_Strict):
+    bucket: _Text | None = None
+    key: _Text | None = None
+    key_pattern: Annotated[str, Field(pattern=r"^[^{}]*\{date\}[^{}]*$")] | None = None
+    max_age_days: Annotated[int, Field(ge=0)] = 8
+
+    @model_validator(mode="after")
+    def _one_key(self) -> _S3Source:
+        if (self.key is None) == (self.key_pattern is None):
+            raise ValueError("needs key or key_pattern, not both")
+        return self
+
+
+class _S3Json(_S3Source):
+    kind: Literal["s3_json"]
+    assert_keys_present: _Names | None = None
+    asserts: Annotated[list[_PathAssert], Field(min_length=1)] | None = Field(default=None, alias="assert")
+    non_fatal_statuses: _Names | None = None
+    treat_absent_as: Literal["ok_if_companion_present"] | None = None
+    companion_key_pattern: Annotated[str, Field(pattern=r"^[^{}]*\{date\}[^{}]*$")] | None = None
+
+    @model_validator(mode="after")
+    def _companion(self) -> _S3Json:
+        if (self.treat_absent_as is None) != (self.companion_key_pattern is None):
+            raise ValueError("needs treat_absent_as and companion_key_pattern together")
+        return self
+
+
+class _Equals(_Strict):
+    column: _Text
+    equals: str | int | float | bool
+
+
+class _NonNullAfter(_Strict):
+    date_column: _Text
+    rows_after: Annotated[date, Field(strict=False)]
+    columns: _Names
+    action_filter: _Equals | None = None
+
+
+class _LatestRow(_Strict):
+    column: _Text
+    op: _Op
+    value: _Number
+
+
+class _S3Csv(_S3Source):
+    kind: Literal["s3_csv"]
+    assert_columns_present: _Names | None = None
+    assert_columns_non_null_for_rows_after: _NonNullAfter | None = None
+    assert_value_on_latest_row: _LatestRow | None = None
+
+
+class _S3Parquet(_S3Source):
+    kind: Literal["s3_parquet"]
+    assert_columns_present: _Names | None = None
+    assert_column_non_null: _Names | None = None
+
+
+class _Sqlite(_S3Source):
+    kind: Literal["sqlite_via_s3"]
+    table: Annotated[str, Field(pattern=r"^\w+$")]
+    assert_columns_present: _Names | None = None
+
+
+class _Dimensions(_Strict):
+    """The state machines a metric covers: by name, or by full ARN."""
+
+    StateMachineName: _Names | None = None
+    StateMachineArn: Annotated[list[Annotated[str, Field(pattern="^arn:")]], Field(min_length=1)] | None = None
 
     @model_validator(mode="after")
     def _one(self) -> _Dimensions:
         if (self.StateMachineName is None) == (self.StateMachineArn is None):
-            raise ValueError("dimensions need StateMachineName or StateMachineArn, not both")
+            raise ValueError("needs StateMachineName or StateMachineArn, not both")
         return self
 
 
-class _Source(BaseModel):
-    """The part of a source every handler needs; the rest is the handler's own."""
+class _CloudWatchAssert(_Strict):
+    op: Literal["success_rate_pct_gte", "datapoints_gte"]
+    value: Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
-    model_config = ConfigDict(hide_input_in_errors=True)
 
-    kind: str
-    bucket: Annotated[str, Field(min_length=1)] | None = None
+class _CloudWatch(_Strict):
+    kind: Literal["cloudwatch"]
+    namespace: _Text
+    metric: _Text
+    window_days: Annotated[int, Field(ge=1)] = 7
     dimensions: _Dimensions | None = None
+    asserts: _CloudWatchAssert = Field(alias="assert")
 
-    @field_validator("kind")
-    @classmethod
-    def _supported(cls, value: str) -> str:
-        if value not in _SOURCE_HANDLERS:
-            raise ValueError(f"unsupported source kind {value!r}")
-        return value
+    @model_validator(mode="after")
+    def _read_by_the_check(self) -> _CloudWatch:
+        rate = self.asserts.op == "success_rate_pct_gte"
+        if rate and (self.dimensions is None or self.metric != "ExecutionsSucceeded" or self.asserts.value > 100):
+            raise ValueError("success_rate_pct_gte needs dimensions, metric ExecutionsSucceeded and a value up to 100")
+        if not rate and self.dimensions is not None:
+            raise ValueError("datapoints_gte does not read dimensions")
+        return self
 
 
-class _Row(BaseModel):
-    """What a row needs so the checker neither skips nor misreads it."""
-
-    model_config = ConfigDict(hide_input_in_errors=True)
-
-    id: str = Field(min_length=1)
+class _Row(_Strict):
+    id: _Text
     cadence: Literal["daily", "weekly", "per_event"]
-    effective_date: date
-    producer: str = Field(min_length=1)
-    description: str = Field(min_length=1)
-    sources: list[_Source] = Field(min_length=1)
+    effective_date: Annotated[date, Field(strict=False)]
+    producer: _Text
+    description: _Text
+    non_fatal: bool = False
+    gated_on_events_rule: _Text | None = None
+    gate_reason: _Text | None = None
+    sources: Annotated[
+        list[Annotated[_S3Json | _S3Csv | _S3Parquet | _Sqlite | _CloudWatch, Field(discriminator="kind")]],
+        Field(min_length=1),
+    ]
+
+    @model_validator(mode="after")
+    def _reason_has_a_gate(self) -> _Row:
+        if self.gate_reason and not self.gated_on_events_rule:
+            raise ValueError("gate_reason needs gated_on_events_rule")
+        return self
 
 
-class _Inventory(BaseModel):
-    model_config = ConfigDict(hide_input_in_errors=True)
-
+class _Inventory(_Strict):
     version: Literal[1]
-    inventory: list[_Row] = Field(min_length=1)
+    inventory: Annotated[list[_Row], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def _ids_are_unique(self) -> _Inventory:
+        if len({row.id for row in self.inventory}) != len(self.inventory):
+            raise ValueError("two rows share an id, so one would overwrite the other's metric")
+        return self
 
 
 def load_inventory(path: Path | None = None) -> dict[str, object]:
@@ -204,11 +304,13 @@ def load_inventory(path: Path | None = None) -> dict[str, object]:
 
     Rows name things by role; the environment registry (``nousergon_lib.env``)
     supplies the rest, and is read only for a value the inventory leaves out.
-    An S3 source without ``bucket`` reads the ``research`` bucket. A cloudwatch source lists ``StateMachineName``, and each becomes
-    the full ``StateMachineArn`` the metric is keyed on.
+    An S3 source without ``bucket`` reads the ``research`` bucket. A cloudwatch
+    source lists ``StateMachineName``, and each becomes the full
+    ``StateMachineArn`` the metric is keyed on.
 
-    Every fault raises here, before any row is checked: resolved inside a row,
-    a configuration fault would only read as a "degraded" row.
+    A missing, unknown or misspelled field raises here, before any row is
+    checked: found inside a row, it would only read as a "degraded" row. A
+    value of the right type that names the wrong thing is not caught.
 
     Imports yaml lazily so the rest of the lib stays import-light for
     consumers that don't use this module.
@@ -224,10 +326,12 @@ def load_inventory(path: Path | None = None) -> dict[str, object]:
         document = cast(object, yaml.safe_load(Path(configured).read_text(encoding="utf-8")))
     except yaml.YAMLError:
         raise InventoryError(f"{configured} is not valid YAML") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InventoryError(f"cannot read {configured}: {type(exc).__name__}") from None
     try:
         _Inventory.model_validate(document)
     except ValidationError as exc:
-        raise InventoryError(f"{configured}: {exc}") from None
+        raise InventoryError(f"{configured} does not match the schema:\n{schema_errors(exc)}") from None
     inventory = cast(dict[str, object], document)
     for row in cast(list[dict[str, object]], inventory["inventory"]):
         for source in cast(list[dict[str, object]], row["sources"]):

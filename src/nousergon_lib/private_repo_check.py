@@ -17,8 +17,8 @@ logic, for example) stay, with a written reason and a re-examination date.
 Every deployment-specific fact is an INPUT, never a constant here:
 
 * account IDs, bucket names and SSM parameter prefixes come from the operator's private
-  environment registry, ``--environments``. Without it those three checks are skipped and the run
-  says so: fewer facts can only make more files read as generic, so skipping never lets one through;
+  environment registry, ``--environments``. Without it they are recognised by shape and the run says
+  so: a shape misses a bucket named only in prose and counts some paths that are not parameters;
 * registered resource names, organisation hostname suffixes and ruling authors come from
   ``--resource-catalog`` (a JSON file the private repository owns). Without it those three checks
   are skipped and the run says so;
@@ -121,6 +121,29 @@ SETTING_RULES = {
 EXPERIMENT_MEASUREMENT = re.compile(
     r"(?:W[0-9]+_TARGET_(?:MEAN|T)|COST_PER_SIDE|(?:[A-Z_]+_)?(?:TARGET|BASELINE|OBSERVED)_(?:SHARPE|RETURN|ALPHA))"
 )
+# What an environment registry matches by exact value, recognised by shape when none is given. Shapes
+# miss some values an exact match finds; a registry replaces them.
+_PARAMETER = r"(?<![\w/.}>*-])/(?!aws/)[A-Za-z0-9_-]+/"
+SHAPES = {
+    # Twelve digits where an account goes: quoted, in an ARN or URL, or after the word. Not AWS's
+    # documentation account or a repeated digit; other bare twelve-digit runs are CI job ids.
+    "account ID": re.compile(
+        r"(?:['\"/:=-]|\baccount\s+)(?!123456789012|(\d)\1{11})\d{12}(?=['\"/:.$)-]|$)(?!-\d)", re.IGNORECASE
+    ),
+    # A bucket name looks like any other name, so it counts only as the value of something called a bucket.
+    "deployment bucket name": re.compile(
+        r"bucket\w*['\"\]]*\s*(?:==?|:|,)\s*(?:default\s*=\s*)?"
+        r"(['\"]?)(?!example-|test-|dummy-|fixture-|my-)[a-z0-9]+(?:-[a-z0-9]+)+\1(?=['\"\s,)\\]|$)",
+        re.IGNORECASE,
+    ),
+    # A rooted path with an UPPER_SNAKE_CASE leaf, one with a hyphenated root that ends in a formatted
+    # leaf, or any rooted path on a line about parameters.
+    "SSM parameter path or prefix": re.compile(
+        rf"{_PARAMETER}(?:[\w.-]+/)*[A-Z][A-Z0-9]*_[A-Z0-9_]*(?![\w.])"
+        r"|f['\"]/[a-z0-9]+-[a-z0-9-]+/[^'\"]*\{"
+        rf"|(?i:\bssm|param(?:eter)?s?\b|_param|param_).*{_PARAMETER}|{_PARAMETER}.*(?i:\bssm|\bparameters?\b)"
+    ),
+}
 EMBEDDED = frozenset({"private issue text", "personal email address", "unfixed security weakness", "credential value"})
 _NEVER = re.compile(r"(?!)")
 
@@ -135,7 +158,7 @@ def _alternatives(names: Iterable[str]) -> str:
 
 @dataclass(frozen=True)
 class Facts:
-    """The deployment's private values, compiled to matchers. Empty fields match nothing."""
+    """The deployment's private values, compiled to matchers. No registry values at all means SHAPES."""
 
     account_ids: frozenset[str] = frozenset()
     bucket_names: frozenset[str] = frozenset()
@@ -144,7 +167,6 @@ class Facts:
     hostname_suffixes: frozenset[str] = frozenset()
     ruling_authors: frozenset[str] = frozenset()
     catalog_loaded: bool = False
-    environment_loaded: bool = False
 
     def matchers(self) -> dict[str, re.Pattern[str]]:
         """Fact name -> pattern over one source line."""
@@ -156,12 +178,15 @@ class Facts:
         prefixes = (prefix.strip("/") for prefix in self.ssm_prefixes if prefix.strip("/"))
         # Bare names are matched only when they carry a hyphen: a one-word name is an ordinary word.
         resources = (name for name in self.resource_names if "-" in name)
-        return {
+        registered = {
             "account ID": pattern(self.account_ids, r"(?<!\d)(?:{})(?!\d)"),
             "deployment bucket name": pattern(self.bucket_names, r"(?<![\w-])(?:{})(?![\w-])"),
             "SSM parameter path or prefix": pattern(
                 prefixes, r"(?<![\w/-])/(?:{})(?:/[A-Za-z0-9_.-]+)*(?:/|(?=['\"}}\s]|$))"
             ),
+        }
+        return {
+            **(registered if self.account_ids or self.bucket_names or self.ssm_prefixes else SHAPES),
             "deployment hostname": re.compile(
                 rf"\b[a-z0-9][a-z0-9.-]*\.(?:{_alternatives((*HOSTING_SUFFIXES, *self.hostname_suffixes))}"
                 rf"|{TAILNET_SUFFIX})\b",
@@ -194,7 +219,7 @@ def environment_facts(registry: Path | None = None) -> tuple[frozenset[str], fro
     try:
         doc = cast(object, yaml.safe_load(path.read_text(encoding="utf-8")))
     except (OSError, yaml.YAMLError) as exc:
-        raise InputError(f"cannot read the environment registry {path}: {exc}") from None
+        raise InputError(f"cannot read the environment registry {path}: {type(exc).__name__}") from None
     environments = cast(dict[str, object], doc).get("environments") if isinstance(doc, dict) else None
     if not isinstance(environments, dict) or not environments:
         raise InputError(f"{path}: expected an `environments` mapping")
@@ -224,11 +249,10 @@ def load_facts(registry: Path | None = None, catalog: Path | None = None) -> Fac
     ``ruling_authors``, each a list of strings. An unknown key is an error, so a typo cannot
     silently switch a check off.
     """
-    loaded = registry is not None
     empty: frozenset[str] = frozenset()
     accounts, buckets, prefixes = environment_facts(registry) if registry is not None else (empty, empty, empty)
     if catalog is None:
-        return Facts(accounts, buckets, prefixes, environment_loaded=loaded)
+        return Facts(accounts, buckets, prefixes)
     try:
         doc = cast(object, json.loads(catalog.read_text(encoding="utf-8")))
     except (OSError, json.JSONDecodeError) as exc:
@@ -245,7 +269,6 @@ def load_facts(registry: Path | None = None, catalog: Path | None = None) -> Fac
         hostname_suffixes=_string_list(row, "hostname_suffixes", str(catalog)),
         ruling_authors=_string_list(row, "ruling_authors", str(catalog)),
         catalog_loaded=True,
-        environment_loaded=loaded,
     )
 
 
@@ -484,7 +507,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="JSON of resource_names, hostname_suffixes and ruling_authors; omitted, those are skipped")
     parser.add_argument("--environments", type=Path,
                         help="the operator's environment registry, for account IDs, buckets and SSM prefixes; "
-                             "omitted, those are skipped")
+                             "omitted, those are recognised by shape")
     parser.add_argument("--exemptions", default=DEFAULT_EXEMPTIONS,
                         help=f"reviewed exemptions file, read at --head (default: {DEFAULT_EXEMPTIONS})")
     parser.add_argument("--gitleaks-config", type=Path, help="gitleaks config (default: the packaged fleet config)")
@@ -494,9 +517,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         root = resolve_root(args.root)
         facts = load_facts(args.environments, args.resource_catalog)
-        if not facts.environment_loaded:
+        if args.environments is None:
             print("::notice::private-repo-check: no --environments given, so account IDs, bucket names "
-                  "and SSM prefixes were not checked")
+                  "and SSM prefixes were recognised by shape, which misses some")
         if not facts.catalog_loaded:
             print("::notice::private-repo-check: no --resource-catalog given, so registered resource names, "
                   "organisation hostnames and ruling authors were not checked")

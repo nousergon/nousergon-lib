@@ -96,6 +96,16 @@ def registry(monkeypatch):
     )
 
 
+MACHINES = {"StateMachineName": ["example-weekly", "example-daily"]}
+RATE = {
+    "kind": "cloudwatch", "namespace": "AWS/States", "metric": "ExecutionsSucceeded", "dimensions": MACHINES,
+    "assert": {"op": "success_rate_pct_gte", "value": 99},
+}
+COUNT = {"kind": "cloudwatch", "namespace": "n", "metric": "m", "assert": {"op": "datapoints_gte", "value": 1}}
+JSON = {"kind": "s3_json", "key": "a.json"}
+CSV = {"kind": "s3_csv", "key": "a.csv"}
+
+
 def _inventory(**changes) -> dict:
     row = {
         "id": "runs",
@@ -103,14 +113,14 @@ def _inventory(**changes) -> dict:
         "effective_date": "2026-04-01",
         "producer": "example service",
         "description": "the pipeline ran",
-        "sources": [
-            {"kind": "cloudwatch", "dimensions": {"StateMachineName": ["example-weekly", "example-daily"]}},
-            {"kind": "s3_json", "key": "a.json"},
-            {"kind": "s3_json", "key": "a.json", "bucket": "other"},
-        ],
+        "sources": [RATE, COUNT, JSON, {**JSON, "bucket": "other"}],
         **changes,
     }
     return {"version": 1, "inventory": [{k: v for k, v in row.items() if v is not None}]}
+
+
+def _without(source: dict, *keys: str) -> dict:
+    return {k: v for k, v in source.items() if k not in keys}
 
 
 def _file(tmp_path: Path, doc: object) -> Path:
@@ -122,7 +132,7 @@ def _file(tmp_path: Path, doc: object) -> Path:
 def test_the_registry_fills_in_the_account_the_region_and_the_bucket(tmp_path, registry, monkeypatch):
     """AWS/States is keyed on the full ARN: a short name returns no datapoints and reads as a gap."""
     monkeypatch.setenv("NE_TRANSPARENCY_INVENTORY", str(_file(tmp_path, _inventory())))
-    cloudwatch, default, named = load_inventory()["inventory"][0]["sources"]
+    cloudwatch, _, default, named = load_inventory()["inventory"][0]["sources"]
     assert cloudwatch["dimensions"] == {
         "StateMachineArn": [
             "arn:aws:states:us-east-1:123456789012:stateMachine:example-weekly",
@@ -138,7 +148,7 @@ def test_the_registry_is_read_only_for_what_the_inventory_leaves_out(tmp_path, m
 
     monkeypatch.setattr("nousergon_lib.transparency.resolve_environment", unavailable)
     machine = {"StateMachineArn": ["arn:aws:states:us-east-1:123456789012:stateMachine:example"]}
-    sources = [{"kind": "s3_json", "key": "a.json", "bucket": "own"}, {"kind": "cloudwatch", "dimensions": machine}]
+    sources = [{"kind": "s3_json", "key": "a.json", "bucket": "own"}, {**RATE, "dimensions": machine}]
     assert load_inventory(_file(tmp_path, _inventory(sources=sources)))["inventory"][0]["sources"] == sources
 
 
@@ -153,19 +163,56 @@ def test_an_unconfigured_inventory_raises(monkeypatch):
     [
         ({"version": 1, "inventory": []}, "at least 1 item"),
         ([], "valid dictionary"),
+        ({"version": 1, "inventory": _inventory()["inventory"] * 2}, "share an id"),
         (_inventory(producer=None), "producer"),
         (_inventory(sources=[]), "sources"),
         (_inventory(cadence="monthly"), "cadence"),
         (_inventory(effective_date="soon"), "effective_date"),
-        (_inventory(sources=[{"kind": "s3_xml"}]), "unsupported source kind"),
-        (_inventory(sources=[{"kind": "cloudwatch", "dimensions": {"StateMachineName": []}}]), "StateMachineName"),
-        (_inventory(sources=[{"kind": "cloudwatch", "dimensions": {"StateMachineName": "one"}}]), "StateMachineName"),
-        (_inventory(sources=[{"kind": "cloudwatch", "dimensions": {"StateMachine": ["one"]}}]), "StateMachine"),
+        (_inventory(non_fatl=True), "does not know"),
+        (_inventory(gate_reason="retired"), "gated_on_events_rule"),
     ],
 )
 def test_a_row_the_checker_would_skip_or_misread_is_refused(doc, needle, tmp_path, registry):
     with pytest.raises(InventoryError, match=needle):
         load_inventory(_file(tmp_path, doc))
+
+
+@pytest.mark.parametrize(
+    ("source", "needle"),
+    [
+        ({"kind": "s3_xml", "key": "a"}, "must be one of"),
+        (_without(JSON, "key"), "key or key_pattern"),
+        ({**JSON, "key_pattern": "{date}.json"}, "key or key_pattern"),
+        ({"kind": "s3_json", "key_pattern": "{day}.json"}, "key_pattern"),
+        ({**JSON, "max_age_days": "8"}, "max_age_days"),
+        ({**JSON, "assert_keys": ["a"]}, "does not know"),
+        ({**JSON, "assert": [{"path": "a", "op": "gtr", "value": 1}]}, "assert.0.op"),
+        ({**JSON, "treat_absent_as": "ok_if_companion_present"}, "companion_key_pattern"),
+        ({**CSV, "assert_columns_non_null_for_rows_after": {"date_column": "d", "rows_after": "2026-01-01"}}, "columns"),
+        ({**CSV, "assert_value_on_latest_row": {"column": "c", "op": "lte"}}, "value"),
+        ({"kind": "sqlite_via_s3", "key": "a.db"}, "table"),
+        (_without(RATE, "namespace"), "namespace"),
+        (_without(RATE, "assert"), "assert"),
+        (_without(RATE, "dimensions"), "needs dimensions"),
+        ({**RATE, "assert": {"op": "success_rate_gte", "value": 99}}, "assert.op"),
+        ({**RATE, "metric": "ExecutionsStarted"}, "ExecutionsSucceeded"),
+        ({**RATE, "dimensions": {"StateMachineName": []}}, "StateMachineName"),
+        ({**RATE, "dimensions": {"StateMachine": ["one"]}}, "does not know"),
+        ({**COUNT, "dimensions": MACHINES}, "does not read dimensions"),
+    ],
+)
+def test_a_source_whose_check_could_not_run_is_refused(source, needle, tmp_path, registry):
+    """Inside a non-fatal row the same fault reads as "degraded", which emits SubstrateRowOK=1."""
+    with pytest.raises(InventoryError, match=needle):
+        load_inventory(_file(tmp_path, _inventory(sources=[source], non_fatal=True)))
+
+
+def test_a_refused_inventory_prints_no_value_or_key_from_the_file(tmp_path, registry):
+    bad = {**JSON, "Secret-Key": 1, "assert": [{"path": "a", "op": "secret-op", "value": 1}]}
+    for sources in ([bad], [{"kind": "secret-kind"}], [{"kind": "cloudwatch", "metric": {"secret-metric": 1}}]):
+        with pytest.raises(InventoryError) as raised:
+            load_inventory(_file(tmp_path, _inventory(cadence="secret-cadence", sources=sources)))
+        assert "secret" not in str(raised.value).lower()
 
 
 # ---------------------------------------------------------------------------

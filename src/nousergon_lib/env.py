@@ -153,9 +153,9 @@ class _Trader(_Strict):
     def _check(self) -> _Trader:
         for route in self.routing_allowed:
             if not _ROLE_RE.match(route):
-                raise ValueError(f"trader.routing_allowed: {route!r} must match {_ROLE}")
+                raise ValueError(f"trader.routing_allowed: every route must match {_ROLE}")
         if len(set(self.routing_allowed)) != len(self.routing_allowed):
-            raise ValueError(f"trader.routing_allowed repeats a route: {self.routing_allowed}")
+            raise ValueError("trader.routing_allowed repeats a route")
         return self
 
 
@@ -198,7 +198,7 @@ class _Environment(_Strict):
         for section, mapping, value_re in checks:
             for role, value in mapping.items():
                 if not _ROLE_RE.match(role):
-                    raise ValueError(f"{section}: role {role!r} must match {_ROLE}")
+                    raise ValueError(f"{section}: every role must match {_ROLE}")
                 if value_re is not None and (not isinstance(value, str) or not re.match(value_re, value)):
                     raise ValueError(f"{section}.{role} must match {value_re}")
         for role, store in self.stores.items():
@@ -217,24 +217,33 @@ class _Registry(_Strict):
     @model_validator(mode="after")
     def _check(self) -> _Registry:
         if self.schema_version != SCHEMA_VERSION:
-            raise ValueError(
-                f"schema_version {self.schema_version} is not supported (this resolver reads {SCHEMA_VERSION})"
-            )
+            raise ValueError(f"schema_version is not supported (this resolver reads {SCHEMA_VERSION})")
         for name in self.environments:
             if not _ENV_NAME.match(name):
-                raise ValueError(f"environment name {name!r} must match {_ENV_NAME.pattern}")
+                raise ValueError(f"environments: every name must match {_ENV_NAME.pattern}")
         if self.default not in self.environments:
-            raise ValueError(f"default {self.default!r} is not a declared environment")
+            raise ValueError("default is not a declared environment")
         # A consumer that sets no NE_ENV gets the default, so the default must
         # page: a registry edit can make a declared environment digest-only, but
         # never the one every unconfigured process resolves (fails toward the
         # operator, as krepis.alerts' own defaults do; I12508).
         if self.environments[self.default].alert_routing != ALERT_ROUTING_PAGE:
-            raise ValueError(
-                f"default environment {self.default!r} must have alert_routing: {ALERT_ROUTING_PAGE}, "
-                f"got {self.environments[self.default].alert_routing!r}"
-            )
+            raise ValueError(f"the default environment must have alert_routing: {ALERT_ROUTING_PAGE}")
         return self
+
+
+def schema_errors(exc: ValidationError) -> str:
+    """One line per error: the field and the rule it broke, never the rejected value or key."""
+    lines: list[str] = []
+    for error in exc.errors(include_input=False, include_url=False):
+        place, rule = list(error["loc"]), error["msg"]
+        if error["type"] == "extra_forbidden":
+            place, rule = place[:-1], "has a key the schema does not know"
+        elif error["type"] == "union_tag_invalid":
+            rule = f"must be one of {error.get('ctx', {}).get('expected_tags')}"
+        shown = ".".join(str(part) if re.fullmatch(r"\w+", str(part)) else "<key>" for part in place)
+        lines.append(f"  {shown or 'top level'}: {rule}")
+    return "\n".join(lines)
 
 
 def validate_registry(doc: object) -> _Registry:
@@ -244,7 +253,7 @@ def validate_registry(doc: object) -> _Registry:
     try:
         return _Registry.model_validate(dict(cast(Mapping[object, object], doc)))
     except ValidationError as exc:
-        raise RegistrySchemaError(f"environment registry does not match the schema:\n{exc}") from None
+        raise RegistrySchemaError(f"environment registry does not match the schema:\n{schema_errors(exc)}") from None
 
 
 # ------------------------------------------------------------------- loading
@@ -267,9 +276,9 @@ def _read(path: Path) -> object:
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
-        raise EnvRegistryError(f"cannot read environment registry {path}: {exc}") from exc
+        raise EnvRegistryError(f"cannot read environment registry {path}: {type(exc).__name__}") from None
     try:
-        return yaml.safe_load(text)
+        return cast(object, yaml.safe_load(text))
     except yaml.YAMLError as exc:
         # The parser's own message quotes the file, so only the position is repeated.
         mark = exc.problem_mark if isinstance(exc, yaml.MarkedYAMLError) else None

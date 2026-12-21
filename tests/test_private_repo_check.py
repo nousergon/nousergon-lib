@@ -115,11 +115,35 @@ def test_a_malformed_catalog_or_registry_is_refused(registry: Path, tmp_path: Pa
         check.load_facts(registry)
 
 
-def test_without_a_registry_environment_facts_are_skipped_and_reported() -> None:
-    facts = check.load_facts()
-    assert not facts.environment_loaded and not facts.account_ids
-    with pytest.raises(check.InputError, match="no environment registry given"):
-        check.environment_facts()
+@pytest.mark.parametrize(
+    ("line", "fact"),
+    [
+        ('ACCOUNT = "987654321098"', "account ID"),
+        ("# aws://987654321098/us-east-1/example", "account ID"),
+        ("url = 'https://sqs.us-east-1.amazonaws.com/987654321098/example'", "account ID"),
+        ('token = read("/example-app/API_TOKEN")', "SSM parameter path or prefix"),
+        ('key = f"/example-app/workers/{name}/{field}"', "SSM parameter path or prefix"),
+        ('"DRILL_PARAM", "/example-app/power/drill-window"', "SSM parameter path or prefix"),
+        ('BUCKET = os.environ.get("STORE_BUCKET", "acme-data-lake")', "deployment bucket name"),
+        ('ACCOUNT = "123456789012"', None),
+        ("measured on job `100074071115`", None),
+        ('path = "/etc/app/settings.json"', None),
+        ('if "/check-suites/" in path:', None),
+        ('config = "/opt/routing/MODEL_REGISTRY.yaml"', None),
+        ('ami = "/aws/service/ami-amazon-linux-latest/"', None),
+        ('{"bucket": "b"}', None),
+    ],
+)
+def test_without_a_registry_a_module_with_a_private_fact_is_still_not_generic(line: str, fact: str | None) -> None:
+    """A private repository that runs the check with no registry would otherwise refuse such a module."""
+    kind, findings, _ = check.private_findings("module.py", f"{line}\n", check.load_facts())
+    assert [finding.fact for finding in findings] == ([fact] if fact else [])
+    assert (kind == "generic") == (fact is None)
+
+
+def test_a_registry_replaces_the_shapes(registry: Path) -> None:
+    line = 'ACCOUNT = "987654321098"\n'
+    assert check.private_findings("module.py", line, check.load_facts(registry))[0] == "generic"
 
 
 def commit_all(root: Path, message: str) -> str:
