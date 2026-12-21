@@ -27,6 +27,37 @@ BEAT = f"{PRODUCT}-beat.service"
 BEAT_TIMER = f"{PRODUCT}-beat.timer"
 
 
+class Systemd:
+    """What systemctl does to the unit directory, as observed on systemd 255 for unit files linked
+    from outside it: enable links an instance and each WantedBy= to the resolved file, disable
+    removes every link of the unit, its own included, and both refuse a missing unit."""
+
+    def __init__(self, units_dir: Path) -> None:
+        self.units_dir = units_dir
+
+    def __call__(self, verb: str, *argv: str) -> None:
+        units = [word for word in argv if not word.startswith("-")]
+        wants = self.units_dir / "timers.target.wants"
+        for unit in units if verb in {"enable", "disable", "start", "restart"} else ():
+            file = self.units_dir / unit
+            if not file.exists():
+                file = self.units_dir / f"{unit.partition('@')[0]}@{Path(unit).suffix}"
+            if not file.exists():
+                raise CommandFailed("systemctl", 1, f"unit {unit} does not exist")
+            if verb == "enable" and "WantedBy=" in file.read_text():
+                if file.is_symlink() and not (self.units_dir / unit).is_symlink():
+                    (self.units_dir / unit).symlink_to(file.resolve())
+                wants.mkdir(exist_ok=True)
+                (wants / unit).unlink(missing_ok=True)
+                (wants / unit).symlink_to(file.resolve())
+            elif verb == "disable":
+                for link in (self.units_dir / unit, wants / unit):
+                    if link.is_symlink():
+                        link.unlink()
+                if wants.is_dir() and not list(wants.iterdir()):
+                    wants.rmdir()
+
+
 class Host:
     """A fake host: config checkout, release assets, commands and worker readiness."""
 
@@ -39,6 +70,7 @@ class Host:
         self.checkout = tmp_path / "source"
         self.config_path = Path(product) / "config.yaml"
         self.units_dir.mkdir()
+        self.systemd = Systemd(self.units_dir)
         self.commit, self.lock = "a" * 40, b"lock-1"
         self.served = b""
         self.urls: list[str] = []
@@ -118,6 +150,8 @@ class Host:
             raise CommandFailed(Path(argv[0]).name, 1, "refused")
         if any(word in line for word in self.fail) or (self.stopped and "is-active" in line):
             raise CommandFailed(Path(argv[0]).name, 1, "refused")
+        if argv[0] == "systemctl":
+            self.systemd(*argv[1:])
         if argv[:2] == ["git", "init"]:
             (Path(argv[3]) / ".git").mkdir(parents=True)
         elif "checkout" in argv and "FETCH_HEAD" in argv:
@@ -782,3 +816,60 @@ def test_units_a_release_installed_are_disabled_stopped_and_unlinked_when_the_ne
     assert not linked & {HEALTH_TIMER, "example-health.service"}
     assert all((host.units_dir / name).exists() for name in linked)  # no dangling link left behind
     assert not deploy.Activation.path(host.root).exists()
+
+
+def test_an_enabled_template_instance_follows_current_instead_of_the_release_that_first_enabled_it(
+    tmp_path: Path,
+) -> None:
+    """`systemctl enable` links the instance to the release it resolved. The instance kept running
+    that release's file, and once it was pruned every later activation failed."""
+    host = WorkerlessHost(tmp_path)
+    for host.commit in ("a" * 40, "b" * 40, "c" * 40, "d" * 40):
+        assert host.deploy() == ("ok", "0", host.commit)
+        instance = host.units_dir / "example-slot@agent.timer"
+        assert instance.resolve() == host.root / "releases" / host.commit / "systemd" / SLOT_TIMER
+
+
+@pytest.mark.parametrize("worker", [True, False], ids=["worker", "workerless"])
+def test_a_first_install_rollback_that_failed_partway_is_completed_by_the_next_run(
+    tmp_path: Path, worker: bool
+) -> None:
+    """The first attempt had already unlinked the units, and systemctl refuses to disable a missing
+    unit, so the activation record could never close."""
+    host = Host(tmp_path) if worker else WorkerlessHost(tmp_path)
+    host.fail = {"daemon-reload"}
+    assert host.deploy()[0] == "error" and deploy.Activation.path(host.root).exists()
+    host.fail = set()
+    assert host.deploy()[0] == "error"
+    assert not deploy.Activation.path(host.root).exists()
+    assert list(host.units_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("change", ["file dropped", "no longer enabled"])
+@pytest.mark.parametrize("stopped_after", ["disable", "daemon-reload"])
+def test_an_activation_stopped_while_retiring_units_is_completed_by_the_next_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, stopped_after: str
+) -> None:
+    host = WorkerlessHost(tmp_path)
+    host.unit_content[HEALTH_TIMER] += INSTALL
+    _ = host.deploy()
+    host.commit = "b" * 40
+    if change == "file dropped":
+        del host.unit_content[HEALTH_TIMER], host.unit_content["example-health.service"]
+    else:
+        host.unit_content[HEALTH_TIMER] = "[Timer]\nOnCalendar=hourly\n"
+
+    def run(argv: Sequence[str]) -> str:
+        out = WorkerlessHost.run(host, argv)
+        if argv[:2] == ["systemctl", stopped_after]:
+            raise SystemExit("stopped")
+        return out
+
+    monkeypatch.setattr(host, "run", run)
+    with pytest.raises(SystemExit):
+        _ = host.deploy()
+    monkeypatch.undo()
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert (host.units_dir / HEALTH_TIMER).exists() == (change != "file dropped")
+    assert not (host.units_dir / "timers.target.wants" / HEALTH_TIMER).is_symlink()
+    assert all(link.exists() for link in host.units_dir.iterdir())

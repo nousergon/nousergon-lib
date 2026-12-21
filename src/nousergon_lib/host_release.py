@@ -27,6 +27,7 @@ import urllib.request
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Final, Protocol, TypedDict, cast
 
@@ -623,26 +624,45 @@ class Deployer:
         stop = (worker, *spec.rollback_stop_units, *(enable if spec.timer_units is None else ()))
         return Plan(False, worker, enable, start, tuple(dict.fromkeys(unit for unit in stop if unit)))
 
+    def links(self, release: Path, plan: Plan) -> dict[str, str]:
+        """Every name `release` installs in the unit directory, with the unit file it names: each
+        file, and each enabled instance of a template. Left to itself `systemctl enable` links an
+        instance to the release it resolved, which keeps running that release's file after `current`
+        moves and dangles once it is pruned."""
+        if plan.staged:
+            return {}
+        links = {name: name for name in sorted(p.name for p in (release / "systemd").iterdir())}
+        for unit in plan.enable:
+            template = f"{unit.partition('@')[0]}@{Path(unit).suffix}"
+            if unit not in links and template in links:
+                links[unit] = template
+        return links
+
     def retire(self, release: Path, plan: Plan, leaving: Path | None) -> bool:
         """Undo what `leaving` installed that `release` does not: disable and stop the units it
         enabled (and its worker) that `release` does not enable, stop the units whose files
         `release` drops, and unlink those files' links. Called with `current` already on
         `release`; a dropped link is first pointed at `leaving`'s copy so systemctl still resolves
-        it. Only links that name `current` are this deployer's. Whether any link was removed."""
+        it. `systemctl disable` also removes the link of a unit whose file lies outside systemd's
+        own directories (systemctl(1)), so a link may be gone at any later step, and an interrupted
+        run is repeated by first restoring the links of the units to disable. Only links that name
+        `current` or `leaving` are this deployer's. Whether any link was removed."""
         if leaving is None or (old := self.plan(leaving)).staged:
             return False
-        kept: set[str] = set() if plan.staged else {p.name for p in (release / "systemd").iterdir()}
-        current = self.spec.root / "current" / "systemd"
-        dropped = [
-            name
-            for name in sorted(p.name for p in (leaving / "systemd").iterdir())
-            if name not in kept
-            and (link := self.units_dir / name).is_symlink()
-            and os.readlink(link) == str(current / name)
-        ]
-        for name in dropped:
-            swap(self.units_dir / name, leaving / "systemd" / name)
+        kept, current = self.links(release, plan), self.spec.root / "current"
         disable = [unit for unit in old.enable if unit not in plan.enable]
+        dropped: list[str] = []
+        for name, file in self.links(leaving, old).items():
+            link, own = self.units_dir / name, leaving / "systemd" / file
+            if not os.path.lexists(link):
+                needed = name in disable
+            else:
+                ours = link.is_symlink() and os.readlink(link) in (str(own), str(current / "systemd" / file))
+                needed = ours and name not in kept
+            if needed:
+                swap(link, own)
+                if name not in kept:
+                    dropped.append(name)
         stop = [name for name in dropped if "@." not in name]
         stop += [old.worker] if old.worker and old.worker != plan.worker else []
         if disable:
@@ -650,7 +670,7 @@ class Deployer:
         if rest := [unit for unit in dict.fromkeys(stop) if unit not in disable]:
             _ = self.run(["systemctl", "stop", *rest])
         for name in dropped:
-            (self.units_dir / name).unlink()
+            (self.units_dir / name).unlink(missing_ok=True)
         if dropped:
             sync(self.units_dir)
         return bool(dropped)
@@ -667,8 +687,8 @@ class Deployer:
             self.log("units", "staged", commit=release.name)
             return
         current = self.spec.root / "current"
-        for unit in sorted(p.name for p in (release / "systemd").iterdir()):
-            swap(self.units_dir / unit, current / "systemd" / unit)
+        for name, file in self.links(release, plan).items():
+            swap(self.units_dir / name, current / "systemd" / file)
         _ = self.run(["systemctl", "daemon-reload"])
         if plan.enable:
             _ = self.run(["systemctl", "enable", *plan.enable])
@@ -733,15 +753,25 @@ class Deployer:
                 errors.append(failure_summary(failure))
                 explicit = (self.spec.worker_unit, *self.spec.rollback_stop_units)
                 plan = Plan(False, stop=tuple(unit for unit in explicit if unit))
+            links: dict[str, str] = {}
+            try:
+                links = self.links(record.target, plan)
+            except OSError as failure:
+                errors.append(failure_summary(failure))
+
+            def relink(name: str) -> None:  # systemctl refuses a unit an earlier attempt unlinked
+                if not os.path.lexists(link := self.units_dir / name):
+                    swap(link, record.target / "systemd" / links[name])
+
+            def unlink(name: str) -> None:  # `disable` may have removed it already
+                if (link := self.units_dir / name).is_symlink():
+                    link.unlink()
+
             stop = plan.stop
             if stop:
+                steps += [partial(relink, name) for name in stop if name in links]
                 steps.append(lambda: self.run(["systemctl", "disable", "--now", *stop]))
-            if not plan.staged:
-                try:
-                    units = sorted((record.target / "systemd").iterdir())
-                    steps += [link.unlink for unit in units if (link := self.units_dir / unit.name).is_symlink()]
-                except OSError as failure:
-                    errors.append(failure_summary(failure))
+            steps += [partial(unlink, name) for name in links]
             steps.append(lambda: point(current, None))
             if not plan.staged:
                 steps.append(lambda: self.run(["systemctl", "daemon-reload"]))
