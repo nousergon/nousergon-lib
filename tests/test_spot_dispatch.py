@@ -31,7 +31,7 @@ def _common_launch_kwargs(**overrides):
         "instance_types": ["t3.medium", "t3a.medium"],
         "subnets": ["subnet-aaa", "subnet-bbb"],
         "image_id": "ami-0123456789abcdef0",
-        "key_name": "alpha-engine-key",
+        "key_name": "example-key",
         "security_group_ids": ["sg-0123456789abcdef0"],
         "iam_instance_profile": "alpha-engine-example-executor-profile",
         "volume_size_gb": 40,

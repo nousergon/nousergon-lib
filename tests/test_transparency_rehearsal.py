@@ -4,7 +4,7 @@
 ``nousergon_lib.transparency --cadence weekly --alert`` call as production. It
 put ``SubstrateChecksFailed=2`` into ``AlphaEngine/Substrate``, which tripped
 ``alpha-engine-substrate-aggregate-failures``, and its ``--alert`` published to
-the production ``alpha-engine-alerts`` topic.
+the production ``example-alerts`` topic.
 
 These tests drive ``main()`` with every AWS client stubbed:
 

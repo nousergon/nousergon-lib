@@ -19,6 +19,7 @@ from nousergon_lib import rehearsal
 from nousergon_lib.health import Deliverable, health_key, write_health
 from nousergon_lib.phase_registry import REHEARSAL_EXECUTION_PREFIX
 from nousergon_lib.quant.stats.trial_accumulator import (
+    DEFAULT_BUCKET,
     DEFAULT_KEY,
     increment_trial_count,
     read_cumulative_trial_count,
@@ -29,7 +30,7 @@ TOKEN = "rehearsal-2026-10-16-2"
 # constant so no `"RUN_TOKEN": "<hex>"` literal reaches gitleaks'
 # generic-api-key rule (alpha-engine-config-I12398).
 SFN_EXEC = "f4b49786-4d8b-793d-cfa7-419f26714770_32a27b1a"
-BUCKET = "alpha-engine-research"
+BUCKET = DEFAULT_BUCKET
 
 
 @pytest.fixture(autouse=True)
