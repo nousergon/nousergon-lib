@@ -65,6 +65,9 @@ nousergon-private-repo-check = "nousergon_lib.private_repo_check:main"
 # Git credential helper over the App (Git's credential-helper protocol): every
 # grant is a mode in the operator's config, none lives here. Needs [github_app].
 git-credential-github-app = "nousergon_lib.github_app:git_credential_main"
+# Red-line classifier (operating core red lines 1-5, read from a diff). One copy for ops CI and Praxis;
+# which paths are guard code or trading config is the caller's --policy file, never code here.
+nousergon-redline = "nousergon_lib.redline.cli:main"
 
 [project.optional-dependencies]
 # ArcticDB 6.x round-trips pandas 3's datetime64[us] indexes as
