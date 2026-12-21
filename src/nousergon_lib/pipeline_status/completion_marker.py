@@ -107,6 +107,7 @@ VERDICT_UNKNOWN = "unknown"
 
 
 def marker_key(pipeline: str, run_date: str, *, prefix: str = MARKER_PREFIX) -> str:
+    """Return the S3 key of a pipeline's completion marker for one run date."""
     return f"{prefix}/{pipeline}/{run_date}.json"
 
 
