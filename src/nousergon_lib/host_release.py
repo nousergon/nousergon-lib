@@ -47,6 +47,16 @@ class ReleasePin:
     lock_sha256: str
 
 
+#: GitHub release downloads for a `nousergon/<package>` repository, tagged `v<version>`.
+GITHUB_RELEASE_URL_TEMPLATE: Final = "https://github.com/nousergon/{package}/releases/download/v{version}/{asset}"
+
+
+def release_asset_url(template: str, package: str, version: str, asset: str) -> str:
+    """Where a release's asset is served: `ReleaseSpec.release_url_template` filled in. The release
+    channel writes the packaged wheel's lock line with it, so the deployer reads the same URL."""
+    return template.format(package=package, version=version, asset=asset)
+
+
 @dataclass(frozen=True)
 class HealthObservation:
     """A successful product readiness probe's process ID and resolved configuration path."""
@@ -471,9 +481,8 @@ class Deployer:
         (each script's shebang names its directory)."""
         target = self.spec.root / "venvs" / release.lock_sha256[:16]
         if not (target / ".complete").exists():
-            url = self.spec.release_url_template.format(
-                package=self.spec.package, version=release.version, asset=self.spec.lock_asset
-            )
+            url = release_asset_url(self.spec.release_url_template, self.spec.package, release.version,
+                                    self.spec.lock_asset)
             lock = self.fetch_url(url)
             if hashlib.sha256(lock).hexdigest() != release.lock_sha256:
                 raise CommandFailed(

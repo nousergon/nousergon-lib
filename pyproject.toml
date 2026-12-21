@@ -35,6 +35,8 @@ dependencies = [
     # guard (only guarded its future edge, so pre-2025 weekdays answered True).
     # The reachability validator uses entry_transport, added in 0.59.116.
     "krepis>=0.59.116",
+    # release_channel reads a product's [tool.nousergon-release] table; tomllib is 3.11+.
+    "tomli>=2.0; python_version < '3.11'",
     # No eval_type_backport: it existed only for Python 3.9, where Pydantic V2
     # cannot eval PEP 604 unions. requires-python >=3.10 makes its marker
     # unsatisfiable, so it was a dead declaration (alpha-engine-config-I11735).
@@ -68,6 +70,9 @@ nousergon-redline = "nousergon_lib.redline.cli:main"
 # Git credential helper over the App (Git's credential-helper protocol): every
 # grant is a mode in the operator's config, none lives here. Needs [github_app].
 git-credential-github-app = "nousergon_lib.github_app:git_credential_main"
+# Release channel: binds a product's tested CI wheel to the hash-locked GitHub release
+# that nousergon_lib.host_release installs. The product's facts live in its pyproject.
+nousergon-release-channel = "nousergon_lib.release_channel:main"
 
 [project.optional-dependencies]
 # ArcticDB 6.x round-trips pandas 3's datetime64[us] indexes as
