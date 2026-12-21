@@ -16,3 +16,7 @@ Commercial licenses are available — contact brian@nousergon.ai.
 
 External contributions require Developer Certificate of Origin sign-off and
 are accepted under the MIT inbound license (see CONTRIBUTING.md).
+
+The host release module and its tests adapt portions of nousergon/praxis
+revision 69b9f687ea52ce008ba3c981bfd4aed43287fa27. The upstream source is
+available under the Apache License, Version 2.0, reproduced in LICENSE-praxis.
