@@ -303,16 +303,34 @@ def test_a_red_line_trailer_always_counts_and_a_bare_one_is_red_line_3() -> None
     assert lines(declared={2}) == [2]
 
 
-def test_policy_refuses_unknown_keys_and_reads_ruleset_contexts(tmp_path: Path) -> None:
+def test_policy_reads_ruleset_contexts_and_refuses_unknown_keys(tmp_path: Path) -> None:
     assert POLICY.required_contexts == ["required / merge check"]
-    (tmp_path / "rulesets").mkdir()
-    (tmp_path / "rulesets" / "broken.json").write_text("{")
     bad = tmp_path / "p.yaml"
-    bad.write_text("schema_version: 1\nruleset_globs: [rulesets/*.json]\n")
-    assert rl.load_policy(bad).required_contexts == []
     bad.write_text("schema_version: 1\nguard_paths: [x]\n")
     with pytest.raises(ValidationError):
         rl.load_policy(bad)
+
+
+@pytest.mark.parametrize("ruleset", [
+    None,  # the glob matches nothing
+    "{",  # unreadable JSON
+    "[]",  # not a ruleset
+    json.dumps({"rules": [1]}),
+    json.dumps({"rules": [{"type": "required_status_checks", "parameters": {}}]}),
+    json.dumps({"rules": [{"type": "required_status_checks",
+                           "parameters": {"required_status_checks": [{"integration_id": 1}]}}]}),
+])
+def test_a_configured_ruleset_that_cannot_be_read_refuses_rather_than_dropping_required_checks(
+        tmp_path: Path, ruleset: str | None, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "rulesets").mkdir()
+    if ruleset is not None:
+        (tmp_path / "rulesets" / "main.json").write_text(ruleset)
+    policy = tmp_path / "p.yaml"
+    policy.write_text("schema_version: 1\nruleset_globs: [rulesets/*.json]\n")
+    with pytest.raises(rl.PolicyError):
+        rl.load_policy(policy)
+    assert cli.main(["classify", "--policy", str(policy), "--repo", REPO, "--root", str(tmp_path), "HEAD"]) == 2
+    assert "PolicyError" in capsys.readouterr().err
 
 
 # ── the Git reader and the console script ─────────────────────────────────────
@@ -362,3 +380,36 @@ def test_cli_prints_one_row_per_commit_and_exits_by_the_contract(
     assert cli.main([*argv, "no-such-rev"]) == 2
     assert "could not classify" in capsys.readouterr().err
     assert cli.main(["classify", "--policy", str(clone / "absent.yaml"), "--repo", REPO, "HEAD"]) == 2
+
+
+def _reference(tmp_path: Path, *rows: object) -> str:
+    ref = tmp_path / "reference.jsonl"
+    ref.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return str(ref)
+
+
+def test_parity_passes_on_agreement_and_exits_1_on_drift(
+        clone: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    widen = _git(clone, "rev-parse", "HEAD~1")
+    rename = _git(clone, "rev-parse", "HEAD")
+    found = rl.classify_git(clone, REPO, widen, POLICY)
+    argv = ["parity", "--policy", str(POLICY_FILE), "--repo", REPO, "--root", str(clone), "--reference"]
+    agree = _reference(tmp_path, {"sha": widen, "red_lines": [1], "findings": [f.text() for f in found]},
+                       {"sha": rename, "base": widen, "red_lines": [], "findings": []})
+    assert cli.main([*argv, agree]) == 0
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"rows": 2, "drift": 0, "red": 1}
+    drifted = _reference(tmp_path, {"sha": widen, "red_lines": [1],
+                                    "findings": [{"line": 1, "path": "x", "rule": "iam-widening"}]},
+                         {"sha": rename, "red_lines": [3], "findings": []})
+    assert cli.main([*argv, drifted]) == 1
+    out = [json.loads(ln) for ln in capsys.readouterr().out.splitlines()]
+    assert [r.get("sha") for r in out[:-1]] == [widen, rename] and out[-1]["drift"] == 2
+
+
+@pytest.mark.parametrize("row", [None, "[]", {"sha": "x"}, {"sha": "x", "red_lines": [], "findings": ["not a finding"]},
+                                 {"sha": "x", "red_lines": [], "findings": [{"line": "1"}]}])
+def test_parity_over_an_empty_or_malformed_reference_cannot_compare(
+        clone: Path, tmp_path: Path, row: object) -> None:
+    ref = _reference(tmp_path) if row is None else _reference(tmp_path, row)
+    argv = ["parity", "--policy", str(POLICY_FILE), "--repo", REPO, "--root", str(clone), "--reference", ref]
+    assert cli.main(argv) == 2
