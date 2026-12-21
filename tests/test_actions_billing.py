@@ -159,6 +159,7 @@ def test_an_explicit_zero_is_measured_and_a_part_day_is_not_graded(monkeypatch, 
 
 @pytest.mark.parametrize("bad", [
     pytest.param({"repositoryName": None}, id="unattributed-minutes-are-dropped"),
+    pytest.param({"repositoryName": "other-org/private-a"}, id="another-owner-s-repository-is-counted-as-ours"),
     pytest.param({"product": ""}, id="a-line-without-a-product-is-dropped"),
     pytest.param({"quantity": -40}, id="negative-minutes-cancel-real-usage"),
     pytest.param({"quantity": 1.5}, id="fractional-minutes-are-truncated"),

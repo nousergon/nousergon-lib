@@ -3,7 +3,7 @@
 Each run reads GitHub's billing usage report and upserts one ``gha_billing_daily`` row per
 completed UTC day. The report settles for some hours after a day ends, so every run rewrites the
 last ``--days`` days (default 7): a rerun or a missed run needs nothing special. The verdict and
-the published record come from :func:`nousergon_lib.fleet_check_result.run_check`. This module
+the published record come from :func:`nousergon_lib.run_check.run_check`. This module
 declares what must be measured and measures it:
 
 * ``day:DATE``, each day of the window: ``attention`` over the cap. ``unknown`` without counted
@@ -54,8 +54,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from nousergon_lib.fleet_check_result import Measurement, run_check
 from nousergon_lib.github_http import api_json
+from nousergon_lib.run_check import Measurement, run_check
 
 TOKEN_ENV = "GITHUB_BILLING_TOKEN"  # noqa: S105 - an env var NAME, not a secret
 DATABASE_URL_ENV = "DATABASE_URL"
@@ -127,8 +127,10 @@ def confirm_repo(org: str, repo: str, token: str) -> str | None:
     return None if name.casefold() == repo.casefold() else "no minutes yesterday: the repository was renamed"
 
 
-def daily_minutes(items: Sequence[UsageItem], repos: Sequence[str]) -> tuple[DailyMinutes, dict[date, str], list[str]]:
-    """``(minutes, invalid, uncounted)`` for ``repos``.
+def daily_minutes(
+    items: Sequence[UsageItem], org: str, repos: Sequence[str]
+) -> tuple[DailyMinutes, dict[date, str], list[str]]:
+    """``(minutes, invalid, uncounted)`` for ``repos`` of ``org``.
 
     ``invalid`` maps a day to why its total cannot be trusted; such a day is not in ``minutes``.
     ``uncounted`` names the other repositories that had Actions minutes.
@@ -146,9 +148,9 @@ def daily_minutes(items: Sequence[UsageItem], repos: Sequence[str]) -> tuple[Dai
         if product != "actions" or ("storage" in sku and unit != "minutes"):
             continue
         # GitHub's documented example is "owner/name"; live reports have carried the bare name.
-        name = (item.repository or "").strip().rpartition("/")[2]
-        if not name:
-            invalid[item.day] = "an Actions line names no repository"
+        owner, _, name = (item.repository or "").strip().rpartition("/")
+        if not name or owner.casefold() not in ("", org.casefold()):
+            invalid[item.day] = "an Actions line names no repository of this organization"
         elif unit != "minutes":
             invalid[item.day] = "an Actions line is not in minutes"
         elif item.quantity < 0 or not item.quantity.is_integer():
@@ -222,7 +224,7 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
     except urllib.error.HTTPError as exc:
         why = f"GitHub billing usage answered HTTP {exc.code}"
         return [state(key, "unknown", why) for key in expected_keys(args, now)]
-    days, invalid, uncounted = daily_minutes([item for item in items if item.day in window], args.repo)
+    days, invalid, uncounted = daily_minutes([item for item in items if item.day in window], args.org, args.repo)
     reports = {day: day_report(day, days[day], cap) for day in window if day in days}
     _log("read", run_id, minutes={str(day): report["github_billed_minutes"] for day, report in reports.items()},
          invalid_days={str(day): why for day, why in invalid.items()}, uncounted_repos=uncounted)

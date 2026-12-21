@@ -21,7 +21,7 @@ requires-python = ">=3.10"
 authors = [{ name = "Brian McMahon" }]
 license = { text = "AGPL-3.0-only" }
 dependencies = [
-    "boto3>=1.35.69",  # first S3 PutObject with IfMatch (fleet_check_result.run_check)
+    "boto3>=1.35.69",  # first S3 PutObject with IfMatch (nousergon_lib.run_check)
     "pydantic>=2.0",
     "pyyaml>=6.0",
     "requests>=2.31",
