@@ -23,6 +23,7 @@ request burst rather than store the string long-term.
 
 from __future__ import annotations
 
+import argparse
 import http.client
 import json
 import logging
@@ -301,15 +302,46 @@ def clear_cache() -> None:
 _HELPER = "git-credential-github-app"
 _REPO_NAME = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
 
+#: The repository permissions GitHub documents for a narrowed installation token
+#: (REST "Create an installation access token", ``permissions`` object). Tokens here
+#: are always narrowed to repositories, so organization and account permissions are
+#: refused, as is ``admin`` (only ``read``/``write`` are accepted).
+RepositoryPermission = Literal[
+    "actions",
+    "administration",
+    "attestations",
+    "checks",
+    "codespaces",
+    "contents",
+    "dependabot_secrets",
+    "deployments",
+    "discussions",
+    "environments",
+    "issues",
+    "merge_queues",
+    "metadata",
+    "packages",
+    "pages",
+    "pull_requests",
+    "repository_custom_properties",
+    "repository_hooks",
+    "repository_projects",
+    "secret_scanning_alerts",
+    "secrets",
+    "security_events",
+    "single_file",
+    "statuses",
+    "vulnerability_alerts",
+    "workflows",
+]
+
 
 class CredentialMode(BaseModel):
     """One token shape: exact permissions, for an explicit repository allow-list."""
 
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
 
-    permissions: dict[Annotated[str, StringConstraints(pattern=r"^[a-z_]+$")], Literal["read", "write"]] = Field(
-        min_length=1
-    )
+    permissions: dict[RepositoryPermission, Literal["read", "write"]] = Field(min_length=1)
     repositories: list[Annotated[str, StringConstraints(pattern=_REPO_NAME)]] = Field(min_length=1)
 
 
@@ -325,31 +357,50 @@ class CredentialConfig(BaseModel):
 
     @classmethod
     def load(cls, path: str) -> CredentialConfig:
-        """Read the ``github_app`` mapping of a YAML config file."""
-        import yaml
+        """Read the ``github_app`` mapping of a YAML config file.
 
-        with open(path, encoding="utf-8") as handle:
-            document: object = yaml.safe_load(handle)
+        Every failure is a :class:`CredentialRefused` with a stable reason code.
+        """
+        import yaml
+        from pydantic import ValidationError
+
+        from nousergon_lib.yaml_strict import DuplicateKeyError, safe_load_unique
+
+        try:
+            with open(path, encoding="utf-8") as handle:
+                document = safe_load_unique(handle.read())
+        except OSError as exc:
+            raise CredentialRefused("config_unreadable") from exc
+        except DuplicateKeyError as exc:  # a repeated mode or grant would silently override the first
+            raise CredentialRefused("config_duplicate_key") from exc
+        except yaml.YAMLError as exc:
+            raise CredentialRefused("config_not_yaml") from exc
         if not isinstance(document, dict) or "github_app" not in document:
-            raise ValueError(f"{path}: no top-level 'github_app' mapping")
-        return cls.model_validate(document["github_app"])
+            raise CredentialRefused("config_no_github_app")
+        try:
+            return cls.model_validate(document["github_app"])
+        except ValidationError as exc:
+            raise CredentialRefused("config_invalid") from exc
 
 
 class CredentialRefused(ValueError):
-    """The request is outside the configured grants (fail closed, mint nothing)."""
+    """The request is outside the configured grants (fail closed, mint nothing).
+
+    The message is a stable reason code, safe to log and to alarm on.
+    """
 
 
 def mode_token(config: CredentialConfig, mode: str, repo: str) -> str:
     """An installation token narrowed to ``repo`` and exactly ``mode``'s permissions."""
     grant = config.modes.get(mode)
     if grant is None:
-        raise CredentialRefused(f"unknown mode {mode!r}")
+        raise CredentialRefused("unknown_mode")
     if repo not in grant.repositories:
-        raise CredentialRefused(f"repository {repo!r} is not allow-listed for mode {mode!r}")
+        raise CredentialRefused("repo_not_allowed")
     token = installation_token(
         ssm_prefix=config.ssm_prefix,
         region=config.region,
-        permissions=dict(grant.permissions),
+        permissions={str(name): str(level) for name, level in grant.permissions.items()},
         repositories=[repo],
     )
     if not token or any(c.isspace() for c in token):
@@ -357,55 +408,66 @@ def mode_token(config: CredentialConfig, mode: str, repo: str) -> str:
     return token
 
 
-def _requested_repo(fields: dict[str, str], owner: str) -> str:
+def _requested_repo(stdin: TextIO, owner: str) -> str:
     """The repository name a Git ``get`` request names, or a refusal."""
+    fields = dict(line.split("=", 1) for line in stdin.read().splitlines() if "=" in line)
     if fields.get("protocol") != "https" or fields.get("host") != "github.com":
-        raise CredentialRefused("not an https://github.com request")
-    path = fields.get("path", "").strip("/").removesuffix(".git")
-    parts = path.split("/")
+        raise CredentialRefused("not_github_https")
+    parts = fields.get("path", "").strip("/").removesuffix(".git").split("/")
     if len(parts) != 2 or parts[0] != owner or not parts[1]:
-        raise CredentialRefused(f"path {path!r} is not one {owner} repository (set credential.useHttpPath)")
+        raise CredentialRefused("path_not_owner_repo")  # also: credential.useHttpPath unset
     return parts[1]
 
 
 def _log(**fields: object) -> None:
-    """One structured line per request on stderr. Git forwards it; the token never enters it."""
+    """The one structured event per request, on stderr. Git forwards it; the token never enters it.
+
+    ``outcome=refused|mint_failed`` is what a host's log alarm keys on.
+    """
     sys.stderr.write(_HELPER + ": " + " ".join(f"{k}={v}" for k, v in fields.items()) + "\n")
 
 
-def git_credential_main(argv: Sequence[str] | None = None, stdin: TextIO | None = None) -> int:
-    """``git-credential-github-app --config PATH --mode MODE get|store|erase`` and ``... token REPO``."""
-    import argparse
-
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog=_HELPER)
     parser.add_argument("--config", required=True, help="YAML file with a top-level github_app mapping")
     parser.add_argument("--mode", required=True, help="a mode declared under github_app.modes")
     parser.add_argument("operation", choices=("get", "store", "erase", "token"))
     parser.add_argument("repo", nargs="?", help="repository name (token operation only)")
-    args = parser.parse_args(argv)
-    if args.operation in ("store", "erase"):
-        return 0  # nothing is stored, so nothing to store or erase
-    config = CredentialConfig.load(args.config)
-    repo = args.repo or ""
+    return parser.parse_args(argv)
+
+
+def git_credential_main(argv: Sequence[str] | None = None, stdin: TextIO | None = None) -> int:
+    """``git-credential-github-app --config PATH --mode MODE get|store|erase`` and ``... token REPO``.
+
+    Every request ends in exactly one ``_log`` event, whatever fails.
+    """
     try:
-        if args.operation == "token":
-            if not args.repo:
-                raise CredentialRefused("token needs a repository name")
-        else:
-            lines = (stdin or sys.stdin).read().splitlines()
-            fields = dict(line.split("=", 1) for line in lines if "=" in line)
-            repo = _requested_repo(fields, config.owner)
-        token = mode_token(config, args.mode, repo)
+        args = _parse_args(argv)
+    except SystemExit as exc:
+        if exc.code in (0, None):
+            return 0  # --help
+        _log(op="-", mode="-", repo="-", outcome="refused", reason="bad_arguments")
+        return 2
+    op, mode, repo = str(args.operation), str(args.mode), str(args.repo or "")
+    if op in ("store", "erase"):
+        return 0  # nothing is stored, so nothing to store or erase
+    try:
+        config = CredentialConfig.load(str(args.config))
+        if op == "token" and not repo:
+            raise CredentialRefused("repo_missing")
+        if op == "get":
+            repo = _requested_repo(stdin or sys.stdin, config.owner)
+        token = mode_token(config, mode, repo)
     except CredentialRefused as exc:
-        _log(op=args.operation, mode=args.mode, repo=repo or "-", outcome="refused", reason=json.dumps(str(exc)))
+        _log(op=op, mode=mode, repo=repo or "-", outcome="refused", reason=str(exc))
         return 1
     except GitHubAppTokenError as exc:
-        # Class and HTTP status only: a provider error body is never echoed.
-        _log(op=args.operation, mode=args.mode, repo=repo, outcome="mint_failed", status=exc.status or "-")
+        # Status only: a provider error body is never echoed.
+        _log(op=op, mode=mode, repo=repo, outcome="mint_failed", reason="mint", status=exc.status or "-")
         return 1
-    if args.operation == "token":
-        sys.stdout.write(token + "\n")
-    else:
-        sys.stdout.write("username=x-access-token\npassword=" + token + "\n")
-    _log(op=args.operation, mode=args.mode, repo=repo, outcome="issued")
+    except Exception as exc:  # noqa: BLE001 -- fail closed with the event; the message may carry provider text
+        _log(op=op, mode=mode, repo=repo or "-", outcome="mint_failed", reason=type(exc).__name__)
+        return 1
+    sys.stdout.write(token + "\n" if op == "token" else "username=x-access-token\npassword=" + token + "\n")
+    _log(op=op, mode=mode, repo=repo, outcome="issued")
     return 0

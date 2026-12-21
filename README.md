@@ -504,23 +504,27 @@ calls raise, so a failed post means the job's manifest is `failed` and no messag
 
 `installation_token()` mints a short-lived token narrowed by permissions and repositories. The helper
 puts it behind Git's credential-helper protocol. Every grant is a **mode** in the operator's own
-config: exact permissions (`read`/`write` only) and an explicit repository allow-list. The library
-holds no grant. The config names the SSM parameter *name* prefix that holds the App credentials,
-never their values. Nothing is cached on disk. Each request writes one `key=value` line to stderr
-(`op`, `mode`, `repo`, `outcome=issued|refused|mint_failed`, `status`), never the token.
+config: exact permissions (GitHub's documented repository permission names, `read`/`write` only) and an
+explicit repository allow-list. The library holds no grant. The config names the SSM parameter *name*
+prefix that holds the App credentials, never their values. Nothing is cached on disk. Each request writes one `key=value` line to stderr
+(`op`, `mode`, `repo`, `outcome=issued|refused|mint_failed`, a stable `reason` code, `status`), never the
+token. Every failure, a bad config file included, ends in that one event; a host alarms on
+`outcome=refused|mint_failed`.
 
 ```yaml
 github_app:                      # top-level key of the operator's YAML config
-  owner: example-org
-  ssm_prefix: /example/github-app/   # reads <prefix>github_app_id, _installation_id, _private_key
+  owner: <org>
+  ssm_prefix: <ssm-name-prefix>   # a parameter NAME prefix; reads <prefix>github_app_id, _installation_id, _private_key
   modes:
-    push: {permissions: {contents: write}, repositories: [widget]}
+    <mode>: {permissions: {<repository-permission>: read|write}, repositories: [<repo>]}
 ```
 
-`git config credential.https://github.com.helper "github-app --config <file> --mode push"` and
+`git config credential.https://github.com.helper "github-app --config <file> --mode <mode>"` and
 `credential.https://github.com.useHttpPath true`. `git-credential-github-app --config <file> --mode <mode>
 token <repo>` prints a token for API calls. In-process callers use `CredentialConfig.load()` and
-`mode_token(config, mode, repo)`. A repository or owner outside the mode exits 1 with nothing minted.
+`mode_token(config, mode, repo)`. A repository or owner outside the mode exits 1 with nothing minted. The file is
+read with `nousergon_lib.yaml_strict.safe_load_unique` (`UniqueKeyLoader`: PyYAML's safe loader refusing a
+repeated key at any depth), the one duplicate-refusing loader for fleet config readers.
 
 ### `egress.routes` — published LLM egress-proxy route contract
 
