@@ -17,8 +17,9 @@ import json
 from pathlib import Path
 from typing import Literal, cast
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field
+
+from nousergon_lib.yaml_strict import safe_load_unique
 
 
 class RedLinePolicy(BaseModel):
@@ -79,8 +80,8 @@ def load_policy(path: Path) -> RedLinePolicy:
     """Read and validate a policy file, folding the contexts its ``ruleset_globs`` name into
     ``required_contexts``. Fails closed: a glob that matches nothing, or a ruleset that cannot be read or
     is not a ruleset, raises :class:`PolicyError` rather than shrinking the guard set. Also raises
-    ``OSError``, ``yaml.YAMLError`` or ``pydantic.ValidationError``."""
-    policy = RedLinePolicy.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+    ``OSError``, ``yaml.YAMLError`` (a repeated key included) or ``pydantic.ValidationError``."""
+    policy = RedLinePolicy.model_validate(safe_load_unique(path.read_text(encoding="utf-8")))
     contexts = set(policy.required_contexts)
     for pattern in policy.ruleset_globs:
         matches = sorted(path.parent.glob(pattern))
