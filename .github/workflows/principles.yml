@@ -1,0 +1,22 @@
+name: principles
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  principles:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: nousergon/nousergon-lib/.github/actions/principles@ed98bc3d0ab9a69bb36991a45cd72683cbfecb1c
+        with:
+          base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          head: ${{ github.sha }}
+          lib-version: '0.124.280'

@@ -24,22 +24,6 @@ on:
     types: [checks_requested]
 
 jobs:
-  principles:
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: nousergon/nousergon-lib/.github/actions/principles@ed98bc3d0ab9a69bb36991a45cd72683cbfecb1c
-        with:
-          base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          head: ${{ github.sha }}
-          lib-version: '0.124.280'
-
   test:
     name: pytest (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
