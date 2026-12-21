@@ -13,11 +13,13 @@ import os
 import sys
 from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
 from krepis import alerts
-from krepis.secrets import get_secret
+from krepis.agent_slot.secret_files import ssm_secret
+from krepis.aws_region import resolve_region
 
 from nousergon_lib.spend.grade import grade
 from nousergon_lib.spend.meters import Secret, read
@@ -115,13 +117,6 @@ def run(config: SpendConfig, store: DocumentStore, now: datetime, run_id: str, s
     return int(not delivered)
 
 
-def _secret(name: str) -> str:
-    value = get_secret(name)
-    if not value:
-        raise RuntimeError("the secret is empty")
-    return value
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.spend.monitor", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -129,7 +124,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     config = SpendConfig.model_validate(safe_load_unique(args.config.read_text(encoding="utf-8")))
     run_id = os.environ.get("INVOCATION_ID") or str(uuid4())
-    return run(config, DocumentStore(config.document), datetime.now(timezone.utc), run_id, _secret)
+    # Not ``krepis.secrets.get_secret``: it prepends a fixed path and falls back to the environment.
+    secret = partial(ssm_secret, region=resolve_region())
+    return run(config, DocumentStore(config.document), datetime.now(timezone.utc), run_id, secret)
 
 
 if __name__ == "__main__":

@@ -6,9 +6,11 @@ import io
 import json
 from datetime import date, datetime, timedelta, timezone
 
+import boto3
 import pytest
 import requests
 from botocore.exceptions import ClientError
+from moto import mock_aws
 from pydantic import ValidationError
 
 from nousergon_lib.spend import monitor
@@ -22,7 +24,7 @@ CONFIG = {
     "mode": "live",
     "document": "s3://example-bucket/spend/",
     "sources": [
-        {"meter": "deepinfra", "line": "models", "secret": "EXAMPLE_KEY", "budget_usd": 20.0, "page_after_hours": 3},
+        {"meter": "deepinfra", "line": "models", "secret": "/example/KEY", "budget_usd": 20.0, "page_after_hours": 3},
         {"meter": "fixed", "line": "plan", "monthly_usd": 17.0},
         {"meter": "none", "line": "manual", "why": "no billing API"},
     ],
@@ -98,7 +100,7 @@ def test_deepinfra_cents_reach_the_reader_as_dollars_with_the_run_time(world: Wo
     assert world.run(NOW, 283) == 0
     assert praxis_spend(world.document(), "models", NOW) == (2.83, "2031-12-14T15:00:00Z")
     assert world.requests[0].url == f"{DEEPINFRA_USAGE_URL}?from=2031.12"
-    assert world.requests[0].headers["Authorization"] == "Bearer value-of-EXAMPLE_KEY"
+    assert world.requests[0].headers["Authorization"] == "Bearer value-of-/example/KEY"
 
 
 @pytest.mark.parametrize("answer", [
@@ -185,13 +187,19 @@ def test_a_config_mistake_is_refused_not_ignored(source: dict) -> None:
         SpendConfig.model_validate({**CONFIG, "sources": [*CONFIG["sources"], source]})
 
 
-def test_the_command_runs_from_a_yaml_file_and_an_empty_key_is_an_unread_line(
+def test_the_command_runs_from_a_yaml_file_and_reads_the_key_by_its_full_parameter_name(
     world: World, monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
     path = tmp_path / "config.yaml"
-    path.write_text(json.dumps(CONFIG))
-    monkeypatch.setattr(monitor, "DocumentStore", lambda prefix: DocumentStore(prefix, world.s3))
-    monkeypatch.setattr(monitor, "get_secret", lambda name: None)
-    assert monitor.main(["--config", str(path)]) == 0
-    (doc,) = (json.loads(body) for body in world.s3.objects.values())
-    assert doc["providers"][0]["error"] == "read failed: RuntimeError" and world.requests == []
+    path.write_text(json.dumps({**CONFIG, "mode": "shadow"}))
+    world.body = json.dumps({"months": []}).encode()
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    with mock_aws():
+        s3, ssm = boto3.client("s3", "us-east-1"), boto3.client("ssm", "us-east-1")
+        s3.create_bucket(Bucket="example-bucket")
+        ssm.put_parameter(Name="/example/KEY", Value="sample", Type="SecureString")
+        assert monitor.main(["--config", str(path)]) == 0
+        assert monitor.main(["--config", str(path)]) == 0
+        (stored,) = s3.list_objects_v2(Bucket="example-bucket", Prefix="spend/")["Contents"]
+        row = json.loads(s3.get_object(Bucket="example-bucket", Key=stored["Key"])["Body"].read())["providers"][0]
+    assert "0 times" in row["error"] and world.requests[0].headers["Authorization"] == "Bearer sample"

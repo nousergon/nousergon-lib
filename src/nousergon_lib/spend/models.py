@@ -36,8 +36,8 @@ class MeteredSource(_Line):
 
 class DeepInfraSource(MeteredSource):
     meter: Literal["deepinfra"]
-    #: The API key's name for ``krepis.secrets.get_secret``. The key needs the billing:read scope.
-    secret: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+$")]
+    #: Full name of the SSM parameter that holds the API key. The key needs the billing:read scope.
+    secret: Annotated[str, Field(pattern=r"^(/[A-Za-z0-9_.-]+)+$")]
 
 
 class FixedSource(_Line):

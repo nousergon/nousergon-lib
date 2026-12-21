@@ -34,7 +34,8 @@ dependencies = [
     # alpha-engine-config-I10141: krepis PR206 fixes the NYSE trading-day
     # guard (only guarded its future edge, so pre-2025 weekdays answered True).
     # The reachability validator uses entry_transport, added in 0.59.116.
-    "krepis>=0.59.116",
+    # The spend monitor uses agent_slot.secret_files.ssm_secret, added in 0.59.167.
+    "krepis>=0.59.167",
     # No eval_type_backport: it existed only for Python 3.9, where Pydantic V2
     # cannot eval PEP 604 unions. requires-python >=3.10 makes its marker
     # unsatisfiable, so it was a dead declaration (alpha-engine-config-I11735).

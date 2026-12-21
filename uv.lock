@@ -906,7 +906,7 @@ wheels = [
 
 [[package]]
 name = "krepis"
-version = "0.59.151"
+version = "0.59.169"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "boto3" },
@@ -914,9 +914,9 @@ dependencies = [
     { name = "pyyaml" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/cc/13/77e20ca0d9956de6ecf3e9101c9c9da77f38828d04955c91a97986dcbb2f/krepis-0.59.151.tar.gz", hash = "sha256:cc4a76f618714c593ff499899ab3713da5bcdd8b671c362b1a9bd6c9fb53acbf", size = 938203, upload-time = "2026-12-11T02:24:55.333Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8c/50/2eb582c052cf92bc33c3ac043e5093ef29be6f2d4c8e3358083172ec9d8d/krepis-0.59.169.tar.gz", hash = "sha256:06f7cb0a7c81595421e53cee45a76161bdbd57d132beb71d7a29badfaa6ae142", size = 1026050, upload-time = "2026-12-21T20:53:04.561Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3b/38/6ad9f5b610578aa5ee83d4b6359da5a9a119cfa6184cc7dba2a8bcafa3f4/krepis-0.59.151-py3-none-any.whl", hash = "sha256:407cc40f16d6ea8163d2f848a1d6c2b7708dfbd04032d43e5528d0d33a08e5ac", size = 586101, upload-time = "2026-12-11T02:24:53.245Z" },
+    { url = "https://files.pythonhosted.org/packages/20/32/5e83d6f0054c5cb0ef68ce7997da05c4c7e54aa1c9081eb4bc652b8690e8/krepis-0.59.169-py3-none-any.whl", hash = "sha256:6feca3ff33cf1de792463c09f667aa136d026ec9031bb05d63e3407014238bd6", size = 661700, upload-time = "2026-12-21T20:53:02.901Z" },
 ]
 
 [package.optional-dependencies]
@@ -1283,7 +1283,7 @@ requires-dist = [
     { name = "hnswlib", marker = "extra == 'rag-local-ann'", specifier = ">=0.8" },
     { name = "jsonschema", marker = "extra == 'contracts'", specifier = ">=4.21" },
     { name = "jsonschema", marker = "extra == 'gates'", specifier = ">=4.21" },
-    { name = "krepis", specifier = ">=0.59.116" },
+    { name = "krepis", specifier = ">=0.59.167" },
     { name = "krepis", extras = ["flow-doctor"], marker = "extra == 'flow-doctor'" },
     { name = "moto", marker = "extra == 'dev'", specifier = ">=5.0" },
     { name = "mypy-boto3-stepfunctions", marker = "extra == 'type-check'", specifier = ">=1.43" },
