@@ -20,39 +20,17 @@ name: Notify CI failure
 # forces env-only secret resolution), and keeps the alert in the deliberate
 # @nous_ergon_alerts_bot operator channel rather than the email firehose.
 #
-# Alert de-duplication (config#2855 follow-on): the per-run "🔴 CI RED"
-# Telegram fires ONLY when the Fleet CI Watch agent is NOT dispatched for this
-# failure — i.e. SF_WATCH_DISPATCH_PAT is absent, or the dispatch itself
-# fails. When the dispatch SUCCEEDS the agent OWNS alerting: it reports every
-# failure and, as of config#2855, dedups recurrences by root-cause signature
-# and escalates compactly (first occurrence pages; recurrences go out
-# silenced). Firing this generic per-run alert too would double every page and
-# re-create the exact storm config#2855 fixed (2026-07-17: one latent defect,
-# 11 red deploys, 11 "🔴 CI RED" alerts). So on a successful dispatch this
-# step stays silent and the deduped agent escalation is the single page; the
-# alert survives only as the FALLBACK for the no-agent case (no PAT / dispatch
-# failed), where nothing else would page. This supersedes the prior
-# "a flapping main is a signal worth repeating — so every gated failure
-# alerts" rationale, and needs no AWS creds: it keys on the dispatch OUTCOME,
-# not an S3 dedup marker, so the Telegram-only / env-secrets design is intact.
-#
-# CI-watch dispatch (config#1593): the FIRST step hands the failure to the
-# autonomous Fleet CI Watch agent via a repository_dispatch (type
-# `ci-main-failure`) to nousergon/alpha-engine-config, whose sf-watch.yml
-# listener runs the .github/ci-watch-prompt.md charter (diagnose → rerun
-# transients / fix defects → leave main green → report). Requires org secret
-# SF_WATCH_DISPATCH_PAT (fine-grained PAT with Contents R/W on
-# alpha-engine-config — repository_dispatch is a contents-write operation).
-# The step warns-and-falls-back-to-the-Telegram-alert when the secret is
-# absent so a not-yet-onboarded consumer still alerts cleanly.
+# Every gated failure sends the alert. Nothing else may own it: this workflow
+# used to hand the failure to an agent in another repository and stay silent
+# when that hand-off was accepted. When the listener was switched off the
+# hand-off was still accepted, so red main runs paged nobody. An accepted
+# request is not proof that anyone is listening.
 #
 # blast_radius_message (alpha-engine-config-I7800, additive/opt-in): a
 # consumer whose CI failure has a KNOWN, computable downstream consequence
 # (a scheduled pipeline that will halt on the stale deploy) can pass one
-# extra line naming it. Appended verbatim to the fallback Telegram message
-# ONLY — it never changes the dispatch step, the dedup key, or any existing
-# consumer's message shape, so every consumer that doesn't set it is
-# byte-for-byte unaffected. Empty string (the default) appends nothing.
+# extra line naming it. Appended verbatim to the Telegram message. Empty
+# string (the default) appends nothing.
 #
 # Runner (alpha-engine-config-I11697): the job follows the fleet's
 # CI_RUNNER_MODE switch for PRIVATE callers and stays on ubuntu-latest for
@@ -76,7 +54,7 @@ name: Notify CI failure
 #     event payload without the field reads as not-private and stays hosted:
 #     the unknown case fails toward the runner that always exists.
 #   * actions/setup-python has no amzn2023/arm64 build (alpha-engine-config
-#     I7846), so on the CodeBuild lane the fallback installs Python with dnf.
+#     I7846), so on the CodeBuild lane the job installs Python with dnf.
 
 on:
   workflow_call:
@@ -87,7 +65,7 @@ on:
         type: string
         default: "v0.89.0"
       blast_radius_message:
-        description: "Optional extra line naming the concrete downstream consequence of this failure (e.g. which scheduled pipeline halts next and when). Appended to the fallback Telegram alert only. Empty (default) = no change to the message."
+        description: "Optional extra line naming the concrete downstream consequence of this failure (e.g. which scheduled pipeline halts next and when). Appended to the Telegram alert. Empty (default) = no change to the message."
         required: false
         type: string
         default: ""
@@ -97,7 +75,7 @@ on:
       TELEGRAM_CHAT_ID:
         required: true
       SF_WATCH_DISPATCH_PAT:
-        description: "Fine-grained PAT (Contents R/W on alpha-engine-config) used to fire the ci-main-failure repository_dispatch to the Fleet CI Watch (config#1593). Optional: absent → dispatch skipped with a ::warning, alert unaffected."
+        description: "Unused. Still declared because GitHub rejects a caller that passes an undeclared secret; remove once no caller passes it."
         required: false
 
 jobs:
@@ -105,65 +83,8 @@ jobs:
     name: telegram alert
     runs-on: ${{ vars.CI_RUNNER_MODE == 'codebuild' && github.event.repository.private == true && format('codebuild-nousergon-private-runner-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     steps:
-      # STEP 1 — Dispatch FIRST (config#2855 follow-on). Whether the Fleet CI
-      # Watch agent is dispatched decides whether the fallback Telegram below
-      # fires: a dispatched agent owns deduped alerting, so the generic per-run
-      # alert would only double the page. No Python needed for this step.
-      # A configured-but-FAILING dispatch still fails the job loudly (a real
-      # defect) AND triggers the fallback alert (the agent will not run).
-      - name: Dispatch Fleet CI Watch (config#1593)
-        id: dispatch
-        if: ${{ always() }}
-        env:
-          DISPATCH_PAT: ${{ secrets.SF_WATCH_DISPATCH_PAT }}
-          CI_REPO: ${{ github.repository }}
-          CI_SHA: ${{ github.sha }}
-          CI_RUN_ID: ${{ github.run_id }}
-          CI_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          CI_WORKFLOW: ${{ github.workflow }}
-          CI_BRANCH: ${{ github.ref_name }}
-          BLAST_RADIUS_MESSAGE: ${{ inputs.blast_radius_message }}
-        run: |
-          if [ -z "$DISPATCH_PAT" ]; then
-            echo "::warning::SF_WATCH_DISPATCH_PAT not configured — Fleet CI Watch NOT dispatched (config#1593 operator step pending). Falling back to the Telegram alert below."
-            echo "dispatched=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # alpha-engine-config-I7800: carried in client_payload (not just the
-          # fallback Telegram message below) so the dispatched agent — the
-          # COMMON path when SF_WATCH_DISPATCH_PAT is configured, which
-          # suppresses the fallback message entirely — also sees the concrete
-          # downstream consequence, not just repo/sha/workflow.
-          if jq -n \
-            --arg repo "$CI_REPO" \
-            --arg sha "$CI_SHA" \
-            --arg run_id "$CI_RUN_ID" \
-            --arg run_url "$CI_RUN_URL" \
-            --arg workflow "$CI_WORKFLOW" \
-            --arg branch "$CI_BRANCH" \
-            --arg blast_radius "$BLAST_RADIUS_MESSAGE" \
-            '{event_type: "ci-main-failure", client_payload: {repo: $repo, sha: $sha, run_id: $run_id, run_url: $run_url, workflow: $workflow, branch: $branch, blast_radius_message: $blast_radius}}' \
-          | curl -sS --fail-with-body -X POST \
-              -H "Authorization: token $DISPATCH_PAT" \
-              -H "Accept: application/vnd.github+json" \
-              https://api.github.com/repos/nousergon/alpha-engine-config/dispatches \
-              -d @-; then
-            echo "Dispatched ci-main-failure for $CI_REPO run $CI_RUN_ID — Fleet CI Watch owns alerting (deduped, config#2855); redundant per-run Telegram suppressed."
-            echo "dispatched=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::Fleet CI Watch dispatch FAILED — the agent will NOT run; the Telegram alert below fires as the fallback page."
-            echo "dispatched=false" >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-
-      # STEP 2 — Fallback Telegram, fires ONLY when the agent was not
-      # dispatched (no PAT, or dispatch failed). On a successful dispatch these
-      # three steps skip and the deduped agent escalation is the single page.
-      # `always()` so they still run after a FAILED dispatch step; an empty
-      # `dispatched` output (dispatch crashed before writing it) is `!= 'true'`
-      # too, so an unknown dispatch state fails safe toward alerting.
       - name: Set up Python
-        if: ${{ always() && steps.dispatch.outputs.dispatched != 'true' && runner.environment == 'github-hosted' }}
+        if: ${{ runner.environment == 'github-hosted' }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
@@ -173,20 +94,18 @@ jobs:
       # image's bare `python` is a pyenv shim on a drifting minor and its
       # `python3` is the system 3.9, so neither is used.
       - name: Set up Python (CodeBuild runner)
-        if: ${{ always() && steps.dispatch.outputs.dispatched != 'true' && runner.environment != 'github-hosted' }}
+        if: ${{ runner.environment != 'github-hosted' }}
         run: |
           dnf install -y -q python3.12 python3.12-pip
           python3.12 --version
           echo "PY=python3.12" >> "$GITHUB_ENV"
 
       - name: Install alerts CLI (base lib, no extras)
-        if: ${{ always() && steps.dispatch.outputs.dispatched != 'true' }}
         env:
           LIB_REF: ${{ inputs.lib_ref }}
         run: '"${PY:-python}" -m pip install "nousergon-lib @ git+https://github.com/nousergon/nousergon-lib@${LIB_REF}"'
 
-      - name: Publish Telegram alert (fallback — agent not dispatched)
-        if: ${{ always() && steps.dispatch.outputs.dispatched != 'true' }}
+      - name: Publish Telegram alert
         env:
           # Force env-only secret resolution — no SSM round-trip / AWS creds.
           ALPHA_ENGINE_SECRETS_SOURCE: env
@@ -201,8 +120,7 @@ jobs:
         run: |
           MSG="🔴 CI RED on main — ${CI_REPOSITORY} @ ${CI_SHA}
           Workflow: ${CI_WORKFLOW}
-          Run: ${RUN_URL}
-          (Fleet CI Watch was NOT dispatched — manual attention needed.)"
+          Run: ${RUN_URL}"
           if [ -n "$BLAST_RADIUS_MESSAGE" ]; then
             MSG="${MSG}
           ${BLAST_RADIUS_MESSAGE}"
