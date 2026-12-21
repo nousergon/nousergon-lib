@@ -78,9 +78,9 @@ from collections.abc import Callable, Collection, Iterable
 # The alpha-engine-config original could use it because that repo runs 3.12
 # only; the lib's CI matrix starts at 3.9, which is where it broke on the lift.
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Literal, Protocol, cast
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 from nousergon_lib import rehearsal
 
@@ -197,23 +197,9 @@ def emit(envelope: dict, *, dry_run: bool = False, bucket: str | None = None) ->
     where it is harmless and lands in production exactly where it is not.
     Stubbing the two known tests fixes two tests; this fixes the class.
     """
-    # alpha-engine-config-I12351: a rehearsal's row goes to its own namespace
-    # (`ops/.rehearsal/<token>/checks/<id>/latest.json`), outside the
-    # `ops/checks/` listing the console and the freshness monitor enumerate.
-    # `rehearsal-2026-10-16-2` overwrote ops/checks/ae-research-self-test.
-    key = rehearsal.namespaced_key(
-        key_for(envelope["check_id"]), rehearsal.rehearsal_token()
-    )
     bucket = bucket or RESEARCH_BUCKET
-    uri = f"s3://{bucket}/{key}"
-    if dry_run:
-        logger.info("[dry-run] would publish %s (%s)", uri, envelope["status"])
-        return None
-    if _running_under_test() and os.environ.get(ALLOW_TEST_WRITES_ENV) != "1":
-        logger.warning(
-            "REFUSING to publish %s from a test process — %s is a live console "
-            "surface. Stub this call in the test, or set %s=1 if the write is "
-            "the thing under test.", uri, key, ALLOW_TEST_WRITES_ENV)
+    key = _writable_key(cast(str, envelope["check_id"]), bucket, dry_run=dry_run)
+    if key is None:
         return None
     try:
         import boto3
@@ -222,14 +208,44 @@ def emit(envelope: dict, *, dry_run: bool = False, bucket: str | None = None) ->
             Body=json.dumps(envelope, indent=2).encode(),
             ContentType="application/json",
         )
-    except Exception:  # noqa: BLE001 — a failed publish must not fail the check
-        logger.warning(
-            "could not publish check result to %s — the console will render this "
-            "check as `unreadable` (never `ok`), so the gap is visible", uri,
-            exc_info=True,
-        )
+    except Exception as exc:  # noqa: BLE001 — a failed publish must not fail the check
+        _log_failed_publish(f"s3://{bucket}/{key}", exc)
         return None
-    return uri
+    return f"s3://{bucket}/{key}"
+
+
+def _writable_key(check_id: str, bucket: str, *, dry_run: bool) -> str | None:
+    """The record's key, or ``None`` when this process must not write it (dry run, or a test)."""
+    # alpha-engine-config-I12351: a rehearsal's row goes to its own namespace
+    # (`ops/.rehearsal/<token>/checks/<id>/latest.json`), outside the
+    # `ops/checks/` listing the console and the freshness monitor enumerate.
+    # `rehearsal-2026-10-16-2` overwrote ops/checks/ae-research-self-test.
+    key = rehearsal.namespaced_key(
+        key_for(check_id), rehearsal.rehearsal_token()
+    )
+    uri = f"s3://{bucket}/{key}"
+    if dry_run:
+        logger.info("[dry-run] would publish %s", uri)
+        return None
+    if _running_under_test() and os.environ.get(ALLOW_TEST_WRITES_ENV) != "1":
+        logger.warning(
+            "REFUSING to publish %s from a test process — %s is a live console "
+            "surface. Stub this call in the test, or set %s=1 if the write is "
+            "the thing under test.", uri, key, ALLOW_TEST_WRITES_ENV)
+        return None
+    return key
+
+
+def _log_failed_publish(uri: str, exc: BaseException) -> None:
+    logger.warning(
+        "could not publish check result to %s (%s) — the console will render this "
+        "check as `unreadable` or stale (never a fresh `ok`), so the gap is visible", uri, _failure(exc))
+
+
+def _failure(exc: BaseException) -> str:
+    """Exception type and innermost code locations. Never its text, which can hold a secret or a host."""
+    frames = reversed(traceback.extract_tb(exc.__traceback__)[-3:])
+    return f"{type(exc).__name__} at " + " < ".join(f"{os.path.basename(f.filename)}:{f.lineno}" for f in frames)
 
 
 def emit_result(
@@ -267,6 +283,7 @@ class Measurement(BaseModel):
 
     key: str = Field(min_length=1)
     state: Literal["ok", "attention", "unknown"]
+    #: One line an operator can act on. It is published: never put a secret or exception text here.
     detail: str
     #: When the data was read or produced, not when the check ran.
     observed_at: AwareDatetime
@@ -274,30 +291,47 @@ class Measurement(BaseModel):
     max_age: timedelta = Field(gt=timedelta(0))
 
 
+def _checked(item: object) -> Measurement | None:
+    """``item`` validated again, or ``None``: ``model_copy`` and ``model_construct`` skip validation."""
+    if type(item) is not Measurement:
+        return None
+    try:
+        return Measurement.model_validate(dict(vars(item)))
+    except ValidationError:
+        return None
+
+
 def derive(
-    measured: Collection[Measurement], expected: Collection[str], now: datetime
+    measured: Collection[object], expected: Collection[str], now: datetime
 ) -> tuple[str, str, list[dict[str, str]]]:
     """``(status, summary, findings)`` from the measurements and the declared keys. Pure.
 
     ``error`` when nothing is declared, a declared key was not measured, a measured key was not
-    declared (the declaration and the check disagree, so neither can vouch for the other), or a
-    measurement is ``unknown`` or outside its age. Otherwise ``attention`` if any measurement says
-    so, else ``ok``. A key measured twice counts by its worst state, and every finding is kept.
+    declared (the declaration and the check disagree, so neither can vouch for the other), an item
+    is not a valid :class:`Measurement`, or a measurement is ``unknown`` or outside its age.
+    Otherwise ``attention`` if any measurement says so, else ``ok``. A key measured twice counts by
+    its worst state, and every finding is kept.
     """
     declared = frozenset(expected)
+    checked = [_checked(item) for item in measured]
+    valid = [item for item in checked if item is not None]
     unmeasured = [] if declared else [("declaration", "no expected key is declared")]
-    unmeasured += [(key, "expected but not measured") for key in sorted(declared - {item.key for item in measured})]
+    if len(valid) < len(checked):
+        unmeasured.append(("measurement", f"{len(checked) - len(valid)} not a valid Measurement"))
+    unmeasured += [(key, "expected but not measured") for key in sorted(declared - {item.key for item in valid})]
     attention: list[tuple[str, str]] = []
     healthy: list[tuple[str, str]] = []
-    for item in measured:
+    for item in valid:
         if item.key not in declared:
             unmeasured.append((item.key, f"measured but not declared: {item.detail}"))
         elif not -CLOCK_SKEW <= now - item.observed_at <= item.max_age:
             unmeasured.append((item.key, f"out of date (read {item.observed_at.isoformat()}): {item.detail}"))
-        elif item.state == "unknown":
-            unmeasured.append((item.key, item.detail))
+        elif item.state == "ok":
+            healthy.append((item.key, item.detail))
+        elif item.state == "attention":
+            attention.append((item.key, item.detail))
         else:
-            (attention if item.state == "attention" else healthy).append((item.key, item.detail))
+            unmeasured.append((item.key, item.detail))
     problems = unmeasured + attention
     status = STATUS_ERROR if unmeasured else STATUS_ATTENTION if attention else STATUS_OK
     good = {key for key, _ in healthy} - {key for key, _ in problems}
@@ -308,10 +342,65 @@ def derive(
     return status, summary, [{"key": key, "detail": detail} for key, detail in problems]
 
 
-def _failure(exc: BaseException) -> str:
-    """Exception type and innermost code locations. Never its text, which can hold a secret or a host."""
-    frames = reversed(traceback.extract_tb(exc.__traceback__)[-3:])
-    return f"{type(exc).__name__} at " + " < ".join(f"{os.path.basename(f.filename)}:{f.lineno}" for f in frames)
+class _Body(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _S3(Protocol):
+    def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]: ...
+    def put_object(self, **kwargs: object) -> object: ...
+
+
+class _Held(BaseModel):
+    """The one field of a published record that orders runs."""
+
+    ran_at: AwareDatetime
+
+
+#: Reads of the held record before giving up; each retry means another run published in between.
+PUBLISH_ATTEMPTS = 5
+
+
+def _error_code(exc: BaseException) -> str:
+    """The AWS error code of a boto3 ``ClientError``, or ``""``."""
+    response = cast("dict[str, dict[str, object]]", getattr(exc, "response", None) or {})
+    return str(response.get("Error", {}).get("Code", ""))
+
+
+def _publish_in_order(s3: _S3, bucket: str, key: str, body: bytes, started: datetime) -> bool:
+    """Write ``body`` unless a run that started later holds the record. ``False`` when one does.
+
+    A conditional write (S3 ``If-Match`` / ``If-None-Match``) closes the gap between the read and
+    the write. A held record that is not a valid record, or is dated in the future, orders nothing
+    and is replaced. One that cannot be read at all is replaced without a condition.
+    """
+    for _ in range(PUBLISH_ATTEMPTS):
+        condition: dict[str, str] = {}
+        try:
+            held = s3.get_object(Bucket=bucket, Key=key)
+            raw = cast(_Body, held["Body"]).read()
+            condition = {"IfMatch": str(held["ETag"])}
+        except Exception as exc:  # noqa: BLE001 - any unreadable record must not block a fresh one
+            raw = b""
+            if _error_code(exc) == "NoSuchKey":
+                condition = {"IfNoneMatch": "*"}
+            else:
+                logger.warning("could not read s3://%s/%s (%s): publishing without checking for a newer run",
+                               bucket, key, _failure(exc))
+        try:
+            ran_at = _Held.model_validate_json(raw).ran_at
+        except ValidationError:
+            ran_at = None
+        if ran_at is not None and started <= ran_at <= datetime.now(timezone.utc) + CLOCK_SKEW:
+            # The same bytes are this run's own write, whose answer was lost and retried.
+            return raw == body
+        try:
+            s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json", **condition)
+            return True
+        except Exception as exc:
+            if _error_code(exc) not in ("PreconditionFailed", "ConditionalRequestConflict", "NoSuchKey"):
+                raise
+    raise RuntimeError("the record kept changing")
 
 
 def run_check(
@@ -330,11 +419,20 @@ def run_check(
     from what ``measure`` found. The exit status is 1 for an ``error`` verdict or a failed publish.
     After a failed publish the previous record stays, and its own ``ran_at`` and ``cadence_minutes``
     make it stale, so a cadence is required here. This function does not page.
+
+    ``ran_at`` is when this run started measuring. When two runs overlap, the one that started later
+    keeps the record whichever finishes first; the other logs ``superseded``. So the caller's role
+    needs to read the record as well as write it (``s3:GetObject`` and ``s3:PutObject``, and
+    ``s3:ListBucket`` for S3 to say "missing" rather than "denied"). Without them the record is
+    still written, but a warning says the order was not checked.
     """
+    if not check_id or "/" in check_id:
+        raise ValueError("check_id must be a single path segment")
     if not bucket:
         raise ValueError("bucket must be named")
     if not cadence_minutes or cadence_minutes < 0:
         raise ValueError("a positive cadence is required: without one an old record never reads as stale")
+    started = datetime.now(timezone.utc)
     try:
         measured = list(measure())
         status, summary, findings = derive(measured, expected, datetime.now(timezone.utc))
@@ -343,9 +441,19 @@ def run_check(
         findings = [{"key": "check-failed", "detail": summary}]
     envelope: dict[str, object] = build(  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict
         check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
-        findings=findings,
+        findings=findings, now=started,
     )
-    uri = emit(envelope, dry_run=dry_run, bucket=bucket)
+    key = _writable_key(check_id, bucket, dry_run=dry_run)
+    outcome = "dry-run" if dry_run else "failed"
+    if key is not None:
+        try:
+            import boto3  # pyright: ignore[reportMissingTypeStubs]
+
+            s3 = cast(_S3, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 is untyped
+            body = json.dumps(envelope, indent=2).encode()
+            outcome = "published" if _publish_in_order(s3, bucket, key, body, started) else "superseded"
+        except Exception as exc:  # noqa: BLE001 - reported below and in the exit status
+            _log_failed_publish(f"s3://{bucket}/{key}", exc)
     print(json.dumps({"component": check_id, "step": "check", "status": status, "summary": summary,
-                      "findings": findings, "published": uri is not None}), flush=True)
-    return int(status == STATUS_ERROR or (uri is None and not dry_run))
+                      "findings": findings, "publish": outcome}), flush=True)
+    return int(status == STATUS_ERROR or outcome == "failed")

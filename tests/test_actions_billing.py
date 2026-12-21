@@ -20,7 +20,8 @@ psycopg2 = pytest.importorskip("psycopg2")
 
 NOW = datetime(2030, 3, 2, 12, tzinfo=timezone.utc)
 YESTERDAY, DAY_BEFORE = date(2030, 3, 1), date(2030, 2, 28)
-ARGS = ["--org", "example", "--repo", "private-a", "--daily-cap", "100", "--days", "2", "--bucket", "example-bucket"]
+ARGS = ["--org", "example", "--repo", "private-a", "--daily-cap", "100", "--days", "2", "--bucket", "example-bucket",
+        "--not-counted", "public-b"]
 
 
 def item(day: str, quantity: float, repo: str | None = "private-a", **changes: object) -> dict[str, object]:
@@ -111,8 +112,7 @@ def test_a_run_keeps_fields_another_writer_stored_and_ignores_an_older_run(
     assert asked == [f"/organizations/example/settings/billing/usage?year=2030&month={month}" for month in (2, 3)]
     assert measured[0] == {
         "day:2030-02-28": ("ok", "60 minutes, cap 100"), "day:2030-03-01": ("attention", "150 minutes, cap 100"),
-        "repo:private-a": ("ok", "had minutes yesterday"), "today": ("ok", "not reported yet"),
-        "scope": ("ok", "also used minutes, not counted: public-b"),
+        "repo:private-a": ("ok", "had minutes yesterday"), "scope": ("ok", "every repository with minutes is declared"),
     }
     assert '"stored": 2, "skipped_days": []' in capsys.readouterr().out
 
@@ -144,12 +144,17 @@ def test_storage_does_not_make_a_missing_day_measured(monkeypatch, measured):
     assert (facts["day:2030-03-01"][0], facts["repo:private-a"][0]) == ("unknown", "unknown")
 
 
-def test_minutes_just_after_midnight_do_not_read_as_an_over_cap_pace(monkeypatch, measured):
-    facts, _ = run(monkeypatch, measured, [*SETTLED, item("2030-03-02", 51)])
-    assert facts["today"] == ("attention", "51 minutes so far, on pace for 102, cap 100")  # noon
-    monkeypatch.setattr(f"{__name__}.NOW", NOW.replace(hour=0, minute=5))
-    facts, _ = run(monkeypatch, measured, [*SETTLED, item("2030-03-02", 20)])
-    assert facts["today"][0] == "ok"
+def test_a_new_repository_with_minutes_is_not_left_out_silently(monkeypatch, measured):
+    facts, _ = run(monkeypatch, measured, [*SETTLED, item("2030-03-01", 5, "new-one"), item("2030-03-01", 5, "Public-B")])
+    assert facts["scope"][0] == "attention"
+    assert facts["scope"][1].endswith(": new-one")
+
+
+def test_an_explicit_zero_is_measured_and_a_part_day_is_not_graded(monkeypatch, measured):
+    facts, stored = run(monkeypatch, measured, [SETTLED[0], item("2030-03-01", 0), item("2030-03-02", 900)])
+    assert facts["day:2030-03-01"] == ("ok", "0 minutes, cap 100")
+    assert stored == [DAY_BEFORE, YESTERDAY]
+    assert "attention" not in {value for value, _ in facts.values()}
 
 
 @pytest.mark.parametrize("bad", [
@@ -163,8 +168,6 @@ def test_minutes_just_after_midnight_do_not_read_as_an_over_cap_pace(monkeypatch
 def test_a_line_that_cannot_be_counted_makes_its_day_unknown_and_keeps_the_stored_total(bad, monkeypatch, measured):
     facts, stored = run(monkeypatch, measured, [*SETTLED, item("2030-03-01", 5) | bad])
     assert (facts["day:2030-03-01"][0], stored) == ("unknown", [DAY_BEFORE])
-    facts, _ = run(monkeypatch, measured, [*SETTLED, item("2030-03-02", 5) | bad])
-    assert facts["today"][0] == "unknown"
 
 
 def test_a_counted_repo_without_minutes_is_healthy_only_when_github_confirms_it(monkeypatch, measured):
@@ -175,8 +178,14 @@ def test_a_counted_repo_without_minutes_is_healthy_only_when_github_confirms_it(
         assert facts["repo:quiet"][0] == "unknown"
     facts, _ = run(monkeypatch, measured, SETTLED, "--repo", "example/PRIVATE-A")
     assert [key for key in facts if key.startswith("repo:")] == ["repo:private-a"]
-    with pytest.raises(SystemExit):
-        actions_billing.main([*ARGS, "--repo", "other-org/private-a"])
+
+
+@pytest.mark.parametrize("bad", [["--repo", "s3cret/x"], ["--days", "s3cret"], ["--repo", "public-b"]])
+def test_refused_arguments_are_not_echoed(bad, capsys):
+    with pytest.raises(SystemExit) as refused:
+        actions_billing.main([*ARGS, *bad])
+    assert refused.value.code == 2
+    assert "s3cret" not in capsys.readouterr().err
 
 
 def test_a_day_a_newer_run_holds_is_not_reported_as_recorded(monkeypatch, measured):

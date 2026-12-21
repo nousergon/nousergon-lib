@@ -12,11 +12,14 @@ declares what must be measured and measures it:
   look healthy; or when a newer run already holds the row.
 * ``repo:NAME``, each counted repository: ``ok`` with minutes yesterday, or when GitHub still
   resolves it by that name (idle). ``unknown`` when it does not: renamed, deleted or mistyped.
-* ``today``: ``attention`` on pace to pass the cap. GitHub reports a day hours late, so no figure
-  yet is normal; the next run grades the day itself.
-* ``scope``: names every other repository with minutes, so a private one missing from the list shows.
+* ``scope``: ``attention`` when a repository used minutes and is neither counted (``--repo``) nor
+  declared as not counted (``--not-counted``), such as a new private one.
 
-A day that is not measured gets no row, and a total already stored for it stays.
+Today is not graded: GitHub reports a day hours late, and the next run grades it complete.
+
+A day that is not measured gets no row, and a total already stored for it stays. GitHub lists use,
+not zeros, and does not say whether a day is complete. An explicit zero line counts as measured, but
+a day with no line cannot be told apart from one not reported yet, so it stays ``unknown``.
 
 Minutes are GitHub's own figures: whole job minutes on GitHub-hosted runners, every SKU at face
 value. GitHub no longer weights minutes by operating system (its plans count cost instead), so no
@@ -38,7 +41,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import sys
 import urllib.error
@@ -46,8 +48,8 @@ import urllib.parse
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from datetime import date, datetime, time, timedelta, timezone
-from typing import Literal
+from datetime import date, datetime, timedelta, timezone
+from typing import Literal, NoReturn
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -57,10 +59,6 @@ from nousergon_lib.github_http import api_json
 
 TOKEN_ENV = "GITHUB_BILLING_TOKEN"  # noqa: S105 - an env var NAME, not a secret
 DATABASE_URL_ENV = "DATABASE_URL"
-
-#: Smallest share of a day used to project it, so a few minutes just after midnight UTC do not
-#: extrapolate to an over-cap day.
-MIN_PACE_SHARE = 0.25
 
 #: A run that takes longer than this grades old figures.
 MAX_AGE = timedelta(hours=1)
@@ -157,7 +155,7 @@ def daily_minutes(items: Sequence[UsageItem], repos: Sequence[str]) -> tuple[Dai
             invalid[item.day] = "an Actions line has a negative or fractional quantity"
         elif repo := wanted.get(name.casefold()):
             days[item.day][repo, sku] += int(item.quantity)
-        else:
+        elif item.quantity:
             uncounted.add(name)
     return {day: usage for day, usage in days.items() if day not in invalid}, invalid, sorted(uncounted)
 
@@ -189,12 +187,6 @@ def store(database_url: str, reports: Mapping[date, Mapping[str, object]], run_i
     return skipped
 
 
-def pace(so_far: int, now: datetime) -> int:
-    """Today's projected total: the linear run rate of the minutes GitHub has reported so far."""
-    share = (now - datetime.combine(now.date(), time(), timezone.utc)) / timedelta(days=1)
-    return math.ceil(so_far / max(share, MIN_PACE_SHARE))
-
-
 def _log(step: str, run_id: str, **fields: object) -> None:
     print(json.dumps({"component": "actions-billing", "step": step, "run_id": run_id, **fields}), flush=True)
 
@@ -212,12 +204,12 @@ def _window(args: argparse.Namespace, now: datetime) -> list[date]:
 
 def expected_keys(args: argparse.Namespace, now: datetime) -> list[str]:
     """What must be measured, from the command line alone."""
-    return [*(f"day:{day}" for day in _window(args, now)), *(f"repo:{repo}" for repo in args.repo), "today", "scope"]
+    return [*(f"day:{day}" for day in _window(args, now)), *(f"repo:{repo}" for repo in args.repo), "scope"]
 
 
 def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measurement]:
     """Read and store the window, then state each expected key."""
-    today, window = now.date(), _window(args, now)
+    window = _window(args, now)
     yesterday = window[-1]
     cap: int = args.daily_cap
 
@@ -226,11 +218,11 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
 
     token = _env(TOKEN_ENV)
     try:
-        items = fetch_usage(args.org, sorted({day.replace(day=1) for day in [*window, today]}), token)
+        items = fetch_usage(args.org, sorted({day.replace(day=1) for day in window}), token)
     except urllib.error.HTTPError as exc:
         why = f"GitHub billing usage answered HTTP {exc.code}"
         return [state(key, "unknown", why) for key in expected_keys(args, now)]
-    days, invalid, uncounted = daily_minutes([item for item in items if window[0] <= item.day <= today], args.repo)
+    days, invalid, uncounted = daily_minutes([item for item in items if item.day in window], args.repo)
     reports = {day: day_report(day, days[day], cap) for day in window if day in days}
     _log("read", run_id, minutes={str(day): report["github_billed_minutes"] for day, report in reports.items()},
          invalid_days={str(day): why for day, why in invalid.items()}, uncounted_repos=uncounted)
@@ -239,7 +231,15 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
         skipped = store(_env(DATABASE_URL_ENV), reports, run_id, now)
         _log("store", run_id, stored=len(reports) - len(skipped), skipped_days=[str(day) for day in skipped])
 
-    measured = [state("scope", "ok", "also used minutes, not counted: " + (", ".join(uncounted) or "none"))]
+    declared = {repo.casefold() for repo in args.not_counted}
+    undeclared = [repo for repo in uncounted if repo.casefold() not in declared]
+    if undeclared:
+        why = "used minutes, but neither counted nor declared as not counted: " + ", ".join(undeclared)
+        measured = [state("scope", "attention", why)]
+    elif days:
+        measured = [state("scope", "ok", "every repository with minutes is declared")]
+    else:
+        measured = [state("scope", "unknown", "no day was measured")]
     for day in window:
         minutes = sum(days.get(day, {}).values())
         if day not in days:
@@ -248,15 +248,6 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
             measured.append(state(f"day:{day}", "unknown", "not stored: a newer run already holds this day"))
         else:
             measured.append(state(f"day:{day}", "attention" if minutes > cap else "ok", f"{minutes:,} minutes, cap {cap:,}"))
-    so_far = sum(days.get(today, {}).values())
-    if today in invalid:
-        measured.append(state("today", "unknown", invalid[today]))
-    elif today not in days:
-        measured.append(state("today", "ok", "not reported yet"))
-    else:
-        projected = pace(so_far, now)
-        measured.append(state("today", "attention" if projected > cap else "ok",
-                              f"{so_far:,} minutes so far, on pace for {projected:,}, cap {cap:,}"))
     active = {repo for repo, _ in days.get(yesterday, {})}
     for repo in args.repo:
         if yesterday not in days:
@@ -269,22 +260,29 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
     return measured
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.exit(2, "invalid arguments; see --help\n")  # argparse's own text repeats the rejected value
+
+
 def _repo_names(values: Sequence[str], org: str) -> list[str]:
     """Bare names from ``name`` or ``org/name``, each once whatever its case."""
     names: dict[str, str] = {}
     for value in values:
         owner, _, name = value.strip().rpartition("/")
         if not name or owner.casefold() not in ("", org.casefold()):
-            raise ValueError(f"--repo {value!r} is not a repository of {org}")
+            raise ValueError("a repository must be NAME or ORG/NAME in --org")
         names.setdefault(name.casefold(), name)
     return list(names.values())
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="python -m nousergon_lib.actions_billing", description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = _Parser(prog="python -m nousergon_lib.actions_billing", description=__doc__,
+                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--org", required=True)
     parser.add_argument("--repo", action="append", required=True, help="repository to count, NAME or ORG/NAME; repeat")
+    parser.add_argument("--not-counted", action="append", default=[],
+                        help="repository whose minutes are deliberately not counted, such as a public one; repeat")
     parser.add_argument("--daily-cap", type=int, required=True, help="minutes per UTC day")
     parser.add_argument("--days", type=int, default=7, help="completed UTC days to rewrite and grade (1 to 31)")
     parser.add_argument("--bucket", required=True, help="S3 bucket the check is published to")
@@ -293,13 +291,15 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="read and grade; store and publish nothing")
     args = parser.parse_args(argv)
     try:
-        args.repo = _repo_names(args.repo, args.org)
-    except ValueError as exc:
-        parser.error(str(exc))
+        args.repo, args.not_counted = _repo_names(args.repo, args.org), _repo_names(args.not_counted, args.org)
+    except ValueError:
+        parser.exit(2, "--repo and --not-counted take NAME or ORG/NAME in --org\n")
+    if {repo.casefold() for repo in args.repo} & {repo.casefold() for repo in args.not_counted}:
+        parser.exit(2, "a repository is in both --repo and --not-counted\n")
     if not 1 <= args.days <= 31:
-        parser.error("--days must be between 1 and 31")
+        parser.exit(2, "--days must be between 1 and 31\n")
     if args.daily_cap <= 0 or args.cadence_minutes <= 0:
-        parser.error("--daily-cap and --cadence-minutes must be positive")
+        parser.exit(2, "--daily-cap and --cadence-minutes must be positive\n")
     return args
 
 
