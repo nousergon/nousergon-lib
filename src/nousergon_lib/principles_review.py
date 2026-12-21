@@ -121,8 +121,12 @@ def _distribution(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()  # PEP 503 normalized name
 
 
+def _distributions(package: str) -> set[str]:
+    return {_distribution(name) for name in importlib.metadata.packages_distributions().get(package, ())}
+
+
 def _project(tree: Path) -> Optional[str]:
-    """The distribution this source tree builds, from its pyproject (PEP 621)."""
+    """The distribution this source tree builds (PEP 621), or None if it declares no project table."""
     if sys.version_info >= (3, 11):
         import tomllib
     else:
@@ -130,24 +134,36 @@ def _project(tree: Path) -> Optional[str]:
     pyproject = tree / "pyproject.toml"
     if not pyproject.is_file():
         return None
-    name = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project", {}).get("name")
-    return _distribution(name) if name else None
+    table = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project")
+    if table is None:
+        return None
+    if not table.get("name"):
+        raise RuntimeError("pyproject.toml has a [project] table without a name")
+    return _distribution(table["name"])
 
 
 def _use_own_source(tree: Path, references: Sequence[Path], project: Optional[str]) -> list[Path]:
     """Replace the installed copy of the package this tree builds with the tree's own source of it.
 
-    A release is an older version of the same files, so comparing with it flags every edit.
+    A release is an older version of the same files, so comparing with it flags every edit and move.
+    In its own repository, code is duplicated only if the tree holds a second copy.
     """
-    installed = importlib.metadata.packages_distributions()
     resolved: list[Path] = []
     for reference in references:
-        if project in {_distribution(name) for name in installed.get(reference.name, ())}:
-            layouts = (tree / "src" / reference.name, tree / reference.name)
-            own = next((path for path in layouts if path.is_dir()), None)
+        package, distributions = reference.name, _distributions(reference.name)
+        layouts = (tree / "src" / package, tree / package)
+        own = next((path for path in layouts if any(path.rglob("*.py"))), None)
+        if project in distributions:
             if own is None:
-                raise RuntimeError(f"Project {project} has no source directory for its package {reference.name}")
-            reference = own
+                raise RuntimeError(f"Project {project} has no Python source for its package {package}")
+            reference, compared_with = own, "own_source"
+        elif project is None and own is not None:
+            raise RuntimeError(f"No project name says whether this repository is the source of {package}")
+        else:
+            # Only a path the caller chose can lack a distribution: _reference_paths refuses one by name.
+            compared_with = "installed_release" if distributions else "path_without_distribution"
+        row = {"event": "principles_reference", "tree": tree.name, "package": package, "project": project}
+        print(json.dumps({**row, "compared_with": compared_with}), file=sys.stderr)
         resolved.append(reference)
     return resolved
 
@@ -260,6 +276,8 @@ def _reference_paths(names: Sequence[str]) -> list[Path]:
         spec = importlib.util.find_spec(name)
         if spec is None or not spec.submodule_search_locations:
             raise RuntimeError(f"Missing reference package {name}")
+        if len(_distributions(name)) != 1:
+            raise RuntimeError(f"Reference package {name} must come from exactly one installed distribution")
         references.extend(Path(location) for location in spec.submodule_search_locations)
     return references
 

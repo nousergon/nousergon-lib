@@ -119,17 +119,16 @@ def package_scan(tmp_path, monkeypatch):
     rules = tmp_path / "rules.yaml"
     rules.touch()
 
-    def scan(base_project, head_project, base_files, head_files):
-        trees = []
-        for side, project, files in (("base", base_project, base_files), ("head", head_project, head_files)):
-            tree = tmp_path / side
-            for path, text in {**files, "pyproject.toml": f'[project]\nname = "{project}"\n'}.items():
-                (tree / path).parent.mkdir(parents=True, exist_ok=True)
-                (tree / path).write_text(text, encoding="utf-8")
-            trees.append(tree)
+    def scan(base_files, head_files):
+        for side, files in (("base", base_files), ("head", head_files)):
+            for path, text in files.items():
+                file = tmp_path / side / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(text, encoding="utf-8")
         findings = principles_review.compare(
-            *trees,
-            changed={*base_files, *head_files},
+            tmp_path / "base",
+            tmp_path / "head",
+            changed={path for path in {*base_files, *head_files} if path.endswith(".py")},
             rules=rules,
             references=[installed],
             jscpd={},
@@ -140,28 +139,76 @@ def package_scan(tmp_path, monkeypatch):
     return scan
 
 
-OWN = {"src/acme_core/env.py": "shared = 1\nold = 2\n"}
+def _named(project):
+    return {"pyproject.toml": f'[project]\nname = "{project}"\n'}
 
 
-def test_source_repository_edit_is_not_a_duplicate_of_its_own_release(package_scan):
-    assert package_scan("acme-core", "acme-core", OWN, {"src/acme_core/env.py": "shared = 1\nnew = 2\n"}) == []
+ENV = "src/acme_core/env.py"
+SOURCE = {**_named("acme-core"), ENV: "shared = 1\nold = 2\n"}
+COPY = [(ENV, "Duplicates acme_core/new.py"), ("src/acme_core/new.py", "Duplicates acme_core/env.py")]
 
 
-def test_source_repository_new_copy_of_its_own_module_is_flagged(package_scan):
-    head = {**OWN, "src/acme_core/copy.py": "shared = 1\n"}
-    assert package_scan("acme-core", "acme-core", OWN, head) == [
-        ("src/acme_core/copy.py", "Duplicates acme_core/env.py"),
-        ("src/acme_core/env.py", "Duplicates acme_core/copy.py"),
-    ]
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        pytest.param({ENV: "shared = 1\nnew = 2\n"}, [], id="edit"),
+        pytest.param({ENV: "new = 2\n", "src/acme_core/new.py": "shared = 1\n"}, [], id="move"),
+        pytest.param({"src/acme_core/new.py": "shared = 1\n"}, COPY, id="copy"),
+    ],
+)
+def test_source_repository_is_flagged_only_for_a_second_copy_in_its_own_tree(package_scan, change, expected):
+    assert package_scan(SOURCE, {**SOURCE, **change}) == expected
+
+
+def test_source_repository_may_restore_released_code_its_tree_no_longer_holds(package_scan):
+    base = {**SOURCE, ENV: "new = 2\n"}
+    assert package_scan(base, {**base, "src/acme_core/new.py": "old = 2\n"}) == []
 
 
 @pytest.mark.parametrize("head_project", ["consumer", "acme-core"])
 def test_consumer_copy_of_an_installed_package_is_flagged_even_if_it_takes_the_package_name(package_scan, head_project):
     # Same path and package directory as the source repository: only the trusted base's project name differs.
-    base = {"src/acme_core/__init__.py": ""}
-    assert package_scan("consumer", head_project, base, {**base, **OWN}) == [
-        ("src/acme_core/env.py", "Duplicates acme_core/env.py")
+    head = {**_named(head_project), ENV: SOURCE[ENV]}
+    assert package_scan(_named("consumer"), head) == [(ENV, "Duplicates acme_core/env.py")]
+
+
+@pytest.mark.parametrize("metadata", [{}, {"pyproject.toml": "[tool.ruff]\nline-length = 120\n"}])
+def test_consumer_without_a_project_table_is_still_compared_with_the_installed_package(package_scan, metadata, capsys):
+    head = {**metadata, "lib/copy.py": "shared = 1\n"}
+    assert package_scan({**metadata, "app.py": ""}, head) == [("lib/copy.py", "Duplicates acme_core/env.py")]
+    rows = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert [(row["tree"], row["compared_with"]) for row in rows] == [
+        ("base", "installed_release"),
+        ("head", "installed_release"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("base", "reason"),
+    [
+        pytest.param({ENV: ""}, "No project name", id="package-source-without-pyproject"),
+        pytest.param({ENV: "", "pyproject.toml": "[tool.ruff]\n"}, "No project name", id="package-source-unnamed"),
+        pytest.param({"pyproject.toml": "[project]\nversion = '1'\n"}, "without a name", id="project-without-name"),
+        pytest.param({"pyproject.toml": "[project\n"}, "Expected", id="unreadable-pyproject"),
+        pytest.param(_named("acme-core"), "no Python source", id="source-repository-without-its-package"),
+    ],
+)
+def test_unknown_source_repository_is_an_error_not_a_clean_scan(package_scan, base, reason):
+    with pytest.raises((RuntimeError, ValueError), match=reason):
+        package_scan({"app.py": "", **base}, {"app.py": "", **base})
+
+
+@pytest.mark.parametrize("owners", [{}, {"krepis": ["one", "two"]}])
+def test_reference_package_without_one_known_distribution_is_an_error_not_a_clean_scan(monkeypatch, owners):
+    monkeypatch.setattr(importlib.metadata, "packages_distributions", lambda: owners)
+    with pytest.raises(RuntimeError, match="exactly one installed distribution"):
+        principles_review._reference_paths(["krepis"])
+
+
+def test_reference_path_without_a_distribution_is_compared_and_logged(package_scan, monkeypatch, capsys):
+    monkeypatch.setattr(importlib.metadata, "packages_distributions", dict)
+    assert package_scan(SOURCE, {**SOURCE, "copy.py": "shared = 1\n"}) == [("copy.py", "Duplicates acme_core/env.py")]
+    assert '"compared_with": "path_without_distribution"' in capsys.readouterr().err
 
 
 def test_failed_tool_cannot_reuse_the_previous_report(tmp_path, monkeypatch):

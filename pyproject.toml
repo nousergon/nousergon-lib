@@ -35,6 +35,8 @@ dependencies = [
     # guard (only guarded its future edge, so pre-2025 weekdays answered True).
     # The reachability validator uses entry_transport, added in 0.59.116.
     "krepis>=0.59.116",
+    # principles_review reads pyproject.toml; `tomllib` is in the standard library from 3.11.
+    "tomli>=2.0; python_version < '3.11'",
     # No eval_type_backport: it existed only for Python 3.9, where Pydantic V2
     # cannot eval PEP 604 unions. requires-python >=3.10 makes its marker
     # unsatisfiable, so it was a dead declaration (alpha-engine-config-I11735).
@@ -179,10 +181,6 @@ dev = [
     "pytest-cov>=4.0",
     "moto>=5.0",
     "pyarrow>=14.0",
-    # tests/test_coverage_scope.py parses this file; `tomllib` is 3.11+ and
-    # test.yml's matrix includes 3.9/3.10, where collection fails without
-    # this (alpha-engine-config-I10434).
-    "tomli>=2.0; python_version < '3.11'",
 ]
 # Stub-only package for pyright's benefit — gives pipeline_status/read.py's
 # `if TYPE_CHECKING: from mypy_boto3_stepfunctions.client import SFNClient`
