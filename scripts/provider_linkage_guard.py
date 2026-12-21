@@ -35,7 +35,9 @@ allowlist entry is specific about which vendor linkage it is clearing:
                    directly (``anthropic.Anthropic(``, ``ChatOpenAI(``,
                    ``genai.GenerativeModel(``, the npm SDK ...). This is the
                    class that actually catches a new bypass -- the other
-                   three catch its supporting furniture.
+                   three catch its supporting furniture. Rows that name their
+                   ``py_modules`` / ``npm_packages`` are matched on parsed
+                   imports, not on text.
   ``env_key``      a provider credential env-var name being read.
   ``base_url``     a provider hostname literal.
   ``base_url_env`` an env-var name that REPOINTS a client's base URL
@@ -45,7 +47,8 @@ allowlist entry is specific about which vendor linkage it is clearing:
   ``dist``         a PEP 503 distribution name in a dependency file
                    (``anthropic==0.34.0`` in ``requirements.txt``, a ``name =
                    "anthropic"`` package table in ``uv.lock``, a bare
-                   ``"openai>=1.0"`` string in ``pyproject.toml``). See
+                   ``"openai>=1.0"`` string in ``pyproject.toml``), or an npm
+                   dependency in ``package.json`` / ``package-lock.json``. See
                    "DEPENDENCY FILES" below -- this class grades what the
                    resolved environment can REACH, not what a call site
                    spells out (alpha-engine-config-I10032). Gated behind
@@ -184,11 +187,14 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as _dt
+import json
 import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -236,27 +242,19 @@ def _dist_name_core(name: str) -> str:
     return "[-_.]".join(re.escape(p) for p in parts)
 
 
-def _host(pattern: str) -> str:
-    """A hostname regex that ends where the domain ends.
+def _names(*names: str) -> str:
+    """Whole credential names: ``CURSOR_API_KEY``, never ``PRECURSOR_API_KEY``."""
+    return rf"\b(?:{'|'.join(map(re.escape, names))})\b"
+
+
+def _hosts(*hosts: str) -> str:
+    """Hostnames that end where the domain ends.
 
     ``api.example.ai`` must not match ``api.example.aircraft`` or
     ``api.example.ai.other.test``. A trailing sentence dot still matches. No
     leading bound: any label in front stays inside the provider's own domain.
     """
-    return rf"(?:{pattern})(?![\w-]|\.\w)"
-
-
-def _py_import(module: str) -> str:
-    """A Python import of ``module``: a statement, or one inside a ``-c`` string."""
-    return (
-        rf"(?:^|[\"';])\s*(?:from\s+{module}(?:\.\w+)*\s+import\b"
-        rf"|import\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*{module}\b)"
-    )
-
-
-def _npm_import(package: str) -> str:
-    """A JavaScript import or require of exactly ``package`` or its subpaths."""
-    return rf"(?:\bfrom\s+|\bimport\s*\(?\s*|\brequire\(\s*)[\"']{package}[\"'/]"
+    return rf"(?:{'|'.join(map(re.escape, hosts))})(?![\w-]|\.\w)"
 
 
 # -- the router package itself ----------------------------------------------
@@ -319,6 +317,19 @@ class Provider:
     base_url: str | None = None
     base_url_env: str | None = None
     dist: str | None = None
+    #: The declarative form, for new rows: plain names, no regex. Python
+    #: modules are looked up in the parsed imports and npm packages in import
+    #: specifiers and package.json (see ``_sdk_imports``), so aliases, brackets,
+    #: comments and strings are right by construction.
+    py_modules: tuple[str, ...] = ()
+    npm_packages: tuple[str, ...] = ()
+    env_names: tuple[str, ...] = ()
+    hosts: tuple[str, ...] = ()
+    pypi_dists: tuple[str, ...] = ()
+    #: Call signal -> why this row cannot have it. A row matching only part of
+    #: its evidence misses every call that shows only the rest, so a missing
+    #: signal must be stated here or the row is refused.
+    absent: Mapping[str, str] = field(default_factory=dict)
     #: First day an unallowlisted match FAILS. Before it, matches are printed
     #: as a warning. This script is checked out unpinned, so a new row judges
     #: every repo the moment it merges, and a repo cannot allowlist a provider
@@ -327,6 +338,34 @@ class Provider:
     #: (enforce now) otherwise, and drop the date once it has passed.
     enforce_from: _dt.date | None = None
 
+    def __post_init__(self) -> None:
+        for klass in (CLASS_SDK_CLIENT, CLASS_ENV_KEY, CLASS_BASE_URL):
+            if self.declares(klass) == bool(self.absent.get(klass, "").strip()):
+                raise ValueError(
+                    f"provider {self.name!r}: declare {klass}, or say in `absent` why it "
+                    f"cannot be (exactly one of the two)"
+                )
+
+    def line_regex(self, klass: str) -> str | None:
+        """The regex matched against each line for ``klass``, if it has one."""
+        if klass == CLASS_ENV_KEY and self.env_names:
+            return _names(*self.env_names)
+        if klass == CLASS_BASE_URL and self.hosts:
+            return _hosts(*self.hosts)
+        if klass == CLASS_DIST and self.pypi_dists:
+            return _dist_boundary(*self.pypi_dists)
+        return getattr(self, klass)
+
+    def declares(self, klass: str) -> bool:
+        """Whether this row can report ``klass`` by any mechanism."""
+        if klass == CLASS_SDK_CLIENT and (self.py_modules or self.npm_packages):
+            return True
+        if klass == CLASS_DIST and self.npm_packages:
+            return True
+        return self.line_regex(klass) is not None
+
+
+_OPENAI_COMPATIBLE = "openai-compatible: called with the openai client, no SDK of its own"
 
 #: Rows added with matches already in the fleet.
 _FLEET_BASELINE_DATE = _dt.date(2027, 1, 31)
@@ -370,6 +409,7 @@ PROVIDERS: tuple[Provider, ...] = (
         name="openrouter",
         env_key=r"OPENROUTER_API_KEY",
         base_url=r"openrouter\.ai",
+        absent={CLASS_SDK_CLIENT: _OPENAI_COMPATIBLE},
     ),
     Provider(
         # No `dist`: same reasoning as openrouter -- reached via the
@@ -377,12 +417,14 @@ PROVIDERS: tuple[Provider, ...] = (
         name="deepseek",
         env_key=r"DEEPSEEK_API_KEY",
         base_url=r"api\.deepseek\.com",
+        absent={CLASS_SDK_CLIENT: _OPENAI_COMPATIBLE},
     ),
     Provider(
         name="xai",
         env_key=r"XAI_API_KEY|GROK_API_KEY",
         base_url=r"api\.x\.ai",
         dist=_dist_boundary("xai-sdk"),
+        py_modules=("xai_sdk",),
     ),
     Provider(
         name="google",
@@ -401,6 +443,7 @@ PROVIDERS: tuple[Provider, ...] = (
         env_key=r"GROQ_API_KEY",
         base_url=r"api\.groq\.com",
         dist=_dist_boundary("groq"),
+        py_modules=("groq",),
     ),
     Provider(
         name="mistral",
@@ -411,12 +454,14 @@ PROVIDERS: tuple[Provider, ...] = (
         # different concern; "mistral" bare is too generic a token to
         # boundary-match safely).
         dist=_dist_boundary("mistralai"),
+        py_modules=("mistralai",),
     ),
     Provider(
         name="zhipu",
         env_key=r"GLM_API_KEY|ZHIPU_API_KEY",
         base_url=r"open\.bigmodel\.cn",
         dist=_dist_boundary("zhipuai"),
+        py_modules=("zhipuai",),
     ),
     Provider(
         # DeepInfra hosts the private-repository sweep's DeepSeek models
@@ -428,136 +473,49 @@ PROVIDERS: tuple[Provider, ...] = (
         name="deepinfra",
         env_key=r"DEEPINFRA_API_KEY",
         base_url=r"api\.deepinfra\.com",
+        absent={CLASS_SDK_CLIENT: _OPENAI_COMPATIBLE},
     ),
-    # Every row from here to `azure_openai` carries all three call signals: the
-    # SDK (import or vendor-named class), the credential and the endpoint. A
-    # row with fewer misses the calls that show only the absent one; the test
-    # `test_every_row_carries_all_three_call_signals` refuses it.
     # -- embedding and rerank APIs: rented models too, though not chat ones --
     Provider(
         name="voyage",
-        sdk_client="|".join((
-            _py_import("voyageai"), _npm_import("voyageai"),
-            r"\bvoyageai\.(?:Async)?Client\(", r"\bVoyageAI(?:Embeddings|Rerank)\(",
-        )),
-        env_key=r"VOYAGE_API_KEY",
-        base_url=_host(r"api\.voyageai\.com"),
-        dist=_dist_boundary("voyageai", "langchain-voyageai"),
+        py_modules=("voyageai", "langchain_voyageai"),
+        npm_packages=("voyageai",),
+        env_names=("VOYAGE_API_KEY",),
+        hosts=("api.voyageai.com",),
+        pypi_dists=("voyageai", "langchain-voyageai"),
         enforce_from=_FLEET_BASELINE_DATE,
     ),
     Provider(
         name="cohere",
-        sdk_client="|".join((
-            _py_import("cohere"), _npm_import("cohere-ai"),
-            r"\bcohere\.(?:Async)?Client(?:V2)?\(",
-            r"\b(?:ChatCohere|CohereEmbeddings|CohereRerank)\(",
-        )),
-        # The SDK reads CO_API_KEY; the anchor keeps e.g. DISCO_API_KEY out.
-        env_key=r"COHERE_API_KEY|\bCO_API_KEY",
-        base_url=_host(r"api\.cohere\.(?:com|ai)"),
-        dist=_dist_boundary("cohere", "langchain-cohere"),
+        py_modules=("cohere", "langchain_cohere"),
+        npm_packages=("cohere-ai", "@langchain/cohere"),
+        env_names=("COHERE_API_KEY", "CO_API_KEY"),
+        hosts=("api.cohere.com", "api.cohere.ai"),
+        pypi_dists=("cohere", "langchain-cohere"),
     ),
     Provider(
-        # No API SDK of its own: the framework classes are how code calls it.
-        name="jina",
-        sdk_client=r"\b(?:JinaEmbeddings?|JinaRerank)\(",
-        env_key=r"JINA_API_KEY",
-        base_url=_host(r"(?:api|deepsearch)\.jina\.ai"),
-    ),
-    # -- chat and hosted-inference APIs; no `dist` where the package name is
-    #    absent or an ordinary word ("together", "replicate") --
-    Provider(
-        # No SDK of its own (openai-compatible): the framework class is.
         name="moonshot",
-        sdk_client=r"\b(?:MoonshotChat|ChatMoonshot)\(",
-        env_key=r"MOONSHOT_API_KEY|KIMI_API_KEY",
-        base_url=_host(r"api\.moonshot\.(?:ai|cn)"),
+        env_names=("MOONSHOT_API_KEY",),
+        hosts=("api.moonshot.ai", "api.moonshot.cn"),
+        absent={CLASS_SDK_CLIENT: _OPENAI_COMPATIBLE},
         enforce_from=_FLEET_BASELINE_DATE,
     ),
     Provider(
         # Zhipu's international endpoint. Its own row, not a wider `zhipu`
         # one, so it can carry its own `enforce_from`.
         name="zai",
-        sdk_client="|".join((
-            _py_import("zai"), r"\bzai\.Zai(?:Client|ClientAsync)?\(",
-        )),
-        env_key=r"\bZAI_API_KEY",
-        base_url=_host(r"api\.z\.ai"),
-        dist=_dist_boundary("zai-sdk"),
+        py_modules=("zai",),
+        env_names=("ZAI_API_KEY",),
+        hosts=("api.z.ai",),
+        pypi_dists=("zai-sdk",),
         enforce_from=_FLEET_BASELINE_DATE,
     ),
     Provider(
         name="cursor",
-        sdk_client=r"@cursor/sdk\b",
-        env_key=r"CURSOR_API_KEY",
-        base_url=_host(r"api\d?\.cursor\.(?:com|sh)"),
+        npm_packages=("@cursor/sdk",),
+        env_names=("CURSOR_API_KEY",),
+        hosts=("api.cursor.com", "api2.cursor.sh"),
         enforce_from=_FLEET_BASELINE_DATE,
-    ),
-    Provider(
-        name="together",
-        sdk_client="|".join((
-            _py_import("together"), _npm_import("together-ai"), r"\bChatTogether\(",
-        )),
-        env_key=r"TOGETHER_API_KEY",
-        base_url=_host(r"api\.together\.(?:xyz|ai)"),
-    ),
-    Provider(
-        name="fireworks",
-        sdk_client="|".join((_py_import("fireworks"), r"\bChatFireworks\(")),
-        env_key=r"FIREWORKS_API_KEY",
-        base_url=_host(r"api\.fireworks\.ai"),
-        dist=_dist_boundary("fireworks-ai"),
-    ),
-    Provider(
-        name="perplexity",
-        sdk_client="|".join((
-            _py_import("perplexity") + r"[^#]*\b(?:Async)?Perplexity\b",
-            r"\bperplexity\.(?:Async)?Perplexity\(",
-            r"\bChatPerplexity\(", r"@perplexity-ai/perplexity_ai\b",
-        )),
-        env_key=r"PERPLEXITY_API_KEY|PPLX_API_KEY",
-        base_url=_host(r"api\.perplexity\.ai"),
-        dist=_dist_boundary("perplexityai"),
-    ),
-    Provider(
-        name="cerebras",
-        sdk_client="|".join((
-            _py_import(r"cerebras\.cloud"), r"\bChatCerebras\(",
-            r"@cerebras/cerebras_cloud_sdk\b",
-        )),
-        env_key=r"CEREBRAS_API_KEY",
-        base_url=_host(r"api\.cerebras\.ai"),
-        dist=_dist_boundary("cerebras-cloud-sdk"),
-    ),
-    Provider(
-        # The SDK finds its credential by itself, so the import is often the
-        # only sign of a call.
-        name="replicate",
-        sdk_client="|".join((_py_import("replicate"), _npm_import("replicate"))),
-        env_key=r"REPLICATE_API_TOKEN",
-        base_url=_host(r"api\.replicate\.com"),
-    ),
-    Provider(
-        # Hosted inference only. Downloading weights or a dataset from the
-        # hub (and its HF_TOKEN / huggingface-hub) is not a model call, so
-        # the client class counts only when it is tied to the SDK.
-        name="huggingface",
-        sdk_client="|".join((
-            _py_import("huggingface_hub") + r"[^#]*\b(?:Async)?InferenceClient\b",
-            r"\bhuggingface_hub\.(?:Async)?InferenceClient\(",
-            r"@huggingface/inference\b",
-        )),
-        env_key=r"HUGGINGFACEHUB_API_TOKEN|HUGGINGFACE_API_KEY",
-        base_url=_host(r"(?:api-inference|router)\.huggingface\.co"),
-    ),
-    Provider(
-        name="azure_openai",
-        sdk_client=(
-            _py_import("openai") + r"[^#]*\b(?:Async)?AzureOpenAI\b"
-            r"|\b(?:Async)?Azure(?:Chat)?OpenAI\("
-        ),
-        env_key=r"AZURE_OPENAI_(?:API_KEY|AD_TOKEN)",
-        base_url=_host(r"\.openai\.azure\.com"),
     ),
     Provider(
         # Bedrock is a rented provider like any other under
@@ -572,6 +530,10 @@ PROVIDERS: tuple[Provider, ...] = (
         # (the literal "bedrock-runtime" client name) for that reason.
         name="bedrock",
         sdk_client=r"bedrock-runtime",
+        absent={
+            CLASS_ENV_KEY: "AWS credentials are shared by every AWS service",
+            CLASS_BASE_URL: "the regional host contains the client name matched above",
+        },
     ),
     Provider(
         # The Vercel AI SDK is a provider abstraction of its own -- a second
@@ -581,6 +543,10 @@ PROVIDERS: tuple[Provider, ...] = (
         # No `dist`: npm-only, no PyPI distribution.
         name="vercel_ai_sdk",
         sdk_client=r"@ai-sdk/",
+        absent={
+            CLASS_ENV_KEY: "it uses the credential of the provider behind it",
+            CLASS_BASE_URL: "it calls the host of the provider behind it",
+        },
     ),
 )
 
@@ -605,7 +571,7 @@ def compile_patterns(
     for name in providers:
         p = PROVIDERS_BY_NAME[name]
         for klass in classes:
-            raw = getattr(p, klass)
+            raw = p.line_regex(klass)
             if raw is None:
                 continue
             # Hostnames match case-insensitively (a URL authority is not
@@ -622,7 +588,7 @@ def all_pattern_classes() -> frozenset[str]:
         pattern_class(p.name, k)
         for p in PROVIDERS
         for k in PATTERN_CLASSES
-        if getattr(p, k) is not None
+        if p.declares(k)
     )
 
 
@@ -789,8 +755,6 @@ def _docstring_spans(text: str) -> list[tuple[int, int, int, int]]:
     a syntactically broken file must still be SCANNED in full, the same
     fallback discipline ``_blank_python_comments`` already applies.
     """
-    import ast
-
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
@@ -1173,6 +1137,130 @@ def required_literals(regex: re.Pattern[str]) -> tuple[bool, frozenset[str]] | N
     return casefold, lits
 
 
+# -- SDK imports, read from syntax rather than matched as text ----------------
+
+_JS_EXTENSIONS = frozenset({".ts", ".tsx", ".js", ".mjs"})
+_NPM_MANIFESTS = frozenset({"package.json", "package-lock.json"})
+_NPM_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+
+_JS_COMMENT = r"//[^\n]*|/\*.*?\*/"
+
+#: One JS comment, or one whole string literal with the import keyword before
+#: it if there is one. Both are consumed whole, so a specifier quoted inside a
+#: comment, a help string or a query is never read as an import.
+_JS_TOKEN_RE = re.compile(
+    rf"""{_JS_COMMENT}|(?P<kw>(?<![\w$.])(?:from|import|require(?:\.resolve)?)\b"""
+    rf"""(?:\s|{_JS_COMMENT})*(?:\((?:\s|{_JS_COMMENT})*)?)?"""
+    r"""(?:"(?P<d>(?:[^"\\\n]|\\.)*)"|'(?P<s>(?:[^'\\\n]|\\.)*)'|`(?P<t>(?:[^`\\]|\\.)*)`)""",
+    re.DOTALL,
+)
+
+
+def _python_imports(text: str) -> Iterator[tuple[int, str]]:
+    """``(line, module)`` for every absolute import in parsed Python.
+
+    Raises ``SyntaxError``/``ValueError``/``RecursionError`` when ``text``
+    does not parse; ``_sdk_imports`` handles that.
+    """
+    for node in ast.walk(ast.parse(text.lstrip("\ufeff"))):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield node.lineno, alias.name
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            yield node.lineno, node.module
+            for alias in node.names:  # `from a import b` may name module a.b
+                yield node.lineno, f"{node.module}.{alias.name}"
+        elif isinstance(node, ast.Call) and node.args:
+            called = node.func
+            name = called.attr if isinstance(called, ast.Attribute) else getattr(called, "id", "")
+            target = node.args[0]
+            if (
+                name in {"import_module", "__import__"}
+                and isinstance(target, ast.Constant)
+                and isinstance(target.value, str)
+            ):
+                yield node.lineno, target.value
+
+
+def _npm_dependencies(node: object) -> Iterator[str]:
+    """Package names a parsed package.json or package-lock.json depends on."""
+    if not isinstance(node, dict):
+        return
+    for section in _NPM_SECTIONS:
+        deps = node.get(section)
+        for name, spec in deps.items() if isinstance(deps, dict) else ():
+            yield name
+            version = spec.get("version") if isinstance(spec, dict) else spec
+            if isinstance(version, str) and version.startswith("npm:"):
+                yield version[4:].rpartition("@")[0] or version[4:]
+            yield from _npm_dependencies(spec)
+    packages = node.get("packages")
+    for path, entry in packages.items() if isinstance(packages, dict) else ():
+        if "node_modules/" in path:
+            yield path.rpartition("node_modules/")[2]
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                yield entry["name"]
+        yield from _npm_dependencies(entry)
+
+
+def _sdk_imports(
+    fp: Path, text: str, providers: tuple[str, ...], *, manifests: bool, warn: bool,
+) -> Iterator[tuple[int, str]]:
+    """``(line, namespaced_class)`` for each provider SDK a file imports or,
+    when ``manifests``, each npm package file that depends on one.
+
+    A file that does not parse is named in a warning and every line naming the
+    SDK counts: it may be flagged wrongly, but never passes unread.
+    """
+    suffix = fp.suffix.lower()
+    is_manifest = fp.name in _NPM_MANIFESTS
+    if suffix == ".py":
+        wanted = {m: n for n in providers for m in PROVIDERS_BY_NAME[n].py_modules}
+    elif suffix in _JS_EXTENSIONS or (is_manifest and manifests):
+        wanted = {m: n for n in providers for m in PROVIDERS_BY_NAME[n].npm_packages}
+    else:
+        return
+    wanted = {m: n for m, n in wanted.items() if m in text}
+    if not wanted:
+        return
+    lines = text.split("\n")
+    klass = CLASS_DIST if is_manifest else CLASS_SDK_CLIENT
+    try:
+        if suffix == ".py":
+            for lineno, module in _python_imports(text):
+                for root, name in wanted.items():
+                    if module == root or module.startswith(f"{root}."):
+                        yield lineno, pattern_class(name, klass)
+        elif is_manifest:
+            doc = json.loads(text)
+            if not isinstance(doc, dict):
+                raise ValueError("not a JSON object")
+            found = set(_npm_dependencies(doc))
+            for package in wanted.keys() & found:
+                at = next((i for i, ln in enumerate(lines, 1) if f'{package}"' in ln), 1)
+                yield at, pattern_class(wanted[package], klass)
+        else:
+            for m in _JS_TOKEN_RE.finditer(text):
+                spec = m["d"] or m["s"] or m["t"]
+                if m["kw"] is None or not spec:
+                    continue
+                for package, name in wanted.items():
+                    if spec == package or spec.startswith(f"{package}/"):
+                        lineno = text.count("\n", 0, m.end()) + 1
+                        yield lineno, pattern_class(name, klass)
+    except (SyntaxError, ValueError, RecursionError) as exc:
+        if warn:
+            print(
+                f"::warning file={fp}::could not parse this file ({type(exc).__name__}); "
+                f"every line naming a provider SDK counts"
+                f" as an import"
+            )
+        for lineno, line in enumerate(lines, 1):
+            for root, name in wanted.items():
+                if re.search(rf"(?<!\w){re.escape(root)}(?!\w)", line):
+                    yield lineno, pattern_class(name, klass)
+
+
 def scan(
     repo: Path,
     extensions: frozenset[str],
@@ -1184,8 +1272,10 @@ def scan(
     absence_aware: bool = True,
     router_aware: bool = True,
     extra_filename_re: re.Pattern[str] | None = None,
+    providers: tuple[str, ...] | None = None,
 ) -> list[Match]:
-    """Every pattern hit in every tracked, in-scope file.
+    """Every pattern hit in every tracked, in-scope file, plus every import of
+    an SDK that ``providers`` (default: all) declare by name.
 
     ``skip`` holds repo-relative paths excluded outright -- the allowlist file
     itself, whose ``reason`` prose legitimately names these same strings and
@@ -1263,6 +1353,15 @@ def scan(
             extra_filename_re is not None and extra_filename_re.match(fp.name) is not None
         )
         body = strip_comments(rel, text) if strip else text
+        imports = _sdk_imports(
+            fp, text, ALL_PROVIDER_NAMES if providers is None else providers,
+            manifests=extra_filename_re is not None, warn=strip,
+        )
+        text_lines = text.split("\n")
+        matches.extend(
+            Match(rel, lineno, klass, text_lines[lineno - 1].strip())
+            for lineno, klass in sorted(set(imports))
+        )
         # Exact prefilters. `required_literals`: a match CONSUMES one of these
         # strings, so a body without any of them has no line that can hit --
         # true of every pattern, edge assertions or not. `body_prefilter_safe`:
@@ -1550,7 +1649,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.list_providers:
         for p in PROVIDERS:
-            shapes = [k for k in PATTERN_CLASSES if getattr(p, k) is not None]
+            shapes = [k for k in PATTERN_CLASSES if p.declares(k)]
             print(f"{p.name}: {', '.join(shapes)}")
         return 0
 
@@ -1573,12 +1672,14 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError:
             pass  # allowlist lives outside the repo (a test fixture) -- nothing to skip
         skip = frozenset({allowlist_rel}) if allowlist_rel else frozenset()
-        matches = scan(repo, extensions, patterns, skip=skip, extra_filename_re=dep_re)
+        matches = scan(
+            repo, extensions, patterns, skip=skip, extra_filename_re=dep_re, providers=providers,
+        )
         raw_matches = scan(
             repo, extensions, patterns, skip=skip,
             strip=False, registry_aware=False, absence_aware=False,
             router_aware=False,
-            extra_filename_re=dep_re,
+            extra_filename_re=dep_re, providers=providers,
         )
         allowlist = load_allowlist(allowlist_path, all_pattern_classes())
     except GuardError as exc:

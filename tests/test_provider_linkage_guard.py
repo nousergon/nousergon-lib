@@ -22,11 +22,13 @@ not see, each of which shipped to production undetected:
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as _dt
 import importlib.util
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -184,112 +186,136 @@ def test_every_vendor_in_the_table_is_detected(tmp_path, rel, content, expected)
     assert expected in _classes(_scan(repo))
 
 
-# For each row: signal -> (lines that are linkage, lines that only look like it).
-_THREE_SIGNAL_ROWS = {
-    "voyage": {
-        "sdk_client": (["import voyageai", "from voyageai import AsyncClient", "voyageai.Client(",
-                        "VoyageAIEmbeddings(", 'import V from "voyageai"'],
-                       ["import voyageai_fixtures", "Client("]),
-        "env_key": (["VOYAGE_API_KEY"], ["VOYAGE_API_URL"]),
-        "base_url": (["api.voyageai.com"], ["api.voyageai.community"]),
-    },
-    "cohere": {
-        "sdk_client": (["import os, cohere", "from cohere import ClientV2", "cohere.AsyncClientV2(",
-                        "CohereRerank(", 'require("cohere-ai")'],
-                       ["import coherence", "ClientV2("]),
-        "env_key": (["COHERE_API_KEY", "CO_API_KEY"], ["DISCO_API_KEY"]),
-        "base_url": (["api.cohere.ai", "api.cohere.com"], ["api.cohere.com.example.test"]),
-    },
-    "jina": {
-        "sdk_client": (["JinaEmbeddings(", "JinaRerank("], ["Embeddings("]),
-        "env_key": (["JINA_API_KEY"], ["JINA_API_URL"]),
-        "base_url": (["api.jina.ai"], ["api.jina.aid"]),
-    },
-    "moonshot": {
-        "sdk_client": (["MoonshotChat("], ["MoonshotChatter("]),
-        "env_key": (["MOONSHOT_API_KEY", "KIMI_API_KEY"], ["MOONSHOT_API_URL"]),
-        "base_url": (["api.moonshot.ai", "api.moonshot.cn"], ["api.moonshot.ai-example.test"]),
-    },
-    "zai": {
-        "sdk_client": (["from zai import ZaiClient", "zai.ZaiClient("], ["from zaire import x"]),
-        "env_key": (["ZAI_API_KEY"], ["BANZAI_API_KEY"]),
-        "base_url": (["api.z.ai", "https://api.z.ai/api"], ["api.z.air.example"]),
-    },
-    "cursor": {
-        "sdk_client": (['await import("@cursor/sdk")'], ["db.cursor("]),
-        "env_key": (["CURSOR_API_KEY"], ["CURSOR_API_URL"]),
-        "base_url": (["api2.cursor.sh"], ["api.cursor.shop"]),
-    },
-    "together": {
-        "sdk_client": (["from together import AsyncTogether", "import together",
-                        'import T from "together-ai"'],
-                       ['"import these together"', "from .together import x"]),
-        "env_key": (["TOGETHER_API_KEY"], ["TOGETHER_API_URL"]),
-        "base_url": (["api.together.xyz"], ["api.together.aid"]),
-    },
-    "fireworks": {
-        "sdk_client": (["from fireworks.client import Fireworks", "ChatFireworks("],
-                       ["from fireworks_display import x"]),
-        "env_key": (["FIREWORKS_API_KEY"], ["FIREWORKS_API_URL"]),
-        "base_url": (["api.fireworks.ai"], ["api.fireworks.aid"]),
-    },
-    "perplexity": {
-        "sdk_client": (["from perplexity import Perplexity", "ChatPerplexity("],
-                       ["from perplexity import compute_score"]),
-        "env_key": (["PERPLEXITY_API_KEY", "PPLX_API_KEY"], ["PERPLEXITY_API_URL"]),
-        "base_url": (["api.perplexity.ai"], ["api.perplexity.aid"]),
-    },
-    "cerebras": {
-        "sdk_client": (["from cerebras.cloud.sdk import Cerebras", "ChatCerebras("],
-                       ["from cerebras.modelzoo import x"]),
-        "env_key": (["CEREBRAS_API_KEY"], ["CEREBRAS_API_URL"]),
-        "base_url": (["api.cerebras.ai"], ["api.cerebras.aid"]),
-    },
-    "replicate": {
-        "sdk_client": (["import replicate", "from replicate.client import Client",
-                        "python3 -c 'import replicate'", 'import R from "replicate"'],
-                       ["from .replicate import copy", "replicate(", "import replicate_rows"]),
-        "env_key": (["REPLICATE_API_TOKEN"], ["REPLICATE_API_URL"]),
-        "base_url": (["api.replicate.com"], ["api.replicate.company"]),
-    },
-    "huggingface": {
-        "sdk_client": (["from huggingface_hub import hf_hub_download, AsyncInferenceClient",
-                        "huggingface_hub.InferenceClient(", '"@huggingface/inference"'],
-                       ["InferenceClient(", "from local_models import InferenceClient",
-                        "from huggingface_hub import hf_hub_download"]),
-        "env_key": (["HUGGINGFACEHUB_API_TOKEN"], ["HF_TOKEN"]),
-        "base_url": (["router.huggingface.co"],
-                     ["router.huggingface.com", "huggingface.co/datasets"]),
-    },
-    "azure_openai": {
-        "sdk_client": (["from openai import AsyncAzureOpenAI", "AzureChatOpenAI("],
-                       ["from openai import OpenAI"]),
-        "env_key": (["AZURE_OPENAI_API_KEY"], ["AZURE_OPENAI_API_VERSION"]),
-        "base_url": (["example.openai.azure.com"], ["example.openai.azure.community"]),
-    },
-}
-
-#: Rows older than the three-signal rule. Never add to this list.
-_ROWS_BEFORE_THREE_SIGNALS = {
-    "anthropic", "openai", "openrouter", "deepseek", "xai", "google", "groq",
-    "mistral", "zhipu", "deepinfra", "bedrock", "vercel_ai_sdk",
-}
+#: (file, content, finding): at least one case per name a declarative row lists.
+_IMPORT_CASES = [
+    ("a.py", "import voyageai as v\n", "voyage:sdk_client"),
+    ("a.py", "from langchain_voyageai import (\n    VoyageAIEmbeddings,\n)\n", "voyage:sdk_client"),
+    ("a.ts", 'import {\n  VoyageAIClient,\n} from "voyageai";\n', "voyage:sdk_client"),
+    ("a.py", "import os, cohere.client\n", "cohere:sdk_client"),
+    ("a.py", "def f():\n    from langchain_cohere import ChatCohere\n", "cohere:sdk_client"),
+    ("a.js", "const c = require('cohere-ai/client')\n", "cohere:sdk_client"),
+    ("a.mjs", 'export * from "@langchain/cohere"\n', "cohere:sdk_client"),
+    ("a.py", 'm = importlib.import_module("zai")\n', "zai:sdk_client"),
+    ("a.mjs", 'await import(/* lazy */\n  "@cursor/sdk")\n', "cursor:sdk_client"),
+    ("a.py", "import xai_sdk\n", "xai:sdk_client"),
+    ("a.py", "from groq import Groq\n", "groq:sdk_client"),
+    ("a.py", "import mistralai\n", "mistral:sdk_client"),
+    ("a.py", "import zhipuai\n", "zhipu:sdk_client"),
+]
+_LINE_CASES = [
+    ("a.py", "VOYAGE_API_KEY", "voyage:env_key"),
+    ("a.py", "api.voyageai.com", "voyage:base_url"),
+    ("a.py", "COHERE_API_KEY", "cohere:env_key"),
+    ("a.py", "CO_API_KEY", "cohere:env_key"),
+    ("a.py", "api.cohere.com", "cohere:base_url"),
+    ("a.py", "api.cohere.ai", "cohere:base_url"),
+    ("a.py", "MOONSHOT_API_KEY", "moonshot:env_key"),
+    ("a.py", "api.moonshot.ai", "moonshot:base_url"),
+    ("a.py", "api.moonshot.cn", "moonshot:base_url"),
+    ("a.py", "ZAI_API_KEY", "zai:env_key"),
+    ("a.py", "api.z.ai", "zai:base_url"),
+    ("a.py", "CURSOR_API_KEY", "cursor:env_key"),
+    ("a.py", "api.cursor.com", "cursor:base_url"),
+    ("a.py", "api2.cursor.sh", "cursor:base_url"),
+    ("requirements.txt", "voyageai==1.0", "voyage:dist"),
+    ("requirements.txt", "langchain-voyageai", "voyage:dist"),
+    ("requirements.txt", "cohere", "cohere:dist"),
+    ("requirements.txt", "langchain_cohere", "cohere:dist"),
+    ("requirements.txt", "zai-sdk", "zai:dist"),
+]
+_DETECTED = _IMPORT_CASES + [
+    (rel, f"K = '{line}'\n" if rel.endswith(".py") else f"{line}\n", klass)
+    for rel, line, klass in _LINE_CASES
+]
 
 
-def test_every_row_carries_all_three_call_signals():
-    """A row matching part of its evidence misses calls that show only the rest."""
-    assert set(_THREE_SIGNAL_ROWS) == set(plg.ALL_PROVIDER_NAMES) - _ROWS_BEFORE_THREE_SIGNALS
-    signals = {"sdk_client", "env_key", "base_url"}
-    for name, row in _THREE_SIGNAL_ROWS.items():
-        assert set(row) == signals, name
-        for signal, (hits, misses) in row.items():
-            raw = getattr(plg.PROVIDERS_BY_NAME[name], signal)
-            assert raw is not None and hits and misses, (name, signal)
-            regex = dict(plg.compile_patterns((name,)))[f"{name}:{signal}"]
-            for line in hits:
-                assert regex.search(line), (name, signal, line)
-            for line in misses:
-                assert regex.search(line) is None, (name, signal, line)
+def _found(tmp_path: Path, rel: str, content: str) -> set[str]:
+    repo = _git_repo(Path(tempfile.mkdtemp(dir=tmp_path)))
+    _add(repo, rel, content)
+    return _classes(plg.scan(
+        repo, plg.DEFAULT_EXTENSIONS, plg.compile_patterns(plg.ALL_PROVIDER_NAMES),
+        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
+    ))
+
+
+@pytest.mark.parametrize(("rel", "content", "expected"), _DETECTED)
+def test_declared_names_are_detected(tmp_path, rel, content, expected):
+    assert expected in _found(tmp_path, rel, content)
+
+
+def _declared_names():
+    for row in plg.PROVIDERS:
+        for field in ("py_modules", "npm_packages", "env_names", "hosts", "pypi_dists"):
+            for name in getattr(row, field):
+                yield pytest.param(row, field, name, id=f"{row.name}-{field}-{name}")
+
+
+@pytest.mark.parametrize(("row", "field", "name"), list(_declared_names()))
+def test_every_declared_name_is_pinned_by_a_case(tmp_path, monkeypatch, row, field, name):
+    """Drop one name and some case must stop being detected, so a name nobody
+    tests cannot be added and a tested one cannot be lost."""
+    rest = tuple(n for n in getattr(row, field) if n != name)
+    signal = {"py_modules": "sdk_client", "npm_packages": "sdk_client",
+              "env_names": "env_key", "hosts": "base_url"}.get(field)
+    others = {**row.absent}
+    if signal and not rest and not (signal == "sdk_client" and (row.py_modules and row.npm_packages)):
+        others[signal] = "dropped by this test"
+    monkeypatch.setitem(
+        plg.PROVIDERS_BY_NAME, row.name, dataclasses.replace(row, **{field: rest, "absent": others}),
+    )
+    cases = [c for c in _DETECTED if c[2].startswith(f"{row.name}:")]
+    assert any(klass not in _found(tmp_path, rel, content) for rel, content, klass in cases)
+
+
+@pytest.mark.parametrize(("rel", "content"), [
+    ("a.py", "from .cohere import x\nfrom voyageai_fixtures import y\nimport app.cohere\n"),
+    ("a.py", 'HELP = "run: import cohere"\nQ = """\nselect a\nfrom cohere\n"""\n# import cohere\n'),
+    ("a.py", 'K = ["PRECURSOR_API_KEY", "DISCO_API_KEY", "BANZAI_API_KEY", "VOYAGE_API_KEY_AGE"]\n'),
+    ("a.py", 'H = ["api.voyageai.community", "api.cohere.com.example.test", "api.z.air.test"]\n'),
+    ("a.ts", "import cohere from './cohere-ai';\nimport v from '../voyageai';\n"),
+    ("a.ts", "const h = \"add: import x from 'cohere-ai'\";\n// import 'cohere-ai'\n"),
+    ("a.ts", "const q = `\n  select * from 'cohere-ai'\n`;\nconst s = 'cohere-ai';\n"),
+    ("package.json", '{"name": "cohere-ai", "scripts": {"voyageai": "node x.js"}}\n'),
+])
+def test_near_misses_are_not_linkage(tmp_path, rel, content):
+    assert _found(tmp_path, rel, content) == set()
+
+
+@pytest.mark.parametrize(("rel", "content"), [
+    ("web/package.json", '{"devDependencies": {"@cursor/sdk": "1.3.1"}}\n'),
+    ("web/package.json", '{"dependencies": {"c": "npm:@cursor/sdk@1.3.1"}}\n'),
+    ("package-lock.json", '{"packages": {"": {}, "node_modules/a/node_modules/@cursor/sdk": {}}}\n'),
+    ("package-lock.json", '{"dependencies": {"a": {"dependencies": {"@cursor/sdk": {}}}}}\n'),
+])
+def test_an_npm_dependency_is_a_dist_finding_only_with_include_dist(tmp_path, capsys, rel, content):
+    assert _found(tmp_path, rel, content) == {"cursor:dist"}
+    repo = _git_repo(tmp_path)
+    _add(repo, rel, content)
+    assert plg.main(["--repo", str(repo)]) == 0
+    assert "cursor" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("rel", "content", "expected"), [
+    ("a.py", "import os, \\\n  cohere\ndef broken(:\n", "cohere:sdk_client"),
+    ("package.json", '{"dependencies": {"cohere-ai": "1",}}\n', "cohere:dist"),
+    ("package.json", '["cohere-ai"]\n', "cohere:dist"),
+])
+def test_an_unparseable_file_is_flagged_and_named_not_passed(tmp_path, capsys, rel, content, expected):
+    assert expected in _found(tmp_path, rel, content)
+    assert f"{rel}::could not parse this file" in capsys.readouterr().out
+
+
+def test_a_byte_order_mark_does_not_make_a_file_unparseable(tmp_path, capsys):
+    assert _found(tmp_path, "a.py", "\ufeffX = 'cohere'\n") == set()
+    assert capsys.readouterr().out == ""
+
+
+def test_a_row_must_declare_each_call_signal_or_say_why_not():
+    with pytest.raises(ValueError, match="base_url"):
+        plg.Provider(name="x", py_modules=("x",), env_names=("X_API_KEY",))
+    with pytest.raises(ValueError, match="sdk_client"):
+        plg.Provider(name="x", env_names=("X_API_KEY",), hosts=("api.x.test",),
+                     absent={"sdk_client": " "})
 
 
 def test_a_new_row_does_not_redden_a_repo_before_its_start_date(tmp_path, capsys):
@@ -307,10 +333,10 @@ def test_a_new_row_does_not_redden_a_repo_before_its_start_date(tmp_path, capsys
 
 def test_a_row_without_a_start_date_fails_beside_a_pending_one(tmp_path):
     repo = _git_repo(tmp_path)
-    _add(repo, "a.py", 'K = get_secret("VOYAGE_API_KEY")\nJ = "JINA_API_KEY"\n')
+    _add(repo, "a.py", 'K = get_secret("VOYAGE_API_KEY")\nJ = "CO_API_KEY"\n')
     start = plg.PROVIDERS_BY_NAME["voyage"].enforce_from
     report = plg.evaluate(_scan(repo), [], start - _dt.timedelta(days=1))
-    assert _classes(report.unallowlisted) == {"jina:env_key"}
+    assert _classes(report.unallowlisted) == {"cohere:env_key"}
     assert not report.ok
 
 
@@ -567,11 +593,14 @@ def test_provider_names_are_unique():
 
 def test_every_provider_declares_at_least_one_shape():
     for p in plg.PROVIDERS:
-        assert any(getattr(p, k) is not None for k in plg.PATTERN_CLASSES), p.name
+        assert any(p.declares(k) for k in plg.PATTERN_CLASSES), p.name
 
 
 def test_every_declared_pattern_compiles():
-    assert len(ALL_PATTERNS) == len(plg.all_pattern_classes())
+    by_line = {k for k, _ in plg.compile_patterns(plg.ALL_PROVIDER_NAMES)}
+    by_import = {f"{p.name}:sdk_client" for p in plg.PROVIDERS if p.py_modules or p.npm_packages}
+    by_import |= {f"{p.name}:dist" for p in plg.PROVIDERS if p.npm_packages}
+    assert by_line | by_import == plg.all_pattern_classes()
 
 
 def test_the_two_retired_vendors_of_todays_rulings_are_covered():
@@ -1130,7 +1159,7 @@ def test_dist_is_a_known_allowlist_pattern_class():
 
 
 def test_every_provider_with_a_known_pypi_sdk_declares_dist():
-    for name in ("anthropic", "openai", "google", "mistral", "groq", "zhipu", "xai", "voyage", "cohere"):
+    for name in ("anthropic", "openai", "google", "mistral", "groq", "zhipu", "xai"):
         assert plg.PROVIDERS_BY_NAME[name].dist is not None, name
 
 
@@ -1367,8 +1396,7 @@ _HIT_LINES = (
     "MISTRAL_API_KEY", "api.mistral.ai", "mistralai", "GLM_API_KEY", "ZHIPU_API_KEY",
     "open.bigmodel.cn", "zhipuai", "bedrock-runtime", "@ai-sdk/", "api.Kimi.example",
     "DEEPINFRA_API_KEY", "api.deepinfra.com",
-    "voyageai", "cohere", "zai-sdk", "fireworks-ai", "perplexityai", "cerebras_cloud_sdk",
-    *(line for row in _THREE_SIGNAL_ROWS.values() for hits, _ in row.values() for line in hits),
+    *(line for _, line, _ in _LINE_CASES),
 )
 
 
@@ -1477,10 +1505,10 @@ def test_prefiltered_scan_equals_the_plain_per_line_loop(tmp_path):
     _add(repo, "quiet.py", "print('nothing to see')\n" * 50)
     got = plg.scan(repo, plg.DEFAULT_EXTENSIONS, patterns, registry_aware=False,
                    absence_aware=False, router_aware=False,
-                   extra_filename_re=plg.DEPENDENCY_FILENAME_RE)
+                   extra_filename_re=plg.DEPENDENCY_FILENAME_RE, providers=())
     raw = plg.scan(repo, plg.DEFAULT_EXTENSIONS, patterns, strip=False, registry_aware=False,
                    absence_aware=False, router_aware=False,
-                   extra_filename_re=plg.DEPENDENCY_FILENAME_RE)
+                   extra_filename_re=plg.DEPENDENCY_FILENAME_RE, providers=())
     as_tuples = lambda ms: [(m.path, m.line, m.pattern_class, m.text) for m in ms]  # noqa: E731
     assert as_tuples(got) == _reference_scan(repo, patterns)
     assert as_tuples(raw) == _reference_scan(repo, patterns, strip=False)
