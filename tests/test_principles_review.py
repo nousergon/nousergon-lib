@@ -1,5 +1,6 @@
 import importlib.metadata
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -9,12 +10,33 @@ import yaml
 
 from nousergon_lib import principles_review
 
+JSCPD = {"minLines": 12, "minTokens": 100, "mode": "weak"}
+RUN = principles_review._run
 
-def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, monkeypatch):
+
+@pytest.fixture(scope="session")
+def jscpd():
+    """The real tool: which copies it pairs decides every duplicate finding, so no fake stands in for it."""
+    if shutil.which("jscpd") is None:
+        if os.environ.get("CI"):
+            pytest.fail("jscpd is not installed; see the install step in test.yml")
+        pytest.skip("jscpd is not installed")
+    return RUN
+
+
+def block(name, lines=30):
+    return "".join(f"{name}_{n} = compute({name}, {n}) + offset[{n * 7}]\n" for n in range(lines))
+
+
+def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, monkeypatch, jscpd):
     base, head, reference = (tmp_path / name for name in ("base", "head", "reference"))
     for tree in (base, head, reference):
         tree.mkdir()
         (tree / "code.py").write_text("pin = 1\npin = 2\n", encoding="utf-8")
+    (reference / "code.py").write_text(block("old") + "\n\n" + block("new"), encoding="utf-8")
+    for tree, text in ((base, block("old")), (head, block("old") + "x = 1\n" + block("new"))):
+        (tree / "copies.py").write_text(text, encoding="utf-8")
+    (head / "unchanged.py").write_text(block("new"), encoding="utf-8")
     rules = tmp_path / "rules.yaml"
     rules.touch()
     calls = []
@@ -22,33 +44,11 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
     def tool(argv, cwd, codes=(0,)):
         command = argv[0]
         if command == "jscpd":
-            tree = Path(argv[-2])
-            calls.append((command, tree))
-            assert Path(argv[-1]) == reference
-            assert json.loads(Path(argv[argv.index("--config") + 1]).read_text()) == {"minTokens": 20}
-            clones = [
-                {
-                    "firstFile": {"name": str(reference / "code.py"), "start": 1},
-                    "secondFile": {"name": str(tree / "code.py"), "start": 2},
-                    "fragment": "existing",
-                }
-            ]
-            if tree == head:
-                clones += [
-                    dict(clones[0], fragment="new"),
-                    dict(
-                        clones[0],
-                        fragment="irrelevant",
-                        secondFile={
-                            "name": str(tree / "unchanged.py"),
-                            "start": 1,
-                        },
-                    ),
-                ]
-            (cwd / "jscpd-report.json").write_text(json.dumps({"duplicates": clones}), encoding="utf-8")
-            return ""
+            calls.append((command, base if len(calls) == 0 else head))
+            return jscpd(argv, cwd, codes)
         if command == "vulture":
-            path = Path(argv[-1])
+            path = Path(argv[-2])
+            assert path.name == "code.py"
             calls.append((command, path.parent))
             assert argv[1:3] == ["--min-confidence", "80"]
             assert codes == (0, 3)
@@ -73,54 +73,40 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
     assert principles_review.compare(
         base,
         head,
-        changed=["code.py"],
+        changed=["code.py", "copies.py"],
         rules=rules,
         references=[reference],
-        jscpd={"minTokens": 20},
+        jscpd=JSCPD,
         vulture_confidence=80,
     ) == [
         principles_review.Finding("delete_unused", "code.py", 2, "unused import 'new'"),
-        principles_review.Finding("no_duplication", "code.py", 2, "Duplicates reference/code.py"),
         principles_review.Finding("one_home", "code.py", 2, "Use the pin file"),
+        principles_review.Finding("no_duplication", "copies.py", 32, "Duplicates reference/code.py; also in unchanged.py"),
     ]
     assert calls == [(name, tree) for name in ("jscpd", "semgrep", "vulture") for tree in (base, head)]
 
 
 @pytest.fixture
-def package_scan(tmp_path, monkeypatch):
-    """Scan a one-package repository against an installed release of the package `acme_core`."""
-    released = "shared = 1\nold = 2\n"
+def package_scan(tmp_path, monkeypatch, jscpd):
+    """Scan two trees against an installed release of `acme_core`, whose modules are env.py and util.py."""
 
     def tool(argv, cwd, codes=(0,)):
-        if argv[0] == "semgrep":
-            return '{"results": [], "errors": []}'
-        if argv[0] == "vulture":
-            return ""
-        roots = map(Path, argv[argv.index("--output") + 2 :])
-        files = sorted(file for root in roots for file in root.rglob("*.py"))
-        clones = [
-            {
-                "firstFile": {"name": str(first), "start": 1},
-                "secondFile": {"name": str(second), "start": 1},
-                "fragment": "\n".join(common),
-            }
-            for index, first in enumerate(files)
-            for second in files[index + 1 :]
-            if (common := sorted({*first.read_text().split("\n")} & {*second.read_text().split("\n")} - {""}))
-        ]
-        (cwd / "jscpd-report.json").write_text(json.dumps({"duplicates": clones}), encoding="utf-8")
-        return ""
+        if argv[0] == "jscpd":
+            return jscpd(argv, cwd, codes)
+        return '{"results": [], "errors": []}' if argv[0] == "semgrep" else ""
 
     monkeypatch.setattr(principles_review, "_run", tool)
     monkeypatch.setattr(importlib.metadata, "packages_distributions", lambda: {"acme_core": ["Acme.Core"]})
     installed = tmp_path / "site-packages" / "acme_core"
     installed.mkdir(parents=True)
-    (installed / "env.py").write_text(released, encoding="utf-8")
+    (installed / "env.py").write_text(ENV, encoding="utf-8")
+    (installed / "util.py").write_text(UTIL, encoding="utf-8")
     rules = tmp_path / "rules.yaml"
     rules.touch()
 
-    def scan(base_files, head_files):
+    def scan(base_files, head_files, reasons=False):
         for side, files in (("base", base_files), ("head", head_files)):
+            (tmp_path / side).mkdir()
             for path, text in files.items():
                 file = tmp_path / side / path
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -128,13 +114,15 @@ def package_scan(tmp_path, monkeypatch):
         findings = principles_review.compare(
             tmp_path / "base",
             tmp_path / "head",
-            changed={path for path in {*base_files, *head_files} if path.endswith(".py")},
+            changed=[path for path in {**base_files, **head_files} if base_files.get(path) != head_files.get(path)],
             rules=rules,
             references=[installed],
-            jscpd={},
+            jscpd=JSCPD,
             vulture_confidence=80,
         )
-        return [(row.file, row.reason) for row in findings]
+        if reasons:
+            return [(row.file, row.line, row.reason) for row in findings]
+        return [(row.file, row.reason.removeprefix("Duplicates acme_core/").split(";")[0]) for row in findings]
 
     return scan
 
@@ -143,59 +131,98 @@ def _named(project):
     return {"pyproject.toml": f'[project]\nname = "{project}"\n'}
 
 
-ENV = "src/acme_core/env.py"
-SOURCE = {**_named("acme-core"), ENV: "shared = 1\nold = 2\n"}
-COPY = [(ENV, "Duplicates acme_core/new.py"), ("src/acme_core/new.py", "Duplicates acme_core/env.py")]
+A, B = block("alpha"), block("beta")
+ENV, UTIL = A + "\n\n" + B, block("util", 60)
+HOME = "src/acme_core/env.py"
+SOURCE = {**_named("acme-core"), HOME: ENV, "src/acme_core/util.py": UTIL}
+WITHOUT_ENV = {path: text for path, text in SOURCE.items() if path != HOME}
+OLD_COPY = {**SOURCE, "scripts/old.py": ENV}
+SPLIT = A + "\n\ninserted = other_call(1, 2, 3)\n\n" + B
 
 
 @pytest.mark.parametrize(
-    ("change", "expected"),
+    ("base", "head", "expected"),
     [
-        pytest.param({ENV: "shared = 1\nnew = 2\n"}, [], id="edit"),
-        pytest.param({ENV: "new = 2\n", "src/acme_core/new.py": "shared = 1\n"}, [], id="move"),
-        pytest.param({"src/acme_core/new.py": "shared = 1\n"}, COPY, id="copy"),
+        pytest.param(SOURCE, {**SOURCE, HOME: SPLIT}, [], id="edit"),
+        pytest.param(SOURCE, {**WITHOUT_ENV, "src/acme_core/aa.py": ENV}, [], id="move-inside-package"),
+        pytest.param(SOURCE, {**WITHOUT_ENV, "scripts/env.py": ENV}, [], id="move-out-of-package"),
+        pytest.param(SOURCE, {**SOURCE, HOME: A, "src/acme_core/zz.py": B}, [], id="move-part"),
+        pytest.param(
+            SOURCE,
+            {**WITHOUT_ENV, "scripts/a.py": ENV, "tests/b.py": ENV},
+            [("scripts/a.py", "env.py"), ("tests/b.py", "env.py")],
+            id="move-to-two-places",
+        ),
+        pytest.param(SOURCE, {**SOURCE, "src/acme_core/zz.py": B}, [("src/acme_core/zz.py", "env.py")], id="copy"),
+        pytest.param(SOURCE, {**SOURCE, "aa.py": ENV}, [("aa.py", "env.py")], id="copy-sorted-before-the-original"),
+        pytest.param(SOURCE, {**SOURCE, HOME: ENV + "\n\n" + B}, [(HOME, "env.py")] * 2, id="second-paste-in-one-file"),
+        pytest.param(
+            OLD_COPY,
+            {**OLD_COPY, "src/acme_core/zz.py": ENV},
+            [("src/acme_core/zz.py", "env.py")],
+            id="copy-beside-an-older-copy",
+        ),
+        pytest.param(
+            {**WITHOUT_ENV, "scripts/env.py": ENV},
+            {**WITHOUT_ENV, "scripts/env.py": ENV, HOME: ENV},
+            [(HOME, "env.py")],
+            id="original-restored-beside-its-moved-copy",
+        ),
+        pytest.param(OLD_COPY, {**OLD_COPY, "scripts/old.py": SPLIT}, [], id="insertion-in-an-old-copy"),
+        pytest.param(OLD_COPY, {**OLD_COPY, HOME: SPLIT}, [], id="insertion-in-the-original-of-an-old-copy"),
     ],
 )
-def test_source_repository_is_flagged_only_for_a_second_copy_in_its_own_tree(package_scan, change, expected):
-    assert package_scan(SOURCE, {**SOURCE, **change}) == expected
+def test_source_repository_is_flagged_only_for_a_new_second_place(package_scan, base, head, expected):
+    assert package_scan(base, head) == expected
 
 
-def test_source_repository_may_restore_released_code_its_tree_no_longer_holds(package_scan):
-    base = {**SOURCE, ENV: "new = 2\n"}
-    assert package_scan(base, {**base, "src/acme_core/new.py": "old = 2\n"}) == []
-
-
-@pytest.mark.parametrize("head_project", ["consumer", "acme-core"])
-def test_consumer_copy_of_an_installed_package_is_flagged_even_if_it_takes_the_package_name(package_scan, head_project):
-    # Same path and package directory as the source repository: only the trusted base's project name differs.
-    head = {**_named(head_project), ENV: SOURCE[ENV]}
-    assert package_scan(_named("consumer"), head) == [(ENV, "Duplicates acme_core/env.py")]
-
-
-@pytest.mark.parametrize("metadata", [{}, {"pyproject.toml": "[tool.ruff]\nline-length = 120\n"}])
-def test_consumer_without_a_project_table_is_still_compared_with_the_installed_package(package_scan, metadata, capsys):
-    head = {**metadata, "lib/copy.py": "shared = 1\n"}
-    assert package_scan({**metadata, "app.py": ""}, head) == [("lib/copy.py", "Duplicates acme_core/env.py")]
-    rows = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
-    assert [(row["tree"], row["compared_with"]) for row in rows] == [
-        ("base", "installed_release"),
-        ("head", "installed_release"),
+def test_duplicate_inside_the_source_repository_names_the_other_place(package_scan):
+    assert package_scan(SOURCE, {**SOURCE, "scripts/new.py": "x = 1\n\n" + B}, reasons=True) == [
+        ("scripts/new.py", 3, f"Duplicates acme_core/env.py; also in {HOME}")
     ]
 
 
+def test_source_repository_edit_beside_a_block_its_release_already_repeats_is_not_flagged(package_scan, tmp_path):
+    repeated = A + "\n\nmiddle = 1\n\n" + A
+    (tmp_path / "site-packages/acme_core/env.py").write_text(repeated, encoding="utf-8")
+    edited = repeated.replace("middle = 1", "middle = other_call(1, 2, 3)")
+    assert package_scan({**SOURCE, HOME: repeated}, {**SOURCE, HOME: edited}) == []
+
+
+CONSUMER = {**_named("consumer"), "app.py": "x = 1\n"}
+
+
 @pytest.mark.parametrize(
-    ("base", "reason"),
+    "base",
     [
-        pytest.param({ENV: ""}, "No project name", id="package-source-without-pyproject"),
-        pytest.param({ENV: "", "pyproject.toml": "[tool.ruff]\n"}, "No project name", id="package-source-unnamed"),
-        pytest.param({"pyproject.toml": "[project]\nversion = '1'\n"}, "without a name", id="project-without-name"),
-        pytest.param({"pyproject.toml": "[project\n"}, "Expected", id="unreadable-pyproject"),
-        pytest.param(_named("acme-core"), "no Python source", id="source-repository-without-its-package"),
+        pytest.param(CONSUMER, id="named"),
+        pytest.param({"app.py": "x = 1\n"}, id="no-pyproject"),
+        pytest.param({"pyproject.toml": "[tool.ruff]\nline-length = 120\n"}, id="no-project-table"),
     ],
 )
-def test_unknown_source_repository_is_an_error_not_a_clean_scan(package_scan, base, reason):
+@pytest.mark.parametrize("path", [HOME, "acme_core/env.py", "lib/copy.py"])
+def test_consumer_copy_of_an_installed_package_is_flagged_wherever_it_is_put(package_scan, base, path):
+    assert package_scan(base, {**base, path: B}) == [(path, "env.py")]
+
+
+def test_consumer_insertion_in_an_old_copy_is_not_flagged_but_a_second_copy_is(package_scan):
+    base = {**CONSUMER, "old.py": ENV}
+    assert package_scan(base, {**base, "old.py": SPLIT, "new.py": A}) == [("new.py", "env.py")]
+
+
+@pytest.mark.parametrize(
+    ("base", "head", "reason"),
+    [
+        pytest.param(_named("consumer"), _named("acme_core"), "project name changes", id="takes-the-package-name"),
+        pytest.param({"app.py": ""}, _named("acme-core"), "project name changes", id="adds-the-package-name"),
+        pytest.param(_named("acme-core"), _named("consumer"), "project name changes", id="drops-the-package-name"),
+        pytest.param({"pyproject.toml": "[project]\nversion = '1'\n"}, {}, "without a name", id="project-without-name"),
+        pytest.param({"pyproject.toml": "[project\n"}, {}, "Expected", id="unreadable-pyproject"),
+    ],
+)
+def test_unknown_or_changed_package_ownership_is_an_error_not_a_clean_scan(package_scan, base, head, reason):
     with pytest.raises((RuntimeError, ValueError), match=reason):
-        package_scan({"app.py": "", **base}, {"app.py": "", **base})
+        package_scan(base, head)
 
 
 @pytest.mark.parametrize("owners", [{}, {"krepis": ["one", "two"]}])
@@ -205,18 +232,20 @@ def test_reference_package_without_one_known_distribution_is_an_error_not_a_clea
         principles_review._reference_paths(["krepis"])
 
 
-def test_reference_path_without_a_distribution_is_compared_and_logged(package_scan, monkeypatch, capsys):
+def test_reference_path_without_a_distribution_is_compared_as_a_consumer_and_logged(package_scan, monkeypatch, capsys):
     monkeypatch.setattr(importlib.metadata, "packages_distributions", dict)
-    assert package_scan(SOURCE, {**SOURCE, "copy.py": "shared = 1\n"}) == [("copy.py", "Duplicates acme_core/env.py")]
-    assert '"compared_with": "path_without_distribution"' in capsys.readouterr().err
+    assert package_scan(WITHOUT_ENV, {**WITHOUT_ENV, "copy.py": ENV}) == [("copy.py", "env.py")]
+    row = json.loads(capsys.readouterr().err)
+    assert (row["distribution"], row["places_allowed"]) == ([], 0)
 
 
 def test_failed_tool_cannot_reuse_the_previous_report(tmp_path, monkeypatch):
     report = tmp_path / "jscpd-report.json"
     report.write_text('{"duplicates": []}', encoding="utf-8")
+    (tmp_path / "head").mkdir()
     monkeypatch.setattr(principles_review, "_run", lambda *_: "")
     with pytest.raises(FileNotFoundError):
-        list(principles_review._jscpd(tmp_path / "head", [], {}, tmp_path))
+        principles_review._jscpd(tmp_path / "head", [], {}, tmp_path)
 
 
 def test_omitted_flags_load_shipped_rules_and_installed_reference_packages(tmp_path, monkeypatch, capsys):
@@ -241,7 +270,7 @@ def test_omitted_flags_load_shipped_rules_and_installed_reference_packages(tmp_p
 
 
 @pytest.fixture
-def git_scan(tmp_path, monkeypatch):
+def git_scan(tmp_path, monkeypatch, jscpd):
     repo = tmp_path / "repo"
     repo.mkdir()
     git = shutil.which("git")
@@ -281,26 +310,16 @@ def git_scan(tmp_path, monkeypatch):
     reference = tmp_path / "reference"
     reference.mkdir()
     original = reference / "original.py"
-    original.write_text("duplicated = True\n", encoding="utf-8")
+    original.write_text(block("duplicated"), encoding="utf-8")
 
     def tool(argv, cwd, codes=(0,)):
         if argv[0] == "jscpd":
-            tree = Path(argv[-2])
-            candidate = tree / "source.py"
+            tree = Path(argv[-1])
+            assert (tree / "source.py").is_file()
             assert not (tree / "link.py").is_symlink()
             assert not (tree / "link.py").exists()
             assert not (tree / "upstream.py").exists()
-            duplicates = []
-            if candidate.read_bytes() == original.read_bytes():
-                duplicates.append(
-                    {
-                        "firstFile": {"name": str(original), "start": 1},
-                        "secondFile": {"name": str(candidate), "start": 1},
-                        "fragment": candidate.read_text(encoding="utf-8"),
-                    }
-                )
-            (cwd / "jscpd-report.json").write_text(json.dumps({"duplicates": duplicates}), encoding="utf-8")
-            return ""
+            return jscpd(argv, cwd, codes)
         if argv[0] == "semgrep":
             return '{"results": [], "errors": []}'
         assert argv[0] == "vulture"
@@ -326,12 +345,12 @@ def git_scan(tmp_path, monkeypatch):
 
 
 def test_git_mode_fails_on_new_duplicate_in_commit_even_with_clean_working_copy(git_scan, capsys):
-    assert git_scan("duplicated = True\n", "working_copy = True\n") == 1
+    assert git_scan(block("duplicated"), "working_copy = True\n") == 1
     assert json.loads(capsys.readouterr().out) == [
         {"condition": "no_duplication", "file": "source.py", "line": 1, "reason": "Duplicates reference/original.py"}
     ]
 
 
 def test_git_mode_passes_clean_diff_even_with_duplicate_in_working_copy(git_scan, capsys):
-    assert git_scan("changed = True\n", "duplicated = True\n") == 0
+    assert git_scan("changed = True\n", block("duplicated")) == 0
     assert json.loads(capsys.readouterr().out) == []

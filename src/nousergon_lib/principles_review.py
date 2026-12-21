@@ -88,33 +88,91 @@ def _vulture(
         yield Observation(Finding("delete_unused", path, int(line), reason), (path, reason))
 
 
-def _jscpd(
-    tree: Path, references: Sequence[Path], config: Mapping[str, object], scratch: Path
-) -> Iterator[Observation]:
+Line = tuple[str, int]
+
+
+@dataclass(frozen=True)
+class Place:
+    """One spot in the scanned tree that holds a released block."""
+
+    file: str
+    start: int
+    source: str
+    released: tuple[Line, ...]
+
+
+def _jscpd(tree: Path, references: Sequence[Path], config: Mapping[str, object], scratch: Path) -> list[Place]:
+    """Find every place in the tree that holds a released block.
+
+    jscpd sorts all inputs by path and pairs a block only with its first holder. The copies made here
+    sort the releases first, so each place pairs with a release and never with another file of the tree.
+    """
     config_path = scratch / "jscpd.json"
     config_path.write_text(json.dumps(dict(config)), encoding="utf-8")
     options = "--format python --reporters json --silent --absolute --no-gitignore".split()
-    paths = [str(tree), *(str(root) for root in references if not root.is_relative_to(tree))]
-    output = scratch / "jscpd-report.json"
-    output.unlink(missing_ok=True)
-    _run(["jscpd", *options, "--config", str(config_path), "--output", str(scratch), *paths], scratch)
-    report = json.loads(output.read_text(encoding="utf-8"))
-    for duplicate in report["duplicates"]:
-        first, second = duplicate["firstFile"], duplicate["secondFile"]
-        for candidate, reference in ((first, second), (second, first)):
-            file = (scratch / candidate["name"]).resolve()
-            source = (scratch / reference["name"]).resolve()
-            if not file.is_relative_to(tree):
-                continue
-            for root in references:
-                if source.is_relative_to(root):
-                    path = file.relative_to(tree).as_posix()
-                    other = f"{root.name}/{source.relative_to(root).as_posix()}"
-                    yield Observation(
-                        Finding("no_duplication", path, candidate["start"], f"Duplicates {other}"),
-                        (path, other, duplicate["fragment"]),
-                    )
-                    break
+    report_path = scratch / "jscpd-report.json"
+    report_path.unlink(missing_ok=True)
+    with TemporaryDirectory(prefix="jscpd-", dir=scratch) as temporary:
+        root = Path(temporary).resolve()
+        for index, reference in enumerate(references):
+            shutil.copytree(reference, root / "0" / f"{index:03}" / reference.name)
+        shutil.copytree(tree, root / "1")
+        inputs = [str(root / "0"), str(root / "1")]
+        _run(["jscpd", *options, "--config", str(config_path), "--output", str(scratch), *inputs], scratch)
+        pairs: list[tuple[list[str], list[str], range, range]] = []
+        for clone in json.loads(report_path.read_text(encoding="utf-8"))["duplicates"]:
+            sides = (clone["firstFile"], clone["secondFile"])
+            first, second = (Path(side["name"]).relative_to(root).as_posix().split("/") for side in sides)
+            lines, copies = (range(side["start"], side["end"] + 1) for side in sides)
+            pairs.append((first, second, lines, copies))
+    if any(first[0] == "1" and second[0] == "0" for first, second, _, _ in pairs):
+        raise RuntimeError("jscpd did not read the released packages first")
+    # A block the releases hold several times is one block: join its lines to those of its first holder.
+    origin: dict[Line, Line] = {}
+
+    def released(line: Line) -> Line:
+        while line in origin:
+            line = origin[line]
+        return line
+
+    for first, second, lines, copies in pairs:
+        if second[0] == "0":
+            for line, copy in zip(lines, copies):
+                kept, joined = released(("/".join(first[1:]), line)), released(("/".join(second[1:]), copy))
+                if kept != joined:
+                    origin[joined] = kept
+    return [
+        Place("/".join(second[1:]), copies.start, "/".join(first[2:]), tuple(released((name, n)) for n in lines))
+        for first, second, lines, copies in pairs
+        if first[0] == "0" and second[0] == "1"
+        for name in ("/".join(first[1:]),)
+    ]
+
+
+def _duplicated(places: Sequence[Place], allowed: Mapping[str, int]) -> list[tuple[Place, list[Line]]]:
+    """The released lines of each place that the tree holds more often than their package allows."""
+    held = Counter(line for place in places for line in place.released)
+    return [
+        (place, [line for line in place.released if held[line] > allowed[line[0].split("/", 1)[0]]])
+        for place in places
+    ]
+
+
+def _new_duplicates(
+    base: Sequence[Place], head: Sequence[Place], allowed: Mapping[str, int], minimum: int
+) -> Iterator[Finding]:
+    """Places that duplicate at least `minimum` released lines more than the same file did in base.
+
+    Released lines stay fixed between the scans, so inserting code near an old duplicate changes nothing.
+    """
+    before, after = (_duplicated(places, allowed) for places in (base, head))
+    known, current = (Counter((place.file, line) for place, lines in side for line in lines) for side in (before, after))
+    for place, lines in after:
+        added = [line for line in lines if current[place.file, line] > known[place.file, line]]
+        if len(added) >= minimum:
+            others = sorted({row.file for row in head if row is not place and not set(added).isdisjoint(row.released)})
+            reason = f"Duplicates {place.source}" + (f"; also in {', '.join(others)}" if others else "")
+            yield Finding("no_duplication", place.file, place.start + place.released.index(added[0]), reason)
 
 
 def _distribution(name: str) -> str:
@@ -142,30 +200,22 @@ def _project(tree: Path) -> Optional[str]:
     return _distribution(table["name"])
 
 
-def _use_own_source(tree: Path, references: Sequence[Path], project: Optional[str]) -> list[Path]:
-    """Replace the installed copy of the package this tree builds with the tree's own source of it.
+def _places_allowed(base: Path, head: Path, references: Sequence[Path]) -> dict[str, int]:
+    """How many places in the tree may hold a block of each reference (by its index).
 
-    A release is an older version of the same files, so comparing with it flags every edit and move.
-    In its own repository, code is duplicated only if the tree holds a second copy.
+    None in a repository that uses the package. One in the repository that builds it: the original,
+    wherever it moved. The base names the project, and a change may not enter or leave that role.
     """
-    resolved: list[Path] = []
-    for reference in references:
-        package, distributions = reference.name, _distributions(reference.name)
-        layouts = (tree / "src" / package, tree / package)
-        own = next((path for path in layouts if any(path.rglob("*.py"))), None)
-        if project in distributions:
-            if own is None:
-                raise RuntimeError(f"Project {project} has no Python source for its package {package}")
-            reference, compared_with = own, "own_source"
-        elif project is None and own is not None:
-            raise RuntimeError(f"No project name says whether this repository is the source of {package}")
-        else:
-            # Only a path the caller chose can lack a distribution: _reference_paths refuses one by name.
-            compared_with = "installed_release" if distributions else "path_without_distribution"
-        row = {"event": "principles_reference", "tree": tree.name, "package": package, "project": project}
-        print(json.dumps({**row, "compared_with": compared_with}), file=sys.stderr)
-        resolved.append(reference)
-    return resolved
+    owners = [_distributions(reference.name) for reference in references]
+    project, renamed = _project(base), _project(head)
+    if project != renamed and any({project, renamed} & names for names in owners):
+        raise RuntimeError(f"The project name changes from {project} to {renamed}, a reference package's name")
+    allowed: dict[str, int] = {}
+    for index, (reference, names) in enumerate(zip(references, owners)):
+        allowed[f"{index:03}"] = int(project in names)
+        row = {"event": "principles_reference", "package": reference.name, "distribution": sorted(names)}
+        print(json.dumps({**row, "project": project, "places_allowed": int(project in names)}), file=sys.stderr)
+    return allowed
 
 
 def _new(base: Iterable[Observation], head: Iterable[Observation]) -> Iterator[Finding]:
@@ -201,11 +251,10 @@ def compare(
         raise ValueError("Changed paths must be relative to the source trees")
     with TemporaryDirectory(prefix="principles-") as temporary:
         scratch = Path(temporary).resolve()
-        project = _project(base)  # The base is trusted: a change cannot rename itself out of the comparison.
-        duplicates = _new(
-            *(_jscpd(tree, _use_own_source(tree, references, project), jscpd, scratch) for tree in (base, head))
-        )
-        findings = [row for row in duplicates if row.file in changed_set]
+        allowed = _places_allowed(base, head, references)
+        before, after = (_jscpd(tree, references, jscpd, scratch) for tree in (base, head))
+        minimum = int(str(jscpd.get("minLines", 5)))  # 5 is jscpd's own default.
+        findings = [row for row in _new_duplicates(before, after, allowed, minimum) if row.file in changed_set]
         findings.extend(_new(_semgrep(base, rules), _semgrep(head, rules)))
         findings.extend(
             _new(

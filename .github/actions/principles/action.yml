@@ -33,6 +33,7 @@ runs:
         uv --no-config venv --python 3.12 --managed-python "$tools/venv"
         # The scanner is this action's own commit, so the caller's SHA pin is the only version.
         uv --no-config pip install --python "$tools/venv/bin/python" --only-binary :all: --no-binary nousergon-lib \
+          --build-constraints "$PRINCIPLES_ACTION_DIR/requirements.txt" \
           --requirements "$PRINCIPLES_ACTION_DIR/requirements.txt" "$(realpath "$PRINCIPLES_ACTION_DIR/../../..")"
         npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund 'jscpd@5.4.4'
         export PATH="$tools/venv/bin:$tools/node_modules/.bin:$PATH"

@@ -73,6 +73,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-xs,quant-stats,contracts,github-app]" pytest-cov
 
+      # tests/test_principles_review.py runs the real clone detector, at the version the action pins.
+      - name: Install jscpd
+        run: npm install --global --ignore-scripts "$(grep -o 'jscpd@[0-9.]*' .github/actions/principles/action.yml)"
+
       - name: Run pytest
         run: python -m pytest -q --cov --cov-report=term-missing
 
