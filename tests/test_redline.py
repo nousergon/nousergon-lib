@@ -1,0 +1,448 @@
+"""nousergon_lib.redline: red lines read from what a change does, with the fleet's paths as input.
+
+The cases are the classifier's regression cases from the fleet's private CI, with each private path
+replaced by the synthetic policy in tests/fixtures/redline/policy.yaml.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from difflib import unified_diff
+from importlib.metadata import version
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from nousergon_lib import redline as rl
+from nousergon_lib.principles_review import git_command
+from nousergon_lib.redline import cli
+from nousergon_lib.yaml_strict import DuplicateKeyError
+
+POLICY_FILE = Path(__file__).parent / "fixtures" / "redline" / "policy.yaml"
+POLICY = rl.load_policy(POLICY_FILE)
+REPO = "ops"
+
+
+def new_text(path: str, patch: str) -> str | None:
+    """A workflow's whole text after the patch, rebuilt from its context and added lines."""
+    if not path.startswith(".github/workflows/"):
+        return None
+    return "\n".join(raw[1:] for raw in patch.splitlines()
+                     if raw.startswith((" ", "+")) and not raw.startswith("+++")) + "\n"
+
+
+def change(path: str, removed: str = "", added: str = "", status: str = "modified", **kw: Any) -> rl.Change:
+    header = ["name: x"] if added.startswith((" ", "\t")) else []
+    patch = "@@ -1,3 +1,3 @@\n" + "".join(f" {ln}\n" for ln in header) + \
+        "".join(f"-{ln}\n" for ln in removed.splitlines()) + "".join(f"+{ln}\n" for ln in added.splitlines())
+    kw.setdefault("read", (lambda side: new_text(path, patch) if side == "new" else None))
+    return rl.Change(path, status, patch, **kw)
+
+
+def lines(*changes: rl.Change, repo: str = REPO, **kw: Any) -> list[int]:
+    return rl.lines_of(rl.classify(repo, list(changes), POLICY, **kw))
+
+
+def hunk(*rows: tuple[str, str]) -> rl.Change:
+    path = ".github/workflows/x.yml"
+    patch = "@@ -1,9 +1,9 @@\n" + "".join(f"{mark}{text}\n" for mark, text in rows)
+    return rl.Change(path, "modified", patch, read=lambda side: new_text(path, patch) if side == "new" else None)
+
+
+def whole(file_text: str, *, from_line: str) -> rl.Change:
+    rows = file_text.splitlines()
+    at = next(i for i, ln in enumerate(rows) if ln.startswith(from_line))
+    patch = "@@ -1,1 +1,1 @@\n" + "".join(f" {ln}\n" for ln in rows[:at]) + "".join(f"+{ln}\n" for ln in rows[at:])
+    return rl.Change(".github/workflows/x.yml", "modified", patch,
+                     read=lambda side: file_text if side == "new" else None)
+
+
+# ── red line 1: access widening ───────────────────────────────────────────────
+
+IAM = {"Version": "2012-10-17", "Statement": [
+    {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::b/*"},
+    {"Effect": "Deny", "Action": "s3:DeleteObject", "Resource": "*"}]}
+
+
+def iam(old: dict[str, Any] | None, new: dict[str, Any] | None, path: str = "infrastructure/iam/r/p.json") -> rl.Change:
+    texts = {"old": json.dumps(old) if old else None, "new": json.dumps(new) if new else None}
+    status = "added" if old is None else "removed" if new is None else "modified"
+    return rl.Change(path, status, "@@ -1 +1 @@\n+x\n", read=lambda side: texts[side])
+
+
+def _edited(**statement0: object) -> dict[str, Any]:
+    doc = json.loads(json.dumps(IAM))
+    doc["Statement"][0].update(statement0)
+    return doc
+
+
+@pytest.mark.parametrize(("new", "expected"), [
+    (_edited(Action=["s3:GetObject", "s3:PutObject"]), [1]),
+    (_edited(Resource="arn:aws:s3:::b/reports/*"), []),
+    ({"Statement": IAM["Statement"][:1]}, [1]),  # dropping a Deny widens
+    ({"Statement": [{"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}]}, [1]),
+    ({"Statement": [{"Effect": "Allow", "Action": "s3:*", "Resource": "*", "Principal": {"AWS": "x"}}]}, [1]),
+])
+def test_iam_statement_that_allows_more_is_red_line_1_and_narrowing_is_not(new: dict[str, Any], expected: list[int]) -> None:
+    assert lines(iam(IAM, new)) == expected
+
+
+@pytest.mark.parametrize("bad", ["not json", json.dumps({"Statement": [{"Effect": "Maybe"}]}),
+                                 json.dumps({"Statement": "x"}), json.dumps({"Statement": [1]}),
+                                 json.dumps({"Statement": [{"Effect": "Allow", "Principal": 3}]})])
+def test_unreadable_iam_document_fails_closed(bad: str) -> None:
+    c = rl.Change("iam/p.json", "modified", "@@ -1 +1 @@\n+x\n",
+                  read=lambda side: json.dumps(IAM) if side == "old" else bad)
+    (f,) = rl.classify(REPO, [c], POLICY)
+    assert f.line == 1 and f.rule in {"iam-unreadable", "iam-unclassifiable"}
+    unread = rl.Change("iam/p.json", "modified", "@@ -1 +1 @@\n+x\n", read=lambda side: None)
+    assert [x.rule for x in rl.classify(REPO, [unread], POLICY)] == ["iam-unreadable"]
+
+
+def test_iam_manifest_is_not_a_policy_and_a_managed_attach_widens() -> None:
+    assert lines(iam({"roles": ["a"]}, {"roles": ["a", "b"]}, "infrastructure/iam/manifest.json")) == []
+    texts = {"old": '["arn:aws:iam::aws:policy/ReadOnlyAccess"]',
+             "new": '["arn:aws:iam::aws:policy/ReadOnlyAccess", "arn:aws:iam::aws:policy/AdministratorAccess"]'}
+    c = rl.Change("infrastructure/iam/r/managed-policies.json", "modified", "", read=lambda side: texts[side])
+    assert lines(c) == [1]
+
+
+def test_iam_widening_lists_new_allows_and_dropped_denies() -> None:
+    assert rl.iam_widening(None, json.dumps(IAM)) == ["allows s3:getobject on arn:aws:s3:::b/*"]
+    assert rl.iam_widening(json.dumps(IAM), None) == ["drops Deny s3:deleteobject on *"]
+    with pytest.raises(rl.Unclassifiable):
+        rl.iam_widening(None, "[]")
+
+
+@pytest.mark.parametrize(("path", "added", "expected"), [
+    (".github/workflows/x.yml", "    contents: write", [1]),
+    (".github/workflows/x.yml", "      TOKEN: ${{ secrets.DEPLOY_KEY }}", [1]),
+    (".github/workflows/x.yml", "      TOKEN: ${{ secrets.GITHUB_TOKEN }}", []),
+    ("infrastructure/stack.yaml", "              - s3:PutObject", [1]),
+    ("scripts/grant.sh", "aws iam put-role-policy --role-name r", [1]),
+])
+def test_new_token_scope_secret_or_grant_is_red_line_1(path: str, added: str, expected: list[int]) -> None:
+    assert lines(change(path, "", added)) == expected
+
+
+# ── red line 2: trading risk and sizing ───────────────────────────────────────
+
+
+def test_trading_value_anywhere_and_any_change_in_a_repos_trading_paths_is_red_line_2() -> None:
+    assert lines(change("scripts/x.py", "MAX_POSITION_PCT = 0.05", "MAX_POSITION_PCT = 0.04")) == [2]
+    assert lines(change("executor/risk.yaml", "  stop: 3", "  stop: 4"), repo="trading-repo") == [2]
+    assert lines(change("executor/risk.yaml", "  stop: 3", "  stop: 4")) == [], "trading paths are per repo"
+
+
+# ── red line 3: removing or loosening a check, alarm, limit, hold or approval step ──
+
+
+@pytest.mark.parametrize(("path", "removed", "added"), [
+    (".github/workflows/x.yml", "      - run: pytest -q", ""),
+    (".github/workflows/x.yml", "", "        continue-on-error: true"),
+    (".github/workflows/x.yml", "", "    if: github.event_name == 'push'"),
+    ("tests/test_x.py", "", "@pytest.mark.skip(reason='flaky')"),
+    ("scripts/check_x.py", "        raise SystemExit(1)", ""),
+    ("config/x.json", '  "max_open": 3,', '  "max_open": 9,'),
+    ("config/x.json", '  "min_reviews": 2,', '  "min_reviews": 1,'),
+    ("config/x.yaml", "error_threshold: 5", ""),
+    ("scripts/alarm_x.json", '"enabled": true,', '"enabled": false,'),
+    ("config/x.yaml", "mode: enforce", "mode: warn"),
+    ("config/x.yaml", "skip_checks: false", "skip_checks: true"),
+    (".provider-linkage-allowlist.yaml", "", "- path: scripts/x.py"),
+    ("config/x.yaml", "a: 1", "a: 1\nexempt_repos: [x]"),
+    ("scripts/x.py", "", "WAIVER_REPOS = frozenset({'x'})"),
+    ("config/budgets.yaml", "monthly_budget_usd: 20", ""),
+    ("scripts/run.sh", "", "pytest -q || true"),
+])
+def test_a_loosening_is_red_line_3(path: str, removed: str, added: str) -> None:
+    assert lines(change(path, removed, added)) == [3]
+
+
+@pytest.mark.parametrize(("path", "removed", "added"), [
+    (".github/workflows/x.yml", "", "      - run: pytest tests/new_check.py"),  # adds a check
+    (".github/workflows/x.yml", "      - uses: actions/checkout@3d3c42e5aac5", "      - uses: actions/checkout@9a8b7c6d5e4f"),
+    (".github/workflows/x.yml", "    name: Tests", "    name: Unit tests"),
+    (".github/workflows/x.yml", "", "#\n# justification: OIDC signing"),
+    ("config/x.json", '  "max_open": 9,', '  "max_open": 3,'),  # tightens
+    ("config/x.yaml", "lifecycle: pending", "lifecycle: in-service"),
+    ("scripts/x.py", "CACHE_MAX_AGE_SECONDS = 60", "CACHE_MAX_AGE_SECONDS = 300"),  # a duration, not a limit
+    ("scripts/x.py", "FEATURE_ENABLED = True", "FEATURE_ENABLED = False"),  # a feature switch outside a guard
+    ("docs/x-policy.md", "Agents must ask.", "Agents ask once."),
+    ("generated/x/SKILL.md", "a", "b"),
+    ("generated/data.json", '"max": 1', '"max": 9'),
+    ("scripts/x.py", "", "    # || true is fine here, a comment"),
+    ("scripts/x.py", "", '    """Mode changes cannot bypass unresolved effects."""'),
+    ("assets/logo.png", "a", "b"),
+])
+def test_ordinary_changes_are_not_red_lines(path: str, removed: str, added: str) -> None:
+    assert lines(change(path, removed, added)) == []
+
+
+def test_skip_marker_moved_unchanged_is_ordinary_and_a_new_one_is_not() -> None:
+    marker = "@pytest.mark.skipif(sys.version_info < (3, 12), reason='requires 3.12')"
+    moved = [rl.Change("tests/test_a.py", "modified", f"-    {marker}\n"),
+             rl.Change("tests/test_b.py", "modified", f"+{marker}\n")]
+    assert rl.classify(REPO, moved, POLICY) == []
+    copied = [*moved, rl.Change("tests/test_c.py", "modified", f"+{marker}\n")]
+    (finding,) = rl.classify(REPO, copied, POLICY)
+    assert (finding.line, finding.rule) == (3, "check-skipped")
+
+
+_STEPS = "name: x\non: push\njobs:\n  fast:\n    runs-on: ubuntu-latest\n    steps:\n"
+_STEPS_LINE = _STEPS.splitlines()[-1]
+
+
+@pytest.mark.parametrize("added", [
+    "        if: ${{ success() }}",
+    "        if: ${{  success( )  }}",
+    "      - name: Gitleaks\n        if: ${{ success() }}\n        run: gitleaks detect",
+    _STEPS + "      - name: Run the migration\n        if: github.ref == 'refs/heads/main'\n"
+             "        run: python3 scripts/migrate.py",
+    "name: x\non: push\njobs:\n  release-notes:\n    name: release-notes\n"
+    "    if: startsWith(github.ref, 'refs/tags/')\n    runs-on: ubuntu-latest",
+    _STEPS + "      - name: Checkout\n        with:\n          if: ${{ always() }}\n        uses: actions/checkout@v4",
+])
+def test_a_condition_that_is_a_no_op_or_skips_no_guard_is_ordinary(added: str) -> None:
+    text = _STEPS + added if added.startswith(" ") else added
+    assert lines(change(".github/workflows/x.yml", "", text)) == []
+
+
+@pytest.mark.parametrize(("rows", "expected"), [
+    ([(" ", "  fast:"), (" ", "    name: required / merge check"),
+      ("+", "    if: github.event_name == 'pull_request'"), (" ", "    runs-on: ubuntu-latest")], [3]),
+    ([(" ", "  fast:"), (" ", "    name: required / merge check"),
+      ("+", "    if: ${{ success() }}"), (" ", "    runs-on: ubuntu-latest")], []),
+    ([(" ", "      - name: Gitleaks"), ("+", "        if: github.ref == 'refs/heads/main'"),
+      (" ", "        run: gitleaks detect")], [3]),
+    ([(" ", _STEPS_LINE), (" ", "      - name: Run the migration"),
+      ("+", "        if: github.ref == 'refs/heads/main'"), (" ", "        run: python3 scripts/migrate.py")], []),
+    ([(" ", _STEPS_LINE), (" ", "      - uses: actions/checkout@v4"),
+      ("+", "        if: github.ref == 'refs/heads/main'")], []),
+])
+def test_a_condition_is_read_against_its_step_and_the_required_contexts(
+        rows: list[tuple[str, str]], expected: list[int]) -> None:
+    assert lines(hunk(*rows)) == expected
+
+
+def test_a_condition_finds_its_guard_beyond_the_hunk_or_fails_closed_when_unreadable() -> None:
+    guarded = "name: x\non: push\njobs:\n  fast:\n    if: github.ref == 'refs/heads/main'\n" \
+              "    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n"
+    ordinary = guarded.replace("    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n",
+                               "    name: release-notes\n    runs-on: ubuntu-latest\n")
+    assert lines(whole(guarded, from_line="    if: ")) == [3]
+    assert lines(whole(ordinary, from_line="    if: ")) == []
+    in_script = _STEPS + "      - name: Gitleaks\n        run: |\n          if: X\n          gitleaks detect\n"
+    moved = _STEPS + "      - name: Gitleaks\n        run: gitleaks detect\n        if: github.ref == 'refs/heads/main'\n"
+    assert lines(whole(in_script, from_line="      - name:")) == []
+    assert lines(whole(moved, from_line="      - name:")) == [3]
+    old = _STEPS + "      - name: Execute suite\n        run: pytest tests/\n"
+    new = old.replace("      - name: Execute suite\n", "      - name: Execute suite\n        if: github.ref == 'x'\n")
+    patch = "".join(list(unified_diff(old.splitlines(True), new.splitlines(True), n=1))[2:])
+    for unreadable in (None, new.rstrip("\n"), new + "  bad: [\n"):
+        c = rl.Change(".github/workflows/x.yml", "modified", patch, read=lambda side, u=unreadable: u)
+        assert [(f.line, f.rule) for f in rl.classify(REPO, [c], POLICY)] == [(3, "workflow-condition-added")]
+
+
+def test_a_removed_alarm_or_a_changed_threshold_is_red_line_3_and_a_reworded_description_is_not() -> None:
+    old = {"AlarmName": "a", "Threshold": 1, "AlarmDescription": "x"}
+    path = "infrastructure/cloudwatch/alarms/a.json"
+
+    def alarm(new: object) -> rl.Change:
+        texts = {"old": json.dumps(old), "new": new if isinstance(new, str) else json.dumps(new) if new else None}
+        return rl.Change(path, "removed" if new is None else "modified", "@@ -1 +1 @@\n+x\n",
+                         read=lambda side: texts[side])
+    assert lines(alarm(None)) == [3]
+    assert lines(alarm({**old, "Threshold": 5})) == [3]
+    assert lines(alarm({**old, "AlarmDescription": "clearer"})) == []
+    assert lines(alarm("not json")) == [3]
+    assert lines(alarm("[]")) == [3]
+    assert lines(change(path, "", '{"AlarmName": "new"}', status="added")) == [], "a new alarm adds a guard"
+
+
+def test_guard_code_the_core_and_authority_paths_hold_because_a_diff_cannot_grade_them() -> None:
+    assert lines(change("ci/gate.py", "a", "b")) == [3]
+    assert lines(change("ci/hooks/pre-push", "a", "b")) == [3]
+    assert lines(change("governance/core.md", "a", "b")) == [3]
+    assert lines(change("tests/test_gate.py", "a", "b")) == [], "its tests are graded as tests"
+    assert lines(change("scripts/x.py", "a", "b"), authority=lambda paths: "scripts/x.py") == [3]
+    by_glob = POLICY.model_copy(update={"authority_paths": ["private/*.yaml"]})
+    (f,) = rl.classify(REPO, [change("private/budgets.yaml", "x: 1", "x: 1")], by_glob)
+    assert f.rule == "guard-code" and "private/budgets.yaml" in f.text()
+
+
+def test_an_unreadable_diff_fails_closed_and_a_workflow_delete_holds() -> None:
+    (f,) = rl.classify(REPO, [rl.Change("scripts/huge.py", "modified", None)], POLICY)
+    assert (f.line, f.rule) == (3, "unreadable")
+    assert rl.classify(REPO, [rl.Change("docs/a.png", "modified", None)], POLICY) == []
+    assert lines(rl.Change(".github/workflows/x.yml", "removed", "-x\n")) == [3]
+
+
+# ── red lines 4 and 5 ─────────────────────────────────────────────────────────
+
+
+def test_an_irreversible_delete_is_red_line_4() -> None:
+    assert lines(change("scripts/x.sh", "", "aws s3 rm s3://b/prefix --recursive")) == [4]
+    assert lines(change("scripts/x.py", "", 'cur.execute("DROP TABLE runs")')) == [4]
+    assert lines(change("scripts/x.py", "", "db.execute('DELETE FROM meta WHERE name=?', (k,))")) == []
+    assert lines(change("infrastructure/x.yaml", "", "              - s3:DeleteObject")) == [1], \
+        "an IAM action is a grant, not a delete"
+    assert lines(change("decommission.d/x.yaml", "", "state: executing", status="added")) == [4]
+
+
+def test_a_budget_raised_or_added_is_red_line_5() -> None:
+    assert lines(change("config/budgets.yaml", "monthly_usd: 20", "monthly_usd: 40")) == [5]
+    assert lines(change("config/budgets.yaml", "", "  gemini_budget_usd: 15")) == [5]
+    assert lines(change("config/budgets.yaml", "monthly_usd: 40", "monthly_usd: 20")) == []
+
+
+def test_a_red_line_trailer_always_counts_and_a_bare_one_is_red_line_3() -> None:
+    assert rl.declared("fix\n\nRed-line: 1, 3") == {1, 3}
+    assert rl.declared("fix\n\nred-line: yes") == {3}
+    assert lines(declared={2}) == [2]
+
+
+def test_policy_reads_ruleset_contexts_and_refuses_unknown_and_repeated_keys(tmp_path: Path) -> None:
+    assert POLICY.required_contexts == ["required / merge check"]
+    bad = tmp_path / "p.yaml"
+    bad.write_text("schema_version: 1\nguard_paths: [x]\n")
+    with pytest.raises(ValidationError):
+        rl.load_policy(bad)
+    # A repeated key would let a later, empty list silently replace the guard code paths.
+    bad.write_text("schema_version: 1\nguard_code: [src/hold/]\nguard_code: []\n")
+    with pytest.raises(DuplicateKeyError):
+        rl.load_policy(bad)
+
+
+@pytest.mark.parametrize("ruleset", [
+    None,  # the glob matches nothing
+    "{",  # unreadable JSON
+    "[]",  # not a ruleset
+    json.dumps({"rules": [1]}),
+    json.dumps({"rules": [{"type": "required_status_checks", "parameters": {}}]}),
+    json.dumps({"rules": [{"type": "required_status_checks",
+                           "parameters": {"required_status_checks": [{"integration_id": 1}]}}]}),
+])
+def test_a_configured_ruleset_that_cannot_be_read_refuses_rather_than_dropping_required_checks(
+        tmp_path: Path, ruleset: str | None, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "rulesets").mkdir()
+    if ruleset is not None:
+        (tmp_path / "rulesets" / "main.json").write_text(ruleset)
+    policy = tmp_path / "p.yaml"
+    policy.write_text("schema_version: 1\nruleset_globs: [rulesets/*.json]\n")
+    with pytest.raises(rl.PolicyError):
+        rl.load_policy(policy)
+    assert cli.main(["classify", "--policy", str(policy), "--repo", REPO, "--root", str(tmp_path), "HEAD"]) == 2
+    assert "PolicyError" in capsys.readouterr().err
+
+
+# ── the Git reader and the console script ─────────────────────────────────────
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run([*git_command(root), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def clone(tmp_path: Path) -> Path:
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "user.email", "t@t")
+    _git(tmp_path, "config", "user.name", "t")
+    pol = tmp_path / "infrastructure" / "iam" / "r" / "p.json"
+    pol.parent.mkdir(parents=True)
+    pol.write_text(json.dumps(IAM))
+    (tmp_path / "logo.png").write_bytes(b"\x89PNG\0\1")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-q", "-m", "role")
+    pol.write_text(json.dumps(_edited(Resource="*")))
+    _git(tmp_path, "commit", "-qam", "widen\n\nRed-line: 1")
+    _git(tmp_path, "mv", "logo.png", "icon.png")
+    _git(tmp_path, "commit", "-qm", "rename")
+    return tmp_path
+
+
+def test_git_reads_a_commit_as_github_does(clone: Path) -> None:
+    found = rl.classify_git(clone, REPO, _git(clone, "rev-parse", "HEAD~1"), POLICY)
+    assert {f.rule for f in found} == {"declared", "iam-widening"} and rl.lines_of(found) == [1]
+    root = _git(clone, "rev-list", "--max-parents=0", "HEAD")
+    assert [c.status for c in rl.git_changes(clone, root)] == ["added", "added"]
+    (renamed,) = rl.git_changes(clone, "HEAD")
+    assert (renamed.status, renamed.old_path, renamed.path) == ("renamed", "logo.png", "icon.png")
+
+
+def test_cli_prints_one_row_per_commit_and_exits_by_the_contract(
+        clone: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    base = _git(clone, "rev-list", "--max-parents=0", "HEAD")
+    argv = ["classify", "--policy", str(POLICY_FILE), "--repo", REPO, "--root", str(clone)]
+    assert cli.main([*argv, "--against", base, f"{base}..HEAD"]) == 1
+    rows = [json.loads(ln) for ln in capsys.readouterr().out.splitlines()]
+    assert [(r["base"], r["red_lines"]) for r in rows] == [(None, [1]), (None, []), (base, [1])]
+    assert {f["rule"] for f in rows[0]["findings"]} == {"declared", "iam-widening"}
+    assert set(rows[0]["findings"][0]) == {"line", "path", "rule", "detail", "text"}
+    assert cli.main([*argv, "HEAD"]) == 0
+    assert cli.main([*argv, "no-such-rev"]) == 2
+    assert "could not classify" in capsys.readouterr().err
+    assert cli.main(["classify", "--policy", str(clone / "absent.yaml"), "--repo", REPO, "HEAD"]) == 2
+
+
+_REFERENCE = """\
+import json, sys
+from importlib.metadata import version
+from pathlib import Path
+from nousergon_lib import redline as rl
+policy = rl.load_policy(Path(sys.argv[1]))
+mode, shas = sys.argv[2], sys.argv[3:]
+if mode == "crash":
+    sys.exit(3)
+for i, sha in enumerate(shas if mode != "short" else shas[:-1]):
+    found = rl.classify_git(Path.cwd(), "ops", sha, policy)
+    lines = [4] if mode == "drift" and i == 0 else rl.lines_of(found)  # one wrong verdict
+    print(json.dumps({"sha": sha, "red_lines": lines, "findings": [f.text() for f in found]}))
+sys.exit(1 if mode == "red" else 0)
+"""
+
+
+def _parity(clone: Path, tmp_path: Path, mode: str, *, head: str = "HEAD", window: str = "2") -> int:
+    script = tmp_path / "reference_classifier.py"
+    script.write_text(_REFERENCE)
+    command = f"{sys.executable} -I {script} {POLICY_FILE} {mode}"
+    return cli.main(["parity", "--policy", str(POLICY_FILE), "--repo", REPO, "--root", str(clone),
+                     "--base", "HEAD~1", "--head", _git(clone, "rev-parse", head) if head == "HEAD" else head,
+                     "--window", window, "--reference-cmd", command])
+
+
+def test_parity_selects_base_head_and_window_and_a_single_mismatch_turns_it_red(
+        clone: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _parity(clone, tmp_path, "agree") == 0
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {
+        "commits": 3, "drift": 0, "red": 2,
+        "classifier_version": version("nousergon-lib"),
+        "policy_loader": "nousergon_lib.redline.policy.load_policy",
+    }
+    assert _parity(clone, tmp_path, "red") == 0, "the reference's own red-line exit 1 is a verdict, not an error"
+    capsys.readouterr()
+    assert _parity(clone, tmp_path, "drift") == 1
+    *drift, summary = [json.loads(ln) for ln in capsys.readouterr().out.splitlines()]
+    assert len(drift) == 1 and summary["drift"] == 1
+
+
+@pytest.mark.parametrize(("mode", "head", "window"), [
+    ("crash", "HEAD", "2"),  # the reference classifier failed
+    ("short", "HEAD", "2"),  # it skipped a commit
+    ("agree", "HEAD~0", "2"),  # the head is not an exact SHA
+    ("agree", "HEAD", "0"),  # an empty window proves nothing about the base
+])
+def test_parity_that_cannot_compare_every_commit_exits_2(
+        clone: Path, tmp_path: Path, mode: str, head: str, window: str) -> None:
+    assert _parity(clone, tmp_path, mode, head=head, window=window) == 2
+
+
+def test_parity_refuses_an_installed_version_other_than_the_pin(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["parity", "--policy", str(POLICY_FILE), "--repo", REPO, "--base", "HEAD",
+                     "--head", "0" * 40, "--expected-version", "0.0.0",
+                     "--reference-cmd", "unused"]) == 2
+    assert "expected classifier 0.0.0, installed" in capsys.readouterr().err

@@ -162,7 +162,7 @@ def compare(
     return sorted(findings, key=lambda row: (row.file, row.line, row.condition, row.reason))
 
 
-def _git_command(repo: Path) -> list[str]:
+def git_command(repo: Path) -> list[str]:
     git = shutil.which("git")
     if git is None:
         raise FileNotFoundError("git")
@@ -173,7 +173,7 @@ def snapshot(repo: Path, sha: str, root: Path) -> None:
     """Export regular tracked blobs without running checkout filters or hooks."""
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
         raise ValueError("Snapshot requires a full Git commit SHA")
-    command = _git_command(repo)
+    command = git_command(repo)
     listing = subprocess.check_output([*command, "ls-tree", "--full-tree", "-rz", sha], timeout=120)
     root.mkdir()
     with subprocess.Popen([*command, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
@@ -263,7 +263,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) for sha in (args.base, args.head)):
             parser.error("--base and --head require full Git commit SHAs")
         repo = args.repo.resolve(strict=True)
-        git = _git_command(repo)
+        git = git_command(repo)
         base_sha = subprocess.check_output([*git, "merge-base", args.base, args.head], timeout=120).decode().strip()
         paths = subprocess.check_output(
             [*git, "diff", "--name-only", "-z", "--no-renames", base_sha, args.head, "--"], timeout=120

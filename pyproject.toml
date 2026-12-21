@@ -62,6 +62,9 @@ workflow-health-semantics = "nousergon_lib.workflow_health_semantics:main"
 # and refuses a new module that holds no private fact. Deployment facts are inputs
 # (--resource-catalog, --environments), so a caller needs no private checkout.
 nousergon-private-repo-check = "nousergon_lib.private_repo_check:main"
+# Red-line classifier (operating core red lines 1-5, read from a diff). One copy for ops CI and Praxis;
+# which paths are guard code or trading config is the caller's --policy file, never code here.
+nousergon-redline = "nousergon_lib.redline.cli:main"
 # Git credential helper over the App (Git's credential-helper protocol): every
 # grant is a mode in the operator's config, none lives here. Needs [github_app].
 git-credential-github-app = "nousergon_lib.github_app:git_credential_main"
