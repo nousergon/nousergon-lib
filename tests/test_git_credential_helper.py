@@ -7,6 +7,7 @@ Each test names the failure it prevents. No network: the mint is faked at
 from __future__ import annotations
 
 import io
+import json
 import os
 import secrets
 import shutil
@@ -80,7 +81,7 @@ def test_issues_mode_token_with_exact_scope_and_never_logs_it(config_path, mints
     assert "outcome=issued" in err and TOKEN not in err and TOKEN not in caplog.text
 
 
-def test_mint_failure_logs_status_not_provider_body_and_types_it_for_in_process_callers(config_path, monkeypatch, capsys) -> None:
+def test_mint_failure_logs_status_not_provider_body(config_path, monkeypatch, capsys) -> None:
     def fail(**_: Any) -> str:
         raise github_app.GitHubAppTokenError("HTTP 422: body-with-detail", status=422)
 
@@ -89,11 +90,40 @@ def test_mint_failure_logs_status_not_provider_body_and_types_it_for_in_process_
     out, err = capsys.readouterr()
     assert (code, out) == (1, "")
     assert "outcome=mint_failed reason=mint status=422" in err and "body-with-detail" not in err
-    # An in-process caller (a worker's tracker or push token) gets the same sanitized pair to page on.
-    for repo, pair in ((f"r{REPO}", ("mint_failed", "mint")), ("other", ("refused", "repo_not_allowed"))):
-        with pytest.raises(github_app.CredentialError) as raised:
-            github_app.mode_token(github_app.CredentialConfig.load(config_path), "push", repo)
-        assert (raised.value.outcome, raised.value.reason) == pair
+
+
+SECRET = "ghs_" + secrets.token_hex(8)
+
+
+def _unavailable(**_: Any) -> str:
+    raise TimeoutError(f"read timed out after sending {SECRET}")
+
+
+def _bad_json(**_: Any) -> str:
+    raise json.JSONDecodeError(f"Expecting value near {SECRET}", "", 0)
+
+
+@pytest.mark.parametrize(
+    ("provider", "reason"),
+    [(_unavailable, "mint"), (_bad_json, "malformed"), (lambda **_: f"{SECRET} trailing", "malformed")],
+    ids=["unavailable", "bad-json", "malformed-token"],
+)
+@pytest.mark.parametrize("entry", ["helper", "mode_token"])
+def test_provider_failure_is_one_typed_pair_at_both_entry_points_without_provider_text(
+    config_path, monkeypatch, capsys, provider, reason, entry
+) -> None:
+    """An untyped provider failure used to escape mode_token (paging nothing) or become an ad hoc CLI event."""
+    monkeypatch.setattr(github_app, "installation_token", provider)
+    if entry == "helper":
+        code = github_app.git_credential_main(["--config", config_path, "--mode", "push", "token", f"r{REPO}"])
+        out, err = capsys.readouterr()
+        assert (code, out) == (1, "") and f"outcome=mint_failed reason={reason}\n" in err
+        assert SECRET not in err
+        return
+    with pytest.raises(github_app.CredentialError) as raised:
+        github_app.mode_token(github_app.CredentialConfig.load(config_path), "push", f"r{REPO}")
+    assert (raised.value.outcome, raised.value.reason) == ("mint_failed", reason)
+    assert raised.value.__cause__ is None and SECRET not in str(raised.value)
 
 
 @pytest.mark.parametrize(
