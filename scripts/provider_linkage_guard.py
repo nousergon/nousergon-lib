@@ -162,7 +162,7 @@ pinning the extra would otherwise hit this in turn and each would "fix" it
 locally -- the mechanism-not-property class (-I10908, -I10928). The extra is
 load-bearing: omitting it left the v2 boxes unable to make an openai-wire
 call at all (``ModuleNotFoundError: No module named 'openai'``, measured
-2026-09-10 on ``i-0fcd1c9649a27aa62``, -I10473).
+2026-09-10 on a v2 box, -I10473).
 
 Like the registry and asserts-absence exemptions, this is a RELAXATION and is
 therefore applied ONLY to the findings scan, never to the raw scan staleness

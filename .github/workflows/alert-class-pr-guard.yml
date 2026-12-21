@@ -127,7 +127,7 @@ jobs:
       # WHAT IT REPLACES. `alpha-engine-config-I9449` swept the fleet for alert
       # messages defective in SHAPE rather than in truth and fixed the loudest
       # instances across five repos. Measured from the 633 krepis dedup markers
-      # in s3://alpha-engine-research/_alerts/_dedup/ (publish_count increments
+      # in s3://<research-bucket>/_alerts/_dedup/ (publish_count increments
       # only on a successful publish, so these are real deliveries): 134 pages
       # in 11 days, 104 of them covered by that sweep. A sweep is a ONE-TIME
       # cleanup — nothing stopped the class returning on the next PR, and every

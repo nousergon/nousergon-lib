@@ -51,10 +51,10 @@ def test_arctic_uri_matches_existing_preflight_format(monkeypatch):
     is the same)."""
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     expected = (
-        "s3s://s3.us-east-1.amazonaws.com:alpha-engine-research"
+        "s3s://s3.us-east-1.amazonaws.com:example-research-bucket"
         "?path_prefix=arcticdb&aws_auth=true"
     )
-    assert ae_arctic.arctic_uri("alpha-engine-research") == expected
+    assert ae_arctic.arctic_uri("example-research-bucket") == expected
 
 
 @pytest.mark.parametrize(
