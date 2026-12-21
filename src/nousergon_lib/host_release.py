@@ -47,8 +47,12 @@ class ReleasePin:
     lock_sha256: str
 
 
-#: GitHub release downloads for a `nousergon/<package>` repository, tagged `v<version>`.
-GITHUB_RELEASE_URL_TEMPLATE: Final = "https://github.com/nousergon/{package}/releases/download/v{version}/{asset}"
+#: The GitHub release tag a version is published under.
+GITHUB_RELEASE_TAG_TEMPLATE: Final = "v{version}"
+#: GitHub release downloads for a `nousergon/<package>` repository at that tag.
+GITHUB_RELEASE_URL_TEMPLATE: Final = (
+    "https://github.com/nousergon/{package}/releases/download/" + GITHUB_RELEASE_TAG_TEMPLATE + "/{asset}"
+)
 
 
 def release_asset_url(template: str, package: str, version: str, asset: str) -> str:
