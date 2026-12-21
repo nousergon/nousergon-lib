@@ -14,11 +14,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from nousergon_lib import redline as rl
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import cli, diff
+from nousergon_lib.yaml_strict import DuplicateKeyError
 
 POLICY_FILE = Path(__file__).parent / "fixtures" / "redline" / "policy.yaml"
 POLICY = rl.load_policy(POLICY_FILE)
@@ -304,12 +306,26 @@ def test_a_red_line_trailer_always_counts_and_a_bare_one_is_red_line_3() -> None
     assert lines(declared={2}) == [2]
 
 
-def test_policy_reads_ruleset_contexts_and_refuses_unknown_keys(tmp_path: Path) -> None:
+def test_policy_reads_ruleset_contexts_and_refuses_unknown_and_repeated_keys(tmp_path: Path) -> None:
     assert POLICY.required_contexts == ["required / merge check"]
     bad = tmp_path / "p.yaml"
     bad.write_text("schema_version: 1\nguard_paths: [x]\n")
     with pytest.raises(ValidationError):
         rl.load_policy(bad)
+    # A repeated key would let a later, empty list silently replace the guard code paths.
+    bad.write_text("schema_version: 1\nguard_code: [src/hold/]\nguard_code: []\n")
+    with pytest.raises(DuplicateKeyError):
+        rl.load_policy(bad)
+
+
+@pytest.mark.parametrize("text", [None, "{", "- not a mapping"])
+def test_an_unreadable_or_invalid_policy_file_refuses_rather_than_classifying_with_no_rules(
+        tmp_path: Path, text: str | None) -> None:
+    policy = tmp_path / "p.yaml"
+    if text is not None:
+        policy.write_text(text)
+    with pytest.raises((OSError, yaml.YAMLError, ValidationError)):
+        rl.load_policy(policy)
 
 
 @pytest.mark.parametrize("ruleset", [
@@ -479,15 +495,17 @@ def test_both_evaluators_read_every_path_class_and_red_line_of_a_multi_class_pat
     assert set(rl.lines_of(found)) == lines <= set(rl.lines_of(potential))
 
 
-#: The ops intake's path regex marked 31 of 503 ready issues that the table does not (2026-12-21). Each
-#: kind, with a synthetic path, is intentionally not red at intake; the id says why and how many.
+#: The ops intake's path regex marked 31 of 503 ready issues that the table does not (2026-12-21). The red-line
+#: policy contract is the landing path-rule table (``diff.PATH_RULES``) and it holds no rule for any of these
+#: kinds, so each is clear by contract; the id gives the count and the rule absence. A policy change that adds
+#: a rule for one (for example a file-name-word class) must update its case here deliberately.
 @pytest.mark.parametrize("path", [
-    pytest.param("scripts/legacy_intake.py", id="20-old-engine-module-replaced-by-praxis-deleted-with-ops-stage-b"),
-    pytest.param("tests/test_gate_guards.py", id="2-a-test-file-named-for-a-guard-landing-never-holds-a-test"),
-    pytest.param("policies/change-policy.md", id="2-policy-prose-landing-grades-prose-as-not-a-red-line"),
-    pytest.param(".github/dependabot.yml", id="4-github-config-not-a-workflow-graded-by-content-at-landing"),
-    pytest.param("governance/authority.d/retired-guard.yaml", id="1-guard-only-as-a-word-in-a-data-file-name"),
-    pytest.param("src/pkg/rss_budget.py", id="2-budget-only-as-a-word-in-a-file-name-open-decision"),
+    pytest.param("scripts/legacy_intake.py", id="20-old-engine-module-no-path-rule-matches-its-root-or-name"),
+    pytest.param("tests/test_gate_guards.py", id="2-guard-named-test-guard-code-and-check-script-rules-exclude-tests"),
+    pytest.param("policies/change-policy.md", id="2-policy-prose-the-not-graded-rule-skips-docs"),
+    pytest.param(".github/dependabot.yml", id="4-github-config-the-workflow-rule-holds-only-workflows"),
+    pytest.param("governance/authority.d/retired-guard.yaml", id="1-guard-in-a-data-file-name-no-file-name-word-rule"),
+    pytest.param("src/pkg/rss_budget.py", id="2-budget-in-a-file-name-no-file-name-word-rule"),
 ])
 def test_old_intake_regex_hits_that_no_landing_rule_holds_stay_clear(path: str) -> None:
     assert rl.classify_paths(REPO, [path], POLICY) == []
