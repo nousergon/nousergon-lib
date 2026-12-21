@@ -33,7 +33,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 
 from nousergon_lib.redline.policy import RedLinePolicy
 
@@ -357,6 +357,10 @@ _IAM_LINE = re.compile(
 
 
 def _template_findings(c: Change) -> list[Finding]:
+    """An infrastructure tree's templates and scripts (not its tests); a grant in its other code is
+    the general ``iam-grant-in-script`` rule's, which this class turns off."""
+    if is_test(c.path) or not c.path.endswith(TEMPLATE_SUFFIXES):
+        return []
     hits = [ln.strip() for ln in code_lines(c.path, c.added) if _IAM_LINE.search(ln)]
     return [Finding(1, c.path, "iam-grant-in-template", hits[0])] if hits else []
 
@@ -651,11 +655,9 @@ def _alarm_findings(c: Change) -> list[Finding]:
 
 
 def exemptions(c: Change, added: list[str]) -> list[str]:
-    """Entries an exemption list gains: any added line of a file named for one, an added line naming
-    an exemption in an existing config file, or an assignment to an exemption-named constant. Prose
-    (a docstring that mentions a bypass) is not an entry."""
-    if _EXEMPT_NAME.search(PurePosixPath(c.path).name):
-        return [a.strip() for a in added]
+    """Entries an exemption gains in a file not named for one (that file is the ``exemption-list`` path
+    class): an added line naming an exemption in an existing config file, or an assignment to an
+    exemption-named constant. Prose (a docstring that mentions a bypass) is not an entry."""
     if c.status == "added":
         return []
     if c.path.endswith(CONFIG_SUFFIXES):
@@ -682,82 +684,185 @@ def authority_globs(globs: Iterable[str]) -> Authority:
     return hit
 
 
+@dataclass(frozen=True)
+class Scope:
+    """What the rules read besides the change: the repository name and the fleet's policy."""
+
+    repo: str
+    policy: RedLinePolicy
+    authority: Authority | None
+
+    @classmethod
+    def of(cls, repo: str, policy: RedLinePolicy, authority: Authority | None) -> Scope:
+        if authority is None and policy.authority_paths:
+            authority = authority_globs(policy.authority_paths)
+        return cls(repo, policy, authority)
+
+
+Grader = Callable[[Change, Scope], "list[Finding]"]
+
+
+@dataclass(frozen=True)
+class PathRule:
+    """One class of path, declared once. Both evaluators read it: :func:`classify_paths` (a path that
+    may change: an issue's declared file) and :func:`classify` (a path that did change, and how).
+
+    ``kind``: ``whole`` - any change is the finding; ``skip`` - never a finding, nothing further runs;
+    ``graded`` - ``grade`` reads what changed. ``after`` (graded): ``content`` - the general content
+    rules also run; ``stop`` - nothing further runs; ``stop-if-found``."""
+
+    name: str
+    lines: tuple[int, ...]  # every red line its findings can carry
+    detail: str
+    match: Callable[[str, Scope], bool]
+    kind: Literal["whole", "skip", "graded"] = "graded"
+    grade: Grader | None = None
+    after: Literal["content", "stop", "stop-if-found"] = "content"
+    tests: bool = True  # also applies to test files
+    renames: bool = False  # also matches a rename's old path
+    spares_removal: bool = False  # whole: removing the file is not the finding
+
+
+def _authority_hit(path: str, scope: Scope) -> str | None:
+    return scope.authority([path]) if scope.authority else None
+
+
+def _trading(c: Change, scope: Scope) -> list[Finding]:
+    changed = c.status != "removed" and (code_lines(c.path, c.added) or code_lines(c.path, c.removed))
+    return [Finding(2, c.path, "trading-config", "changes trading configuration")] if changed else []
+
+
+def _check_script(c: Change, scope: Scope) -> list[Finding]:
+    gone = [r.strip() for r in _removed_code(c) if _GUARD_STMT.search(r)] if c.status != "removed" else []
+    return [Finding(3, c.path, "check-statement-removed", gone[0])] if gone else []
+
+
+def _exemption_list(c: Change, scope: Scope) -> list[Finding]:
+    added = code_lines(c.path, c.added) if c.status != "removed" else []
+    return [Finding(3, c.path, "exemption-added", added[0].strip())] if added else []
+
+
+#: Every path class, in the order both evaluators apply them. No other code names a path class.
+PATH_RULES: tuple[PathRule, ...] = (
+    PathRule("authority-card", (3,), "the authority card and core rules", kind="whole", renames=True,
+             match=lambda p, s: p.startswith(tuple(s.policy.core))),
+    PathRule("guard-code", (3,), "the hold and approval code itself: graded by a person", kind="whole",
+             renames=True, tests=False, match=lambda p, s: p.startswith(tuple(s.policy.guard_code))),
+    PathRule("guard-code", (3,), "authority-bearing ({path})", kind="whole", renames=True, tests=False,
+             match=lambda p, s: _authority_hit(p, s) is not None),
+    PathRule("not-graded", (), "generated, prose or opaque", kind="skip",
+             match=lambda p, s: p.startswith(tuple(s.policy.generated)) or is_doc(p)
+             or p.lower().endswith(OPAQUE_SUFFIXES)),
+    PathRule("decommission", (4,), "a decommission manifest deletes components", kind="whole",
+             spares_removal=True, match=lambda p, s: p.startswith(tuple(s.policy.decommission))),
+    PathRule("iam-policy", (1,), "an IAM document: its change may widen access", match=lambda p, s: _is_iam_json(p),
+             grade=lambda c, s: _iam_findings(c), after="stop"),
+    PathRule("workflow", (1, 3), "a workflow: its change may skip a check or grant a token",
+             match=lambda p, s: is_workflow(p), grade=lambda c, s: _workflow_findings(c, list(s.policy.required_contexts))),
+    PathRule("alarm", (3,), "an alarm: its change may loosen it", after="stop",
+             match=lambda p, s: "/cloudwatch/alarms/" in f"/{p}" and p.endswith(".json"),
+             grade=lambda c, s: _alarm_findings(c)),
+    PathRule("template", (1,), "an infrastructure tree: its change may grant access",
+             match=lambda p, s: p.startswith(tuple(s.policy.template_roots)), grade=lambda c, s: _template_findings(c)),
+    PathRule("trading-config", (2,), "trading configuration", after="stop-if-found", grade=_trading,
+             match=lambda p, s: p.startswith(tuple(s.policy.trading_paths.get(s.repo, ())))),
+    PathRule("check-script", (3,), "a check script: its change may remove a check", tests=False,
+             match=lambda p, s: bool(_CHECK_SCRIPT.search(PurePosixPath(p).name)), grade=_check_script),
+    PathRule("exemption-list", (3,), "an exemption list: an added entry exempts something", tests=False,
+             match=lambda p, s: bool(_EXEMPT_NAME.search(PurePosixPath(p).name)), grade=_exemption_list),
+)
+
+
+def _matches(rule: PathRule, path: str, paths: list[str], scope: Scope) -> str | None:
+    """The path ``rule`` matches (``paths`` with a rename's old path when the rule reads it), or None."""
+    if not rule.tests and is_test(path):
+        return None
+    return next((p for p in (paths if rule.renames else [path]) if rule.match(p, scope)), None)
+
+
+def _detail(rule: PathRule, hit: str) -> str:
+    return rule.detail.format(path=hit)
+
+
+def classify_paths(repo: str, paths: Iterable[str], policy: RedLinePolicy, *,
+                   authority: Authority | None = None) -> list[Finding]:
+    """The ``potential`` evaluator of :data:`PATH_RULES`: the red lines a change to ``paths`` may be on
+    before its content exists (an issue's declared files). A ``whole`` or ``graded`` class is a finding;
+    files only the general content rules grade are not, and :func:`classify` grades their change."""
+    scope, out = Scope.of(repo, policy, authority), list[Finding]()
+    for path in paths:
+        for rule in PATH_RULES:
+            hit = _matches(rule, path, [path], scope)
+            if hit is None:
+                continue
+            if rule.kind == "skip":
+                break
+            out += [Finding(line, path, rule.name, _detail(rule, hit)) for line in rule.lines]
+            if rule.kind == "whole" or rule.after == "stop":
+                break
+    return dedupe(out)
+
+
+def _actual(c: Change, scope: Scope) -> tuple[list[Finding], set[str], bool]:
+    """The ``actual`` evaluator of :data:`PATH_RULES` on one changed file: its findings, the classes it
+    is in, and whether the general content rules run on it."""
+    paths = [p for p in (c.path, c.old_path) if p]
+    matched = [(rule, hit) for rule in PATH_RULES if (hit := _matches(rule, c.path, paths, scope)) is not None]
+    for rule, hit in matched:
+        if rule.kind == "skip":
+            return [], {rule.name}, False
+        if rule.kind == "whole" and not (rule.spares_removal and c.status == "removed"):
+            return [Finding(line, c.path, rule.name, _detail(rule, hit)) for line in rule.lines], {rule.name}, False
+        if rule.kind == "whole" and rule.spares_removal:
+            return [], {rule.name}, False
+    if c.patch is None and c.status != "removed":
+        return [Finding(3, c.path, "unreadable", "no readable diff (binary or too large): fail closed")], set(), False
+    out: list[Finding] = []
+    names: set[str] = set()
+    for rule, _ in matched:
+        found = rule.grade(c, scope) if rule.grade else []
+        out += found
+        names.add(rule.name)
+        if rule.after == "stop" or (rule.after == "stop-if-found" and found):
+            return out, names, False
+    return out, names, c.status != "removed"
+
+
 def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authority: Authority | None = None,
              declared: Iterable[int] = ()) -> list[Finding]:
     """Every red-line finding of one change set. Empty: not on a red line. ``repo`` selects the policy's
     trading paths. ``authority`` names an authority-bearing path as guard code; without one, the policy's
     ``authority_paths`` globs do. ``declared`` are the commit's own ``Red-line:`` trailers, which always
-    count."""
+    count. Path classes are :data:`PATH_RULES`; the general content rules below run on every other file."""
     out = [Finding(n, "(commit message)", "declared", f"Red-line: {n}") for n in sorted(set(declared))]
-    trading = tuple(policy.trading_paths.get(repo, ()))
-    core, guard_code, generated = tuple(policy.core), tuple(policy.guard_code), tuple(policy.generated)
-    decommission, templates = tuple(policy.decommission), tuple(policy.template_roots)
-    labels = list(policy.required_contexts)
-    if authority is None and policy.authority_paths:
-        authority = authority_globs(policy.authority_paths)
+    scope = Scope.of(repo, policy, authority)
     # Each removed line offsets one identical addition anywhere in this commit.
     removed_loosen = Counter(
         line.strip() for c in changes if not is_doc(c.old_path or c.path)
         for line in code_lines(c.old_path or c.path, c.removed) if _LOOSEN.search(line)
     )
     for c in changes:
-        paths = [p for p in (c.path, c.old_path) if p]
-        if any(p.startswith(core) for p in paths):
-            out.append(Finding(3, c.path, "authority-card", "the authority card and core rules"))
-            continue
-        if any(p.startswith(guard_code) for p in paths) and not is_test(c.path):
-            out.append(Finding(3, c.path, "guard-code", "the hold and approval code itself: graded by a person"))
-            continue
-        hit = authority(paths) if authority and not is_test(c.path) else None
-        if hit:
-            out.append(Finding(3, c.path, "guard-code", f"authority-bearing ({hit})"))
-            continue
-        if c.path.startswith(generated) or is_doc(c.path) or c.path.lower().endswith(OPAQUE_SUFFIXES):
-            continue
-        if c.path.startswith(decommission) and c.status != "removed":
-            out.append(Finding(4, c.path, "decommission", "a decommission manifest deletes components"))
-            continue
-        if c.patch is None and c.status != "removed":
-            out.append(Finding(3, c.path, "unreadable", "no readable diff (binary or too large): fail closed"))
-            continue
-        if _is_iam_json(c.path):
-            out += _iam_findings(c)
-            continue
-        if is_workflow(c.path):
-            out += _workflow_findings(c, labels)
-        elif "/cloudwatch/alarms/" in f"/{c.path}" and c.path.endswith(".json"):
-            out += _alarm_findings(c)
-            continue
-        elif c.path.startswith(templates) and c.path.endswith(TEMPLATE_SUFFIXES) \
-                and not is_test(c.path):
-            out += _template_findings(c)
-        if c.status == "removed":
+        found, names, content = _actual(c, scope)
+        out += found
+        if not content:
             continue
         added = code_lines(c.path, c.added)
-        in_trading = any(c.path.startswith(t) for t in trading)
-        if in_trading and (added or code_lines(c.path, c.removed)):
-            out.append(Finding(2, c.path, "trading-config", "changes trading configuration"))
-            continue
         if not is_test(c.path):
             dels = [a.strip() for a in added if _DELETE.search(a)]
             if dels:
                 out.append(Finding(4, c.path, "irreversible-delete", dels[0]))
             iam_calls = [a.strip() for a in added if re.search(r"\baws\s+iam\s+(?:put|attach|create|update-assume)", a)]
-            if iam_calls and not c.path.startswith(templates):
+            if iam_calls and "template" not in names:
                 out.append(Finding(1, c.path, "iam-grant-in-script", iam_calls[0]))
             exempt = exemptions(c, added)
             if exempt:
                 out.append(Finding(3, c.path, "exemption-added", exempt[0]))
-            if _CHECK_SCRIPT.search(PurePosixPath(c.path).name):
-                gone = [r.strip() for r in _removed_code(c) if _GUARD_STMT.search(r)]
-                if gone:
-                    out.append(Finding(3, c.path, "check-statement-removed", gone[0]))
             out += _kv_findings(c)
         loose = list(_not_readded(
             (a for a in added if _LOOSEN.search(a)), removed_loosen, str.strip, consume=True
         ))
         if c.status != "added":
-            loose.extend(a for a in added if _SWALLOW.search(a) and (is_workflow(c.path) or _CHECK_CMD.search(a)))
+            loose.extend(a for a in added if _SWALLOW.search(a) and ("workflow" in names or _CHECK_CMD.search(a)))
         if loose:
             out.append(Finding(3, c.path, "check-skipped", loose[0].strip()))
     return dedupe(out)

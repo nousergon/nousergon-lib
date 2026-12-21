@@ -15,11 +15,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from nousergon_lib import redline as rl
 from nousergon_lib.principles_review import git_command
-from nousergon_lib.redline import cli
+from nousergon_lib.redline import cli, diff
 from nousergon_lib.yaml_strict import DuplicateKeyError
 
 POLICY_FILE = Path(__file__).parent / "fixtures" / "redline" / "policy.yaml"
@@ -318,6 +319,16 @@ def test_policy_reads_ruleset_contexts_and_refuses_unknown_and_repeated_keys(tmp
         rl.load_policy(bad)
 
 
+@pytest.mark.parametrize("text", [None, "{", "- not a mapping"])
+def test_an_unreadable_or_invalid_policy_file_refuses_rather_than_classifying_with_no_rules(
+        tmp_path: Path, text: str | None) -> None:
+    policy = tmp_path / "p.yaml"
+    if text is not None:
+        policy.write_text(text)
+    with pytest.raises((OSError, yaml.YAMLError, ValidationError)):
+        rl.load_policy(policy)
+
+
 @pytest.mark.parametrize("ruleset", [
     None,  # the glob matches nothing
     "{",  # unreadable JSON
@@ -441,6 +452,91 @@ def test_parity_that_cannot_compare_every_commit_exits_2(
     assert _parity(clone, tmp_path, mode, head=head, window=window) == 2
 
 
+# ── issues: red lines before any change exists ────────────────────────────────
+
+
+@pytest.mark.parametrize(("path", "repo", "expected"), [
+    ("ci/gate.py", REPO, [3]),
+    ("governance/core.md", REPO, [3]),
+    (".github/workflows/ci.yml", REPO, [1, 3]),
+    ("infrastructure/iam/r/p.json", REPO, [1]),
+    ("infrastructure/stack.yaml", REPO, [1]),
+    ("infrastructure/bin/apply.py", REPO, [1]),
+    ("config/allowlist.yaml", REPO, [3]),
+    ("decommission.d/x.yaml", REPO, [4]),
+    ("executor/limits.yaml", "trading-repo", [2]),
+    ("scripts/check_drift.py", REPO, [3]),
+    ("executor/limits.yaml", REPO, []),
+    ("src/app.py", REPO, []),
+    ("tests/ci/gate.py", REPO, []),
+    ("docs/iam.md", REPO, []),
+])
+def test_an_issue_declaring_a_red_line_path_is_marked_before_a_weaker_drafter_takes_it(
+        path: str, repo: str, expected: list[int]) -> None:
+    assert rl.lines_of(rl.classify_issue(repo, [path], POLICY)) == expected
+
+
+@pytest.mark.parametrize(("c", "classes", "lines"), [
+    (change("ci/gate.py", added="x = 1"), {"guard-code"}, {3}),
+    (change("decommission.d/a.yaml", added="name: a"), {"decommission"}, {4}),
+    (change("executor/limits.yaml", added="max_position: 3"), {"trading-config"}, {2}),
+    (change("scripts/check_drift.py", removed="    raise SystemExit(1)"), {"check-script"}, {3}),
+    (change("config/allowlist.yaml", added="- repo-a"), {"exemption-list"}, {3}),
+    (change("infrastructure/role.yaml", added="  Effect: Allow"), {"template"}, {1}),
+    (change("infrastructure/check_drift.sh", removed="  exit 1", added="  Effect: Allow"),
+     {"template", "check-script"}, {1, 3}),
+    (change(".github/workflows/ci.yml", removed="      - run: pytest", added="    permissions:\n      contents: write"),
+     {"workflow"}, {1, 3}),
+    (change("ops/cloudwatch/alarms/a.json", status="removed"), {"alarm"}, {3}),
+    (iam(IAM, _edited(Action=["s3:*"])), {"iam-policy"}, {1}),
+], ids=lambda v: v.path if isinstance(v, rl.Change) else "")
+def test_both_evaluators_read_every_path_class_and_red_line_of_a_multi_class_path(
+        c: rl.Change, classes: set[str], lines: set[int]) -> None:
+    """One table, two evaluators: a path is in the same full set of classes whether declared or changed,
+    and each red line its change is on was flagged at intake. A class dropped from a path fails here."""
+    repo = "trading-repo" if c.path.startswith("executor/") else REPO
+    found, matched, _ = diff._actual(c, diff.Scope.of(repo, POLICY, None))  # pyright: ignore[reportPrivateUsage]
+    potential = rl.classify_paths(repo, [c.path], POLICY)
+    assert matched == {f.rule for f in potential} == classes
+    assert set(rl.lines_of(found)) == lines <= set(rl.lines_of(potential))
+
+
+#: The ops intake's path regex marked 31 of 503 ready issues that the table does not (2026-12-21). The red-line
+#: policy contract is the landing path-rule table (``diff.PATH_RULES``) and it holds no rule for any of these
+#: kinds, so each is clear by contract; the id gives the count and the rule absence. A policy change that adds
+#: a rule for one (for example a file-name-word class) must update its case here deliberately.
+@pytest.mark.parametrize("path", [
+    pytest.param("scripts/legacy_intake.py", id="20-old-engine-module-no-path-rule-matches-its-root-or-name"),
+    pytest.param("tests/test_gate_guards.py", id="2-guard-named-test-guard-code-and-check-script-rules-exclude-tests"),
+    pytest.param("policies/change-policy.md", id="2-policy-prose-the-not-graded-rule-skips-docs"),
+    pytest.param(".github/dependabot.yml", id="4-github-config-the-workflow-rule-holds-only-workflows"),
+    pytest.param("governance/authority.d/retired-guard.yaml", id="1-guard-in-a-data-file-name-no-file-name-word-rule"),
+    pytest.param("src/pkg/rss_budget.py", id="2-budget-in-a-file-name-no-file-name-word-rule"),
+])
+def test_old_intake_regex_hits_that_no_landing_rule_holds_stay_clear(path: str) -> None:
+    assert rl.classify_paths(REPO, [path], POLICY) == []
+
+
+def test_issue_labels_and_text_name_their_red_line_and_ordinary_issues_name_none() -> None:
+    def issue(title: str = "", body: str = "", labels: tuple[str, ...] = ()) -> list[int]:
+        return rl.lines_of(rl.classify_issue(REPO, ["src/app.py"], POLICY, title=title, body=body, labels=labels))
+    assert issue(labels=("lane:red-line-5",)) == [5]
+    assert issue(labels=("lane:red-line",)) == [3]
+    assert issue(labels=("Area:position-sizing",)) == [2]
+    assert issue(body="an irreversible table delete") == [4]
+    assert issue(title="tidy", body="delete a stale cache", labels=("area:docs",)) == []
+
+
+def test_an_issue_topic_that_is_not_a_regular_expression_refuses_the_policy() -> None:
+    with pytest.raises(ValidationError):
+        rl.RedLinePolicy.model_validate({"schema_version": 1, "issue_text": [{"pattern": "("}]})
+
+
+@pytest.mark.parametrize(("captured", "expected"), [("5", 5), ("12", 3), ("6", 3), ("0", 3)])
+def test_issue_topic_capture_is_limited_to_the_static_line_domain(captured: str, expected: int) -> None:
+    policy = rl.RedLinePolicy.model_validate(
+        {"schema_version": 1, "issue_labels": [{"pattern": r"red-(?P<line>[0-9]+)", "line": 3}]})
+    assert rl.lines_of(rl.classify_issue(REPO, [], policy, labels=[f"red-{captured}"])) == [expected]
 def test_parity_refuses_an_installed_version_other_than_the_pin(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["parity", "--policy", str(POLICY_FILE), "--repo", REPO, "--base", "HEAD",
                      "--head", "0" * 40, "--expected-version", "0.0.0",
