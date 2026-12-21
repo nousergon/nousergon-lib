@@ -44,7 +44,8 @@ THE CONTRACT
       "summary":   "one line an operator can act on",
       "cadence_minutes": 1440,                   # what it CLAIMS its cadence is
       "deep_link": "https://…",                  # optional, per-check evidence
-      "findings":  [{"key": "...", "detail": "..."}] }
+      "findings":  [{"key": "...", "detail": "..."}],
+      "invocation_id": "…" }                     # only under systemd: the run that wrote it
 
 The console (`crucible-dashboard` `loaders/fleet_checks_loader.py`) discovers
 producers **by S3 prefix**, so a check appears on its first successful publish
@@ -71,11 +72,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Mapping, Sequence
 
 # `datetime.UTC` is 3.11+, and this package declares requires-python >=3.9.
 # The alpha-engine-config original could use it because that repo runs 3.12
 # only; the lib's CI matrix starts at 3.9, which is where it broke on the lift.
 from datetime import datetime, timezone
+from typing import Protocol, cast
 
 from nousergon_lib import rehearsal
 
@@ -98,10 +101,10 @@ def build(
     status: str,
     summary: str,
     cadence_minutes: int | None,
-    findings: list[dict] | None = None,
+    findings: Sequence[Mapping[str, object]] | None = None,
     deep_link: str | None = None,
     now: datetime | None = None,
-) -> dict:
+) -> dict[str, object]:
     """The envelope. Pure — every producer's tests assert against this.
 
     `cadence_minutes=None` is the honest declaration for an EVENT-DRIVEN
@@ -128,7 +131,7 @@ def build(
             f"— the console derives its staleness threshold from it, and a "
             f"zero or negative cadence makes every publish instantly stale"
         )
-    return {
+    envelope: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
         "check_id": check_id,
         "label": label,
@@ -139,6 +142,11 @@ def build(
         "deep_link": deep_link,
         "findings": list(findings or []),
     }
+    # systemd gives a run's ExecStart= and ExecStopPost= the same id, so `unit_outcome` can tell this
+    # run's own verdict from an older one.
+    if invocation_id := os.environ.get("INVOCATION_ID"):
+        envelope["invocation_id"] = invocation_id
+    return envelope
 
 
 def key_for(check_id: str) -> str:
@@ -164,9 +172,19 @@ def _running_under_test() -> bool:
                 or os.environ.get("UNITTEST_CURRENT_TEST"))
 
 
-def emit(envelope: dict, *, dry_run: bool = False) -> str | None:
+class PutObject(Protocol):
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...
+
+
+def emit(
+    envelope: Mapping[str, object],
+    *,
+    dry_run: bool = False,
+    bucket: str = RESEARCH_BUCKET,
+    client: PutObject | None = None,
+) -> str | None:
     """Publish an envelope. Returns the s3:// URI, or None if nothing was
-    written.
+    written. Pass `client` to bound the call's time or set its region.
 
     Never raises — see the module docstring. A check must not go red because
     its telemetry did.
@@ -197,9 +215,9 @@ def emit(envelope: dict, *, dry_run: bool = False) -> str | None:
     # `ops/checks/` listing the console and the freshness monitor enumerate.
     # `rehearsal-2026-10-16-2` overwrote ops/checks/ae-research-self-test.
     key = rehearsal.namespaced_key(
-        key_for(envelope["check_id"]), rehearsal.rehearsal_token()
+        key_for(str(envelope["check_id"])), rehearsal.rehearsal_token()
     )
-    uri = f"s3://{RESEARCH_BUCKET}/{key}"
+    uri = f"s3://{bucket}/{key}"
     if dry_run:
         logger.info("[dry-run] would publish %s (%s)", uri, envelope["status"])
         return None
@@ -210,9 +228,11 @@ def emit(envelope: dict, *, dry_run: bool = False) -> str | None:
             "the thing under test.", uri, key, ALLOW_TEST_WRITES_ENV)
         return None
     try:
-        import boto3
-        boto3.client("s3").put_object(
-            Bucket=RESEARCH_BUCKET, Key=key,
+        if client is None:
+            import boto3  # pyright: ignore[reportMissingTypeStubs]
+            client = cast(PutObject, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
+        client.put_object(
+            Bucket=bucket, Key=key,
             Body=json.dumps(envelope, indent=2).encode(),
             ContentType="application/json",
         )
@@ -241,7 +261,8 @@ def emit_result(
     """build + emit, for the common one-line call site."""
     return emit(
         build(check_id=check_id, label=label, status=status, summary=summary,
-              cadence_minutes=cadence_minutes, findings=findings,
+              cadence_minutes=cadence_minutes,
+              findings=cast("Sequence[Mapping[str, object]] | None", findings),
               deep_link=deep_link, now=now),
         dry_run=dry_run,
     )

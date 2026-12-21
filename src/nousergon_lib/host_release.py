@@ -176,16 +176,21 @@ TAIL_LINES = 8
 TAIL_CHARS = 600
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _SECRETS = (
+    # A private key, whole or cut off at either end by whoever collected the text.
+    (re.compile(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY.*?(?:-----END [A-Z ]*PRIVATE KEY[A-Z ]*-----|\Z)"), "[REDACTED]"),
+    (re.compile(r"(?s)\A.*?-----END [A-Z ]*PRIVATE KEY[A-Z ]*-----"), "[REDACTED]"),
     # Credentials embedded in a URL: https://user:token@host/...
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@"), r"\1[REDACTED]@"),
-    (re.compile(r"(?i)\b(authorization|proxy-authorization)\s*:\s*\S+(\s+\S+)?"), r"\1: [REDACTED]"),
+    (re.compile(r"(?i)([a-z0-9+.-]://)[^/\s@]+@"), r"\1[REDACTED]@"),
+    (re.compile(r"(?i)(authorization)\\?[\"']?\s*:\s*\S+(\s+\S+)?"), r"\1: [REDACTED]"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{16,}"), r"\1 [REDACTED]"),
     (
         re.compile(
-            r"(?i)\b([a-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|credential)s?)"
-            r"(\s*[:=]\s*)[\"']?[^\s\"',;]+"
+            r"(?i)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)s?"
+            r"\\?[\"']?\s*[:=]\s*)"
+            # A quoted value to its closing quote (JSON, also escaped inside JSON), else one word.
+            r"(?:(\\?[\"'])(?:\\.|.)*?(?:\2|(?=\n|\Z))|[^\s\"',;]+)"
         ),
-        r"\1\2[REDACTED]",
+        r"\1[REDACTED]",
     ),
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})"), "[REDACTED]"),
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED]"),

@@ -197,6 +197,33 @@ def test_an_unchanged_head_with_a_stopped_or_stalled_worker_reports_failure_not_
     assert host.published() == ["error"]
 
 
+# Joined here so that no secret scanner reads this file as holding a key.
+_BEGIN, _END = ("-----" + word + " PRIVATE " + "KEY-----" for word in ("BEGIN", "END"))
+_PEM_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7hunter2VJTUt9\nshorthunter2=="
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"password": "hunter2", "user": "kept"}',
+        '{"private_key": "two hunter2 words", "user": "kept"}',
+        '{"token": "a\\"hunter2", "user": "kept"}',
+        r'{"body": "{\"api_key\": \"hunter2 x\", \"user\": \"kept\"}"}',
+        "db_password='two hunter2 words' kept",
+        '{"Authorization": "Basic hunter2"} kept',
+        "https://user:hunter2@example.test/kept",
+        f"kept\n{_BEGIN}\n{_PEM_BODY}\n{_END}\nkept",
+        f"kept\n{_BEGIN}\n{_PEM_BODY}",
+        f"{_PEM_BODY}\n{_END}\nkept",
+        f"kept {_BEGIN}\\nhunter2\\n{_END} kept",
+    ],
+)
+def test_a_credential_never_survives_masking_and_its_context_does(text: str) -> None:
+    masked = deploy.masked(text)
+    assert "hunter2" not in masked
+    assert "kept" in masked
+
+
 def test_a_fresh_host_with_no_completed_pass_deploys_while_progress_health_still_fails(tmp_path: Path) -> None:
     """Deploy waits for readiness, not progress: a first install has no completed pass, and gating it
     on one would roll back every first install; the heartbeat alarm owns progress."""
