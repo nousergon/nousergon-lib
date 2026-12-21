@@ -85,6 +85,7 @@ class CredentialError(Exception):
     """
 
     outcome: ClassVar[Literal["refused", "mint_failed"]]
+    status: int | None = None
 
     @property
     def reason(self) -> str:
@@ -92,13 +93,22 @@ class CredentialError(Exception):
 
 
 class GitHubAppTokenError(CredentialError, RuntimeError):
-    """An installation token could not be minted (fail loud, no fallback here)."""
+    """An installation token could not be minted (fail loud, no fallback here).
+
+    ``reason`` is ``mint`` (the provider was unavailable or refused) or ``malformed`` (it answered
+    with no usable token).
+    """
 
     outcome = "mint_failed"
 
-    def __init__(self, message: str, *, status: int | None = None) -> None:
+    def __init__(self, message: str, *, status: int | None = None, reason: Literal["mint", "malformed"] = "mint") -> None:
         super().__init__(message)
-        self.status: int | None = status  # the mint's HTTP status, when GitHub answered
+        self.status = status  # the mint's HTTP status, when GitHub answered
+        self._reason: str = reason
+
+    @property
+    def reason(self) -> str:
+        return self._reason
 
 
 def normalize_pem(pem: str) -> str:
@@ -420,14 +430,29 @@ def mode_token(config: CredentialConfig, mode: str, repo: str) -> str:
         raise CredentialRefused("unknown_mode")
     if repo not in grant.repositories:
         raise CredentialRefused("repo_not_allowed")
-    token = installation_token(
-        ssm_prefix=config.ssm_prefix,
-        region=config.region,
-        permissions={str(name): str(level) for name, level in grant.permissions.items()},
-        repositories=[repo],
-    )
+    return _provider_token(config, {str(name): str(level) for name, level in grant.permissions.items()}, repo)
+
+
+def _provider_token(config: CredentialConfig, permissions: dict[str, str], repo: str) -> str:
+    """The one caller of the credential provider: a token, or a :class:`CredentialError`.
+
+    Fixes the class "a credential failure that reaches a caller untyped": an unavailable provider
+    (network, timeout, HTTP error) is ``mint_failed/mint``; a response with no usable token (bad
+    JSON, a missing or malformed token) is ``mint_failed/malformed``. No provider text is chained
+    (``from None``), so nothing it echoed can reach a log through the exception.
+    """
+    try:
+        token = installation_token(
+            ssm_prefix=config.ssm_prefix, region=config.region, permissions=permissions, repositories=[repo]
+        )
+    except CredentialError:
+        raise
+    except OSError:  # network and timeouts the provider did not wrap
+        raise GitHubAppTokenError("credential provider unavailable") from None
+    except (ValueError, KeyError, TypeError):  # a response the provider could not parse
+        raise GitHubAppTokenError("credential provider response malformed", reason="malformed") from None
     if not token or any(c.isspace() for c in token):
-        raise GitHubAppTokenError("minted token is empty or malformed")
+        raise GitHubAppTokenError("minted token is empty or malformed", reason="malformed")
     return token
 
 
@@ -482,15 +507,9 @@ def git_credential_main(argv: Sequence[str] | None = None, stdin: TextIO | None 
         if op == "get":
             repo = _requested_repo(stdin or sys.stdin, config.owner)
         token = mode_token(config, mode, repo)
-    except CredentialRefused as exc:
-        _log(op=op, mode=mode, repo=repo or "-", outcome=exc.outcome, reason=exc.reason)
-        return 1
-    except GitHubAppTokenError as exc:
-        # Status only: a provider error body is never echoed.
-        _log(op=op, mode=mode, repo=repo, outcome=exc.outcome, reason=exc.reason, status=exc.status or "-")
-        return 1
-    except Exception as exc:  # noqa: BLE001 -- fail closed with the event; the message may carry provider text
-        _log(op=op, mode=mode, repo=repo or "-", outcome="mint_failed", reason=type(exc).__name__)
+    except CredentialError as exc:  # the typed pair only: a provider error body is never echoed
+        status = {} if exc.status is None else {"status": exc.status}
+        _log(op=op, mode=mode, repo=repo or "-", outcome=exc.outcome, reason=exc.reason, **status)
         return 1
     sys.stdout.write(token + "\n" if op == "token" else "username=x-access-token\npassword=" + token + "\n")
     _log(op=op, mode=mode, repo=repo, outcome="issued")
