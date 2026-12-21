@@ -164,9 +164,9 @@ def _running_under_test() -> bool:
                 or os.environ.get("UNITTEST_CURRENT_TEST"))
 
 
-def emit(envelope: dict, *, dry_run: bool = False) -> str | None:
+def emit(envelope: dict, *, dry_run: bool = False, bucket: str | None = None) -> str | None:
     """Publish an envelope. Returns the s3:// URI, or None if nothing was
-    written.
+    written. ``bucket`` is the operator's target, when the caller supplies one.
 
     Never raises — see the module docstring. A check must not go red because
     its telemetry did.
@@ -199,7 +199,8 @@ def emit(envelope: dict, *, dry_run: bool = False) -> str | None:
     key = rehearsal.namespaced_key(
         key_for(envelope["check_id"]), rehearsal.rehearsal_token()
     )
-    uri = f"s3://{RESEARCH_BUCKET}/{key}"
+    bucket = bucket or RESEARCH_BUCKET
+    uri = f"s3://{bucket}/{key}"
     if dry_run:
         logger.info("[dry-run] would publish %s (%s)", uri, envelope["status"])
         return None
@@ -212,7 +213,7 @@ def emit(envelope: dict, *, dry_run: bool = False) -> str | None:
     try:
         import boto3
         boto3.client("s3").put_object(
-            Bucket=RESEARCH_BUCKET, Key=key,
+            Bucket=bucket, Key=key,
             Body=json.dumps(envelope, indent=2).encode(),
             ContentType="application/json",
         )

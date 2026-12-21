@@ -187,7 +187,7 @@ def test_the_escape_hatch_lets_a_deliberate_write_through(monkeypatch):
 
     class _S3:
         def put_object(self, **kw):
-            wrote.append(kw["Key"])
+            wrote.append((kw["Bucket"], kw["Key"]))
 
     class _Boto:
         @staticmethod
@@ -196,7 +196,10 @@ def test_the_escape_hatch_lets_a_deliberate_write_through(monkeypatch):
 
     monkeypatch.setitem(__import__("sys").modules, "boto3", _Boto)
     assert fcr.emit(_ok()) is not None
-    assert wrote == [fcr.key_for(_ok()["check_id"])]
+    # A caller's own bucket must not fall back to the default one.
+    assert fcr.emit(_ok(), bucket="example-bucket") is not None
+    key = fcr.key_for(_ok()["check_id"])
+    assert wrote == [(fcr.RESEARCH_BUCKET, key), ("example-bucket", key)]
 
 
 def test_findings_default_to_an_empty_list_not_none():
