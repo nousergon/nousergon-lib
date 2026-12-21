@@ -1,0 +1,18 @@
+name: principles probe (temporary, never merged)
+on:
+  push:
+    branches: [claude/project-thread-xhun7m-principles-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: nousergon/nousergon-lib/.github/actions/principles@587343d7993e067ca361fa6b9a9cfcbbac26d655
+        with:
+          base: 4ca5d38066cf9d90dd27f3297f747006466e4bf4
+          head: ${{ github.sha }}
