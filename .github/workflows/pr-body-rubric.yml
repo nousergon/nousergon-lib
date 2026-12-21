@@ -1,0 +1,43 @@
+name: PR body rubric
+
+# Every agent-written pull request answers each line of
+# src/nousergon_lib/review-rubric.md in its body (nousergon_lib.pr_body_shape).
+#
+# pull_request_target: GitHub takes this file and the checkout below from the
+# default branch, so a pull request cannot weaken its own check. Never check
+# out or run the pull request's code here. Its text is read only from the
+# event file, never through an expression in `run:`.
+#
+# Not a required check, so it does not report in the merge queue. Requiring it
+# needs a `merge_group` trigger first.
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, edited, synchronize, ready_for_review, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  rubric:
+    name: PR body rubric
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7
+        with:
+          enable-cache: 'false'
+      - name: Every rubric line is answered
+        env:
+          PYTHONPATH: src
+        run: |
+          uv sync --quiet --frozen --no-dev --no-install-project
+          .venv/bin/python -m nousergon_lib.pr_body_shape

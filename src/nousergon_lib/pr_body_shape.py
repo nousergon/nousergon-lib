@@ -36,14 +36,39 @@ Scope, deliberately narrow:
   at 150 so it stays a backstop for the shape rather than a word-counting
   nag. Reviewers hold the 120.
 
+**The Rubric section** (opt-in: ``check_body(..., rubric=True)``). The packaged
+``review-rubric.md`` is the list authors and reviewers share. Its line ids are
+read from that file, and the body answers each one under a line starting
+``Rubric:``::
+
+    Rubric: src/nousergon_lib/review-rubric.md
+    - 1a: an unreadable file raises, so the check goes red
+    - 1c: n/a, the check stores nothing
+
+A ``complexity:low`` pull request may answer every line that does not apply
+at once, ``- rest: n/a, <reason>``. The check proves that each line was
+answered, never that the answer is true; the reviewer does that.
+
+``python -m nousergon_lib.pr_body_shape`` checks the pull request in the
+GitHub event file. It fails on the Rubric section only and reports the other
+shape problems without failing.
+
 What it can NOT see, and does not pretend to: whether the proof sentence's
 command actually ran before the PR opened. That half stays review-enforced.
 """
 
 from __future__ import annotations
 
+import os
 import re
+import sys
 from dataclasses import dataclass, field
+from importlib.resources import files
+from pathlib import Path
+
+from pydantic import BaseModel
+
+from nousergon_lib.review_policy import Complexity, complexity_of
 
 #: The paragraph limit this check enforces. The policy's target is 120.
 MAX_PROSE_WORDS = 150
@@ -82,16 +107,40 @@ _FURNITURE = re.compile(
     re.IGNORECASE,
 )
 
+RUBRIC_FILE = "review-rubric.md"
+
+_LIST_LINE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
+_RUBRIC_FILE_LINE = re.compile(r"^- \*\*(\d+[a-z]) \S")
+_RUBRIC_START = re.compile(r"^Rubric:")
+_RUBRIC_ANSWER = re.compile(r"^- ([A-Za-z0-9]{1,8}):(.*)$")
+#: The one line that may stand for every id that does not apply.
+_REST = "rest"
+_NOT_APPLICABLE = re.compile(r"^\W*(?:n[/.]?a|not applicable|none)\b", re.IGNORECASE)
+_PLACEHOLDER = re.compile(r"\W*(?:todo|tbd|fixme)\W*", re.IGNORECASE)
+_HTML_TAG = re.compile(r"<[^<>]*>")
+#: Text GitHub does not render as the body's own words. An unclosed comment or
+#: fence hides everything after it, so it does here too.
+_HIDDEN = re.compile(
+    r"<!--.*?(?:-->|\Z)|^ {0,3}(?P<fence>`{3,}|~{3,}).*?(?:^ {0,3}(?P=fence)[`~]*[ \t]*$|\Z)",
+    re.DOTALL | re.MULTILINE,
+)
+
+
+class RubricFileError(RuntimeError):
+    """The packaged rubric yields no trustworthy list of ids."""
+
 
 @dataclass
 class ShapeResult:
     """The verdict on one body: ``ok``, the problems found, and why it was
-    in or out of scope."""
+    in or out of scope. ``rubric_problems`` stays empty unless the caller
+    asked for the Rubric section to be checked."""
 
     ok: bool
     scope: str
     problems: list[str] = field(default_factory=list)
     prose_words: int = 0
+    rubric_problems: list[str] = field(default_factory=list)
 
 
 def is_agent_authored(body: str) -> bool:
@@ -120,11 +169,120 @@ def prose_word_count(body: str) -> int:
     return words
 
 
-def check_body(body: str, author_login: str = "", author_type: str = "") -> ShapeResult:
+def _rubric_ids() -> tuple[str, ...]:
+    """The line ids of the packaged rubric, in file order. A list line without
+    an id, a repeated id or no id at all raises: a check that lost part of its
+    list must not pass."""
+    ids: list[str] = []
+    text = files("nousergon_lib").joinpath(RUBRIC_FILE).read_text(encoding="utf-8")
+    for number, line in enumerate(text.splitlines(), 1):
+        if not _LIST_LINE.match(line):
+            continue
+        match = _RUBRIC_FILE_LINE.match(line)
+        if match is None or match[1] in ids:
+            raise RubricFileError(f"{RUBRIC_FILE} line {number} has no id of its own")
+        ids.append(match[1])
+    if not ids:
+        raise RubricFileError(f"{RUBRIC_FILE} lists no ids")
+    return tuple(ids)
+
+
+def _answer_problem(answer: str) -> str | None:
+    """Why ``answer`` answers nothing, or None. An angle-bracket placeholder
+    is an HTML tag to GitHub, so it is not rendered and does not count."""
+    words = _HTML_TAG.sub("", answer)
+    if not re.search(r"\w", words):
+        return "is template placeholder text" if answer.strip() else "has no answer"
+    if _PLACEHOLDER.fullmatch(words):
+        return "is template placeholder text"
+    not_applicable = _NOT_APPLICABLE.match(words)
+    if not_applicable and not re.search(r"\w", words[not_applicable.end() :]):
+        return "says n/a without a reason"
+    return None
+
+
+def _split_rubric(body: str) -> tuple[str, int, list[tuple[str, str]], int]:
+    """``body`` without its Rubric sections, the number of sections, their
+    ``(id, answer)`` pairs, and how many list lines in them had no id.
+
+    A section runs from ``Rubric:`` over its list lines and their wrapped or
+    indented text, and ends at a heading, a field or footer line, or a new
+    unindented paragraph.
+    """
+    outside: list[str] = []
+    answers: list[tuple[str, str]] = []
+    sections = malformed = 0
+    inside = after_blank = False
+    for line in _HIDDEN.sub("", body.replace("\r\n", "\n")).split("\n"):
+        if _RUBRIC_START.match(line):
+            sections += 1
+            inside, after_blank = True, True
+            continue
+        ends = (
+            _HEADING.match(line)
+            or _KEY_LINE.match(line)
+            or _FURNITURE.match(line)
+            or (after_blank and not line.startswith((" ", "\t")) and not _LIST_LINE.match(line))
+        )
+        if inside and line.strip() and ends:
+            inside = False
+        if not inside:
+            outside.append(line)
+        elif not line.strip():
+            after_blank = True
+        elif match := _RUBRIC_ANSWER.match(line):
+            answers.append((match[1], match[2]))
+            after_blank = False
+        elif _LIST_LINE.match(line) and not line.startswith((" ", "\t")):
+            malformed += 1
+            after_blank = False
+        elif answers:
+            answers[-1] = (answers[-1][0], f"{answers[-1][1]} {line.strip()}")
+            after_blank = False
+    return "\n".join(outside), sections, answers, malformed
+
+
+def _check_rubric(
+    sections: int, answers: list[tuple[str, str]], malformed: int, complexity: Complexity | None
+) -> list[str]:
+    ids = _rubric_ids()
+    if sections == 0:
+        return [f"no line starting `Rubric:` followed by one `- <id>: <answer>` line per id in {RUBRIC_FILE}"]
+    problems: list[str] = []
+    if sections > 1:
+        problems.append("more than one line starting `Rubric:`")
+    if malformed:
+        problems.append(f"{malformed} Rubric list line(s) not written as `- <id>: <answer>`")
+    given = [name for name, _ in answers]
+    problems += [f"Rubric {name} is answered more than once" for name in dict.fromkeys(given) if given.count(name) > 1]
+    for name, answer in answers:
+        if name not in ids and name != _REST:
+            problems.append(f"Rubric {name} is not an id in {RUBRIC_FILE}")
+        elif why := _answer_problem(answer):
+            problems.append(f"Rubric {name} {why}")
+        elif name == _REST and not _NOT_APPLICABLE.match(answer):
+            problems.append(f"Rubric {_REST} must be `n/a, <reason>`")
+    if _REST in given and complexity != "low":
+        problems.append(f"Rubric {_REST} is only for a pull request labelled complexity:low; answer every id")
+    if _REST not in given or complexity != "low":
+        problems += [f"Rubric {name} is missing" for name in ids if name not in given]
+    return problems
+
+
+def check_body(
+    body: str,
+    author_login: str = "",
+    author_type: str = "",
+    *,
+    rubric: bool = False,
+    complexity: Complexity | None = None,
+) -> ShapeResult:
     """Check one PR body against the policy shape.
 
     Never raises on content: every problem is a string in ``problems``, so
-    the caller decides whether to fail, comment or only report.
+    the caller decides whether to fail, comment or only report. With
+    ``rubric``, the Rubric section is checked into ``rubric_problems`` and
+    left out of the other rules; an unusable rubric file raises.
     """
     if author_type.lower() == "bot" or (author_login and _BOT_LOGINS.search(author_login)):
         return ShapeResult(True, "bot author, exempt by policy")
@@ -132,6 +290,10 @@ def check_body(body: str, author_login: str = "", author_type: str = "") -> Shap
         return ShapeResult(True, "human-authored body, elements may take any form")
 
     problems: list[str] = []
+    rubric_problems: list[str] = []
+    if rubric:
+        body, sections, answers, malformed = _split_rubric(body)
+        rubric_problems = _check_rubric(sections, answers, malformed, complexity)
     text = _strip_non_prose(body)
 
     for key in REQUIRED_KEYS:
@@ -152,7 +314,7 @@ def check_body(body: str, author_login: str = "", author_type: str = "") -> Shap
         problems.append(f"{words} words of prose; the paragraph is at most 120 (checked at {MAX_PROSE_WORDS})")
 
     scope = "decision-queue body" if decision_queue else "agent-authored body"
-    return ShapeResult(not problems, scope, problems, words)
+    return ShapeResult(not problems and not rubric_problems, scope, problems, words, rubric_problems)
 
 
 def explain(result: ShapeResult) -> str:
@@ -160,5 +322,53 @@ def explain(result: ShapeResult) -> str:
     if result.ok:
         return f"PR body shape OK ({result.scope}, {result.prose_words} prose words)."
     lines = ["PR body does not follow change-control-policy.md § PR body requirements:"]
-    lines += [f"- {p}" for p in result.problems]
+    lines += [f"- {p}" for p in result.problems + result.rubric_problems]
     return "\n".join(lines)
+
+
+class _User(BaseModel):
+    login: str
+    type: str
+
+
+class _Label(BaseModel):
+    name: str
+
+
+class _PullRequest(BaseModel):
+    number: int
+    body: str | None
+    user: _User
+    labels: list[_Label]
+
+
+class _Event(BaseModel):
+    pull_request: _PullRequest
+
+
+def main() -> int:
+    """Check the pull request in the GitHub event file. Exit 1 when its Rubric
+    section is incomplete, 2 when the check itself could not run."""
+    try:
+        event = _Event.model_validate_json(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+        pull = event.pull_request
+        result = check_body(
+            pull.body or "",
+            pull.user.login,
+            pull.user.type,
+            rubric=True,
+            complexity=complexity_of(label.name for label in pull.labels),
+        )
+    except (KeyError, OSError, ValueError, RubricFileError) as error:
+        print(f"::error title=PR body rubric::the check could not run: {type(error).__name__}")
+        return 2
+    for problem in result.rubric_problems:
+        print(f"::error title=PR body rubric::{problem}")
+    for problem in result.problems:
+        print(f"not enforced: {problem}")
+    print(f"PR #{pull.number}: {result.scope}, {len(result.rubric_problems)} rubric problem(s)")
+    return 1 if result.rubric_problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

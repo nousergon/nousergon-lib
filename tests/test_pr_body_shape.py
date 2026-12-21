@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from nousergon_lib.pr_body_shape import check_body, explain, prose_word_count
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from nousergon_lib import pr_body_shape
+from nousergon_lib.pr_body_shape import check_body, explain, main, prose_word_count
 
 ATTR = (
     '<!-- claude-projects-attribution: {"github_login":"cipher813"} -->\n'
@@ -77,3 +84,81 @@ def test_decision_queue_structure_is_allowed():
 def test_explain_names_the_policy():
     assert "§ PR body requirements" in explain(check_body(good().replace(FIELDS, "")))
     assert explain(check_body(good())).startswith("PR body shape OK")
+
+
+TEMPLATE = (Path(__file__).parents[1] / ".github" / "pull_request_template.md").read_text(encoding="utf-8")
+RUBRIC = re.sub(r"(?m)^(- \w+:)$", r"\1 met, a test shows it", TEMPLATE[TEMPLATE.index("Rubric:") :].split("\n\n")[0])
+
+
+def rubric_problems(section: str, complexity: str | None = None) -> list[str]:
+    body = ATTR + PARA + section + "\n\n" + FIELDS + FOOTER
+    return check_body(body, rubric=True, complexity=complexity).rubric_problems  # type: ignore[arg-type]
+
+
+def test_template_ids_drifting_from_the_rubric_file_refuse_every_new_pr():
+    problems = check_body(ATTR + TEMPLATE, rubric=True).rubric_problems
+    assert problems == [f"Rubric {name} has no answer" for name in pr_body_shape._rubric_ids()]
+    assert rubric_problems(RUBRIC) == []
+
+
+@pytest.mark.parametrize(
+    ("section", "problem"),
+    [
+        ("", "no line starting `Rubric:`"),
+        (RUBRIC.replace("- 1b:", "  - 1b:"), "Rubric 1b is missing"),
+        (RUBRIC + "\n- 1b: again", "Rubric 1b is answered more than once"),
+        (RUBRIC + "\n- 9z: met", "Rubric 9z is not an id"),
+        (RUBRIC + "\n- met", "not written as"),
+        (RUBRIC + "\n\n" + RUBRIC, "more than one line starting `Rubric:`"),
+        (re.sub("- 1b: .*", "- 1b: **N/A**.", RUBRIC), "Rubric 1b says n/a without a reason"),
+        (re.sub("- 1b: .*", "- 1b: n/a, <reason>", RUBRIC), "Rubric 1b says n/a without a reason"),
+        (re.sub("- 1b: .*", "- 1b: <how this change meets it>", RUBRIC), "Rubric 1b is template placeholder text"),
+        (re.sub("- 1b: .*", "- 1b: TBD", RUBRIC), "Rubric 1b is template placeholder text"),
+        (re.sub("- 1b: .*", "- 1b: <!-- met -->", RUBRIC), "Rubric 1b has no answer"),
+        ("<!--\n" + RUBRIC, "no line starting `Rubric:`"),
+        ("~~~\n" + RUBRIC + "\n~~~", "no line starting `Rubric:`"),
+    ],
+)
+def test_unanswered_rubric_line_reaches_review(section: str, problem: str):
+    found = rubric_problems(section)
+    assert any(problem in p for p in found), found
+
+
+def test_rest_line_lets_only_a_low_complexity_pr_skip_ids():
+    rest = "Rubric:\n- 1a: met\n- rest: n/a, documentation only"
+    assert rubric_problems(rest, "low") == []
+    assert any("complexity:low" in p for p in rubric_problems(rest, "mid"))
+    assert any("Rubric 1b is missing" in p for p in rubric_problems(rest))
+    assert rubric_problems("Rubric:\n- rest: n/a", "low") == ["Rubric rest says n/a without a reason"]
+    assert rubric_problems("Rubric:\n- rest: all met", "low") == ["Rubric rest must be `n/a, <reason>`"]
+
+
+def test_long_wrapped_answers_do_not_push_a_body_over_the_word_limit():
+    wrapped = RUBRIC.replace("it\n", "it\r\n  " + "indented " * 100 + "\r\n" + "lazy " * 100 + "\r\n")
+    r = check_body(ATTR + PARA + wrapped + "\n\n" + FIELDS + FOOTER, rubric=True)
+    assert r.ok, explain(r)
+    assert r.prose_words == len(PARA.split())
+
+
+def test_callers_that_did_not_opt_in_are_not_failed_by_a_missing_rubric():
+    assert check_body(good()).ok
+    assert not check_body(good(), rubric=True).ok
+
+
+@pytest.mark.parametrize("text", [None, "# Rubric\n", "- **1a One.** x\n- 1b Two. x\n", "- **1a A.** x\n- **1a B.** x\n"])
+def test_damaged_rubric_file_or_event_never_passes_a_pr(tmp_path, monkeypatch, capsys, text):
+    pull = {"number": 7, "body": good() + RUBRIC, "user": {"login": "someone", "type": "User"}, "labels": []}
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": pull}))
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    assert main() == 0
+    event.write_text(json.dumps({"pull_request": pull | {"body": good()}}))
+    assert main() == 1
+    event.write_text(json.dumps({"merge_group": {}}))
+    assert main() == 2
+    event.write_text(json.dumps({"pull_request": pull}))
+    if text is not None:
+        (tmp_path / pr_body_shape.RUBRIC_FILE).write_text(text)
+    monkeypatch.setattr(pr_body_shape, "files", lambda _package: tmp_path)
+    assert main() == 2
+    assert "could not run" in capsys.readouterr().out
