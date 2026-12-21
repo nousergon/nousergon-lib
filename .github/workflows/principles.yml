@@ -15,8 +15,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # The event base SHA can lag behind the base used to build GitHub's test merge.
+      - name: Resolve the pull request base
+        if: github.event_name == 'pull_request'
+        id: pr-base
+        run: printf 'sha=%s\n' "$(git rev-parse "${GITHUB_SHA}^1")" >> "$GITHUB_OUTPUT"
       - uses: nousergon/nousergon-lib/.github/actions/principles@ed98bc3d0ab9a69bb36991a45cd72683cbfecb1c
         with:
-          base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          base: ${{ steps.pr-base.outputs.sha || github.event.merge_group.base_sha }}
           head: ${{ github.sha }}
           lib-version: '0.124.280'
