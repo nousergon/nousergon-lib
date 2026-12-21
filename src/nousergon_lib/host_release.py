@@ -188,7 +188,7 @@ _SECRETS = (
             r"(?i)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)s?"
             r"\\?[\"']?\s*[:=]\s*)"
             # A quoted value to its closing quote (JSON, also escaped inside JSON), else one word.
-            r"(?:(\\?[\"'])(?:\\.|.)*?(?:\2|(?=\n|\Z))|[^\s\"',;]+)"
+            r"(?:(\\?[\"'])(?:\\.|[^\\\n]|\\(?=\n|\Z))*?(?:\2|(?=\n|\Z))|[^\s\"',;]+)"
         ),
         r"\1[REDACTED]",
     ),

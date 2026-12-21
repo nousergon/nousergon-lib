@@ -209,6 +209,7 @@ _PEM_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7hunter2VJTUt9\n
         '{"private_key": "two hunter2 words", "user": "kept"}',
         '{"token": "a\\"hunter2", "user": "kept"}',
         r'{"body": "{\"api_key\": \"hunter2 x\", \"user\": \"kept\"}"}',
+        '{"token": "' + "\\" * 20_000 + 'hunter2", "user": "kept"}',
         "db_password='two hunter2 words' kept",
         '{"Authorization": "Basic hunter2"} kept',
         "https://user:hunter2@example.test/kept",

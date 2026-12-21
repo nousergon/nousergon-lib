@@ -180,11 +180,12 @@ def emit(
     envelope: Mapping[str, object],
     *,
     dry_run: bool = False,
-    bucket: str = RESEARCH_BUCKET,
+    bucket: str | None = None,
     client: PutObject | None = None,
 ) -> str | None:
     """Publish an envelope. Returns the s3:// URI, or None if nothing was
-    written. Pass `client` to bound the call's time or set its region.
+    written. ``bucket`` is the operator's target, when the caller supplies one.
+    Pass `client` to bound the call's time or set its region.
 
     Never raises — see the module docstring. A check must not go red because
     its telemetry did.
@@ -217,6 +218,7 @@ def emit(
     key = rehearsal.namespaced_key(
         key_for(str(envelope["check_id"])), rehearsal.rehearsal_token()
     )
+    bucket = bucket or RESEARCH_BUCKET
     uri = f"s3://{bucket}/{key}"
     if dry_run:
         logger.info("[dry-run] would publish %s (%s)", uri, envelope["status"])

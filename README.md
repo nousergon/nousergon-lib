@@ -224,6 +224,16 @@ cannot disagree. Stdlib + `pyyaml` only.
 workflow-health-semantics --workflow-dir .github/workflows
 ```
 
+### `workflow_health` — scheduled workflows that stopped, never ran, or keep failing
+
+Reads the named repositories through the GitHub REST API and publishes one
+`fleet_check_result` envelope on every run. A workflow that cannot be measured is
+`unknown`, never healthy. Repositories, bucket and cadence are the caller's.
+
+```bash
+python -m nousergon_lib.workflow_health owner/repo --cadence-minutes 1440 --dry-run
+```
+
 ### `workflow_filters` — GitHub Actions filter grammar and trigger-scope audit
 
 Evaluates `branches`/`paths` filters with GitHub's documented pattern grammar (`*` stops at
