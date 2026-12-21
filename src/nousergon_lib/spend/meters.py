@@ -8,19 +8,23 @@ from typing import Annotated
 
 import requests
 from krepis.http_retry import request_with_retry
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 from typing_extensions import assert_never
 
-from nousergon_lib.spend.models import DeepInfraSource, FixedSource, NoneSource, Reading, Source
+from nousergon_lib.spend.models import (
+    DeepInfraSource,
+    FixedSource,
+    NoneSource,
+    Reading,
+    Source,
+    SpendError,
+    safe_reason,
+)
 
 DEEPINFRA_USAGE_URL = "https://api.deepinfra.com/payment/usage"
 
 #: Reads a secret by name.
 Secret = Callable[[str], str]
-
-
-class MeterError(RuntimeError):
-    """A failed read whose message is safe to publish: it holds no credential or response body."""
 
 
 class _DeepInfraMonth(BaseModel):
@@ -40,16 +44,13 @@ def deepinfra(source: DeepInfraSource, now: datetime, secret: Secret) -> Reading
         session.headers["Authorization"] = f"Bearer {secret(source.secret)}"
         response = request_with_retry(DEEPINFRA_USAGE_URL, params={"from": period}, session=session, label="deepinfra")
     if response.status_code in (401, 403):
-        raise MeterError(f"HTTP {response.status_code}: the key is refused or lacks the billing:read scope")
+        raise SpendError(f"HTTP {response.status_code}: the key is refused or lacks the billing:read scope")
     if response.status_code != 200:
-        raise MeterError(f"HTTP {response.status_code}")
-    try:
-        usage = _DeepInfraUsage.model_validate_json(response.content)
-    except ValidationError as exc:
-        raise MeterError("the usage response does not have the expected shape") from exc
+        raise SpendError(f"HTTP {response.status_code}")
+    usage = _DeepInfraUsage.model_validate_json(response.content)
     totals = [month.total_cost for month in usage.months if month.period == period]
     if len(totals) != 1:
-        raise MeterError(f"the usage response lists {period} {len(totals)} times")
+        raise SpendError(f"the usage response lists {period} {len(totals)} times")
     return Reading(status="ok", BilledCost=totals[0] / 100)
 
 
@@ -64,6 +65,4 @@ def read(source: Source, now: datetime, secret: Secret) -> Reading:
             return Reading(status="unmetered", reason=source.why)
         assert_never(source)
     except Exception as exc:  # noqa: BLE001 - every failure is the same answer: no figure
-        # Only our own messages are published: a library's can carry a header or a response body.
-        reason = str(exc) if isinstance(exc, MeterError) else f"read failed: {type(exc).__name__}"
-        return Reading(status="error", reason=reason)
+        return Reading(status="error", reason=f"read failed: {safe_reason(exc)}")

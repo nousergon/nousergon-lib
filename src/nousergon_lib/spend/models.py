@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import datetime
 from typing import Annotated, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from typing_extensions import Self
 
 Usd = Annotated[float, Field(ge=0, allow_inf_nan=False)]
@@ -14,6 +15,23 @@ Mode = Literal["shadow", "live"]
 #: Only a line read in this run is ``ok``. ``fixed`` is a configured price, ``error`` a failed read
 #: and ``unmetered`` a line no API measures: a reader must treat all three as unknown spend.
 Status = Literal["ok", "fixed", "error", "unmetered"]
+
+
+class SpendError(RuntimeError):
+    """A failure whose message is safe to log and publish: it holds no input, credential or response."""
+
+
+def safe_reason(exc: BaseException) -> str:
+    """Why something failed, without the input that caused it: a library's message can quote a rejected
+    config value, a header or a response body, so only positions, field paths and error types are given."""
+    if isinstance(exc, SpendError):
+        return str(exc)
+    if isinstance(exc, ValidationError):
+        errors = exc.errors(include_url=False, include_context=False, include_input=False)
+        return "; ".join(f"{'.'.join(map(str, error['loc'])) or 'document'}: {error['type']}" for error in errors)
+    if isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark is not None:
+        return f"{type(exc).__name__} at line {exc.problem_mark.line + 1}, column {exc.problem_mark.column + 1}"
+    return type(exc).__name__
 
 
 class _Config(BaseModel):
@@ -65,8 +83,12 @@ Source = Annotated[Union[DeepInfraSource, FixedSource, NoneSource], Field(discri
 class SpendConfig(_Config):
     #: ``shadow`` writes the document and never pages. ``live`` also pages.
     mode: Mode
-    #: Each run writes ``<document>YYYY-MM.json``.
+    #: Live writes ``<document>YYYY-MM.json``, shadow ``<document>shadow/YYYY-MM.json``.
     document: Annotated[str, Field(pattern=r"^s3://[^/]+/(?:[^/]+/)+$")]
+    #: Bucket of the fleet check envelopes (``nousergon_lib.fleet_check_result``).
+    checks_bucket: Annotated[str, Field(min_length=1)]
+    #: How often the caller really runs this; an envelope older than that is stale.
+    cadence_minutes: Annotated[int, Field(gt=0)]
     sources: Annotated[list[Source], Field(min_length=1)]
 
     @model_validator(mode="after")
@@ -106,8 +128,7 @@ class Row(BaseModel):
     verdict: str
     error: str | None = None
     note: str | None = None
-    #: The month-to-date figure at the last good read of each day.
-    daily: dict[date, float] = Field(default_factory=dict)
+    #: The first run of the current streak of failed reads.
     unknown_since: datetime | None = None
 
 
@@ -119,5 +140,3 @@ class Document(BaseModel):
     mode: Mode
     run_id: str
     providers: list[Row]
-    #: Alert conditions already paged and not yet cleared. Always empty in shadow.
-    open_alerts: list[str] = Field(default_factory=list)

@@ -8,7 +8,7 @@ from typing import Protocol, TypedDict, cast
 import boto3  # pyright: ignore[reportMissingTypeStubs]
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
 
-from nousergon_lib.spend.models import Document
+from nousergon_lib.spend.models import Document, SpendConfig, SpendError
 
 
 class _Body(Protocol):
@@ -25,10 +25,13 @@ class S3Client(Protocol):
 
 
 class DocumentStore:
-    """Documents at ``<prefix>YYYY-MM.json``."""
+    """Live documents at ``<prefix>YYYY-MM.json``, shadow ones at ``<prefix>shadow/YYYY-MM.json``:
+    neither mode ever reads or writes the other's."""
 
-    def __init__(self, prefix: str, client: S3Client | None = None) -> None:
-        self._bucket, _, self._prefix = prefix.removeprefix("s3://").partition("/")
+    def __init__(self, config: SpendConfig, client: S3Client | None = None) -> None:
+        self._mode = config.mode
+        self._bucket, _, prefix = config.document.removeprefix("s3://").partition("/")
+        self._prefix = f"{prefix}shadow/" if config.mode == "shadow" else prefix
         self._client = client or cast(S3Client, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
 
     def _load(self, period: str) -> Document | None:
@@ -36,15 +39,19 @@ class DocumentStore:
             found = self._client.get_object(Bucket=self._bucket, Key=f"{self._prefix}{period}.json")
         except ClientError as exc:
             response = cast("dict[str, dict[str, str]]", exc.response)
-            if response.get("Error", {}).get("Code") == "NoSuchKey":
+            code = response.get("Error", {}).get("Code")
+            if code == "NoSuchKey":
                 return None
-            raise
-        return Document.model_validate_json(found["Body"].read())
+            raise SpendError(f"the {period} document could not be read: {code}") from exc
+        document = Document.model_validate_json(found["Body"].read())
+        if (document.period, document.mode) != (period, self._mode):
+            raise SpendError(f"the object for {period} ({self._mode}) holds another period's or mode's document")
+        return document
 
     def previous(self, now: datetime) -> Document | None:
-        """This month's document, or last month's on the first run of a month. Any failure but a
-        missing object raises: writing over a history that could not be read would lose it. Without
-        list permission on the prefix S3 answers a missing object with AccessDenied, which raises."""
+        """This month's document, or last month's on the first run of a month. Anything but a missing
+        object raises, so a document that was not understood is never written over. Without list
+        permission on the prefix S3 answers a missing object with AccessDenied, which raises."""
         last_month = now.date().replace(day=1) - timedelta(days=1)
         return self._load(now.strftime("%Y-%m")) or self._load(last_month.strftime("%Y-%m"))
 
