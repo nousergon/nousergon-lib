@@ -71,11 +71,16 @@ from __future__ import annotations
 import json
 import logging
 import os
+import traceback
+from collections.abc import Callable, Collection, Iterable
 
 # `datetime.UTC` is 3.11+, and this package declares requires-python >=3.9.
 # The alpha-engine-config original could use it because that repo runs 3.12
 # only; the lib's CI matrix starts at 3.9, which is where it broke on the lift.
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from typing import Literal
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from nousergon_lib import rehearsal
 
@@ -164,9 +169,9 @@ def _running_under_test() -> bool:
                 or os.environ.get("UNITTEST_CURRENT_TEST"))
 
 
-def emit(envelope: dict, *, dry_run: bool = False) -> str | None:
+def emit(envelope: dict, *, dry_run: bool = False, bucket: str | None = None) -> str | None:
     """Publish an envelope. Returns the s3:// URI, or None if nothing was
-    written.
+    written. ``bucket`` is the operator's target, when the caller supplies one.
 
     Never raises — see the module docstring. A check must not go red because
     its telemetry did.
@@ -199,7 +204,8 @@ def emit(envelope: dict, *, dry_run: bool = False) -> str | None:
     key = rehearsal.namespaced_key(
         key_for(envelope["check_id"]), rehearsal.rehearsal_token()
     )
-    uri = f"s3://{RESEARCH_BUCKET}/{key}"
+    bucket = bucket or RESEARCH_BUCKET
+    uri = f"s3://{bucket}/{key}"
     if dry_run:
         logger.info("[dry-run] would publish %s (%s)", uri, envelope["status"])
         return None
@@ -212,7 +218,7 @@ def emit(envelope: dict, *, dry_run: bool = False) -> str | None:
     try:
         import boto3
         boto3.client("s3").put_object(
-            Bucket=RESEARCH_BUCKET, Key=key,
+            Bucket=bucket, Key=key,
             Body=json.dumps(envelope, indent=2).encode(),
             ContentType="application/json",
         )
@@ -245,3 +251,101 @@ def emit_result(
               deep_link=deep_link, now=now),
         dry_run=dry_run,
     )
+
+
+#: Clock difference allowed before an ``observed_at`` in the future is refused.
+CLOCK_SKEW = timedelta(minutes=5)
+
+#: Longest summary :func:`run_check` publishes. Problems come first, and findings are never cut.
+SUMMARY_LIMIT = 1000
+
+
+class Measurement(BaseModel):
+    """One measured fact. ``unknown`` means it could not be measured, never that it looks fine."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    key: str = Field(min_length=1)
+    state: Literal["ok", "attention", "unknown"]
+    detail: str
+    #: When the data was read or produced, not when the check ran.
+    observed_at: AwareDatetime
+    #: Older than this, the measurement counts as ``unknown`` whatever its state.
+    max_age: timedelta = Field(gt=timedelta(0))
+
+
+def derive(
+    measured: Collection[Measurement], expected: Collection[str], now: datetime
+) -> tuple[str, str, list[dict[str, str]]]:
+    """``(status, summary, findings)`` from the measurements and the declared keys. Pure.
+
+    ``error`` when nothing is declared, a declared key was not measured, a measured key was not
+    declared (the declaration and the check disagree, so neither can vouch for the other), or a
+    measurement is ``unknown`` or outside its age. Otherwise ``attention`` if any measurement says
+    so, else ``ok``. A key measured twice counts by its worst state, and every finding is kept.
+    """
+    declared = frozenset(expected)
+    unmeasured = [] if declared else [("declaration", "no expected key is declared")]
+    unmeasured += [(key, "expected but not measured") for key in sorted(declared - {item.key for item in measured})]
+    attention: list[tuple[str, str]] = []
+    healthy: list[tuple[str, str]] = []
+    for item in measured:
+        if item.key not in declared:
+            unmeasured.append((item.key, f"measured but not declared: {item.detail}"))
+        elif not -CLOCK_SKEW <= now - item.observed_at <= item.max_age:
+            unmeasured.append((item.key, f"out of date (read {item.observed_at.isoformat()}): {item.detail}"))
+        elif item.state == "unknown":
+            unmeasured.append((item.key, item.detail))
+        else:
+            (attention if item.state == "attention" else healthy).append((item.key, item.detail))
+    problems = unmeasured + attention
+    status = STATUS_ERROR if unmeasured else STATUS_ATTENTION if attention else STATUS_OK
+    good = {key for key, _ in healthy} - {key for key, _ in problems}
+    details = "; ".join(f"{key}: {detail}" for key, detail in problems + healthy)
+    summary = f"{len(good)} of {len(declared)} ok. {details}"
+    if len(summary) > SUMMARY_LIMIT:
+        summary = summary[: SUMMARY_LIMIT - 1] + "\u2026"
+    return status, summary, [{"key": key, "detail": detail} for key, detail in problems]
+
+
+def _failure(exc: BaseException) -> str:
+    """Exception type and innermost code locations. Never its text, which can hold a secret or a host."""
+    frames = reversed(traceback.extract_tb(exc.__traceback__)[-3:])
+    return f"{type(exc).__name__} at " + " < ".join(f"{os.path.basename(f.filename)}:{f.lineno}" for f in frames)
+
+
+def run_check(
+    check_id: str,
+    measure: Callable[[], Iterable[Measurement]],
+    *,
+    label: str,
+    expected: Collection[str],
+    bucket: str,
+    cadence_minutes: int,
+    dry_run: bool = False,
+) -> int:
+    """Measure, derive the verdict with :func:`derive`, publish it, and return the exit status.
+
+    The caller never states a verdict. ``expected`` comes from its declared configuration, never
+    from what ``measure`` found. The exit status is 1 for an ``error`` verdict or a failed publish.
+    After a failed publish the previous record stays, and its own ``ran_at`` and ``cadence_minutes``
+    make it stale, so a cadence is required here. This function does not page.
+    """
+    if not bucket:
+        raise ValueError("bucket must be named")
+    if not cadence_minutes or cadence_minutes < 0:
+        raise ValueError("a positive cadence is required: without one an old record never reads as stale")
+    try:
+        measured = list(measure())
+        status, summary, findings = derive(measured, expected, datetime.now(timezone.utc))
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - a check that breaks must say so
+        status, summary = STATUS_ERROR, f"The check failed before it could measure: {_failure(exc)}"
+        findings = [{"key": "check-failed", "detail": summary}]
+    envelope: dict[str, object] = build(  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict
+        check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
+        findings=findings,
+    )
+    uri = emit(envelope, dry_run=dry_run, bucket=bucket)
+    print(json.dumps({"component": check_id, "step": "check", "status": status, "summary": summary,
+                      "findings": findings, "published": uri is not None}), flush=True)
+    return int(status == STATUS_ERROR or (uri is None and not dry_run))

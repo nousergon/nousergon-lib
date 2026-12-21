@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import json
 import os
 import shutil
 import subprocess
@@ -15,13 +14,13 @@ from pathlib import Path
 
 import pytest
 
-from nousergon_lib import actions_billing, fleet_check_result
+from nousergon_lib import actions_billing
 
 psycopg2 = pytest.importorskip("psycopg2")
 
 NOW = datetime(2030, 3, 2, 12, tzinfo=timezone.utc)
 YESTERDAY, DAY_BEFORE = date(2030, 3, 1), date(2030, 2, 28)
-ARGS = ["--org", "example", "--repo", "private-a", "--daily-cap", "100", "--days", "2"]
+ARGS = ["--org", "example", "--repo", "private-a", "--daily-cap", "100", "--days", "2", "--bucket", "example-bucket"]
 
 
 def item(day: str, quantity: float, repo: str | None = "private-a", **changes: object) -> dict[str, object]:
@@ -46,17 +45,25 @@ def database_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 
 
 @pytest.fixture
-def published(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+def measured(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+    """Per run, ``{key: (state, detail)}``. ``run_check`` has its own tests; here it checks the keys agree."""
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
             return NOW
 
-    sent: list[dict] = []
+    runs: list[dict] = []
+
+    def run_check(_check_id, measure, *, expected, **_):
+        facts = {fact.key: (fact.state, fact.detail) for fact in measure()}
+        assert sorted(facts) == sorted(expected)
+        runs.append(facts)
+        return 0
+
     monkeypatch.setattr(actions_billing, "datetime", Clock)
-    monkeypatch.setattr(fleet_check_result, "emit", lambda envelope, **_: sent.append(envelope) or "uri")
+    monkeypatch.setattr(actions_billing, "run_check", run_check)
     monkeypatch.setenv("GITHUB_BILLING_TOKEN", "t")
-    return sent
+    return runs
 
 
 def fake_github(monkeypatch: pytest.MonkeyPatch, rows: list[dict], names: dict[str, str] | None = None) -> list[str]:
@@ -77,12 +84,8 @@ def fake_github(monkeypatch: pytest.MonkeyPatch, rows: list[dict], names: dict[s
     return asked
 
 
-def keys(check: dict) -> list[str]:
-    return [finding["key"] for finding in check["findings"]]
-
-
 def test_a_run_keeps_fields_another_writer_stored_and_ignores_an_older_run(
-    database_url, published, monkeypatch, capsys
+    database_url, measured, monkeypatch, capsys
 ):
     asked = fake_github(monkeypatch, [
         item("2030-02-28", 60), item("2030-03-01", 70), item("2030-03-01", 80, "Example/Private-A"),
@@ -106,43 +109,47 @@ def test_a_run_keeps_fields_another_writer_stored_and_ignores_an_older_run(
         "github_usage_by_repo_sku": [{"repo": "private-a", "sku": "actions linux", "minutes": "150"}],
     }
     assert asked == [f"/organizations/example/settings/billing/usage?year=2030&month={month}" for month in (2, 3)]
-    assert published[0]["status"] == "attention"
-    assert published[0]["findings"] == [{"key": "over-cap:2030-03-01", "detail": "150 minutes, cap 100"}]
-    assert "not counted: public-b" in published[0]["summary"]
+    assert measured[0] == {
+        "day:2030-02-28": ("ok", "60 minutes, cap 100"), "day:2030-03-01": ("attention", "150 minutes, cap 100"),
+        "repo:private-a": ("ok", "had minutes yesterday"), "today": ("ok", "not reported yet"),
+        "scope": ("ok", "also used minutes, not counted: public-b"),
+    }
     assert '"stored": 2, "skipped_days": []' in capsys.readouterr().out
 
 
 SETTLED = [item("2030-02-28", 60), item("2030-03-01", 70)]
 
 
-def run(monkeypatch, published, rows, *args, names=None, skipped=()):
-    """Run the command with a stubbed database; ``(exit status, stored days, check)``."""
+def run(monkeypatch, measured, rows, *args, names=None, skipped=()):
+    """Measure with a stubbed database; ``({key: (state, detail)}, stored days)``."""
     stored: list[date] = []
     fake_github(monkeypatch, rows, names)
     monkeypatch.setattr(actions_billing, "store", lambda _url, reports, *_: stored.extend(reports) or list(skipped))
     monkeypatch.setenv("DATABASE_URL", "unused")
-    return actions_billing.main([*ARGS, *args]), stored, published[-1]
+    actions_billing.main([*ARGS, *args])
+    return measured[-1], stored
 
 
-def test_a_gap_or_over_cap_day_early_in_the_window_is_graded_after_an_outage(monkeypatch, published):
-    status, _, check = run(monkeypatch, published, [item("2030-02-27", 500), *SETTLED], "--days", "3")
-    assert (status, check["status"], keys(check)) == (0, "attention", ["over-cap:2030-02-27"])
-    status, _, check = run(monkeypatch, published, SETTLED, "--days", "3")
-    assert (status, check["status"], keys(check)) == (1, "error", ["unknown:2030-02-27"])
+def test_every_day_of_the_window_is_graded_after_an_outage(monkeypatch, measured):
+    facts, _ = run(monkeypatch, measured, [item("2030-02-27", 500), *SETTLED], "--days", "3")
+    assert facts["day:2030-02-27"][0] == "attention"
+    facts, _ = run(monkeypatch, measured, SETTLED, "--days", "3")
+    assert facts["day:2030-02-27"][0] == "unknown"
 
 
-def test_storage_does_not_make_a_missing_day_measured(monkeypatch, published):
+def test_storage_does_not_make_a_missing_day_measured(monkeypatch, measured):
     storage = item("2030-03-01", 3.5, None, sku="Actions storage", unitType="GigabyteHours")
-    status, stored, check = run(monkeypatch, published, [SETTLED[0], storage])
-    assert (status, stored, keys(check)) == (1, [DAY_BEFORE], ["unknown:2030-03-01"])
+    facts, stored = run(monkeypatch, measured, [SETTLED[0], storage])
+    assert stored == [DAY_BEFORE]
+    assert (facts["day:2030-03-01"][0], facts["repo:private-a"][0]) == ("unknown", "unknown")
 
 
-def test_minutes_just_after_midnight_do_not_page_as_an_over_cap_pace(monkeypatch, published):
-    _, _, check = run(monkeypatch, published, [*SETTLED, item("2030-03-02", 51)])
-    assert (check["status"], keys(check)) == ("attention", ["pace:2030-03-02"])  # noon: on pace for 102
+def test_minutes_just_after_midnight_do_not_read_as_an_over_cap_pace(monkeypatch, measured):
+    facts, _ = run(monkeypatch, measured, [*SETTLED, item("2030-03-02", 51)])
+    assert facts["today"] == ("attention", "51 minutes so far, on pace for 102, cap 100")  # noon
     monkeypatch.setattr(f"{__name__}.NOW", NOW.replace(hour=0, minute=5))
-    _, _, check = run(monkeypatch, published, [*SETTLED, item("2030-03-02", 20)])
-    assert (check["status"], keys(check)) == ("ok", [])
+    facts, _ = run(monkeypatch, measured, [*SETTLED, item("2030-03-02", 20)])
+    assert facts["today"][0] == "ok"
 
 
 @pytest.mark.parametrize("bad", [
@@ -153,51 +160,50 @@ def test_minutes_just_after_midnight_do_not_page_as_an_over_cap_pace(monkeypatch
     pytest.param({"unitType": "Seconds"}, id="a-changed-unit-is-dropped"),
     pytest.param({"sku": ""}, id="minutes-without-a-sku-are-stored"),
 ])
-def test_a_line_that_cannot_be_counted_is_an_error_and_keeps_the_stored_total(bad, monkeypatch, published):
-    rows = [*SETTLED, item("2030-03-01", 5) | bad]
-    status, stored, check = run(monkeypatch, published, rows)
-    assert (status, check["status"]) == (1, "error")
-    assert stored == [DAY_BEFORE]
-    assert keys(check) == ["invalid:2030-03-01"]
+def test_a_line_that_cannot_be_counted_makes_its_day_unknown_and_keeps_the_stored_total(bad, monkeypatch, measured):
+    facts, stored = run(monkeypatch, measured, [*SETTLED, item("2030-03-01", 5) | bad])
+    assert (facts["day:2030-03-01"][0], stored) == ("unknown", [DAY_BEFORE])
+    facts, _ = run(monkeypatch, measured, [*SETTLED, item("2030-03-02", 5) | bad])
+    assert facts["today"][0] == "unknown"
 
 
-def test_a_counted_repo_without_minutes_is_healthy_only_when_github_confirms_it(monkeypatch, published):
-    status, _, check = run(monkeypatch, published, SETTLED, "--repo", "Example/quiet", names={"quiet": "quiet"})
-    assert (status, check["status"]) == (0, "ok")
-    assert "idle yesterday: quiet" in check["summary"]
+def test_a_counted_repo_without_minutes_is_healthy_only_when_github_confirms_it(monkeypatch, measured):
+    facts, _ = run(monkeypatch, measured, SETTLED, "--repo", "Example/quiet", names={"quiet": "quiet"})
+    assert facts["repo:quiet"] == ("ok", "idle yesterday")
     for names in ({"quiet": "new-name"}, {}):  # renamed (GitHub redirects), then deleted or mistyped
-        status, _, check = run(monkeypatch, published, SETTLED, "--repo", "quiet", names=names)
-        assert (status, check["status"], keys(check)) == (1, "error", ["repo:quiet"])
-    status, _, check = run(monkeypatch, published, SETTLED, "--repo", "example/PRIVATE-A")
-    assert (status, check["status"]) == (0, "ok")
+        facts, _ = run(monkeypatch, measured, SETTLED, "--repo", "quiet", names=names)
+        assert facts["repo:quiet"][0] == "unknown"
+    facts, _ = run(monkeypatch, measured, SETTLED, "--repo", "example/PRIVATE-A")
+    assert [key for key in facts if key.startswith("repo:")] == ["repo:private-a"]
     with pytest.raises(SystemExit):
         actions_billing.main([*ARGS, "--repo", "other-org/private-a"])
 
 
-def test_a_figure_that_was_not_stored_or_published_is_not_a_success(monkeypatch, published):
-    status, _, check = run(monkeypatch, published, SETTLED, skipped=[YESTERDAY])
-    assert (status, check["status"], keys(check)) == (1, "error", ["not-stored:2030-03-01"])
-    monkeypatch.setattr(fleet_check_result, "emit", lambda envelope, **_: published.append(envelope))
-    status, _, check = run(monkeypatch, published, SETTLED)
-    assert (status, check["status"]) == (1, "ok")
+def test_a_day_a_newer_run_holds_is_not_reported_as_recorded(monkeypatch, measured):
+    facts, _ = run(monkeypatch, measured, SETTLED, skipped=[YESTERDAY])
+    assert facts["day:2030-03-01"] == ("unknown", "not stored: a newer run already holds this day")
 
 
-def test_a_report_that_ignores_the_month_filter_is_not_counted_twice(monkeypatch, published):
+def test_a_report_that_ignores_the_month_filter_is_not_counted_twice(monkeypatch, measured):
     monkeypatch.setattr(actions_billing, "api_json", lambda *_: ({"usageItems": SETTLED}, ""))
-    assert actions_billing.main(ARGS) == 1
-    assert "outside the month" in published[0]["summary"]
+    with pytest.raises(ValueError, match="outside the month"):
+        actions_billing.main(ARGS)
 
 
-def test_a_denied_read_or_a_database_failure_is_an_error_and_leaks_no_host(published, monkeypatch, capsys):
-    def denied(method, path, token):
+def test_a_denied_read_leaves_every_key_unknown(monkeypatch, measured):
+    def denied(_method, path, _token):
         raise urllib.error.HTTPError(path, 403, "Forbidden", Message(), io.BytesIO())
 
     monkeypatch.setattr(actions_billing, "api_json", denied)
-    assert actions_billing.main(ARGS) == 1
-    fake_github(monkeypatch, SETTLED)
+    actions_billing.main(ARGS)
+    assert set(measured[0].values()) == {("unknown", "GitHub billing usage answered HTTP 403")}
+
+
+def test_a_database_failure_reaches_the_check_without_its_host(monkeypatch, capsys):
+    fake_github(monkeypatch, [])
+    monkeypatch.setenv("GITHUB_BILLING_TOKEN", "t")
     monkeypatch.setenv("DATABASE_URL", "host=/nonexistent-db-host user=u")
     assert actions_billing.main(ARGS) == 1
-    assert [check["status"] for check in published] == ["error", "error"]
-    assert "HTTP 403" in published[0]["summary"]
-    assert "OperationalError" in published[1]["summary"]
-    assert "nonexistent-db-host" not in capsys.readouterr().out + json.dumps(published)
+    out = capsys.readouterr().out
+    assert "OperationalError" in out
+    assert "nonexistent-db-host" not in out

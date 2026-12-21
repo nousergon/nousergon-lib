@@ -17,7 +17,7 @@ surface exists to prevent.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -187,7 +187,7 @@ def test_the_escape_hatch_lets_a_deliberate_write_through(monkeypatch):
 
     class _S3:
         def put_object(self, **kw):
-            wrote.append(kw["Key"])
+            wrote.append((kw["Bucket"], kw["Key"]))
 
     class _Boto:
         @staticmethod
@@ -196,7 +196,10 @@ def test_the_escape_hatch_lets_a_deliberate_write_through(monkeypatch):
 
     monkeypatch.setitem(__import__("sys").modules, "boto3", _Boto)
     assert fcr.emit(_ok()) is not None
-    assert wrote == [fcr.key_for(_ok()["check_id"])]
+    # A caller's own bucket must not fall back to the default one.
+    assert fcr.emit(_ok(), bucket="example-bucket") is not None
+    key = fcr.key_for(_ok()["check_id"])
+    assert wrote == [(fcr.RESEARCH_BUCKET, key), ("example-bucket", key)]
 
 
 def test_findings_default_to_an_empty_list_not_none():
@@ -207,3 +210,100 @@ def test_findings_default_to_an_empty_list_not_none():
 def test_emit_result_is_build_plus_emit():
     assert fcr.emit_result(check_id="c", label="C", status=fcr.STATUS_OK,
                            summary="s", cadence_minutes=60, dry_run=True) is None
+
+
+# --- run_check: the verdict belongs to the function ------------------------
+
+
+def _m(key="a", state="ok", detail="d", age=timedelta(0)):
+    return fcr.Measurement(key=key, state=state, detail=detail, observed_at=NOW - age, max_age=timedelta(hours=1))
+
+
+@pytest.mark.parametrize("measured, expected, status, keys", [
+    pytest.param([_m("a"), _m("b")], ["a", "b"], "ok", [], id="everything-measured-and-ok"),
+    pytest.param([], ["a"], "error", ["a"], id="nothing-measured"),
+    pytest.param([_m("a")], ["a", "b"], "error", ["b"], id="declared-key-not-measured"),
+    pytest.param([], [], "error", ["declaration"], id="nothing-declared"),
+    pytest.param([_m("a"), _m("x")], ["a"], "error", ["x"], id="measured-key-not-declared"),
+    pytest.param([_m("a", "attention"), _m("b")], ["a", "b"], "attention", ["a"], id="attention"),
+    pytest.param([_m("a", "attention"), _m("b", "unknown")], ["a", "b"], "error", ["b", "a"],
+                 id="unknown-is-an-error-and-keeps-the-attention"),
+    pytest.param([_m("a", age=timedelta(hours=2))], ["a"], "error", ["a"], id="stale-input-that-says-ok"),
+    pytest.param([_m("a", age=timedelta(hours=-1))], ["a"], "error", ["a"], id="input-from-the-future"),
+    pytest.param([_m("a"), _m("a", "unknown")], ["a"], "error", ["a"], id="measured-twice-takes-the-worst"),
+])
+def test_the_verdict_follows_the_table(measured, expected, status, keys):
+    got, summary, findings = fcr.derive(measured, expected, NOW)
+    assert (got, [finding["key"] for finding in findings]) == (status, keys)
+    good = len({item.key for item in measured} & set(expected) - set(keys))
+    assert summary.startswith(f"{good} of {len(expected)} ok. ")
+
+
+@pytest.fixture
+def bucket(monkeypatch):
+    """A fake S3 client holding ``{(bucket, key): record}``; ``down`` makes the write fail."""
+    objects = {}
+
+    class _S3:
+        down = False
+
+        def put_object(self, *, Bucket, Key, Body, ContentType):
+            if _S3.down:
+                raise RuntimeError("no route to s3")
+            objects[Bucket, Key] = json.loads(Body)
+
+    monkeypatch.setenv(fcr.ALLOW_TEST_WRITES_ENV, "1")
+    monkeypatch.setattr("boto3.client", lambda _name: _S3())
+    objects["s3"] = _S3
+    return objects
+
+
+def _run(measure, expected=("a",), cadence_minutes=60, **kw):
+    return fcr.run_check("c", measure, label="C", expected=expected, bucket="example-bucket",
+                         cadence_minutes=cadence_minutes, **kw)
+
+
+def _fresh(state):
+    return [_m(state=state).model_copy(update={"observed_at": datetime.now(timezone.utc)})]
+
+
+@pytest.mark.parametrize("state, code, status", [("ok", 0, "ok"), ("attention", 0, "attention"), ("unknown", 1, "error")])
+def test_the_published_record_and_the_exit_status_agree(bucket, state, code, status):
+    assert _run(lambda: _fresh(state)) == code
+    record = bucket["example-bucket", fcr.key_for("c")]
+    assert (record["status"], record["cadence_minutes"]) == (status, 60)
+
+
+def test_a_check_that_breaks_publishes_an_error_without_the_exception_text(bucket, capsys):
+    def leaks():
+        yield from _fresh("ok")
+        raise ConnectionError("password=hunter2 host=db.internal")
+
+    def exits():
+        raise SystemExit(0)
+
+    for measure, name in ((leaks, "ConnectionError"), (exits, "SystemExit"), (lambda: ["not a measurement"], "Error")):
+        assert _run(measure) == 1
+        record = bucket["example-bucket", fcr.key_for("c")]
+        assert record["status"] == "error"
+        assert name in record["summary"]
+        assert "hunter2" not in json.dumps(record) + capsys.readouterr().out
+        assert __file__.rpartition("/")[2] in record["summary"] or name == "Error"
+
+
+def test_a_failed_publish_exits_non_zero_and_the_old_record_still_expires(bucket):
+    assert _run(lambda: _fresh("ok")) == 0
+    before = dict(bucket)
+    bucket["s3"].down = True
+    assert _run(lambda: _fresh("ok")) == 1
+    assert dict(bucket) == before
+    assert before["example-bucket", fcr.key_for("c")]["cadence_minutes"] == 60
+    for no_expiry in (None, 0):
+        with pytest.raises(ValueError, match="cadence"):
+            _run(lambda: _fresh("ok"), cadence_minutes=no_expiry)
+
+
+def test_a_dry_run_publishes_nothing_and_keeps_the_verdict(bucket):
+    assert _run(lambda: _fresh("ok"), dry_run=True) == 0
+    assert _run(lambda: [], dry_run=True) == 1
+    assert set(bucket) == {"s3"}

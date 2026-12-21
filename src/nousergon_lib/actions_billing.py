@@ -2,25 +2,26 @@
 
 Each run reads GitHub's billing usage report and upserts one ``gha_billing_daily`` row per
 completed UTC day. The report settles for some hours after a day ends, so every run rewrites the
-last ``--days`` days (default 7): a rerun or a missed run needs nothing special. It then publishes
-one fleet check over that whole window: ``attention`` for a day over the cap or today on pace to
-pass it, ``error`` for anything that was not measured:
+last ``--days`` days (default 7): a rerun or a missed run needs nothing special. The verdict and
+the published record come from :func:`nousergon_lib.fleet_check_result.run_check`. This module
+declares what must be measured and measures it:
 
-* a day without counted Actions minutes, which is unknown and never zero;
-* a day with a line this module cannot account for (no product, SKU or repository, an unexpected
-  unit, a negative or fractional quantity), because a partial total could look healthy;
-* a counted repository without minutes on the last completed day that GitHub cannot confirm. An
-  idle one still resolves under its own name and is only named in the summary; a renamed, deleted
-  or mistyped one does not;
-* a figure that was read but not stored, because a newer run holds the row.
+* ``day:DATE``, each day of the window: ``attention`` over the cap. ``unknown`` without counted
+  minutes, which is never zero; with a line that cannot be accounted for (no product, SKU or
+  repository, an unexpected unit, a negative or fractional quantity), because a partial total could
+  look healthy; or when a newer run already holds the row.
+* ``repo:NAME``, each counted repository: ``ok`` with minutes yesterday, or when GitHub still
+  resolves it by that name (idle). ``unknown`` when it does not: renamed, deleted or mistyped.
+* ``today``: ``attention`` on pace to pass the cap. GitHub reports a day hours late, so no figure
+  yet is normal; the next run grades the day itself.
+* ``scope``: names every other repository with minutes, so a private one missing from the list shows.
 
 A day that is not measured gets no row, and a total already stored for it stays.
 
 Minutes are GitHub's own figures: whole job minutes on GitHub-hosted runners, every SKU at face
 value. GitHub no longer weights minutes by operating system (its plans count cost instead), so no
 multiplier is applied. Only the repositories the caller names are counted, because standard runners
-are free in public ones. The summary names every other repository with minutes, so a private one
-missing from the list is visible.
+are free in public ones.
 
 GitHub budgets and included-usage alerts are the standard for spend, but they are monthly, in
 dollars, and keep no history. They cannot answer "was yesterday over the daily cap".
@@ -28,7 +29,7 @@ dollars, and keep no history. They cannot answer "was yesterday over the daily c
 Rows are merged: other fields in an existing ``report`` are kept. The newest ``observed_at`` wins,
 so a second writer of the table must not overlap this one, or its older run is ignored.
 
-``python -m nousergon_lib.actions_billing --org ORG --repo NAME [--repo NAME] --daily-cap N``
+``python -m nousergon_lib.actions_billing --org ORG --repo NAME --daily-cap N --bucket BUCKET``
 reads ``GITHUB_BILLING_TOKEN`` (allowed to read the organization's billing and the counted
 repositories) and ``DATABASE_URL``. Exit status is 1 on an error or an unpublished check. Needs the ``[postgres]`` extra.
 """
@@ -46,11 +47,12 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from datetime import date, datetime, time, timedelta, timezone
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from nousergon_lib import fleet_check_result
+from nousergon_lib.fleet_check_result import Measurement, run_check
 from nousergon_lib.github_http import api_json
 
 TOKEN_ENV = "GITHUB_BILLING_TOKEN"  # noqa: S105 - an env var NAME, not a secret
@@ -59,6 +61,9 @@ DATABASE_URL_ENV = "DATABASE_URL"
 #: Smallest share of a day used to project it, so a few minutes just after midnight UTC do not
 #: extrapolate to an over-cap day.
 MIN_PACE_SHARE = 0.25
+
+#: A run that takes longer than this grades old figures.
+MAX_AGE = timedelta(hours=1)
 
 DDL = """CREATE TABLE IF NOT EXISTS gha_billing_daily (
     day date PRIMARY KEY,
@@ -75,10 +80,6 @@ UPSERT = """INSERT INTO gha_billing_daily (day, observed_at, run_id, report)
 
 #: ``{day: {(repository, sku): minutes}}``. A day without Actions minutes is absent.
 DailyMinutes = Mapping[date, Mapping[tuple[str, str], int]]
-
-
-class BillingError(RuntimeError):
-    """A failure whose message is safe to publish: it holds no credential or host."""
 
 
 class UsageItem(BaseModel):
@@ -109,14 +110,10 @@ def fetch_usage(org: str, months: Sequence[date], token: str) -> list[UsageItem]
     items: list[UsageItem] = []
     for month in months:
         path = f"/organizations/{urllib.parse.quote(org, safe='')}/settings/billing/usage"
-        try:
-            body, _ = api_json("GET", f"{path}?year={month.year}&month={month.month}", token)
-        except urllib.error.HTTPError as exc:
-            hint = "; the token must be allowed to read organization billing" if exc.code in (401, 403, 404) else ""
-            raise BillingError(f"GitHub billing usage returned HTTP {exc.code}{hint}") from exc
+        body, _ = api_json("GET", f"{path}?year={month.year}&month={month.month}", token)
         lines = UsageReport.model_validate(body).items
         if any(line.day.replace(day=1) != month.replace(day=1) for line in lines):
-            raise BillingError("GitHub billing usage returned a line outside the month asked for")
+            raise ValueError("a usage line is outside the month asked for")
         items.extend(lines)
     return items
 
@@ -192,38 +189,10 @@ def store(database_url: str, reports: Mapping[date, Mapping[str, object]], run_i
     return skipped
 
 
-def grade(
-    window: Sequence[date], days: DailyMinutes, invalid: Mapping[date, str], daily_cap: int, now: datetime
-) -> tuple[str, list[str], list[dict[str, str]]]:
-    """``(status, summary parts, findings)`` for every completed day in ``window`` and today's pace.
-
-    Today's pace is the linear run rate of the minutes GitHub has reported so far. The report lags,
-    so it can miss an over-cap day but the next run grades the real total. Today being absent is
-    normal and is said, not graded; a completed day being absent is an error.
-    """
-    today = now.date()
-    findings = [{"key": f"invalid:{day}", "detail": why} for day, why in sorted(invalid.items())]
-    findings += [{"key": f"unknown:{day}", "detail": "GitHub reports no counted Actions minutes for this day"}
-                 for day in window if day not in days and day not in invalid]
-    status = fleet_check_result.STATUS_ERROR if findings else fleet_check_result.STATUS_OK
-    totals = {day: sum(days[day].values()) for day in window if day in days}
-    over = [{"key": f"over-cap:{day}", "detail": f"{minutes:,} minutes, cap {daily_cap:,}"}
-            for day, minutes in totals.items() if minutes > daily_cap]
-    parts = [f"{len(totals)} of {len(window)} days measured, {len(over)} over the cap"]
-    if totals:
-        parts.append(f"{max(totals)} had {totals[max(totals)]:,}")
-    if today in days:
-        so_far = sum(days[today].values())
-        share = (now - datetime.combine(today, time(), timezone.utc)) / timedelta(days=1)
-        projected = math.ceil(so_far / max(share, MIN_PACE_SHARE))
-        parts.append(f"today {so_far:,} so far, on pace for {projected:,}")
-        if projected > daily_cap:
-            over.append({"key": f"pace:{today}", "detail": f"on pace for {projected:,} minutes, cap {daily_cap:,}"})
-    elif today not in invalid:
-        parts.append("today not reported yet")
-    if over and not findings:
-        status = fleet_check_result.STATUS_ATTENTION
-    return status, parts, findings + over
+def pace(so_far: int, now: datetime) -> int:
+    """Today's projected total: the linear run rate of the minutes GitHub has reported so far."""
+    share = (now - datetime.combine(now.date(), time(), timezone.utc)) / timedelta(days=1)
+    return math.ceil(so_far / max(share, MIN_PACE_SHARE))
 
 
 def _log(step: str, run_id: str, **fields: object) -> None:
@@ -233,42 +202,71 @@ def _log(step: str, run_id: str, **fields: object) -> None:
 def _env(name: str) -> str:
     value = os.environ.get(name, "")
     if not value:
-        raise BillingError(f"{name} is not set")
+        raise RuntimeError(f"{name} is not set")
     return value
 
 
-def _run(args: argparse.Namespace, run_id: str, now: datetime) -> tuple[str, str, list[dict[str, str]]]:
-    """Read, store and grade; the check's ``(status, summary, findings)``."""
-    today = now.date()
-    window = [today - timedelta(days=back) for back in range(args.days, 0, -1)]
+def _window(args: argparse.Namespace, now: datetime) -> list[date]:
+    return [now.date() - timedelta(days=back) for back in range(args.days, 0, -1)]
+
+
+def expected_keys(args: argparse.Namespace, now: datetime) -> list[str]:
+    """What must be measured, from the command line alone."""
+    return [*(f"day:{day}" for day in _window(args, now)), *(f"repo:{repo}" for repo in args.repo), "today", "scope"]
+
+
+def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measurement]:
+    """Read and store the window, then state each expected key."""
+    today, window = now.date(), _window(args, now)
+    yesterday = window[-1]
+    cap: int = args.daily_cap
+
+    def state(key: str, value: Literal["ok", "attention", "unknown"], detail: str) -> Measurement:
+        return Measurement(key=key, state=value, detail=detail, observed_at=now, max_age=MAX_AGE)
+
     token = _env(TOKEN_ENV)
-    items = fetch_usage(args.org, sorted({day.replace(day=1) for day in [*window, today]}), token)
+    try:
+        items = fetch_usage(args.org, sorted({day.replace(day=1) for day in [*window, today]}), token)
+    except urllib.error.HTTPError as exc:
+        why = f"GitHub billing usage answered HTTP {exc.code}"
+        return [state(key, "unknown", why) for key in expected_keys(args, now)]
     days, invalid, uncounted = daily_minutes([item for item in items if window[0] <= item.day <= today], args.repo)
-    reports = {day: day_report(day, days[day], args.daily_cap) for day in window if day in days}
+    reports = {day: day_report(day, days[day], cap) for day in window if day in days}
     _log("read", run_id, minutes={str(day): report["github_billed_minutes"] for day, report in reports.items()},
          invalid_days={str(day): why for day, why in invalid.items()}, uncounted_repos=uncounted)
     skipped: list[date] = []
     if not args.dry_run:
         skipped = store(_env(DATABASE_URL_ENV), reports, run_id, now)
         _log("store", run_id, stored=len(reports) - len(skipped), skipped_days=[str(day) for day in skipped])
-    yesterday = window[-1]
-    counted = {repo for repo, _ in days.get(yesterday, {})}
-    # When yesterday itself was not measured, that is already an error and says nothing about a repository.
-    quiet = [repo for repo in args.repo if yesterday in days and repo not in counted]
-    silent = {repo: confirm_repo(args.org, repo, token) for repo in quiet}
 
-    status, parts, findings = grade(window, days, invalid, args.daily_cap, now)
-    unmeasured = [{"key": f"repo:{repo}", "detail": why} for repo, why in silent.items() if why]
-    unmeasured += [{"key": f"not-stored:{day}", "detail": "a newer run already holds this day"} for day in skipped]
-    if unmeasured:
-        status = fleet_check_result.STATUS_ERROR
-        parts.append("not measured or stored: " + ", ".join(finding["key"] for finding in unmeasured))
-    if idle := [repo for repo, why in silent.items() if why is None]:
-        parts.append("idle yesterday: " + ", ".join(idle))
-    if uncounted:
-        parts.append("used minutes but not counted: " + ", ".join(uncounted))
-    summary = f"Actions minutes against a daily cap of {args.daily_cap:,}: " + "; ".join(parts)
-    return status, summary, unmeasured + findings
+    measured = [state("scope", "ok", "also used minutes, not counted: " + (", ".join(uncounted) or "none"))]
+    for day in window:
+        minutes = sum(days.get(day, {}).values())
+        if day not in days:
+            measured.append(state(f"day:{day}", "unknown", invalid.get(day, "GitHub reports no counted Actions minutes")))
+        elif day in skipped:
+            measured.append(state(f"day:{day}", "unknown", "not stored: a newer run already holds this day"))
+        else:
+            measured.append(state(f"day:{day}", "attention" if minutes > cap else "ok", f"{minutes:,} minutes, cap {cap:,}"))
+    so_far = sum(days.get(today, {}).values())
+    if today in invalid:
+        measured.append(state("today", "unknown", invalid[today]))
+    elif today not in days:
+        measured.append(state("today", "ok", "not reported yet"))
+    else:
+        projected = pace(so_far, now)
+        measured.append(state("today", "attention" if projected > cap else "ok",
+                              f"{so_far:,} minutes so far, on pace for {projected:,}, cap {cap:,}"))
+    active = {repo for repo, _ in days.get(yesterday, {})}
+    for repo in args.repo:
+        if yesterday not in days:
+            measured.append(state(f"repo:{repo}", "unknown", "yesterday was not measured"))
+        elif repo in active:
+            measured.append(state(f"repo:{repo}", "ok", "had minutes yesterday"))
+        else:
+            why = confirm_repo(args.org, repo, token)
+            measured.append(state(f"repo:{repo}", "unknown" if why else "ok", why or "idle yesterday"))
+    return measured
 
 
 def _repo_names(values: Sequence[str], org: str) -> list[str]:
@@ -289,6 +287,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--repo", action="append", required=True, help="repository to count, NAME or ORG/NAME; repeat")
     parser.add_argument("--daily-cap", type=int, required=True, help="minutes per UTC day")
     parser.add_argument("--days", type=int, default=7, help="completed UTC days to rewrite and grade (1 to 31)")
+    parser.add_argument("--bucket", required=True, help="S3 bucket the check is published to")
     parser.add_argument("--check-id", default="actions-billing", help="fleet check to publish")
     parser.add_argument("--cadence-minutes", type=int, default=1560, help="age at which the check is stale")
     parser.add_argument("--dry-run", action="store_true", help="read and grade; store and publish nothing")
@@ -308,19 +307,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
     now = datetime.now(timezone.utc)
     run_id = os.environ.get("INVOCATION_ID") or str(uuid4())
-    findings: list[dict[str, str]] = []
-    try:
-        status, summary, findings = _run(args, run_id, now)
-    except Exception as exc:  # noqa: BLE001 - every failure must reach the check as an error
-        # Only our own messages are published: a driver's can carry the database host or user.
-        reason = str(exc) if isinstance(exc, BillingError) else type(exc).__name__
-        status, summary = fleet_check_result.STATUS_ERROR, f"Actions minutes were not recorded: {reason}"
-    published = fleet_check_result.emit_result(  # pyright: ignore[reportUnknownMemberType]  # its findings are bare dicts
-        check_id=args.check_id, label="Daily Actions minutes", status=status, summary=f"{summary} (run {run_id})",
-        cadence_minutes=args.cadence_minutes, findings=findings, now=now, dry_run=args.dry_run,
+    return run_check(
+        args.check_id, lambda: measure(args, run_id, now), label="Daily Actions minutes",
+        expected=expected_keys(args, now), bucket=args.bucket, cadence_minutes=args.cadence_minutes,
+        dry_run=args.dry_run,
     )
-    _log("check", run_id, status=status, summary=summary, published=published is not None)
-    return int(status == fleet_check_result.STATUS_ERROR or (published is None and not args.dry_run))
 
 
 if __name__ == "__main__":
