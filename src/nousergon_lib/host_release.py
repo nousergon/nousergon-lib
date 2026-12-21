@@ -3,8 +3,10 @@
 """Reconcile a systemd host to a configuration commit and its hash-locked release.
 
 The activation record is written before either link moves. It is the source of truth
-for rollback and interrupted activation recovery. Every successful run proves that
-the worker is live on the fetched head before publishing its success metric.
+for rollback and interrupted activation recovery. Every successful run proves, through
+the product's readiness probe, that the fetched head's release is live (and, for a
+product with a long-running worker, that the worker's main process reports it) before
+publishing its success metric.
 """
 
 from __future__ import annotations
@@ -43,8 +45,17 @@ Publish = Callable[[str, str], None]
 
 @dataclass(frozen=True)
 class ReleasePin:
+    """What one configuration commit installs, read from that commit's own configuration.
+
+    A staged release is rendered under the deploy root and qualified, but its units are never
+    linked into systemd: during a strangler cutover another deployer still owns them. Because the
+    flag is read from each release's configuration, the commit that clears it is the one that
+    installs the units.
+    """
+
     version: str
     lock_sha256: str
+    staged: bool = False
 
 
 @dataclass(frozen=True)
@@ -55,24 +66,36 @@ class HealthObservation:
     config: str | None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ReleaseSpec:
     """Product and host facts required to reconcile one installation.
 
-    The URL template takes `{version}`, `{package}` and `{asset}`; the verified lock
-    already names the packaged release and all its dependencies. The loader reads
-    the pin from the fetched configuration. The renderer runs with the staged
-    release's tools and writes into its systemd directory. Qualification returns
-    commands to run as the service user. The probe uses the current configuration
-    and reports the process and exact config path it observed ready. Any
-    exception raised by health_probe is a failed health check. During activation
-    it triggers the normal rollback and closes the activation record once
-    restoration succeeds. The deploy publishes an error envelope and a zero
-    deploy-ok metric. Logs use a recognized probe exception class or a generic
-    failure label and omit the exception message. Renderer command failures
-    should raise CommandFailed. Timer units may be empty. On a failed first
-    install, rollback disables the worker and the supplied rollback_stop_units
-    before unlinking the rendered units.
+    The hash lock comes from one of two sources, and the verified lock already names
+    the packaged release and all its dependencies: a release asset, whose URL template
+    takes `{version}`, `{package}` and `{asset}`; or `lock_path`, a file inside the
+    fetched configuration checkout (relative to its root), verified against the same
+    pinned SHA-256. The loader reads the pin from a configuration file; it is called on
+    the fetched configuration and on each release's own copy of it. The renderer runs
+    with the staged release's tools and writes into its systemd directory. Qualification
+    returns commands to run as the service user. The probe uses the current
+    configuration and reports the process and exact config path it observed ready. Any
+    exception raised by health_probe is a failed health check. During activation it
+    triggers the normal rollback and closes the activation record once restoration
+    succeeds. The deploy publishes an error envelope and a zero deploy-ok metric. Logs
+    use a recognized probe exception class or a generic failure label and omit the
+    exception message. Renderer command failures should raise CommandFailed.
+
+    `worker_unit` names a long-running service restarted on every activation and proven
+    to be the process the probe observed. Without one, an activation reloads and enables
+    units only, and liveness rests on the probe resolving the activated release's
+    configuration.
+
+    With `timer_units` left None, the units to enable are those of the activated release
+    that carry installation config in their `[Install]` section (systemd.unit(5)), and
+    all of them but the worker are started; a first-install rollback disables and stops
+    them. An explicit `timer_units` tuple instead enables the worker and those timers,
+    starts the timers, and on a failed first install disables the worker and
+    `rollback_stop_units`.
 
     The optional credential callback receives the running interpreter's bin dir
     and returns a Git credential-helper value. It can prepare scoped credentials
@@ -80,9 +103,6 @@ class ReleaseSpec:
     """
 
     product: str
-    package: str
-    lock_asset: str
-    release_url_template: str
     user: str
     group: str
     home: Path
@@ -91,18 +111,29 @@ class ReleaseSpec:
     source_repo: str
     checkout: Path
     config_path: Path
-    worker_unit: str
-    timer_units: tuple[str, ...]
-    rollback_stop_units: tuple[str, ...]
     load_pin: Callable[[Path], ReleasePin]
     render_units: Callable[[Path, Path, Run], None]
     qualify_argv: Callable[[Path], Sequence[Sequence[str]]]
     health_probe: Callable[[Path, Run], HealthObservation]
     metric_namespace: str
     metric_region: str
+    package: str = ""
+    lock_asset: str = ""
+    release_url_template: str = ""
+    lock_path: Path | None = None
+    worker_unit: str | None = None
+    timer_units: tuple[str, ...] | None = None
+    rollback_stop_units: tuple[str, ...] = ()
     source_branch: str = "main"
     health_seconds: float = 120
     credential_helper: Callable[[Path], str] | None = None
+
+    def __post_init__(self) -> None:
+        asset = bool(self.lock_asset and self.release_url_template)
+        if asset == (self.lock_path is not None):
+            raise ValueError("a release spec takes exactly one lock source: lock_asset with its URL, or lock_path")
+        if self.lock_path is not None and (self.lock_path.is_absolute() or ".." in self.lock_path.parts):
+            raise ValueError(f"lock_path {self.lock_path} must be relative to the configuration checkout")
 
 
 class ContractMetric(TypedDict):
@@ -312,6 +343,54 @@ def publisher(spec: ReleaseSpec) -> Publish:
     return publish
 
 
+#: Keys that make a unit file installable: without one of them `systemctl enable` changes nothing.
+_INSTALL_KEYS: Final = frozenset({"WantedBy", "RequiredBy", "UpheldBy", "Alias", "Also"})
+
+
+def installable(directory: Path) -> tuple[str, ...]:
+    """The units in a rendered systemd directory that `systemctl enable` acts on: those whose
+    `[Install]` section names WantedBy=, RequiredBy=, UpheldBy=, Alias= or Also=
+    (systemd.unit(5)). A template is named by its DefaultInstance=. systemctl skips a template
+    that has installation config but no default instance with only a warning, so that is refused
+    here rather than left silently disabled."""
+    names: list[str] = []
+    for path in sorted(directory.iterdir()):
+        if not path.is_file():
+            continue
+        section, install, instance = "", False, ""
+        for raw in path.read_text().splitlines():
+            line = raw.strip()
+            if not line or line[0] in "#;":
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1]
+            elif section == "Install":
+                key, _, value = (part.strip() for part in line.partition("="))
+                install = install or (key in _INSTALL_KEYS and bool(value))
+                instance = value if key == "DefaultInstance" else instance
+        if not install:
+            continue
+        if "@." not in path.name:
+            names.append(path.name)
+        elif instance:
+            names.append(path.name.replace("@.", f"@{instance}.", 1))
+        else:
+            raise ValueError(f"{path.name} is a template with [Install] but no DefaultInstance=")
+    return tuple(names)
+
+
+@dataclass(frozen=True)
+class Plan:
+    """What activating one release does to systemd. A staged release does nothing to it."""
+
+    staged: bool
+    worker: str | None = None
+    enable: tuple[str, ...] = ()
+    start: tuple[str, ...] = ()
+    #: Disabled and stopped when a first install rolls back.
+    stop: tuple[str, ...] = ()
+
+
 def write_units(directory: Path, units: Mapping[str, str]) -> None:
     """Write the product's rendered systemd units for its render CLI."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -414,7 +493,7 @@ def download(url: str) -> bytes:
 
 
 class StaleRelease(CommandFailed):
-    """The worker is healthy but runs another release than `current` links."""
+    """The product is healthy but runs another release than `current` links."""
 
 
 @dataclass
@@ -466,31 +545,27 @@ class Deployer:
             flush=True,
         )
 
+    def lock(self, release: ReleasePin) -> tuple[str, bytes]:
+        """The lock's file name and bytes, from the fetched checkout or the release asset."""
+        spec = self.spec
+        if spec.lock_path is not None:
+            return spec.lock_path.name, (spec.checkout / spec.lock_path).read_bytes()
+        url = spec.release_url_template.format(package=spec.package, version=release.version, asset=spec.lock_asset)
+        return spec.lock_asset, self.fetch_url(url)
+
     def venv(self, release: ReleasePin) -> Path:
         """The virtualenv for the pinned release, built in place once from its verified lock
         (each script's shebang names its directory)."""
         target = self.spec.root / "venvs" / release.lock_sha256[:16]
         if not (target / ".complete").exists():
-            url = self.spec.release_url_template.format(
-                package=self.spec.package, version=release.version, asset=self.spec.lock_asset
-            )
-            lock = self.fetch_url(url)
+            name, lock = self.lock(release)
             if hashlib.sha256(lock).hexdigest() != release.lock_sha256:
-                raise CommandFailed(
-                    self.spec.lock_asset, 1, f"v{release.version} lock does not match the pinned SHA-256"
-                )
+                raise CommandFailed(name, 1, f"v{release.version} lock does not match the pinned SHA-256")
             shutil.rmtree(target, ignore_errors=True)
             _ = self.run([self.spec.python, "-m", "venv", str(target)])
-            _ = (target / self.spec.lock_asset).write_bytes(lock)
+            _ = (target / name).write_bytes(lock)
             _ = self.run(
-                [
-                    str(target / "bin/pip"),
-                    "install",
-                    "--no-deps",
-                    "--require-hashes",
-                    "-r",
-                    str(target / self.spec.lock_asset),
-                ]
+                [str(target / "bin/pip"), "install", "--no-deps", "--require-hashes", "-r", str(target / name)]
             )
             (target / ".complete").touch()
             self.log("venv", "built", venv=target.name, version=release.version)
@@ -517,6 +592,7 @@ class Deployer:
         _ = shutil.copytree(config.parent, staged / "config")
         (staged / "venv").symlink_to(self.venv(self.spec.load_pin(config)))
         self.spec.render_units(staged, staged / "systemd", self.run)
+        _ = self.plan(staged)  # an uninstallable render is refused before it can be activated
         _ = staged.rename(release)
 
     def qualify(self, release: Path) -> None:
@@ -532,43 +608,69 @@ class Deployer:
         for argv in self.spec.qualify_argv(release):
             _ = self.run([*worker, *argv])
 
+    def plan(self, release: Path) -> Plan:
+        """What activating `release` does to systemd, from that release's own configuration and
+        rendered units, never from the running deployer's."""
+        spec = self.spec
+        if spec.load_pin(release / "config" / spec.config_path.name).staged:
+            return Plan(staged=True)
+        worker = spec.worker_unit
+        if spec.timer_units is None:
+            enable = installable(release / "systemd")
+            start = tuple(unit for unit in enable if unit != worker)
+        else:
+            enable, start = tuple(unit for unit in (worker, *spec.timer_units) if unit), spec.timer_units
+        stop = (worker, *spec.rollback_stop_units, *(enable if spec.timer_units is None else ()))
+        return Plan(False, worker, enable, start, tuple(dict.fromkeys(unit for unit in stop if unit)))
+
     def activate(self, release: Path) -> None:
-        """Link the release's units through `current`, reload, and restart the worker."""
+        """Link the release's units through `current`, reload, enable them, restart the worker if
+        there is one and start the rest; a staged release changes nothing in systemd."""
+        plan = self.plan(release)
+        if plan.staged:
+            self.log("units", "staged", commit=release.name)
+            return
         current = self.spec.root / "current"
         for unit in sorted(p.name for p in (release / "systemd").iterdir()):
             swap(self.units_dir / unit, current / "systemd" / unit)
         _ = self.run(["systemctl", "daemon-reload"])
-        _ = self.run(["systemctl", "enable", self.spec.worker_unit, *self.spec.timer_units])
-        _ = self.run(["systemctl", "restart", self.spec.worker_unit])
-        if self.spec.timer_units:
-            _ = self.run(["systemctl", "start", *self.spec.timer_units])
+        if plan.enable:
+            _ = self.run(["systemctl", "enable", *plan.enable])
+        if plan.worker:
+            _ = self.run(["systemctl", "restart", plan.worker])
+        if plan.start:
+            _ = self.run(["systemctl", "start", *plan.start])
 
-    def live(self, release: Path) -> str:
-        """Prove that the systemd main process reports ready on the expected release."""
+    def live(self, release: Path) -> str | None:
+        """Prove that the probe reports ready on the expected release and, with a worker, that the
+        systemd main process is the one it observed; the worker's main PID, if any."""
         current = self.spec.root / "current"
-        worker = self.spec.worker_unit
-        _ = self.run(["systemctl", "is-active", "--quiet", worker])
-        pid = self.run(["systemctl", "show", worker, "-p", "MainPID", "--value"])
+        worker = self.plan(release).worker
+        pid = None
+        if worker:
+            _ = self.run(["systemctl", "is-active", "--quiet", worker])
+            pid = self.run(["systemctl", "show", worker, "-p", "MainPID", "--value"])
         try:
             observation = self.spec.health_probe(current, self.run)
         except BaseException as failure:  # A product CLI can exit from inside its probe.
             raise CommandFailed("health-probe", 1, "") from failure
-        if observation.pid != pid:
+        if worker and observation.pid != pid:
             raise CommandFailed(worker, 1, f"health is for generation {observation.pid}, not main PID {pid}")
         expected = str(release.resolve() / "config" / self.spec.config_path.name)
         if observation.config != expected:
-            raise StaleRelease(worker, 1, f"the worker runs {observation.config}, not {expected}")
+            runs = "the worker runs" if worker else "the probe reports"
+            raise StaleRelease(worker or self.spec.product, 1, f"{runs} {observation.config}, not {expected}")
         return pid
 
     def health(self, release: Path) -> None:
-        """The restarted worker is live on `release`, and still on the same main process after the
-        window."""
+        """The activated release is live on `release`, and its worker, if any, still on the same
+        main process after the window."""
         window = self.spec.health_seconds
         self.sleep(window)
         first = self.live(release)
         self.sleep(window)
         if self.live(release) != first:
-            raise CommandFailed(self.spec.worker_unit, 1, "the worker restarted during the health window")
+            raise CommandFailed(self.spec.worker_unit or "", 1, "the worker restarted during the health window")
 
     def restore(self, record: Activation) -> list[str]:
         """Hold `record.target`, then put both links back as the record found them, the restored
@@ -585,17 +687,24 @@ class Deployer:
         if origin is not None:  # restored only when the same health proof holds for it
             steps += [lambda: swap(current, origin), lambda: self.activate(origin), lambda: self.health(origin)]
         else:
-            steps.append(
-                lambda: self.run(
-                    ["systemctl", "disable", "--now", self.spec.worker_unit, *self.spec.rollback_stop_units]
-                )
-            )
             try:
-                units = sorted((record.target / "systemd").iterdir())
-                steps += [link.unlink for unit in units if (link := self.units_dir / unit.name).is_symlink()]
-            except OSError as failure:
+                plan = self.plan(record.target)
+            except (CommandFailed, OSError, ValueError, KeyError, TypeError) as failure:
                 errors.append(failure_summary(failure))
-            steps += [lambda: point(current, None), lambda: self.run(["systemctl", "daemon-reload"])]
+                explicit = (self.spec.worker_unit, *self.spec.rollback_stop_units)
+                plan = Plan(False, stop=tuple(unit for unit in explicit if unit))
+            stop = plan.stop
+            if stop:
+                steps.append(lambda: self.run(["systemctl", "disable", "--now", *stop]))
+            if not plan.staged:
+                try:
+                    units = sorted((record.target / "systemd").iterdir())
+                    steps += [link.unlink for unit in units if (link := self.units_dir / unit.name).is_symlink()]
+                except OSError as failure:
+                    errors.append(failure_summary(failure))
+            steps.append(lambda: point(current, None))
+            if not plan.staged:
+                steps.append(lambda: self.run(["systemctl", "daemon-reload"]))
         for step in steps:
             try:
                 _ = step()
@@ -620,7 +729,7 @@ class Deployer:
     def deploy(self) -> tuple[str, str]:
         """One reconciliation to the fetched head: the envelope status and summary. An open
         activation record is settled first; it never ends the run, which then reconciles to the
-        head. The one `ok` is returned only for the worker observed live on the head's release."""
+        head. The one `ok` is returned only for the head's release observed live."""
         commit = self.fetch()
         root = self.spec.root
         if (open_record := Activation.read(root)) is not None:
@@ -651,7 +760,7 @@ class Deployer:
                 return "error", f"{commit[:12]} failed activation and is held" + (
                     "; rollback incomplete" if Activation.read(root) is not None else ""
                 )
-        _ = self.live(release)  # the head's release, its worker live: the only success
+        _ = self.live(release)  # the head's release live: the only success
         self.prune()
         self.log("release", "running", commit=commit)
         return "ok", f"{commit[:12]} running"

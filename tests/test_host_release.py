@@ -648,3 +648,108 @@ def test_a_second_product_keeps_its_commands_assets_and_signals_separate(
     logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert {entry["component"] for entry in logs} == {"alternate_deploy"}
     assert all(entry["run_id"].startswith("alternate-deploy:") for entry in logs)
+
+
+SLOT_TIMER, HEALTH_TIMER = "example-slot@.timer", "example-health.timer"
+INSTALL = "[Install]\nWantedBy=timers.target\n"
+
+
+class WorkerlessHost(Host):
+    """A product with no long-running worker, its lock committed in the config checkout, and its
+    enabled units declared by their own [Install] sections."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        super().__init__(tmp_path)
+        self.staged = False
+        self.unit_content = {
+            SLOT_TIMER: f"[Timer]\nOnCalendar=hourly\n{INSTALL}DefaultInstance=agent\n",
+            "example-swap@.service": "[Service]\nType=oneshot\n",
+            HEALTH_TIMER: "[Timer]\nOnCalendar=hourly\n",
+            "example-health.service": "[Service]\nType=oneshot\n",
+        }
+
+    def run(self, argv: Sequence[str]) -> str:
+        out = super().run(argv)
+        if "checkout" in argv and "FETCH_HEAD" in argv:
+            path = self.checkout / self.config_path
+            pin = json.loads(path.read_text())
+            _ = path.write_text(json.dumps({**pin, "staged": self.staged}))
+            _ = (path.parent / "host.lock").write_bytes(self.served or self.lock)
+        return out
+
+    def probe(self, current: Path, run: deploy.Run) -> deploy.HealthObservation:
+        if self.unhealthy:
+            raise CommandFailed(self.product, 1, "unready")
+        return deploy.HealthObservation(None, os.path.realpath(current / "config/config.yaml"))
+
+    @property
+    def config(self) -> deploy.ReleaseSpec:
+        return replace(
+            super().config,
+            package="",
+            lock_asset="",
+            release_url_template="",
+            lock_path=self.config_path.parent / "host.lock",
+            worker_unit=None,
+            timer_units=None,
+            rollback_stop_units=(),
+        )
+
+    def systemctl(self) -> list[str]:
+        return [line for line in self.calls if line.startswith("systemctl")]
+
+
+def test_without_a_worker_a_commit_that_installs_a_unit_enables_it_and_restarts_nothing(tmp_path: Path) -> None:
+    """A product whose long-running process another unit promotes must not be bounced on every
+    config commit, and a unit the new release installs must be enabled from that release, not
+    from the running deployer's list."""
+    host = WorkerlessHost(tmp_path)
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert host.urls == [] and any(call.endswith("/host.lock") and "--require-hashes" in call for call in host.calls)
+    slot = "example-slot@agent.timer"
+    assert host.systemctl() == ["systemctl daemon-reload", f"systemctl enable {slot}", f"systemctl start {slot}"]
+    host.commit = "b" * 40
+    host.unit_content[HEALTH_TIMER] += INSTALL
+    assert host.deploy() == ("ok", "0", host.commit)
+    both = f"{HEALTH_TIMER} {slot}"
+    assert host.systemctl() == ["systemctl daemon-reload", f"systemctl enable {both}", f"systemctl start {both}"]
+
+
+def test_a_template_installed_without_a_default_instance_is_refused_before_activation(tmp_path: Path) -> None:
+    """systemctl skips such a template with only a warning, so the unit would silently never run."""
+    host = WorkerlessHost(tmp_path)
+    host.unit_content[SLOT_TIMER] = f"[Timer]\nOnCalendar=hourly\n{INSTALL}"
+    assert host.published() == ["error"]
+    assert not (host.root / "current").exists() and list(host.units_dir.iterdir()) == []
+
+
+def test_a_staged_release_leaves_units_owned_by_another_deployer_until_a_commit_clears_staged(
+    tmp_path: Path,
+) -> None:
+    host = WorkerlessHost(tmp_path)
+    owned = host.units_dir / HEALTH_TIMER
+    _ = owned.write_text("owned elsewhere")
+    host.staged = True
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert host.systemctl() == [] and list(host.units_dir.iterdir()) == [owned]
+    assert (host.root / "current/systemd" / SLOT_TIMER).is_file()
+    host.commit, host.staged = "b" * 40, False
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert owned.resolve() == host.root / "releases" / host.commit / "systemd" / HEALTH_TIMER
+    assert "systemctl enable example-slot@agent.timer" in host.calls
+
+
+def test_a_failed_first_install_without_a_worker_disables_its_units_and_leaves_none_linked(tmp_path: Path) -> None:
+    host = WorkerlessHost(tmp_path)
+    host.unhealthy = True
+    assert host.deploy() == ("error", "0", None)
+    assert "systemctl disable --now example-slot@agent.timer" in host.calls
+    assert list(host.units_dir.iterdir()) == []
+    assert not deploy.Activation.path(host.root).exists()
+
+
+def test_a_committed_lock_that_does_not_match_its_pinned_digest_is_never_installed(tmp_path: Path) -> None:
+    host = WorkerlessHost(tmp_path)
+    host.served = b"tampered"
+    assert host.published() == ["error"]
+    assert not any("pip" in line for line in host.calls) and not (host.root / "current").exists()
