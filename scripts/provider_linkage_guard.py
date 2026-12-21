@@ -296,7 +296,17 @@ class Provider:
     base_url: str | None = None
     base_url_env: str | None = None
     dist: str | None = None
+    #: First day an unallowlisted match FAILS. Before it, matches are printed
+    #: as a warning. This script is checked out unpinned, so a new row judges
+    #: every repo the moment it merges, and a repo cannot allowlist a provider
+    #: before the row exists (an unknown class is a hard error). Give a row a
+    #: near date only when a repo already links the provider; leave it ``None``
+    #: (enforce now) otherwise, and drop the date once it has passed.
+    enforce_from: _dt.date | None = None
 
+
+#: Rows added with matches already in the fleet.
+_FLEET_BASELINE_DATE = _dt.date(2027, 1, 31)
 
 PROVIDERS: tuple[Provider, ...] = (
     Provider(
@@ -395,6 +405,100 @@ PROVIDERS: tuple[Provider, ...] = (
         name="deepinfra",
         env_key=r"DEEPINFRA_API_KEY",
         base_url=r"api\.deepinfra\.com",
+    ),
+    # -- embedding and rerank APIs: rented models too, though not chat ones --
+    Provider(
+        name="voyage",
+        sdk_client=(
+            r"voyageai\.(?:Async)?Client\("
+            r"|from\s+voyageai\s+import\s+(?:Async)?Client\b"
+            r"|\bVoyageAI(?:Embeddings|Rerank)\("
+        ),
+        env_key=r"VOYAGE_API_KEY",
+        base_url=r"api\.voyageai\.com",
+        dist=_dist_boundary("voyageai", "langchain-voyageai"),
+        enforce_from=_FLEET_BASELINE_DATE,
+    ),
+    Provider(
+        name="cohere",
+        sdk_client=(
+            r"cohere\.(?:Async)?Client(?:V2)?\("
+            r"|from\s+cohere\s+import\s+(?:Async)?Client(?:V2)?\b"
+            r"|\b(?:ChatCohere|CohereEmbeddings|CohereRerank)\("
+        ),
+        # The SDK reads CO_API_KEY; the anchor keeps e.g. DISCO_API_KEY out.
+        env_key=r"COHERE_API_KEY|\bCO_API_KEY",
+        base_url=r"api\.cohere\.(?:com|ai)",
+        dist=_dist_boundary("cohere", "langchain-cohere"),
+    ),
+    Provider(
+        name="jina",
+        env_key=r"JINA_API_KEY",
+        base_url=r"api\.jina\.ai",
+    ),
+    # -- chat and hosted-inference APIs; no `dist` where the package name is
+    #    absent or an ordinary word ("together", "replicate") --
+    Provider(
+        name="moonshot",
+        env_key=r"MOONSHOT_API_KEY|KIMI_API_KEY",
+        base_url=r"api\.moonshot\.(?:ai|cn)",
+        enforce_from=_FLEET_BASELINE_DATE,
+    ),
+    Provider(
+        # Zhipu's international endpoint. Its own row, not a wider `zhipu`
+        # one, so it can carry its own `enforce_from`.
+        name="zai",
+        env_key=r"\bZAI_API_KEY",
+        base_url=r"api\.z\.ai",
+        enforce_from=_FLEET_BASELINE_DATE,
+    ),
+    Provider(
+        name="cursor",
+        sdk_client=r"@cursor/sdk\b",
+        env_key=r"CURSOR_API_KEY",
+        base_url=r"api\d?\.cursor\.(?:com|sh)",
+        enforce_from=_FLEET_BASELINE_DATE,
+    ),
+    Provider(
+        name="together",
+        sdk_client=r"from\s+together\s+import\s+(?:Async)?Together\b",
+        env_key=r"TOGETHER_API_KEY",
+        base_url=r"api\.together\.(?:xyz|ai)",
+    ),
+    Provider(
+        name="fireworks",
+        env_key=r"FIREWORKS_API_KEY",
+        base_url=r"api\.fireworks\.ai",
+        dist=_dist_boundary("fireworks-ai"),
+    ),
+    Provider(
+        name="perplexity",
+        env_key=r"PERPLEXITY_API_KEY|PPLX_API_KEY",
+        base_url=r"api\.perplexity\.ai",
+    ),
+    Provider(
+        name="cerebras",
+        env_key=r"CEREBRAS_API_KEY",
+        base_url=r"api\.cerebras\.ai",
+        dist=_dist_boundary("cerebras-cloud-sdk"),
+    ),
+    Provider(
+        name="replicate",
+        env_key=r"REPLICATE_API_TOKEN",
+        base_url=r"api\.replicate\.com",
+    ),
+    Provider(
+        # Hosted inference only. Downloading weights or a dataset from the
+        # hub (and its HF_TOKEN / huggingface-hub) is not a model call.
+        name="huggingface",
+        sdk_client=r"\b(?:Async)?InferenceClient\(",
+        base_url=r"(?:api-inference|router)\.huggingface\.co",
+    ),
+    Provider(
+        # AZURE_OPENAI_API_KEY already matches the `openai` env_key row.
+        name="azure_openai",
+        sdk_client=r"\b(?:Async)?Azure(?:Chat)?OpenAI\(",
+        base_url=r"\.openai\.azure\.com",
     ),
     Provider(
         # Bedrock is a rented provider like any other under
@@ -1187,6 +1291,7 @@ class Report:
     stale: list[AllowlistEntry]
     covered: int
     disabled: list[AllowlistEntry] = field(default_factory=list)
+    pending: list[Match] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -1251,12 +1356,14 @@ def evaluate(
     }
     matched_keys: set[tuple[str, str]] = set()
     unallowlisted: list[Match] = []
+    pending: list[Match] = []
     covered = 0
 
     for m in matches:
         key = (m.path, m.pattern_class)
         if key not in by_key:
-            unallowlisted.append(m)
+            start = PROVIDERS_BY_NAME[m.pattern_class.split(":", 1)[0]].enforce_from
+            (pending if start is not None and today < start else unallowlisted).append(m)
             continue
         matched_keys.add(key)
         covered += 1
@@ -1277,7 +1384,7 @@ def evaluate(
     stale = [e for e in unmatched if (e.path, e.pattern_class) not in disabled_keys]
     return Report(
         unallowlisted=unallowlisted, expired=expired, stale=stale,
-        covered=covered, disabled=disabled,
+        covered=covered, disabled=disabled, pending=pending,
     )
 
 
@@ -1291,6 +1398,17 @@ def render(report: Report, total_matches: int) -> int:
             f"{e.pattern_class} -- this pattern class is not enabled for this "
             f"invocation, so whether the entry still matches anything is "
             f"unknowable here, not stale"
+        )
+    for name in sorted({m.pattern_class.split(":", 1)[0] for m in report.pending}):
+        hits = sorted({
+            (m.path, m.pattern_class) for m in report.pending
+            if m.pattern_class.startswith(f"{name}:")
+        })
+        print(
+            f"::warning::direct {name} linkage fails this check from "
+            f"{PROVIDERS_BY_NAME[name].enforce_from}; before then route it through krepis "
+            f"or add an expiring entry to .provider-linkage-allowlist.yaml: "
+            + ", ".join(f"{path} ({klass})" for path, klass in hits)
         )
     if report.ok:
         print(

@@ -184,6 +184,34 @@ def test_every_vendor_in_the_table_is_detected(tmp_path, rel, content, expected)
     assert expected in _classes(_scan(repo))
 
 
+def test_near_miss_names_are_not_linkage(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "a.py", 'K = "DISCO_API_KEY"\nU = "https://huggingface.co/datasets/x"\n')
+    assert _scan(repo) == []
+
+
+def test_a_new_row_does_not_redden_a_repo_before_its_start_date(tmp_path, capsys):
+    repo = _git_repo(tmp_path)
+    _add(repo, "a.py", 'K = get_secret("VOYAGE_API_KEY")\n')
+    matches = _scan(repo)
+    start = plg.PROVIDERS_BY_NAME["voyage"].enforce_from
+
+    before = plg.evaluate(matches, [], start - _dt.timedelta(days=1))
+    assert plg.render(before, len(matches)) == 0
+    assert "a.py (voyage:env_key)" in capsys.readouterr().out
+
+    assert plg.render(plg.evaluate(matches, [], start), len(matches)) == 1
+
+
+def test_a_row_without_a_start_date_fails_beside_a_pending_one(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "a.py", 'K = get_secret("VOYAGE_API_KEY")\nJ = "JINA_API_KEY"\n')
+    start = plg.PROVIDERS_BY_NAME["voyage"].enforce_from
+    report = plg.evaluate(_scan(repo), [], start - _dt.timedelta(days=1))
+    assert _classes(report.unallowlisted) == {"jina:env_key"}
+    assert not report.ok
+
+
 # -- a compliant call site is NOT a finding ----------------------------------
 
 
@@ -1000,7 +1028,7 @@ def test_dist_is_a_known_allowlist_pattern_class():
 
 
 def test_every_provider_with_a_known_pypi_sdk_declares_dist():
-    for name in ("anthropic", "openai", "google", "mistral", "groq", "zhipu", "xai"):
+    for name in ("anthropic", "openai", "google", "mistral", "groq", "zhipu", "xai", "voyage", "cohere"):
         assert plg.PROVIDERS_BY_NAME[name].dist is not None, name
 
 
@@ -1236,7 +1264,16 @@ _HIT_LINES = (
     "generativelanguage.googleapis.com", "google-genai", "GROQ_API_KEY", "api.groq.com", "groq",
     "MISTRAL_API_KEY", "api.mistral.ai", "mistralai", "GLM_API_KEY", "ZHIPU_API_KEY",
     "open.bigmodel.cn", "zhipuai", "bedrock-runtime", "@ai-sdk/", "api.Kimi.example",
-    "DEEPINFRA_API_KEY", "api.deepinfra.com",
+    "DEEPINFRA_API_KEY", "api.deepinfra.com", "voyageai.Client(", "from voyageai import AsyncClient",
+    "VoyageAIEmbeddings(", "VOYAGE_API_KEY", "api.voyageai.com", "voyageai", "langchain_voyageai",
+    "cohere.AsyncClientV2(", "from cohere import ClientV2", "CohereRerank(", "COHERE_API_KEY",
+    "CO_API_KEY", "api.cohere.ai", "cohere", "JINA_API_KEY", "api.jina.ai", "MOONSHOT_API_KEY",
+    "KIMI_API_KEY", "api.moonshot.cn", "ZAI_API_KEY", "api.z.ai", "@cursor/sdk", "CURSOR_API_KEY",
+    "api2.cursor.sh", "from together import AsyncTogether", "TOGETHER_API_KEY", "api.together.xyz",
+    "FIREWORKS_API_KEY", "api.fireworks.ai", "fireworks-ai", "PPLX_API_KEY", "api.perplexity.ai",
+    "CEREBRAS_API_KEY", "api.cerebras.ai", "cerebras_cloud_sdk", "REPLICATE_API_TOKEN",
+    "api.replicate.com", "AsyncInferenceClient(", "router.huggingface.co", "AzureChatOpenAI(",
+    "example.openai.azure.com",
 )
 
 
