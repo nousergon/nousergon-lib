@@ -1,3 +1,5 @@
+# Adapted from nousergon/praxis (tests/test_deploy.py).
+# Modified to support multiple products. See NOTICE and LICENSE-praxis.
 """A host release must be hash-locked, qualified, and observed live before success."""
 
 import hashlib

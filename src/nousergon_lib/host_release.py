@@ -1,3 +1,5 @@
+# Adapted from nousergon/praxis (src/praxis/deploy.py and src/praxis/process.py).
+# Modified to support multiple products. See NOTICE and LICENSE-praxis.
 """Reconcile a systemd host to a configuration commit and its hash-locked release.
 
 The activation record is written before either link moves. It is the source of truth
