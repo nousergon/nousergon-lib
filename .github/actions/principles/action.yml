@@ -7,9 +7,6 @@ inputs:
   head:
     description: Full head commit SHA
     required: true
-  lib-version:
-    description: Exact PyPI version of nousergon-lib, without a v prefix
-    required: true
 runs:
   using: composite
   steps:
@@ -28,19 +25,15 @@ runs:
       env:
         PRINCIPLES_BASE: ${{ inputs.base }}
         PRINCIPLES_HEAD: ${{ inputs.head }}
-        PRINCIPLES_LIB_VERSION: ${{ inputs.lib-version }}
         PRINCIPLES_ACTION_DIR: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        if [[ ! "$PRINCIPLES_LIB_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-          echo "::error::lib-version must be an exact PyPI release (X.Y.Z)"
-          exit 2
-        fi
         tools="$(mktemp -d)"
         trap 'rm -rf -- "$tools"' EXIT
         uv --no-config venv --python 3.12 --managed-python "$tools/venv"
-        uv --no-config pip install --python "$tools/venv/bin/python" --only-binary :all: \
-          --requirements "$PRINCIPLES_ACTION_DIR/requirements.txt" "nousergon-lib==$PRINCIPLES_LIB_VERSION"
+        # The scanner is this action's own commit, so the caller's SHA pin is the only version.
+        uv --no-config pip install --python "$tools/venv/bin/python" --only-binary :all: --no-binary nousergon-lib \
+          --requirements "$PRINCIPLES_ACTION_DIR/requirements.txt" "$(realpath "$PRINCIPLES_ACTION_DIR/../../..")"
         npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund 'jscpd@5.4.4'
         export PATH="$tools/venv/bin:$tools/node_modules/.bin:$PATH"
         export SEMGREP_LOG_FILE="$tools/semgrep.log" SEMGREP_SETTINGS_FILE="$tools/semgrep-settings.yml"

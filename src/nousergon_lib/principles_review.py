@@ -1,12 +1,14 @@
 """Compare deterministic review tools across Git commits or prepared source trees."""
 
 import argparse
+import importlib.metadata
 import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -92,7 +94,7 @@ def _jscpd(
     config_path = scratch / "jscpd.json"
     config_path.write_text(json.dumps(dict(config)), encoding="utf-8")
     options = "--format python --reporters json --silent --absolute --no-gitignore".split()
-    paths = [str(tree), *map(str, references)]
+    paths = [str(tree), *(str(root) for root in references if not root.is_relative_to(tree))]
     output = scratch / "jscpd-report.json"
     output.unlink(missing_ok=True)
     _run(["jscpd", *options, "--config", str(config_path), "--output", str(scratch), *paths], scratch)
@@ -113,6 +115,41 @@ def _jscpd(
                         (path, other, duplicate["fragment"]),
                     )
                     break
+
+
+def _distribution(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()  # PEP 503 normalized name
+
+
+def _project(tree: Path) -> Optional[str]:
+    """The distribution this source tree builds, from its pyproject (PEP 621)."""
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+    pyproject = tree / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    name = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project", {}).get("name")
+    return _distribution(name) if name else None
+
+
+def _use_own_source(tree: Path, references: Sequence[Path], project: Optional[str]) -> list[Path]:
+    """Replace the installed copy of the package this tree builds with the tree's own source of it.
+
+    A release is an older version of the same files, so comparing with it flags every edit.
+    """
+    installed = importlib.metadata.packages_distributions()
+    resolved: list[Path] = []
+    for reference in references:
+        if project in {_distribution(name) for name in installed.get(reference.name, ())}:
+            layouts = (tree / "src" / reference.name, tree / reference.name)
+            own = next((path for path in layouts if path.is_dir()), None)
+            if own is None:
+                raise RuntimeError(f"Project {project} has no source directory for its package {reference.name}")
+            reference = own
+        resolved.append(reference)
+    return resolved
 
 
 def _new(base: Iterable[Observation], head: Iterable[Observation]) -> Iterator[Finding]:
@@ -148,7 +185,10 @@ def compare(
         raise ValueError("Changed paths must be relative to the source trees")
     with TemporaryDirectory(prefix="principles-") as temporary:
         scratch = Path(temporary).resolve()
-        duplicates = _new(_jscpd(base, references, jscpd, scratch), _jscpd(head, references, jscpd, scratch))
+        project = _project(base)  # The base is trusted: a change cannot rename itself out of the comparison.
+        duplicates = _new(
+            *(_jscpd(tree, _use_own_source(tree, references, project), jscpd, scratch) for tree in (base, head))
+        )
         findings = [row for row in duplicates if row.file in changed_set]
         findings.extend(_new(_semgrep(base, rules), _semgrep(head, rules)))
         findings.extend(

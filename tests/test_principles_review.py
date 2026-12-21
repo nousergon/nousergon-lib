@@ -1,3 +1,4 @@
+import importlib.metadata
 import json
 import shutil
 import subprocess
@@ -83,6 +84,84 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
         principles_review.Finding("one_home", "code.py", 2, "Use the pin file"),
     ]
     assert calls == [(name, tree) for name in ("jscpd", "semgrep", "vulture") for tree in (base, head)]
+
+
+@pytest.fixture
+def package_scan(tmp_path, monkeypatch):
+    """Scan a one-package repository against an installed release of the package `acme_core`."""
+    released = "shared = 1\nold = 2\n"
+
+    def tool(argv, cwd, codes=(0,)):
+        if argv[0] == "semgrep":
+            return '{"results": [], "errors": []}'
+        if argv[0] == "vulture":
+            return ""
+        roots = map(Path, argv[argv.index("--output") + 2 :])
+        files = sorted(file for root in roots for file in root.rglob("*.py"))
+        clones = [
+            {
+                "firstFile": {"name": str(first), "start": 1},
+                "secondFile": {"name": str(second), "start": 1},
+                "fragment": "\n".join(common),
+            }
+            for index, first in enumerate(files)
+            for second in files[index + 1 :]
+            if (common := sorted({*first.read_text().split("\n")} & {*second.read_text().split("\n")} - {""}))
+        ]
+        (cwd / "jscpd-report.json").write_text(json.dumps({"duplicates": clones}), encoding="utf-8")
+        return ""
+
+    monkeypatch.setattr(principles_review, "_run", tool)
+    monkeypatch.setattr(importlib.metadata, "packages_distributions", lambda: {"acme_core": ["Acme.Core"]})
+    installed = tmp_path / "site-packages" / "acme_core"
+    installed.mkdir(parents=True)
+    (installed / "env.py").write_text(released, encoding="utf-8")
+    rules = tmp_path / "rules.yaml"
+    rules.touch()
+
+    def scan(base_project, head_project, base_files, head_files):
+        trees = []
+        for side, project, files in (("base", base_project, base_files), ("head", head_project, head_files)):
+            tree = tmp_path / side
+            for path, text in {**files, "pyproject.toml": f'[project]\nname = "{project}"\n'}.items():
+                (tree / path).parent.mkdir(parents=True, exist_ok=True)
+                (tree / path).write_text(text, encoding="utf-8")
+            trees.append(tree)
+        findings = principles_review.compare(
+            *trees,
+            changed={*base_files, *head_files},
+            rules=rules,
+            references=[installed],
+            jscpd={},
+            vulture_confidence=80,
+        )
+        return [(row.file, row.reason) for row in findings]
+
+    return scan
+
+
+OWN = {"src/acme_core/env.py": "shared = 1\nold = 2\n"}
+
+
+def test_source_repository_edit_is_not_a_duplicate_of_its_own_release(package_scan):
+    assert package_scan("acme-core", "acme-core", OWN, {"src/acme_core/env.py": "shared = 1\nnew = 2\n"}) == []
+
+
+def test_source_repository_new_copy_of_its_own_module_is_flagged(package_scan):
+    head = {**OWN, "src/acme_core/copy.py": "shared = 1\n"}
+    assert package_scan("acme-core", "acme-core", OWN, head) == [
+        ("src/acme_core/copy.py", "Duplicates acme_core/env.py"),
+        ("src/acme_core/env.py", "Duplicates acme_core/copy.py"),
+    ]
+
+
+@pytest.mark.parametrize("head_project", ["consumer", "acme-core"])
+def test_consumer_copy_of_an_installed_package_is_flagged_even_if_it_takes_the_package_name(package_scan, head_project):
+    # Same path and package directory as the source repository: only the trusted base's project name differs.
+    base = {"src/acme_core/__init__.py": ""}
+    assert package_scan("consumer", head_project, base, {**base, **OWN}) == [
+        ("src/acme_core/env.py", "Duplicates acme_core/env.py")
+    ]
 
 
 def test_failed_tool_cannot_reuse_the_previous_report(tmp_path, monkeypatch):
