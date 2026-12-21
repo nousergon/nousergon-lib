@@ -510,8 +510,9 @@ prefix that holds the App credentials, never their values. Nothing is cached on 
 (`op`, `mode`, `repo`, `outcome=issued|refused|mint_failed`, a stable `reason` code, `status`), never the
 token. Every failure, a bad config file included, ends in that one event; a host alarms on
 `outcome=refused|mint_failed`. `mode_token()` raises the same pair as `CredentialError` (`outcome`,
-`reason`: `mint` when the provider is unavailable, `malformed` when it returns no usable token); both
-entry points reach the provider through one boundary, so no failure leaves either untyped.
+`reason`: `secret_unavailable` when the App key cannot be read, `mint` when the provider is unavailable,
+`malformed` when it returns no usable token, else `unexpected_<ExceptionClass>`); both entry points reach
+the provider through one boundary that catches every exception, so no failure leaves either untyped.
 
 ```yaml
 github_app:                      # top-level key of the operator's YAML config

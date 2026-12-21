@@ -67,6 +67,11 @@ def commits(cwd: Path, rev: str) -> list[str]:
     return [_run(cwd, "rev-parse", "--verify", f"{rev}^{{commit}}").strip()]
 
 
+def recent(cwd: Path, ref: str, n: int) -> list[str]:
+    """The newest ``n`` commits on ``ref`` (fewer when its history is shorter), oldest first."""
+    return _run(cwd, "rev-list", "--reverse", "-n", str(n), ref).split()
+
+
 def classify_git(cwd: Path, repo: str, sha: str, policy: RedLinePolicy, *,
                  authority: Authority | None = None) -> list[Finding]:
     """The findings of one commit on its own, its ``Red-line:`` trailers included."""

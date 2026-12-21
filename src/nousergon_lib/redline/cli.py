@@ -15,23 +15,37 @@ Each classified unit prints one JSON object on its own stdout line::
 
 ``base`` is null for a commit graded on its own (its ``Red-line:`` trailers count) and the ``--against``
 revision for a delta graded as one change set (no trailers). An empty range prints nothing and exits 0.
+
+``parity`` is the cutover gate while a second classifier still runs (the copy this one replaces). It
+chooses its own comparison set: every commit in ``--base..--head`` (``--head`` an exact 40-hex SHA,
+``--base`` the trusted ref) plus the newest ``--window`` commits on ``--base``. It runs the reference
+classifier once, ``--reference-cmd "<argv>"`` with those SHAs appended, in the clone; that command must
+print one row per SHA in order, in the classify row shape above (a finding may also be its ``text``
+string alone), and exit 0 or 1. It classifies each SHA here and compares the red lines and the
+(line, path, rule) set. Exit 0: every commit agrees; 1: drift, one JSON line per disagreeing commit;
+2: could not compare (bad refs, a failed or short reference run, a malformed row). A summary ends stdout::
+
+    {"commits": 52, "drift": 0, "red": 3}
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
+import shlex
 import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import cast
 
 import yaml
 from pydantic import ValidationError
 
 from nousergon_lib.redline.diff import Finding, classify, lines_of
-from nousergon_lib.redline.git import classify_git, commits, git_changes
-from nousergon_lib.redline.policy import load_policy
+from nousergon_lib.redline.git import classify_git, commits, git_changes, recent
+from nousergon_lib.redline.policy import PolicyError, RedLinePolicy, load_policy
 
 
 def _row(sha: str, base: str | None, found: list[Finding]) -> str:
@@ -40,21 +54,93 @@ def _row(sha: str, base: str | None, found: list[Finding]) -> str:
     return json.dumps({"sha": sha, "base": base, "red_lines": lines_of(found), "findings": findings})
 
 
+Key = tuple[int, str, str]
+_TEXT = re.compile(r"^red line ([1-5]) \[([^\]]+)\] (.+?): ")
+
+
+def _reference_key(finding: object) -> Key:
+    if isinstance(finding, str):
+        m = _TEXT.match(finding)
+        if m is None:
+            raise ValueError(f"unparseable reference finding {finding[:80]!r}")
+        return int(m[1]), m[3], m[2]
+    if isinstance(finding, dict):
+        row = cast(dict[str, object], finding)
+        line, path, rule = row.get("line"), row.get("path"), row.get("rule")
+        if isinstance(line, int) and isinstance(path, str) and isinstance(rule, str):
+            return line, path, rule
+    raise ValueError("a reference finding is neither a text nor a {line, path, rule} object")
+
+
+def _reference_rows(root: Path, command: str, shas: list[str]) -> list[dict[str, object]]:
+    argv = [*shlex.split(command), *shas]
+    proc = subprocess.run(argv, cwd=root, capture_output=True, text=True, check=False, timeout=3600)
+    if proc.returncode not in (0, 1):
+        raise ValueError(f"reference classifier exited {proc.returncode}: {proc.stderr.strip()[-300:]}")
+    rows: list[dict[str, object]] = []
+    for raw in filter(str.strip, proc.stdout.splitlines()):
+        doc: object = json.loads(raw)
+        if not isinstance(doc, dict):
+            raise ValueError("a reference row is not an object")
+        rows.append(cast(dict[str, object], doc))
+    if [r.get("sha") for r in rows] != shas:
+        raise ValueError(f"reference classifier returned {len(rows)} rows for {len(shas)} commits, or out of order")
+    return rows
+
+
+def comparison_set(root: Path, base: str, head: str, window: int) -> list[str]:
+    """Every commit in base..head, then the newest ``window`` commits on base, oldest first, each once."""
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise ValueError("--head must be an exact 40-hex commit SHA")
+    if window < 1:
+        raise ValueError("--window must be at least 1")
+    trusted = commits(root, base)[0]
+    return list(dict.fromkeys(commits(root, f"{trusted}..{head}") + recent(root, trusted, window)))
+
+
+def _parity(root: Path, repo: str, policy: RedLinePolicy, shas: list[str], command: str) -> int:
+    drift = red = 0
+    for row in _reference_rows(root, command, shas):
+        sha, lines, findings = str(row.get("sha")), row.get("red_lines"), row.get("findings")
+        if not isinstance(lines, list) or not isinstance(findings, list):
+            raise ValueError(f"reference row {sha} lacks red_lines or findings")
+        theirs = (sorted(cast(list[int], lines)), sorted({_reference_key(f) for f in cast(list[object], findings)}))
+        found = classify_git(root, repo, sha, policy)
+        ours = (lines_of(found), sorted({(f.line, f.path, f.rule) for f in found}))
+        red += bool(theirs[0] or ours[0])
+        if theirs != ours:
+            drift += 1
+            print(json.dumps({"sha": sha, "reference": {"red_lines": theirs[0], "findings": theirs[1]},
+                              "ours": {"red_lines": ours[0], "findings": ours[1]}}))
+    print(json.dumps({"commits": len(shas), "drift": drift, "red": red}))
+    return 1 if drift else 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="nousergon-redline", description=(__doc__ or "").splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     cl = sub.add_parser("classify", help="classify commits (exit 1: any red line, 2: could not classify)")
     cl.add_argument("rev", nargs="+", help="a commit, or BASE..HEAD for each commit of the range")
-    cl.add_argument("--policy", type=Path, required=True, help="the red-line policy file (YAML or JSON)")
-    cl.add_argument("--repo", required=True, help="the repository's name, selecting its trading paths")
-    cl.add_argument("--root", type=Path, default=Path.cwd(), help="the Git clone (default: the current directory)")
     cl.add_argument("--against", metavar="BASE",
                     help="also grade the delta from BASE to each REV's last commit as one change set, trailers excluded")
+    pa = sub.add_parser("parity", help="run another classifier beside this one (exit 1: drift, 2: could not compare)")
+    pa.add_argument("--base", required=True, help="the trusted ref (e.g. origin/main)")
+    pa.add_argument("--head", required=True, help="the exact head SHA under test")
+    pa.add_argument("--window", type=int, default=50, help="newest commits on --base also compared (default 50)")
+    pa.add_argument("--reference-cmd", required=True,
+                    help="the other classifier's command; the SHAs are appended, one JSON row per SHA expected")
+    for p in (cl, pa):
+        p.add_argument("--policy", type=Path, required=True, help="the red-line policy file (YAML or JSON)")
+        p.add_argument("--repo", required=True, help="the repository's name, selecting its trading paths")
+        p.add_argument("--root", type=Path, default=Path.cwd(), help="the Git clone (default: the current directory)")
     args = ap.parse_args(argv)
     root: Path = args.root
     repo: str = args.repo
     try:
         policy = load_policy(args.policy)
+        if args.cmd == "parity":
+            shas = comparison_set(root, str(args.base), str(args.head), int(args.window))
+            return _parity(root, repo, policy, shas, str(args.reference_cmd))
         rows: list[str] = []
         red = False
         for rev in args.rev:
@@ -67,7 +153,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 delta = classify(repo, git_changes(root, shas[-1], base=args.against), policy)
                 red = red or bool(delta)
                 rows.append(_row(shas[-1], args.against, delta))
-    except (OSError, yaml.YAMLError, ValidationError, subprocess.CalledProcessError,
+    except (OSError, ValueError, yaml.YAMLError, ValidationError, PolicyError, subprocess.CalledProcessError,
             subprocess.TimeoutExpired) as exc:
         print(f"nousergon-redline: could not classify: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

@@ -17,10 +17,11 @@ from nousergon_lib.redline.diff import (
     lines_of,
 )
 from nousergon_lib.redline.git import classify_git, commits, git_changes, git_message
-from nousergon_lib.redline.policy import RedLinePolicy, load_policy
+from nousergon_lib.redline.policy import PolicyError, RedLinePolicy, load_policy
 
 __all__ = [
     "RED_LINES",
+    "PolicyError",
     "Change",
     "Finding",
     "RedLinePolicy",
