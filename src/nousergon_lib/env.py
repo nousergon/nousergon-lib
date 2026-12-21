@@ -1,8 +1,8 @@
 """The environment registry resolver: environment is one setting.
 
 ``nousergon_lib.env`` is the ONLY reader of the fleet environment registry
-(``nous-ergon-ops/governance/environments.yaml``; clause ``ENV-REGISTRY`` of
-the delivery policy, plan S-03, ``alpha-engine-config-I12491``). Code asks it
+(clause ``ENV-REGISTRY`` of the delivery policy, plan S-03,
+``alpha-engine-config-I12491``). Code asks it
 for an account, region, bucket, stack, topic, instance or SSM prefix by ROLE
 and never names one literally (``ENV-NO-LITERALS``)::
 
@@ -16,13 +16,12 @@ and never names one literally (``ENV-NO-LITERALS``)::
 Which environment: ``resolve(name)`` if given, else ``$NE_ENV``, else the
 registry's declared ``default`` (``prod``).
 
-Which registry: ``$NE_ENV_REGISTRY`` (a local path) if set, else the copy
-packaged with this library (``environments.yaml`` beside this module). The
-packaged copy is a verbatim copy of the governance file; the private repo's CI
-validates its file with :func:`validate_registry` and fails when it differs
-from the copy in the pinned library (:func:`diff_against_packaged`). So a
-caller whose pin is behind resolves against an older registry rather than
-against nothing.
+Which registry: the ``registry`` argument if given, else ``$NE_ENV_REGISTRY``
+(a local path). There is no default. The registry's values (account ids,
+bucket names, instance ids, SSM prefixes) are the operator's private
+deployment facts, so this public library ships only the schema and the
+loader; the operator keeps the file in its private configuration and points
+``NE_ENV_REGISTRY`` at it. Neither set raises :class:`RegistryNotConfiguredError`.
 
 Everything fails loudly: an unknown environment, an unknown role, an unknown
 key anywhere in the document, a missing key, or a malformed value raises.
@@ -31,7 +30,6 @@ Nothing is guessed and nothing falls back to a literal.
 CLI (what the private repo's CI runs)::
 
     python -m nousergon_lib.env check PATH   # schema-validate a registry file
-    python -m nousergon_lib.env parity PATH  # PATH vs the packaged copy
     python -m nousergon_lib.env show [NAME]  # print the resolved environment
 """
 
@@ -55,9 +53,9 @@ __all__ = [
     "ALERT_ROUTING_PAGE",
     "ENV_VAR",
     "REGISTRY_VAR",
-    "PACKAGED_REGISTRY",
     "SCHEMA_VERSION",
     "EnvRegistryError",
+    "RegistryNotConfiguredError",
     "RegistrySchemaError",
     "UnknownEnvironmentError",
     "UnknownRoleError",
@@ -67,16 +65,14 @@ __all__ = [
     "validate_registry",
     "environment_names",
     "current_name",
+    "registry_path",
     "resolve",
-    "diff_against_packaged",
 ]
 
 #: Selects the environment. Unset means the registry's ``default``.
 ENV_VAR = "NE_ENV"
-#: Overrides which registry file is read (tests, and the private repo's CI).
+#: The path of the operator's private registry file. Required: there is no default.
 REGISTRY_VAR = "NE_ENV_REGISTRY"
-#: The registry copy shipped with this library.
-PACKAGED_REGISTRY = Path(__file__).parent / "environments.yaml"
 #: The only schema version this resolver reads.
 SCHEMA_VERSION = 1
 
@@ -89,6 +85,10 @@ ALERT_ROUTING_DIGEST = "digest"
 
 class EnvRegistryError(Exception):
     """Base class for every environment-registry failure."""
+
+
+class RegistryNotConfiguredError(EnvRegistryError):
+    """No registry path was given and ``$NE_ENV_REGISTRY`` is unset."""
 
 
 class RegistrySchemaError(EnvRegistryError, ValueError):
@@ -249,11 +249,17 @@ def validate_registry(doc: object) -> _Registry:
 # ------------------------------------------------------------------- loading
 
 
-def _registry_path(path: str | os.PathLike[str] | None) -> Path:
+def registry_path(path: str | os.PathLike[str] | None = None) -> Path:
+    """``path`` if given, else ``$NE_ENV_REGISTRY``; raise when neither is set."""
     if path is not None:
         return Path(path)
-    override = os.environ.get(REGISTRY_VAR, "").strip()
-    return Path(override) if override else PACKAGED_REGISTRY
+    configured = os.environ.get(REGISTRY_VAR, "").strip()
+    if not configured:
+        raise RegistryNotConfiguredError(
+            f"no environment registry: set ${REGISTRY_VAR} to the operator's private registry file "
+            "(or pass registry=). nousergon-lib ships no deployment values."
+        )
+    return Path(configured)
 
 
 def _read(path: Path) -> object:
@@ -268,8 +274,8 @@ def _read(path: Path) -> object:
 
 
 def load_registry(path: str | os.PathLike[str] | None = None) -> _Registry:
-    """Read and validate the registry (``path``, ``$NE_ENV_REGISTRY``, or packaged)."""
-    return validate_registry(_read(_registry_path(path)))
+    """Read and validate the registry (``path``, else ``$NE_ENV_REGISTRY``)."""
+    return validate_registry(_read(registry_path(path)))
 
 
 def environment_names(path: str | os.PathLike[str] | None = None) -> list[str]:
@@ -395,48 +401,16 @@ def resolve(name: str | None = None, *, registry: str | os.PathLike[str] | None 
     )
 
 
-# -------------------------------------------------------------------- parity
-
-
-def diff_against_packaged(path: str | os.PathLike[str]) -> list[str]:
-    """Differences between ``path`` and the packaged copy, as readable lines.
-
-    Compared after parsing, so comments and formatting never count; both
-    sides must also pass the schema. Empty list means in sync.
-    """
-    theirs = cast(dict[str, JsonValue], load_registry(path).model_dump())
-    ours = cast(dict[str, JsonValue], load_registry(PACKAGED_REGISTRY).model_dump())
-    out: list[str] = []
-
-    def walk(a: JsonValue, b: JsonValue, where: str) -> None:
-        if isinstance(a, dict) and isinstance(b, dict):
-            for k in sorted(set(a) | set(b)):
-                here = f"{where}.{k}" if where else str(k)
-                if k not in b:
-                    out.append(f"{here}: only in {path}")
-                elif k not in a:
-                    out.append(f"{here}: only in the packaged copy")
-                else:
-                    walk(a[k], b[k], here)
-        elif a != b:
-            out.append(f"{where}: {path} has {a!r}, packaged copy has {b!r}")
-
-    walk(theirs, ours, "")
-    return out
-
-
 # ----------------------------------------------------------------------- CLI
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
-        prog="python -m nousergon_lib.env", description="Fleet environment registry: validate, compare, resolve."
+        prog="python -m nousergon_lib.env", description="Fleet environment registry: validate, resolve."
     )
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check", help="schema-validate a registry file")
     c.add_argument("path")
-    q = sub.add_parser("parity", help="compare a registry file with the packaged copy")
-    q.add_argument("path")
     s = sub.add_parser("show", help="print one resolved environment as JSON")
     s.add_argument("name", nargs="?")
     args = p.parse_args(argv)
@@ -444,20 +418,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "check":
             reg = load_registry(args.path)
             print(f"OK: {args.path} declares {', '.join(reg.environments)} (default {reg.default})")
-            return 0
-        if args.cmd == "parity":
-            diffs = diff_against_packaged(args.path)
-            if diffs:
-                print(f"DRIFT: {args.path} differs from the registry packaged in nousergon-lib:", file=sys.stderr)
-                for d in diffs:
-                    print(f"  {d}", file=sys.stderr)
-                print(
-                    f"Fix: copy {args.path} verbatim to nousergon-lib "
-                    "src/nousergon_lib/environments.yaml in a PR, then move the pin.",
-                    file=sys.stderr,
-                )
-                return 1
-            print(f"OK: {args.path} matches the packaged copy")
             return 0
         print(json.dumps(resolve(args.name).as_dict(), indent=2, sort_keys=True))
         return 0

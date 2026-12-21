@@ -115,9 +115,11 @@ def test_a_malformed_catalog_or_registry_is_refused(registry: Path, tmp_path: Pa
         check.load_facts(registry)
 
 
-def test_the_packaged_registry_supplies_account_facts() -> None:
-    accounts, _buckets, _prefixes = check.environment_facts()
-    assert accounts and all(account.isdigit() for account in accounts)
+def test_without_a_registry_environment_facts_are_skipped_and_reported() -> None:
+    facts = check.load_facts()
+    assert not facts.environment_loaded and not facts.account_ids
+    with pytest.raises(check.InputError, match="no environment registry given"):
+        check.environment_facts()
 
 
 def commit_all(root: Path, message: str) -> str:

@@ -16,8 +16,9 @@ logic, for example) stay, with a written reason and a re-examination date.
 
 Every deployment-specific fact is an INPUT, never a constant here:
 
-* account IDs, bucket names and SSM parameter prefixes come from the environment registry this
-  library already ships (``nousergon_lib/environments.yaml``), or ``--environments``;
+* account IDs, bucket names and SSM parameter prefixes come from the operator's private
+  environment registry, ``--environments``. Without it those three checks are skipped and the run
+  says so: fewer facts can only make more files read as generic, so skipping never lets one through;
 * registered resource names, organisation hostname suffixes and ruling authors come from
   ``--resource-catalog`` (a JSON file the private repository owns). Without it those three checks
   are skipped and the run says so;
@@ -56,7 +57,6 @@ TEST_FILE = re.compile(r"(?:^|/)(?:tests?/|test_[^/]*\.py$|[^/]*_test\.py$|conft
 DEFAULT_EXEMPTIONS = "governance/private-code-exemptions.json"
 DEFAULT_PUBLIC_HOME = "a public repository"
 _PACKAGE = Path(__file__).resolve().parent
-DEFAULT_REGISTRY = _PACKAGE / "environments.yaml"
 DEFAULT_GITLEAKS_CONFIG = _PACKAGE / "egress" / "gitleaks-custom.toml"
 CATALOG_KEYS = frozenset({"resource_names", "hostname_suffixes", "ruling_authors"})
 _REEXAM = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -144,6 +144,7 @@ class Facts:
     hostname_suffixes: frozenset[str] = frozenset()
     ruling_authors: frozenset[str] = frozenset()
     catalog_loaded: bool = False
+    environment_loaded: bool = False
 
     def matchers(self) -> dict[str, re.Pattern[str]]:
         """Fact name -> pattern over one source line."""
@@ -186,7 +187,10 @@ def environment_facts(registry: Path | None = None) -> tuple[frozenset[str], fro
     """Account IDs, bucket names and SSM prefixes of every environment in the registry."""
     import yaml
 
-    path = registry or DEFAULT_REGISTRY
+    if registry is None:
+        raise InputError("no environment registry given: pass the operator's private registry file "
+                         "(nousergon-lib ships no deployment values)")
+    path = registry
     try:
         doc = cast(object, yaml.safe_load(path.read_text(encoding="utf-8")))
     except (OSError, yaml.YAMLError) as exc:
@@ -220,9 +224,11 @@ def load_facts(registry: Path | None = None, catalog: Path | None = None) -> Fac
     ``ruling_authors``, each a list of strings. An unknown key is an error, so a typo cannot
     silently switch a check off.
     """
-    accounts, buckets, prefixes = environment_facts(registry)
+    loaded = registry is not None
+    empty: frozenset[str] = frozenset()
+    accounts, buckets, prefixes = environment_facts(registry) if registry is not None else (empty, empty, empty)
     if catalog is None:
-        return Facts(accounts, buckets, prefixes)
+        return Facts(accounts, buckets, prefixes, environment_loaded=loaded)
     try:
         doc = cast(object, json.loads(catalog.read_text(encoding="utf-8")))
     except (OSError, json.JSONDecodeError) as exc:
@@ -239,6 +245,7 @@ def load_facts(registry: Path | None = None, catalog: Path | None = None) -> Fac
         hostname_suffixes=_string_list(row, "hostname_suffixes", str(catalog)),
         ruling_authors=_string_list(row, "ruling_authors", str(catalog)),
         catalog_loaded=True,
+        environment_loaded=loaded,
     )
 
 
@@ -476,7 +483,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--resource-catalog", type=Path,
                         help="JSON of resource_names, hostname_suffixes and ruling_authors; omitted, those are skipped")
     parser.add_argument("--environments", type=Path,
-                        help="environment registry for account IDs, buckets and SSM prefixes (default: packaged)")
+                        help="the operator's environment registry, for account IDs, buckets and SSM prefixes; "
+                             "omitted, those are skipped")
     parser.add_argument("--exemptions", default=DEFAULT_EXEMPTIONS,
                         help=f"reviewed exemptions file, read at --head (default: {DEFAULT_EXEMPTIONS})")
     parser.add_argument("--gitleaks-config", type=Path, help="gitleaks config (default: the packaged fleet config)")
@@ -486,6 +494,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         root = resolve_root(args.root)
         facts = load_facts(args.environments, args.resource_catalog)
+        if not facts.environment_loaded:
+            print("::notice::private-repo-check: no --environments given, so account IDs, bucket names "
+                  "and SSM prefixes were not checked")
         if not facts.catalog_loaded:
             print("::notice::private-repo-check: no --resource-catalog given, so registered resource names, "
                   "organisation hostnames and ruling authors were not checked")
