@@ -207,6 +207,17 @@ caller: every repo runs the same grader from the library it already pins. Stdlib
 nousergon-cost-gate --base origin/main --head HEAD --repo-visibility public
 ```
 
+### `components` — component registry rows and their static check
+
+One YAML file per component that runs on its own (a systemd service, a Lambda, a scheduled rule, a
+workflow), stating only what has no other home; metric, envelope, log and alert facts are derived
+or read from the rendered unit and the alarm file. The module docstring has the format. The check
+fails when a row, a rendered unit and an alarm file disagree, and makes no network call.
+
+```bash
+python -m nousergon_lib.components check components --units rendered --alarms . --namespace Example/Infra
+```
+
 ### `workflow_health_semantics` — finding-surface declaration guard (console entry: `workflow-health-semantics`)
 
 A workflow can declare, in its own file, that a named step's non-zero exit is a
