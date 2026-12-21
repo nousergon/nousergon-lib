@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from difflib import unified_diff
 from pathlib import Path
 from typing import Any
@@ -382,34 +383,48 @@ def test_cli_prints_one_row_per_commit_and_exits_by_the_contract(
     assert cli.main(["classify", "--policy", str(clone / "absent.yaml"), "--repo", REPO, "HEAD"]) == 2
 
 
-def _reference(tmp_path: Path, *rows: object) -> str:
-    ref = tmp_path / "reference.jsonl"
-    ref.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    return str(ref)
+_REFERENCE = """\
+import json, sys
+from pathlib import Path
+from nousergon_lib import redline as rl
+policy = rl.load_policy(Path(sys.argv[1]))
+mode, shas = sys.argv[2], sys.argv[3:]
+if mode == "crash":
+    sys.exit(3)
+for i, sha in enumerate(shas if mode != "short" else shas[:-1]):
+    found = rl.classify_git(Path.cwd(), "ops", sha, policy)
+    lines = [4] if mode == "drift" and i == 0 else rl.lines_of(found)  # one wrong verdict
+    print(json.dumps({"sha": sha, "red_lines": lines, "findings": [f.text() for f in found]}))
+sys.exit(1 if mode == "red" else 0)
+"""
 
 
-def test_parity_passes_on_agreement_and_exits_1_on_drift(
+def _parity(clone: Path, tmp_path: Path, mode: str, *, head: str = "HEAD", window: str = "2") -> int:
+    script = tmp_path / "reference_classifier.py"
+    script.write_text(_REFERENCE)
+    command = f"{sys.executable} -I {script} {POLICY_FILE} {mode}"
+    return cli.main(["parity", "--policy", str(POLICY_FILE), "--repo", REPO, "--root", str(clone),
+                     "--base", "HEAD~1", "--head", _git(clone, "rev-parse", head) if head == "HEAD" else head,
+                     "--window", window, "--reference-cmd", command])
+
+
+def test_parity_selects_base_head_and_window_and_a_single_mismatch_turns_it_red(
         clone: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    widen = _git(clone, "rev-parse", "HEAD~1")
-    rename = _git(clone, "rev-parse", "HEAD")
-    found = rl.classify_git(clone, REPO, widen, POLICY)
-    argv = ["parity", "--policy", str(POLICY_FILE), "--repo", REPO, "--root", str(clone), "--reference"]
-    agree = _reference(tmp_path, {"sha": widen, "red_lines": [1], "findings": [f.text() for f in found]},
-                       {"sha": rename, "base": widen, "red_lines": [], "findings": []})
-    assert cli.main([*argv, agree]) == 0
-    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"rows": 2, "drift": 0, "red": 1}
-    drifted = _reference(tmp_path, {"sha": widen, "red_lines": [1],
-                                    "findings": [{"line": 1, "path": "x", "rule": "iam-widening"}]},
-                         {"sha": rename, "red_lines": [3], "findings": []})
-    assert cli.main([*argv, drifted]) == 1
-    out = [json.loads(ln) for ln in capsys.readouterr().out.splitlines()]
-    assert [r.get("sha") for r in out[:-1]] == [widen, rename] and out[-1]["drift"] == 2
+    assert _parity(clone, tmp_path, "agree") == 0
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"commits": 3, "drift": 0, "red": 2}
+    assert _parity(clone, tmp_path, "red") == 0, "the reference's own red-line exit 1 is a verdict, not an error"
+    capsys.readouterr()
+    assert _parity(clone, tmp_path, "drift") == 1
+    *drift, summary = [json.loads(ln) for ln in capsys.readouterr().out.splitlines()]
+    assert len(drift) == 1 and summary["drift"] == 1
 
 
-@pytest.mark.parametrize("row", [None, "[]", {"sha": "x"}, {"sha": "x", "red_lines": [], "findings": ["not a finding"]},
-                                 {"sha": "x", "red_lines": [], "findings": [{"line": "1"}]}])
-def test_parity_over_an_empty_or_malformed_reference_cannot_compare(
-        clone: Path, tmp_path: Path, row: object) -> None:
-    ref = _reference(tmp_path) if row is None else _reference(tmp_path, row)
-    argv = ["parity", "--policy", str(POLICY_FILE), "--repo", REPO, "--root", str(clone), "--reference", ref]
-    assert cli.main(argv) == 2
+@pytest.mark.parametrize(("mode", "head", "window"), [
+    ("crash", "HEAD", "2"),  # the reference classifier failed
+    ("short", "HEAD", "2"),  # it skipped a commit
+    ("agree", "HEAD~0", "2"),  # the head is not an exact SHA
+    ("agree", "HEAD", "0"),  # an empty window proves nothing about the base
+])
+def test_parity_that_cannot_compare_every_commit_exits_2(
+        clone: Path, tmp_path: Path, mode: str, head: str, window: str) -> None:
+    assert _parity(clone, tmp_path, mode, head=head, window=window) == 2
