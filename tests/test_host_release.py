@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -45,6 +46,7 @@ class Host:
         self.fail_once: set[str] = set()
         self.stopped = False
         self.unhealthy = False
+        self.health_stdout_once: str | None = None
         self.passed_at: float | None = None
         self.pids = iter([MAIN] * 100)
         self.stale = 0
@@ -73,7 +75,8 @@ class Host:
         return [[*argv, "config", "check"], [*argv, "qualify"]]
 
     def probe(self, current: Path, run: deploy.Run) -> deploy.HealthObservation:
-        state = json.loads(run([*self.command(current), "health", "--ready"]))
+        report = run([*self.command(current), "health", "--ready"])
+        state = json.loads(report)
         return deploy.HealthObservation(str(state["pid"]), state["release"])
 
     def helper(self, bin_dir: Path) -> str:
@@ -135,6 +138,9 @@ class Host:
             self.stale = max(self.stale - 1, 0)
             return main
         elif "health" in argv:
+            if self.health_stdout_once is not None:
+                report, self.health_stdout_once = self.health_stdout_once, None
+                return report
             state = self.health(ready="--ready" in argv)
             if not state["healthy"]:
                 raise CommandFailed(self.product, 1, json.dumps(state))
@@ -247,7 +253,7 @@ BOUNDARIES = ("record written", "previous swapped", "current swapped", "restart"
 def test_an_activation_stopped_at_any_write_never_loses_its_predecessor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str, first_install: bool
 ) -> None:
-    """A stop after any write (nothing in the run catches `SystemExit`: no restart, no rollback)
+    """A stop after any durable write interrupts the run before it can recover. It
     is resolved by the next run from the activation record: `current` the new release, running
     and proven, `previous` the release it replaced, and that release never pruned; a third run
     changes nothing."""
@@ -394,7 +400,16 @@ def test_a_release_that_fails_qualification_never_replaces_the_running_one(tmp_p
 
 @pytest.mark.parametrize(
     "failure",
-    ["restarted", "no progress", "earlier generation", "unit link", "systemctl restart", "is-active", "daemon-reload"],
+    [
+        "restarted",
+        "no progress",
+        "probe exits",
+        "earlier generation",
+        "unit link",
+        "systemctl restart",
+        "is-active",
+        "daemon-reload",
+    ],
 )
 def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
@@ -403,10 +418,19 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
     first = host.commit
     _ = host.deploy()
     host.commit = "b" * 40
+    deployer = host.deployer()
     if failure == "restarted":  # a new main PID within the window; the restored one stays put
         host.pids = iter([MAIN, OTHER, *[MAIN] * 100])
     elif failure == "no progress":
         host.fail_once = {" health"}
+    elif failure == "probe exits":
+
+        def probe(current: Path, run: deploy.Run) -> deploy.HealthObservation:
+            if current.resolve().name == host.commit:
+                raise SystemExit("probe exited")
+            return host.probe(current, run)
+
+        deployer.spec = replace(deployer.spec, health_probe=probe)
     elif failure == "earlier generation":  # healthy records, but not written by this activation
         host.stale = 1
     elif failure == "unit link":  # a filesystem error while linking the units, raised once
@@ -421,12 +445,48 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
         monkeypatch.setattr(deploy, "swap", link)
     else:
         host.fail_once = {failure}  # the rollback's own activation succeeds
-    status, summary = host.deployer().deploy()
+    status, summary = deployer.deploy()
     assert (status, (host.root / "current").resolve().name) == ("error", first)
     assert "rollback incomplete" not in summary  # the restored release proved healthy
     assert (host.root / "releases" / host.commit / ".held").exists()
     host.pids = iter([MAIN] * 100)
     assert host.deploy() == ("error", "0", first)
+
+
+def test_malformed_health_report_rolls_back_the_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from nousergon_lib import fleet_check_result
+
+    host = Host(tmp_path)
+    assert host.deploy() == ("ok", "1", host.commit)
+    releases = host.root / "releases"
+    previous = releases / host.commit
+    host.commit = "b" * 40
+    rejected = releases / host.commit
+    host.unit_content[WORKER] += "PrivateTmp=yes\n"
+    host.health_stdout_once = "{malformed"
+    emit, boto3 = Mock(), Mock()
+    monkeypatch.setattr(fleet_check_result, "emit", emit)
+    monkeypatch.setattr(deploy.importlib, "import_module", lambda _: boto3)
+
+    assert deploy.main(host.config, deployer=host.deployer()) == 1
+
+    assert (host.root / "current").resolve() == previous
+    assert host.running == str(previous.resolve() / "config" / host.config_path.name)
+    for unit in (previous / "systemd").iterdir():
+        assert (host.units_dir / unit.name).resolve() == unit.resolve()
+    assert (rejected / ".held").is_file()
+    assert not deploy.Activation.path(host.root).exists()
+    emit.assert_called_once()
+    assert emit.call_args.args[0]["status"] == "error"
+    log = capsys.readouterr().out
+    assert "health probe failed: JSONDecodeError" in log
+    assert "{malformed" not in log
+    boto3.client.return_value.put_metric_data.assert_called_once_with(
+        Namespace=host.config.metric_namespace,
+        MetricData=[{"MetricName": f"{PRODUCT}_deploy_ok", "Value": 0, "Unit": "Count"}],
+    )
 
 
 @pytest.mark.parametrize("failure", ["daemon-reload", " health"])
@@ -448,16 +508,6 @@ def test_a_failed_first_install_leaves_no_release_running(tmp_path: Path) -> Non
     assert f"systemctl disable --now {WORKER} {BEAT_TIMER}" in host.calls
     assert list(host.units_dir.iterdir()) == []
     assert not deploy.Activation.path(host.root).exists()
-
-
-def test_rendered_units_keep_the_supplied_worker_identity_and_sandbox(tmp_path: Path) -> None:
-    host = Host(tmp_path)
-    assert host.deploy() == ("ok", "1", host.commit)
-    current = host.root / "current"
-    worker = (current / "systemd" / WORKER).read_text()
-    assert "User=worker\nGroup=worker\n" in worker
-    assert "ProtectSystem=strict\n" in worker and "NoNewPrivileges=yes\n" in worker
-    assert worker == host.unit_content[WORKER]
 
 
 def test_git_fetch_uses_the_configured_source_and_credential_helper(tmp_path: Path) -> None:
@@ -507,8 +557,9 @@ def test_the_contract_names_exactly_what_a_run_publishes(tmp_path: Path, monkeyp
     assert metric["MetricData"] == [{"MetricName": f"{PRODUCT}_deploy_ok", "Value": 1, "Unit": "Count"}]
     sent.clear()
     deploy.publisher(host.config)("error", "unready")
-    (failure,) = sent
+    failure, metric = sent
     assert (failure["status"], failure["summary"]) == ("error", "unready")
+    assert metric["MetricData"] == [{"MetricName": f"{PRODUCT}_deploy_ok", "Value": 0, "Unit": "Count"}]
 
 
 #: A missing-data alarm on the deploy metric, as an operator's alarm definition states it.

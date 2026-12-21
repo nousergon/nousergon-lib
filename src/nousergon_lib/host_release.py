@@ -64,10 +64,15 @@ class ReleaseSpec:
     the pin from the fetched configuration. The renderer runs with the staged
     release's tools and writes into its systemd directory. Qualification returns
     commands to run as the service user. The probe uses the current configuration
-    and reports the process and exact config path it observed ready. Probe and
-    renderer command failures should raise CommandFailed. Timer units may be
-    empty. On a failed first install, rollback disables the worker and the
-    supplied rollback_stop_units before unlinking the rendered units.
+    and reports the process and exact config path it observed ready. Any
+    exception raised by health_probe is a failed health check. During activation
+    it triggers the normal rollback and closes the activation record once
+    restoration succeeds. The deploy publishes an error envelope and a zero
+    deploy-ok metric. Logs use a recognized probe exception class or a generic
+    failure label and omit the exception message. Renderer command failures
+    should raise CommandFailed. Timer units may be empty. On a failed first
+    install, rollback disables the worker and the supplied rollback_stop_units
+    before unlinking the rendered units.
 
     The optional credential callback receives the running interpreter's bin dir
     and returns a Git credential-helper value. It can prepare scoped credentials
@@ -244,12 +249,19 @@ _KNOWN_FAILURES = frozenset(
 
 
 def failure_summary(exc: BaseException) -> str:
-    """Log structured failure facts and mask any forwarded diagnostics."""
+    """Log structured failure facts and mask any forwarded diagnostics.
+
+    Free-form messages are forwarded only from failures originating in this
+    module. Probe failures report the recognized class of their cause alone.
+    """
     kind = type(exc).__name__
     if kind not in _KNOWN_FAILURES:
         return "unclassified child failure"
     if isinstance(exc, json.JSONDecodeError):
         return f"{kind} line={exc.lineno} column={exc.colno}"
+    if isinstance(exc, CommandFailed) and exc.program == "health-probe" and exc.__cause__ is not None:
+        cause = type(exc.__cause__).__name__
+        return f"health probe failed: {cause if cause in _KNOWN_FAILURES else 'unclassified child failure'}"
     if isinstance(exc, CommandFailed) and _PROGRAM.fullmatch(exc.program):
         return f"{kind}: {exc.program} exited {exc.returncode}" + (
             f": {failure_tail(exc.detail)}" if exc.program == "git" and exc.detail else ""
@@ -280,7 +292,7 @@ class _Boto3(Protocol):
 
 
 def publisher(spec: ReleaseSpec) -> Publish:
-    """Publish the envelope on every run and the contract's metric on success."""
+    """Publish the envelope and a binary deploy-ok metric for each deploy result."""
     declared = contract(spec.product, spec.metric_namespace)
 
     def publish(status: str, summary: str) -> None:
@@ -291,12 +303,11 @@ def publisher(spec: ReleaseSpec) -> Publish:
             summary=summary,
             cadence_minutes=declared["interval_minutes"],
         )
-        if status == "ok":
-            boto3 = cast(_Boto3, importlib.import_module("boto3"))
-            _ = boto3.client("cloudwatch", region_name=spec.metric_region).put_metric_data(
-                Namespace=declared["metric"]["namespace"],
-                MetricData=[{"MetricName": declared["metric"]["name"], "Value": 1, "Unit": "Count"}],
-            )
+        boto3 = cast(_Boto3, importlib.import_module("boto3"))
+        _ = boto3.client("cloudwatch", region_name=spec.metric_region).put_metric_data(
+            Namespace=declared["metric"]["namespace"],
+            MetricData=[{"MetricName": declared["metric"]["name"], "Value": int(status == "ok"), "Unit": "Count"}],
+        )
 
     return publish
 
@@ -538,7 +549,10 @@ class Deployer:
         worker = self.spec.worker_unit
         _ = self.run(["systemctl", "is-active", "--quiet", worker])
         pid = self.run(["systemctl", "show", worker, "-p", "MainPID", "--value"])
-        observation = self.spec.health_probe(current, self.run)
+        try:
+            observation = self.spec.health_probe(current, self.run)
+        except BaseException as failure:  # A product CLI can exit from inside its probe.
+            raise CommandFailed("health-probe", 1, "") from failure
         if observation.pid != pid:
             raise CommandFailed(worker, 1, f"health is for generation {observation.pid}, not main PID {pid}")
         expected = str(release.resolve() / "config" / self.spec.config_path.name)
