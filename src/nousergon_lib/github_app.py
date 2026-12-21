@@ -26,7 +26,6 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
-import logging
 import sys
 import threading
 import time
@@ -37,9 +36,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, ClassVar, Literal, NoReturn, TextIO
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
-
-logger = logging.getLogger(__name__)
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 GITHUB_API = "https://api.github.com"
 JWT_TTL_SECONDS = 9 * 60  # GitHub caps App JWTs at 10 minutes
@@ -220,7 +217,9 @@ def mint_installation_token(
         parsed = _TokenResponse.model_validate_json(raw)
     except ValidationError:  # bad JSON, not an object, or no usable token; the body is never echoed
         raise GitHubAppTokenError("token-mint response missing 'token' or malformed", reason="malformed") from None
-    return InstallationToken(token=parsed.token, expires_at=_parse_expiry(parsed.expires_at))
+    # A missing expiry degrades to +55 min (safe: an early expiry only causes a premature re-mint).
+    expires_at = parsed.expires_at or datetime.now(timezone.utc) + timedelta(minutes=55)
+    return InstallationToken(token=parsed.token, expires_at=expires_at)
 
 
 class _TokenResponse(BaseModel):
@@ -229,18 +228,7 @@ class _TokenResponse(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
 
     token: Annotated[str, StringConstraints(pattern=r"^\S+$")]
-    expires_at: str | None = None
-
-
-def _parse_expiry(raw: str | None) -> datetime:
-    """GitHub returns ISO-8601 Zulu; a missing/odd value degrades to +55 min
-    (safe: earlier-than-real expiry only causes a premature re-mint)."""
-    if raw:
-        try:
-            return datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
-            logger.warning("github_app: unparseable expires_at %r — assuming 55min", raw)
-    return datetime.now(timezone.utc) + timedelta(minutes=55)
+    expires_at: AwareDatetime | None = None  # ISO-8601 with a zone; anything else is malformed
 
 
 def _read_credential(name: str, ssm_prefix: str, region: str | None) -> str:

@@ -127,6 +127,7 @@ PROVIDER_FAILURES = [
     ("_safe_urlopen", _answer(f"not json {SECRET}".encode()), "malformed"),
     ("_safe_urlopen", _answer(json.dumps([SECRET]).encode()), "malformed"),
     ("_safe_urlopen", _answer(json.dumps({"detail": SECRET}).encode()), "malformed"),
+    ("_safe_urlopen", _answer(json.dumps({"token": "ghs_x", "expires_at": f"soon-{SECRET}"}).encode()), "malformed"),
     ("_safe_urlopen", _raise(RuntimeError(SECRET)), "unexpected_RuntimeError"),
 ]
 
@@ -134,7 +135,7 @@ PROVIDER_FAILURES = [
 @pytest.mark.parametrize(
     ("target", "failure", "reason"),
     PROVIDER_FAILURES,
-    ids=["ssm-client-error", "botocore-error", "timeout", "bad-json", "json-array", "no-token", "runtime-error"],
+    ids=["ssm-client-error", "botocore-error", "timeout", "bad-json", "json-array", "no-token", "bad-expiry", "runtime-error"],
 )
 @pytest.mark.parametrize("entry", ["helper", "mode_token"])
 def test_provider_failure_is_one_typed_pair_at_both_entry_points_without_provider_text(
