@@ -712,7 +712,7 @@ class PathRule:
     rules also run; ``stop`` - nothing further runs; ``stop-if-found``."""
 
     name: str
-    line: int
+    lines: tuple[int, ...]  # every red line its findings can carry
     detail: str
     match: Callable[[str, Scope], bool]
     kind: Literal["whole", "skip", "graded"] = "graded"
@@ -744,31 +744,31 @@ def _exemption_list(c: Change, scope: Scope) -> list[Finding]:
 
 #: Every path class, in the order both evaluators apply them. No other code names a path class.
 PATH_RULES: tuple[PathRule, ...] = (
-    PathRule("authority-card", 3, "the authority card and core rules", kind="whole", renames=True,
+    PathRule("authority-card", (3,), "the authority card and core rules", kind="whole", renames=True,
              match=lambda p, s: p.startswith(tuple(s.policy.core))),
-    PathRule("guard-code", 3, "the hold and approval code itself: graded by a person", kind="whole",
+    PathRule("guard-code", (3,), "the hold and approval code itself: graded by a person", kind="whole",
              renames=True, tests=False, match=lambda p, s: p.startswith(tuple(s.policy.guard_code))),
-    PathRule("guard-code", 3, "authority-bearing ({path})", kind="whole", renames=True, tests=False,
+    PathRule("guard-code", (3,), "authority-bearing ({path})", kind="whole", renames=True, tests=False,
              match=lambda p, s: _authority_hit(p, s) is not None),
-    PathRule("not-graded", 0, "generated, prose or opaque", kind="skip",
+    PathRule("not-graded", (), "generated, prose or opaque", kind="skip",
              match=lambda p, s: p.startswith(tuple(s.policy.generated)) or is_doc(p)
              or p.lower().endswith(OPAQUE_SUFFIXES)),
-    PathRule("decommission", 4, "a decommission manifest deletes components", kind="whole",
+    PathRule("decommission", (4,), "a decommission manifest deletes components", kind="whole",
              spares_removal=True, match=lambda p, s: p.startswith(tuple(s.policy.decommission))),
-    PathRule("iam-policy", 1, "an IAM document: its change may widen access", match=lambda p, s: _is_iam_json(p),
+    PathRule("iam-policy", (1,), "an IAM document: its change may widen access", match=lambda p, s: _is_iam_json(p),
              grade=lambda c, s: _iam_findings(c), after="stop"),
-    PathRule("workflow", 3, "a workflow: its change may skip a check or grant a token",
+    PathRule("workflow", (1, 3), "a workflow: its change may skip a check or grant a token",
              match=lambda p, s: is_workflow(p), grade=lambda c, s: _workflow_findings(c, list(s.policy.required_contexts))),
-    PathRule("alarm", 3, "an alarm: its change may loosen it", after="stop",
+    PathRule("alarm", (3,), "an alarm: its change may loosen it", after="stop",
              match=lambda p, s: "/cloudwatch/alarms/" in f"/{p}" and p.endswith(".json"),
              grade=lambda c, s: _alarm_findings(c)),
-    PathRule("template", 1, "an infrastructure tree: its change may grant access",
+    PathRule("template", (1,), "an infrastructure tree: its change may grant access",
              match=lambda p, s: p.startswith(tuple(s.policy.template_roots)), grade=lambda c, s: _template_findings(c)),
-    PathRule("trading-config", 2, "trading configuration", after="stop-if-found", grade=_trading,
+    PathRule("trading-config", (2,), "trading configuration", after="stop-if-found", grade=_trading,
              match=lambda p, s: p.startswith(tuple(s.policy.trading_paths.get(s.repo, ())))),
-    PathRule("check-script", 3, "a check script: its change may remove a check", tests=False,
+    PathRule("check-script", (3,), "a check script: its change may remove a check", tests=False,
              match=lambda p, s: bool(_CHECK_SCRIPT.search(PurePosixPath(p).name)), grade=_check_script),
-    PathRule("exemption-list", 3, "an exemption list: an added entry exempts something", tests=False,
+    PathRule("exemption-list", (3,), "an exemption list: an added entry exempts something", tests=False,
              match=lambda p, s: bool(_EXEMPT_NAME.search(PurePosixPath(p).name)), grade=_exemption_list),
 )
 
@@ -797,7 +797,7 @@ def classify_paths(repo: str, paths: Iterable[str], policy: RedLinePolicy, *,
                 continue
             if rule.kind == "skip":
                 break
-            out.append(Finding(rule.line, path, rule.name, _detail(rule, hit)))
+            out += [Finding(line, path, rule.name, _detail(rule, hit)) for line in rule.lines]
             if rule.kind == "whole" or rule.after == "stop":
                 break
     return dedupe(out)
@@ -812,7 +812,7 @@ def _actual(c: Change, scope: Scope) -> tuple[list[Finding], set[str], bool]:
         if rule.kind == "skip":
             return [], {rule.name}, False
         if rule.kind == "whole" and not (rule.spares_removal and c.status == "removed"):
-            return [Finding(rule.line, c.path, rule.name, _detail(rule, hit))], {rule.name}, False
+            return [Finding(line, c.path, rule.name, _detail(rule, hit)) for line in rule.lines], {rule.name}, False
         if rule.kind == "whole" and rule.spares_removal:
             return [], {rule.name}, False
     if c.patch is None and c.status != "removed":

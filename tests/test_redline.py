@@ -18,7 +18,7 @@ from pydantic import ValidationError
 
 from nousergon_lib import redline as rl
 from nousergon_lib.principles_review import git_command
-from nousergon_lib.redline import cli
+from nousergon_lib.redline import cli, diff
 
 POLICY_FILE = Path(__file__).parent / "fixtures" / "redline" / "policy.yaml"
 POLICY = rl.load_policy(POLICY_FILE)
@@ -436,7 +436,7 @@ def test_parity_that_cannot_compare_every_commit_exits_2(
 @pytest.mark.parametrize(("path", "repo", "expected"), [
     ("ci/gate.py", REPO, [3]),
     ("governance/core.md", REPO, [3]),
-    (".github/workflows/ci.yml", REPO, [3]),
+    (".github/workflows/ci.yml", REPO, [1, 3]),
     ("infrastructure/iam/r/p.json", REPO, [1]),
     ("infrastructure/stack.yaml", REPO, [1]),
     ("infrastructure/bin/apply.py", REPO, [1]),
@@ -454,22 +454,43 @@ def test_an_issue_declaring_a_red_line_path_is_marked_before_a_weaker_drafter_ta
     assert rl.lines_of(rl.classify_issue(repo, [path], POLICY)) == expected
 
 
-def test_every_path_class_the_commit_classifier_finds_was_a_potential_red_line_of_its_path() -> None:
-    """One table, two evaluators: a change graded red by a path class was flagged at intake."""
-    changes = [change("ci/gate.py", added="x = 1"), change("decommission.d/a.yaml", added="name: a"),
-               change("executor/limits.yaml", added="max_position: 3"),
-               change("scripts/check_drift.py", removed="    raise SystemExit(1)"),
-               change("config/allowlist.yaml", added="- repo-a"),
-               change("infrastructure/role.yaml", added="  Effect: Allow"),
-               iam(IAM, _edited(Action=["s3:*"]))]
-    content_rules = {"irreversible-delete", "iam-grant-in-script", "exemption-added", "check-skipped",
-                     "unreadable", "declared"}
-    for c in changes:
-        repo = "trading-repo" if c.path.startswith("executor/") else REPO
-        actual = {f.path for f in rl.classify(repo, [c], POLICY) if f.rule not in content_rules or
-                  f.path == "config/allowlist.yaml"}
-        assert actual == {c.path}, c.path
-        assert rl.classify_paths(repo, [c.path], POLICY), c.path
+@pytest.mark.parametrize(("c", "classes", "lines"), [
+    (change("ci/gate.py", added="x = 1"), {"guard-code"}, {3}),
+    (change("decommission.d/a.yaml", added="name: a"), {"decommission"}, {4}),
+    (change("executor/limits.yaml", added="max_position: 3"), {"trading-config"}, {2}),
+    (change("scripts/check_drift.py", removed="    raise SystemExit(1)"), {"check-script"}, {3}),
+    (change("config/allowlist.yaml", added="- repo-a"), {"exemption-list"}, {3}),
+    (change("infrastructure/role.yaml", added="  Effect: Allow"), {"template"}, {1}),
+    (change("infrastructure/check_drift.sh", removed="  exit 1", added="  Effect: Allow"),
+     {"template", "check-script"}, {1, 3}),
+    (change(".github/workflows/ci.yml", removed="      - run: pytest", added="    permissions:\n      contents: write"),
+     {"workflow"}, {1, 3}),
+    (change("ops/cloudwatch/alarms/a.json", status="removed"), {"alarm"}, {3}),
+    (iam(IAM, _edited(Action=["s3:*"])), {"iam-policy"}, {1}),
+], ids=lambda v: v.path if isinstance(v, rl.Change) else "")
+def test_both_evaluators_read_every_path_class_and_red_line_of_a_multi_class_path(
+        c: rl.Change, classes: set[str], lines: set[int]) -> None:
+    """One table, two evaluators: a path is in the same full set of classes whether declared or changed,
+    and each red line its change is on was flagged at intake. A class dropped from a path fails here."""
+    repo = "trading-repo" if c.path.startswith("executor/") else REPO
+    found, matched, _ = diff._actual(c, diff.Scope.of(repo, POLICY, None))  # pyright: ignore[reportPrivateUsage]
+    potential = rl.classify_paths(repo, [c.path], POLICY)
+    assert matched == {f.rule for f in potential} == classes
+    assert set(rl.lines_of(found)) == lines <= set(rl.lines_of(potential))
+
+
+#: The ops intake's path regex marked 31 of 503 ready issues that the table does not (2026-12-21). Each
+#: kind, with a synthetic path, is intentionally not red at intake; the id says why and how many.
+@pytest.mark.parametrize("path", [
+    pytest.param("scripts/legacy_intake.py", id="20-old-engine-module-replaced-by-praxis-deleted-with-ops-stage-b"),
+    pytest.param("tests/test_gate_guards.py", id="2-a-test-file-named-for-a-guard-landing-never-holds-a-test"),
+    pytest.param("policies/change-policy.md", id="2-policy-prose-landing-grades-prose-as-not-a-red-line"),
+    pytest.param(".github/dependabot.yml", id="4-github-config-not-a-workflow-graded-by-content-at-landing"),
+    pytest.param("governance/authority.d/retired-guard.yaml", id="1-guard-only-as-a-word-in-a-data-file-name"),
+    pytest.param("src/pkg/rss_budget.py", id="2-budget-only-as-a-word-in-a-file-name-open-decision"),
+])
+def test_old_intake_regex_hits_that_no_landing_rule_holds_stay_clear(path: str) -> None:
+    assert rl.classify_paths(REPO, [path], POLICY) == []
 
 
 def test_issue_labels_and_text_name_their_red_line_and_ordinary_issues_name_none() -> None:
