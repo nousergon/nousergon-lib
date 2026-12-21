@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.10"
 resolution-markers = [
     "python_full_version >= '3.12'",
@@ -906,7 +906,7 @@ wheels = [
 
 [[package]]
 name = "krepis"
-version = "0.59.151"
+version = "0.59.170"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "boto3" },
@@ -914,9 +914,9 @@ dependencies = [
     { name = "pyyaml" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/cc/13/77e20ca0d9956de6ecf3e9101c9c9da77f38828d04955c91a97986dcbb2f/krepis-0.59.151.tar.gz", hash = "sha256:cc4a76f618714c593ff499899ab3713da5bcdd8b671c362b1a9bd6c9fb53acbf", size = 938203, upload-time = "2026-12-11T02:24:55.333Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/96/cd/2a655efe8da154aad7f797bf50dc28849fd7411cd573130e5268cd1e2334/krepis-0.59.170.tar.gz", hash = "sha256:9209cf1df77c6a66d391fe4964d242fd1c71795ced1fc979d475f3c6030f8812", size = 1031318, upload-time = "2026-12-21T22:46:20.716Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3b/38/6ad9f5b610578aa5ee83d4b6359da5a9a119cfa6184cc7dba2a8bcafa3f4/krepis-0.59.151-py3-none-any.whl", hash = "sha256:407cc40f16d6ea8163d2f848a1d6c2b7708dfbd04032d43e5528d0d33a08e5ac", size = 586101, upload-time = "2026-12-11T02:24:53.245Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/b8/88264fecc035d69f8a3d231664d217f8850b773751f0ddb91c0719264013/krepis-0.59.170-py3-none-any.whl", hash = "sha256:78ce496e990382b4db3fbf8ccfec9c983d1aaf8ebb28418477ad2834b3692485", size = 665146, upload-time = "2026-12-21T22:46:19.008Z" },
 ]
 
 [package.optional-dependencies]
@@ -1283,7 +1283,7 @@ requires-dist = [
     { name = "hnswlib", marker = "extra == 'rag-local-ann'", specifier = ">=0.8" },
     { name = "jsonschema", marker = "extra == 'contracts'", specifier = ">=4.21" },
     { name = "jsonschema", marker = "extra == 'gates'", specifier = ">=4.21" },
-    { name = "krepis", specifier = ">=0.59.116" },
+    { name = "krepis", specifier = ">=0.59.165" },
     { name = "krepis", extras = ["flow-doctor"], marker = "extra == 'flow-doctor'" },
     { name = "moto", marker = "extra == 'dev'", specifier = ">=5.0" },
     { name = "mypy-boto3-stepfunctions", marker = "extra == 'type-check'", specifier = ">=1.43" },
