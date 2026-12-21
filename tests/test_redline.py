@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from difflib import unified_diff
 from pathlib import Path
 from typing import Any
@@ -303,16 +304,34 @@ def test_a_red_line_trailer_always_counts_and_a_bare_one_is_red_line_3() -> None
     assert lines(declared={2}) == [2]
 
 
-def test_policy_refuses_unknown_keys_and_reads_ruleset_contexts(tmp_path: Path) -> None:
+def test_policy_reads_ruleset_contexts_and_refuses_unknown_keys(tmp_path: Path) -> None:
     assert POLICY.required_contexts == ["required / merge check"]
-    (tmp_path / "rulesets").mkdir()
-    (tmp_path / "rulesets" / "broken.json").write_text("{")
     bad = tmp_path / "p.yaml"
-    bad.write_text("schema_version: 1\nruleset_globs: [rulesets/*.json]\n")
-    assert rl.load_policy(bad).required_contexts == []
     bad.write_text("schema_version: 1\nguard_paths: [x]\n")
     with pytest.raises(ValidationError):
         rl.load_policy(bad)
+
+
+@pytest.mark.parametrize("ruleset", [
+    None,  # the glob matches nothing
+    "{",  # unreadable JSON
+    "[]",  # not a ruleset
+    json.dumps({"rules": [1]}),
+    json.dumps({"rules": [{"type": "required_status_checks", "parameters": {}}]}),
+    json.dumps({"rules": [{"type": "required_status_checks",
+                           "parameters": {"required_status_checks": [{"integration_id": 1}]}}]}),
+])
+def test_a_configured_ruleset_that_cannot_be_read_refuses_rather_than_dropping_required_checks(
+        tmp_path: Path, ruleset: str | None, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "rulesets").mkdir()
+    if ruleset is not None:
+        (tmp_path / "rulesets" / "main.json").write_text(ruleset)
+    policy = tmp_path / "p.yaml"
+    policy.write_text("schema_version: 1\nruleset_globs: [rulesets/*.json]\n")
+    with pytest.raises(rl.PolicyError):
+        rl.load_policy(policy)
+    assert cli.main(["classify", "--policy", str(policy), "--repo", REPO, "--root", str(tmp_path), "HEAD"]) == 2
+    assert "PolicyError" in capsys.readouterr().err
 
 
 # ── the Git reader and the console script ─────────────────────────────────────
@@ -362,3 +381,87 @@ def test_cli_prints_one_row_per_commit_and_exits_by_the_contract(
     assert cli.main([*argv, "no-such-rev"]) == 2
     assert "could not classify" in capsys.readouterr().err
     assert cli.main(["classify", "--policy", str(clone / "absent.yaml"), "--repo", REPO, "HEAD"]) == 2
+
+
+_REFERENCE = """\
+import json, sys
+from pathlib import Path
+from nousergon_lib import redline as rl
+policy = rl.load_policy(Path(sys.argv[1]))
+mode, shas = sys.argv[2], sys.argv[3:]
+if mode == "crash":
+    sys.exit(3)
+for i, sha in enumerate(shas if mode != "short" else shas[:-1]):
+    found = rl.classify_git(Path.cwd(), "ops", sha, policy)
+    lines = [4] if mode == "drift" and i == 0 else rl.lines_of(found)  # one wrong verdict
+    print(json.dumps({"sha": sha, "red_lines": lines, "findings": [f.text() for f in found]}))
+sys.exit(1 if mode == "red" else 0)
+"""
+
+
+def _parity(clone: Path, tmp_path: Path, mode: str, *, head: str = "HEAD", window: str = "2") -> int:
+    script = tmp_path / "reference_classifier.py"
+    script.write_text(_REFERENCE)
+    command = f"{sys.executable} -I {script} {POLICY_FILE} {mode}"
+    return cli.main(["parity", "--policy", str(POLICY_FILE), "--repo", REPO, "--root", str(clone),
+                     "--base", "HEAD~1", "--head", _git(clone, "rev-parse", head) if head == "HEAD" else head,
+                     "--window", window, "--reference-cmd", command])
+
+
+def test_parity_selects_base_head_and_window_and_a_single_mismatch_turns_it_red(
+        clone: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _parity(clone, tmp_path, "agree") == 0
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"commits": 3, "drift": 0, "red": 2}
+    assert _parity(clone, tmp_path, "red") == 0, "the reference's own red-line exit 1 is a verdict, not an error"
+    capsys.readouterr()
+    assert _parity(clone, tmp_path, "drift") == 1
+    *drift, summary = [json.loads(ln) for ln in capsys.readouterr().out.splitlines()]
+    assert len(drift) == 1 and summary["drift"] == 1
+
+
+@pytest.mark.parametrize(("mode", "head", "window"), [
+    ("crash", "HEAD", "2"),  # the reference classifier failed
+    ("short", "HEAD", "2"),  # it skipped a commit
+    ("agree", "HEAD~0", "2"),  # the head is not an exact SHA
+    ("agree", "HEAD", "0"),  # an empty window proves nothing about the base
+])
+def test_parity_that_cannot_compare_every_commit_exits_2(
+        clone: Path, tmp_path: Path, mode: str, head: str, window: str) -> None:
+    assert _parity(clone, tmp_path, mode, head=head, window=window) == 2
+
+
+# ── issues: red lines before any change exists ────────────────────────────────
+
+
+@pytest.mark.parametrize(("path", "repo", "expected"), [
+    ("ci/gate.py", REPO, [3]),
+    ("governance/core.md", REPO, [3]),
+    (".github/workflows/ci.yml", REPO, [3]),
+    ("infrastructure/iam/r/p.json", REPO, [1]),
+    ("infrastructure/stack.yaml", REPO, [1]),
+    ("decommission.d/x.yaml", REPO, [4]),
+    ("executor/limits.yaml", "trading-repo", [2]),
+    ("scripts/check_drift.py", REPO, [3]),
+    ("executor/limits.yaml", REPO, []),
+    ("src/app.py", REPO, []),
+    ("tests/ci/gate.py", REPO, []),
+    ("docs/iam.md", REPO, []),
+])
+def test_an_issue_declaring_a_red_line_path_is_marked_before_a_weaker_drafter_takes_it(
+        path: str, repo: str, expected: list[int]) -> None:
+    assert rl.lines_of(rl.classify_issue(repo, [path], POLICY)) == expected
+
+
+def test_issue_labels_and_text_name_their_red_line_and_ordinary_issues_name_none() -> None:
+    def issue(title: str = "", body: str = "", labels: tuple[str, ...] = ()) -> list[int]:
+        return rl.lines_of(rl.classify_issue(REPO, ["src/app.py"], POLICY, title=title, body=body, labels=labels))
+    assert issue(labels=("lane:red-line-5",)) == [5]
+    assert issue(labels=("lane:red-line",)) == [3]
+    assert issue(labels=("Area:position-sizing",)) == [2]
+    assert issue(body="an irreversible table delete") == [4]
+    assert issue(title="tidy", body="delete a stale cache", labels=("area:docs",)) == []
+
+
+def test_an_issue_topic_that_is_not_a_regular_expression_refuses_the_policy() -> None:
+    with pytest.raises(ValidationError):
+        rl.RedLinePolicy.model_validate({"schema_version": 1, "issue_text": [{"pattern": "("}]})
