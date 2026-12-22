@@ -34,10 +34,9 @@ INSTALL = "[Install]\nWantedBy=timers.target\n"
 
 class Systemd:
     """systemctl against a unit directory, as systemd 255 behaves; `live_host_release.py` runs the
-    real one of the CI runner (259, which links an alias to the unit's own link). `enable`
-    links to the resolved file, replaces an enablement link of another release but exits 1 on an
-    alias or instance link of one, keeps an enablement link that already leads to the file, and exits
-    0 having done nothing for a unit without install settings or with only Also=. Starting or
+    real one of the CI runner. `enable` links to the resolved file, replaces an enablement link of
+    another release but exits 1 on an instance link of one, keeps an enablement link that already
+    leads to the file, and exits 0 having done nothing for a unit without install settings. Starting or
     stopping an unknown unit exits 5; `show` answers for any name."""
 
     def __init__(self, units_dir: Path) -> None:
@@ -88,11 +87,11 @@ class Systemd:
         settings = self.install(file)
         wants = [f"{name}.wants/{unit}" for name in settings.get("WantedBy", [])]
         done = True
-        for name in [*settings.get("Alias", []), *([unit] if outside and unit != file.name else [])]:
-            link = self.units_dir / name
+        if outside and unit != file.name:
+            link = self.units_dir / unit
             if not os.path.lexists(link):
                 link.symlink_to(target)
-            done = done and link.is_symlink() and os.readlink(link) == str(target)
+            done = link.is_symlink() and os.readlink(link) == str(target)
         for name in wants:
             link = self.units_dir / name
             link.parent.mkdir(exist_ok=True)
@@ -1033,11 +1032,10 @@ def test_a_declared_unit_that_cannot_be_enabled_is_refused_before_activation(tmp
 
 @pytest.mark.parametrize(
     "install",
-    ["", "[Install]\nAlias=other.timer\n[X-Notes]\nWantedBy=timers.target\n"],
+    ["", "[Install]\n[X-Notes]\nWantedBy=timers.target\n"],
 )
 def test_a_declared_unit_that_nothing_starts_at_boot_is_refused_before_activation(tmp_path: Path, install: str) -> None:
-    """`systemctl enable` exits 0 for it. One enabled by an alias alone also kept running, and the
-    run ok, after a release that still shipped it stopped declaring it."""
+    """`systemctl enable` exits 0 for it."""
     host = WorkerlessHost(tmp_path)
     host.unit_content["example-boot.timer"] = f"[Timer]\n{install}"
     host.enable = ["example-boot.timer"]
@@ -1242,7 +1240,7 @@ DRIFTS = (
     "removed",
     "timer stopped",
     "enablement removed",
-    "alias removed",
+    "instance link removed",
     "proof unreadable",
 )
 
@@ -1257,13 +1255,9 @@ def drift(host: WorkerlessHost, change: str) -> None:
         return
     if change == "enablement removed":
         link = host.units_dir / "timers.target.wants" / SLOT  # is-enabled still says yes
-    elif change == "alias removed":
-        link = host.units_dir / "example-alias.timer"
+    elif change == "instance link removed":
+        link = host.units_dir / SLOT
     link.unlink()
-    if change == "overwritten":
-        _ = link.write_text("[Timer]\nowner=other\n")
-    elif change == "masked":
-        link.symlink_to("/dev/null")
 
 
 def drifting(tmp_path: Path) -> WorkerlessHost:
@@ -1329,7 +1323,6 @@ def test_a_worker_that_restarts_between_runs_turns_each_of_those_runs_red(tmp_pa
 
 def installing(tmp_path: Path) -> WorkerlessHost:
     host = WorkerlessHost(tmp_path)
-    host.unit_content[HEALTH_TIMER] += "Alias=example-alias.timer\n"
     host.enable = [SLOT, HEALTH_TIMER]
     return host
 
@@ -1339,7 +1332,7 @@ def upgrading(tmp_path: Path) -> WorkerlessHost:
     host.installs = replace(host.installs, prepare=(("example-prepare", "{venv}"),))
     host.commit, host.enable, host.workers = "b" * 40, ["example-next.timer", SLOT], ["example-next.service"]
     host.unit_content |= {
-        "example-next.timer": f"[Timer]\n{INSTALL}Alias=example-alias.timer\n",
+        "example-next.timer": f"[Timer]\n{INSTALL}",
         "example-next.service": "[Service]\n[Install]\nWantedBy=multi-user.target\n",
     }
     del host.unit_content[HEALTH_TIMER]
@@ -1401,7 +1394,7 @@ FOREIGN = {
 }
 
 
-@pytest.mark.parametrize("unit", [HEALTH_TIMER, "example-alias.timer", SLOT, SLOT_TIMER])
+@pytest.mark.parametrize("unit", [HEALTH_TIMER, SLOT, SLOT_TIMER])
 @pytest.mark.parametrize("kind", FOREIGN)
 @pytest.mark.parametrize("folder", ["control", "transient", "units", "run", "generator", "vendor"])
 def test_a_unit_name_that_is_taken_in_any_directory_of_systemd_is_refused(
@@ -1421,6 +1414,16 @@ def test_a_unit_name_that_is_taken_in_any_directory_of_systemd_is_refused(
     assert not [*host.root.glob("releases/*/.held")]
     path.unlink()
     assert host.main() == 0
+
+
+def test_a_drop_in_through_which_enabling_would_install_another_name_is_refused(tmp_path: Path) -> None:
+    host = installing(tmp_path)
+    drop_in = host.units_dir / f"{HEALTH_TIMER}.d/theirs.conf"
+    drop_in.parent.mkdir()
+    _ = drop_in.write_text("[Install]\nAlias=theirs.timer\n")
+    assert host.published() == ["error"] and host.systemctl() == []
+    _ = drop_in.write_text("[Timer]\nPersistent=yes\n")
+    assert host.published() == ["ok"]
 
 
 def test_an_explicit_instance_that_the_release_does_not_enable_is_left_to_its_owner(tmp_path: Path) -> None:

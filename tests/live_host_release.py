@@ -30,7 +30,6 @@ from nousergon_lib import fleet_check_result, host_deploy, host_release
 PRODUCT = "livefixture"
 ROOT, UNITS, STATE = Path("/opt") / PRODUCT, Path("/etc/systemd/system"), Path("/run") / PRODUCT / "state.json"
 WORKER, SLOT, TICK = f"{PRODUCT}.service", f"{PRODUCT}-slot@main.timer", f"{PRODUCT}-tick.timer"
-ALIAS = f"{PRODUCT}-alias.timer"
 VENDOR, RUNTIME = Path("/usr/lib/systemd/system"), Path("/run/systemd/system")
 REGION = "us-east-1"
 TIMER = "[Timer]\nOnCalendar=yearly\n[Install]\nWantedBy=timers.target\n"
@@ -80,7 +79,7 @@ class Host:
             f"ExecStart=/usr/bin/python3 {ROOT}/current/config/worker.py\n[Install]\nWantedBy=multi-user.target\n",
             f"{PRODUCT}-slot@.timer": TIMER,
             f"{PRODUCT}-slot@.service": ONESHOT,
-            TICK: f"{TIMER}Alias={ALIAS}\n",
+            TICK: TIMER,
             f"{PRODUCT}-tick.service": ONESHOT,
         }
         self.prepare: list[list[str]] = []
@@ -172,7 +171,7 @@ class Host:
         """systemd runs exactly `release`: the process, every unit file it loaded and every link."""
         state = json.loads(STATE.read_text())
         assert state == {"pid": int(show(WORKER, "MainPID")), "release": str(release / "config/config.yaml")}
-        for unit, file in {WORKER: WORKER, SLOT: f"{PRODUCT}-slot@.timer", TICK: TICK, ALIAS: TICK}.items():
+        for unit, file in {WORKER: WORKER, SLOT: f"{PRODUCT}-slot@.timer", TICK: TICK}.items():
             assert (show(unit, "ActiveState"), show(unit, "NeedDaemonReload")) == ("active", "no"), unit
             assert Path(show(unit, "FragmentPath")).resolve() == release / "systemd" / file
         for name in tree():
@@ -204,9 +203,8 @@ def host(tmp_path: Path, lock: str, monkeypatch: pytest.MonkeyPatch) -> Iterator
     clean()
 
 
-def test_each_release_is_installed_once_with_its_alias_and_instance(host: Host) -> None:
-    """`systemctl enable` links both to the release it resolved. It refuses to move the alias, so the
-    second release was rolled back; it leaves the instance on the file of a release later pruned."""
+def test_each_release_is_installed_once_with_its_instance(host: Host) -> None:
+    """`systemctl enable` leaves the instance on the file of a release later pruned."""
     for _ in range(3):
         release = host.commit()
         assert host.deploy() == "ok"
@@ -342,7 +340,7 @@ def test_a_foreign_unit_is_left_running_until_it_is_moved_away(
     host: Host, tmp_path: Path, foreign: str, installed: bool
 ) -> None:
     """The deployer replaced such units and could not give every one of them back."""
-    release, theirs = host.commit(), f"{TIMER.replace('yearly', 'monthly')}Alias={ALIAS}\n"
+    release, theirs = host.commit(), TIMER.replace("yearly", "monthly")
     if installed:
         assert host.deploy() == "ok"
         release = host.commit()
