@@ -220,7 +220,7 @@ def test_a_skip_on_a_test_that_was_there_before_is_red_line_3_and_on_a_new_test_
     assert edited(old, skip + old.replace("test_a", "test_c")) == [3], "a renamed test was there before"
     wrapped = skip + "class TestAll:\n" + "".join(f"    {ln}\n" for ln in old.splitlines())
     assert edited(old, wrapped) == [3]
-    fixture = '@pytest.fixture(autouse=True)\ndef _tool() -> None:\n    pytest.skip("no tool")\n'
+    fixture = '@pytest.fixture(autouse=True)\ndef test_tool() -> None:\n    pytest.skip("no tool")\n'
     assert edited(old, fixture + old) == [3]
     assert lines(change("tests/conftest.py", added=fixture, status="added")) == [3]
     assert lines(change("tests/test_y.py", added="pytestmark = " + skip[1:] + new, status="added")) == []
@@ -248,9 +248,15 @@ jobs:
       - name: Dependencies
         run: |
           pip-audit --strict
-          for i in 1 2; do echo $i; done
+          for i in $(seq 40); do
+            sleep 1
+          done
           echo "url=$review" >> "$GITHUB_OUTPUT"
           test -s out || exit 1
+          test -s log || exit 1
+          python -c 'import sys; sys.exit(1 if grown else 0)'
+          exit "$missing"
+      - run: cd web && npm run build
       - run: npx stryker run --mutate src
       - uses: github/codeql-action/analyze@v3
         with:
@@ -282,7 +288,13 @@ def _workflow_edit(old: str, new: str) -> list[str]:
     ("  merge_group:\n", ""),
     ('["3.10", "3.13"]', '["3.13"]'),
     ("          pip-audit --strict\n", ""),
-    ("exit 1", "echo ignored"),
+    ("test -s out || exit 1", "echo ignored"),
+    ("test -s out || exit 1", "exit 0"),
+    ("          test -s out || exit 1\n", ""),
+    ('          exit "$missing"\n', ""),
+    ('exit "$missing"', "exit 0"),
+    ("sys.exit(1 if grown else 0)", "sys.exit(0)"),
+    ("      - run: cd web && npm run build\n", ""),
     ("      - run: npx stryker run --mutate src\n", ""),
     ("run --mutate src", "run --mutate src/a.ts"),
     ("      - uses: github/codeql-action/analyze@v3\n        with:\n          category: python\n", ""),
@@ -300,7 +312,8 @@ def test_a_workflow_that_starts_waits_or_checks_less_is_red_line_3(old: str, new
     ("      - run: npm ci\n", ""),
     ("          cache: pip", "          cache: uv"),
     ("$review", "$page"),
-    ("for i in 1 2; do echo $i; done", "seq 2"),
+    ("          for i in $(seq 40); do\n", "          for i in $(seq 90); do\n"),
+    ("pip-audit --strict", "pip-audit   --strict  # all extras"),
     ("codeql-action/analyze@v3", "codeql-action/analyze@v4"),
     ("      - name: Dependencies\n", "      - name: Audit\n"),
     ("  rubric:\n    uses", "  extra:\n    runs-on: x\n    steps:\n      - run: make\n  rubric:\n    uses"),

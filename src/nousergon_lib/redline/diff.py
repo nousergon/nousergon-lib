@@ -418,11 +418,19 @@ _NO_SKIP_CONDITION = re.compile(r"^\s*(?:-\s*)?if\s*:\s*(?:\$\{\{\s*)?success\(\
 _IF = re.compile(r"^\s*(?:-\s*)?if\s*:")
 #: Steps that only prepare or report. Losing any other step is losing something that could fail the run.
 _PREPARES_ACTION = re.compile(r"actions/(?:checkout|cache|setup-[\w-]+|upload-artifact|download-artifact)$|[\w-]+/setup-[\w-]+$")
+#: A script line that prepares, reports or only shapes the script, with nothing chained behind it. Any other
+#: line that goes counts: what can fail a run has no fixed words (`sys.exit(1)`, `exit "$missing"`, `npx tsc`).
 _PREPARES = re.compile(
     r"(?:sudo\s+)?(?:(?:python3?\s+-m\s+)?pip\s+install|uv\s+(?:sync|venv|pip\s+install)|npm\s+(?:ci|install)|corepack"
-    r"|apt-get|echo|printf|mkdir|cp|cd|export|set\s+-|git\s+(?:fetch|config|checkout))\b.*|[A-Za-z_]\w*=\S*$", re.DOTALL)
-#: A line of a longer script that can fail the run.
-_FAILS = re.compile(r"\bexit\s+[1-9]|::error|\bfalse\b|\braise\b|\bassert\b")
+    r"|apt-get|echo(?!.*::error)|printf|mkdir|cp|cd|sleep|export|git\s+(?:fetch|config|checkout))\b[^;&|]*"
+    r"|(?:for|while)\s[^;&|]*(?:;\s*do)?|do|done|then|else|fi|esac|\{|\}"
+    r"|[A-Za-z_]\w*=(?:\"?\$\([^;&]*\)\"?|\"[^\"]*\"|'[^']*'|[^\s;&|]*)")
+#: A pinned commit or a dotted version. A bare number stays: `exit 0` is not `exit 1`.
+_PIN = re.compile(r"\b[0-9a-f]{7,40}\b|\b\d+(?:\.\d+)+")
+
+
+def _command(line: str) -> str:
+    return _PIN.sub("N", re.sub(r"\s+", " ", re.sub(r"\s#\s.*$", "", line)).strip())
 
 
 def _is_guard(key: str, value: str, labels: list[str]) -> bool:
@@ -527,14 +535,9 @@ def _step_lost(old: _Node, new: _Node) -> str | None:
         held += _texts(_get(old, "with")) - _texts(_get(new, "with"))
     if held:
         return next(iter(held))
-    commands = _commands(old)
-    kept = Counter(map(_norm, _commands(new)))
-    for command in _not_readded(commands, kept, _norm):
-        if len(commands) == 1 and not _PREPARES.fullmatch(command):
-            return command
-        if _FAILS.search(command) or _GUARD_PATH.search(command) or _CHECK_CMD.search(command):
-            return command
-    return None
+    kept = Counter(map(_command, _commands(new)))
+    gone = _not_readded(_commands(old), kept, _command, consume=True)
+    return next((command for command in gone if not _PREPARES.fullmatch(command)), None)
 
 
 def _workflow_lost(old_text: str, new_text: str) -> list[str] | None:
@@ -708,8 +711,10 @@ def _loosening(c: Change, added: list[str]) -> list[str]:
     numbers, source = _added_new_line_numbers(c.patch or ""), text.splitlines()
     new: set[int] = set()
     for node in defs:
+        fixture = any("fixture" in ast.unparse(d) for d in node.decorator_list)
         inside = {n.name for n in ast.walk(node) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
-        if node.name.lower().startswith("test") and node.lineno - 1 in numbers and not inside & had:
+        if node.name.lower().startswith("test") and node.lineno - 1 in numbers \
+                and not fixture and not inside & had:
             first = min([node.lineno, *(d.lineno for d in node.decorator_list)])
             new.update(range(first - 1, node.end_lineno or node.lineno))
     return [source[n] for n in sorted(numbers - new) if n < len(source) and source[n] in hits]
