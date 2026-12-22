@@ -11,7 +11,9 @@ per pull request: its number and head, the ``result`` and the findings.
 - ``needs_approval``: a red line without that. A new commit needs a new approval.
 - ``wrong_author``: a red line opened by the approver. GitHub lets nobody approve their own pull request,
   so it has to be opened by a bot account.
-- ``unreadable``: the rules, the change or GitHub's answer could not be read, which counts as a red line.
+- ``unreadable``: the event or GitHub's answer could not be read, so nobody knows whether it was approved.
+
+A change is a red line also when its rules or its content can't be read, so the owner can still let it in.
 
 Exit 0 when every result is ``ordinary`` or ``approved``, else 1. ``--report`` prints the same and always
 exits 0: use it to see what the check would stop.
@@ -23,7 +25,6 @@ a program that acts under the approver's login.
 from __future__ import annotations
 
 import argparse
-import http.client
 import json
 import os
 import re
@@ -151,23 +152,26 @@ def pulls_of(event: _Event, get: Get, root: Path, repo: str, tested: str) -> lis
     return out
 
 
+def _findings(root: Path, name: str, pull: Tested) -> list[str]:
+    try:
+        found = classify_change(root, name, pull.base, pull.head, policy_at(root, pull.base), tested=pull.tree)
+        policy_at(root, pull.tree)  # what the next change will be judged by
+    except Exception as exc:  # any fault here means that nobody knows what the change does
+        return [f"could not classify the change ({type(exc).__name__})"]
+    return [f.text() for f in found]
+
+
 def judge(pull: Tested, get: Get, root: Path, repo: str, approver: str) -> tuple[Result, list[str]]:
     """The result for one pull request, with the text of each finding."""
     now = Pull.model_validate(get(f"/repos/{repo}/pulls/{pull.number}")[0])
     if now.head.sha != pull.head:
         raise ValueError("the pull request has moved on from the tested head")
-    name = repo.rsplit("/", 1)[-1]
-    found = [f.text() for f in classify_change(root, name, pull.base, pull.head, policy_at(root, pull.base),
-                                               tested=pull.tree)]
+    found = _findings(root, repo.rsplit("/", 1)[-1], pull)
     if not found:
         return "ordinary", found
     if now.user is not None and now.user.login == approver:
         return "wrong_author", found
     return "approved" if approved(_reviews(get, repo, pull.number), pull.head, approver) else "needs_approval", found
-
-
-def _line(number: int | None, head: str, result: Result, findings: list[str]) -> str:
-    return json.dumps({"pull": number, "head": head, "result": result, "findings": findings})
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -177,8 +181,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--report", action="store_true", help="print the results and exit 0 whatever they are")
     args = parser.parse_args(argv)
     approver, report = str(args.approver), bool(args.report)
-    held = False
-    pull: Tested | None = None
+    results: list[Result] = []
+
+    def show(number: int | None, head: str, result: Result, findings: list[str]) -> None:
+        results.append(result)
+        print(json.dumps({"pull": number, "head": head, "result": result, "findings": findings}))
+
+    # Any fault holds the change. Its type alone is shown: the message can quote the event or GitHub's answer.
     try:
         token, repo, tested = (os.environ[name] for name in ("GITHUB_TOKEN", "GITHUB_REPOSITORY", "GITHUB_SHA"))
         root = Path(os.environ["GITHUB_WORKSPACE"])
@@ -188,13 +197,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return api_json("GET", path, token)
 
         for pull in pulls_of(event, get, root, repo, tested):
-            result, findings = judge(pull, get, root, repo, approver)
-            held = held or result not in ("ordinary", "approved")
-            print(_line(pull.number, pull.head, result, findings))
-    except (KeyError, OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
-        # The type alone: the message can quote the event or GitHub's answer.
-        held = True
-        print(_line(pull.number if pull else None, pull.head if pull else "", "unreadable", [type(exc).__name__]))
+            try:
+                show(pull.number, pull.head, *judge(pull, get, root, repo, approver))
+            except Exception as exc:
+                show(pull.number, pull.head, "unreadable", [type(exc).__name__])
+    except Exception as exc:
+        show(None, "", "unreadable", [type(exc).__name__])
+    held = not results or not {"ordinary", "approved"}.issuperset(results)
     return 1 if held and not report else 0
 
 

@@ -46,7 +46,7 @@ class GitHub:
         monkeypatch.setattr(approval, "api_json", self.answer)
 
     def commit(self, message: str, path: str, text: str) -> str:
-        (self.root / path).parent.mkdir(exist_ok=True)
+        (self.root / path).parent.mkdir(parents=True, exist_ok=True)
         (self.root / path).write_text(text)
         _git(self.root, "add", "-A")
         _git(self.root, "commit", "-q", "-m", message)
@@ -140,3 +140,29 @@ def test_what_cannot_be_read_is_held(github: GitHub, capsys: pytest.CaptureFixtu
     assert _run(capsys) == (1, [(1, "unreadable")])
     github.monkeypatch.delenv("GITHUB_TOKEN")
     assert _run(capsys, "--report") == (0, [(None, "unreadable")])
+
+
+@pytest.mark.parametrize(("path", "text"), [
+    ("redline-policy.yaml", "schema_version: 2\n"),
+    (".github/workflows/a.yml", "on: push\njobs: {a: {steps: [{run: \x1b}]}}\n"),
+])
+def test_an_unclassifiable_change_is_a_red_line_that_the_owner_can_still_approve(
+        github: GitHub, capsys: pytest.CaptureFixture[str], path: str, text: str) -> None:
+    if path != "redline-policy.yaml":
+        github.base = github.commit("a workflow", path, "on: push\njobs: {a: {steps: [{run: x}]}}\n")
+    _git(github.root, "checkout", "-q", "--detach", github.base)
+    github.heads[3] = github.commit("pr 3", path, text)
+    github.pull_request(3)
+    assert _run(capsys) == (1, [(3, "needs_approval")])
+    github.reviews = [_vote("APPROVED", github.heads[3])]
+    assert _run(capsys) == (0, [(3, "approved")])
+
+
+def test_one_unreadable_pull_request_does_not_hide_the_others_in_its_group(
+        github: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
+    github.queue(2, 1)
+    asked = github.answer
+    moved = {**github.pull(1), "head": {"ref": "x", "sha": github.base}}
+    github.monkeypatch.setattr(approval, "api_json", lambda method, path, token: (
+        (moved, "") if path.endswith("/pulls/1") else asked(method, path, token)))
+    assert _run(capsys) == (1, [(1, "unreadable"), (2, "needs_approval")])
