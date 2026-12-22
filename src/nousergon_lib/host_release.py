@@ -352,10 +352,13 @@ def reason(failure: BaseException) -> str:
     return f"{location} exited {failure.returncode}" if isinstance(failure, CommandFailed) else location
 
 
-def run_command(argv: Sequence[str]) -> str:
-    """A command's stdout; a non-zero exit raises `CommandFailed`."""
+def run_command(argv: Sequence[str], *, show_failure: bool = False) -> str:
+    """A command's stdout; a non-zero exit raises `CommandFailed`. `show_failure` prints what it said
+    first, which no run on a host may do."""
     done = subprocess.run(list(argv), capture_output=True, text=True, check=False)
     if done.returncode:
+        if show_failure:
+            print(done.stdout + done.stderr, file=sys.stderr)
         raise CommandFailed(done.returncode)
     return done.stdout.strip()
 

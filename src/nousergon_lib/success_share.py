@@ -224,9 +224,13 @@ def _journal_begins() -> datetime | None:
     return _time(cast("dict[str, object]", json.loads(line))) if line else None
 
 
+#: What ``_boot_runs`` reads. An entry has about 35 fields, and a unit that runs every minute logs 5,760 entries a day.
+_FIELDS = "_BOOT_ID,MESSAGE,MESSAGE_ID,INVOCATION_ID,JOB_RESULT,UNIT_RESULT,COMMAND,EXIT_STATUS"
+
+
 def _journal(*match: str) -> list[dict[str, object]]:
     """What systemd itself logged, oldest first."""
-    text = _command("journalctl", "--quiet", "--no-pager", "--output=json", "_PID=1", *match)
+    text = _command("journalctl", "--quiet", "--no-pager", "--output=json", f"--output-fields={_FIELDS}", "_PID=1", *match)
     return [cast("dict[str, object]", json.loads(line)) for line in text.splitlines()]
 
 
