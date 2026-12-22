@@ -906,7 +906,7 @@ wheels = [
 
 [[package]]
 name = "krepis"
-version = "0.59.151"
+version = "0.59.172"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "boto3" },
@@ -914,9 +914,9 @@ dependencies = [
     { name = "pyyaml" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/cc/13/77e20ca0d9956de6ecf3e9101c9c9da77f38828d04955c91a97986dcbb2f/krepis-0.59.151.tar.gz", hash = "sha256:cc4a76f618714c593ff499899ab3713da5bcdd8b671c362b1a9bd6c9fb53acbf", size = 938203, upload-time = "2026-12-11T02:24:55.333Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/93/34/b0128139d5f151d36a64edd8cd20f4282c800e702de5b0b8e430efc9b505/krepis-0.59.172.tar.gz", hash = "sha256:e94aa50f043beeb914dd4e8bd8ff881e8712515b9d736b8872e8e1ed9c2760e8", size = 1033879, upload-time = "2026-12-22T01:13:14.937Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3b/38/6ad9f5b610578aa5ee83d4b6359da5a9a119cfa6184cc7dba2a8bcafa3f4/krepis-0.59.151-py3-none-any.whl", hash = "sha256:407cc40f16d6ea8163d2f848a1d6c2b7708dfbd04032d43e5528d0d33a08e5ac", size = 586101, upload-time = "2026-12-11T02:24:53.245Z" },
+    { url = "https://files.pythonhosted.org/packages/69/20/d5930661e38d8347ce10306105e5647db71fd99cb60a8563ca3bc61eb41f/krepis-0.59.172-py3-none-any.whl", hash = "sha256:bee043a74849a28d8181c85e45c6329d3f4117f2b5a2a4215c6983bfcf58705a", size = 666870, upload-time = "2026-12-22T01:13:13.491Z" },
 ]
 
 [package.optional-dependencies]
@@ -1287,7 +1287,7 @@ requires-dist = [
     { name = "hnswlib", marker = "extra == 'rag-local-ann'", specifier = ">=0.8" },
     { name = "jsonschema", marker = "extra == 'contracts'", specifier = ">=4.21" },
     { name = "jsonschema", marker = "extra == 'gates'", specifier = ">=4.21" },
-    { name = "krepis", specifier = ">=0.59.116" },
+    { name = "krepis", specifier = ">=0.59.172" },
     { name = "krepis", extras = ["flow-doctor"], marker = "extra == 'flow-doctor'" },
     { name = "markdown-it-py", marker = "extra == 'pr-body'", specifier = ">=3.0" },
     { name = "moto", marker = "extra == 'dev'", specifier = ">=5.0" },
