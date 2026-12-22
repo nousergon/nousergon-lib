@@ -9,7 +9,8 @@ pydantic, and callers of ``emit`` install that one without dependencies.
 from __future__ import annotations
 
 import json
-import logging
+import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Protocol, cast
@@ -26,8 +27,6 @@ from nousergon_lib.fleet_check_result import (
     writable_key,
 )
 
-logger = logging.getLogger(__name__)
-
 #: Clock difference allowed before an ``observed_at`` in the future is refused.
 CLOCK_SKEW = timedelta(minutes=5)
 
@@ -38,7 +37,7 @@ SUMMARY_LIMIT = 1000
 class Measurement(BaseModel):
     """One measured fact. ``unknown`` means it could not be measured, never that it looks fine."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
     key: str = Field(min_length=1)
     state: Literal["ok", "attention", "unknown"]
@@ -48,6 +47,9 @@ class Measurement(BaseModel):
     observed_at: AwareDatetime
     #: Older than this, the measurement counts as ``unknown`` whatever its state.
     max_age: timedelta = Field(gt=timedelta(0))
+    #: When this can no longer change: the end of the period plus its settling time, or the moment
+    #: of reading for a statement about that moment. Until then an ``ok`` counts as ``unknown``.
+    final_at: AwareDatetime
 
 
 def _checked(item: object) -> Measurement | None:
@@ -65,11 +67,11 @@ def derive(
 ) -> tuple[str, str, list[dict[str, str]]]:
     """``(status, summary, findings)`` from the measurements and the declared keys. Pure.
 
-    ``error`` when nothing is declared, a declared key was not measured, a measured key was not
-    declared (the declaration and the check disagree, so neither can vouch for the other), an item
-    is not a valid :class:`Measurement`, or a measurement is ``unknown`` or outside its age.
-    Otherwise ``attention`` if any measurement says so, else ``ok``. A key measured twice counts by
-    its worst state, and every finding is kept.
+    ``error`` when nothing is declared, a declared key was not measured, a key was measured twice or
+    was not declared (the declaration and the check disagree, so neither can vouch for the other), an
+    item is not a valid :class:`Measurement`, or a measurement is ``unknown``, outside its age, or
+    ``ok`` before its ``final_at``. Otherwise ``attention`` if any measurement says so, else ``ok``.
+    An ``attention`` stands before ``final_at``, and every finding is kept.
     """
     declared = frozenset(expected)
     checked = [_checked(item) for item in measured]
@@ -77,7 +79,9 @@ def derive(
     unmeasured = [] if declared else [("declaration", "no expected key is declared")]
     if len(valid) < len(checked):
         unmeasured.append(("measurement", f"{len(checked) - len(valid)} not a valid Measurement"))
-    unmeasured += [(key, "expected but not measured") for key in sorted(declared - {item.key for item in valid})]
+    times = Counter(item.key for item in valid)
+    unmeasured += [(key, "expected but not measured") for key in sorted(declared - times.keys())]
+    unmeasured += [(key, f"measured {count} times") for key, count in sorted(times.items()) if count > 1]
     attention: list[tuple[str, str]] = []
     healthy: list[tuple[str, str]] = []
     for item in valid:
@@ -85,6 +89,8 @@ def derive(
             unmeasured.append((item.key, f"measured but not declared: {item.detail}"))
         elif not -CLOCK_SKEW <= now - item.observed_at <= item.max_age:
             unmeasured.append((item.key, f"out of date (read {item.observed_at.isoformat()}): {item.detail}"))
+        elif item.state == "ok" and now < item.final_at:
+            unmeasured.append((item.key, f"not final until {item.final_at.isoformat()}: {item.detail}"))
         elif item.state == "ok":
             healthy.append((item.key, item.detail))
         elif item.state == "attention":
@@ -111,12 +117,14 @@ class _S3(Protocol):
 
 
 class _Held(BaseModel):
-    """The one field of a published record that orders runs."""
+    """The one field of a published record that settles an overlap."""
 
-    ran_at: AwareDatetime
+    status: Literal["ok", "attention", "error"]
 
 
-#: Reads of the held record before giving up; each retry means another run published in between.
+_WORSE = (STATUS_OK, STATUS_ATTENTION, STATUS_ERROR)
+
+#: Writes tried before giving up; each retry means another run published in between.
 PUBLISH_ATTEMPTS = 5
 
 
@@ -126,37 +134,35 @@ def _error_code(exc: BaseException) -> str:
     return str(response.get("Error", {}).get("Code", ""))
 
 
-def _publish_in_order(s3: _S3, bucket: str, key: str, body: bytes, started: datetime) -> bool:
-    """Write ``body`` unless a run that started later holds the record. ``False`` when one does.
+def _read(s3: _S3, bucket: str, key: str) -> tuple[bytes | None, dict[str, str]]:
+    """The held record, and the S3 condition that holds only while it is still there. Raises if unreadable."""
+    try:
+        held = s3.get_object(Bucket=bucket, Key=key)
+    except Exception as exc:
+        if _error_code(exc) == "NoSuchKey":
+            return None, {"IfNoneMatch": "*"}
+        raise
+    return cast(_Body, held["Body"]).read(), {"IfMatch": str(held["ETag"])}
 
-    A conditional write (S3 ``If-Match`` / ``If-None-Match``) closes the gap between the read and
-    the write. A held record that was read but is not a valid record, or is dated in the future,
-    orders nothing and is replaced. One that cannot be read raises: it may be a newer alert.
-    """
+
+def _publish(s3: _S3, bucket: str, key: str, body: bytes, status: str, condition: dict[str, str]) -> bool:
+    """Write ``body`` over the record ``condition`` names. ``False`` when an overlapping run's worse verdict stays."""
     for _ in range(PUBLISH_ATTEMPTS):
-        condition = {"IfNoneMatch": "*"}
-        try:
-            held = s3.get_object(Bucket=bucket, Key=key)
-        except Exception as exc:
-            if _error_code(exc) != "NoSuchKey":
-                raise
-        else:
-            raw = cast(_Body, held["Body"]).read()
-            condition = {"IfMatch": str(held["ETag"])}
-            try:
-                ran_at = _Held.model_validate_json(raw).ran_at
-            except ValidationError:
-                ran_at = None
-                logger.warning("the record at s3://%s/%s is malformed and will be replaced", bucket, key)
-            if ran_at is not None and started <= ran_at <= datetime.now(timezone.utc) + CLOCK_SKEW:
-                # The same bytes are this run's own write, whose answer was lost and retried.
-                return raw == body
         try:
             s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json", **condition)
             return True
         except Exception as exc:
             if _error_code(exc) not in ("PreconditionFailed", "ConditionalRequestConflict", "NoSuchKey"):
                 raise
+        raw, condition = _read(s3, bucket, key)
+        if raw == body:
+            return True  # this run's own write, whose answer was lost and retried
+        try:
+            held = _Held.model_validate_json(raw or b"").status
+        except ValidationError:
+            continue  # gone or malformed: nothing to keep
+        if _WORSE.index(held) > _WORSE.index(status):
+            return False
     raise RuntimeError("the record kept changing")
 
 
@@ -177,23 +183,34 @@ def run_check(
     After a failed publish the previous record stays, and its own ``ran_at`` and ``cadence_minutes``
     make it stale, so a cadence is required here. This function does not page.
 
-    ``ran_at`` is when this run started measuring. When two runs overlap, the one that started later
-    keeps the record whichever finishes first; the other logs ``superseded``. A record that cannot be
-    read could be a newer alert, so it is not replaced: the publish fails. The caller's role therefore
-    needs ``s3:GetObject`` and ``s3:PutObject``, and ``s3:ListBucket``, without which S3 answers
-    "denied" instead of "missing" and the first publish fails.
+    The run notes the record's version before it measures and replaces only that version. If another
+    run published meanwhile, the two overlapped and nothing can say which saw the newer facts, so the
+    worse verdict stays (``error``, ``attention``, ``ok``) until the next run. The run that lost logs
+    ``superseded``. No clocks are compared; ``ran_at`` only gives the record its age. A record that
+    cannot be read is never replaced: the publish fails. The caller's role therefore needs
+    ``s3:GetObject`` and ``s3:PutObject``, and ``s3:ListBucket``, without which S3 answers "denied"
+    instead of "missing" and the first publish fails.
 
-    Hosts that publish the same record must keep their clocks synchronized. With a clock that runs
-    fast by up to :data:`CLOCK_SKEW`, a run holds the record against later runs for that long; by
-    more, its record is replaced by any run. A run on a slow clock can be superseded by an older one.
+    The log line names the check, its status and the publish outcome. The findings are only in the
+    record, which a dry run prints instead of publishing.
     """
-    if not check_id or "/" in check_id:
-        raise ValueError("check_id must be a single path segment")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", check_id):
+        raise ValueError("check_id must be one path segment of letters, digits, '.', '_' and '-'")
     if not bucket:
         raise ValueError("bucket must be named")
-    if not cadence_minutes or cadence_minutes < 0:
+    if type(cadence_minutes) is not int or cadence_minutes <= 0:
         raise ValueError("a positive cadence is required: without one an old record never reads as stale")
     started = datetime.now(timezone.utc)
+    key = None if dry_run else writable_key(check_id)
+    target: tuple[_S3, dict[str, str]] | None = None
+    if key is not None:
+        try:
+            import boto3  # pyright: ignore[reportMissingTypeStubs]
+
+            s3 = cast(_S3, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 is untyped
+            target = s3, _read(s3, bucket, key)[1]
+        except Exception as exc:  # noqa: BLE001 - reported here and in the exit status
+            log_failed_publish(exc)
     try:
         measured = list(measure())
         status, summary, findings = derive(measured, expected, datetime.now(timezone.utc))
@@ -204,17 +221,16 @@ def run_check(
         check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
         findings=findings, now=started,
     )
-    key = writable_key(check_id, status, bucket, dry_run=dry_run)
+    body = json.dumps(envelope, indent=2)
     outcome = "dry-run" if dry_run else "failed"
-    if key is not None:
+    if dry_run:
+        print(body, flush=True)
+    if key is not None and target is not None:
         try:
-            import boto3  # pyright: ignore[reportMissingTypeStubs]
-
-            s3 = cast(_S3, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 is untyped
-            body = json.dumps(envelope, indent=2).encode()
-            outcome = "published" if _publish_in_order(s3, bucket, key, body, started) else "superseded"
-        except Exception as exc:  # noqa: BLE001 - reported below and in the exit status
-            log_failed_publish(f"s3://{bucket}/{key}", exc)
-    print(json.dumps({"component": check_id, "step": "check", "status": status, "summary": summary,
-                      "findings": findings, "publish": outcome}), flush=True)
+            kept = _publish(target[0], bucket, key, body.encode(), status, target[1])
+            outcome = "published" if kept else "superseded"
+        except Exception as exc:  # noqa: BLE001 - reported here and in the exit status
+            log_failed_publish(exc)
+    print(json.dumps({"component": check_id, "step": "check", "status": status, "findings": len(findings),
+                      "publish": outcome}), flush=True)
     return int(status == STATUS_ERROR or outcome == "failed")

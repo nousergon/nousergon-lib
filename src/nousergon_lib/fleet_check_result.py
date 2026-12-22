@@ -194,8 +194,11 @@ def emit(envelope: dict, *, dry_run: bool = False, bucket: str | None = None) ->
     where it is harmless and lands in production exactly where it is not.
     Stubbing the two known tests fixes two tests; this fixes the class.
     """
-    bucket = bucket or RESEARCH_BUCKET
-    key = writable_key(cast(str, envelope["check_id"]), cast(str, envelope["status"]), bucket, dry_run=dry_run)
+    check_id = cast(str, envelope["check_id"])
+    if dry_run:
+        logger.info("[dry-run] would publish a check result (%s)", cast("dict[str, object]", envelope).get("status"))
+        return None
+    bucket, key = bucket or RESEARCH_BUCKET, writable_key(check_id)
     if key is None:
         return None
     try:
@@ -206,37 +209,30 @@ def emit(envelope: dict, *, dry_run: bool = False, bucket: str | None = None) ->
             ContentType="application/json",
         )
     except Exception as exc:  # noqa: BLE001 — a failed publish must not fail the check
-        log_failed_publish(f"s3://{bucket}/{key}", exc)
+        log_failed_publish(exc)
         return None
     return f"s3://{bucket}/{key}"
 
 
-def writable_key(check_id: str, status: str, bucket: str, *, dry_run: bool) -> str | None:
-    """The record's key, or ``None`` when this process must not write it (dry run, or a test)."""
+def writable_key(check_id: str) -> str | None:
+    """The record's key, or ``None`` in a test process, which must not write it."""
+    if _running_under_test() and os.environ.get(ALLOW_TEST_WRITES_ENV) != "1":
+        logger.warning(
+            "REFUSING to publish a check result from a test process — it is a live console "
+            "surface. Stub this call in the test, or set %s=1 if the write is "
+            "the thing under test.", ALLOW_TEST_WRITES_ENV)
+        return None
     # alpha-engine-config-I12351: a rehearsal's row goes to its own namespace
     # (`ops/.rehearsal/<token>/checks/<id>/latest.json`), outside the
     # `ops/checks/` listing the console and the freshness monitor enumerate.
     # `rehearsal-2026-10-16-2` overwrote ops/checks/ae-research-self-test.
-    key = rehearsal.namespaced_key(
-        key_for(check_id), rehearsal.rehearsal_token()
-    )
-    uri = f"s3://{bucket}/{key}"
-    if dry_run:
-        logger.info("[dry-run] would publish %s (%s)", uri, status)
-        return None
-    if _running_under_test() and os.environ.get(ALLOW_TEST_WRITES_ENV) != "1":
-        logger.warning(
-            "REFUSING to publish %s from a test process — %s is a live console "
-            "surface. Stub this call in the test, or set %s=1 if the write is "
-            "the thing under test.", uri, key, ALLOW_TEST_WRITES_ENV)
-        return None
-    return key
+    return rehearsal.namespaced_key(key_for(check_id), rehearsal.rehearsal_token())
 
 
-def log_failed_publish(uri: str, exc: BaseException) -> None:
+def log_failed_publish(exc: BaseException) -> None:
     logger.warning(
-        "could not publish check result to %s (%s) — the console will render this "
-        "check as `unreadable` or stale (never a fresh `ok`), so the gap is visible", uri, failure_location(exc))
+        "could not publish the check result (%s) — the console will render this "
+        "check as `unreadable` or stale (never a fresh `ok`), so the gap is visible", failure_location(exc))
 
 
 def failure_location(exc: BaseException) -> str:

@@ -225,13 +225,23 @@ def test_emit_still_works_where_only_this_package_is_installed(tmp_path):
     subprocess.run([sys.executable, "-c", probe], check=True, cwd=tmp_path)
 
 
-def test_a_failed_publish_does_not_log_the_exception_text(monkeypatch, caplog):
+def test_a_hand_built_envelope_without_a_status_is_still_published(monkeypatch):
+    wrote = []
+    client = type("S3", (), {"put_object": lambda _self, **kw: wrote.append(json.loads(kw["Body"]))})
+    monkeypatch.setenv(fcr.ALLOW_TEST_WRITES_ENV, "1")
+    monkeypatch.setattr("boto3.client", lambda _name: client())
+    assert fcr.emit({"check_id": "c"}) is not None
+    assert wrote == [{"check_id": "c"}]
+
+
+def test_a_failed_publish_logs_neither_the_exception_text_nor_the_target(monkeypatch, caplog):
     class Down:
         def put_object(self, **_):
             raise ConnectionError("proxy-password")
 
     monkeypatch.setenv(fcr.ALLOW_TEST_WRITES_ENV, "1")
     monkeypatch.setattr("boto3.client", lambda _name: Down())
-    assert fcr.emit(_ok()) is None
+    assert fcr.emit(_ok(), bucket="example-bucket") is None
     assert "ConnectionError at" in caplog.text
+    assert "example-bucket" not in caplog.text
     assert "proxy-password" not in caplog.text
