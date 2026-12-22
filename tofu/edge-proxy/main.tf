@@ -33,14 +33,14 @@ variable "origins" {
 
   validation {
     # The Worker sets this as the URL's host. A value with a scheme, port or path would be dropped or cut silently.
-    condition     = alltrue([for host in concat(keys(var.origins), values(var.origins)) : can(regex("^[a-z0-9-]+(\\.[a-z0-9-]+)+$", host))])
+    condition     = alltrue([for host in concat(keys(var.origins), values(var.origins)) : can(regex("^([a-z0-9-]+\\.)+[a-z][a-z0-9-]*$", host))])
     error_message = "Each host and origin must be a plain lowercase hostname."
   }
 }
 
 variable "routes" {
   type        = map(string)
-  description = "Routes managed here: pattern => Worker that answers it. To back out a move, set the old Worker's name again. No plan ever deletes a route. To drop a pattern, delete its route in Cloudflare, then remove it here before the next apply."
+  description = "Routes managed here: pattern => Worker that answers it. To back out a move, set the old Worker's name again. No plan deletes a route while this module's call stays in place; removing or renaming the call does. To drop a pattern, delete its route in Cloudflare, then remove it here before the next apply."
 }
 
 variable "other_routes" {
