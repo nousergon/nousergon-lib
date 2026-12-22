@@ -1,0 +1,42 @@
+name: PR rubric
+
+# Checks the form of the rubric answers in a pull request body; the format is
+# in src/nousergon_lib/review-rubric.md. Drafts and bots are skipped. Report only, not a required check:
+# requiring it needs a `merge_group` trigger too.
+#
+# pull_request_target: GitHub takes this file and the checkout from the default
+# branch, so a pull request cannot change its own judge. Never check out or run
+# its code here. The body comes from the event file, never an expression.
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  rubric:
+    name: PR rubric
+    if: ${{ !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7
+        with:
+          enable-cache: 'false'
+      - name: Every rubric line is answered
+        env:
+          PYTHONPATH: src
+        run: |
+          jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/body.md"
+          uv sync --quiet --frozen --no-dev --no-install-project --extra pr-body
+          .venv/bin/python -m nousergon_lib.pr_rubric "$RUNNER_TEMP/body.md"
