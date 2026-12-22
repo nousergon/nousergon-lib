@@ -89,6 +89,21 @@ def test_a_restart_that_the_start_limit_refuses_does_not_make_the_next_run_a_rer
     assert goods(success_share.interval_occasions(EVERY_MINUTE, runs, T0, T0 + 2 * MINUTE)) == [(False, False), (True, False)]
 
 
+def test_a_start_that_fails_before_its_process_begins_is_a_failed_run():
+    """systemd logs no "Starting" for it, only the result under a new id."""
+    def failed(second: int, run_id: str) -> dict[str, object]:
+        return entry(second, success_share.FAILED, run_id, UNIT_RESULT="resources")
+
+    entries = [entry(0, success_share.STARTING), entry(1, success_share.SUCCEEDED), failed(60, "r2"),
+               entry(60, success_share.RESTARTING, "r2"), failed(61, "r3"), entry(61, success_share.RESTARTING, "r3"),
+               entry(62, success_share.FAILED, "r3", UNIT_RESULT="resources")]  # the start limit refuses the next one
+    runs = success_share.unit_runs(entries, False)
+    assert [(run.outcome, run.restart) for run in runs] == [("good", False), ("bad", False), ("bad", True)]
+    now = T0 + 1.5 * MINUTE
+    assert goods(success_share.interval_occasions(EVERY_MINUTE, runs, T0, now)) == [(True, False), (False, False)]
+    assert goods(success_share.calendar_occasions([T0, T0 + MINUTE], runs)) == [(True, False), (False, False)]
+
+
 def test_a_refused_start_never_stretches_or_changes_the_run_before_it():
     """systemd logs each refusal under the id of the last run."""
     def good(hour: int, run_id: str) -> list[dict[str, object]]:

@@ -47,6 +47,7 @@ SERVICES = {
     "finds": f"{PYTHON} attention",
     "breaks": f"{PYTHON} unknown",
     "refused": "ExecStart=/usr/bin/true",  # started once more than its start limit allows
+    "unready": "Restart=on-failure\nRestartSec=100ms\nEnvironmentFile=/run/share-no-such-file\nExecStart=/usr/bin/true",
     "needed": f"ExecStart=/usr/bin/test ! -e {BROKEN}",
     "depends": "ExecStart=/usr/bin/true",
     "conditional": "ExecStart=/usr/bin/true",
@@ -115,6 +116,12 @@ def test_the_journal_says_how_each_kind_of_run_ended():
     with pytest.raises(subprocess.CalledProcessError):
         _ = sh("systemctl", "start", "share-refused.service")
     assert [run.outcome for run in runs("refused")] == ["good"]  # the refusal is logged under the good run
+    # systemd logs only a result for a start that fails before its process begins.
+    unready = success_share._journal("UNIT=share-unready.service")
+    assert not {entry.get("MESSAGE_ID") for entry in unready} & {success_share.STARTING, success_share.STARTED}
+    assert "resources" in {entry.get("UNIT_RESULT") for entry in unready}
+    first, *restarts = [(run.outcome, run.restart) for run in runs("unready")]
+    assert (first, set(restarts)) == (("bad", False), {("bad", True)})
     assert [run.outcome for run in runs("killed")] == ["bad"]
     assert [run.outcome for run in runs("declined")] == ["skipped"]
     assert [(run.outcome, run.exit_status) for run in runs("finds", check=True)] == [("good", "3")]

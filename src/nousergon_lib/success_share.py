@@ -232,7 +232,8 @@ def _time(entry: Mapping[str, object]) -> datetime:
 def unit_runs(entries: Iterable[Mapping[str, object]], check: bool) -> list[Run]:
     """The runs a unit's journal entries describe, in order of their start. Pure.
 
-    Only a start opens a run and its result closes it. What systemd logs afterwards about a start that a
+    A start opens a run and its result closes it. A start that fails before its process begins, such as one
+    without its ``EnvironmentFile=``, has only the failed result, which does both. What systemd logs afterwards about a start that a
     dependency, a condition or the start limit refused carries the last run's id, and must not change it.
     """
     runs: list[Run] = []
@@ -243,21 +244,20 @@ def unit_runs(entries: Iterable[Mapping[str, object]], check: bool) -> list[Run]
         if kind == RESTARTING:  # logged under the run that failed: the next start is its rerun
             restarting = True
             continue
-        if kind == FAILED:  # also logged when the start limit refuses that rerun, and then no start follows
-            restarting = False
         # An unmet Condition...= shares its message id with "Started" and "Finished": only the text differs.
         if kind == STARTED and " was skipped because " in str(entry.get("MESSAGE")):
             runs.append(Run(at, at, False, "skipped"))
             restarting = False
             continue
         run = by_id.get(run_id)
-        if run is None:
-            if run_id and kind in (STARTING, STARTED):
-                runs.append(Run(at, at, restarting))
-                by_id[run_id] = runs[-1]
+        refused = kind == FAILED and (run is not None or entry.get("UNIT_RESULT") == "start-limit-hit")
+        if run is None and run_id and kind in (STARTING, STARTED, FAILED) and not refused:
+            run = by_id[run_id] = Run(at, at, restarting)
+            runs.append(run)
+            restarting = False
+        if run is None or run.outcome is not None:
+            if refused:  # the start limit refused the rerun, so the next start is not one
                 restarting = False
-            continue
-        if run.outcome is not None:
             continue
         run.end = at
         if kind == EXITED and entry.get("COMMAND") == "ExecStart":
