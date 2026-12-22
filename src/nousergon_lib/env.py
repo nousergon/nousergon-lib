@@ -131,7 +131,8 @@ _SsmPrefix = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]*/$")]
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    # YAML spells infinity `.inf`: as a spend cap it would be no cap, so no number may be infinite or NaN.
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
 
 
 class _Store(_Strict):

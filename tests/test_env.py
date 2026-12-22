@@ -180,6 +180,7 @@ def _mutated(mutate) -> dict:
         (lambda d: d["environments"]["prod"]["schedules_et"]["weekly"].update(time_et="7:00"), "time_et"),
         (lambda d: d["environments"]["prod"]["schedules_et"]["weekly"].update(days="SATURDAY"), "days"),
         (lambda d: d["environments"]["prod"].update(llm_cap_usd=-1), "llm_cap_usd"),
+        (lambda d: d["environments"]["prod"].update(llm_cap_usd=float("nan")), "llm_cap_usd: finite_number"),
         (lambda d: d["environments"]["prod"].pop("alert_routing"), "alert_routing"),
         (lambda d: d["environments"]["prod"].update(alert_routing="telegram"), "alert_routing"),
         (lambda d: d["environments"]["prod"].pop("trader"), "trader"),
@@ -406,6 +407,10 @@ def test_cli_check_exits_nonzero_when_isolation_is_lost(tmp_path):
     without_exception = _cli("check", "--registry", str(path), *flags[:-2])
     assert without_exception.returncode == 1 and "schedules_et.session" in without_exception.stderr
     assert _cli("check", "--registry", str(tmp_path / "missing.yaml")).returncode == 2
+    unlimited = _isolated()
+    unlimited["environments"]["prod"]["llm_cap_usd"] = float("inf")
+    refused = _cli("check", "--registry", str(_write(tmp_path, unlimited)), *flags)
+    assert refused.returncode == 2 and "llm_cap_usd: finite_number" in refused.stderr, "an infinite cap is no cap"
 
 
 def test_cli_check_and_show(tmp_path):
