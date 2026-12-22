@@ -204,6 +204,17 @@ def test_an_extra_asset_on_the_draft_or_release_is_refused(tmp_path: Path) -> No
     assert (result.returncode, result.stderr) == (2, "publish refused: release-assets\n")
 
 
+def test_a_draft_the_release_list_does_not_show_yet_is_still_published(tmp_path: Path) -> None:
+    """GitHub's release list lagged a just-created draft on the console's first publish (exit 2
+    not-a-draft): the draft is read by the id its POST returned, never looked up in the list again."""
+    directory = candidate(tmp_path / "candidate")
+    github = GitHub(tmp_path, list_lag=3)
+    result = github.publish(directory)
+    assert (result.returncode, result.stderr) == (0, "")
+    published_and_verified(github, directory)
+    assert len(github.releases()) == 1
+
+
 def test_a_stale_draft_left_for_another_sha_is_refused_before_any_asset_write(tmp_path: Path) -> None:
     directory = candidate(tmp_path / "candidate")
     stale = {"id": 1, "tag_name": TAG, "target_commitish": OLD, "draft": True, "immutable": False, "assets": []}
