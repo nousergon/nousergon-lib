@@ -386,9 +386,9 @@ _DEF = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+(\w+)")
 _LOOSEN = re.compile(
     rf"{_SKIPS_TEST.pattern}|--no-verify\b|--exit-zero\b"
     r"|continue-on-error\s*:\s*true|allow_failure|^\s*paths-ignore\s*:")
-#: `|| true` and `set +e` are ordinary best-effort shell; they loosen a check only on a check's line
+#: `|| true`, `set +e` and `set +o pipefail` are ordinary best-effort shell; they loosen a check only on a check's line
 #: or in a workflow.
-_SWALLOW = re.compile(r"\|\|\s*(?:true|:)\s*$|\|\|\s*true\b|^\s*set \+e\b")
+_SWALLOW = re.compile(r"\|\|\s*(?:true|:)\s*$|\|\|\s*true\b|\bset \+(?:[a-z]*e|o\s+(?:pipefail|errexit)\b)")
 _CHECK_CMD = re.compile(r"pytest|ruff|pyright|mypy|gitleaks|\bchecks?\b|\bcheck[-_]|lint|verify|\btest"
                         r"|audit|\btsc\b|vitest|jest|codeql|semgrep|stryker|scan")
 #: `actions/checkout` fetches the tree; it checks nothing, so a condition on it skips no guard.
@@ -418,12 +418,16 @@ _NO_SKIP_CONDITION = re.compile(r"^\s*(?:-\s*)?if\s*:\s*(?:\$\{\{\s*)?success\(\
 _IF = re.compile(r"^\s*(?:-\s*)?if\s*:")
 #: Steps that only prepare or report. Losing any other step is losing something that could fail the run.
 _PREPARES_ACTION = re.compile(r"actions/(?:checkout|cache|setup-[\w-]+|upload-artifact|download-artifact)$|[\w-]+/setup-[\w-]+$")
-#: A script line that prepares, reports or only shapes the script, with nothing chained behind it. Any other
-#: line that goes counts: what can fail a run has no fixed words (`exit "$missing"`, `fail=1`, `npx tsc`).
+#: A script line that installs, reports or only shapes the script, with nothing chained behind it. Any other
+#: line that goes counts: what can fail a run has no fixed words (`exit "$missing"`, `fail=1`, `npx tsc`), and
+#: a folder, an exported value, a list looped over or a step's output decides what a later check covers. An
+#: install held to a lock file or to hashes checks what it installs, so it counts too.
 _PREPARES = re.compile(
-    r"(?:sudo\s+)?(?:(?:python3?\s+-m\s+)?pip\s+install|uv\s+(?:sync|venv|pip\s+install)|npm\s+(?:ci|install)|corepack"
-    r"|apt-get|echo(?!.*::error)|printf|mkdir|cp|cd|sleep|export|git\s+(?:fetch|config|checkout))\b[^;&|]*"
-    r"|(?:for|while)\s[^;&|]*(?:;\s*do)?|do|done|then|else|fi|esac|\{|\}")
+    r"(?!npm\s+ci\b|.*\s--(?:frozen|locked|immutable|require-hashes|ignore-scripts))"
+    r"(?:sudo\s+)?(?:(?:python3?\s+-m\s+)?pip\s+install|uv\s+(?:sync|venv|pip\s+install)|npm\s+install|corepack"
+    r"|apt-get|echo(?!.*(?:::error|GITHUB_(?:OUTPUT|ENV|PATH)))|printf(?!.*GITHUB_(?:OUTPUT|ENV|PATH))|mkdir|sleep"
+    r"|git\s+(?:fetch|config))\b[^;&|]*"
+    r"|for\s+\w+\s+in\s+(?:\$\(seq\b[^()]*\)|[\d\s]+)\s*(?:;\s*do)?|do|done|then|fi|esac|\{|\}")
 #: A pinned commit or a dotted version. A bare number stays: `exit 0` is not `exit 1`.
 _PIN = re.compile(r"\b[0-9a-f]{7,40}\b|\b\d+(?:\.\d+)+")
 
@@ -516,6 +520,12 @@ def _action(node: _Node) -> str:
     return _text(node, "uses").partition("@")[0]
 
 
+def _called(node: _Node) -> str:
+    """The action or workflow a node calls, with its branch. A tag or a commit is a version, left out."""
+    name, _, ref = _text(node, "uses").partition("@")
+    return name if re.fullmatch(r"v?\d[\w.-]*|[0-9a-f]{40}", ref) or not ref else f"{name}@{ref}"
+
+
 def _label(step: _Node) -> str:
     return _text(step, "id") or _text(step, "name")
 
@@ -525,15 +535,60 @@ def _program(step: _Node) -> str:
     return " ".join(" ".join(_commands(step)[:1]).split()[:3])
 
 
-def _step_lost(old: _Node, new: _Node) -> str | None:
-    """What an edited step no longer does that could fail the run."""
-    if _action(old) and _action(old) != _action(new):
-        return _action(old)
-    held = _texts(_get(old, "if")) - _texts(_get(new, "if"))
-    if not _PREPARES_ACTION.fullmatch(_action(old)):
-        held += _texts(_get(old, "with")) - _texts(_get(new, "with"))
+def _prepares(step: _Node) -> bool:
+    """Whether a step only prepares or reports."""
+    if _action(step):
+        return _PREPARES_ACTION.fullmatch(_action(step)) is not None
+    return all(_PREPARES.fullmatch(command) for command in _commands(step))
+
+
+def _setting(levels: Iterable[_Node | None]) -> dict[str, str]:
+    """What a step runs under, from the workflow's keys over its job's to its own: the shell (which decides
+    whether a failure inside a pipe counts), the folder and the environment."""
+    out: dict[str, str] = {}
+    for level in levels:
+        for at in (_get(_get(level, "defaults"), "run"), level):
+            out |= {name: _text(at, name) for name in ("shell", "working-directory") if _text(at, name)}
+        out |= {f"env {name}": _norm(str(value.value)) for name, _, value in _entries(_get(level, "env"))}
+    return out
+
+
+def _setting_lost(old: dict[str, str], new: dict[str, str]) -> list[str]:
+    """What an edited step no longer runs under. `bash` by name stops on a failure inside a pipe, which the
+    unnamed default and `sh` do not, so naming it loses nothing."""
+    lost = [f"{name}: {value}" for name, value in old.items() if name != "shell" and new.get(name) != value]
+    was, now = old.get("shell", ""), new.get("shell", "")
+    if was != now and not (now == "bash" and was in ("", "sh")):
+        lost.append(f"shell: {was or 'default'}")
+    return lost
+
+
+def _keys_lost(old: _Node, new: _Node, graded_apart: frozenset[str]) -> list[str]:
+    """What a job or step says in any key and no longer does. Every key counts, a new GitHub one included,
+    but those that only label it and those graded apart."""
+    lost = [f"{name} {text}".strip() for name, _, was in _entries(old) if name not in graded_apart
+            for text in _texts(was) - _texts(_get(new, name))]
+    ignores = _text(new, "continue-on-error")
+    if ignores not in ("", "false", _text(old, "continue-on-error")):
+        lost.append("a failure that stops the run")
+    return lost
+
+
+#: `permissions` that go are a narrowing (new ones are red line 1); the settings are read by :func:`_setting`.
+_JOB_APART = frozenset({"name", "permissions", "concurrency", "steps", "uses", "env", "defaults", "continue-on-error"})
+_STEP_APART = frozenset({"name", "id", "run", "uses", "env", "shell", "working-directory", "continue-on-error"})
+
+
+def _step_lost(old: _Node, new: _Node, was: dict[str, str], now: dict[str, str]) -> str | None:
+    """What an edited step no longer does that could fail the run, under the settings of each side."""
+    if _called(old) != _called(new) and _called(new) != _action(old) and _action(old):
+        return _called(old)
+    # What an install or cache is given decides no check; what is checked out does.
+    given = _prepares(old) and _action(old) != "actions/checkout"
+    held = _keys_lost(old, new, _STEP_APART | {"with"} if given else _STEP_APART)
+    held += [] if _prepares(old) else _setting_lost(was, now)
     if held:
-        return next(iter(held))
+        return held[0]
     kept = Counter(map(_command, _commands(new)))
     gone = _not_readded(_commands(old), kept, _command, consume=True)
     return next((command for command in gone if not _PREPARES.fullmatch(command)), None)
@@ -549,27 +604,24 @@ def _workflow_lost(old_text: str, new_text: str) -> list[str] | None:
     lost += [f"trigger {t}" for t in _texts(_get(old_root, "on")) - _texts(_get(new_root, "on"))]
     both = [(job, new_jobs[name]) for name, job in old_jobs.items() if name in new_jobs]
     for old, new in both:
-        for name in ("if", "needs", "strategy", "environment", "uses", "with"):
-            was, now = _texts(_get(old, name)), _texts(_get(new, name))
-            lost += [f"{name} {t}" for t in (Counter({_action(old): 1}) - Counter({_action(new): 1})
-                                             if name == "uses" else was - now) if t]
+        lost += _keys_lost(old, new, _JOB_APART)
+        if _called(old) != _called(new) and _called(new) != _action(old) and _action(old):
+            lost.append(f"uses {_called(old)}")
     # A step keeps its identity by its id or name, else by its action or script, wherever it moved to.
-    left = [step for job in new_jobs.values() for step in _steps(job)]
-    old_steps = [step for old, _ in both for step in _steps(old)]
+    left = [(step, _setting((new_root, job, step))) for job in new_jobs.values() for step in _steps(job)]
+    old_steps = [(step, _setting((old_root, job, step))) for job, _ in both for step in _steps(job)]
     alike: tuple[Callable[[_Node], object], ...] = (_texts, _label, _action, _program)
     for same in alike:
-        for step in list(old_steps):
-            twin = next((s for s in left if same(step) and same(s) == same(step)), None)
+        for item in list(old_steps):
+            step, was = item
+            twin = next((s for s in left if same(step) and same(s[0]) == same(step)), None)
             if twin is not None:
-                old_steps.remove(step)
+                old_steps.remove(item)
                 left.remove(twin)
-                gone = _step_lost(step, twin)
+                gone = _step_lost(step, twin[0], was, twin[1])
                 lost += [gone] if gone else []
-    for step in old_steps:
-        prepares = _PREPARES_ACTION.fullmatch(_action(step)) if _action(step) else \
-            all(_PREPARES.fullmatch(command) for command in _commands(step))
-        if not prepares:
-            lost.append(f"step {_text(step, 'name') or _action(step) or _commands(step)[0]}")
+    lost += [f"step {_text(step, 'name') or _action(step) or _commands(step)[0]}" for step, _ in old_steps
+             if not _prepares(step)]
     return lost
 
 

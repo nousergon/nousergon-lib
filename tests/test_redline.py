@@ -239,23 +239,36 @@ jobs:
       matrix:
         python: ["3.10", "3.13"]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGETS: "all"
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           cache: pip
       - run: npm ci
+      - run: pip install build
       - name: Dependencies
         run: |
           pip-audit --strict
           for i in $(seq 40); do
             sleep 1
           done
-          echo "url=$review" >> "$GITHUB_OUTPUT"
+          echo "url=$review" >> "$GITHUB_STEP_SUMMARY"
           test -s out || exit 1
           test -s log || exit 1
           test -s two || missing=1
           review=$(python -m release verify)
+          cd web && export LEVEL=high
+          for name in core web; do
+            echo "ran=$name" >> "$GITHUB_OUTPUT"
+          done
           python -c 'import sys; sys.exit(1 if grown else 0)'
           exit "$missing"
       - run: cd web && npm run build
@@ -273,15 +286,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: ./deploy.sh
+      - run: ./smoke.sh
+        continue-on-error: true
 """
+
+
+def _workflow_rules(new: str) -> list[str]:
+    texts = {"old": _WORKFLOW, "new": new}
+    patch = "".join(list(unified_diff(texts["old"].splitlines(True), texts["new"].splitlines(True)))[2:])
+    c = rl.Change(".github/workflows/x.yml", "modified", patch, read=lambda side: texts[side])
+    return [f.rule for f in rl.classify(REPO, [c], POLICY)]
 
 
 def _workflow_edit(old: str, new: str) -> list[str]:
     assert _WORKFLOW.count(old) == 1
-    texts = {"old": _WORKFLOW, "new": _WORKFLOW.replace(old, new)}
-    patch = "".join(list(unified_diff(texts["old"].splitlines(True), texts["new"].splitlines(True)))[2:])
-    c = rl.Change(".github/workflows/x.yml", "modified", patch, read=lambda side: texts[side])
-    return [f.rule for f in rl.classify(REPO, [c], POLICY)]
+    return _workflow_rules(_WORKFLOW.replace(old, new))
 
 
 @pytest.mark.parametrize(("old", "new"), [
@@ -306,34 +325,61 @@ def _workflow_edit(old: str, new: str) -> list[str]:
     ("          category: python", "          category: other"),
     ("  rubric:\n    uses: org/repo/.github/workflows/rubric.yml@main\n", ""),
     ("workflows/rubric.yml", "workflows/none.yml"),
+    ("rubric.yml@main", "rubric.yml@topic"),
+    ("        with:\n          fetch-depth: 0\n", ""),
+    ("cd web && export", "export"),
+    ("in core web;", "in web;"),
+    ("ran=$name", "ran="),
+    ("npm ci\n", "npm install\n"),
+    ("      - run: npm ci\n", "      - run: |\n          corepack enable\n          yarn install\n"),
     ("[test, rubric]", "[test]"),
     (" &&\n      github.event_name == 'push'", ""),
+    ("    defaults:\n      run:\n        shell: bash\n", ""),
+    ("        shell: bash\n", "        shell: sh\n"),
+    ("      - run: npx stryker run --mutate src\n", "      - run: npx stryker run --mutate src\n        shell: bash {0}\n"),
+    ("      - run: npx stryker run --mutate src\n",
+     "      - run: npx stryker run --mutate src\n        working-directory: empty\n        env:\n          TARGETS: 'one'\n"),
+    ("      - run: ./deploy.sh\n", "      - run: ./deploy.sh\n        shell: sh {0}\n"),
+    ("      - run: ./deploy.sh\n", "      - run: ./deploy.sh\n        continue-on-error: ${{ github.actor != 'x' }}\n"),
+    ("    env:\n      TARGETS: \"all\"\n", ""),
+    ("    timeout-minutes: 20\n", ""),
 ])
 def test_a_workflow_that_starts_waits_or_checks_less_is_red_line_3(old: str, new: str) -> None:
     assert _workflow_edit(old, new) == ["workflow-check-removed"]
 
 
 @pytest.mark.parametrize(("old", "new"), [
-    ("      - run: npm ci\n", ""),
+    ("      - run: pip install build\n", ""),
     ("          cache: pip", "          cache: uv"),
     ("$review", "$page"),
     ("          for i in $(seq 40); do\n", "          for i in $(seq 90); do\n"),
     ("pip-audit --strict", "pip-audit   --strict  # all extras"),
     ("codeql-action/analyze@v3", "codeql-action/analyze@v4"),
+    ("rubric.yml@main", "rubric.yml@" + "a" * 40),
+    ("pip install build", "uv pip install build twine"),
     ("      - name: Dependencies\n", "      - name: Audit\n"),
     ("  rubric:\n    uses", "  extra:\n    runs-on: x\n    steps:\n      - run: make\n  rubric:\n    uses"),
+    ("      - run: ./deploy.sh\n", "      - run: ./deploy.sh\n        shell: bash\n"),
+    ("        continue-on-error: true\n", ""),
+    ("    timeout-minutes: 20\n", "    timeout-minutes: 30\n"),
+    ("      - run: pip install build\n", "      - run: pip install build\n        shell: sh\n"),
     ("      - run: npm ci\n", "      - run: npm ci\n      - run: pytest\n        if: matrix.python == '3.13'\n"),
 ])
 def test_a_workflow_edit_that_loses_no_check_is_ordinary(old: str, new: str) -> None:
     assert _workflow_edit(old, new) == []
 
 
-def test_a_step_that_moves_to_another_job_is_not_lost() -> None:
+def test_settings_that_move_to_the_whole_workflow_are_not_lost() -> None:
+    settings = '    defaults:\n      run:\n        shell: bash\n    env:\n      TARGETS: "all"\n'
+    top = 'defaults:\n  run:\n    shell: bash\nenv:\n  TARGETS: "all"\njobs:\n'
+    assert _workflow_rules(_WORKFLOW.replace(settings, "").replace("jobs:\n", top)) == []
+
+
+def test_a_step_that_moves_to_another_job_is_not_lost_unless_its_settings_stay_behind() -> None:
     step = "      - run: npx stryker run --mutate src\n"
-    texts = {"old": _WORKFLOW, "new": _WORKFLOW.replace(step, "") + step}
-    patch = "".join(list(unified_diff(texts["old"].splitlines(True), texts["new"].splitlines(True)))[2:])
-    c = rl.Change(".github/workflows/x.yml", "modified", patch, read=lambda side: texts[side])
-    assert rl.classify(REPO, [c], POLICY) == []
+    moved = _WORKFLOW.replace(step, "") + step
+    assert _workflow_rules(moved) == ["workflow-check-removed"]
+    assert _workflow_rules(moved + '        shell: bash\n        env:\n          TARGETS: "all"\n') == []
 
 
 def test_a_guard_renamed_out_of_its_folder_is_gone() -> None:
