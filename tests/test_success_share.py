@@ -75,6 +75,20 @@ def test_a_skipped_run_was_not_due():
     assert goods(success_share.calendar_occasions([T0, T0 + HOUR], runs)) == [(True, False)]
 
 
+@pytest.mark.parametrize("word, last, complete", [("Iter.", 4, True), ("Iteration", 4, True), ("Iteration", 2, False), ("Lap", 4, False)])
+def test_a_calendar_read_only_in_part_is_an_error_and_not_one_long_occasion(monkeypatch, word, last, complete):
+    """In another time zone than UTC, systemd-analyze gives each time twice."""
+    lines = ["Normalized form: *-*-* 06:00:00", "    Next elapse: Fri 2030-03-01 06:00:00 PST", "       (in UTC): Fri 2030-03-01 14:00:00 UTC"]
+    for day in range(2, last + 1):
+        lines += [f"{word} #{day}: Sat 2030-03-0{day} 14:00:00 UTC"]
+    monkeypatch.setattr(success_share, "_command", lambda *_: "\n".join(lines) + "\n")
+    if not complete:
+        with pytest.raises(ValueError, match="can't be read"):
+            success_share._due_times("06:00", T0, T0 + 3 * DAY)
+        return
+    assert success_share._due_times("06:00", T0, T0 + 3 * DAY) == [T0 + 14 * HOUR + step * DAY for step in range(3)]
+
+
 def test_an_interval_timer_that_drifts_misses_nothing_and_one_that_stops_does():
     runs = [run(step * 1.09 * MINUTE, "good") for step in range(10)]
     now = runs[-1].end + 1.5 * MINUTE

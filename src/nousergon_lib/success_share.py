@@ -314,12 +314,12 @@ def _due_times(expression: str, start: datetime, end: datetime) -> list[datetime
     text = _command("systemd-analyze", "calendar", f"--iterations={asked}",
                     f"--base-time={start - timedelta(seconds=1):%Y-%m-%d %H:%M:%S} UTC", expression)
     # A host in another time zone also prints each local time, on a line that does not end in UTC.
-    times = re.findall(r"^ *(?:Next elapse|Iteration #\d+|\(in UTC\)): \w{3} ([\d-]{10} [\d:]{8}) UTC$", text, re.M)
+    # systemd 252 writes "Iter. #2" where 255 writes "Iteration #2".
+    times = re.findall(r"^ *(?:Next elapse|Iter\S* #\d+|\(in UTC\)): \w{3} ([\d-]{10} [\d:]{8}) UTC$", text, re.M)
     due = [datetime.fromisoformat(f"{found}+00:00") for found in times]
-    if len(due) == asked and due[-1] < end:
-        raise ValueError("a calendar timer elapses more than once a minute")
-    if not due and "Next elapse: never" not in re.sub(r" +", " ", text):
-        raise ValueError("systemd-analyze gave no time that can be read")
+    # Too few would read as one long occasion, and so as healthy.
+    if not due or due[-1] < end:
+        raise ValueError("the calendar ends, elapses more than once a minute, or can't be read")
     return [moment for moment in due if start <= moment < end]
 
 
