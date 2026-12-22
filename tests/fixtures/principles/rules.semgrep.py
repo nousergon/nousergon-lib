@@ -111,6 +111,25 @@ def log_failure(measure):
         emit_result(summary=traceback.format_exc())
 
 
+def every_form_of_f_string(measure):
+    try:
+        measure()
+    except Exception as exc:
+        # ruleid: library-error-text-in-published-check
+        emit_result(summary=f"not measured: {exc!r}")
+        # ruleid: library-error-text-in-published-check
+        emit_result(summary=f"{exc!s:>40}")
+        # ruleid: library-error-text-in-published-check
+        emit_result(summary="not measured: " f"{exc}")
+        # ruleid: library-error-text-in-published-check
+        emit_result(summary=f"{exc or 'no text'}")
+        # ok: library-error-text-in-published-check
+        emit_result(summary="failed " f"with code {exc.code} at {failure_location(exc)}")
+        # ok: library-error-text-in-published-check
+        failures = [{exc}, {exc: 1}, {"error": exc}]
+        return failures
+
+
 def safe_report(measure):
     try:
         summary = measure()
@@ -162,6 +181,34 @@ def main(argv=None):
     except (OSError, ValueError, yaml.YAMLError) as exc:
         logger.error("config refused: %s", type(exc).__name__)
         return 2
+    try:
+        # ok: rejected-config-value-in-traceback
+        config = Config.model_validate(yaml.safe_load(args.config.read_text()))
+    except ValueError:
+        return 2
+    else:
+        logger.info("config read")
+    try:
+        # ok: rejected-config-value-in-traceback
+        config = Config.model_validate(yaml.safe_load(args.config.read_text()))
+    except ValueError:
+        return 2
+    finally:
+        logger.info("config read")
+    try:
+        # ok: rejected-config-value-in-traceback
+        config = Config.model_validate(yaml.safe_load(args.config.read_text()))
+    except ValueError:
+        return 2
+    else:
+        logger.info("config accepted")
+    finally:
+        logger.info("config read")
+    try:
+        # ruleid: rejected-config-value-in-traceback
+        config = Config.model_validate(yaml.safe_load(args.config.read_text()))
+    finally:
+        logger.info("config read")
     # ok: rejected-config-value-in-traceback
     print(json.dumps(Config.model_validate(config).model_dump()))
     return 0

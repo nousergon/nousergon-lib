@@ -34,8 +34,8 @@ rules:
             - pattern-regex: >-
                 (?smx)\A
                 (?=.*(?:
-                    ^\s*from\s+nousergon_lib\s+import\s+(?:\([^)]*|[^\n]*)\b(?:fleet_check_result|run_check)\b
-                  | ^\s*(?:from|import)\s+nousergon_lib\.(?:fleet_check_result|run_check)\b
+                    ^[\s\x{FEFF}]*from\s+nousergon_lib\s+import\s+(?:\([^)]*|[^\n]*)\b(?:fleet_check_result|run_check)\b
+                  | ^[\s\x{FEFF}]*(?:from|import)\s+nousergon_lib\.(?:fleet_check_result|run_check)\b
                   | import_module\(\s*["']nousergon_lib\.(?:fleet_check_result|run_check)["']
                   | \.publish_check\(
                 ))
@@ -110,7 +110,20 @@ rules:
                       - pattern-not-inside: str($E) if isinstance($E, ...) else $OTHER
                       - pattern-not-inside: $TEXT in str($E)
                   - pattern: f"...{$E}..."
-                  - pattern: f"...{$E!r}..."
+                  # A file with newer syntax, such as match, goes to Semgrep's second Python parser. The form
+                  # above finds nothing there, and strings written side by side do not count as an f-string.
+                  - patterns:
+                      - pattern: $E
+                      - pattern-not-inside: f"...{$E}..."
+                      - pattern-either:
+                          - pattern-inside: f"..."
+                          - pattern-inside:
+                              patterns:
+                                - pattern-regex: \{\s*\(*\s*[^\W\d]\w*\s*\)*\s*(?:[!:}]|=(?!=))
+                      - pattern-not-inside: $E.$ATTRIBUTE
+                      - pattern-not-inside: $CALL(..., $E, ...)
+                      - pattern-not-inside: '{..., $E, ...}'
+                      - pattern-not-inside: '{..., $E: $ANY, ...}'
                   - pattern: print(..., $E, ...)
                   - patterns:
                       - pattern: $LOGGER.$LEVEL(..., $E, ...)
@@ -140,4 +153,27 @@ rules:
           try:
               ...
           except ...:
+              ...
+      - pattern-not-inside: |
+          try:
+              ...
+          except ...:
+              ...
+          else:
+              ...
+      - pattern-not-inside: |
+          try:
+              ...
+          except ...:
+              ...
+          finally:
+              ...
+      - pattern-not-inside: |
+          try:
+              ...
+          except ...:
+              ...
+          else:
+              ...
+          finally:
               ...

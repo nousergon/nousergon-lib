@@ -290,7 +290,7 @@ def test_a_file_jscpd_would_skip_is_an_error_not_a_clean_scan(package_scan, data
         package_scan(CONSUMER, {**CONSUMER, "copy.py": data})
 
 
-BROKEN = {"broken.py": "secret = (\n", "latin.py": b"# caf\xe9\n", "pyproject.toml": "[project\n", "text.sh": "%PDF-1.4\n", "half.py": "half = $\n"}
+BROKEN = {"broken.py": "secret = (\n", "latin.py": b"# caf\xe9\n", "pyproject.toml": "[project\n", "text.sh": "%PDF-1.4\n"}
 
 
 @pytest.fixture
@@ -303,8 +303,7 @@ def broken_scan(package_scan, monkeypatch):
             payload = json.loads(semgrep(cwd).stdout)
             read = [name for name in payload["paths"]["scanned"] if not (cwd / name).read_bytes().startswith(b"%PDF")]
             payload["paths"]["scanned"] = read
-            payload["errors"] = [{"path": name} for name in read if b"half = $" in (cwd / name).read_bytes()]
-            return done(json.dumps(payload), 3 if payload["errors"] else 0)
+            return done(json.dumps(payload))
         broken = [path for path in argv if path.endswith("broken.py") and "secret" in Path(path).read_text("utf-8")]
         if argv[0] == "vulture" and broken:
             return done("", 1, f"{broken[0]}:1: '(' was never closed at \"secret = (\"\n")
@@ -332,7 +331,6 @@ def test_old_unreadable_file_does_not_block_other_changes_or_its_own_repair(brok
         ("broken.py", "vulture could not read broken.py: syntax error on line 1"),
         ("latin.py", "latin.py is not UTF-8; save it as UTF-8"),
         ("pyproject.toml", "pyproject.toml is not valid TOML"),
-        ("half.py", "Semgrep could not parse half.py"),
         ("text.sh", "Semgrep did not read text.sh: it takes this text file for a binary one"),
     ],
 )

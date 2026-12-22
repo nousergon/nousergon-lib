@@ -77,14 +77,9 @@ def _semgrep(tree: Path, rules: Path, scratch: Path, required: set[str]) -> Iter
         "--json --strict --metrics=off --disable-version-check --no-git-ignore --max-target-bytes 0 "
         "--x-ignore-semgrepignore-files --disable-nosem --no-rewrite-rule-ids"
     )
-    # Exit 3: it could not parse a file, or a part of one.
-    result = _run(["semgrep", "scan", *options.split(), "--config", str(config), "."], tree, (0, 3))
-    payload = json.loads(result.stdout)
-    unread = {error.get("path") for error in payload["errors"]}
-    if None in unread or (result.returncode and not unread):
-        raise RuntimeError("Semgrep failed for a reason that names no file")
-    if unread & required:
-        raise RuntimeError(f"Semgrep could not parse {', '.join(sorted(unread & required))}")
+    payload = json.loads(_run(["semgrep", "scan", *options.split(), "--config", str(config), "."], tree).stdout)
+    if payload["errors"]:
+        raise RuntimeError(f"Semgrep reported {len(payload['errors'])} scan errors")
     covered = {pattern for rule in own for pattern in rule.get("paths", {}).get("include", ["*"])}
     for name in sorted(required.intersection(_files(tree)) - set(payload["paths"]["scanned"])):
         if not any(PurePosixPath(name).match(pattern) for pattern in covered):
