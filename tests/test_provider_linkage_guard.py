@@ -22,13 +22,13 @@ not see, each of which shipped to production undetected:
 
 from __future__ import annotations
 
-import dataclasses
 import datetime as _dt
 import importlib.util
+import json
 import shutil
 import subprocess
 import sys
-import tempfile
+import types
 from pathlib import Path
 
 import pytest
@@ -186,22 +186,33 @@ def test_every_vendor_in_the_table_is_detected(tmp_path, rel, content, expected)
     assert expected in _classes(_scan(repo))
 
 
-#: (file, content, finding): at least one case per name a declarative row lists.
-_IMPORT_CASES = [
-    ("a.py", "import voyageai as v\n", "voyage:sdk_client"),
-    ("a.py", "from langchain_voyageai import (\n    VoyageAIEmbeddings,\n)\n", "voyage:sdk_client"),
-    ("a.ts", 'import {\n  VoyageAIClient,\n} from "voyageai";\n', "voyage:sdk_client"),
-    ("a.py", "import os, cohere.client\n", "cohere:sdk_client"),
-    ("a.py", "def f():\n    from langchain_cohere import ChatCohere\n", "cohere:sdk_client"),
-    ("a.js", "const c = require('cohere-ai/client')\n", "cohere:sdk_client"),
-    ("a.mjs", 'export * from "@langchain/cohere"\n', "cohere:sdk_client"),
-    ("a.py", 'm = importlib.import_module("zai")\n', "zai:sdk_client"),
-    ("a.mjs", 'await import(/* lazy */\n  "@cursor/sdk")\n', "cursor:sdk_client"),
-    ("a.py", "import xai_sdk\n", "xai:sdk_client"),
-    ("a.py", "from groq import Groq\n", "groq:sdk_client"),
-    ("a.py", "import mistralai\n", "mistral:sdk_client"),
-    ("a.py", "import zhipuai\n", "zhipu:sdk_client"),
-]
+# -- what each row declares, pinned name by name ------------------------------
+
+#: provider -> (Python modules, npm packages). A name dropped from a row fails
+#: `test_every_declared_sdk_is_found`; a name added without a line here fails
+#: `test_every_declared_name_is_pinned`.
+_SDKS = {
+    "anthropic": ("anthropic langchain_anthropic", "@anthropic-ai/sdk @anthropic-ai/bedrock-sdk "
+                  "@anthropic-ai/vertex-sdk @langchain/anthropic"),
+    "openai": ("openai langchain_openai", "openai @langchain/openai"),
+    "openrouter": ("openrouter langchain_openrouter",
+                   "@openrouter/sdk @openrouter/ai-sdk-provider @langchain/openrouter"),
+    "deepseek": ("langchain_deepseek", "@langchain/deepseek"),
+    "xai": ("xai_sdk langchain_xai", "@xai-official/sdk @langchain/xai"),
+    "google": ("google.generativeai google.genai langchain_google_genai",
+               "@google/generative-ai @google/genai @langchain/google-genai"),
+    "groq": ("groq langchain_groq", "groq-sdk @langchain/groq"),
+    "mistral": ("mistralai langchain_mistralai", "@mistralai/mistralai @langchain/mistralai"),
+    "zhipu": ("zhipuai", "zhipuai-sdk-nodejs-v4"),
+    "deepinfra": ("deepinfra", "deepinfra"),
+    "voyage": ("voyageai langchain_voyageai", "voyageai"),
+    "cohere": ("cohere langchain_cohere", "cohere-ai @langchain/cohere"),
+    "moonshot": ("moonshotai", ""),
+    "zai": ("zai", "z-ai-web-dev-sdk"),
+    "cursor": ("cursor_sdk", "@cursor/sdk"),
+    "bedrock": ("langchain_aws", "@aws-sdk/client-bedrock-runtime @langchain/aws"),
+    "vercel_ai_sdk": ("", "@ai-sdk"),
+}
 _LINE_CASES = [
     ("a.py", "VOYAGE_API_KEY", "voyage:env_key"),
     ("a.py", "api.voyageai.com", "voyage:base_url"),
@@ -217,105 +228,155 @@ _LINE_CASES = [
     ("a.py", "CURSOR_API_KEY", "cursor:env_key"),
     ("a.py", "api.cursor.com", "cursor:base_url"),
     ("a.py", "api2.cursor.sh", "cursor:base_url"),
-    ("requirements.txt", "voyageai==1.0", "voyage:dist"),
-    ("requirements.txt", "langchain-voyageai", "voyage:dist"),
-    ("requirements.txt", "cohere", "cohere:dist"),
-    ("requirements.txt", "langchain_cohere", "cohere:dist"),
     ("requirements.txt", "zai-sdk", "zai:dist"),
-]
-_DETECTED = _IMPORT_CASES + [
-    (rel, f"K = '{line}'\n" if rel.endswith(".py") else f"{line}\n", klass)
-    for rel, line, klass in _LINE_CASES
+    *(("requirements.txt", module, f"{name}:dist") for name, (py, _) in _SDKS.items() for module in py.split()),
 ]
 
 
-def _found(tmp_path: Path, rel: str, content: str) -> set[str]:
-    repo = _git_repo(Path(tempfile.mkdtemp(dir=tmp_path)))
-    _add(repo, rel, content)
-    return _classes(plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, plg.compile_patterns(plg.ALL_PROVIDER_NAMES),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
+def _imports(repo: Path, files: dict[str, str]) -> dict[str, set[str]]:
+    for rel, content in files.items():
+        _add(repo, rel, content)
+    found = plg.sdk_imports(repo, plg.DEFAULT_EXTENSIONS, plg.ALL_PROVIDER_NAMES, manifests=True)
+    return {rel: {klass for _, klass in found.get(rel, ())} for rel in files}
+
+
+def test_every_declared_name_is_pinned():
+    assert {p.name: (" ".join(p.py_modules), " ".join(p.npm_packages)) for p in plg.PROVIDERS} == _SDKS
+    lines = {line for _, line, _ in _LINE_CASES}
+    for row in plg.PROVIDERS:
+        assert {*row.env_names, *row.hosts, *row.extra_dists} <= lines, row.name
+
+
+def test_every_declared_sdk_is_found(tmp_path):
+    files, expected = {}, {}
+    for name, (modules, packages) in _SDKS.items():
+        for i, module in enumerate(modules.split()):
+            files[f"{name}{i}.py"] = f"import {module}.x as y\n"
+            expected[f"{name}{i}.py"] = {f"{name}:sdk_client"}
+        for i, package in enumerate(packages.split()):
+            files[f"{name}{i}.ts"] = f'import x from "{package}/y"\n'
+            expected[f"{name}{i}.ts"] = {f"{name}:sdk_client"}
+            files[f"{name}{i}/package.json"] = json.dumps({"dependencies": {package: "1"}})
+            expected[f"{name}{i}/package.json"] = {f"{name}:dist"}
+    assert _imports(_git_repo(tmp_path), files) == expected
+
+
+@pytest.mark.parametrize(("rel", "line", "expected"), _LINE_CASES)
+def test_every_declared_line_name_is_found(tmp_path, rel, line, expected):
+    repo = _git_repo(tmp_path)
+    _add(repo, rel, f"K = '{line}'\n" if rel.endswith(".py") else f"{line}\n")
+    assert expected in _classes(plg.scan(
+        repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS, extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
     ))
 
 
-@pytest.mark.parametrize(("rel", "content", "expected"), _DETECTED)
-def test_declared_names_are_detected(tmp_path, rel, content, expected):
-    assert expected in _found(tmp_path, rel, content)
+def test_a_near_miss_of_a_name_or_host_is_not_linkage(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "a.py", 'K = ["PRECURSOR_API_KEY", "DISCO_API_KEY", "BANZAI_API_KEY", "VOYAGE_API_KEY_AGE"]\n'
+                       'H = ["api.voyageai.community", "api.cohere.com.example.test", "api.z.air.test"]\n')
+    assert _scan(repo) == []
 
 
-def _declared_names():
-    for row in plg.PROVIDERS:
-        for field in ("py_modules", "npm_packages", "env_names", "hosts", "pypi_dists"):
-            for name in getattr(row, field):
-                yield pytest.param(row, field, name, id=f"{row.name}-{field}-{name}")
-
-
-@pytest.mark.parametrize(("row", "field", "name"), list(_declared_names()))
-def test_every_declared_name_is_pinned_by_a_case(tmp_path, monkeypatch, row, field, name):
-    """Drop one name and some case must stop being detected, so a name nobody
-    tests cannot be added and a tested one cannot be lost."""
-    rest = tuple(n for n in getattr(row, field) if n != name)
-    signal = {"py_modules": "sdk_client", "npm_packages": "sdk_client",
-              "env_names": "env_key", "hosts": "base_url"}.get(field)
-    others = {**row.absent}
-    if signal and not rest and not (signal == "sdk_client" and (row.py_modules and row.npm_packages)):
-        others[signal] = "dropped by this test"
-    monkeypatch.setitem(
-        plg.PROVIDERS_BY_NAME, row.name, dataclasses.replace(row, **{field: rest, "absent": others}),
-    )
-    cases = [c for c in _DETECTED if c[2].startswith(f"{row.name}:")]
-    assert any(klass not in _found(tmp_path, rel, content) for rel, content, klass in cases)
-
-
-@pytest.mark.parametrize(("rel", "content"), [
-    ("a.py", "from .cohere import x\nfrom voyageai_fixtures import y\nimport app.cohere\n"),
-    ("a.py", 'HELP = "run: import cohere"\nQ = """\nselect a\nfrom cohere\n"""\n# import cohere\n'),
-    ("a.py", 'K = ["PRECURSOR_API_KEY", "DISCO_API_KEY", "BANZAI_API_KEY", "VOYAGE_API_KEY_AGE"]\n'),
-    ("a.py", 'H = ["api.voyageai.community", "api.cohere.com.example.test", "api.z.air.test"]\n'),
-    ("a.ts", "import cohere from './cohere-ai';\nimport v from '../voyageai';\n"),
-    ("a.ts", "const h = \"add: import x from 'cohere-ai'\";\n// import 'cohere-ai'\n"),
-    ("a.ts", "const q = `\n  select * from 'cohere-ai'\n`;\nconst s = 'cohere-ai';\n"),
-    ("package.json", '{"name": "cohere-ai", "scripts": {"voyageai": "node x.js"}}\n'),
-])
-def test_near_misses_are_not_linkage(tmp_path, rel, content):
-    assert _found(tmp_path, rel, content) == set()
+def test_every_import_form_is_found_and_no_look_alike_is(tmp_path):
+    python = [
+        "import cohere as c", "import os, cohere.client", "from cohere import (\n    A,\n    B as C,\n)",
+        "from cohere.x import *", "def f():\n    import cohere", '__import__("cohere")',
+        'import importlib as il\nil.import_module("cohere.x")', "x = (\ufeff)\nimport cohere",
+        'from importlib import import_module as im\nim(name="cohere")', "\ufeffimport cohere",
+    ]
+    script = [
+        'import a from "cohere-ai"', 'import {\n  b,\n} from "cohere-ai"', 'import {b as c} from "cohere-ai/x"',
+        "import * as d from 'cohere-ai'", 'import "cohere-ai"', 'await import(/* lazy */\n "cohere-ai")',
+        'import type {T} from "cohere-ai"', 'import e = require("cohere-ai")', 'require.resolve("cohere-ai")',
+        'export * from "cohere-ai"', 'export {f} from "cohere-ai"', 'const g = `${require("cohere-ai")}`',
+        'const r = /`/;\nimport "cohere-ai"', 'const r = /[/*]/;\nimport "cohere-ai"; /* */',
+        """const r = /'/; require("cohere-ai")""",
+    ]
+    clean = {
+        "clean0.py": "from .cohere import x\nfrom cohere_x import y\nimport app.cohere\nfrom app import cohere\n",
+        "clean1.py": 'H = "run: import cohere"\nQ = """\nselect a\nfrom cohere\n"""\n# import cohere\n',
+        "clean0.ts": "import cohere from './cohere-ai';\nimport v from '../voyageai';\n",
+        "clean1.ts": "const h = \"add: import x from 'cohere-ai'\";\n// import 'cohere-ai'\n",
+        "clean2.ts": "const q = `\n  select * from 'cohere-ai'\n`;\nconst s = 'cohere-ai';\n",
+        "package.json": '{"name": "cohere-ai", "scripts": {"voyageai": "node x.js"}}\n',
+    }
+    linked = {f"p{i}.py": code + "\n" for i, code in enumerate(python)}
+    linked |= {f"s{i}.ts": code + "\n" for i, code in enumerate(script)}
+    linked |= {f"suffix.{x}": 'import "cohere-ai"\n' for x in ("ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs")}
+    linked["view.jsx"] = 'const v = <p>` http://x</p>;\nrequire("cohere-ai")\n'
+    found = _imports(_git_repo(tmp_path), linked | clean)
+    assert found == {rel: {"cohere:sdk_client"} for rel in linked} | {rel: set() for rel in clean}
 
 
 @pytest.mark.parametrize(("rel", "content"), [
-    ("web/package.json", '{"devDependencies": {"@cursor/sdk": "1.3.1"}}\n'),
     ("web/package.json", '{"dependencies": {"c": "npm:@cursor/sdk@1.3.1"}}\n'),
     ("package-lock.json", '{"packages": {"": {}, "node_modules/a/node_modules/@cursor/sdk": {}}}\n'),
     ("package-lock.json", '{"dependencies": {"a": {"dependencies": {"@cursor/sdk": {}}}}}\n'),
 ])
 def test_an_npm_dependency_is_a_dist_finding_only_with_include_dist(tmp_path, capsys, rel, content):
-    assert _found(tmp_path, rel, content) == {"cursor:dist"}
     repo = _git_repo(tmp_path)
-    _add(repo, rel, content)
+    assert _imports(repo, {rel: content}) == {rel: {"cursor:dist"}}
     assert plg.main(["--repo", str(repo)]) == 0
     assert "cursor" not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(("rel", "content", "expected"), [
-    ("a.py", "import os, \\\n  cohere\ndef broken(:\n", "cohere:sdk_client"),
-    ("package.json", '{"dependencies": {"cohere-ai": "1",}}\n', "cohere:dist"),
-    ("package.json", '["cohere-ai"]\n', "cohere:dist"),
-])
-def test_an_unparseable_file_is_flagged_and_named_not_passed(tmp_path, capsys, rel, content, expected):
-    assert expected in _found(tmp_path, rel, content)
-    assert f"{rel}::could not parse this file" in capsys.readouterr().out
+def test_an_unparseable_file_is_flagged_and_named_not_passed(tmp_path, capsys):
+    files = {
+        "a.py": "from cohere import (a\n",
+        "a.ts": 'const x = "cohere-ai"; import {{ from ;\n',
+        "package.json": '{"dependencies": {"cohere-ai": "1",}}\n',
+        "b/package.json": '["cohere-ai"]\n',
+    }
+    found = _imports(_git_repo(tmp_path), files)
+    out = capsys.readouterr().out
+    for rel in files:
+        assert found[rel] == {"cohere:dist" if rel.endswith(".json") else "cohere:sdk_client"}, rel
+        assert f"file={rel}::could not be parsed" in out
 
 
-def test_a_byte_order_mark_does_not_make_a_file_unparseable(tmp_path, capsys):
-    assert _found(tmp_path, "a.py", "\ufeffX = 'cohere'\n") == set()
-    assert capsys.readouterr().out == ""
+@pytest.mark.parametrize("script", [
+    "exit 2", "echo not json", """echo '{"results": [], "errors": [], "paths": {"scanned": []}}'""",
+    """echo '{"results": [], "errors": [{"type": "x"}], "paths": {"scanned": ["0.py"]}}'""",
+], ids=["failed", "garbled", "file-skipped", "error-without-a-file"])
+def test_a_semgrep_run_that_did_not_read_a_file_never_passes_it(tmp_path, monkeypatch, script):
+    home = tmp_path / "bin"
+    home.mkdir()
+    (home / "semgrep").write_text(f"#!/bin/sh\n{script}\n")
+    (home / "semgrep").chmod(0o755)
+    monkeypatch.setattr(plg, "_semgrep", lambda: types.SimpleNamespace(name=str(tmp_path)))
+    assert _imports(_git_repo(tmp_path), {"a.py": "import cohere\n"}) == {"a.py": {"cohere:sdk_client"}}
 
 
-def test_a_row_must_declare_each_call_signal_or_say_why_not():
-    with pytest.raises(ValueError, match="base_url"):
-        plg.Provider(name="x", py_modules=("x",), env_names=("X_API_KEY",))
-    with pytest.raises(ValueError, match="sdk_client"):
-        plg.Provider(name="x", env_names=("X_API_KEY",), hosts=("api.x.test",),
-                     absent={"sdk_client": " "})
+def test_semgrep_that_cannot_be_installed_is_an_error_not_a_pass(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    monkeypatch.setattr(plg, "_semgrep", plg._semgrep.__wrapped__)
+    repo = _git_repo(tmp_path)
+    _add(repo, "a.py", "import cohere\n")
+    assert plg.main(["--repo", str(repo)]) == 2
+    assert "could not install semgrep" in capsys.readouterr().out
+
+
+def test_an_older_row_warns_on_a_new_import_finding_but_still_fails_on_its_text(tmp_path, capsys):
+    repo = _git_repo(tmp_path)
+    _add(repo, "a.py", "import anthropic\n")
+    start = plg.PROVIDERS_BY_NAME["anthropic"].imports_enforce_from
+    imports = plg.sdk_imports(repo, plg.DEFAULT_EXTENSIONS, ("anthropic",), manifests=False)
+    matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS, imports=imports)
+    assert plg.evaluate(matches, [], start - _dt.timedelta(days=1)).ok
+    assert not plg.evaluate(matches, [], start).ok
+    _add(repo, "b.py", "c = anthropic.Anthropic()\n")
+    report = plg.evaluate(_scan(repo), [], start - _dt.timedelta(days=1))
+    assert [m.path for m in report.unallowlisted] == ["b.py"]
+
+
+def test_a_row_must_declare_each_signal_or_say_why_not():
+    full = {"py_modules": ("x",), "npm_packages": ("x",), "env_names": ("X_API_KEY",), "hosts": ("api.x.test",)}
+    assert plg.Provider(name="x", **full)
+    for missing in full:
+        with pytest.raises(ValueError, match="or say in `absent`"):
+            plg.Provider(name="x", **{k: v for k, v in full.items() if k != missing})
+    with pytest.raises(ValueError, match="npm_sdk"):
+        plg.Provider(name="x", **{**full, "npm_packages": ()}, absent={"npm_sdk": " "})
 
 
 def test_a_new_row_does_not_redden_a_repo_before_its_start_date(tmp_path, capsys):
@@ -598,9 +659,8 @@ def test_every_provider_declares_at_least_one_shape():
 
 def test_every_declared_pattern_compiles():
     by_line = {k for k, _ in plg.compile_patterns(plg.ALL_PROVIDER_NAMES)}
-    by_import = {f"{p.name}:sdk_client" for p in plg.PROVIDERS if p.py_modules or p.npm_packages}
-    by_import |= {f"{p.name}:dist" for p in plg.PROVIDERS if p.npm_packages}
-    assert by_line | by_import == plg.all_pattern_classes()
+    by_import = {f"{p.name}:{k}" for p in plg.PROVIDERS for k in ("sdk_client", "dist")}
+    assert plg.all_pattern_classes() == by_line | by_import
 
 
 def test_the_two_retired_vendors_of_todays_rulings_are_covered():
@@ -1160,7 +1220,7 @@ def test_dist_is_a_known_allowlist_pattern_class():
 
 def test_every_provider_with_a_known_pypi_sdk_declares_dist():
     for name in ("anthropic", "openai", "google", "mistral", "groq", "zhipu", "xai"):
-        assert plg.PROVIDERS_BY_NAME[name].dist is not None, name
+        assert plg.PROVIDERS_BY_NAME[name].declares("dist"), name
 
 
 def test_cli_list_providers_shows_dist_shape(capsys):
@@ -1505,10 +1565,10 @@ def test_prefiltered_scan_equals_the_plain_per_line_loop(tmp_path):
     _add(repo, "quiet.py", "print('nothing to see')\n" * 50)
     got = plg.scan(repo, plg.DEFAULT_EXTENSIONS, patterns, registry_aware=False,
                    absence_aware=False, router_aware=False,
-                   extra_filename_re=plg.DEPENDENCY_FILENAME_RE, providers=())
+                   extra_filename_re=plg.DEPENDENCY_FILENAME_RE)
     raw = plg.scan(repo, plg.DEFAULT_EXTENSIONS, patterns, strip=False, registry_aware=False,
                    absence_aware=False, router_aware=False,
-                   extra_filename_re=plg.DEPENDENCY_FILENAME_RE, providers=())
+                   extra_filename_re=plg.DEPENDENCY_FILENAME_RE)
     as_tuples = lambda ms: [(m.path, m.line, m.pattern_class, m.text) for m in ms]  # noqa: E731
     assert as_tuples(got) == _reference_scan(repo, patterns)
     assert as_tuples(raw) == _reference_scan(repo, patterns, strip=False)
