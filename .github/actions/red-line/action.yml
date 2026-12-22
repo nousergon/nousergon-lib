@@ -13,20 +13,26 @@ runs:
     - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       with:
         enable-cache: 'false'
-    # The checkout needs the full history (fetch-depth: 0). The check is this action's own commit with the
-    # versions in its uv.lock, so the caller's SHA pin is the only version. -I and the working directory
-    # keep the checkout's own files off the import path.
+    # The check is this action's own commit, installed with the versions in its uv.lock. The install, which
+    # runs build code, does not get the token.
+    - name: Install the check
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        RED_LINE_ACTION_DIR: ${{ github.action_path }}
+        UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/red-line-venv
+      run: >-
+        uv sync --no-config --project "$(realpath "$RED_LINE_ACTION_DIR/../../..")" --frozen --no-dev
+        --python 3.12 --managed-python
+    # The checkout needs the full history (fetch-depth: 0). -I and the working directory keep its own files
+    # off the import path.
     - name: Report the red lines
       shell: bash
       working-directory: ${{ runner.temp }}
       env:
         GITHUB_TOKEN: ${{ inputs.token }}
-        RED_LINE_ACTION_DIR: ${{ github.action_path }}
         RED_LINE_APPROVER: ${{ inputs.approver }}
-        UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/red-line-venv
       run: |
         set -euo pipefail
-        uv run --no-config --project "$(realpath "$RED_LINE_ACTION_DIR/../../..")" --frozen --no-dev \
-          --python 3.12 --managed-python \
-          python -I -m nousergon_lib.redline.approval --approver "$RED_LINE_APPROVER" --report \
+        red-line-venv/bin/python -I -m nousergon_lib.redline.approval --approver "$RED_LINE_APPROVER" --report \
           | tee -a "$GITHUB_STEP_SUMMARY"
