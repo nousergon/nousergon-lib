@@ -2,7 +2,7 @@
 
 GitHub keeps adding to a day for some hours after it ends and does not say when it is complete, so a
 day counts as settled ``--settle-hours`` after its end. Each run reads GitHub's billing usage
-report, writes one ``gha_billing_daily`` row for each of the newest ``--days`` settled UTC days, and
+report, writes one ``actions_minutes_daily`` row for each of the newest ``--days`` settled UTC days, and
 grades those same days. Days that have not settled are not graded, stored or mentioned, so a breach
 is reported only once its day has settled. GitHub's own budget alerts are the early warning.
 
@@ -28,7 +28,8 @@ A day that is ``unknown`` is not stored, so a partial total never replaces a goo
 corrects a settled day, up or down, the next run stores the corrected total. A row carries the
 database's own time from before GitHub was read, and only a later time replaces it, so a run that
 started earlier cannot overwrite one that started later. That does not prove which of two GitHub
-answers is newer; the next run writes again. Other fields in an existing ``report`` are kept.
+answers is newer; the next run writes again. This module is the
+table's only writer.
 
 GitHub lists use, not zeros: an explicit zero line counts as measured, but a day with no line stays
 ``unknown``.
@@ -78,18 +79,18 @@ USAGE_DATE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})(T[0-9]{2}:[0-9]{2}:[0-9]{
 #: A run that takes longer than this grades old figures.
 MAX_AGE = timedelta(hours=1)
 
-DDL = """CREATE TABLE IF NOT EXISTS gha_billing_daily (
+DDL = """CREATE TABLE IF NOT EXISTS actions_minutes_daily (
     day date PRIMARY KEY,
     observed_at timestamptz NOT NULL,
     run_id text NOT NULL,
     report jsonb NOT NULL
 )"""
 
-UPSERT = """INSERT INTO gha_billing_daily (day, observed_at, run_id, report)
+UPSERT = """INSERT INTO actions_minutes_daily (day, observed_at, run_id, report)
     VALUES (%s, %s, %s, %s::jsonb)
     ON CONFLICT (day) DO UPDATE SET observed_at = excluded.observed_at, run_id = excluded.run_id,
-        report = gha_billing_daily.report || excluded.report
-    WHERE excluded.observed_at > gha_billing_daily.observed_at"""
+        report = excluded.report
+    WHERE excluded.observed_at > actions_minutes_daily.observed_at"""
 
 #: GitHub's two ways to name a repository, ``name`` and ``owner/name``.
 REPOSITORY = re.compile(r"(?:([A-Za-z0-9_-]+)/)?(?!\.{1,2}\Z)([A-Za-z0-9._-]+)")
@@ -213,7 +214,7 @@ def grade_day(usage: DayUsage, daily_cap: int) -> tuple[Literal["ok", "attention
 
 
 def day_report(day: date, minutes: Mapping[tuple[str, str], int], daily_cap: int) -> dict[str, object]:
-    """The fields this module owns in ``gha_billing_daily.report``."""
+    """One row's ``report``: the day, the cap and GitHub's minutes, in total and by repository and SKU."""
     return {
         "day": day.isoformat(),
         "daily_cap": daily_cap,

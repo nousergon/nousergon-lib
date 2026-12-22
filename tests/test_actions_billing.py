@@ -92,27 +92,26 @@ def fake_github(monkeypatch: pytest.MonkeyPatch, rows: list[dict], names: dict[s
 
 def rows(database_url):
     with psycopg2.connect(database_url) as conn, conn.cursor() as cursor:
-        cursor.execute("SELECT day, report FROM gha_billing_daily ORDER BY day")
+        cursor.execute("SELECT day, report FROM actions_minutes_daily ORDER BY day")
         found = dict(cursor.fetchall())
     conn.close()
     return found
 
 
-def test_a_run_keeps_fields_another_writer_stored(database_url, measured, monkeypatch, capsys):
+def test_a_corrected_total_replaces_the_stored_one_and_a_rerun_changes_nothing(database_url, measured, monkeypatch, capsys):
     asked = fake_github(monkeypatch, [
         item("2030-02-28", 60), item("2030-03-01", 70), item("2030-03-01", 80, "Example/Private-A"),
         item("2030-03-01", 9, "public-b"), item("2030-03-02", 30),
     ])
     monkeypatch.setenv("DATABASE_URL", database_url)
-    earlier = {"github_billed_minutes": None, "lines_of_code": {"private-a": 5}}
-    actions_billing.store(database_url, {NEWEST: earlier}, "other-writer", datetime(2020, 1, 1, tzinfo=timezone.utc))
+    actions_billing.store(database_url, {NEWEST: {"github_billed_minutes": 999}}, "earlier", datetime(2020, 1, 1, tzinfo=timezone.utc))
 
     for _ in range(2):  # a rerun writes the same rows
         assert actions_billing.main(ARGS) == 0
         stored = rows(database_url)
         assert set(stored) == {DAY_BEFORE, NEWEST}  # not the day that can still grow
         assert stored[NEWEST] == {
-            "day": "2030-03-01", "daily_cap": 100, "github_billed_minutes": 150, "lines_of_code": {"private-a": 5},
+            "day": "2030-03-01", "daily_cap": 100, "github_billed_minutes": 150,
             "github_usage_by_repo_sku": [{"repo": "private-a", "sku": "actions linux", "minutes": "150"}],
         }
     assert asked[:2] == [f"/organizations/example/settings/billing/usage?year=2030&month={month}" for month in (2, 3)]
@@ -147,7 +146,7 @@ def test_a_day_whose_row_was_refused_is_not_healthy(database_url, measured, monk
     assert (measured[-1]["day:2030-02-28"][0], measured[-1]["day:2030-03-01"]) == (
         "ok", ("unknown", "not stored, a run that started later wrote this row; 70 minutes, cap 100"))
     with psycopg2.connect(database_url) as conn, conn.cursor() as cursor:
-        cursor.execute("DELETE FROM gha_billing_daily")
+        cursor.execute("DELETE FROM actions_minutes_daily")
     conn.close()
 
 
