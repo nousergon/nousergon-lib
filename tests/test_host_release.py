@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import sys
 import threading
 from collections.abc import Sequence
@@ -45,7 +46,13 @@ class Systemd:
         self.states: dict[str, str] = {}  # of units in any state but active or inactive
         self.count = 0
         self.exited: set[str] = set()  # active units without a main process, as RemainAfterExit= leaves them
-        self.elsewhere: dict[str, str] = {}  # units loaded from a directory that comes before units_dir
+        self.fileless: set[str] = set()  # loaded without a unit file, as a mount that systemd found is
+        #: The load path, first to last (systemd.unit(5)); a test makes the directories it uses.
+        self.load_path = [
+            *(units_dir.parent / name for name in ("system.control", "transient")),
+            units_dir,
+            *(units_dir.parent / name for name in ("run", "generator", "vendor")),
+        ]
         self.loaded = self.tree()  # what systemd read at its last reload
 
     def tree(self) -> dict[str, str]:
@@ -60,8 +67,8 @@ class Systemd:
         return set(self.invocations)
 
     def file(self, unit: str) -> Path | None:
-        found = [self.units_dir / name for name in (unit, deploy.template(unit)) if (self.units_dir / name).exists()]
-        return found[0] if found else None
+        names = (unit, deploy.template(unit))
+        return next((f / name for name in names for f in self.load_path if (f / name).exists()), None)
 
     def install(self, file: Path) -> dict[str, list[str]]:
         settings: dict[str, list[str]] = {}
@@ -96,6 +103,19 @@ class Systemd:
         self.count += 1
         self.invocations[unit] = f"invocation-{self.count}"
 
+    def properties(self, unit: str, asked: Sequence[str]) -> dict[str, str]:
+        file = self.file(unit)
+        masked = file is not None and file.resolve() == Path("/dev/null")
+        return {
+            "LoadState": "masked" if masked else "loaded" if file or unit in self.fileless else "not-found",
+            "ActiveState": self.states.get(unit, "active" if unit in self.invocations else "inactive")
+            if "ActiveState" in asked
+            else "",
+            "InvocationID": self.invocations.get(unit, ""),
+            "FragmentPath": str(file or ""),
+            **({"MainPID": "0" if unit in self.exited else MAIN} if unit.endswith(".service") else {}),
+        }
+
     def __call__(self, verb: str, *argv: str) -> str:
         units = [word for word in argv if not word.startswith("-")]
         if verb == "enable" and False in list(map(self.enable, units)):
@@ -103,14 +123,11 @@ class Systemd:
         if verb in {"enable", "daemon-reload"}:
             self.loaded = self.tree()
         if verb == "show":
-            known = {
-                "ActiveState": self.states.get(units[0], "active" if units[0] in self.invocations else "inactive"),
-                "InvocationID": self.invocations.get(units[0], ""),
-                "FragmentPath": self.elsewhere.get(units[0]) or str(self.file(units[0]) or ""),
-                **({"MainPID": "0" if units[0] in self.exited else MAIN} if units[0].endswith(".service") else {}),
-            }
+            if any("@." in unit for unit in units):
+                raise CommandFailed(1)  # a template is no unit
             asked = [word.removeprefix("--property=") for word in argv if word.startswith("--property=")]
-            return "\n".join(f"{name}={known[name]}" for name in asked if name in known)
+            shown = [self.properties(unit, asked) for unit in units]
+            return "\n\n".join("\n".join(f"{name}={known[name]}" for name in asked if name in known) for known in shown)
         if verb == "reset-failed" and units[0] not in self.invocations:
             raise CommandFailed(1)  # not loaded
         for unit in units if verb in {"start", "restart", "stop"} else ():
@@ -641,7 +658,7 @@ def test_a_release_that_fails_qualification_never_replaces_the_running_one(tmp_p
         "probe exits",
         "unit link",
         "systemctl restart",
-        "daemon-reload",
+        "systemctl enable",
     ],
 )
 def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_commit(
@@ -728,7 +745,7 @@ def test_malformed_health_report_rolls_back_the_release(
     )
 
 
-@pytest.mark.parametrize("failure", ["daemon-reload", " health"])
+@pytest.mark.parametrize("failure", ["systemctl enable", " health"])
 def test_a_rollback_whose_restore_fails_still_holds_the_commit_and_reports_it(tmp_path: Path, failure: str) -> None:
     """A restore step that fails, or a restored release that is not proven healthy."""
     host = Host(tmp_path)
@@ -952,8 +969,13 @@ class WorkerlessHost(Host):
         return deploy.HealthObservation(pid, os.path.realpath(current / "config/config.yaml"))
 
     def systemctl(self) -> list[str]:
-        """The calls that change something; the reloads after the last of them only precede a look."""
-        calls = [line for line in self.calls if line.startswith("systemctl") and "systemctl show" not in line]
+        """The calls that change something, without the reloads that only precede a look."""
+        calls = [line for line in self.calls if line.startswith("systemctl")]
+        look = [line.startswith("systemctl show") for line in calls]
+        after = [*look[1:], True]
+        calls = [
+            c for c, now, then in zip(calls, look, after) if not now and not (then and c.endswith("daemon-reload"))
+        ]
         while calls and calls[-1] == "systemctl daemon-reload":
             _ = calls.pop()
         return calls
@@ -1265,8 +1287,11 @@ def test_what_systemd_loaded_is_read_after_a_reload_and_must_be_the_release_file
     host = drifting(tmp_path)
     host.systemd.loaded = {}  # an edit that was reverted without a reload
     assert host.deploy()[0] == "ok" and host.state()["loaded"]
-    host.systemd.elsewhere = {HEALTH_TIMER: "/etc/systemd/system.control/example-health.timer"}
-    assert host.published() == ["error"]
+    control = host.systemd.load_path[0]
+    control.mkdir()
+    shutil.copy(host.units_dir / HEALTH_TIMER, control)
+    _, summary = host.deployer().tend(host.root / "releases" / host.commit), host.deployer().problem.read_text()
+    assert "has not loaded this release's unit file" in summary
 
 
 def test_a_worker_that_restarts_between_runs_turns_each_of_those_runs_red(tmp_path: Path, aws: Aws) -> None:
@@ -1382,8 +1407,9 @@ def test_a_unit_path_that_holds_something_foreign_is_refused_before_anything_cha
     for _ in range(2):
         host.calls.clear()
         assert host.main() == 1
-        assert f"not this product's own link at its unit path: {unit}: move it away" in aws.bodies[-1]
-        assert host.state() == before and host.systemctl() == []
+        reason = aws.bodies[-1].partition("a unit of another owner has a name of this product: ")[2]
+        assert unit in reason.partition(": move it away")[0].split(", ")
+        assert host.state() == {**before, "loaded": True} and host.systemctl() == []
         assert [*host.root.glob("releases/*/.held")] == held
     _ = host.systemd.invocations.pop(unit, None)  # stopped and moved, as the module's documentation says
     _ = path.rename(aside)
@@ -1392,6 +1418,37 @@ def test_a_unit_path_that_holds_something_foreign_is_refused_before_anything_cha
     assert codes[0] == codes[1] == (start is unrestorable)
     assert host.state() == undisturbed.state() and not host.state()["open"]
     assert os.path.lexists(aside)
+
+
+@pytest.mark.parametrize("unit", [HEALTH_TIMER, SLOT, SLOT_TIMER])
+@pytest.mark.parametrize("origin", ["vendor", "run", "generator", "transient", "vendor mask", "no file", "own"])
+def test_a_unit_name_that_systemd_loads_from_another_directory_is_refused(
+    tmp_path: Path, aws: Aws, origin: str, unit: str
+) -> None:
+    """Only the directory that is linked into was looked at, so a running unit of the vendor's was
+    overridden and restarted as this product's."""
+    host = drifting(tmp_path) if origin == "own" else installing(tmp_path)
+    folder = host.units_dir if origin == "own" else tmp_path / origin.split()[0]
+    folder.mkdir(exist_ok=True)
+    if origin == "vendor mask":
+        (folder / unit).symlink_to("/dev/null")
+    elif origin == "no file":
+        host.systemd.fileless = {unit.replace("@.", f"@{PRODUCT}-deploy.")}
+    elif origin != "own":
+        _ = (folder / unit).write_text(f"[Timer]\n{INSTALL}")
+    host.systemd.start(SLOT)
+    before, running = host.state(), dict(host.systemd.invocations)
+    host.calls.clear()
+    assert host.main() == (origin != "own")
+    if origin == "own":
+        return
+    assert f"a unit of another owner has a name of this product: {unit}" in aws.bodies[-1]
+    assert host.state() == {**before, "loaded": True} and host.systemd.invocations == running
+    calls = [line.split()[1] for line in host.calls if line.startswith("systemctl")]
+    assert calls == ["daemon-reload", "show"] and not [*host.root.glob("releases/*/.held")]
+    host.systemd.fileless.clear()
+    (folder / unit).unlink(missing_ok=True)
+    assert host.main() == 0
 
 
 @pytest.mark.parametrize("change", ["put", "masked", "replaced"])
