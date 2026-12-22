@@ -9,9 +9,13 @@ pydantic, and callers of ``emit`` install that one without dependencies.
 from __future__ import annotations
 
 import json
+import logging
 import re
-from collections import Counter
-from collections.abc import Callable, Collection, Iterable
+import sys
+import threading
+import warnings
+from collections.abc import Callable, Collection, Generator, Iterable
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -40,14 +44,17 @@ class Measurement(BaseModel):
 
     key: str = Field(min_length=1)
     state: Literal["ok", "attention", "unknown"]
-    #: One line an operator can act on. It is published: never put a secret or exception text here.
+    #: One line an operator can act on. It is published as it is, so what it says is the check's own
+    #: responsibility: never put a secret, exception text or a refused input value here.
     detail: str
     #: When the data was read or produced, not when the check ran.
     observed_at: AwareDatetime
     #: Older than this, the measurement counts as ``unknown`` whatever its state.
     max_age: timedelta = Field(gt=timedelta(0))
-    #: When this can no longer change: the end of the period plus its settling time, or the moment
-    #: of reading for a statement about that moment. Until then an ``ok`` counts as ``unknown``.
+    #: When this can no longer change: the end of the period plus its settling time. A value read
+    #: before then may be provisional, so an ``ok`` needs this to be no later than both
+    #: ``observed_at`` and the start of the run. For a statement about now, use a time the caller
+    #: noted before it called ``run_check``.
     final_at: AwareDatetime
 
 
@@ -62,49 +69,110 @@ def _checked(item: object) -> Measurement | None:
 
 
 def derive(
-    measured: Collection[object], expected: Collection[str], now: datetime
+    measured: Collection[object], expected: Collection[str], started: datetime, ended: datetime
 ) -> tuple[str, str, list[dict[str, str]]]:
     """``(status, summary, findings)`` from the measurements and the declared keys. Pure.
 
-    ``error`` when nothing is declared, a declared key was not measured, a key was measured twice or
-    was not declared (the declaration and the check disagree, so neither can vouch for the other), an
-    item is not a valid :class:`Measurement`, or a measurement is ``unknown``, outside its age, or
-    ``ok`` before its ``final_at``. Otherwise ``attention`` if any measurement says so, else ``ok``.
-    An ``attention`` stands before ``final_at``, and every finding is kept. The order of the
-    measurements does not matter.
+    An ``ok`` counts only if it was final when it was read, and the reading time is the earlier of
+    its ``observed_at`` and ``started``, the start of the run. Age is judged at ``ended``, after
+    everything was read.
+
+    ``error`` when nothing is declared, a declared key was not measured, or a measurement is
+    ``unknown`` or refused. Otherwise ``attention`` if any measurement says so, else ``ok``. Refused is
+    an item that is not a valid :class:`Measurement`, one whose key is not declared or measured twice
+    (the declaration and the check disagree, so neither can vouch for the other), one outside its age,
+    and an ``ok`` that was not final. An ``attention`` stands before ``final_at``.
+
+    Nothing a refused item says is repeated: only the rule, with the declared key or, without one, the
+    item's position. The detail of every other measurement is published as the check wrote it.
     """
     declared = frozenset(expected)
-    checked = [_checked(item) for item in measured]
-    valid = [item for item in checked if item is not None]
-    unmeasured = [] if declared else [("declaration", "no expected key is declared")]
-    if len(valid) < len(checked):
-        unmeasured.append(("measurement", f"{len(checked) - len(valid)} not a valid Measurement"))
-    times = Counter(item.key for item in valid)
-    unmeasured += [(key, "expected but not measured") for key in sorted(declared - times.keys())]
-    unmeasured += [(key, f"measured {count} times") for key, count in sorted(times.items()) if count > 1]
+    refused = [] if declared else [("declaration", "no expected key is declared")]
+    accepted: dict[str, list[Measurement]] = {key: [] for key in declared}
+    for position, item in enumerate(measured, start=1):
+        checked = _checked(item)
+        if checked is None:
+            refused.append(("measurement", f"number {position} is not a valid Measurement"))
+        elif checked.key not in declared:
+            refused.append(("measurement", f"number {position} has a key that is not declared"))
+        else:
+            accepted[checked.key].append(checked)
+    unknown: list[tuple[str, str]] = []
     attention: list[tuple[str, str]] = []
     healthy: list[tuple[str, str]] = []
-    for item in valid:
-        if item.key not in declared:
-            unmeasured.append((item.key, f"measured but not declared: {item.detail}"))
-        elif not -CLOCK_SKEW <= now - item.observed_at <= item.max_age:
-            unmeasured.append((item.key, f"out of date (read {item.observed_at.isoformat()}): {item.detail}"))
-        elif item.state == "ok" and now < item.final_at:
-            unmeasured.append((item.key, f"not final until {item.final_at.isoformat()}: {item.detail}"))
-        elif item.state == "ok":
-            healthy.append((item.key, item.detail))
-        elif item.state == "attention":
-            attention.append((item.key, item.detail))
+    for key, items in sorted(accepted.items()):
+        if len(items) != 1:
+            refused.append((key, f"measured {len(items)} times" if items else "expected but not measured"))
+            continue
+        item = items[0]
+        if not -CLOCK_SKEW <= ended - item.observed_at <= item.max_age:
+            refused.append((key, "read too long ago, or in the future"))
+        elif item.state == "ok" and min(started, item.observed_at) < item.final_at:
+            refused.append((key, "not final yet when it was read"))
         else:
-            unmeasured.append((item.key, item.detail))
-    problems = sorted(unmeasured) + sorted(attention)
-    status = STATUS_ERROR if unmeasured else STATUS_ATTENTION if attention else STATUS_OK
-    good = {key for key, _ in healthy} - {key for key, _ in problems}
-    details = "; ".join(f"{key}: {detail}" for key, detail in problems + sorted(healthy))
-    summary = f"{len(good)} of {len(declared)} ok. {details}"
+            {"ok": healthy, "attention": attention, "unknown": unknown}[item.state].append((key, item.detail))
+    problems = refused + unknown + attention
+    status = STATUS_ERROR if refused or unknown else STATUS_ATTENTION if attention else STATUS_OK
+    details = "; ".join(f"{key}: {detail}" for key, detail in problems + healthy)
+    summary = f"{len(healthy)} of {len(declared)} ok. {details}"
     if len(summary) > SUMMARY_LIMIT:
         summary = summary[: SUMMARY_LIMIT - 1] + "\u2026"
     return status, summary, [{"key": key, "detail": detail} for key, detail in problems]
+
+
+#: Held while a check runs: what :func:`_text_withheld` changes belongs to the whole process.
+_RUNNING = threading.Lock()
+
+
+def _print_location(kind: type[BaseException], exc: BaseException | None) -> None:
+    print(f"uncaught {failure_location(exc) if exc else kind.__name__}; its text is withheld", file=sys.stderr, flush=True)
+
+
+def _print_category(_message: object, category: type[Warning], *_where: object) -> None:
+    print(f"warning {category.__name__}; its text is withheld", file=sys.stderr, flush=True)
+
+
+@contextmanager
+def _text_withheld() -> Generator[None, None, None]:
+    """Until it ends, text this package did not write stays out of the process's output.
+
+    A log record from another package says only its logger and level, and a warning only its category:
+    libraries log raw exception text themselves, as botocore does when it cannot refresh credentials.
+    An exception that nothing catches, in a thread or a finalizer, says only its type and code
+    location. This package's own loggers are left alone.
+    """
+    if not _RUNNING.acquire(blocking=False):
+        raise RuntimeError("another run_check is running in this process")
+    make_record, show_warning, raise_exceptions = logging.getLogRecordFactory(), warnings.showwarning, logging.raiseExceptions
+    hooks = sys.excepthook, threading.excepthook, sys.unraisablehook
+
+    def withheld(
+        name: str, level: int, path: str, line: int, message: object, args: object, exc_info: object,
+        func: str | None = None, stack: str | None = None, **more: object,
+    ) -> logging.LogRecord:
+        if (name or "").partition(".")[0] != __name__.partition(".")[0]:
+            message = f"{name} logged at level {logging.getLevelName(level)}; its text is withheld"
+            args, exc_info, stack = (), None, None
+        return make_record(name, level, path, line, message, args, exc_info, func, stack, **more)
+
+    try:
+        logging.setLogRecordFactory(withheld)
+        logging.raiseExceptions = False  # a failing log handler would print its own traceback
+        warnings.showwarning = _print_category
+        sys.excepthook = lambda kind, exc, _trace: _print_location(kind, exc)
+        threading.excepthook = lambda args: _print_location(args.exc_type, args.exc_value)
+        sys.unraisablehook = lambda args: _print_location(args.exc_type, args.exc_value)
+        yield
+    finally:
+        sys.excepthook, threading.excepthook, sys.unraisablehook = hooks
+        warnings.showwarning = show_warning
+        logging.raiseExceptions = raise_exceptions
+        logging.setLogRecordFactory(make_record)
+        _RUNNING.release()
+
+
+def _exit_status(exc: BaseException) -> int:
+    return 130 if isinstance(exc, KeyboardInterrupt) else 1
 
 
 def run_check(
@@ -135,10 +203,15 @@ def run_check(
 
     ``on_published`` runs once, after the record is stored, whatever its status: a check that reports
     an event once marks it as reported there, so a failure or a kill repeats the event and never
-    loses it. If it raises, the exit status is 1.
+    loses it. If it raises, the run failed: the exit status is not 0.
 
     The log line names the check, its status and the publish outcome. The findings are only in the
-    record.
+    record. An exception while measuring, publishing or in ``on_published`` does not leave this
+    function: it is reported by type and code location. That includes an interrupt, which returns 130
+    and does not stop a host program. What does raise is a refused argument, a second ``run_check`` in
+    the same process while one is running, and a log line that cannot be printed. The second run is
+    refused because, for the whole process, other packages' log records and warnings lose their text
+    during the run.
     """
     if not re.fullmatch(r"[A-Za-z0-9._-]+", check_id):
         raise ValueError("check_id must be one path segment of letters, digits, '.', '_' and '-'")
@@ -148,27 +221,36 @@ def run_check(
         raise ValueError("expected must be a tuple or a frozenset, so that measuring cannot change it")
     if any(type(minutes) is not int or minutes <= 0 for minutes in (cadence_minutes, grace_minutes)):
         raise ValueError("a positive cadence and grace are required: without them an old record never reads as stale")
-    started = datetime.now(timezone.utc)
-    try:
-        measured = list(measure())
-        status, summary, findings = derive(measured, expected, datetime.now(timezone.utc))
-    except (Exception, SystemExit) as exc:  # noqa: BLE001 - a check that breaks must say so
-        status, summary = STATUS_ERROR, f"The check failed before it could measure: {failure_location(exc)}"
-        findings = [{"key": "check-failed", "detail": summary}]
-    envelope: dict[str, object] = build(  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict
-        check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
-        grace_minutes=grace_minutes, findings=findings, now=started,
-    )
-    if publish:
-        outcome = "failed" if emit(envelope, bucket=bucket) is None else "published"
-        if outcome == "published" and on_published is not None:
+    with _text_withheld():
+        code, status, count = 1, STATUS_ERROR, 0
+        try:
+            started = datetime.now(timezone.utc)
             try:
-                on_published()
-            except (Exception, SystemExit) as exc:  # noqa: BLE001 - the record stands, but the run failed
-                outcome = f"published, then failed: {failure_location(exc)}"
-    else:
-        outcome = "dry-run"
-        print(json.dumps(envelope, indent=2), flush=True)
-    print(json.dumps({"component": check_id, "step": "check", "status": status, "findings": len(findings),
-                      "publish": outcome}), flush=True)
-    return int(status != STATUS_OK or outcome != "published")
+                status, summary, findings = derive(list(measure()), expected, started, datetime.now(timezone.utc))
+                code = int(status != STATUS_OK)
+            except BaseException as exc:  # noqa: BLE001 - a check that breaks must say so
+                code = _exit_status(exc)
+                status, summary = STATUS_ERROR, f"The check failed before it could measure: {failure_location(exc)}"
+                findings = [{"key": "check-failed", "detail": summary}]
+            count = len(findings)
+            envelope: dict[str, object] = build(  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict
+                check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
+                grace_minutes=grace_minutes, findings=findings, now=started,
+            )
+            if publish:
+                outcome = "failed" if emit(envelope, bucket=bucket) is None else "published"
+                if outcome == "published" and on_published is not None:
+                    try:
+                        on_published()
+                    except BaseException as exc:  # noqa: BLE001 - the record stands, but the run failed
+                        code, outcome = _exit_status(exc), f"published, then failed: {failure_location(exc)}"
+            else:
+                outcome = "dry-run"
+                print(json.dumps(envelope, indent=2), flush=True)
+            if outcome != "published":
+                code = code or 1
+        except BaseException as exc:  # noqa: BLE001 - its text must not reach the journal
+            code, outcome = _exit_status(exc), f"failed: {failure_location(exc)}"
+        print(json.dumps({"component": check_id, "step": "check", "status": status, "findings": count,
+                          "publish": outcome}), flush=True)
+    return code

@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
+import subprocess
+import sys
 import types
 from datetime import datetime, timedelta, timezone
 
 import boto3
+import botocore.session
 import pytest
+from botocore.credentials import RefreshableCredentials
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from moto import mock_aws
@@ -28,7 +34,7 @@ def _m(key="a", state="ok", detail="d", age=timedelta(0), final_in=timedelta(0))
     pytest.param([], ["a"], "error", ["a"], id="nothing-measured"),
     pytest.param([_m("a")], ["a", "b"], "error", ["b"], id="declared-key-not-measured"),
     pytest.param([], [], "error", ["declaration"], id="nothing-declared"),
-    pytest.param([_m("a"), _m("x")], ["a"], "error", ["x"], id="measured-key-not-declared"),
+    pytest.param([_m("a"), _m("x")], ["a"], "error", ["measurement"], id="measured-key-not-declared"),
     pytest.param([_m("a", "attention"), _m("b")], ["a", "b"], "attention", ["a"], id="attention"),
     pytest.param([_m("a", "attention"), _m("b", "unknown")], ["a", "b"], "error", ["b", "a"],
                  id="unknown-is-an-error-and-keeps-the-attention"),
@@ -38,12 +44,12 @@ def _m(key="a", state="ok", detail="d", age=timedelta(0), final_in=timedelta(0))
     pytest.param([_m("a", final_in=timedelta(seconds=1))], ["a"], "error", ["a"], id="ok-while-it-can-still-change"),
     pytest.param([_m("a", "attention", final_in=timedelta(days=1))], ["a"], "attention", ["a"],
                  id="attention-does-not-wait-to-be-final"),
-    pytest.param([_m("a").model_copy(update={"state": "error"})], ["a"], "error", ["a", "measurement"],
+    pytest.param([_m("a").model_copy(update={"state": "error"})], ["a"], "error", ["measurement", "a"],
                  id="a-state-set-after-validation"),
-    pytest.param([types.SimpleNamespace(**dict(_m("a")))], ["a"], "error", ["a", "measurement"], id="a-look-alike"),
+    pytest.param([types.SimpleNamespace(**dict(_m("a")))], ["a"], "error", ["measurement", "a"], id="a-look-alike"),
 ])
 def test_the_verdict_follows_the_table(measured, expected, status, keys):
-    got, summary, findings = run_check.derive(measured, expected, NOW)
+    got, summary, findings = run_check.derive(measured, expected, NOW, NOW)
     assert (got, [finding["key"] for finding in findings]) == (status, keys)
     if status == "ok":
         assert summary.startswith(f"{len(expected)} of {len(expected)} ok. ")
@@ -56,37 +62,58 @@ def test_a_measurement_that_forgets_when_it_is_final_is_refused():
         run_check.Measurement(**fields)
 
 
+ENDED = NOW + timedelta(minutes=10)
 KEYS = st.lists(st.text("abcdé: ", min_size=1, max_size=4), min_size=1, max_size=5, unique=True)
 #: Each turns one healthy measurement into what a real fault leaves behind.
 FAULTS = {
     "missing": lambda _item: [],
     "repeated": lambda item: [item, item],
-    "stale": lambda item: [item.model_copy(update={"observed_at": NOW - timedelta(hours=1, microseconds=1)})],
-    "from the future": lambda item: [item.model_copy(update={"observed_at": NOW + timedelta(minutes=6)})],
+    "stale": lambda item: [item.model_copy(update={"observed_at": ENDED - timedelta(hours=1, microseconds=1)})],
+    "from the future": lambda item: [item.model_copy(update={"observed_at": ENDED + timedelta(minutes=6)})],
     "early": lambda item: [item.model_copy(update={"final_at": NOW + timedelta(microseconds=1)})],
+    "final only when the run ended": lambda item: [item.model_copy(update={"observed_at": ENDED, "final_at": ENDED})],
     "unknown": lambda item: [item.model_copy(update={"state": "unknown"})],
     "attention": lambda item: [item.model_copy(update={"state": "attention"})],
-    "renamed": lambda item: [item.model_copy(update={"key": item.key + "x"})],
+    "renamed": lambda item: [item.model_copy(update={"key": item.key + "refused"})],
     "invalid": lambda item: [item.model_copy(update={"observed_at": "2026-07-29"})],
     "not a measurement": lambda item: [dict(item)],
 }
 
 
+#: These are accepted: what they say is the check's own words.
+SPOKEN = {"attention", "unknown"}
+
+
+def _without_positions(verdict):
+    status, _, findings = verdict
+    return status, sorted((f["key"], re.sub(r"number \d+", "number", f["detail"])) for f in findings)
+
+
 @settings(deadline=None)  # a slow CI runner is not a failure
 @given(KEYS, st.lists(st.tuples(st.integers(0, 4), st.sampled_from(sorted(FAULTS))), max_size=3), st.randoms())
-def test_no_faulty_input_is_ok_and_the_order_never_matters(keys, faults, random):
+def test_no_faulty_input_is_ok_or_repeated_and_the_order_never_matters(keys, faults, random):
     by_key = {key: [_m(key)] for key in keys}
     for index, fault in faults:
         key = keys[index % len(keys)]
-        by_key[key] = FAULTS[fault](_m(key))
+        by_key[key] = FAULTS[fault](_m(key, detail="said" if fault in SPOKEN else "refused"))
     items = [item for found in by_key.values() for item in found]
-    broken = {fault for fault, key in ((fault, keys[index % len(keys)]) for index, fault in faults)}
-    verdict = run_check.derive(items, frozenset(keys), NOW)
+    verdict = run_check.derive(items, frozenset(keys), NOW, ENDED)
+    broken = {fault for _, fault in faults}
     assert (verdict[0] == "ok") == (not broken)
     if broken == {"attention"}:
         assert verdict[0] == "attention"
+    assert "refused" not in json.dumps(verdict)
     random.shuffle(items)
-    assert run_check.derive(items, frozenset(keys), NOW) == verdict
+    assert _without_positions(run_check.derive(items, frozenset(keys), NOW, ENDED)) == _without_positions(verdict)
+
+
+@settings(deadline=None)
+@given(st.integers(-90, 20), st.integers(-120, 30))
+def test_an_ok_was_final_when_it_was_read_and_is_fresh_when_the_run_ends(read, final):
+    """Minutes from the start of a run that takes ten."""
+    item = _m().model_copy(update={"observed_at": NOW + timedelta(minutes=read), "final_at": NOW + timedelta(minutes=final)})
+    status, _, _ = run_check.derive([item], ["a"], NOW, ENDED)
+    assert (status == "ok") == (final <= min(read, 0) and -50 <= read <= 15)
 
 
 @pytest.fixture
@@ -152,6 +179,110 @@ def test_a_failed_publish_exits_non_zero_and_keeps_the_old_record(s3, monkeypatc
     assert _record(s3) == before
 
 
+def test_a_library_that_logs_raw_exception_text_does_not_reach_the_journal(monkeypatch, caplog, capsys):
+    """Botocore's own refresh path: it logs the exception with its traceback before it raises."""
+    def refresh():
+        raise ConnectionError("invented-secret example.invalid")
+
+    session = botocore.session.get_session()
+    session._credentials = RefreshableCredentials("k", "s", "t", datetime.now(timezone.utc), refresh, "assume-role")
+    client = session.create_client("s3", region_name="us-east-1")
+    monkeypatch.setenv(fcr.ALLOW_TEST_WRITES_ENV, "1")
+    monkeypatch.setattr("boto3.client", lambda _name: client)
+
+    assert _run(lambda: _fresh("ok")) == 1
+    assert "botocore.credentials logged at level WARNING; its text is withheld" in caplog.text
+    assert "could not publish the check result (ConnectionError at" in caplog.text
+    assert "invented-secret" not in caplog.text + "".join(capsys.readouterr())
+    logging.getLogger("botocore.credentials").warning("after the run")  # other users keep their logs
+    assert "after the run" in caplog.text
+
+
+ROUTES = {
+    "library log": ("logging.getLogger('lib').error('%s', SECRET)", "lib logged at level ERROR"),
+    "library log with a traceback": ("""
+try: fail()
+except ValueError: logging.getLogger('lib').exception('x')""", "lib logged at level ERROR"),
+    "failing log handler": ("""
+class Bad(logging.Handler):
+    def emit(self, record):
+        try: fail()
+        except ValueError: self.handleError(record)
+logging.getLogger('lib').addHandler(Bad()); logging.getLogger('lib').error('x')""", "lib logged at level ERROR"),
+    "warning": ("warnings.warn(SECRET)", "warning UserWarning; its text is withheld"),
+    "thread": ("t = threading.Thread(target=fail); t.start(); t.join()", "uncaught ValueError at"),
+    "finalizer": ("""
+class Bad:
+    def __del__(self): fail()
+Bad()""", "uncaught ValueError at"),
+    "library calls the hook": ("""
+try: fail()
+except ValueError: sys.excepthook(*sys.exc_info())""", "uncaught ValueError at"),
+    "forgotten task": ("""
+import asyncio, gc
+async def forget():
+    asyncio.ensure_future(later()); await asyncio.sleep(0.01); gc.collect()
+async def later(): fail()
+asyncio.run(forget())""", "asyncio logged at level ERROR"),
+    "error": ("fail()", "measure: ValueError at"),
+    "exit": ("raise SystemExit(SECRET)", "measure: SystemExit at"),
+    "cancelled": ("import asyncio; raise asyncio.CancelledError(SECRET)", "measure: CancelledError at"),
+    "interrupt": ("raise KeyboardInterrupt(SECRET)", "measure: KeyboardInterrupt at"),
+    "interrupt while the error is handled": ("""
+def interrupted(_exc): raise KeyboardInterrupt(SECRET)
+module.failure_location, real = interrupted, module.failure_location
+module.build = None
+def restore(exc):
+    return real(exc)
+calls = iter([interrupted, restore])
+module.failure_location = lambda exc: next(calls)(exc)
+fail()""", "failed: KeyboardInterrupt at"),
+    "second run": ("run()", "measure: RuntimeError at"),
+}
+if sys.version_info >= (3, 11):
+    ROUTES["exception group"] = ("raise BaseExceptionGroup(SECRET, [KeyboardInterrupt(SECRET)])",
+                                 "measure: BaseExceptionGroup at")
+
+SCRIPT = """
+import logging, sys, threading, warnings
+from nousergon_lib import run_check as module
+SECRET = "invented" + "-secret"
+CODE = compile(ROUTE, "route", "exec")  # exec of a string makes Python 3.13 die of SIGINT later, even if caught
+def fail(): raise ValueError(SECRET)
+def run(): return module.run_check("c", lambda: exec(CODE, globals()) or [], label="C", expected=("a",),
+                                   bucket="example-bucket", cadence_minutes=1, grace_minutes=1)
+def state(): return (logging.getLogRecordFactory(), logging.raiseExceptions, warnings.showwarning, sys.excepthook,
+                     threading.excepthook, sys.unraisablehook, module._RUNNING.locked())
+logging.basicConfig()
+before = state()
+code = run()
+print("restored", state() == before)
+sys.exit(code)
+"""
+
+
+@pytest.mark.parametrize("route", sorted(ROUTES))
+def test_no_route_to_the_journal_carries_exception_text(route, tmp_path):
+    """A real process, because pytest replaces the hooks and handlers a scheduled run would use."""
+    code, says = ROUTES[route]
+    done = subprocess.run([sys.executable, "-c", f"ROUTE = {code!r}\n{SCRIPT}"], capture_output=True, text=True,
+                          check=False, timeout=60, cwd=tmp_path)
+    output = done.stdout + done.stderr
+    assert "invented-secret" not in output
+    assert "Traceback" not in output
+    assert says in output
+    assert "restored True" in output
+    assert done.returncode == (130 if "interrupt" in route else 1)
+
+
+def test_a_value_read_while_it_could_still_change_is_not_final_when_the_run_ends(s3):
+    def measure():
+        return [item.model_copy(update={"final_at": datetime.now(timezone.utc)}) for item in _fresh("ok")]
+
+    assert _run(measure) == 1
+    assert _record(s3)["findings"] == [{"key": "a", "detail": "not final yet when it was read"}]
+
+
 def test_a_direct_run_writes_nothing_and_a_unit_without_the_flag_cannot_look_healthy(s3, capsys):
     assert _run(lambda: _fresh("ok"), publish=False) == 1
     assert '"status": "ok"' in capsys.readouterr().out
@@ -176,7 +307,7 @@ def test_a_refused_argument_is_not_echoed(s3, caplog, capsys):
     assert "rejected" not in caplog.text + capsys.readouterr().out + str(refused.value)
 
 
-def test_an_event_is_marked_as_reported_only_after_its_record_is_stored(s3, monkeypatch, capsys):
+def test_an_event_is_marked_as_reported_only_after_its_record_is_stored(s3, monkeypatch, capsys, caplog):
     marked = []
     assert _run(lambda: _fresh("attention"), on_published=lambda: marked.append(_record(s3)["status"])) == 1
     assert marked == ["attention"]
@@ -184,8 +315,12 @@ def test_an_event_is_marked_as_reported_only_after_its_record_is_stored(s3, monk
     def broken():
         raise RuntimeError("secret-text")
 
-    assert _run(lambda: _fresh("ok"), on_published=broken) == 1
-    assert "secret-text" not in capsys.readouterr().out
+    def interrupted():
+        logging.getLogger("lib").error("secret-text")
+        raise KeyboardInterrupt("secret-text")
+
+    assert (_run(lambda: _fresh("ok"), on_published=broken), _run(lambda: _fresh("ok"), on_published=interrupted)) == (1, 130)
+    assert "secret-text" not in "".join(capsys.readouterr()) + caplog.text
     monkeypatch.setattr(run_check, "emit", lambda *_args, **_kwargs: None)
     assert _run(lambda: _fresh("attention"), on_published=lambda: marked.append("lost")) == 1
     assert _run(lambda: _fresh("attention"), publish=False, on_published=lambda: marked.append("dry")) == 1

@@ -71,7 +71,7 @@ class World:
                                              publish=publish)
         if reported:
             store.save(reported)
-        status, _, findings = derive(measured, ("line:models", "line:images", "document"), now)
+        status, _, findings = derive(measured, ("line:models", "line:images", "document"), now, now)
         assert "value-of" not in str(measured)
         return status, {finding["key"]: finding["detail"] for finding in findings}
 
@@ -306,13 +306,16 @@ def test_a_crossing_is_never_lost_when_a_run_fails_or_is_killed_at_any_write(
     monkeypatch.setattr(monitor, "ssm_secret", lambda name, region: f"value-of-{name}")
     (path := tmp_path / "config.yaml").write_text(json.dumps(CONFIG))
     now = datetime.now(timezone.utc)
-    real, puts = BaseClient._make_api_call, []
+    real, puts, dead = BaseClient._make_api_call, [], []
 
     def call(client: BaseClient, operation: str, params: dict[str, object]) -> object:
+        if dead:
+            raise fault
         puts.extend([operation] if operation == "PutObject" else [])
         faulty = operation == "PutObject" and len(puts) == put
         answer = real(client, operation, params) if applied or not faulty else None
         if faulty:
+            dead.extend([True] if isinstance(fault, Killed) else [])  # a killed process writes nothing more
             raise fault
         return answer
 
@@ -325,10 +328,8 @@ def test_a_crossing_is_never_lost_when_a_run_fails_or_is_killed_at_any_write(
 
     assert run(100) == (0, False)
     with patch.object(BaseClient, "_make_api_call", call):
-        try:
-            assert run(2100)[0] == 1
-        except Killed:
-            pass
+        world.bill(now, models=2100)
+        assert monitor.main(["--config", str(path), "--publish"]) == 1
     assert len(puts) >= put
     assert praxis_spend(world.raw(now.strftime("%Y-%m")), "models", now)[0] in (1.0, 21.0)
     if (put, applied) != (3, True):  # there the record was published and the mark stored: nothing to repeat
