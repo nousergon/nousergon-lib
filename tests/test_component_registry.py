@@ -193,3 +193,21 @@ def test_a_row_is_credited_to_another_components_file(tmp_path: Path) -> None:
     _ = (folder / "beta.yaml").rename(folder / "alpha.yaml")
     _ = (folder / "swap").rename(folder / "beta.yaml")
     assert {name: file.stem for name, (_, file) in load(folder).items()} == {"alpha": "beta", "beta": "alpha"}
+
+
+def test_the_files_and_the_check_of_a_repair_are_given_together(tmp_path: Path) -> None:
+    """Half a repair, or a path that names no file, reads as repairable and is not."""
+    repair: dict[str, object] = {
+        "source_paths": ["src/example.py", "src/parts"],
+        "check": "pytest -q tests/test_example.py",
+    }
+    good = write(tmp_path / "good", "with_repair", **repair)
+    _ = write(good, "without_repair")
+    assert check([good]) == []
+    row, _file = load(good)["with_repair"]
+    assert {key: row[key] for key in repair} == repair
+    halves: list[dict[str, object]] = [{"check": None}, {"source_paths": None}]
+    paths: tuple[list[str], ...] = ([], ["/etc/x"], ["src/../x"], [".."], ["src/*.py"])
+    for changes in (*halves, *({"source_paths": path} for path in paths)):
+        bad = write(tmp_path / "bad", **{**repair, **changes})  # pyright: ignore[reportArgumentType]
+        assert len(check([bad])) == 1, changes
