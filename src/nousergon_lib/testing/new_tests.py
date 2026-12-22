@@ -11,8 +11,9 @@ parametrized test is not one. Which test ran which line comes from the contexts 
 --cov-context=test`` records (a line counts once per test function, its fixtures included). Only lines are
 compared: recording branches would lower the coverage total that a repository's floor is set against.
 
-Without a usable record the report says "Not measured". Whether ``--data`` came from the whole suite is not in the
-file: it is refused when under half of the test files ran package code, and is otherwise the caller's to know.
+Without a usable record, or when a Python file is newer than the record, the report says "Not measured". Whether
+``--data`` came from the whole suite is not in the file: it is refused when under half of the test files ran package
+code, and is otherwise the caller's to know.
 Code run in a child process is not seen. On Python 3.14 the run behind ``--data`` needs ``COVERAGE_CORE=ctrace``;
 without it the report lists nothing, wrongly. Needs ``pytest-cov``. Run it from the directory pytest ran in.
 """
@@ -98,10 +99,15 @@ def report(root: Path, base: str, data_file: Path, marker: str) -> str:
 
     fork = git(root, "merge-base", base, "HEAD").strip()
     at_fork = set(git(root, "ls-tree", "-rz", "--name-only", fork).split("\0"))
-    now = {p for p in git(root, "ls-files", "-zco", "--exclude-standard").split("\0") if _is_test_file(p)}
+    python = [p for p in git(root, "ls-files", "-zco", "--exclude-standard").split("\0") if p.endswith(".py")]
+    now = [p for p in python if (root / p).is_file()]
+    recorded = {file for file, _ in ran} | {test.split("::")[0] for test in lines}
+    written = data_file.stat().st_mtime_ns
+    if any(not (root / p).is_file() or (root / p).stat().st_mtime_ns > written for p in recorded.union(now)):
+        raise NotMeasured("a Python file changed since the run")
     defined: set[str] = set()
     new: dict[str, bool] = {}
-    for path in sorted(p for p in now if (root / p).is_file()):
+    for path in sorted(filter(_is_test_file, now)):
         tests = dict(defined_tests(ast.parse((root / path).read_text(encoding="utf-8")), path, marker))
         if tests:
             defined.add(path)

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -79,6 +81,20 @@ def test_a_missing_or_partial_record_is_reported_as_nothing_found(
     assert new_tests.main(["--data", ".coverage", "--base", "HEAD"]) == 0
     out = capsys.readouterr().out
     assert "Not measured" in out and why in out and "new tests:" not in out
+
+
+@pytest.mark.parametrize("change", [lambda: os.utime("pkg.py", (2**32, 2**32)), lambda: os.remove("test_b.py")])
+def test_a_record_from_before_an_edit_is_reported_on(
+    repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, change: Callable[[], None]
+) -> None:
+    monkeypatch.setenv("COVERAGE_CORE", "ctrace")
+    Path("test_b.py").write_text(OLD)
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "--cov", "--cov-context=test"], check=True, capture_output=True)
+    new_tests.main(["--data", ".coverage", "--base", "HEAD"])
+    assert "5 new tests: " in capsys.readouterr().out
+    change()
+    new_tests.main(["--data", ".coverage", "--base", "HEAD"])
+    assert "Not measured: a Python file changed since the run." in capsys.readouterr().out
 
 
 def test_a_suite_that_did_not_finish_is_reported_on(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
