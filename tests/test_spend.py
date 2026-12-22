@@ -18,7 +18,7 @@ from hypothesis import strategies as st
 from moto import mock_aws
 
 from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV
-from nousergon_lib.run_check import derive
+from nousergon_lib.run_check import ATTENTION_EXIT, derive
 from nousergon_lib.spend import monitor
 from nousergon_lib.spend.meters import DEEPINFRA_USAGE_URL
 from nousergon_lib.spend.models import DeepInfraSource, Document, LastRead, Row, SpendConfig, SpendError
@@ -333,7 +333,7 @@ def test_a_crossing_is_never_lost_when_a_run_fails_or_is_killed_at_any_write(
     assert len(puts) >= put
     assert praxis_spend(world.raw(now.strftime("%Y-%m")), "models", now)[0] in (1.0, 21.0)
     if (put, applied) != (3, True):  # there the record was published and the mark stored: nothing to repeat
-        assert run(2100) == (1, True)
+        assert run(2100) == (ATTENTION_EXIT, True)
     assert run(2100) == (0, False)
 
 
@@ -359,7 +359,7 @@ def test_a_crossing_is_reported_by_the_next_run_when_the_verdict_fails_after_mea
         patched.setattr("nousergon_lib.run_check.derive", broken)
         code, status, named = run()
     assert (code != 0, status, named) == (True, "error", False)
-    assert run() == (1, "attention", True)
+    assert run() == (ATTENTION_EXIT, "attention", True)
     assert run() == (0, "ok", False)
 
 

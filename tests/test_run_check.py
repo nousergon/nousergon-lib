@@ -140,8 +140,8 @@ def _fresh(state):
     return [_m(state=state).model_copy(update={"observed_at": datetime.now(timezone.utc)})]
 
 
-@pytest.mark.parametrize("state, code, status", [("ok", 0, "ok"), ("attention", 1, "attention"), ("unknown", 1, "error")])
-def test_only_a_published_ok_exits_zero_and_the_record_says_when_it_goes_stale(s3, state, code, status):
+@pytest.mark.parametrize("state, code, status", [("ok", 0, "ok"), ("attention", run_check.ATTENTION_EXIT, "attention"), ("unknown", 1, "error")])
+def test_only_a_published_ok_exits_zero_and_only_a_published_attention_exits_three_and_the_record_says_when_it_goes_stale(s3, state, code, status):
     assert _run(lambda: _fresh(state)) == code
     record = _record(s3)
     assert record["status"] == status
@@ -175,6 +175,7 @@ def test_a_failed_publish_exits_non_zero_and_keeps_the_old_record(s3, monkeypatc
 
     monkeypatch.setattr("boto3.client", lambda _name: Down())
     assert _run(lambda: _fresh("ok")) == 1
+    assert _run(lambda: _fresh("attention")) == 1  # nobody can see what it found, so it did not work
     assert "invented-secret" not in caplog.text
     assert _record(s3) == before
 
@@ -285,6 +286,7 @@ def test_a_value_read_while_it_could_still_change_is_not_final_when_the_run_ends
 
 def test_a_direct_run_writes_nothing_and_a_unit_without_the_flag_cannot_look_healthy(s3, capsys):
     assert _run(lambda: _fresh("ok"), publish=False) == 1
+    assert _run(lambda: _fresh("attention"), publish=False) == 1
     assert '"status": "ok"' in capsys.readouterr().out
     assert "Contents" not in s3.list_objects_v2(Bucket="example-bucket")
 
@@ -309,7 +311,7 @@ def test_a_refused_argument_is_not_echoed(s3, caplog, capsys):
 
 def test_an_event_is_marked_as_reported_only_after_its_record_is_stored(s3, monkeypatch, capsys, caplog):
     marked = []
-    assert _run(lambda: _fresh("attention"), on_published=lambda: marked.append(_record(s3)["status"])) == 1
+    assert _run(lambda: _fresh("attention"), on_published=lambda: marked.append(_record(s3)["status"])) == run_check.ATTENTION_EXIT
     assert marked == ["attention"]
 
     def broken():
@@ -319,6 +321,7 @@ def test_an_event_is_marked_as_reported_only_after_its_record_is_stored(s3, monk
         logging.getLogger("lib").error("secret-text")
         raise KeyboardInterrupt("secret-text")
 
+    assert _run(lambda: _fresh("attention"), on_published=broken) == 1  # not 3: the run did not finish its work
     assert (_run(lambda: _fresh("ok"), on_published=broken), _run(lambda: _fresh("ok"), on_published=interrupted)) == (1, 130)
     assert "secret-text" not in "".join(capsys.readouterr()) + caplog.text
     # An error record may lack the event, so it is not marked.

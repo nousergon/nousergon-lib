@@ -33,6 +33,10 @@ from nousergon_lib.fleet_check_result import (
 #: Clock difference allowed before an ``observed_at`` in the future is refused.
 CLOCK_SKEW = timedelta(minutes=5)
 
+#: Exit status of a published ``attention``: the check worked and found something. It is not 0, so the
+#: unit still fails and its failure hook still runs; the journal keeps it apart from a broken check.
+ATTENTION_EXIT = 3
+
 #: Longest summary :func:`run_check` publishes. Problems come first, and findings are never cut.
 SUMMARY_LIMIT = 1000
 
@@ -191,9 +195,10 @@ def run_check(
 ) -> int:
     """Measure, derive the verdict with :func:`derive`, publish the record, and return the exit status.
 
-    The exit status is 0 only for an ``ok`` that was published. ``attention``, ``error``, a failed
-    publish and a dry run exit 1, so the unit that runs the check fails and its failure hook tells
-    someone. The record is a display for the console, not the alarm: this function does not page.
+    The exit status is 0 only for an ``ok`` that was published, and :data:`ATTENTION_EXIT` only for an
+    ``attention`` that was. ``error``, a failed publish and a dry run exit 1. Anything but 0 fails the
+    unit that runs the check, and its failure hook tells someone. The record is a display for the
+    console, not the alarm: this function does not page.
 
     ``expected`` comes from the caller's declared configuration and is fixed before measuring. The
     record is stale after ``valid_until``: the start plus ``cadence_minutes`` plus ``grace_minutes``.
@@ -230,7 +235,7 @@ def run_check(
             started = datetime.now(timezone.utc)
             try:
                 status, summary, findings = derive(list(measure()), expected, started, datetime.now(timezone.utc))
-                code = int(status != STATUS_OK)
+                code = {STATUS_OK: 0, STATUS_ATTENTION: ATTENTION_EXIT}.get(status, 1)
             except BaseException as exc:  # noqa: BLE001 - a check that breaks must say so
                 code = _exit_status(exc)
                 status, summary = STATUS_ERROR, f"The check failed before it could measure: {failure_location(exc)}"
@@ -250,8 +255,8 @@ def run_check(
             else:
                 outcome = "dry-run"
                 print(json.dumps(envelope, indent=2), flush=True)
-            if outcome != "published":
-                code = code or 1
+            if outcome != "published" and code in (0, ATTENTION_EXIT):
+                code = 1
         except BaseException as exc:  # noqa: BLE001 - its text must not reach the journal
             code, outcome = _exit_status(exc), f"failed: {failure_location(exc)}"
         print(json.dumps({"component": check_id, "step": "check", "status": status, "findings": count,

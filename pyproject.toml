@@ -21,7 +21,7 @@ requires-python = ">=3.10"
 authors = [{ name = "Brian McMahon" }]
 license = { text = "AGPL-3.0-only" }
 dependencies = [
-    "cronsim>=2.6",  # nousergon_lib.workflow_health; 2.6 is the first version that iterates backwards
+    "cronsim>=2.6",  # workflow_health, success_share; 2.6 is the first version that iterates backwards
     "boto3>=1.35.69",  # first S3 PutObject with IfMatch (nousergon_lib.spend.store)
     "pydantic>=2.0",
     "pyyaml>=6.0",
@@ -121,7 +121,7 @@ contracts = ["jsonschema>=4.21"]
 # console that renders it as state -- so the dependency is declared rather than
 # guarded by a try/except that would publish unvalidated.
 gates = ["jsonschema>=4.21"]
-# Postgres driver alone, for writers that need no vector stack (nousergon_lib.actions_billing).
+# Postgres driver alone, for writers that need no vector stack (actions_billing, success_share).
 postgres = ["psycopg2-binary>=2.9"]
 rag = [
     "psycopg2-binary>=2.9",

@@ -20,6 +20,7 @@ from hypothesis import strategies as st
 
 from nousergon_lib import run_check, workflow_health
 from nousergon_lib.github_http import GitHubRateLimitFault
+from nousergon_lib.run_check import ATTENTION_EXIT
 from nousergon_lib.workflow_health import Repository, Schedule, last_fires, main, measure_repository, read_schedule
 
 NOW = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)  # a Tuesday
@@ -308,8 +309,8 @@ def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, replies: Replies, *fla
 
 
 @pytest.mark.parametrize(("replies", "status", "code"), [
-    (_github(), "ok", 0), (_github(runs=_runs("FFF")), "attention", 1), ({}, "error", 1)])
-def test_only_a_published_ok_exits_zero(
+    (_github(), "ok", 0), (_github(runs=_runs("FFF")), "attention", ATTENTION_EXIT), ({}, "error", 1)])
+def test_the_exit_status_is_the_published_verdict(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]],
     replies: Replies, status: str, code: int) -> None:
     assert _run(monkeypatch, tmp_path, replies, "--publish", config=f"{CONFIG}  acme/gadgets: {{}}\n") == code
