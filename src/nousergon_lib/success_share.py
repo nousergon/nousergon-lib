@@ -26,7 +26,8 @@ repaired failure is a rerun and not a failure.
 
 Correct is systemd's "unit succeeded", or GitHub's conclusion ``success``. With ``run_check: true`` it is
 also ``run_check.ATTENTION_EXIT``: that check worked, and what it found is not its own failure. A skipped
-run is not counted. An occasion with no result is missing and lowers the share.
+run, or a start that an unmet ``Condition...=`` declined, is not counted. An occasion with no result is
+missing and lowers the share: no start came, or a dependency, the start limit or a hung run prevented it.
 
 - ``ok``: the share meets the target even if every missing occasion failed.
 - ``attention``: it misses the target whatever the missing ones did.
@@ -80,13 +81,15 @@ if TYPE_CHECKING:
 DAY = timedelta(days=1)
 #: A run that takes longer than this grades old figures.
 MAX_AGE = timedelta(hours=1)
-#: An interval timer drifts, so only a longer gap than two intervals is a missed start. Past this
-#: length a whole day without a start would stay unnoticed: use ``OnCalendar=`` there.
+#: The last start before the days that are counted must lie in the day read before them. For a longer
+#: interval use ``OnCalendar=``.
 MAX_INTERVAL = timedelta(hours=12)
 #: Backstop for one host command.
 COMMAND_SECONDS = 300
 
 #: systemd's own message ids: ``systemd.catalog`` lists them.
+STARTING = "7d4958e842da4a758f6c1cdc7b36dcc5"
+STARTED = "39f53479d3a045ac8e11786248231fbf"
 SUCCEEDED = "7ad2d189f7e94e70a38c781354912448"
 FAILED = "d9b373ed55a64feb8242e02dbe79a49c"
 SKIPPED = "0e4284a0caca4bfc81c0bb6786972673"
@@ -227,26 +230,35 @@ def _time(entry: Mapping[str, object]) -> datetime:
 
 
 def unit_runs(entries: Iterable[Mapping[str, object]], check: bool) -> list[Run]:
-    """The runs a unit's journal entries describe, in order of their start. Pure."""
-    runs: dict[str, Run] = {}
+    """The runs a unit's journal entries describe, in order of their start. Pure.
+
+    Only a start opens a run and its result closes it. What systemd logs afterwards about a start that a
+    dependency, a condition or the start limit refused carries the last run's id, and must not change it.
+    """
+    runs: list[Run] = []
+    by_id: dict[object, Run] = {}
     restarting = False
     for entry in entries:
-        kind = entry.get("MESSAGE_ID")
+        kind, run_id, at = entry.get("MESSAGE_ID"), entry.get("INVOCATION_ID"), _time(entry)
         if kind == RESTARTING:  # logged under the run that failed: the next start is its rerun
             restarting = True
             continue
         if kind == FAILED:  # also logged when the start limit refuses that rerun, and then no start follows
             restarting = False
-            if entry.get("UNIT_RESULT") == "start-limit-hit":
-                continue
-        run_id = entry.get("INVOCATION_ID")
-        if not isinstance(run_id, str):
-            continue
-        at = _time(entry)
-        if run_id not in runs:
-            runs[run_id] = Run(at, at, restarting)
+        # An unmet Condition...= shares its message id with "Started" and "Finished": only the text differs.
+        if kind == STARTED and " was skipped because " in str(entry.get("MESSAGE")):
+            runs.append(Run(at, at, False, "skipped"))
             restarting = False
-        run = runs[run_id]
+            continue
+        run = by_id.get(run_id)
+        if run is None:
+            if run_id and kind in (STARTING, STARTED):
+                runs.append(Run(at, at, restarting))
+                by_id[run_id] = runs[-1]
+                restarting = False
+            continue
+        if run.outcome is not None:
+            continue
         run.end = at
         if kind == EXITED and entry.get("COMMAND") == "ExecStart":
             run.exit_status = str(entry.get("EXIT_STATUS"))
@@ -257,7 +269,7 @@ def unit_runs(entries: Iterable[Mapping[str, object]], check: bool) -> list[Run]
         elif kind == FAILED:
             found = check and entry.get("UNIT_RESULT") == "exit-code" and run.exit_status == str(ATTENTION_EXIT)
             run.outcome = "good" if found else "bad"
-    return list(runs.values())
+    return runs
 
 
 def _occasion(at: datetime, attempts: Sequence[Run]) -> Occasion | None:
@@ -288,8 +300,19 @@ def calendar_occasions(due: Sequence[datetime], runs: Sequence[Run]) -> list[Occ
     return [occasion for occasion in found if occasion is not None]
 
 
-def interval_occasions(interval: timedelta, runs: Sequence[Run], since: datetime, now: datetime) -> list[Occasion]:
-    """One occasion per start that is not an automatic restart, and one per start missing from a gap."""
+class Interval(NamedTuple):
+    """How an interval timer repeats."""
+
+    every: timedelta
+    #: Counted from the end of the last run (``OnUnitInactiveSec=``) or from its start.
+    from_end: bool
+    #: How late systemd may start it: ``AccuracySec=`` and ``RandomizedDelaySec=``. A start lost from an
+    #: interval that is no longer than this looks like a late one, and does not show.
+    delay: timedelta
+
+
+def interval_occasions(timer: Interval, runs: Sequence[Run], since: datetime, now: datetime) -> list[Occasion]:
+    """One occasion per start that is not an automatic restart, and one per start that did not come when due."""
     groups: list[list[Run]] = []
     for run in runs:
         if run.restart and groups:
@@ -297,14 +320,19 @@ def interval_occasions(interval: timedelta, runs: Sequence[Run], since: datetime
         else:
             groups.append([run])
     found: list[Occasion] = []
-    last = since
+    expected = since
     for start, group in [*((group[0].start, group) for group in groups), (now, None)]:
-        if start - last > 2 * interval:
-            found += [Occasion(last + step * interval, None) for step in range(1, (start - last) // interval)]
+        late = start - expected
+        if late > timer.delay + timer.every / 10:  # a tenth more, for a host that is slow to start it
+            missed = max(1, round(late / timer.every))
+            found += [Occasion(expected + step * timer.every, None) for step in range(missed)]
         if group is not None:
             occasion = _occasion(start, group)
-            # The starts that a hung or failed run blocked are missing too.
-            last = group[-1].end if occasion is None or occasion.good else start
+            end = group[-1].end
+            if occasion is not None and not occasion.good and end - start >= timer.every:
+                expected = start + timer.every  # the starts that a hung run blocked are missing too
+            else:
+                expected = end + timer.every if timer.from_end else max(start + timer.every, end)
             if occasion is not None:
                 found.append(occasion)
     return found
@@ -334,6 +362,13 @@ def _due_times(expression: str, start: datetime, end: datetime) -> list[datetime
     return [moment for moment in due if start <= moment < end]
 
 
+def _span(text: str) -> timedelta:
+    found = re.search(r"^\s*\S?s: (\d+)$", _command("systemd-analyze", "timespan", text), re.M)
+    if found is None:
+        raise ValueError("a time span that can't be read")
+    return timedelta(microseconds=int(found[1]))
+
+
 def timer_days(
     timer: str, check: bool, start: datetime, end: datetime, now: datetime
 ) -> tuple[str, Days]:
@@ -341,7 +376,7 @@ def timer_days(
     begins = _journal_begins()
     if begins is None or begins > start:
         raise ValueError("the journal does not reach back that far, or may not be read")
-    shown = _command("systemctl", "show", timer, "--property=LoadState,Unit,TimersCalendar,TimersMonotonic")
+    shown = _command("systemctl", "show", timer, "--property=LoadState,Unit,TimersCalendar,TimersMonotonic,AccuracyUSec,RandomizedDelayUSec")
     unit = re.search(r"^Unit=(\S+)$", shown, re.M)
     if "LoadState=loaded\n" not in shown or unit is None:
         raise ValueError("the timer is not loaded")
@@ -356,12 +391,14 @@ def timer_days(
         due = sorted({at for expression in calendar for at in _due_times(expression, start, now)})
         schedule, occasions = "; ".join(sorted(calendar)), calendar_occasions(due, runs)
     else:
-        spans = [re.search(r"^\s*\S?s: (\d+)$", _command("systemd-analyze", "timespan", text), re.M) for _, text in repeated]
-        interval = min(timedelta(microseconds=int(span[1])) for span in spans if span)
-        if len(spans) != len([span for span in spans if span]) or not timedelta(0) < interval <= MAX_INTERVAL:
-            raise ValueError("an interval that can't be read or is over 12 hours")
-        schedule = "; ".join(sorted(f"{name}={text}" for name, text in repeated))
-        occasions = interval_occasions(interval, runs, since, now)
+        delays = re.findall(r"^(?:Accuracy|RandomizedDelay)USec=(.+)$", shown, re.M)
+        if len(repeated) != 1 or len(delays) != 2:
+            raise ValueError("more than one interval, or no accuracy and delay")
+        [(kind, text)] = repeated
+        interval = Interval(_span(text), kind == "OnUnitInactive", _span(delays[0]) + _span(delays[1]))
+        if not timedelta(0) < interval.every <= MAX_INTERVAL:
+            raise ValueError("an interval of zero or over 12 hours")
+        schedule, occasions = f"{kind}={text}", interval_occasions(interval, runs, since, now)
     days: Days = {day: Counts() for day in _days(start, end)}
     for occasion in occasions:
         if start <= occasion.at < end:

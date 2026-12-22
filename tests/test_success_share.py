@@ -26,6 +26,7 @@ from nousergon_lib.success_share import Counts, Occasion, Row, Run
 
 T0 = datetime(2030, 3, 1, tzinfo=timezone.utc)
 MINUTE, HOUR, DAY = timedelta(minutes=1), timedelta(hours=1), timedelta(days=1)
+EVERY_MINUTE = success_share.Interval(MINUTE, False, delay=timedelta(0))
 D = [date(2030, 3, day) for day in range(1, 10)]
 
 
@@ -74,18 +75,41 @@ def test_a_hung_run_does_not_hide_the_starts_it_blocked():
     due = [T0 + step * HOUR for step in range(12)]
     runs = [run(timedelta(0), "bad", length=10.5 * HOUR), run(11 * HOUR, "good")]
     calendar = success_share.calendar_occasions(due, runs)
-    interval = success_share.interval_occasions(HOUR, runs, T0, T0 + 12 * HOUR)
+    interval = success_share.interval_occasions(success_share.Interval(HOUR, False, MINUTE), runs, T0, T0 + 12 * HOUR)
     for occasions in (calendar, interval):
         assert goods(occasions).count((None, False)) == 10
         assert [occasion.good for occasion in occasions if occasion.good is not None] == [False, True]
 
 
 def test_a_restart_that_the_start_limit_refuses_does_not_make_the_next_run_a_rerun():
-    entries = [entry(0, "start"), entry(1, success_share.FAILED, UNIT_RESULT="exit-code"), entry(1, success_share.RESTARTING),
+    entries = [entry(0, success_share.STARTING), entry(1, success_share.FAILED, UNIT_RESULT="exit-code"), entry(1, success_share.RESTARTING),
                entry(2, success_share.FAILED, UNIT_RESULT="exit-code"),  # systemd repeats the first run's result
-               entry(60, "start", "r2"), entry(61, success_share.SUCCEEDED, "r2")]
+               entry(60, success_share.STARTING, "r2"), entry(61, success_share.SUCCEEDED, "r2")]
     runs = success_share.unit_runs(entries, False)
-    assert goods(success_share.interval_occasions(MINUTE, runs, T0, T0 + 2 * MINUTE)) == [(False, False), (True, False)]
+    assert goods(success_share.interval_occasions(EVERY_MINUTE, runs, T0, T0 + 2 * MINUTE)) == [(False, False), (True, False)]
+
+
+def test_a_refused_start_never_stretches_or_changes_the_run_before_it():
+    """systemd logs each refusal under the id of the last run."""
+    def good(hour: int, run_id: str) -> list[dict[str, object]]:
+        return [entry(hour * 3600, success_share.STARTING, run_id), entry(hour * 3600 + 5, success_share.SUCCEEDED, run_id),
+                entry(hour * 3600 + 5, success_share.STARTED, run_id, MESSAGE="Finished Example job.")]
+
+    entries = [
+        *good(0, "r1"),
+        entry(3600, "be02cf6855d2428ba40df7e9d022f03d", JOB_RESULT="dependency", MESSAGE="Dependency failed for Example job."),
+        entry(7200, None, MESSAGE="Start request repeated too quickly."),
+        entry(7200, success_share.FAILED, UNIT_RESULT="start-limit-hit"),
+        entry(10800, success_share.STARTED, JOB_RESULT="done", MESSAGE="Example job was skipped because of an unmet condition check (ConditionPathExists=/x)."),
+        *good(4, "r2"),
+    ]
+    runs = success_share.unit_runs(entries, False)
+    now = T0 + 4.5 * HOUR
+    wanted = [(True, False), (None, False), (None, False), (True, False)]  # the skipped start was not due
+    assert goods(success_share.calendar_occasions([T0 + step * HOUR for step in range(5)], runs)) == wanted
+    for from_end in (True, False):
+        timer = success_share.Interval(HOUR, from_end, delay=MINUTE)
+        assert goods(success_share.interval_occasions(timer, runs, T0, now)) == wanted
 
 
 def test_a_skipped_run_was_not_due():
@@ -109,15 +133,35 @@ def test_a_calendar_read_only_in_part_is_an_error_and_not_one_long_occasion(monk
 
 def test_an_interval_timer_that_drifts_misses_nothing_and_one_that_stops_does():
     runs = [run(step * 1.09 * MINUTE, "good") for step in range(10)]
-    now = runs[-1].end + 1.5 * MINUTE
-    assert goods(success_share.interval_occasions(MINUTE, runs, T0, now)) == [(True, False)] * 10
-    stopped = success_share.interval_occasions(MINUTE, runs, T0, now + HOUR)
+    now = runs[-1].start + 1.05 * MINUTE
+    assert goods(success_share.interval_occasions(EVERY_MINUTE, runs, T0, now)) == [(True, False)] * 10
+    stopped = success_share.interval_occasions(EVERY_MINUTE, runs, T0, now + HOUR)
     assert sum(occasion.good is None for occasion in stopped) == 60
+
+
+@pytest.mark.parametrize("from_end", [True, False])
+def test_an_interval_timer_that_loses_every_second_start_does_not_read_as_whole(from_end):
+    runs = [run(2 * step * MINUTE, "good") for step in range(5)]
+    timer = success_share.Interval(MINUTE, from_end, delay=timedelta(seconds=30))
+    found = success_share.interval_occasions(timer, runs, T0, runs[-1].end)
+    assert goods(found) == [(True, False), (None, False)] * 4 + [(True, False)]
+
+
+def test_a_failed_run_shorter_than_the_interval_blocks_no_start():
+    runs = [run(timedelta(0), "bad", length=HOUR / 2), run(1.5 * HOUR, "good")]
+    timer = success_share.Interval(HOUR, from_end=True, delay=MINUTE)
+    assert goods(success_share.interval_occasions(timer, runs, T0, runs[-1].end)) == [(False, False), (True, False)]
+
+
+def test_a_start_within_the_delay_the_timer_allows_is_not_missed():
+    runs = [run(step * 1.4 * MINUTE, "good") for step in range(5)]
+    timer = success_share.Interval(MINUTE, False, delay=timedelta(seconds=20))
+    assert goods(success_share.interval_occasions(timer, runs, T0, runs[-1].end)) == [(True, False)] * 5
 
 
 def test_an_automatic_restart_is_not_a_second_occasion():
     runs = [run(MINUTE, "bad"), run(1.2 * MINUTE, "good", restart=True), run(2 * MINUTE, "bad")]
-    assert goods(success_share.interval_occasions(MINUTE, runs, T0, T0 + 3 * MINUTE)) == [(True, True), (False, False)]
+    assert goods(success_share.interval_occasions(EVERY_MINUTE, runs, T0 + MINUTE, T0 + 3 * MINUTE)) == [(True, True), (False, False)]
 
 
 def entry(second: int, kind: str | None, run_id: str = "r1", **fields: str) -> dict[str, object]:
@@ -128,7 +172,7 @@ def entry(second: int, kind: str | None, run_id: str = "r1", **fields: str) -> d
 @pytest.mark.parametrize("status, result, outcome", [("3", "exit-code", "good"), ("1", "exit-code", "bad"), ("3", "timeout", "bad")])
 def test_a_check_that_found_a_problem_worked_and_one_that_broke_did_not(status, result, outcome):
     entries = [
-        entry(0, "start"),
+        entry(0, success_share.STARTING),
         entry(5, success_share.EXITED, COMMAND="ExecStart", EXIT_STATUS=status),
         entry(6, success_share.EXITED, COMMAND="ExecStopPost", EXIT_STATUS="7"),
         entry(7, success_share.FAILED, UNIT_RESULT=result),

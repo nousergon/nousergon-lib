@@ -17,6 +17,8 @@ import pytest
 
 from nousergon_lib import success_share
 
+#: While it exists, the starts that depend on it are refused.
+BROKEN = Path("/run/share-broken")
 UNITS = Path("/etc/systemd/system")
 RUN_CHECK = """
 import os, sys
@@ -44,12 +46,22 @@ SERVICES = {
     "declined": "ExecCondition=/usr/bin/false\nExecStart=/usr/bin/true",
     "finds": f"{PYTHON} attention",
     "breaks": f"{PYTHON} unknown",
-    # Its own exit is a finding, but its clean-up fails with another status.
     "refused": "ExecStart=/usr/bin/true",  # started once more than its start limit allows
+    "needed": f"ExecStart=/usr/bin/test ! -e {BROKEN}",
+    "depends": "ExecStart=/usr/bin/true",
+    "conditional": "ExecStart=/usr/bin/true",
     # Its one allowed start fails, and the start limit refuses the restart.
     "limited": "Restart=on-failure\nRestartSec=100ms\nStateDirectory=share-limited\n"
                "ExecStart=/bin/sh -c 'test -e /var/lib/share-limited/x || { touch /var/lib/share-limited/x; exit 1; }'",
+    # Its own exit is a finding, but its clean-up fails with another status.
     "cleanup": "ExecStart=/bin/sh -c 'exit 3'\nExecStopPost=/bin/sh -c 'exit 7'",
+}
+#: What some of them have in [Unit].
+UNIT_LINES = {
+    "limited": "StartLimitIntervalSec=600\nStartLimitBurst=1",
+    "refused": "StartLimitIntervalSec=600\nStartLimitBurst=1",
+    "depends": "Requires=share-needed.service\nAfter=share-needed.service",
+    "conditional": f"ConditionPathExists=!{BROKEN}",
 }
 
 
@@ -58,8 +70,7 @@ def sh(*argv: str) -> str:
 
 
 def install(name: str, service: str, timer: str) -> None:
-    limit = "[Unit]\nStartLimitIntervalSec=600\nStartLimitBurst=1\n" if name in ("limited", "refused") else ""
-    _ = (UNITS / f"share-{name}.service").write_text(f"{limit}[Service]\nType=oneshot\n{service}\n")
+    _ = (UNITS / f"share-{name}.service").write_text(f"[Unit]\n{UNIT_LINES.get(name, '')}\n[Service]\nType=oneshot\n{service}\n")
     _ = (UNITS / f"share-{name}.timer").write_text(f"[Timer]\nAccuracySec=100ms\n{timer}\n")
 
 
@@ -72,7 +83,7 @@ def installed():
     for name, service in SERVICES.items():
         install(name, service, "OnActiveSec=100ms")
     install("calendar", "ExecStart=/usr/bin/true", "OnCalendar=*-*-* *:*:00 UTC")
-    install("interval", "ExecStart=/usr/bin/true", "OnActiveSec=100ms\nOnUnitActiveSec=4s")
+    install("interval", "ExecStart=/usr/bin/true", "OnActiveSec=100ms\nOnUnitActiveSec=10s")
     _ = sh("systemctl", "daemon-reload")
 
 
@@ -112,6 +123,28 @@ def test_the_journal_says_how_each_kind_of_run_ended():
     assert [run.outcome for run in runs("cleanup", check=True)] == ["good"]
 
 
+def test_a_start_refused_by_a_dependency_or_a_condition_does_not_change_the_run_before_it():
+    names = ("depends", "conditional")
+    for name in names:
+        _ = sh("systemctl", "start", f"share-{name}.service")
+    before = {name: runs(name)[-1] for name in names}
+    assert [run.outcome for run in before.values()] == ["good", "good"]
+    time.sleep(1)
+    BROKEN.touch()
+    with pytest.raises(subprocess.CalledProcessError):
+        _ = sh("systemctl", "start", "share-depends.service")
+    _ = sh("systemctl", "start", "share-conditional.service")
+    time.sleep(1)
+
+    said = " ".join(str(entry["MESSAGE"]) for entry in success_share._journal("UNIT=share-depends.service"))
+    assert "Dependency failed" in said
+    assert runs("depends")[-1] == before["depends"]
+    *_, last, skipped = runs("conditional")
+    assert last == before["conditional"]
+    assert (skipped.outcome, skipped.start) == ("skipped", skipped.end)
+    assert skipped.start > last.end
+
+
 def test_a_timer_that_stops_shows_as_occasions_without_a_result():
     begin = datetime.now(timezone.utc)
     _ = sh("systemctl", "start", "share-calendar.timer", "share-interval.timer")
@@ -129,12 +162,12 @@ def test_a_timer_that_stops_shows_as_occasions_without_a_result():
     assert due - good >= 1  # what it missed after it was stopped
 
     schedule, days = success_share.timer_days("share-interval.timer", False, begin, now, now)
-    assert schedule == "OnUnitActive=4s"
+    assert schedule == "OnUnitActive=10s"
     assert sum(counts.bad for counts in days.values()) == 0
     before = success_share.timer_days("share-interval.timer", False, begin, stopped, stopped)[1]
-    assert sum(counts.good for counts in before.values()) >= 25
+    assert sum(counts.good for counts in before.values()) >= 10
     assert sum(counts.due - counts.good for counts in before.values()) == 0  # drift alone is not a missed start
-    assert sum(counts.due - counts.good for counts in days.values()) >= 10
+    assert sum(counts.due - counts.good for counts in days.values()) >= 4
 
 
 def test_a_period_the_journal_does_not_cover_is_not_graded():
