@@ -91,8 +91,9 @@ def _semgrep(tree: Path, rules: Path, scratch: Path, required: set[str]) -> Iter
         path = match["path"]
         first, last = match["start"], match["end"]
         matched = (tree / path).read_bytes()[first["offset"] : last["offset"]]
+        condition = match["extra"].get("metadata", {}).get("condition", "one_home")
         yield Observation(
-            Finding("one_home", path, first["line"], match["extra"]["message"]),
+            Finding(condition, path, first["line"], match["extra"]["message"]),
             (match["check_id"], path, matched.hex()),
         )
 

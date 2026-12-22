@@ -89,6 +89,8 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
         matches = [match]
         if cwd == head:
             matches.append(dict(match, start={"line": 2, "offset": 8}, end={"offset": 15}))
+            leak = {"message": "Report the type only", "metadata": {"condition": "no_leaks"}}
+            matches.append(dict(match, check_id="leak", extra=leak))
         return semgrep(cwd, matches)
 
     monkeypatch.setattr(principles_review, "_run", tool)
@@ -102,6 +104,7 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
             actionlint=CONFIG["actionlint"],
         vulture_confidence=80,
     ) == [
+        principles_review.Finding("no_leaks", "code.py", 1, "Report the type only"),
         principles_review.Finding("delete_unused", "code.py", 2, "Unused code: import"),
         principles_review.Finding("one_home", "code.py", 2, "Use the pin file"),
         principles_review.Finding("no_duplication", "copies.py", 32, "Duplicates reference/code.py; also in unchanged.py"),
@@ -561,7 +564,13 @@ def test_omitted_flags_load_shipped_rules_and_installed_reference_packages(tmp_p
         assert base == head == tmp_path
         assert list(options["changed"]) == ["source.py"]
         rules = yaml.safe_load(options["rules"].read_text(encoding="utf-8"))
-        assert {rule["id"] for rule in rules["rules"]} == {"fleet-dependency-pin-home", "workflow-cron-location"}
+        assert {rule["id"]: rule.get("metadata", {}).get("condition") for rule in rules["rules"]} == {
+            "fleet-dependency-pin-home": None,
+            "workflow-cron-location": None,
+            "hand-written-metric-beside-check-record": None,
+            "library-error-text-in-published-check": "no_leaks",
+            "rejected-config-value-in-traceback": "no_leaks",
+        }
         assert [path.name for path in options["references"]] == ["nousergon_lib", "krepis"]
         assert options["jscpd"]["minTokens"] == 100
         assert options["vulture_confidence"] == 80

@@ -97,6 +97,22 @@ jobs:
         shell: bash  # with pipefail, so a crash shows on this step
         run: python -m nousergon_lib.testing.new_tests --data .coverage --base HEAD^1 | tee -a "${GITHUB_STEP_SUMMARY}"
 
+      # The scanner's own Semgrep, in a venv away from the package's dependencies. The second run is the same
+      # code behind a byte-order mark and with a match statement, which Semgrep reads with another parser.
+      - name: Test the principles rules against reviewed code
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m venv "$RUNNER_TEMP/semgrep"
+          "$RUNNER_TEMP/semgrep/bin/pip" install --quiet --only-binary :all: --require-hashes --requirement scripts/semgrep.lock.txt
+          export PATH="$RUNNER_TEMP/semgrep/bin:$PATH"
+          code=tests/fixtures/principles/rules.semgrep.py
+          other="$RUNNER_TEMP/rules.semgrep.py"
+          { printf '\xef\xbb\xbf'; cat "$code"; printf 'match logger:\n    case _:\n        pass\n'; } > "$other"
+          for file in "$code" "$other"; do
+            semgrep scan --test --metrics=off --disable-version-check \
+              --config src/nousergon_lib/principles/rules.semgrep.yaml "$file"
+          done
+
       # repository-baseline-policy.md §5.1 — a badge whose value is written by
       # a human is forbidden: it renders identically to a real one and becomes
       # false the moment reality moves without anyone editing a file. The
