@@ -1,6 +1,6 @@
 # Review rubric
 
-Builders and reviewers read this same file. The author answers every line in the pull request body; the reviewer checks every line against the code. "n/a" needs a reason.
+Builders and reviewers read this same file. The author answers every line in the pull request body; the reviewer checks every line against the code.
 
 Each line has a stable id. This rubric has 14 lines. A new kind of finding adds a line. A kind that repeats also gets an automated check.
 
@@ -8,7 +8,19 @@ Each line has a stable id. This rubric has 14 lines. A new kind of finding adds 
 
 **Re-reviews.** Check the earlier findings and the new diff. Do not start over. A new blocking finding in unchanged code counts only if it breaks a line on a production path, and says why the earlier round missed it.
 
-**Small changes.** Low-complexity changes may answer all lines that do not apply together, with one reason: `- rest: n/a, documentation only`.
+## How to answer
+The pull request body holds exactly one fenced `yaml` block that starts with `rubric:` and has one entry for every line below. `python -m nousergon_lib.pr_rubric --blank` prints the block to fill in. This example shows three of the entries:
+
+```yaml
+rubric:
+  1a: {status: met, evidence: "loader.py:41 raises on an unreadable file; test_unreadable_file_is_error"}
+  1c: {status: not_applicable, evidence: "stores nothing and calls nothing external"}
+  1d: {status: unknown, evidence: "alarm not yet seen firing; needs a live run"}
+```
+
+- `status` is `met`, `not_applicable` or `unknown`. Use `unknown` when you are unsure, have not tested it or have not met it yet. A change with an `unknown` is not ready for review.
+- `evidence` is always needed, at least 10 characters. For `not_applicable` it is the reason. Write `unknown`, never todo, tbd, fixme or xxx.
+- `python -m nousergon_lib.pr_rubric BODY.md` checks the form only. The reviewer checks that the evidence is true and that a `not_applicable` line really does not apply.
 
 ## 1. Fixes the whole class of failure, and adds the alarm that would have caught it
 - **1a Fail closed.** Missing, stale, partial, malformed or unreadable data gives "unknown" or an error. It is never healthy, zero or empty, and it never overwrites good stored state.

@@ -36,46 +36,14 @@ Scope, deliberately narrow:
   at 150 so it stays a backstop for the shape rather than a word-counting
   nag. Reviewers hold the 120.
 
-**The rubric answers** are opt-in, ``check_body(..., rubric=True)``, and holds
-for every author. The packaged ``review-rubric.md`` is the list authors and
-reviewers share; its ids are read from that file, and the body answers each::
-
-    Rubric: src/nousergon_lib/review-rubric.md
-    - 1a: an unreadable file raises, so the check goes red
-    - 1c: n/a, the check stores nothing
-
-A ``complexity:low`` pull request may answer every line that does not apply
-at once, ``- rest: n/a, <reason>``. The check proves that each line was
-answered, never that the answer is true; the reviewer does that. An answer is
-any rendered list item, paragraph line or table row that starts with the id.
-
-``python -m nousergon_lib.pr_body_shape PULL.json EXEMPT.yaml`` enforces them
-alone, on GitHub's own pull request document. Needs ``[pr-body]``.
-
 What it can NOT see, and does not pretend to: whether the proof sentence's
 command actually ran before the PR opened. That half stays review-enforced.
 """
 
 from __future__ import annotations
 
-import json
 import re
-import sys
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
-from importlib.resources import files
-from pathlib import Path
-from string import ascii_lowercase
-from typing import TYPE_CHECKING
-
-from pydantic import BaseModel, ConfigDict, TypeAdapter
-from yaml import YAMLError
-
-from nousergon_lib.review_policy import Complexity, complexity_of
-from nousergon_lib.yaml_strict import safe_load_unique
-
-if TYPE_CHECKING:
-    from markdown_it.tree import SyntaxTreeNode
 
 #: The paragraph limit this check enforces. The policy's target is 120.
 MAX_PROSE_WORDS = 150
@@ -114,24 +82,16 @@ _FURNITURE = re.compile(
     re.IGNORECASE,
 )
 
-RUBRIC_FILE = "review-rubric.md"
-#: The one answer that may stand for every id that does not apply.
-_REST = "rest"
-_RUBRIC_ROW = re.compile(r"\*\*(\d[a-z]) ([^*]+)\.\*\* \S.*", re.DOTALL)
-_NOT_APPLICABLE = re.compile(r"\W*(?:n[/.]?a|not applicable|none)\b", re.IGNORECASE)
-_UNANSWERED = re.compile(r"\W*(?:<.*>|todo|tbd|fixme)?\W*", re.IGNORECASE | re.DOTALL)
-
 
 @dataclass
 class ShapeResult:
     """The verdict on one body: ``ok``, the problems found, and why it was
-    in or out of scope. ``rubric_problems`` is empty unless asked for."""
+    in or out of scope."""
 
     ok: bool
     scope: str
     problems: list[str] = field(default_factory=list)
     prose_words: int = 0
-    rubric_problems: list[str] = field(default_factory=list)
 
 
 def is_agent_authored(body: str) -> bool:
@@ -160,116 +120,12 @@ def prose_word_count(body: str) -> int:
     return words
 
 
-def _markdown(text: str) -> SyntaxTreeNode:
-    """``text`` as GitHub renders it: CommonMark and tables."""
-    from markdown_it import MarkdownIt  # only [pr-body] installs it
-    from markdown_it.tree import SyntaxTreeNode
-
-    return SyntaxTreeNode(MarkdownIt("commonmark").enable("table").parse(text))
-
-
-def _shown(block: SyntaxTreeNode) -> str:
-    """The text a reader sees in ``block``. Code counts as something written,
-    but nothing in it is read as an id."""
-    marks = dict.fromkeys(("softbreak", "hardbreak", "paragraph"), "\n") | {"td": " | ", "th": " | ", "text": ""}
-    marks |= dict.fromkeys(("code_inline", "code_block", "fence"), " code ")
-    nodes = [n for n in block.walk() if n.type in marks and (marks[n.type] != " code " or n.content.strip())]
-    return "".join(marks[n.type] or n.content for n in nodes).strip()
-
-
-def _rubric_rows() -> dict[str, tuple[str, str]]:
-    """The packaged rubric's ids, each with its title and text. The file says
-    how many lines it has, its sections hold only ``- **1a Title.** text`` rows,
-    and each letters its own from a; anything else means part of it is lost."""
-    text = files("nousergon_lib").joinpath(RUBRIC_FILE).read_text(encoding="utf-8")
-    rows: dict[str, tuple[str, str]] = {}
-    sizes: list[int] = []
-    for block in _markdown(text).children:
-        if block.tag == "h2":
-            sizes.append(0)
-        elif sizes and block.type != "heading":
-            for item in block.children if block.type == "bullet_list" else [block]:
-                source = [n.content for n in item.walk() if n.type == "inline"]
-                row = _RUBRIC_ROW.fullmatch(source[0]) if [n.type for n in item.children] == ["paragraph"] else None
-                if row is None:
-                    raise ValueError(f"{RUBRIC_FILE} holds something other than a rubric row")
-                rows[row[1]] = (row[2], _shown(item).removeprefix(f"{row[1]} {row[2]}. "))
-                sizes[-1] += 1
-    expected = [f"{number}{letter}" for number, size in enumerate(sizes, 1) for letter in ascii_lowercase[:size]]
-    if list(rows) != expected or 0 in sizes or f"This rubric has {len(rows)} lines." not in text:
-        raise ValueError(f"{RUBRIC_FILE} is incomplete")
-    return rows
-
-
-def _is_answer(text: str, title: str = "", row: str = "") -> bool:
-    """Whether ``text``, which followed an id, says more than the rubric's own words, a placeholder or a bare n/a."""
-    own = re.match(rf"[^\w<]*(?:{re.escape(title)})?[^\w<]*(?:{re.escape(row)})?", text, re.IGNORECASE)
-    answer = text[own.end() :] if own else text
-    not_applicable = _NOT_APPLICABLE.match(answer)
-    return not _UNANSWERED.fullmatch(answer, not_applicable.end() if not_applicable else 0)
-
-
-def _split_rubric(body: str, rows: dict[str, tuple[str, str]]) -> tuple[str, dict[str, list[str]]]:
-    """``body`` without its rubric answers, and the text after each id that
-    starts a list item, a paragraph line or a table row, wherever it is. Inside
-    a block, an id starts a new line only before a separator or its title, so a
-    wrapped line may mention one."""
-    lines = body.splitlines()
-    found: dict[str, list[str]] = {}
-    lead = r"\W*(?:\[x\]\W*)?"
-    names = "|".join([*rows, _REST])
-    titles = "|".join(re.escape(title) for title, _ in rows.values())
-    start = re.compile(rf"{lead}({names})\b", re.IGNORECASE)
-    later = re.compile(rf"\n(?={lead}(?:{names})(?:\s*[:—–-]|\s+(?:{titles})))", re.IGNORECASE)
-    for block in _markdown(body).walk():
-        if block.type not in ("list_item", "paragraph", "tr"):
-            continue
-        pieces = later.split(_shown(block))
-        for piece in pieces if block.type == "paragraph" else pieces[:1]:
-            if match := start.match(piece):
-                found.setdefault(match[1].lower(), []).append(" ".join(piece[match.end() :].split()))
-                if block.map:
-                    lines[slice(*block.map)] = [""] * (block.map[1] - block.map[0])
-    return "\n".join(lines), found
-
-
-def _check_rubric(
-    found: dict[str, list[str]], rows: dict[str, tuple[str, str]], complexity: Complexity | None
-) -> list[str]:
-    if not found:
-        return [f"no rubric answers found; write one `- <id>: <answer>` line per line of {RUBRIC_FILE}"]
-    if complexity == "low" and any(_NOT_APPLICABLE.match(t) and _is_answer(t) for t in found.get(_REST, [])):
-        return []
-    return [
-        f"Rubric {name} has no answer (a title, a placeholder or n/a without a reason is none)"
-        for name, row in rows.items()
-        if not any(_is_answer(text, *row) for text in found.get(name, []))
-    ]
-
-
-def check_body(
-    body: str,
-    author_login: str = "",
-    author_type: str = "",
-    *,
-    rubric: bool = False,
-    complexity: Complexity | None = None,
-) -> ShapeResult:
+def check_body(body: str, author_login: str = "", author_type: str = "") -> ShapeResult:
     """Check one PR body against the policy shape.
 
     Never raises on content: every problem is a string in ``problems``, so
     the caller decides whether to fail, comment or only report.
-
-    With ``rubric``, the rubric answers in any author's body are checked into
-    ``rubric_problems`` and left out of the other rules; an unusable rubric
-    file raises.
     """
-    if rubric:
-        rows = _rubric_rows()
-        rest, answers = _split_rubric(body, rows)
-        found = _check_rubric(answers, rows, complexity)
-        shape = check_body(rest, author_login, author_type)
-        return ShapeResult(shape.ok and not found, shape.scope, shape.problems, shape.prose_words, found)
     if author_type.lower() == "bot" or (author_login and _BOT_LOGINS.search(author_login)):
         return ShapeResult(True, "bot author, exempt by policy")
     if not is_agent_authored(body):
@@ -304,44 +160,5 @@ def explain(result: ShapeResult) -> str:
     if result.ok:
         return f"PR body shape OK ({result.scope}, {result.prose_words} prose words)."
     lines = ["PR body does not follow change-control-policy.md § PR body requirements:"]
-    lines += [f"- {p}" for p in result.problems + result.rubric_problems]
+    lines += [f"- {p}" for p in result.problems]
     return "\n".join(lines)
-
-
-class _Exemption(BaseModel):
-    """Pull requests one bot opens from one branch prefix, through ``until``."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    reason: str
-    login: str
-    branch_prefix: str
-    until: date | None = None
-
-
-def main() -> int:
-    """Exit 1 when a rubric line is unanswered, 2 when it could not be checked."""
-    try:
-        pull = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-        exemptions = TypeAdapter(list[_Exemption]).validate_python(
-            safe_load_unique(Path(sys.argv[2]).read_text(encoding="utf-8"))
-        )
-        login, branch = str(pull["user"]["login"]), str(pull["head"]["ref"])
-        for rule in exemptions:
-            expired = rule.until is not None and datetime.now(timezone.utc).date() > rule.until
-            if login == rule.login and branch.startswith(rule.branch_prefix) and not expired:
-                print(f"::notice title=PR body rubric::not checked: {rule.reason}")
-                return 0
-        complexity = complexity_of(str(label["name"]) for label in pull["labels"])
-        found = check_body(pull["body"] or "", rubric=True, complexity=complexity).rubric_problems
-    except (IndexError, KeyError, OSError, TypeError, ValueError, YAMLError) as error:
-        print(f"::error title=PR body rubric::the check could not run: {type(error).__name__}")
-        return 2
-    for problem in found:
-        print(f"::error title=PR body rubric::{problem}")
-    print(f"{len(found)} rubric problem(s)")
-    return 1 if found else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
