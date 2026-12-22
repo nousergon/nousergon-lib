@@ -32,7 +32,7 @@ def item(day: str, quantity: float, repo: str | None = "private-a", **changes: o
 
 
 @pytest.fixture(scope="module")
-def database_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """A throwaway local Postgres: the write rule is SQL, so only a real server can test it."""
     found = sorted(Path("/usr/lib/postgresql").glob("*/bin/pg_ctl")) or [Path(shutil.which("pg_ctl") or "")]
     if not found[-1].is_file():
@@ -44,6 +44,15 @@ def database_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     subprocess.run([*ctl, "-l", str(root / "log"), "-o", f"-k {root} -c listen_addresses=''", "start"], check=True)
     yield f"host={root} user=test dbname=postgres"
     subprocess.run([*ctl, "-m", "immediate", "stop"], check=True)
+
+
+@pytest.fixture
+def database_url(server: str) -> str:
+    """The server without the table, so no test sees another's rows."""
+    with psycopg2.connect(server) as conn, conn.cursor() as cursor:
+        cursor.execute("DROP TABLE IF EXISTS actions_minutes_daily")
+    conn.close()
+    return server
 
 
 @pytest.fixture
@@ -104,7 +113,7 @@ def test_a_corrected_total_replaces_the_stored_one_and_a_rerun_changes_nothing(d
         item("2030-03-01", 9, "public-b"), item("2030-03-02", 30),
     ])
     monkeypatch.setenv("DATABASE_URL", database_url)
-    actions_billing.store(database_url, {NEWEST: {"github_billed_minutes": 999}}, "earlier", datetime(2020, 1, 1, tzinfo=timezone.utc))
+    actions_billing.store(database_url, {NEWEST: {"github_billed_minutes": 149}}, "earlier", datetime(2020, 1, 1, tzinfo=timezone.utc))
 
     for _ in range(2):  # a rerun writes the same rows
         assert actions_billing.main(ARGS) == 0
@@ -124,17 +133,19 @@ def test_a_corrected_total_replaces_the_stored_one_and_a_rerun_changes_nothing(d
 
 
 @pytest.mark.parametrize("first_to_commit", ["started-first", "started-second"])
-def test_a_paused_run_does_not_put_older_minutes_back(database_url, first_to_commit):
+def test_a_paused_run_does_not_put_an_older_report_back(database_url, first_to_commit):
     day = date(2031, 1, 1 if first_to_commit == "started-first" else 2)
     early = actions_billing.database_time(database_url)
     late = actions_billing.database_time(database_url)
     assert early < late
-    runs = [({"minutes": 70}, "early", early), ({"minutes": 150}, "late", late)]
+    # Equal totals, so that only the order of the runs decides.
+    runs = [({"github_billed_minutes": 70, "daily_cap": cap}, run_id, at)
+            for cap, run_id, at in ((100, "early", early), (200, "late", late))]
     if first_to_commit == "started-second":
         runs.reverse()
     refused = [actions_billing.store(database_url, {day: report}, run_id, at) for report, run_id, at in runs]
-    assert refused == ([[], []] if first_to_commit == "started-first" else [[], [day]])
-    assert rows(database_url)[day] == {"minutes": 150}
+    assert refused == [{}, {} if first_to_commit == "started-first" else {day: "a run that started later wrote this row"}]
+    assert rows(database_url)[day]["daily_cap"] == 200
 
 
 def test_a_day_whose_row_was_refused_is_not_healthy(database_url, measured, monkeypatch):
@@ -145,28 +156,40 @@ def test_a_day_whose_row_was_refused_is_not_healthy(database_url, measured, monk
     actions_billing.main(ARGS)
     assert (measured[-1]["day:2030-02-28"][0], measured[-1]["day:2030-03-01"]) == (
         "ok", ("unknown", "not stored, a run that started later wrote this row; 70 minutes, cap 100"))
-    with psycopg2.connect(database_url) as conn, conn.cursor() as cursor:
-        cursor.execute("DELETE FROM actions_minutes_daily")
-    conn.close()
 
 
-def test_a_counted_repo_that_does_not_resolve_never_lowers_a_stored_total(database_url, measured, monkeypatch):
-    usage = [item("2030-02-28", 60), item("2030-03-01", 30), item("2030-03-01", 90, "private-c")]
+def test_a_stored_total_is_never_lowered_whatever_was_left_out(database_url, measured, monkeypatch):
+    both = [item("2030-02-28", 60), item("2030-03-01", 30), item("2030-03-01", 90, "private-c")]
+    renamed = [*both[:2], item("2030-03-01", 40, "private-c"), item("2030-03-01", 50, "private-d")]
+    c, d = {"private-c": "example/private-c"}, {"private-c": "example/private-d", "private-d": "example/private-d"}
     monkeypatch.setenv("DATABASE_URL", database_url)
-    fake_github(monkeypatch, usage, {"private-c": "example/private-c"})
-    actions_billing.main([*ARGS, "--repo", "private-c"])
-    good = rows(database_url)
-    assert (good[NEWEST]["github_billed_minutes"], measured[-1]["day:2030-03-01"][0]) == (120, "attention")
 
-    # Mistyped; then renamed during the newest day, so that both names have a line on it.
-    renamed = [*usage[:2], item("2030-03-01", 40, "private-c"), item("2030-03-01", 50, "private-d")]
-    for name, now_known_as, seen in (("private-x", {}, usage), ("private-c", {"private-c": "example/private-d"}, renamed)):
-        fake_github(monkeypatch, seen, now_known_as)
-        actions_billing.main([*ARGS, "--repo", name])
+    def grade(usage, names, *args):
+        fake_github(monkeypatch, usage, names)
+        actions_billing.main([*ARGS, *args])
+        return measured[-1]["day:2030-03-01"]
+
+    assert grade(both, c, "--repo", "private-x")[0] == "unknown"
+    assert rows(database_url) == {}  # nor is a partial total the first one stored
+    assert grade(both, c, "--repo", "private-c") == ("attention", "120 minutes, cap 100")
+    good = rows(database_url)
+    assert good[NEWEST]["github_billed_minutes"] == 120
+
+    for usage, names, args in ((both, c, ["--repo", "private-x"]), (renamed, d, ["--repo", "private-c"])):
+        state, detail = grade(usage, names, *args)
+        assert (state, detail.partition(";")[0]) == ("unknown", "a counted repository was not confirmed")
         assert rows(database_url) == good
-        states = {key: state for key, (state, _) in measured[-1].items()}
-        assert states == {"day:2030-02-28": "unknown", "day:2030-03-01": "unknown", "repo:private-a": "ok",
-                          f"repo:{name}": "unknown", "scope": "attention"}
+
+    for usage, names, args, total in (
+        (renamed, d, ["--repo", "private-d"], 80),  # the operator switches to the new name
+        (renamed, d, ["--repo", "private-d", "--not-counted", "private-c"], 80),
+        (both, c, ["--not-counted", "private-c"], 30),  # a shortened list
+        (both[:2], c, ["--repo", "private-c"], 30),  # a partial answer
+    ):
+        assert grade(usage, names, *args) == (
+            "unknown", f"not stored, the new total is lower than the stored 120; {total} minutes, cap 100")
+        assert measured[-1]["scope"][0] != "ok"
+        assert rows(database_url)[NEWEST] == good[NEWEST]
 
 
 def test_the_database_time_is_noted_before_github_is_read(monkeypatch, measured):
@@ -175,7 +198,7 @@ def test_the_database_time_is_noted_before_github_is_read(monkeypatch, measured)
     api = actions_billing.api_json
     monkeypatch.setattr(actions_billing, "api_json", lambda *a: order.append("github") or api(*a))
     monkeypatch.setattr(actions_billing, "database_time", lambda _url: order.append("clock") or NOW)
-    monkeypatch.setattr(actions_billing, "store", lambda *a: order.append("store") or [])
+    monkeypatch.setattr(actions_billing, "store", lambda *a: order.append("store") or {})
     monkeypatch.setenv("DATABASE_URL", "unused")
     actions_billing.main(ARGS)
     assert order == ["clock", "github", "github", "github", "store"]  # two months, one repository
@@ -200,7 +223,7 @@ def run(monkeypatch, measured, rows, *args, names=None):
     stored: list[date] = []
     fake_github(monkeypatch, rows, names)
     monkeypatch.setattr(actions_billing, "database_time", lambda _url: NOW)
-    monkeypatch.setattr(actions_billing, "store", lambda _url, reports, *_: stored.extend(reports) or [])
+    monkeypatch.setattr(actions_billing, "store", lambda _url, reports, *_: stored.extend(reports) or {})
     monkeypatch.setenv("DATABASE_URL", "unused")
     actions_billing.main([*ARGS, *args])
     return measured[-1], stored

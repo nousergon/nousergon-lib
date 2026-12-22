@@ -12,8 +12,8 @@ exit status come from :func:`nousergon_lib.run_check.run_check`. The declared ke
 * ``day:DATE``, each graded day: ``unknown`` with no counted line, which is never zero, or with a
   line that cannot be used (no product, SKU, unit or repository, minutes under a product other than
   Actions, an unexpected unit, a negative or fractional quantity), when any counted repository is
-  ``unknown``, or when its row could not be stored because a run that started later had written it.
-  Otherwise ``attention`` over the cap, else ``ok``.
+  ``unknown``, or when its row could not be stored: the stored total is higher, or a run that
+  started later had written it. Otherwise ``attention`` over the cap, else ``ok``.
 * ``repo:NAME``, each counted repository: ``ok`` when GitHub still resolves its full name, asked in
   every run before anything is stored. ``unknown`` when it does not: renamed, moved, deleted or
   mistyped. Its minutes may then be missing from any day, so no day is stored.
@@ -25,8 +25,11 @@ A breach stays in the graded days, and the check stays red, for at most ``--days
 outage longer than that, start the scheduled unit once with a larger ``--days``: it stores and
 grades the gap, and stays the only publisher.
 
-A day that is ``unknown`` is not stored, so a partial total never replaces a good one. If GitHub
-corrects a settled day, up or down, the next run stores the corrected total. A row carries the
+A day that is ``unknown`` is not stored, and a stored total is never replaced by a lower one: a lower
+figure for a settled day means a repository was renamed or left out, or GitHub's answer was partial,
+and the figures alone cannot tell that from a real correction. So a real downward correction, or
+taking a repository out of ``--repo``, keeps the higher total and leaves the day ``unknown`` until it
+leaves the graded days. A higher total is stored by the next run. A row carries the
 database's own time from before GitHub was read, and only a later time replaces it, so a run that
 started earlier cannot overwrite one that started later. That does not prove which of two GitHub
 answers is newer; the next run writes again. This module is the
@@ -91,7 +94,12 @@ UPSERT = """INSERT INTO actions_minutes_daily (day, observed_at, run_id, report)
     VALUES (%s, %s, %s, %s::jsonb)
     ON CONFLICT (day) DO UPDATE SET observed_at = excluded.observed_at, run_id = excluded.run_id,
         report = excluded.report
-    WHERE excluded.observed_at > actions_minutes_daily.observed_at"""
+    WHERE excluded.observed_at > actions_minutes_daily.observed_at
+        AND (excluded.report->>'github_billed_minutes')::bigint
+            >= (actions_minutes_daily.report->>'github_billed_minutes')::bigint"""
+
+#: Whether a refused row is older than the refused run, and its total.
+REFUSED_BY = "SELECT observed_at < %s, report->>'github_billed_minutes' FROM actions_minutes_daily WHERE day = %s"
 
 #: GitHub's two ways to name a repository, ``name`` and ``owner/name``.
 REPOSITORY = re.compile(r"(?:([A-Za-z0-9_-]+)/)?(?!\.{1,2}\Z)([A-Za-z0-9._-]+)")
@@ -240,18 +248,21 @@ def database_time(database_url: str) -> datetime:
 
 def store(
     database_url: str, reports: Mapping[date, Mapping[str, object]], run_id: str, observed_at: datetime
-) -> list[date]:
-    """Upsert every report in one transaction. Returns the days refused: a later run had written their row."""
+) -> dict[date, str]:
+    """Upsert every report in one transaction. Returns why each refused day was not stored."""
     import psycopg2
 
-    refused: list[date] = []
+    refused: dict[date, str] = {}
     with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
         cursor.execute("SET LOCAL statement_timeout = '30s'")
         cursor.execute(DDL)
         for day, report in sorted(reports.items()):
             cursor.execute(UPSERT, (day, observed_at, run_id, json.dumps(report)))
             if cursor.rowcount != 1:
-                refused.append(day)
+                cursor.execute(REFUSED_BY, (observed_at, day))
+                older, total = cursor.fetchone() or (False, None)
+                refused[day] = (f"the new total is lower than the stored {total}" if older
+                                else "a run that started later wrote this row")
     return refused
 
 
@@ -311,8 +322,8 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
         reports = {day: day_report(day, usages[day].minutes, cap) for day in usable}
         refused = store(_env(DATABASE_URL_ENV), reports, run_id, observed_at)
         _log("store", run_id, stored=len(reports) - len(refused), refused=[str(day) for day in refused])
-        for day in refused:
-            grades[day] = "unknown", f"not stored, a run that started later wrote this row; {grades[day][1]}"
+        for day, why in refused.items():
+            grades[day] = "unknown", f"not stored, {why}; {grades[day][1]}"
 
     measured = [state(f"day:{day}", value, detail, day) for day, (value, detail) in grades.items()]
     for repo, why in unconfirmed.items():
@@ -323,7 +334,7 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
     if undeclared:
         why = "used minutes, but neither counted nor declared as not counted: " + ", ".join(undeclared)
         measured.append(state("scope", "attention", why))
-    elif len(usable) < len(window):
+    elif any(value == "unknown" for value, _ in grades.values()):
         measured.append(state("scope", "unknown", "a graded day was not measured"))
     else:
         measured.append(state("scope", "ok", f"every repository with minutes from {window[0]} to {newest} is declared"))
