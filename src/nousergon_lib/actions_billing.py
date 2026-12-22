@@ -11,11 +11,12 @@ exit status come from :func:`nousergon_lib.run_check.run_check`. The declared ke
 
 * ``day:DATE``, each graded day: ``unknown`` with no counted line, which is never zero, or with a
   line that cannot be used (no product, SKU, unit or repository, minutes under a product other than
-  Actions, an unexpected unit, a negative or fractional quantity), or when its row could not be
-  stored because a run that started later had written it. Otherwise ``attention`` over the cap, else ``ok``.
-* ``repo:NAME``, each counted repository: ``ok`` with a line on the newest settled day, or when
-  GitHub still resolves its full name (idle). ``unknown`` when it does not: renamed, moved, deleted
-  or mistyped.
+  Actions, an unexpected unit, a negative or fractional quantity), when any counted repository is
+  ``unknown``, or when its row could not be stored because a run that started later had written it.
+  Otherwise ``attention`` over the cap, else ``ok``.
+* ``repo:NAME``, each counted repository: ``ok`` when GitHub still resolves its full name, asked in
+  every run before anything is stored. ``unknown`` when it does not: renamed, moved, deleted or
+  mistyped. Its minutes may then be missing from any day, so no day is stored.
 * ``scope``: ``attention`` when a repository used minutes and is neither counted (``--repo``) nor
   declared as not counted (``--not-counted``), such as a new private one. ``unknown`` when a graded
   day is ``unknown``.
@@ -159,15 +160,15 @@ def repository_name(text: str, org: str) -> str | None:
 
 
 def confirm_repo(org: str, repo: str, token: str) -> str | None:
-    """Why ``repo`` cannot be taken as idle, or ``None`` when GitHub still knows it by its full name."""
+    """Why ``repo``'s minutes cannot be trusted, or ``None`` when GitHub still knows it by its full name."""
     path = f"/repos/{urllib.parse.quote(org, safe='')}/{urllib.parse.quote(repo, safe='')}"
     try:
         body, _ = api_json("GET", path, token)
     except urllib.error.HTTPError as exc:
-        return f"no minutes, and GitHub answers HTTP {exc.code} for it"
+        return f"GitHub answers HTTP {exc.code} for it"
     # GitHub redirects a renamed or transferred repository to where it is now.
     found = Repository.model_validate(body).full_name
-    return None if found.casefold() == f"{org}/{repo}".casefold() else "no minutes: it was renamed or moved"
+    return None if found.casefold() == f"{org}/{repo}".casefold() else "it was renamed or moved"
 
 
 def daily_usage(
@@ -281,7 +282,7 @@ def expected_keys(args: argparse.Namespace, now: datetime) -> tuple[str, ...]:
 
 
 def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measurement]:
-    """Read the usage, store the usable days, then state each expected key."""
+    """Read the usage, confirm every counted repository, store the usable days, then state each expected key."""
     window = _window(args, now)
     newest = window[-1]
     cap: int = args.daily_cap
@@ -298,25 +299,24 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
         why = f"GitHub billing usage answered HTTP {exc.code}"
         return [state(key, "unknown", why) for key in expected_keys(args, now)]
     days, uncounted = daily_usage(items, args.org, args.repo)
-    grades = {day: grade_day(days.get(day, DayUsage()), cap) for day in window}
+    usages = {day: days.get(day, DayUsage()) for day in window}
+    unconfirmed = {repo: confirm_repo(args.org, repo, token) for repo in args.repo}
+    if any(unconfirmed.values()):
+        for usage in usages.values():
+            usage.unusable.append("a counted repository was not confirmed")
+    grades = {day: grade_day(usage, cap) for day, usage in usages.items()}
     usable = [day for day in window if grades[day][0] != "unknown"]
     _log("read", run_id, days={str(day): value for day, (value, _) in grades.items()})
     if observed_at is not None:
-        reports = {day: day_report(day, days[day].minutes, cap) for day in usable}
+        reports = {day: day_report(day, usages[day].minutes, cap) for day in usable}
         refused = store(_env(DATABASE_URL_ENV), reports, run_id, observed_at)
         _log("store", run_id, stored=len(reports) - len(refused), refused=[str(day) for day in refused])
         for day in refused:
             grades[day] = "unknown", f"not stored, a run that started later wrote this row; {grades[day][1]}"
 
     measured = [state(f"day:{day}", value, detail, day) for day, (value, detail) in grades.items()]
-    for repo in args.repo:
-        if newest not in usable:
-            measured.append(state(f"repo:{repo}", "unknown", f"{newest} was not measured"))
-        elif any(name == repo for name, _ in days[newest].minutes):
-            measured.append(state(f"repo:{repo}", "ok", f"has a usage line on {newest}"))
-        else:
-            why = confirm_repo(args.org, repo, token)
-            measured.append(state(f"repo:{repo}", "unknown" if why else "ok", why or f"idle on {newest}"))
+    for repo, why in unconfirmed.items():
+        measured.append(state(f"repo:{repo}", "unknown" if why else "ok", why or "GitHub knows it by this name"))
 
     declared = {repo.casefold() for repo in args.not_counted}
     undeclared = [repo for repo in uncounted if repo.casefold() not in declared]
