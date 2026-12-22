@@ -1,0 +1,241 @@
+"""Each test names the production failure it prevents. All names and figures are invented.
+
+What systemd really writes is proven by ``live_success_share.py``; here its entries are replayed.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import subprocess
+from collections.abc import Iterator
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import boto3
+import pytest
+import yaml
+from hypothesis import given
+from hypothesis import strategies as st
+from moto import mock_aws
+
+from nousergon_lib import fleet_check_result, success_share
+from nousergon_lib.success_share import Counts, Occasion, Row, Run
+
+T0 = datetime(2030, 3, 1, tzinfo=timezone.utc)
+MINUTE, HOUR, DAY = timedelta(minutes=1), timedelta(hours=1), timedelta(days=1)
+D = [date(2030, 3, day) for day in range(1, 10)]
+
+
+@pytest.fixture(scope="module")
+def database_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    """A throwaway local Postgres, so that the SQL meets a real server."""
+    found = sorted(Path("/usr/lib/postgresql").glob("*/bin/pg_ctl")) or [Path(shutil.which("pg_ctl") or "")]
+    if not found[-1].is_file() or not os.geteuid():
+        assert not os.environ.get("CI"), "CI must run the Postgres tests"
+        pytest.skip("no local Postgres, or running as root, which it refuses")
+    root = tmp_path_factory.mktemp("pg")
+    ctl = [str(found[-1]), "-D", str(root / "data"), "-w", "-s"]
+    subprocess.run([*ctl, "initdb", "-o", "-A trust -U test"], check=True)
+    subprocess.run([*ctl, "-l", str(root / "log"), "-o", f"-k {root} -c listen_addresses=''", "start"], check=True)
+    yield f"host={root} user=test dbname=postgres"
+    subprocess.run([*ctl, "-m", "immediate", "stop"], check=True)
+
+
+def run(start: timedelta, outcome=None, *, length=timedelta(seconds=5), restart=False) -> Run:
+    return Run(T0 + start, T0 + start + length, restart, outcome)
+
+
+def goods(occasions: list[Occasion]) -> list[tuple[bool | None, bool]]:
+    return [(occasion.good, occasion.rerun) for occasion in occasions]
+
+
+def test_a_repaired_failure_counts_once_as_good_and_an_unrepaired_one_as_bad():
+    due = [T0, T0 + DAY, T0 + 2 * DAY]
+    runs = [run(MINUTE, "bad"), run(5 * HOUR, "good"), run(DAY + MINUTE, "bad"), run(2 * DAY + MINUTE, "good")]
+    assert goods(success_share.calendar_occasions(due, runs)) == [(True, True), (False, False), (True, False)]
+
+
+def test_a_day_without_a_run_or_a_result_is_never_good():
+    due = [T0, T0 + DAY, T0 + 2 * DAY]
+    runs = [run(MINUTE, "good"), run(2 * DAY + MINUTE)]  # the last was still going when the host died
+    assert goods(success_share.calendar_occasions(due, runs)) == [(True, False), (None, False), (None, False)]
+
+
+def test_a_run_longer_than_its_schedule_is_not_counted_as_missed_starts():
+    due = [T0 + step * MINUTE for step in range(4)]
+    runs = [run(timedelta(0), "good", length=2.5 * MINUTE), run(3 * MINUTE, "good")]
+    assert goods(success_share.calendar_occasions(due, runs)) == [(True, False), (True, False)]
+
+
+def test_a_skipped_run_was_not_due():
+    runs = [run(MINUTE, "skipped"), run(HOUR + MINUTE, "good")]
+    assert goods(success_share.calendar_occasions([T0, T0 + HOUR], runs)) == [(True, False)]
+
+
+def test_an_interval_timer_that_drifts_misses_nothing_and_one_that_stops_does():
+    runs = [run(step * 1.09 * MINUTE, "good") for step in range(10)]
+    now = runs[-1].end + 1.5 * MINUTE
+    assert goods(success_share.interval_occasions(MINUTE, runs, T0, now)) == [(True, False)] * 10
+    stopped = success_share.interval_occasions(MINUTE, runs, T0, now + HOUR)
+    assert sum(occasion.good is None for occasion in stopped) == 60
+
+
+def test_an_automatic_restart_is_not_a_second_occasion():
+    runs = [run(MINUTE, "bad"), run(1.2 * MINUTE, "good", restart=True), run(2 * MINUTE, "bad")]
+    assert goods(success_share.interval_occasions(MINUTE, runs, T0, T0 + 3 * MINUTE)) == [(True, True), (False, False)]
+
+
+def entry(second: int, kind: str | None, run_id: str = "r1", **fields: str) -> dict[str, object]:
+    stamp = str(int((T0 + timedelta(seconds=second)).timestamp() * 1e6))
+    return {"__REALTIME_TIMESTAMP": stamp, "MESSAGE_ID": kind, "INVOCATION_ID": run_id, **fields}
+
+
+@pytest.mark.parametrize("status, result, outcome", [("3", "exit-code", "good"), ("1", "exit-code", "bad"), ("3", "timeout", "bad")])
+def test_a_check_that_found_a_problem_worked_and_one_that_broke_did_not(status, result, outcome):
+    entries = [
+        entry(0, "start"),
+        entry(5, success_share.EXITED, COMMAND="ExecStart", EXIT_STATUS=status),
+        entry(6, success_share.EXITED, COMMAND="ExecStopPost", EXIT_STATUS="7"),
+        entry(7, success_share.FAILED, UNIT_RESULT=result),
+    ]
+    assert [found.outcome for found in success_share.unit_runs(entries, True)] == [outcome]
+    assert [found.outcome for found in success_share.unit_runs(entries, False)] == ["bad"]
+
+
+# ── the stored days ──
+
+
+def test_a_new_component_is_not_blamed_for_the_days_before_its_first_run():
+    read = {D[0]: Counts(due=24), D[1]: Counts(due=24, good=6), D[2]: Counts(due=24, good=23)}
+    rows = success_share.merge({}, "hourly", read)
+    assert {day: row.counts.due for day, row in rows.items()} == {D[1]: 6, D[2]: 24}
+    again = success_share.merge(rows, "hourly", {D[1]: Counts(due=24, good=6), D[2]: Counts(due=24, good=23), D[3]: Counts(due=24)})
+    assert {day: row.counts.due for day, row in again.items()} == {D[1]: 6, D[2]: 24, D[3]: 24}
+
+
+def test_a_changed_schedule_does_not_rewrite_the_days_of_the_old_one():
+    rows = {D[0]: Row("daily", Counts(1, 1)), D[1]: Row("daily", Counts(1, 1))}
+    read = {D[1]: Counts(due=24, good=1), D[2]: Counts(due=24, good=9), D[3]: Counts(due=24, good=24)}
+    merged = success_share.merge(rows, "hourly", read)
+    assert merged == {**rows, D[2]: Row("hourly", Counts(9, 9)), D[3]: Row("hourly", Counts(24, 24))}
+
+
+def _grade(*days: Counts | None, target: float = 0.99) -> success_share.Grade:
+    rows = {day: Row("s", counts) for day, counts in zip(D, days) if counts is not None}
+    return success_share.grade(rows, target, D[: len(days)])
+
+
+@pytest.mark.parametrize("days, state", [
+    ([Counts(due=100, good=99, bad=1)], "ok"),
+    ([Counts(due=100, good=98, bad=2)], "attention"),
+    ([Counts(due=100, good=99)], "ok"),
+    ([Counts(due=100, good=98)], "unknown"),  # the two without a result decide
+    ([Counts(due=100)], "unknown"),
+    ([Counts(due=100, good=98, bad=2), None], "attention"),
+    ([Counts(due=100, good=100), None], "unknown"),  # a day nobody measured
+    ([None, Counts(due=100, good=100)], "ok"),  # it did not exist yet
+    ([None], "unknown"),
+    ([Counts()], "unknown"),
+    # GitHub started the run of one day on the next.
+    ([Counts(due=1), Counts(due=1, good=2)], "ok"),
+])
+def test_missing_data_never_reads_as_healthy(days, state):
+    assert _grade(*days).state == state
+
+
+@given(st.lists(st.builds(Counts, due=st.integers(0, 300), good=st.integers(0, 300), bad=st.integers(0, 9)), min_size=1, max_size=9))
+def test_nothing_short_of_every_run_reads_as_100_percent(days):
+    result = _grade(*days)
+    assert (result.share == 100) == (result.good > 0 and not result.bad and not result.missing)
+    assert result.state != "ok" or result.good * 100 >= 99 * (result.good + result.bad + result.missing)
+
+
+# ── the whole check ──
+
+
+def github(monkeypatch: pytest.MonkeyPatch, runs: list[dict], text: str = "on: {}\n  schedule:\n    - cron: '0 6 * * *'\n") -> None:
+    """GitHub's file and run list, filtered and paged as asked."""
+    def api(_method, path, _token):
+        if "/contents/" in path:
+            return {"content": base64.b64encode(text.encode()).decode(), "encoding": "base64"}, ""
+        query = dict(part.split("=") for part in path.partition("?")[2].split("&"))
+        first, _, last = query["created"].replace("%3A", ":").partition("..")
+        wanted = [item for item in runs if first <= item["created_at"] <= last]
+        page = (int(query["page"]) - 1) * 100
+        return {"total_count": len(wanted), "workflow_runs": wanted[page:page + 100]}, ""
+
+    monkeypatch.setattr(success_share, "api_json", api)
+    monkeypatch.setenv("GH_TOKEN", "t")
+
+
+def gh_run(number: int, created: datetime, conclusion: str | None = "success", attempt: int = 1) -> dict:
+    return {"id": number, "event": "schedule", "created_at": f"{created:%Y-%m-%dT%H:%M:%SZ}", "run_attempt": attempt,
+            "status": "completed" if conclusion else "in_progress", "conclusion": conclusion}
+
+
+def test_a_rerun_is_counted_late_starts_even_out_and_a_long_run_list_is_read_whole(monkeypatch):
+    github(monkeypatch, [gh_run(1, T0 + 30 * HOUR, attempt=2), gh_run(2, T0 + 31 * HOUR, "cancelled"),
+                         *(gh_run(10 + step, T0 + 50 * HOUR + step * MINUTE) for step in range(150))])
+    schedule, days = success_share.workflow_days("acme/widgets", "links.yml", T0, T0 + 3 * DAY, "t")
+    assert schedule == "0 6 * * *"
+    assert days == {D[0]: Counts(due=1), D[1]: Counts(due=1, good=1, rerun=1, bad=1), D[2]: Counts(due=1, good=150)}
+
+
+def test_a_short_answer_from_github_is_an_error_and_not_a_quiet_day(monkeypatch):
+    github(monkeypatch, [])
+    whole = success_share.api_json
+    monkeypatch.setattr(success_share, "api_json", lambda *args: (
+        whole(*args) if "/contents/" in args[1] else ({"total_count": 1, "workflow_runs": []}, "")))
+    with pytest.raises(ValueError, match="own count"):
+        success_share.workflow_days("acme/widgets", "links.yml", T0, T0 + DAY, "t")
+
+
+def test_a_rerun_of_the_check_changes_nothing_and_one_unreadable_component_does_not_hide_the_others(
+    database_url, monkeypatch, tmp_path, capsys
+):
+    now = datetime.now(timezone.utc)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    github(monkeypatch, [gh_run(back, midnight - back * DAY + 7 * HOUR, "failure" if back == 2 else "success") for back in (1, 2, 3)])
+
+    def host(*argv):
+        raise RuntimeError("journalctl exited 1")
+
+    monkeypatch.setattr(success_share, "_command", host)
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv(fleet_check_result.ALLOW_TEST_WRITES_ENV, "1")
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.setenv(name, "example")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump({
+        "check_id": "success-share", "bucket": "example-bucket", "cadence_minutes": 1440, "grace_minutes": 60,
+        "target": 0.99, "components": {
+            "links": {"owner": "web", "repository": "acme/widgets", "workflow": "links.yml"},
+            "report": {"owner": "reports", "timer": "report.timer"}}}))
+    with mock_aws():
+        s3 = boto3.client("s3")
+        s3.create_bucket(Bucket="example-bucket")
+        found = []
+        for _ in range(2):
+            assert success_share.main(["--config", str(config), "--publish"]) == 1
+            rows = json.loads(s3.get_object(
+                Bucket="example-bucket", Key="ops/checks/success-share/components.json")["Body"].read())["rows"]
+            record = json.loads(s3.get_object(
+                Bucket="example-bucket", Key="ops/checks/success-share/latest.json")["Body"].read())
+            found.append([{key: value for key, value in row.items() if key != "as_of"} for row in rows])
+    assert found[0] == found[1]
+    links, report = found[0]
+    assert (links["state"], links["share"], links["good"], links["bad"], links["owner"]) == ("attention", 66.66, 2, 1, "web")
+    assert (report["state"], report["share"]) == ("unknown", None)
+    assert record["status"] == "error"
+    assert "RuntimeError at" in record["summary"] and "journalctl" not in record["summary"] + capsys.readouterr().out
+
+
+def test_a_component_with_two_sources_or_half_a_source_is_refused():
+    for bad in ({"timer": "a.timer", "repository": "o/r", "workflow": "w.yml"}, {"repository": "o/r"}, {},
+                {"repository": "o/r", "workflow": "w.yml", "run_check": True}):
+        with pytest.raises(ValueError):
+            success_share.Component.model_validate({"owner": "x", **bad})
