@@ -13,7 +13,8 @@ compared: recording branches would lower the coverage total that a repository's 
 
 Without a usable record the report says "Not measured". Whether ``--data`` came from the whole suite is not in the
 file: it is refused when under half of the test files ran package code, and is otherwise the caller's to know.
-Needs ``pytest-cov``. Run it from the directory pytest ran in.
+Code run in a child process is not seen. On Python 3.14 the run behind ``--data`` needs ``COVERAGE_CORE=ctrace``;
+without it the report lists nothing, wrongly. Needs ``pytest-cov``. Run it from the directory pytest ran in.
 """
 
 from __future__ import annotations
@@ -37,6 +38,8 @@ from nousergon_lib.private_repo_check import git
 
 #: The whole suite with contexts. ``--maxfail=0`` undoes an ``-x`` in the project's own options.
 SUITE = ("--cov", "--cov-context=test", "--cov-fail-under=0", "--cov-report=", "--maxfail=0")
+#: coverage.py's ``sysmon`` core, its default from Python 3.14, credits a line only to the first test that ran it.
+CORE = {"COVERAGE_CORE": "ctrace"}
 
 Line = tuple[str, int]
 
@@ -112,13 +115,14 @@ def report(root: Path, base: str, data_file: Path, marker: str) -> str:
     marked = {test for test, is_marked in new.items() if is_marked}
     idle = new.keys() - marked - lines.keys()
     listed = [t for t in new if t not in marked | idle and all(len(ran[line]) > 1 for line in lines[t])]
-    out = ["### New tests that run no new code", ""]
+    out = ["### New-test coverage", ""]
     if listed:
         out += ["These new tests run no new code. That is fine if they check a new input or result.", ""]
         for test in listed:
             shared = Counter(other for line in lines[test] for other in ran[line] if other != test)
             closest, count = min(shared.items(), key=lambda item: (-item[1], item[0]))
-            out.append(f"- `{test}`: `{closest}` runs {count} of its {len(lines[test])} lines")
+            entry = f"- `{test}`: `{closest}` runs {count} of its {len(lines[test])} lines"
+            out.append(" ".join(entry.splitlines()))  # a file name may hold a line break
         out += ["", f'For each: keep it; mark it `@pytest.mark.{marker}("what broke")`; or make it a case of the '
                 "test named beside it.", ""]
     out.append(f"{len(new)} new tests: {len(listed)} listed, {len(new) - len(marked) - len(idle) - len(listed)} run "
@@ -141,16 +145,16 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.run:
                 code = subprocess.run([sys.executable, "-m", "pytest", "-q", *SUITE], check=False,
-                                      env={**os.environ, "COVERAGE_FILE": str(data_file)}).returncode
+                                      env={**os.environ, "COVERAGE_FILE": str(data_file), **CORE}).returncode
                 if code not in (0, 1):  # 1: some tests failed, but all of them ran
                     raise NotMeasured("the test run did not finish")
                 if code:
                     print("Some tests failed; what they did not reach counts as not run.\n")
             print(report(Path.cwd(), args.base, data_file, args.marker))
         except NotMeasured as why:
-            print(f"### New tests: not measured\n\nNot measured: {why}.")
+            print(f"### New-test coverage\n\nNot measured: {why}.")
         except (CoverageException, sqlite3.Error, subprocess.CalledProcessError, OSError, SyntaxError, ValueError) as error:
-            print(f"### New tests: not measured\n\nNot measured: {type(error).__name__}.")
+            print(f"### New-test coverage\n\nNot measured: {type(error).__name__}.")
     return 0
 
 

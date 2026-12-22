@@ -552,7 +552,17 @@ adoption per `policy-shared-code` once the class was measured in five sibling re
 
 ### `testing.new_tests` — which new tests run no new code
 
-`python -m nousergon_lib.testing.new_tests --run` runs the whole suite and lists each new test function whose lines are all run by other tests too, with the test that shares most of them. It is a question, not a check: a listed test is fine if it checks a new input or result, and the exit status is 0 either way. Mark one with `@pytest.mark.regression("what broke")` to have it only counted (`--marker` names another marker). In CI, `--data .coverage --base HEAD^1` reads the file of a finished whole-suite `pytest --cov --cov-context=test` run. A missing file, one without contexts, or one from a few test files prints "Not measured". Needs `pytest-cov`.
+`python -m nousergon_lib.testing.new_tests --run` runs the whole suite and lists each new test function whose lines are all run by other tests too, with the test that shares most of them. It is a question, not a check: a listed test is fine if it checks a new input or result, and the exit status is 0 either way. Mark one with `@pytest.mark.regression("what broke")` to have it only counted (`--marker` names another marker). A missing file, one without contexts, or one from a few test files prints "Not measured". Needs `pytest-cov`.
+
+Each repository opts in. In CI it needs a checkout with `fetch-depth: 2` (so that `HEAD^1`, the pull request's base, is there) and, on Python 3.14, `COVERAGE_CORE=ctrace`: that version's default core credits a line only to the first test that ran it, so the report would wrongly list nothing.
+
+```yaml
+- run: python -m pytest --cov --cov-context=test
+  env: {COVERAGE_CORE: ctrace}
+- run: python -m nousergon_lib.testing.new_tests --data .coverage --base HEAD^1 | tee -a "$GITHUB_STEP_SUMMARY"
+  if: github.event_name == 'pull_request'
+  continue-on-error: true
+```
 
 ### `http_retry` — bounded-backoff transient-API retry chokepoint
 

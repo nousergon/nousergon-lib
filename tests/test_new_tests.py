@@ -46,8 +46,10 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_a_new_test_of_only_covered_lines_is_not_named_or_a_useful_one_is(
-    repo: Path, capsys: pytest.CaptureFixture[str]
+    repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The default core on Python 3.14; it hides every repeated line from the second test on.
+    monkeypatch.setenv("COVERAGE_CORE", "sysmon")
     # test_b.py is not in git at all yet, and holds no line of its own.
     Path("test_b.py").write_text("from pkg import sign\n\ndef test_again():\n    assert sign(5) == 1\n")
     assert new_tests.main(["--run", "--base", "HEAD"]) == 0

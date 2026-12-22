@@ -82,9 +82,11 @@ jobs:
         run: python -m pytest -q --cov --cov-report=term-missing ${CONTEXTS}
 
       # A question for the author, never a gate: it cannot fail this job.
-      - name: Report new tests that run no new code
+      - name: New-test coverage
         if: env.CONTEXTS != ''
         continue-on-error: true
+        timeout-minutes: 2
+        shell: bash  # with pipefail, so a crash shows on this step
         run: python -m nousergon_lib.testing.new_tests --data .coverage --base HEAD^1 | tee -a "${GITHUB_STEP_SUMMARY}"
 
       # repository-baseline-policy.md §5.1 — a badge whose value is written by
