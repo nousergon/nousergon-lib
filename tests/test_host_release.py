@@ -2,6 +2,7 @@
 # Modified to support multiple products. See NOTICE and LICENSE-praxis.
 """A host release must be hash-locked, qualified, and observed live before success."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -1745,8 +1746,9 @@ def test_stuck_and_host_fault_publish_typed_findings_and_a_deduplicated_alert(
         del host.run  # the host is fixed: the origin closes the record, and B, never held, is retried
     host.fail, host.unhealthy = set(), False
     envelope = published(host, monkeypatch, lambda *sent: alerts.append(sent))
-    assert envelope["findings"] == [] and alerts == [(code, key, "resolved", True)]
-    assert envelope["status"] == ("ok" if how == "host_fault" else "error")
+    assert alerts == [(code, key, "resolved", True)] and envelope["status"] == "error"
+    codes = [finding["code"] for finding in envelope["findings"]]
+    assert codes == (["deferred_after_host_fault"] if how == "host_fault" else [])  # B waits for a newer head
 
 
 def test_an_alert_hook_that_raises_is_a_finding_and_never_stops_the_run(
@@ -1885,3 +1887,79 @@ def test_set_aside_keeps_the_displaced_unit_files_of_other_owners(tmp_path: Path
     _ = host.deploy()
     (aside,) = host.root.glob("displaced.aside-*")
     assert {path.name: path.read_text() for path in aside.iterdir()} == OWNED
+
+
+def test_a_probe_that_reports_the_current_config_without_observing_a_process_restarts_the_worker(
+    tmp_path: Path,
+) -> None:
+    """A probe with no report names the configuration `current` points at, not what runs: trusting it
+    left the target's worker running under the origin's link."""
+    host = Host(tmp_path)
+    failed: list[str] = []
+
+    def probe(current: Path, run: deploy.Run) -> deploy.HealthObservation:
+        release = current.resolve()
+        if release.name == B and not failed:
+            failed.append(B)
+            raise CommandFailed("curl", 7, "")
+        return deploy.HealthObservation(None, str(release / "config/config.yaml"))
+
+    host.probe = probe  # type: ignore[method-assign]
+    _ = host.deploy()
+    host.commit = B
+    assert host.deploy() == ("error", "2", A)
+    assert host.running == os.path.realpath(host.root / "releases" / A / "config/config.yaml")
+
+
+def test_a_restart_that_fails_under_a_host_fault_is_still_a_host_fault(tmp_path: Path) -> None:
+    """The origin's worker could not start for want of memory: that is the host, not a link."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.bad = B, {B}
+    run = host.run
+
+    def short_of_memory(argv: Sequence[str]) -> str:
+        if " ".join(argv) == f"systemctl restart {WORKER}" and (host.root / "current").resolve().name == A:
+            host.calls.append(" ".join(argv))
+            raise CommandFailed("systemctl", 1, "start failed")
+        return run(argv)
+
+    host.run = short_of_memory  # type: ignore[method-assign]
+    for _ in range(LIMIT + 1):
+        _ = host.deploy()
+    assert (record := host.record()) is not None and record.phase == "host_fault" and not host.held(B)
+
+
+def test_a_host_fault_that_closes_defers_its_target_until_a_newer_head_or_a_set_aside(tmp_path: Path) -> None:
+    """Closed by the origin recovering, the unheld target was activated again in the same run, failed
+    on the same host and cycled for ever."""
+    host = Host(tmp_path)
+    spent(host, "host_fault")
+    host.unhealthy = False  # the origin recovers by itself
+    for _ in range(LIMIT + 2):
+        status, restarts, current = host.deploy()
+        assert (status, restarts, current) == ("error", "0", A) and host.record() is None
+    assert not host.held(B) and (host.root / "deferred" / B).exists()
+    assert deploy.set_aside(host.config, deployer=host.deployer()) == 0
+    del host.run  # the host is fixed
+    assert host.deploy() == ("ok", "1", B) and not (host.root / "deferred").exists()
+
+
+def test_an_activation_killed_in_every_health_window_restarts_at_most_once_per_counted_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deploy OOM-killed while proving redid the activation, and its restart, on every run."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit = B
+
+    def killed(_: deploy.Deployer, release: Path) -> None:
+        raise SystemExit("killed while proving")
+
+    monkeypatch.setattr(deploy.Deployer, "prove", killed)
+    total = 0
+    for _ in range(4 * LIMIT):
+        with contextlib.suppress(SystemExit):
+            _ = host.deploy()
+        total += host.restarts()
+    assert total <= 1 + LIMIT

@@ -81,7 +81,9 @@ SPENT: Final[frozenset[Phase]] = frozenset({"stuck", "host_fault"})
 #: How `Deployer.converge` treats the workers: a forward activation restarts them, a restore or
 #: reinstall only when they are down, and a spent record never.
 Restart = Literal["always", "if_down", "never"]
-FindingCode = Literal["rollback_open", "rollback_stuck", "host_fault", "preflight_refused", "alert_failed"]
+FindingCode = Literal[
+    "rollback_open", "rollback_stuck", "host_fault", "preflight_refused", "deferred_after_host_fault", "alert_failed"
+]
 #: `(code, identity_key, action, clear)`: raise, or with `clear` resolve, the alert of one failure class.
 Alert = Callable[[FindingCode, str, str, bool], None]
 ProbeDetail = dict[str, str | int | list[str]]
@@ -1016,13 +1018,7 @@ class Deployer:
         if retired or giving_back:
             _ = self.run(["systemctl", "daemon-reload"])
 
-        workers = units.workers if units and release else ()
-        restarted = bool(workers) and (restart == "always" or (restart == "if_down" and self.down(release, workers)))
-        for worker in workers if restarted else ():
-            # A crash loop of the release being left would have used up the start limit of this one.
-            with suppress(CommandFailed):  # fails for a unit systemd has not loaded, which has no count
-                _ = self.run(["systemctl", "reset-failed", worker])
-            _ = self.run(["systemctl", "restart", worker])
+        restarted = self.restart(release, restart)
         late = [unit for unit in starts if unit not in timers]  # a socket may need the address of a retired one
         late += [unit for unit in displaced.active if template(unit) in giving_back]
         if late:
@@ -1037,23 +1033,38 @@ class Deployer:
             restarted=restarted,
         )
 
+    def restart(self, release: Path | None, restart: Restart) -> bool:
+        """Restart `release`'s workers as `restart` says; whether they were restarted."""
+        units = self.units(release) if release else None
+        workers = units.workers if units and release else ()
+        restarted = bool(workers) and (restart == "always" or (restart == "if_down" and self.down(release, workers)))
+        for worker in workers if restarted else ():
+            # A crash loop of the release being left would have used up the start limit of this one.
+            with suppress(CommandFailed):  # fails for a unit systemd has not loaded, which has no count
+                _ = self.run(["systemctl", "reset-failed", worker])
+            _ = self.run(["systemctl", "restart", worker])
+        return restarted
+
     def config(self, release: Path) -> str:
         """The configuration path a process started from `release` reports."""
         return str(release.resolve() / "config" / self.spec.config_path.name)
 
     def down(self, release: Path | None, workers: Sequence[str]) -> bool:
         """Whether `if_down` restarts the workers: one is not active, or the release they run is not
-        proven to be the one `current` names. Unknown counts as another release, so a probe that
-        could not run or reported no configuration restarts them. A probe that fails while they
-        run this release is never a reason."""
+        proven to be the one `current` names. Unknown counts as another release: a probe that could
+        not run, reported no configuration, or reported one without observing a process (no pid),
+        which may be the path `current` names rather than what runs, restarts them. A readiness
+        report that fails while they run this release is never a reason."""
         if release is None or any(self.show(unit, "ActiveState")[0] != "active" for unit in workers):
             return True
         try:
-            config = self.spec.health_probe(self.spec.root / "current", self.run).config
+            observation = self.spec.health_probe(self.spec.root / "current", self.run)
         except ProbeFailed as failure:
             config = failure.config
         except BaseException:  # A product CLI can exit from inside its probe: which release runs is unknown.
             return True
+        else:
+            config = observation.config if observation.pid is not None else None
         return config != self.config(release)
 
     def stop(self, unit: str) -> None:
@@ -1157,6 +1168,12 @@ class Deployer:
         (folder / release.name).touch()
         sync(folder)
 
+    def deferred(self, release: Path) -> Path:
+        """`<root>/deferred/<release>`: a target whose record closed as a host fault. It was not shown
+        at fault, so it is not held, but activating it again at once would cycle on a flapping host:
+        it waits for a newer head or a person's set-aside. Pruning never removes it."""
+        return self.spec.root / "deferred" / release.name
+
     def live(self, release: Path | None) -> bool:
         """Whether `release` is observed live now: the evidence a host fault is judged by."""
         if release is None:
@@ -1253,24 +1270,31 @@ class Deployer:
         if counted:
             record = replace(record, attempts=record.attempts + 1)
             record.write(root)  # before acting: a stop after this write cannot reset the bound
-        restart: Restart = "if_down" if counted else "never"
-        steps: list[tuple[str, Callable[[], object]]] = [
-            ("previous", lambda: point(root / "previous", record.prior)),
-            *([("current", lambda: point(root / "current", origin))] if origin else []),
-            ("units", lambda: self.converge(origin, record.displaced, restart)),
-            ("health", lambda: self.prove(origin)) if origin else ("current", lambda: point(root / "current", None)),
-        ]
-        results = [self.step(name, action) for name, action in steps]
+        results = [self.step("previous", lambda: point(root / "previous", record.prior))]
+        if origin:
+            results.append(self.step("current", lambda: point(root / "current", origin)))
+        results.append(self.step("units", lambda: self.converge(origin, record.displaced, "never")))
+        if counted and all(result.ok for result in results if result.step == "current"):  # never under a stale link
+            results.append(self.step("restart", lambda: self.restart(origin, "if_down")))
+        if origin:
+            results.append(self.step("health", lambda: self.prove(origin)))
+        else:
+            results.append(self.step("current", lambda: point(root / "current", None)))
         restored = origin.name if origin else None
         if all(result.ok for result in results):
-            if not reinstall and record.phase != "host_fault":
+            if not reinstall and record.phase == "host_fault":
+                marker = self.deferred(record.target)
+                marker.parent.mkdir(exist_ok=True)
+                marker.touch()
+                sync(marker.parent)
+            elif not reinstall:
                 self.hold(record.target)
+            self.cleared(record)  # before the close: a clear is idempotent, a lost one is not
             Activation.close(root)
-            self.cleared(record)
             self.log("rollback", "ok", release=record.target.name, restored=restored, attempts=record.attempts)
             return True
         if record.phase not in SPENT and record.attempts >= ROLLBACK_LIMIT:
-            links = all(result.ok for result in results if result.step != "health")
+            links = all(result.ok for result in results if result.step not in ("restart", "health"))
             fault = origin is not None and record.origin_live_before is True and links
             record = replace(record, phase="host_fault" if fault else "stuck")
             record.write(root)
@@ -1340,6 +1364,16 @@ class Deployer:
             if current and not unfinished:
                 self.tend(current)
             return "error", f"{head[:12]} held after a failed activation{unsettled(unfinished)}"
+        if self.deferred(release).exists() and not unfinished:
+            self.log("release", "deferred", release=head)
+            if current:
+                self.tend(current)
+            action = "push a newer commit, or run deploy --set-aside to retry it"
+            detail = f"{head[:12]} deferred after a host fault; {action}"
+            self.findings.append(
+                {"code": "deferred_after_host_fault", "key": f"deferred_after_host_fault:{head}", "detail": detail}
+            )
+            return "error", detail
         if unfinished and unfinished.target == release:
             failed = "could not be reinstalled" if unfinished.origin == release else "failed activation"
             return "error", f"{head[:12]} {failed}{unsettled(unfinished)}"
@@ -1367,6 +1401,7 @@ class Deployer:
         if (left := Activation.read(root)) is not None:
             return "error", f"{head[:12]} could not be reinstalled{unsettled(left)}"
         self.prune()
+        shutil.rmtree(root / "deferred", ignore_errors=True)  # a newer head runs: a deferred one may be retried
         self.log("release", "running", release=head)
         return "ok", f"{head[:12]} running"
 
@@ -1403,13 +1438,14 @@ class Deployer:
             seen.write(root)
 
     def begin(self, record: Activation, replaces: Activation | None = None) -> bool:
+        if replaces is not None:
+            self.cleared(replaces)  # before the write: a clear is idempotent, a lost one is not
         record.write(self.spec.root)
         self.log(
             "activation", "begin", release=record.target.name, origin=record.origin.name if record.origin else None
         )
         if replaces is not None:
             self.log("activation", "superseded", **{"from": replaces.target.name, "by": record.target.name})
-            self.cleared(replaces)
         return self.settle(record)
 
     def settle(self, record: Activation, *, resumed: bool = False) -> bool:
@@ -1438,7 +1474,7 @@ class Deployer:
                 self.probe = probe_detail(failure) or self.probe
                 fields = {"probe": self.probe} if probe_detail(failure) else {}
                 self.log("activate", "failed", release=release.name, reason=failure_summary(failure), **fields)
-                record = replace(record, phase="rolling_back", attempts=0)
+                record = replace(record, phase="rolling_back")  # one budget per record
                 record.write(root)
                 self.log("activation", "rolling_back", release=release.name)
             else:
@@ -1491,7 +1527,8 @@ def set_aside(
     alert: Alert | None = None,
 ) -> int:
     """`deploy --set-aside`: under the deploy lock, move the activation record and the unit files it
-    keeps for other owners aside, so the next run reconciles to the head from the current link."""
+    keeps for other owners aside, so the next run reconciles to the head from the current link, and
+    clear any release deferred after a host fault."""
     deployer = deployer or Deployer(spec)
     deployer.alert = alert or deployer.alert
     with deployer.locked(lock_wait) as held:
@@ -1500,6 +1537,9 @@ def set_aside(
             return BUSY
         root = spec.root
         path = Activation.path(root)
+        if (root / "deferred").exists():  # a person retries what a host fault deferred
+            shutil.rmtree(root / "deferred")
+            deployer.log("set-aside", "ok", deferred="cleared")
         if not path.exists():
             deployer.log("set-aside", "nothing", reason="no activation record")
             return 0
@@ -1507,14 +1547,14 @@ def set_aside(
             record = Activation.read(root)
         except UnreadableRecord:  # set aside unread: that is the action named for it
             record = None
+        if record is not None:
+            deployer.cleared(record)  # before the rename: a clear is idempotent, a lost one is not
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         displaced = root / "displaced"
         if displaced.exists():  # first: the next run's `displace` deletes it once no record names it
             _ = displaced.rename(root / f"displaced.aside-{stamp}")
         _ = path.rename(root / f"{path.name}.aside-{stamp}")
         sync(root)
-        if record is not None:
-            deployer.cleared(record)
         deployer.log(
             "set-aside",
             "ok",
