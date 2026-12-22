@@ -840,7 +840,10 @@ def run_unit(
         )
     except BaseException as exc:  # noqa: BLE001 -- recorded and RE-RAISED below
         status = "failed"
-        raw_reason = f"{type(exc).__name__}: {exc}" or type(exc).__name__
+        # An exception with an empty message records its class name alone, not
+        # `"ValueError: "` (class name, colon, trailing space): the f-string
+        # always contains the class name, so an `or` fallback would be dead.
+        raw_reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
         reason, reason_truncated_bytes = _truncate_reason(raw_reason)
         raise
     finally:
