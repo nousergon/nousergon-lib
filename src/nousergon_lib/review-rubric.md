@@ -1,12 +1,11 @@
 # Review rubric
+<!-- Generated from review_rubric.py, which says how. Edit that file, not this one. -->
 
 Builders and reviewers read this same file. The author answers every line in the pull request body; the reviewer checks every line against the code.
 
 Each line has a stable id. This rubric has 14 lines. A new kind of finding adds a line. A kind that repeats also gets an automated check.
 
-**What blocks.** A finding fails the change only if it breaks a numbered line on a path production uses. The reviewer cites the line id, the input and the result. Everything else is a note for later and does not fail the change.
-
-**Re-reviews.** Check the earlier findings and the new diff. Do not start over. A new blocking finding in unchanged code counts only if it breaks a line on a production path, and says why the earlier round missed it.
+**What blocks.** A finding fails the change only if the fault will really happen and a rerun cannot fix it: a silent wrong answer, lost or wrong data, a leak, a wrong trade or spend, or something stuck until a person acts. Show how it happens. Everything else is a note. A re-review looks only at the earlier findings and what changed since.
 
 ## How to answer
 The pull request body holds one fenced `yaml` block like this one, with an entry for every numbered line below. The example shows three of them. `python -m nousergon_lib.pr_rubric --blank` prints the whole block to fill in.
@@ -23,11 +22,11 @@ The status is one of these words:
 - `not_applicable` passes: the line cannot apply to this change, and the evidence says why.
 - `unknown` fails: you are unsure, have not tested it or have not met it yet, so the change is not ready for review.
 
-Evidence is always needed, in words; a placeholder or a status word on its own is refused.
+Evidence is always needed: words, not only one of todo, tbd, fixme, xxx, n/a, none, met, not_applicable, unknown.
 
-Keep the block in the shape shown: one entry per id, no lists, anchors or aliases. Put it at the top level of the body, because a block in a list, a quote or a comment does not count. Any other top-level fence with a `rubric:` line counts as a second block, which is refused.
+Keep the block in the shape shown, with one entry per id. It is a fence labelled exactly `yaml` at the top level of the body; one in a list, a quote or a comment does not count. Every top-level `yaml` fence must hold one YAML document that PyYAML's safe loader reads, with keys that differ as text, without anchors, aliases, merge keys, custom tags or tabs as separators, at most 20000 characters and 20 levels. Exactly one has the key `rubric`. Give any other example another label.
 
-`python -m nousergon_lib.pr_rubric BODY.md` checks the form and names each rule and limit the block breaks. It needs `pip install "nousergon-lib[pr-body]"`. The reviewer checks that the evidence is true and that a line marked as not applying really does not apply.
+`python -m nousergon_lib.pr_rubric BODY.md` checks the form and names each rule the block breaks. It needs `pip install "nousergon-lib[pr-body]"`. The reviewer checks that the evidence is true and that a line marked as not applying really does not apply.
 
 ## 1. Fixes the whole class of failure, and adds the alarm that would have caught it
 - **1a Fail closed.** Missing, stale, partial, malformed or unreadable data gives "unknown" or an error. It is never healthy, zero or empty, and it never overwrites good stored state.
