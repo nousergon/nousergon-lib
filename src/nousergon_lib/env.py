@@ -329,10 +329,7 @@ class Environment:
         environment that lists none (staging) refuses every route.
         """
         if route not in self._spec.trader.routing_allowed:
-            allowed = ", ".join(self._spec.trader.routing_allowed) or "(none: this environment never routes)"
-            raise RoutingNotAllowedError(
-                f"environment {self.name!r} does not allow order route {route!r}; allowed: {allowed}"
-            )
+            raise RoutingNotAllowedError(f"environment {self.name!r} does not allow order route {route!r}")
 
     def schedule_et(self, role: str) -> tuple[str, str]:
         """``(days, "HH:MM")`` in America/New_York for a declared schedule."""
@@ -464,7 +461,7 @@ def isolation_errors(
             if role not in shared_stores and spec.buckets[store.bucket] in default.buckets.values()
         ]
 
-        for section in ("buckets", "stores", "stacks", "topics", "ssm_prefixes", "schedules_et"):
+        for section in ("buckets", "stores", "stacks", "topics", "instances", "ssm_prefixes", "schedules_et"):
             ours, theirs = _roles(spec, section).keys(), _roles(default, section).keys()
             only = {role for part, role in entries if part == section}
             errors += [f"{name}: {section}.{role} has no counterpart in {reg.default}" for role in sorted(ours - theirs)]

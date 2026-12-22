@@ -98,7 +98,7 @@ def test_unknown_environment_from_argument_raises():
 def test_routing_is_denied_unless_declared():
     staging = env.resolve("staging")
     assert staging.routing_allowed == ()
-    with pytest.raises(env.RoutingNotAllowedError, match="never routes"):
+    with pytest.raises(env.RoutingNotAllowedError, match="does not allow order route 'ib_paper'$"):
         staging.assert_routing_allowed("ib_paper")
     prod = env.resolve("prod")
     prod.assert_routing_allowed("ib_paper")
@@ -297,7 +297,7 @@ def _isolated() -> dict:
 
 _ISOLATION = {
     "default_routes": ["ib_paper"],
-    "default_only": ["stacks.orchestration"],
+    "default_only": ["stacks.orchestration", "instances.dashboard"],
     "shared_stores": ["library"],
     "same_time": ["session"],
 }
@@ -321,7 +321,7 @@ def test_an_isolated_environment_resolves_its_own_resources_and_no_production_on
 @pytest.mark.parametrize("name", ["prod", "staging"])
 def test_no_role_can_go_from_one_environment_unnoticed(name, tmp_path):
     """Deleting staging's pages role, or its copy of a shared store, once left the check green."""
-    sections = ("buckets", "stores", "stacks", "topics", "ssm_prefixes", "schedules_et")
+    sections = ("buckets", "stores", "stacks", "topics", "instances", "ssm_prefixes", "schedules_et")
     removals = [(section, role) for section in sections for role in _isolated()["environments"][name][section]]
     assert len(removals) >= 9
     for section, role in removals:
@@ -374,6 +374,7 @@ def test_no_role_can_go_from_one_environment_unnoticed(name, tmp_path):
         (lambda p, s: s["topics"].pop("pages"), "topics.pages is missing"),
         (lambda p, s: s["stores"].pop("library"), "stores.library must be exactly"),
         (lambda p, s: p["stacks"].update(extra="example-extra"), "stacks.extra is missing"),
+        (lambda p, s: p["instances"].pop("dashboard"), "instances.dashboard is named as an exception but not declared"),
     ],
 )
 def test_each_lost_isolation_is_reported(mutate, needle, tmp_path):
@@ -399,10 +400,10 @@ def _cli(*args: str) -> subprocess.CompletedProcess:
 
 def test_cli_check_exits_nonzero_when_isolation_is_lost(tmp_path):
     flags = ["--default-route", "ib_paper", "--default-only", "stacks.orchestration"]
-    flags += ["--shared-store", "library", "--same-time", "session"]
+    flags += ["--default-only", "instances.dashboard", "--shared-store", "library", "--same-time", "session"]
     path = _write(tmp_path, _isolated())
     assert _cli("check", "--registry", str(path), *flags).returncode == 0
-    without_exception = _cli("check", "--registry", str(path), *flags[:6])
+    without_exception = _cli("check", "--registry", str(path), *flags[:-2])
     assert without_exception.returncode == 1 and "schedules_et.session" in without_exception.stderr
     assert _cli("check", "--registry", str(tmp_path / "missing.yaml")).returncode == 2
 
