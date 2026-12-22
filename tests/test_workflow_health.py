@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import itertools
 import json
 import urllib.error
 from collections.abc import Callable
@@ -63,6 +64,9 @@ def _run_page(runs: list[tuple[float, str]], path: str) -> dict[str, object]:
     """What GitHub answers: only runs with the asked status, newest first, and the count of all of them."""
     query = parse_qs(urlsplit(path).query)
     [status] = query["status"]
+    if "created" in query:
+        limit = datetime.fromisoformat(query["created"][0].removeprefix("<").replace("Z", "+00:00"))
+        runs = [run for run in runs if NOW - timedelta(days=run[0]) < limit]
     found = [{"id": i, "event": query["event"][0], "status": "completed", "conclusion": conclusion, "created_at": _at(age)}
              for i, (age, conclusion) in enumerate(sorted(runs)) if status in ("completed", conclusion)]
     return {"total_count": len(found), "workflow_runs": found[:int(query["per_page"][0])]}
@@ -161,6 +165,11 @@ def test_grace_is_only_for_a_schedule_that_did_not_exist_yet(changes: Replies, r
     assert f"nightly.yml {reported}" in _measure({**_github(runs=[]), **changes}).detail
 
 
+def test_a_missing_history_is_not_a_new_schedule_when_older_runs_exist() -> None:
+    replies = {**_github(HOURLY, _runs("F" * 20, step=0.04)), COMMITS: []}  # more failures than one page since the deadline
+    assert "nightly.yml unknown" in _measure(replies).detail
+
+
 def test_a_weekly_schedule_made_daily_is_not_stopped_at_once() -> None:
     replies = _github(DAILY, _runs("SS", step=7, newest=8.2))
     assert _measure({**replies, OLD: _scheduled(WEEKLY)}).state == "ok"
@@ -178,10 +187,11 @@ def test_a_declared_failure_hides_only_that_failure_and_only_until_its_date(
     assert _measure(_github(runs=runs), nightly=until).state == state
 
 
-@pytest.mark.parametrize("name", ["nightyl", "README"])
-def test_a_declared_failure_for_a_workflow_that_does_not_exist_is_not_ignored(name: str) -> None:
-    measured = _measure(_github(), **{name: NOW.date()})
-    assert (measured.state, f"{name}.yml" in measured.detail) == ("unknown", True)
+@pytest.mark.parametrize("name", ["hunter2", "README"])
+def test_a_declared_failure_for_a_workflow_that_does_not_exist_is_reported_by_position(name: str) -> None:
+    measured = _measure(_github(), nightly=NOW.date(), **{name: NOW.date()})
+    assert (measured.state, "known_failing entry 2 " in measured.detail) == ("unknown", True)
+    assert name not in measured.detail
 
 
 QUERY = "/runs?event=schedule&status=success&per_page=1"
@@ -279,10 +289,12 @@ def stored(monkeypatch: pytest.MonkeyPatch) -> list[tuple[dict[str, object], str
 
 
 def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, replies: Replies, *flags: str, config: str = CONFIG) -> int:
-    class Clock(datetime):
+    seconds = itertools.count()
+
+    class Clock(datetime):  # moves on at every reading, as a real one does
         @classmethod
         def now(cls, tz: object = None) -> datetime:  # type: ignore[override]
-            return NOW
+            return NOW + timedelta(seconds=next(seconds))
 
     monkeypatch.setattr(workflow_health, "datetime", Clock)
     monkeypatch.setattr(run_check, "datetime", Clock)

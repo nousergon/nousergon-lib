@@ -206,9 +206,16 @@ def _list_workflows(repo: str, get: Get) -> dict[str, _Workflow]:
     return by_path
 
 
-def _runs(repo: str, workflow: _Workflow, status: Literal["success", "completed"], count: int, get: Get) -> list[_Run]:
+def _utc(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _runs(repo: str, workflow: _Workflow, status: Literal["success", "completed"], count: int, get: Get,
+          before: datetime | None = None) -> list[_Run]:
     """The ``count`` newest scheduled runs with ``status``. An empty list is GitHub's own count of zero."""
     query = f"event=schedule&status={status}&per_page={count}&exclude_pull_requests=true"
+    if before is not None:
+        query += "&" + urllib.parse.urlencode({"created": f"<{_utc(before)}"})
     page = _RunPage.model_validate(get(f"/repos/{repo}/actions/workflows/{workflow.id}/runs?{query}"))
     if len(page.workflow_runs) != min(count, page.total_count):
         raise ValueError("GitHub's run list does not match its own count")
@@ -231,12 +238,15 @@ def _schedules(repo: str, path: str, get: Get, ref: str = "HEAD") -> list[Schedu
     return read_schedule(content.decode())
 
 
-def _schedules_at(repo: str, path: str, moment: datetime, get: Get) -> list[Schedule]:
+def _schedules_at(repo: str, path: str, workflow: _Workflow, moment: datetime, get: Get) -> list[Schedule]:
     """The schedules the file declared at ``moment``; ``[]`` when it did not exist or had none."""
-    query = urllib.parse.urlencode({"path": path, "until": moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                    "per_page": 1})
+    query = urllib.parse.urlencode({"path": path, "until": _utc(moment), "per_page": 1})
     commits = TypeAdapter(list[_Commit]).validate_python(get(f"/repos/{repo}/commits?{query}"))
-    return _schedules(repo, path, get, commits[0].sha) if commits else []
+    if commits:
+        return _schedules(repo, path, get, commits[0].sha)
+    if _runs(repo, workflow, "completed", 1, get, before=moment):
+        raise ValueError("GitHub lists scheduled runs from before the file's first commit")
+    return []
 
 
 def _check_file(repo: str, path: str, workflow: _Workflow | None, get: Get, now: datetime) -> tuple[State, str] | None:
@@ -255,7 +265,8 @@ def _check_file(repo: str, path: str, workflow: _Workflow | None, get: Get, now:
     deadline = _deadline(schedules, now)
     success = next((_past(run.created_at, now) for run in _runs(repo, workflow, "success", 1, get)), None)
     if success is None or success < deadline:
-        before = [] if _past(workflow.created_at, now) >= deadline else _schedules_at(repo, path, deadline, get)
+        before = [] if _past(workflow.created_at, now) >= deadline else _schedules_at(
+            repo, path, workflow, deadline, get)
         if not before:
             return "new", "it had no schedule yet when the last run it must show was due"
         # A schedule that changed since then is held to the one it replaced.
@@ -298,19 +309,19 @@ def measure_repository(repo: str, settings: Repository, get: Get, now: datetime,
     counts: Counter[State] = Counter()
     faults: list[str] = []
     notes: list[str] = []
-    unmatched = set(settings.known_failing)
+    unmatched = {name: position for position, name in enumerate(settings.known_failing, start=1)}
     try:
         for name, state, reason in _grade_files(repo, get, now):
-            unmatched.discard(name)
+            unmatched.pop(name, None)
             until = settings.known_failing.get(name)
             if state == "failing" and until is not None and now.astimezone(timezone.utc).date() <= until:
                 state, reason = "known", f"{reason}; accepted until {until}"
             counts[state] += 1
             if state != "ok":
                 (faults if state in (*FAULTS, "unknown") else notes).append(f"{name} {state}: {reason}")
-        for name in sorted(unmatched):
+        for position in unmatched.values():
             counts["unknown"] += 1
-            faults.append(f"known_failing names {name}, which is not a scheduled workflow here")
+            faults.append(f"known_failing entry {position} does not name a scheduled workflow here")
     except Exception as exc:  # noqa: BLE001 - reported as unknown, so one bad answer stays in its own repository
         counts["unknown"] += 1
         faults.insert(0, f"the repository could not be read: {failure_location(exc)}")
@@ -324,11 +335,11 @@ def measure_repository(repo: str, settings: Repository, get: Get, now: datetime,
         observed_at=now, max_age=max_age, final_at=now)
 
 
-def measure(config: Config) -> Iterator[Measurement]:
+def measure(config: Config, now: datetime) -> Iterator[Measurement]:
     token = os.environ["GH_TOKEN"]
     for repo, settings in config.repositories.items():
         yield measure_repository(repo, settings, lambda path: api_json("GET", path, token)[0],
-                                 datetime.now(timezone.utc), timedelta(minutes=config.cadence_minutes))
+                                 now, timedelta(minutes=config.cadence_minutes))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -346,8 +357,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"component": "workflow_health", "step": "config", "status": "error",
                           "reason": failure_location(exc)}), flush=True)
         return 1
+    now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
     return run_check(
-        config.check_id, lambda: measure(config), label="Scheduled workflow health",
+        config.check_id, lambda: measure(config, now), label="Scheduled workflow health",
         expected=frozenset(config.repositories), bucket=config.bucket, cadence_minutes=config.cadence_minutes,
         grace_minutes=config.grace_minutes, publish=args.publish)
 
