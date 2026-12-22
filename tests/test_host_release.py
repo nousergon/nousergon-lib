@@ -2,6 +2,7 @@
 # Modified to support multiple products. See NOTICE and LICENSE-praxis.
 """A host release must be hash-locked, qualified, and observed live before success."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -44,6 +45,7 @@ class Systemd:
         self.invocations: dict[str, str] = {}  # of the active units
         self.states: dict[str, str] = {}  # of units in any state but active or inactive
         self.count = 0
+        self.exited: set[str] = set()  # active units without a main process, as RemainAfterExit= leaves them
         self.elsewhere: dict[str, str] = {}  # units loaded from a directory that comes before units_dir
         self.loaded = self.tree()  # what systemd read at its last reload
 
@@ -106,7 +108,7 @@ class Systemd:
                 "ActiveState": self.states.get(units[0], "active" if units[0] in self.invocations else "inactive"),
                 "InvocationID": self.invocations.get(units[0], ""),
                 "FragmentPath": self.elsewhere.get(units[0]) or str(self.file(units[0]) or ""),
-                **({"MainPID": "0"} if units[0].endswith(".service") else {}),
+                **({"MainPID": "0" if units[0] in self.exited else MAIN} if units[0].endswith(".service") else {}),
             }
             asked = [word.removeprefix("--property=") for word in argv if word.startswith("--property=")]
             return "\n".join(f"{name}={known[name]}" for name in asked if name in known)
@@ -280,7 +282,9 @@ class Host:
             main = next(self.pids)
             self.generation = OTHER if self.stale else main
             self.stale = max(self.stale - 1, 0)
-            answer = answer.replace("MainPID=0", f"MainPID={main}").replace("InvocationID=", f"InvocationID={main}-")
+            answer = answer.replace(f"MainPID={MAIN}", f"MainPID={main}").replace(
+                "InvocationID=", f"InvocationID={main}-"
+            )
         elif "health" in argv:
             if self.health_stdout_once is not None:
                 report, self.health_stdout_once = self.health_stdout_once, None
@@ -424,6 +428,25 @@ def test_of_two_concurrent_deploys_exactly_one_activates_and_the_other_exits_bus
     assert sum(line == f"systemctl restart {WORKER}" for line in fake.calls) == 1
     busy = [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"busy"' in line]
     assert [(entry["step"], entry["exit"]) for entry in busy] == [("lock", deploy.BUSY)]
+
+
+def test_a_job_that_holds_a_shared_lock_keeps_its_release_in_place(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    assert host.published() == ["ok"]
+    first, host.commit = host.commit, "b" * 40
+    with (host.root / ".deploy.lock").open() as job:
+        fcntl.flock(job, fcntl.LOCK_SH)
+        assert deploy.main(host.config, deployer=host.deployer(), lock_wait=0) == deploy.BUSY
+        assert (host.root / "current").resolve().name == first and not (host.root / "releases" / host.commit).exists()
+    assert host.published() == ["ok"]
+
+
+def test_a_worker_without_a_running_process_is_not_healthy(tmp_path: Path) -> None:
+    """With RemainAfterExit= systemd says active, and a report of pid 0 matched its MainPID."""
+    host = WorkerlessHost(tmp_path)
+    host.workers, host.unit_content[WORKER] = [WORKER], f"[Service]\n{INSTALL}"
+    host.systemd.exited = {WORKER}
+    assert host.deploy() == ("error", "1", None)
 
 
 #: Every durable write of an activation, in order; a stop just after each must not lose the
@@ -615,7 +638,6 @@ def test_a_release_that_fails_qualification_never_replaces_the_running_one(tmp_p
         "stopped",
         "no progress",
         "probe exits",
-        "earlier generation",
         "unit link",
         "systemctl restart",
         "daemon-reload",
@@ -782,10 +804,10 @@ def test_the_contract_names_exactly_what_a_run_publishes(tmp_path: Path, monkeyp
 ALARM = {
     "MetricName": f"{PRODUCT}_deploy_ok",
     "Namespace": "Example/Infra",
-    "Period": 3600,
-    "EvaluationPeriods": 2,
+    "Period": 7200,
+    "EvaluationPeriods": 1,
     "TreatMissingData": "breaching",
-    "Statistic": "Sum",
+    "Statistic": "Minimum",
     "ComparisonOperator": "LessThanThreshold",
     "Threshold": 1,
     "ActionsEnabled": True,
@@ -800,8 +822,9 @@ ALARM = {
         ({}, None),
         ({"Namespace": "Other/Infra"}, "Namespace"),
         ({"TreatMissingData": "notBreaching"}, "TreatMissingData"),
-        ({"Period": 60, "EvaluationPeriods": 1}, "window"),
-        ({"Period": None}, "Period x EvaluationPeriods"),
+        ({"Period": 3600}, "Period"),
+        ({"Period": None}, "Period"),
+        ({"EvaluationPeriods": 2}, "EvaluationPeriods"),
         ({"ActionsEnabled": False}, "ActionsEnabled"),
         ({"AlarmActions": []}, "AlarmActions"),
         ({"AlarmActions": [None]}, "AlarmActions"),
@@ -810,7 +833,7 @@ ALARM = {
         ({"ComparisonOperator": "GreaterThanThreshold"}, "condition"),
         ({"ComparisonOperator": None}, "condition"),
         ({"ComparisonOperator": ["LessThanThreshold"]}, "condition"),
-        ({"Statistic": "SampleCount"}, "condition"),
+        ({"Statistic": "Sum"}, "Statistic"),  # a good run in the same period hides the failed one
     ],
 )
 def test_an_alarm_that_does_not_page_on_the_contract_metric_going_missing_is_refused(
@@ -923,7 +946,8 @@ class WorkerlessHost(Host):
     def probe(self, current: Path, run: deploy.Run) -> deploy.HealthObservation:
         if self.unhealthy or current.resolve().name == self.failing:
             raise CommandFailed(1)
-        return deploy.HealthObservation(None, os.path.realpath(current / "config/config.yaml"))
+        pid = ("0" if self.systemd.exited else MAIN) if self.workers else None
+        return deploy.HealthObservation(pid, os.path.realpath(current / "config/config.yaml"))
 
     def systemctl(self) -> list[str]:
         """The calls that change something; the reloads after the last of them only precede a look."""
@@ -973,7 +997,7 @@ def test_a_declared_unit_that_cannot_be_enabled_is_refused_before_activation(tmp
 
 @pytest.mark.parametrize(
     "install",
-    ["", "[Install]\nAlso=example-health.timer\n", "[Install]\nAlias=other.timer\n[X-Notes]\nWantedBy=timers.target\n"],
+    ["", "[Install]\nAlias=other.timer\n[X-Notes]\nWantedBy=timers.target\n"],
 )
 def test_a_declared_unit_that_nothing_starts_at_boot_is_refused_before_activation(tmp_path: Path, install: str) -> None:
     """`systemctl enable` exits 0 for it. One enabled by an alias alone also kept running, and the
@@ -1001,7 +1025,7 @@ def test_a_staged_release_leaves_units_owned_by_another_deployer_until_a_commit_
     owned = host.units_dir / HEALTH_TIMER
     _ = owned.write_text("owned elsewhere")
     host.staged = True
-    assert host.deploy() == ("ok", "0", host.commit)
+    assert host.deployer().deploy() == ("ok", f"{host.commit[:12]} staged: built and qualified, no unit installed")
     assert host.systemctl() == [] and list(host.units_dir.iterdir()) == [owned]
     assert (host.root / "current/systemd" / SLOT_TIMER).is_file()
     host.commit, host.staged = "b" * 40, False
@@ -1192,9 +1216,7 @@ def test_only_the_committed_bytes_of_the_product_folder_are_built(tmp_path: Path
 
 
 DRIFTS = (
-    "overwritten",
     "removed",
-    "masked",
     "timer stopped",
     "enablement removed",
     "alias removed",
@@ -1250,6 +1272,27 @@ def test_a_unit_no_longer_installed_as_proven_turns_the_run_red_and_is_reinstall
     assert host.published() == ["error"]
     assert host.published() == ["error" if held else "ok"]
     assert host.systemctl() == []
+
+
+@pytest.mark.parametrize("change", ["overwritten", "masked"])
+def test_what_another_owner_put_at_a_unit_path_is_never_replaced_by_a_repair(tmp_path: Path, change: str) -> None:
+    """Its only copy was lost: a repair saved nothing, and the run reported the unit reinstalled."""
+    host = drifting(tmp_path)
+    installed = host.state()
+    drift(host, change)
+    before = host.state()
+    for _ in range(2):
+        assert host.published() == ["error"]
+        assert host.state() == {**before, "loaded": True}
+    (host.units_dir / HEALTH_TIMER).unlink()
+    host.failing = host.commit  # the repair stays unfinished, and the owner comes back
+    assert host.published() == ["error"] and host.state()["open"]
+    drift(host, change)
+    before = host.state()
+    assert host.published() == ["error"] and host.state()["units"] == before["units"]
+    (host.units_dir / HEALTH_TIMER).unlink()
+    host.failing = None
+    assert host.published() == ["ok"] and host.state() == installed
 
 
 def test_what_systemd_loaded_is_read_after_a_reload_and_must_be_the_release_file(tmp_path: Path) -> None:
@@ -1316,6 +1359,36 @@ def test_a_failed_activation_gives_back_the_unit_files_it_took_from_another_owne
     assert host.state() == before
 
 
+def test_a_displaced_worker_that_does_not_run_again_keeps_the_rollback_open(tmp_path: Path) -> None:
+    """Its start was queued and never looked at, so a rollback was reported complete, and the saved
+    file deleted, while the unit was refused by the start limit the failed release had used up."""
+    host = WorkerlessHost(tmp_path)
+    host.workers, host.enable, host.failing = [WORKER], [], host.commit
+    host.unit_content = {WORKER: f"[Service]\n{INSTALL}"}
+    theirs = host.units_dir / WORKER
+    _ = theirs.write_text(f"[Service]\nowner=other\n{INSTALL}")
+    _ = host.systemd("enable", WORKER)
+    host.systemd.states[WORKER] = "activating"
+    with pytest.raises(ValueError, match="starting: run again"):
+        _ = host.deploy()
+    del host.systemd.states[WORKER]
+    _ = host.systemd("start", WORKER)
+    before, run = host.state(), host.run
+
+    def limited(argv: Sequence[str]) -> str:
+        if argv[:2] == ["systemctl", "restart"] and not theirs.is_symlink():
+            host.systemd.states[WORKER] = "failed"
+        return run(argv)
+
+    deployer = host.deployer()
+    deployer.run = limited
+    status, summary = deployer.deploy()
+    assert (status, "rollback incomplete" in summary, host.state()["open"]) == ("error", True, True)
+    del host.systemd.states[WORKER]
+    assert host.deploy()[0] == "error" and host.state() == {**before, "open": False}
+    assert host.systemctl()[-2:] == [f"systemctl {verb} {WORKER}" for verb in ("reset-failed", "restart")]
+
+
 def test_a_unit_another_owner_enabled_is_not_taken_over_by_a_release_that_does_not_enable_it(tmp_path: Path) -> None:
     """The file was given back but not the link that enabled it, so the job was gone after a reboot."""
     host = WorkerlessHost(tmp_path)
@@ -1340,7 +1413,7 @@ def upgrading(tmp_path: Path) -> WorkerlessHost:
 
 def repairing(tmp_path: Path) -> WorkerlessHost:
     host = drifting(tmp_path)
-    drift(host, "overwritten")
+    drift(host, "removed")
     return host
 
 
@@ -1398,6 +1471,7 @@ def test_a_run_that_stops_or_fails_at_any_step_is_completed_by_the_next_runs(
     (tmp_path / "before").mkdir()
     before = {**start(tmp_path / "before").state(), "open": False}
     host = interrupted("uninterrupted")
+    assert (host.state()["current"] == host.commit) == (start is not rolling_back)
     last, ended = steps, [host.state()]
     if not isinstance(failure, Killed):
         ended.append(before)

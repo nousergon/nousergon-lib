@@ -246,6 +246,21 @@ def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(h
         _ = sh("systemctl", "enable", "--no-reload", f"other-{PRODUCT}.timer")
 
 
+def test_a_displaced_worker_runs_again_after_a_release_that_used_up_its_start_limit(host: Host) -> None:
+    """The limit belongs to the unit's name, so it outlives the file: the start that gave the unit
+    back to its owner was refused, and the rollback was reported complete."""
+    theirs = host.units[WORKER].replace(f"/usr/bin/python3 {ROOT}/current/config/worker.py", "/usr/bin/sleep infinity")
+    _ = (UNITS / WORKER).write_text(theirs)
+    _ = sh("systemctl", "enable", "--now", WORKER)
+    before = tree()
+    host.units[WORKER] = host.units[WORKER].replace("/usr/bin/python3", "/usr/bin/false")
+    _, since = host.commit(), f"@{time.time():.0f}"
+    assert host.deploy() == "error"
+    assert "Start request repeated too quickly" in sh("journalctl", f"--unit={WORKER}", f"--since={since}")
+    assert tree() == before and show(WORKER, "ActiveState") == "active" and show(WORKER, "MainPID") != "0"
+    assert not (ROOT / "displaced").exists() and not host_release.Activation.path(ROOT).exists()
+
+
 @pytest.mark.parametrize("command", ["systemctl daemon-reload", "systemctl enable", "systemctl restart"])
 @pytest.mark.parametrize("installed", [False, True])
 def test_a_deployer_killed_during_an_activation_is_completed_by_the_next_run(

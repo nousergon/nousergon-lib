@@ -57,14 +57,13 @@ UNIT_SUFFIXES: Final = frozenset(
 SECTION: Final = re.compile(r"^[ \t]*\[([^\]\n]*)\][ \t]*$", re.MULTILINE)
 #: The settings that make another unit start this one. An alias alone starts nothing at boot.
 STARTED_BY: Final = re.compile(r"^[ \t]*(WantedBy|RequiredBy|UpheldBy)[ \t]*=[ \t]*\S", re.MULTILINE)
-#: CloudWatch's static comparisons, and the statistics that tell a failed run's 0 from a good run's 1.
+#: Enabling a unit with this setting enables the units it names, whoever owns them.
+ALSO: Final = re.compile(r"^[ \t]*Also[ \t]*=[ \t]*\S", re.MULTILINE)
+#: CloudWatch's static comparisons that a 0 can breach and a 1 not.
 COMPARISONS: Final[Mapping[object, Callable[[float, float], bool]]] = {
     "LessThanThreshold": operator.lt,
     "LessThanOrEqualToThreshold": operator.le,
-    "GreaterThanThreshold": operator.gt,
-    "GreaterThanOrEqualToThreshold": operator.ge,
 }
-STATISTICS: Final = ("Sum", "Maximum", "Average", "Minimum")
 
 
 @dataclass(frozen=True)
@@ -104,7 +103,12 @@ class Units:
         for unit in self.enabled:
             if "@." in unit or template(unit) not in files:
                 raise Refused(f"{self.place(unit)} is not shipped, or is a template without an instance")
-            if not STARTED_BY.search(install_section(files[template(unit)]) or ""):
+            install = install_section(files[template(unit)]) or ""
+            if ALSO.search(install):
+                raise Refused(
+                    f"{self.place(unit)} has Also=, which enables units outside this release: declare each unit"
+                )
+            if not STARTED_BY.search(install):
                 raise Refused(f"{self.place(unit)} is started by no other unit at boot")
         if staged:
             return
@@ -232,15 +236,18 @@ def contract(product: str, namespace: str) -> Contract:
 
 def alarm_mismatches(alarm: Mapping[str, object], declared: Contract) -> list[str]:
     """Each way a CloudWatch alarm definition (`describe-alarms` / `put-metric-alarm` JSON) fails to
-    page on the contract's metric going missing or reporting only failed runs, one line each, never
-    quoting the alarm; empty when it does. It must watch the metric, treat missing data as breaching, breach on a window of
-    zeros and not on a good run's 1, span more than one run interval, and have actions
-    enabled with a target. The contract declares no recovery notice, so `OKActions` is free. A key
-    the definition lacks is a mismatch, never a pass."""
+    page on the contract's metric going missing or on one failed run, one line each, never quoting
+    the alarm; empty when it does. It must watch the metric, treat missing data as breaching, breach
+    on a 0 and not on a good run's 1, look at more than one run interval, and have actions enabled
+    with a target. How often a product runs is its own timer's fact, so many runs can share a period:
+    only the minimum of one period shows every failure among them. The contract declares no recovery
+    notice, so `OKActions` is free. A key the definition lacks is a mismatch, never a pass."""
     expected = {
         "MetricName": declared["metric"]["name"],
         "Namespace": declared["metric"]["namespace"],
         "TreatMissingData": "breaching",
+        "Statistic": "Minimum",
+        "EvaluationPeriods": 1,
     }
     problems = [f"{key}: not {value!r}" for key, value in expected.items() if alarm.get(key) != value]
     if alarm.get("ActionsEnabled") is not True:  # a disabled alarm changes state and pages nobody
@@ -252,21 +259,18 @@ def alarm_mismatches(alarm: Mapping[str, object], declared: Contract) -> list[st
         and all(isinstance(target, str) and target for target in cast(list[object], actions))
     ):
         problems.append("AlarmActions: not a list of at least one target")
-    statistic, compare, threshold = alarm.get("Statistic"), alarm.get("ComparisonOperator"), alarm.get("Threshold")
+    compare, threshold = alarm.get("ComparisonOperator"), alarm.get("Threshold")
     breaches = COMPARISONS.get(compare) if isinstance(compare, str) else None
     if (
-        statistic not in STATISTICS
-        or breaches is None
+        breaches is None
         or not isinstance(threshold, (int, float))
         or not breaches(0, threshold)
         or breaches(1, threshold)
     ):
         problems.append("condition: does not breach on 0 and not on 1")
-    period, periods = alarm.get("Period"), alarm.get("EvaluationPeriods")
-    if not (isinstance(period, int) and isinstance(periods, int)):
-        problems.append("Period x EvaluationPeriods: not a window")
-    elif period * periods <= declared["interval_minutes"] * 60:
-        problems.append(f"window: not over {declared['interval_minutes'] * 60}s; a healthy run would page")
+    period, interval = alarm.get("Period"), declared["interval_minutes"] * 60
+    if not isinstance(period, int) or period <= interval:
+        problems.append(f"Period: not over {interval}; a healthy run would page")
     return problems
 
 
@@ -521,8 +525,12 @@ class Deployer:
 
     @contextmanager
     def locked(self, wait: float = LOCK_WAIT_SECONDS) -> Generator[bool]:
-        """Hold the host's deploy lock (`flock`, released when the process ends however it ends);
-        yields False when another run kept it for `wait` seconds."""
+        """Hold the host's deploy lock, released when the process ends however it ends; yields False
+        when it stayed taken for `wait` seconds.
+
+        This is a contract with the product: the deployer changes nothing on the host without an
+        exclusive `flock` on `<root>/.deploy.lock`, so a job that holds a shared one keeps the release
+        it runs from in place."""
         root = self.spec.root
         root.mkdir(parents=True, exist_ok=True)
         with (root / ".deploy.lock").open("a") as handle:
@@ -681,6 +689,7 @@ class Deployer:
         enabled_by_systemctl = f"{self.spec.root}/releases/"
         this_release = f"{release.resolve()}/systemd/" if units and release else None
         giving_back = [name for name in displaced.files if name not in files]
+        self.refuse_foreign(files, displaced.files)
 
         def stale() -> list[str]:
             def kept(link: str, target: str) -> bool:
@@ -730,18 +739,25 @@ class Deployer:
         if retired or giving_back:
             _ = self.run(["systemctl", "daemon-reload"])
 
-        for worker in units.workers if units else ():
+        returned = [unit for unit in displaced.active if template(unit) in giving_back]
+        for worker in (*(units.workers if units else ()), *returned):
             # A crash loop of the release being left would have used up the start limit of this one.
             with suppress(CommandFailed):  # fails for a unit systemd has not loaded, which has no count
                 _ = self.run(["systemctl", "reset-failed", worker])
             _ = self.run(["systemctl", "restart", worker])
-        late = [unit for unit in starts if unit not in timers]  # a socket may need the address of a retired one
-        late += [unit for unit in displaced.active if template(unit) in giving_back]
-        if late:
+        if late := [unit for unit in starts if unit not in timers]:  # may need the address of a retired one
             _ = self.run(["systemctl", "start", "--no-block", *late])
         self.log(
             "units", "converged", release=release and release.name, retired=len(retired), given_back=len(giving_back)
         )
+
+    def refuse_foreign(self, names: Sequence[str], saved: Sequence[str]) -> None:
+        """Refuse to replace what another owner has put at a unit path of the product since it was
+        installed, a mask included: no copy of it is kept."""
+        owned = self.owned()
+        for number, name in enumerate(names):
+            if name not in owned and name not in saved and os.path.lexists(self.units_dir / name):
+                raise Refused(f"units: entry {number} by name was replaced by another owner: move it away")
 
     def stop(self, unit: str) -> None:
         """Stop a unit that is leaving, unless it is the one this deploy runs in: that one finishes
@@ -779,6 +795,8 @@ class Deployer:
                 raise Drift(f"{place}: systemd has not loaded this release's unit file")
             if worker:  # only services have a main process
                 invocations[unit], pid = self.show(unit, "InvocationID", "MainPID")
+                if pid == "0":  # RemainAfterExit=, or a process systemd lost
+                    raise Unproven(f"{place} has no running main process")
                 pids.add(pid)
         try:
             observation = self.spec.health_probe(current, self.run)
@@ -790,17 +808,31 @@ class Deployer:
             raise Unproven("health.report names another release than the current one")
         return Proof(release.name, links, self.boot_id.read_text().strip(), invocations)
 
-    def prove(self, release: Path) -> None:
+    def prove(self, release: Path | None, record: Activation) -> None:
         """Record `release` as proven: the same units, enabled by the same links, and the same worker
-        invocations before and after the health window."""
-        window = self.pin(release).health_seconds
-        self.sleep(window)
-        first = self.observe(release)
-        self.sleep(window)
-        last = self.observe(release)
-        if last != first:
+        invocations before and after the health window. What was given back to another owner is
+        proven with it, or alone when a first install is undone."""
+        if release is None and not self.returned(record.displaced):
+            return
+        window = self.pin(release or record.target).health_seconds
+        looks: list[tuple[Proof | None, dict[str, str]]] = []
+        for _ in range(2):
+            self.sleep(window)
+            looks.append((self.observe(release) if release else None, self.returned(record.displaced)))
+        if looks[0] != looks[1]:
             raise Unproven("a worker restarted or a link changed during the health window")
-        last.write(self.spec.root)
+        if proof := looks[1][0]:
+            proof.write(self.spec.root)
+
+    def returned(self, displaced: Displaced) -> dict[str, str]:
+        """The invocation of each unit that ran before it was displaced and is its owner's again."""
+        owned, invocations = self.owned(), dict[str, str]()
+        for number, unit in enumerate(displaced.active):
+            if template(unit) not in owned:
+                state, invocations[unit] = self.show(unit, "ActiveState", "InvocationID")
+                if state != "active":
+                    raise Unproven(f"displaced unit {number} is not active again")
+        return invocations
 
     def displace(self, release: Path, unfinished: Displaced) -> Displaced:
         """Save the unit files of another owner that activating `release` will replace. Files an
@@ -830,7 +862,12 @@ class Deployer:
             copy(self.units_dir / name, saved / name)
             enabled = [p for p in self.units_dir.glob("*/*") if p.is_symlink() and Path(os.readlink(p)).name == name]
             for unit in {name, *(p.name for p in enabled)}:
-                if "@." not in unit and self.show(unit, "ActiveState")[0] in ("active", "activating", "reloading"):
+                state, invocation = self.show(unit, "ActiveState", "InvocationID") if "@." not in unit else ("", "")
+                if state == "activating" and invocation != os.environ.get("INVOCATION_ID"):
+                    raise Refused(
+                        f"units: entry {names.index(name)} by name is another owner's and starting: run again"
+                    )
+                if state in ("active", "reloading"):
                     active.append(unit)
         return Displaced(
             tuple(dict.fromkeys((*unfinished.files, *files))), tuple(dict.fromkeys((*unfinished.active, *active)))
@@ -847,7 +884,8 @@ class Deployer:
             lambda: point(root / "previous", record.prior),
             *([lambda: point(root / "current", origin)] if origin else []),
             lambda: self.converge(origin, record.displaced),
-            (lambda: self.prove(origin)) if origin else (lambda: point(root / "current", None)),
+            *([] if origin else [lambda: point(root / "current", None)]),
+            lambda: self.prove(origin, record),
         ]
         for step in steps:
             try:
@@ -917,8 +955,9 @@ class Deployer:
         if Activation.read(root) is not None:
             return "error", f"{head[:12]} could not be reinstalled"
         self.prune()
-        self.log("release", "running", release=head)
-        return "ok", f"{head[:12]} running"
+        outcome = "running" if self.units(release) else "staged: built and qualified, no unit installed"
+        self.log("release", outcome, release=head)
+        return "ok", f"{head[:12]} {outcome}"
 
     @property
     def problem(self) -> Path:
@@ -936,6 +975,8 @@ class Deployer:
             if proven is None or (proven.release, proven.links) != (release.name, seen.links):
                 raise Drift("the units are not installed as last proven")
         except Drift as drift:
+            names = sorted(p.name for p in (release / "systemd").iterdir()) if self.units(release) else []
+            self.refuse_foreign(names, ())
             found = reason(drift)
             self.log("units", "drifted", release=release.name, reason=found)
             write_record(self.problem, f"{release.name[:12]} reinstalled after {found}")
@@ -974,7 +1015,7 @@ class Deployer:
                 point(root / "current", release)
                 self.log("swap", "ok", release=release.name, previous=record.origin.name if record.origin else None)
                 self.converge(release, record.displaced)
-                self.prove(release)
+                self.prove(release, record)
             except Exception as failure:  # the one boundary: any failure is rolled back or retried.
                 self.log("activate", "failed", release=release.name, reason=reason(failure))
             else:
