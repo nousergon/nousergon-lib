@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
+import sys
 import threading
 from collections.abc import Sequence
 from dataclasses import replace
@@ -19,6 +21,7 @@ from nousergon_lib import host_release as deploy
 from nousergon_lib.host_release import CommandFailed
 
 MAIN, OTHER = "100", "200"
+LIMIT = deploy.ROLLBACK_LIMIT
 PRODUCT = "example"
 WORKER = f"{PRODUCT}.service"
 DEPLOY = f"{PRODUCT}-deploy.service"
@@ -134,7 +137,12 @@ class Host:
         self.fail_once: set[str] = set()
         self.stopped = False
         self.unhealthy = False
-        self.health_stdout_once: str | None = None
+        #: One-shot raw reports of the readiness probe, by the release it is asked about.
+        self.report_once: dict[str, str] = {}
+        #: Releases whose readiness probe reports not ready, as a product's probe does.
+        self.bad: set[str] = set()
+        #: Extra keys of the configuration's release pin.
+        self.pin_extra: dict[str, object] = {}
         self.passed_at: float | None = None
         self.pids = iter([MAIN] * 100)
         self.stale = 0
@@ -150,7 +158,10 @@ class Host:
         }
 
     def load_pin(self, path: Path) -> deploy.ReleasePin:
-        return deploy.ReleasePin(**json.loads(path.read_text()))
+        pin = json.loads(path.read_text())
+        if preflight := pin.pop("preflight", None):
+            pin["preflight"] = deploy.Preflight(tuple(preflight["argv"]), preflight["timeout_seconds"])
+        return deploy.ReleasePin(**pin)
 
     def command(self, release: Path) -> list[str]:
         return [str(release / "venv/bin" / self.product), "--config", str(release / "config/config.yaml")]
@@ -163,8 +174,17 @@ class Host:
         return [[*argv, "config", "check"], [*argv, "qualify"]]
 
     def probe(self, current: Path, run: deploy.Run) -> deploy.HealthObservation:
-        report = run([*self.command(current), "health", "--ready"])
+        """A product's probe: its report is printed on stdout whether or not it is ready."""
+        try:
+            report = run([*self.command(current), "health", "--ready"])
+        except CommandFailed as failure:
+            if not failure.stdout:
+                raise
+            state = json.loads(failure.stdout)
+            raise deploy.ProbeFailed({k: v for k, v in state.items() if k != "release"}, state["release"]) from failure
         state = json.loads(report)
+        if current.resolve().name in self.bad:
+            raise deploy.ProbeFailed({"live": 1, "started": 1, "unstarted": ["slot-2", "slot-3"]}, state["release"])
         return deploy.HealthObservation(str(state["pid"]), state["release"])
 
     def helper(self, bin_dir: Path) -> str:
@@ -212,7 +232,8 @@ class Host:
         elif "checkout" in argv and "FETCH_HEAD" in argv:
             path = self.checkout / self.config_path
             path.parent.mkdir(parents=True, exist_ok=True)
-            _ = path.write_text(json.dumps({"version": "1.0", "lock_sha256": hashlib.sha256(self.lock).hexdigest()}))
+            pin = {"version": "1.0", "lock_sha256": hashlib.sha256(self.lock).hexdigest(), **self.pin_extra}
+            _ = path.write_text(json.dumps(pin))
         elif "rev-parse" in argv:
             return self.commit
         elif argv[1:3] == ["-m", "venv"]:
@@ -228,12 +249,12 @@ class Host:
             answer = answer.replace("MainPID=0", f"MainPID={main}").replace("InvocationID=", f"InvocationID={main}-")
             return answer.replace("=active", "=inactive") if self.stopped else answer
         elif "health" in argv:
-            if self.health_stdout_once is not None:
-                report, self.health_stdout_once = self.health_stdout_once, None
+            asked = Path(os.path.realpath(argv[argv.index("--config") + 1])).parent.parent.name
+            if (report := self.report_once.pop(asked, None)) is not None:
                 return report
             state = self.health(ready="--ready" in argv)
             if not state["healthy"]:
-                raise CommandFailed(self.product, 1, json.dumps(state))
+                raise CommandFailed(self.product, 1, "not ready", stdout=json.dumps(state))
             return json.dumps(state)
         return answer
 
@@ -269,6 +290,16 @@ class Host:
         statuses: list[str] = []
         _ = deploy.main(self.config, publish=lambda status, _: statuses.append(status), deployer=self.deployer())
         return statuses
+
+    def held(self, release: str) -> bool:
+        return (self.root / "held" / release).exists()
+
+    def record(self) -> "deploy.Activation | None":
+        return deploy.Activation.read(self.root)
+
+    def restarts(self) -> int:
+        """Worker restarts in the last run."""
+        return sum(line == f"systemctl restart {self.worker}" for line in self.calls)
 
 
 def test_first_install_then_an_unchanged_head_restarts_nothing(tmp_path: Path) -> None:
@@ -338,7 +369,17 @@ def test_of_two_concurrent_deploys_exactly_one_activates_and_the_other_exits_bus
 
 #: Every durable write of an activation, in order; a stop just after each must not lose the
 #: predecessor (the review finding: `current` moved before `previous` recorded the release it left).
-BOUNDARIES = ("record written", "previous swapped", "current swapped", "restart", "record cleared")
+#: The last three are written only when an activation fails or is superseded.
+BOUNDARIES = (
+    "record written",
+    "previous swapped",
+    "current swapped",
+    "restart",
+    "record cleared",
+    "phase written",
+    "attempts incremented",
+    "superseding record written",
+)
 
 
 @pytest.mark.parametrize("first_install", [False, True], ids=["upgrade", "first install"])
@@ -348,13 +389,21 @@ def test_an_activation_stopped_at_any_write_never_loses_its_predecessor(
 ) -> None:
     """A stop after any durable write interrupts the run before it can recover. It
     is resolved by the next run from the activation record: `current` the new release, running
-    and proven, `previous` the release it replaced, and that release never pruned; a third run
-    changes nothing."""
+    and proven, or the origin again when the new release failed; `previous` the release it
+    replaced, and that release never pruned; a third run changes nothing."""
     fake = Host(tmp_path)
     origin = None if first_install else fake.commit
     if not first_install:
         _ = fake.deploy()
         fake.commit = "b" * 40
+    failing = boundary in ("phase written", "attempts incremented")
+    if failing:
+        fake.bad = {fake.commit}
+    elif boundary == "superseding record written":  # an open record whose rollback does not finish
+        fake.bad = {fake.commit, *([origin] if origin else [])}
+        fake.fail = {"systemctl stop"} if first_install else set()
+        assert fake.deploy()[0] == "error" and fake.record() is not None
+        fake.commit = "c" * 40
     record, close, point = deploy.Activation.write, deploy.Activation.close, deploy.point
 
     def stop(hit: bool) -> None:
@@ -363,7 +412,13 @@ def test_an_activation_stopped_at_any_write_never_loses_its_predecessor(
 
     def write(self: deploy.Activation, root: Path) -> None:
         record(self, root)
-        stop(boundary == "record written")
+        rolling_back = self.phase == "rolling_back"
+        stop(
+            boundary == "record written"
+            or (boundary == "phase written" and rolling_back and self.attempts == 0)
+            or (boundary == "attempts incremented" and rolling_back and self.attempts > 0)
+            or (boundary == "superseding record written" and self.superseded is not None)
+        )
 
     def closed(root: Path) -> None:
         close(root)
@@ -385,14 +440,21 @@ def test_an_activation_stopped_at_any_write_never_loses_its_predecessor(
     with pytest.raises(SystemExit):
         _ = fake.deploy()
     monkeypatch.undo()
+    if not failing:
+        fake.bad, fake.fail = set(), set()
     status, _, current = fake.deploy()
+    previous = fake.root / "previous"
+    assert not deploy.Activation.path(fake.root).exists()
+    if failing:
+        assert (status, current, fake.held(fake.commit)) == ("error", origin, True)
+        assert not previous.is_symlink()
+        assert fake.deploy() == ("error", "0", origin)
+        return
     assert (status, current) == ("ok", fake.commit)
     assert fake.running == os.path.realpath(fake.root / "releases" / fake.commit / "config/config.yaml")
-    previous = fake.root / "previous"
     assert (previous.resolve().name if previous.is_symlink() else None) == origin
     if origin:
         assert (fake.root / "releases" / origin / "systemd").is_dir()
-    assert not deploy.Activation.path(fake.root).exists()
     assert fake.deploy() == ("ok", "0", fake.commit)
 
 
@@ -429,7 +491,7 @@ def test_a_run_that_recovers_an_open_activation_still_deploys_the_newer_desired_
         assert (fake.root / "previous").resolve().name == first
     else:
         assert (status, current) == ("error", first) and first[:12] not in summary
-        assert (fake.root / "releases" / fake.commit / ".held").exists()
+        assert fake.held(fake.commit)
         fake.pids = iter([MAIN] * 100)
         assert fake.published() == ["error"]
 
@@ -443,7 +505,8 @@ def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
     for commit in ("a" * 40, "b" * 40):
         fake.commit = commit
         _ = fake.deploy()
-    fake.commit, fake.fail_once = "c" * 40, {" health"}
+    fake.commit = "c" * 40
+    fake.bad = {fake.commit}
     swap = deploy.swap
 
     def link(path: Path, target: Path) -> None:
@@ -457,7 +520,7 @@ def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
     monkeypatch.undo()
     assert fake.deploy() == ("error", "1", "b" * 40)
     assert (fake.root / "previous").resolve().name == "a" * 40
-    assert (fake.root / "releases" / ("c" * 40) / ".held").exists()
+    assert fake.held("c" * 40)
     assert not deploy.Activation.path(fake.root).exists()
     assert fake.deploy() == ("error", "0", "b" * 40)
 
@@ -512,15 +575,31 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
     _ = host.deploy()
     host.commit = "b" * 40
     deployer = host.deployer()
+
+    def on_restart(change: Any) -> None:
+        """Apply `change` once the new release's worker is restarted, after the origin was observed."""
+
+        def run(argv: Sequence[str]) -> str:
+            out = Host.run(host, argv)
+            if " ".join(argv) == f"systemctl restart {WORKER}" and change not in armed:
+                armed.append(change)
+                change()
+            return out
+
+        armed: list[Any] = []
+        deployer.run = run
+
     if failure == "restarted":  # a new main PID within the window; the restored one stays put
-        host.pids = iter([MAIN, OTHER, *[MAIN] * 100])
+        host.pids = iter([MAIN, MAIN, OTHER, *[MAIN] * 100])
     elif failure == "stopped":  # the first look at the new worker finds it inactive
         pid = iter([True])
-        monkeypatch.setattr(
-            host.systemd, "states", Mock(get=lambda unit, state: "failed" if next(pid, None) else state)
+        on_restart(
+            lambda: monkeypatch.setattr(
+                host.systemd, "states", Mock(get=lambda unit, state: "failed" if next(pid, None) else state)
+            )
         )
     elif failure == "no progress":
-        host.fail_once = {" health"}
+        host.bad = {host.commit}
     elif failure == "probe exits":
 
         def probe(current: Path, run: deploy.Run) -> deploy.HealthObservation:
@@ -530,7 +609,7 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
 
         deployer.spec = replace(deployer.spec, health_probe=probe)
     elif failure == "earlier generation":  # healthy records, but not written by this activation
-        host.stale = 1
+        on_restart(lambda: setattr(host, "stale", 1))
     elif failure == "unit link":  # a filesystem error while linking the units, raised once
         swap, failed = deploy.swap, list[Path]()
 
@@ -546,7 +625,7 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
     status, summary = deployer.deploy()
     assert (status, (host.root / "current").resolve().name) == ("error", first)
     assert "rollback incomplete" not in summary  # the restored release proved healthy
-    assert (host.root / "releases" / host.commit / ".held").exists()
+    assert host.held(host.commit)
     host.pids = iter([MAIN] * 100)
     assert host.deploy() == ("error", "0", first)
 
@@ -563,7 +642,7 @@ def test_malformed_health_report_rolls_back_the_release(
     host.commit = "b" * 40
     rejected = releases / host.commit
     host.unit_content[WORKER] += "PrivateTmp=yes\n"
-    host.health_stdout_once = "{malformed"
+    host.report_once = {host.commit: "{malformed"}
     emit, boto3 = Mock(), Mock()
     monkeypatch.setattr(fleet_check_result, "emit", emit)
     monkeypatch.setattr(deploy.importlib, "import_module", lambda _: boto3)
@@ -574,7 +653,7 @@ def test_malformed_health_report_rolls_back_the_release(
     assert host.running == str(previous.resolve() / "config" / host.config_path.name)
     for unit in (previous / "systemd").iterdir():
         assert (host.units_dir / unit.name).resolve() == unit.resolve()
-    assert (rejected / ".held").is_file()
+    assert host.held(rejected.name)
     assert not deploy.Activation.path(host.root).exists()
     emit.assert_called_once()
     assert emit.call_args.args[0]["status"] == "error"
@@ -589,13 +668,18 @@ def test_malformed_health_report_rolls_back_the_release(
 
 @pytest.mark.parametrize("failure", ["daemon-reload", " health"])
 def test_a_rollback_whose_restore_fails_still_holds_the_commit_and_reports_it(tmp_path: Path, failure: str) -> None:
-    """A restore step that fails, or a restored release that is not proven healthy."""
+    """A restore step that fails, or a restored release that is not proven healthy: the record waits
+    with its attempt counted, and once it is spent the commit is held for good."""
     host = Host(tmp_path)
     _ = host.deploy()
     host.commit, host.fail = "b" * 40, {failure}
     status, summary = host.deployer().deploy()
     assert status == "error" and "rollback incomplete" in summary
-    assert (host.root / "releases" / host.commit / ".held").exists()
+    assert (record := host.record()) is not None and (record.phase, record.attempts) == ("rolling_back", 1)
+    for _ in range(LIMIT - 1):
+        _ = host.deploy()
+    assert (record := host.record()) is not None and (record.phase, record.attempts) == ("stuck", LIMIT)
+    assert host.held(host.commit)
 
 
 def test_a_failed_first_install_leaves_no_release_running(tmp_path: Path) -> None:
@@ -1328,3 +1412,444 @@ def test_an_activation_record_written_before_displaced_files_were_recorded_is_st
     _ = deploy.Activation.path(host.root).write_text(json.dumps(record))
     assert host.deploy()[0] == "ok"
     assert not deploy.Activation.path(host.root).exists()
+
+
+A, B, C = "a" * 40, "b" * 40, "c" * 40
+
+
+def spent(host: Host, how: str) -> None:
+    """Deploy A, then fail B and its rollback until the record is spent. `stuck`: a link step keeps
+    failing. `host_fault`: once B's worker starts, every release fails readiness, A included."""
+    _ = host.deploy()
+    host.commit = B
+    if how == "stuck":
+        host.fail = {"daemon-reload"}
+    else:
+        run = host.run
+
+        def short_of_memory(argv: Sequence[str]) -> str:
+            out = run(argv)
+            if " ".join(argv) == f"systemctl restart {WORKER}":
+                host.unhealthy = True
+            return out
+
+        host.run = short_of_memory  # type: ignore[method-assign]
+    for _ in range(LIMIT):
+        _ = host.deploy()
+    assert (record := host.record()) is not None and (record.phase, record.attempts) == (how, LIMIT)
+
+
+def test_a_failed_rollback_stops_restarting_the_worker_after_the_limit(tmp_path: Path) -> None:
+    """The 12-21 incident: a rollback whose origin also failed restarted the worker on every run."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.systemd.states[WORKER] = B, "failed"  # no worker starts, whichever release
+    counts = []
+    for _ in range(LIMIT + 5):
+        status, restarts, current = host.deploy()
+        assert (status, current) == ("error", A)
+        assert not any(line.startswith(("systemctl stop", "systemctl disable")) for line in host.calls)
+        counts.append(int(restarts))
+    assert counts == [2, 1, 1, 0, 0, 0, 0, 0]  # B's own restart, then one per counted attempt
+    assert (record := host.record()) is not None and record.phase == "stuck" and host.held(B)
+
+
+def test_a_crash_after_the_restart_count_is_written_keeps_the_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.systemd.states[WORKER] = B, "failed"
+    write = deploy.Activation.write
+
+    def killed(self: deploy.Activation, root: Path) -> None:
+        write(self, root)
+        if self.phase == "rolling_back" and self.attempts:
+            raise SystemExit("killed after the count was written")
+
+    monkeypatch.setattr(deploy.Activation, "write", killed)
+    counts = []
+    for _ in range(LIMIT):
+        with pytest.raises(SystemExit):
+            _ = host.deploy()
+        counts.append(host.restarts())
+    assert counts == [1, 0, 0]
+    assert host.deploy()[:2] == ("error", "0")
+    assert (record := host.record()) is not None and (record.phase, record.attempts) == ("stuck", LIMIT)
+
+
+def test_an_origin_that_recovers_by_itself_closes_the_record_without_a_restart(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.systemd.states[WORKER] = B, "failed"
+    for _ in range(LIMIT):
+        _ = host.deploy()
+    del host.systemd.states[WORKER]  # systemd's own Restart= brought the origin back
+    assert host.deploy() == ("error", "0", A)
+    assert host.record() is None and host.held(B)
+
+
+def test_a_previously_live_origin_failing_the_same_health_is_a_host_fault_and_the_target_is_not_held(
+    tmp_path: Path,
+) -> None:
+    """12-21: the slice held all but one slot's memory, so the known-good origin failed readiness too."""
+    host = Host(tmp_path)
+    spent(host, "host_fault")
+    assert not host.held(B) and (host.root / "current").resolve().name == A
+    status, restarts, _ = host.deploy()
+    assert (status, restarts) == ("error", "0")
+
+
+def test_an_active_origin_failing_readiness_is_never_restarted(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.bad = B, {A, B}
+    counts = []
+    for _ in range(LIMIT + 2):
+        _ = host.deploy()
+        counts.append(host.restarts())
+        assert not any(line.startswith("systemctl stop") for line in host.calls)
+    assert counts == [2, 0, 0, 0, 0]  # B's restart, and the one that moved B's worker onto A
+
+
+def test_a_rollback_after_a_readiness_failure_restarts_the_target_worker_onto_the_origin(tmp_path: Path) -> None:
+    """The worker was active on the target, so a restart skipped for "active" left it there."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.bad = B, {B}
+    assert host.deploy() == ("error", "2", A)
+    assert host.running == os.path.realpath(host.root / "releases" / A / "config/config.yaml")
+    assert host.record() is None and host.held(B)
+
+
+@pytest.mark.parametrize("link", ["daemon-reload", "unit link", "previous link"])
+def test_a_link_step_that_keeps_failing_reaches_stuck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link: str
+) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit = B
+    swap, point = deploy.swap, deploy.point
+    if link == "daemon-reload":
+        host.fail = {link}
+    elif link == "unit link":
+
+        def refused(path: Path, target: Path) -> None:
+            if path.parent == host.units_dir:
+                raise PermissionError(path)
+            swap(path, target)
+
+        monkeypatch.setattr(deploy, "swap", refused)
+    else:
+
+        def unwritable(path: Path, target: Path | None) -> None:
+            if path.name == "previous":
+                raise PermissionError(path)
+            point(path, target)
+
+        monkeypatch.setattr(deploy, "point", unwritable)
+    for _ in range(LIMIT + 2):
+        _ = host.deploy()
+    assert (record := host.record()) is not None and (record.phase, record.attempts) == ("stuck", LIMIT)
+    assert host.held(B)
+
+
+def test_a_failed_link_step_is_stuck_not_host_fault(tmp_path: Path) -> None:
+    """The origin was live before and fails health after, but a link step failed too: the host is
+    not shown at fault, so the target is held."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.fail = B, {"daemon-reload"}
+    _ = host.deploy()
+    host.bad = {A}
+    for _ in range(LIMIT):
+        _ = host.deploy()
+    assert (record := host.record()) is not None and record.origin_live_before is True
+    assert record.phase == "stuck" and host.held(B)
+
+
+def test_a_live_origin_with_a_failed_link_step_does_not_close(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.fail = B, {"daemon-reload"}
+    for attempts in range(1, LIMIT + 1):
+        _ = host.deploy()
+        assert any(line.endswith("health --ready") for line in host.calls)  # A was probed live
+        assert (record := host.record()) is not None and record.attempts == attempts
+
+
+def test_a_first_install_whose_removal_keeps_failing_reaches_stuck(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.pids, host.fail = iter([MAIN, OTHER] * 50), {"systemctl stop"}
+    for _ in range(LIMIT + 1):
+        assert host.deploy()[0] == "error"
+    assert (record := host.record()) is not None and (record.origin, record.phase) == (None, "stuck")
+    assert host.held(A) and record.origin_live_before is False
+
+
+def test_a_reinstall_that_keeps_failing_stops_restarting_after_the_limit(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    link = host.units_dir / WORKER
+    link.unlink()
+    _ = link.write_text("[Service]\nowner=other\n")
+    host.systemd.states[WORKER] = "failed"
+    counts = []
+    for _ in range(LIMIT + 3):
+        assert host.deploy()[0] == "error"
+        counts.append(host.restarts())
+    assert counts == [1, 1, 1, 0, 0, 0]
+    assert (record := host.record()) is not None and (record.target, record.origin) == (record.origin, record.target)
+    assert record.phase == "stuck" and not host.held(A)
+
+
+def test_a_newer_head_supersedes_a_stuck_record_keeping_its_origin(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    spent(host, "stuck")
+    host.fail, host.bad, host.commit = set(), {A}, C  # the origin still fails, so the record stays open
+    assert host.deploy() == ("ok", "1", C)
+    assert (host.root / "previous").resolve().name == A and host.record() is None
+
+
+def test_a_newer_head_that_fails_qualify_leaves_the_stuck_record_untouched(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    spent(host, "stuck")
+    record = deploy.Activation.path(host.root).read_bytes()
+    host.fail, host.commit = {"daemon-reload", " qualify"}, C
+    with pytest.raises(CommandFailed):
+        _ = host.deploy()
+    assert deploy.Activation.path(host.root).read_bytes() == record and host.restarts() == 0
+
+
+def test_a_head_superseding_a_host_fault_that_fails_is_host_fault_not_held(tmp_path: Path) -> None:
+    """Re-observed on the faulty host, the origin would read as never live and the new head be held."""
+    host = Host(tmp_path)
+    spent(host, "host_fault")
+    host.commit = C
+    for _ in range(LIMIT):
+        _ = host.deploy()
+    assert (record := host.record()) is not None and (record.target.name, record.superseded) == (
+        C,
+        host.root / "releases" / B,
+    )
+    assert record.phase == "host_fault" and not host.held(B) and not host.held(C)
+
+
+def test_a_head_equal_to_the_origin_closes_the_record_with_no_restart(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    spent(host, "stuck")
+    host.fail, host.commit = set(), A  # the commit is reverted
+    assert host.deploy() == ("ok", "0", A)
+    assert host.record() is None
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_a_record_without_phase_is_read_from_its_held_marker(tmp_path: Path, held: bool) -> None:
+    """A record written before phases existed: its target's `.held` meant its rollback had begun."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    target = host.root / "releases" / B
+    target.mkdir()
+    if held:
+        (target / ".held").touch()
+    current = str(host.root / "releases" / A)
+    record = {"from": current, "to": str(target), "previous": None, "started_at": "earlier"}
+    _ = deploy.Activation.path(host.root).write_text(json.dumps(record))
+    read = host.record()
+    assert read is not None
+    assert (read.phase, read.attempts, read.origin_live_before) == (
+        "rolling_back" if held else "activating",
+        0,
+        None,
+    )
+    if held:
+        assert host.deploy()[0] == "ok" and host.record() is None
+        assert host.held(B)  # the legacy marker is carried to <root>/held, which pruning keeps
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"phase": "paused"}, {"phase": None}, {"attempts": -1}, {"attempts": True}, {"origin_live_before": "yes"}],
+    ids=str,
+)
+def test_an_unknown_phase_raises(tmp_path: Path, change: dict[str, object]) -> None:
+    host = Host(tmp_path)
+    record = {"from": None, "to": str(host.root / "releases" / A), "previous": None, "started_at": "t"}
+    host.root.mkdir()
+    _ = deploy.Activation.path(host.root).write_text(json.dumps({**record, "phase": "stuck", **change}))
+    with pytest.raises(ValueError):
+        _ = host.record()
+
+
+def published(host: Host, monkeypatch: pytest.MonkeyPatch, alert: Any = None) -> dict[str, Any]:
+    """One run through `main` with the real publisher; the envelope it sent."""
+    from nousergon_lib import fleet_check_result
+
+    emit = Mock()
+    monkeypatch.setattr(fleet_check_result, "emit", emit)
+    monkeypatch.setattr(deploy.importlib, "import_module", lambda _: Mock())
+    host.calls.clear()
+    _ = deploy.main(host.config, deployer=host.deployer(), alert=alert)
+    return emit.call_args.args[0]
+
+
+@pytest.mark.parametrize(("how", "code"), [("stuck", "rollback_stuck"), ("host_fault", "host_fault")])
+def test_stuck_and_host_fault_publish_typed_findings_and_a_deduplicated_alert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str, code: str
+) -> None:
+    host = Host(tmp_path)
+    spent(host, how)
+    alerts: list[tuple[str, str, str, bool]] = []
+    for _ in range(2):
+        envelope = published(host, monkeypatch, lambda *sent: alerts.append(sent))
+        (finding,) = envelope["findings"]
+        assert (finding["code"], finding["target"], finding["origin"], finding["attempts"]) == (code, B, A, LIMIT)
+        assert envelope["status"] == "error"
+    key = f"{PRODUCT}-deploy:{code}:{B}"
+    assert [(sent[0], sent[1], sent[3]) for sent in alerts] == [(code, key, False)] * 2  # one identity: deduplicated
+    assert alerts[0][2].endswith("not the release" if how == "host_fault" else "run deploy --set-aside")
+    alerts.clear()
+    if how == "host_fault":
+        del host.run  # the host is fixed: the origin closes the record, and B, never held, is retried
+    host.fail, host.unhealthy = set(), False
+    envelope = published(host, monkeypatch, lambda *sent: alerts.append(sent))
+    assert envelope["findings"] == [] and alerts == [(code, key, "resolved", True)]
+    assert envelope["status"] == ("ok" if how == "host_fault" else "error")
+
+
+def test_an_alert_hook_that_raises_is_a_finding_and_never_stops_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host = Host(tmp_path)
+    spent(host, "stuck")
+
+    def broken(*_: object) -> None:
+        raise ConnectionError("token=hunter2")
+
+    envelope = published(host, monkeypatch, broken)
+    assert [finding["code"] for finding in envelope["findings"]] == ["rollback_stuck", "alert_failed"]
+    assert "hunter2" not in capsys.readouterr().out + json.dumps(envelope)
+
+
+def test_a_held_release_pruned_from_releases_is_still_refused(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.bad = B, {B}
+    _ = host.deploy()
+    shutil.rmtree(host.root / "releases" / B)
+    assert host.deploy() == ("error", "0", A)
+    assert not any("--render" in line for line in host.calls) and not (host.root / "releases" / B).exists()
+
+
+def test_a_failed_readiness_probe_logs_which_field_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The probe's report was dropped, so the log said only that health failed."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit, host.bad = B, {A, B}
+    probe = host.probe
+
+    def leaky(current: Path, run: deploy.Run) -> deploy.HealthObservation:
+        try:
+            return probe(current, run)
+        except deploy.ProbeFailed as failure:
+            detail = {**failure.detail, "reason": "slot-2 refused: token=hunter2", "extra": {"nested": 1}}
+            raise deploy.ProbeFailed(detail, failure.config) from failure
+
+    monkeypatch.setattr(host, "probe", leaky)
+    _ = capsys.readouterr()
+    envelope = published(host, monkeypatch)
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    (failed,) = [line for line in lines if (line["step"], line["outcome"]) == ("activate", "failed")]
+    expected = {
+        "live": 1,
+        "started": 1,
+        "unstarted": ["slot-2", "slot-3"],
+        "reason": "slot-2 refused: token=[REDACTED]",
+        "extra": "unsupported dict",
+    }
+    assert failed["probe"] == expected and failed["reason"] == "health probe reported not ready"
+    (finding,) = envelope["findings"]
+    assert (finding["code"], finding["probe"]) == ("rollback_open", expected)
+
+
+def preflight(host: Host, argv: list[str], timeout: int = 5) -> None:
+    host.pin_extra = {"preflight": {"argv": argv, "timeout_seconds": timeout}}
+
+
+@pytest.mark.parametrize(
+    ("argv", "timeout", "reason"),
+    [
+        ([sys.executable, "-c", "print('caps exceed the slice; token=hunter2'); raise SystemExit(3)"], 5, "exited 3"),
+        ([sys.executable, "-c", "import time; print('waiting', flush=True); time.sleep(10)"], 1, "timed out after 1s"),
+        (["/nonexistent/admission-check"], 5, "could not start: FileNotFoundError"),
+    ],
+    ids=["exits non-zero", "times out", "cannot start"],
+)
+def test_a_refusing_preflight_writes_no_record_and_restarts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str], timeout: int, reason: str
+) -> None:
+    """Memory admission refused after the swap would already have stopped the running release."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit = B
+    preflight(host, argv, timeout)
+    envelope = published(host, monkeypatch)
+    assert envelope["status"] == "error" and "refused by its preflight" in envelope["summary"]
+    (finding,) = envelope["findings"]
+    assert (finding["code"], finding["detail"], finding["target"]) == ("preflight_refused", reason, B)
+    assert "hunter2" not in finding["tail"] and ("[REDACTED]" in finding["tail"]) == (reason == "exited 3")
+    assert host.record() is None and not (host.root / "displaced").exists()
+    assert (host.root / "current").resolve().name == A and host.restarts() == 0
+    assert host.deploy() == ("error", "0", A)  # retried by the next run, and refused again
+
+
+def test_a_preflight_timeout_refuses() -> None:
+    check = deploy.Preflight(
+        (sys.executable, "-c", "import time; print('token=hunter2', flush=True); time.sleep(10)"), 1
+    )
+    refusal, tail = deploy.admission(check)
+    assert refusal == "timed out after 1s" and "hunter2" not in tail
+    with pytest.raises(ValueError, match="between 1 and 600"):
+        _ = deploy.Preflight(("true",), 0)
+
+
+def test_a_preflight_that_cannot_start_refuses(tmp_path: Path) -> None:
+    unexecutable = tmp_path / "check"
+    _ = unexecutable.write_text("#!/bin/sh\nexit 0\n")
+    for argv in ((str(tmp_path / "absent"),), (str(unexecutable),)):
+        refusal, _ = deploy.admission(deploy.Preflight(argv, 5))
+        assert refusal is not None and refusal.startswith("could not start: ")
+    assert deploy.admission(deploy.Preflight((sys.executable, "-c", "pass"), 5))[0] is None
+
+
+def test_set_aside_holds_the_lock_and_clears_the_alert(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    spent(host, "stuck")
+    alerts: list[tuple[str, str, str, bool]] = []
+    record = deploy.Activation.path(host.root)
+
+    def alert(*sent: Any) -> None:
+        alerts.append(sent)
+
+    with host.deployer().locked():
+        assert deploy.set_aside(host.config, deployer=host.deployer(), lock_wait=0, alert=alert) == deploy.BUSY
+    assert record.exists() and alerts == []
+    assert deploy.set_aside(host.config, deployer=host.deployer(), alert=alert) == 0
+    assert not record.exists() and len(list(host.root.glob("activation.json.aside-*"))) == 1
+    assert alerts == [("rollback_stuck", f"{PRODUCT}-deploy:rollback_stuck:{B}", "resolved", True)]
+    host.fail = set()
+    assert host.deploy() == ("error", "0", A)  # B stays held; the next run reconciles from `current`
+    assert host.record() is None
+
+
+def test_set_aside_keeps_the_displaced_unit_files_of_other_owners(tmp_path: Path) -> None:
+    host = taking_over(tmp_path)
+    host.failing, host.fail = host.commit, {"daemon-reload"}
+    assert host.deploy()[0] == "error" and (host.root / "displaced").is_dir()
+    assert deploy.set_aside(host.config, deployer=host.deployer()) == 0
+    host.fail = set()
+    _ = host.deploy()
+    (aside,) = host.root.glob("displaced.aside-*")
+    assert {path.name: path.read_text() for path in aside.iterdir()} == OWNED

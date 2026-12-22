@@ -1,6 +1,6 @@
 """Deploy a product from the `deploy:` section of its configuration file, with no product code.
 
-`python -m nousergon_lib.host_deploy --config FILE deploy|check|contract` maps the section
+`python -m nousergon_lib.host_deploy --config FILE deploy [--set-aside]|check|contract` maps the section
 to a `host_release.ReleaseSpec`. The product's folder holds that file and either static
 systemd units in `units/` or a `render` command that writes them; its hash lock must include
 this package, because each release is validated and later deployed by its own copy.
@@ -28,7 +28,16 @@ from typing_extensions import Self
 
 from nousergon_lib import host_release
 from nousergon_lib.github_app import CredentialConfig
-from nousergon_lib.host_release import CommandFailed, HealthObservation, ReleasePin, ReleaseSpec, Run, Units
+from nousergon_lib.host_release import (
+    CommandFailed,
+    HealthObservation,
+    Preflight,
+    ProbeFailed,
+    ReleasePin,
+    ReleaseSpec,
+    Run,
+    Units,
+)
 from nousergon_lib.yaml_strict import safe_load_unique
 
 Argv = tuple[str, ...]
@@ -81,6 +90,8 @@ class Health(_Section):
     commands: tuple[Argv, ...] = ()
     #: Prints JSON with the `pid` that is ready and the configuration path (`release`) it started
     #: from. Without it no process is compared: the worker runs the release its last restart activated.
+    #: A report that exits non-zero but prints a JSON object says what is not ready, and which
+    #: release runs, in the same fields.
     report: Argv | None = None
 
 
@@ -105,6 +116,16 @@ class Deploy(_Section):
     enable: tuple[str, ...] = ()
     render: Argv | None = None
     qualify: tuple[Argv, ...] = ()
+    #: The operator's admission check, run as the deploy runs, after qualification and before
+    #: activation (`host_release.Preflight`); its timeout is required with it.
+    preflight: Argv | None = Field(default=None, min_length=1)
+    preflight_timeout_seconds: int | None = Field(default=None, ge=1, le=host_release.PREFLIGHT_SECONDS_MAX)
+
+    @model_validator(mode="after")
+    def _preflight_timed(self) -> Self:
+        if (self.preflight is None) != (self.preflight_timeout_seconds is None):
+            raise ValueError("preflight and preflight_timeout_seconds are set together")
+        return self
 
 
 def load(config: Path, *, other_release: bool = False) -> Deploy:
@@ -128,8 +149,11 @@ def spec(block: Deploy) -> ReleaseSpec:
 
     def load_pin(config: Path) -> ReleasePin:
         stated = load(config, other_release=True)
-        pin = stated.release
-        return ReleasePin(pin.version, pin.lock_sha256, pin.staged, Units(stated.workers, stated.enable))
+        pin, timeout = stated.release, stated.preflight_timeout_seconds
+        # Only a release's own copy is ever admitted, and `{release}` is the folder above its config.
+        argv = stated.preflight
+        preflight = Preflight(tuple(filled(argv, config.parent.parent)), timeout) if argv and timeout else None
+        return ReleasePin(pin.version, pin.lock_sha256, pin.staged, Units(stated.workers, stated.enable), preflight)
 
     def render_units(release: Path, directory: Path, run: Run) -> None:
         render = release_block(release).render
@@ -165,7 +189,13 @@ def spec(block: Deploy) -> ReleaseSpec:
         for argv in stated.health.commands:
             _ = passes(filled(argv, release))
         if stated.health.report:
-            state = cast(dict[str, object], json.loads(passes(filled(stated.health.report, release))))
+            report = filled(stated.health.report, release)
+            try:
+                state = cast(dict[str, object], json.loads(run(report)))
+            except CommandFailed as failure:
+                raise not_ready(failure.stdout) or CommandFailed(
+                    shlex.join(report), failure.returncode, ""
+                ) from failure
             return HealthObservation(str(state["pid"]), str(state["release"]))
         return HealthObservation(None, config)
 
@@ -209,6 +239,19 @@ def spec(block: Deploy) -> ReleaseSpec:
     )
 
 
+def not_ready(stdout: str) -> ProbeFailed | None:
+    """The report a failed readiness command printed, as `ProbeFailed`; None when it printed none."""
+    try:
+        state = json.loads(stdout)
+    except ValueError:
+        return None
+    if not isinstance(state, dict):
+        return None
+    report = cast(dict[str, object], state)
+    config = report.pop("release", None)
+    return ProbeFailed(report, config if isinstance(config, str) else None)
+
+
 def static_units(folder: Path, render: Argv | None) -> Path | None:
     """The folder's `units/`, or None when `render` writes the units; having both or neither is refused."""
     units = folder / "units"
@@ -225,7 +268,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="host_deploy", description="Deploy a product from its deploy section.")
     _ = parser.add_argument("--config", type=Path, required=True)
     steps = parser.add_subparsers(dest="step", required=True)
-    _ = steps.add_parser("deploy", help="reconcile this host once with the configuration repository")
+    deploy = steps.add_parser("deploy", help="reconcile this host once with the configuration repository")
+    _ = deploy.add_argument(
+        "--set-aside", action="store_true", help="move an open activation record aside, under the deploy lock"
+    )
     _ = steps.add_parser("check", help="validate the section and the static units beside it")
     contract = steps.add_parser("contract", help="print the published signals, or check an alarm against them")
     _ = contract.add_argument("--alarm", type=Path)
@@ -234,7 +280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     block = load(config)
     release = spec(block)
     if args.step == "deploy":
-        return host_release.main(release)
+        return host_release.set_aside(release) if cast(bool, args.set_aside) else host_release.main(release)
     if args.step == "contract":
         return host_release.describe(block.product, block.metric.namespace, cast("Path | None", args.alarm))
     units = static_units(config.parent, block.render)

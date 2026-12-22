@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,8 @@ class Host:
         self.units.mkdir()
         self.systemd = Systemd(self.units)
         self.failing = ""
+        #: The readiness report exits 1, printing what is not ready.
+        self.not_ready = False
         self.tree = "a" * 40
         self.calls: list[str] = []
         self.unit_content = {
@@ -71,7 +74,11 @@ class Host:
         elif argv[0] == "systemctl":
             return self.systemd(*argv[1:])
         elif "report" in argv:
-            return json.dumps({"pid": 0, "release": os.path.realpath(self.root / "current/config/config.yaml")})
+            state = {"pid": 0, "release": os.path.realpath(self.root / "current/config/config.yaml")}
+            if self.not_ready:
+                state |= {"started": 1, "unstarted": ["slot-2"]}
+                raise host_release.CommandFailed("report", 1, "", stdout=json.dumps(state))
+            return json.dumps(state)
         return ""
 
     def deploy(self, running: host_deploy.Deploy) -> str:
@@ -165,6 +172,11 @@ def test_a_failed_health_command_is_named_in_the_log_with_its_secrets_masked_and
         {"health": {"seconds": float("nan")}},
         {"source": {"repository": "example/host-config", "config": "../example/config.yaml"}},
         {"source": {"repository": "example/host-config", "config": "config.yaml"}},
+        {"preflight": ["admit"]},
+        {"preflight_timeout_seconds": 30},
+        {"preflight": [], "preflight_timeout_seconds": 30},
+        {"preflight": ["admit"], "preflight_timeout_seconds": 0},
+        {"preflight": ["admit"], "preflight_timeout_seconds": 601},
     ],
     ids=str,
 )
@@ -183,3 +195,37 @@ def test_a_units_folder_with_anything_but_unit_files_is_refused_by_check(host: H
     (config.parent / "units" / name).mkdir()
     with pytest.raises(ValueError, match="not unit files"):
         _ = host_deploy.main(["--config", str(config), "check"])
+
+
+@pytest.mark.parametrize(("code", "status"), [("raise SystemExit(2)", "error"), ("pass", "ok")])
+def test_a_declared_preflight_admits_the_candidate_release_by_its_exit_status_alone(
+    host: Host, tmp_path: Path, code: str, status: str
+) -> None:
+    """Admission ran after the swap would refuse a release only once it had replaced the running one."""
+    check = f"import pathlib, sys; assert pathlib.Path(sys.argv[1]).is_file(); {code}"
+    host.block |= {"preflight": [sys.executable, "-c", check, "{release}/config/config.yaml"]}
+    host.block |= {"preflight_timeout_seconds": 30}
+    assert host.deploy(host_deploy.load(host.write(tmp_path / "bootstrap"))) == status
+    assert (host.root / "current").exists() == (status == "ok")
+    assert not host_release.Activation.path(host.root).exists()
+
+
+def test_a_failed_readiness_report_names_what_is_not_ready(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host.block["health"] = {"seconds": 1, "report": ["report"]}
+    host.not_ready = True
+    assert host.deploy(host_deploy.load(host.write(tmp_path / "bootstrap"))) == "error"
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    (failed,) = [line for line in lines if (line["step"], line["outcome"]) == ("activate", "failed")]
+    assert failed["probe"] == {"pid": 0, "started": 1, "unstarted": ["slot-2"]}
+
+
+def test_deploy_set_aside_moves_an_unreadable_record_aside_under_the_lock(host: Host, tmp_path: Path) -> None:
+    """The action an unreadable record publishes has to be a command that exists."""
+    config = host.write(tmp_path / "product")
+    host.root.mkdir()
+    record = host_release.Activation.path(host.root)
+    _ = record.write_text("{")
+    assert host_deploy.main(["--config", str(config), "deploy", "--set-aside"]) == 0
+    assert not record.exists() and [path.read_text() for path in host.root.glob("activation.json.aside-*")] == ["{"]
