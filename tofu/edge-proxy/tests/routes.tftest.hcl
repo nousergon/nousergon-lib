@@ -36,14 +36,14 @@ mock_provider "cloudflare" {
 
 mock_provider "http" {
   mock_data "http" {
-    defaults = { response_headers = { "X-Edge-Probe" = "edge@app.example.com/dash" } }
+    defaults = { response_headers = { "X-Edge-Probe" = "edge@https://app.example.com/dash" } }
   }
 }
 
 mock_provider "http" {
   alias = "redirected"
   mock_data "http" {
-    defaults = { response_headers = { "X-Edge-Probe" = "edge@app.example.com/dash/" } }
+    defaults = { response_headers = { "X-Edge-Probe" = "edge@https://app.example.com/dash?variant=1" } }
   }
 }
 

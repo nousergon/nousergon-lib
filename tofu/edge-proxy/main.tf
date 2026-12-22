@@ -186,8 +186,8 @@ data "http" "probe" {
 
   lifecycle {
     postcondition {
-      # The Worker answers with its own name and the address it saw, so an answer reached through a redirect does not count.
-      condition     = (lookup(self.response_headers, local.probe_header, "") == "${local.probe_prefix}${each.value}")
+      # The Worker answers with its own name and the whole address it saw. The client follows redirects, and an answer at any other address, even one that differs only in its query, does not count.
+      condition     = (lookup(self.response_headers, local.probe_header, "") == "${local.probe_prefix}${self.url}")
       error_message = "This Worker did not answer at this route's address. A route that moved seconds ago can still be spreading: plan again."
     }
   }

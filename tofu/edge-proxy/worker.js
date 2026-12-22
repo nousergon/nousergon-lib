@@ -5,7 +5,7 @@ export default {
     const publicHost = url.hostname;
     if (!Object.hasOwn(ORIGINS, publicHost)) return new Response("No origin for this host\n", { status: 404 });
     // Proves that this address reaches this Worker, whether or not the app behind it is up.
-    if (request.headers.has(PROBE_HEADER)) return new Response(null, { status: 204, headers: { [PROBE_HEADER]: `${PROBE_PREFIX}${publicHost}${url.pathname}` } });
+    if (request.headers.has(PROBE_HEADER)) return new Response(null, { status: 204, headers: { [PROBE_HEADER]: `${PROBE_PREFIX}${url.href}` } });
     url.hostname = ORIGINS[publicHost];
     // fetch() takes Host from the URL, so the origin learns the public host from this header.
     // Next.js refuses a Server Action whose Origin header does not match it.

@@ -33,8 +33,9 @@ test("a host with no origin is proxied somewhere", async (t) => {
 
 test("a down app looks like a lost route, or a redirect looks like the route it left", async (t) => {
   t.mock.method(globalThis, "fetch", () => assert.fail("must not be called"));
-  const probe = async (path) =>
-    (await worker.fetch(new Request(`https://app.example.com${path}`, { headers: { [env.PROBE_HEADER]: "1" } }), env)).headers.get(env.PROBE_HEADER);
-  assert.equal(await probe("/dash"), "edge@app.example.com/dash");
-  assert.equal(await probe("/dash/"), "edge@app.example.com/dash/");
+  // Addresses a redirect can lead to: another path, query, scheme or port.
+  for (const address of ["https://app.example.com/dash", "https://app.example.com/dash/", "https://app.example.com/dash?v=1", "https://app.example.com/dash?", "http://app.example.com/dash", "https://app.example.com:8443/dash"]) {
+    const answer = await worker.fetch(new Request(address, { headers: { [env.PROBE_HEADER]: "1" } }), env);
+    assert.equal(answer.headers.get(env.PROBE_HEADER), `edge@${address}`);
+  }
 });
