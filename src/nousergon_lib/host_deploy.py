@@ -23,19 +23,31 @@ value or a command's output. Qualification command 0 is the release's own `check
 `qualify` list follows it. Run `check` on a file to see why it was refused.
 
 Sections of the file other than `deploy` belong to the product and are not read.
+
+`--config SETTINGS check-repository` checks a configuration repository whole, before a merge:
+`RepositorySettings` is its settings file, at the root. It builds each product as its host will, in a
+temporary directory and from the tracked files: lock, digest, install, render, `check`, deploy alarm.
+A product is a folder with a `config.yaml`, so that name is kept for products. What its deploy
+section doesn't say is in `check.yaml` beside it (`ProductCheck`). `prepare` and `qualify` need the
+host and are not run. All products are checked, and one failure fails the run. A failed command's
+output is shown, because the reader has the repository.
 """
 
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import re
 import shlex
 import shutil
 import sys
-from collections.abc import Sequence
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
+from functools import cache, partial
 from pathlib import Path
-from typing import Annotated, cast
+from typing import Annotated, TypeVar, cast
 
 import yaml
 from pydantic import (
@@ -50,10 +62,11 @@ from pydantic import (
 )
 from typing_extensions import Self
 
-from nousergon_lib import host_release
+from nousergon_lib import component_registry, host_release
 from nousergon_lib.github_app import CredentialConfig
 from nousergon_lib.host_release import (
     CommandFailed,
+    Deployer,
     HealthObservation,
     Refused,
     ReleasePin,
@@ -61,6 +74,7 @@ from nousergon_lib.host_release import (
     Run,
     Units,
     reason,
+    run_command,
 )
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -138,7 +152,24 @@ class Health(_Section):
     report: Argv | None = None
 
 
-class Deploy(_Section):
+class LockSource(_Section):
+    """Where a release's hash lock is: an asset it publishes, or a file of the configuration repository."""
+
+    package: str = ""
+    lock_asset: Annotated[str, StringConstraints(pattern=r"^([A-Za-z0-9_][A-Za-z0-9_.-]*)?$")] = ""
+    release_url_template: str = ""
+    lock_path: Path | None = None
+
+    @model_validator(mode="after")
+    def _one_lock(self) -> Self:
+        if bool(self.lock_asset and self.release_url_template) == (self.lock_path is not None):
+            raise ValueError("takes exactly one lock source: lock_asset with release_url_template, or lock_path")
+        if self.lock_path and (self.lock_path.is_absolute() or ".." in self.lock_path.parts):
+            raise ValueError("lock_path must be relative to the configuration repository")
+        return self
+
+
+class Deploy(LockSource):
     product: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
     user: str
     group: str
@@ -150,10 +181,6 @@ class Deploy(_Section):
     metric: Metric
     health: Health = Health()
     credentials: Credentials | None = None
-    package: str = ""
-    lock_asset: Annotated[str, StringConstraints(pattern=r"^([A-Za-z0-9_][A-Za-z0-9_.-]*)?$")] = ""
-    release_url_template: str = ""
-    lock_path: Path | None = None
     #: What `host_release.Units` declares; every other unit file is only linked.
     workers: tuple[str, ...] = ()
     enable: tuple[str, ...] = ()
@@ -163,30 +190,72 @@ class Deploy(_Section):
 
     @model_validator(mode="after")
     def _complete(self) -> Self:
-        if bool(self.lock_asset and self.release_url_template) == (self.lock_path is not None):
-            raise ValueError("takes exactly one lock source: lock_asset with release_url_template, or lock_path")
-        if self.lock_path and (self.lock_path.is_absolute() or ".." in self.lock_path.parts):
-            raise ValueError("lock_path must be relative to the configuration repository")
         if self.workers and self.health.report is None:
             raise ValueError("workers require health.report")
         return self
 
 
-def load(config: Path, *, other_release: bool = False) -> Deploy:
-    """The file's `deploy` section; `other_release` tolerates keys this version does not know."""
+class OwnDeployer(LockSource):
+    """A product whose own package reads its deploy section and installs it. Of that section only `release` is read."""
+
+    #: Writes the units to `{units}`.
+    render: Argv
+
+
+class ProductCheck(_Section):
+    """A product's `check.yaml`."""
+
+    own_deployer: OwnDeployer | None = None
+    #: Run in the built release. Each must exit 0. `{repository}` is the root of the configuration repository.
+    commands: tuple[Argv, ...] = ()
+
+
+class RepositorySettings(_Section):
+    """What `check-repository` is given, in a file at the repository's root."""
+
+    #: `fnmatch` patterns of every file the repository may track, and what to say of another; `*` crosses folders.
+    allowed_files: Annotated[tuple[str, ...], Field(min_length=1)]
+    refusal: str
+    #: A longer file, unless it is a lock file, is named in a warning.
+    warn_file_lines: Annotated[int, Field(gt=0)]
+
+
+S = TypeVar("S", bound=_Section)
+
+
+def _document(config: Path) -> object:
     try:
-        document = safe_load_unique(config.read_text(encoding="utf-8"))
+        return safe_load_unique(config.read_text(encoding="utf-8"))
     except yaml.YAMLError as failure:  # its message quotes the rejected line
         mark = failure.problem_mark if isinstance(failure, yaml.MarkedYAMLError) else None
         raise Refused("the configuration is not valid YAML" + (f" at line {mark.line + 1}" if mark else "")) from None
+
+
+def _deploy_section(config: Path) -> object:
+    document = _document(config)
     if not isinstance(document, dict) or "deploy" not in document:
         raise Refused("the configuration has no deploy section")
+    return cast(dict[str, object], document)["deploy"]
+
+
+def _validated(model: type[S], section: object, *place: str, other_release: bool = False) -> S:
     try:
-        return Deploy.model_validate(cast(dict[str, object], document)["deploy"], context=other_release)
+        return model.model_validate(section, context=other_release)
     except ValidationError as refused:
         problems = refused.errors(include_url=False, include_input=False, include_context=False)
-        reasons = [f"{'.'.join(map(str, ('deploy', *problem['loc'])))}: {problem['msg']}" for problem in problems]
+        reasons = [f"{'.'.join(map(str, (*place, *problem['loc'])))}: {problem['msg']}" for problem in problems]
         raise Refused("; ".join(reasons)) from None
+
+
+def load(config: Path, *, other_release: bool = False) -> Deploy:
+    """The file's `deploy` section; `other_release` tolerates keys this version does not know."""
+    return _validated(Deploy, _deploy_section(config), "deploy", other_release=other_release)
+
+
+def _filled(argv: Sequence[str], values: Mapping[str, Path]) -> list[str]:
+    for name, value in values.items():
+        argv = [part.replace(f"{{{name}}}", str(value)) for part in argv]
+    return list(argv)
 
 
 def spec(block: Deploy) -> ReleaseSpec:
@@ -217,15 +286,14 @@ def spec(block: Deploy) -> ReleaseSpec:
         )
 
     def filled(argv: Sequence[str], release: Path) -> list[str]:
-        config = str(release / "config" / name)
-        return [part.replace("{release}", str(release)).replace("{config}", config) for part in argv]
+        return _filled(argv, {"release": release, "config": release / "config" / name})
 
     def render_units(release: Path, directory: Path, run: Run) -> None:
         render = release_block(release).render
         if static := static_units(release / "config", render):
             _ = shutil.copytree(static, directory)
         else:
-            _ = run([part.replace("{units}", str(directory)) for part in filled(render or (), release)])
+            _ = run(_filled(filled(render or (), release), {"units": directory}))
 
     def qualify_argv(release: Path) -> Sequence[Sequence[str]]:
         own = [
@@ -303,6 +371,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     steps = parser.add_subparsers(dest="step", required=True)
     _ = steps.add_parser("deploy", help="reconcile this host once with the configuration repository")
     _ = steps.add_parser("check", help="validate the section and the static units beside it")
+    _ = steps.add_parser("check-repository", help="check every product of a configuration repository")
     contract = steps.add_parser("contract", help="print the published signals, or check an alarm against them")
     _ = contract.add_argument("--alarm", type=Path)
     args = parser.parse_args(argv)
@@ -314,16 +383,175 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def step(name: str, config: Path, alarm: Path | None) -> int:
+    if name == "check-repository":
+        return check_repository(config)
     block = load(config)
     if name == "deploy":
         return host_release.main(spec(block))
     if name == "contract":
         return host_release.describe(block.product, block.metric.namespace, alarm)
-    units = static_units(config.parent, block.render)
-    if units:
-        Units(block.workers, block.enable).check(units, staged=block.release.staged)
+    check(config, block)
     print(json.dumps({"ok": True}))
     return 0
+
+
+def check(config: Path, block: Deploy) -> None:
+    if units := static_units(config.parent, block.render):
+        Units(block.workers, block.enable).check(units, staged=block.release.staged)
+
+
+def check_repository(settings_file: Path) -> int:
+    settings = _validated(RepositorySettings, _document(settings_file))
+    repository = settings_file.resolve().parent
+    tracked = [name for name in run_command(["git", "-C", str(repository), "ls-files", "-z"]).split("\0") if name]
+    problems = [
+        f"{name}: {settings.refusal}"
+        for name in tracked
+        if not any(fnmatch.fnmatchcase(name, pattern) for pattern in settings.allowed_files)
+    ]
+    checked = 0
+    with tempfile.TemporaryDirectory(prefix="check-repository-") as temporary:
+        # `Deployer` keeps its checkout in `source`. A file that was not added to Git is missing here too.
+        root = Path(temporary).resolve()
+        tree = root / "source"
+        for name in tracked:
+            (tree / name).parent.mkdir(parents=True, exist_ok=True)
+            _ = shutil.copy2(repository / name, tree / name, follow_symlinks=False)
+        for name in tracked:
+            lines = (tree / name).read_bytes().count(b"\n")
+            locked = any(fnmatch.fnmatchcase(Path(name).name, kind) for kind in ("*.lock", "*.lock.*", "*-lock.*"))
+            if lines > settings.warn_file_lines and not locked:
+                print(f"::warning::{name} has {lines} lines, over {settings.warn_file_lines}")
+        fetch = cache(host_release.download)
+        paths = [Path(name) for name in tracked]
+        for folder in sorted({p.parent for p in paths if p.name in ("config.yaml", "check.yaml", "deploy-alarm.json")}):
+            try:
+                units = _check_product(root, folder / "config.yaml", fetch)
+                checked += units is not None
+                print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
+            except Exception as failure:  # the other products are still checked
+                problems.append(f"{folder}: {reason(failure)}")
+        registries = sorted({tree / p.parent for p in paths if p.parent.name == "observability.d"})
+        problems += [problem.replace(f"{tree}/", "") for problem in component_registry.check(registries)]
+    if not checked and not problems:
+        problems.append("no product was checked")
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    print(json.dumps({"ok": not problems, "products": checked, "registries": len(registries)}))
+    return 1 if problems else 0
+
+
+def _check_product(root: Path, file: Path, fetch: Callable[[str], bytes]) -> list[str] | None:
+    """The names of the units that the product at `<root>/source/<file>` renders; None when it is staged
+    and waits for its first release. Raises when anything is wrong."""
+    source = root / "source"
+    config, beside = source / file, source / file.with_name("check.yaml")
+    extra = _validated(ProductCheck, _document(beside), "check.yaml") if beside.exists() else ProductCheck()
+    own, block = extra.own_deployer, None
+    if own:
+        release, wanted = _own_release(config), _own_spec(own, file)
+    else:
+        block = load(config, other_release=True)
+        if block.source.config != file:
+            raise Refused("deploy.source.config names another file than this one")
+        release, wanted = block.release, spec(block)
+    if release.version == "0.0.0":
+        if own or not release.staged:
+            raise Refused("deploy.release is 0.0.0, waiting for a first release: only a staged product may wait")
+        check(config, load(config))
+        return None
+
+    def load_pin(path: Path) -> ReleasePin:
+        pin = wanted.load_pin(path)
+        python = Path(pin.python).name  # the host's path; here, this interpreter or one on PATH
+        same = python == f"python{sys.version_info.major}.{sys.version_info.minor}"
+        return replace(pin, python=sys.executable if same or own else python, prepare=())
+
+    run = partial(run_command, show_failure=True)
+    deployer = Deployer(replace(wanted, root=root, load_pin=load_pin), run=run, fetch_url=fetch)
+    _ = deployer.lock(load_pin(config))  # `build` skips it when another product installed the same lock
+    built = root / "releases" / "+".join(file.parent.parts)
+    built.parent.mkdir(exist_ok=True)
+    deployer.build(built)
+
+    python = str(built / "venv/bin/python")
+    package = own.package if own else block.package if block else ""
+    if not package:
+        raise Refused("deploy.package is missing: it names what deploy.release.version is the version of")
+    installed = run([python, "-I", "-c", "import importlib.metadata as m, sys; print(m.version(sys.argv[1]))", package])
+    if installed != release.version:
+        raise Refused("the lock installs another version of deploy.package than deploy.release.version")
+    values = {"release": built, "config": built / "config" / file.name, "repository": source}
+    checks = {f"check.yaml: commands[{number}]": _filled(argv, values) for number, argv in enumerate(extra.commands)}
+    if block:
+        host_deploy = [python, "-I", "-m", "nousergon_lib.host_deploy", "--config", str(values["config"])]
+        checks["host_deploy check"] = [*host_deploy, "check"]
+        if (alarm := built / "config/deploy-alarm.json").exists():
+            checks["deploy-alarm.json"] = [*host_deploy, "contract", "--alarm", str(alarm)]
+    for place, argv in checks.items():
+        try:
+            _ = run(argv)
+        except CommandFailed as failure:
+            raise Refused(f"{place} exited {failure.returncode}") from None
+    rendered = _unit_lines(built / "systemd")
+    if (expected := built / "config/expected-units").is_dir() and _unit_lines(expected) != rendered:
+        raise Refused("the rendered units differ from expected-units/")
+    return sorted(rendered)
+
+
+def _unit_lines(folder: Path) -> dict[str, list[str]]:
+    """Each unit file's lines, without comments."""
+    return {
+        path.name: [line for line in path.read_text().splitlines() if not line.lstrip().startswith(("#", ";"))]
+        for path in folder.iterdir()
+    }
+
+
+def _own_release(config: Path) -> Release:
+    section = _deploy_section(config)
+    release = cast(dict[str, object], section).get("release") if isinstance(section, dict) else None
+    return _validated(Release, release, "deploy", "release")
+
+
+def _own_spec(own: OwnDeployer, file: Path) -> ReleaseSpec:
+    """Enough of a `ReleaseSpec` to build the product here. It is staged, because another deployer owns its units."""
+
+    def load_pin(config: Path) -> ReleasePin:
+        release = _own_release(config)
+        return ReleasePin(
+            version=release.version,
+            lock_sha256=release.lock_sha256,
+            units=Units(),
+            python=sys.executable,
+            user="",
+            group="",
+            home=Path("/"),
+            health_seconds=0,
+            package=own.package,
+            lock_asset=own.lock_asset,
+            release_url_template=own.release_url_template,
+            lock_path=own.lock_path,
+            staged=True,
+        )
+
+    def render_units(release: Path, directory: Path, run: Run) -> None:
+        _ = run(_filled(own.render, {"release": release, "config": release / "config" / file.name, "units": directory}))
+
+    def health_probe(_current: Path, _run: Run) -> HealthObservation:
+        raise Refused("a product with its own deployer has no health probe here")
+
+    return ReleaseSpec(
+        product=own.package,
+        root=Path("/"),
+        source_repo="",
+        config_path=file,
+        load_pin=load_pin,
+        render_units=render_units,
+        qualify_argv=lambda _: (),
+        health_probe=health_probe,
+        metric_namespace="",
+        metric_region="",
+    )
 
 
 if __name__ == "__main__":
