@@ -177,12 +177,13 @@ def _names(row: Row) -> list[str]:
     """The ids a row answers to. Rows checked elsewhere may state one alias without a list."""
     aliases: object = row.get("alias_ids") or []
     listed = cast(list[object], aliases) if isinstance(aliases, list) else [aliases]
-    return [cast(str, row["component_id"]), *map(str, listed)]
+    return [cast(str, row["component_id"]), *(str(alias).strip() for alias in listed)]
 
 
 def _read(folders: Sequence[Path], strict: Sequence[Path] = ()) -> tuple[dict[Path, Row], list[str]]:
     rows: dict[Path, Row] = {}
     problems: list[str] = []
+    ids: dict[str, Path] = {}
     claimed: dict[str, Path] = {}
     for folder in folders:
         try:
@@ -199,22 +200,25 @@ def _read(folders: Sequence[Path], strict: Sequence[Path] = ()) -> tuple[dict[Pa
             try:
                 text = path.read_text(encoding="utf-8")
                 loaded = safe_load_unique(text) if folder in strict else cast(object, yaml.safe_load(text))
-            except (OSError, ValueError, yaml.YAMLError) as error:
+            except Exception as error:  # noqa: BLE001 - PyYAML lets a bad explicit tag out as KeyError and more, with its text
                 mark = cast("yaml.Mark | None", getattr(error, "problem_mark", None))
                 problems.append(
                     f"{path}: unreadable: {type(error).__name__}{f' at line {mark.line + 1}' if mark else ''}"
                 )
                 continue
             row = cast(Row, loaded) if isinstance(loaded, dict) else {}
-            if not (isinstance(row.get("component_id"), str) and row["component_id"]):
-                problems.append(f"{path}: not a mapping with a component_id")
+            component_id = row.get("component_id")
+            if not isinstance(component_id, str) or not component_id or component_id != component_id.strip():
+                problems.append(f"{path}: not a mapping with a component_id, free of outer spaces")
                 continue
+            others = {ids.setdefault(component_id, path)}
             for name in _names(row):
                 other = claimed.setdefault(name, path)
-                # A folder checked elsewhere may hold two aliases of one name; its readers have always accepted that.
-                same_id = name == row["component_id"] == rows.get(other, row)["component_id"]
-                if other != path and (same_id or folder in strict or other.parent != folder):
-                    problems.append(f"{path}: its component_id or an alias is also declared by {other}")
+                # A folder checked elsewhere may hold an alias twice; its readers have always accepted that.
+                if folder in strict or other.parent != folder:
+                    others.add(other)
+            for other in sorted(others - {path}):
+                problems.append(f"{path}: its component_id or an alias is also declared by {other}")
             rows[path] = row
     return rows, problems
 
@@ -242,7 +246,7 @@ def check(folders: Sequence[Path], beside: Sequence[Path] = ()) -> list[str]:
         except ValidationError as error:
             for item in error.errors(include_url=False, include_input=False, include_context=False):
                 # A key nobody declared is input, so it is not printed. A comma in an unquoted {status, reason} makes one.
-                unknown = item["type"] == "extra_forbidden"
+                unknown = item["type"] in ("extra_forbidden", "invalid_key")
                 place = ".".join(map(str, item["loc"][:-1] if unknown else item["loc"])) or "row"
                 problems.append(f"{path}: {place}: {'a key the schema does not have' if unknown else item['msg']}")
             continue

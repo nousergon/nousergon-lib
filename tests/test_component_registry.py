@@ -72,6 +72,11 @@ def test_old_rows_that_readers_accept_block_every_reader(tmp_path: Path) -> None
     assert check([new], beside=[old]) == []
     problems = check([old])
     assert any("DuplicateKeyError" in problem for problem in problems)
+    # One id in two files is no alias: one of the rows would be lost, also when a third row has that id as an alias.
+    for name in ("x", "y"):
+        _ = write(old, name, component_id="shared")
+    with pytest.raises(RegistryError, match="y.yaml: its component_id"):
+        _ = load(old)
 
 
 @pytest.mark.parametrize(
@@ -81,6 +86,8 @@ def test_old_rows_that_readers_accept_block_every_reader(tmp_path: Path) -> None
         ("no_id.yaml", "owner: secret"),
         ("a_list.yaml", "- secret"),
         ("a_date.yaml", "component_id: x\nsince: 2026-13-45"),
+        ("a_tag.yaml", "component_id: x\nowner: !!bool secret"),
+        ("padded.yaml", "component_id: 'secret '"),
         ("skipped.yml.bak", "secret"),
     ],
 )
@@ -126,6 +133,15 @@ def test_an_empty_or_missing_folder_reads_as_no_components(tmp_path: Path, capsy
             },
             "signals.outcome: a key",
         ),
+        (
+            {
+                "signals": {
+                    **dict.fromkeys(("execution", "cost", "resource", "data"), EMITTED),
+                    "outcome": {**EMITTED, 123456789012: None},
+                }
+            },
+            "signals.outcome: a key",
+        ),
         ({"owner": "Unknown"}, "owner is unknown"),
         ({"owning_repo": "example/ops"}, "owning_repo: "),
         ({"alert_channel": "  "}, "alert_channel: "),
@@ -148,7 +164,7 @@ def test_an_empty_or_missing_folder_reads_as_no_components(tmp_path: Path, capsy
 def test_a_row_reads_as_declared_and_is_not(tmp_path: Path, changes: dict[str, object], reason: str) -> None:
     problems = check([write(tmp_path / "rows", **changes)])  # pyright: ignore[reportArgumentType]
     assert len(problems) == 1 and reason in problems[0]
-    assert "secret" not in problems[0]
+    assert "secret" not in problems[0] and "123456789012" not in problems[0]
 
 
 def test_a_row_can_not_be_found_by_its_id(tmp_path: Path) -> None:
