@@ -18,7 +18,8 @@ recorded by probing gh 2.89.0 against api.github.com:
 State keys: `releases`, `refs` (tag to commit), `commits` (every commit main reaches, newest
 first by `date`, branch commits under a merge included), `activity` (updates to main, newest first:
 `after`, `timestamp`, `activity_type`),
-`immutable` (whether a release published now is immutable: the repository setting), `auth` ("ok", "404", "401" or "unauthenticated"),
+`list_lag` (how many release-list reads omit a release just created, as GitHub's list can lag a
+write), `immutable` (whether a release published now is immutable: the repository setting), `auth` ("ok", "404", "401" or "unauthenticated"),
 `auth_scope` (only calls naming this path text get `auth`), `graphql` ("ok" or "error"), `first` ("rest" or "graphql": whose answer arrives first),
 `kill_after` ("create", "upload:<n>" or "publish": SIGKILL the caller after that write),
 `corrupt` (an asset name whose upload lands with other bytes), `sentinel` (extra stderr text),
@@ -64,7 +65,8 @@ def http_error(status: int) -> Exit:
 
 
 def rest_view(release: dict[str, Any]) -> dict[str, Any]:
-    return {**release, "assets": [{k: v for k, v in asset.items() if k != "data"} for asset in release["assets"]]}
+    view = {k: v for k, v in release.items() if k != "hidden_from_list"}
+    return {**view, "assets": [{k: v for k, v in asset.items() if k != "data"} for asset in release["assets"]]}
 
 
 def fetch_release(state: dict[str, Any], repo: str, tag: str) -> dict[str, Any]:
@@ -135,13 +137,21 @@ def api(state: dict[str, Any], args: list[str]) -> str:
             raise http_error(422)
         release = {"id": len(state["releases"]) + 1, "tag_name": fields["tag_name"], "name": fields.get("name"),
                    "target_commitish": fields["target_commitish"], "draft": fields.get("draft") == "true",
-                   "immutable": False, "assets": []}
+                   "immutable": False, "assets": [], "hidden_from_list": state.get("list_lag", 0)}
         state["releases"].append(release)
         save(state)
         kill_after(state, "create")
         body = rest_view(release)
     elif rest == ["releases"]:
-        body = [rest_view(r) for r in state["releases"]]
+        body = [rest_view(r) for r in state["releases"] if not r.get("hidden_from_list")]
+        for release in state["releases"]:
+            release["hidden_from_list"] = max(0, release.get("hidden_from_list", 0) - 1)
+        save(state)
+    elif len(rest) == 2 and rest[0] == "releases" and rest[1].isdigit():
+        found = [r for r in state["releases"] if r["id"] == int(rest[1])]
+        if not found:
+            raise http_error(404)
+        body = rest_view(found[0])
     elif rest[:2] == ["releases", "tags"]:
         found = [r for r in state["releases"] if r["tag_name"] == "/".join(rest[2:]) and not r["draft"]]
         if not found:

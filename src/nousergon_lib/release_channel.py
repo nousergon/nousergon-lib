@@ -262,11 +262,12 @@ def expected_digests(channel: Channel, binding: dict[str, str], manifest_sha256:
     }
 
 
-def own_draft(repo: str, tag: str, sha: str) -> dict[str, Any]:  # pyright: ignore[reportExplicitAny] -- GitHub JSON wire result
-    """The tag's draft, checked to be this SHA's before any asset is written and again before publish:
-    `--clobber` deletes a same-named asset first, so a draft left for another commit is never touched."""
-    state, draft = release_state(repo, tag)
-    if state != "draft" or draft is None:
+def own_draft(repo: str, release_id: int, tag: str, sha: str) -> dict[str, Any]:  # pyright: ignore[reportExplicitAny] -- GitHub JSON wire result
+    """The draft, read by its id, checked to be this tag's and this SHA's before any asset is written and
+    again before publish: `--clobber` deletes a same-named asset first, so a draft left for another commit
+    is never touched. Read by id, not from the release list: the list can lag a release just created."""
+    draft = gh_json("api", f"repos/{repo}/releases/{release_id}")
+    if draft.get("draft") is not True or draft.get("tag_name") != tag:
         raise Refused("not-a-draft")
     if draft.get("target_commitish") != sha:
         raise Refused("draft-sha")
@@ -280,16 +281,17 @@ def publish(channel: Channel, repo: str, sha: str, directory: Path) -> str:
     when the tag is already published, only verify it. Deletes nothing. Returns the tag."""
     binding = verify_candidate(channel, directory, sha)
     tag = release_tag(binding["version"])
-    state, _ = release_state(repo, tag)
+    state, found = release_state(repo, tag)
     if state != "published":
-        if state == "absent":
-            _ = run("gh", "api", "--method", "POST", f"repos/{repo}/releases", "-f", f"tag_name={tag}",
-                    "-f", f"target_commitish={sha}", "-f", f"name={channel.dist} {binding['version']}",
-                    "-f", f"body=Source SHA {sha}. The digests are in {channel.manifest}.", "-F", "draft=true")
-        _ = own_draft(repo, tag, sha)
+        if found is None:
+            found = gh_json("api", "--method", "POST", f"repos/{repo}/releases", "-f", f"tag_name={tag}",
+                            "-f", f"target_commitish={sha}", "-f", f"name={channel.dist} {binding['version']}",
+                            "-f", f"body=Source SHA {sha}. The digests are in {channel.manifest}.", "-F", "draft=true")
+        release_id = int(found["id"])
+        _ = own_draft(repo, release_id, tag, sha)
         assets = [str(directory / name) for name in (binding["wheel"], channel.manifest, channel.host_lock)]
         _ = run("gh", "release", "upload", tag, *assets, "--repo", repo, "--clobber", timeout=600)
-        draft = own_draft(repo, tag, sha)
+        draft = own_draft(repo, release_id, tag, sha)
         if asset_digests(draft) != expected_digests(channel, binding, sha256_file(directory / channel.manifest)):
             raise Refused("draft-assets")
         _ = run("gh", "release", "edit", tag, "--repo", repo, "--draft=false")
