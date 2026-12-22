@@ -217,7 +217,7 @@ class Host:
         elif argv[1:3] == ["-m", "venv"]:
             (Path(argv[3]) / "bin").mkdir(parents=True)
         elif "--render" in argv:
-            deploy.write_units(Path(argv[-1]), self.unit_content)
+            deploy.write_units(Path(argv[-1]), self.shipped())
         elif line == f"systemctl restart {self.worker}":
             self.running = os.path.realpath(self.root / "current/config/config.yaml")
         elif "--property=MainPID" in argv and argv[2] == self.worker:
@@ -247,6 +247,9 @@ class Host:
     def fetch_url(self, url: str) -> bytes:
         self.urls.append(url)
         return self.served or self.lock
+
+    def shipped(self) -> dict[str, str]:
+        return self.unit_content
 
     def deployer(self) -> deploy.Deployer:
         return deploy.Deployer(
@@ -676,6 +679,7 @@ ALARM = {
     "EvaluationPeriods": 2,
     "TreatMissingData": "breaching",
     "Statistic": "Sum",
+    "ComparisonOperator": "LessThanThreshold",
     "Threshold": 1,
     "ActionsEnabled": True,
     "AlarmActions": ["example-alerts-topic"],
@@ -693,13 +697,19 @@ ALARM = {
         ({"Period": None}, "Period x EvaluationPeriods"),
         ({"ActionsEnabled": False}, "ActionsEnabled"),
         ({"AlarmActions": []}, "AlarmActions"),
+        ({"Threshold": 0}, "condition"),
+        ({"Threshold": 2}, "condition"),
+        ({"ComparisonOperator": "GreaterThanThreshold"}, "condition"),
+        ({"ComparisonOperator": None}, "condition"),
+        ({"Statistic": "SampleCount"}, "condition"),
     ],
 )
 def test_an_alarm_that_does_not_page_on_the_contract_metric_going_missing_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], change: dict[str, Any], mismatch: str | None
 ) -> None:
-    """An alarm that watches another metric, treats missing data as fine, or fires inside one healthy
-    interval never pages for a stopped deploy, or pages for a healthy one."""
+    """An alarm that watches another metric, treats missing data as fine, never breaches on failed
+    runs, or fires inside one healthy interval never pages for a stopped deploy, or pages for a
+    healthy one."""
     alarm = tmp_path / "alarm.json"
     stated = {key: value for key, value in {**ALARM, **change}.items() if value is not None}
     _ = alarm.write_text(json.dumps(stated))
@@ -766,11 +776,21 @@ class WorkerlessHost(Host):
         self.failing: str | None = None
         self.workers: list[str] = []
         self.enable = [SLOT]
+        #: Whether the product renders an enableable unit it does not declare.
+        self.ships_undeclared = False
         self.unit_content = {
             SLOT_TIMER: f"[Timer]\nOnCalendar=hourly\n{INSTALL}",
             "example-swap@.service": "[Service]\nType=oneshot\n",
             HEALTH_TIMER: f"[Timer]\nOnCalendar=hourly\n{INSTALL}",
             "example-health.service": "[Service]\nType=oneshot\n",
+        }
+
+    def shipped(self) -> dict[str, str]:
+        declared = {deploy.template(unit) for unit in [*self.workers, *self.enable]}
+        return {
+            name: text
+            for name, text in self.unit_content.items()
+            if self.ships_undeclared or name in declared or "[Install]" not in text
         }
 
     def load_pin(self, path: Path) -> deploy.ReleasePin:
@@ -859,6 +879,7 @@ def test_a_staged_release_leaves_units_owned_by_another_deployer_until_a_commit_
     tmp_path: Path,
 ) -> None:
     host = WorkerlessHost(tmp_path)
+    host.enable = [SLOT, HEALTH_TIMER]
     owned = host.units_dir / HEALTH_TIMER
     _ = owned.write_text("owned elsewhere")
     host.staged = True
@@ -868,7 +889,7 @@ def test_a_staged_release_leaves_units_owned_by_another_deployer_until_a_commit_
     host.commit, host.staged = "b" * 40, False
     assert host.deploy() == ("ok", "0", host.commit)
     assert owned.resolve() == host.root / "releases" / host.commit / "systemd" / HEALTH_TIMER
-    assert host.systemd.active == {SLOT}
+    assert host.systemd.active == {SLOT, HEALTH_TIMER}
 
 
 def test_a_committed_lock_that_does_not_match_its_pinned_digest_is_never_installed(tmp_path: Path) -> None:
@@ -878,18 +899,15 @@ def test_a_committed_lock_that_does_not_match_its_pinned_digest_is_never_install
     assert not any("pip" in line for line in host.calls) and not (host.root / "current").exists()
 
 
-@pytest.mark.parametrize("change", ["unit dropped", "no longer enabled", "staged"])
+@pytest.mark.parametrize("change", ["unit dropped", "staged"])
 def test_what_a_release_no_longer_declares_is_stopped_and_disabled(tmp_path: Path, change: str) -> None:
     host = WorkerlessHost(tmp_path)
     host.enable = [SLOT, HEALTH_TIMER]
     _ = host.deploy()
     host.commit, host.enable, host.staged = "b" * 40, [SLOT], change == "staged"
-    if change == "unit dropped":
-        del host.unit_content[HEALTH_TIMER]
     assert host.deploy() == ("ok", "0", host.commit)
     assert host.systemd.active == (set() if change == "staged" else {SLOT})
-    links = {name for name in host.systemd.tree() if HEALTH_TIMER in name}
-    assert links == ({HEALTH_TIMER} if change == "no longer enabled" else set())
+    assert not any(HEALTH_TIMER in name for name in host.systemd.tree())
     assert all(link.exists() for link in host.units_dir.rglob("*"))
 
 
@@ -1188,7 +1206,9 @@ def test_a_unit_whose_links_could_not_be_given_back_is_not_taken_over(tmp_path: 
         file.symlink_to(tmp_path / "elsewhere" / HEALTH_TIMER)
     else:
         _ = file.write_text(OWNED[HEALTH_TIMER] + ("Alias=example-alias.timer\n" if owner == "aliased" else ""))
-    host.enable = [SLOT] if owner == "enabled" else [SLOT, HEALTH_TIMER]
+    host.enable = [SLOT, HEALTH_TIMER]
+    if owner == "enabled":  # and not by this release
+        host.enable, host.unit_content[HEALTH_TIMER] = [SLOT], "[Timer]\n"
     _ = host.systemd("enable", HEALTH_TIMER)
     _ = host.systemd("start", HEALTH_TIMER)
     before = host.systemd.tree()
@@ -1289,6 +1309,7 @@ def test_a_release_that_can_no_longer_be_restored_does_not_block_the_next_one(tm
         assert (host.root / "releases" / host.commit / ".held").exists()
         assert host.state()["open"] and taken.is_symlink()
     host.commit, host.enable = "d" * 40, [SLOT]
+    host.unit_content[taken.name] = "[Timer]\n"
     assert host.published() == ["error"]  # its owner's enablement link could not be given back
     del host.unit_content[taken.name]
     host.commit = "e" * 40
@@ -1313,6 +1334,38 @@ def test_a_release_whose_configuration_stops_reading_during_activation_is_rolled
     deployer.spec = replace(deployer.spec, load_pin=load_pin)
     assert deployer.deploy()[0] == "error"
     assert host.state() == before
+
+
+@pytest.mark.parametrize("text", [b"", b"{", b"\xff", b"[]", b"{}", b'{"to": 1}', b'{"to": "x", "displaced": 1}'])
+def test_an_unreadable_activation_record_changes_nothing_and_publishes_the_action_to_take(
+    tmp_path: Path, text: bytes
+) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    before = deploy.linked(host.root / "current")
+    record = deploy.Activation.path(host.root)
+    _ = record.write_bytes(text)
+    sent: list[tuple[str, str]] = []
+    deployer = host.deployer()
+    assert (
+        deploy.main(host.config, publish=lambda status, summary: sent.append((status, summary)), deployer=deployer) == 1
+    )
+    assert sent == [("error", f"deploy failed: {deploy.UnreadableRecord.ACTION}")]
+    assert record.read_bytes() == text and deploy.linked(host.root / "current") == before
+    record.unlink()
+    assert host.deploy()[0] == "ok"
+
+
+@pytest.mark.parametrize("enable", [[], [SLOT], [HEALTH_TIMER]])
+def test_a_shipped_enableable_unit_that_is_not_declared_is_refused_unless_staged(
+    tmp_path: Path, enable: list[str]
+) -> None:
+    """It would be installed, or stopped by an upgrade, never started, and the run would report ok."""
+    host = WorkerlessHost(tmp_path)
+    host.ships_undeclared, host.enable = True, enable
+    assert host.published() == ["error"] and not (host.root / "current").exists()
+    host.commit, host.staged = "b" * 40, True
+    assert host.published() == ["ok"]
 
 
 def test_an_activation_record_written_before_displaced_files_were_recorded_is_still_recovered(tmp_path: Path) -> None:
