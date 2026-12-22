@@ -1,6 +1,5 @@
-"""One spend monitor: a month-to-date dollar figure per line, graded once, published as one document.
+"""One spend monitor: a month-to-date dollar figure per line, in one document and one check.
 
-``models`` holds the config, the reading and the document; ``meters`` reads each line; ``grade``
-decides over or under and what needs a person; ``publish`` stores the document; ``monitor`` runs them,
-publishes the fleet check record and is the CLI.
+``models`` holds the config and the document, ``meters`` reads a line, ``store`` keeps the document,
+and ``monitor`` states what each line's reading means to :mod:`nousergon_lib.run_check` and is the CLI.
 """
