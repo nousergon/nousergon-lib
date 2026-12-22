@@ -184,6 +184,7 @@ dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "moto>=5.0",
+    "hypothesis>=6.0",
     "pyarrow>=14.0",
 ]
 # Stub-only package for pyright's benefit — gives pipeline_status/read.py's
