@@ -3,7 +3,7 @@ import { test } from "node:test";
 import worker from "./worker.js";
 
 const env = {
-  ORIGINS: { "app.example.com": "app-origin.example.com", "typo.example.com": "xn--a.com" },
+  ORIGINS: { "app.example.com": "app-origin.example.com", "typo.example.com": "app origin.example.com" },
   PROBE: { header: "X-Test-Probe", value: "test" },
 };
 
