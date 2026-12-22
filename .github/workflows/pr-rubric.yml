@@ -9,7 +9,8 @@ name: PR rubric
 # its code here. The body comes from the event file, never an expression.
 
 on:
-  pull_request:  # TEMPORARY, to prove it on this pull request; reverted next
+  pull_request_target:
+    branches: [main]
     types: [opened, edited, synchronize, reopened, ready_for_review]
 
 permissions:
