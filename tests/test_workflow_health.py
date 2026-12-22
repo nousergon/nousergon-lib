@@ -86,7 +86,7 @@ def _github(cron: str = DAILY, runs: list[tuple[float, str]] | None = None, **ch
 
 def _get(replies: Replies) -> Callable[[str], object]:
     def get(path: str) -> object:
-        address = path.removeprefix(f"/repos/{REPO}")
+        address = path.removeprefix(f"/repos/{REPO}").removeprefix("/repos/acme/gadgets")
         reply = replies.get(address, replies.get(address.split("?")[0]))
         if reply is None:
             raise urllib.error.HTTPError(path, 404, "Not Found secret-host", Message(), None)
@@ -309,9 +309,10 @@ def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, replies: Replies, *fla
 def test_only_a_published_ok_exits_zero(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]],
     replies: Replies, status: str, code: int) -> None:
-    assert _run(monkeypatch, tmp_path, replies, "--publish") == code
+    assert _run(monkeypatch, tmp_path, replies, "--publish", config=f"{CONFIG}  acme/gadgets: {{}}\n") == code
     [(envelope, bucket)] = stored
     assert (envelope["status"], bucket) == (status, "example-bucket")
+    assert str(envelope["summary"]).startswith(f"{2 if status == 'ok' else 0} of 2 ok")
 
 
 def test_a_run_without_publish_stores_nothing(
