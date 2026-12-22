@@ -78,7 +78,7 @@ class GitHub:
         _ = gh.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" gh "$@"\n')
         gh.chmod(0o755)
         self.env = {**os.environ, "FAKE_GH_STATE": str(self.path), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
-        self.save({"repo": REPO, "releases": [], "refs": {}, "commits": [], "immutable": True, "auth": "ok",
+        self.save({"repo": REPO, "releases": [], "refs": {}, "commits": [], "activity": [], "immutable": True, "auth": "ok",
                    "graphql": "ok", "first": "rest", "kill_after": None, "corrupt": None, "sentinel": None,
                    "calls": [], **state})
 
@@ -204,6 +204,18 @@ def test_an_extra_asset_on_the_draft_or_release_is_refused(tmp_path: Path) -> No
     assert (result.returncode, result.stderr) == (2, "publish refused: release-assets\n")
 
 
+def test_a_stale_draft_left_for_another_sha_under_the_same_tag_is_refused_and_never_published(tmp_path: Path) -> None:
+    directory = candidate(tmp_path / "candidate")
+    stale = {"id": 1, "tag_name": TAG, "target_commitish": OLD, "draft": True, "immutable": False, "assets": []}
+    github = GitHub(tmp_path, releases=[stale])
+    result = github.publish(directory)
+    assert (result.returncode, result.stderr) == (2, "publish refused: draft-sha\n")
+    release, = github.releases()
+    assert (release["draft"], release["target_commitish"]) == (True, OLD)
+    assert TAG not in github.load()["refs"]
+    assert not any(argv[:2] == ["release", "edit"] for argv in github.writes())
+
+
 def test_a_tag_naming_another_commit_is_refused_before_publish(tmp_path: Path) -> None:
     directory = candidate(tmp_path / "candidate")
     github = GitHub(tmp_path, refs={TAG: OLD})
@@ -261,11 +273,14 @@ def test_a_refusal_or_crash_exits_with_a_code_or_type_and_never_the_gh_command_o
     assert "SENTINEL" in github.gh("api", f"repos/{REPO}/releases").stderr
 
 
-def test_reconcile_is_red_when_the_newest_settled_main_commit_has_no_verified_release(tmp_path: Path) -> None:
+def ago(hours: float) -> str:
+    return f"{datetime.now(timezone.utc) - timedelta(hours=hours):%Y-%m-%dT%H:%M:%SZ}"
+
+
+def test_reconcile_is_red_when_the_newest_settled_main_tip_has_no_verified_release(tmp_path: Path) -> None:
     directory = candidate(tmp_path / "candidate")
-    now = datetime.now(timezone.utc)
-    settled, fresh = (f"{now - timedelta(hours=h):%Y-%m-%dT%H:%M:%SZ}" for h in (3, 1))
-    github = GitHub(tmp_path, commits=[{"sha": "f" * 40, "date": fresh}, {"sha": SHA, "date": settled}])
+    github = GitHub(tmp_path, activity=[{"after": "f" * 40, "timestamp": ago(1), "activity_type": "pr_merge"},
+                                        {"after": SHA, "timestamp": ago(3), "activity_type": "pr_merge"}])
     unreleased = github.channel(directory, "reconcile", REPO)
     assert (unreleased.returncode, unreleased.stderr) == (2, "reconcile refused: unreleased\n")
     assert github.publish(directory).returncode == 0
@@ -275,8 +290,25 @@ def test_reconcile_is_red_when_the_newest_settled_main_commit_has_no_verified_re
     state["releases"][0]["immutable"] = False
     github.save(state)
     assert github.channel(directory, "reconcile", REPO).stderr == "reconcile refused: release-mutable\n"
-    github.set(commits=[])
+    github.set(activity=[])
     assert github.channel(directory, "reconcile", REPO).stderr == "reconcile refused: no-settled-commit\n"
+
+
+def test_reconcile_never_grades_an_older_branch_commit_that_main_gained_only_inside_a_merge(tmp_path: Path) -> None:
+    """Main tip SHA (released, 5 h) gains merge commit M (1 h) whose second parent B was committed
+    3 h ago. B is the newest commit dated before the grace cut, but it was never main's head and
+    never had a release run, so reconcile must grade SHA, the last tip pushed before the cut."""
+    directory = candidate(tmp_path / "candidate")
+    merge, branch = "d" * 40, "b" * 40
+    github = GitHub(tmp_path,
+                    commits=[{"sha": merge, "date": ago(1), "parents": [SHA, branch]},
+                             {"sha": branch, "date": ago(3), "parents": [SHA]},
+                             {"sha": SHA, "date": ago(5), "parents": []}],
+                    activity=[{"after": merge, "timestamp": ago(1), "activity_type": "pr_merge"},
+                              {"after": SHA, "timestamp": ago(5), "activity_type": "pr_merge"}])
+    assert github.publish(directory).returncode == 0
+    green = github.channel(directory, "reconcile", REPO)
+    assert (green.returncode, green.stdout, green.stderr) == (0, f"{TAG}\n", "")
 
 
 def test_a_malformed_wheel_is_refused_with_a_code(tmp_path: Path) -> None:

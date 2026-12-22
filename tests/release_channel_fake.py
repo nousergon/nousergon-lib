@@ -17,7 +17,9 @@ recorded by probing gh 2.89.0 against api.github.com:
 immutable-releases GET answered from the same state; `"unreadable"` raises the HTTP 403 GitHub
 gives once the unauthenticated rate limit is spent.
 
-State keys: `releases`, `refs` (tag to commit), `commits` (newest first, with `date`),
+State keys: `releases`, `refs` (tag to commit), `commits` (every commit main reaches, newest
+first by `date`, branch commits under a merge included), `activity` (updates to main, newest first:
+`after`, `timestamp`, `activity_type`),
 `immutable` (true, false or "unreadable"), `auth` ("ok", "404", "401" or "unauthenticated"),
 `auth_scope` (only calls naming this path text get `auth`), `graphql` ("ok" or "error"), `first` ("rest" or "graphql": whose answer arrives first),
 `kill_after` ("create", "upload:<n>" or "publish": SIGKILL the caller after that write),
@@ -160,6 +162,11 @@ def api(state: dict[str, Any], args: list[str]) -> str:
         prefix = "/".join(rest[3:])
         body = [{"ref": f"refs/tags/{t}", "object": {"sha": s, "type": "commit"}}
                 for t, s in sorted(state["refs"].items()) if t.startswith(prefix)]
+    elif rest == ["activity"]:
+        query = parse_qs(url.query)
+        if query.get("ref") != ["refs/heads/main"]:
+            raise http_error(422)
+        body = [{"ref": "refs/heads/main", **a} for a in state["activity"]]
     elif rest == ["commits"]:
         query = parse_qs(url.query)
         body = [c for c in state["commits"] if c["date"] <= query["until"][0]][: int(query["per_page"][0])]

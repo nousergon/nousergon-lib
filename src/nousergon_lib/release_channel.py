@@ -23,7 +23,9 @@ The published release is the record; a release is never compared with a rebuilt 
 source SHA), one draft (reuse it), or published (verify only). It uploads all three assets with
 `--clobber`, checks the draft's asset set and digests and the tag, and only then publishes; GitHub's
 immutable releases create and lock the tag and the assets. `verify_release` checks a published
-release against its own manifest, and `reconcile` does that for the newest settled main commit.
+release against its own manifest, and `reconcile` does that for the newest settled main tip: the
+`after` commit of the newest update to main in GitHub's repository activity, so a commit that main
+only gained inside a merge or a rebase-merged branch, never a release candidate, is never graded.
 
 A refusal exits 2 with `<command> refused: <code>`; any other failure exits 1 with the exception
 type and its line here, never gh's command line or output.
@@ -59,14 +61,14 @@ VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.post[0-9]+)?")
 ANCHOR_VERSION: Final = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 SHA: Final = re.compile(r"[0-9a-f]{40}")
 GITHUB_API: Final = "https://api.github.com"
-#: `reconcile` grades the newest main commit older than this, so a publish still in flight is not red.
+#: `reconcile` grades the newest main tip pushed before this, so a publish still in flight is not red.
 RECONCILE_GRACE: Final = timedelta(hours=2)
 MANIFEST_KEYS: Final = frozenset({"version", "source_sha", "sha256", "wheel", "host_lock_sha256"})
 
 Code = Literal[
     "channel-table", "first-anchor", "first-anchor-commit", "scm-anchors", "version-anchor", "tool-missing",
     "wheel-count", "wheel-metadata", "version-zero", "manifest-drift", "host-deps-missing",
-    "immutable-releases-off", "drafts", "not-a-draft", "draft-assets", "tag-moved",
+    "immutable-releases-off", "drafts", "not-a-draft", "draft-sha", "draft-assets", "tag-moved",
     "release-mutable", "release-draft", "release-tag", "release-manifest", "release-assets",
     "no-settled-commit", "unreleased", "tags-ambiguous",
 ]
@@ -284,11 +286,13 @@ def publish(channel: Channel, repo: str, sha: str, directory: Path) -> str:
                     "-f", f"body=Source SHA {sha}. The digests are in {channel.manifest}.", "-F", "draft=true")
         assets = [str(directory / name) for name in (binding["wheel"], channel.manifest, channel.host_lock)]
         _ = run("gh", "release", "upload", tag, *assets, "--repo", repo, "--clobber", timeout=600)
-        if tag_commit(repo, tag) not in (None, sha):
-            raise Refused("tag-moved")
         state, draft = release_state(repo, tag)
         if state != "draft" or draft is None:
             raise Refused("not-a-draft")
+        if draft.get("target_commitish") != sha:
+            raise Refused("draft-sha")
+        if tag_commit(repo, tag) not in (None, sha):
+            raise Refused("tag-moved")
         if asset_digests(draft) != expected_digests(channel, binding, sha256_file(directory / channel.manifest)):
             raise Refused("draft-assets")
         _ = run("gh", "release", "edit", tag, "--repo", repo, "--draft=false")
@@ -323,12 +327,17 @@ def verify_release(channel: Channel, repo: str, sha: str, tag: str) -> None:
 
 
 def reconcile(channel: Channel, repo: str, grace: timedelta = RECONCILE_GRACE) -> str:
-    """RC: the newest main commit older than `grace` has exactly one `v*` tag, and R7 passes on it."""
+    """RC: the newest main tip older than `grace` has exactly one `v*` tag, and R7 passes on it.
+
+    A tip is the `after` commit of an update to main in the repository activity API, newest first
+    (pushes, pull request merges, merge-queue merges), never a commit listed by date: a merge
+    brings in branch commits that were never main's head and never had a release run."""
     until = (datetime.now(timezone.utc) - grace).strftime("%Y-%m-%dT%H:%M:%SZ")
-    commits = gh_json("api", f"repos/{repo}/commits?sha=main&per_page=1&until={until}")
-    if not commits:
+    tips = gh_lines("api", "--paginate", f"repos/{repo}/activity?ref=refs/heads/main&per_page=100",
+                    "--jq", f".[] | select(.timestamp <= {json.dumps(until)}) | .after")
+    if not tips:
         raise Refused("no-settled-commit")
-    sha = str(commits[0]["sha"])
+    sha = tips[0]
     if not SHA.fullmatch(sha):
         raise TypeError("sha")
     tags = [ref.removeprefix("refs/tags/") for ref in gh_lines(
