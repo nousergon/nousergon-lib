@@ -1,0 +1,64 @@
+# Temporary: runs the unmerged principles action on a runner. Never merge.
+name: principles-probe
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  principles-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The event base SHA can lag behind the base used to build GitHub's test merge.
+      - name: Resolve the pull request base
+        if: github.event_name == 'pull_request'
+        id: pr-base
+        run: printf 'sha=%s\n' "$(git rev-parse "${GITHUB_SHA}^1")" >> "$GITHUB_OUTPUT"
+      - uses: nousergon/nousergon-lib/.github/actions/principles@2903b22b61f49973a736df6cc75051688ed45f3e
+        with:
+          base: ${{ steps.pr-base.outputs.sha || github.event.merge_group.base_sha }}
+          head: ${{ github.sha }}
+
+  consumer-clean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: nousergon/praxis
+          fetch-depth: 0
+          persist-credentials: false
+      - id: change
+        run: |
+          printf 'base=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          printf 'VALUE = 1\n' > src/praxis/probe.py
+          git add -A && git -c user.name=probe -c user.email=probe@example.invalid commit -qm probe
+          printf 'head=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: nousergon/nousergon-lib/.github/actions/principles@2903b22b61f49973a736df6cc75051688ed45f3e
+        with:
+          base: ${{ steps.change.outputs.base }}
+          head: ${{ steps.change.outputs.head }}
+
+  consumer-copy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: nousergon/praxis
+          fetch-depth: 0
+          persist-credentials: false
+      - id: change
+        run: |
+          printf 'base=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          curl -fsSL https://raw.githubusercontent.com/nousergon/nousergon-lib/ed98bc3d0ab9a69bb36991a45cd72683cbfecb1c/src/nousergon_lib/principles_review.py -o src/praxis/probe.py
+          git add -A && git -c user.name=probe -c user.email=probe@example.invalid commit -qm probe
+          printf 'head=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: nousergon/nousergon-lib/.github/actions/principles@2903b22b61f49973a736df6cc75051688ed45f3e
+        with:
+          base: ${{ steps.change.outputs.base }}
+          head: ${{ steps.change.outputs.head }}
