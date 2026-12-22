@@ -67,7 +67,9 @@ class GitHub:
         for suffix, answer in {
             "/pulls/7": self.pull,
             "/merge-async/u": {"status": "enqueued" if self.queue else "merged", "details": {"sha": "m"}},
-            "/check-runs?per_page=100": {"check_runs": self.runs},
+            "/check-runs?filter=all&per_page=100": {"check_runs": self.runs},
+            # GitHub's default: only the last run of each name in a suite.
+            "/check-runs?per_page=100": {"check_runs": self.runs[-1:]},
             # Suites 10 to 19 are runs of workflow 1, suites 20 to 29 of workflow 2.
             "&per_page=100": {"workflow_runs": [{"check_suite_id": n, "workflow_id": n // 10} for n in range(10, 30)]},
             "/status?per_page=100": {"total_count": 0, "statuses": []},

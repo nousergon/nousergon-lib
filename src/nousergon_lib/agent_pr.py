@@ -142,11 +142,12 @@ def _pages(repo: Repository, path: str, field: str) -> Iterable[Json]:
 
 
 def _check_runs(repo: Repository, sha: str) -> Iterable[Json]:
-    """Every check run of the commit, each with the ``workflow`` it belongs to: two workflows may use one job
+    """Every check run of the commit (GitHub's default leaves out what a rerun replaced, even when that rerun was
+    skipped), each with the ``workflow`` it belongs to: two workflows may use one job
     name. A run of no known workflow stands alone, by its suite."""
     workflows = {run.get("check_suite_id"): run.get("workflow_id")
                  for run in _pages(repo, f"actions/runs?head_sha={sha}&per_page=100", "workflow_runs")}
-    for run in _pages(repo, f"commits/{sha}/check-runs?per_page=100", "check_runs"):
+    for run in _pages(repo, f"commits/{sha}/check-runs?filter=all&per_page=100", "check_runs"):
         suite = _obj(run.get("check_suite")).get("id")
         yield {**run, "workflow": workflows.get(suite) or f"suite {suite}"}
 
