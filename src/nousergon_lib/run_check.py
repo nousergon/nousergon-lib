@@ -83,8 +83,10 @@ def derive(
     (the declaration and the check disagree, so neither can vouch for the other), one outside its age,
     and an ``ok`` that was not final. An ``attention`` stands before ``final_at``.
 
-    Nothing a refused item says is repeated: only the rule, with the declared key or, without one, the
-    item's position. The detail of every other measurement is published as the check wrote it.
+    A refused item is reported by the rule it broke. If its key is declared, that key is named, so an
+    operator knows which measurement to look at: it is text from the check's own configuration. A key
+    that is not declared is never named, only the item's position. A refused item's detail is never
+    repeated. The detail of every other measurement is published as the check wrote it.
     """
     declared = frozenset(expected)
     refused = [] if declared else [("declaration", "no expected key is declared")]
