@@ -38,7 +38,7 @@ import urllib.error
 import urllib.request
 import zlib
 from collections.abc import Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Protocol, cast
@@ -146,22 +146,19 @@ def fetch(org: str, repo: str, token: str, folder: Path) -> str:
 
 
 def as_utf8(folder: Path) -> None:
-    """Rewrite every file as UTF-8 without a byte-order mark, so that its encoding can't change its figures.
+    """Rewrite each file that starts with a byte-order mark as plain UTF-8, the one encoding pygount is told to read.
 
-    Pygount can choose an encoding itself, but it takes a comment such as ``# coding: standards`` in any language
-    for one. Here only a byte-order mark counts. Without one a file is UTF-8, or latin-1, which accepts any byte.
+    No other encoding is guessed, because a wrong guess changes the figures without a sign. Pygount reports a file
+    of a known language that is not UTF-8 as an error, and then its repository is not counted.
     """
     for path in folder.rglob("*"):
         if not path.is_file():
             continue
         raw = path.read_bytes()
         marked = next((name for mark, name in BYTE_ORDER_MARKS if raw.startswith(mark)), None)
-        try:
-            text = raw.decode(marked, "replace") if marked else raw.decode("utf-8")
-        except UnicodeDecodeError:
-            text = raw.decode("latin-1")
-        if (plain := text.encode("utf-8", "replace")) != raw:
-            _ = path.write_bytes(plain)
+        if marked:
+            with suppress(UnicodeDecodeError):
+                _ = path.write_text(raw.decode(marked), encoding="utf-8", newline="")
 
 
 def count(folder: Path) -> list[Language]:
@@ -184,7 +181,7 @@ def total(commit: str, languages: Sequence[Language]) -> Lines:
     code = config = docs = 0
     for item in languages:
         if item.language == "__error__":
-            raise NotCounted(f"{item.files} files could not be read")
+            raise NotCounted(f"{item.files} files of a known language are not UTF-8")
         docs += item.comments
         name = item.language.partition("+")[0]
         if name in PROSE:

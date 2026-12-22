@@ -38,7 +38,7 @@ TREE = {
     "uv.lock": b"[[package]]\nname = 'x'\n",
     "package-lock.json": b'{\n  "lockfileVersion": 3\n}\n',
     "README.md": b"# Title\n\nWords.\n",
-    "odd.sh": b"# coding: standards\necho '\x81\x8d'\n",
+    "odd.sh": b"# coding: standards\necho odd\n",
     "check": b"#!/bin/sh\necho no extension\n",
     "logo.png": b"\x89PNG\r\n\x1a\n\x00\x00",
 }
@@ -118,15 +118,15 @@ def test_a_repository_that_was_not_counted_reads_as_empty(github: dict[str, byte
     assert "secret" not in str(raised.value)
 
 
-def test_a_file_that_could_not_be_read_is_left_out_silently() -> None:
-    error = repo_lines.Language(language="__error__", fileCount=1, sourceCount=0, documentationCount=0)
-    fine = repo_lines.Language(language="Python", fileCount=1, sourceCount=5, documentationCount=0)
+def test_a_file_in_another_encoding_is_left_out_or_miscounted_silently(github: dict[str, bytes | int]) -> None:
+    legacy = '# coding: cp932\nx = """\n\u8868"""\n'.encode("cp932")
+    github["a"] = packed({"app.py": b"x = 1\n", "legacy.py": legacy})
     with pytest.raises(repo_lines.NotCounted, match="1 files"):
-        _ = repo_lines.total("0" * 40, [fine, error])
+        _ = repo_lines.measure_repo("example", "a", "t")
 
 
-@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16", "utf-32", "latin-1"])
-def test_the_encoding_of_a_file_or_a_comment_about_coding_changes_its_figures(
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16", "utf-32"])
+def test_a_byte_order_mark_or_a_comment_about_coding_changes_its_figures(
     github: dict[str, bytes | int], encoding: str
 ) -> None:
     github["a"] = packed({
