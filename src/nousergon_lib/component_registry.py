@@ -28,7 +28,8 @@ from nousergon_lib.yaml_strict import safe_load_unique
 #: The longest a component may be declared before it is deployed.
 PENDING_MAX = timedelta(days=14)
 
-Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+#: Readers get the file's own value, not the one checked here, so outer spaces are refused, never stripped.
+Text = Annotated[str, StringConstraints(pattern=r"^\S(?s:.*\S)?$")]
 RepositoryName = Annotated[str, StringConstraints(pattern=r"^[\w.-]+$")]
 Minutes = Annotated[float, Field(gt=0, strict=True, allow_inf_nan=False)]
 Row = dict[str, object]
@@ -56,12 +57,6 @@ class Signals(_Model):
     resource: Signal
     data: Signal
     outcome: Signal
-
-
-class Metric(BaseModel):
-    """One query the console runs. Its driver checks the rest of the item; without a driver the console refuses the row."""
-
-    driver: Text
 
 
 class Component(_Model):
@@ -119,10 +114,8 @@ class Component(_Model):
     retention: Text
     retention_reason: Text | None = None
 
-    #: Read and checked by the console.
     produces: list[Text] = []
     consumes: list[Text] = []
-    metrics: list[Metric] = []
 
     @model_validator(mode="after")
     def _unknown_says_why(self) -> Component:
