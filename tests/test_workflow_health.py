@@ -25,7 +25,7 @@ from nousergon_lib.workflow_health import Repository, main, measure_repository
 NOW = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)  # a Tuesday
 REPO = "acme/widgets"
 FILE = ".github/workflows/nightly.yml"
-DAILY, WEEKLY, HOURLY, WEEKDAYS = "17 6 * * *", "0 6 * * 1", "5 * * * *", "0 6 * * MON-FRI"
+DAILY, WEEKLY, HOURLY, WEEKDAYS = "17 4 * * *", "0 4 * * 1", "5 * * * *", "0 4 * * MON-FRI"
 LIST, TREE, TEXT, RUNS, COMMITS, OLD = (
     "/actions/workflows", "/git/trees/HEAD:.github/workflows", f"/contents/{FILE}?ref=HEAD", "/actions/workflows/7/runs",
     "/commits", f"/contents/{FILE}?ref={'a' * 40}")
@@ -101,6 +101,8 @@ def _measure(replies: Replies, **known: date) -> run_check.Measurement:
 
 @pytest.mark.parametrize(("cron", "runs", "state", "reported"), [
     pytest.param(DAILY, _runs("FSSSS"), "ok", "1 ok", id="one-flake-is-not-a-fault"),
+    pytest.param("0 11 * * *", _runs("FS", newest=1), "ok", "1 ok", id="one-failure-while-todays-run-is-pending"),
+    pytest.param("0 11 * * *", _runs("FFS", newest=1), "attention", "nightly.yml failing", id="two-failures-before-it"),
     pytest.param(DAILY, _runs("SFFFF"), "ok", "1 ok", id="a-repaired-workflow-clears"),
     pytest.param(DAILY, _runs("FTSSS"), "attention", "nightly.yml failing", id="a-timeout-counts-as-a-failure"),
     pytest.param(DAILY, _runs("F"), "attention", "nightly.yml failing", id="never-succeeded"),
@@ -126,7 +128,7 @@ def test_ok_always_means_a_recent_success(cron: str, runs: list[tuple[float, str
     gap = timedelta(minutes=cast(int, cron_interval_minutes([cron])))
     successes = [timedelta(days=age) for age, conclusion in runs if conclusion == "success"]
     if _measure(_github(cron, runs)).state == "ok":
-        assert successes and min(successes) <= max(2 * gap, gap + timedelta(hours=6))
+        assert successes and min(successes) <= 2 * gap + timedelta(hours=6)
 
 
 @pytest.mark.parametrize(("state", "expected"), [

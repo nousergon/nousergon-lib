@@ -29,10 +29,9 @@ schedule running: one where no schedule could be graded, because it has none or 
 new or disabled, is ``unknown``, not ok.
 
 A workflow is ok only while its newest successful scheduled run is young enough: it must have
-started at or after the last fire but one of its schedule, or the last fire that GitHub, which
-starts runs late, has had time to act on, whichever is earlier. So one missed or failed run is
-not a fault. Nothing else makes a workflow ok. The other states say why there is no such
-success:
+started at or after the last fire but one, not counting a fire so recent that its run may still
+be starting (GitHub starts runs late). So one missed or failed run is not a fault. Nothing else
+makes a workflow ok. The other states say why there is no such success:
 
 =========== =====================================================================
 failing     a run since then failed
@@ -187,7 +186,7 @@ def _past(moment: datetime, now: datetime) -> datetime:
 
 def _deadline(schedules: Sequence[Schedule], now: datetime) -> datetime:
     """The oldest start of a successful run that still counts. One missed run is allowed for."""
-    return min(last_fires(schedules, now, 2)[1], last_fires(schedules, now - START_DELAY, 1)[0])
+    return last_fires(schedules, now - START_DELAY, 2)[1]
 
 
 def _list_workflows(repo: str, get: Get) -> dict[str, _Workflow]:
