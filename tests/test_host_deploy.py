@@ -253,8 +253,8 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         ),  # no report of which release the worker runs
         (
             {
-                "package": "example",
                 "lock_asset": "../host.lock",
+                "release_url_template": "https://example.invalid/{asset}",
                 "lock_path": None,
             },
             "lock_asset",
