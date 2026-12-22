@@ -4,6 +4,7 @@
 schema_version: 1
 guard_code:
   - .github/actions/principles/
+  - .github/actions/red-line/
   - .github/workflows/principles.yml
   - src/nousergon_lib/merge_policy.py
   - src/nousergon_lib/principles_review.py
