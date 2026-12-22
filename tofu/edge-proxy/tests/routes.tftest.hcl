@@ -1,7 +1,7 @@
 # Each run is named for the production failure it prevents. The first applies; the rest plan against that state, as a nightly run does.
 variables {
-  account_id   = "account"
-  zone_id      = "zone"
+  account_id   = "0123456789abcdef0123456789abcdef"
+  zone_id      = "0123456789abcdef0123456789abcdea"
   name         = "edge"
   proxies      = { "app.example.com" = { path = "/dash*", origin = "app-origin.example.com" } }
   other_routes = { "live.example.com/*" = "other" }
@@ -121,6 +121,14 @@ run "a_worker_calls_itself" {
   command = plan
   variables {
     proxies = { "app.example.com" = { path = "/dash*", origin = "app.example.com" } }
+  }
+  expect_failures = [var.proxies]
+}
+
+run "a_misspelt_member_is_dropped_silently" {
+  command = plan
+  variables {
+    proxies = { "app.example.com" = { path = "/dash*", origin = "app-origin.example.com", workr = "old" } }
   }
   expect_failures = [var.proxies]
 }

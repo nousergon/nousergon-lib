@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker from "./worker.js";
 
-const env = { NAME: "edge", ORIGINS: { "app.example.com": "app-origin.example.com" }, PROBE_HEADER: "X-Test-Probe" };
+const env = { ORIGINS: { "app.example.com": "app-origin.example.com" }, PROBE_HEADER: "X-Test-Probe", PROBE_PREFIX: "edge " };
 
 test("a proxied request loses its path, body, cookies or public host", async (t) => {
   let sent;

@@ -45,7 +45,7 @@ pip install "nousergon-lib[arcticdb] @ git+https://github.com/nousergon/nousergo
 
 `tofu/` is not part of the Python package. Pin a module by commit: `source = "git::https://github.com/nousergon/nousergon-lib.git//tofu/edge-proxy?ref=<commit>"`.
 
-- `edge-proxy`: one Cloudflare Worker that proxies one path of each public host to another origin, its routes, and checks on every route in the zone. A lost or changed route shows as a pending change, so a nightly check must run `tofu plan -detailed-exitcode` and treat 2 as a failure. Pass the maps from `locals`: OpenTofu prints the call's own line when it refuses a value.
+- `edge-proxy`: one Cloudflare Worker that proxies one path of each public host to another origin, its routes, and checks on every route in the zone. A route of its own that was lost or changed shows as a pending change, so a nightly check must run `tofu plan -detailed-exitcode` and treat 2 as a failure. Pass the maps from `locals`: OpenTofu prints the call's own line when it refuses a value. A failed live check names the configured route.
 
 ## Modules
 
