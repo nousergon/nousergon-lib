@@ -12,33 +12,21 @@ terraform {
   }
 }
 
-# Rules sit in the validations, not the types: a typed object drops an unknown member silently, and a type error prints the entry.
+# For the two maps, rules sit in the validations, not the types: a typed object drops an unknown member silently, and a type error prints the entry.
 # The maps are marked sensitive only so that a refused one is not printed. The locals below lift that for accepted values.
 variable "account_id" {
   type        = string
   description = "Cloudflare account that holds the Worker."
-  validation {
-    condition     = can(regex("^[0-9a-f]{32}$", var.account_id))
-    error_message = "A Cloudflare account id is 32 hexadecimal characters."
-  }
 }
 
 variable "zone_id" {
   type        = string
   description = "Zone that holds the routes."
-  validation {
-    condition     = can(regex("^[0-9a-f]{32}$", var.zone_id))
-    error_message = "A Cloudflare zone id is 32 hexadecimal characters."
-  }
 }
 
 variable "name" {
   type        = string
   description = "Name of the Worker."
-  validation {
-    condition     = can(regex("^[a-z0-9_-]{1,63}$", var.name))
-    error_message = "A Worker's name has 1 to 63 lowercase letters, digits, - or _."
-  }
 }
 
 variable "proxies" {
@@ -66,9 +54,10 @@ variable "proxies" {
   validation {
     condition = try(alltrue([
       for proxy in values(var.proxies) : length(setsubtract(keys(proxy), ["path", "origin", "worker"])) == 0
-      && can(regex("^/[a-zA-Z0-9/_.~-]*\\*?$", proxy.path)) && can(regex("^[a-z0-9_-]{1,63}$", try(proxy.worker, "none")))
+      && can(regex("^/[a-zA-Z0-9/_.~-]*\\*?$", proxy.path)) && !can(regex("/\\.\\.?(/|\\*|$)", proxy.path))
+      && can(regex("^\"[a-z0-9_-]{1,63}\"$", jsonencode(try(proxy.worker, "none"))))
     ]), false)
-    error_message = "Each entry holds path, origin and optionally worker. A path starts with / and may hold * only at the end."
+    error_message = "Each entry holds path, origin and optionally worker. A path starts with /, has no . or .. step, and may hold * only at the end."
   }
 }
 
@@ -80,7 +69,7 @@ variable "other_routes" {
   validation {
     condition = try(alltrue([
       for pattern, script in var.other_routes :
-      can(regex("^(https?://)?(\\*|\\*?[a-z0-9.-]*[a-z0-9])(/[^*]*\\*?)?$", lower(pattern))) && can(regex("^[a-z0-9_-]{0,63}$", script))
+      can(regex("^(https?://)?(\\*|\\*?[a-z0-9._-]*[a-z0-9])(/[^*]*\\*?)?$", lower(pattern))) && can(regex("^\"[A-Za-z0-9_-]*\"$", jsonencode(script)))
     ]), false)
     error_message = "Each pattern is a host, which may start with *, and a path, which may end with *. Each value is a Worker's name or \"\"."
   }
@@ -105,7 +94,7 @@ locals {
 
   # The Worker answers a request that has this header with the header set to this prefix and the address it saw.
   probe_header = "X-Edge-Probe"
-  probe_prefix = "${var.name} "
+  probe_prefix = "${var.name}@"
 }
 
 resource "cloudflare_workers_script" "this" {

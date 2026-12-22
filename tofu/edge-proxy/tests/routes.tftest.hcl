@@ -36,14 +36,14 @@ mock_provider "cloudflare" {
 
 mock_provider "http" {
   mock_data "http" {
-    defaults = { response_headers = { "X-Edge-Probe" = "edge app.example.com/dash" } }
+    defaults = { response_headers = { "X-Edge-Probe" = "edge@app.example.com/dash" } }
   }
 }
 
 mock_provider "http" {
   alias = "redirected"
   mock_data "http" {
-    defaults = { response_headers = { "X-Edge-Probe" = "edge app.example.com/dash/" } }
+    defaults = { response_headers = { "X-Edge-Probe" = "edge@app.example.com/dash/" } }
   }
 }
 
@@ -129,6 +129,14 @@ run "a_misspelt_member_is_dropped_silently" {
   command = plan
   variables {
     proxies = { "app.example.com" = { path = "/dash*", origin = "app-origin.example.com", workr = "old" } }
+  }
+  expect_failures = [var.proxies]
+}
+
+run "a_mistyped_worker_is_given_the_route" {
+  command = plan
+  variables {
+    proxies = { "app.example.com" = { path = "/dash*", origin = "app-origin.example.com", worker = true } }
   }
   expect_failures = [var.proxies]
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker from "./worker.js";
 
-const env = { ORIGINS: { "app.example.com": "app-origin.example.com" }, PROBE_HEADER: "X-Test-Probe", PROBE_PREFIX: "edge " };
+const env = { ORIGINS: { "app.example.com": "app-origin.example.com" }, PROBE_HEADER: "X-Test-Probe", PROBE_PREFIX: "edge@" };
 
 test("a proxied request loses its path, body, cookies or public host", async (t) => {
   let sent;
@@ -35,6 +35,6 @@ test("a down app looks like a lost route, or a redirect looks like the route it 
   t.mock.method(globalThis, "fetch", () => assert.fail("must not be called"));
   const probe = async (path) =>
     (await worker.fetch(new Request(`https://app.example.com${path}`, { headers: { [env.PROBE_HEADER]: "1" } }), env)).headers.get(env.PROBE_HEADER);
-  assert.equal(await probe("/dash"), "edge app.example.com/dash");
-  assert.equal(await probe("/dash/"), "edge app.example.com/dash/");
+  assert.equal(await probe("/dash"), "edge@app.example.com/dash");
+  assert.equal(await probe("/dash/"), "edge@app.example.com/dash/");
 });
