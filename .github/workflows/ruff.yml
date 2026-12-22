@@ -6,7 +6,7 @@ name: Ruff lint
 # [tool.ruff.lint] for the exact selection + per-file-ignores + the S603
 # rationale). No path filter: ruff runs over the whole tree in well under a
 # second, so there's no need for the scripts-tests.yml-style path-filtered
-# pair — this check always reports, on every PR and every push to main.
+# pair — this check always reports, on every PR, every push to main, and the merge queue.
 #
 # `ruff format --check` is NOT gated here (only .pre-commit-config.yaml runs
 # ruff-format, and only on files actually being committed) — the existing
@@ -15,6 +15,8 @@ name: Ruff lint
 
 on:
   pull_request:
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
 
