@@ -225,19 +225,16 @@ def test_a_tag_naming_another_commit_is_refused_before_publish(tmp_path: Path) -
     assert not any(argv[:2] in (["release", "upload"], ["release", "edit"]) for argv in github.writes())
 
 
-@pytest.mark.parametrize(("immutable", "code", "stderr"), [
-    (False, 2, "publish refused: immutable-releases-off\n"),
-    ("unreadable", 1, r"publish failed: HTTPError at release_channel\.py:\d+\n"),
-])
-def test_immutable_releases_off_or_unreadable_refuses_before_any_write(
-    tmp_path: Path, immutable: object, code: int, stderr: str
+def test_a_release_published_while_immutable_releases_are_off_is_refused_and_reconcile_stays_red(
+    tmp_path: Path,
 ) -> None:
+    """The setting's endpoint needs administration:read, which no workflow token holds, so the
+    published release itself is the evidence: a mutable one is refused, never reported as done."""
     directory = candidate(tmp_path / "candidate")
-    github = GitHub(tmp_path, immutable=immutable)
+    github = GitHub(tmp_path, immutable=False, activity=[{"after": SHA, "timestamp": ago(3), "activity_type": "pr_merge"}])
     result = github.publish(directory)
-    assert result.returncode == code
-    assert re.fullmatch(stderr, result.stderr)
-    assert github.writes() == []
+    assert (result.returncode, result.stderr) == (2, "publish refused: release-mutable\n")
+    assert github.channel(directory, "reconcile", REPO).stderr == "reconcile refused: release-mutable\n"
 
 
 @pytest.mark.parametrize("auth", ["404", "401", "unauthenticated"])
