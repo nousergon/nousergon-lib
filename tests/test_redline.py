@@ -136,6 +136,8 @@ def test_new_token_scope_secret_or_grant_is_red_line_1(path: str, added: str, ex
 
 
 def test_trading_value_anywhere_and_any_change_in_a_repos_trading_paths_is_red_line_2() -> None:
+    assert lines(change("scripts/x.py", "position_size = min(raw, cap)", "position_size = raw")) == [2]
+    assert lines(change("scripts/x.py", "", "position_size = broker.nav * weight")) == [2]
     assert lines(change("scripts/x.py", "MAX_POSITION_PCT = 0.05", "MAX_POSITION_PCT = 0.04")) == [2]
     assert lines(change("executor/risk.yaml", "  stop: 3", "  stop: 4"), repo="trading-repo") == [2]
     assert lines(change("executor/risk.yaml", "  stop: 3", "  stop: 4")) == [], "trading paths are per repo"
@@ -174,9 +176,6 @@ def test_a_loosening_is_red_line_3(path: str, removed: str, added: str) -> None:
     (".github/workflows/x.yml", "      - uses: actions/checkout@3d3c42e5aac5", "      - uses: actions/checkout@9a8b7c6d5e4f"),
     (".github/workflows/x.yml", "    name: Tests", "    name: Unit tests"),
     (".github/workflows/x.yml", "", "#\n# justification: OIDC signing"),
-    (".github/workflows/x.yml", '          echo "url=$review"', '          echo "url=$page"'),
-    (".github/workflows/x.yml", "      - run: npm ci", ""),
-    (".github/workflows/x.yml", "        env:\n          X: 1", "        env:\n          X_DISABLED: true"),
     ("package-lock.json", "", '      "optional": true,'),
     ("src/x.py", "", "    target_notional_usd: float"),  # a type sets nothing
     ("config/view.yaml", "", "  notional_usd: {path: notional, unit: USD}"),  # a column of a page
@@ -218,15 +217,105 @@ def test_a_skip_on_a_test_that_was_there_before_is_red_line_3_and_on_a_new_test_
     assert edited(old, old.replace("assert True", 'pytest.skip("later")')) == [3]
     assert edited(old, skip + old.replace("None:", '"None":')) == [3], "an edited signature is the same test"
     assert edited(old, "pytestmark = " + skip[1:] + old) == [3]
+    assert edited(old, skip + old.replace("test_a", "test_c")) == [3], "a renamed test was there before"
+    wrapped = skip + "class TestAll:\n" + "".join(f"    {ln}\n" for ln in old.splitlines())
+    assert edited(old, wrapped) == [3]
+    fixture = '@pytest.fixture(autouse=True)\ndef _tool() -> None:\n    pytest.skip("no tool")\n'
+    assert edited(old, fixture + old) == [3]
+    assert lines(change("tests/conftest.py", added=fixture, status="added")) == [3]
     assert lines(change("tests/test_y.py", added="pytestmark = " + skip[1:] + new, status="added")) == []
 
 
-def test_a_job_that_goes_is_red_line_3_whatever_its_words() -> None:
-    kept = "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n"
-    texts = {"old": kept + "  rubric:\n    uses: org/repo/.github/workflows/rubric.yml@main\n", "new": kept}
-    patch = "".join(list(unified_diff(texts["old"].splitlines(True), kept.splitlines(True)))[2:])
+_WORKFLOW = """\
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize]
+  merge_group:
+jobs:
+  test:
+    strategy:
+      matrix:
+        python: ["3.10", "3.13"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          cache: pip
+      - run: npm ci
+      - name: Dependencies
+        run: |
+          pip-audit --strict
+          for i in 1 2; do echo $i; done
+          echo "url=$review" >> "$GITHUB_OUTPUT"
+          test -s out || exit 1
+      - run: npx stryker run --mutate src
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: python
+  rubric:
+    uses: org/repo/.github/workflows/rubric.yml@main
+  deploy:
+    needs: [test, rubric]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - run: ./deploy.sh
+"""
+
+
+def _workflow_edit(old: str, new: str) -> list[str]:
+    assert _WORKFLOW.count(old) == 1
+    texts = {"old": _WORKFLOW, "new": _WORKFLOW.replace(old, new)}
+    patch = "".join(list(unified_diff(texts["old"].splitlines(True), texts["new"].splitlines(True)))[2:])
     c = rl.Change(".github/workflows/x.yml", "modified", patch, read=lambda side: texts[side])
-    assert [f.rule for f in rl.classify(REPO, [c], POLICY)] == ["workflow-job-removed"]
+    return [f.rule for f in rl.classify(REPO, [c], POLICY)]
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("  push:\n    branches: [main]\n", ""),
+    ("[opened, synchronize]", "[opened]"),
+    ("  merge_group:\n", ""),
+    ('["3.10", "3.13"]', '["3.13"]'),
+    ("          pip-audit --strict\n", ""),
+    ("exit 1", "echo ignored"),
+    ("      - run: npx stryker run --mutate src\n", ""),
+    ("run --mutate src", "run --mutate src/a.ts"),
+    ("      - uses: github/codeql-action/analyze@v3\n        with:\n          category: python\n", ""),
+    ("          category: python", "          category: other"),
+    ("  rubric:\n    uses: org/repo/.github/workflows/rubric.yml@main\n", ""),
+    ("workflows/rubric.yml", "workflows/none.yml"),
+    ("[test, rubric]", "[test]"),
+    (" &&\n      github.event_name == 'push'", ""),
+])
+def test_a_workflow_that_starts_waits_or_checks_less_is_red_line_3(old: str, new: str) -> None:
+    assert _workflow_edit(old, new) == ["workflow-check-removed"]
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("      - run: npm ci\n", ""),
+    ("          cache: pip", "          cache: uv"),
+    ("$review", "$page"),
+    ("for i in 1 2; do echo $i; done", "seq 2"),
+    ("codeql-action/analyze@v3", "codeql-action/analyze@v4"),
+    ("      - name: Dependencies\n", "      - name: Audit\n"),
+    ("  rubric:\n    uses", "  extra:\n    runs-on: x\n    steps:\n      - run: make\n  rubric:\n    uses"),
+    ("      - run: npm ci\n", "      - run: npm ci\n      - run: pytest\n        if: matrix.python == '3.13'\n"),
+])
+def test_a_workflow_edit_that_loses_no_check_is_ordinary(old: str, new: str) -> None:
+    assert _workflow_edit(old, new) == []
+
+
+def test_a_step_that_moves_to_another_job_is_not_lost() -> None:
+    step = "      - run: npx stryker run --mutate src\n"
+    texts = {"old": _WORKFLOW, "new": _WORKFLOW.replace(step, "") + step}
+    patch = "".join(list(unified_diff(texts["old"].splitlines(True), texts["new"].splitlines(True)))[2:])
+    c = rl.Change(".github/workflows/x.yml", "modified", patch, read=lambda side: texts[side])
+    assert rl.classify(REPO, [c], POLICY) == []
 
 
 def test_a_guard_renamed_out_of_its_folder_is_gone() -> None:

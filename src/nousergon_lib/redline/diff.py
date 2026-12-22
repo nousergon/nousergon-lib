@@ -196,9 +196,8 @@ def _num(v: str) -> float | None:
         return None
 
 
-#: A value that sets something: a number or a switch somewhere in it. A type (`float`), a column path or
-#: a name read from elsewhere sets nothing here.
-_SETS = re.compile(r"(?<![\w.])\d|\b(?:true|false|yes|no|on|off)\b", re.IGNORECASE)
+#: A new line that declares a value without setting one: a type, or a page's column (`{path: x}`).
+_DECLARES = re.compile(r"(?:float|int|str|bool|Decimal)(?:\s*\|\s*None)?|\{\s*path\s*:.*")
 
 
 _BOOL = {"true": True, "false": False, "yes": True, "no": False, "on": True, "off": False}
@@ -206,7 +205,7 @@ LIMIT_UP = {"max", "maximum", "limit", "limits", "cap", "ceiling", "quota", "all
 LIMIT_DOWN = {"min", "minimum", "floor"}
 LIMIT_ANY = {"threshold", "tolerance", "grace"}
 #: A duration is not a limit on access or spend (`CLAUDE_CREDIT_MAX_AGE_SECONDS`, `BUDGET_IDLE_SECONDS`).
-TIME = {"seconds", "secs", "sec", "s", "ms", "minutes", "mins", "hours", "days", "age", "ttl", "time", "timeout", "interval",
+TIME = {"seconds", "secs", "sec", "s", "ms", "minutes", "mins", "hours", "days", "age", "ttl", "timeout", "interval",
         "delay", "sleep", "period"}
 BUDGET = {"budget", "budgets", "spend", "usd", "dollars", "credit", "cost"}
 GUARD_ON = {"enabled", "enforce", "enforced", "enforcing", "required", "blocking", "strict", "armed", "page",
@@ -230,7 +229,7 @@ def _kv_findings(c: Change) -> list[Finding]:
         segs = segments(key)
         what = f"`{key}`: {before if before is not None else '(new)'} -> {after if after is not None else '(removed)'}"
         if TRADING_KEY.search(key):
-            if _SETS.search(before or "") or _SETS.search(after or ""):
+            if before is not None or not _DECLARES.fullmatch(after or ""):
                 out.append(Finding(2, c.path, "trading-value", what))
             continue
         b, a = _num(before or ""), _num(after or "")
@@ -251,11 +250,10 @@ def _kv_findings(c: Change) -> list[Finding]:
             continue
         bb, ab = _BOOL.get((before or "").lower()), _BOOL.get((after or "").lower())
         on = segs & GUARD_ON
-        off = segs & GUARD_OFF
-        # A bare `enabled` or `disabled` switches a feature, not a guard, unless the file or key names a guard.
-        if not _GUARD_PATH.search(c.path) and not _GUARD_PATH.search(key):
-            on, off = on - {"enabled"}, off - {"disabled", "disable"}
-        if (on and bb is True and ab is not True) or (off and ab is True and bb is not True and c.status != "added"):
+        if on == {"enabled"} and not _GUARD_PATH.search(c.path):
+            on = set[str]()  # a bare `enabled` switches a feature, not a guard, outside a guard's file
+        if (on and bb is True and ab is not True) or (
+                segs & GUARD_OFF and ab is True and bb is not True and c.status != "added"):
             out.append(Finding(3, c.path, "guard-switched-off", what))
         elif (before or "").lower() in STRONG_MODES and (after or "").lower() in WEAK_MODES:
             out.append(Finding(3, c.path, "mode-weakened", what))
@@ -391,7 +389,8 @@ _LOOSEN = re.compile(
 #: `|| true` and `set +e` are ordinary best-effort shell; they loosen a check only on a check's line
 #: or in a workflow.
 _SWALLOW = re.compile(r"\|\|\s*(?:true|:)\s*$|\|\|\s*true\b|^\s*set \+e\b")
-_CHECK_CMD = re.compile(r"pytest|ruff|pyright|mypy|gitleaks|\bchecks?\b|\bcheck[-_]|lint|verify|\btest")
+_CHECK_CMD = re.compile(r"pytest|ruff|pyright|mypy|gitleaks|\bchecks?\b|\bcheck[-_]|lint|verify|\btest"
+                        r"|audit|\btsc\b|vitest|jest|codeql|semgrep|stryker|scan")
 #: `actions/checkout` fetches the tree; it checks nothing, so a condition on it skips no guard.
 _CHECKOUT = re.compile(r"actions/checkout@")
 _EXEMPT_NAME = re.compile(r"allow-?list|exempt|grandfather|waiver|carve-?out", re.IGNORECASE)
@@ -417,12 +416,13 @@ _DELETE = re.compile(
 _NO_SKIP_CONDITION = re.compile(r"^\s*(?:-\s*)?if\s*:\s*(?:\$\{\{\s*)?success\(\s*\)\s*(?:\}\})?\s*(?:#.*)?$",
                                 re.IGNORECASE)
 _IF = re.compile(r"^\s*(?:-\s*)?if\s*:")
-#: What makes a workflow hold: when it runs, what it waits for, and the lines that run a check. Losing
-#: any other line changes what a workflow does, not what it stops.
-_HOLDS_LINE = re.compile(r"^\s*(?:-\s+)?(?:if|needs|environment|on|pull_request|merge_group|schedule|cron)\s*:")
-_CHECK_LINE = re.compile(rf"{_GUARD_PATH.pattern}|{_CHECK_CMD.pattern}", re.IGNORECASE)
-#: A label, a checkout or the version of a tool names no check, whatever words it holds.
-_VALUE_ONLY = re.compile(r"^\s*(?:-\s+)?(?:(?:name|run-name|description|id)\s*:.*|uses\s*:\s*actions/checkout@.*)$")
+#: Steps that only prepare or report. Losing any other step is losing something that could fail the run.
+_PREPARES_ACTION = re.compile(r"actions/(?:checkout|cache|setup-[\w-]+|upload-artifact|download-artifact)$|[\w-]+/setup-[\w-]+$")
+_PREPARES = re.compile(
+    r"(?:sudo\s+)?(?:(?:python3?\s+-m\s+)?pip\s+install|uv\s+(?:sync|venv|pip\s+install)|npm\s+(?:ci|install)|corepack"
+    r"|apt-get|echo|printf|mkdir|cp|cd|export|set\s+-|git\s+(?:fetch|config|checkout))\b.*|[A-Za-z_]\w*=\S*$", re.DOTALL)
+#: A line of a longer script that can fail the run.
+_FAILS = re.compile(r"\bexit\s+[1-9]|::error|\bfalse\b|\braise\b|\bassert\b")
 
 
 def _is_guard(key: str, value: str, labels: list[str]) -> bool:
@@ -460,15 +460,115 @@ def _entries(node: _Node | None) -> list[_Entry]:
     return [(str(k.value), k, v) for k, v in cast("list[tuple[_Node, _Node]]", node.value)]
 
 
-def _jobs(text: str) -> dict[str, _Node]:
-    """A workflow's jobs by id. Empty: the text can't be read as a workflow, or it was cut short."""
+def _root(text: str) -> _Node | None:
+    """A workflow document. None: the text can't be read as YAML, or it was cut short."""
     try:
         root = cast("_Node | None", yaml.compose(text, Loader=yaml.SafeLoader))  # pyright: ignore[reportUnknownMemberType]
     except yaml.YAMLError:
-        return {}
-    if not text.endswith("\n"):
-        return {}
+        return None
+    return root if text.endswith("\n") else None
+
+
+def _jobs(root: _Node | None) -> dict[str, _Node]:
     return {name: job for key, _, value in _entries(root) if key == "jobs" for name, _, job in _entries(value)}
+
+
+def _texts(node: _Node | None) -> Counter[str]:
+    """Every scalar under a node with the keys above it, descriptions left out, pins and numbers blanked."""
+    if isinstance(node, yaml.ScalarNode):
+        return Counter([_norm(str(node.value))])
+    if isinstance(node, yaml.MappingNode):
+        return Counter(f"{name} {text}".strip() for name, _, value in _entries(node) if name != "description"
+                       for text in list(_texts(value).elements()) or [""])
+    items = cast("list[_Node]", node.value) if isinstance(node, yaml.SequenceNode) else []
+    return Counter(text for item in items for text in _texts(item).elements())
+
+
+def _get(node: _Node | None, *names: str) -> _Node | None:
+    """The value of the first of ``names`` that a mapping has. YAML 1.1 reads a bare `on` as text here."""
+    return next((value for name in names for key, _, value in _entries(node) if key == name), None)
+
+
+def _text(node: _Node | None, name: str) -> str:
+    value = _get(node, name)
+    return str(value.value).strip() if isinstance(value, yaml.ScalarNode) else ""
+
+
+def _steps(job: _Node) -> list[_Node]:
+    steps = _get(job, "steps")
+    return cast("list[_Node]", steps.value) if isinstance(steps, yaml.SequenceNode) else []
+
+
+def _commands(step: _Node) -> list[str]:
+    """A step's shell commands, one for each line; a line that ends in a backslash joins the next."""
+    joined = re.sub(r"\\\n\s*", " ", _text(step, "run"))
+    return [ln.strip() for ln in joined.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+
+
+def _action(node: _Node) -> str:
+    return _text(node, "uses").partition("@")[0]
+
+
+def _label(step: _Node) -> str:
+    return _text(step, "id") or _text(step, "name")
+
+
+def _program(step: _Node) -> str:
+    """The first words of a step's script: what it runs, before its arguments."""
+    return " ".join(" ".join(_commands(step)[:1]).split()[:3])
+
+
+def _step_lost(old: _Node, new: _Node) -> str | None:
+    """What an edited step no longer does that could fail the run."""
+    if _action(old) != _action(new):
+        return _action(old) or None
+    held = _texts(_get(old, "if")) - _texts(_get(new, "if"))
+    if not _PREPARES_ACTION.fullmatch(_action(old)):
+        held += _texts(_get(old, "with")) - _texts(_get(new, "with"))
+    if held:
+        return next(iter(held))
+    commands = _commands(old)
+    kept = Counter(map(_norm, _commands(new)))
+    for command in _not_readded(commands, kept, _norm):
+        if len(commands) == 1 and not _PREPARES.fullmatch(command):
+            return command
+        if _FAILS.search(command) or _GUARD_PATH.search(command) or _CHECK_CMD.search(command):
+            return command
+    return None
+
+
+def _workflow_lost(old_text: str, new_text: str) -> list[str] | None:
+    """What a workflow no longer waits for, starts on or runs. None: a side can't be read as a workflow."""
+    old_root, new_root = _root(old_text), _root(new_text)
+    old_jobs, new_jobs = _jobs(old_root), _jobs(new_root)
+    if not old_jobs or not new_jobs:
+        return None
+    lost = [f"job {name}" for name in old_jobs if name not in new_jobs]
+    lost += [f"trigger {t}" for t in _texts(_get(old_root, "on")) - _texts(_get(new_root, "on"))]
+    both = [(job, new_jobs[name]) for name, job in old_jobs.items() if name in new_jobs]
+    for old, new in both:
+        for name in ("if", "needs", "strategy", "environment", "uses", "with"):
+            was, now = _texts(_get(old, name)), _texts(_get(new, name))
+            lost += [f"{name} {t}" for t in (Counter({_action(old): 1}) - Counter({_action(new): 1})
+                                             if name == "uses" else was - now) if t]
+    # A step keeps its identity by its id or name, else by its action or script, wherever it moved to.
+    left = [step for job in new_jobs.values() for step in _steps(job)]
+    old_steps = [step for old, _ in both for step in _steps(old)]
+    alike: tuple[Callable[[_Node], object], ...] = (_texts, _label, _action, _program)
+    for same in alike:
+        for step in list(old_steps):
+            twin = next((s for s in left if same(step) and same(s) == same(step)), None)
+            if twin is not None:
+                old_steps.remove(step)
+                left.remove(twin)
+                gone = _step_lost(step, twin)
+                lost += [gone] if gone else []
+    for step in old_steps:
+        prepares = _PREPARES_ACTION.fullmatch(_action(step)) if _action(step) else \
+            all(_PREPARES.fullmatch(command) for command in _commands(step))
+        if not prepares:
+            lost.append(f"step {_text(step, 'name') or _action(step) or _commands(step)[0]}")
+    return lost
 
 
 def _conditions(jobs: Iterable[_Node]) -> list[tuple[_Entry, list[_Entry]]]:
@@ -503,7 +603,7 @@ def _added_new_line_numbers(patch: str) -> set[int]:
 def _workflow_conditions_added(c: Change, read: str | None, labels: list[str]) -> list[str]:
     """The added conditions that can skip a guard which ran before. A guard that this change adds,
     condition included, was never running without it, so nothing is skipped."""
-    jobs = _jobs(read or "")
+    jobs = _jobs(_root(read or ""))
     if read is None or not jobs:
         # The conditions are visible in the diff, but not what they switch.
         return [ln.strip() for ln in c.added if _IF.match(ln) and not _NO_SKIP_CONDITION.match(ln)]
@@ -537,13 +637,12 @@ def _workflow_findings(c: Change, labels: list[str]) -> list[Finding]:
     if secrets:
         out.append(Finding(1, c.path, "secret-reference", ", ".join(secrets)))
     if c.status != "added":
-        gone = [r.strip() for r in _removed_code(c) if _HOLDS_LINE.match(r) or _CHECK_LINE.search(_VALUE_ONLY.sub("", r))]
-        if gone:
-            out.append(Finding(3, c.path, "workflow-line-removed", gone[0]))
-        # A job can be a check by what it calls, whatever its words.
-        lost = [job for job in _jobs(c.text("old") or "") if job not in _jobs(c.text("new") or "")]
+        lost = _workflow_lost(c.text("old") or "", c.text("new") or "")
+        if lost is None:  # nobody can say what the lines did, so every one that goes counts
+            lost = [r.strip() for r in _removed_code(c)
+                    if not re.match(r"^\s*-?\s*(?:name|run-name|description)\s*:", r)]
         if lost:
-            out.append(Finding(3, c.path, "workflow-job-removed", ", ".join(lost)))
+            out.append(Finding(3, c.path, "workflow-check-removed", "; ".join(lost)))
         skipping = _workflow_conditions_added(c, c.text("new"), labels)
         if skipping:
             out.append(Finding(3, c.path, "workflow-condition-added", skipping[0]))
@@ -586,10 +685,11 @@ def exemptions(c: Change, added: list[str]) -> list[str]:
 
 
 def _loosening(c: Change, added: list[str]) -> list[str]:
-    """The added lines that skip or ignore a check. In a Python test file only a skip of a test that was
-    there before counts: a new test that skips where its tool is missing takes nothing away."""
+    """The added lines that skip or ignore a check. A skip in a Python test that the same change adds takes
+    nothing away; one in a fixture, helper or `conftest.py` can reach tests that were there before."""
     hits = [a for a in added if _LOOSEN.search(a)]
-    if not (hits and is_test(c.path) and c.path.endswith(".py")):
+    name = PurePosixPath(c.path).name
+    if not hits or not is_test(c.path) or not name.endswith(".py") or name == "conftest.py":
         return hits
     if c.status == "added":
         return []
@@ -601,12 +701,15 @@ def _loosening(c: Change, added: list[str]) -> list[str]:
         tree = None
     if tree is None or text is None:
         return hits
-    numbers, source = _added_new_line_numbers(c.patch or ""), text.splitlines()
+    defs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
     had = {m.group(1) for ln in c.removed if (m := _DEF.match(ln))}
+    if had - {n.name for n in defs}:
+        return hits  # a test may live on here under another name
+    numbers, source = _added_new_line_numbers(c.patch or ""), text.splitlines()
     new: set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name not in had \
-                and node.lineno - 1 in numbers:
+    for node in defs:
+        inside = {n.name for n in ast.walk(node) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+        if node.name.lower().startswith("test") and node.lineno - 1 in numbers and not inside & had:
             first = min([node.lineno, *(d.lineno for d in node.decorator_list)])
             new.update(range(first - 1, node.end_lineno or node.lineno))
     return [source[n] for n in sorted(numbers - new) if n < len(source) and source[n] in hits]
