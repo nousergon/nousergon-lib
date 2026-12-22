@@ -173,12 +173,33 @@ jobs:
             fi
           fi
 
+  # host_release against the runner's own systemd, which the unit tests only fake. The file fails
+  # instead of skipping where it cannot run, and pytest fails on an uncollected path, so this job
+  # cannot pass without having run it.
+  host-release-live:
+    name: host_release on a real systemd
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install package + dev extra
+        run: pip install -e ".[dev]"
+      - name: Deploy a fixture product as root
+        run: sudo env HOST_RELEASE_LIVE=1 "$(command -v python)" -m pytest -q --durations=0 tests/live_host_release.py
+
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default
   # branch. PR-branch reds (mid-fix commits, cross-repo lib-tag merge-order
   # races) stay silent. Reusable workflow + transport in nousergon-lib.
   # See alpha-engine-config#1128.
   notify-main-failure:
-    needs: [test, pyright, uv-lock]
+    needs: [test, host-release-live, pyright, uv-lock]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
     uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@4193735c2417b4f5c2f7b73694b6da250e41fa0d # main
     secrets: inherit

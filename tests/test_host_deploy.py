@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sys
+import traceback
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -133,6 +134,14 @@ def test_a_misspelled_deploy_key_is_refused_not_ignored(host: Host, tmp_path: Pa
         _ = host_deploy.main(["--config", str(config), "check"])
 
 
+def test_a_line_that_is_not_yaml_is_never_quoted_in_the_failure(host: Host, tmp_path: Path) -> None:
+    config = host.write(tmp_path / "product")
+    _ = config.write_text("deploy: {\ntoken: hunter2: x\n")
+    with pytest.raises(ValueError) as refused:
+        _ = host_deploy.main(["--config", str(config), "check"])
+    assert "hunter2" not in "".join(traceback.format_exception(refused.value))
+
+
 def test_a_private_source_is_read_with_a_grant_the_credential_helper_accepts(host: Host, tmp_path: Path) -> None:
     from nousergon_lib.github_app import CredentialConfig
 
@@ -167,6 +176,8 @@ def test_a_failed_health_command_is_named_in_the_log_with_its_secrets_masked_and
     [
         {"enable": ["example-absent.timer"]},
         {"enable": [WORKER]},
+        {"enable": ["example-deploy.service"]},
+        {"workers": [TIMER], "enable": []},
         {"health": {"seconds": -5}},
         {"health": {"seconds": 0}},
         {"health": {"seconds": float("nan")}},
