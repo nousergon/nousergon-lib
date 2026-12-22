@@ -18,10 +18,12 @@ The config file is YAML (:class:`Config`)::
       acme/gadgets:
         known_failing: {nightly.yml: 2026-01-31}
 
-``known_failing`` names a workflow that is known to fail and the last UTC day on which that
-is accepted. After it the workflow is a fault again, and until then only ``failing`` is
+An optional ``check_id`` names the published check. Repositories are written ``owner/name``.
+``known_failing`` maps a workflow's file name to the last UTC day on which its failure is
+accepted, written as a plain YAML date without quotes. After it the workflow is a fault again, and until then only ``failing`` is
 accepted: a workflow that stops still needs attention. List only repositories that have a
-schedule running, because one where no schedule could be graded is ``unknown``, not ok.
+schedule running: one where no schedule could be graded, because it has none or all are
+new or disabled, is ``unknown``, not ok.
 
 Each scheduled workflow gets one state, and its repository the worst of them:
 
