@@ -1,15 +1,12 @@
 name: PR rubric
 
-# Checks the form of the rubric answers in every pull request body, whoever
-# wrote it. The format is in src/nousergon_lib/review-rubric.md. A draft is
-# skipped, and checked when it is marked ready.
+# Checks the form of the rubric answers in every pull request body; the format
+# is in src/nousergon_lib/review-rubric.md. Report only, not a required check:
+# requiring it needs a `merge_group` trigger too.
 #
-# pull_request_target: GitHub takes this file and the checkout below from the
-# default branch, so a pull request cannot change its own judge. Never check
-# out or run the pull request's code here. The body is read from the event
-# file, never through an expression in `run:`.
-#
-# Not a required check. Requiring it needs a `merge_group` trigger too.
+# pull_request_target: GitHub takes this file and the checkout from the default
+# branch, so a pull request cannot change its own judge. Never check out or run
+# its code here. The body comes from the event file, never an expression.
 
 on:
   pull_request_target:
