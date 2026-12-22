@@ -48,7 +48,7 @@ def test_an_unknown_version_raises_rather_than_being_read_partially(monkeypatch)
 def test_both_deployments_are_published_and_are_not_the_same_table():
     contract = routes.load_contract()
     assert set(contract["tables"]) == {"box", "laptop"}
-    assert routes.box_upstream_hosts() - routes.laptop_upstream_hosts() == {"api.deepinfra.com"}
+    assert routes.box_upstream_hosts() - routes.laptop_upstream_hosts() == {"api.deepinfra.com", "api.openai.com"}
     box = {row["upstream_host"]: row for row in routes.table("box")}
     laptop = {row["upstream_host"]: row for row in routes.table("laptop")}
     assert box["api.anthropic.com"]["auth_mode"] == "keyed"
@@ -89,7 +89,7 @@ def test_only_the_box_startup_routes_are_marked_conditional() -> None:
         for row in routes.table(table)
         if "conditional" in row
     }
-    assert conditional == {("box", "api.anthropic.com"), ("box", "api.deepinfra.com")}
+    assert conditional == {("box", "api.anthropic.com"), ("box", "api.deepinfra.com"), ("box", "api.openai.com")}
     for row in routes.table("box"):
         if ("box", row["upstream_host"]) in conditional:
             assert row["conditional"] is True

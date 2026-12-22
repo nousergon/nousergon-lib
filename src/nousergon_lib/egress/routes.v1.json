@@ -33,6 +33,12 @@
           "path_prefix": "/v1"
         },
         {
+          "upstream_host": "api.openai.com",
+          "auth_mode": "keyed",
+          "path_prefix": "/v1",
+          "conditional": true
+        },
+        {
           "upstream_host": "api.x.ai",
           "auth_mode": "keyed",
           "path_prefix": "/v1"

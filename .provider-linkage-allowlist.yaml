@@ -85,6 +85,13 @@ entries:
     tracking: alpha-engine-config-I9263
 
   - path: src/nousergon_lib/egress/routes.v1.json
+    pattern: openai:base_url
+    reason: >-
+      Route contract `upstream_host` -- see the anthropic entry above.
+    expires: 2027-02-28
+    tracking: alpha-engine-config-I11792
+
+  - path: src/nousergon_lib/egress/routes.v1.json
     pattern: deepseek:base_url
     reason: >-
       Route contract `upstream_host` -- see the anthropic entry above.
@@ -193,6 +200,12 @@ entries:
 
   - path: tests/test_egress_routes_contract.py
     pattern: anthropic:base_url
+    reason: Contract assertion for a provider endpoint. The test reads the packaged artifact.
+    expires: "2027-02-28"
+    tracking: alpha-engine-config-I11792
+
+  - path: tests/test_egress_routes_contract.py
+    pattern: openai:base_url
     reason: Contract assertion for a provider endpoint. The test reads the packaged artifact.
     expires: "2027-02-28"
     tracking: alpha-engine-config-I11792
