@@ -37,7 +37,7 @@ TREE = {
     "uv.lock": b"[[package]]\nname = 'x'\n",
     "package-lock.json": b'{\n  "lockfileVersion": 3\n}\n',
     "README.md": b"# Title\n\nWords.\n",
-    "odd.sh": b"echo '\x81\x8d'\n",
+    "odd.sh": b"# coding: standards\necho '\x81\x8d'\n",
     "check": b"#!/bin/sh\necho no extension\n",
     "logo.png": b"\x89PNG\r\n\x1a\n\x00\x00",
 }
@@ -93,7 +93,7 @@ def test_locks_copies_or_workflows_are_counted_wrongly(github: dict[str, bytes |
     github["a"] = packed(TREE)
     lines = repo_lines.measure_repo("example", "a", "t")
     # Code is app.py and odd.sh; config is the workflow, the unit, the hidden file and the JSON file without its brackets.
-    assert (lines.code, lines.config, lines.docs) == (3, 6, 3)
+    assert (lines.code, lines.config, lines.docs) == (3, 6, 4)
     assert (lines.unknown_files, lines.generated_files) == (1, 2)
     assert lines.languages["Python"] == {"files": 1, "source": 2, "comments": 1}
 
@@ -117,11 +117,23 @@ def test_a_repository_that_was_not_counted_reads_as_empty(github: dict[str, byte
     assert "secret" not in str(raised.value)
 
 
-@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
-def test_the_encoding_of_a_file_changes_its_figures(github: dict[str, bytes | int], encoding: str) -> None:
-    github["a"] = packed({"app.py": "# caf\u00e9\n\nx = 1\n".encode(encoding), "bad.py": b"# coding: standards\nx = 1\n"})
+def test_a_file_that_could_not_be_read_is_left_out_silently() -> None:
+    error = repo_lines.Language(language="__error__", fileCount=1, sourceCount=0, documentationCount=0)
+    fine = repo_lines.Language(language="Python", fileCount=1, sourceCount=5, documentationCount=0)
+    with pytest.raises(repo_lines.NotCounted, match="1 files"):
+        _ = repo_lines.total("0" * 40, [fine, error])
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16", "utf-32", "latin-1"])
+def test_the_encoding_of_a_file_or_a_comment_about_coding_changes_its_figures(
+    github: dict[str, bytes | int], encoding: str
+) -> None:
+    github["a"] = packed({
+        "app.py": "# \u00c5ngstr\u00f6m\n\nx = 1\n".encode(encoding),
+        "run.sh": "#!/bin/sh\n# coding: standards\necho \u00c5\n".encode(encoding),
+    })
     lines = repo_lines.measure_repo("example", "a", "t")
-    assert (lines.code, lines.docs, lines.unknown_files) == (1, 1, 1)
+    assert (lines.code, lines.docs, lines.unknown_files) == (2, 3, 0)
 
 
 @mock_aws
@@ -149,6 +161,6 @@ def test_a_rerun_repeats_a_day_or_one_bad_repository_hides_the_others(
         cursor.execute(repo_lines.UPSERT, (old.date(), "a", "0" * 40, 1, 1, 1, 0, 0, "{}", old, "r"))
     conn.close()
     assert repo_lines.main([*ARGS, "--publish"]) == 0
-    assert [(row["repo"], row["lines"]) for row in published("rows.json")["rows"]] == [("a", 1), ("b", 12)]
+    assert [(row["repo"], row["lines"]) for row in published("rows.json")["rows"]] == [("a", 1), ("b", 13)]
     assert published("latest.json")["status"] == "ok"
     assert "secret" not in capsys.readouterr().out
