@@ -101,7 +101,8 @@ def test_the_journal_says_how_each_kind_of_run_ended():
     limited = [entry["MESSAGE"] for entry in success_share._journal("UNIT=share-limited.service")]
     assert any("Start request repeated too quickly" in str(message) for message in limited)
     assert [(run.outcome, run.restart) for run in runs("limited")] == [("bad", False), ("good", False)]
-    assert subprocess.run(["systemctl", "start", "share-refused.service"], check=False, capture_output=True).returncode
+    with pytest.raises(subprocess.CalledProcessError):
+        _ = sh("systemctl", "start", "share-refused.service")
     assert [run.outcome for run in runs("refused")] == ["good"]  # the refusal is logged under the good run
     assert [run.outcome for run in runs("killed")] == ["bad"]
     assert [run.outcome for run in runs("declined")] == ["skipped"]
