@@ -1,16 +1,7 @@
-"""The config-counterpart guard answers on merge_group without loosening pull_request.
+"""Execute the reusable workflow's script with local API and Git stubs.
 
-`.github/workflows/config-counterpart-guard.yml` used to read only
-`github.head_ref`, which is empty on a `merge_group` event, so every
-merge-queue entry failed the required check (alpha-engine-config-I12754).
-nousergon-lib#512 resolves the queued PR's number from
-`merge_group.head_ref`, reads its head branch through the pulls API, and asks
-the same `git ls-remote` question, failing closed on any parse or API error.
-
-These tests run the workflow step's own `run:` script, read out of the YAML
-so they cannot drift from what CI executes, with `gh` and `git` stubbed on
-PATH. The stubs record what they were asked, so each case proves which
-branch the guard actually checked, not only its exit code.
+Regression coverage for I11431: branch-name coincidence must not create a
+dependency; declared pairs must wait for an actual merge, including in queues.
 """
 
 from __future__ import annotations
@@ -25,35 +16,35 @@ import pytest
 import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "config-counterpart-guard.yml"
-
 BASH = shutil.which("bash")
 JQ = shutil.which("jq")
 pytestmark = pytest.mark.skipif(BASH is None or JQ is None, reason="needs bash and jq")
-
 REPO = "nousergon/crucible-research"
 QUEUE_REF = "refs/heads/gh-readonly-queue/main/pr-42-0123456789abcdef0123456789abcdef01234567"
+TRAILER = "Lockstep-with: nousergon/alpha-engine-config#1592"
 
-# gh: `gh api repos/<repo>/pulls/<n> --jq .head.ref` prints STUB_PR_BRANCH,
-# or exits STUB_GH_RC when that is set non-zero.
 GH_STUB = """#!/usr/bin/env bash
 echo "$*" >> "$STUB_LOG_DIR/gh.calls"
-if [ -n "${STUB_GH_RC:-}" ] && [ "$STUB_GH_RC" != 0 ]; then
-  echo "gh: Resource not accessible by integration (HTTP 403)" >&2
-  exit "$STUB_GH_RC"
-fi
-printf '%s\\n' "${STUB_PR_BRANCH:-}"
+case "$2" in
+  repos/nousergon/alpha-engine-config/pulls/1592)
+    [ "$GH_TOKEN" = "config-token" ] || exit 99
+    [ "$STUB_CONFIG_RC" = 0 ] || exit "$STUB_CONFIG_RC"
+    printf '%s\\n' "$STUB_CONFIG_JSON"
+    ;;
+  repos/nousergon/crucible-research/pulls/*)
+    [ "$GH_TOKEN" = "caller-token" ] || exit 99
+    [ "$STUB_PR_RC" = 0 ] || exit "$STUB_PR_RC"
+    printf '%s\\n' "$STUB_PR_JSON"
+    ;;
+  *) exit 98 ;;
+esac
 """
 
-# git: `git ls-remote --exit-code --heads <url> refs/heads/<b>` exits 0 when
-# <b> is listed in STUB_CONFIG_BRANCHES, else 2; STUB_LSREMOTE_RC overrides.
+# A same-named config branch always exists. Any use of the old heuristic
+# records a call, and would return success from git ls-remote.
 GIT_STUB = """#!/usr/bin/env bash
-ref="${@: -1}"
-echo "$ref" >> "$STUB_LOG_DIR/git.calls"
-if [ -n "${STUB_LSREMOTE_RC:-}" ]; then exit "$STUB_LSREMOTE_RC"; fi
-for b in ${STUB_CONFIG_BRANCHES:-}; do
-  if [ "$ref" = "refs/heads/$b" ]; then exit 0; fi
-done
-exit 2
+echo "$*" >> "$STUB_LOG_DIR/git.calls"
+exit 0
 """
 
 
@@ -62,59 +53,54 @@ def _wf() -> dict:
 
 
 def _step() -> dict:
-    steps = _wf()["jobs"]["check"]["steps"]
-    runs = [s for s in steps if "run" in s]
-    assert len(runs) == 1, "the guard is exactly one run step"
+    runs = [step for step in _wf()["jobs"]["check"]["steps"] if "run" in step]
+    assert len(runs) == 1
     return runs[0]
 
 
 def _run(
     tmp_path: Path,
     *,
-    event: str,
-    head_ref: str = "",
-    queue_ref: str | None = None,
+    event: str = "pull_request",
+    body: str | None = "",
+    queue_ref: str | None = QUEUE_REF,
     with_config_token: bool = True,
-    pr_branch: str = "",
-    gh_rc: int = 0,
-    config_branches: tuple[str, ...] = (),
-    lsremote_rc: int | None = None,
-) -> tuple[subprocess.CompletedProcess, list[str], list[str]]:
+    pr_rc: int = 0,
+    config_rc: int = 0,
+    pr_json: str | None = None,
+    config_json: str = '{"merged": false}',
+) -> tuple[subprocess.CompletedProcess, list[str]]:
     stubs = tmp_path / "bin"
     stubs.mkdir()
-    for name, body in (("gh", GH_STUB), ("git", GIT_STUB)):
-        p = stubs / name
-        p.write_text(body, encoding="utf-8")
-        p.chmod(0o755)
+    for name, script in (("gh", GH_STUB), ("git", GIT_STUB)):
+        path = stubs / name
+        path.write_text(script, encoding="utf-8")
+        path.chmod(0o755)
     logs = tmp_path / "logs"
     logs.mkdir()
-    payload: dict = {}
+    pr = {"body": body, "head": {"ref": "same-named-branch"}}
+    payload = {"pull_request": pr}
     if queue_ref is not None:
         payload["merge_group"] = {"head_ref": queue_ref}
     event_path = tmp_path / "event.json"
     event_path.write_text(json.dumps(payload), encoding="utf-8")
-
-    # The step's env block, as GitHub would render it for this event.
     rendered = {
-        "TOKEN": "stub-value" if with_config_token else "",
+        "TOKEN": "config-token" if with_config_token else "",
         "EVENT_NAME": event,
-        "PR_HEAD_REF": head_ref,
-        "GH_TOKEN": "gh-token",
+        "GH_TOKEN": "caller-token",
         "REPO": REPO,
     }
-    assert set(_step()["env"]) == set(rendered), "step env changed; update the test's rendering"
+    assert set(_step()["env"]) == set(rendered)
     env = {
         "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
         "GITHUB_EVENT_PATH": str(event_path),
         "STUB_LOG_DIR": str(logs),
-        "STUB_PR_BRANCH": pr_branch,
-        "STUB_GH_RC": str(gh_rc),
-        "STUB_CONFIG_BRANCHES": " ".join(config_branches),
+        "STUB_PR_JSON": json.dumps(pr) if pr_json is None else pr_json,
+        "STUB_CONFIG_JSON": config_json,
+        "STUB_PR_RC": str(pr_rc),
+        "STUB_CONFIG_RC": str(config_rc),
         **rendered,
     }
-    if lsremote_rc is not None:
-        env["STUB_LSREMOTE_RC"] = str(lsremote_rc)
-    # GitHub runs a bash `run:` step as `bash --noprofile --norc -eo pipefail {0}`.
     proc = subprocess.run(
         [BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", _step()["run"]],
         cwd=tmp_path,
@@ -122,105 +108,100 @@ def _run(
         text=True,
         env=env,
     )
-
-    def calls(name: str) -> list[str]:
-        f = logs / f"{name}.calls"
-        return f.read_text(encoding="utf-8").splitlines() if f.exists() else []
-
-    return proc, calls("gh"), calls("git")
+    assert not (logs / "git.calls").exists(), "branch names must never determine a dependency"
+    calls = logs / "gh.calls"
+    return proc, calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
 
 
 def test_the_check_context_and_permissions_are_unchanged_for_sha_pinned_callers():
     wf = _wf()
     assert list(wf["jobs"]) == ["check"]
     assert wf["jobs"]["check"]["name"] == "config-counterpart-merged"
-    # A callee that asks for more than its caller grants fails at startup, and
-    # crucible-research calls this with `permissions: {}`.
     assert "permissions" not in wf
     assert "permissions" not in wf["jobs"]["check"]
 
 
-# --- pull_request: the enforcing path must be exactly as strict as before ---
-
-
-@pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
-def test_pr_with_a_same_named_config_branch_fails(tmp_path, event):
-    proc, gh, git = _run(tmp_path, event=event, head_ref="feat-x", config_branches=("feat-x",))
-    assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert "::error::Branch 'feat-x' still exists" in proc.stdout
-    assert git == ["refs/heads/feat-x"]
-    assert gh == [], "the PR path reads github.head_ref, never the pulls API"
-
-
-def test_pr_without_a_counterpart_passes(tmp_path):
-    proc, gh, git = _run(tmp_path, event="pull_request", head_ref="feat-x", config_branches=("other",))
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target", "merge_group"])
+@pytest.mark.parametrize("body", [None, "", "Independent work; no config dependency."])
+@pytest.mark.parametrize("with_config_token", [False, True])
+def test_same_named_branch_without_declaration_passes(tmp_path, event, body, with_config_token):
+    proc, calls = _run(tmp_path, event=event, body=body, with_config_token=with_config_token)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "OK to merge" in proc.stdout
-    assert git == ["refs/heads/feat-x"]
+    assert calls == ([f"api repos/{REPO}/pulls/42"] if event == "merge_group" else [])
 
 
-def test_pr_with_an_empty_head_ref_fails_closed(tmp_path):
-    proc, _, git = _run(tmp_path, event="pull_request", head_ref="")
-    assert proc.returncode == 1
-    assert "No head branch resolved" in proc.stdout
-    assert git == []
-
-
-def test_pr_ls_remote_error_fails_loud(tmp_path):
-    proc, _, _ = _run(tmp_path, event="pull_request", head_ref="feat-x", lsremote_rc=128)
-    assert proc.returncode == 1
-    assert "git ls-remote exit 128" in proc.stdout
-
-
-def test_fork_pr_without_the_config_token_is_the_documented_degrade(tmp_path):
-    proc, _, git = _run(tmp_path, event="pull_request", head_ref="feat-x", with_config_token=False)
-    assert proc.returncode == 0
-    assert "::notice::ALPHA_ENGINE_CONFIG_TOKEN unavailable" in proc.stdout
-    assert git == []
-
-
-# --- merge_group: resolve the queued PR's branch, then ask the same question ---
-
-
-def test_merge_group_with_a_same_named_config_branch_fails(tmp_path):
-    """The issue's proof: fails with a counterpart branch..."""
-    proc, gh, git = _run(
-        tmp_path, event="merge_group", queue_ref=QUEUE_REF, pr_branch="feat-x", config_branches=("feat-x",)
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target", "merge_group"])
+@pytest.mark.parametrize("state,merged", [("open", False), ("closed", False), ("closed", True)])
+def test_declared_pair_blocks_until_config_pr_is_merged(tmp_path, event, state, merged):
+    proc, calls = _run(
+        tmp_path,
+        event=event,
+        body=f"Summary\n\n{TRAILER}\r\n",
+        config_json=json.dumps({"state": state, "merged": merged}),
     )
+    assert proc.returncode == (0 if merged else 1), proc.stdout + proc.stderr
+    assert ("OK to merge" if merged else "Merge that PR FIRST") in proc.stdout
+    expected = [f"api repos/{REPO}/pulls/42"] if event == "merge_group" else []
+    assert calls == [*expected, "api repos/nousergon/alpha-engine-config/pulls/1592"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Lockstep-with:",
+        "Lockstep-with nousergon/alpha-engine-config#1592",
+        "Lockstep-with: nousergon/wrong-repo#1592",
+        "Lockstep-with: nousergon/alpha-engine-config#0",
+        "Lockstep-with: nousergon/alpha-engine-config#-1",
+        "Lockstep-with: nousergon/alpha-engine-config#abc",
+        "Lockstep-with: nousergon/alpha-engine-config#1592 trailing text",
+        "lockstep-with: nousergon/alpha-engine-config#1592",
+        TRAILER + "\n" + TRAILER,
+        TRAILER + "\nLockstep-with: invalid",
+        "Lockstep-with: $(touch injected)",
+    ],
+)
+def test_malformed_or_duplicate_declarations_fail_closed(tmp_path, body):
+    proc, calls = _run(tmp_path, body=body)
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert "Resolved merge_group entry to PR #42, head branch 'feat-x'" in proc.stdout
-    assert "::error::Branch 'feat-x' still exists" in proc.stdout
-    assert gh == [f"api repos/{REPO}/pulls/42 --jq .head.ref"]
-    assert git == ["refs/heads/feat-x"]
+    assert "::error::Invalid Lockstep-with declaration" in proc.stdout
+    assert "Use exactly one line" in proc.stdout
+    assert calls == []
+    assert not (tmp_path / "injected").exists()
 
 
-def test_merge_group_without_a_counterpart_passes(tmp_path):
-    """...and passes with none."""
-    proc, gh, git = _run(tmp_path, event="merge_group", queue_ref=QUEUE_REF, pr_branch="feat-x")
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "OK to merge" in proc.stdout
-    assert git == ["refs/heads/feat-x"]
-
-
-def test_merge_group_ignores_an_empty_github_head_ref(tmp_path):
-    """head_ref is empty on merge_group; the queue ref is what is resolved."""
-    proc, _, git = _run(
-        tmp_path, event="merge_group", head_ref="", queue_ref=QUEUE_REF, pr_branch="feat-x", config_branches=("feat-x",)
-    )
+def test_declared_pair_without_config_token_fails_closed(tmp_path):
+    proc, calls = _run(tmp_path, body=TRAILER, with_config_token=False)
     assert proc.returncode == 1
-    assert git == ["refs/heads/feat-x"]
+    assert "ALPHA_ENGINE_CONFIG_TOKEN unavailable" in proc.stdout
+    assert calls == []
+
+
+def test_unresolvable_config_pr_fails_closed(tmp_path):
+    proc, calls = _run(tmp_path, body=TRAILER, config_rc=1)
+    assert proc.returncode == 1
+    assert "Check the PR number and token access" in proc.stdout
+    assert calls == ["api repos/nousergon/alpha-engine-config/pulls/1592"]
+
+
+@pytest.mark.parametrize("response", ["{}", "null", "", "not JSON", '{"merged": null}', '{"merged": "true"}'])
+def test_missing_or_invalid_config_merge_state_fails_closed(tmp_path, response):
+    proc, _ = _run(tmp_path, body=TRAILER, config_json=response)
+    assert proc.returncode == 1
+    assert "Invalid merge state" in proc.stdout
 
 
 def test_merge_group_on_a_base_branch_with_a_slash(tmp_path):
-    ref = "refs/heads/gh-readonly-queue/release/v2/pr-7-abcdef0"
-    proc, gh, _ = _run(tmp_path, event="merge_group", queue_ref=ref, pr_branch="feat-y")
+    proc, calls = _run(tmp_path, event="merge_group", queue_ref="refs/heads/gh-readonly-queue/release/v2/pr-7-abcdef0")
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert gh == [f"api repos/{REPO}/pulls/7 --jq .head.ref"]
+    assert calls == [f"api repos/{REPO}/pulls/7"]
 
 
 @pytest.mark.parametrize(
     "queue_ref",
     [
+        None,
         "",
         "refs/heads/feat-x",
         "refs/heads/gh-readonly-queue/main/pr-abc-0123abc",
@@ -228,38 +209,29 @@ def test_merge_group_on_a_base_branch_with_a_slash(tmp_path):
     ],
 )
 def test_merge_group_with_an_unparseable_queue_ref_fails_closed(tmp_path, queue_ref):
-    proc, gh, git = _run(tmp_path, event="merge_group", queue_ref=queue_ref, pr_branch="feat-x")
+    proc, calls = _run(tmp_path, event="merge_group", queue_ref=queue_ref)
     assert proc.returncode == 1
     assert "Could not extract a PR number" in proc.stdout
-    assert gh == [] and git == []
-
-
-def test_merge_group_with_no_merge_group_payload_fails_closed(tmp_path):
-    proc, gh, git = _run(tmp_path, event="merge_group", queue_ref=None, pr_branch="feat-x")
-    assert proc.returncode == 1
-    assert gh == [] and git == []
+    assert calls == []
 
 
 def test_merge_group_pulls_api_failure_fails_closed_and_names_the_grant(tmp_path):
-    proc, _, git = _run(tmp_path, event="merge_group", queue_ref=QUEUE_REF, gh_rc=1)
+    proc, _ = _run(tmp_path, event="merge_group", pr_rc=1)
     assert proc.returncode == 1
     assert "pull-requests: read" in proc.stdout
-    assert git == []
 
 
-def test_merge_group_pulls_api_empty_branch_fails_closed(tmp_path):
-    proc, _, git = _run(tmp_path, event="merge_group", queue_ref=QUEUE_REF, pr_branch="")
+@pytest.mark.parametrize("response", ["{}", "null", "", "invalid", '{"body": false}'])
+def test_merge_group_missing_or_invalid_body_fails_closed(tmp_path, response):
+    proc, calls = _run(tmp_path, event="merge_group", pr_json=response)
     assert proc.returncode == 1
-    assert "No head branch resolved" in proc.stdout
-    assert git == []
-
-
-# --- any other event is a misuse ---
+    assert "Could not read a valid PR body" in proc.stdout
+    assert calls == [f"api repos/{REPO}/pulls/42"]
 
 
 @pytest.mark.parametrize("event", ["push", "workflow_dispatch", "schedule"])
 def test_other_events_fail(tmp_path, event):
-    proc, gh, git = _run(tmp_path, event=event, head_ref="feat-x")
+    proc, calls = _run(tmp_path, event=event)
     assert proc.returncode == 1
     assert "call it only from pull_request or merge_group" in proc.stdout
-    assert gh == [] and git == []
+    assert calls == []
