@@ -9,46 +9,49 @@ is reported only once its day has settled. GitHub's own budget alerts are the ea
 This module declares what must be measured and measures it. The verdict, the published record and the
 exit status come from :func:`nousergon_lib.run_check.run_check`. The declared keys are:
 
-* ``day:DATE``, each graded day: ``unknown`` with no counted line, which is never zero, or with a
-  line that cannot be used (no product, SKU, unit or repository, minutes under a product other than
-  Actions, an unexpected unit, a negative or fractional quantity), when GitHub cannot say whether one
-  of its repositories is public, or when its row could not be stored: the stored total is higher, a
-  repository became public or stopped being public since, or a run that started later had written
-  it. Otherwise ``attention`` over the cap, else ``ok``.
+* ``day:DATE``, each graded day: ``unknown`` with no usage line, which is never zero; with a line that
+  cannot be used (no product, SKU, unit or repository, minutes under a product other than Actions, an
+  unexpected unit, a negative or fractional quantity); with a repository that nobody can say was
+  public or not that day; or when its row could not be stored, because the stored total is higher or
+  a run that started later had written it. Otherwise ``attention`` over the cap, else ``ok``.
 
-Every Actions minute GitHub bills to the organization is counted, except standard runners in public
-repositories, which are free. Each run asks GitHub once for every repository the days name. Larger
-runners are billed in public repositories too, so they are counted. A SKU that is neither one of
-GitHub's standard runners nor a larger one makes its day ``unknown`` in a public repository.
+Every Actions minute GitHub bills to the organization counts, except standard runners in public
+repositories, which are free. Larger runners are billed there too, so they count. A SKU that is
+neither one of GitHub's standard runners nor a larger one makes its day ``unknown`` in a public
+repository. A day with only free minutes has zero billed minutes and is ``ok``.
 
-GitHub answers 404 for a deleted repository and also for one the token may not see, so nobody can
-say whether its minutes are free, and the days on which it has any are ``unknown``. If the token
-lacks access, that lasts until it is granted. If the repository is deleted, it ends when its last day
-leaves the graded days, and a day that was not stored before stays missing from the table. Any other
-failure to read a repository makes every day ``unknown`` or fails the check, and stores nothing.
+GitHub says what is public now, not what was. So every run first writes the organization's
+repositories to ``github_repository_snapshots``, one row per run that is never changed, and a day is
+judged only by the last snapshot from before it began and the first from after it ended. Every
+repository that has a usage line's name in either one must be in both, by GitHub's id, and be public
+in both or in neither. Else the day is ``unknown``: the repository became public or stopped being
+public, or it was deleted, moved, or hidden from the token. Two exceptions:
 
-GitHub leads an old name to the renamed repository, and usage keeps the old name. If the name was
-given to a repository created after the day, the minutes belong to another one and the day is
-``unknown``. A name given away and used by both on the same day is not noticed.
+* A repository created between the two snapshots needs only the later one if it is not public there.
+  If it is public, it may have been private at first, so the day is ``unknown``.
+* A name in neither snapshot makes the day ``unknown``. If the token may not see the repository, that
+  lasts until it may.
 
-GitHub gives a repository's visibility now, not on the day. So a row says what was used
-(``visibility``), and a day is ``unknown`` and not stored when a repository in it has become public,
-or stopped being public, since the row of that day or of one of the last days before it
-(``--settle-hours`` in days, plus one) was written. That ends when those days leave the graded days;
-the ones not stored before stay missing from the table. A change is not noticed when no such row
-names the repository; the days up to the change are then judged by the new visibility.
+So one change makes at most the days between two snapshots ``unknown``, two with daily runs, and
+their rows stay missing. After missed runs the snapshots are further apart, but still decide if they
+agree. A change made and undone between the two is not noticed, nor is a repository created public
+and made private between them, whose free minutes then count.
+
+**The first days are red.** No snapshot exists from before the first run, so only the days after it
+can be judged. With the defaults, the first ``ok`` for all graded days comes six days after it.
 
 A breach stays in the graded days, and the check stays red, for at most ``--days`` days. After an
 outage longer than that, start the scheduled unit once with a larger ``--days``: it stores and
 grades the gap, and stays the only publisher.
 
-A day that is ``unknown`` is not stored, and a stored total is never replaced by a lower one: a lower
-figure for a settled day can mean that GitHub's answer was partial, and the figures alone cannot
-tell that from a real correction. So a real downward correction keeps the higher total and leaves
-the day ``unknown`` until it leaves the graded days. A higher total is stored by the next run. A row
-carries the database's own time from before GitHub was read, and only a later time replaces it, so a
-run that started earlier cannot overwrite one that started later. That does not prove which of two
-GitHub answers is newer; the next run writes again. This module is the table's only writer.
+A row holds every line, free or not. A day that is ``unknown`` is not stored, and a row is never
+replaced by one with a lower total of all lines: a lower total for a settled day can mean that
+GitHub's answer was partial, and the figures alone cannot tell that from a real correction. So a
+real downward correction keeps the higher total and leaves the day ``unknown`` until it leaves the
+graded days. A higher total is stored by the next run. A row carries the database's own time from
+before GitHub was read, and only a later time replaces it, so a run that started earlier cannot
+overwrite one that started later. That does not prove which of two GitHub answers is newer; the next
+run writes again. This module is the table's only writer.
 
 GitHub lists use, not zeros: an explicit zero line counts as measured, but a day with no line stays
 ``unknown``.
@@ -61,9 +64,9 @@ GitHub budgets and included-usage alerts are the standard for spend, but they ar
 dollars, and keep no history. They cannot answer "was that day over the daily cap".
 
 ``python -m nousergon_lib.actions_billing --help`` lists the arguments. It reads
-``GITHUB_BILLING_TOKEN`` (allowed to read the organization's billing and the metadata of all its
-repositories) and, with ``--publish``, ``DATABASE_URL``. Without ``--publish`` it only prints:
-nothing is stored or published. Needs the ``[postgres]`` extra.
+``GITHUB_BILLING_TOKEN`` (allowed to read the organization's billing and to list all its
+repositories) and ``DATABASE_URL``. Without ``--publish`` it only prints: it reads the stored
+snapshots, and stores and publishes nothing. Needs the ``[postgres]`` extra.
 """
 
 from __future__ import annotations
@@ -76,22 +79,26 @@ import sys
 import urllib.error
 import urllib.parse
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
-from contextlib import closing
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import Annotated, Literal, NoReturn, cast
+from typing import TYPE_CHECKING, Annotated, Literal, NoReturn, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from nousergon_lib.github_http import api_json
+from nousergon_lib.github_repos import org_repos
 from nousergon_lib.run_check import Measurement, run_check
+
+if TYPE_CHECKING:
+    from psycopg2.extensions import cursor as Cursor
 
 TOKEN_ENV = "GITHUB_BILLING_TOKEN"  # noqa: S105 - an env var NAME, not a secret
 DATABASE_URL_ENV = "DATABASE_URL"
 
-#: The two forms GitHub documents for a date.
+#: The two forms GitHub documents for a line's date.
 USAGE_DATE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?")
 
 #: A run that takes longer than this grades old figures.
@@ -102,25 +109,28 @@ DDL = """CREATE TABLE IF NOT EXISTS actions_minutes_daily (
     observed_at timestamptz NOT NULL,
     run_id text NOT NULL,
     report jsonb NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_repository_snapshots (
+    taken_at timestamptz PRIMARY KEY,
+    run_id text NOT NULL,
+    repositories jsonb NOT NULL
 )"""
 
+#: The snapshots from the last one before a time on.
+SNAPSHOTS = """SELECT taken_at, repositories FROM github_repository_snapshots
+    WHERE taken_at >= COALESCE(
+        (SELECT max(taken_at) FROM github_repository_snapshots WHERE taken_at <= %s), '-infinity')"""
+
 UPSERT = """INSERT INTO actions_minutes_daily (day, observed_at, run_id, report)
-    SELECT given.* FROM (VALUES (%s::date, %s::timestamptz, %s, %s::jsonb)) AS given (day, observed_at, run_id, report)
-    WHERE NOT EXISTS (
-        SELECT FROM actions_minutes_daily AS stored
-        CROSS JOIN jsonb_each_text(stored.report->'visibility') AS old
-        JOIN jsonb_each_text(given.report->'visibility') AS new USING (key)
-        WHERE stored.day BETWEEN given.day - %s AND given.day AND (new.value = 'public') <> (old.value = 'public'))
+    VALUES (%s, %s, %s, %s::jsonb)
     ON CONFLICT (day) DO UPDATE SET observed_at = excluded.observed_at, run_id = excluded.run_id,
         report = excluded.report
     WHERE excluded.observed_at > actions_minutes_daily.observed_at
-        AND (excluded.report->>'github_billed_minutes')::bigint
-            >= (actions_minutes_daily.report->>'github_billed_minutes')::bigint"""
+        AND (excluded.report->>'total_minutes')::bigint
+            >= (actions_minutes_daily.report->>'total_minutes')::bigint"""
 
-#: Whether the row that refused a run is older than that run, its total, and whether the run's is lower.
-REFUSED_BY = """SELECT observed_at < %s, report->>'github_billed_minutes',
-        (report->>'github_billed_minutes')::bigint > %s
-    FROM actions_minutes_daily WHERE day = %s"""
+#: Whether a refused row is older than the refused run, and its total.
+REFUSED_BY = "SELECT observed_at < %s, report->>'total_minutes' FROM actions_minutes_daily WHERE day = %s"
 
 #: GitHub's two ways to name a repository, ``name`` and ``owner/name``.
 REPOSITORY = re.compile(r"(?:([A-Za-z0-9_-]+)/)?(?!\.{1,2}\Z)([A-Za-z0-9._-]+)")
@@ -134,11 +144,11 @@ LARGER_RUNNER = re.compile(
 
 @dataclass
 class DayUsage:
-    """One day's minutes by ``(repository, sku)``, the visibility used for each repository, and why any
-    part of the day could not be used."""
+    """One day's minutes by ``(repository, sku)``, those of them that are billed, and why any part of the
+    day could not be used."""
 
     minutes: Counter[tuple[str, str]] = field(default_factory=lambda: Counter[tuple[str, str]]())
-    visibility: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    billed: dict[tuple[str, str], int] = field(default_factory=lambda: dict[tuple[str, str], int]())
     unusable: list[str] = field(default_factory=lambda: list[str]())
 
 
@@ -149,7 +159,11 @@ def _whole_date(value: object) -> date:
     return datetime.fromisoformat(value.removesuffix("Z")).date()
 
 
-Day = Annotated[date, BeforeValidator(_whole_date)]
+def _moment(value: object) -> datetime:
+    """``YYYY-MM-DDTHH:MM:SSZ``, as GitHub writes a time."""
+    if not isinstance(value, str) or not value.endswith("Z"):
+        raise ValueError("not a UTC time")
+    return datetime.fromisoformat(f"{value[:-1]}+00:00")
 
 
 class _Strict(BaseModel):
@@ -161,7 +175,7 @@ class _Strict(BaseModel):
 class UsageItem(_Strict):
     """The fields used from one line of GitHub's billing usage report."""
 
-    day: Day = Field(alias="date")
+    day: Annotated[date, BeforeValidator(_whole_date)] = Field(alias="date")
     product: str
     sku: str
     quantity: float
@@ -174,10 +188,32 @@ class UsageReport(_Strict):
 
 
 class Repository(_Strict):
-    """The fields used from GitHub's answer about one repository."""
+    """The fields used from GitHub's list of repositories, also as a snapshot stores them."""
 
+    id: int
+    name: str
     visibility: Literal["public", "private", "internal"]
-    created: Day = Field(alias="created_at")
+    created_at: Annotated[datetime, BeforeValidator(_moment)]
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """The organization's repositories at one time, by GitHub's id."""
+
+    taken_at: datetime
+    repositories: Mapping[int, Repository]
+
+
+def snapshot(taken_at: datetime, rows: Sequence[object]) -> Snapshot:
+    return Snapshot(taken_at, {found.id: found for found in map(Repository.model_validate, rows)})
+
+
+def fetch_repositories(org: str, token: str) -> Sequence[object]:
+    """Every repository of the organization that the token may see."""
+    def get(path: str, *, token: str) -> object:
+        return api_json("GET", path, token)[0]
+
+    return org_repos(urllib.parse.quote(org, safe=""), token, rest_fn=get)
 
 
 def fetch_usage(org: str, window: Sequence[date], token: str) -> list[UsageItem]:
@@ -199,18 +235,6 @@ def repository_name(text: str, org: str) -> str | None:
     if found is None or (found[1] or org).casefold() != org.casefold():
         return None
     return found[2]
-
-
-def read_repository(org: str, name: str, token: str) -> Repository | None:
-    """What GitHub says about the repository, under its new name if it was renamed. ``None`` for a 404."""
-    path = f"/repos/{urllib.parse.quote(org, safe='')}/{urllib.parse.quote(name, safe='')}"
-    try:
-        body, _ = api_json("GET", path, token)
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            raise
-        return None
-    return Repository.model_validate(body)
 
 
 def daily_usage(items: Sequence[UsageItem], org: str) -> dict[date, DayUsage]:
@@ -245,53 +269,80 @@ def runner(sku: str) -> str:
     return re.sub(r"[\s_-]+", "_", sku.casefold()).removeprefix("actions_")
 
 
-def billed_usage(day: date, usage: DayUsage, repositories: Mapping[str, Repository | None]) -> DayUsage:
-    """``usage`` without the minutes that are free. What cannot be judged makes the day unusable. Pure."""
-    billed = DayUsage(unusable=list(usage.unusable))
-    for (name, sku), used in usage.minutes.items():
-        repository = repositories[name]
-        if repository is None:
-            billed.unusable.append(f"GitHub answers 404 for {name}: deleted, or the token may lack access to it")
+def was_public(name: str, before: Snapshot, after: Snapshot) -> bool | str:
+    """Whether the repository was public from ``before`` to ``after``, or why nobody can say. Pure."""
+    public: set[bool] = set()
+    for key in before.repositories.keys() | after.repositories.keys():
+        old, new = before.repositories.get(key), after.repositories.get(key)
+        if name.casefold() not in {side.name.casefold() for side in (old, new) if side}:
             continue
-        billed.visibility[name] = repository.visibility
-        if repository.created > day:
-            billed.unusable.append(f"the repository now named {name} was created after this day")
-        elif repository.visibility != "public" or LARGER_RUNNER.fullmatch(runner(sku)):
-            billed.minutes[name, sku] = used
+        if new is None:
+            return "was deleted, moved, or hidden from the token"
+        if old is None and new.created_at < before.taken_at:
+            return "was moved here or hidden from the token"
+        if old is None and new.visibility == "public":
+            return "is new and public, and may have been private at first"
+        public |= {side.visibility == "public" for side in (old, new) if side}
+    if not public:
+        return "is not in GitHub's list: deleted, or the token may lack access to it"
+    return public.pop() if len(public) == 1 else "became public or stopped being public"
+
+
+def bill(day: date, usage: DayUsage, snapshots: Sequence[Snapshot]) -> None:
+    """Fill ``usage.billed`` from the snapshots around the day. What they cannot say makes it unusable."""
+    start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    before = max((one for one in snapshots if one.taken_at <= start), key=lambda one: one.taken_at, default=None)
+    after = min((one for one in snapshots if one.taken_at >= start + timedelta(days=1)),
+                key=lambda one: one.taken_at, default=None)
+    if before is None or after is None:
+        usage.unusable.append(f"no list of repositories from {'before' if before is None else 'after'} this day")
+        return
+    for (name, sku), used in usage.minutes.items():
+        public = was_public(name, before, after)
+        if isinstance(public, str):
+            usage.unusable.append(f"{name} {public}")
+        elif not public or LARGER_RUNNER.fullmatch(runner(sku)):
+            usage.billed[name, sku] = used
         elif runner(sku) not in STANDARD_RUNNERS:
-            billed.unusable.append(f"an unknown runner SKU in {name}, which is public")
-    return billed
+            usage.unusable.append(f"an unknown runner SKU in {name}, which is public")
 
 
 def grade_day(usage: DayUsage, daily_cap: int) -> tuple[Literal["ok", "attention", "unknown"], str]:
     """The state of one settled day and what to say about it. Pure."""
-    total = sum(usage.minutes.values())
+    total = sum(usage.billed.values())
     if usage.unusable:
         return "unknown", f"{usage.unusable[0]}; at least {total:,} minutes counted, cap {daily_cap:,}"
     if not usage.minutes:
-        return "unknown", "GitHub reports no counted Actions minutes"
+        return "unknown", "GitHub reports no Actions minutes"
     return "attention" if total > daily_cap else "ok", f"{total:,} minutes, cap {daily_cap:,}"
 
 
 def day_report(day: date, usage: DayUsage, daily_cap: int) -> dict[str, object]:
-    """One row's ``report``: the day, the cap, GitHub's minutes, in total and by repository and SKU, and
-    the visibility of every repository with a line that day, free or not."""
+    """One row's ``report``: the cap, GitHub's minutes, all and billed, and every line."""
     return {
         "day": day.isoformat(),
         "daily_cap": daily_cap,
-        "github_billed_minutes": sum(usage.minutes.values()),
-        "github_usage_by_repo_sku": [
-            {"repo": repo, "sku": sku, "minutes": str(used)} for (repo, sku), used in sorted(usage.minutes.items())
+        "total_minutes": sum(usage.minutes.values()),
+        "billed_minutes": sum(usage.billed.values()),
+        "lines": [
+            {"repo": line[0], "sku": line[1], "minutes": used, "billed": line in usage.billed}
+            for line, used in sorted(usage.minutes.items())
         ],
-        "visibility": usage.visibility,
     }
+
+
+@contextmanager
+def _transaction(database_url: str) -> Generator[Cursor]:
+    import psycopg2
+
+    with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
+        cursor.execute("SET LOCAL statement_timeout = '30s'")
+        yield cursor
 
 
 def database_time(database_url: str) -> datetime:
     """The database's own clock, noted before GitHub is read."""
-    import psycopg2
-
-    with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
+    with _transaction(database_url) as cursor:
         cursor.execute("SELECT now()")
         row = cursor.fetchone()
     if row is None:
@@ -299,27 +350,35 @@ def database_time(database_url: str) -> datetime:
     return cast(datetime, row[0])
 
 
+def store_snapshot(database_url: str, taken: Snapshot, run_id: str) -> None:
+    rows = [found.model_dump(mode="json") for found in taken.repositories.values()]
+    with _transaction(database_url) as cursor:
+        cursor.execute(DDL)
+        cursor.execute("INSERT INTO github_repository_snapshots VALUES (%s, %s, %s::jsonb)",
+                       (taken.taken_at, run_id, json.dumps(rows)))
+
+
+def load_snapshots(database_url: str, start: date) -> list[Snapshot]:
+    """The stored snapshots that days from ``start`` on can need."""
+    with _transaction(database_url) as cursor:
+        cursor.execute(SNAPSHOTS, (datetime(start.year, start.month, start.day, tzinfo=timezone.utc),))
+        return [snapshot(taken_at, rows) for taken_at, rows in cursor.fetchall()]
+
+
 def store(
-    database_url: str, reports: Mapping[date, Mapping[str, object]], run_id: str, observed_at: datetime, settle_days: int
+    database_url: str, reports: Mapping[date, Mapping[str, object]], run_id: str, observed_at: datetime
 ) -> dict[date, str]:
-    """Upsert every report in one transaction. Returns why each refused day was not stored.
-
-    A day is stored ``settle_days`` days later, judged by the visibility at that time. So a row up to
-    that many days older was judged before the day was over, and shows whether it has changed since."""
-    import psycopg2
-
+    """Upsert every report in one transaction. Returns why each refused day was not stored."""
     refused: dict[date, str] = {}
-    with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
-        cursor.execute("SET LOCAL statement_timeout = '30s'")
+    with _transaction(database_url) as cursor:
         cursor.execute(DDL)
         for day, report in sorted(reports.items()):
-            cursor.execute(UPSERT, (day, observed_at, run_id, json.dumps(report), settle_days))
+            cursor.execute(UPSERT, (day, observed_at, run_id, json.dumps(report)))
             if cursor.rowcount != 1:
-                cursor.execute(REFUSED_BY, (observed_at, report.get("github_billed_minutes"), day))
-                older, total, lower = cursor.fetchone() or (True, None, False)
-                refused[day] = ("a run that started later wrote this row" if not older
-                                else f"the new total is lower than the stored {total}" if lower
-                                else "a repository became public or stopped being public since the last rows")
+                cursor.execute(REFUSED_BY, (observed_at, day))
+                older, total = cursor.fetchone() or (False, None)
+                refused[day] = (f"the new total is lower than the stored {total}" if older
+                                else "a run that started later wrote this row")
     return refused
 
 
@@ -350,28 +409,31 @@ def expected_keys(args: argparse.Namespace, now: datetime) -> tuple[str, ...]:
 
 
 def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measurement]:
-    """Read the usage and its repositories, store the usable days, then state each graded day."""
+    """Take a snapshot, read the usage, store the usable days, then state each graded day."""
     window = _window(args, now)
     cap: int = args.daily_cap
-    token = _env(TOKEN_ENV)
-    observed_at = database_time(_env(DATABASE_URL_ENV)) if args.publish else None
+    token, database_url = _env(TOKEN_ENV), _env(DATABASE_URL_ENV)
+    observed_at = database_time(database_url)
     grades: dict[date, tuple[Literal["ok", "attention", "unknown"], str]]
-    asked = "billing usage"
+    asked = "the list of repositories"
     try:
-        usages = daily_usage(fetch_usage(args.org, window, token), args.org)
-        repositories: dict[str, Repository | None] = {}
-        for name in sorted({name for usage in usages.values() for name, _ in usage.minutes}):
-            asked = f"repository {name}"
-            repositories[name] = read_repository(args.org, name, token)
+        current = snapshot(observed_at, fetch_repositories(args.org, token))
+        if args.publish:  # before anything else can fail: a day without its snapshots is lost
+            store_snapshot(database_url, current, run_id)
+        asked = "billing usage"
+        days = daily_usage(fetch_usage(args.org, window, token), args.org)
     except urllib.error.HTTPError as exc:
         grades = dict.fromkeys(window, ("unknown", f"GitHub answered HTTP {exc.code} for {asked}"))
     else:
-        days = {day: billed_usage(day, usages.get(day, DayUsage()), repositories) for day in window}
-        grades = {day: grade_day(usage, cap) for day, usage in days.items()}
-        _log("read", run_id, days={str(day): value for day, (value, _) in grades.items()})
-        if observed_at is not None:
+        snapshots = [*load_snapshots(database_url, window[0]), current]
+        for day, usage in days.items():
+            bill(day, usage, snapshots)
+        grades = {day: grade_day(days.get(day, DayUsage()), cap) for day in window}
+        _log("read", run_id, repositories=len(current.repositories),
+             days={str(day): value for day, (value, _) in grades.items()})
+        if args.publish:
             reports = {day: day_report(day, days[day], cap) for day in window if grades[day][0] != "unknown"}
-            refused = store(_env(DATABASE_URL_ENV), reports, run_id, observed_at, -(-args.settle_hours // 24) + 1)
+            refused = store(database_url, reports, run_id, observed_at)
             _log("store", run_id, stored=len(reports) - len(refused), refused=[str(day) for day in refused])
             for day, why in refused.items():
                 grades[day] = "unknown", f"not stored, {why}; {grades[day][1]}"
