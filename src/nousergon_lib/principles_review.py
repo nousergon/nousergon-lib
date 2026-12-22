@@ -138,6 +138,34 @@ def _vulture(
         yield Observation(Finding("delete_unused", path, int(line), f"Unused code: {kind}"), (path, reason))
 
 
+def _actionlint(tree: Path, changed: set[str], config: Mapping[str, Sequence[str]], scratch: Path) -> Iterator[Observation]:
+    """Errors in workflow files. GitHub refuses a file it cannot parse: its checks never run and nothing turns red."""
+    workflows = [
+        name
+        for name in _files(tree)
+        if name in changed and re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", name, re.DOTALL)
+    ]
+    if not workflows:
+        return
+    # The scanned tree must not configure the tool, so it gets an empty configuration.
+    empty = scratch / "actionlint.yaml"
+    empty.write_text("{}", encoding="utf-8")
+    options = ["-shellcheck=", "-pyflakes=", "-config-file", str(empty), "-format", "{{json .}}"]
+    result = _run(["actionlint", *options, *workflows], tree, (0, 1))
+    rows = json.loads(result.stdout)
+    if bool(rows) != bool(result.returncode):
+        raise RuntimeError("actionlint's report does not match its exit code")
+    for row in rows:
+        text = f"{row['kind']}: {row['message']}"
+        if any(re.search(rule, text) for rule in config["report"]) and not any(
+            re.search(rule, text) for rule in config["ignore"]
+        ):
+            # The message can hold line numbers, which move when an old finding does.
+            identity = (row["filepath"], re.sub(r"\d+", "", text))
+            reason = f"Workflow error: {row['kind']}"
+            yield Observation(Finding("valid_workflow", row["filepath"], row["line"], reason), identity)
+
+
 _MAX_BYTES = 1 << 20
 _LEAD = 200  # Lines put before each file, above jscpd's minimum size, so that it counts every file.
 Line = tuple[str, int]
@@ -341,6 +369,7 @@ def compare(
     rules: Path,
     references: Sequence[Path],
     jscpd: Mapping[str, object],
+    actionlint: Mapping[str, Sequence[str]],
     vulture_confidence: int,
     vulture_exclude: Sequence[str] = (),
     vulture_report: Optional[Sequence[str]] = None,
@@ -365,6 +394,9 @@ def compare(
         minimum = int(str(jscpd["minLines"]))
         findings = [row for row in _new_duplicates(before, after, allowed, minimum) if row.file in changed_set]
         findings.extend(_new(*(_semgrep(tree, rules, scratch, required) for tree, required in trees)))
+        # The action installs actionlint only for a change that adds or edits a workflow, so a deleted one is not read.
+        kept = {name for name in changed_set if (head / name).is_file()}
+        findings.extend(_new(*(_actionlint(tree, kept, actionlint, scratch) for tree, _ in trees)))
         findings.extend(
             _new(
                 *(
@@ -464,6 +496,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rules=args.rules,
             references=references,
             jscpd=config["jscpd"],
+            actionlint=config["actionlint"],
             vulture_confidence=config["vulture"]["min_confidence"],
             vulture_exclude=config["vulture"].get("exclude", ()),
             vulture_report=config["vulture"].get("report"),

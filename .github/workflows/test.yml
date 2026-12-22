@@ -82,6 +82,10 @@ jobs:
       - name: Install jscpd
         run: npm install --global --ignore-scripts "$(grep -o 'jscpd@[0-9.]*' .github/actions/principles/action.yml)"
 
+      # The same tests run the real actionlint.
+      - name: Install actionlint
+        run: bash .github/actions/principles/install-actionlint.sh "$(dirname "$(command -v python)")"
+
       - name: Run pytest
         run: python -m pytest -q --cov --cov-report=term-missing ${CONTEXTS}
 

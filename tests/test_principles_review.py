@@ -99,6 +99,7 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
         rules=rules,
         references=[reference],
         jscpd=JSCPD,
+            actionlint=CONFIG["actionlint"],
         vulture_confidence=80,
     ) == [
         principles_review.Finding("delete_unused", "code.py", 2, "Unused code: import"),
@@ -136,6 +137,7 @@ def package_scan(tmp_path, monkeypatch, jscpd):
             rules=rules,
             references=[installed],
             jscpd=JSCPD,
+            actionlint=CONFIG["actionlint"],
             vulture_confidence=80,
         )
         if reasons:
@@ -437,6 +439,116 @@ def test_tool_that_read_only_part_is_an_error_not_a_clean_scan(package_scan, mon
     monkeypatch.setattr(principles_review, "_run", run)
     with pytest.raises((RuntimeError, KeyError), match="did not read|names no changed|statistics"):
         package_scan(CONSUMER, {**CONSUMER, "lib/copy.py": B})
+
+
+JOBS = "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n"
+GOOD = "on: push\n" + JOBS
+OLD_KEY = "on: push\nsekret: 1\n" + JOBS
+
+
+@pytest.fixture
+def workflow_scan(package_scan, monkeypatch):
+    """Scan one workflow file with the real actionlint."""
+    if shutil.which("actionlint") is None:
+        if os.environ.get("CI"):
+            pytest.fail("actionlint is not installed; see the install step in test.yml")
+        pytest.skip("actionlint is not installed")
+    others = principles_review._run
+    monkeypatch.setattr(
+        principles_review, "_run", lambda argv, *rest: (RUN if argv[0] == "actionlint" else others)(argv, *rest)
+    )
+
+    def scan(base, head, path=".github/workflows/ci.yml"):
+        trees = ({**CONSUMER, **({path: text} if text else {})} for text in (base, head))
+        return package_scan(*trees, reasons=True)
+
+    return scan
+
+
+def _run_step(text):
+    return GOOD.replace("echo hi", text)
+
+
+NEED = "  test:\n    needs: {}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "line", "kind"),
+    [
+        pytest.param("on: push\njobs: [\n", 2, "syntax-check", id="parse-error"),
+        pytest.param(OLD_KEY, 2, "syntax-check", id="unknown-key"),
+        pytest.param(_run_step("${{ github.ref == }}"), 6, "expression", id="expression-syntax"),
+        pytest.param(_run_step('${{ github.ref == "a" }}'), 6, "expression", id="expression-double-quotes"),
+        pytest.param(_run_step("${{ nothing(1) }}"), 6, "expression", id="unknown-function"),
+        pytest.param(_run_step("${{ nothing.x }}"), 6, "expression", id="unknown-context"),
+        pytest.param(GOOD.replace("ubuntu-latest", "${{ env.X }}"), 4, "expression", id="context-not-allowed"),
+        pytest.param(_run_step("hi\n        name: ${{ success() }}"), 7, "expression", id="function-not-allowed"),
+        pytest.param("on: {schedule: [{cron: '0 0 * *'}]}\n" + JOBS, 1, "events", id="invalid-cron"),
+        pytest.param("on: pushed\n" + JOBS, 1, "events", id="unknown-event"),
+        pytest.param(GOOD + NEED.format("nothing"), 7, "job-needs", id="needs-a-missing-job"),
+        pytest.param(GOOD + NEED.format("test"), 7, "job-needs", id="needs-itself"),
+    ],
+)
+def test_new_workflow_that_github_refuses_is_flagged(workflow_scan, text, line, kind):
+    found = [(".github/workflows/ci.yml", line, f"Workflow error: {kind}")]
+    assert workflow_scan(None, text) == found
+    assert workflow_scan(GOOD, text) == found
+
+
+CALL = "on: {workflow_call: {inputs: {a: {type: string, required: true, default: b}}}}\n"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(GOOD, id="valid"),
+        pytest.param(_run_step("echo ${{ github.head_ref }}"), id="branch-name-in-a-script"),
+        pytest.param(_run_step("echo ${{ github.event.pull_request.title }}"), id="title-in-a-script"),
+        pytest.param(_run_step("echo ${{ github.event }}"), id="object-in-a-script"),
+        pytest.param(_run_step("echo ${{ github.newer }}"), id="unknown-property"),
+        pytest.param(_run_step("echo ${{ github.ref.name }}"), id="receiver-of-object-dereference"),
+        pytest.param(_run_step("echo ${{ format('{0}', 1, 2) }}"), id="unused-format-argument"),
+        pytest.param("on: {schedule: [{cron: '*/1 * * * *'}]}\n" + JOBS, id="frequent-cron"),
+        pytest.param(CALL + JOBS, id="required-input-with-a-default"),
+        pytest.param(GOOD.replace("ubuntu-latest", "own-runner"), id="own-runner-label"),
+        pytest.param("on: push\nconcurrency: {group: a, queue: max}\n" + JOBS, id="key-newer-than-actionlint"),
+        pytest.param("on: push\nenv: &unused {A: b}\n" + JOBS, id="unused-anchor"),
+    ],
+)
+def test_workflow_that_github_accepts_is_not_flagged(workflow_scan, text):
+    assert workflow_scan(None, text) == []
+
+
+@pytest.mark.parametrize("head", [pytest.param("# A comment.\n" + OLD_KEY, id="edited"), pytest.param(None, id="deleted")])
+def test_old_workflow_finding_does_not_block_a_change_to_its_file(workflow_scan, head):
+    assert workflow_scan(OLD_KEY, head) == []
+
+
+@pytest.mark.parametrize("head", [{"app.py": "x = 2\n", ".github/workflows/ci.yml": OLD_KEY}, {"app.py": "x = 1\n"}])
+def test_change_that_adds_or_edits_no_workflow_does_not_need_actionlint(package_scan, head):
+    # The fixture gives no actionlint report, so a call to it is an error.
+    assert package_scan({"app.py": "x = 1\n", ".github/workflows/ci.yml": OLD_KEY}, head) == []
+
+
+@pytest.mark.parametrize(
+    ("script", "error"),
+    [
+        pytest.param("exit 3", "actionlint exited 3", id="crash"),
+        pytest.param("echo '[]'; exit 1", "does not match its exit code", id="failed-without-a-finding"),
+        pytest.param(None, "actionlint", id="missing"),
+    ],
+)
+def test_actionlint_failure_is_an_error_not_a_clean_scan(tmp_path, monkeypatch, script, error):
+    (tmp_path / "bin").mkdir()
+    if script:
+        (tmp_path / "bin/actionlint").write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+        (tmp_path / "bin/actionlint").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    name = ".github/workflows/ci.yml"
+    (tmp_path / name).parent.mkdir(parents=True)
+    (tmp_path / name).write_text(GOOD, encoding="utf-8")
+    with pytest.raises((RuntimeError, FileNotFoundError), match=error):
+        list(principles_review._actionlint(tmp_path, {name}, CONFIG["actionlint"], tmp_path))
 
 
 def test_omitted_flags_load_shipped_rules_and_installed_reference_packages(tmp_path, monkeypatch, capsys):

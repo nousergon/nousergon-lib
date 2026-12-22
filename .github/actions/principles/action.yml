@@ -38,6 +38,11 @@ runs:
         uv --no-config pip install --python "$tools/venv/bin/python" --target "$tools/references" --no-deps \
           --require-hashes --only-binary :all: --requirements "$PRINCIPLES_ACTION_DIR/references.txt"
         npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund 'jscpd@5.4.4'
+        # Only a change that adds or edits a workflow needs actionlint, so its download cannot stop any other change.
+        if ! git -C "$GITHUB_WORKSPACE" diff --quiet --no-renames --diff-filter=d \
+          "$PRINCIPLES_BASE...$PRINCIPLES_HEAD" -- .github/workflows; then
+          bash "$PRINCIPLES_ACTION_DIR/install-actionlint.sh" "$tools/venv/bin"
+        fi
         export PATH="$tools/venv/bin:$tools/node_modules/.bin:$PATH"
         export SEMGREP_LOG_FILE="$tools/semgrep.log" SEMGREP_SETTINGS_FILE="$tools/semgrep-settings.yml"
         "$tools/venv/bin/python" -I -m nousergon_lib.principles_review \
