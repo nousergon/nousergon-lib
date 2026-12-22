@@ -123,6 +123,7 @@ contracts = ["jsonschema>=4.21"]
 gates = ["jsonschema>=4.21"]
 # Postgres driver alone, for writers that need no vector stack (actions_billing, success_share).
 postgres = ["psycopg2-binary>=2.9"]
+repo-lines = ["psycopg2-binary>=2.9", "pygount>=3.2,<4"]
 rag = [
     "psycopg2-binary>=2.9",
     "pgvector>=0.2",
@@ -189,6 +190,7 @@ dev = [
     "pytest-cov>=4.0",
     "moto>=5.0",
     "hypothesis>=6.0",
+    "pygount>=3.2,<4",
     "pyarrow>=14.0",
 ]
 # Stub-only package for pyright's benefit — gives pipeline_status/read.py's
