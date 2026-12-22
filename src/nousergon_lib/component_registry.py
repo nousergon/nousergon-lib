@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Annotated, ClassVar, Literal, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -29,6 +29,15 @@ from nousergon_lib.yaml_strict import safe_load_unique
 PENDING_MAX = timedelta(days=14)
 
 Text = Annotated[str, StringConstraints(pattern=r"^\S(?s:.*\S)?$")]
+
+
+def _inside_repository(path: str) -> str:
+    if path.startswith("/") or ".." in path.split("/") or set(path) & set("*?["):
+        raise ValueError("a source path is relative, has no .. part and names one file or folder, not a pattern")
+    return path
+
+
+SourcePath = Annotated[Text, AfterValidator(_inside_repository)]
 RepositoryName = Annotated[str, StringConstraints(pattern=r"^[\w.-]+$")]
 Minutes = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 Row = dict[str, object]
@@ -57,6 +66,16 @@ class Signals(_Model):
     resource: Signal
     data: Signal
     outcome: Signal
+
+
+class AlertException(_Model):
+    """An alert that is not repaired automatically although the component is."""
+
+    #: The class of alert the component sends, or its cloud alarm's name. Without one, every alert not named beside it.
+    name: Text | None = None
+    goes_to: Literal["incident", "person"]
+    #: The first step for whoever gets it.
+    action: Text
 
 
 class Component(_Model):
@@ -118,6 +137,25 @@ class Component(_Model):
 
     produces: list[Text] = []
     consumes: list[Text] = []
+
+    #: How a failure here is repaired without a person: the files and folders of owning_repo that hold the
+    #: component's code, and the command, run from that repository's root, that proves a repair.
+    source_paths: Annotated[list[SourcePath], Field(min_length=1)] | None = None
+    check: Text | None = None
+    alerts: Annotated[list[AlertException], Field(min_length=1)] | None = None
+
+    @model_validator(mode="after")
+    def _one_exception_for_each_alert(self) -> Component:
+        names = [alert.name for alert in self.alerts or []]
+        if len(set(names)) != len(names):
+            raise ValueError("two entries of alerts have the same name, or none: only one of them would count")
+        return self
+
+    @model_validator(mode="after")
+    def _repair_is_whole(self) -> Component:
+        if (self.source_paths is None) != (self.check is None):
+            raise ValueError("source_paths and check are given together or not at all")
+        return self
 
     @model_validator(mode="after")
     def _unknown_says_why(self) -> Component:
