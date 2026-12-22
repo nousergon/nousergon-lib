@@ -149,14 +149,23 @@ def template(unit: str) -> str:
     return re.sub(r"@.+(?=\.)", "@", unit)
 
 
+#: The GitHub release tag a version is published under.
+GITHUB_RELEASE_TAG_TEMPLATE: Final = "v{version}"
+#: GitHub release downloads for a `nousergon/<package>` repository at that tag.
+GITHUB_RELEASE_URL_TEMPLATE: Final = (
+    "https://github.com/nousergon/{package}/releases/download/" + GITHUB_RELEASE_TAG_TEMPLATE + "/{asset}"
+)
+
+
 @dataclass(frozen=True, kw_only=True)
 class ReleasePin:
     """What one configuration commit installs and how, read from that commit's own configuration:
     the deployer that is running was installed by an earlier one.
 
     The hash lock already names the packaged release and all its dependencies. It is a release
-    asset, whose URL template takes `{version}`, `{package}` and `{asset}`, or `lock_path`, a file
-    in the fetched configuration checkout, relative to its root.
+    asset, whose URL template takes `{version}`, `{package}` and `{asset}` and defaults to the
+    GitHub release download that the release channel publishes to, or `lock_path`, a file in the
+    fetched configuration checkout, relative to its root.
 
     A staged release is rendered under the deploy root and qualified, but its units are never
     linked into systemd: during a strangler cutover another deployer still owns them. Staging a
@@ -176,11 +185,18 @@ class ReleasePin:
     health_seconds: float
     package: str = ""
     lock_asset: str = ""
-    release_url_template: str = ""
+    release_url_template: str = GITHUB_RELEASE_URL_TEMPLATE
     lock_path: Path | None = None
     #: Commands, run as root, that finish the virtualenv; `{venv}` in them is its final path.
     prepare: tuple[tuple[str, ...], ...] = ()
     staged: bool = False
+
+
+def release_asset_url(template: str, package: str, version: str, asset: str) -> str:
+    """Where a release's asset is served: a URL template filled in. The release channel writes the
+    packaged wheel's lock line with it and the deployer fetches the lock with it, so both build the
+    address one way; `GITHUB_RELEASE_URL_TEMPLATE` is the template unless a pin names another."""
+    return template.format(package=package, version=version, asset=asset)
 
 
 @dataclass(frozen=True)
@@ -562,7 +578,7 @@ class Deployer:
         if pin.lock_path is not None:
             lock = (self.spec.checkout / pin.lock_path).read_bytes()
         else:
-            url = pin.release_url_template.format(package=pin.package, version=pin.version, asset=pin.lock_asset)
+            url = release_asset_url(pin.release_url_template, pin.package, pin.version, pin.lock_asset)
             lock = self.fetch_url(url)
         if hashlib.sha256(lock).hexdigest() != pin.lock_sha256:
             raise Refused("the lock does not match the pinned lock_sha256")

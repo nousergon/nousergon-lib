@@ -38,7 +38,7 @@ dependencies = [
     # The spend monitor uses agent_slot.secret_files.ssm_secret, added in 0.59.167.
     # env reports a rejected registry through safe_errors, complete in 0.59.172.
     "krepis>=0.59.172",
-    # principles_review reads pyproject.toml; `tomllib` is in the standard library from 3.11.
+    # principles_review and release_channel read pyproject.toml; `tomllib` is stdlib from 3.11.
     "tomli>=2.0; python_version < '3.11'",
     # No eval_type_backport: it existed only for Python 3.9, where Pydantic V2
     # cannot eval PEP 604 unions. requires-python >=3.10 makes its marker
@@ -73,6 +73,9 @@ nousergon-redline = "nousergon_lib.redline.cli:main"
 # Git credential helper over the App (Git's credential-helper protocol): every
 # grant is a mode in the operator's config, none lives here. Needs [github_app].
 git-credential-github-app = "nousergon_lib.github_app:git_credential_main"
+# Release channel: binds a product's tested CI wheel to the hash-locked GitHub release
+# that nousergon_lib.host_release installs. The product's facts live in its pyproject.
+nousergon-release-channel = "nousergon_lib.release_channel:main"
 
 [project.optional-dependencies]
 # ArcticDB 6.x round-trips pandas 3's datetime64[us] indexes as
@@ -241,6 +244,9 @@ source = ["src"]
 # BaseHTTPRequestHandler; omit so the 92% ratchet is not dragged by ~440
 # lines that are exercised operationally / via integration, not pytest.
 omit = ["src/nousergon_lib/egress/proxy.py"]
+# The release channel's tests run it as a subprocess, so a SIGKILL after a write leaves the
+# state a dead run would; measure those processes too (coverage.py >= 7.10).
+patch = ["subprocess"]
 
 [tool.coverage.report]
 # Ratchet floor (config#2530): measured 92.78% with the same [dev,rag,

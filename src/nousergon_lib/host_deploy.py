@@ -66,6 +66,7 @@ from typing_extensions import Self
 from nousergon_lib import component_registry, host_release
 from nousergon_lib.github_app import CredentialConfig
 from nousergon_lib.host_release import (
+    GITHUB_RELEASE_URL_TEMPLATE,
     CommandFailed,
     Deployer,
     HealthObservation,
@@ -158,13 +159,14 @@ class LockSource(_Section):
 
     package: str = ""
     lock_asset: Annotated[str, StringConstraints(pattern=r"^([A-Za-z0-9_][A-Za-z0-9_.-]*)?$")] = ""
-    release_url_template: str = ""
+    #: Optional: a release asset is fetched from `GITHUB_RELEASE_URL_TEMPLATE` unless this names another.
+    release_url_template: str = GITHUB_RELEASE_URL_TEMPLATE
     lock_path: Path | None = None
 
     @model_validator(mode="after")
     def _one_lock(self) -> Self:
-        if bool(self.lock_asset and self.release_url_template) == (self.lock_path is not None):
-            raise ValueError("takes exactly one lock source: lock_asset with release_url_template, or lock_path")
+        if bool(self.lock_asset) == (self.lock_path is not None):
+            raise ValueError("takes exactly one lock source: lock_asset or lock_path")
         if self.lock_path and (self.lock_path.is_absolute() or ".." in self.lock_path.parts):
             raise ValueError("lock_path must be relative to the configuration repository")
         return self
