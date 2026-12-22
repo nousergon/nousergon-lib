@@ -2,7 +2,7 @@
 
 GitHub keeps adding to a day for some hours after it ends and does not say when it is complete, so a
 day counts as settled ``--settle-hours`` after its end. Each run reads GitHub's billing usage
-report, writes one ``actions_minutes_daily`` row for each of the newest ``--days`` settled UTC days, and
+report, writes one ``actions_usage_daily`` row for each of the newest ``--days`` settled UTC days, and
 grades those same days. Days that have not settled are not graded, stored or mentioned, so a breach
 is reported only once its day has settled. GitHub's own budget alerts are the early warning.
 
@@ -22,20 +22,21 @@ repository. A day with only free minutes has zero billed minutes and is ``ok``.
 
 GitHub says what is public now, not what was. So every run first writes the organization's
 repositories to ``github_repository_snapshots``, one row per run that is never changed, and a day is
-judged only by the last snapshot from before it began and the first from after it ended. Every
-repository that has a usage line's name in either one must be in both, by GitHub's id, and be public
-in both or in neither. Else the day is ``unknown``: the repository became public or stopped being
-public, or it was deleted, moved, or hidden from the token. Two exceptions:
+judged only by the snapshots from the last one before it began to the first one after it ended, those
+taken during the day included. Every repository that has a usage line's name in any of them must be in
+all of them, by GitHub's id, and be public in all or in none. Else the day is ``unknown``: the
+repository became public or stopped being public, or it was deleted, moved, or hidden from the token.
+Two exceptions:
 
-* A repository created between the two snapshots needs only the later one if it is not public there.
-  If it is public, it may have been private at first, so the day is ``unknown``.
-* A name in neither snapshot makes the day ``unknown``. If the token may not see the repository, that
+* A repository created between two of the snapshots may be missing from the earlier ones if it is not
+  public. If it is public, it may have been private at first, so the day is ``unknown``.
+* A name in none of them makes the day ``unknown``. If the token may not see the repository, that
   lasts until it may.
 
 So one change makes at most the days between two snapshots ``unknown``, two with daily runs, and
 their rows stay missing. After missed runs the snapshots are further apart, but still decide if they
-agree. A change made and undone between the two is not noticed, nor is a repository created public
-and made private between them, whose free minutes then count.
+agree. A change made and undone between two of them is not noticed, nor is a repository created
+public and made private between them, whose free minutes then count.
 
 **The first days are red.** No snapshot exists from before the first run, so only the days after it
 can be judged. With the defaults, the first ``ok`` for all graded days comes six days after it.
@@ -104,10 +105,11 @@ USAGE_DATE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})(T[0-9]{2}:[0-9]{2}:[0-9]{
 #: A run that takes longer than this grades old figures.
 MAX_AGE = timedelta(hours=1)
 
-DDL = """CREATE TABLE IF NOT EXISTS actions_minutes_daily (
+DDL = """CREATE TABLE IF NOT EXISTS actions_usage_daily (
     day date PRIMARY KEY,
     observed_at timestamptz NOT NULL,
     run_id text NOT NULL,
+    total_minutes bigint NOT NULL,
     report jsonb NOT NULL
 );
 CREATE TABLE IF NOT EXISTS github_repository_snapshots (
@@ -121,16 +123,15 @@ SNAPSHOTS = """SELECT taken_at, repositories FROM github_repository_snapshots
     WHERE taken_at >= COALESCE(
         (SELECT max(taken_at) FROM github_repository_snapshots WHERE taken_at <= %s), '-infinity')"""
 
-UPSERT = """INSERT INTO actions_minutes_daily (day, observed_at, run_id, report)
-    VALUES (%s, %s, %s, %s::jsonb)
+UPSERT = """INSERT INTO actions_usage_daily (day, observed_at, run_id, total_minutes, report)
+    VALUES (%s, %s, %s, %s, %s::jsonb)
     ON CONFLICT (day) DO UPDATE SET observed_at = excluded.observed_at, run_id = excluded.run_id,
-        report = excluded.report
-    WHERE excluded.observed_at > actions_minutes_daily.observed_at
-        AND (excluded.report->>'total_minutes')::bigint
-            >= (actions_minutes_daily.report->>'total_minutes')::bigint"""
+        total_minutes = excluded.total_minutes, report = excluded.report
+    WHERE excluded.observed_at > actions_usage_daily.observed_at
+        AND excluded.total_minutes >= actions_usage_daily.total_minutes"""
 
-#: Whether a refused row is older than the refused run, and its total.
-REFUSED_BY = "SELECT observed_at < %s, report->>'total_minutes' FROM actions_minutes_daily WHERE day = %s"
+#: Whether the row that refused a run is older than that run, and its total.
+REFUSED_BY = "SELECT observed_at < %s, total_minutes FROM actions_usage_daily WHERE day = %s"
 
 #: GitHub's two ways to name a repository, ``name`` and ``owner/name``.
 REPOSITORY = re.compile(r"(?:([A-Za-z0-9_-]+)/)?(?!\.{1,2}\Z)([A-Za-z0-9._-]+)")
@@ -159,8 +160,10 @@ def _whole_date(value: object) -> date:
     return datetime.fromisoformat(value.removesuffix("Z")).date()
 
 
-def _moment(value: object) -> datetime:
-    """``YYYY-MM-DDTHH:MM:SSZ``, as GitHub writes a time."""
+def _moment(value: object) -> datetime | None:
+    """``YYYY-MM-DDTHH:MM:SSZ``, as GitHub writes a time, or nothing."""
+    if value is None:
+        return None
     if not isinstance(value, str) or not value.endswith("Z"):
         raise ValueError("not a UTC time")
     return datetime.fromisoformat(f"{value[:-1]}+00:00")
@@ -188,12 +191,13 @@ class UsageReport(_Strict):
 
 
 class Repository(_Strict):
-    """The fields used from GitHub's list of repositories, also as a snapshot stores them."""
+    """The fields used from GitHub's list of repositories, also as a snapshot stores them. GitHub may
+    leave out the last two."""
 
     id: int
     name: str
-    visibility: Literal["public", "private", "internal"]
-    created_at: Annotated[datetime, BeforeValidator(_moment)]
+    visibility: Literal["public", "private", "internal"] | None = None
+    created_at: Annotated[datetime | None, BeforeValidator(_moment)] = None
 
 
 @dataclass(frozen=True)
@@ -269,20 +273,23 @@ def runner(sku: str) -> str:
     return re.sub(r"[\s_-]+", "_", sku.casefold()).removeprefix("actions_")
 
 
-def was_public(name: str, before: Snapshot, after: Snapshot) -> bool | str:
-    """Whether the repository was public from ``before`` to ``after``, or why nobody can say. Pure."""
+def was_public(name: str, snapshots: Sequence[Snapshot]) -> bool | str:
+    """Whether the repository was public in all of these or in none, or why nobody can say. Pure."""
     public: set[bool] = set()
-    for key in before.repositories.keys() | after.repositories.keys():
-        old, new = before.repositories.get(key), after.repositories.get(key)
-        if name.casefold() not in {side.name.casefold() for side in (old, new) if side}:
-            continue
-        if new is None:
+    for key in {key for one in snapshots for key, found in one.repositories.items()
+                if found.name.casefold() == name.casefold()}:
+        states = [one.repositories.get(key) for one in snapshots]
+        missing = next(index for index, found in enumerate(states) if found)
+        found = [state for state in states[missing:] if state]
+        if len(found) < len(states) - missing:
             return "was deleted, moved, or hidden from the token"
-        if old is None and new.created_at < before.taken_at:
-            return "was moved here or hidden from the token"
-        if old is None and new.visibility == "public":
+        if any(state.visibility is None for state in found):
+            return "has no visibility in GitHub's list"
+        if missing and (found[0].created_at is None or found[0].created_at < snapshots[missing - 1].taken_at):
+            return "was moved here or hidden from the token, or has no creation time"
+        if missing and found[0].visibility == "public":
             return "is new and public, and may have been private at first"
-        public |= {side.visibility == "public" for side in (old, new) if side}
+        public |= {state.visibility == "public" for state in found}
     if not public:
         return "is not in GitHub's list: deleted, or the token may lack access to it"
     return public.pop() if len(public) == 1 else "became public or stopped being public"
@@ -291,14 +298,14 @@ def was_public(name: str, before: Snapshot, after: Snapshot) -> bool | str:
 def bill(day: date, usage: DayUsage, snapshots: Sequence[Snapshot]) -> None:
     """Fill ``usage.billed`` from the snapshots around the day. What they cannot say makes it unusable."""
     start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
-    before = max((one for one in snapshots if one.taken_at <= start), key=lambda one: one.taken_at, default=None)
-    after = min((one for one in snapshots if one.taken_at >= start + timedelta(days=1)),
-                key=lambda one: one.taken_at, default=None)
+    before = max((one.taken_at for one in snapshots if one.taken_at <= start), default=None)
+    after = min((one.taken_at for one in snapshots if one.taken_at >= start + timedelta(days=1)), default=None)
     if before is None or after is None:
         usage.unusable.append(f"no list of repositories from {'before' if before is None else 'after'} this day")
         return
+    around = sorted((one for one in snapshots if before <= one.taken_at <= after), key=lambda one: one.taken_at)
     for (name, sku), used in usage.minutes.items():
-        public = was_public(name, before, after)
+        public = was_public(name, around)
         if isinstance(public, str):
             usage.unusable.append(f"{name} {public}")
         elif not public or LARGER_RUNNER.fullmatch(runner(sku)):
@@ -318,11 +325,10 @@ def grade_day(usage: DayUsage, daily_cap: int) -> tuple[Literal["ok", "attention
 
 
 def day_report(day: date, usage: DayUsage, daily_cap: int) -> dict[str, object]:
-    """One row's ``report``: the cap, GitHub's minutes, all and billed, and every line."""
+    """One row's ``report``: the cap, the billed minutes and every line."""
     return {
         "day": day.isoformat(),
         "daily_cap": daily_cap,
-        "total_minutes": sum(usage.minutes.values()),
         "billed_minutes": sum(usage.billed.values()),
         "lines": [
             {"repo": line[0], "sku": line[1], "minutes": used, "billed": line in usage.billed}
@@ -366,19 +372,19 @@ def load_snapshots(database_url: str, start: date) -> list[Snapshot]:
 
 
 def store(
-    database_url: str, reports: Mapping[date, Mapping[str, object]], run_id: str, observed_at: datetime
+    database_url: str, rows: Mapping[date, tuple[int, Mapping[str, object]]], run_id: str, observed_at: datetime
 ) -> dict[date, str]:
-    """Upsert every report in one transaction. Returns why each refused day was not stored."""
+    """Upsert every day's total and report in one transaction. Returns why each refused day was not stored."""
     refused: dict[date, str] = {}
     with _transaction(database_url) as cursor:
         cursor.execute(DDL)
-        for day, report in sorted(reports.items()):
-            cursor.execute(UPSERT, (day, observed_at, run_id, json.dumps(report)))
+        for day, (total, report) in sorted(rows.items()):
+            cursor.execute(UPSERT, (day, observed_at, run_id, total, json.dumps(report)))
             if cursor.rowcount != 1:
                 cursor.execute(REFUSED_BY, (observed_at, day))
-                older, total = cursor.fetchone() or (False, None)
-                refused[day] = (f"the new total is lower than the stored {total}" if older
-                                else "a run that started later wrote this row")
+                [(older, stored)] = cursor.fetchall()  # the refused upsert holds the row's lock
+                refused[day] = (f"the new total is lower than the stored {stored}" if older
+                                else "a run that did not start earlier wrote this row")
     return refused
 
 
@@ -432,7 +438,8 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
         _log("read", run_id, repositories=len(current.repositories),
              days={str(day): value for day, (value, _) in grades.items()})
         if args.publish:
-            reports = {day: day_report(day, days[day], cap) for day in window if grades[day][0] != "unknown"}
+            reports = {day: (sum(days[day].minutes.values()), day_report(day, days[day], cap))
+                       for day in window if grades[day][0] != "unknown"}
             refused = store(database_url, reports, run_id, observed_at)
             _log("store", run_id, stored=len(reports) - len(refused), refused=[str(day) for day in refused])
             for day, why in refused.items():

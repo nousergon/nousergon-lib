@@ -50,7 +50,7 @@ def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 def database_url(server: str) -> str:
     """The server without the tables, so no test sees another's rows."""
     with psycopg2.connect(server) as conn, conn.cursor() as cursor:
-        cursor.execute("DROP TABLE IF EXISTS actions_minutes_daily, github_repository_snapshots")
+        cursor.execute("DROP TABLE IF EXISTS actions_usage_daily, github_repository_snapshots")
     conn.close()
     return server
 
@@ -113,7 +113,7 @@ AROUND = [seen(1, month=1), seen(4)]
 
 def rows(database_url):
     with psycopg2.connect(database_url) as conn, conn.cursor() as cursor:
-        cursor.execute("SELECT day, report FROM actions_minutes_daily ORDER BY day")
+        cursor.execute("SELECT day, report || jsonb_build_object('total_minutes', total_minutes) FROM actions_usage_daily ORDER BY day")
         found = dict(cursor.fetchall())
     conn.close()
     return found
@@ -127,7 +127,7 @@ def test_a_corrected_total_replaces_the_stored_one_and_a_rerun_changes_nothing(d
     monkeypatch.setenv("DATABASE_URL", database_url)
     for taken in AROUND:
         actions_billing.store_snapshot(database_url, taken, "around")
-    actions_billing.store(database_url, {NEWEST: {"total_minutes": 158}}, "earlier", datetime(2020, 1, 1, tzinfo=timezone.utc))
+    actions_billing.store(database_url, {NEWEST: (158, {})}, "earlier", datetime(2020, 1, 1, tzinfo=timezone.utc))
 
     for _ in range(2):  # a rerun writes the same rows
         assert actions_billing.main(ARGS) == 0
@@ -154,12 +154,12 @@ def test_a_paused_run_does_not_put_an_older_report_back(database_url, first_to_c
     late = actions_billing.database_time(database_url)
     assert early < late
     # Equal totals, so that only the order of the runs decides.
-    runs = [({"total_minutes": 70, "daily_cap": cap}, run_id, at)
+    runs = [((70, {"daily_cap": cap}), run_id, at)
             for cap, run_id, at in ((100, "early", early), (200, "late", late))]
     if first_to_commit == "started-second":
         runs.reverse()
     refused = [actions_billing.store(database_url, {day: report}, run_id, at) for report, run_id, at in runs]
-    assert refused == [{}, {} if first_to_commit == "started-first" else {day: "a run that started later wrote this row"}]
+    assert refused == [{}, {} if first_to_commit == "started-first" else {day: "a run that did not start earlier wrote this row"}]
     assert rows(database_url)[day]["daily_cap"] == 200
 
 
@@ -169,10 +169,10 @@ def test_a_day_whose_row_was_refused_is_not_healthy(database_url, measured, monk
     monkeypatch.setenv("DATABASE_URL", database_url)
     for taken in AROUND:
         actions_billing.store_snapshot(database_url, taken, "around")
-    actions_billing.store(database_url, {NEWEST: {}}, "future", datetime(2999, 1, 1, tzinfo=timezone.utc))
+    actions_billing.store(database_url, {NEWEST: (0, {})}, "future", datetime(2999, 1, 1, tzinfo=timezone.utc))
     actions_billing.main(ARGS)
     assert (measured[-1]["day:2030-02-28"][0], measured[-1]["day:2030-03-01"]) == (
-        "ok", ("unknown", "not stored, a run that started later wrote this row; 70 minutes, cap 100"))
+        "ok", ("unknown", "not stored, a run that did not start earlier wrote this row; 70 minutes, cap 100"))
 
 
 def test_no_rename_hides_minutes_and_a_partial_answer_never_lowers_a_stored_total(database_url, measured, monkeypatch):
@@ -290,10 +290,12 @@ MADE = "2030-03-01T12:00:00Z"  # between the two snapshots
     pytest.param([], [repo(7, "x", "public", MADE)], None, id="a-repository-private-for-its-first-hours-is-called-free"),
     pytest.param([], [PRIVATE], None, id="a-repository-once-hidden-from-the-token-is-called-new"),
     pytest.param([PUBLIC], [], None, id="a-repository-made-private-and-hidden-from-the-token-is-called-free"),
+    pytest.param([PUBLIC], [{"id": 7, "name": "x"}], None, id="a-repository-without-a-visibility-is-called-private"),
+    pytest.param([], [{**PRIVATE, "created_at": None}], None, id="a-repository-without-a-creation-time-is-called-new"),
     pytest.param([], [], None, id="a-repository-the-token-may-not-see-is-called-billed-or-free"),
 ])
 def test_a_repository_is_judged_only_by_the_lists_around_the_day(before, after, public):
-    found = actions_billing.was_public("X", seen(1, repo(1, "a"), *before), seen(2, repo(1, "a"), *after))
+    found = actions_billing.was_public("X", [seen(1, repo(1, "a"), *before), seen(2, repo(1, "a"), *after)])
     assert found is public if public is not None else isinstance(found, str)
 
 
@@ -302,8 +304,8 @@ def daily(database_url, measured, monkeypatch):
     """One published run at 06:00 of a day in March: ``(day:DATE of the day graded, its state and detail)``."""
     monkeypatch.setenv("DATABASE_URL", database_url)
 
-    def at(day: int, usage: list[dict], repos: list[dict], days: int = 1) -> dict:
-        now = datetime(2030, 3, day, 6, tzinfo=timezone.utc)
+    def at(day: int, usage: list[dict], repos: list[dict], days: int = 1, hour: int = 6) -> dict:
+        now = datetime(2030, 3, day, hour, tzinfo=timezone.utc)
         monkeypatch.setattr(f"{__name__}.NOW", now)
         monkeypatch.setattr(actions_billing, "database_time", lambda _url: now)
         fake_github(monkeypatch, usage, repos)
@@ -361,10 +363,29 @@ def test_a_failed_usage_read_does_not_lose_the_list_of_that_day(daily, database_
     assert [one.taken_at.day for one in actions_billing.load_snapshots(database_url, date(2030, 3, 11))] == [10, 12]
 
 
-def test_a_repository_without_a_known_visibility_is_not_taken_for_a_private_one():
-    for visibility in ("secret", None):
-        with pytest.raises(ValueError, match="visibility"):
-            seen(1, repo(1, "a", visibility))
+def test_a_repository_private_at_noon_is_not_free_that_day(daily, database_url):
+    usage = [item("2030-03-11", 80, "x")]
+    daily(10, usage, [PUBLIC])
+    daily(11, usage, [PRIVATE], hour=12)
+    daily(12, usage, [PUBLIC])
+    assert daily(14, usage, [PUBLIC]) == {"day:2030-03-11": (
+        "unknown", "x became public or stopped being public; at least 0 minutes counted, cap 100")}
+    assert rows(database_url) == {}
+
+
+def test_a_row_of_an_older_writer_does_not_refuse_a_day_for_good(daily, database_url):
+    with psycopg2.connect(database_url) as conn, conn.cursor() as cursor:
+        cursor.execute("""DROP TABLE IF EXISTS actions_minutes_daily; CREATE TABLE actions_minutes_daily AS
+            SELECT date '2030-03-11' AS day, now() AS observed_at, '' AS run_id, '{"github_billed_minutes": 40}'::jsonb AS report""")
+    conn.close()
+    usage = [item("2030-03-11", 80)]
+    daily(10, usage, REPOS)
+    assert daily(14, usage, REPOS) == {"day:2030-03-11": ("ok", "80 minutes, cap 100")}
+
+
+def test_an_unknown_visibility_is_not_taken_for_a_private_one():
+    with pytest.raises(ValueError, match="visibility"):
+        seen(1, repo(1, "a", "secret"))
 
 
 def test_an_explicit_zero_is_measured(monkeypatch, measured):
