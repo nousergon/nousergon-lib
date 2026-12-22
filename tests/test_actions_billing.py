@@ -7,6 +7,8 @@ import os
 import shutil
 import subprocess
 import urllib.error
+import urllib.request
+import urllib.response
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
 from email.message import Message
@@ -23,7 +25,7 @@ psycopg2 = pytest.importorskip("psycopg2")
 NOW = datetime(2030, 3, 4, 12, tzinfo=timezone.utc)
 NEWEST, DAY_BEFORE = date(2030, 3, 1), date(2030, 2, 28)  # settled 48 hours after their end
 ARGS = ["--org", "example", "--daily-cap", "100", "--days", "2", "--bucket", "example-bucket",
-        "--cadence-minutes", "1440", "--grace-minutes", "120", "--free-repo", "public-b", "--publish"]
+        "--cadence-minutes", "1440", "--grace-minutes", "120", "--publish"]
 
 
 def item(day: str, quantity: float, repo: str | None = "private-a", **changes: object) -> dict[str, object]:
@@ -81,12 +83,20 @@ def measured(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     return runs
 
 
-def fake_github(monkeypatch: pytest.MonkeyPatch, rows: list[dict]) -> list[str]:
-    """GitHub's usage endpoint, filtered by month."""
+def fake_github(monkeypatch: pytest.MonkeyPatch, rows: list[dict], repos: dict[str, dict | int] | None = None) -> list[str]:
+    """GitHub's usage endpoint, filtered by month, and its repository endpoint: an HTTP status, or an
+    answer with ``repos``' changes. Without an entry, ``public-*`` is public and any other private."""
     asked: list[str] = []
 
     def api(_method, path, _token):
         asked.append(path)
+        if path.startswith("/repos/"):
+            name = path.removeprefix("/repos/example/").casefold()
+            changes = (repos or {}).get(name, {})
+            if isinstance(changes, int):
+                raise urllib.error.HTTPError(path, changes, "", Message(), io.BytesIO())
+            return {"visibility": "public" if name.startswith("public") else "private",
+                    "created_at": "2020-01-01T00:00:00Z", **changes}, ""
         month = f"-{int(path.rpartition('=')[2]):02d}-"
         return {"usageItems": [row for row in rows if month in str(row["date"])]}, ""
 
@@ -108,7 +118,7 @@ def test_a_corrected_total_replaces_the_stored_one_and_a_rerun_changes_nothing(d
         item("2030-03-01", 9, "Example/Public-B"), item("2030-03-02", 30),
     ])
     monkeypatch.setenv("DATABASE_URL", database_url)
-    actions_billing.store(database_url, {NEWEST: {"github_billed_minutes": 149}}, "earlier", datetime(2020, 1, 1, tzinfo=timezone.utc))
+    actions_billing.store(database_url, {NEWEST: {"github_billed_minutes": 149}}, "earlier", datetime(2020, 1, 1, tzinfo=timezone.utc), 0)
 
     for _ in range(2):  # a rerun writes the same rows
         assert actions_billing.main(ARGS) == 0
@@ -117,8 +127,10 @@ def test_a_corrected_total_replaces_the_stored_one_and_a_rerun_changes_nothing(d
         assert stored[NEWEST] == {
             "day": "2030-03-01", "daily_cap": 100, "github_billed_minutes": 150,
             "github_usage_by_repo_sku": [{"repo": "private-a", "sku": "actions linux", "minutes": "150"}],
+            "visibility": {"private-a": "private", "Public-B": "public"},
         }
     assert asked[:2] == [f"/organizations/example/settings/billing/usage?year=2030&month={month}" for month in (2, 3)]
+    assert asked[2:4] == ["/repos/example/Public-B", "/repos/example/private-a"]  # each once, for two days
     assert measured[0] == {
         "day:2030-02-28": ("ok", "60 minutes, cap 100"), "day:2030-03-01": ("attention", "150 minutes, cap 100"),
     }
@@ -136,7 +148,7 @@ def test_a_paused_run_does_not_put_an_older_report_back(database_url, first_to_c
             for cap, run_id, at in ((100, "early", early), (200, "late", late))]
     if first_to_commit == "started-second":
         runs.reverse()
-    refused = [actions_billing.store(database_url, {day: report}, run_id, at) for report, run_id, at in runs]
+    refused = [actions_billing.store(database_url, {day: report}, run_id, at, 0) for report, run_id, at in runs]
     assert refused == [{}, {} if first_to_commit == "started-first" else {day: "a run that started later wrote this row"}]
     assert rows(database_url)[day]["daily_cap"] == 200
 
@@ -145,7 +157,7 @@ def test_a_day_whose_row_was_refused_is_not_healthy(database_url, measured, monk
     """A row dated in the future would otherwise refuse every write while the check stays ok."""
     fake_github(monkeypatch, [item("2030-02-28", 60), item("2030-03-01", 70)])
     monkeypatch.setenv("DATABASE_URL", database_url)
-    actions_billing.store(database_url, {NEWEST: {}}, "future", datetime(2999, 1, 1, tzinfo=timezone.utc))
+    actions_billing.store(database_url, {NEWEST: {}}, "future", datetime(2999, 1, 1, tzinfo=timezone.utc), 0)
     actions_billing.main(ARGS)
     assert (measured[-1]["day:2030-02-28"][0], measured[-1]["day:2030-03-01"]) == (
         "ok", ("unknown", "not stored, a run that started later wrote this row; 70 minutes, cap 100"))
@@ -183,7 +195,7 @@ def test_the_database_time_is_noted_before_github_is_read(monkeypatch, measured)
     monkeypatch.setattr(actions_billing, "store", lambda *a: order.append("store") or {})
     monkeypatch.setenv("DATABASE_URL", "unused")
     actions_billing.main(ARGS)
-    assert order == ["clock", "github", "github", "store"]  # two months
+    assert order == ["clock", "github", "github", "github", "store"]  # two months, one repository
 
 
 def test_a_direct_run_touches_neither_the_database_nor_the_record(monkeypatch, capsys):
@@ -200,10 +212,10 @@ def test_a_direct_run_touches_neither_the_database_nor_the_record(monkeypatch, c
 SETTLED = [item("2030-02-28", 60), item("2030-03-01", 70)]
 
 
-def run(monkeypatch, measured, rows, *args):
+def run(monkeypatch, measured, rows, *args, repos=None):
     """Measure with a stubbed database; ``({key: (state, detail)}, stored days)``."""
     stored: list[date] = []
-    fake_github(monkeypatch, rows)
+    fake_github(monkeypatch, rows, repos)
     monkeypatch.setattr(actions_billing, "database_time", lambda _url: NOW)
     monkeypatch.setattr(actions_billing, "store", lambda _url, reports, *_: stored.extend(reports) or {})
     monkeypatch.setenv("DATABASE_URL", "unused")
@@ -225,9 +237,105 @@ def test_storage_does_not_make_a_missing_day_measured(monkeypatch, measured):
     assert facts["day:2030-03-01"][0] == "unknown"
 
 
-def test_a_new_repository_is_counted_and_only_a_listed_one_is_free(monkeypatch, measured):
-    facts, _ = run(monkeypatch, measured, [*SETTLED, item("2030-03-01", 50, "new-one"), item("2030-03-01", 5, "Public-B")])
-    assert facts["day:2030-03-01"] == ("attention", "120 minutes, cap 100")
+@pytest.mark.parametrize("sku, state, minutes", [
+    ("Actions Linux", "ok", 70), ("actions_windows_arm", "ok", 70), ("Actions macOS", "ok", 70),
+    ("actions_linux_4_core", "attention", 120), ("Actions Linux ARM 4-core", "attention", 120), ("actions_macos_xl", "attention", 120),
+    ("actions_linux_quantum", "unknown", 70),
+])
+def test_only_a_standard_runner_in_a_public_repository_is_free(sku, state, minutes, monkeypatch, measured):
+    used = item("2030-03-01", 50, "x", sku=sku)
+    facts, stored = run(monkeypatch, measured, [*SETTLED, used], repos={"x": {"visibility": "public"}})
+    assert facts["day:2030-03-01"][0] == state
+    assert f"{minutes} minutes" in facts["day:2030-03-01"][1]
+    assert (NEWEST in stored) == (state != "unknown")
+    for visibility in ("private", "internal"):
+        facts, _ = run(monkeypatch, measured, [*SETTLED, used], repos={"x": {"visibility": visibility}})
+        assert facts["day:2030-03-01"] == ("attention", "120 minutes, cap 100")
+
+
+@pytest.mark.parametrize("answer, reason, whole_window", [
+    (404, "GitHub answers 404 for x: deleted, or the token may lack access to it;", False),
+    ({"visibility": "public", "created_at": "2030-03-02T00:00:00Z"}, "the repository now named x was created after this day;", False),
+    (403, "GitHub answered HTTP 403 for repository x", True),
+    (500, "GitHub answered HTTP 500 for repository x", True),
+])
+def test_a_repository_whose_visibility_cannot_be_read_leaves_its_days_unknown(answer, reason, whole_window, monkeypatch, measured):
+    facts, stored = run(monkeypatch, measured, [*SETTLED, item("2030-03-01", 50, "x")], repos={"x": answer})
+    assert (facts["day:2030-03-01"][0], facts["day:2030-03-01"][1].startswith(reason)) == ("unknown", True)
+    assert facts["day:2030-02-28"][0] == ("unknown" if whole_window else "ok")
+    assert stored == ([] if whole_window else [DAY_BEFORE])
+
+
+def test_an_answer_without_a_known_visibility_is_not_taken_for_a_private_one(monkeypatch, measured):
+    for visibility in ("secret", None):
+        with pytest.raises(ValueError, match="visibility"):
+            run(monkeypatch, measured, SETTLED, repos={"private-a": {"visibility": visibility}})
+
+
+@pytest.mark.parametrize("before, after, reason", [
+    ("private", "public", "the new total is lower than the stored 90; 60 minutes, cap 100"),
+    ("public", "private", "a repository became public or stopped being public since the last rows; 90 minutes, cap 100"),
+])
+def test_a_changed_visibility_does_not_rewrite_a_stored_day(before, after, reason, database_url, measured, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    usage = [item("2030-03-01", 60), item("2030-03-01", 30, "x")]
+    fake_github(monkeypatch, usage, {"x": {"visibility": before}})
+    actions_billing.main(ARGS)
+    good = rows(database_url)
+    assert good[NEWEST]["visibility"] == {"private-a": "private", "x": before}
+
+    fake_github(monkeypatch, usage, {"x": {"visibility": after}})
+    actions_billing.main(ARGS)
+    assert measured[-1]["day:2030-03-01"] == ("unknown", f"not stored, {reason}")
+    # Another repository's figure rises, so the total alone would let the row through.
+    fake_github(monkeypatch, [item("2030-03-01", 95), usage[1]], {"x": {"visibility": after}})
+    actions_billing.main(ARGS)
+    assert measured[-1]["day:2030-03-01"][0] == "unknown"
+    assert rows(database_url) == good
+
+
+@pytest.mark.parametrize("before, after", [("private", "public"), ("public", "private")])
+def test_a_day_first_read_after_a_visibility_change_is_not_stored_with_the_new_one(before, after, database_url, measured, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", database_url)
+
+    def grade(now, visibility):
+        monkeypatch.setattr(f"{__name__}.NOW", now)
+        fake_github(monkeypatch, [item(f"2030-03-{day:02d}", *used) for day in range(1, 12) for used in ((30,), (40, "x"))], {"x": {"visibility": visibility}})
+        actions_billing.main([*ARGS, "--days", "1"])
+        return next(iter(measured[-1].items()))
+
+    noon = datetime(2030, 3, 10, 12, tzinfo=timezone.utc)
+    grade(noon, before)  # stores March 7; the change comes later on March 10
+    good = rows(database_url)
+    for later in (1, 2, 3):  # March 8, 9 and 10
+        key, (state, detail) = grade(noon + timedelta(days=later), after)
+        assert (key, state) == (f"day:2030-03-{7 + later:02d}", "unknown")
+        assert "became public or stopped being public since the last rows" in detail
+        assert set(rows(database_url)) == set(good)
+    assert grade(noon + timedelta(days=4), after) == (
+        "day:2030-03-11", ("ok", f"{30 if after == 'public' else 70} minutes, cap 100"))
+
+
+def test_a_renamed_repository_is_judged_by_the_one_it_is_now(monkeypatch):
+    """GitHub redirects the old name, which usage lines keep; the answer needs the token again."""
+    asked = []
+
+    class GitHub(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            asked.append((req.full_url, req.get_header("Authorization")))
+            moved = len(asked) == 1
+            headers = Message()
+            if moved:
+                headers["Location"] = "https://api.github.com/repositories/7"
+            body = b"{}" if moved else b'{"visibility": "private", "created_at": "2020-01-01T00:00:00Z", "name": "new"}'
+            answer = urllib.response.addinfourl(io.BytesIO(body), headers, req.full_url, 301 if moved else 200)
+            answer.msg = ""
+            return answer
+
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), GitHub))
+    found = actions_billing.read_repository("example", "old", "t")
+    assert found is not None and found.visibility == "private"
+    assert asked == [("https://api.github.com/repos/example/old", "Bearer t"), ("https://api.github.com/repositories/7", "Bearer t")]
 
 
 def test_an_explicit_zero_is_measured(monkeypatch, measured):
@@ -281,7 +389,7 @@ def test_a_line_that_cannot_be_counted_makes_its_day_unknown_and_keeps_the_store
     assert facts["day:2030-03-01"][1].endswith("at least 70 minutes counted, cap 100")
 
 
-@pytest.mark.parametrize("bad", [["--free-repo", "rejected-value/x"], ["--free-repo", "/rejected-value"], ["--free-repo", "example/rejected-value/"], ["--days", "rejected-value"]])
+@pytest.mark.parametrize("bad", [["--days", "rejected-value"], ["--free-repo", "rejected-value"]])
 def test_refused_arguments_are_not_echoed(bad, capsys):
     with pytest.raises(SystemExit) as refused:
         actions_billing.main([*ARGS, *bad])
@@ -326,7 +434,7 @@ def test_a_denied_read_leaves_every_key_unknown(monkeypatch, measured):
     monkeypatch.setattr(actions_billing, "store", lambda *_: pytest.fail("stored"))
     monkeypatch.setenv("DATABASE_URL", "unused")
     actions_billing.main(ARGS)
-    assert set(measured[0].values()) == {("unknown", "GitHub billing usage answered HTTP 403")}
+    assert set(measured[0].values()) == {("unknown", "GitHub answered HTTP 403 for billing usage")}
 
 
 def test_a_database_failure_reaches_the_check_without_its_host(monkeypatch, capsys):
