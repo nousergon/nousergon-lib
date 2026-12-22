@@ -25,7 +25,7 @@ The status is one of these words:
 
 Evidence is always needed, in words; a placeholder or a status word on its own is refused.
 
-Keep the block in the shape shown: one entry per id, no lists, anchors or aliases. Put it at the top level of the body, because a block in a list, a quote or a comment does not count. Any other top-level fence with a `rubric:` line counts as a second block, which is refused.
+Keep the block in the shape shown, with one entry per id. It is a fence labelled exactly `yaml` at the top level of the body; one in a list, a quote or a comment does not count. Every top-level `yaml` fence must load as YAML without repeated keys, anchors or aliases, and exactly one has the key `rubric`. Give any other example another label.
 
 `python -m nousergon_lib.pr_rubric BODY.md` checks the form and names each rule and limit the block breaks. It needs `pip install "nousergon-lib[pr-body]"`. The reviewer checks that the evidence is true and that a line marked as not applying really does not apply.
 
