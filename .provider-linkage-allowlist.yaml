@@ -202,3 +202,43 @@ entries:
     reason: Contract assertion for a provider endpoint. The test reads the packaged artifact.
     expires: "2027-02-28"
     tracking: alpha-engine-config-I11792
+
+  # -- embeddings: a real direct linkage, moving behind the router --
+
+  - path: src/nousergon_lib/rag/embeddings.py
+    pattern: voyage:sdk_client
+    reason: >-
+      The embedding call moves behind the krepis router (planned krepis work),
+      after which the direct SDK import goes.
+    expires: 2027-01-31
+
+  - path: src/nousergon_lib/rag/embeddings.py
+    pattern: voyage:env_key
+    reason: >-
+      The embedding call moves behind the krepis router (planned krepis work),
+      after which the direct SDK import goes.
+    expires: 2027-01-31
+
+  - path: tests/test_embeddings.py
+    pattern: voyage:env_key
+    reason: >-
+      Test of the embedding client above; it goes when that client does.
+    expires: 2027-01-31
+
+  - path: tests/test_secret_scan.py
+    pattern: voyage:env_key
+    reason: >-
+      The list of credential names the secret scanner must recognise.
+    expires: 2027-02-28
+
+  - path: src/nousergon_lib/egress/routes.v1.json
+    pattern: moonshot:base_url
+    reason: >-
+      Route contract `upstream_host` -- see the anthropic entry above.
+    expires: 2027-02-28
+
+  - path: src/nousergon_lib/egress/routes.v1.json
+    pattern: zai:base_url
+    reason: >-
+      Route contract `upstream_host` -- see the anthropic entry above.
+    expires: 2027-02-28
