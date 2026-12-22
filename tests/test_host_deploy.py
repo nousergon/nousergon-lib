@@ -314,8 +314,8 @@ def test_a_shipped_explicit_instance_is_refused(host: Host, tmp_path: Path, caps
     assert "is an explicit instance" in refused(host.write(tmp_path / "product"), capsys)
 
 
-@pytest.mark.parametrize("name", ["example.service.d", "notes.txt"])
-def test_a_units_folder_with_anything_but_unit_files_is_refused_by_check(
+@pytest.mark.parametrize("name", ["example.service.d", "notes.txt", "example.slice", "example.mount"])
+def test_a_units_folder_with_anything_but_supported_unit_files_is_refused_by_check(
     host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
     config = host.write(tmp_path / "product")
