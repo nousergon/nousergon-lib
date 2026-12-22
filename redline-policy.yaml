@@ -1,0 +1,11 @@
+# What a red line is in this repository, beyond the content rules of nousergon_lib.redline.
+# Read from the base commit of a change (nousergon_lib.redline.policy_at), so a change is judged by the
+# rules it would replace. This file itself is always guard code.
+schema_version: 1
+guard_code:
+  - .github/actions/principles/
+  - .github/workflows/principles.yml
+  - src/nousergon_lib/merge_policy.py
+  - src/nousergon_lib/principles_review.py
+  - src/nousergon_lib/redline/
+  - src/nousergon_lib/review_policy.py

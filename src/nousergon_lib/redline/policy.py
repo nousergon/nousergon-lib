@@ -15,12 +15,18 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 from typing import Literal, cast
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from nousergon_lib.principles_review import git_command
 from nousergon_lib.yaml_strict import safe_load_unique
+
+#: Where a repository keeps its policy.
+POLICY_FILE = "redline-policy.yaml"
 
 
 class Topic(BaseModel):
@@ -118,3 +124,23 @@ def load_policy(path: Path) -> RedLinePolicy:
                 raise PolicyError(f"{ruleset}: unreadable ruleset ({type(exc).__name__})") from exc
             contexts |= _contexts(doc, ruleset)
     return policy.model_copy(update={"required_contexts": sorted(contexts)})
+
+
+def policy_at(root: Path, base: str) -> RedLinePolicy:
+    """The policy a repository keeps in :data:`POLICY_FILE`, read from its clone at the trusted commit
+    ``base``, so that a change can't alter the rules it is judged by. A repository without the file has
+    the content rules alone. The file is always guard code. Raises :class:`PolicyError` when the commit
+    or the file can't be read."""
+    git = git_command(root)
+    try:
+        listed = subprocess.run([*git, "ls-tree", "--name-only", f"{base}^{{commit}}", "--", POLICY_FILE],
+                                capture_output=True, text=True, check=True, timeout=60).stdout
+        text = subprocess.run([*git, "show", f"{base}:{POLICY_FILE}"],
+                              capture_output=True, text=True, check=True, timeout=60).stdout if listed else None
+        policy = RedLinePolicy(schema_version=1) if text is None else \
+            RedLinePolicy.model_validate(safe_load_unique(text))
+    except (OSError, ValueError, yaml.YAMLError, subprocess.SubprocessError) as exc:
+        raise PolicyError(f"{POLICY_FILE} is unreadable at {base} ({type(exc).__name__})") from None
+    if policy.ruleset_globs:
+        raise PolicyError(f"{POLICY_FILE}: name the checks in required_contexts; ruleset_globs is for load_policy")
+    return policy.model_copy(update={"guard_code": [*policy.guard_code, POLICY_FILE]})

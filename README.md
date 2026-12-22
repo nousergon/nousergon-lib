@@ -39,7 +39,9 @@ pip install "nousergon-lib[arcticdb] @ git+https://github.com/nousergon/nousergo
 
 ## Shared policy
 
-`nousergon_lib.review_policy` resolves PR complexity labels and determines whether a cross-family review is required. A single `complexity:low` label allows landing on passing checks. Mid, high, missing, unknown, and ambiguous complexity require an exact-head cross-family PASS. Red-line approval remains a separate gate.
+`nousergon_lib.merge_policy` says who writes a change, who reviews it and what it waits for before it merges, from its complexity label and whether it is a red line. A low change that is no red line merges on green checks. Mid, high, missing, unknown and ambiguous complexity need a pass on that exact head from another model family. A red line needs that pass and the owner's approval.
+
+`nousergon_lib.redline` says what a red line is. Its rules read the change; a repository adds its own paths in `redline-policy.yaml`. `python -m nousergon_lib.redline.approval --approver LOGIN` checks the owner's approval in GitHub Actions.
 
 ## OpenTofu modules
 

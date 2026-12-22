@@ -77,3 +77,17 @@ def classify_git(cwd: Path, repo: str, sha: str, policy: RedLinePolicy, *,
     """The findings of one commit on its own, its ``Red-line:`` trailers included."""
     return classify(repo, git_changes(cwd, sha), policy, authority=authority,
                     declared=declared(git_message(cwd, sha)))
+
+
+def classify_change(root: Path, repo: str, base: str, head: str, policy: RedLinePolicy, *,
+                    tested: str | None = None) -> list[Finding]:
+    """The findings of a pull request as one change, with the ``Red-line:`` trailers of its commits,
+    which can only add a finding.
+
+    The change is what ``head`` adds since it left ``base``, or what ``tested``, GitHub's merge of the
+    two, adds to ``base``. What one commit does and a later one undoes is no finding: it never lands.
+    Raises ``subprocess.SubprocessError`` when Git can't read the range."""
+    fork = _run(root, "merge-base", base, head).strip()
+    changes = git_changes(root, tested, base=base) if tested else git_changes(root, head, base=fork)
+    named = {line for sha in commits(root, f"{fork}..{head}") for line in declared(git_message(root, sha))}
+    return classify(repo, changes, policy, declared=named)
