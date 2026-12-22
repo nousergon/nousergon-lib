@@ -31,8 +31,7 @@ PRODUCT = "livefixture"
 ROOT, UNITS, STATE = Path("/opt") / PRODUCT, Path("/etc/systemd/system"), Path("/run") / PRODUCT / "state.json"
 WORKER, SLOT, TICK = f"{PRODUCT}.service", f"{PRODUCT}-slot@main.timer", f"{PRODUCT}-tick.timer"
 ALIAS = f"{PRODUCT}-alias.timer"
-#: Directories of the load path other than the one the deployer links into.
-OTHERS = {"vendor": Path("/usr/lib/systemd/system"), "run": Path("/run/systemd/system")}
+VENDOR, RUNTIME = Path("/usr/lib/systemd/system"), Path("/run/systemd/system")
 REGION = "us-east-1"
 TIMER = "[Timer]\nOnCalendar=yearly\n[Install]\nWantedBy=timers.target\n"
 ONESHOT = "[Service]\nType=oneshot\nExecStart=/usr/bin/true\n"
@@ -187,7 +186,7 @@ def clean() -> None:
     units = {Path(name).name for name in tree() if "@." not in name}
     if units:
         _ = subprocess.run(["systemctl", "stop", *units], check=False, capture_output=True)  # noqa: S607
-    for path in (*map(Path, tree()), *(folder / WORKER for folder in OTHERS.values())):
+    for path in (*map(Path, tree()), *VENDOR.glob(f"{PRODUCT}*"), *RUNTIME.glob(f"{PRODUCT}*")):
         path.unlink(missing_ok=True)
     shutil.rmtree(UNITS / f"{WORKER}.d", ignore_errors=True)
     _ = sh("systemctl", "daemon-reload")
@@ -257,26 +256,57 @@ def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(h
         _ = sh("systemctl", "enable", "--no-reload", f"other-{PRODUCT}.timer")
 
 
-@pytest.mark.parametrize("origin", [*OTHERS, "transient"])
-def test_a_running_unit_of_the_same_name_from_another_directory_is_refused(host: Host, origin: str) -> None:
+SLEEP = "[Service]\nExecStart=/usr/bin/sleep infinity\n"
+#: Triggers a service that every systemd ships, once a year.
+THEIR_TIMER = "[Timer]\nOnCalendar=yearly\nUnit=systemd-tmpfiles-clean.service\n"
+
+
+@pytest.mark.parametrize(
+    ("folder", "file", "text", "unit"),
+    [
+        (VENDOR, f"{PRODUCT}-slot@.timer", THEIR_TIMER, f"{PRODUCT}-slot@theirs.timer"),
+        (VENDOR, SLOT, THEIR_TIMER, SLOT),
+        (RUNTIME, WORKER, SLEEP, WORKER),
+        (None, WORKER, "", WORKER),
+    ],
+    ids=["vendor template", "vendor instance that is enabled", "runtime", "transient"],
+)
+def test_a_running_unit_of_another_owner_with_a_name_of_the_release_is_refused(
+    host: Host, folder: Path | None, file: str, text: str, unit: str
+) -> None:
     """Only /etc/systemd/system was looked at, so it was overridden and restarted as this product's."""
-    if origin == "transient":
-        _ = sh("systemd-run", f"--unit={WORKER}", "/usr/bin/sleep", "infinity")
-    else:
-        _ = (OTHERS[origin] / WORKER).write_text("[Service]\nExecStart=/usr/bin/sleep infinity\n")
+    if folder:
+        _ = (folder / file).write_text(text)
         _ = sh("systemctl", "daemon-reload")
-        _ = sh("systemctl", "start", WORKER)
-    before = [show(WORKER, name) for name in ("FragmentPath", "InvocationID", "MainPID", "ActiveState")]
-    assert before[-1] == "active" and not before[0].startswith(f"{UNITS}/")
+        _ = sh("systemctl", "start", unit)
+    else:
+        _ = sh("systemd-run", f"--unit={unit}", "/usr/bin/sleep", "infinity")
+    before = [show(unit, name) for name in ("ActiveState", "FragmentPath", "InvocationID")]
+    assert before[0] == "active" and not before[1].startswith(f"{UNITS}/")
     release = host.commit()
     assert host.deploy() == "error"
-    assert [show(WORKER, name) for name in ("FragmentPath", "InvocationID", "MainPID", "ActiveState")] == before
+    assert [show(unit, name) for name in ("ActiveState", "FragmentPath", "InvocationID")] == before
     assert tree() == {} and not (release / ".held").exists()
-    _ = sh("systemctl", "stop", WORKER)
-    if origin != "transient":
-        (OTHERS[origin] / WORKER).unlink()
+    _ = sh("systemctl", "stop", unit)
+    if folder:
+        (folder / file).unlink()
     assert host.deploy() == "ok"
     host.assert_runs(release)
+
+
+def test_a_vendor_instance_that_the_release_does_not_enable_keeps_running(host: Host) -> None:
+    theirs = f"{PRODUCT}-slot@theirs.service"  # of a template that the release ships
+    _ = (VENDOR / theirs).write_text(SLEEP)
+    _ = sh("systemctl", "daemon-reload")
+    _ = sh("systemctl", "start", theirs)
+    before = [show(theirs, name) for name in ("ActiveState", "FragmentPath", "InvocationID", "MainPID")]
+    for _ in range(2):
+        release = host.commit()
+        assert host.deploy() == "ok"
+        host.assert_runs(release)
+    assert before[0] == "active"
+    assert [show(theirs, name) for name in ("ActiveState", "FragmentPath", "InvocationID", "MainPID")] == before
+    _ = sh("systemctl", "stop", theirs)
 
 
 @pytest.mark.parametrize("command", ["systemctl daemon-reload", "systemctl enable", "systemctl restart"])

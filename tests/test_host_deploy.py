@@ -72,6 +72,8 @@ class Host:
             (Path(argv[3]) / "bin").mkdir(parents=True)
         elif argv[0] == "systemctl":
             return self.systemd(*argv[1:])
+        elif argv[0] == "systemd-analyze":
+            return self.systemd.unit_paths()
         elif "report" in argv:
             return json.dumps({"pid": 100, "release": os.path.realpath(self.root / "current/config/config.yaml")})
         return ""
