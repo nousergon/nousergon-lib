@@ -133,13 +133,7 @@ class Host:
         s3 = boto3.client("s3")
         _ = s3.create_bucket(Bucket=fleet_check_result.RESEARCH_BUCKET)
 
-        def dbg(argv: Sequence[str]) -> str:
-            out = host_release.run_command(argv)
-            if "enable" in argv:
-                print("DBG", sh("systemctl", "--version").splitlines()[0], tree())
-            return out
-
-        code = host_release.main(self.spec(), deployer=host_release.Deployer(self.spec(), run=dbg))
+        code = host_release.main(self.spec())
         key = fleet_check_result.key_for(f"{PRODUCT}_deploy")
         body = s3.get_object(Bucket=fleet_check_result.RESEARCH_BUCKET, Key=key)["Body"].read()
         status = json.loads(body)["status"]

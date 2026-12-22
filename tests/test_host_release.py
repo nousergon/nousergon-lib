@@ -29,8 +29,9 @@ INSTALL = "[Install]\nWantedBy=timers.target\n"
 
 
 class Systemd:
-    """systemctl against a unit directory; `live_host_release.py` runs the real one. `enable` was observed on systemd 255 in an offline chroot:
-    it links to the resolved file, replaces an enablement link of another release but exits 1 on an
+    """systemctl against a unit directory, as systemd 255 behaves; `live_host_release.py` runs the
+    real one of the CI runner (259, which links an alias to the unit's own link). `enable`
+    links to the resolved file, replaces an enablement link of another release but exits 1 on an
     alias or instance link of one, keeps an enablement link that already leads to the file, and exits
     0 having done nothing for a unit without install settings or with only Also=. Starting or
     stopping an unknown unit exits 5; `show` answers for any name."""
@@ -222,12 +223,13 @@ class Host:
             deploy.write_units(Path(argv[-1]), self.shipped())
         elif line == f"systemctl restart {self.worker}":
             self.running = os.path.realpath(self.root / "current/config/config.yaml")
+        elif self.stopped and "--property=ActiveState" in argv and argv[2] == self.worker:
+            return answer.replace("=active", "=inactive")
         elif "--property=MainPID" in argv and argv[2] == self.worker:
             main = next(self.pids)
             self.generation = OTHER if self.stale else main
             self.stale = max(self.stale - 1, 0)
             answer = answer.replace("MainPID=0", f"MainPID={main}").replace("InvocationID=", f"InvocationID={main}-")
-            return answer.replace("=active", "=inactive") if self.stopped else answer
         elif "health" in argv:
             if self.health_stdout_once is not None:
                 report, self.health_stdout_once = self.health_stdout_once, None
