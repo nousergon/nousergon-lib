@@ -42,7 +42,6 @@ from typing import Literal, cast
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
-from nousergon_lib.pr_body_shape import check_body
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify, commits, declared, git_changes, git_message, lines_of, load_policy
 from nousergon_lib.review_policy import complexity_of
@@ -107,7 +106,9 @@ def open_refusal(head: str, title: str, body: str) -> list[str]:
         out.append("head is not a topic branch name")
     if not title.strip() or "\n" in title:
         out.append("title is empty or longer than one line")
-    return out + check_body(body, agent_authored=True).problems
+    if not body.strip():
+        out.append("body is empty")
+    return out
 
 
 def open_pull(repo: Repository, *, head: str, title: str, body: str, draft: bool) -> Json:

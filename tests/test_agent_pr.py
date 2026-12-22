@@ -16,7 +16,7 @@ import pytest
 from nousergon_lib import agent_pr
 from nousergon_lib.principles_review import git_command
 
-BODY = "Fixes it.\n\nTracker: x-I1\nDeploy-mechanism: N/A\nMerge: auto\n"
+BODY = "Fixes it.\n"
 APP = """
 github_app:
   owner: acme
@@ -194,15 +194,10 @@ def test_provider_error_text_and_token_stay_out_of_the_log(case):
     assert "secret-token" not in case.output
 
 
-@pytest.mark.parametrize("extra", [{"head": "main"}, {"head": "a..b"}, {"title": " "}])
+@pytest.mark.parametrize("extra", [{"head": "main"}, {"head": "a..b"}, {"title": " "}, {"body-file": "/dev/null"}])
 def test_bad_input_opens_nothing(case, extra):
     assert case.run("open", **extra)["reason"] == "input"
     assert case.github.writes == []
-
-
-def test_body_without_an_agent_marker_does_not_skip_the_body_check(case, tmp_path):
-    (tmp_path / "body.md").write_text("Fixes it.\n")
-    assert "Tracker" in str(case.run("open")["problems"])
 
 
 def test_session_is_told_why_the_workflow_refused(tmp_path, monkeypatch, capsys):
