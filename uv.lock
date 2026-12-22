@@ -1211,6 +1211,7 @@ contracts = [
     { name = "jsonschema" },
 ]
 dev = [
+    { name = "markdown-it-py" },
     { name = "moto" },
     { name = "pyarrow" },
     { name = "pytest" },
@@ -1224,6 +1225,9 @@ gates = [
 ]
 github-app = [
     { name = "pyjwt", extra = ["crypto"] },
+]
+pr-body = [
+    { name = "markdown-it-py" },
 ]
 quant = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -1285,8 +1289,10 @@ requires-dist = [
     { name = "jsonschema", marker = "extra == 'gates'", specifier = ">=4.21" },
     { name = "krepis", specifier = ">=0.59.116" },
     { name = "krepis", extras = ["flow-doctor"], marker = "extra == 'flow-doctor'" },
+    { name = "markdown-it-py", marker = "extra == 'pr-body'", specifier = ">=3.0" },
     { name = "moto", marker = "extra == 'dev'", specifier = ">=5.0" },
     { name = "mypy-boto3-stepfunctions", marker = "extra == 'type-check'", specifier = ">=1.43" },
+    { name = "nousergon-lib", extras = ["pr-body"], marker = "extra == 'dev'" },
     { name = "numpy", marker = "extra == 'quant'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'quant-stats'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'quant-xs'", specifier = ">=1.24" },
@@ -1316,7 +1322,7 @@ requires-dist = [
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0" },
     { name = "typing-extensions", specifier = ">=4.4" },
 ]
-provides-extras = ["arcticdb", "quant", "quant-xs", "series-contract", "quant-stats", "flow-doctor", "github-app", "contracts", "gates", "rag", "rag-parquet", "rag-local-ann", "rerank", "artifact-completeness-parquet", "dev", "type-check"]
+provides-extras = ["arcticdb", "quant", "quant-xs", "series-contract", "quant-stats", "flow-doctor", "github-app", "contracts", "gates", "rag", "rag-parquet", "rag-local-ann", "rerank", "artifact-completeness-parquet", "pr-body", "dev", "type-check"]
 
 [[package]]
 name = "numpy"

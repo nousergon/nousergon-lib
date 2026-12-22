@@ -176,7 +176,10 @@ rerank = [
 # Kept as its own extra so json_count_field/csv_row_count-only consumers of
 # check_completeness don't pull it.
 artifact-completeness-parquet = ["pyarrow>=14.0"]
+# The rubric check (nousergon_lib.pr_rubric) finds its block with a CommonMark parser.
+pr-body = ["markdown-it-py>=3.0"]
 dev = [
+    "nousergon-lib[pr-body]",
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "moto>=5.0",
@@ -196,7 +199,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 # The fleet environment registry, a verbatim copy of nous-ergon-ops
 # governance/environments.yaml (nousergon_lib.env; alpha-engine-config-I12491).
-"nousergon_lib" = ["environments.yaml", "principles/*.yaml", "py.typed"]
+"nousergon_lib" = ["environments.yaml", "review-rubric.md", "principles/*.yaml", "py.typed"]
 "nousergon_lib.contracts" = ["*.schema.json"]
 "nousergon_lib.gates" = ["schemas/*.json"]
 # The derived, prefix-only cost SSoT the gate grades against. GENERATED in
