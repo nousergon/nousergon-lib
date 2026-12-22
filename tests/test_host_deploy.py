@@ -257,7 +257,7 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         ),
         ({"root": "/opt/an example"}, "deploy.root: "),
         ({"product": "example%n"}, "deploy.product: "),
-        ({"unit": f"[Timer]\n{INSTALL}Also=other.timer\n"}, "enable[0] has Also="),
+        ({"enable": ["example-slot@%x.timer"], "template": f"[Timer]\n{INSTALL}"}, "enable[0] is not a name"),
         ({"lock_path": "../host.lock"}, "lock_path must"),
         ({"lock_path": None}, "one lock source"),
         ({"source": {"repository": "example/host-config", "config": "../example/config.yaml"}}, "own folder"),
@@ -267,10 +267,38 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
 def test_a_section_that_would_fail_during_activation_is_refused_by_check(
     host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str], change: dict[str, Any], reason: str
 ) -> None:
-    if unit := change.pop("unit", None):
-        host.unit_content[TIMER] = unit
+    if template := change.pop("template", None):
+        host.unit_content["example-slot@.timer"] = template
     host.block |= change
     assert reason in refused(host.write(tmp_path / "product"), capsys)
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "Alias=%p-alias.timer",
+        "Alias=plain.timer",
+        'Alias="quoted.timer"',
+        "Alias=a.timer \\\n b.timer",
+        "Alias \\\n = b.timer",
+        "  Alias = other@.timer",
+        "[Unit]\n[Install]\nAlso=other.timer",
+    ],
+)
+def test_a_unit_that_would_install_or_enable_other_names_is_refused_however_it_is_written(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str], setting: str
+) -> None:
+    """`Alias=%p-alias.timer` was looked up as written, and systemd installed what it expands to."""
+    host.unit_content[TIMER] = f"[Timer]\n# Alias=\n{INSTALL}{setting}\n"
+    key = "Also" if "Also" in setting else "Alias"
+    line = 5 + setting.partition(key)[0].count("\n")
+    assert f"has {key}= on line {line}" in refused(host.write(tmp_path / "product"), capsys)
+
+
+def test_a_shipped_explicit_instance_is_refused(host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """It takes an instance away from another owner's template, whose name is not looked up."""
+    host.unit_content["example-slot@main.service"] = "[Service]\n"
+    assert "is an explicit instance" in refused(host.write(tmp_path / "product"), capsys)
 
 
 @pytest.mark.parametrize("name", ["example.service.d", "notes.txt"])

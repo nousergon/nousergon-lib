@@ -66,12 +66,14 @@ UNIT_SUFFIXES: Final = frozenset(
 )
 #: A unit file's section headers (systemd.syntax(7)).
 SECTION: Final = re.compile(r"^[ \t]*\[([^\]\n]*)\][ \t]*$", re.MULTILINE)
-#: The settings that make another unit start this one. An alias alone starts nothing at boot.
+#: The settings that make another unit start this one.
 STARTED_BY: Final = re.compile(r"^[ \t]*(WantedBy|RequiredBy|UpheldBy)[ \t]*=[ \t]*\S", re.MULTILINE)
-#: Enabling a unit with this setting enables the units it names, whoever owns them.
-ALSO: Final = re.compile(r"^[ \t]*Also[ \t]*=[ \t]*\S", re.MULTILINE)
-#: Other names that enabling a unit links to it.
-ALIAS: Final = re.compile(r"^[ \t]*Alias[ \t]*=(.*)$", re.MULTILINE)
+#: The settings with which a unit file installs or enables names other than its own. systemd expands,
+#: unquotes and joins their values, so they are refused, not read: on any line but a comment, and with
+#: the `=` on the next line.
+NAMING: Final = re.compile(r"^(?![ \t]*[#;]).*(Alias|Also)[\s\\]*=", re.MULTILINE)
+#: A unit name that systemctl takes as it is written; it escapes any other character.
+UNIT_NAME: Final = re.compile(r"[A-Za-z0-9:_.\\@-]+")
 #: CloudWatch's static comparisons that a 0 can breach and a 1 not.
 COMPARISONS: Final[Mapping[object, Callable[[float, float], bool]]] = {
     "LessThanThreshold": operator.lt,
@@ -107,6 +109,11 @@ class Units:
         for number, path in enumerate(files.values()):
             if path.suffix not in UNIT_SUFFIXES or not path.is_file():
                 raise Refused(f"units: entry {number} by name is not a unit file")
+            if template(path.name) != path.name:
+                raise Refused(f"units: entry {number} by name is an explicit instance: ship its template")
+            if found := NAMING.search(text := path.read_text()):
+                line = text.count("\n", 0, found.start(1)) + 1
+                raise Refused(f"units: entry {number} by name has {found[1]}= on line {line}, which is not supported")
         if len(set(self.enabled)) != len(self.enabled):
             raise Refused("a unit is declared twice")
         if any(Path(unit).suffix != ".service" for unit in self.workers):
@@ -116,12 +123,9 @@ class Units:
         for unit in self.enabled:
             if "@." in unit or template(unit) not in files:
                 raise Refused(f"{self.place(unit)} is not shipped, or is a template without an instance")
-            install = install_section(files[template(unit)]) or ""
-            if ALSO.search(install):
-                raise Refused(
-                    f"{self.place(unit)} has Also=, which enables units outside this release: declare each unit"
-                )
-            if not STARTED_BY.search(install):
+            if not UNIT_NAME.fullmatch(unit):
+                raise Refused(f"{self.place(unit)} is not a name that systemctl takes as it is written")
+            if not STARTED_BY.search(install_section(files[template(unit)]) or ""):
                 raise Refused(f"{self.place(unit)} is started by no other unit at boot")
         if staged:
             return
@@ -645,16 +649,14 @@ class Deployer:
 
     def owned(self) -> dict[str, str]:
         """The links of this product: the unit files `converge` links through `current`, the links
-        `systemctl enable` makes to the release it resolved, the other links that name one of those
-        unit files, and any link that is still as it was when the installed release was proven."""
-        links, proven = self.links(), Proof.read(self.spec.root)
+        `systemctl enable` makes to the release it resolved, and the other links that name one of
+        those unit files."""
+        links = self.links()
         own = {name for name, target in links.items() if target.startswith(f"{self.spec.root}/")}
         return {
             name: target
             for name, target in links.items()
-            if name in own
-            or (Path(target).parent == self.units_dir and Path(target).name in own)
-            or (proven and proven.links.get(name) == target)
+            if name in own or (Path(target).parent == self.units_dir and Path(target).name in own)
         }
 
     def show(self, unit: str, *properties: str) -> list[str]:
@@ -679,14 +681,14 @@ class Deployer:
             def kept(link: str, target: str) -> bool:
                 if target.startswith(enabled_by_systemctl):
                     return this_release is not None and target.startswith(this_release)
-                if "/" not in link:  # a unit file, or an alias of one
+                if "/" not in link:  # a unit file, or an instance of one
                     return link in files or (Path(target).parent == self.units_dir and Path(target).name in files)
                 return Path(link).name in enabled
 
             return {link: target for link, target in self.owned().items() if not kept(link, target)}
 
         shipped = self.spec.root / "current" / "systemd"
-        for link, target in self.owned().items():  # aliases and instances, which systemctl refuses to move
+        for link, target in self.owned().items():  # instances, which systemctl refuses to move
             if "/" not in link and Path(target).parent != shipped:
                 self.unlink(link, target)
         for name in sorted(files - self.owned().keys()):
@@ -695,19 +697,6 @@ class Deployer:
             _ = self.run(["systemctl", "daemon-reload"])
         if enabled:
             _ = self.run(["systemctl", "enable", *enabled])
-        # systemd 252 to 255 link an alias to the release's file, outside its own directories, and then runs
-        # it as a second unit. Link it to the unit's own link, as systemd 259 does.
-        links = {
-            link: target
-            for link, target in self.owned().items()
-            if "/" not in link and target.startswith(enabled_by_systemctl)
-        }
-        aliases = {link: Path(target).name for link, target in links.items() if Path(target).name != template(link)}
-        for alias, unit in aliases.items():
-            self.unlink(alias, links[alias])
-            self.link(alias, self.units_dir / unit)
-        if aliases:
-            _ = self.run(["systemctl", "daemon-reload"])
         starts = units.enable if units else ()
         # Not waited for: a unit may be, or start, the one this deploy runs in.
         if timers := [unit for unit in starts if unit.endswith(".timer")]:
@@ -733,8 +722,7 @@ class Deployer:
 
     def refuse_foreign(self, *releases: Path | None) -> None:
         """Refuse when a file name that one of `releases` brings to systemd is somebody else's: of a
-        unit file or template it ships, an instance it enables or an alias. A staged release brings
-        none. A name is taken when any directory systemd loads units from holds a file, link or mask
+        unit file or template it ships or an instance it enables. A staged release brings none. A name is taken when any directory systemd loads units from holds a file, link or mask
         called that, other than this product's own link. Runtime, transient and generated units are
         files there too; a template and an explicit instance of it are two names."""
         names: set[str] = set()
@@ -744,14 +732,16 @@ class Deployer:
             except Exception:  # its configuration no longer reads; its files still name what it installed.
                 units = Units()
             if units is not None:
-                files = list((release / "systemd").glob("*"))
-                aliases = " ".join(" ".join(ALIAS.findall(install_section(file) or "")) for file in files)
-                names |= {*(file.name for file in files), *units.enabled, *aliases.split()}
-        folders = [Path(line) for line in self.run(["systemd-analyze", "unit-paths"]).splitlines()]
+                names |= {*(file.name for file in (release / "systemd").glob("*")), *units.enabled}
+        folders = [Path(line) for line in self.run(["systemd-analyze", "unit-paths"]).splitlines() if line.strip()]
         if self.units_dir not in folders:
             raise Refused("systemd-analyze unit-paths does not list the unit directory")
         ours = {self.units_dir / name for name in self.owned()}
         taken = {name for name in names for f in folders if f / name not in ours and os.path.lexists(f / name)}
+        # `systemctl enable` reads [Install] in a unit's own drop-ins too.
+        for drop in (d for name in names for f in folders for d in (f / f"{name}.d").glob("*.conf")):
+            if drop.is_file() and NAMING.search(drop.read_text()):
+                taken.add(f"{drop.parent.name}/{drop.name}")
         if taken:
             raise Refused(
                 f"a unit of another owner has a name of this product: {', '.join(sorted(taken))}: move it away"

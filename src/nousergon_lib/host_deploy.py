@@ -3,7 +3,9 @@
 `python -m nousergon_lib.host_deploy --config FILE deploy|check|contract` maps the section
 to a `host_release.ReleaseSpec`. The product's folder holds that file and either static
 systemd units in `units/` or a `render` command that writes them; its hash lock must include
-this package, because each release is validated and later deployed by its own copy.
+this package, because each release is validated and later deployed by its own copy. A unit file
+must be plain or a template, not an explicit instance (`x@i.timer`), and `Alias=` and `Also=` are
+refused: the names a release brings to systemd are its file names and the instances it enables.
 
 The first run on an empty host is the same `deploy`, from any Python with this package and any
 copy of the file: it creates `<root>`, the checkout and the release, and the deploy timer the
