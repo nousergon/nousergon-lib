@@ -844,8 +844,9 @@ class Deployer:
 
     def observe(self, release: Path) -> Proof:
         """Prove `release` live now, or raise: every file it ships is linked through `current`; every
-        unit it enables has its own enablement link and is active; and the probe reports ready on
-        this release and, if it names a process, on a worker's. systemctl is-enabled is not asked: it
+        unit it enables, of any type, has its own enablement link, is active and was loaded from the
+        release's file; and the probe reports ready on this release and, if it names a process, on a
+        worker's. systemctl is-enabled is not asked: it
         answers yes for a template instance whose enablement link is gone."""
         units, links = self.units(release), self.owned()
         current, resolved = self.spec.root / "current", release.resolve()
@@ -858,10 +859,12 @@ class Deployer:
             alias = (f"{resolved}/systemd/{unit}", str(self.units_dir / unit))  # systemd 255, systemd 259
             if not any(Path(k).name == unit if "/" in k else v in alias for k, v in links.items()):
                 raise Drift(unit, "no enablement link: its [Install] section names none, or it was removed")
-            (state,) = self.show(unit, "ActiveState")
+            state, file, reload = self.show(unit, "ActiveState", "FragmentPath", "NeedDaemonReload")
             worker = units is not None and unit in units.workers
             if state != "active":
                 raise (Unproven if worker else Drift)(unit, f"is {state}")
+            if Path(file).resolve() != resolved / "systemd" / template(unit) or reload != "no":
+                raise Drift(unit, "systemd has not loaded this release's unit file")
             if worker:  # only services have a main process
                 invocations[unit], pid = self.show(unit, "InvocationID", "MainPID")
                 pids.add(pid)

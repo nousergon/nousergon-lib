@@ -177,8 +177,12 @@ jobs:
   # instead of skipping where it cannot run, and pytest fails on an uncollected path, so this job
   # cannot pass without having run it.
   host-release-live:
-    name: host_release on a real systemd
-    runs-on: ubuntu-latest
+    name: host_release on a real systemd (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]  # systemd 255 and 259, which link an alias differently
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     permissions:
       contents: read

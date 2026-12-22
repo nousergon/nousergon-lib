@@ -101,6 +101,8 @@ class Systemd:
             known = {
                 "ActiveState": self.states.get(units[0], "active" if units[0] in self.invocations else "inactive"),
                 "InvocationID": self.invocations.get(units[0], ""),
+                "FragmentPath": str(self.file(units[0]) or ""),
+                "NeedDaemonReload": "no" if self.loaded == self.tree() else "yes",
                 **({"MainPID": "0"} if units[0].endswith(".service") else {}),
             }
             asked = [word.removeprefix("--property=") for word in argv if word.startswith("--property=")]
@@ -1078,6 +1080,7 @@ DRIFTS = (
     "enablement removed",
     "alias removed",
     "proof unreadable",
+    "not reloaded",
 )
 
 
@@ -1085,6 +1088,9 @@ def drift(host: WorkerlessHost, change: str) -> None:
     link = host.units_dir / HEALTH_TIMER
     if change == "timer stopped":
         del host.systemd.invocations[HEALTH_TIMER]
+        return
+    if change == "not reloaded":
+        host.systemd.loaded = {}
         return
     if change == "proof unreadable":
         _ = deploy.Proof.path(host.root).write_text("{")

@@ -130,11 +130,11 @@ class Host:
 
     @mock_aws
     def deploy(self) -> str:
-        """One run through the real publisher; the envelope status AWS received."""
+        """One run of the real command and publisher; the envelope status AWS received."""
         s3 = boto3.client("s3")
         _ = s3.create_bucket(Bucket=fleet_check_result.RESEARCH_BUCKET)
 
-        code = host_release.main(self.spec())
+        code = host_deploy.main(["--config", str(self.source / PRODUCT / "config.yaml"), "deploy"])
         key = fleet_check_result.key_for(f"{PRODUCT}_deploy")
         body = s3.get_object(Bucket=fleet_check_result.RESEARCH_BUCKET, Key=key)["Body"].read()
         status = json.loads(body)["status"]
@@ -226,10 +226,14 @@ def test_a_release_whose_worker_does_not_run_it_is_rolled_back(host: Host, failu
 
 
 @pytest.mark.parametrize("command", ["systemctl daemon-reload", "systemctl enable", "systemctl restart"])
-def test_a_deployer_killed_during_an_upgrade_is_completed_by_the_next_run(host: Host, command: str) -> None:
-    _ = host.commit()
-    assert host.deploy() == "ok"
+@pytest.mark.parametrize("installed", [False, True])
+def test_a_deployer_killed_during_an_activation_is_completed_by_the_next_run(
+    host: Host, installed: bool, command: str
+) -> None:
     release = host.commit()
+    if installed:
+        assert host.deploy() == "ok"
+        release = host.commit()
     host.killed_before(command)
     assert host.deploy() == "ok"
     host.assert_runs(release)
