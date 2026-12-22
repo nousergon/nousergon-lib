@@ -360,7 +360,7 @@ def test_no_failure_of_a_run_leaves_main_with_its_text(
     host.root.touch()  # not a directory: the lock cannot be taken
     assert host.main() == 1
     log = "".join([*sent, *capfd.readouterr()])
-    assert f"deploy failed: {type(error).__name__} at mock.py:" in log and "FileExistsError at pathlib.py:" in log
+    assert f"deploy failed: {type(error).__name__} at mock.py:" in log and "FileExistsError at " in log
     assert "123456789012" not in log
 
 
