@@ -13,7 +13,7 @@ Commands are argv lists, run without a shell. `{release}` in them is the release
 (`{release}/config` is the product's folder, `{release}/venv` its virtualenv) and, in
 `render`, `{units}` is the directory to write. `prepare` runs earlier, as root, to finish the
 virtualenv (for example to generate code into it): there only `{venv}`, its path, is replaced, a
-command may be repeated, and one that takes over ten minutes is stopped with exit status 124.
+command may be repeated, and one that outlasts `host_release.PREPARE_SECONDS` exits 124.
 
 A failure is reported by section, position in it (counted from 0) and exit status, never by a
 value or a command's output. Qualification command 0 is the release's own `check`; the section's
