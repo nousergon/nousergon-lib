@@ -315,7 +315,22 @@ OWN_CHECK = {
         "render": ["{release}/venv/bin/own", "render", "{units}"],
     },
     "commands": [["{release}/venv/bin/own", "check", "{config}", "{repository}/own/config.yaml"]],
+    "expected_units": True,
 }
+
+ALARM = {
+    "MetricName": "example_deploy_ok",
+    "Namespace": "Example/Infra",
+    "Period": 7200,
+    "EvaluationPeriods": 1,
+    "TreatMissingData": "breaching",
+    "Statistic": "Minimum",
+    "ComparisonOperator": "LessThanThreshold",
+    "Threshold": 1,
+    "ActionsEnabled": True,
+    "AlarmActions": ["example-alerts-topic"],
+}
+STAGED_PLACEHOLDER = {"release": {"version": "0.0.0", "lock_sha256": "0" * 64, "staged": True}}
 
 
 class Repository:
@@ -344,6 +359,8 @@ class Repository:
             "render": ["render"],
         }
         self.put("waiting/config.yaml", {"deploy": waiting})
+        self.put("waiting/check.yaml", {"first_release": True})
+        self.put("example/deploy-alarm.json", json.dumps(ALARM))
         signals = {name: {"status": "emitted"} for name in ("execution", "cost", "resource", "data", "outcome")}
         text = ("authority_tier", "log_location", "alert_channel", "severity_source", "console_surface", "retention")
         self.put(
@@ -420,12 +437,17 @@ def test_a_long_file_is_named_but_never_blocks_a_merge(
         ({}, {"source": {"repository": "example/host-config", "config": "own/config.yaml"}}, "names another file"),
         ({}, {"key_of_no_version": 1}, "example: host_deploy check exited 1"),
         ({"example/deploy-alarm.json": "{}"}, {}, "example: deploy-alarm.json exited 1"),
+        ({"example/deploy-alarm.json": None}, {}, "example: deploy-alarm.json exited 1"),
+        ({}, STAGED_PLACEHOLDER, "example: deploy.release is 0.0.0 exactly while"),
+        ({"example/check.yaml": {"first_release": True}}, {}, "example: deploy.release is 0.0.0 exactly while"),
+        ({"own/expected-units/own.service": None}, {}, "own: expected-units/ exists exactly when"),
+        ({"example/expected-units/a.service": "[Service]\n"}, {}, "example: expected-units/ exists exactly when"),
         ({"own/check.yaml": {**OWN_CHECK, "comands": []}}, {}, "own: check.yaml: Value error, unknown key"),
         ({"own/expected-units/own.service": "[Service]\nNice=1\n"}, {}, "own: the rendered units differ"),
         ({"example/observability.d/example.yaml": "component_id: example\n"}, {}, "observability.d/example.yaml: "),
         ({"example/observability.d/example.yaml": None}, {}, "no component was checked"),
         (
-            dict.fromkeys(("example/config.yaml", "own/config.yaml", "own/check.yaml")),
+            dict.fromkeys(("example/config.yaml", "example/deploy-alarm.json", "own/config.yaml", "own/check.yaml")),
             {},
             "no product was checked",
         ),

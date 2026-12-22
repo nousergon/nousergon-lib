@@ -27,6 +27,7 @@ Sections of the file other than `deploy` belong to the product and are not read.
 `--config SETTINGS check-repository` checks a configuration repository whole, before a merge:
 `RepositorySettings` is its settings file, at the root. It builds each product as its host will, in a
 temporary directory and from the tracked files: lock, digest, install, render, `check`, deploy alarm.
+A product that is not staged must have its alarm, in `deploy-alarm.json`.
 A product is a folder with a `config.yaml`, so that name is kept for products. What its deploy
 section doesn't say is in `check.yaml` beside it (`ProductCheck`). `prepare` and `qualify` need the
 host and are not run. All products are checked, and one failure fails the run. A failed command's
@@ -208,6 +209,10 @@ class ProductCheck(_Section):
     own_deployer: OwnDeployer | None = None
     #: Run in the built release. Each must exit 0. `{repository}` is the root of the configuration repository.
     commands: tuple[Argv, ...] = ()
+    #: Its pin is 0.0.0 until its first release exists. Refused with any other pin, so it is removed then.
+    first_release: bool = False
+    #: The rendered units must equal the files in `expected-units/`, comments aside.
+    expected_units: bool = False
 
 
 class RepositorySettings(_Section):
@@ -455,9 +460,13 @@ def _check_product(root: Path, file: Path, fetch: Callable[[str], bytes]) -> lis
         if block.source.config != file:
             raise Refused("deploy.source.config names another file than this one")
         release, wanted = block.release, spec(block)
-    if release.version == "0.0.0":
+    if (release.version == "0.0.0") != extra.first_release:
+        raise Refused("deploy.release is 0.0.0 exactly while check.yaml says `first_release: true`")
+    if (source / file.with_name("expected-units")).is_dir() != extra.expected_units:
+        raise Refused("expected-units/ exists exactly when check.yaml says `expected_units: true`")
+    if extra.first_release:
         if own or not release.staged:
-            raise Refused("deploy.release is 0.0.0, waiting for a first release: only a staged product may wait")
+            raise Refused("only a staged product may wait for its first release")
         check(config, load(config))
         return None
 
@@ -486,7 +495,7 @@ def _check_product(root: Path, file: Path, fetch: Callable[[str], bytes]) -> lis
     if block:
         host_deploy = [python, "-I", "-m", "nousergon_lib.host_deploy", "--config", str(values["config"])]
         checks["host_deploy check"] = [*host_deploy, "check"]
-        if (alarm := built / "config/deploy-alarm.json").exists():
+        if (alarm := built / "config/deploy-alarm.json").exists() or not release.staged:
             checks["deploy-alarm.json"] = [*host_deploy, "contract", "--alarm", str(alarm)]
     for place, argv in checks.items():
         try:
@@ -494,7 +503,7 @@ def _check_product(root: Path, file: Path, fetch: Callable[[str], bytes]) -> lis
         except CommandFailed as failure:
             raise Refused(f"{place} exited {failure.returncode}") from None
     rendered = _unit_lines(built / "systemd")
-    if (expected := built / "config/expected-units").is_dir() and _unit_lines(expected) != rendered:
+    if extra.expected_units and _unit_lines(built / "config/expected-units") != rendered:
         raise Refused("the rendered units differ from expected-units/")
     return sorted(rendered)
 
