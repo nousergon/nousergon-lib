@@ -563,14 +563,14 @@ def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
         fake.commit = commit
         _ = fake.deploy()
     fake.commit, fake.fail_once = "c" * 40, {" health"}
-    swap = deploy.swap
+    point = deploy.point
 
-    def link(path: Path, target: Path) -> None:
-        swap(path, target)
+    def pointing(path: Path, target: Path) -> None:
+        point(path, target)
         if path.name == "current" and target.name == "b" * 40:
             raise SystemExit("stopped in the rollback")
 
-    monkeypatch.setattr(deploy, "swap", link)
+    monkeypatch.setattr(deploy, "point", pointing)
     with pytest.raises(SystemExit):
         _ = fake.deploy()
     monkeypatch.undo()
@@ -692,15 +692,16 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
     elif failure == "earlier generation":  # healthy records, but not written by this activation
         host.stale = 1
     elif failure == "unit link":  # a filesystem error while linking the units, raised once
-        swap, failed = deploy.swap, list[Path]()
+        host.unit_content["example-added.service"] = "[Service]\n"
+        link, failed = deployer.link, list[str]()
 
-        def link(path: Path, target: Path) -> None:
-            if path.parent == host.units_dir and not failed:
-                failed.append(path)
-                raise PermissionError(path)
-            swap(path, target)
+        def linking(name: str, target: Path) -> None:
+            if not failed:
+                failed.append(name)
+                raise PermissionError(name)
+            link(name, target)
 
-        monkeypatch.setattr(deploy, "swap", link)
+        monkeypatch.setattr(deployer, "link", linking)
     else:
         host.fail_once = {failure}  # the rollback's own activation succeeds
     status, summary = deployer.deploy()
@@ -990,7 +991,7 @@ class WorkerlessHost(Host):
             "active": self.systemd.active,
             "current": current and current.name,
             "previous": previous and previous.name,
-            "open": deploy.Activation.path(self.root).exists() or (self.root / "displaced").exists(),
+            "open": deploy.Activation.path(self.root).exists(),
         }
 
 
@@ -1052,6 +1053,8 @@ def test_a_staged_release_leaves_units_owned_by_another_deployer_until_a_commit_
     assert host.systemctl() == [] and list(host.units_dir.iterdir()) == [owned]
     assert (host.root / "current/systemd" / SLOT_TIMER).is_file()
     host.commit, host.staged = "b" * 40, False
+    assert host.published() == ["error"] and owned.read_text() == "owned elsewhere"
+    owned.unlink()
     assert host.deploy() == ("ok", "0", host.commit)
     assert owned.resolve() == host.root / "releases" / host.commit / "systemd" / HEALTH_TIMER
     assert host.systemd.active == {SLOT, HEALTH_TIMER}
@@ -1083,21 +1086,6 @@ def test_the_virtualenv_the_running_deployer_imports_from_is_not_pruned(tmp_path
     deployer.bin.mkdir(parents=True)
     assert deployer.deploy()[0] == "ok"
     assert deployer.bin.is_dir()
-
-
-def test_a_unit_another_owner_took_over_is_neither_stopped_nor_removed_when_the_release_drops_it(
-    tmp_path: Path,
-) -> None:
-    host = WorkerlessHost(tmp_path)
-    host.enable = [SLOT, HEALTH_TIMER]
-    _ = host.deploy()
-    taken = host.units_dir / HEALTH_TIMER
-    taken.unlink()
-    _ = taken.write_text("[Timer]\nowner=other\n")
-    host.commit, host.enable = "b" * 40, [SLOT]
-    del host.unit_content[HEALTH_TIMER]
-    assert host.deploy() == ("ok", "0", host.commit)
-    assert HEALTH_TIMER in host.systemd.active and "owner=other" in taken.read_text()
 
 
 def test_a_deploy_does_not_stop_the_service_it_runs_in_when_the_release_drops_it(
@@ -1267,9 +1255,7 @@ def drift(host: WorkerlessHost, change: str) -> None:
 
 
 def drifting(tmp_path: Path) -> WorkerlessHost:
-    host = WorkerlessHost(tmp_path)
-    host.unit_content[HEALTH_TIMER] += "Alias=example-alias.timer\n"
-    host.enable = [SLOT, HEALTH_TIMER]
+    host = installing(tmp_path)
     assert host.deploy()[0] == "ok"
     return host
 
@@ -1295,27 +1281,6 @@ def test_a_unit_no_longer_installed_as_proven_turns_the_run_red_and_is_reinstall
     assert host.published() == ["error"]
     assert host.published() == ["error" if held else "ok"]
     assert host.systemctl() == []
-
-
-@pytest.mark.parametrize("change", ["overwritten", "masked"])
-def test_what_another_owner_put_at_a_unit_path_is_never_replaced_by_a_repair(tmp_path: Path, change: str) -> None:
-    """Its only copy was lost: a repair saved nothing, and the run reported the unit reinstalled."""
-    host = drifting(tmp_path)
-    installed = host.state()
-    drift(host, change)
-    before = host.state()
-    for _ in range(2):
-        assert host.published() == ["error"]
-        assert host.state() == {**before, "loaded": True}
-    (host.units_dir / HEALTH_TIMER).unlink()
-    host.failing = host.commit  # the repair stays unfinished, and the owner comes back
-    assert host.published() == ["error"] and host.state()["open"]
-    drift(host, change)
-    before = host.state()
-    assert host.published() == ["error"] and host.state()["units"] == before["units"]
-    (host.units_dir / HEALTH_TIMER).unlink()
-    host.failing = None
-    assert host.published() == ["ok"] and host.state() == installed
 
 
 def test_what_systemd_loaded_is_read_after_a_reload_and_must_be_the_release_file(tmp_path: Path) -> None:
@@ -1347,80 +1312,11 @@ def test_a_worker_that_restarts_between_runs_turns_each_of_those_runs_red(tmp_pa
     assert deployer.deploy()[0] == "ok"
 
 
-OWNED = {
-    SLOT_TIMER: f"[Timer]\nowner=other\n{INSTALL}",
-    HEALTH_TIMER: f"[Timer]\nowner=other\n{INSTALL}",
-    "example-health.service": "[Service]\nowner=other\n",
-}
-
-
-def taking_over(tmp_path: Path) -> WorkerlessHost:
-    """A host on which another owner's units run under names the product is about to install."""
+def installing(tmp_path: Path) -> WorkerlessHost:
     host = WorkerlessHost(tmp_path)
-    for name, text in OWNED.items():
-        _ = (host.units_dir / name).write_text(text)
-    _ = host.systemd("enable", SLOT)
-    _ = host.systemd("start", SLOT, HEALTH_TIMER)
+    host.unit_content[HEALTH_TIMER] += "Alias=example-alias.timer\n"
     host.enable = [SLOT, HEALTH_TIMER]
     return host
-
-
-@pytest.mark.parametrize("staged_first", [False, True])
-def test_a_failed_activation_gives_back_the_unit_files_it_took_from_another_owner(
-    tmp_path: Path, staged_first: bool
-) -> None:
-    """The rollback disabled and removed them, so a job this product only meant to take over
-    stopped running with nothing red."""
-    host = taking_over(tmp_path)
-    if staged_first:
-        host.staged = True
-        assert host.deploy()[0] == "ok"
-        host.commit, host.staged = "b" * 40, False
-    before = host.state()
-    host.failing = host.commit
-    assert host.deploy()[0] == "error"
-    assert host.state() == before
-
-
-def test_a_displaced_worker_that_does_not_run_again_keeps_the_rollback_open(tmp_path: Path) -> None:
-    """Its start was queued and never looked at, so a rollback was reported complete, and the saved
-    file deleted, while the unit was refused by the start limit the failed release had used up."""
-    host = WorkerlessHost(tmp_path)
-    host.workers, host.enable, host.failing = [WORKER], [], host.commit
-    host.unit_content = {WORKER: f"[Service]\n{INSTALL}"}
-    theirs = host.units_dir / WORKER
-    _ = theirs.write_text(f"[Service]\nowner=other\n{INSTALL}")
-    _ = host.systemd("enable", WORKER)
-    host.systemd.states[WORKER] = "activating"
-    with pytest.raises(ValueError, match="starting: run again"):
-        _ = host.deploy()
-    del host.systemd.states[WORKER]
-    _ = host.systemd("start", WORKER)
-    before, run = host.state(), host.run
-
-    def limited(argv: Sequence[str]) -> str:
-        if argv[:2] == ["systemctl", "restart"] and not theirs.is_symlink():
-            host.systemd.states[WORKER] = "failed"
-        return run(argv)
-
-    deployer = host.deployer()
-    deployer.run = limited
-    status, summary = deployer.deploy()
-    assert (status, "rollback incomplete" in summary, host.state()["open"]) == ("error", True, True)
-    del host.systemd.states[WORKER]
-    assert host.deploy()[0] == "error" and host.state() == {**before, "open": False}
-    assert host.systemctl()[-2:] == [f"systemctl {verb} {WORKER}" for verb in ("reset-failed", "restart")]
-
-
-def test_a_unit_another_owner_enabled_is_not_taken_over_by_a_release_that_does_not_enable_it(tmp_path: Path) -> None:
-    """The file was given back but not the link that enabled it, so the job was gone after a reboot."""
-    host = WorkerlessHost(tmp_path)
-    _ = (host.units_dir / HEALTH_TIMER).write_text(OWNED[HEALTH_TIMER])
-    _ = host.systemd("enable", HEALTH_TIMER)
-    host.unit_content[HEALTH_TIMER] = "[Timer]\n"
-    before = host.systemd.tree()
-    assert host.published() == ["error"]
-    assert host.systemd.tree() == before and host.systemctl() == [] and not host.state()["open"]
 
 
 def upgrading(tmp_path: Path) -> WorkerlessHost:
@@ -1442,16 +1338,123 @@ def repairing(tmp_path: Path) -> WorkerlessHost:
 
 
 def rolling_back(tmp_path: Path) -> WorkerlessHost:
-    host = taking_over(tmp_path)
+    host = upgrading(tmp_path)
     host.failing = host.commit
     return host
+
+
+def killed(host: WorkerlessHost, step: str) -> WorkerlessHost:
+    deployer = host.deployer()
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(Killed):
+        patch.setattr(*((deploy, step) if step == "point" else (deployer, step)), Mock(side_effect=Killed))
+        _ = deployer.deploy()
+    assert host.state()["open"]
+    return host
+
+
+def recorded(tmp_path: Path) -> WorkerlessHost:
+    """Only the record of the first activation was written; `current` names nothing yet."""
+    return killed(installing(tmp_path), "point")
+
+
+def half_upgraded(tmp_path: Path) -> WorkerlessHost:
+    """`current` names the new release already, and what it drops is still installed."""
+    return killed(upgrading(tmp_path), "converge")
+
+
+def unrestorable(tmp_path: Path) -> WorkerlessHost:
+    """The rollback stays open: the release it goes back to cannot be proven."""
+    host = rolling_back(tmp_path)
+    run = host.run
+
+    def failing(argv: Sequence[str]) -> str:
+        if argv[:2] == ["systemctl", "daemon-reload"] and (host.root / "releases" / host.commit / ".held").exists():
+            raise CommandFailed(1)
+        return run(argv)
+
+    deployer = host.deployer()
+    deployer.run = failing
+    status, summary = deployer.deploy()
+    assert status == "error" and "rollback incomplete: " in summary and host.state()["open"]
+    return host
+
+
+FOREIGN = {
+    "file": lambda path: path.write_text(f"[Timer]\nowner=other\n{INSTALL}"),
+    "link": lambda path: path.symlink_to("/opt/other/example.timer"),
+    "mask": lambda path: path.symlink_to("/dev/null"),
+}
+
+
+@pytest.mark.parametrize("unit", [HEALTH_TIMER, "example-alias.timer", SLOT])
+@pytest.mark.parametrize("kind", FOREIGN)
+@pytest.mark.parametrize("start", [installing, upgrading, repairing, recorded, half_upgraded, unrestorable])
+def test_a_unit_path_that_holds_something_foreign_is_refused_before_anything_changes(
+    tmp_path: Path, aws: Aws, start: Any, kind: str, unit: str
+) -> None:
+    """The deployer took such files over and gave them back when it failed. That lost the only copy
+    in one case and left a rollback that could never finish in another."""
+    for name in ("undisturbed", "moved"):
+        (tmp_path / name).mkdir()
+    undisturbed, host = start(tmp_path / "undisturbed"), start(tmp_path / "moved")
+    path, aside = host.units_dir / unit, tmp_path / "aside"
+    path.unlink(missing_ok=True)
+    FOREIGN[kind](path)
+    before = host.state()
+    held = [*host.root.glob("releases/*/.held")]
+    for _ in range(2):
+        host.calls.clear()
+        assert host.main() == 1
+        assert f"not this product's own link at its unit path: {unit}: move it away" in aws.bodies[-1]
+        assert host.state() == before and host.systemctl() == []
+        assert [*host.root.glob("releases/*/.held")] == held
+    _ = host.systemd.invocations.pop(unit, None)  # stopped and moved, as the module's documentation says
+    _ = path.rename(aside)
+    for _ in range(3):
+        codes = [each.main() for each in (undisturbed, host)]
+    assert codes[0] == codes[1] == (start is unrestorable)
+    assert host.state() == undisturbed.state() and not host.state()["open"]
+    assert os.path.lexists(aside)
+
+
+@pytest.mark.parametrize("change", ["put", "masked", "replaced"])
+def test_a_unit_path_that_turns_foreign_during_a_run_is_never_overwritten_or_removed(
+    tmp_path: Path, aws: Aws, change: str
+) -> None:
+    host = upgrading(tmp_path)
+    before = host.state()
+    path = host.units_dir / (HEALTH_TIMER if change == "replaced" else "example-next.timer")
+    link, run = host.deployer().link, host.run
+    deployer = host.deployer()
+
+    def linking(name: str, target: Path) -> None:
+        if change == "put" and not path.exists():
+            FOREIGN["file"](path)
+        link(name, target)
+
+    def running(argv: Sequence[str]) -> str:
+        if change == "masked" and argv[0] == "setpriv" and not os.path.lexists(path):
+            FOREIGN["mask"](path)
+        if change == "replaced" and argv[:2] == ["systemctl", "stop"]:
+            path.unlink(missing_ok=True)
+            FOREIGN["file"](path)
+        return run(argv)
+
+    deployer.link, deployer.run = linking, running
+    assert deploy.main(host.config, deployer=deployer) == 1
+    assert f"{path.name} was put at a unit path of this product during the run: move it away" in aws.bodies[-1]
+    assert ("rollback incomplete: " in aws.bodies[-1]) == (change == "replaced")
+    assert os.readlink(path) == "/dev/null" if change == "masked" else "owner=other" in path.read_text()
+    path.unlink()
+    assert [host.main(), host.main()] == [1, 1]  # the head is held
+    assert host.state() == before
 
 
 FAILURES = (Killed(), CommandFailed(1), ValueError(PRIVATE))
 
 
 @pytest.mark.parametrize("failure", FAILURES, ids=["killed", "command failed", "error"])
-@pytest.mark.parametrize("start", [taking_over, upgrading, repairing, rolling_back])
+@pytest.mark.parametrize("start", [installing, upgrading, repairing, rolling_back])
 def test_a_run_that_stops_or_fails_at_any_step_is_completed_by_the_next_runs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1484,8 +1487,10 @@ def test_a_run_that_stops_or_fails_at_any_step_is_completed_by_the_next_runs(
         aws.metric.clear()
         with monkeypatch.context() as patch:
             patch.setattr(host, "run", step(host.run))
-            for function in ("swap", "copy", "point", "write_record"):
+            for function in ("point", "write_record"):
                 patch.setattr(deploy, function, step(getattr(deploy, function)))
+            for method in ("link", "unlink"):
+                patch.setattr(deploy.Deployer, method, step(getattr(deploy.Deployer, method)))
             for call in ("put_object", "put_metric_data"):
                 patch.setattr(aws, call, step(getattr(aws, call)))
             with suppress(Killed):
@@ -1520,26 +1525,14 @@ def test_a_release_that_can_no_longer_be_restored_does_not_block_the_next_one(tm
     host.enable = [SLOT, HEALTH_TIMER]
     _ = host.deploy()
     _ = (host.root / "current/config/config.yaml").write_text("{")
-    taken = host.units_dir / "example-other.timer"
-    _ = taken.write_text(f"[Timer]\nowner=other\n{INSTALL}")
-    _ = host.systemd("enable", taken.name)
-    host.systemd.start(taken.name)
-    host.unit_content[taken.name] = f"[Timer]\n{INSTALL}"
-    host.enable.append(taken.name)
     for host.commit in ("b" * 40, "c" * 40):  # each fails, and a cannot be restored
         host.failing = host.commit
-        assert host.deploy()[0] == "error"
-        assert (host.root / "releases" / host.commit / ".held").exists()
-        assert host.state()["open"] and taken.is_symlink()
+        status, summary = host.deployer().deploy()
+        assert status == "error" and "rollback incomplete: " in summary
+        assert (host.root / "releases" / host.commit / ".held").exists() and host.state()["open"]
     host.commit, host.enable = "d" * 40, [SLOT]
-    host.unit_content[taken.name] = "[Timer]\n"
-    assert host.published() == ["error"]  # its owner's enablement link could not be given back
-    del host.unit_content[taken.name]
-    host.commit = "e" * 40
     assert host.deploy() == ("ok", "0", host.commit)
-    assert host.systemd.active == {SLOT, taken.name} and not host.state()["open"]
-    assert "owner=other" in taken.read_text()
-    assert host.systemd.tree()[f"timers.target.wants/{taken.name}"] == str(taken)
+    assert host.systemd.active == {SLOT} and not host.state()["open"]
 
 
 def test_a_release_whose_configuration_stops_reading_during_activation_is_rolled_back(tmp_path: Path) -> None:
@@ -1559,7 +1552,7 @@ def test_a_release_whose_configuration_stops_reading_during_activation_is_rolled
     assert host.state() == before
 
 
-@pytest.mark.parametrize("text", [b"", b"{", b"\xff", b"[]", b"{}", b'{"target": "x"}', b"no displaced files"])
+@pytest.mark.parametrize("text", [b"", b"{", b"\xff", b"[]", b"{}", b'{"target": "x"}'])
 def test_an_unreadable_activation_record_changes_nothing_and_publishes_the_action_to_take(
     tmp_path: Path, text: bytes
 ) -> None:
@@ -1567,10 +1560,6 @@ def test_an_unreadable_activation_record_changes_nothing_and_publishes_the_actio
     _ = host.deploy()
     before = deploy.linked(host.root / "current")
     record = deploy.Activation.path(host.root)
-    if text == b"no displaced files":  # which files are saved is not known, so it is not guessed
-        deploy.Activation(before or host.root, None, None, "", deploy.Displaced()).write(host.root)
-        text = record.read_bytes().replace(b'{"active": [], "files": []}', b"{}")
-        assert b'"displaced": {}' in text
     _ = record.write_bytes(text)
     sent: list[tuple[str, str]] = []
     deployer = host.deployer()
