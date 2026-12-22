@@ -18,11 +18,11 @@ The deployer never touches a file, link or mask at a unit path that it did not m
 nothing, and the run says which unit to move away. So a product whose units another deployer
 installed is moved once by hand, after that deployer has stopped installing them:
 
-    systemctl disable --now OLD_UNIT...
-    mv /etc/systemd/system/OLD_UNIT /some/folder/        # for each of them
+    systemctl stop UNIT... && systemctl disable UNIT...
+    mv /etc/systemd/system/UNIT /some/folder/        # for each that is still there
 
-Then run this deployer once. To go back, disable every unit of this product the same way, its
-deploy timer included, move the old files back, and enable them.
+Then run this deployer once. To go back, do the same with every unit of this product, its deploy
+timer first, move the old files back, and enable and start them.
 """
 
 from __future__ import annotations

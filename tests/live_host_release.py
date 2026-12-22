@@ -262,7 +262,8 @@ def test_a_deployer_killed_during_an_activation_is_completed_by_the_next_run(
 
 def move(units: list[str], source: Path, target: Path) -> None:
     """The two commands of the module's documentation, for each unit that is still there."""
-    _ = sh("systemctl", "disable", "--now", *units)
+    _ = sh("systemctl", "stop", *units)
+    _ = sh("systemctl", "disable", *units)  # with --now it fails: it removes the link, then finds no unit to stop
     for name in units:
         if os.path.lexists(source / name):
             _ = sh("mv", str(source / name), f"{target}/")
