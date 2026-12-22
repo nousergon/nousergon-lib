@@ -117,6 +117,7 @@ def _python_files(root: Path) -> Iterator[tuple[str, str]]:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             raise RuntimeError(f"{name} is not UTF-8") from None
+        text = text.replace("\r\n", "\n").replace("\r", "\n")  # jscpd reads a lone CR as no line end; Python does not.
         yield name, text.replace("jscpd:", "jscpd_")  # Its ignore markers would hide the code from the scan.
 
 
@@ -131,11 +132,12 @@ def _jscpd(tree: Path, references: Sequence[Path], config: Mapping[str, object],
     options = f"--format python --reporters json --silent --absolute --no-gitignore --max-size {_MAX_BYTES}".split()
     report_path = scratch / "jscpd-report.json"
     report_path.unlink(missing_ok=True)
-    files = [
-        (f"{index:03}/{reference.name}/{name}", text)
-        for index, reference in enumerate(references)
-        for name, text in _python_files(reference)
-    ]
+    files: list[tuple[str, str]] = []
+    for index, reference in enumerate(references):
+        sources = [(f"{index:03}/{reference.name}/{name}", text) for name, text in _python_files(reference)]
+        if not sources:
+            raise RuntimeError(f"Reference package {reference.name} holds no Python files")
+        files.extend(sources)
     releases = len(files)
     files.extend(_python_files(tree))
     with TemporaryDirectory(prefix="jscpd-", dir=scratch) as temporary:

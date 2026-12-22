@@ -110,7 +110,7 @@ def package_scan(tmp_path, monkeypatch, jscpd):
             for path, text in files.items():
                 file = tmp_path / side / path
                 file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_text(text, encoding="utf-8")
+                file.write_bytes(text.encode("utf-8"))
         findings = principles_review.compare(
             tmp_path / "base",
             tmp_path / "head",
@@ -245,6 +245,7 @@ def test_consumer_insertion_in_an_old_copy_with_other_line_breaks_is_not_flagged
         pytest.param("lib/copy.py", B, {".ignore": "*.py\n"}, id="root-ignore-file"),
         pytest.param("lib/copy.py", B, {"lib/.ignore": "*.py\n"}, id="folder-ignore-file"),
         pytest.param("lib/copy.py", "# jscpd:ignore-start\n" + B + "# jscpd:ignore-end\n", {}, id="ignore-marker"),
+        pytest.param("lib/copy.py", B.replace("\n", "\r"), {}, id="carriage-return-line-ends"),
         pytest.param("lib/copy.pyw", B, {}, id="extension-jscpd-does-not-know"),
         pytest.param("bin/copy", "#!/usr/bin/env python3\n" + B, {}, id="script-without-extension"),
     ],
@@ -293,6 +294,13 @@ def test_reference_package_without_one_known_distribution_is_an_error_not_a_clea
     monkeypatch.setattr(importlib.metadata, "packages_distributions", lambda: owners)
     with pytest.raises(RuntimeError, match="exactly one installed distribution"):
         principles_review._reference_paths(["krepis"])
+
+
+def test_reference_package_without_python_files_is_an_error_not_a_clean_scan(package_scan, tmp_path):
+    for file in (tmp_path / "site-packages/acme_core").iterdir():
+        file.unlink()
+    with pytest.raises(RuntimeError, match="acme_core holds no Python files"):
+        package_scan(CONSUMER, CONSUMER)
 
 
 def test_reference_path_without_a_distribution_is_compared_as_a_consumer_and_logged(package_scan, monkeypatch, capsys):
