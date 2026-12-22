@@ -233,6 +233,10 @@ on:
   pull_request:
     types: [opened, synchronize]
   merge_group:
+permissions:
+  contents: read
+  actions: read
+concurrency: deploy
 jobs:
   test:
     strategy:
@@ -251,9 +255,12 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
-          cache: pip
+          python-version: ${{ matrix.python }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache
       - run: npm ci
-      - run: pip install build
+      - run: pip install build==1.2.0
       - name: Dependencies
         run: |
           pip-audit --strict
@@ -269,10 +276,14 @@ jobs:
           for name in core web; do
             echo "ran=$name" >> "$GITHUB_OUTPUT"
           done
+          echo "::add-mask::$TOKEN"
+          printf '%s' "$total" > total.txt
+          echo "tested $total" >&2
           python -c 'import sys; sys.exit(1 if grown else 0)'
           exit "$missing"
       - run: cd web && npm run build
       - run: npx stryker run --mutate src
+        id: stryker
       - uses: github/codeql-action/analyze@v3
         with:
           category: python
@@ -314,12 +325,12 @@ def _workflow_edit(old: str, new: str) -> list[str]:
     ("          test -s out || exit 1\n", ""),
     ("          test -s two || missing=1\n", ""),
     ("          review=$(python -m release verify)\n", "          review=ok\n"),
-    ("      - run: npx stryker run --mutate src\n", "      - uses: org/repo/act@v1\n"),
+    ("      - run: npx stryker run --mutate src\n        id: stryker\n", "      - uses: org/repo/act@v1\n"),
     ('          exit "$missing"\n', ""),
     ('exit "$missing"', "exit 0"),
     ("sys.exit(1 if grown else 0)", "sys.exit(0)"),
     ("      - run: cd web && npm run build\n", ""),
-    ("      - run: npx stryker run --mutate src\n", ""),
+    ("      - run: npx stryker run --mutate src\n        id: stryker\n", ""),
     ("run --mutate src", "run --mutate src/a.ts"),
     ("      - uses: github/codeql-action/analyze@v3\n        with:\n          category: python\n", ""),
     ("          category: python", "          category: other"),
@@ -331,14 +342,23 @@ def _workflow_edit(old: str, new: str) -> list[str]:
     ("in core web;", "in web;"),
     ("ran=$name", "ran="),
     ("npm ci\n", "npm install\n"),
+    ("permissions:\n  contents: read\n  actions: read\n", ""),
+    ("concurrency: deploy\n", ""),
+    ("        id: stryker\n", ""),
+    ('          echo "::add-mask::$TOKEN"\n', ""),
+    ("          printf '%s' \"$total\" > total.txt\n", ""),
+    ("      - uses: actions/setup-python@v5\n        with:\n          python-version: ${{ matrix.python }}\n", ""),
+    ("        with:\n          python-version: ${{ matrix.python }}\n", ""),
+    ("python-version: ${{ matrix.python }}", 'python-version: "3.13"'),
+    ("      - run: pip install build==1.2.0\n", ""),
     ("      - run: npm ci\n", "      - run: |\n          corepack enable\n          yarn install\n"),
     ("[test, rubric]", "[test]"),
     (" &&\n      github.event_name == 'push'", ""),
     ("    defaults:\n      run:\n        shell: bash\n", ""),
     ("        shell: bash\n", "        shell: sh\n"),
-    ("      - run: npx stryker run --mutate src\n", "      - run: npx stryker run --mutate src\n        shell: bash {0}\n"),
-    ("      - run: npx stryker run --mutate src\n",
-     "      - run: npx stryker run --mutate src\n        working-directory: empty\n        env:\n          TARGETS: 'one'\n"),
+    ("      - run: npx stryker run --mutate src\n        id: stryker\n", "      - run: npx stryker run --mutate src\n        id: stryker\n        shell: bash {0}\n"),
+    ("      - run: npx stryker run --mutate src\n        id: stryker\n",
+     "      - run: npx stryker run --mutate src\n        id: stryker\n        working-directory: empty\n        env:\n          TARGETS: 'one'\n"),
     ("      - run: ./deploy.sh\n", "      - run: ./deploy.sh\n        shell: sh {0}\n"),
     ("      - run: ./deploy.sh\n", "      - run: ./deploy.sh\n        continue-on-error: ${{ github.actor != 'x' }}\n"),
     ("    env:\n      TARGETS: \"all\"\n", ""),
@@ -349,20 +369,21 @@ def test_a_workflow_that_starts_waits_or_checks_less_is_red_line_3(old: str, new
 
 
 @pytest.mark.parametrize(("old", "new"), [
-    ("      - run: pip install build\n", ""),
-    ("          cache: pip", "          cache: uv"),
+    ("      - uses: actions/cache@v4\n        with:\n          path: ~/.cache\n", ""),
+    ("  actions: read\n", ""),
+    ('          echo "tested $total" >&2\n', ""),
+    ("path: ~/.cache", "path: ~/.npm"),
     ("$review", "$page"),
     ("          for i in $(seq 40); do\n", "          for i in $(seq 90); do\n"),
     ("pip-audit --strict", "pip-audit   --strict  # all extras"),
     ("codeql-action/analyze@v3", "codeql-action/analyze@v4"),
     ("rubric.yml@main", "rubric.yml@" + "a" * 40),
-    ("pip install build", "uv pip install build twine"),
+    ("build==1.2.0", "build==1.3.1"),
     ("      - name: Dependencies\n", "      - name: Audit\n"),
     ("  rubric:\n    uses", "  extra:\n    runs-on: x\n    steps:\n      - run: make\n  rubric:\n    uses"),
     ("      - run: ./deploy.sh\n", "      - run: ./deploy.sh\n        shell: bash\n"),
     ("        continue-on-error: true\n", ""),
     ("    timeout-minutes: 20\n", "    timeout-minutes: 30\n"),
-    ("      - run: pip install build\n", "      - run: pip install build\n        shell: sh\n"),
     ("      - run: npm ci\n", "      - run: npm ci\n      - run: pytest\n        if: matrix.python == '3.13'\n"),
 ])
 def test_a_workflow_edit_that_loses_no_check_is_ordinary(old: str, new: str) -> None:
@@ -376,7 +397,7 @@ def test_settings_that_move_to_the_whole_workflow_are_not_lost() -> None:
 
 
 def test_a_step_that_moves_to_another_job_is_not_lost_unless_its_settings_stay_behind() -> None:
-    step = "      - run: npx stryker run --mutate src\n"
+    step = "      - run: npx stryker run --mutate src\n        id: stryker\n"
     moved = _WORKFLOW.replace(step, "") + step
     assert _workflow_rules(moved) == ["workflow-check-removed"]
     assert _workflow_rules(moved + '        shell: bash\n        env:\n          TARGETS: "all"\n') == []

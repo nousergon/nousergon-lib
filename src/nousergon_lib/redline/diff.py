@@ -416,18 +416,15 @@ _DELETE = re.compile(
 _NO_SKIP_CONDITION = re.compile(r"^\s*(?:-\s*)?if\s*:\s*(?:\$\{\{\s*)?success\(\s*\)\s*(?:\}\})?\s*(?:#.*)?$",
                                 re.IGNORECASE)
 _IF = re.compile(r"^\s*(?:-\s*)?if\s*:")
-#: Steps that only prepare or report. Losing any other step is losing something that could fail the run.
-_PREPARES_ACTION = re.compile(r"actions/(?:checkout|cache|setup-[\w-]+|upload-artifact|download-artifact)$|[\w-]+/setup-[\w-]+$")
-#: A script line that installs, reports or only shapes the script, with nothing chained behind it. Any other
-#: line that goes counts: what can fail a run has no fixed words (`exit "$missing"`, `fail=1`, `npx tsc`), and
-#: a folder, an exported value, a list looped over or a step's output decides what a later check covers. An
-#: install held to a lock file or to hashes checks what it installs, so it counts too.
-_PREPARES = re.compile(
-    r"(?!npm\s+ci\b|.*\s--(?:frozen|locked|immutable|require-hashes|ignore-scripts))"
-    r"(?:sudo\s+)?(?:(?:python3?\s+-m\s+)?pip\s+install|uv\s+(?:sync|venv|pip\s+install)|npm\s+install|corepack"
-    r"|apt-get|echo(?!.*(?:::error|GITHUB_(?:OUTPUT|ENV|PATH)))|printf(?!.*GITHUB_(?:OUTPUT|ENV|PATH))|mkdir|sleep"
-    r"|git\s+(?:fetch|config))\b[^;&|]*"
-    r"|for\s+\w+\s+in\s+(?:\$\(seq\b[^()]*\)|[\d\s]+)\s*(?:;\s*do)?|do|done|then|fi|esac|\{|\}")
+#: What may go without a finding, because it only saves time, prints or shapes the script: a cache, and
+#: a script line of these with nothing chained behind it and nothing written but the run's summary. Everything else counts, setup and installs included:
+#: what can fail a run has no fixed words (`exit "$missing"`, `fail=1`, `npx tsc`), and a runtime, a package,
+#: a folder, an exported value, a file or a step's output decides what a later check covers.
+_INERT_ACTION = re.compile(r"actions/cache(?:/\w+)?")
+_INERT = re.compile(
+    r"(?!.*::(?:error|add-mask)|.*\s\d?>{1,2}(?!>|\s*(?:&2|\"?\$\{?GITHUB_STEP_SUMMARY)))"
+    r"(?:(?:echo|printf|mkdir|sleep)\b[^;&|]*(?:>&2)?"
+    r"|for\s+\w+\s+in\s+(?:\$\(seq\b[^()]*\)|[\d\s]+)\s*(?:;\s*do)?|do|done|then|fi|esac|\{|\})")
 #: A pinned commit or a dotted version. A bare number stays: `exit 0` is not `exit 1`.
 _PIN = re.compile(r"\b[0-9a-f]{7,40}\b|\b\d+(?:\.\d+)+")
 
@@ -535,11 +532,11 @@ def _program(step: _Node) -> str:
     return " ".join(" ".join(_commands(step)[:1]).split()[:3])
 
 
-def _prepares(step: _Node) -> bool:
-    """Whether a step only prepares or reports."""
+def _inert(step: _Node) -> bool:
+    """Whether nothing a check covers is lost with a step."""
     if _action(step):
-        return _PREPARES_ACTION.fullmatch(_action(step)) is not None
-    return all(_PREPARES.fullmatch(command) for command in _commands(step))
+        return _INERT_ACTION.fullmatch(_action(step)) is not None
+    return all(_INERT.fullmatch(command) for command in _commands(step))
 
 
 def _setting(levels: Iterable[_Node | None]) -> dict[str, str]:
@@ -563,35 +560,36 @@ def _setting_lost(old: dict[str, str], new: dict[str, str]) -> list[str]:
     return lost
 
 
-def _keys_lost(old: _Node, new: _Node, graded_apart: frozenset[str]) -> list[str]:
-    """What a job or step says in any key and no longer does. Every key counts, a new GitHub one included,
+def _keys_lost(old: _Node | None, new: _Node | None, graded_apart: frozenset[str]) -> list[str]:
+    """What a workflow, job or step says in any key and no longer does. Every key counts, a new GitHub one included,
     but those that only label it and those graded apart."""
     lost = [f"{name} {text}".strip() for name, _, was in _entries(old) if name not in graded_apart
             for text in _texts(was) - _texts(_get(new, name))]
+    if _get(old, "permissions") is not None and _get(new, "permissions") is None:
+        lost.append("permissions")  # without the block the token gets the repository's default, which may write
     ignores = _text(new, "continue-on-error")
     if ignores not in ("", "false", _text(old, "continue-on-error")):
         lost.append("a failure that stops the run")
     return lost
 
 
-#: `permissions` that go are a narrowing (new ones are red line 1); the settings are read by :func:`_setting`.
-_JOB_APART = frozenset({"name", "permissions", "concurrency", "steps", "uses", "env", "defaults", "continue-on-error"})
-_STEP_APART = frozenset({"name", "id", "run", "uses", "env", "shell", "working-directory", "continue-on-error"})
+#: One permission that goes is a narrowing (a new one is red line 1); the settings are read by :func:`_setting`.
+_JOB_APART = frozenset({"name", "permissions", "steps", "uses", "env", "defaults", "continue-on-error"})
+_TOP_APART = frozenset({"name", "run-name", "permissions", "jobs", "env", "defaults"})
+_STEP_APART = frozenset({"name", "run", "uses", "env", "shell", "working-directory", "continue-on-error"})
 
 
 def _step_lost(old: _Node, new: _Node, was: dict[str, str], now: dict[str, str]) -> str | None:
     """What an edited step no longer does that could fail the run, under the settings of each side."""
     if _called(old) != _called(new) and _called(new) != _action(old) and _action(old):
         return _called(old)
-    # What an install or cache is given decides no check; what is checked out does.
-    given = _prepares(old) and _action(old) != "actions/checkout"
-    held = _keys_lost(old, new, _STEP_APART | {"with"} if given else _STEP_APART)
-    held += [] if _prepares(old) else _setting_lost(was, now)
+    held = _keys_lost(old, new, _STEP_APART | {"with"} if _inert(old) else _STEP_APART)
+    held += [] if _inert(old) else _setting_lost(was, now)
     if held:
         return held[0]
     kept = Counter(map(_command, _commands(new)))
     gone = _not_readded(_commands(old), kept, _command, consume=True)
-    return next((command for command in gone if not _PREPARES.fullmatch(command)), None)
+    return next((command for command in gone if not _INERT.fullmatch(command)), None)
 
 
 def _workflow_lost(old_text: str, new_text: str) -> list[str] | None:
@@ -601,7 +599,7 @@ def _workflow_lost(old_text: str, new_text: str) -> list[str] | None:
     if not old_jobs or not new_jobs:
         return None
     lost = [f"job {name}" for name in old_jobs if name not in new_jobs]
-    lost += [f"trigger {t}" for t in _texts(_get(old_root, "on")) - _texts(_get(new_root, "on"))]
+    lost += _keys_lost(old_root, new_root, _TOP_APART)
     both = [(job, new_jobs[name]) for name, job in old_jobs.items() if name in new_jobs]
     for old, new in both:
         lost += _keys_lost(old, new, _JOB_APART)
@@ -621,7 +619,7 @@ def _workflow_lost(old_text: str, new_text: str) -> list[str] | None:
                 gone = _step_lost(step, twin[0], was, twin[1])
                 lost += [gone] if gone else []
     lost += [f"step {_text(step, 'name') or _action(step) or _commands(step)[0]}" for step, _ in old_steps
-             if not _prepares(step)]
+             if not _inert(step)]
     return lost
 
 
