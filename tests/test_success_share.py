@@ -82,7 +82,7 @@ def test_a_hung_run_does_not_hide_the_starts_it_blocked():
 
 def test_a_restart_that_the_start_limit_refuses_does_not_make_the_next_run_a_rerun():
     entries = [entry(0, "start"), entry(1, success_share.FAILED, UNIT_RESULT="exit-code"), entry(1, success_share.RESTARTING),
-               entry(2, success_share.FAILED, UNIT_RESULT="start-limit-hit"),
+               entry(2, success_share.FAILED, UNIT_RESULT="exit-code"),  # systemd repeats the first run's result
                entry(60, "start", "r2"), entry(61, success_share.SUCCEEDED, "r2")]
     runs = success_share.unit_runs(entries, False)
     assert goods(success_share.interval_occasions(MINUTE, runs, T0, T0 + 2 * MINUTE)) == [(False, False), (True, False)]
