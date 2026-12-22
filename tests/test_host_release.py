@@ -1394,9 +1394,9 @@ def test_a_unit_name_that_is_taken_in_any_directory_of_systemd_is_refused(
 
 def test_a_drop_in_through_which_enabling_would_install_another_name_is_refused(tmp_path: Path) -> None:
     host = installing(tmp_path)
-    drop_in = host.units_dir / f"{HEALTH_TIMER}.d/theirs.conf"
+    drop_in = host.units_dir / f"{SLOT}.d/theirs.conf"
     drop_in.parent.mkdir()
-    _ = drop_in.write_text("[Install]\nAlias=theirs.timer\n")
+    _ = drop_in.write_bytes(b"# \xff\n[Install]\nAlias=theirs@.timer\n")
     assert host.published() == ["error"] and host.systemctl() == []
     _ = drop_in.write_text("[Timer]\nPersistent=yes\n")
     assert host.published() == ["ok"]

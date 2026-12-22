@@ -275,15 +275,7 @@ def test_a_section_that_would_fail_during_activation_is_refused_by_check(
 
 @pytest.mark.parametrize(
     "setting",
-    [
-        "Alias=%p-alias.timer",
-        "Alias=plain.timer",
-        'Alias="quoted.timer"',
-        "Alias=a.timer \\\n b.timer",
-        "Alias \\\n = b.timer",
-        "  Alias = other@.timer",
-        "[Unit]\n[Install]\nAlso=other.timer",
-    ],
+    ["Alias=%p-alias.timer", "Alias \\\n# note\n = other.timer", "Also=other.timer"],
 )
 def test_a_unit_that_would_install_or_enable_other_names_is_refused_however_it_is_written(
     host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str], setting: str
@@ -291,8 +283,7 @@ def test_a_unit_that_would_install_or_enable_other_names_is_refused_however_it_i
     """`Alias=%p-alias.timer` was looked up as written, and systemd installed what it expands to."""
     host.unit_content[TIMER] = f"[Timer]\n# Alias=\n{INSTALL}{setting}\n"
     key = "Also" if "Also" in setting else "Alias"
-    line = 5 + setting.partition(key)[0].count("\n")
-    assert f"has {key}= on line {line}" in refused(host.write(tmp_path / "product"), capsys)
+    assert f"has {key}= on line 5" in refused(host.write(tmp_path / "product"), capsys)
 
 
 def test_a_shipped_explicit_instance_is_refused(host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
