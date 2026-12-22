@@ -1177,6 +1177,15 @@ class Deployer:
         it waits for a newer head or a person's set-aside. Pruning never removes it."""
         return self.spec.root / "deferred" / release.name
 
+    def undefer(self) -> None:
+        """Remove every deferred marker, clearing its alert first: a clear is idempotent, a lost one is not."""
+        folder = self.spec.root / "deferred"
+        for marker in sorted(folder.glob("*")):
+            self.notify("deferred_after_host_fault", marker.name, "resolved", clear=True)
+            marker.unlink()
+            self.log("release", "undeferred", release=marker.name)
+        shutil.rmtree(folder, ignore_errors=True)
+
     def live(self, release: Path | None) -> bool:
         """Whether `release` is observed live now: the evidence a host fault is judged by."""
         if release is None:
@@ -1367,16 +1376,16 @@ class Deployer:
             if current and not unfinished:
                 self.tend(current)
             return "error", f"{head[:12]} held after a failed activation{unsettled(unfinished)}"
-        if self.deferred(release).exists() and not unfinished:
+        if self.deferred(release).exists():  # an open record is kept, as for a held head
             self.log("release", "deferred", release=head)
-            if current:
+            if current and not unfinished:
                 self.tend(current)
-            action = "push a newer commit, or run deploy --set-aside to retry it"
-            detail = f"{head[:12]} deferred after a host fault; {action}"
+            detail = f"{head[:12]} deferred after a host fault"
             self.findings.append(
                 {"code": "deferred_after_host_fault", "key": f"deferred_after_host_fault:{head}", "detail": detail}
             )
-            return "error", detail
+            self.notify("deferred_after_host_fault", head, f"{detail}; push a newer commit or set the record aside")
+            return "error", f"{detail}{unsettled(unfinished)}"
         if unfinished and unfinished.target == release:
             failed = "could not be reinstalled" if unfinished.origin == release else "failed activation"
             return "error", f"{head[:12]} {failed}{unsettled(unfinished)}"
@@ -1404,7 +1413,7 @@ class Deployer:
         if (left := Activation.read(root)) is not None:
             return "error", f"{head[:12]} could not be reinstalled{unsettled(left)}"
         self.prune()
-        shutil.rmtree(root / "deferred", ignore_errors=True)  # a newer head runs: a deferred one may be retried
+        self.undefer()  # a newer head runs: a deferred one may be retried
         self.log("release", "running", release=head)
         return "ok", f"{head[:12]} running"
 
@@ -1456,12 +1465,13 @@ class Deployer:
         `previous` to its origin and `current` to its target, converge on it, prove it, then close
         the record. Any failure moves the record to `rolling_back`, which `restore` carries on this
         and later runs; a reinstallation of the current release is restored to itself. An activation
-        found open by a later run is redone as a counted attempt, at most `ROLLBACK_LIMIT` times.
+        found open by a later run is redone as a counted attempt, at most `ROLLBACK_LIMIT - 1` times, so
+        its rollback always keeps one counted attempt that may restart the worker onto the origin.
         Never the run's result: that is `deploy`'s, against the head it fetched."""
         root, release = self.spec.root, record.target
         reinstall = record.origin == release
         if record.phase == "activating" and not reinstall:
-            forward = not resumed or record.attempts < ROLLBACK_LIMIT
+            forward = not resumed or record.attempts < ROLLBACK_LIMIT - 1
             if forward and resumed:
                 record = replace(record, attempts=record.attempts + 1)
                 record.write(root)
@@ -1540,9 +1550,7 @@ def set_aside(
             return BUSY
         root = spec.root
         path = Activation.path(root)
-        if (root / "deferred").exists():  # a person retries what a host fault deferred
-            shutil.rmtree(root / "deferred")
-            deployer.log("set-aside", "ok", deferred="cleared")
+        deployer.undefer()  # a person retries what a host fault deferred
         if not path.exists():
             deployer.log("set-aside", "nothing", reason="no activation record")
             return 0

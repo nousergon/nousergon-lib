@@ -1752,9 +1752,11 @@ def test_stuck_and_host_fault_publish_typed_findings_and_a_deduplicated_alert(
         del host.run  # the host is fixed: the origin closes the record, and B, never held, is retried
     host.fail, host.unhealthy = set(), False
     envelope = published(host, monkeypatch, lambda *sent: alerts.append(sent))
-    assert alerts == [(code, key, "resolved", True)] and envelope["status"] == "error"
+    assert alerts[0] == (code, key, "resolved", True) and envelope["status"] == "error"
     codes = [finding["code"] for finding in envelope["findings"]]
     assert codes == (["deferred_after_host_fault"] if how == "host_fault" else [])  # B waits for a newer head
+    deferred = ("deferred_after_host_fault", f"{PRODUCT}-deploy:deferred_after_host_fault:{B}", False)
+    assert [(sent[0], sent[1], sent[3]) for sent in alerts[1:]] == ([deferred] if how == "host_fault" else [])
 
 
 def test_an_alert_hook_that_raises_is_a_finding_and_never_stops_the_run(
@@ -1946,7 +1948,11 @@ def test_a_host_fault_that_closes_defers_its_target_until_a_newer_head_or_a_set_
         status, restarts, current = host.deploy()
         assert (status, restarts, current) == ("error", "0", A) and host.record() is None
     assert not host.held(B) and (host.root / "deferred" / B).exists()
-    assert deploy.set_aside(host.config, deployer=host.deployer()) == 0
+    cleared: list[tuple[str, str, str, bool]] = []
+    assert deploy.set_aside(host.config, deployer=host.deployer(), alert=lambda *sent: cleared.append(sent)) == 0
+    assert cleared == [
+        ("deferred_after_host_fault", f"{PRODUCT}-deploy:deferred_after_host_fault:{B}", "resolved", True)
+    ]
     del host.run  # the host is fixed
     assert host.deploy() == ("ok", "1", B) and not (host.root / "deferred").exists()
 
@@ -1969,3 +1975,42 @@ def test_an_activation_killed_in_every_health_window_restarts_at_most_once_per_c
             _ = host.deploy()
         total += host.restarts()
     assert total <= 1 + LIMIT
+
+
+def test_an_activation_killed_in_every_health_window_still_restarts_the_worker_onto_the_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forward redos spent the whole budget, so the rollback never restarted: the target's worker kept
+    running while `current` named the origin, and the record read as a host fault."""
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit = B
+    prove = deploy.Deployer.prove
+
+    def killed(deployer: deploy.Deployer, release: Path) -> None:
+        if release.name == B:
+            raise SystemExit("killed while proving B")
+        prove(deployer, release)
+
+    monkeypatch.setattr(deploy.Deployer, "prove", killed)
+    total = 0
+    for _ in range(2 * LIMIT):
+        with contextlib.suppress(SystemExit):
+            _ = host.deploy()
+        total += host.restarts()
+    assert total <= 1 + LIMIT and host.record() is None and host.held(B)
+    assert host.running == os.path.realpath(host.root / "releases" / A / "config/config.yaml")
+
+
+def test_a_deferred_head_does_not_supersede_an_open_reinstall(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    spent(host, "host_fault")
+    host.unhealthy = False
+    assert host.deploy()[0] == "error" and (host.root / "deferred" / B).exists() and host.record() is None
+    host.unhealthy = True
+    (host.units_dir / host.timer).unlink()  # drift while the host flaps
+    _ = host.deploy()
+    for _ in range(LIMIT + 1):
+        status, _, current = host.deploy()
+        assert (status, current) == ("error", A)
+        assert (record := host.record()) is not None and record.target.name == A  # never superseded by B
