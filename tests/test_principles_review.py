@@ -106,7 +106,7 @@ def package_scan(tmp_path, monkeypatch, jscpd):
 
     def scan(base_files, head_files, reasons=False):
         for side, files in (("base", base_files), ("head", head_files)):
-            (tmp_path / side).mkdir()
+            (tmp_path / side).mkdir(exist_ok=True)
             for path, text in files.items():
                 file = tmp_path / side / path
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -182,27 +182,89 @@ def test_duplicate_inside_the_source_repository_names_the_other_place(package_sc
     ]
 
 
-def test_source_repository_edit_beside_a_block_its_release_already_repeats_is_not_flagged(package_scan, tmp_path):
-    repeated = A + "\n\nmiddle = 1\n\n" + A
-    (tmp_path / "site-packages/acme_core/env.py").write_text(repeated, encoding="utf-8")
-    edited = repeated.replace("middle = 1", "middle = other_call(1, 2, 3)")
-    assert package_scan({**SOURCE, HOME: repeated}, {**SOURCE, HOME: edited}) == []
+REPEATED = """\
+    if client is None:
+        import vendor
+        if not place:
+            from acme_core.places import find_place
+            place = find_place()
+        client = vendor.client("jobs", place=place)
+    try:
+        client.get_waiter("job_updated").wait(Name=name)
+    except Exception as exc:
+        LOG.debug("waiter skipped for %s: %s", name, exc)
+    try:
+        config = client.get_configuration(Name=name)
+    except Exception as exc:
+        raise MergeError(
+            f"could not read the settings of {name}: {exc}"
+        ) from exc
+    values = dict((config.get("Settings") or {}).get("Values") or {})
+"""
+
+
+@pytest.mark.parametrize("line", [1, 2, 9])
+def test_source_repository_edit_in_a_block_its_release_repeats_is_not_flagged(package_scan, tmp_path, line):
+    # The second copy breaks one call over three lines. After the edit jscpd pairs its lines with both copies.
+    rows = REPEATED.replace("LOG.debug(", "LOG.debug(\n            ").replace("name, exc)\n", "name, exc\n        )\n")
+    repeated, tail = rows.splitlines(keepends=True), "    absent = sorted(k for k in names if k not in values)\n"
+    before = REPEATED + rows + tail
+    after = REPEATED + "".join([*repeated[:line], "added = other_call(1, 2, 3)\n", *repeated[line:]]) + tail
+    (tmp_path / "site-packages/acme_core/env.py").write_text(before, encoding="utf-8")
+    assert package_scan({**SOURCE, HOME: before}, {**SOURCE, HOME: after}) == []
 
 
 CONSUMER = {**_named("consumer"), "app.py": "x = 1\n"}
 
 
 @pytest.mark.parametrize(
-    "base",
+    ("base", "path"),
     [
-        pytest.param(CONSUMER, id="named"),
-        pytest.param({"app.py": "x = 1\n"}, id="no-pyproject"),
-        pytest.param({"pyproject.toml": "[tool.ruff]\nline-length = 120\n"}, id="no-project-table"),
+        pytest.param(CONSUMER, HOME, id="named-same-path"),
+        pytest.param(CONSUMER, "acme_core/env.py", id="named-flat-path"),
+        pytest.param(CONSUMER, "lib/copy.py", id="named-other-path"),
+        pytest.param({"app.py": "x = 1\n"}, HOME, id="no-pyproject"),
+        pytest.param({"pyproject.toml": "[tool.ruff]\nline-length = 120\n"}, HOME, id="no-project-table"),
     ],
 )
-@pytest.mark.parametrize("path", [HOME, "acme_core/env.py", "lib/copy.py"])
-def test_consumer_copy_of_an_installed_package_is_flagged_wherever_it_is_put(package_scan, base, path):
+def test_consumer_copy_of_an_installed_package_is_flagged(package_scan, base, path):
     assert package_scan(base, {**base, path: B}) == [(path, "env.py")]
+
+
+def test_consumer_insertion_in_an_old_copy_with_other_line_breaks_is_not_flagged(package_scan, tmp_path):
+    wrapped = B.replace("(", "(\n    ").replace(", ", ",\n    ")
+    (tmp_path / "site-packages/acme_core/env.py").write_text(wrapped, encoding="utf-8")
+    rows = B.splitlines(keepends=True)
+    edited = "".join([*rows[:15], "added = other_call(1, 2, 3)\n", *rows[15:]])
+    assert package_scan({**CONSUMER, "old.py": B}, {**CONSUMER, "old.py": edited}) == []
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "extra"),
+    [
+        pytest.param("lib/copy.py", B, {".ignore": "*.py\n"}, id="root-ignore-file"),
+        pytest.param("lib/copy.py", B, {"lib/.ignore": "*.py\n"}, id="folder-ignore-file"),
+        pytest.param("lib/copy.py", "# jscpd:ignore-start\n" + B + "# jscpd:ignore-end\n", {}, id="ignore-marker"),
+        pytest.param("lib/copy.pyw", B, {}, id="extension-jscpd-does-not-know"),
+        pytest.param("bin/copy", "#!/usr/bin/env python3\n" + B, {}, id="script-without-extension"),
+    ],
+)
+def test_a_change_cannot_hide_its_copy_from_the_scan(package_scan, path, text, extra):
+    assert package_scan(CONSUMER, {**CONSUMER, path: text, **extra}) == [(path, "env.py")]
+
+
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        pytest.param(b"# caf\xe9\n" + B.encode(), "copy.py is not UTF-8", id="not-utf-8"),
+        pytest.param(B.encode() + b"#" * (1 << 20), "copy.py is over the", id="too-large"),
+    ],
+)
+def test_a_file_jscpd_would_skip_is_an_error_not_a_clean_scan(package_scan, tmp_path, data, reason):
+    (tmp_path / "head").mkdir()
+    (tmp_path / "head/copy.py").write_bytes(data)
+    with pytest.raises(RuntimeError, match=reason):
+        package_scan(CONSUMER, CONSUMER)
 
 
 def test_consumer_insertion_in_an_old_copy_is_not_flagged_but_a_second_copy_is(package_scan):
@@ -213,16 +275,17 @@ def test_consumer_insertion_in_an_old_copy_is_not_flagged_but_a_second_copy_is(p
 @pytest.mark.parametrize(
     ("base", "head", "reason"),
     [
-        pytest.param(_named("consumer"), _named("acme_core"), "project name changes", id="takes-the-package-name"),
-        pytest.param({"app.py": ""}, _named("acme-core"), "project name changes", id="adds-the-package-name"),
-        pytest.param(_named("acme-core"), _named("consumer"), "project name changes", id="drops-the-package-name"),
+        pytest.param(_named("consumer"), _named("acme_core"), "changes the project name", id="takes-the-package-name"),
+        pytest.param({"app.py": ""}, _named("acme-core"), "changes the project name", id="adds-the-package-name"),
+        pytest.param(_named("acme-core"), _named("consumer"), "changes the project name", id="drops-the-package-name"),
         pytest.param({"pyproject.toml": "[project]\nversion = '1'\n"}, {}, "without a name", id="project-without-name"),
-        pytest.param({"pyproject.toml": "[project\n"}, {}, "Expected", id="unreadable-pyproject"),
+        pytest.param({"pyproject.toml": "[project\n"}, {}, "not valid TOML", id="unreadable-pyproject"),
     ],
 )
 def test_unknown_or_changed_package_ownership_is_an_error_not_a_clean_scan(package_scan, base, head, reason):
-    with pytest.raises((RuntimeError, ValueError), match=reason):
+    with pytest.raises(RuntimeError, match=reason) as error:
         package_scan(base, head)
+    assert not any(name in str(error.value) for name in ("consumer", "acme", "Expected"))  # No rejected value.
 
 
 @pytest.mark.parametrize("owners", [{}, {"krepis": ["one", "two"]}])
@@ -314,11 +377,7 @@ def git_scan(tmp_path, monkeypatch, jscpd):
 
     def tool(argv, cwd, codes=(0,)):
         if argv[0] == "jscpd":
-            tree = Path(argv[-1])
-            assert (tree / "source.py").is_file()
-            assert not (tree / "link.py").is_symlink()
-            assert not (tree / "link.py").exists()
-            assert not (tree / "upstream.py").exists()
+            assert len(list(Path(argv[-1]).iterdir())) == 2  # The reference and source.py: no link.py or upstream.py.
             return jscpd(argv, cwd, codes)
         if argv[0] == "semgrep":
             return '{"results": [], "errors": []}'

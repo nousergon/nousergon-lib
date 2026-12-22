@@ -1,6 +1,7 @@
 """Compare deterministic review tools across Git commits or prepared source trees."""
 
 import argparse
+import difflib
 import importlib.metadata
 import importlib.util
 import json
@@ -14,7 +15,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from typing import Optional
+from typing import Optional, cast
 
 import yaml
 
@@ -41,7 +42,7 @@ def _run(argv: Sequence[str], cwd: Path, codes: tuple[int, ...] = (0,)) -> str:
         raise FileNotFoundError(argv[0])
     result = subprocess.run([executable, *argv[1:]], cwd=cwd, capture_output=True, text=True, timeout=300)
     if result.returncode not in codes:
-        raise RuntimeError(f"{argv[0]} exited {result.returncode}: {result.stderr or result.stdout}")
+        raise RuntimeError(f"{argv[0]} exited {result.returncode}")
     return result.stdout
 
 
@@ -52,7 +53,7 @@ def _semgrep(tree: Path, rules: Path) -> Iterator[Observation]:
     )
     payload = json.loads(_run(["semgrep", "scan", *options.split(), "--config", str(rules), "."], tree))
     if payload["errors"]:
-        raise RuntimeError(f"Semgrep scan errors: {payload['errors']}")
+        raise RuntimeError(f"Semgrep reported {len(payload['errors'])} scan errors")
     for match in payload["results"]:
         path = match["path"]
         first, last = match["start"], match["end"]
@@ -79,7 +80,7 @@ def _vulture(
     for row in _run(argv, scratch, (0, 3)).splitlines():
         match = re.fullmatch(r"(.+):(\d+): (.+) \(\d+% confidence\)", row)
         if match is None:
-            raise RuntimeError(f"Unexpected vulture output: {row}")
+            raise RuntimeError("Unexpected vulture output")
         name, line, reason = match.groups()
         kind = reason.removeprefix("unused ").split(" ", 1)[0]
         if report is not None and ("unreachable_code" if kind == "unreachable" else kind) not in report:
@@ -88,6 +89,7 @@ def _vulture(
         yield Observation(Finding("delete_unused", path, int(line), reason), (path, reason))
 
 
+_MAX_BYTES = 1 << 20  # jscpd skips a larger file without failing.
 Line = tuple[str, int]
 
 
@@ -96,37 +98,59 @@ class Place:
     """One spot in the scanned tree that holds a released block."""
 
     file: str
-    start: int
     source: str
-    released: tuple[Line, ...]
+    held: tuple[tuple[int, Line], ...]  # Each line in the file, with the released line it holds.
+
+
+def _python_files(root: Path) -> Iterator[tuple[str, str]]:
+    """Each Python file's path and text. A file jscpd would skip without failing is an error."""
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        name, data = path.relative_to(root).as_posix(), path.read_bytes()
+        script = not path.suffix and data.startswith(b"#!") and b"python" in data.split(b"\n", 1)[0]
+        if not script and path.suffix.lower() not in {".py", ".pyi", ".pyw"}:
+            continue
+        if len(data) > _MAX_BYTES:
+            raise RuntimeError(f"{name} is over the {_MAX_BYTES} byte scan limit")
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise RuntimeError(f"{name} is not UTF-8") from None
+        yield name, text.replace("jscpd:", "jscpd_")  # Its ignore markers would hide the code from the scan.
 
 
 def _jscpd(tree: Path, references: Sequence[Path], config: Mapping[str, object], scratch: Path) -> list[Place]:
     """Find every place in the tree that holds a released block.
 
-    jscpd sorts all inputs by path and pairs a block only with its first holder. The copies made here
-    sort the releases first, so each place pairs with a release and never with another file of the tree.
+    jscpd sorts its inputs by path and pairs a block only with its first holder, so the inputs are numbered
+    copies, releases first. Only Python files are copied, so the tree cannot configure jscpd.
     """
     config_path = scratch / "jscpd.json"
     config_path.write_text(json.dumps(dict(config)), encoding="utf-8")
-    options = "--format python --reporters json --silent --absolute --no-gitignore".split()
+    options = f"--format python --reporters json --silent --absolute --no-gitignore --max-size {_MAX_BYTES}".split()
     report_path = scratch / "jscpd-report.json"
     report_path.unlink(missing_ok=True)
+    files = [
+        (f"{index:03}/{reference.name}/{name}", text)
+        for index, reference in enumerate(references)
+        for name, text in _python_files(reference)
+    ]
+    releases = len(files)
+    files.extend(_python_files(tree))
     with TemporaryDirectory(prefix="jscpd-", dir=scratch) as temporary:
         root = Path(temporary).resolve()
-        for index, reference in enumerate(references):
-            shutil.copytree(reference, root / "0" / f"{index:03}" / reference.name)
-        shutil.copytree(tree, root / "1")
-        inputs = [str(root / "0"), str(root / "1")]
-        _run(["jscpd", *options, "--config", str(config_path), "--output", str(scratch), *inputs], scratch)
-        pairs: list[tuple[list[str], list[str], range, range]] = []
-        for clone in json.loads(report_path.read_text(encoding="utf-8"))["duplicates"]:
-            sides = (clone["firstFile"], clone["secondFile"])
-            first, second = (Path(side["name"]).relative_to(root).as_posix().split("/") for side in sides)
-            lines, copies = (range(side["start"], side["end"] + 1) for side in sides)
-            pairs.append((first, second, lines, copies))
-    if any(first[0] == "1" and second[0] == "0" for first, second, _, _ in pairs):
-        raise RuntimeError("jscpd did not read the released packages first")
+        for number, (_, text) in enumerate(files):
+            (root / f"{number:09}.py").write_bytes(text.encode("utf-8"))
+        _run(["jscpd", *options, "--config", str(config_path), "--output", str(scratch), str(root)], scratch)
+    pairs: list[tuple[int, int, range, range]] = []
+    for clone in json.loads(report_path.read_text(encoding="utf-8"))["duplicates"]:
+        sides = (clone["firstFile"], clone["secondFile"])
+        first, second = (int(Path(side["name"]).stem) for side in sides)
+        lines, copies = (range(side["start"], side["end"] + 1) for side in sides)
+        if first > second:
+            raise RuntimeError("jscpd did not read the released packages first")
+        pairs.append((first, second, lines, copies))
     # A block the releases hold several times is one block: join its lines to those of its first holder.
     origin: dict[Line, Line] = {}
 
@@ -135,27 +159,39 @@ def _jscpd(tree: Path, references: Sequence[Path], config: Mapping[str, object],
             line = origin[line]
         return line
 
+    def aligned(first: int, lines: range, second: int, copies: range) -> Iterator[tuple[int, int]]:
+        # Comments, blank lines and line breaks can differ inside a clone, so its lines are matched by their text.
+        texts = (
+            [line.strip() for line in files[number][1].split("\n")[rows.start - 1 : rows.stop - 1]]
+            for number, rows in ((first, lines), (second, copies))
+        )
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, *texts, autojunk=False).get_opcodes():
+            if tag in ("equal", "replace"):
+                for n in range(i2 - i1):
+                    yield lines[i1 + n], copies[min(j1 + n, j2 - 1)]
+
     for first, second, lines, copies in pairs:
-        if second[0] == "0":
-            for line, copy in zip(lines, copies):
-                kept, joined = released(("/".join(first[1:]), line)), released(("/".join(second[1:]), copy))
+        if second < releases:
+            for line, copy in aligned(first, lines, second, copies):
+                kept, joined = released((files[first][0], line)), released((files[second][0], copy))
                 if kept != joined:
                     origin[joined] = kept
     return [
-        Place("/".join(second[1:]), copies.start, "/".join(first[2:]), tuple(released((name, n)) for n in lines))
+        Place(
+            files[second][0],
+            files[first][0].split("/", 1)[1],
+            tuple((copy, released((files[first][0], line))) for line, copy in aligned(first, lines, second, copies)),
+        )
         for first, second, lines, copies in pairs
-        if first[0] == "0" and second[0] == "1"
-        for name in ("/".join(first[1:]),)
+        if first < releases <= second
     ]
 
 
-def _duplicated(places: Sequence[Place], allowed: Mapping[str, int]) -> list[tuple[Place, list[Line]]]:
-    """The released lines of each place that the tree holds more often than their package allows."""
-    held = Counter(line for place in places for line in place.released)
-    return [
-        (place, [line for line in place.released if held[line] > allowed[line[0].split("/", 1)[0]]])
-        for place in places
-    ]
+def _duplicated(places: Sequence[Place], allowed: Mapping[str, int]) -> Counter[tuple[str, Line]]:
+    """How often each file holds each released line that the tree holds more often than its package allows."""
+    holders = {(place.file, copy, line) for place in places for copy, line in place.held}
+    total = Counter(line for _, _, line in holders)
+    return Counter((file, line) for file, _, line in holders if total[line] > allowed[line[0].split("/", 1)[0]])
 
 
 def _new_duplicates(
@@ -165,14 +201,15 @@ def _new_duplicates(
 
     Released lines stay fixed between the scans, so inserting code near an old duplicate changes nothing.
     """
-    before, after = (_duplicated(places, allowed) for places in (base, head))
-    known, current = (Counter((place.file, line) for place, lines in side for line in lines) for side in (before, after))
-    for place, lines in after:
-        added = [line for line in lines if current[place.file, line] > known[place.file, line]]
+    known, current = (_duplicated(places, allowed) for places in (base, head))
+    for place in head:
+        added = {line: copy for copy, line in place.held if current[place.file, line] > known[place.file, line]}
         if len(added) >= minimum:
-            others = sorted({row.file for row in head if row is not place and not set(added).isdisjoint(row.released)})
+            others = sorted(
+                {row.file for row in head if row is not place and any(line in added for _, line in row.held)}
+            )
             reason = f"Duplicates {place.source}" + (f"; also in {', '.join(others)}" if others else "")
-            yield Finding("no_duplication", place.file, place.start + place.released.index(added[0]), reason)
+            yield Finding("no_duplication", place.file, min(added.values()), reason)
 
 
 def _distribution(name: str) -> str:
@@ -192,12 +229,16 @@ def _project(tree: Path) -> Optional[str]:
     pyproject = tree / "pyproject.toml"
     if not pyproject.is_file():
         return None
-    table = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project")
+    try:
+        table: object = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project")
+    except ValueError:
+        raise RuntimeError("pyproject.toml is not valid TOML") from None
     if table is None:
         return None
-    if not table.get("name"):
-        raise RuntimeError("pyproject.toml has a [project] table without a name")
-    return _distribution(table["name"])
+    name = cast(dict[str, object], table).get("name") if isinstance(table, dict) else None
+    if not isinstance(name, str) or not name:
+        raise RuntimeError("pyproject.toml has a project table without a name")
+    return _distribution(name)
 
 
 def _places_allowed(base: Path, head: Path, references: Sequence[Path]) -> dict[str, int]:
@@ -209,12 +250,12 @@ def _places_allowed(base: Path, head: Path, references: Sequence[Path]) -> dict[
     owners = [_distributions(reference.name) for reference in references]
     project, renamed = _project(base), _project(head)
     if project != renamed and any({project, renamed} & names for names in owners):
-        raise RuntimeError(f"The project name changes from {project} to {renamed}, a reference package's name")
+        raise RuntimeError("pyproject.toml changes the project name to or from a reference package's name")
     allowed: dict[str, int] = {}
     for index, (reference, names) in enumerate(zip(references, owners)):
         allowed[f"{index:03}"] = int(project in names)
         row = {"event": "principles_reference", "package": reference.name, "distribution": sorted(names)}
-        print(json.dumps({**row, "project": project, "places_allowed": int(project in names)}), file=sys.stderr)
+        print(json.dumps({**row, "places_allowed": int(project in names)}), file=sys.stderr)
     return allowed
 
 
@@ -253,7 +294,7 @@ def compare(
         scratch = Path(temporary).resolve()
         allowed = _places_allowed(base, head, references)
         before, after = (_jscpd(tree, references, jscpd, scratch) for tree in (base, head))
-        minimum = int(str(jscpd.get("minLines", 5)))  # 5 is jscpd's own default.
+        minimum = int(str(jscpd["minLines"]))
         findings = [row for row in _new_duplicates(before, after, allowed, minimum) if row.file in changed_set]
         findings.extend(_new(_semgrep(base, rules), _semgrep(head, rules)))
         findings.extend(
