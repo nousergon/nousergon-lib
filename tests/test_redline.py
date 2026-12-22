@@ -385,6 +385,47 @@ def test_git_reads_a_commit_as_github_does(clone: Path) -> None:
     assert (renamed.status, renamed.old_path, renamed.path) == ("renamed", "logo.png", "icon.png")
 
 
+def _commit(root: Path, message: str, files: dict[str, str]) -> str:
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "--allow-empty", "-m", message)
+    return _git(root, "rev-parse", "HEAD")
+
+
+def test_a_repository_policy_is_read_at_the_base_and_no_answer_is_never_an_empty_policy(clone: Path) -> None:
+    without = _git(clone, "rev-parse", "HEAD")
+    assert rl.policy_at(clone, without).guard_code == [rl.POLICY_FILE]
+    held = _commit(clone, "policy", {rl.POLICY_FILE: "schema_version: 1\nguard_code: [gate/]\n"})
+    loosened = _commit(clone, "loosen", {rl.POLICY_FILE: "schema_version: 1\n", "gate/a.py": "x = 1\n"})
+    policy = rl.policy_at(clone, held)
+    assert policy.guard_code == ["gate/", rl.POLICY_FILE]
+    assert {f.path for f in rl.classify_change(clone, REPO, held, loosened, policy)} == {"gate/a.py", rl.POLICY_FILE}
+    for text in ("schema_version: 2\n", "[", "schema_version: 1\nruleset_globs: [r/*.json]\n"):
+        with pytest.raises(rl.PolicyError):
+            rl.policy_at(clone, _commit(clone, "bad", {rl.POLICY_FILE: text}))
+    with pytest.raises(rl.PolicyError):
+        rl.policy_at(clone, "f" * 40)
+
+
+def test_a_pull_request_is_read_as_one_change_since_it_left_its_base(clone: Path) -> None:
+    fork = _git(clone, "rev-parse", "HEAD")
+    _git(clone, "checkout", "-q", "-b", "pr")
+    _commit(clone, "ignore a check", {"a.py": "import x  # noqa: F401\n"})
+    undone = _commit(clone, "no need", {"a.py": "y = 1\n"})
+    _git(clone, "checkout", "-q", "--detach", fork)
+    main = _commit(clone, "main moved", {"infrastructure/iam/r/q.json": json.dumps(IAM)})
+    policy = rl.policy_at(clone, main)
+    assert rl.classify_change(clone, REPO, main, undone, policy) == []
+    _git(clone, "merge", "-q", "--no-ff", "-m", "test merge", undone)
+    merged = _git(clone, "rev-parse", "HEAD")
+    assert rl.classify_change(clone, REPO, main, undone, policy, tested=merged) == []
+    _git(clone, "checkout", "-q", "pr")
+    named = _commit(clone, "say so\n\nRed-line: 4", {})
+    assert [f.rule for f in rl.classify_change(clone, REPO, main, named, policy)] == ["declared"]
+
+
 def test_cli_prints_one_row_per_commit_and_exits_by_the_contract(
         clone: Path, capsys: pytest.CaptureFixture[str]) -> None:
     base = _git(clone, "rev-list", "--max-parents=0", "HEAD")
