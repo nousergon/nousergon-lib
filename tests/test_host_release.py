@@ -150,7 +150,8 @@ class Host:
         }
 
     def load_pin(self, path: Path) -> deploy.ReleasePin:
-        return deploy.ReleasePin(**json.loads(path.read_text()))
+        units = deploy.Units((self.worker,), (self.timer, self.beat_timer))
+        return deploy.ReleasePin(**json.loads(path.read_text()), units=units)
 
     def command(self, release: Path) -> list[str]:
         return [str(release / "venv/bin" / self.product), "--config", str(release / "config/config.yaml")]
@@ -184,8 +185,6 @@ class Host:
             python="/usr/bin/python3",
             source_repo="example/host-config",
             config_path=self.config_path,
-            worker_unit=self.worker,
-            timer_units=(self.timer, self.beat_timer),
             load_pin=self.load_pin,
             render_units=self.render,
             qualify_argv=self.qualify,
@@ -266,6 +265,18 @@ class Host:
         statuses: list[str] = []
         _ = deploy.main(self.config, publish=lambda status, _: statuses.append(status), deployer=self.deployer())
         return statuses
+
+    def unpublished(self) -> None:
+        _ = deploy.main(self.config, publish=Mock(side_effect=OSError), deployer=self.deployer())
+
+
+def test_an_error_that_could_not_be_published_is_published_by_the_next_run(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.fail_once = {" fetch "}
+    with pytest.raises(OSError):
+        host.unpublished()
+    assert host.published() == ["error"]
+    assert host.published() == ["ok"]
 
 
 def test_first_install_then_an_unchanged_head_restarts_nothing(tmp_path: Path) -> None:
@@ -725,12 +736,10 @@ def test_a_second_product_keeps_its_commands_assets_and_signals_separate(
         host.config,
         metric_namespace="Other/Deploy",
         metric_region="other-region",
-        timer_units=(),
     )
     assert deploy.main(worker.spec, deployer=worker) == 0
     assert host.urls == ["https://releases.invalid/alternate-wheel/v1.0/alternate-host.lock"]
     assert "systemctl restart alternate.service" in host.calls
-    assert not any(call.startswith("systemctl start") for call in host.calls)
     assert any("/bin/alternate " in call and call.endswith(" qualify") for call in host.calls)
     assert any("--require-hashes" in call and call.endswith("/alternate-host.lock") for call in host.calls)
     assert (host.root / "current/config/config.yaml").is_file()
@@ -791,8 +800,6 @@ class WorkerlessHost(Host):
             lock_asset="",
             release_url_template="",
             lock_path=self.config_path.parent / "host.lock",
-            worker_unit=None,
-            timer_units=(),
         )
 
     def systemctl(self) -> list[str]:
@@ -822,10 +829,12 @@ def test_without_a_worker_a_commit_that_enables_a_unit_restarts_nothing(tmp_path
     assert host.urls == [] and any(call.endswith("/host.lock") and "--require-hashes" in call for call in host.calls)
     reload = "systemctl daemon-reload"
     assert host.systemctl() == [reload, f"systemctl enable {SLOT}", f"systemctl start --no-block {SLOT}"]
-    host.commit, host.enable = "b" * 40, [SLOT, HEALTH_TIMER]
+    listen, both = "example-listen.socket", f"{SLOT} {HEALTH_TIMER}"
+    host.unit_content[listen] = "[Socket]\n[Install]\nWantedBy=sockets.target\n"
+    host.commit, host.enable = "b" * 40, [SLOT, HEALTH_TIMER, listen]
     assert host.deploy() == ("ok", "0", host.commit)
-    both = f"{SLOT} {HEALTH_TIMER}"
-    assert host.systemctl() == [reload, f"systemctl enable {both}", f"systemctl start --no-block {both}"]
+    starts = [f"systemctl start --no-block {units}" for units in (both, listen)]
+    assert host.systemctl() == [reload, f"systemctl enable {both} {listen}", *starts]
 
 
 @pytest.mark.parametrize("enable", ["example-slot@.timer", "example-absent.timer"])
@@ -840,8 +849,8 @@ def test_a_declared_unit_that_cannot_be_enabled_is_refused_before_activation(tmp
 def test_a_declared_unit_that_systemctl_enables_by_no_link_fails_its_activation(tmp_path: Path, install: str) -> None:
     """`systemctl enable` exits 0 for it, so the unit would silently never start at boot."""
     host = WorkerlessHost(tmp_path)
-    host.unit_content["example-boot.service"] = f"[Service]\n{install}"
-    host.enable = ["example-boot.service"]
+    host.unit_content["example-boot.timer"] = f"[Timer]\n{install}"
+    host.enable = ["example-boot.timer"]
     assert host.deploy() == ("error", "0", None)
     assert host.systemd.tree() == {} and host.systemd.active == set() and not host.state()["open"]
 
@@ -912,9 +921,18 @@ def test_a_deploy_does_not_stop_the_service_it_runs_in_when_the_release_drops_it
     for kind in ("timer", "service"):
         host.unit_content[f"new-deploy.{kind}"] = host.unit_content.pop(f"old-deploy.{kind}")
     host.commit, host.enable = "b" * 40, ["new-deploy.timer"]
+    run, timer_active = host.run, list[bool]()
+
+    def watched(argv: Sequence[str]) -> str:
+        if argv[1] == "stop":  # killed here, a host without a timer would not deploy until a reboot
+            timer_active.append("new-deploy.timer" in host.systemd.active)
+        return run(argv)
+
+    monkeypatch.setattr(host, "run", watched)
     assert host.deploy() == ("ok", "0", host.commit)
     assert host.systemd.active == {"old-deploy.service", "new-deploy.timer"}
     assert not (host.units_dir / "old-deploy.service").is_symlink()
+    assert timer_active == [True]
 
 
 def test_an_alias_and_an_instance_follow_each_release(tmp_path: Path) -> None:
@@ -1093,9 +1111,12 @@ def test_a_unit_no_longer_installed_as_proven_turns_the_run_red_and_is_reinstall
         (host.root / "releases" / host.commit).mkdir()
         (host.root / "releases" / host.commit / ".held").touch()
     drift(host, change)
-    assert host.deploy() == ("error", "0", "a" * 40)
+    with pytest.raises(OSError):  # the repair is done, and nobody was told
+        host.unpublished()
     assert host.state() == installed
-    assert host.deploy()[0] == ("error" if held else "ok")
+    host.calls.clear()
+    assert host.published() == ["error"]
+    assert host.published() == ["error" if held else "ok"]
     assert host.systemctl() == []
 
 
@@ -1107,6 +1128,11 @@ def test_a_worker_that_restarts_between_runs_turns_each_of_those_runs_red(tmp_pa
         host.systemd.start(WORKER)
         assert host.published() == ["error"]
     assert host.published() == ["ok"]  # recovered: an old crash does not stay red
+    host.systemd.start(WORKER)
+    with pytest.raises(OSError):
+        host.unpublished()
+    assert host.published() == ["error"]
+    assert host.published() == ["ok"]
     boot = tmp_path / "boot"
     _ = boot.write_text("another boot")
     host.systemd.start(WORKER)
@@ -1148,6 +1174,27 @@ def test_a_failed_activation_gives_back_the_unit_files_it_took_from_another_owne
     host.failing = host.commit
     assert host.deploy()[0] == "error"
     assert host.state() == before
+
+
+@pytest.mark.parametrize("owner", ["linked", "aliased", "enabled"])
+def test_a_unit_whose_links_could_not_be_given_back_is_not_taken_over(tmp_path: Path, owner: str) -> None:
+    """The unit file and its running state were given back but not the link that enabled it, so the
+    job was gone after the next reboot."""
+    host = WorkerlessHost(tmp_path)
+    file = host.units_dir / HEALTH_TIMER
+    if owner == "linked":
+        (tmp_path / "elsewhere").mkdir()
+        _ = (tmp_path / "elsewhere" / HEALTH_TIMER).write_text(OWNED[HEALTH_TIMER])
+        file.symlink_to(tmp_path / "elsewhere" / HEALTH_TIMER)
+    else:
+        _ = file.write_text(OWNED[HEALTH_TIMER] + ("Alias=example-alias.timer\n" if owner == "aliased" else ""))
+    host.enable = [SLOT] if owner == "enabled" else [SLOT, HEALTH_TIMER]
+    _ = host.systemd("enable", HEALTH_TIMER)
+    _ = host.systemd("start", HEALTH_TIMER)
+    before = host.systemd.tree()
+    assert host.published() == ["error"]
+    assert host.systemd.tree() == before and host.systemd.active == {HEALTH_TIMER}
+    assert host.systemctl() == [] and not host.state()["open"]
 
 
 def upgrading(tmp_path: Path) -> WorkerlessHost:
@@ -1200,7 +1247,7 @@ def test_a_run_that_stops_or_fails_at_any_step_is_completed_by_the_next_runs(
     before = {**host.state(), "open": False}
     with monkeypatch.context() as patch:
         patch.setattr(host, "run", step(host.run))
-        for name in ("swap", "copy", "point", "write_json"):
+        for name in ("swap", "copy", "point", "write_record"):
             patch.setattr(deploy, name, step(getattr(deploy, name)))
         _ = host.deploy()
     last, ended = steps, [host.state()]
@@ -1211,7 +1258,7 @@ def test_a_run_that_stops_or_fails_at_any_step_is_completed_by_the_next_runs(
         steps, host = 0, prepared(str(stop_at))
         with monkeypatch.context() as patch:
             patch.setattr(host, "run", step(host.run))
-            for name in ("swap", "copy", "point", "write_json"):
+            for name in ("swap", "copy", "point", "write_record"):
                 patch.setattr(deploy, name, step(getattr(deploy, name)))
             try:
                 _ = host.deploy()
@@ -1220,6 +1267,7 @@ def test_a_run_that_stops_or_fails_at_any_step_is_completed_by_the_next_runs(
         _ = host.deploy()
         _ = host.deploy()
         assert host.state() in ended, (stop_at, host.calls)
+        assert start is not repairing or host.deployer().problem.exists(), stop_at
 
 
 def test_a_release_that_can_no_longer_be_restored_does_not_block_the_next_one(tmp_path: Path) -> None:
@@ -1230,17 +1278,24 @@ def test_a_release_that_can_no_longer_be_restored_does_not_block_the_next_one(tm
     _ = host.deploy()
     _ = (host.root / "current/config/config.yaml").write_text("{")
     taken = host.units_dir / "example-other.timer"
-    _ = taken.write_text("[Timer]\nowner=other\n")
+    _ = taken.write_text(f"[Timer]\nowner=other\n{INSTALL}")
+    _ = host.systemd("enable", taken.name)
     host.systemd.start(taken.name)
     host.unit_content[taken.name] = f"[Timer]\n{INSTALL}"
-    host.commit, host.failing = "b" * 40, "b" * 40
-    assert host.deploy()[0] == "error"  # b fails, and a cannot be restored
-    assert host.state()["open"] and taken.is_symlink()
-    host.commit, host.enable = "c" * 40, [SLOT]
+    host.enable.append(taken.name)
+    for host.commit in ("b" * 40, "c" * 40):  # each fails, and a cannot be restored
+        host.failing = host.commit
+        assert host.deploy()[0] == "error"
+        assert (host.root / "releases" / host.commit / ".held").exists()
+        assert host.state()["open"] and taken.is_symlink()
+    host.commit, host.enable = "d" * 40, [SLOT]
+    assert host.published() == ["error"]  # its owner's enablement link could not be given back
     del host.unit_content[taken.name]
+    host.commit = "e" * 40
     assert host.deploy() == ("ok", "0", host.commit)
     assert host.systemd.active == {SLOT, taken.name} and not host.state()["open"]
     assert "owner=other" in taken.read_text()
+    assert host.systemd.tree()[f"timers.target.wants/{taken.name}"] == str(taken)
 
 
 def test_a_release_whose_configuration_stops_reading_during_activation_is_rolled_back(tmp_path: Path) -> None:
@@ -1258,15 +1313,6 @@ def test_a_release_whose_configuration_stops_reading_during_activation_is_rolled
     deployer.spec = replace(deployer.spec, load_pin=load_pin)
     assert deployer.deploy()[0] == "error"
     assert host.state() == before
-
-
-def test_a_declared_service_that_failed_turns_the_run_red(tmp_path: Path) -> None:
-    host = WorkerlessHost(tmp_path)
-    host.unit_content["example-boot.service"] = "[Service]\n[Install]\nWantedBy=multi-user.target\n"
-    host.enable = ["example-boot.service"]
-    assert host.published() == ["ok"]
-    host.systemd.states["example-boot.service"] = "failed"
-    assert host.published() == ["error"]
 
 
 def test_an_activation_record_written_before_displaced_files_were_recorded_is_still_recovered(tmp_path: Path) -> None:

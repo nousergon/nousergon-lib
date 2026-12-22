@@ -111,8 +111,8 @@ def load(config: Path, *, other_release: bool = False) -> Deploy:
     """The file's `deploy` section; `other_release` tolerates keys this version does not know."""
     try:
         document = safe_load_unique(config.read_text(encoding="utf-8"))
-    except yaml.YAMLError as failure:
-        raise ValueError(f"{config.name} is not valid YAML") from failure
+    except yaml.YAMLError:  # its message quotes the rejected line
+        raise ValueError(f"{config.name} is not valid YAML") from None
     if not isinstance(document, dict) or "deploy" not in document:
         raise ValueError(f"{config.name} has no deploy section")
     return Deploy.model_validate(cast(dict[str, object], document)["deploy"], context=other_release)
@@ -129,7 +129,7 @@ def spec(block: Deploy) -> ReleaseSpec:
     def load_pin(config: Path) -> ReleasePin:
         stated = load(config, other_release=True)
         pin = stated.release
-        return ReleasePin(pin.version, pin.lock_sha256, pin.staged, Units(stated.workers, stated.enable))
+        return ReleasePin(pin.version, pin.lock_sha256, Units(stated.workers, stated.enable), pin.staged)
 
     def render_units(release: Path, directory: Path, run: Run) -> None:
         render = release_block(release).render
