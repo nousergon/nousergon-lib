@@ -231,6 +231,7 @@ def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(h
     """systemd 255 then answers NeedDaemonReload=yes for every unit of the host, so every deploy was
     rolled back and every later run reinstalled the release."""
     _ = (UNITS / f"other-{PRODUCT}.timer").write_text(TIMER)
+    _ = (UNITS / f"other-{PRODUCT}.service").write_text(ONESHOT)
     _ = sh("systemctl", "enable", "--now", f"other-{PRODUCT}.timer")
     for _ in range(2):
         release = host.commit()
@@ -238,7 +239,8 @@ def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(h
         since = show(WORKER, "InvocationID")
         _ = sh("systemctl", "disable", "--no-reload", f"other-{PRODUCT}.timer")
         _ = (UNITS / f"other-{PRODUCT}.timer").write_text(f"# changed for {release.name}\n{TIMER}")
-        print("NeedDaemonReload", show(WORKER, "NeedDaemonReload"))
+        if sh("systemctl", "--version").startswith("systemd 255 "):  # else this proved nothing there
+            assert show(WORKER, "NeedDaemonReload") == "yes"
         assert host.deploy() == "ok"
         assert show(WORKER, "InvocationID") == since
         host.assert_runs(release)
