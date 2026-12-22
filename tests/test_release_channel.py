@@ -204,7 +204,7 @@ def test_an_extra_asset_on_the_draft_or_release_is_refused(tmp_path: Path) -> No
     assert (result.returncode, result.stderr) == (2, "publish refused: release-assets\n")
 
 
-def test_a_stale_draft_left_for_another_sha_under_the_same_tag_is_refused_and_never_published(tmp_path: Path) -> None:
+def test_a_stale_draft_left_for_another_sha_is_refused_before_any_asset_write(tmp_path: Path) -> None:
     directory = candidate(tmp_path / "candidate")
     stale = {"id": 1, "tag_name": TAG, "target_commitish": OLD, "draft": True, "immutable": False, "assets": []}
     github = GitHub(tmp_path, releases=[stale])
@@ -213,7 +213,7 @@ def test_a_stale_draft_left_for_another_sha_under_the_same_tag_is_refused_and_ne
     release, = github.releases()
     assert (release["draft"], release["target_commitish"]) == (True, OLD)
     assert TAG not in github.load()["refs"]
-    assert not any(argv[:2] == ["release", "edit"] for argv in github.writes())
+    assert github.writes() == []
 
 
 def test_a_tag_naming_another_commit_is_refused_before_publish(tmp_path: Path) -> None:
@@ -222,7 +222,7 @@ def test_a_tag_naming_another_commit_is_refused_before_publish(tmp_path: Path) -
     result = github.publish(directory)
     assert (result.returncode, result.stderr) == (2, "publish refused: tag-moved\n")
     assert github.releases()[0]["draft"] is True
-    assert not any(argv[:2] == ["release", "edit"] for argv in github.writes())
+    assert not any(argv[:2] in (["release", "upload"], ["release", "edit"]) for argv in github.writes())
 
 
 @pytest.mark.parametrize(("immutable", "code", "stderr"), [
