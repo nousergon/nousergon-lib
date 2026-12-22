@@ -29,6 +29,7 @@ ROW: dict[str, object] = {
     "retention_reason": "not audited",
 }
 OFF = {"cadence_minutes": None, "cadence_source": None, "lifecycle_reason": "r", "lifecycle_owner": "o"}
+EVENT = {"cadence": "event_driven", "cadence_minutes": None}
 PENDING = {**OFF, "lifecycle": "pending", "pending_since": "2026-12-22", "promotes_when": "it is deployed"}
 
 
@@ -42,6 +43,7 @@ def write(folder: Path, name: str = "example_deploy", **changes: object) -> Path
 def test_a_valid_row_is_refused(tmp_path: Path) -> None:
     write(tmp_path, "every_minute", cadence="continuous", interval_minutes=1, cadence_minutes=None)
     write(tmp_path, "a_step", parent_component="example_deploy")
+    write(tmp_path, "on_demand", **EVENT, event_trigger_anchor="example_deploy", event_trigger_anchor_reason="r")
     write(tmp_path, "not_yet", **PENDING, lifecycle_reexam="2027-01-05")
     write(tmp_path, "gone", **OFF, lifecycle="retired", lifecycle_reexam="never")
     write(tmp_path)
@@ -158,7 +160,12 @@ def test_an_empty_or_missing_folder_reads_as_no_components(tmp_path: Path, capsy
         ({**PENDING, "lifecycle_reexam": "2027-01-06"}, "within 14 days"),
         ({**PENDING, "lifecycle_reexam": "soon"}, "dates for pending_since"),
         ({"parent_component": "nobody"}, "names no other declared component"),
-        ({"event_trigger_anchor": "example_deploy"}, "names no other declared component"),
+        ({**EVENT, "event_trigger_anchor": "example_deploy"}, "names no other declared component"),
+        ({"event_trigger_anchor": "example_deploy"}, "read only when cadence is event_driven"),
+        ({"event_trigger_anchor_reason": "r"}, "read only when event_trigger_anchor is given"),
+        ({"parent_component_reason": "r"}, "read only when parent_component is given"),
+        ({"promotes_when": "it is deployed"}, "read only when lifecycle is pending"),
+        ({"lifecycle_reexam": "never"}, "read only when lifecycle is not in-service"),
     ],
 )
 def test_a_row_reads_as_declared_and_is_not(tmp_path: Path, changes: dict[str, object], reason: str) -> None:

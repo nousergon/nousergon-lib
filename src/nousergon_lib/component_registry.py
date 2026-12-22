@@ -130,6 +130,25 @@ class Component(_Model):
         return self
 
     @model_validator(mode="after")
+    def _every_field_is_read(self) -> Component:
+        """A field that its reader ignores in this row would look declared and do nothing."""
+        pending, off = self.lifecycle == "pending", self.lifecycle != "in-service"
+        read_only_when = {
+            "event_trigger_anchor": (self.cadence == "event_driven", "cadence is event_driven"),
+            "event_trigger_anchor_reason": (self.event_trigger_anchor is not None, "event_trigger_anchor is given"),
+            "parent_component_reason": (self.parent_component is not None, "parent_component is given"),
+            "pending_since": (pending, "lifecycle is pending"),
+            "promotes_when": (pending, "lifecycle is pending"),
+            "lifecycle_reason": (off, "lifecycle is not in-service"),
+            "lifecycle_owner": (off, "lifecycle is not in-service"),
+            "lifecycle_reexam": (off, "lifecycle is not in-service"),
+        }
+        for field, (is_read, when) in read_only_when.items():
+            if getattr(self, field) is not None and not is_read:
+                raise ValueError(f"{field} is read only when {when}")
+        return self
+
+    @model_validator(mode="after")
     def _repository_owns_workflow(self) -> Component:
         if self.substrate == "github-actions" and not self.origin.startswith(f"{self.owning_repo}/"):
             raise ValueError("a github-actions origin starts with owning_repo and a slash")
