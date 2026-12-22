@@ -2,7 +2,6 @@
 # Modified to support multiple products. See NOTICE and LICENSE-praxis.
 """A host release must be hash-locked, qualified, and observed live before success."""
 
-import fcntl
 import hashlib
 import json
 import os
@@ -434,10 +433,12 @@ def test_a_job_that_holds_a_shared_lock_keeps_its_release_in_place(tmp_path: Pat
     host = Host(tmp_path)
     assert host.published() == ["ok"]
     first, host.commit = host.commit, "b" * 40
-    with (host.root / ".deploy.lock").open() as job:
-        fcntl.flock(job, fcntl.LOCK_SH)
+    with deploy.deploy_lock(host.root, wait=0) as job, deploy.deploy_lock(host.root, wait=0) as other:
+        assert job and other
         assert deploy.main(host.config, deployer=host.deployer(), lock_wait=0) == deploy.BUSY
         assert (host.root / "current").resolve().name == first and not (host.root / "releases" / host.commit).exists()
+    with host.deployer().locked(0) as deployer, deploy.deploy_lock(host.root, wait=0) as job:
+        assert deployer and not job
     assert host.published() == ["ok"]
 
 

@@ -40,7 +40,7 @@ import sys
 import time
 import urllib.request
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Final, Protocol, TypedDict, cast
@@ -490,6 +490,26 @@ def download(url: str) -> bytes:
         return bytes(response.read())
 
 
+@contextmanager
+def deploy_lock(root: Path, *, shared: bool = True, wait: float = LOCK_WAIT_SECONDS) -> Generator[bool]:
+    """Hold the deploy lock of the product under `root`, released when the process ends however it
+    ends; yields False when it stayed taken for `wait` seconds. A job that holds it shared, which
+    needs only to read the file, keeps the release it runs from in place: the deployer waits."""
+    with (root / ".deploy.lock").open("r" if shared else "a") as handle:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(handle, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if time.monotonic() < deadline:
+                    time.sleep(1)
+                    continue
+                yield False
+                return
+            yield True
+            return
+
+
 @dataclass
 class Deployer:
     spec: ReleaseSpec
@@ -505,29 +525,10 @@ class Deployer:
     def __post_init__(self) -> None:
         self.run_id = f"{self.spec.product}-deploy:" + time.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    @contextmanager
-    def locked(self, wait: float = LOCK_WAIT_SECONDS) -> Generator[bool]:
-        """Hold the host's deploy lock, released when the process ends however it ends; yields False
-        when it stayed taken for `wait` seconds.
-
-        This is a contract with the product: the deployer changes nothing on the host without an
-        exclusive `flock` on `<root>/.deploy.lock`, so a job that holds a shared one keeps the release
-        it runs from in place."""
-        root = self.spec.root
-        root.mkdir(parents=True, exist_ok=True)
-        with (root / ".deploy.lock").open("a") as handle:
-            deadline = time.monotonic() + wait
-            while True:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    if time.monotonic() < deadline:
-                        time.sleep(1)
-                        continue
-                    yield False
-                    return
-                yield True
-                return
+    def locked(self, wait: float = LOCK_WAIT_SECONDS) -> AbstractContextManager[bool]:
+        """The host's deploy lock, held exclusively: nothing on the host changes without it."""
+        self.spec.root.mkdir(parents=True, exist_ok=True)
+        return deploy_lock(self.spec.root, shared=False, wait=wait)
 
     def log(self, step: str, outcome: str, **fields: object) -> None:
         print(
