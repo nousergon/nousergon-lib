@@ -52,7 +52,7 @@ jobs:
         #   - tests/test_rag_rerank.py + test_rag_retrieval_hybrid.py
         #     transit `alpha_engine_lib.rag.__init__` → `db.py` → psycopg2
         #     ([rag] extra)
-        #   - tests/test_transparency.py imports pandas ([arcticdb] extra)
+        #   - tests/test_arcticdb.py imports pandas ([arcticdb] extra)
         #   - tests/test_quant_factor_risk.py imports numpy ([quant] extra)
         #   - tests/test_quant_factor_risk_xs.py imports pandas + sklearn
         #     ([quant-xs] extra)
