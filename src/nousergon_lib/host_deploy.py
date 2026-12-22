@@ -10,10 +10,11 @@ copy of the file: it creates `<root>`, the checkout and the release, and the dep
 release enables takes over. Rerun it if it stops.
 
 Commands are argv lists, run without a shell. `{release}` in them is the release directory
-(`{release}/config` is the product's folder, `{release}/venv` its virtualenv) and, in
-`render`, `{units}` is the directory to write. `prepare` runs earlier, as root, to finish the
-virtualenv (for example to generate code into it): there only `{venv}`, its path, is replaced, a
-command may be repeated, and one that outlasts `host_release.PREPARE_SECONDS` exits 124.
+(`{release}/config` is the product's folder, `{release}/venv` its virtualenv), `{config}` is the
+release's own copy of this file and, in `render`, `{units}` is the directory to write. `prepare`
+runs earlier, as root, to finish the virtualenv (for example to generate code into it): there only
+`{venv}`, its path, is replaced, a command may be repeated, and one that outlasts
+`host_release.PREPARE_SECONDS` exits 124.
 
 A failure is reported by section, position in it (counted from 0) and exit status, never by a
 value or a command's output. Qualification command 0 is the release's own `check`; the section's
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import shutil
 import sys
@@ -34,7 +36,16 @@ from pathlib import Path
 from typing import Annotated, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, ValidationInfo, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    ValidationInfo,
+    model_validator,
+)
 from typing_extensions import Self
 
 from nousergon_lib import host_release
@@ -52,6 +63,16 @@ from nousergon_lib.host_release import (
 from nousergon_lib.yaml_strict import safe_load_unique
 
 Argv = tuple[str, ...]
+
+
+def _plain(path: Path) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_./+-]+", str(path)):
+        raise ValueError("may hold only letters, digits and _ . / + -: a unit file reads the rest as syntax")
+    return path
+
+
+#: A path that products write into unit files and command lines as it stands.
+PlainPath = Annotated[Path, AfterValidator(_plain)]
 
 
 class _Section(BaseModel):
@@ -82,7 +103,7 @@ class Source(_Section):
     #: `owner/name` on GitHub.
     repository: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
     #: In the product's own folder.
-    config: Path
+    config: PlainPath
     branch: str = "main"
 
     @model_validator(mode="after")
@@ -116,11 +137,11 @@ class Health(_Section):
 
 
 class Deploy(_Section):
-    product: str
+    product: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
     user: str
     group: str
-    home: Path
-    root: Path
+    home: PlainPath
+    root: PlainPath
     python: str
     release: Release
     source: Source
@@ -193,6 +214,10 @@ def spec(block: Deploy) -> ReleaseSpec:
             staged=stated.release.staged,
         )
 
+    def filled(argv: Sequence[str], release: Path) -> list[str]:
+        config = str(release / "config" / name)
+        return [part.replace("{release}", str(release)).replace("{config}", config) for part in argv]
+
     def render_units(release: Path, directory: Path, run: Run) -> None:
         render = release_block(release).render
         if static := static_units(release / "config", render):
@@ -207,7 +232,7 @@ def spec(block: Deploy) -> ReleaseSpec:
             "-m",
             "nousergon_lib.host_deploy",
             "--config",
-            f"{{release}}/config/{name}",
+            "{config}",
             "check",
         ]
         return [filled(argv, release) for argv in (own, *release_block(release).qualify)]
@@ -268,10 +293,6 @@ def static_units(folder: Path, render: Argv | None) -> Path | None:
     if (render is None) != units.is_dir():
         raise Refused("a deploy section takes exactly one unit source: units/ or render")
     return units if render is None else None
-
-
-def filled(argv: Sequence[str], release: Path) -> list[str]:
-    return [part.replace("{release}", str(release)) for part in argv]
 
 
 def main(argv: Sequence[str] | None = None) -> int:

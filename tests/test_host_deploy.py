@@ -31,7 +31,7 @@ class Host:
         self.calls: list[str] = []
         self.slept: list[float] = []
         self.unit_content = {
-            WORKER: f"[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/true\n{INSTALL}",
+            WORKER: f"[Service]\nExecStart=/usr/bin/sleep infinity\n{INSTALL}",
             "example-deploy.service": "[Service]\nType=oneshot\n",
             TIMER: f"[Timer]\nOnCalendar=hourly\n{INSTALL}",
         }
@@ -73,7 +73,7 @@ class Host:
         elif argv[0] == "systemctl":
             return self.systemd(*argv[1:])
         elif "report" in argv:
-            return json.dumps({"pid": 0, "release": os.path.realpath(self.root / "current/config/config.yaml")})
+            return json.dumps({"pid": 100, "release": os.path.realpath(self.root / "current/config/config.yaml")})
         return ""
 
     def deploy(self, running: host_deploy.Deploy) -> str:
@@ -257,6 +257,9 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
             },
             "lock_asset",
         ),
+        ({"root": "/opt/an example"}, "deploy.root: "),
+        ({"product": "example%n"}, "deploy.product: "),
+        ({"unit": f"[Timer]\n{INSTALL}Also=other.timer\n"}, "enable[0] has Also="),
         ({"lock_path": "../host.lock"}, "lock_path must"),
         ({"lock_path": None}, "one lock source"),
         ({"source": {"repository": "example/host-config", "config": "../example/config.yaml"}}, "own folder"),
@@ -266,6 +269,8 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
 def test_a_section_that_would_fail_during_activation_is_refused_by_check(
     host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str], change: dict[str, Any], reason: str
 ) -> None:
+    if unit := change.pop("unit", None):
+        host.unit_content[TIMER] = unit
     host.block |= change
     assert reason in refused(host.write(tmp_path / "product"), capsys)
 
