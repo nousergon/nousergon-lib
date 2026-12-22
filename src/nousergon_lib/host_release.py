@@ -792,7 +792,7 @@ class Deployer:
             def kept(link: str, target: str) -> bool:
                 if target.startswith(enabled_by_systemctl):
                     return this_release is not None and target.startswith(this_release)
-                if "/" not in link:  # a unit file, or an alias that systemd 259 links to one
+                if "/" not in link:  # a unit file, or an alias of one
                     return link in files or (Path(target).parent == self.units_dir and Path(target).name in files)
                 return Path(link).name in enabled or Path(target).name in giving_back
 
@@ -807,6 +807,18 @@ class Deployer:
             _ = self.run(["systemctl", "daemon-reload"])
         if enabled:
             _ = self.run(["systemctl", "enable", *enabled])
+        # systemd 255 links an alias to the release's file, outside its own directories, and then runs
+        # it as a second unit. Link it to the unit's own link, as systemd 259 does.
+        links = {
+            link: target
+            for link, target in self.owned().items()
+            if "/" not in link and target.startswith(enabled_by_systemctl)
+        }
+        aliases = {link: Path(target).name for link, target in links.items() if Path(target).name != template(link)}
+        for alias, unit in aliases.items():
+            swap(self.units_dir / alias, self.units_dir / unit)
+        if aliases:
+            _ = self.run(["systemctl", "daemon-reload"])
         starts = units.enable if units else ()
         # Not waited for: a unit may be, or start, the one this deploy runs in.
         if timers := [unit for unit in starts if unit.endswith(".timer")]:
@@ -856,8 +868,8 @@ class Deployer:
         pids: set[str] = set()
         invocations: dict[str, str] = {}
         for unit in units.enabled if units else ():
-            alias = (f"{resolved}/systemd/{unit}", str(self.units_dir / unit))  # systemd 255, systemd 259
-            if not any(Path(k).name == unit if "/" in k else v in alias for k, v in links.items()):
+            alias = str(self.units_dir / unit)
+            if not any(Path(k).name == unit if "/" in k else v == alias for k, v in links.items()):
                 raise Drift(unit, "no enablement link: its [Install] section names none, or it was removed")
             state, file, reload = self.show(unit, "ActiveState", "FragmentPath", "NeedDaemonReload")
             worker = units is not None and unit in units.workers
