@@ -218,7 +218,7 @@ class Host:
         elif argv[1:3] == ["-m", "venv"]:
             (Path(argv[3]) / "bin").mkdir(parents=True)
         elif "--render" in argv:
-            deploy.write_units(Path(argv[-1]), self.unit_content)
+            deploy.write_units(Path(argv[-1]), self.shipped())
         elif line == f"systemctl restart {self.worker}":
             self.running = os.path.realpath(self.root / "current/config/config.yaml")
         elif "--property=MainPID" in argv and argv[2] == self.worker:
@@ -248,6 +248,9 @@ class Host:
     def fetch_url(self, url: str) -> bytes:
         self.urls.append(url)
         return self.served or self.lock
+
+    def shipped(self) -> dict[str, str]:
+        return self.unit_content
 
     def deployer(self) -> deploy.Deployer:
         return deploy.Deployer(
@@ -726,6 +729,7 @@ def test_a_second_product_keeps_its_commands_assets_and_signals_separate(
 
     monkeypatch.setattr(deploy, "emit_result", emit)
     monkeypatch.setattr(deploy.importlib, "import_module", lambda _: Boto3())
+    host.unit_content = {name: text for name, text in host.unit_content.items() if not name.endswith(".timer")}
     worker = host.deployer()
     worker.spec = replace(
         host.config,
@@ -763,11 +767,21 @@ class WorkerlessHost(Host):
         self.failing: str | None = None
         self.workers: list[str] = []
         self.enable = [SLOT]
+        #: Whether the product renders an enableable unit it does not declare.
+        self.ships_undeclared = False
         self.unit_content = {
             SLOT_TIMER: f"[Timer]\nOnCalendar=hourly\n{INSTALL}",
             "example-swap@.service": "[Service]\nType=oneshot\n",
             HEALTH_TIMER: f"[Timer]\nOnCalendar=hourly\n{INSTALL}",
             "example-health.service": "[Service]\nType=oneshot\n",
+        }
+
+    def shipped(self) -> dict[str, str]:
+        declared = {deploy.template(unit) for unit in [*self.workers, *self.enable]}
+        return {
+            name: text
+            for name, text in self.unit_content.items()
+            if self.ships_undeclared or name in declared or "[Install]" not in text
         }
 
     def load_pin(self, path: Path) -> deploy.ReleasePin:
@@ -856,6 +870,7 @@ def test_a_staged_release_leaves_units_owned_by_another_deployer_until_a_commit_
     tmp_path: Path,
 ) -> None:
     host = WorkerlessHost(tmp_path)
+    host.enable = [SLOT, HEALTH_TIMER]
     owned = host.units_dir / HEALTH_TIMER
     _ = owned.write_text("owned elsewhere")
     host.staged = True
@@ -865,7 +880,7 @@ def test_a_staged_release_leaves_units_owned_by_another_deployer_until_a_commit_
     host.commit, host.staged = "b" * 40, False
     assert host.deploy() == ("ok", "0", host.commit)
     assert owned.resolve() == host.root / "releases" / host.commit / "systemd" / HEALTH_TIMER
-    assert host.systemd.active == {SLOT}
+    assert host.systemd.active == {SLOT, HEALTH_TIMER}
 
 
 def test_a_committed_lock_that_does_not_match_its_pinned_digest_is_never_installed(tmp_path: Path) -> None:
@@ -875,18 +890,15 @@ def test_a_committed_lock_that_does_not_match_its_pinned_digest_is_never_install
     assert not any("pip" in line for line in host.calls) and not (host.root / "current").exists()
 
 
-@pytest.mark.parametrize("change", ["unit dropped", "no longer enabled", "staged"])
+@pytest.mark.parametrize("change", ["unit dropped", "staged"])
 def test_what_a_release_no_longer_declares_is_stopped_and_disabled(tmp_path: Path, change: str) -> None:
     host = WorkerlessHost(tmp_path)
     host.enable = [SLOT, HEALTH_TIMER]
     _ = host.deploy()
     host.commit, host.enable, host.staged = "b" * 40, [SLOT], change == "staged"
-    if change == "unit dropped":
-        del host.unit_content[HEALTH_TIMER]
     assert host.deploy() == ("ok", "0", host.commit)
     assert host.systemd.active == (set() if change == "staged" else {SLOT})
-    links = {name for name in host.systemd.tree() if HEALTH_TIMER in name}
-    assert links == ({HEALTH_TIMER} if change == "no longer enabled" else set())
+    assert not any(HEALTH_TIMER in name for name in host.systemd.tree())
     assert all(link.exists() for link in host.units_dir.rglob("*"))
 
 
@@ -1239,6 +1251,7 @@ def test_a_release_that_can_no_longer_be_restored_does_not_block_the_next_one(tm
     _ = taken.write_text("[Timer]\nowner=other\n")
     host.systemd.start(taken.name)
     host.unit_content[taken.name] = f"[Timer]\n{INSTALL}"
+    host.enable = [SLOT, HEALTH_TIMER, taken.name]
     host.commit, host.failing = "b" * 40, "b" * 40
     assert host.deploy()[0] == "error"  # b fails, and a cannot be restored
     assert host.state()["open"] and taken.is_symlink()
@@ -1295,10 +1308,13 @@ def test_an_unreadable_activation_record_changes_nothing_and_publishes_the_actio
     assert host.deploy()[0] == "ok"
 
 
-def test_a_release_that_ships_enableable_units_and_declares_none_is_refused_unless_staged(tmp_path: Path) -> None:
-    """It would install, start nothing and report ok."""
+@pytest.mark.parametrize("enable", [[], [SLOT], [HEALTH_TIMER]])
+def test_a_shipped_enableable_unit_that_is_not_declared_is_refused_unless_staged(
+    tmp_path: Path, enable: list[str]
+) -> None:
+    """It would be installed, or stopped by an upgrade, never started, and the run would report ok."""
     host = WorkerlessHost(tmp_path)
-    host.enable = []
+    host.ships_undeclared, host.enable = True, enable
     assert host.published() == ["error"] and not (host.root / "current").exists()
     host.commit, host.staged = "b" * 40, True
     assert host.published() == ["ok"]

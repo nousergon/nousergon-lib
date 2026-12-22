@@ -82,8 +82,9 @@ class Units:
 
     def check(self, folder: Path, *, staged: bool = False) -> None:
         """Refuse a folder that holds anything but unit files, that lacks a declared unit, or that
-        ships enableable units while the release declares none: nothing would run and the run would
-        still report ok. A release meant to run nothing is staged."""
+        ships a unit with an `[Install]` section and does not declare it: it would be linked, never
+        started, and the run would still report ok. A unit meant to stay off is not shipped, and a
+        release meant to run nothing is staged."""
         files = {path.name: path for path in folder.iterdir()}
         if odd := [name for name, path in files.items() if path.suffix not in UNIT_SUFFIXES or not path.is_file()]:
             raise ValueError(f"not unit files: {', '.join(sorted(odd))}")
@@ -91,10 +92,9 @@ class Units:
             raise ValueError("a unit is declared twice")
         if absent := [unit for unit in self.enabled if "@." in unit or template(unit) not in files]:
             raise ValueError(f"declared but not shipped, or a template without an instance: {', '.join(absent)}")
-        if staged or self.enabled:
-            return
-        if idle := sorted(name for name, path in files.items() if INSTALL.search(path.read_text())):
-            raise ValueError(f"no unit is declared to run, yet these can be enabled: {', '.join(idle)}")
+        undeclared = set() if staged else files.keys() - {template(unit) for unit in self.enabled}
+        if idle := sorted(name for name in undeclared if INSTALL.search(files[name].read_text())):
+            raise ValueError(f"shipped with [Install] but not declared, so never started: {', '.join(idle)}")
 
 
 def template(unit: str) -> str:
