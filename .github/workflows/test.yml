@@ -206,7 +206,7 @@ jobs:
           fi
           "${on[@]}" systemctl --version
           "${on[@]}" "$python" -m pip install --quiet --editable ".[dev]"
-          "${on[@]}" SUCCESS_SHARE_LIVE=1 "$python" -m pytest -q tests/live_success_share.py
+          "${on[@]}" SUCCESS_SHARE_LIVE=1 "$python" -m pytest -q --durations=3 tests/live_success_share.py
 
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default
   # branch. PR-branch reds (mid-fix commits, cross-repo lib-tag merge-order

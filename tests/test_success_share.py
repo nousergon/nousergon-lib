@@ -203,6 +203,7 @@ def test_a_rerun_of_the_check_changes_nothing_and_one_unreadable_component_does_
     def host(*argv):
         raise RuntimeError("journalctl exited 1")
 
+    monkeypatch.setattr(success_share, "_journal_begins", lambda: midnight - 9 * DAY)
     monkeypatch.setattr(success_share, "_command", host)
     monkeypatch.setenv("DATABASE_URL", database_url)
     monkeypatch.setenv(fleet_check_result.ALLOW_TEST_WRITES_ENV, "1")

@@ -125,6 +125,7 @@ def test_a_timer_that_stops_shows_as_occasions_without_a_result():
 
 
 def test_a_period_the_journal_does_not_cover_is_not_graded():
-    now = datetime.now(timezone.utc)
+    now, begins = datetime.now(timezone.utc), success_share._journal_begins()
+    assert begins is not None
     with pytest.raises(ValueError, match="does not reach back"):
-        _ = success_share.timer_days("share-calendar.timer", False, now - timedelta(days=400), now, now)
+        _ = success_share.timer_days("share-calendar.timer", False, begins - timedelta(seconds=1), now, now)

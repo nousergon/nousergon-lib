@@ -191,10 +191,13 @@ class Run:
     exit_status: str = ""
 
 
+#: Plain English output, whatever the host is set to.
+_PLAIN = {"LC_ALL": "C.UTF-8", "SYSTEMD_COLORS": "0", "SYSTEMD_PAGER": ""}
+
+
 def _command(*argv: str) -> str:
     """The output of a host command. Its failure says only its exit status: its text can hold anything."""
-    done = subprocess.run(argv, capture_output=True, text=True, timeout=COMMAND_SECONDS, check=False,
-                          env={**os.environ, "LC_ALL": "C.UTF-8", "SYSTEMD_COLORS": "0", "SYSTEMD_PAGER": ""})
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=COMMAND_SECONDS, check=False, env={**os.environ, **_PLAIN})
     if done.returncode:
         raise RuntimeError(f"{argv[0]} exited {done.returncode}")
     return done.stdout
@@ -202,6 +205,19 @@ def _command(*argv: str) -> str:
 
 def _stamp(moment: datetime) -> str:
     return f"@{moment.timestamp():.6f}"
+
+
+def _journal_begins() -> datetime | None:
+    """When systemd's oldest entry was written, or None when none may be read.
+
+    Only the first line is read. ``--lines=1 --until=`` is no substitute: systemd 252 finds nothing with it.
+    """
+    argv = ("journalctl", "--quiet", "--no-pager", "--output=json", "_PID=1")
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={**os.environ, **_PLAIN}) as reader:
+        assert reader.stdout is not None  # noqa: S101 - PIPE was asked for
+        line = reader.stdout.readline()
+        reader.kill()
+    return _time(cast("dict[str, object]", json.loads(line))) if line else None
 
 
 def _journal(*match: str) -> list[dict[str, object]]:
@@ -311,7 +327,8 @@ def timer_days(
     timer: str, check: bool, start: datetime, end: datetime, now: datetime
 ) -> tuple[str, Days]:
     """The schedule of a timer, and its service's counts for the days in ``[start, end)``."""
-    if not _journal("--lines=1", f"--until={_stamp(start)}"):
+    begins = _journal_begins()
+    if begins is None or begins > start:
         raise ValueError("the journal does not reach back that far, or may not be read")
     shown = _command("systemctl", "show", timer, "--property=LoadState,Unit,TimersCalendar,TimersMonotonic")
     unit = re.search(r"^Unit=(\S+)$", shown, re.M)
