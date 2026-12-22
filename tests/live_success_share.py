@@ -93,7 +93,7 @@ def runs(name: str, check: bool = False) -> list[success_share.Run]:
     print(name, json.dumps([{key: entry.get(key) for key in (
         "MESSAGE_ID", "INVOCATION_ID", "UNIT_RESULT", "COMMAND", "EXIT_CODE", "EXIT_STATUS", "MESSAGE")}
         for entry in entries], indent=1))
-    return success_share.unit_runs(entries, check)
+    return success_share.unit_runs(entries, check, success_share._boot())
 
 
 def test_the_journal_says_how_each_kind_of_run_ended():
@@ -116,6 +116,7 @@ def test_the_journal_says_how_each_kind_of_run_ended():
     with pytest.raises(subprocess.CalledProcessError):
         _ = sh("systemctl", "start", "share-refused.service")
     assert [run.outcome for run in runs("refused")] == ["good"]  # the refusal is logged under the good run
+    assert {entry["_BOOT_ID"] for entry in success_share._journal("UNIT=share-good.service")} == {success_share._boot()}
     # systemd logs only a result for a start that fails before its process begins.
     unready = success_share._journal("UNIT=share-unready.service")
     assert not {entry.get("MESSAGE_ID") for entry in unready} & {success_share.STARTING, success_share.STARTED}

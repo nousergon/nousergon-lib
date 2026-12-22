@@ -22,12 +22,13 @@ workflow. The config file is YAML (:class:`Config`)::
 What counts is an occasion, one time the job was due: each time a calendar timer names (with every start
 before the next one), each start of an interval timer (with its automatic restarts), or each scheduled run of
 a workflow (with GitHub's own attempts). It is good if any of those attempts finished correctly, so a
-repaired failure is a rerun and not a failure.
+repaired failure is a rerun and not a failure, and a success stays one whatever a later attempt does.
 
 Correct is systemd's "unit succeeded", or GitHub's conclusion ``success``. With ``run_check: true`` it is
 also ``run_check.ATTENTION_EXIT``: that check worked, and what it found is not its own failure. A skipped
 run, or a start that an unmet ``Condition...=`` declined, is not counted. An occasion with no result is
 missing and lowers the share: no start came, or a dependency, the start limit or a hung run prevented it.
+A run that the end of its boot cut off failed.
 
 - ``ok``: the share meets the target even if every missing occasion failed.
 - ``attention``: it misses the target whatever the missing ones did.
@@ -61,7 +62,7 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
-from itertools import takewhile
+from itertools import groupby, takewhile
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple, Protocol, cast
 
@@ -179,6 +180,10 @@ class Row(NamedTuple):
     counts: Counts
 
 
+#: How one attempt ended. None: it has no result yet.
+Outcome = Literal["good", "bad", "skipped"] | None
+
+
 @dataclass
 class Run:
     """One start of a unit, from systemd's own journal entries about it."""
@@ -186,7 +191,7 @@ class Run:
     start: datetime
     end: datetime
     restart: bool
-    outcome: Literal["good", "bad", "skipped"] | None = None
+    outcome: Outcome = None
     exit_status: str = ""
 
 
@@ -229,12 +234,31 @@ def _time(entry: Mapping[str, object]) -> datetime:
     return datetime.fromtimestamp(int(str(entry["__REALTIME_TIMESTAMP"])) / 1e6, timezone.utc)
 
 
-def unit_runs(entries: Iterable[Mapping[str, object]], check: bool) -> list[Run]:
+def _boot() -> str:
+    """The boot the host is in, as the journal writes it."""
+    return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip().replace("-", "")
+
+
+def unit_runs(entries: Iterable[Mapping[str, object]], check: bool, boot: str) -> list[Run]:
     """The runs a unit's journal entries describe, in order of their start. Pure.
 
+    Each boot is read on its own, so nothing that was pending when it ended reaches the next. A run without
+    a result failed if its boot has ended, and is still going if that is ``boot``, the host's present one.
+    """
+    runs: list[Run] = []
+    for booted, logged in groupby(entries, key=lambda entry: entry.get("_BOOT_ID")):
+        found = _boot_runs(logged, check)
+        runs += found if booted == boot else [replace(run, outcome=run.outcome or "bad") for run in found]
+    return runs
+
+
+def _boot_runs(entries: Iterable[Mapping[str, object]], check: bool) -> list[Run]:
+    """The runs of one boot.
+
     A start opens a run and its result closes it. A start that fails before its process begins, such as one
-    without its ``EnvironmentFile=``, has only the failed result, which does both. What systemd logs afterwards about a start that a
-    dependency, a condition or the start limit refused carries the last run's id, and must not change it.
+    without its ``EnvironmentFile=``, has only the result ``resources``, which does both. What systemd logs
+    afterwards about a start that a dependency, a condition or the start limit refused carries the last
+    run's id, and must not change it.
     """
     runs: list[Run] = []
     by_id: dict[object, Run] = {}
@@ -244,20 +268,20 @@ def unit_runs(entries: Iterable[Mapping[str, object]], check: bool) -> list[Run]
         if kind == RESTARTING:  # logged under the run that failed: the next start is its rerun
             restarting = True
             continue
+        if entry.get("JOB_RESULT", "done") != "done":  # that start was refused, so the next one is not a rerun
+            restarting = False
         # An unmet Condition...= shares its message id with "Started" and "Finished": only the text differs.
         if kind == STARTED and " was skipped because " in str(entry.get("MESSAGE")):
             runs.append(Run(at, at, False, "skipped"))
             restarting = False
             continue
         run = by_id.get(run_id)
-        refused = kind == FAILED and (run is not None or entry.get("UNIT_RESULT") == "start-limit-hit")
-        if run is None and run_id and kind in (STARTING, STARTED, FAILED) and not refused:
+        opens = kind in (STARTING, STARTED) or (kind == FAILED and entry.get("UNIT_RESULT") == "resources")
+        if run is None and run_id and opens:
             run = by_id[run_id] = Run(at, at, restarting)
             runs.append(run)
             restarting = False
         if run is None or run.outcome is not None:
-            if refused:  # the start limit refused the rerun, so the next start is not one
-                restarting = False
             continue
         run.end = at
         if kind == EXITED and entry.get("COMMAND") == "ExecStart":
@@ -272,14 +296,13 @@ def unit_runs(entries: Iterable[Mapping[str, object]], check: bool) -> list[Run]
     return runs
 
 
-def _occasion(at: datetime, attempts: Sequence[Run]) -> Occasion | None:
-    """The occasion of ``attempts``, or None when every one was skipped: then nothing was due."""
-    counted = [run for run in attempts if run.outcome != "skipped"]
-    if attempts and not counted:
+def _occasion(at: datetime, outcomes: Sequence[Outcome]) -> Occasion | None:
+    """The occasion whose attempts ended like this, or None when every one was skipped: then nothing was due."""
+    counted = [outcome for outcome in outcomes if outcome != "skipped"]
+    if outcomes and not counted:
         return None
-    outcomes = [run.outcome for run in counted]
-    good = True if "good" in outcomes else False if "bad" in outcomes else None
-    return Occasion(at, good, rerun=good is True and outcomes[0] == "bad")
+    good = True if "good" in counted else False if "bad" in counted else None
+    return Occasion(at, good, rerun=good is True and counted[0] == "bad")
 
 
 def calendar_occasions(due: Sequence[datetime], runs: Sequence[Run]) -> list[Occasion]:
@@ -296,7 +319,7 @@ def calendar_occasions(due: Sequence[datetime], runs: Sequence[Run]) -> list[Occ
 
     due = [at for at in due if not done_by_a_run(at)]
     edges = [bisect_left(starts, at) for at in due]
-    found = [_occasion(at, runs[first:after]) for at, first, after in zip(due, edges, [*edges[1:], len(runs)])]
+    found = [_occasion(at, [run.outcome for run in runs[first:after]]) for at, first, after in zip(due, edges, [*edges[1:], len(runs)])]
     return [occasion for occasion in found if occasion is not None]
 
 
@@ -327,7 +350,7 @@ def interval_occasions(timer: Interval, runs: Sequence[Run], since: datetime, no
             missed = max(1, round(late / timer.every))
             found += [Occasion(expected + step * timer.every, None) for step in range(missed)]
         if group is not None:
-            occasion = _occasion(start, group)
+            occasion = _occasion(start, [run.outcome for run in group])
             end = group[-1].end
             if occasion is not None and not occasion.good and end - start >= timer.every:
                 expected = start + timer.every  # the starts that a hung run blocked are missing too
@@ -386,7 +409,7 @@ def timer_days(
     if bool(calendar) == bool(repeated):
         raise ValueError("the timer has no repeating schedule, or both kinds")
     since = start - DAY  # a run from the day before may still have been going
-    runs = unit_runs(_journal(f"UNIT={unit[1]}", f"--since={_stamp(since)}", f"--until={_stamp(now)}"), check)
+    runs = unit_runs(_journal(f"UNIT={unit[1]}", f"--since={_stamp(since)}", f"--until={_stamp(now)}"), check, _boot())
     if calendar:
         due = sorted({at for expression in calendar for at in _due_times(expression, start, now)})
         schedule, occasions = "; ".join(sorted(calendar)), calendar_occasions(due, runs)
@@ -398,7 +421,7 @@ def timer_days(
         interval = Interval(_span(text), kind == "OnUnitInactive", _span(delays[0]) + _span(delays[1]))
         if not timedelta(0) < interval.every <= MAX_INTERVAL:
             raise ValueError("an interval of zero or over 12 hours")
-        schedule, occasions = f"{kind}={text}", interval_occasions(interval, runs, since, now)
+        schedule, occasions = f"{kind}={text}", interval_occasions(interval, runs, max(since, begins), now)
     days: Days = {day: Counts() for day in _days(start, end)}
     for occasion in occasions:
         if start <= occasion.at < end:
@@ -446,6 +469,21 @@ def _workflow_runs(repository: str, workflow: str, start: datetime, end: datetim
     return list(found.values())
 
 
+def _attempts(repository: str, run: _WorkflowRun, token: str) -> list[_WorkflowRun]:
+    """Every attempt of ``run``, oldest first. GitHub's run list shows only the latest."""
+    earlier = [_WorkflowRun.model_validate(api_json("GET", f"/repos/{repository}/actions/runs/{run.id}/attempts/{number}", token)[0])
+               for number in range(1, run.run_attempt)]
+    if any((found.id, found.run_attempt) != (run.id, number) for number, found in enumerate(earlier, 1)):
+        raise ValueError("GitHub answered with another attempt than the one asked for")
+    return [*earlier, run]
+
+
+def _outcome(attempt: _WorkflowRun) -> Outcome:
+    if attempt.status != "completed":
+        return None
+    return "good" if attempt.conclusion == "success" else "skipped" if attempt.conclusion == "skipped" else "bad"
+
+
 def workflow_days(repository: str, workflow: str, start: datetime, end: datetime, token: str) -> tuple[str, Days]:
     """The schedule of a workflow, and the counts of its scheduled runs for the days in ``[start, end)``.
 
@@ -463,15 +501,13 @@ def workflow_days(repository: str, workflow: str, start: datetime, end: datetime
             days[at.date()].due += 1
     for run in _workflow_runs(repository, workflow, start, end, token):
         counts = days[run.created_at.astimezone(timezone.utc).date()]
-        if run.status != "completed":
-            continue
-        if run.conclusion == "skipped":
+        occasion = _occasion(run.created_at, [_outcome(attempt) for attempt in _attempts(repository, run, token)])
+        if occasion is None:
             counts.due -= 1
-        elif run.conclusion == "success":
-            counts.good += 1
-            counts.rerun += run.run_attempt > 1
-        else:
-            counts.bad += 1
+            continue
+        counts.good += occasion.good is True
+        counts.bad += occasion.good is False
+        counts.rerun += occasion.rerun
     return "; ".join(sorted(crons)), days
 
 

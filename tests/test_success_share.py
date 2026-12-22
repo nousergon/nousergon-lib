@@ -61,7 +61,7 @@ def test_a_repaired_failure_counts_once_as_good_and_an_unrepaired_one_as_bad():
 
 def test_a_day_without_a_run_or_a_result_is_never_good():
     due = [T0, T0 + DAY, T0 + 2 * DAY]
-    runs = [run(MINUTE, "good"), run(2 * DAY + MINUTE)]  # the last was still going when the host died
+    runs = [run(MINUTE, "good"), run(2 * DAY + MINUTE)]  # the last is still going
     assert goods(success_share.calendar_occasions(due, runs)) == [(True, False), (None, False), (None, False)]
 
 
@@ -84,9 +84,53 @@ def test_a_hung_run_does_not_hide_the_starts_it_blocked():
 def test_a_restart_that_the_start_limit_refuses_does_not_make_the_next_run_a_rerun():
     entries = [entry(0, success_share.STARTING), entry(1, success_share.FAILED, UNIT_RESULT="exit-code"), entry(1, success_share.RESTARTING),
                entry(2, success_share.FAILED, UNIT_RESULT="exit-code"),  # systemd repeats the first run's result
+               entry(2, "be02cf6855d2428ba40df7e9d022f03d", JOB_RESULT="failed"),
                entry(60, success_share.STARTING, "r2"), entry(61, success_share.SUCCEEDED, "r2")]
-    runs = success_share.unit_runs(entries, False)
+    runs = success_share.unit_runs(entries, False, "b1")
     assert goods(success_share.interval_occasions(EVERY_MINUTE, runs, T0, T0 + 2 * MINUTE)) == [(False, False), (True, False)]
+
+
+@pytest.mark.parametrize("pending", ["restart", "run"])
+def test_what_was_pending_when_a_boot_ended_does_not_reach_the_next(pending):
+    """A failure, three missed starts and a success are not one repaired success."""
+    before = [entry(0, success_share.STARTING, _BOOT_ID="b0")]
+    if pending == "restart":
+        before += [entry(1, success_share.FAILED, UNIT_RESULT="exit-code", _BOOT_ID="b0"), entry(2, success_share.RESTARTING, _BOOT_ID="b0")]
+    after = [entry(240, success_share.STARTING, "r2"), entry(241, success_share.SUCCEEDED, "r2")]
+    runs = success_share.unit_runs([*before, *after], False, "b1")
+    found = success_share.interval_occasions(EVERY_MINUTE, runs, T0, T0 + 4.5 * MINUTE)
+    assert goods(found) == [(False, False), *[(None, False)] * 3, (True, False)]
+    # The same when the unit has not started since, and a run of the present boot is still going.
+    assert [run.outcome for run in success_share.unit_runs(before, False, "b1")] == ["bad"]
+    assert [run.outcome for run in success_share.unit_runs(after[:1], False, "b1")] == [None]
+
+
+def test_a_restart_that_a_dependency_refuses_does_not_make_the_next_run_a_rerun():
+    entries = [entry(0, success_share.STARTING), entry(1, success_share.FAILED, UNIT_RESULT="exit-code"), entry(2, success_share.RESTARTING),
+               entry(3, "be02cf6855d2428ba40df7e9d022f03d", JOB_RESULT="dependency"),
+               entry(60, success_share.STARTING, "r2"), entry(61, success_share.SUCCEEDED, "r2")]
+    assert [run.restart for run in success_share.unit_runs(entries, False, "b1")] == [False, False]
+
+
+def test_the_end_of_a_run_from_before_the_days_read_is_not_a_run_of_its_own():
+    entries = [entry(0, success_share.FAILED, UNIT_RESULT="timeout"), entry(60, success_share.STARTING, "r2")]
+    assert [run.start for run in success_share.unit_runs(entries, False, "b1")] == [T0 + MINUTE]
+
+
+def test_a_journal_that_begins_shortly_before_the_days_read_adds_no_missed_start(monkeypatch):
+    start = T0 + DAY
+    shown = ("LoadState=loaded\nUnit=a.service\nTimersMonotonic={ OnUnitActiveUSec=6h ; next_elapse=0 }\n"
+             "AccuracyUSec=1min\nRandomizedDelayUSec=0\n")
+    spans = {"6h": 6 * HOUR, "1min": MINUTE, "0": timedelta(0)}
+    monkeypatch.setattr(success_share, "_command", lambda *_: shown)
+    monkeypatch.setattr(success_share, "_span", spans.__getitem__)
+    monkeypatch.setattr(success_share, "_boot", lambda: "b1")
+    monkeypatch.setattr(success_share, "_journal_begins", lambda: start - HOUR)
+    first = int((DAY + 5 * HOUR).total_seconds())
+    monkeypatch.setattr(success_share, "_journal", lambda *_: [
+        entry(first, success_share.STARTING), entry(first + 5, success_share.SUCCEEDED)])
+    _, days = success_share.timer_days("a.timer", False, start, start + 6 * HOUR, start + 6 * HOUR)
+    assert days == {D[1]: Counts(due=1, good=1)}
 
 
 def test_a_start_that_fails_before_its_process_begins_is_a_failed_run():
@@ -97,7 +141,7 @@ def test_a_start_that_fails_before_its_process_begins_is_a_failed_run():
     entries = [entry(0, success_share.STARTING), entry(1, success_share.SUCCEEDED), failed(60, "r2"),
                entry(60, success_share.RESTARTING, "r2"), failed(61, "r3"), entry(61, success_share.RESTARTING, "r3"),
                entry(62, success_share.FAILED, "r3", UNIT_RESULT="resources")]  # the start limit refuses the next one
-    runs = success_share.unit_runs(entries, False)
+    runs = success_share.unit_runs(entries, False, "b1")
     assert [(run.outcome, run.restart) for run in runs] == [("good", False), ("bad", False), ("bad", True)]
     now = T0 + 1.5 * MINUTE
     assert goods(success_share.interval_occasions(EVERY_MINUTE, runs, T0, now)) == [(True, False), (False, False)]
@@ -118,7 +162,7 @@ def test_a_refused_start_never_stretches_or_changes_the_run_before_it():
         entry(10800, success_share.STARTED, JOB_RESULT="done", MESSAGE="Example job was skipped because of an unmet condition check (ConditionPathExists=/x)."),
         *good(4, "r2"),
     ]
-    runs = success_share.unit_runs(entries, False)
+    runs = success_share.unit_runs(entries, False, "b1")
     now = T0 + 4.5 * HOUR
     wanted = [(True, False), (None, False), (None, False), (True, False)]  # the skipped start was not due
     assert goods(success_share.calendar_occasions([T0 + step * HOUR for step in range(5)], runs)) == wanted
@@ -181,7 +225,7 @@ def test_an_automatic_restart_is_not_a_second_occasion():
 
 def entry(second: int, kind: str | None, run_id: str = "r1", **fields: str) -> dict[str, object]:
     stamp = str(int((T0 + timedelta(seconds=second)).timestamp() * 1e6))
-    return {"__REALTIME_TIMESTAMP": stamp, "MESSAGE_ID": kind, "INVOCATION_ID": run_id, **fields}
+    return {"__REALTIME_TIMESTAMP": stamp, "MESSAGE_ID": kind, "INVOCATION_ID": run_id, "_BOOT_ID": "b1", **fields}
 
 
 @pytest.mark.parametrize("status, result, outcome", [("3", "exit-code", "good"), ("1", "exit-code", "bad"), ("3", "timeout", "bad")])
@@ -192,8 +236,8 @@ def test_a_check_that_found_a_problem_worked_and_one_that_broke_did_not(status, 
         entry(6, success_share.EXITED, COMMAND="ExecStopPost", EXIT_STATUS="7"),
         entry(7, success_share.FAILED, UNIT_RESULT=result),
     ]
-    assert [found.outcome for found in success_share.unit_runs(entries, True)] == [outcome]
-    assert [found.outcome for found in success_share.unit_runs(entries, False)] == ["bad"]
+    assert [found.outcome for found in success_share.unit_runs(entries, True, "b1")] == [outcome]
+    assert [found.outcome for found in success_share.unit_runs(entries, False, "b1")] == ["bad"]
 
 
 # ── the stored days ──
@@ -252,6 +296,13 @@ def github(monkeypatch: pytest.MonkeyPatch, runs: list[dict], text: str = "on: {
     def api(_method, path, _token):
         if "/contents/" in path:
             return {"content": base64.b64encode(text.encode()).decode(), "encoding": "base64"}, ""
+        if "/attempts/" in path:
+            number, _, attempt = path.partition("/runs/")[2].partition("/attempts/")
+            [found] = [item for item in runs if item["id"] == int(number)]
+            conclusion = found["earlier"][int(attempt) - 1]
+            if conclusion == "unreadable":
+                raise OSError("HTTP 502")
+            return {**found, "run_attempt": int(attempt), "status": "completed", "conclusion": conclusion}, ""
         query = dict(part.split("=") for part in path.partition("?")[2].split("&"))
         first, _, last = query["created"].replace("%3A", ":").partition("..")
         wanted = [item for item in runs if first <= item["created_at"] <= last]
@@ -262,17 +313,36 @@ def github(monkeypatch: pytest.MonkeyPatch, runs: list[dict], text: str = "on: {
     monkeypatch.setenv("GH_TOKEN", "t")
 
 
-def gh_run(number: int, created: datetime, conclusion: str | None = "success", attempt: int = 1) -> dict:
-    return {"id": number, "event": "schedule", "created_at": f"{created:%Y-%m-%dT%H:%M:%SZ}", "run_attempt": attempt,
+def gh_run(number: int, created: datetime, conclusion: str | None = "success", earlier: tuple[str, ...] = ()) -> dict:
+    return {"id": number, "event": "schedule", "created_at": f"{created:%Y-%m-%dT%H:%M:%SZ}", "run_attempt": len(earlier) + 1, "earlier": earlier,
             "status": "completed" if conclusion else "in_progress", "conclusion": conclusion}
 
 
 def test_a_rerun_is_counted_late_starts_even_out_and_a_long_run_list_is_read_whole(monkeypatch):
-    github(monkeypatch, [gh_run(1, T0 + 30 * HOUR, attempt=2), gh_run(2, T0 + 31 * HOUR, "cancelled"),
+    github(monkeypatch, [gh_run(1, T0 + 30 * HOUR, earlier=("failure",)), gh_run(2, T0 + 31 * HOUR, "cancelled"),
                          *(gh_run(10 + step, T0 + 50 * HOUR + step * MINUTE) for step in range(150))])
     schedule, days = success_share.workflow_days("acme/widgets", "links.yml", T0, T0 + 3 * DAY, "t")
     assert schedule == "0 6 * * *"
     assert days == {D[0]: Counts(due=1), D[1]: Counts(due=1, good=1, rerun=1, bad=1), D[2]: Counts(due=1, good=150)}
+
+
+@pytest.mark.parametrize("earlier, latest, counts", [
+    (("success",), "failure", Counts(due=1, good=1)),
+    (("success",), None, Counts(due=1, good=1)),  # the rerun is still going
+    (("success",), "success", Counts(due=1, good=1)),  # it did not need the rerun
+    (("failure", "success"), "cancelled", Counts(due=1, good=1, rerun=1)),
+    (("failure",), "failure", Counts(due=1, bad=1)),
+    (("skipped",), "skipped", Counts()),
+])
+def test_a_later_attempt_never_undoes_a_success(monkeypatch, earlier, latest, counts):
+    github(monkeypatch, [gh_run(1, T0 + 7 * HOUR, latest, earlier)])
+    assert success_share.workflow_days("acme/widgets", "links.yml", T0, T0 + DAY, "t")[1] == {D[0]: counts}
+
+
+def test_an_earlier_attempt_that_cannot_be_read_is_an_error_and_neither_good_nor_bad(monkeypatch):
+    github(monkeypatch, [gh_run(1, T0 + 7 * HOUR, "failure", ("unreadable",))])
+    with pytest.raises(OSError):
+        success_share.workflow_days("acme/widgets", "links.yml", T0, T0 + DAY, "t")
 
 
 def test_a_short_answer_from_github_is_an_error_and_not_a_quiet_day(monkeypatch):
