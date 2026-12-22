@@ -10,6 +10,8 @@ from unittest.mock import patch
 import boto3
 import pytest
 import requests
+import yaml
+from botocore.client import BaseClient
 from botocore.exceptions import ClientError
 from hypothesis import given
 from hypothesis import strategies as st
@@ -19,7 +21,7 @@ from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV
 from nousergon_lib.run_check import derive
 from nousergon_lib.spend import monitor
 from nousergon_lib.spend.meters import DEEPINFRA_USAGE_URL
-from nousergon_lib.spend.models import Document, LastRead, SpendConfig, SpendError
+from nousergon_lib.spend.models import DeepInfraSource, Document, LastRead, Row, SpendConfig, SpendError
 from nousergon_lib.spend.store import DocumentStore
 
 NOW = datetime(2031, 12, 14, 15, tzinfo=timezone.utc)
@@ -64,8 +66,11 @@ class World:
             **cents: object) -> tuple[str, dict[str, str]]:
         """One run: the verdict and its findings."""
         self.bill(now, **cents)
-        measured = monitor.measure(self.config, store or DocumentStore(self.config, self.s3), now, "run-1",
-                                   lambda name: f"value-of-{name}", publish=publish)
+        store = store or DocumentStore(self.config, self.s3)
+        measured, reported = monitor.measure(self.config, store, now, "run-1", lambda name: f"value-of-{name}",
+                                             publish=publish)
+        if reported:
+            store.save(reported)
         status, _, findings = derive(measured, ("line:models", "line:images", "document"), now)
         assert "value-of" not in str(measured)
         return status, {finding["key"]: finding["detail"] for finding in findings}
@@ -133,6 +138,30 @@ def test_two_lines_that_cross_in_one_run_are_both_reported(world: World) -> None
     assert list(world.run(NOW + HOUR, models=1600, images=2000)[1]) == ["line:images", "line:models"]
 
 
+def test_a_crossing_that_was_not_reported_yet_is_reported_even_when_the_line_is_now_unread(world: World) -> None:
+    world.bill(NOW, models=2100)
+    monitor.measure(world.config, DocumentStore(world.config, world.s3), NOW, "run-1", lambda name: f"value-of-{name}",
+                    publish=True)  # killed here, before the record
+    status, findings = world.run(NOW + HOUR, models=None)
+    assert status == "attention" and "not read (HTTP 401" in findings["line:models"]
+    assert "It passed 80%, 100%" in findings["line:models"]
+    assert world.run(NOW + 2 * HOUR, models=2100) == ("ok", {})
+
+
+def test_a_dip_to_zero_is_not_stored_and_does_not_repeat_the_crossing(world: World) -> None:
+    world.run(NOW, models=2100)
+    assert world.run(NOW + HOUR, models=0)[0] == "ok"  # unread, and stated from the last good reading
+    assert praxis_spend(world.raw(), "models", NOW) is None
+    assert world.run(NOW + 2 * HOUR, models=2100) == ("ok", {})
+
+
+def test_a_raised_budget_can_be_passed_again(world: World) -> None:
+    world.run(NOW, models=2100)
+    world.config = SpendConfig.model_validate({**CONFIG, "sources": [line("models", budget_usd=100.0), line("images")]})
+    assert world.run(NOW + HOUR, models=2100) == ("ok", {})
+    assert "It passed 80%:" in world.run(NOW + 2 * HOUR, models=8100)[1]["line:models"]
+
+
 def test_a_first_reading_of_the_month_that_is_already_over_is_reported(world: World) -> None:
     assert world.run(NOW, models=2100)[0] == "attention"  # a new install: no document at all
     january = datetime(2032, 1, 2, tzinfo=timezone.utc)
@@ -148,7 +177,7 @@ def test_a_document_the_caller_may_not_read_is_not_taken_for_a_first_run(world: 
     with patch.object(world.s3, "get_object", side_effect=denied):
         status, findings = world.run(NOW + HOUR, store=store, models=2100)
     assert status == "error" and "S3 answered AccessDenied" in findings["document"]
-    with pytest.raises(SpendError, match="was not read first"):
+    with pytest.raises(SpendError, match="is not known"):
         store.save(Document.model_validate_json(stored))
     assert world.raw() == stored
 
@@ -167,12 +196,15 @@ def test_a_budget_lowered_below_what_is_spent_is_reported(world: World) -> None:
 
 @given(st.lists(st.floats(0, 500), min_size=1, max_size=12), st.lists(st.floats(0.1, 400), min_size=1, max_size=4))
 def test_however_many_runs_are_missed_each_threshold_is_reported_once(costs: list[float], thresholds: list[float]) -> None:
-    before, reported = None, []
+    source = DeepInfraSource.model_validate(line("models", alert_at_percent=thresholds))
+    upto, reported = 0.0, []
     for cost in sorted(costs):
-        current = LastRead(at=NOW, mtd_cost_usd=cost, budget_usd=100.0)
-        reported += monitor.passed(thresholds, before, current)
-        before = current
-    assert before is not None and reported == [percent for percent in sorted(thresholds) if percent <= before.percent]
+        read = LastRead(at=NOW, mtd_cost_usd=cost, budget_usd=100.0)
+        row = Row(key="models", label="Models", status="ok", mtd_cost_usd=cost, budget_usd=100.0, error=None,
+                  last_read=read, reported_percent=upto)
+        if found := monitor.passed(source, row, NOW):
+            reported, upto = reported + found, read.percent
+    assert reported == [percent for percent in sorted(thresholds) if percent <= read.percent]
 
 
 @pytest.mark.parametrize("damage", [
@@ -195,13 +227,13 @@ def test_an_overtaken_run_does_not_put_its_older_figures_back(world: World) -> N
 
     def load_then_wait(now: datetime) -> Document | None:
         found = slow_load(now)
-        world.run(NOW + HOUR, models=1900)
+        world.run(NOW + HOUR, models=1500)
         return found
 
     old.load = load_then_wait  # type: ignore[method-assign]
     status, findings = world.run(NOW + timedelta(minutes=1), store=old, models=200)
     assert status == "error" and "S3 answered PreconditionFailed" in findings["document"]
-    assert praxis_spend(world.raw(), "models", NOW) == (19.0, "2031-12-14T16:00:00Z")
+    assert praxis_spend(world.raw(), "models", NOW) == (15.0, "2031-12-14T16:00:00Z")
 
 
 def test_two_first_runs_do_not_overwrite_each_other(world: World) -> None:
@@ -259,7 +291,55 @@ def test_the_command_reads_the_key_by_its_full_name_and_publishes_only_when_told
     assert json.loads(record["Body"].read())["status"] == "ok"
 
 
+class Killed(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("fault", [ClientError({"Error": {"Code": "SlowDown"}}, "PutObject"), Killed()])
+@pytest.mark.parametrize("applied", [False, True])
+@pytest.mark.parametrize("put", [1, 2, 3])
+def test_a_crossing_is_never_lost_when_a_run_fails_or_is_killed_at_any_write(
+    world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, put: int, applied: bool, fault: BaseException
+) -> None:
+    """The writes of a crossing run are the document, the record, the mark. ``applied``: S3 stored it anyway."""
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    monkeypatch.setattr(monitor, "ssm_secret", lambda name, region: f"value-of-{name}")
+    (path := tmp_path / "config.yaml").write_text(json.dumps(CONFIG))
+    now = datetime.now(timezone.utc)
+    real, puts = BaseClient._make_api_call, []
+
+    def call(client: BaseClient, operation: str, params: dict[str, object]) -> object:
+        puts.extend([operation] if operation == "PutObject" else [])
+        faulty = operation == "PutObject" and len(puts) == put
+        answer = real(client, operation, params) if applied or not faulty else None
+        if faulty:
+            raise fault
+        return answer
+
+    def run(cents: int) -> tuple[int, bool]:
+        """The exit status, and whether the record now names the crossing."""
+        world.bill(now, models=cents)
+        code = monitor.main(["--config", str(path), "--publish"])
+        record = world.s3.get_object(Bucket="example-bucket", Key="ops/checks/example-spend/latest.json")
+        return code, b"It passed 80%, 100%" in record["Body"].read()
+
+    assert run(100) == (0, False)
+    with patch.object(BaseClient, "_make_api_call", call):
+        try:
+            assert run(2100)[0] == 1
+        except Killed:
+            pass
+    assert len(puts) >= put
+    assert praxis_spend(world.raw(now.strftime("%Y-%m")), "models", now)[0] in (1.0, 21.0)
+    if (put, applied) != (3, True):  # there the record was published and the mark stored: nothing to repeat
+        assert run(2100) == (1, True)
+    assert run(2100) == (0, False)
+
+
 @pytest.mark.parametrize(("change", "reason"), [
+    ({12345678: "x"}, "top level: invalid_key"),
+    ({"sources": [{12345678: "x"}]}, "sources.0: invalid_key"),
+    ({"sources": {"hidden-value": 1}}, "sources: list_type"),
     ({"check_id": ["hidden-value"]}, "check_id: string_type"),
     ({"hidden-value": 1}, "extra_forbidden"),
     ({"sources": []}, "sources: too_short"),
@@ -268,13 +348,13 @@ def test_the_command_reads_the_key_by_its_full_name_and_publishes_only_when_told
     ({"sources": [line("models", alert_at_percent=[])]}, "sources.0.alert_at_percent: too_short"),
 ])
 def test_a_refused_config_names_the_place_and_never_the_value(
-    change: dict[str, object], reason: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    change: dict[object, object], reason: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = tmp_path / "config.yaml"
-    path.write_text(json.dumps({**CONFIG, **change}).replace("Infinity", ".inf"))
+    path.write_text(yaml.safe_dump({**CONFIG, **change}))
     assert monitor.main(["--config", str(path), "--publish"]) == 1
     output = "".join(capsys.readouterr())
-    assert reason in output and "hidden-value" not in output
+    assert reason in output and "hidden-value" not in output and "12345678" not in output
 
 
 @pytest.mark.parametrize(("text", "reason"), [

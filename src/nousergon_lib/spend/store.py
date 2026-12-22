@@ -20,9 +20,13 @@ class _Object(TypedDict):
     ETag: str
 
 
+class _Stored(TypedDict):
+    ETag: str
+
+
 class S3Client(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> _Object: ...
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **condition: str) -> object: ...
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **condition: str) -> _Stored: ...
 
 
 def _code(exc: ClientError) -> str:
@@ -64,11 +68,14 @@ class DocumentStore:
         return found[0] if found else None
 
     def save(self, document: Document) -> None:
-        if self._condition is None:
-            raise SpendError("the stored document was not read first")
+        """Replace the version last read or written here. After a failed ``save`` that version is not known."""
+        condition, self._condition = self._condition, None
+        if condition is None:
+            raise SpendError("the stored version is not known")
         try:
-            self._client.put_object(Bucket=self._bucket, Key=f"{self._prefix}{document.period}.json",
-                                    Body=document.model_dump_json().encode(), ContentType="application/json",
-                                    **self._condition)
+            stored = self._client.put_object(Bucket=self._bucket, Key=f"{self._prefix}{document.period}.json",
+                                             Body=document.model_dump_json().encode(), ContentType="application/json",
+                                             **condition)
         except ClientError as exc:
             raise SpendError(f"S3 answered {_code(exc)}") from exc
+        self._condition = {"IfMatch": stored["ETag"]}

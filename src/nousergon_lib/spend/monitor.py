@@ -4,9 +4,10 @@
 ``--publish`` it reads and prints, and writes nothing. :mod:`nousergon_lib.run_check` derives the verdict,
 publishes the record and sets the exit status. This module states:
 
-* ``line:NAME``, each configured line. ``attention`` in the run where the month's spend passed one of
-  the line's thresholds, compared with the last good reading stored this month, or zero if there is
-  none. The next run is ``ok``: ``ok`` means "nothing new to act on", and the detail always gives the
+* ``line:NAME``, each configured line. ``attention`` when this month's last good reading is past a
+  threshold that no published record has reported yet. The document says how far reporting got, and
+  that moves only after the record is stored, so a failure or a kill repeats a report and never loses
+  it. After that the line is ``ok``: ``ok`` means "nothing new to act on", and the detail always gives the
   share of the budget spent. ``unknown`` when the stored document is unreadable, because then nothing
   can say what is new, and when the line was never read. A line that cannot be read now is stated from
   its last good reading, with that reading's own time, so ``run_check`` makes it unknown once that is
@@ -20,7 +21,7 @@ import argparse
 import json
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -51,15 +52,38 @@ def _reason(exc: Exception) -> str:
     return str(exc) if isinstance(exc, SpendError) else failure_location(exc)
 
 
-def passed(thresholds: Sequence[float], before: LastRead | None, current: LastRead) -> list[float]:
-    """The thresholds between the last good reading of the same UTC month, or zero, and this one."""
-    same_month = before is not None and (before.at.year, before.at.month) == (current.at.year, current.at.month)
-    start = before.percent if before is not None and same_month else 0.0
-    return [percent for percent in sorted(thresholds) if start < percent <= current.percent]
+def _period(at: datetime) -> str:
+    return at.astimezone(timezone.utc).strftime("%Y-%m")
 
 
-def state_line(source: DeepInfraSource, before: LastRead | None, row: Row, now: datetime, *, comparable: bool
-               ) -> Measurement:
+def passed(source: DeepInfraSource, row: Row, now: datetime) -> list[float]:
+    """The thresholds the month's last good reading is past and no published record has reported."""
+    if row.last_read is None or _period(row.last_read.at) != _period(now):
+        return []
+    return [percent for percent in sorted(source.alert_at_percent)
+            if row.reported_percent < percent <= row.last_read.percent]
+
+
+def read_line(source: DeepInfraSource, before: Row | None, now: datetime, secret: Secret) -> Row:
+    """This run's row. ``before`` is the stored one; how far it was reported counts only in its own month."""
+    cost, error, last, reported = None, None, before and before.last_read, 0.0
+    this_month = last is not None and _period(last.at) == _period(now)
+    if before is not None and this_month:
+        reported = before.reported_percent
+    try:
+        amount = deepinfra(source, now, secret)
+        if last is not None and this_month and amount < last.mtd_cost_usd:
+            raise SpendError("it says less than was read earlier this month. If the provider corrected it, delete "
+                             "this month's document")
+        cost, last = amount, LastRead(at=now, mtd_cost_usd=amount, budget_usd=source.budget_usd)
+        reported = min(reported, last.percent)  # a raised budget: its thresholds can be passed again
+    except Exception as exc:  # noqa: BLE001 - one unreadable line must not hide another
+        error = _reason(exc)
+    return Row(key=source.line, label=source.label, status="error" if error else "ok", mtd_cost_usd=cost,
+               budget_usd=source.budget_usd, error=error, last_read=last, reported_percent=reported)
+
+
+def state_line(source: DeepInfraSource, row: Row, now: datetime, *, comparable: bool) -> Measurement:
     """What one line says. ``comparable`` is false when what was stored before could not be read."""
     last = row.last_read
     state: Literal["ok", "attention", "unknown"] = "ok"
@@ -69,9 +93,9 @@ def state_line(source: DeepInfraSource, before: LastRead | None, row: Row, now: 
         detail = f"${last.mtd_cost_usd:,.2f} of ${last.budget_usd:,.2f}, {last.percent:.0f}% of the month's budget"
         if row.status == "error":
             detail = f"not read ({row.error}); at {last.at:%Y-%m-%d %H:%M} UTC it was {detail}"
-        elif not comparable:
+        if not comparable:
             state, detail = "unknown", f"{detail}; the last reading is unreadable, so this cannot say what is new"
-        elif crossed := passed(source.alert_at_percent, before, last):
+        elif crossed := passed(source, row, now):
             state = "attention"
             detail += (f". It passed {', '.join(f'{percent:g}%' for percent in crossed)}: "
                        "slow or stop its callers, or raise its budget")
@@ -82,48 +106,56 @@ def state_line(source: DeepInfraSource, before: LastRead | None, row: Row, now: 
 
 def measure(
     config: SpendConfig, store: DocumentStore, now: datetime, run_id: str, secret: Secret, *, publish: bool
-) -> list[Measurement]:
+) -> tuple[list[Measurement], Document | None]:
     """Read every line, write the document, then state each line and the document. ``now`` is taken
-    before any read, so no figure is given a newer time than it has."""
+    before any read, so no figure is given a newer time than it has. Also returns the document to store
+    once the check's record is published, if a line passed a threshold: the same one, marked as reported."""
     stored: Document | None = None
     unread = unwritten = ""
     try:
         stored = store.load(now)
     except Exception as exc:  # noqa: BLE001 - stated below, beside what the lines say
         unread = f"the stored document could not be read. It is left as it is until someone repairs or deletes it: {_reason(exc)}"
-    before = {row.key: row.last_read for row in stored.providers} if stored else {}
+    before = {row.key: row for row in stored.providers} if stored else {}
     rows: list[Row] = []
     for source in config.sources:
-        cost, error, last = None, None, before.get(source.line)
-        try:
-            cost = deepinfra(source, now, secret)
-            last = LastRead(at=now, mtd_cost_usd=cost, budget_usd=source.budget_usd)
-        except Exception as exc:  # noqa: BLE001 - one unreadable line must not hide another
-            error = _reason(exc)
-        rows.append(Row(key=source.line, label=source.label, status="error" if error else "ok", mtd_cost_usd=cost,
-                        budget_usd=source.budget_usd, error=error, last_read=last))
-        _log(config, "read", run_id, line=source.line, mtd_cost_usd=cost, error=error)
+        row = read_line(source, before.get(source.line), now, secret)
+        rows.append(row)
+        _log(config, "read", run_id, line=row.key, mtd_cost_usd=row.mtd_cost_usd, error=row.error)
+    document = Document(period=_period(now), as_of=now, check_id=config.check_id, run_id=run_id, providers=rows)
     if publish and not unread:
         try:
-            store.save(Document(period=now.strftime("%Y-%m"), as_of=now, check_id=config.check_id, run_id=run_id,
-                                providers=rows))
+            store.save(document)
             _log(config, "store", run_id, lines=len(rows))
         except Exception as exc:  # noqa: BLE001 - stated below, beside what the lines say
             unwritten = f"the document may not have been written: {_reason(exc)}"
     problem = unread or unwritten
     detail = problem or ("written" if publish else "readable; a dry run does not write it")
-    lines = [state_line(source, before.get(source.line), row, now, comparable=not unread)
-             for source, row in zip(config.sources, rows, strict=True)]
+    pairs = list(zip(config.sources, rows, strict=True))
+    lines = [state_line(source, row, now, comparable=not unread) for source, row in pairs]
+    marked = [row.model_copy(update={"reported_percent": row.last_read.percent})
+              if row.last_read and passed(source, row, now) else row for source, row in pairs]
+    reported = document.model_copy(update={"providers": marked}) if marked != rows and not problem else None
     return [*lines, Measurement(key="document", state="unknown" if problem else "ok", detail=detail, observed_at=now,
-                                max_age=MAX_AGE, final_at=now)]
+                                max_age=MAX_AGE, final_at=now)], reported
+
+
+def _declared(loc: tuple[int | str, ...]) -> str:
+    """The start of ``loc`` that cannot come from the input: declared field names, each with a list position."""
+    names = SpendConfig.model_fields.keys() | DeepInfraSource.model_fields.keys()
+    kept: list[str] = []
+    for part in loc:
+        if part not in names and not (isinstance(part, int) and kept and kept[-1] in names):
+            break
+        kept.append(str(part))
+    return ".".join(kept) or "top level"
 
 
 def _refusal(exc: Exception) -> str:
     """Where a config is wrong: names this package declares, and positions. Never a value or an unknown key."""
     if isinstance(exc, ValidationError):
-        return "; ".join(
-            f"{'.'.join(map(str, error['loc'][:-1] if error['type'] == 'extra_forbidden' else error['loc']))}: "
-            f"{error['type']}" for error in exc.errors(include_url=False, include_context=False, include_input=False))
+        return "; ".join(f"{_declared(error['loc'])}: {error['type']}" for error in exc.errors(
+            include_url=False, include_context=False, include_input=False))
     if isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark is not None:
         return f"{type(exc).__name__} at line {exc.problem_mark.line + 1}"
     return failure_location(exc)
@@ -144,15 +176,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     now = datetime.now(timezone.utc)
     run_id = os.environ.get("INVOCATION_ID") or str(uuid4())
 
+    mark_reported: Callable[[], None] | None = None
+
     def measured() -> list[Measurement]:
+        nonlocal mark_reported
         # Not ``krepis.secrets.get_secret``: it prepends a fixed path and falls back to the environment.
         secret = partial(ssm_secret, region=resolve_region())
-        return measure(config, DocumentStore(config), now, run_id, secret, publish=publish)
+        store = DocumentStore(config)
+        measurements, reported = measure(config, store, now, run_id, secret, publish=publish)
+        mark_reported = partial(store.save, reported) if reported else None
+        return measurements
+
+    def published() -> None:
+        if mark_reported is not None:
+            mark_reported()
+            _log(config, "reported", run_id)
 
     return run_check(
         config.check_id, measured, label="Spend",
         expected=(*(f"line:{source.line}" for source in config.sources), "document"), bucket=config.checks_bucket,
         cadence_minutes=config.cadence_minutes, grace_minutes=config.grace_minutes, publish=publish,
+        on_published=published,
     )
 
 

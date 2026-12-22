@@ -78,6 +78,8 @@ class Row(_Model):
     error: str | None
     #: The newest good reading, which is this run's when ``status`` is ``ok``. Otherwise not current spend.
     last_read: LastRead | None
+    #: The share of the budget up to which passed thresholds are in a published record this month.
+    reported_percent: Usd
 
 
 class Document(_Model):

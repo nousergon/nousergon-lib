@@ -117,6 +117,7 @@ def run_check(
     cadence_minutes: int,
     grace_minutes: int,
     publish: bool = False,
+    on_published: Callable[[], None] | None = None,
 ) -> int:
     """Measure, derive the verdict with :func:`derive`, publish the record, and return the exit status.
 
@@ -131,6 +132,10 @@ def run_check(
     scheduled unit should publish. Run each check id from one systemd unit, so that a second start
     joins the run in progress. The record is written with one plain put, so two processes that
     publish the same check id at once are not supported: the last one to finish wins.
+
+    ``on_published`` runs once, after the record is stored, whatever its status: a check that reports
+    an event once marks it as reported there, so a failure or a kill repeats the event and never
+    loses it. If it raises, the exit status is 1.
 
     The log line names the check, its status and the publish outcome. The findings are only in the
     record.
@@ -156,6 +161,11 @@ def run_check(
     )
     if publish:
         outcome = "failed" if emit(envelope, bucket=bucket) is None else "published"
+        if outcome == "published" and on_published is not None:
+            try:
+                on_published()
+            except (Exception, SystemExit) as exc:  # noqa: BLE001 - the record stands, but the run failed
+                outcome = f"published, then failed: {failure_location(exc)}"
     else:
         outcome = "dry-run"
         print(json.dumps(envelope, indent=2), flush=True)

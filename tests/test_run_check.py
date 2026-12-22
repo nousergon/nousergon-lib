@@ -174,3 +174,19 @@ def test_a_refused_argument_is_not_echoed(s3, caplog, capsys):
         run_check.run_check("rejected/value", list, label="C", expected=("a",), bucket="b", cadence_minutes=1,
                             grace_minutes=1)
     assert "rejected" not in caplog.text + capsys.readouterr().out + str(refused.value)
+
+
+def test_an_event_is_marked_as_reported_only_after_its_record_is_stored(s3, monkeypatch, capsys):
+    marked = []
+    assert _run(lambda: _fresh("attention"), on_published=lambda: marked.append(_record(s3)["status"])) == 1
+    assert marked == ["attention"]
+
+    def broken():
+        raise RuntimeError("secret-text")
+
+    assert _run(lambda: _fresh("ok"), on_published=broken) == 1
+    assert "secret-text" not in capsys.readouterr().out
+    monkeypatch.setattr(run_check, "emit", lambda *_args, **_kwargs: None)
+    assert _run(lambda: _fresh("attention"), on_published=lambda: marked.append("lost")) == 1
+    assert _run(lambda: _fresh("attention"), publish=False, on_published=lambda: marked.append("dry")) == 1
+    assert marked == ["attention"]
