@@ -45,7 +45,8 @@ def test_the_interval_is_the_true_longest_gap(crons: list[str], minutes: int) ->
 
 @pytest.mark.parametrize("crons", [
     [], ["not a cron"], ["0 7 * * *", "not a cron"], ["0 7 * * FUNDAY"], ["0 7 * * FRI-MON"], ["0 25 * * *"],
-    ["*/0 * * * *"], ["1/ * * * *"], ["0 0 30 2 *"], ["MON 7 * * *"]])
+    ["*/0 * * * *"], ["1/ * * * *"], ["0 0 30 2 *"], ["MON 7 * * *"], ["+5 7 * * *"], ["1_0 7 * * *"], ["*/MON 7 * * *"],
+    ["0 7 * * */MON"]])
 def test_an_unreadable_or_impossible_cron_has_no_interval(crons: list[str]) -> None:
     assert cron_interval_minutes(crons) is None
     assert cron_interval_hours(crons) is None
@@ -76,6 +77,7 @@ def test_a_workflow_without_a_schedule_trigger_declares_none(text: str) -> None:
     "", "- a\n", "on: schedule\n", "on: [push, schedule]\n", "on:\n  schedule:\n", "on:\n  schedule: []\n",
     "on:\n  schedule:\n    cron: '0 7 * * *'\n", "on:\n  schedule:\n    - cron: '0 7 * * *'\n    - corn: x\n",
     "on:\n  schedule:\n    - cron: '0 7 * * *\n",
+    "on:\n  schedule:\n    - cron: '0 7 * * *'\non: push\n",
 ])
 def test_an_unreadable_schedule_raises_instead_of_reading_as_none(text: str) -> None:
     with pytest.raises((ValueError, yaml.YAMLError)):

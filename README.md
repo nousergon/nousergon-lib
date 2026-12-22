@@ -226,12 +226,14 @@ workflow-health-semantics --workflow-dir .github/workflows
 
 ### `workflow_health` — scheduled workflows that stopped, never ran, or keep failing
 
-Reads the named repositories through the GitHub REST API and publishes one
-`fleet_check_result` envelope on every run. A workflow that cannot be measured is
-`unknown`, never healthy. Repositories, bucket and cadence are the caller's.
+Reads each repository named in the caller's config file through the GitHub REST API and
+states one `Measurement` for it, so `run_check` derives the verdict, stores the record and
+sets the exit status. A workflow that cannot be measured is `unknown`, never healthy. A
+known failure can be declared with the last day on which it is accepted. The config format
+is in the module's help. Without `--publish` nothing is stored.
 
 ```bash
-python -m nousergon_lib.workflow_health owner/repo --cadence-minutes 1440 --dry-run
+python -m nousergon_lib.workflow_health --config workflow-health.yaml
 ```
 
 ### `workflow_filters` — GitHub Actions filter grammar and trigger-scope audit
@@ -574,6 +576,12 @@ from nousergon_lib.quant.factor_risk import estimate_factor_model, portfolio_ris
 `github_http.safe_urlopen(req, *, timeout=None, absent_ok=False)` enforces https, bounds every call with a default timeout, and retries on top of `krepis.http_retry.call_with_retry` using GitHub's own rules: 429/5xx and dropped connections; a 403 only on rate-limit evidence (`x-ratelimit-remaining: 0`, `Retry-After`, or a "rate limit" body), waiting until `Retry-After` or `x-ratelimit-reset`, capped; a 404 on a `/repos/{owner}/{name}/…` sub-resource only while the repository itself resolves. A persistent rate-limit 403 raises `GitHubRateLimitFault` and a persistent sub-resource 404 raises `GitHubApiFault` (both `HTTPError`s), so the message says the token's scope is not the cause. `api_json(method, path, token, body)` is one REST call returning `(json, Link)`.
 
 `github_repos` takes the organisation as an argument: `list_org_repos(org, token)` and `list_org_repos_archived_flags(org, token)` page `/orgs/{org}/repos` live; `search_prs_org_wide(org, query_suffix, token, ...)` and `gh_search_prs_org_wide(org, gh_json_fn, search_args, ...)` search open PRs org-wide and fall back to a per-repository loop; `open_issues(repo, fields=...)`, `open_issue_count(repo)` and `search_issues(repo, search, fields=...)` raise rather than return a truncated listing. Each accepts an injected transport (`rest_fn` / `gh_json_fn`). Stdlib + `krepis` only.
+
+### `run_check` — one verdict for every scheduled check
+
+`run_check(check_id, measure, *, label, expected, bucket, cadence_minutes, grace_minutes, publish=False)` runs `measure()`, derives the verdict, publishes the record the console reads and returns the exit status. `measure` returns `Measurement(key, state, detail, observed_at, max_age, final_at)` with state `ok`, `attention` or `unknown`; it never states a verdict. `expected` is a tuple or frozenset of the keys the check's configuration declares, fixed before measuring. The verdict is `error` when nothing is declared, a declared key is missing, a key is undeclared or measured twice, a measurement is `unknown`, older than its `max_age`, `ok` before its `final_at` or not a valid `Measurement`, or `measure` raises (published as the exception type and code location, never its text); `attention` when any measurement says so; else `ok`.
+
+The exit status is 0 only for a published `ok`, so anything else fails the systemd unit that runs the check, and the unit's failure hook is the alarm. `run_check` does not page. The record says when it goes stale: `valid_until` is the start plus the cadence plus the grace. Without `publish` nothing is written: the record is printed and the exit status is 1. Run each check id from one unit, which alone publishes; two processes publishing one check id at once are not supported. Import it with `from nousergon_lib.run_check import Measurement, run_check`.
 
 ### `repo_roster` — a validated YAML roster that classifies an organisation's repositories by role
 

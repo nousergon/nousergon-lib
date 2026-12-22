@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
 from typing import cast
 
-import yaml
+from nousergon_lib.yaml_strict import safe_load_unique
 
 __all__ = ["cron_interval_hours", "cron_interval_minutes", "schedule_crons"]
 
@@ -28,7 +28,7 @@ def schedule_crons(text: str) -> list[str]:
     Raises ``ValueError`` or ``yaml.YAMLError`` when the file, or a schedule in it, cannot
     be read: that is a different condition from having none.
     """
-    loaded: object = yaml.safe_load(text)
+    loaded = safe_load_unique(text)
     if not isinstance(loaded, dict):
         raise ValueError("the workflow file is not a YAML mapping")
     doc = cast("dict[object, object]", loaded)
@@ -52,21 +52,25 @@ def _field_values(field: str, low: int, high: int, names: Mapping[str, int] | No
     Handles ``*``, ``*/N``, ``a``, ``a-b``, ``a-b/N``, ``a/N`` and comma lists of those,
     with month or weekday names where ``names`` gives them.
     """
-    def number(token: str) -> int:
-        return (names or {}).get(token.upper(), -1) if token.isalpha() else int(token)
+    def number(token: str, names: Mapping[str, int] | None = None) -> int:
+        if names and token.upper() in names:
+            return names[token.upper()]
+        if not (token.isascii() and token.isdigit()):  # int() alone also takes "+5", "1_0" and other scripts
+            raise ValueError("not a number")
+        return int(token)
 
     values: set[int] = set()
     for part in field.split(","):
         base, slash, step_text = part.partition("/")
         try:
-            step = int(step_text) if slash else 1
+            step = number(step_text) if slash else 1
             if base == "*":
                 first, last = low, high
             elif "-" in base:
                 start, _, end = base.partition("-")
-                first, last = number(start), number(end)
+                first, last = number(start, names), number(end, names)
             else:
-                first = number(base)
+                first = number(base, names)
                 last = high if slash else first
         except ValueError:
             return None
@@ -82,12 +86,12 @@ class _Cron:
     def __init__(self, expr: str) -> None:
         fields = expr.split()
         if len(fields) != 5:
-            raise ValueError(f"not a five-field cron: {expr!r}")
+            raise ValueError("not a five-field cron")
         minutes, hours = _field_values(fields[0], 0, 59), _field_values(fields[1], 0, 23)
         days, months = _field_values(fields[2], 1, 31), _field_values(fields[3], 1, 12, _MONTHS)
         weekdays = _field_values(fields[4], 0, 7, _WEEKDAYS)
         if minutes is None or hours is None or days is None or months is None or weekdays is None:
-            raise ValueError(f"unreadable cron: {expr!r}")
+            raise ValueError("unreadable cron")
         self.minutes = frozenset(hour * 60 + minute for hour in hours for minute in minutes)
         self._days, self._months = days, months
         self._weekdays = {weekday % 7 for weekday in weekdays}  # cron's 7 is Sunday, same as 0
