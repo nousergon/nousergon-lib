@@ -5,6 +5,10 @@ to a `host_release.ReleaseSpec`. The product's folder holds that file and either
 systemd units in `units/` or a `render` command that writes them; its hash lock must include
 this package, because each release is validated and later deployed by its own copy.
 
+The first run on an empty host is the same `deploy`, from any Python with this package and any
+copy of the file: it creates `<root>`, the checkout and the release, and the deploy timer the
+release enables takes over. Rerun it if it stops.
+
 Commands are argv lists, run without a shell. `{release}` in them is the release directory
 (`{release}/config` is the product's folder, `{release}/venv` its virtualenv) and, in
 `render`, `{units}` is the directory to write.
