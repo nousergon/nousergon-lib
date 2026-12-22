@@ -43,6 +43,7 @@ THE CONTRACT
       "status":    "ok" | "attention" | "error",
       "summary":   "one line an operator can act on",
       "cadence_minutes": 1440,                   # what it CLAIMS its cadence is
+      "valid_until": "2026-07-30T16:00:00+00:00", # optional: stale after this
       "deep_link": "https://…",                  # optional, per-check evidence
       "findings":  [{"key": "...", "detail": "..."}] }
 
@@ -71,11 +72,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import traceback
 
 # `datetime.UTC` is 3.11+, and this package declares requires-python >=3.9.
 # The alpha-engine-config original could use it because that repo runs 3.12
 # only; the lib's CI matrix starts at 3.9, which is where it broke on the lift.
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from nousergon_lib import rehearsal
 
@@ -101,6 +103,7 @@ def build(
     findings: list[dict] | None = None,
     deep_link: str | None = None,
     now: datetime | None = None,
+    grace_minutes: int | None = None,
 ) -> dict:
     """The envelope. Pure — every producer's tests assert against this.
 
@@ -117,6 +120,10 @@ def build(
     the false positive this parameter exists to prevent. `None` still writes
     the key (`"cadence_minutes": null`) rather than omitting it — the
     consumer contract enumerates the field as always-present.
+
+    `grace_minutes` adds `valid_until`: `now` plus the cadence plus the grace.
+    A reader shows the record as stale after it. Without it the record has no
+    such field and the reader's own rule applies.
     """
     if status not in _VALID:
         raise ValueError(f"status must be one of {_VALID}, got {status!r}")
@@ -128,17 +135,23 @@ def build(
             f"— the console derives its staleness threshold from it, and a "
             f"zero or negative cadence makes every publish instantly stale"
         )
-    return {
+    if grace_minutes is not None and (cadence_minutes is None or grace_minutes <= 0):
+        raise ValueError("grace_minutes must be positive and needs a cadence")
+    ran_at = now or datetime.now(timezone.utc)
+    envelope: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
         "check_id": check_id,
         "label": label,
-        "ran_at": (now or datetime.now(timezone.utc)).isoformat(),
+        "ran_at": ran_at.isoformat(),
         "status": status,
         "summary": summary,
         "cadence_minutes": cadence_minutes,
         "deep_link": deep_link,
         "findings": list(findings or []),
     }
+    if grace_minutes is not None and cadence_minutes is not None:
+        envelope["valid_until"] = (ran_at + timedelta(minutes=cadence_minutes + grace_minutes)).isoformat()
+    return envelope
 
 
 def key_for(check_id: str) -> str:
@@ -217,14 +230,18 @@ def emit(envelope: dict, *, dry_run: bool = False, bucket: str | None = None) ->
             Body=json.dumps(envelope, indent=2).encode(),
             ContentType="application/json",
         )
-    except Exception:  # noqa: BLE001 — a failed publish must not fail the check
+    except Exception as exc:  # noqa: BLE001 — a failed publish must not fail the check
         logger.warning(
-            "could not publish check result to %s — the console will render this "
-            "check as `unreadable` (never `ok`), so the gap is visible", uri,
-            exc_info=True,
-        )
+            "could not publish the check result (%s) — the console keeps the previous "
+            "record until it is stale, or renders `unreadable`", failure_location(exc))
         return None
     return uri
+
+
+def failure_location(exc: BaseException) -> str:
+    """Exception type and innermost code locations. Never its text, which can hold a secret or a host."""
+    frames = reversed(traceback.extract_tb(exc.__traceback__)[-3:])
+    return f"{type(exc).__name__} at " + " < ".join(f"{os.path.basename(f.filename)}:{f.lineno}" for f in frames)
 
 
 def emit_result(
