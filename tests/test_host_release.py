@@ -697,10 +697,12 @@ ALARM = {
         ({"Period": None}, "Period x EvaluationPeriods"),
         ({"ActionsEnabled": False}, "ActionsEnabled"),
         ({"AlarmActions": []}, "AlarmActions"),
+        ({"AlarmActions": [None]}, "AlarmActions"),
         ({"Threshold": 0}, "condition"),
         ({"Threshold": 2}, "condition"),
         ({"ComparisonOperator": "GreaterThanThreshold"}, "condition"),
         ({"ComparisonOperator": None}, "condition"),
+        ({"ComparisonOperator": ["LessThanThreshold"]}, "condition"),
         ({"Statistic": "SampleCount"}, "condition"),
     ],
 )

@@ -249,10 +249,14 @@ def alarm_mismatches(alarm: Mapping[str, object], declared: Contract) -> list[st
     if alarm.get("ActionsEnabled") is not True:  # a disabled alarm changes state and pages nobody
         problems.append(f"ActionsEnabled: alarm {alarm.get('ActionsEnabled')!r}, required True")
     actions = alarm.get("AlarmActions")
-    if not (isinstance(actions, list) and actions):
+    if not (
+        isinstance(actions, list)
+        and actions
+        and all(isinstance(target, str) and target for target in cast(list[object], actions))
+    ):
         problems.append(f"AlarmActions: alarm {actions!r}, required at least one target")
     statistic, compare, threshold = alarm.get("Statistic"), alarm.get("ComparisonOperator"), alarm.get("Threshold")
-    breaches = COMPARISONS.get(compare)
+    breaches = COMPARISONS.get(compare) if isinstance(compare, str) else None
     if (
         statistic not in STATISTICS
         or breaches is None
@@ -369,6 +373,7 @@ _KNOWN_FAILURES = frozenset(
         "PermissionError",
         "FileNotFoundError",
         "OSError",
+        "UnreadableRecord",
     }
 )
 
@@ -940,7 +945,8 @@ class Deployer:
         for old in (root / "releases").iterdir():
             if old not in keep:
                 shutil.rmtree(old)
-        venvs = {(release / "venv").resolve() for release in keep}
+        # The running deployer still imports from its own, which a recovered run may have left behind.
+        venvs = {*((release / "venv").resolve() for release in keep), self.bin.parent.resolve()}
         for old in (root / "venvs").iterdir():
             if old not in venvs:
                 shutil.rmtree(old)
