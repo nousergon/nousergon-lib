@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -73,7 +74,7 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
             assert path.name == "code.py"
             calls.append((command, path.parent))
             assert argv[1:3] == ["--min-confidence", "80"]
-            assert codes == (0, 3)
+            assert codes == (0, 1, 3)
             previous = f"{path}:1: unused import 'previous' (90% confidence)\n"
             return done(previous + (f"{path}:2: unused import 'new' (90% confidence)\n" if path.parent == head else ""), 3)
         assert command == "semgrep"
@@ -119,7 +120,7 @@ def package_scan(tmp_path, monkeypatch, jscpd):
     monkeypatch.setattr(principles_review, "_run", tool)
     installed = release(tmp_path / "site-packages", "acme_core", "Acme.Core", {"env.py": ENV, "util.py": UTIL})
     rules = tmp_path / "rules.yaml"
-    rules.write_text("rules: []", encoding="utf-8")
+    rules.write_text("rules: [{id: any}]", encoding="utf-8")
 
     def scan(base_files, head_files, reasons=False):
         for side, files in (("base", base_files), ("head", head_files)):
@@ -127,7 +128,7 @@ def package_scan(tmp_path, monkeypatch, jscpd):
             for path, text in files.items():
                 file = tmp_path / side / path
                 file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_bytes(text.encode("utf-8"))
+                file.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
         findings = principles_review.compare(
             tmp_path / "base",
             tmp_path / "head",
@@ -279,11 +280,71 @@ def test_a_change_cannot_hide_its_copy_from_the_scan(package_scan, path, text, e
         pytest.param(B.encode() + b"#" * (1 << 20), "copy.py is over the", id="too-large"),
     ],
 )
-def test_a_file_jscpd_would_skip_is_an_error_not_a_clean_scan(package_scan, tmp_path, data, reason):
-    (tmp_path / "head").mkdir()
-    (tmp_path / "head/copy.py").write_bytes(data)
+def test_a_file_jscpd_would_skip_is_an_error_not_a_clean_scan(package_scan, data, reason):
     with pytest.raises(RuntimeError, match=reason):
-        package_scan(CONSUMER, CONSUMER)
+        package_scan(CONSUMER, {**CONSUMER, "copy.py": data})
+
+
+BROKEN = {"broken.py": "secret = (\n", "latin.py": b"# caf\xe9\n", "pyproject.toml": "[project\n", "text.sh": "%PDF-1.4\n"}
+
+
+@pytest.fixture
+def broken_scan(package_scan, monkeypatch):
+    """Scan trees whose BROKEN files the tools cannot read, with the reports the real tools give."""
+    others = principles_review._run
+
+    def run(argv, cwd, codes=(0,)):
+        if argv[0] == "semgrep":
+            payload = json.loads(semgrep(cwd).stdout)
+            read = [name for name in payload["paths"]["scanned"] if not (cwd / name).read_bytes().startswith(b"%PDF")]
+            payload["paths"]["scanned"] = read
+            return done(json.dumps(payload))
+        broken = [path for path in argv if path.endswith("broken.py") and "secret" in Path(path).read_text("utf-8")]
+        if argv[0] == "vulture" and broken:
+            return done("", 1, f"{broken[0]}:1: '(' was never closed at \"secret = (\"\n")
+        return others(argv, cwd, codes)
+
+    monkeypatch.setattr(principles_review, "_run", run)
+    return package_scan
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        pytest.param({**BROKEN, "app.py": "x = 2\n"}, id="untouched"),
+        pytest.param({"app.py": "x = 1\n"}, id="deleted"),
+        pytest.param({**dict.fromkeys(BROKEN, "y = 1\n"), "pyproject.toml": "[project]\nname = 'app'\n"}, id="repaired"),
+    ],
+)
+def test_old_unreadable_file_does_not_block_other_changes_or_its_own_repair(broken_scan, head):
+    assert broken_scan({**BROKEN, "app.py": "x = 1\n"}, head) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("broken.py", "vulture could not read broken.py: syntax error on line 1"),
+        ("latin.py", "latin.py is not UTF-8; save it as UTF-8"),
+        ("pyproject.toml", "pyproject.toml is not valid TOML"),
+        ("text.sh", "Semgrep did not read text.sh: it takes this text file for a binary one"),
+    ],
+)
+def test_new_unreadable_file_is_an_error_that_names_the_file_and_reason_only(broken_scan, name, reason):
+    with pytest.raises(RuntimeError) as error:
+        broken_scan({"app.py": "x = 1\n"}, {"app.py": "x = 1\n", name: BROKEN[name]})
+    assert str(error.value) == reason
+
+
+def test_honest_file_that_no_rule_or_tool_reads_is_not_an_error(broken_scan, tmp_path):
+    (tmp_path / "rules.yaml").write_text("rules: [{id: pin, paths: {include: ['*.yaml']}}]", encoding="utf-8")
+    zipapp = b"#!/usr/bin/env python3\nPK\x03\x04\x00\xff"
+    assert broken_scan(CONSUMER, {**CONSUMER, "text.sh": BROKEN["text.sh"], "tool": zipapp}) == []
+
+
+def test_tool_warning_about_the_code_it_reads_is_not_mistaken_for_a_read_error(tmp_path):
+    warn = "import ast; ast.parse(chr(34) + chr(92) + 'd' + chr(34))"  # A string that holds an invalid escape.
+    assert "invalid escape" in RUN([sys.executable, "-W", "default", "-c", warn], tmp_path).stderr
+    assert RUN([sys.executable, "-c", warn], tmp_path).stderr == ""
 
 
 def test_consumer_insertion_in_an_old_copy_is_not_flagged_but_a_second_copy_is(package_scan):
@@ -297,8 +358,8 @@ def test_consumer_insertion_in_an_old_copy_is_not_flagged_but_a_second_copy_is(p
         pytest.param(_named("consumer"), _named("acme_core"), "changes the project name", id="takes-the-package-name"),
         pytest.param({"app.py": ""}, _named("acme-core"), "changes the project name", id="adds-the-package-name"),
         pytest.param(_named("acme-core"), _named("consumer"), "changes the project name", id="drops-the-package-name"),
-        pytest.param({"pyproject.toml": "[project]\nversion = '1'\n"}, {}, "without a name", id="project-without-name"),
-        pytest.param({"pyproject.toml": "[project\n"}, {}, "not valid TOML", id="unreadable-pyproject"),
+        pytest.param({}, {"pyproject.toml": "[project]\nversion = '1'\n"}, "without a name", id="project-without-name"),
+        pytest.param({}, {"pyproject.toml": "[project\n"}, "not valid TOML", id="unreadable-pyproject"),
     ],
 )
 def test_unknown_or_changed_package_ownership_is_an_error_not_a_clean_scan(package_scan, base, head, reason):
@@ -334,7 +395,7 @@ def test_failed_tool_cannot_reuse_the_previous_report(tmp_path, monkeypatch):
     (tmp_path / "head").mkdir()
     monkeypatch.setattr(principles_review, "_run", lambda *_: done())
     with pytest.raises(FileNotFoundError):
-        principles_review._jscpd(tmp_path / "head", [], {}, tmp_path)
+        principles_review._jscpd(tmp_path / "head", [], {}, tmp_path, set())
 
 
 def _partial_jscpd(change):
@@ -374,7 +435,7 @@ def test_tool_that_read_only_part_is_an_error_not_a_clean_scan(package_scan, mon
         return tool(argv, cwd, jscpd) if argv[0] == name else others(argv, cwd, codes)
 
     monkeypatch.setattr(principles_review, "_run", run)
-    with pytest.raises((RuntimeError, KeyError), match="did not read|could not read|statistics"):
+    with pytest.raises((RuntimeError, KeyError), match="did not read|names no changed|statistics"):
         package_scan(CONSUMER, {**CONSUMER, "lib/copy.py": B})
 
 
@@ -459,7 +520,8 @@ def git_scan(tmp_path, monkeypatch, jscpd):
     def scan(content, working_copy):
         source.write_text(content, encoding="utf-8")
         (repo / "link.py").symlink_to("source.py")
-        run("add", "source.py", "link.py")
+        (repo / os.fsdecode(b"caf\xe9.txt")).touch()  # A name that is not UTF-8.
+        run("add", "--all")
         run("commit", "-m", "candidate")
         head = run("rev-parse", "HEAD")
         source.write_text(working_copy, encoding="utf-8")

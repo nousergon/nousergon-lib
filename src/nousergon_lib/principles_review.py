@@ -39,7 +39,9 @@ def _run(argv: Sequence[str], cwd: Path, codes: tuple[int, ...] = (0,)) -> "subp
     executable = shutil.which(argv[0])
     if executable is None:
         raise FileNotFoundError(argv[0])
-    result = subprocess.run([executable, *argv[1:]], cwd=cwd, capture_output=True, text=True, timeout=300)
+    # A Python tool prints warnings about the code it reads, such as an invalid escape, where it prints read errors.
+    env = {**os.environ, "PYTHONWARNINGS": "ignore"}
+    result = subprocess.run([executable, *argv[1:]], cwd=cwd, env=env, capture_output=True, text=True, timeout=300)
     if result.returncode not in codes:
         raise RuntimeError(f"{argv[0]} exited {result.returncode}")
     return result
@@ -53,19 +55,24 @@ _SHEBANG = re.compile(rb"#!\s*\S*(?:/env\s+(?:-\S+\s+|\w+=\S*\s+)*)?(?:python|py
 
 
 def _python_files(root: Path) -> list[str]:
-    """The Python files of a tree, for every tool: a Python suffix, or a Python shebang under any name."""
+    """The Python files of a tree, for every tool: a Python suffix, or a Python shebang on a text file of any name."""
+
+    def script(data: bytes) -> bool:
+        return _SHEBANG.match(data[:512]) is not None and b"\0" not in data  # A zipapp has a shebang but is binary.
+
     return [
         name
         for name in _files(root)
-        if name.lower().endswith((".py", ".pyi", ".pyw")) or _SHEBANG.match((root / name).read_bytes()[:512])
+        if name.lower().endswith((".py", ".pyi", ".pyw")) or script((root / name).read_bytes())
     ]
 
 
-def _semgrep(tree: Path, rules: Path, scratch: Path) -> Iterator[Observation]:
+def _semgrep(tree: Path, rules: Path, scratch: Path, required: set[str]) -> Iterator[Observation]:
     # Semgrep lists only files that some rule covers. This rule covers all and matches nothing.
     every = {"id": "every-file", "languages": ["regex"], "severity": "INFO", "message": "-", "pattern-regex": "(?!)"}
     config = scratch / "semgrep.yaml"
-    config.write_text(yaml.safe_dump({"rules": [*yaml.safe_load(rules.read_bytes())["rules"], every]}), encoding="utf-8")
+    own = yaml.safe_load(rules.read_bytes())["rules"]
+    config.write_text(yaml.safe_dump({"rules": [*own, every]}), encoding="utf-8")
     options = (
         "--json --strict --metrics=off --disable-version-check --no-git-ignore --max-target-bytes 0 "
         "--x-ignore-semgrepignore-files --disable-nosem --no-rewrite-rule-ids"
@@ -73,10 +80,13 @@ def _semgrep(tree: Path, rules: Path, scratch: Path) -> Iterator[Observation]:
     payload = json.loads(_run(["semgrep", "scan", *options.split(), "--config", str(config), "."], tree).stdout)
     if payload["errors"]:
         raise RuntimeError(f"Semgrep reported {len(payload['errors'])} scan errors")
-    for name in set(_files(tree)) - set(payload["paths"]["scanned"]):
+    covered = {pattern for rule in own for pattern in rule.get("paths", {}).get("include", ["*"])}
+    for name in sorted(required.intersection(_files(tree)) - set(payload["paths"]["scanned"])):
+        if not any(PurePosixPath(name).match(pattern) for pattern in covered):
+            continue
         data = (tree / name).read_bytes()
         if b"\0" not in data and "\ufffd" not in data.decode("utf-8", "replace"):  # Semgrep skips binary files.
-            raise RuntimeError(f"Semgrep did not read {name}")
+            raise RuntimeError(f"Semgrep did not read {name}: it takes this text file for a binary one")
     for match in payload["results"]:
         path = match["path"]
         first, last = match["start"], match["end"]
@@ -94,15 +104,28 @@ def _vulture(
     scratch: Path,
     exclude: Sequence[str],
     report: Optional[Sequence[str]],
+    required: set[str],
 ) -> Iterator[Observation]:
     python = [str(tree / name) for name in _python_files(tree) if name in changed]
     if not python:
         return
     scope = ["--exclude", ",".join(exclude)] if exclude else []
     argv = ["vulture", "--min-confidence", str(confidence), *scope, *python]
-    result = _run(argv, scratch, (0, 3))
-    if result.stderr:  # It names files it could not read there, and still exits 3 for findings in other files.
-        raise RuntimeError("vulture could not read every changed Python file")
+    result = _run(argv, scratch, (0, 1, 3))
+    # Vulture names each file it could not read on stderr, and still exits 3 for findings in the other files.
+    unread: dict[str, str] = {}
+    unknown = result.stderr.replace("Try to change the encoding to UTF-8.\n", "")
+    for path in python:
+        pattern = rf"^(?:Error: Could not read file )?{re.escape(path)}(?::(\d+|None))?(?:: | - ).*\n"
+        if match := re.search(pattern, unknown, re.MULTILINE):
+            name = Path(path).relative_to(tree).as_posix()
+            line = match[1] or ""
+            unread[name] = f"syntax error on line {line}" if line.isdigit() else "not valid Python text"
+            unknown = re.sub(pattern, "", unknown, flags=re.MULTILINE)
+    if unknown or (result.returncode == 1 and not unread):
+        raise RuntimeError("vulture failed for a reason that names no changed Python file")
+    if errors := [f"{name}: {reason}" for name, reason in unread.items() if name in required]:
+        raise RuntimeError(f"vulture could not read {'; '.join(errors)}")
     for row in result.stdout.splitlines():
         match = re.fullmatch(r"(.+):(\d+): (.+) \(\d+% confidence\)", row)
         if match is None:
@@ -129,21 +152,27 @@ class Place:
     held: tuple[tuple[int, Line], ...]  # Each line in the file, with the released line it holds.
 
 
-def _python_sources(root: Path) -> Iterator[tuple[str, str]]:
-    """Each Python file's path and text, as jscpd must see it."""
+def _python_sources(root: Path, required: Optional[set[str]] = None) -> Iterator[tuple[str, str]]:
+    """Each readable Python file's path and text, as jscpd must see it. An unreadable required file is an error."""
     for name in _python_files(root):
         data = (root / name).read_bytes()
-        if len(data) > _MAX_BYTES:
-            raise RuntimeError(f"{name} is over the {_MAX_BYTES} byte scan limit")
+        problem = f"over the {_MAX_BYTES} byte scan limit" if len(data) > _MAX_BYTES else ""
+        text = ""
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
-            raise RuntimeError(f"{name} is not UTF-8") from None
+            problem = problem or "not UTF-8; save it as UTF-8"
+        if problem:
+            if required is None or name in required:
+                raise RuntimeError(f"{name} is {problem}")
+            continue
         text = text.replace("\r\n", "\n").replace("\r", "\n")  # jscpd reads a lone CR as no line end; Python does not.
         yield name, text.replace("jscpd:", "jscpd_")  # Its ignore markers would hide the code from the scan.
 
 
-def _jscpd(tree: Path, references: Sequence[Path], config: Mapping[str, object], scratch: Path) -> list[Place]:
+def _jscpd(
+    tree: Path, references: Sequence[Path], config: Mapping[str, object], scratch: Path, required: set[str]
+) -> list[Place]:
     """Find every place in the tree that holds a released block.
 
     jscpd sorts its inputs by path and pairs a block only with its first holder, so the inputs are numbered
@@ -161,7 +190,7 @@ def _jscpd(tree: Path, references: Sequence[Path], config: Mapping[str, object],
             raise RuntimeError(f"Reference package {reference.name} holds no Python files")
         files.extend(sources)
     releases = len(files)
-    files.extend(_python_sources(tree))
+    files.extend(_python_sources(tree, required))
     with TemporaryDirectory(prefix="jscpd-", dir=scratch) as temporary:
         root = Path(temporary).resolve()
         for number, (_, text) in enumerate(files):
@@ -253,8 +282,8 @@ def _distributions(reference: Path) -> set[str]:
     }
 
 
-def _project(tree: Path) -> Optional[str]:
-    """The distribution this source tree builds (PEP 621), or None if it declares no project table."""
+def _project(tree: Path, required: set[str]) -> Optional[str]:
+    """The distribution this source tree builds (PEP 621), or None if it declares no readable project table."""
     if sys.version_info >= (3, 11):
         import tomllib
     else:
@@ -264,24 +293,27 @@ def _project(tree: Path) -> Optional[str]:
         return None
     try:
         table: object = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project")
+        if table is None:
+            return None
+        name = cast(dict[str, object], table).get("name") if isinstance(table, dict) else None
+        if isinstance(name, str) and name:
+            return _distribution(name)
+        problem = "has a project table without a name"
     except ValueError:
-        raise RuntimeError("pyproject.toml is not valid TOML") from None
-    if table is None:
-        return None
-    name = cast(dict[str, object], table).get("name") if isinstance(table, dict) else None
-    if not isinstance(name, str) or not name:
-        raise RuntimeError("pyproject.toml has a project table without a name")
-    return _distribution(name)
+        problem = "is not valid TOML"
+    if pyproject.name in required:
+        raise RuntimeError(f"pyproject.toml {problem}")
+    return None
 
 
-def _places_allowed(base: Path, head: Path, references: Sequence[Path]) -> dict[str, int]:
+def _places_allowed(base: Path, head: Path, references: Sequence[Path], required: set[str]) -> dict[str, int]:
     """How many places in the tree may hold a block of each reference (by its index).
 
     None in a repository that uses the package. One in the repository that builds it: the original,
     wherever it moved. The base names the project, and a change may not enter or leave that role.
     """
     owners = [_distributions(reference) for reference in references]
-    project, renamed = _project(base), _project(head)
+    project, renamed = _project(base, set()), _project(head, required)
     if project != renamed and any({project, renamed} & names for names in owners):
         raise RuntimeError("pyproject.toml changes the project name to or from a reference package's name")
     allowed: dict[str, int] = {}
@@ -317,6 +349,8 @@ def compare(
 
     The caller supplies plain-file snapshots and paths relative to their root.
     References and rules must be trusted and remain fixed for both scans.
+    A file that a tool cannot read is an error only if head adds or edits it. Otherwise the file is skipped, so
+    that old content blocks neither other changes nor the change that repairs or deletes it.
     """
     base, head, rules = base.resolve(strict=True), head.resolve(strict=True), rules.resolve(strict=True)
     references = [reference.resolve(strict=True) for reference in references]
@@ -325,16 +359,17 @@ def compare(
         raise ValueError("Changed paths must be relative to the source trees")
     with TemporaryDirectory(prefix="principles-") as temporary:
         scratch = Path(temporary).resolve()
-        allowed = _places_allowed(base, head, references)
-        before, after = (_jscpd(tree, references, jscpd, scratch) for tree in (base, head))
+        trees: list[tuple[Path, set[str]]] = [(base, set()), (head, changed_set)]
+        allowed = _places_allowed(base, head, references, changed_set)
+        before, after = (_jscpd(tree, references, jscpd, scratch, required) for tree, required in trees)
         minimum = int(str(jscpd["minLines"]))
         findings = [row for row in _new_duplicates(before, after, allowed, minimum) if row.file in changed_set]
-        findings.extend(_new(_semgrep(base, rules, scratch), _semgrep(head, rules, scratch)))
+        findings.extend(_new(*(_semgrep(tree, rules, scratch, required) for tree, required in trees)))
         findings.extend(
             _new(
                 *(
-                    _vulture(tree, changed_set, vulture_confidence, scratch, vulture_exclude, vulture_report)
-                    for tree in (base, head)
+                    _vulture(tree, changed_set, vulture_confidence, scratch, vulture_exclude, vulture_report, required)
+                    for tree, required in trees
                 )
             )
         )
@@ -346,6 +381,11 @@ def git_command(repo: Path) -> list[str]:
     if git is None:
         raise FileNotFoundError("git")
     return [git, "--no-replace-objects", "-C", str(repo)]
+
+
+def _name(raw: bytes) -> str:
+    """A Git path as text that every tool can read and print."""
+    return raw.decode("utf-8", "backslashreplace")
 
 
 def snapshot(repo: Path, sha: str, root: Path) -> None:
@@ -365,7 +405,7 @@ def snapshot(repo: Path, sha: str, root: Path) -> None:
                 mode, _, oid = header.split()
                 if mode not in (b"100644", b"100755"):
                     continue
-                rel = PurePosixPath(os.fsdecode(raw))
+                rel = PurePosixPath(_name(raw))
                 if rel.is_absolute() or any(part.casefold() in {"..", ".git"} for part in rel.parts):
                     raise ValueError("Unsafe path in candidate tree")
                 stdin.write(oid + b"\n")
@@ -449,7 +489,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             base_tree, head_tree = (Path(temporary) / name for name in ("base", "head"))
             snapshot(repo, base_sha, base_tree)
             snapshot(repo, args.head, head_tree)
-            findings = scan(base_tree, head_tree, filter(None, os.fsdecode(paths).split("\0")))
+            findings = scan(base_tree, head_tree, filter(None, _name(paths).split("\0")))
     print(json.dumps([asdict(row) for row in findings]))
     return int(bool(findings))
 
