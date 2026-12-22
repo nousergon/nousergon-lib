@@ -294,17 +294,20 @@ def _request(args: argparse.Namespace) -> Json:
     run = _obj(json.loads(_gh(f"{api}/workflows/{file}/dispatches",
                               {"ref": BASE, "inputs": inputs, "return_run_details": True})))
     where, deadline = {"run": run.get("html_url")}, time.monotonic() + REQUEST_WAIT_SECONDS
-    status = ""
-    while status != "completed":
+    state: Json = {}
+    while state.get("status") != "completed":
         if time.monotonic() > deadline:
             raise Stopped("failed", "run_not_finished", **where)
         time.sleep(POLL_SECONDS)
-        status = str(_obj(json.loads(_gh(f"{api}/runs/{run['workflow_run_id']}"))).get("status"))
+        state = _obj(json.loads(_gh(f"{api}/runs/{run['workflow_run_id']}")))
     for job in _rows(_obj(json.loads(_gh(f"{api}/runs/{run['workflow_run_id']}/jobs"))).get("jobs")):
         for line in reversed(_gh(f"{api}/jobs/{job['id']}/logs").splitlines()):
             _, brace, rest = line.partition("{")
             if brace and rest.startswith(f'"component": "{COMPONENT}"'):
-                return {**_obj(json.loads(brace + rest)), **where}
+                last = _obj(json.loads(brace + rest))
+                if last.get("outcome") == "ok" and state.get("conclusion") != "success":
+                    raise Stopped("failed", "run_stopped_early", after=last.get("step"), **where)
+                return {**last, **where}
     raise Stopped("failed", "run_left_no_result", **where)
 
 
