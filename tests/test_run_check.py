@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import subprocess
+import sys
 import types
 from datetime import datetime, timedelta, timezone
 
@@ -105,6 +107,15 @@ def test_no_faulty_input_is_ok_or_repeated_and_the_order_never_matters(keys, fau
     assert _without_positions(run_check.derive(items, frozenset(keys), NOW, ENDED)) == _without_positions(verdict)
 
 
+@settings(deadline=None)
+@given(st.integers(-90, 20), st.integers(-120, 30))
+def test_an_ok_was_final_when_it_was_read_and_is_fresh_when_the_run_ends(read, final):
+    """Minutes from the start of a run that takes ten."""
+    item = _m().model_copy(update={"observed_at": NOW + timedelta(minutes=read), "final_at": NOW + timedelta(minutes=final)})
+    status, _, _ = run_check.derive([item], ["a"], NOW, ENDED)
+    assert (status == "ok") == (final <= min(read, 0) and -50 <= read <= 15)
+
+
 @pytest.fixture
 def s3(monkeypatch):
     monkeypatch.setenv(fcr.ALLOW_TEST_WRITES_ENV, "1")
@@ -187,12 +198,89 @@ def test_a_library_that_logs_raw_exception_text_does_not_reach_the_journal(monke
     assert "after the run" in caplog.text
 
 
+ROUTES = {
+    "library log": ("logging.getLogger('lib').error('%s', SECRET)", "lib logged at level ERROR"),
+    "library log with a traceback": ("""
+try: fail()
+except ValueError: logging.getLogger('lib').exception('x')""", "lib logged at level ERROR"),
+    "failing log handler": ("""
+class Bad(logging.Handler):
+    def emit(self, record):
+        try: fail()
+        except ValueError: self.handleError(record)
+logging.getLogger('lib').addHandler(Bad()); logging.getLogger('lib').error('x')""", "lib logged at level ERROR"),
+    "warning": ("warnings.warn(SECRET)", "warning UserWarning; its text is withheld"),
+    "thread": ("t = threading.Thread(target=fail); t.start(); t.join()", "uncaught ValueError at"),
+    "finalizer": ("""
+class Bad:
+    def __del__(self): fail()
+Bad()""", "uncaught ValueError at"),
+    "library calls the hook": ("""
+try: fail()
+except ValueError: sys.excepthook(*sys.exc_info())""", "uncaught ValueError at"),
+    "forgotten task": ("""
+import asyncio, gc
+async def forget():
+    asyncio.ensure_future(later()); await asyncio.sleep(0.01); gc.collect()
+async def later(): fail()
+asyncio.run(forget())""", "asyncio logged at level ERROR"),
+    "error": ("fail()", "measure: ValueError at"),
+    "exit": ("raise SystemExit(SECRET)", "measure: SystemExit at"),
+    "cancelled": ("import asyncio; raise asyncio.CancelledError(SECRET)", "measure: CancelledError at"),
+    "interrupt": ("raise KeyboardInterrupt(SECRET)", "measure: KeyboardInterrupt at"),
+    "interrupt while the error is handled": ("""
+def interrupted(_exc): raise KeyboardInterrupt(SECRET)
+module.failure_location, real = interrupted, module.failure_location
+module.build = None
+def restore(exc):
+    return real(exc)
+calls = iter([interrupted, restore])
+module.failure_location = lambda exc: next(calls)(exc)
+fail()""", "failed: KeyboardInterrupt at"),
+    "second run": ("run()", "measure: RuntimeError at"),
+}
+if sys.version_info >= (3, 11):
+    ROUTES["exception group"] = ("raise BaseExceptionGroup(SECRET, [KeyboardInterrupt(SECRET)])",
+                                 "measure: BaseExceptionGroup at")
+
+SCRIPT = """
+import logging, sys, threading, warnings
+from nousergon_lib import run_check as module
+SECRET = "invented" + "-secret"
+CODE = compile(ROUTE, "route", "exec")  # exec of a string makes Python 3.13 die of SIGINT later, even if caught
+def fail(): raise ValueError(SECRET)
+def run(): return module.run_check("c", lambda: exec(CODE, globals()) or [], label="C", expected=("a",),
+                                   bucket="example-bucket", cadence_minutes=1, grace_minutes=1)
+def state(): return (logging.getLogRecordFactory(), logging.raiseExceptions, warnings.showwarning, sys.excepthook,
+                     threading.excepthook, sys.unraisablehook, module._RUNNING.locked())
+logging.basicConfig()
+before = state()
+code = run()
+print("restored", state() == before)
+sys.exit(code)
+"""
+
+
+@pytest.mark.parametrize("route", sorted(ROUTES))
+def test_no_route_to_the_journal_carries_exception_text(route, tmp_path):
+    """A real process, because pytest replaces the hooks and handlers a scheduled run would use."""
+    code, says = ROUTES[route]
+    done = subprocess.run([sys.executable, "-c", f"ROUTE = {code!r}\n{SCRIPT}"], capture_output=True, text=True,
+                          check=False, timeout=60, cwd=tmp_path)
+    output = done.stdout + done.stderr
+    assert "invented-secret" not in output
+    assert "Traceback" not in output
+    assert says in output
+    assert "restored True" in output
+    assert done.returncode == (130 if "interrupt" in route else 1)
+
+
 def test_a_value_read_while_it_could_still_change_is_not_final_when_the_run_ends(s3):
     def measure():
         return [item.model_copy(update={"final_at": datetime.now(timezone.utc)}) for item in _fresh("ok")]
 
     assert _run(measure) == 1
-    assert _record(s3)["findings"] == [{"key": "a", "detail": "not final yet when the run started"}]
+    assert _record(s3)["findings"] == [{"key": "a", "detail": "not final yet when it was read"}]
 
 
 def test_a_direct_run_writes_nothing_and_a_unit_without_the_flag_cannot_look_healthy(s3, capsys):

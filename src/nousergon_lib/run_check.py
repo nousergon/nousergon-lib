@@ -11,6 +11,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
+import threading
+import warnings
 from collections.abc import Callable, Collection, Generator, Iterable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -49,8 +52,9 @@ class Measurement(BaseModel):
     #: Older than this, the measurement counts as ``unknown`` whatever its state.
     max_age: timedelta = Field(gt=timedelta(0))
     #: When this can no longer change: the end of the period plus its settling time. A value read
-    #: before then may be provisional, so an ``ok`` needs this to be no later than the start of the
-    #: run. For a statement about now, give a time the caller noted before it called ``run_check``.
+    #: before then may be provisional, so an ``ok`` needs this to be no later than both
+    #: ``observed_at`` and the start of the run. For a statement about now, use a time the caller
+    #: noted before it called ``run_check``.
     final_at: AwareDatetime
 
 
@@ -69,8 +73,9 @@ def derive(
 ) -> tuple[str, str, list[dict[str, str]]]:
     """``(status, summary, findings)`` from the measurements and the declared keys. Pure.
 
-    ``started`` is before anything was read and ``ended`` is after. Finality is judged at ``started``,
-    because a value read before it was final can be provisional. Age is judged at ``ended``.
+    An ``ok`` counts only if it was final when it was read, and the reading time is the earlier of
+    its ``observed_at`` and ``started``, the start of the run. Age is judged at ``ended``, after
+    everything was read.
 
     ``error`` when nothing is declared, a declared key was not measured, or a measurement is
     ``unknown`` or refused. Otherwise ``attention`` if any measurement says so, else ``ok``. Refused is
@@ -102,8 +107,8 @@ def derive(
         item = items[0]
         if not -CLOCK_SKEW <= ended - item.observed_at <= item.max_age:
             refused.append((key, "read too long ago, or in the future"))
-        elif item.state == "ok" and started < item.final_at:
-            refused.append((key, "not final yet when the run started"))
+        elif item.state == "ok" and min(started, item.observed_at) < item.final_at:
+            refused.append((key, "not final yet when it was read"))
         else:
             {"ok": healthy, "attention": attention, "unknown": unknown}[item.state].append((key, item.detail))
     problems = refused + unknown + attention
@@ -115,14 +120,31 @@ def derive(
     return status, summary, [{"key": key, "detail": detail} for key, detail in problems]
 
 
-@contextmanager
-def _other_loggers_withheld() -> Generator[None, None, None]:
-    """Until it ends, a log record from outside this package says only its logger and level.
+#: Held while a check runs: what :func:`_text_withheld` changes belongs to the whole process.
+_RUNNING = threading.Lock()
 
-    Libraries log raw exception text themselves: botocore does, with a traceback, when it cannot
-    refresh credentials. The record factory is the one place every logger and handler shares.
+
+def _print_location(kind: type[BaseException], exc: BaseException | None) -> None:
+    print(f"uncaught {failure_location(exc) if exc else kind.__name__}; its text is withheld", file=sys.stderr, flush=True)
+
+
+def _print_category(_message: object, category: type[Warning], *_where: object) -> None:
+    print(f"warning {category.__name__}; its text is withheld", file=sys.stderr, flush=True)
+
+
+@contextmanager
+def _text_withheld() -> Generator[None, None, None]:
+    """Until it ends, text this package did not write stays out of the process's output.
+
+    A log record from another package says only its logger and level, and a warning only its category:
+    libraries log raw exception text themselves, as botocore does when it cannot refresh credentials.
+    An exception that nothing catches, in a thread or a finalizer, says only its type and code
+    location. This package's own loggers are left alone.
     """
-    make_record = logging.getLogRecordFactory()
+    if not _RUNNING.acquire(blocking=False):
+        raise RuntimeError("another run_check is running in this process")
+    make_record, show_warning, raise_exceptions = logging.getLogRecordFactory(), warnings.showwarning, logging.raiseExceptions
+    hooks = sys.excepthook, threading.excepthook, sys.unraisablehook
 
     def withheld(
         name: str, level: int, path: str, line: int, message: object, args: object, exc_info: object,
@@ -133,11 +155,24 @@ def _other_loggers_withheld() -> Generator[None, None, None]:
             args, exc_info, stack = (), None, None
         return make_record(name, level, path, line, message, args, exc_info, func, stack, **more)
 
-    logging.setLogRecordFactory(withheld)
     try:
+        logging.setLogRecordFactory(withheld)
+        logging.raiseExceptions = False  # a failing log handler would print its own traceback
+        warnings.showwarning = _print_category
+        sys.excepthook = lambda kind, exc, _trace: _print_location(kind, exc)
+        threading.excepthook = lambda args: _print_location(args.exc_type, args.exc_value)
+        sys.unraisablehook = lambda args: _print_location(args.exc_type, args.exc_value)
         yield
     finally:
+        sys.excepthook, threading.excepthook, sys.unraisablehook = hooks
+        warnings.showwarning = show_warning
+        logging.raiseExceptions = raise_exceptions
         logging.setLogRecordFactory(make_record)
+        _RUNNING.release()
+
+
+def _exit_status(exc: BaseException) -> int:
+    return 130 if isinstance(exc, KeyboardInterrupt) else 1
 
 
 def run_check(
@@ -166,8 +201,11 @@ def run_check(
     publish the same check id at once are not supported: the last one to finish wins.
 
     The log line names the check, its status and the publish outcome. The findings are only in the
-    record. During the run, a log record from another package is reduced to its logger's name and
-    level, because a library's own message can hold exception text.
+    record. An exception while measuring or publishing does not leave this function: it is reported by
+    type and code location. That includes an interrupt, which returns 130 and does not stop a host
+    program. What does raise is a refused argument, a second ``run_check`` in the same process while
+    one is running, and a log line that cannot be printed. The second run is refused because, for the
+    whole process, other packages' log records and warnings lose their text during the run.
     """
     if not re.fullmatch(r"[A-Za-z0-9._-]+", check_id):
         raise ValueError("check_id must be one path segment of letters, digits, '.', '_' and '-'")
@@ -177,23 +215,31 @@ def run_check(
         raise ValueError("expected must be a tuple or a frozenset, so that measuring cannot change it")
     if any(type(minutes) is not int or minutes <= 0 for minutes in (cadence_minutes, grace_minutes)):
         raise ValueError("a positive cadence and grace are required: without them an old record never reads as stale")
-    with _other_loggers_withheld():
-        started = datetime.now(timezone.utc)
+    with _text_withheld():
+        code, status, count = 1, STATUS_ERROR, 0
         try:
-            measured = list(measure())
-            status, summary, findings = derive(measured, expected, started, datetime.now(timezone.utc))
-        except (Exception, SystemExit) as exc:  # noqa: BLE001 - a check that breaks must say so
-            status, summary = STATUS_ERROR, f"The check failed before it could measure: {failure_location(exc)}"
-            findings = [{"key": "check-failed", "detail": summary}]
-        envelope: dict[str, object] = build(  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict
-            check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
-            grace_minutes=grace_minutes, findings=findings, now=started,
-        )
-        if publish:
-            outcome = "failed" if emit(envelope, bucket=bucket) is None else "published"
-        else:
-            outcome = "dry-run"
-            print(json.dumps(envelope, indent=2), flush=True)
-    print(json.dumps({"component": check_id, "step": "check", "status": status, "findings": len(findings),
-                      "publish": outcome}), flush=True)
-    return int(status != STATUS_OK or outcome != "published")
+            started = datetime.now(timezone.utc)
+            try:
+                status, summary, findings = derive(list(measure()), expected, started, datetime.now(timezone.utc))
+                code = int(status != STATUS_OK)
+            except BaseException as exc:  # noqa: BLE001 - a check that breaks must say so
+                code = _exit_status(exc)
+                status, summary = STATUS_ERROR, f"The check failed before it could measure: {failure_location(exc)}"
+                findings = [{"key": "check-failed", "detail": summary}]
+            count = len(findings)
+            envelope: dict[str, object] = build(  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict
+                check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
+                grace_minutes=grace_minutes, findings=findings, now=started,
+            )
+            if publish:
+                outcome = "failed" if emit(envelope, bucket=bucket) is None else "published"
+            else:
+                outcome = "dry-run"
+                print(json.dumps(envelope, indent=2), flush=True)
+            if outcome != "published":
+                code = code or 1
+        except BaseException as exc:  # noqa: BLE001 - its text must not reach the journal
+            code, outcome = _exit_status(exc), f"failed: {failure_location(exc)}"
+        print(json.dumps({"component": check_id, "step": "check", "status": status, "findings": count,
+                          "publish": outcome}), flush=True)
+    return code
