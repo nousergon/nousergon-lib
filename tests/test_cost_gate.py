@@ -939,7 +939,7 @@ def test_the_console_entry_and_the_package_data_are_declared():
         "nousergon_lib.cost_gate.cli:main"
     )
     pkg_data = cfg["tool"]["setuptools"]["package-data"]
-    assert "data/*.yaml" in pkg_data["nousergon_lib.cost_gate"]
+    assert "data/resource_map.yaml" in pkg_data["nousergon_lib.cost_gate"]
     assert sys.version_info >= (3, 9)
 
 

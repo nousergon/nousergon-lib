@@ -208,38 +208,19 @@ def _string_list(doc: dict[str, object], key: str, where: str) -> frozenset[str]
     return frozenset(cast(list[str], value))
 
 
-def environment_facts(registry: Path | None = None) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+def environment_facts(registry: Path) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     """Account IDs, bucket names and SSM prefixes of every environment in the registry."""
-    from nousergon_lib.yaml_strict import UnreadableError, load_private
+    from nousergon_lib.env import EnvRegistryError, load_registry  # pydantic and krepis: only with a registry
 
-    if registry is None:
-        raise InputError("no environment registry given: pass the operator's private registry file "
-                         "(nousergon-lib ships no deployment values)")
-    path = registry
     try:
-        doc = load_private(path)
-    except UnreadableError as exc:
-        raise InputError(f"environment registry: {exc}") from None
-    environments = cast(dict[str, object], doc).get("environments") if isinstance(doc, dict) else None
-    if not isinstance(environments, dict) or not environments:
-        raise InputError(f"{path}: expected an `environments` mapping")
-    accounts: set[str] = set()
-    buckets: set[str] = set()
-    prefixes: set[str] = set()
-    for entry in cast(dict[str, object], environments).values():
-        if not isinstance(entry, dict):
-            raise InputError(f"{path}: every environment must be a mapping")
-        row = cast(dict[str, object], entry)
-        account = row.get("account")
-        if not isinstance(account, str) or not account.isdigit():
-            raise InputError(f"{path}: every environment needs a numeric string `account`")
-        accounts.add(account)
-        for key, into in (("buckets", buckets), ("ssm_prefixes", prefixes)):
-            values = row.get(key, {})
-            if not isinstance(values, dict):
-                raise InputError(f"{path}: every environment's {key} must be a mapping")
-            into.update(str(value) for value in cast(dict[str, object], values).values())
-    return frozenset(accounts), frozenset(buckets), frozenset(prefixes)
+        environments = load_registry(registry).environments.values()
+    except EnvRegistryError as exc:
+        raise InputError(str(exc)) from None
+    return (
+        frozenset(spec.account for spec in environments),
+        frozenset(name for spec in environments for name in spec.buckets.values()),
+        frozenset(prefix for spec in environments for prefix in spec.ssm_prefixes.values()),
+    )
 
 
 def load_facts(registry: Path | None = None, catalog: Path | None = None) -> Facts:

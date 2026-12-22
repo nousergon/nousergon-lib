@@ -38,14 +38,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypeVar, cast
+from typing import Annotated, Literal, TypeVar, cast
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
+from krepis.safe_errors import invalid_fields
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, ValidationError, model_validator
+from pydantic_core import PydanticCustomError
 
 from nousergon_lib.yaml_strict import UnreadableError, load_private
 
@@ -117,23 +118,30 @@ class RoutingNotAllowedError(EnvRegistryError, ValueError):
 
 # --------------------------------------------------------------------- schema
 
-_ROLE = r"^[a-z][a-z0-9_]*$"
-_ENV_NAME = re.compile(r"^[a-z][a-z0-9-]*$")
-_ROLE_RE = re.compile(_ROLE)
+# A rejected registry is reported as fields and error types, never as values. Each
+# pattern is a field type, so its error names the section; each rule that spans
+# fields raises an error type of its own.
+_Role = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*$")]
+_EnvName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*$")]
+_Bucket = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]$")]
+_Stack = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9\-]{0,127}$")]
+_Topic = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_\-]{1,256}$")]
+_Instance = Annotated[str, StringConstraints(pattern=r"^i-[0-9a-f]{8,17}$")]
+_SsmPrefix = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]*/$")]
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
 class _Store(_Strict):
-    bucket: str = Field(pattern=_ROLE)
+    bucket: _Role
     prefix: str = Field(pattern=r"^[A-Za-z0-9_.\-/]*[A-Za-z0-9_.\-]$|^$")
 
 
 class _Universe(_Strict):
     scope: str = Field(pattern=r"^(full|subset)$")
-    bucket: str = Field(pattern=_ROLE)
+    bucket: _Role
     key: str = Field(pattern=r"^[A-Za-z0-9_.\-/]+$")
 
 
@@ -148,15 +156,12 @@ class _Trader(_Strict):
     #: empty list is a statement: this environment never routes (staging,
     #: S-19, ``alpha-engine-config-I12685``). Deny is the only reading of a
     #: route that is not listed.
-    routing_allowed: list[str]
+    routing_allowed: list[_Role]
 
     @model_validator(mode="after")
     def _check(self) -> _Trader:
-        for route in self.routing_allowed:
-            if not _ROLE_RE.match(route):
-                raise ValueError(f"trader.routing_allowed: every route must match {_ROLE}")
         if len(set(self.routing_allowed)) != len(self.routing_allowed):
-            raise ValueError("trader.routing_allowed repeats a route")
+            raise PydanticCustomError("repeated_route", "routing_allowed repeats a route")
         return self
 
 
@@ -166,103 +171,49 @@ class _StateStore(_Strict):
     neon_branch: str | None = Field(pattern=r"^[a-z0-9][a-z0-9_\-]*$")
 
 
-_BUCKET_NAME = r"^[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]$"
-
-
 class _Environment(_Strict):
     account: str = Field(pattern=r"^[0-9]{12}$")
     region: str = Field(pattern=r"^[a-z]{2}(-gov)?-[a-z]+-[0-9]$")
-    buckets: dict[str, str] = Field(min_length=1)
-    stores: dict[str, _Store]
-    stacks: dict[str, str]
+    buckets: dict[_Role, _Bucket] = Field(min_length=1)
+    stores: dict[_Role, _Store]
+    stacks: dict[_Role, _Stack]
     state_store: _StateStore
-    topics: dict[str, str]
-    instances: dict[str, str]
-    ssm_prefixes: dict[str, str]
+    topics: dict[_Role, _Topic]
+    instances: dict[_Role, _Instance]
+    ssm_prefixes: dict[_Role, _SsmPrefix]
     llm_cap_usd: float = Field(ge=0)
     alert_routing: Literal["page", "digest"]
     trader: _Trader
     universe: _Universe
-    schedules_et: dict[str, _Schedule]
+    schedules_et: dict[_Role, _Schedule]
 
     @model_validator(mode="after")
     def _check(self) -> _Environment:
-        checks: list[tuple[str, Mapping[str, object], str | None]] = [
-            ("buckets", self.buckets, _BUCKET_NAME),
-            ("stores", self.stores, None),
-            ("stacks", self.stacks, r"^[A-Za-z][A-Za-z0-9\-]{0,127}$"),
-            ("topics", self.topics, r"^[A-Za-z0-9_\-]{1,256}$"),
-            ("instances", self.instances, r"^i-[0-9a-f]{8,17}$"),
-            ("ssm_prefixes", self.ssm_prefixes, r"^/[A-Za-z0-9_.\-/]*/$"),
-            ("schedules_et", self.schedules_et, None),
-        ]
-        for section, mapping, value_re in checks:
-            for role, value in mapping.items():
-                if not _ROLE_RE.match(role):
-                    raise ValueError(f"{section}: every role must match {_ROLE}")
-                if value_re is not None and (not isinstance(value, str) or not re.match(value_re, value)):
-                    raise ValueError(f"{section}: every value must match {value_re}")
-        for store in self.stores.values():
-            if store.bucket not in self.buckets:
-                raise ValueError("stores: every bucket must be a declared bucket role")
+        if any(store.bucket not in self.buckets for store in self.stores.values()):
+            raise PydanticCustomError("unknown_store_bucket", "a store names a bucket role that is not declared")
         if self.universe.bucket not in self.buckets:
-            raise ValueError("universe.bucket is not a declared bucket role")
+            raise PydanticCustomError("unknown_universe_bucket", "the universe names a bucket role that is not declared")
         return self
 
 
 class _Registry(_Strict):
     schema_version: int
     default: str
-    environments: dict[str, _Environment] = Field(min_length=1)
+    environments: dict[_EnvName, _Environment] = Field(min_length=1)
 
     @model_validator(mode="after")
     def _check(self) -> _Registry:
         if self.schema_version != SCHEMA_VERSION:
-            raise ValueError(f"schema_version is not supported (this resolver reads {SCHEMA_VERSION})")
-        for name in self.environments:
-            if not _ENV_NAME.match(name):
-                raise ValueError(f"environments: every name must match {_ENV_NAME.pattern}")
+            raise PydanticCustomError("unsupported_schema_version", "this resolver reads another schema_version")
         if self.default not in self.environments:
-            raise ValueError("default is not a declared environment")
+            raise PydanticCustomError("unknown_default_environment", "default is not a declared environment")
         # A consumer that sets no NE_ENV gets the default, so the default must
         # page: a registry edit can make a declared environment digest-only, but
         # never the one every unconfigured process resolves (fails toward the
         # operator, as krepis.alerts' own defaults do; I12508).
         if self.environments[self.default].alert_routing != ALERT_ROUTING_PAGE:
-            raise ValueError(f"the default environment must have alert_routing: {ALERT_ROUTING_PAGE}")
+            raise PydanticCustomError("default_must_page", "the default environment's alerts must page")
         return self
-
-
-def schema_errors(model: type[BaseModel], document: object, exc: ValidationError) -> str:
-    """One line per error in ``document``: the place in ``model`` and the rule broken.
-
-    A place is made of the model's own field names, its union tags and list
-    positions. A key that came from the file shows as ``<key>``, because a private
-    value can be one.
-    """
-    schema = model.model_json_schema()
-    objects = [schema, *cast(dict[str, dict[str, object]], schema.get("$defs", {})).values()]
-    fields = [cast(dict[str, dict[str, object]], part.get("properties", {})) for part in objects]
-    own = {str(word) for part in fields for name, rule in part.items() for word in (name, rule.get("const", name))}
-    lines: list[str] = []
-    for error in exc.errors(include_input=False, include_url=False):
-        place, rule = list(error["loc"]), error["msg"]
-        if error["type"] == "extra_forbidden":
-            place, rule = place[:-1], "has a key the schema does not know"
-        elif error["type"] == "union_tag_invalid":
-            rule = f"must be one of {error.get('ctx', {}).get('expected_tags')}"
-        shown: list[str] = []
-        at = document
-        for part in place:
-            # A number is a list position only inside a list: YAML also allows it as a key.
-            position = isinstance(at, list) and isinstance(part, int)
-            shown.append(str(part) if position or part in own else "<key>")
-            if position:
-                at = cast(list[object], at)[cast(int, part)]
-            elif isinstance(at, Mapping) and part in at:
-                at = cast(Mapping[object, object], at)[part]
-        lines.append(f"  {'.'.join(shown) or 'top level'}: {rule}")
-    return "\n".join(lines)
 
 
 def validate_registry(doc: object) -> _Registry:
@@ -272,8 +223,7 @@ def validate_registry(doc: object) -> _Registry:
     try:
         return _Registry.model_validate(dict(cast(Mapping[object, object], doc)))
     except ValidationError as exc:
-        errors = schema_errors(_Registry, cast(object, doc), exc)
-        raise RegistrySchemaError(f"environment registry does not match the schema:\n{errors}") from None
+        raise RegistrySchemaError(f"environment registry: {invalid_fields(exc, _Registry)}") from None
 
 
 # ------------------------------------------------------------------- loading
@@ -322,8 +272,7 @@ def _lookup(section: str, mapping: Mapping[str, _T], role: str, env: str) -> _T:
     try:
         return mapping[role]
     except KeyError:
-        known = ", ".join(sorted(mapping)) or "(none)"
-        raise UnknownRoleError(f"environment {env!r} declares no {section} role {role!r}; declared: {known}") from None
+        raise UnknownRoleError(f"environment {env!r} declares no {section} role {role!r}") from None
 
 
 @dataclass(frozen=True)
@@ -407,10 +356,9 @@ def resolve(name: str | None = None, *, registry: str | os.PathLike[str] | None 
     chosen = name or os.environ.get(ENV_VAR, "").strip() or reg.default
     spec = reg.environments.get(chosen)
     if spec is None:
-        known = ", ".join(reg.environments)
         source = "argument" if name else (f"${ENV_VAR}" if os.environ.get(ENV_VAR, "").strip() else "default")
         raise UnknownEnvironmentError(
-            f"environment {chosen!r} (from {source}) is not declared in the registry; declared: {known}"
+            f"environment {chosen!r} (from {source}) is not declared in the registry"
         )
     return Environment(
         name=chosen,
@@ -448,10 +396,15 @@ def isolation_errors(
     environment gives it: two roles can point at one bucket. An exception is
     therefore always named by the caller or by a role, never by a value.
 
+    Roles are compared both ways: another environment declares every role the
+    default does, except those named in ``default_only``, and no other. A role
+    gone from every environment at once is not seen. An exception that names
+    nothing, or is not used, is an error too.
+
     ``default_routes`` is exactly what the default environment may route to.
-    ``default_only`` names ``section.role`` entries only the default may have.
+    ``default_only`` names the ``section.role`` entries only the default has.
     ``shared_stores`` names the stores the others read from the default's bucket.
-    ``same_time`` names schedules allowed to start at the default's own time.
+    ``same_time`` names the schedules that start at the default's own time.
     """
     reg = load_registry(registry)
     default = reg.environments[reg.default]
@@ -501,16 +454,21 @@ def isolation_errors(
             for theirs, taken in default.buckets.items()
             if bucket == taken and not (role == theirs == default.universe.bucket)
         ]
-        for role, store in spec.stores.items():
-            if role in shared_stores:
-                if role in default.stores and uri(spec, store) != uri(default, default.stores[role]):
-                    errors.append(f"{name}: stores.{role} must be exactly the default environment's data of record")
-            elif spec.buckets[store.bucket] in default.buckets.values():
-                errors.append(f"{name}: stores.{role} is in a bucket of {reg.default} and is not a shared store")
+        for role in shared_stores:
+            ours, theirs = spec.stores.get(role), default.stores.get(role)
+            if ours is None or theirs is None or uri(spec, ours) != uri(default, theirs):
+                errors.append(f"{name}: stores.{role} must be exactly the default environment's data of record")
+        errors += [
+            f"{name}: stores.{role} is in a bucket of {reg.default} and is not a shared store"
+            for role, store in spec.stores.items()
+            if role not in shared_stores and spec.buckets[store.bucket] in default.buckets.values()
+        ]
 
         for section in ("buckets", "stores", "stacks", "topics", "ssm_prefixes", "schedules_et"):
-            for role in sorted(_roles(spec, section).keys() - _roles(default, section).keys()):
-                errors.append(f"{name}: {section}.{role} has no counterpart in {reg.default}")
+            ours, theirs = _roles(spec, section).keys(), _roles(default, section).keys()
+            only = {role for part, role in entries if part == section}
+            errors += [f"{name}: {section}.{role} has no counterpart in {reg.default}" for role in sorted(ours - theirs)]
+            errors += [f"{name}: {section}.{role} is missing" for role in sorted(theirs - only - ours)]
         for section, only in entries:
             value = _roles(default, section).get(only)
             errors += [
@@ -523,13 +481,13 @@ def isolation_errors(
             for role, stack in spec.stacks.items()
             if stack != default.stacks.get(role, stack)
         ]
-        errors += [
-            f"{name}: schedules_et.{role} starts at the same time as {reg.default}"
-            for role, schedule in spec.schedules_et.items()
-            if role not in same_time
-            and role in default.schedules_et
-            and schedule.time_et == default.schedules_et[role].time_et
-        ]
+        for role, schedule in spec.schedules_et.items():
+            if role in default.schedules_et:
+                same = schedule.time_et == default.schedules_et[role].time_et
+                if same and role not in same_time:
+                    errors.append(f"{name}: schedules_et.{role} starts at the same time as {reg.default}")
+                elif role in same_time and not same:
+                    errors.append(f"{name}: schedules_et.{role} is named as an exception but starts at another time")
     return errors
 
 

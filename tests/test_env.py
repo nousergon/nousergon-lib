@@ -59,13 +59,6 @@ def _registry(monkeypatch, tmp_path):
 # ------------------------------------------------------------ no registry
 
 
-def test_the_library_ships_no_registry_values():
-    """Rule 10: account ids and bucket names are private, so nothing is packaged to fall back to."""
-    package = Path(env.__file__).parent
-    assert not (package / "environments.yaml").exists()
-    assert '"environments.yaml"' not in (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text()
-
-
 def test_unconfigured_registry_fails_closed(monkeypatch):
     monkeypatch.delenv(env.REGISTRY_VAR)
     with pytest.raises(env.RegistryNotConfiguredError, match=env.REGISTRY_VAR):
@@ -98,7 +91,7 @@ def test_derived_values_compose_from_declared_parts():
 
 
 def test_unknown_environment_from_argument_raises():
-    with pytest.raises(env.UnknownEnvironmentError, match=r"'qa' \(from argument\).*declared: prod, staging"):
+    with pytest.raises(env.UnknownEnvironmentError, match=r"'qa' \(from argument\)"):
         env.resolve("qa")
 
 
@@ -124,7 +117,7 @@ def test_the_default_environment_must_page():
     digest-only would silence every unconfigured consumer, so it is refused."""
     doc = registry_document()
     doc["environments"][doc["default"]]["alert_routing"] = "digest"
-    with pytest.raises(env.RegistrySchemaError, match="must have alert_routing: page"):
+    with pytest.raises(env.RegistrySchemaError, match="default_must_page"):
         env.validate_registry(doc)
 
 
@@ -147,8 +140,9 @@ def test_ne_env_selects_the_environment(monkeypatch, tmp_path):
 )
 def test_unknown_role_raises(accessor):
     e = env.resolve()
-    with pytest.raises(env.UnknownRoleError, match="declares no"):
+    with pytest.raises(env.UnknownRoleError, match="declares no") as raised:
         getattr(e, accessor)("no_such_role")
+    assert not any(role in str(raised.value) for role in ("research", "pages", "weekly")), "lists the registry's own roles"
 
 
 def test_unknown_role_section_raises():
@@ -168,20 +162,20 @@ def _mutated(mutate) -> dict:
 @pytest.mark.parametrize(
     "mutate, needle",
     [
-        (lambda d: d.update(surprise=1), "top level: has a key the schema does not know"),
-        (lambda d: d["environments"]["prod"].update(colour="blue"), "environments.<key>: has a key"),
-        (lambda d: d["environments"]["prod"]["state_store"].update(extra="x"), "state_store: has a key"),
+        (lambda d: d.update(surprise=1), "<key>: extra_forbidden"),
+        (lambda d: d["environments"]["prod"].update(colour="blue"), "environments.<key>.<key>: extra_forbidden"),
+        (lambda d: d["environments"]["prod"]["state_store"].update(extra="x"), "state_store.<key>: extra_forbidden"),
         (lambda d: d["environments"]["prod"].pop("region"), "region"),
         (lambda d: d["environments"]["prod"]["state_store"].pop("neon_branch"), "neon_branch"),
         (lambda d: d["environments"]["prod"].update(account="12345"), "account"),
         (lambda d: d["environments"]["prod"].update(account=123456789012), "account"),
         (lambda d: d["environments"]["prod"].update(region="US-EAST-1"), "region"),
-        (lambda d: d["environments"]["prod"]["buckets"].update(bad="Not_A_Bucket"), "buckets: every value must match"),
-        (lambda d: d["environments"]["prod"]["buckets"].update({"Bad-Role": "ok-bucket"}), "buckets: every role must match"),
-        (lambda d: d["environments"]["prod"]["instances"].update(box="vm-1"), "instances: every value must match"),
-        (lambda d: d["environments"]["prod"]["ssm_prefixes"].update(x="no-slash"), "ssm_prefixes: every value must match"),
-        (lambda d: d["environments"]["prod"]["stores"]["crucible"].update(bucket="nope"), "a declared bucket role"),
-        (lambda d: d["environments"]["prod"]["universe"].update(bucket="nope"), "a declared bucket role"),
+        (lambda d: d["environments"]["prod"]["buckets"].update(bad="Not_A_Bucket"), "environments.<key>.buckets.<key>: string_pattern_mismatch"),
+        (lambda d: d["environments"]["prod"]["buckets"].update({"Bad-Role": "ok-bucket"}), "environments.<key>.buckets.<key>.<key>: string_pattern_mismatch"),
+        (lambda d: d["environments"]["prod"]["instances"].update(box="vm-1"), "instances.<key>: string_pattern_mismatch"),
+        (lambda d: d["environments"]["prod"]["ssm_prefixes"].update(x="no-slash"), "ssm_prefixes.<key>: string_pattern_mismatch"),
+        (lambda d: d["environments"]["prod"]["stores"]["crucible"].update(bucket="nope"), "environments.<key>: unknown_store_bucket"),
+        (lambda d: d["environments"]["prod"]["universe"].update(bucket="nope"), "environments.<key>: unknown_universe_bucket"),
         (lambda d: d["environments"]["prod"]["universe"].update(scope="most"), "scope"),
         (lambda d: d["environments"]["prod"]["schedules_et"]["weekly"].update(time_et="7:00"), "time_et"),
         (lambda d: d["environments"]["prod"]["schedules_et"]["weekly"].update(days="SATURDAY"), "days"),
@@ -190,14 +184,14 @@ def _mutated(mutate) -> dict:
         (lambda d: d["environments"]["prod"].update(alert_routing="telegram"), "alert_routing"),
         (lambda d: d["environments"]["prod"].pop("trader"), "trader"),
         (lambda d: d["environments"]["prod"]["trader"].pop("routing_allowed"), "routing_allowed"),
-        (lambda d: d["environments"]["prod"]["trader"].update(routing_allowed=["IB-Paper"]), "every route must match"),
-        (lambda d: d["environments"]["prod"]["trader"].update(routing_allowed=["ib_paper", "ib_paper"]), "repeats"),
+        (lambda d: d["environments"]["prod"]["trader"].update(routing_allowed=["IB-Paper"]), "routing_allowed.<key>: string_pattern_mismatch"),
+        (lambda d: d["environments"]["prod"]["trader"].update(routing_allowed=["ib_paper", "ib_paper"]), "trader: repeated_route"),
         (lambda d: d["environments"]["prod"]["trader"].update(routing_allowed="ib_paper"), "routing_allowed"),
-        (lambda d: d["environments"]["prod"]["trader"].update(extra="x"), "trader: has a key"),
-        (lambda d: d.update(default="qa"), "default"),
-        (lambda d: d.update(schema_version=2), "schema_version"),
+        (lambda d: d["environments"]["prod"]["trader"].update(extra="x"), "trader.<key>: extra_forbidden"),
+        (lambda d: d.update(default="qa"), "unknown_default_environment"),
+        (lambda d: d.update(schema_version=2), "unsupported_schema_version"),
         (lambda d: d.update(environments={}), "environments"),
-        (lambda d: d["environments"].update({"Prod": d["environments"]["prod"]}), "every name must match"),
+        (lambda d: d["environments"].update({"Prod": d["environments"]["prod"]}), "environments.<key>.<key>: string_pattern_mismatch"),
     ],
 )
 def test_schema_rejects(mutate, needle, tmp_path):
@@ -248,6 +242,7 @@ def test_a_rejected_registry_never_prints_its_values(mutate, tmp_path):
     with pytest.raises(env.RegistrySchemaError) as raised:
         env.load_registry(_write(tmp_path, _mutated(mutate)))
     assert "secret" not in str(raised.value).lower()
+    assert raised.value.__suppress_context__, "a traceback would print pydantic's own message, values included"
 
 
 def test_an_account_id_used_as_a_key_is_not_printed(tmp_path):
@@ -312,6 +307,33 @@ def test_an_isolated_environment_passes(tmp_path):
     assert env.isolation_errors(_write(tmp_path, _isolated()), **_ISOLATION) == []
 
 
+def test_an_isolated_environment_resolves_its_own_resources_and_no_production_only_one(tmp_path):
+    path = _write(tmp_path, _isolated())
+    prod, staging = env.resolve("prod", registry=path), env.resolve("staging", registry=path)
+    assert staging.topic_arn("pages") == f"arn:aws:sns:{staging.region}:{staging.account}:example-pages-muted"
+    assert staging.s3_uri("crucible").startswith("s3://example-crucible-staging/")
+    assert (staging.s3_uri("library"), staging.universe_uri) == (prod.s3_uri("library"), prod.universe_uri)
+    for accessor, role in ((staging.stack, "orchestration"), (staging.instance, "dashboard")):
+        with pytest.raises(env.UnknownRoleError):
+            accessor(role)
+
+
+@pytest.mark.parametrize("name", ["prod", "staging"])
+def test_no_role_can_go_from_one_environment_unnoticed(name, tmp_path):
+    """Deleting staging's pages role, or its copy of a shared store, once left the check green."""
+    sections = ("buckets", "stores", "stacks", "topics", "ssm_prefixes", "schedules_et")
+    removals = [(section, role) for section in sections for role in _isolated()["environments"][name][section]]
+    assert len(removals) >= 9
+    for section, role in removals:
+        doc = _isolated()
+        del doc["environments"][name][section][role]
+        try:
+            errors = env.isolation_errors(_write(tmp_path, doc), **_ISOLATION)
+        except env.RegistrySchemaError:
+            continue  # another entry of the same environment still names it
+        assert errors, f"{name} lost {section}.{role}"
+
+
 @pytest.mark.parametrize(
     "mutate, needle",
     [
@@ -348,6 +370,10 @@ def test_an_isolated_environment_passes(tmp_path):
         (lambda p, s: s["stacks"].update(extra="example-extra"), "stacks.extra has no counterpart"),
         (lambda p, s: s["stacks"].update(crucible="example-other"), "is not the stack prod runs"),
         (lambda p, s: s["schedules_et"]["weekly"].update(time_et="07:00"), "weekly starts at the same time"),
+        (lambda p, s: s["schedules_et"]["session"].update(time_et="10:00"), "session is named as an exception but starts at another time"),
+        (lambda p, s: s["topics"].pop("pages"), "topics.pages is missing"),
+        (lambda p, s: s["stores"].pop("library"), "stores.library must be exactly"),
+        (lambda p, s: p["stacks"].update(extra="example-extra"), "stacks.extra is missing"),
     ],
 )
 def test_each_lost_isolation_is_reported(mutate, needle, tmp_path):

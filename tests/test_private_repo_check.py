@@ -2,25 +2,23 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from nousergon_lib import private_repo_check as check
+from tests.test_env import registry_document
 
 WORKFLOW = ".github/workflows/audit.yml"
-REGISTRY = """\
-environments:
-  one:
-    account: "123456789012"
-    buckets: {data: fixture-org-data}
-    ssm_prefixes: {app: /fixture-app/}
-  two:
-    account: "210987654321"
-    buckets: {}
-"""
+REGISTRY = registry_document()
+REGISTRY["environments"]["prod"].update(
+    account="123456789012", buckets={"research": "fixture-org-data", "crucible": "b-one"}, ssm_prefixes={"app": "/fixture-app/"},
+)
+REGISTRY["environments"]["staging"]["account"] = "210987654321"
 CATALOG = {
     "resource_names": ["fixture-dispatcher", "single"],
     "hostname_suffixes": ["fixture.example"],
@@ -31,7 +29,7 @@ CATALOG = {
 @pytest.fixture
 def registry(tmp_path: Path) -> Path:
     path = tmp_path / "environments.yaml"
-    path.write_text(REGISTRY, encoding="utf-8")
+    path.write_text(yaml.safe_dump(REGISTRY), encoding="utf-8")
     return path
 
 
@@ -111,8 +109,10 @@ def test_a_malformed_catalog_or_registry_is_refused(registry: Path, tmp_path: Pa
     catalog.write_text(json.dumps({"resource_names": "not-a-list"}), encoding="utf-8")
     with pytest.raises(check.InputError, match="list of non-empty strings"):
         check.load_facts(registry, catalog)
-    registry.write_text("environments:\n  one: {account: unknown}\n", encoding="utf-8")
-    with pytest.raises(check.InputError, match="numeric string"):
+    misspelled = copy.deepcopy(REGISTRY)
+    misspelled["environments"]["prod"]["bucket"] = misspelled["environments"]["prod"].pop("buckets")
+    registry.write_text(yaml.safe_dump(misspelled), encoding="utf-8")
+    with pytest.raises(check.InputError, match="buckets: missing"):
         check.load_facts(registry)
 
 

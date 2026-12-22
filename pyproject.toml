@@ -34,7 +34,8 @@ dependencies = [
     # alpha-engine-config-I10141: krepis PR206 fixes the NYSE trading-day
     # guard (only guarded its future edge, so pre-2025 weekdays answered True).
     # The reachability validator uses entry_transport, added in 0.59.116.
-    "krepis>=0.59.116",
+    # env reports a rejected registry through safe_errors, complete in 0.59.172.
+    "krepis>=0.59.172",
     # No eval_type_backport: it existed only for Python 3.9, where Pydantic V2
     # cannot eval PEP 604 unions. requires-python >=3.10 makes its marker
     # unsatisfiable, so it was a dead declaration (alpha-engine-config-I11735).
@@ -196,15 +197,29 @@ type-check = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-# No deployment values here: the environment registry's values are the operator's
-# private file, read through NE_ENV_REGISTRY (nousergon_lib.env).
-"nousergon_lib" = ["principles/*.yaml", "py.typed"]
-"nousergon_lib.contracts" = ["*.schema.json"]
-"nousergon_lib.gates" = ["schemas/*.json"]
+# The closed list of data files this public package ships: no wildcards, so a new
+# file ships only once it is named here (tests/test_cost_gate_no_leak.py). None
+# holds a deployment's settings: a loader reads those from a path the operator gives.
+"nousergon_lib" = ["principles/config.yaml", "principles/rules.semgrep.yaml", "py.typed", "review-rubric.md"]
+"nousergon_lib.contracts" = [
+    "apply_audit.schema.json",
+    "arena_cycle.schema.json",
+    "attractiveness_eval.schema.json",
+    "data_run_manifest.schema.json",
+    "experiment.schema.json",
+    "experiment_record.schema.json",
+    "outcome_record.schema.json",
+    "predictions.schema.json",
+    "producer_champion_audit.schema.json",
+    "report_card.schema.json",
+    "research_intel.schema.json",
+    "signals.schema.json",
+]
+"nousergon_lib.gates" = ["schemas/phase_ladder.v1.json"]
 # The derived, prefix-only cost SSoT the gate grades against. GENERATED in
 # the private repo and published by PR — see cost_gate/data/README.md.
-"nousergon_lib.cost_gate" = ["data/*.yaml", "data/*.txt"]
-"nousergon_lib.rag" = ["schema.sql", "migrations/*.sql"]
+"nousergon_lib.cost_gate" = ["data/aws_iam_prefixes.txt", "data/budget_prefixes.yaml", "data/resource_map.yaml"]
+"nousergon_lib.rag" = ["schema.sql", "migrations/0001_content_tsv.sql", "migrations/0002_news_external_id.sql"]
 "nousergon_lib.egress" = ["gitleaks-egress.toml", "gitleaks-custom.toml", "routes.v1.json", "routes.schema.v1.json"]
 
 [tool.pytest.ini_options]
