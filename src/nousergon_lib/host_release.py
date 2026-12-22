@@ -858,13 +858,13 @@ class Deployer:
             alias = f"{resolved}/systemd/{unit}"
             if not any(Path(k).name == unit if "/" in k else v == alias for k, v in links.items()):
                 raise Drift(unit, "no enablement link: its [Install] section names none, or it was removed")
-            state, invocation, pid = self.show(unit, "ActiveState", "InvocationID", "MainPID")
+            (state,) = self.show(unit, "ActiveState")
             worker = units is not None and unit in units.workers
             if state != "active":
                 raise (Unproven if worker else Drift)(unit, f"is {state}")
-            if worker:
+            if worker:  # only services have a main process
+                invocations[unit], pid = self.show(unit, "InvocationID", "MainPID")
                 pids.add(pid)
-                invocations[unit] = invocation
         try:
             observation = self.spec.health_probe(current, self.run)
         except BaseException as failure:  # A product CLI can exit from inside its probe.

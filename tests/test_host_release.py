@@ -100,10 +100,10 @@ class Systemd:
             known = {
                 "ActiveState": self.states.get(units[0], "active" if units[0] in self.invocations else "inactive"),
                 "InvocationID": self.invocations.get(units[0], ""),
-                "MainPID": "0",
+                **({"MainPID": "0"} if units[0].endswith(".service") else {}),
             }
             asked = [word.removeprefix("--property=") for word in argv if word.startswith("--property=")]
-            return "\n".join(f"{name}={known[name]}" for name in asked)
+            return "\n".join(f"{name}={known[name]}" for name in asked if name in known)
         if verb == "reset-failed" and units[0] not in self.invocations:
             raise CommandFailed("systemctl", 1, "")  # not loaded
         for unit in units if verb in {"start", "restart", "stop"} else ():

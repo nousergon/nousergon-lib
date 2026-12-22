@@ -86,6 +86,7 @@ class Host:
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": f"url.{self.source}.insteadOf",
             "GIT_CONFIG_VALUE_0": "https://github.com/example/host-config.git",
+            "FLEET_CHECK_RESULT_ALLOW_TEST_WRITES": "1",  # to moto
             "AWS_ACCESS_KEY_ID": "example",
             "AWS_SECRET_ACCESS_KEY": "example",
             "AWS_DEFAULT_REGION": REGION,
@@ -131,7 +132,13 @@ class Host:
         """One run through the real publisher; the envelope status AWS received."""
         s3 = boto3.client("s3")
         _ = s3.create_bucket(Bucket=fleet_check_result.RESEARCH_BUCKET)
-        code = host_release.main(self.spec())
+        def dbg(argv: Sequence[str]) -> str:
+            out = host_release.run_command(argv)
+            if "enable" in argv:
+                print("DBG", sh("systemctl", "--version").splitlines()[0], tree())
+            return out
+
+        code = host_release.main(self.spec(), deployer=host_release.Deployer(self.spec(), run=dbg))
         key = fleet_check_result.key_for(f"{PRODUCT}_deploy")
         body = s3.get_object(Bucket=fleet_check_result.RESEARCH_BUCKET, Key=key)["Body"].read()
         status = json.loads(body)["status"]
@@ -234,6 +241,7 @@ def test_a_deployer_killed_during_an_upgrade_is_completed_by_the_next_run(host: 
 def test_a_unit_whose_links_could_not_be_given_back_is_not_taken_over(host: Host, tmp_path: Path, owner: str) -> None:
     """The unit file and its running state were given back but not the link that enabled it, so the
     job was gone after the next reboot."""
+    _ = (UNITS / f"{PRODUCT}-tick.service").write_text(ONESHOT)
     theirs = "[Timer]\nOnCalendar=monthly\n[Install]\nWantedBy=timers.target\n"
     if owner == "linked":
         elsewhere = tmp_path / TICK
