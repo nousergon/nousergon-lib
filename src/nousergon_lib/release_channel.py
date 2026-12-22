@@ -22,7 +22,11 @@ The published release is the record; a release is never compared with a rebuilt 
 `publish` reads the release state for the version's tag once: absent (create a draft at the
 source SHA), one draft (reuse it), or published (verify only). It uploads all three assets with
 `--clobber`, checks the draft's asset set and digests and the tag, and only then publishes; GitHub's
-immutable releases create and lock the tag and the assets. `verify_release` checks a published
+immutable releases create and lock the tag and the assets. Whether the repository has immutable
+releases on is read from the published release itself: the setting's own endpoint needs
+administration:read, which no workflow token can hold. A release published while the setting is
+off is refused `release-mutable`, and `reconcile` stays red on it until a person acts; hosts still
+install only the lock digest their pin names. `verify_release` checks a published
 release against its own manifest, and `reconcile` does that for the newest settled main tip: the
 `after` commit of the newest update to main in GitHub's repository activity, so a commit that main
 only gained inside a merge or a rebase-merged branch, never a release candidate, is never graded.
@@ -41,7 +45,6 @@ import shutil
 import subprocess
 import sys
 import traceback
-import urllib.request
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta, timezone
 from email.parser import BytesParser
@@ -60,7 +63,6 @@ HOST_DEPS: Final = "host-deps.txt"
 VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.post[0-9]+)?")
 ANCHOR_VERSION: Final = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 SHA: Final = re.compile(r"[0-9a-f]{40}")
-GITHUB_API: Final = "https://api.github.com"
 #: `reconcile` grades the newest main tip pushed before this, so a publish still in flight is not red.
 RECONCILE_GRACE: Final = timedelta(hours=2)
 MANIFEST_KEYS: Final = frozenset({"version", "source_sha", "sha256", "wheel", "host_lock_sha256"})
@@ -68,7 +70,7 @@ MANIFEST_KEYS: Final = frozenset({"version", "source_sha", "sha256", "wheel", "h
 Code = Literal[
     "channel-table", "first-anchor", "first-anchor-commit", "scm-anchors", "version-anchor", "tool-missing",
     "wheel-count", "wheel-metadata", "version-zero", "manifest-drift", "host-deps-missing",
-    "immutable-releases-off", "drafts", "not-a-draft", "draft-sha", "draft-assets", "tag-moved",
+    "drafts", "not-a-draft", "draft-sha", "draft-assets", "tag-moved",
     "release-mutable", "release-draft", "release-tag", "release-manifest", "release-assets",
     "no-settled-commit", "unreleased", "tags-ambiguous",
 ]
@@ -213,17 +215,6 @@ def gh_lines(*argv: str) -> list[str]:
     return [line for line in run("gh", *argv).decode().splitlines() if line]
 
 
-def immutable_releases_enabled(repo: str) -> bool:
-    """Whether GitHub keeps this repository's published releases (assets and tag) unchangeable. The
-    endpoint needs administration:read, which a workflow token cannot hold, and answers a public
-    repository without credentials; any failure raises."""
-    with urllib.request.urlopen(f"{GITHUB_API}/repos/{repo}/immutable-releases", timeout=30) as response:  # noqa: S310 -- fixed https URL
-        answer = json.load(response)
-    enabled = answer["enabled"]
-    if not isinstance(enabled, bool):
-        raise TypeError("enabled")
-    return enabled
-
 
 def release_state(repo: str, tag: str) -> tuple[State, dict[str, Any] | None]:  # pyright: ignore[reportExplicitAny] -- GitHub JSON wire result
     """The releases for the tag, in one paginated read: absent, one draft, or published."""
@@ -291,8 +282,6 @@ def publish(channel: Channel, repo: str, sha: str, directory: Path) -> str:
     tag = release_tag(binding["version"])
     state, _ = release_state(repo, tag)
     if state != "published":
-        if not immutable_releases_enabled(repo):
-            raise Refused("immutable-releases-off")
         if state == "absent":
             _ = run("gh", "api", "--method", "POST", f"repos/{repo}/releases", "-f", f"tag_name={tag}",
                     "-f", f"target_commitish={sha}", "-f", f"name={channel.dist} {binding['version']}",

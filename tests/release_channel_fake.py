@@ -13,14 +13,12 @@ recorded by probing gh 2.89.0 against api.github.com:
   one decides; both not found exits 1 with `release not found`.
 * `--clobber` deletes an asset of the same name, then uploads (pkg/cmd/release/shared/upload.go).
 
-`python release_channel_fake.py channel <args>` runs the channel's `main` with the unauthenticated
-immutable-releases GET answered from the same state; `"unreadable"` raises the HTTP 403 GitHub
-gives once the unauthenticated rate limit is spent.
+`python release_channel_fake.py channel <args>` runs the channel's `main` against this fake.
 
 State keys: `releases`, `refs` (tag to commit), `commits` (every commit main reaches, newest
 first by `date`, branch commits under a merge included), `activity` (updates to main, newest first:
 `after`, `timestamp`, `activity_type`),
-`immutable` (true, false or "unreadable"), `auth` ("ok", "404", "401" or "unauthenticated"),
+`immutable` (whether a release published now is immutable: the repository setting), `auth` ("ok", "404", "401" or "unauthenticated"),
 `auth_scope` (only calls naming this path text get `auth`), `graphql` ("ok" or "error"), `first` ("rest" or "graphql": whose answer arrives first),
 `kill_after` ("create", "upload:<n>" or "publish": SIGKILL the caller after that write),
 `corrupt` (an asset name whose upload lands with other bytes), `sentinel` (extra stderr text),
@@ -31,14 +29,10 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
-import io
 import json
 import os
 import signal
 import sys
-import urllib.error
-import urllib.request
-from email.message import Message
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -245,17 +239,9 @@ def gh(argv: list[str]) -> int:
     return 0
 
 
-def immutable_answer(url: str, timeout: float = 0) -> io.BytesIO:  # noqa: ARG001 -- urlopen's signature
-    enabled = load()["immutable"]
-    if enabled == "unreadable":
-        raise urllib.error.HTTPError(url, 403, "rate limit exceeded", Message(), io.BytesIO(b"{}"))
-    return io.BytesIO(json.dumps({"enabled": enabled, "enforced_by_owner": False}).encode())
-
-
 def channel(argv: list[str]) -> None:
-    from nousergon_lib import release_channel  # noqa: PLC0415 -- imported after the fake is in place
+    from nousergon_lib import release_channel  # noqa: PLC0415 -- imported only by the channel entry
 
-    urllib.request.urlopen = immutable_answer  # type: ignore[assignment]
     release_channel.main(argv)
 
 
