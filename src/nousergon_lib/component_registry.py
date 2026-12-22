@@ -82,6 +82,8 @@ class Component(_Model):
     alias_ids: list[Text] = []
     parent_component: Text | None = None
     parent_component_reason: Text | None = None
+    #: The day it was first declared. Git can't tell: moving the file to another repository starts a new history.
+    onboarded_on: date | None = None
 
     lifecycle: Literal["in-service", "pending", "disabled", "deprecated", "retired"]
     lifecycle_reason: Text | None = None

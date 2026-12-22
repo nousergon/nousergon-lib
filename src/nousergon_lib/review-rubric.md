@@ -1,11 +1,16 @@
 # Review rubric
 <!-- Generated from review_rubric.py, which says how. Edit that file, not this one. -->
 
-Builders and reviewers read this same file. The author answers every line in the pull request body; the reviewer checks every line against the code.
+Builders and reviewers read this same file. The author answers every line in the pull request body; the reviewer uses the lines to look for faults, and passes or fails the change by the rule below.
 
 Each line has a stable id. This rubric has 14 lines. A new kind of finding adds a line. A kind that repeats also gets an automated check.
 
-**What blocks.** A finding fails the change only if the fault will really happen and a rerun cannot fix it: a silent wrong answer, lost or wrong data, a leak, a wrong trade or spend, or something stuck until a person acts. Show how it happens. Everything else is a note. A re-review looks only at the earlier findings and what changed since.
+**Pass or fail.** Fail only if all three are shown:
+1. **Real trigger:** a caller, file, setting or past event that exists today causes it. For a leak, lost data, a wrong trade or wrong spend, something normal use could plausibly cause is enough.
+2. **Real harm:** a silent wrong answer, one of those four, or something stuck until a person acts, and a rerun doesn't fix it.
+3. **This change causes it,** or it fails to do what it claims.
+
+Otherwise pass, and list the rest as notes. The 14 lines below say where to look. Missing one isn't a failure by itself. A re-review looks only at the earlier findings and what changed since.
 
 ## How to answer
 The pull request body holds one fenced `yaml` block like this one, with an entry for every numbered line below. The example shows three of them. `python -m nousergon_lib.pr_rubric --blank` prints the whole block to fill in.
@@ -37,8 +42,8 @@ Keep the block in the shape shown, with one entry per id. It is a fence labelled
 
 ## 2. Solves it the standard way, and adds nothing that already exists
 - **2a Standard named.** The change names the platform feature, standard or package considered, and why it does or does not fit.
-- **2b Reuses the shared path.** Publishing, config loading, HTTP, installing, deploying and scheduling use the existing nousergon-lib or krepis module. A second implementation fails.
-- **2c Whole syntax.** A parser or pattern covers every form the real format allows, or refuses what it does not cover. Prefer a real parser.
+- **2b Reuses the shared path.** Publishing, config loading, HTTP, installing, deploying and scheduling use the existing nousergon-lib or krepis module. A second implementation needs a reason.
+- **2c Whole syntax.** A parser or pattern covers the forms in use and refuses the rest. Prefer a real parser.
 - **2d True to the real tool.** Test fakes fail in the ways the real service fails. Each test is named for the production failure it prevents.
 
 ## 3. Deletes what it replaces, and leaves nothing unused
