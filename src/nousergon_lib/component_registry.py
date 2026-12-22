@@ -241,14 +241,17 @@ def _read(folders: Sequence[Path], strict: Sequence[Path] = ()) -> tuple[dict[Pa
     return rows, problems
 
 
-def load(*folders: Path) -> dict[str, Row]:
-    """Every row in `folders` by component id, or a :class:`RegistryError`."""
+def load(*folders: Path) -> dict[str, tuple[Row, Path]]:
+    """Every row in `folders` with the file it came from, by component id, or a :class:`RegistryError`.
+
+    Only `check` holds a file to its component's name. A folder of gathered rows may use other names.
+    """
     rows, problems = _read(folders)
     if not rows and not problems:
         problems = ["no folder to read"]
     if problems:
         raise RegistryError(problems)
-    return {cast(str, row["component_id"]): row for row in rows.values()}
+    return {cast(str, row["component_id"]): (row, path) for path, row in rows.items()}
 
 
 def check(folders: Sequence[Path], beside: Sequence[Path] = ()) -> list[str]:
