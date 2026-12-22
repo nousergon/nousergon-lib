@@ -10,51 +10,34 @@ import pytest
 from nousergon_lib import healthchecks
 
 KEY = "k" * 32
-CHECKS = '- {slug: hourly, timeout: 3600, grace: 60}\n- {slug: nightly, schedule: "0 3 * * *", grace: 60}\n'
+DECLARED = [
+    {"slug": "beat", "name": "beat", "timeout": 60, "grace": 300},
+    {"slug": "daily", "name": "daily", "timeout": 86400, "grace": 3600},
+]
 
 
 class Vendor(BaseHTTPRequestHandler):
-    """The parts of the vendor's hc/api/views.py that `sync` relies on."""
+    """GET /checks/ and GET /channels/ as in the vendor's hc/api/views.py: one envelope each."""
 
-    checks: list
-    kinds: list
-    limit: int
-    redirect: bool
-    busy: int
-
-    @classmethod
-    def ping_all(cls):
-        for check in cls.checks:
-            check["status"] = "up"
+    replies: dict
+    read_only: bool
+    failures: list
+    asked: list
 
     def do_GET(self):
-        channels = [{"id": f"id-{kind}", "name": "", "kind": kind} for kind in self.kinds]
-        self.answer(200, {"channels": channels} if self.path.endswith("/channels/") else {"checks": self.checks})
-
-    def do_POST(self):
-        spec = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        assert spec.pop("unique") == ["slug"]
-        found = next((check for check in self.checks if check["slug"] == spec["slug"]), None)
-        if found is None:
-            if len(self.checks) >= self.limit:
-                return self.answer(403, None)
-            found = {"status": "new"}
-            self.checks.append(found)
-        found.update(spec)
-        self.answer(200, found)
-
-    def answer(self, code, body):
-        if self.headers["X-Api-Key"] != KEY:
+        what = self.path.strip("/")
+        type(self).asked.append(what)
+        code, body = 200, {what: self.replies[what]}
+        if self.headers["X-Api-Key"] != KEY or (self.read_only and what == "channels"):
             code, body = 401, {"error": "wrong api key"}
-        if self.redirect:
-            code = 302
-        if self.busy:
-            type(self).busy -= 1
-            code = 503
+        elif self.read_only:
+            body = {what: [{k: v for k, v in check.items() if k != "channels"} for check in self.replies[what]]}
+        if self.failures:
+            code = self.failures.pop()
         self.send_response(code)
-        self.send_header("Location", "/elsewhere")
+        self.send_header("Location", "/checks/")
         self.end_headers()
-        self.wfile.write(b"" if body is None else json.dumps(body).encode())
+        self.wfile.write(json.dumps(body).encode())
 
     def log_message(self, *_):
         pass
@@ -62,11 +45,10 @@ class Vendor(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def vendor():
-    handler = type(
-        "Fresh",
-        (Vendor,),
-        {"checks": [], "kinds": ["email", "telegram"], "limit": 20, "redirect": False, "busy": 0},
-    )
+    checks = [{**check, "status": "up", "channels": "id-1", "tags": ""} for check in DECLARED]
+    channels = [{"id": "id-1", "name": "", "kind": "telegram"}, {"id": "id-2", "name": "", "kind": "email"}]
+    replies = {"checks": checks, "channels": channels}
+    handler = type("Fresh", (Vendor,), {"replies": replies, "read_only": False, "failures": [], "asked": []})
     server = HTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     handler.url = f"http://127.0.0.1:{server.server_port}/"
@@ -78,13 +60,13 @@ def vendor():
 @pytest.fixture
 def run(vendor, tmp_path: Path, capsys, monkeypatch):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setattr("krepis.http_retry.backoff_delay", lambda *_, **__: 0)
 
-    def call(checks=CHECKS, maximum=20, key=KEY):
-        (tmp_path / "checks.yaml").write_text(checks)
+    def call(declared=None, key=KEY):
+        (tmp_path / "checks.json").write_text(json.dumps(DECLARED) if declared is None else declared)
         (tmp_path / "key").write_text(f"{key}\n")
-        argv = [str(tmp_path / "checks.yaml"), "--max-checks", str(maximum), "--channel-kind", "telegram"]
         monkeypatch.setattr(healthchecks, "API_URL", vendor.url)
-        code = healthchecks.main([*argv, "--api-key-file", str(tmp_path / "key")])
+        code = healthchecks.main([str(tmp_path / "checks.json"), str(tmp_path / "key"), "telegram"])
         out, err = capsys.readouterr()
         assert key not in out + err
         return code, err.splitlines()
@@ -92,183 +74,130 @@ def run(vendor, tmp_path: Path, capsys, monkeypatch):
     return call
 
 
-def test_declared_checks_are_created_then_updated_in_place(run, vendor):
-    run()
-    vendor.ping_all()
+@pytest.mark.parametrize("status", ["up", "grace", "down"])
+def test_only_checks_that_match_the_list_and_are_armed_pass(run, vendor, status):
+    vendor.replies["checks"][0]["status"] = status
     assert run() == (0, [])
-    assert run(CHECKS.replace("3600", "7200")) == (0, [])
-    assert [(check["slug"], check.get("timeout"), check.get("schedule")) for check in vendor.checks] == [
-        ("hourly", 7200, None),
-        ("nightly", None, "0 3 * * *"),
-    ]
-
-
-def test_a_check_that_was_never_pinged_is_an_error_from_the_run_that_creates_it(run, vendor):
-    said = [f"{slug}: new, so its silence does not alarm; start its job once" for slug in ("hourly", "nightly")]
-    assert run() == (1, said)
-    assert run() == (1, said)
-
-
-def test_a_paused_check_is_an_error(run, vendor):
-    run()
-    vendor.ping_all()
-    vendor.checks[0]["status"] = "paused"
-    assert run() == (1, ["hourly: paused, so its silence does not alarm; start its job once"])
-
-
-def test_only_the_chosen_kind_of_channel_is_attached(run, vendor):
-    run()
-    assert [check["channels"] for check in vendor.checks] == ["id-telegram"] * 2
-
-
-def test_a_project_without_the_chosen_kind_of_channel_is_refused(run, vendor):
-    vendor.kinds = ["email"]
-    assert run() == (1, ["the project has no channel of the kind asked for"])
-    assert vendor.checks == []
-
-
-def test_a_check_someone_made_by_hand_is_counted_and_kept_but_its_name_is_not_printed(run, vendor):
-    run()
-    vendor.ping_all()
-    by_hand = {"name": "SECRET", "status": "up", "channels": "id-email", "grace": 60, "timeout": 60}
-    vendor.checks += [{"slug": "", **by_hand}, {"slug": "secret", **by_hand}, {"slug": "secret", **by_hand}]
-    assert run() == (1, ["checks not declared: 3; declare or delete them, see the project page"])
-    assert len(vendor.checks) == 5
-
-
-def ignore_writes(vendor, monkeypatch, reply):
-    def answer(self):
-        spec = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.answer(200, reply(spec))
-
-    monkeypatch.setattr(vendor, "do_POST", answer)
-
-
-def test_a_write_the_vendor_did_not_keep_is_an_error(run, vendor, monkeypatch):
-    run()
-    vendor.ping_all()
-    vendor.checks[0]["channels"] = "id-email"
-    ignore_writes(vendor, monkeypatch, lambda spec: {**vendor.checks[0], "slug": spec["slug"]})
-    changed = CHECKS.replace("3600", "7200") + "- {slug: third, timeout: 60, grace: 60}\n"
-    assert run(changed) == (1, ["third: 0 checks have this slug", "hourly: the vendor holds another channels, timeout"])
-
-
-@pytest.mark.parametrize(
-    ("reply", "said"),
-    [
-        (None, "top level: Invalid JSON"),
-        ({}, "slug: Field required"),
-        ({"slug": "other"}, "hourly: the vendor answered the write with another check"),
-    ],
-)
-def test_a_write_with_no_usable_answer_is_an_error_even_if_the_checks_already_match(
-    run, vendor, monkeypatch, reply, said
-):
-    run()
-    vendor.ping_all()
-    ignore_writes(vendor, monkeypatch, lambda _: {**vendor.checks[0], **reply} if reply else reply)
-    code, problems = run()
-    assert code == 1 and problems[0].startswith(said)
+    assert vendor.asked == ["checks", "channels"]
 
 
 MISSING = object()
 
 
 @pytest.mark.parametrize(
-    ("at", "field", "value"),
+    ("field", "value"),
     [
-        (at, field, value)
-        for at, field, wrong_type, unknown in [
-            (0, "slug", 1, "other"),
-            (0, "name", 1, "other"),
-            (0, "status", 1, "started"),
-            (0, "channels", ["id-telegram"], "id-other"),
-            (0, "timeout", "3600", 3601),
-            (0, "grace", "60", 61),
-            (1, "schedule", 1, "0 4 * * *"),
-            (1, "tz", 1, "Europe/Riga"),
+        (field, value)
+        for field, wrong_type, unknown in [
+            ("slug", 1, "SECRET"),
+            ("name", 1, "SECRET"),
+            ("timeout", "60", 61),
+            ("grace", "300", 301),
+            ("channels", ["id-1"], "id-1,id-2"),
+            ("status", ["up"], "SECRET"),
         ]
         for value in (MISSING, None, "", wrong_type, unknown)
-    ],
+    ]
+    + [("status", "new"), ("status", "paused")],
 )
-def test_a_vendor_field_that_is_missing_blank_mistyped_or_unknown_is_an_error(
-    run, vendor, monkeypatch, at, field, value
-):
-    run()
-    vendor.ping_all()
-    assert run() == (0, [])
-    answers = {check["slug"]: check for check in vendor.checks}
-    ignore_writes(vendor, monkeypatch, lambda spec: answers[spec["slug"]])
+def test_a_check_field_that_is_missing_blank_mistyped_or_different_names_the_slug(run, vendor, field, value):
+    check = vendor.replies["checks"][0]
+    check[field] = value
     if value is MISSING:
-        del vendor.checks[at][field]
-    else:
-        vendor.checks[at][field] = value
-    assert run()[0] == 1
+        del check[field]
+    code, problems = run()
+    assert code == 1 and all("SECRET" not in problem for problem in problems)
+    assert problems[0].startswith("beat: ") and not any(problem.startswith("daily") for problem in problems)
 
 
 @pytest.mark.parametrize("field", ["id", "kind"])
 @pytest.mark.parametrize("value", [MISSING, None, "", 1, "other"])
-def test_a_channel_field_that_is_missing_blank_mistyped_or_unknown_is_an_error(run, vendor, monkeypatch, field, value):
-    run()
-    vendor.ping_all()
-    ignore_writes(vendor, monkeypatch, lambda spec: next(c for c in vendor.checks if c["slug"] == spec["slug"]))
-    assert run() == (0, [])
-    channel = {"id": "id-telegram", "kind": "telegram", field: value}
+def test_a_channel_field_that_is_missing_blank_mistyped_or_different_is_an_error(run, vendor, field, value):
+    channel = vendor.replies["channels"][0]
+    channel[field] = value
     if value is MISSING:
         del channel[field]
-    monkeypatch.setattr(vendor, "do_GET", lambda self: self.answer(200, {"channels": [channel], "checks": self.checks}))
+    code, problems = run()
+    assert code == 1 and "channel" in problems[0]
+    assert vendor.asked == ["checks", "channels"]
+
+
+def test_a_blank_channel_never_matches_a_check_without_one(run, vendor):
+    vendor.replies["channels"][0]["id"] = ""
+    for check in vendor.replies["checks"]:
+        check["channels"] = ""
     assert run()[0] == 1
 
 
-@pytest.mark.parametrize("key", ["SECRET", "987654", "9.87654", "true", "2031-07-09", "slug: {987654: 1}, extra"])
-def test_an_unknown_key_in_the_list_is_refused_without_printing_it(run, vendor, key):
-    code, problems = run(f"- {{timeout: 60, grace: 60, {key}: 1}}")
-    assert code == 1 and problems
-    assert not [word for word in ("SECRET", "87654", "rue", "2031") if word in "".join(problems)]
-    assert vendor.checks == []
+def test_a_second_channel_of_the_kind_is_an_error_because_the_right_one_is_not_known(run, vendor):
+    vendor.replies["channels"].append({"id": "id-3", "kind": "telegram"})
+    assert run() == (1, ["the project must have exactly one usable channel of the kind asked for, found 2"])
+
+
+def test_a_missing_a_repeated_and_an_undeclared_check_are_errors(run, vendor):
+    beat, daily = vendor.replies["checks"]
+    vendor.replies["checks"] = [daily]
+    assert run() == (1, ["beat: 0 checks have this slug"])
+    vendor.replies["checks"] = [beat, daily, beat]
+    assert run() == (1, ["beat: 2 checks have this slug"])
+    vendor.replies["checks"] = [beat, daily, {**beat, "slug": "SECRET"}]
+    assert run() == (1, ["checks not declared: 1; see the project page"])
+
+
+@pytest.mark.parametrize("what", ["checks", "channels"])
+@pytest.mark.parametrize("reply", [None, {}, [1], "SECRET"])
+def test_a_reply_of_another_shape_is_an_error(run, vendor, what, reply):
+    vendor.replies[what] = reply
+    assert run() == (1, ["not compared: ValidationError"])
+
+
+def test_a_read_only_key_is_refused_because_it_cannot_see_channels(run, vendor):
+    vendor.read_only = True
+    assert run() == (1, ["not compared: HTTP 401 (401: wrong or read-only key)"])
 
 
 @pytest.mark.parametrize(
-    ("checks", "maximum", "said"),
+    "declared",
     [
-        (CHECKS, 1, "2 checks, declared or already there, are more than the maximum of 1"),
-        (CHECKS + "- {slug: hourly, timeout: 60, grace: 60}", 20, "a slug is declared twice"),
-        ("[]", 20, "no check is declared"),
-        ("- {slug: a, grace: 60}", 20, "0: Value error, state exactly one of timeout or schedule"),
-        ("- {slug: A b, timeout: 60, grace: 60}", 20, "0.slug: String should match pattern '^[a-z0-9_-]+$'"),
-        ("- {slug: a, timeout: 60, grace: 60, pause: 1}", 20, "0: Extra inputs are not permitted"),
+        "",
+        "[]",
+        "[{",
+        '[{"slug": "a", "name": "a", "timeout": 60}]',
+        '[{"slug": "a", "name": "a", "timeout": "60", "grace": 60}]',
+        '[{"slug": "a", "name": "a", "timeout": 60, "timeout": 61, "grace": 60}]',
+        '[{"slug": "a", "name": "a", "timeout": 60, "grace": 60, "SECRET": 1}]',
+        "[{slug: a, name: a, timeout: 60, grace: 60, 987654: 1}]",
     ],
 )
-def test_a_list_that_cannot_be_kept_is_refused_before_anything_is_written(run, vendor, checks, maximum, said):
-    assert run(checks, maximum) == (1, [said])
-    assert vendor.checks == []
+def test_a_list_that_is_empty_partial_or_malformed_is_an_error_and_is_not_printed(run, vendor, declared):
+    code, problems = run(declared)
+    assert code == 1 and problems[0].startswith("not compared: ") and problems[0].endswith("Error")
+    assert vendor.asked == []
 
 
-def test_two_checks_with_one_slug_are_an_error_because_the_vendor_refuses_their_pings(run, vendor):
-    run()
-    vendor.checks.append(dict(vendor.checks[0]))
-    assert run() == (1, ["hourly: several checks have this slug"])
+@pytest.mark.parametrize("argv", [[], ["SECRET"], ["a", "b", "c", "SECRET"], ["--SECRET=1"]])
+def test_wrong_arguments_print_the_usage_and_never_the_arguments(capsys, argv):
+    assert healthchecks.main(argv) == 2
+    out, err = capsys.readouterr()
+    assert "Usage: " in err and "SECRET" not in out + err
 
 
-@pytest.mark.parametrize(
-    ("change", "key", "code"), [({"limit": 1}, KEY, 403), ({}, "x" * 32, 401), ({"redirect": True}, KEY, 302)]
-)
-def test_an_api_refusal_is_an_error_and_a_redirect_never_gets_the_key(run, vendor, change, key, code):
-    for name, value in change.items():
-        setattr(vendor, name, value)
-    result, problems = run(key=key)
-    assert result == 1 and problems[0].startswith(f"not synced: HTTP {code} ")
+@pytest.mark.parametrize(("failures", "code"), [([503, 503], 0), ([503] * 3, 1), ([403], 1)])
+def test_a_short_outage_is_retried_and_a_long_one_or_a_refusal_is_an_error(run, vendor, failures, code):
+    vendor.failures = failures
+    assert run()[0] == code
+
+
+def test_a_redirect_is_refused_so_the_key_never_goes_to_another_host(run, vendor):
+    vendor.failures = [302]
+    assert run() == (1, ["not compared: HttpRetryError"])
+    assert vendor.asked == ["checks"]
+
+
+def test_a_wrong_key_is_an_error(run):
+    assert run(key="x" * 32) == (1, ["not compared: HTTP 401 (401: wrong or read-only key)"])
 
 
 def test_an_unreachable_vendor_is_an_error(run, vendor):
     vendor.url = "http://127.0.0.1:9/"
-    assert run() == (1, ["not synced: ConnectionError"])
-
-
-@pytest.mark.parametrize(("busy", "code"), [(1, 0), (2, 1)])
-def test_one_transient_refusal_is_repeated_and_a_second_is_an_error(run, vendor, monkeypatch, busy, code):
-    monkeypatch.setattr("krepis.http_retry.backoff_delay", lambda *_, **__: 0)
-    run()
-    vendor.ping_all()
-    vendor.busy = busy
-    assert run()[0] == code
+    assert run() == (1, ["not compared: HttpRetryError"])
