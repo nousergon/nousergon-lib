@@ -665,6 +665,7 @@ ALARM = {
     "EvaluationPeriods": 2,
     "TreatMissingData": "breaching",
     "Statistic": "Sum",
+    "ComparisonOperator": "LessThanThreshold",
     "Threshold": 1,
     "ActionsEnabled": True,
     "AlarmActions": ["example-alerts-topic"],
@@ -682,12 +683,17 @@ ALARM = {
         ({"Period": None}, "Period x EvaluationPeriods"),
         ({"ActionsEnabled": False}, "ActionsEnabled"),
         ({"AlarmActions": []}, "AlarmActions"),
+        ({"Threshold": 0}, "condition"),
+        ({"Threshold": 2}, "condition"),
+        ({"ComparisonOperator": "GreaterThanThreshold"}, "condition"),
+        ({"ComparisonOperator": None}, "condition"),
+        ({"Statistic": "SampleCount"}, "condition"),
     ],
 )
 def test_an_alarm_that_does_not_page_on_the_contract_metric_going_missing_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], change: dict[str, Any], mismatch: str | None
 ) -> None:
-    """An alarm that watches another metric, treats missing data as fine, or fires inside one healthy
+    """An alarm that watches another metric, treats missing data as fine, never breaches on failed runs, or fires inside one healthy
     interval never pages for a stopped deploy, or pages for a healthy one."""
     alarm = tmp_path / "alarm.json"
     stated = {key: value for key, value in {**ALARM, **change}.items() if value is not None}
@@ -1267,6 +1273,35 @@ def test_a_declared_service_that_failed_turns_the_run_red(tmp_path: Path) -> Non
     assert host.published() == ["ok"]
     host.systemd.states["example-boot.service"] = "failed"
     assert host.published() == ["error"]
+
+
+@pytest.mark.parametrize("text", [b"", b"{", b"\xff", b"[]", b"{}", b'{"to": 1}', b'{"to": "x", "displaced": 1}'])
+def test_an_unreadable_activation_record_changes_nothing_and_publishes_the_action_to_take(
+    tmp_path: Path, text: bytes
+) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    before = deploy.linked(host.root / "current")
+    record = deploy.Activation.path(host.root)
+    _ = record.write_bytes(text)
+    sent: list[tuple[str, str]] = []
+    deployer = host.deployer()
+    assert (
+        deploy.main(host.config, publish=lambda status, summary: sent.append((status, summary)), deployer=deployer) == 1
+    )
+    assert sent == [("error", f"deploy failed: {deploy.UnreadableRecord.ACTION}")]
+    assert record.read_bytes() == text and deploy.linked(host.root / "current") == before
+    record.unlink()
+    assert host.deploy()[0] == "ok"
+
+
+def test_a_release_that_ships_enableable_units_and_declares_none_is_refused_unless_staged(tmp_path: Path) -> None:
+    """It would install, start nothing and report ok."""
+    host = WorkerlessHost(tmp_path)
+    host.enable = []
+    assert host.published() == ["error"] and not (host.root / "current").exists()
+    host.commit, host.staged = "b" * 40, True
+    assert host.published() == ["ok"]
 
 
 def test_an_activation_record_written_before_displaced_files_were_recorded_is_still_recovered(tmp_path: Path) -> None:

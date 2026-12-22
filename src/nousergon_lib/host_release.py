@@ -21,6 +21,7 @@ import fcntl
 import hashlib
 import importlib
 import json
+import operator
 import os
 import re
 import shutil
@@ -54,6 +55,16 @@ UNIT_SUFFIXES: Final = frozenset(
     {".service", ".socket", ".timer", ".target", ".path", ".mount", ".automount", ".swap", ".slice"}
 )
 HEALTH_SECONDS_MAX: Final = 900
+#: A unit file's `[Install]` section header (systemd.syntax(7)).
+INSTALL: Final = re.compile(r"^[ \t]*\[Install\][ \t]*$", re.MULTILINE)
+#: CloudWatch's static comparisons, and the statistics that tell a failed run's 0 from a good run's 1.
+COMPARISONS: Final[Mapping[object, Callable[[float, float], bool]]] = {
+    "LessThanThreshold": operator.lt,
+    "LessThanOrEqualToThreshold": operator.le,
+    "GreaterThanThreshold": operator.gt,
+    "GreaterThanOrEqualToThreshold": operator.ge,
+}
+STATISTICS: Final = ("Sum", "Maximum", "Average", "Minimum")
 
 
 @dataclass(frozen=True)
@@ -69,8 +80,10 @@ class Units:
     def enabled(self) -> tuple[str, ...]:
         return self.workers + self.enable
 
-    def check(self, folder: Path) -> None:
-        """Refuse a folder that holds anything but unit files, or that lacks a declared unit."""
+    def check(self, folder: Path, *, staged: bool = False) -> None:
+        """Refuse a folder that holds anything but unit files, that lacks a declared unit, or that
+        ships enableable units while the release declares none: nothing would run and the run would
+        still report ok. A release meant to run nothing is staged."""
         files = {path.name: path for path in folder.iterdir()}
         if odd := [name for name, path in files.items() if path.suffix not in UNIT_SUFFIXES or not path.is_file()]:
             raise ValueError(f"not unit files: {', '.join(sorted(odd))}")
@@ -78,6 +91,10 @@ class Units:
             raise ValueError("a unit is declared twice")
         if absent := [unit for unit in self.enabled if "@." in unit or template(unit) not in files]:
             raise ValueError(f"declared but not shipped, or a template without an instance: {', '.join(absent)}")
+        if staged or self.enabled:
+            return
+        if idle := sorted(name for name, path in files.items() if INSTALL.search(path.read_text())):
+            raise ValueError(f"no unit is declared to run, yet these can be enabled: {', '.join(idle)}")
 
 
 def template(unit: str) -> str:
@@ -90,7 +107,9 @@ class ReleasePin:
     """What one configuration commit installs, read from that commit's own configuration.
 
     A staged release is rendered under the deploy root and qualified, but its units are never
-    linked into systemd: during a strangler cutover another deployer still owns them. Because the
+    linked into systemd: during a strangler cutover another deployer still owns them. Staging a
+    release that was live removes its units, its own deploy timer included, so one bootstrap run
+    brings it back. Because the
     flag is read from each release's configuration, the commit that clears it is the one that
     installs the units.
     """
@@ -208,8 +227,9 @@ def contract(product: str, namespace: str) -> Contract:
 
 def alarm_mismatches(alarm: Mapping[str, object], declared: Contract) -> list[str]:
     """Each way a CloudWatch alarm definition (`describe-alarms` / `put-metric-alarm` JSON) fails to
-    page on the contract's metric going missing, one line each; empty when it does. It must watch
-    the metric, treat missing data as breaching, span more than one run interval, and have actions
+    page on the contract's metric going missing or reporting only failed runs, one line each; empty
+    when it does. It must watch the metric, treat missing data as breaching, breach on a window of
+    zeros and not on a good run's 1, span more than one run interval, and have actions
     enabled with a target. The contract declares no recovery notice, so `OKActions` is free. A key
     the definition lacks is a mismatch, never a pass."""
     expected = {
@@ -227,6 +247,18 @@ def alarm_mismatches(alarm: Mapping[str, object], declared: Contract) -> list[st
     actions = alarm.get("AlarmActions")
     if not (isinstance(actions, list) and actions):
         problems.append(f"AlarmActions: alarm {actions!r}, required at least one target")
+    statistic, compare, threshold = alarm.get("Statistic"), alarm.get("ComparisonOperator"), alarm.get("Threshold")
+    breaches = COMPARISONS.get(compare)
+    if (
+        statistic not in STATISTICS
+        or breaches is None
+        or not isinstance(threshold, (int, float))
+        or not breaches(0, threshold)
+        or breaches(1, threshold)
+    ):
+        problems.append(
+            f"condition: alarm {statistic!r} {compare!r} {threshold!r}, required to breach on 0 and not on 1"
+        )
     period, periods = alarm.get("Period"), alarm.get("EvaluationPeriods")
     if not (isinstance(period, int) and isinstance(periods, int)):
         problems.append(f"Period x EvaluationPeriods: alarm {period!r} x {periods!r} is not a window")
@@ -496,6 +528,12 @@ class Displaced:
     active: tuple[str, ...] = ()
 
 
+class UnreadableRecord(ValueError):
+    """The activation record exists and cannot be read. No run guesses what it said."""
+
+    ACTION: Final = "activation.json is unreadable; set it aside and run the deploy again"
+
+
 @dataclass(frozen=True)
 class Activation:
     """The write-ahead record of one activation: the release `current` named before it (`origin`,
@@ -518,22 +556,24 @@ class Activation:
     def read(cls, root: Path) -> Activation | None:
         """The open record, or None. An unreadable record raises: never guessed around."""
         try:
-            data = cast(dict[str, object], json.loads(cls.path(root).read_text()))
+            text = cls.path(root).read_bytes()
         except FileNotFoundError:
             return None
 
-        def release(key: str) -> Path | None:
-            value = cast("str | None", data[key])
-            return None if value is None else Path(value)
-
         try:
+            data = cast(dict[str, object], json.loads(text))
+
+            def release(key: str) -> Path | None:
+                value = cast("str | None", data[key])
+                return None if value is None else Path(value)
+
             # Absent from a record written before this field existed.
             displaced = TypeAdapter(Displaced).validate_python(data.get("displaced", {}))
             return cls(
                 Path(cast(str, data["to"])), release("from"), release("previous"), str(data["started_at"]), displaced
             )
-        except (KeyError, TypeError) as malformed:
-            raise ValueError(f"{cls.path(root)} is not an activation record: {malformed!r}") from malformed
+        except (ValueError, KeyError, TypeError, AttributeError) as malformed:
+            raise UnreadableRecord(UnreadableRecord.ACTION) from malformed
 
     def write(self, root: Path) -> None:
         """Persist the record atomically: a synced temporary file renamed over the record."""
@@ -677,7 +717,8 @@ class Deployer:
         _ = shutil.copytree(config.parent, staged / "config")
         (staged / "venv").symlink_to(self.venv(self.spec.load_pin(config)))
         self.spec.render_units(staged, staged / "systemd", self.run)
-        (self.units(staged) or Units()).check(staged / "systemd")
+        units = self.units(staged)
+        (units or Units()).check(staged / "systemd", staged=units is None)
         _ = staged.rename(release)
 
     def qualify(self, release: Path) -> None:
@@ -1013,7 +1054,8 @@ def main(
             status, summary = deployer.deploy()
         except Exception as failure:  # every failure is published.
             deployer.log("deploy", "failed", reason=failure_summary(failure))
-            summary = f"deploy failed: {type(failure).__name__}"
+            named = UnreadableRecord.ACTION if isinstance(failure, UnreadableRecord) else type(failure).__name__
+            summary = f"deploy failed: {named}"
         finally:
             (publish or publisher(spec))(status, summary)
     return 0 if status == "ok" else 1

@@ -239,7 +239,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return host_release.describe(block.product, block.metric.namespace, cast("Path | None", args.alarm))
     units = static_units(config.parent, block.render)
     if units:
-        Units(block.workers, block.enable).check(units)
+        Units(block.workers, block.enable).check(units, staged=block.release.staged)
     print(json.dumps({"ok": True, "product": block.product}, sort_keys=True))
     return 0
 
