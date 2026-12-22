@@ -6,8 +6,8 @@ publishes the record and sets the exit status. This module states:
 
 * ``line:NAME``, each configured line. ``attention`` when this month's last good reading is past a
   threshold that no published record has reported yet. The document says how far reporting got, and
-  that moves only after the record is stored, so a failure or a kill repeats a report and never loses
-  it. After that the line is ``ok``: ``ok`` means "nothing new to act on", and the detail always gives the
+  that moves only after a record that is not ``error`` is stored, so a failure or a kill repeats a
+  report and never loses it. After that the line is ``ok``: ``ok`` means "nothing new to act on", and the detail always gives the
   share of the budget spent. ``unknown`` when the stored document is unreadable, because then nothing
   can say what is new, and when the line was never read. A line that cannot be read now is stated from
   its last good reading, with that reading's own time, so ``run_check`` makes it unknown once that is

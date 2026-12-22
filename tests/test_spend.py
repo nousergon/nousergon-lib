@@ -69,9 +69,9 @@ class World:
         store = store or DocumentStore(self.config, self.s3)
         measured, reported = monitor.measure(self.config, store, now, "run-1", lambda name: f"value-of-{name}",
                                              publish=publish)
-        if reported:
-            store.save(reported)
         status, _, findings = derive(measured, ("line:models", "line:images", "document"), now, now)
+        if reported and status != "error":  # as run_check does
+            store.save(reported)
         assert "value-of" not in str(measured)
         return status, {finding["key"]: finding["detail"] for finding in findings}
 
@@ -335,6 +335,32 @@ def test_a_crossing_is_never_lost_when_a_run_fails_or_is_killed_at_any_write(
     if (put, applied) != (3, True):  # there the record was published and the mark stored: nothing to repeat
         assert run(2100) == (1, True)
     assert run(2100) == (0, False)
+
+
+@pytest.mark.parametrize("fault", [KeyboardInterrupt(), RuntimeError()])
+def test_a_crossing_is_reported_by_the_next_run_when_the_verdict_fails_after_measuring(
+    world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fault: BaseException
+) -> None:
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    monkeypatch.setattr(monitor, "ssm_secret", lambda name, region: f"value-of-{name}")
+    (path := tmp_path / "config.yaml").write_text(json.dumps(CONFIG))
+    world.bill(datetime.now(timezone.utc), models=2100)
+
+    def run() -> tuple[int, str, bool]:
+        code = monitor.main(["--config", str(path), "--publish"])
+        record = world.s3.get_object(Bucket="example-bucket", Key="ops/checks/example-spend/latest.json")
+        body = record["Body"].read()
+        return code, json.loads(body)["status"], b"It passed 80%, 100%" in body
+
+    def broken(*_args: object) -> None:
+        raise fault
+
+    with monkeypatch.context() as patched:
+        patched.setattr("nousergon_lib.run_check.derive", broken)
+        code, status, named = run()
+    assert (code != 0, status, named) == (True, "error", False)
+    assert run() == (1, "attention", True)
+    assert run() == (0, "ok", False)
 
 
 @pytest.mark.parametrize(("change", "reason"), [

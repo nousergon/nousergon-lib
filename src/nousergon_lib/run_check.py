@@ -201,9 +201,10 @@ def run_check(
     joins the run in progress. The record is written with one plain put, so two processes that
     publish the same check id at once are not supported: the last one to finish wins.
 
-    ``on_published`` runs once, after the record is stored, whatever its status: a check that reports
-    an event once marks it as reported there, so a failure or a kill repeats the event and never
-    loses it. If it raises, the run failed: the exit status is not 0.
+    ``on_published`` runs once, after an ``ok`` or ``attention`` record is stored: a check that reports
+    an event once marks it as reported there. An ``error`` record may lack a measurement, so the event
+    stays unmarked and the next run repeats it. A failure or a kill never loses it. If
+    ``on_published`` raises, the run failed: the exit status is not 0.
 
     The log line names the check, its status and the publish outcome. The findings are only in the
     record. An exception while measuring, publishing or in ``on_published`` does not leave this
@@ -239,7 +240,7 @@ def run_check(
             )
             if publish:
                 outcome = "failed" if emit(envelope, bucket=bucket) is None else "published"
-                if outcome == "published" and on_published is not None:
+                if outcome == "published" and status != STATUS_ERROR and on_published is not None:
                     try:
                         on_published()
                     except BaseException as exc:  # noqa: BLE001 - the record stands, but the run failed

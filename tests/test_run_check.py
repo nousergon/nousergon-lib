@@ -321,6 +321,8 @@ def test_an_event_is_marked_as_reported_only_after_its_record_is_stored(s3, monk
 
     assert (_run(lambda: _fresh("ok"), on_published=broken), _run(lambda: _fresh("ok"), on_published=interrupted)) == (1, 130)
     assert "secret-text" not in "".join(capsys.readouterr()) + caplog.text
+    # An error record may lack the event, so it is not marked.
+    assert _run(lambda: _fresh("unknown"), on_published=lambda: marked.append("error")) == 1
     monkeypatch.setattr(run_check, "emit", lambda *_args, **_kwargs: None)
     assert _run(lambda: _fresh("attention"), on_published=lambda: marked.append("lost")) == 1
     assert _run(lambda: _fresh("attention"), publish=False, on_published=lambda: marked.append("dry")) == 1
