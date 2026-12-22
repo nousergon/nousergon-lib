@@ -173,30 +173,45 @@ jobs:
             fi
           fi
 
-  # host_release against the runner's own systemd, which the unit tests only fake. The file fails
-  # instead of skipping where it cannot run, and pytest fails on an uncollected path, so this job
-  # cannot pass without having run it.
+  # host_release against a real systemd, which the unit tests only fake: Amazon Linux 2023's, booted
+  # in a container on the runner, and the runner's own. Every version runs the one test command, and
+  # the file fails instead of skipping where it cannot run, so this job cannot pass without it.
   host-release-live:
-    name: host_release on a real systemd (${{ matrix.os }})
+    name: host_release on a real systemd (${{ matrix.host }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-26.04]  # systemd 255 and 259, which link an alias differently
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+        include:
+          - {host: amazonlinux-2023, runner: ubuntu-24.04}
+          - {host: ubuntu-24.04, runner: ubuntu-24.04}
+          - {host: ubuntu-26.04, runner: ubuntu-26.04}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 6
     permissions:
       contents: read
+    env:
+      HOST: ${{ matrix.host }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - name: Install package + dev extra
-        run: pip install -e ".[dev]"
       - name: Deploy a fixture product as root
-        run: sudo env HOST_RELEASE_LIVE=1 "$(command -v python)" -m pytest -q --durations=0 tests/live_host_release.py
+        run: |
+          set -euo pipefail
+          on=(sudo env) python=$(command -v python)
+          if [ "$HOST" = amazonlinux-2023 ]; then
+            docker run --detach --name host --privileged --env container=docker --tmpfs /run \
+              --volume "$PWD:/src" --workdir /src public.ecr.aws/amazonlinux/amazonlinux:2023 \
+              sh -c 'dnf --quiet --assumeyes install systemd git util-linux python3.12 python3.12-pip && exec /usr/lib/systemd/systemd'
+            on=(docker exec host env) python=/usr/bin/python3.12
+            timeout 120 sh -c 'until docker exec host systemctl list-units >/dev/null 2>&1; do sleep 1; done' \
+              || { docker logs host; exit 1; }
+          fi
+          "${on[@]}" systemctl --version
+          "${on[@]}" "$python" -m pip install --quiet --editable ".[dev]"
+          "${on[@]}" sh -c 'mkdir -p /opt/probe; printf "[Timer]\nOnCalendar=yearly\n[Install]\nWantedBy=timers.target\nAlias=probe-b.timer\n" >/opt/probe/probe-a.timer; printf "[Service]\nExecStart=/usr/bin/true\n" >/etc/systemd/system/probe-a.service; ln -s /opt/probe/probe-a.timer /etc/systemd/system/probe-a.timer; systemctl daemon-reload; systemctl enable probe-a.timer; systemctl start probe-a.timer; readlink /etc/systemd/system/probe-b.timer; systemctl show probe-b.timer -p ActiveState -p Id -p MainPID; systemctl show probe-a.timer -p MainPID; systemctl reset-failed probe-zz.service; echo "PROBE reset unloaded $?"; systemctl disable --now probe-a.timer; rm -f /etc/systemd/system/probe-*' 2>&1 | sed 's/^/PROBE /'
+          "${on[@]}" HOST_RELEASE_LIVE=1 "$python" -m pytest -q --durations=5 tests/live_host_release.py
 
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default
   # branch. PR-branch reds (mid-fix commits, cross-repo lib-tag merge-order

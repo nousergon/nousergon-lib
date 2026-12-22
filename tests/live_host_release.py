@@ -6,9 +6,11 @@ it fails instead of skipping where it may not run, so that job cannot pass witho
 It installs and removes units in /etc/systemd/system: never run it on a machine you keep.
 """
 
+import grp
 import json
 import multiprocessing
 import os
+import pwd
 import shutil
 import signal
 import subprocess
@@ -107,7 +109,7 @@ class Host:
         section: dict[str, Any] = {
             "product": PRODUCT,
             "user": "nobody",
-            "group": "nogroup",
+            "group": grp.getgrgid(pwd.getpwnam("nobody").pw_gid).gr_name,
             "home": "/tmp",  # noqa: S108 -- HOME of the qualification commands.
             "root": str(ROOT),
             "python": sys.executable,
