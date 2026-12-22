@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read # the red-line report reads the owner's review
 
 jobs:
   principles:
@@ -24,3 +25,14 @@ jobs:
         with:
           base: ${{ steps.pr-base.outputs.sha || github.event.merge_group.base_sha }}
           head: ${{ github.sha }}
+      # Says which changes a red-line check would hold, and holds none: --report exits 0 whatever it
+      # finds, and a failed install does not count. The action above has installed uv. The date fixes
+      # every dependency's version, and -I keeps the checkout's own files off the import path.
+      - name: Red-line report
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          uvx --no-config --python 3.12 --exclude-newer 2026-12-22T21:45:00Z --from nousergon-lib==0.124.299
+          python -I -m nousergon_lib.redline.approval --approver cipher813 --report | tee -a "$GITHUB_STEP_SUMMARY"
