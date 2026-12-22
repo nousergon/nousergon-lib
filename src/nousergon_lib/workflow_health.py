@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import heapq
 import json
 import os
 import sys
@@ -61,10 +62,13 @@ import urllib.parse
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from datetime import date, datetime, timedelta, timezone
+from itertools import groupby, islice
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NamedTuple, cast
+from zoneinfo import ZoneInfo
 
 import yaml
+from cronsim import CronSim, CronSimError
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -76,7 +80,6 @@ from pydantic import (
     field_validator,
 )
 
-from nousergon_lib.cron import Schedule, last_fires, read_schedule
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import GitHubRateLimitFault, api_json
 from nousergon_lib.run_check import CLOCK_SKEW, Measurement, run_check
@@ -172,6 +175,71 @@ class _File(BaseModel):
     content: str
     encoding: Literal["base64"]  # GitHub sends "none" and no text for a file over 1 MB
     size: Count
+
+
+class Schedule(NamedTuple):
+    """One entry of a workflow's ``schedule`` trigger."""
+
+    cron: str
+    timezone: str = "UTC"
+
+
+def _entry(value: object) -> Schedule:
+    if isinstance(value, dict):
+        entry = cast("dict[object, object]", value)
+        cron, zone = entry.get("cron"), entry.get("timezone", "UTC")
+        if isinstance(cron, str) and isinstance(zone, str):
+            return Schedule(cron, zone)
+    raise ValueError("a schedule entry has no readable cron or timezone")
+
+
+def read_schedule(text: str) -> list[Schedule]:
+    """Every schedule a workflow file declares; ``[]`` when it has none.
+
+    Raises ``ValueError``, and nothing else, when the file or a schedule in it cannot be read.
+    """
+    try:
+        loaded = safe_load_unique(text)
+    except Exception:  # noqa: BLE001 - PyYAML lets KeyError, RecursionError and others out for bad input
+        raise ValueError("the workflow file is not readable YAML") from None
+    if not isinstance(loaded, dict):
+        raise ValueError("the workflow file is not a YAML mapping")
+    doc = cast("dict[object, object]", loaded)
+    trigger = doc.get("on", doc.get(True))  # YAML 1.1 reads a bare `on` key as True
+    if trigger == "schedule" or (isinstance(trigger, list) and "schedule" in trigger):
+        raise ValueError("the file declares a schedule without a cron")
+    if not isinstance(trigger, dict) or "schedule" not in trigger:
+        return []
+    entries = cast("dict[object, object]", trigger)["schedule"]
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("the file declares a schedule without a cron")
+    return [_entry(value) for value in cast("list[object]", entries)]
+
+
+def _fires_back(cron: str, start: datetime) -> CronSim:
+    if len(cron.split()) != 5:  # cronsim also reads a sixth field, seconds; GitHub does not
+        raise ValueError("not a five-field cron")
+    try:
+        return CronSim(cron, start, reverse=True)
+    except (CronSimError, AssertionError):  # it asserts on some forms GitHub does not have, such as "5L/2"
+        raise ValueError("unreadable cron") from None
+
+
+def last_fires(schedules: Sequence[Schedule], before: datetime, count: int) -> list[datetime]:
+    """The ``count`` latest times before ``before`` at which any of ``schedules`` fires, newest first.
+
+    Raises ``ValueError`` for an unreadable cron or timezone, or when it does not fire that often.
+    """
+    try:
+        zones = [ZoneInfo(schedule.timezone) for schedule in schedules]
+    except (KeyError, ValueError, OSError):
+        raise ValueError("unknown timezone") from None
+    fires = heapq.merge(*(_fires_back(schedule.cron, before.astimezone(zone))
+                          for schedule, zone in zip(schedules, zones)), reverse=True)
+    latest = list(islice((fire for fire, _ in groupby(fires)), count))
+    if len(latest) < count:
+        raise ValueError("the schedule does not fire often enough")
+    return latest
 
 
 def _span(delta: timedelta) -> str:

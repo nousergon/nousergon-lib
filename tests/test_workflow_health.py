@@ -19,9 +19,8 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from nousergon_lib import run_check, workflow_health
-from nousergon_lib.cron import cron_interval_minutes
 from nousergon_lib.github_http import GitHubRateLimitFault
-from nousergon_lib.workflow_health import Repository, main, measure_repository
+from nousergon_lib.workflow_health import Repository, Schedule, last_fires, main, measure_repository, read_schedule
 
 NOW = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)  # a Tuesday
 REPO = "acme/widgets"
@@ -126,10 +125,14 @@ def test_state_from_runs(cron: str, runs: list[tuple[float, str]], state: str, r
     assert (measured.state, reported in measured.detail) == (state, True), measured.detail
 
 
-@given(cron=st.sampled_from([DAILY, WEEKLY, HOURLY, WEEKDAYS, "*/5 * * * *", "0 8 1-3 * *", "0 8 1 */3 *"]),
+#: The longest time between two fires of each, in days.
+GAPS = {DAILY: 1, WEEKLY: 7, HOURLY: 1 / 24, WEEKDAYS: 3, "*/5 * * * *": 1 / 288, "0 8 1-3 * *": 29, "0 8 1 */3 *": 92}
+
+
+@given(cron=st.sampled_from(list(GAPS)),
        runs=st.lists(st.tuples(st.floats(0, 200), st.sampled_from(list(NAMES.values()))), max_size=25))
 def test_ok_always_means_a_recent_success(cron: str, runs: list[tuple[float, str]]) -> None:
-    gap = timedelta(minutes=cast(int, cron_interval_minutes([cron])))
+    gap = timedelta(days=GAPS[cron])
     successes = [timedelta(days=age) for age, conclusion in runs if conclusion == "success"]
     if _measure(_github(cron, runs)).state == "ok":
         assert successes and min(successes) <= 2 * gap + timedelta(hours=6)
@@ -339,3 +342,56 @@ def test_a_bad_config_line_stops_the_run_and_is_not_repeated(
     assert json.loads(printed.out)["step"] == "config"
     assert "hunter2" not in printed.out + printed.err
     assert stored == []
+
+
+@pytest.mark.parametrize("text", [
+    "on:\n  schedule:\n    - cron: '0 7 * * *'  # daily\n",
+    "on:\n  schedule:\n    - cron: 0 7 * * * # daily\n",
+    "'on':\n  schedule:\n  -   cron: \"0 7 * * *\"\n",
+    "on: {schedule: [{cron: '0 7 * * *'}]}\n",
+    "on:\n  schedule:\n    - timezone: Europe/Paris\n      cron: '0 7 * * *'\n",
+    "on:\n  schedule:\n    -\n      cron: >-\n        0 7 * * *\n",
+    "on:\n  schedule: &s\n    - cron: '0 7 * * *'\n",
+])
+def test_every_yaml_spelling_of_a_schedule_is_read(text: str) -> None:
+    assert [schedule.cron for schedule in read_schedule(text)] == ["0 7 * * *"]
+
+
+@pytest.mark.parametrize("text", [
+    "on: push\n", "on: [push, pull_request]\n", "on:\n  pull_request:\n", "on:\n",
+    "on:\n  push:\n# - cron: '0 7 * * *'\njobs:\n  a:\n    schedule:\n      - cron: '0 7 * * *'\n",
+])
+def test_a_workflow_without_a_schedule_trigger_declares_none(text: str) -> None:
+    assert read_schedule(text) == []
+
+
+@pytest.mark.parametrize("text", [
+    "", "- a\n", "on: schedule\n", "on: [push, schedule]\n", "on:\n  schedule:\n", "on:\n  schedule: []\n",
+    "on:\n  schedule:\n    cron: '0 7 * * *'\n", "on:\n  schedule:\n    - cron: '0 7 * * *'\n    - corn: x\n",
+    "on:\n  schedule:\n    - cron: '0 7 * * *\n",
+    "on:\n  schedule:\n    - cron: '0 7 * * *'\non: push\n",
+    "on:\n  schedule:\n    - {cron: '0 7 * * *', timezone: 5}\n",
+    # Each of these makes PyYAML raise something other than a YAMLError.
+    "a: !!bool zz\n", "a: !!int ''\n", "a: !!timestamp zz\n", "a: " + "[" * 3000 + "]" * 3000,
+])
+def test_an_unreadable_schedule_raises_only_value_error(text: str) -> None:
+    with pytest.raises(ValueError):
+        read_schedule(text)
+
+
+def test_fires_follow_the_declared_timezone_across_daylight_saving() -> None:
+    text = "on:\n  schedule:\n    - {cron: '30 5 * * *', timezone: America/New_York}\n    - cron: '0 12 9 * *'\n"
+    schedules = read_schedule(text)
+    assert schedules == [Schedule("30 5 * * *", "America/New_York"), Schedule("0 12 9 * *")]
+    # Clocks went forward on 8 March 2026: 05:30 is 10:30 UTC before and 09:30 UTC from then on.
+    fires = last_fires(schedules, datetime(2026, 3, 9, 13, tzinfo=timezone.utc), 4)
+    assert [fire.astimezone(timezone.utc).strftime("%d %H:%M") for fire in fires] == [
+        "09 12:00", "09 09:30", "08 09:30", "07 10:30"]
+
+
+@pytest.mark.parametrize("schedule", [
+    Schedule("nonsense"), Schedule("0 0 30 2 *"), Schedule("0 7 * * *", "Mars/Olympus"), Schedule("0 7 * * *", "../x"),
+    Schedule("0 0 7 * * *")])
+def test_a_schedule_that_cannot_be_followed_raises(schedule: Schedule) -> None:
+    with pytest.raises(ValueError):
+        last_fires([schedule], datetime(2026, 3, 9, tzinfo=timezone.utc), 1)
