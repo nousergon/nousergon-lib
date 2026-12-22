@@ -23,9 +23,10 @@ name: IAM Drift Post-Merge Apply
 #
 # pull_request_target runs with the BASE ref's workflow file + secrets/OIDC
 # access even when triggered by a fork PR — safe here because the checkout
-# step below explicitly checks out the MERGE COMMIT on the base branch
-# (github.event.pull_request.merge_commit_sha), never the PR head, so a
-# malicious PR cannot smuggle a modified check-drift.py into this run.
+# step below explicitly checks out the BASE BRANCH SHA
+# (github.event.pull_request.base.sha), which is a trusted ref that never
+# includes code from the PR head, so a malicious PR cannot smuggle a modified
+# check-drift.py into this credentialed run.
 
 on:
   workflow_call:
@@ -53,10 +54,10 @@ jobs:
   apply-and-reconcile:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout merge commit (never the PR head — see header)
+      - name: Checkout base branch ref (trusted — never the PR head or merge commit)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.event.pull_request.base.sha }}
 
       - name: Configure AWS credentials via OIDC (write-scoped)
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6
