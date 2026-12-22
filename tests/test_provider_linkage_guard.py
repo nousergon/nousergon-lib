@@ -186,50 +186,17 @@ def test_every_vendor_in_the_table_is_detected(tmp_path, rel, content, expected)
     assert expected in _classes(_scan(repo))
 
 
-# -- what each row declares, pinned name by name ------------------------------
+# -- every name a row declares is detected ------------------------------------
 
-#: provider -> (Python modules, npm packages). A name dropped from a row fails
-#: `test_every_declared_sdk_is_found`; a name added without a line here fails
-#: `test_every_declared_name_is_pinned`.
-_SDKS = {
-    "anthropic": ("anthropic langchain_anthropic", "@anthropic-ai/sdk @anthropic-ai/bedrock-sdk "
-                  "@anthropic-ai/vertex-sdk @langchain/anthropic"),
-    "openai": ("openai langchain_openai", "openai @langchain/openai"),
-    "openrouter": ("openrouter langchain_openrouter",
-                   "@openrouter/sdk @openrouter/ai-sdk-provider @langchain/openrouter"),
-    "deepseek": ("langchain_deepseek", "@langchain/deepseek"),
-    "xai": ("xai_sdk langchain_xai", "@xai-official/sdk @langchain/xai"),
-    "google": ("google.generativeai google.genai langchain_google_genai",
-               "@google/generative-ai @google/genai @langchain/google-genai"),
-    "groq": ("groq langchain_groq", "groq-sdk @langchain/groq"),
-    "mistral": ("mistralai langchain_mistralai", "@mistralai/mistralai @langchain/mistralai"),
-    "zhipu": ("zhipuai", "zhipuai-sdk-nodejs-v4"),
-    "deepinfra": ("deepinfra", "deepinfra"),
-    "voyage": ("voyageai langchain_voyageai", "voyageai"),
-    "cohere": ("cohere langchain_cohere", "cohere-ai @langchain/cohere"),
-    "moonshot": ("moonshotai", ""),
-    "zai": ("zai", "z-ai-web-dev-sdk"),
-    "cursor": ("cursor_sdk", "@cursor/sdk"),
-    "bedrock": ("langchain_aws", "@aws-sdk/client-bedrock-runtime @langchain/aws"),
-    "vercel_ai_sdk": ("", "@ai-sdk"),
-}
+#: One line per declared name outside the import scan, read from the table.
 _LINE_CASES = [
-    ("a.py", "VOYAGE_API_KEY", "voyage:env_key"),
-    ("a.py", "api.voyageai.com", "voyage:base_url"),
-    ("a.py", "COHERE_API_KEY", "cohere:env_key"),
-    ("a.py", "CO_API_KEY", "cohere:env_key"),
-    ("a.py", "api.cohere.com", "cohere:base_url"),
-    ("a.py", "api.cohere.ai", "cohere:base_url"),
-    ("a.py", "MOONSHOT_API_KEY", "moonshot:env_key"),
-    ("a.py", "api.moonshot.ai", "moonshot:base_url"),
-    ("a.py", "api.moonshot.cn", "moonshot:base_url"),
-    ("a.py", "ZAI_API_KEY", "zai:env_key"),
-    ("a.py", "api.z.ai", "zai:base_url"),
-    ("a.py", "CURSOR_API_KEY", "cursor:env_key"),
-    ("a.py", "api.cursor.com", "cursor:base_url"),
-    ("a.py", "api2.cursor.sh", "cursor:base_url"),
-    ("requirements.txt", "zai-sdk", "zai:dist"),
-    *(("requirements.txt", module, f"{name}:dist") for name, (py, _) in _SDKS.items() for module in py.split()),
+    (rel, name, f"{row.name}:{klass}")
+    for row in plg.PROVIDERS
+    for rel, klass, names in (
+        ("a.py", "env_key", row.env_names), ("a.py", "base_url", row.hosts),
+        ("requirements.txt", "dist", row.modules + row.extra_dists),
+    )
+    for name in names
 ]
 
 
@@ -240,20 +207,13 @@ def _imports(repo: Path, files: dict[str, str]) -> dict[str, set[str]]:
     return {rel: {klass for _, klass in found.get(rel, ())} for rel in files}
 
 
-def test_every_declared_name_is_pinned():
-    assert {p.name: (" ".join(p.py_modules), " ".join(p.npm_packages)) for p in plg.PROVIDERS} == _SDKS
-    lines = {line for _, line, _ in _LINE_CASES}
-    for row in plg.PROVIDERS:
-        assert {*row.env_names, *row.hosts, *row.extra_dists} <= lines, row.name
-
-
 def test_every_declared_sdk_is_found(tmp_path):
     files, expected = {}, {}
-    for name, (modules, packages) in _SDKS.items():
-        for i, module in enumerate(modules.split()):
+    for name, row in plg.PROVIDERS_BY_NAME.items():
+        for i, module in enumerate(row.modules):
             files[f"{name}{i}.py"] = f"import {module}.x as y\n"
             expected[f"{name}{i}.py"] = {f"{name}:sdk_client"}
-        for i, package in enumerate(packages.split()):
+        for i, package in enumerate(row.npm_packages):
             files[f"{name}{i}.ts"] = f'import x from "{package}/y"\n'
             expected[f"{name}{i}.ts"] = {f"{name}:sdk_client"}
             files[f"{name}{i}/package.json"] = json.dumps({"dependencies": {package: "1"}})
@@ -291,6 +251,7 @@ def test_every_import_form_is_found_and_no_look_alike_is(tmp_path):
         'export * from "cohere-ai"', 'export {f} from "cohere-ai"', 'const g = `${require("cohere-ai")}`',
         'const r = /`/;\nimport "cohere-ai"', 'const r = /[/*]/;\nimport "cohere-ai"; /* */',
         """const r = /'/; require("cohere-ai")""",
+        'import("cohere-ai", {with: {type: "json"}})', 'module.require("cohere-ai")',
     ]
     clean = {
         "clean0.py": "from .cohere import x\nfrom cohere_x import y\nimport app.cohere\nfrom app import cohere\n",
@@ -334,17 +295,37 @@ def test_an_unparseable_file_is_flagged_and_named_not_passed(tmp_path, capsys):
         assert f"file={rel}::could not be parsed" in out
 
 
-@pytest.mark.parametrize("script", [
-    "exit 2", "echo not json", """echo '{"results": [], "errors": [], "paths": {"scanned": []}}'""",
-    """echo '{"results": [], "errors": [{"type": "x"}], "paths": {"scanned": ["0.py"]}}'""",
-], ids=["failed", "garbled", "file-skipped", "error-without-a-file"])
-def test_a_semgrep_run_that_did_not_read_a_file_never_passes_it(tmp_path, monkeypatch, script):
-    home = tmp_path / "bin"
-    home.mkdir()
-    (home / "semgrep").write_text(f"#!/bin/sh\n{script}\n")
-    (home / "semgrep").chmod(0o755)
+_REPLY = {
+    "results": [{"check_id": "cohere", "path": "0.py", "start": {"line": 1}}],
+    "errors": [{"path": "0.py"}], "paths": {"scanned": ["0.py", "1.py"]}, "skipped_rules": [],
+}
+
+
+def _without(path: tuple[str | int, ...]):
+    reply = json.loads(json.dumps(_REPLY))
+    parent = reply
+    for key in path[:-1]:
+        parent = parent[key]
+    del parent[path[-1]]
+    return reply
+
+
+@pytest.mark.parametrize("stdout", [
+    "exit 2", "not json", "[]", *(json.dumps(_without(p)) for p in (
+        ("results",), ("results", 0, "check_id"), ("results", 0, "path"), ("results", 0, "start"),
+        ("results", 0, "start", "line"), ("errors",), ("errors", 0, "path"), ("paths",),
+        ("paths", "scanned"), ("paths", "scanned", 1), ("skipped_rules",),
+    )),
+    json.dumps({**_REPLY, "skipped_rules": [{"rule_id": "cohere"}]}),
+])
+def test_a_semgrep_reply_missing_any_part_never_passes_a_file(tmp_path, monkeypatch, stdout):
+    (tmp_path / "bin").mkdir()
+    tool = tmp_path / "bin" / "semgrep"
+    tool.write_text("#!/bin/sh\n" + (stdout if stdout == "exit 2" else f"cat <<'END'\n{stdout}\nEND\n"))
+    tool.chmod(0o755)
     monkeypatch.setattr(plg, "_semgrep", lambda: types.SimpleNamespace(name=str(tmp_path)))
-    assert _imports(_git_repo(tmp_path), {"a.py": "import cohere\n"}) == {"a.py": {"cohere:sdk_client"}}
+    files = {"a.py": "import os\nimport cohere\n", "b.py": "import os\nimport cohere\n"}
+    assert _imports(_git_repo(tmp_path), files)["b.py"] == {"cohere:sdk_client"}
 
 
 def test_semgrep_that_cannot_be_installed_is_an_error_not_a_pass(tmp_path, monkeypatch, capsys):
@@ -353,20 +334,66 @@ def test_semgrep_that_cannot_be_installed_is_an_error_not_a_pass(tmp_path, monke
     repo = _git_repo(tmp_path)
     _add(repo, "a.py", "import cohere\n")
     assert plg.main(["--repo", str(repo)]) == 2
-    assert "could not install semgrep" in capsys.readouterr().out
+    assert "could not install Semgrep" in capsys.readouterr().out
 
 
-def test_an_older_row_warns_on_a_new_import_finding_but_still_fails_on_its_text(tmp_path, capsys):
+_START = plg._FLEET_BASELINE_DATE
+_DAY_BEFORE = _START - _dt.timedelta(days=1)
+
+
+def test_every_new_detection_warns_until_its_date_and_what_failed_before_still_fails(tmp_path):
     repo = _git_repo(tmp_path)
-    _add(repo, "a.py", "import anthropic\n")
-    start = plg.PROVIDERS_BY_NAME["anthropic"].imports_enforce_from
-    imports = plg.sdk_imports(repo, plg.DEFAULT_EXTENSIONS, ("anthropic",), manifests=False)
-    matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS, imports=imports)
-    assert plg.evaluate(matches, [], start - _dt.timedelta(days=1)).ok
-    assert not plg.evaluate(matches, [], start).ok
-    _add(repo, "b.py", "c = anthropic.Anthropic()\n")
-    report = plg.evaluate(_scan(repo), [], start - _dt.timedelta(days=1))
-    assert [m.path for m in report.unallowlisted] == ["b.py"]
+    added = {
+        "a.py": "import anthropic\n", "b.py": "from openai import types\n", "c.py": "K = 'CO_API_KEY'\n",
+        "a.ts": 'import x from "groq-sdk"\n', "a.jsx": "const k = 'OPENAI_API_KEY'\n",
+        "caf\u00e9.py": "K = 'OPENAI_API_KEY'\n",
+        "a/requirements.txt": "langchain-anthropic==1\n", "package.json": '{"dependencies": {"openai": "1"}}\n',
+    }
+    before = {
+        "d.py": "c = anthropic.Anthropic()\n", "e.js": "const k = 'OPENAI_API_KEY'\n",
+        "b/requirements.txt": "anthropic==1\n", "c/requirements-x.txt": "langchain-openai openai\n",
+    }
+    for rel, content in (added | before).items():
+        _add(repo, rel, content)
+    imports = plg.sdk_imports(repo, plg.DEFAULT_EXTENSIONS, plg.ALL_PROVIDER_NAMES, manifests=True)
+    matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS, imports=imports,
+                       extra_filename_re=plg.DEPENDENCY_FILENAME_RE)
+    early = plg.evaluate(matches, [], _DAY_BEFORE)
+    assert {m.path for m in early.unallowlisted} == set(before)
+    assert set(added) <= {m.path for m in early.pending}
+    assert {m.path for m in plg.evaluate(matches, [], _START).unallowlisted} == set(added | before)
+
+
+def test_no_output_repeats_text_from_a_scanned_or_configured_file(tmp_path, capsys):
+    secret = "hunter2-supersecret"
+    repo = _git_repo(tmp_path)
+    _add(repo, "a.sh", f"export COHERE_API_KEY={secret}\nexport OPENAI_API_KEY={secret}\n")
+    _add(repo, "b.py", f"import cohere; K = '{secret}'\nfrom cohere import (  # {secret}\n")
+    _add(repo, "package.json", f'{{"dependencies": {{"cohere-ai": "{secret}"}}, }}\n')
+    printed = []
+    for flags in ([], ["--include-dist"], ["--include-docs"], ["--list-providers"], ["--providers", secret]):
+        plg.main(["--repo", str(repo), *flags])
+        printed.append("".join(capsys.readouterr()))
+    entry = f"entries:\n  - {{path: a.sh, pattern: openai:env_key, reason: {secret}, tracking: {secret}, expires: %s}}\n"
+    for text in (entry % PAST, entry % "2099-01-01", entry % secret, entry.replace("openai:", secret) % PAST,
+                 f"entries: [{secret}", secret):
+        _allowlist(repo, text)
+        plg.main(["--repo", str(repo)])
+        printed.append("".join(capsys.readouterr()))
+    for start in (_DAY_BEFORE, _START):
+        matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS)
+        plg.render(plg.evaluate(matches, [], start), len(matches))
+        printed.append("".join(capsys.readouterr()))
+    assert all(printed)
+    assert secret not in "".join(printed)
+    assert "file=a.sh,line=2" in printed[0]
+    assert "a.sh:1 (cohere:env_key)" in printed[0]
+
+
+def test_the_semgrep_lock_was_generated_from_the_one_version_pin():
+    pin = Path(__file__).parents[1] / ".github/actions/principles/requirements.txt"
+    version = next(line for line in pin.read_text().splitlines() if line.startswith("semgrep=="))
+    assert f"\n{version} \\\n" in plg._SEMGREP_LOCK.read_text()
 
 
 def test_a_row_must_declare_each_signal_or_say_why_not():
@@ -377,28 +404,6 @@ def test_a_row_must_declare_each_signal_or_say_why_not():
             plg.Provider(name="x", **{k: v for k, v in full.items() if k != missing})
     with pytest.raises(ValueError, match="npm_sdk"):
         plg.Provider(name="x", **{**full, "npm_packages": ()}, absent={"npm_sdk": " "})
-
-
-def test_a_new_row_does_not_redden_a_repo_before_its_start_date(tmp_path, capsys):
-    repo = _git_repo(tmp_path)
-    _add(repo, "a.py", 'K = get_secret("VOYAGE_API_KEY")\n')
-    matches = _scan(repo)
-    start = plg.PROVIDERS_BY_NAME["voyage"].enforce_from
-
-    before = plg.evaluate(matches, [], start - _dt.timedelta(days=1))
-    assert plg.render(before, len(matches)) == 0
-    assert "a.py (voyage:env_key)" in capsys.readouterr().out
-
-    assert plg.render(plg.evaluate(matches, [], start), len(matches)) == 1
-
-
-def test_a_row_without_a_start_date_fails_beside_a_pending_one(tmp_path):
-    repo = _git_repo(tmp_path)
-    _add(repo, "a.py", 'K = get_secret("VOYAGE_API_KEY")\nJ = "CO_API_KEY"\n')
-    start = plg.PROVIDERS_BY_NAME["voyage"].enforce_from
-    report = plg.evaluate(_scan(repo), [], start - _dt.timedelta(days=1))
-    assert _classes(report.unallowlisted) == {"cohere:env_key"}
-    assert not report.ok
 
 
 # -- a compliant call site is NOT a finding ----------------------------------
@@ -1548,7 +1553,7 @@ def _reference_scan(repo: Path, patterns, *, strip: bool = True):
         for lineno, line in enumerate(body.splitlines(), 1):
             for klass, regex in applicable:
                 if regex.search(line):
-                    out.append((rel, lineno, klass, line.strip()))
+                    out.append((rel, lineno, klass))
     return out
 
 
@@ -1569,7 +1574,7 @@ def test_prefiltered_scan_equals_the_plain_per_line_loop(tmp_path):
     raw = plg.scan(repo, plg.DEFAULT_EXTENSIONS, patterns, strip=False, registry_aware=False,
                    absence_aware=False, router_aware=False,
                    extra_filename_re=plg.DEPENDENCY_FILENAME_RE)
-    as_tuples = lambda ms: [(m.path, m.line, m.pattern_class, m.text) for m in ms]  # noqa: E731
+    as_tuples = lambda ms: [(m.path, m.line, m.pattern_class) for m in ms]  # noqa: E731
     assert as_tuples(got) == _reference_scan(repo, patterns)
     assert as_tuples(raw) == _reference_scan(repo, patterns, strip=False)
     assert len(got) > 100

@@ -337,20 +337,20 @@ class Provider:
     #: (each language counts separately) must be stated here or the row is
     #: refused.
     absent: Mapping[str, str] = field(default_factory=dict)
+    #: ``langchain_*`` and other modules this row gained with import detection.
+    #: Same meaning as ``py_modules``, but their distributions still have the
+    #: notice period; fold them into ``py_modules`` once it has passed.
+    added_modules: tuple[str, ...] = ()
     #: First day an unallowlisted match FAILS. Before it, matches are printed
-    #: as a warning. This script is checked out unpinned, so a new row judges
-    #: every repo the moment it merges, and a repo cannot allowlist a provider
-    #: before the row exists (an unknown class is a hard error). Give a row a
-    #: near date only when a repo already links the provider; leave it ``None``
-    #: (enforce now) otherwise, and drop the date once it has passed.
+    #: as a warning. This script is checked out unpinned, so a new detection
+    #: judges every repo the moment it merges, and a repo cannot allowlist a
+    #: provider before its row exists (an unknown class is a hard error). Drop
+    #: the date once it has passed.
     enforce_from: _dt.date | None = None
-    #: The same, for import and npm findings only: an older row's text patterns
-    #: keep failing while a link they missed gets its notice.
-    imports_enforce_from: _dt.date | None = None
 
     def __post_init__(self) -> None:
         for signal, declared in (
-            (PYTHON_SDK, bool(self.py_modules)),
+            (PYTHON_SDK, bool(self.modules)),
             (NPM_SDK, bool(self.npm_packages)),
             (CLASS_ENV_KEY, self.declares(CLASS_ENV_KEY)),
             (CLASS_BASE_URL, self.declares(CLASS_BASE_URL)),
@@ -361,6 +361,10 @@ class Provider:
                     f"cannot be (exactly one of the two)"
                 )
 
+    @property
+    def modules(self) -> tuple[str, ...]:
+        return self.py_modules + self.added_modules
+
     def line_regex(self, klass: str) -> str | None:
         """The regex matched against each line for ``klass``, if it has one."""
         if klass == CLASS_ENV_KEY and self.env_names:
@@ -368,20 +372,22 @@ class Provider:
         if klass == CLASS_BASE_URL and self.hosts:
             return _hosts(*self.hosts)
         if klass == CLASS_DIST:
-            dists = self.py_modules + self.extra_dists
+            dists = self.modules + self.extra_dists
             return _dist_boundary(*dists) if dists else None
         return getattr(self, klass)
 
     def declares(self, klass: str) -> bool:
         """Whether this row can report ``klass`` by any mechanism."""
-        if klass == CLASS_SDK_CLIENT and (self.py_modules or self.npm_packages):
+        if klass == CLASS_SDK_CLIENT and (self.modules or self.npm_packages):
             return True
         if klass == CLASS_DIST and self.npm_packages:
             return True
         return self.line_regex(klass) is not None
 
 
-#: Rows added with matches already in the fleet.
+#: When everything this script did not detect before starts to fail: new rows,
+#: imports, npm dependencies, added distributions and added file suffixes (see
+#: `_starts`). What failed before keeps failing.
 _FLEET_BASELINE_DATE = _dt.date(2027, 1, 31)
 
 PROVIDERS: tuple[Provider, ...] = (
@@ -401,10 +407,10 @@ PROVIDERS: tuple[Provider, ...] = (
         base_url_env=r"ANTHROPIC_BASE_URL",
         # As a dist too -- I7723: the SDK sat in a resolved venv with zero call
         # sites anywhere in the tree.
-        py_modules=("anthropic", "langchain_anthropic"),
+        py_modules=("anthropic",),
+        added_modules=("langchain_anthropic",),
         npm_packages=("@anthropic-ai/sdk", "@anthropic-ai/bedrock-sdk", "@anthropic-ai/vertex-sdk",
                       "@langchain/anthropic"),
-        imports_enforce_from=_FLEET_BASELINE_DATE,
     ),
     Provider(
         name="openai",
@@ -417,28 +423,30 @@ PROVIDERS: tuple[Provider, ...] = (
         env_key=r"OPENAI_API_KEY",
         base_url=r"api\.openai\.com",
         base_url_env=r"OPENAI_BASE_URL",
-        py_modules=("openai", "langchain_openai"),
+        py_modules=("openai",),
+        added_modules=("langchain_openai",),
         npm_packages=("openai", "@langchain/openai"),
     ),
     Provider(
         name="openrouter",
         env_key=r"OPENROUTER_API_KEY",
         base_url=r"openrouter\.ai",
-        py_modules=("openrouter", "langchain_openrouter"),
+        added_modules=("openrouter", "langchain_openrouter"),
         npm_packages=("@openrouter/sdk", "@openrouter/ai-sdk-provider", "@langchain/openrouter"),
     ),
     Provider(
         name="deepseek",
         env_key=r"DEEPSEEK_API_KEY",
         base_url=r"api\.deepseek\.com",
-        py_modules=("langchain_deepseek",),
+        added_modules=("langchain_deepseek",),
         npm_packages=("@langchain/deepseek",),
     ),
     Provider(
         name="xai",
         env_key=r"XAI_API_KEY|GROK_API_KEY",
         base_url=r"api\.x\.ai",
-        py_modules=("xai_sdk", "langchain_xai"),
+        py_modules=("xai_sdk",),
+        added_modules=("langchain_xai",),
         npm_packages=("@xai-official/sdk", "@langchain/xai"),
     ),
     Provider(
@@ -451,14 +459,16 @@ PROVIDERS: tuple[Provider, ...] = (
         ),
         env_key=r"GEMINI_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY",
         base_url=r"generativelanguage\.googleapis\.com",
-        py_modules=("google.generativeai", "google.genai", "langchain_google_genai"),
+        py_modules=("google.generativeai", "google.genai"),
+        added_modules=("langchain_google_genai",),
         npm_packages=("@google/generative-ai", "@google/genai", "@langchain/google-genai"),
     ),
     Provider(
         name="groq",
         env_key=r"GROQ_API_KEY",
         base_url=r"api\.groq\.com",
-        py_modules=("groq", "langchain_groq"),
+        py_modules=("groq",),
+        added_modules=("langchain_groq",),
         npm_packages=("groq-sdk", "@langchain/groq"),
     ),
     Provider(
@@ -469,7 +479,8 @@ PROVIDERS: tuple[Provider, ...] = (
         # collides with unrelated packages (mistral-common et al. are a
         # different concern; "mistral" bare is too generic a token to
         # boundary-match safely).
-        py_modules=("mistralai", "langchain_mistralai"),
+        py_modules=("mistralai",),
+        added_modules=("langchain_mistralai",),
         npm_packages=("@mistralai/mistralai", "@langchain/mistralai"),
     ),
     Provider(
@@ -487,7 +498,7 @@ PROVIDERS: tuple[Provider, ...] = (
         name="deepinfra",
         env_key=r"DEEPINFRA_API_KEY",
         base_url=r"api\.deepinfra\.com",
-        py_modules=("deepinfra",),
+        added_modules=("deepinfra",),
         npm_packages=("deepinfra",),
     ),
     # -- embedding and rerank APIs: rented models too, though not chat ones --
@@ -505,6 +516,7 @@ PROVIDERS: tuple[Provider, ...] = (
         npm_packages=("cohere-ai", "@langchain/cohere"),
         env_names=("COHERE_API_KEY", "CO_API_KEY"),
         hosts=("api.cohere.com", "api.cohere.ai"),
+        enforce_from=_FLEET_BASELINE_DATE,
     ),
     Provider(
         name="moonshot",
@@ -546,7 +558,7 @@ PROVIDERS: tuple[Provider, ...] = (
         # (the literal "bedrock-runtime" client name) for that reason.
         name="bedrock",
         sdk_client=r"bedrock-runtime",
-        py_modules=("langchain_aws",),
+        added_modules=("langchain_aws",),
         npm_packages=("@aws-sdk/client-bedrock-runtime", "@langchain/aws"),
         absent={
             CLASS_ENV_KEY: "AWS credentials are shared by every AWS service",
@@ -583,6 +595,25 @@ def _row(klass: str) -> Provider:
     return PROVIDERS_BY_NAME[klass.split(":", 1)[0]]
 
 
+def _starts(klass: str, rel: str, found: str | None = None) -> _dt.date | None:
+    """First day a hit fails; ``None`` when this script always failed it.
+
+    ``found`` is the text a line pattern matched, ``None`` for an import or an
+    npm dependency.
+    """
+    row = _row(klass)
+    if row.enforce_from is not None:
+        return row.enforce_from
+    added = found is None or Path(rel).suffix.lower() in _ADDED_SUFFIXES or (
+        # `git ls-files` quotes these names, so such a file used to be skipped.
+        re.search(r'[^ -~]|["\\]', rel) is not None
+    ) or (
+        klass.endswith(f":{CLASS_DIST}")
+        and re.fullmatch(_dist_boundary(*row.added_modules, "-"), found, re.IGNORECASE) is not None
+    )
+    return _FLEET_BASELINE_DATE if added else None
+
+
 def compile_patterns(
     providers: tuple[str, ...],
     classes: tuple[str, ...] = PATTERN_CLASSES,
@@ -616,17 +647,20 @@ def all_pattern_classes() -> frozenset[str]:
     )
 
 
+#: Scanned since import detection was added; see `_starts`.
+_ADDED_SUFFIXES = frozenset({".mts", ".cts", ".jsx", ".cjs"})
+
 # Code/config extensions scanned by default -- see the module docstring on why
 # markdown is not among them. Dotenv files are deliberately absent: they are
 # gitignored fleet-wide, so `git ls-files` never returns one.
 DEFAULT_EXTENSIONS = frozenset({
-    ".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".sh", ".bash",
+    ".py", ".ts", ".tsx", ".js", ".mjs", ".sh", ".bash",
     ".yaml", ".yml", ".json", ".toml", ".cfg", ".ini",
     # Non-code EXECUTION surfaces. A launchd plist or a systemd unit that
     # exports a provider credential is a live call site with no source file,
     # and neither predecessor guard looked at them.
     ".plist", ".service", ".timer",
-})
+}) | _ADDED_SUFFIXES
 DOC_EXTENSIONS = frozenset({".md", ".mdx", ".rst", ".txt"})
 
 # Dependency/lock files, matched by FILENAME rather than extension -- see the
@@ -666,9 +700,7 @@ _COMMENT_HASH_EXTENSIONS = frozenset({
     # (comments there are prose either way).
     ".in", ".lock", ".txt",
 })
-_COMMENT_SLASH_EXTENSIONS = frozenset(
-    {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
-)
+_COMMENT_SLASH_EXTENSIONS = frozenset({".ts", ".tsx", ".js", ".mjs"}) | _ADDED_SUFFIXES
 
 
 def _blank_hash_comments(text: str) -> str:
@@ -868,7 +900,6 @@ class Match:
     path: str
     line: int
     pattern_class: str
-    text: str
     enforce_from: _dt.date | None = None
 
 
@@ -904,14 +935,13 @@ def _tracked_files(
     if git is None:
         raise GuardError("`git` not found on PATH")
     result = subprocess.run(
-        [git, "-C", str(repo), "ls-files"],
+        [git, "-C", str(repo), "ls-files", "-z"],
         capture_output=True, text=True, timeout=60,
     )
     if result.returncode != 0:
-        raise GuardError(f"`git ls-files` failed in {repo}: {result.stderr.strip()}")
+        raise GuardError(f"`git ls-files` failed (exit {result.returncode})")
     out = []
-    for rel in result.stdout.splitlines():
-        rel = rel.strip()
+    for rel in result.stdout.split("\0"):
         if not rel:
             continue
         p = Path(rel)
@@ -1168,8 +1198,9 @@ def required_literals(regex: re.Pattern[str]) -> tuple[bool, frozenset[str]] | N
 
 # -- SDK imports, found by Semgrep rather than matched as text ----------------
 
-#: The one place this repo pins Semgrep.
-_SEMGREP_PIN_FILE = _SELF_PATH.parents[1] / ".github/actions/principles/requirements.txt"
+#: Semgrep and its dependencies with hashes, generated from the one version pin
+#: (the principles action's requirements); the file's header holds the command.
+_SEMGREP_LOCK = _SELF_PATH.with_name("semgrep.lock.txt")
 
 #: Source suffix -> the suffix Semgrep is given. It picks a parser by suffix and
 #: skips the ones it does not know.
@@ -1183,7 +1214,8 @@ _PY_IMPORTS = (
 )
 _JS_IMPORTS = (
     "import $X from \"$M\"", "import {$X} from \"$M\"", "import {$X as $Y} from \"$M\"",
-    "import * as $X from \"$M\"", "import \"$M\"", "import(\"$M\")", "require(\"$M\")",
+    "import * as $X from \"$M\"", "import \"$M\"", "import(\"$M\", ...)", "require(\"$M\")",
+    "module.require(\"$M\")",
     "require.resolve(\"$M\")", "export {$X} from \"$M\"", "export * from \"$M\"",
     "export * as $X from \"$M\"",
 )
@@ -1197,7 +1229,7 @@ def _semgrep_rules(providers: tuple[str, ...]) -> dict[str, object]:
     rules: list[dict[str, object]] = []
     for row in (PROVIDERS_BY_NAME[n] for n in providers):
         for languages, forms, names, separator in (
-            (["python"], _PY_IMPORTS, row.py_modules, r"\."),
+            (["python"], _PY_IMPORTS, row.modules, r"\."),
             (["typescript", "javascript"], _JS_IMPORTS, row.npm_packages, "/"),
         ):
             if not names:
@@ -1224,19 +1256,15 @@ def _semgrep() -> tempfile.TemporaryDirectory[str]:
     Callers run this script from workflows of their own that do not install
     Semgrep. Failing to get it is a ``GuardError``: the check was not made.
     """
-    pins = _SEMGREP_PIN_FILE.read_text() if _SEMGREP_PIN_FILE.is_file() else ""
-    pin = re.search(r"^semgrep==\S+$", pins, re.MULTILINE)
-    if pin is None:
-        raise GuardError(f"no semgrep pin in {_SEMGREP_PIN_FILE}")
     home = tempfile.TemporaryDirectory(prefix="semgrep-")
     try:
         subprocess.run(
             [sys.executable, "-m", "pip", "install", "--quiet", "--only-binary", ":all:",
-             "--target", home.name, pin[0]],
-            check=True, stdout=subprocess.DEVNULL, timeout=240,
+             "--require-hashes", "--target", home.name, "--requirement", str(_SEMGREP_LOCK)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240,
         )
     except subprocess.SubprocessError as exc:
-        raise GuardError(f"could not install {pin[0]} ({type(exc).__name__})") from exc
+        raise GuardError(f"could not install Semgrep ({type(exc).__name__})") from None
     return home
 
 
@@ -1271,15 +1299,17 @@ def _semgrep_imports(
             report = json.loads(run.stdout) if run.returncode == 0 else {}
         except (subprocess.TimeoutExpired, json.JSONDecodeError):
             report = {}
-        if not isinstance(report, dict) or not {"results", "errors", "paths"} <= report.keys():
+        try:
+            for result in report["results"]:
+                hits[names[Path(result["path"]).name]].add((int(result["start"]["line"]), result["check_id"]))
+            read = {names[Path(path).name] for path in report["paths"]["scanned"]}
+            for error in report["errors"]:
+                read.discard(names[Path(error["path"]).name])
+            complete = report["skipped_rules"] == []
+        except (KeyError, TypeError, ValueError):
+            complete = False
+        if not complete:  # a reply missing any part may be missing findings
             return {}, set(sources)
-        for result in report["results"]:
-            hits[names[Path(result["path"]).name]].add((result["start"]["line"], result["check_id"]))
-        read = {names[Path(path).name] for path in report["paths"]["scanned"]}
-        for error in report["errors"]:
-            if not error.get("path"):
-                return {}, set(sources)
-            read.discard(names[Path(error["path"]).name])
     return hits, set(sources) - read
 
 
@@ -1318,7 +1348,7 @@ def sdk_imports(
     # A dotted module may be split over `from google import genai`, so a
     # Python file is recognised by the last part of the name.
     named = {
-        ".py": {m.rpartition(".")[2]: n for n in providers for m in PROVIDERS_BY_NAME[n].py_modules},
+        ".py": {m.rpartition(".")[2]: n for n in providers for m in PROVIDERS_BY_NAME[n].modules},
         ".js": {m: n for n in providers for m in PROVIDERS_BY_NAME[n].npm_packages},
     }
     mention = {
@@ -1332,7 +1362,8 @@ def sdk_imports(
         rel = str(fp.relative_to(repo))
         is_manifest = manifests and fp.name in _NPM_MANIFESTS
         suffix = fp.suffix.lower()
-        if rel in skip or not (is_manifest or suffix in _SEMGREP_SUFFIX):
+        # A symlink to nothing or to a directory has no content of its own.
+        if rel in skip or not fp.is_file() or not (is_manifest or suffix in _SEMGREP_SUFFIX):
             continue
         try:
             text = fp.read_text(errors="replace")
@@ -1366,7 +1397,8 @@ def sdk_imports(
     for rel, text in sorted(unread.items()):
         kind = ".py" if rel.endswith(".py") else ".js"
         klass = CLASS_DIST if Path(rel).name in _NPM_MANIFESTS else CLASS_SDK_CLIENT
-        print(f"::warning file={rel}::could not be parsed; every line naming a provider SDK counts")
+        print(f"::warning file={rel}::could not be parsed; every line naming a "
+              f"provider SDK counts and fails from {_FLEET_BASELINE_DATE}")
         for line, content in enumerate(text.split("\n"), 1):
             for m in mention[kind].finditer(content):
                 out[rel].add((line, pattern_class(named[kind][m[1]], klass)))
@@ -1451,7 +1483,7 @@ def scan(
         try:
             text = fp.read_text(errors="replace")
         except OSError as exc:
-            print(f"::warning::could not read {fp}: {exc}", file=sys.stderr)
+            print(f"::warning::could not read {fp} ({type(exc).__name__})", file=sys.stderr)
             continue
         if _is_scanner_source(fp, text):
             continue
@@ -1465,11 +1497,9 @@ def scan(
             extra_filename_re is not None and extra_filename_re.match(fp.name) is not None
         )
         body = strip_comments(rel, text) if strip else text
-        text_lines = text.split("\n")
         matches.extend(
-            Match(rel, line, klass, text_lines[line - 1].strip(), row.imports_enforce_from or row.enforce_from)
+            Match(rel, line, klass, _starts(klass, rel))
             for line, klass in sorted((imports or {}).get(rel, ()))
-            for row in (_row(klass),)
         )
         # Exact prefilters. `required_literals`: a match CONSUMES one of these
         # strings, so a body without any of them has no line that can hit --
@@ -1496,14 +1526,15 @@ def scan(
                 _router_dist_spans(line) if (router_aware and is_dependency_file) else ()
             )
             for klass, regex, is_dist in applicable:
-                hit = False
-                for m in regex.finditer(line):
-                    if is_dist and router_spans and _inside(m.span(), router_spans):
-                        continue  # the ROUTER's own extra -- never a bypass of the router
-                    hit = True
-                    break
-                if hit:
-                    matches.append(Match(rel, lineno, klass, line.strip(), _row(klass).enforce_from))
+                starts = [
+                    _starts(klass, rel, m.group())
+                    for m in regex.finditer(line)
+                    # the ROUTER's own extra is never a bypass of the router
+                    if not (is_dist and router_spans and _inside(m.span(), router_spans))
+                ]
+                if starts:
+                    first = None if None in starts else min(d for d in starts if d is not None)
+                    matches.append(Match(rel, lineno, klass, first))
     return matches
 
 
@@ -1514,7 +1545,12 @@ def load_allowlist(path: Path, known_classes: frozenset[str]) -> list[AllowlistE
     """Load and validate allowlist entries from a YAML file, returning [] if it is missing."""
     if not path.exists():
         return []
-    doc = yaml.safe_load(path.read_text()) or {}
+    try:
+        doc = yaml.safe_load(path.read_text()) or {}
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise GuardError(f"{path} could not be read ({type(exc).__name__})") from None
+    if not isinstance(doc, dict):
+        raise GuardError(f"{path}: not a mapping")
     entries = doc.get("entries") or []
     if not isinstance(entries, list):
         raise GuardError(f"{path}: 'entries' must be a list")
@@ -1528,7 +1564,7 @@ def load_allowlist(path: Path, known_classes: frozenset[str]) -> list[AllowlistE
         klass = e["pattern"]
         if klass not in known_classes:
             raise GuardError(
-                f"{path}: entries[{i}].pattern {klass!r} is not a known "
+                f"{path}: entries[{i}].pattern is not a known "
                 f"<provider>:<class> identifier. Known: {sorted(known_classes)}"
             )
         try:
@@ -1668,7 +1704,7 @@ def render(report: Report, total_matches: int) -> int:
         )
     waiting: dict[tuple[str, _dt.date | None], set[str]] = defaultdict(set)
     for m in report.pending:
-        waiting[_row(m.pattern_class).name, m.enforce_from].add(f"{m.path} ({m.pattern_class})")
+        waiting[_row(m.pattern_class).name, m.enforce_from].add(f"{m.path}:{m.line} ({m.pattern_class})")
     for (name, start), hits in sorted(waiting.items(), key=str):
         print(
             f"::warning::direct {name} linkage fails this check from {start}; before then route "
@@ -1685,15 +1721,14 @@ def render(report: Report, total_matches: int) -> int:
     for m in sorted(report.unallowlisted, key=lambda m: (m.path, m.line)):
         print(
             f"::error file={m.path},line={m.line}::"
-            f"unallowlisted direct provider linkage ({m.pattern_class}): {m.text} "
+            f"unallowlisted direct provider linkage ({m.pattern_class}) "
             f"-- route this through krepis (address a model GROUP), or add a "
             f"justified, expiring entry to .provider-linkage-allowlist.yaml"
         )
     for e in sorted(report.expired, key=lambda e: (e.path, e.pattern_class)):
-        tracking = f" ({e.tracking})" if e.tracking else ""
         print(
             f"::error file={e.path}::allowlist entry EXPIRED {e.expires.isoformat()} "
-            f"for pattern={e.pattern_class}{tracking}: {e.reason} -- re-justify with a "
+            f"for pattern={e.pattern_class} -- re-justify with a "
             f"new expires date or remove the reference"
         )
     for e in sorted(report.stale, key=lambda e: (e.path, e.pattern_class)):
@@ -1718,7 +1753,7 @@ def _selected_providers(raw: str | None) -> tuple[str, ...]:
     unknown = [n for n in names if n not in PROVIDERS_BY_NAME]
     if unknown:
         raise GuardError(
-            f"unknown provider(s): {unknown}. Known: {list(ALL_PROVIDER_NAMES)}"
+            f"{len(unknown)} unknown provider(s). Known: {list(ALL_PROVIDER_NAMES)}"
         )
     if not names:
         raise GuardError("--providers was given but selected nothing")
