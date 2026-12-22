@@ -58,6 +58,12 @@ class Signals(_Model):
     outcome: Signal
 
 
+class Metric(BaseModel):
+    """One query the console runs. Its driver checks the rest of the item; without a driver the console refuses the row."""
+
+    driver: Text
+
+
 class Component(_Model):
     """The fields of one file."""
 
@@ -116,7 +122,7 @@ class Component(_Model):
     #: Read and checked by the console.
     produces: list[Text] = []
     consumes: list[Text] = []
-    metrics: list[object] = []
+    metrics: list[Metric] = []
 
     @model_validator(mode="after")
     def _unknown_says_why(self) -> Component:

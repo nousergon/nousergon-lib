@@ -46,7 +46,7 @@ def test_a_valid_row_is_refused(tmp_path: Path) -> None:
     write(tmp_path, "on_demand", **EVENT, event_trigger_anchor="example_deploy", event_trigger_anchor_reason="r")
     write(tmp_path, "not_yet", **PENDING, lifecycle_reexam="2027-01-05")
     write(tmp_path, "gone", **OFF, lifecycle="retired", lifecycle_reexam="never")
-    write(tmp_path)
+    write(tmp_path, metrics=[{"driver": "a-driver", "query": "q"}])
     assert check([tmp_path]) == []
     assert main([str(tmp_path)]) == 0
     assert load(tmp_path)["example_deploy"]["origin"] == "systemd:example-deploy.timer"
@@ -165,6 +165,7 @@ def test_an_empty_or_missing_folder_reads_as_no_components(tmp_path: Path, capsy
         ({"event_trigger_anchor_reason": "r"}, "read only when event_trigger_anchor is given"),
         ({"parent_component_reason": "r"}, "read only when parent_component is given"),
         ({"promotes_when": "it is deployed"}, "read only when lifecycle is pending"),
+        ({"metrics": [{"query": "secret"}]}, "metrics.0.driver: "),
         ({"lifecycle_reexam": "never"}, "read only when lifecycle is not in-service"),
     ],
 )
