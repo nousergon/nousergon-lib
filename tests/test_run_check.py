@@ -305,3 +305,25 @@ def test_a_refused_argument_is_not_echoed(s3, caplog, capsys):
         run_check.run_check("rejected/value", list, label="C", expected=("a",), bucket="b", cadence_minutes=1,
                             grace_minutes=1)
     assert "rejected" not in caplog.text + capsys.readouterr().out + str(refused.value)
+
+
+def test_an_event_is_marked_as_reported_only_after_its_record_is_stored(s3, monkeypatch, capsys, caplog):
+    marked = []
+    assert _run(lambda: _fresh("attention"), on_published=lambda: marked.append(_record(s3)["status"])) == 1
+    assert marked == ["attention"]
+
+    def broken():
+        raise RuntimeError("secret-text")
+
+    def interrupted():
+        logging.getLogger("lib").error("secret-text")
+        raise KeyboardInterrupt("secret-text")
+
+    assert (_run(lambda: _fresh("ok"), on_published=broken), _run(lambda: _fresh("ok"), on_published=interrupted)) == (1, 130)
+    assert "secret-text" not in "".join(capsys.readouterr()) + caplog.text
+    # An error record may lack the event, so it is not marked.
+    assert _run(lambda: _fresh("unknown"), on_published=lambda: marked.append("error")) == 1
+    monkeypatch.setattr(run_check, "emit", lambda *_args, **_kwargs: None)
+    assert _run(lambda: _fresh("attention"), on_published=lambda: marked.append("lost")) == 1
+    assert _run(lambda: _fresh("attention"), publish=False, on_published=lambda: marked.append("dry")) == 1
+    assert marked == ["attention"]

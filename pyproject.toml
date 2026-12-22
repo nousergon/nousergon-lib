@@ -21,7 +21,7 @@ requires-python = ">=3.10"
 authors = [{ name = "Brian McMahon" }]
 license = { text = "AGPL-3.0-only" }
 dependencies = [
-    "boto3>=1.34",
+    "boto3>=1.35.69",  # first S3 PutObject with IfMatch (nousergon_lib.spend.store)
     "pydantic>=2.0",
     "pyyaml>=6.0",
     "requests>=2.31",
@@ -34,6 +34,7 @@ dependencies = [
     # alpha-engine-config-I10141: krepis PR206 fixes the NYSE trading-day
     # guard (only guarded its future edge, so pre-2025 weekdays answered True).
     # The reachability validator uses entry_transport, added in 0.59.116.
+    # The spend monitor uses agent_slot.secret_files.ssm_secret, added in 0.59.167.
     # env reports a rejected registry through safe_errors, complete in 0.59.172.
     "krepis>=0.59.172",
     # principles_review reads pyproject.toml; `tomllib` is in the standard library from 3.11.

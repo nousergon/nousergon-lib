@@ -242,3 +242,14 @@ entries:
     reason: >-
       Route contract `upstream_host` -- see the anthropic entry above.
     expires: 2027-02-28
+
+  # -- the spend monitor: reads bills, never calls a model --
+
+  - path: src/nousergon_lib/spend/meters.py
+    pattern: deepinfra:base_url
+    reason: >-
+      DeepInfra's billing endpoint (/payment/usage). It returns the account's
+      month-to-date cost; no model is called or selected, and the router does
+      not serve this path.
+    expires: 2027-02-28
+    tracking: alpha-engine-config-I9263
