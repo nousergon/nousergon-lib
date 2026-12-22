@@ -114,7 +114,7 @@ MAX_DEPTH = 20
 
 EVIDENCE_RULE = f"words, not only one of {', '.join((*PLACEHOLDERS, *(status.name for status in STATUSES)))}"
 FENCE_RULE = (
-    "one YAML document that PyYAML's safe loader reads, without repeated keys, anchors, aliases, merge keys, "
+    "one YAML document that PyYAML's safe loader reads, with keys that differ as text, without anchors, aliases, merge keys, "
     f"custom tags or tabs as separators, at most {MAX_FENCE} characters and {MAX_DEPTH} levels"
 )
 

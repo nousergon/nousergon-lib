@@ -26,7 +26,7 @@ The status is one of these words:
 
 Evidence is always needed: words, not only one of todo, tbd, fixme, xxx, n/a, none, met, not_applicable, unknown.
 
-Keep the block in the shape shown, with one entry per id. It is a fence labelled exactly `yaml` at the top level of the body; one in a list, a quote or a comment does not count. Every top-level `yaml` fence must hold one YAML document that PyYAML's safe loader reads, without repeated keys, anchors, aliases, merge keys, custom tags or tabs as separators, at most 20000 characters and 20 levels. Exactly one has the key `rubric`. Give any other example another label.
+Keep the block in the shape shown, with one entry per id. It is a fence labelled exactly `yaml` at the top level of the body; one in a list, a quote or a comment does not count. Every top-level `yaml` fence must hold one YAML document that PyYAML's safe loader reads, with keys that differ as text, without anchors, aliases, merge keys, custom tags or tabs as separators, at most 20000 characters and 20 levels. Exactly one has the key `rubric`. Give any other example another label.
 
 `python -m nousergon_lib.pr_rubric BODY.md` checks the form and names each rule the block breaks. It needs `pip install "nousergon-lib[pr-body]"`. The reviewer checks that the evidence is true and that a line marked as not applying really does not apply.
 

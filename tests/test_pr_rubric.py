@@ -59,6 +59,7 @@ def test_complete_block_is_not_refused(body: str):
         ("<!--\n" + GOOD + "\n-->", NO_BLOCK),
         (GOOD.replace("yaml", "text"), NO_BLOCK),
         (GOOD + "\n\n" + GOOD, TWO),
+        (GOOD + "\n\n```yaml\n# Example pending\n```", broken(20)),
         (GOOD + "\n\n" + GOOD.replace("rubric:", "ru\fbric:"), broken(20)),
         (with_1b("  1b: {status: met, evidence: s3cret: text}"), broken(4)),
         (with_1b("  1a: {status: met, evidence: s3cret again}"), broken(3)),

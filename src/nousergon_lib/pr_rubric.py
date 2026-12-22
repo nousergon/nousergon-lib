@@ -66,12 +66,15 @@ def blank_block() -> str:
 def _load(source: str) -> object:
     """``source`` through the strict loader. An alias or deep nesting can make a short text expensive to
     load, so the first one ends the reading."""
-    depth = 0
+    depth = documents = 0
     events = cast(Iterator[yaml.Event], yaml.parse(source, Loader=yaml.SafeLoader))  # pyright: ignore[reportUnknownMemberType]
     for event in events:
+        documents += isinstance(event, yaml.DocumentStartEvent)
         depth += isinstance(event, yaml.CollectionStartEvent) - isinstance(event, yaml.CollectionEndEvent)
         if len(source) > MAX_FENCE or depth > MAX_DEPTH or getattr(event, "anchor", None) is not None:
             raise yaml.MarkedYAMLError(problem_mark=event.start_mark)
+    if not documents:
+        raise yaml.YAMLError("no document")
     return safe_load_unique(source)
 
 
