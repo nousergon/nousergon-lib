@@ -573,7 +573,7 @@ The exit status is 0 only for a published `ok`, 3 only for a published `attentio
 
 ### `success_share` — the share of each component's runs that finished correctly, reruns included
 
-`python -m nousergon_lib.success_share --config FILE [--days N] [--publish]` counts, once a day, the runs of each declared systemd timer (from the host's journal) and scheduled GitHub Actions workflow (from GitHub's run list), stores one `component_run_day` row per component and UTC day, and grades the last `window_days` days (default 28) against the config's one `target` through `run_check`. The jobs themselves report nothing. An occasion the job was due is good if any of its attempts finished correctly; one with no result is missing, lowers the share, and makes the component `unknown` where it could decide the outcome. Below the target is `attention`, with the declared owner in the detail. It also writes `ops/checks/<check_id>/components.json` with one row per component, for the console. The module's docstring has the config format and the exact rules. Needs the `[postgres]` extra, `DATABASE_URL`, read access to the system journal, and `GH_TOKEN` when a workflow is declared.
+`python -m nousergon_lib.success_share --config FILE [--publish]` counts, once a day, the runs of each declared systemd timer and scheduled GitHub Actions workflow from the journal and GitHub's run list, stores them, and grades the last four weeks against one target through `run_check`. The jobs report nothing themselves. The config format and the rules are in the module's docstring (`--help` prints it). Needs the `[postgres]` extra.
 
 ### `repo_roster` — a validated YAML roster that classifies an organisation's repositories by role
 

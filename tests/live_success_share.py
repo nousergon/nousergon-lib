@@ -45,6 +45,9 @@ SERVICES = {
     "finds": f"{PYTHON} attention",
     "breaks": f"{PYTHON} unknown",
     # Its own exit is a finding, but its clean-up fails with another status.
+    # Its one allowed start fails, and the start limit refuses the restart.
+    "limited": "Restart=on-failure\nRestartSec=100ms\nStateDirectory=share-limited\n"
+               "ExecStart=/bin/sh -c 'test -e /var/lib/share-limited/x || { touch /var/lib/share-limited/x; exit 1; }'",
     "cleanup": "ExecStart=/bin/sh -c 'exit 3'\nExecStopPost=/bin/sh -c 'exit 7'",
 }
 
@@ -54,7 +57,8 @@ def sh(*argv: str) -> str:
 
 
 def install(name: str, service: str, timer: str) -> None:
-    _ = (UNITS / f"share-{name}.service").write_text(f"[Service]\nType=oneshot\n{service}\n")
+    limit = "[Unit]\nStartLimitIntervalSec=600\nStartLimitBurst=1\n" if name == "limited" else ""
+    _ = (UNITS / f"share-{name}.service").write_text(f"{limit}[Service]\nType=oneshot\n{service}\n")
     _ = (UNITS / f"share-{name}.timer").write_text(f"[Timer]\nAccuracySec=100ms\n{timer}\n")
 
 
@@ -91,6 +95,11 @@ def test_the_journal_says_how_each_kind_of_run_ended():
     assert [run.outcome for run in runs("good")] == ["good"]
     assert [run.outcome for run in runs("bad")] == ["bad"]
     assert [(run.outcome, run.restart) for run in runs("restarts")] == [("bad", False), ("good", True)]
+    _ = sh("systemctl", "reset-failed", "share-limited.service")
+    _ = sh("systemctl", "start", "share-limited.service")  # the timer's next start, once the limit has passed
+    limited = [entry.get("UNIT_RESULT") for entry in success_share._journal("UNIT=share-limited.service")]
+    assert "start-limit-hit" in limited
+    assert [(run.outcome, run.restart) for run in runs("limited")] == [("bad", False), ("good", False)]
     assert [run.outcome for run in runs("killed")] == ["bad"]
     assert [run.outcome for run in runs("declined")] == ["skipped"]
     assert [(run.outcome, run.exit_status) for run in runs("finds", check=True)] == [("good", "3")]

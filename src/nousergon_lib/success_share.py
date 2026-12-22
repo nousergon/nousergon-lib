@@ -19,21 +19,14 @@ workflow. The config file is YAML (:class:`Config`)::
       stock-check: {owner: shop, timer: stock-check.timer, run_check: true}
       link-scan: {owner: web, repository: acme/widgets, workflow: links.yml}
 
-What counts is an occasion, one time the job was due. It is good if any attempt that belongs to it
-finished correctly, so a repaired failure is a rerun and not a failure.
-
-======================  ============================================  ===============================
-component               occasion                                      attempts that belong to it
-======================  ============================================  ===============================
-calendar timer          each time ``OnCalendar=`` names               every start before the next one
-interval timer          each start                                    automatic restarts after it
-scheduled workflow      each run                                      GitHub's own attempts of the run
-======================  ============================================  ===============================
+What counts is an occasion, one time the job was due: each time a calendar timer names (with every start
+before the next one), each start of an interval timer (with its automatic restarts), or each scheduled run of
+a workflow (with GitHub's own attempts). It is good if any of those attempts finished correctly, so a
+repaired failure is a rerun and not a failure.
 
 Correct is systemd's "unit succeeded", or GitHub's conclusion ``success``. With ``run_check: true`` it is
-also exit status ``run_check.ATTENTION_EXIT``: that check worked, and what it found is not its own
-failure. A run that was skipped is not counted. An occasion with no result is missing: it lowers the
-share, and where it could decide the outcome the component is ``unknown``, not healthy.
+also ``run_check.ATTENTION_EXIT``: that check worked, and what it found is not its own failure. A skipped
+run is not counted. An occasion with no result is missing and lowers the share.
 
 - ``ok``: the share meets the target even if every missing occasion failed.
 - ``attention``: it misses the target whatever the missing ones did.
@@ -69,7 +62,7 @@ from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
 from itertools import takewhile
 from pathlib import Path
-from typing import Annotated, Literal, NamedTuple, Protocol, cast
+from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple, Protocol, cast
 
 import yaml
 from cronsim import CronSim
@@ -80,6 +73,9 @@ from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.github_http import api_json
 from nousergon_lib.run_check import ATTENTION_EXIT, Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
+
+if TYPE_CHECKING:
+    from psycopg2.extensions import cursor
 
 DAY = timedelta(days=1)
 #: A run that takes longer than this grades old figures.
@@ -239,6 +235,10 @@ def unit_runs(entries: Iterable[Mapping[str, object]], check: bool) -> list[Run]
         if kind == RESTARTING:  # logged under the run that failed: the next start is its rerun
             restarting = True
             continue
+        if kind == FAILED:  # also logged when the start limit refuses that rerun, and then no start follows
+            restarting = False
+            if entry.get("UNIT_RESULT") == "start-limit-hit":
+                continue
         run_id = entry.get("INVOCATION_ID")
         if not isinstance(run_id, str):
             continue
@@ -271,14 +271,18 @@ def _occasion(at: datetime, attempts: Sequence[Run]) -> Occasion | None:
 
 
 def calendar_occasions(due: Sequence[datetime], runs: Sequence[Run]) -> list[Occasion]:
-    """One occasion per due time. A due time that fell inside a run started nothing, so it is not one."""
+    """One occasion per due time.
+
+    A due time inside a run started nothing. If that run finished well it did the work and the due time is
+    not an occasion; a run that hung or failed blocked it, and it stays one without a result.
+    """
     starts = [run.start for run in runs]  # one unit runs once at a time, so these are in order
 
-    def inside_a_run(at: datetime) -> bool:
+    def done_by_a_run(at: datetime) -> bool:
         before = bisect_left(starts, at)
-        return before > 0 and at < runs[before - 1].end
+        return before > 0 and at < runs[before - 1].end and runs[before - 1].outcome in ("good", "skipped")
 
-    due = [at for at in due if not inside_a_run(at)]
+    due = [at for at in due if not done_by_a_run(at)]
     edges = [bisect_left(starts, at) for at in due]
     found = [_occasion(at, runs[first:after]) for at, first, after in zip(due, edges, [*edges[1:], len(runs)])]
     return [occasion for occasion in found if occasion is not None]
@@ -298,8 +302,10 @@ def interval_occasions(interval: timedelta, runs: Sequence[Run], since: datetime
         if start - last > 2 * interval:
             found += [Occasion(last + step * interval, None) for step in range(1, (start - last) // interval)]
         if group is not None:
-            last = group[-1].end
-            if (occasion := _occasion(start, group)) is not None:
+            occasion = _occasion(start, group)
+            # The starts that a hung or failed run blocked are missing too.
+            last = group[-1].end if occasion is None or occasion.good else start
+            if occasion is not None:
                 found.append(occasion)
     return found
 
@@ -310,13 +316,18 @@ def _days(start: datetime, end: datetime) -> list[date]:
 
 def _due_times(expression: str, start: datetime, end: datetime) -> list[datetime]:
     """When ``OnCalendar=expression`` elapses in ``[start, end)``, by systemd's own reading of it."""
-    asked = int((end - start) / timedelta(minutes=1)) + 2
-    text = _command("systemd-analyze", "calendar", f"--iterations={asked}",
-                    f"--base-time={start - timedelta(seconds=1):%Y-%m-%d %H:%M:%S} UTC", expression)
-    # A host in another time zone also prints each local time, on a line that does not end in UTC.
-    # systemd 252 writes "Iter. #2" where 255 writes "Iteration #2".
-    times = re.findall(r"^ *(?:Next elapse|Iter\S* #\d+|\(in UTC\)): \w{3} ([\d-]{10} [\d:]{8}) UTC$", text, re.M)
-    due = [datetime.fromisoformat(f"{found}+00:00") for found in times]
+    most = int((end - start) / timedelta(minutes=1)) + 2
+    asked, due = 16, [start]
+    while due[-1] < end and asked < 4 * most:  # systemd is slow for a named time zone, so ask for few first
+        text = _command("systemd-analyze", "calendar", f"--iterations={min(asked, most)}",
+                        f"--base-time={start - timedelta(seconds=1):%Y-%m-%d %H:%M:%S} UTC", expression)
+        # A host in another time zone also prints each local time, on a line that does not end in UTC.
+        # systemd 252 writes "Iter. #2" where 255 writes "Iteration #2".
+        times = re.findall(r"^ *(?:Next elapse|Iter\S* #\d+|\(in UTC\)): \w{3} ([\d-]{10} [\d:]{8}) UTC$", text, re.M)
+        due = [datetime.fromisoformat(f"{found}+00:00") for found in times]
+        if len(due) < min(asked, most):
+            break
+        asked *= 4
     # Too few would read as one long occasion, and so as healthy.
     if not due or due[-1] < end:
         raise ValueError("the calendar ends, elapses more than once a minute, or can't be read")
@@ -483,27 +494,19 @@ def _describe(result: Grade, target: float, owner: str) -> str:
     return f"{text}{f', {result.unmeasured} days not measured' if result.unmeasured else ''}; owner {owner}"
 
 
-def load(cursor: object, components: Sequence[str]) -> dict[str, dict[date, Row]]:
+def load(cursor: cursor, components: Sequence[str]) -> dict[str, dict[date, Row]]:
     """Every stored day of ``components``."""
-    run = cast("_Cursor", cursor)
-    run.execute(DDL)
-    run.execute("SELECT component, day, schedule, due, good, rerun, bad FROM component_run_day WHERE component = ANY(%s)",
-                (list(components),))
+    cursor.execute(DDL)
+    cursor.execute("SELECT component, day, schedule, due, good, rerun, bad FROM component_run_day WHERE component = ANY(%s)",
+                   (list(components),))
     found: dict[str, dict[date, Row]] = {component: {} for component in components}
-    for component, day, schedule, due, good, rerun, bad in run.fetchall():
-        found[cast(str, component)][cast(date, day)] = Row(
-            cast(str, schedule), Counts(cast(int, due), cast(int, good), cast(int, rerun), cast(int, bad)))
+    for component, day, schedule, *counts in cursor.fetchall():
+        found[component][day] = Row(schedule, Counts(*counts))
     return found
 
 
 class _S3(Protocol):
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803
-
-
-class _Cursor(Protocol):
-    def execute(self, query: str, params: Sequence[object] = ...) -> None: ...
-
-    def fetchall(self) -> list[tuple[object, ...]]: ...
 
 
 def store(database_url: str, read: Mapping[str, tuple[str, Days]], components: Sequence[str]) -> dict[str, dict[date, Row]]:

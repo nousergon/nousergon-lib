@@ -70,6 +70,24 @@ def test_a_run_longer_than_its_schedule_is_not_counted_as_missed_starts():
     assert goods(success_share.calendar_occasions(due, runs)) == [(True, False), (True, False)]
 
 
+def test_a_hung_run_does_not_hide_the_starts_it_blocked():
+    due = [T0 + step * HOUR for step in range(12)]
+    runs = [run(timedelta(0), "bad", length=10.5 * HOUR), run(11 * HOUR, "good")]
+    calendar = success_share.calendar_occasions(due, runs)
+    interval = success_share.interval_occasions(HOUR, runs, T0, T0 + 12 * HOUR)
+    for occasions in (calendar, interval):
+        assert goods(occasions).count((None, False)) == 10
+        assert [occasion.good for occasion in occasions if occasion.good is not None] == [False, True]
+
+
+def test_a_restart_that_the_start_limit_refuses_does_not_make_the_next_run_a_rerun():
+    entries = [entry(0, "start"), entry(1, success_share.FAILED, UNIT_RESULT="exit-code"), entry(1, success_share.RESTARTING),
+               entry(2, success_share.FAILED, UNIT_RESULT="start-limit-hit"),
+               entry(60, "start", "r2"), entry(61, success_share.SUCCEEDED, "r2")]
+    runs = success_share.unit_runs(entries, False)
+    assert goods(success_share.interval_occasions(MINUTE, runs, T0, T0 + 2 * MINUTE)) == [(False, False), (True, False)]
+
+
 def test_a_skipped_run_was_not_due():
     runs = [run(MINUTE, "skipped"), run(HOUR + MINUTE, "good")]
     assert goods(success_share.calendar_occasions([T0, T0 + HOUR], runs)) == [(True, False)]
