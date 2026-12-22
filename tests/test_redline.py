@@ -50,7 +50,9 @@ def lines(*changes: rl.Change, repo: str = REPO, **kw: Any) -> list[int]:
 
 def hunk(*rows: tuple[str, str]) -> rl.Change:
     path = ".github/workflows/x.yml"
-    patch = "@@ -1,9 +1,9 @@\n" + "".join(f"{mark}{text}\n" for mark, text in rows)
+    context = _STEPS.splitlines() if rows[0][1].startswith("      -") else ["jobs:"]
+    patch = "@@ -1,9 +1,9 @@\n" + "".join(f" {line}\n" for line in context) + \
+        "".join(f"{mark}{text}\n" for mark, text in rows)
     return rl.Change(path, "modified", patch, read=lambda side: new_text(path, patch) if side == "new" else None)
 
 
@@ -147,6 +149,9 @@ def test_trading_value_anywhere_and_any_change_in_a_repos_trading_paths_is_red_l
     (".github/workflows/x.yml", "", "        continue-on-error: true"),
     (".github/workflows/x.yml", "", "    if: github.event_name == 'push'"),
     ("tests/test_x.py", "", "@pytest.mark.skip(reason='flaky')"),
+    (".github/workflows/x.yml", "    needs: [test]", ""),
+    (".github/workflows/x.yml", "  merge_group:", ""),
+    ("ci/checks.yaml", "", "secret_scan_disabled: true"),
     ("scripts/check_x.py", "        raise SystemExit(1)", ""),
     ("config/x.json", '  "max_open": 3,', '  "max_open": 9,'),
     ("config/x.json", '  "min_reviews": 2,', '  "min_reviews": 1,'),
@@ -169,6 +174,12 @@ def test_a_loosening_is_red_line_3(path: str, removed: str, added: str) -> None:
     (".github/workflows/x.yml", "      - uses: actions/checkout@3d3c42e5aac5", "      - uses: actions/checkout@9a8b7c6d5e4f"),
     (".github/workflows/x.yml", "    name: Tests", "    name: Unit tests"),
     (".github/workflows/x.yml", "", "#\n# justification: OIDC signing"),
+    (".github/workflows/x.yml", '          echo "url=$review"', '          echo "url=$page"'),
+    (".github/workflows/x.yml", "      - run: npm ci", ""),
+    (".github/workflows/x.yml", "        env:\n          X: 1", "        env:\n          X_DISABLED: true"),
+    ("package-lock.json", "", '      "optional": true,'),
+    ("src/x.py", "", "    target_notional_usd: float"),  # a type sets nothing
+    ("config/view.yaml", "", "  notional_usd: {path: notional, unit: USD}"),  # a column of a page
     ("config/x.json", '  "max_open": 9,', '  "max_open": 3,'),  # tightens
     ("config/x.yaml", "lifecycle: pending", "lifecycle: in-service"),
     ("scripts/x.py", "CACHE_MAX_AGE_SECONDS = 60", "CACHE_MAX_AGE_SECONDS = 300"),  # a duration, not a limit
@@ -194,8 +205,38 @@ def test_skip_marker_moved_unchanged_is_ordinary_and_a_new_one_is_not() -> None:
     assert (finding.line, finding.rule) == (3, "check-skipped")
 
 
+def test_a_skip_on_a_test_that_was_there_before_is_red_line_3_and_on_a_new_test_is_not() -> None:
+    skip = '@pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")\n'
+    old = "def test_a() -> None:\n    assert True\n"
+    new = 'def test_b() -> None:\n    pytest.skip("no database")\n'
+
+    def edited(before: str, after: str) -> list[int]:
+        patch = "".join(list(unified_diff(before.splitlines(True), after.splitlines(True)))[2:])
+        return lines(rl.Change("tests/test_x.py", "modified", patch, read=lambda side: after))
+    assert edited(old, old + "\n\n" + skip + new) == []
+    assert edited(old, skip + old) == [3]
+    assert edited(old, old.replace("assert True", 'pytest.skip("later")')) == [3]
+    assert edited(old, skip + old.replace("None:", '"None":')) == [3], "an edited signature is the same test"
+    assert edited(old, "pytestmark = " + skip[1:] + old) == [3]
+    assert lines(change("tests/test_y.py", added="pytestmark = " + skip[1:] + new, status="added")) == []
+
+
+def test_a_job_that_goes_is_red_line_3_whatever_its_words() -> None:
+    kept = "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n"
+    texts = {"old": kept + "  rubric:\n    uses: org/repo/.github/workflows/rubric.yml@main\n", "new": kept}
+    patch = "".join(list(unified_diff(texts["old"].splitlines(True), kept.splitlines(True)))[2:])
+    c = rl.Change(".github/workflows/x.yml", "modified", patch, read=lambda side: texts[side])
+    assert [f.rule for f in rl.classify(REPO, [c], POLICY)] == ["workflow-job-removed"]
+
+
+def test_a_guard_renamed_out_of_its_folder_is_gone() -> None:
+    for old, new, line in ((".github/workflows/ci.yml", "archive/ci.yml", 3),
+                           ("infrastructure/cloudwatch/alarms/a.json", "old/a.json", 3)):
+        assert lines(rl.Change(new, "renamed", "", old)) == [line]
+    assert lines(rl.Change(".github/workflows/tests.yml", "renamed", "", ".github/workflows/ci.yml")) == []
+
+
 _STEPS = "name: x\non: push\njobs:\n  fast:\n    runs-on: ubuntu-latest\n    steps:\n"
-_STEPS_LINE = _STEPS.splitlines()[-1]
 
 
 @pytest.mark.parametrize("added", [
@@ -220,10 +261,16 @@ def test_a_condition_that_is_a_no_op_or_skips_no_guard_is_ordinary(added: str) -
       ("+", "    if: ${{ success() }}"), (" ", "    runs-on: ubuntu-latest")], []),
     ([(" ", "      - name: Gitleaks"), ("+", "        if: github.ref == 'refs/heads/main'"),
       (" ", "        run: gitleaks detect")], [3]),
-    ([(" ", _STEPS_LINE), (" ", "      - name: Run the migration"),
+    ([(" ", "      - name: Run the migration"),
       ("+", "        if: github.ref == 'refs/heads/main'"), (" ", "        run: python3 scripts/migrate.py")], []),
-    ([(" ", _STEPS_LINE), (" ", "      - uses: actions/checkout@v4"),
+    ([(" ", "      - uses: actions/checkout@v4"),
       ("+", "        if: github.ref == 'refs/heads/main'")], []),
+    ([(" ", "      - run: pytest"), (" ", "      - name: Note"),
+      ("+", "        if: github.ref == 'refs/heads/main'"), (" ", "        run: echo done")], []),  # not its neighbour's
+    ([("-", "      - run: pytest"), ("+", "      - if: github.ref == 'refs/heads/main'"), ("+", "        run: |"),
+      ("+", "          pytest")], [3]),
+    ([(" ", "      - run: echo"), ("+", "      - run: pytest"),
+      ("+", "        if: matrix.python-version == '3.12'")], []),  # a new check, on one version
 ])
 def test_a_condition_is_read_against_its_step_and_the_required_contexts(
         rows: list[tuple[str, str]], expected: list[int]) -> None:
@@ -235,12 +282,16 @@ def test_a_condition_finds_its_guard_beyond_the_hunk_or_fails_closed_when_unread
               "    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n"
     ordinary = guarded.replace("    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n",
                                "    name: release-notes\n    runs-on: ubuntu-latest\n")
-    assert lines(whole(guarded, from_line="    if: ")) == [3]
+    assert lines(whole(guarded, from_line="    if: ")) == [], "a new check with a condition never ran without it"
+    conditioned = guarded.replace("    if: github.ref == 'refs/heads/main'\n", "")
+    patch = "".join(list(unified_diff(conditioned.splitlines(True), guarded.splitlines(True), n=1))[2:])
+    c = rl.Change(".github/workflows/x.yml", "modified", patch, read=lambda side: guarded)
+    assert [f.rule for f in rl.classify(REPO, [c], POLICY)] == ["workflow-condition-added"]
     assert lines(whole(ordinary, from_line="    if: ")) == []
     in_script = _STEPS + "      - name: Gitleaks\n        run: |\n          if: X\n          gitleaks detect\n"
     moved = _STEPS + "      - name: Gitleaks\n        run: gitleaks detect\n        if: github.ref == 'refs/heads/main'\n"
     assert lines(whole(in_script, from_line="      - name:")) == []
-    assert lines(whole(moved, from_line="      - name:")) == [3]
+    assert lines(whole(moved, from_line="        if:")) == [3]
     old = _STEPS + "      - name: Execute suite\n        run: pytest tests/\n"
     new = old.replace("      - name: Execute suite\n", "      - name: Execute suite\n        if: github.ref == 'x'\n")
     patch = "".join(list(unified_diff(old.splitlines(True), new.splitlines(True), n=1))[2:])
