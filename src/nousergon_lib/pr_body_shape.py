@@ -120,15 +120,16 @@ def prose_word_count(body: str) -> int:
     return words
 
 
-def check_body(body: str, author_login: str = "", author_type: str = "") -> ShapeResult:
-    """Check one PR body against the policy shape.
+def check_body(body: str, author_login: str = "", author_type: str = "", *, agent_authored: bool = False) -> ShapeResult:
+    """Check one PR body against the policy shape. ``agent_authored``: the caller knows an agent wrote it,
+    so a body without an attribution marker is checked too.
 
     Never raises on content: every problem is a string in ``problems``, so
     the caller decides whether to fail, comment or only report.
     """
     if author_type.lower() == "bot" or (author_login and _BOT_LOGINS.search(author_login)):
         return ShapeResult(True, "bot author, exempt by policy")
-    if not is_agent_authored(body):
+    if not (agent_authored or is_agent_authored(body)):
         return ShapeResult(True, "human-authored body, elements may take any form")
 
     problems: list[str] = []

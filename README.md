@@ -553,6 +553,20 @@ token <repo>` prints a token for API calls. In-process callers use `CredentialCo
 read with `nousergon_lib.yaml_strict.safe_load_unique` (`UniqueKeyLoader`: PyYAML's safe loader refusing a
 repeated key at any depth), the one duplicate-refusing loader for fleet config readers.
 
+### `agent_pr` — agent pull requests opened and merged as the App (console entry: `nousergon-agent-pr`)
+
+`open` and `merge` run in the operator's own workflow, where the App's credentials are; `request` runs in an agent's
+session, asks that workflow to do it and waits for the result. Which repositories each may act on is the `open` and
+`merge` modes of the `github_app` config above. `merge` lands one exact commit, by the merge queue or by squash, and
+refuses a moved head, a draft, a check that is not green, and a change that is on a red line or can't be classified.
+It never approves. Every step prints one JSON line; a refusal carries a fixed `reason`.
+
+```bash
+export AGENT_PR_WORKFLOW=<owner>/<repo>/agent-pr.yml
+nousergon-agent-pr request open --repo <name> --head <pushed-branch> --title "<title>" --body-file body.md
+nousergon-agent-pr request merge --repo <name> --pull <number> --head <full-commit-sha>
+```
+
 ### `component_registry` — one declaration per component, from several folders
 
 One YAML file per component says who owns it, where it runs and where its signals are. `load(*folders)` reads
