@@ -71,8 +71,8 @@ def _add(repo: Path, rel: str, content: str) -> None:
     subprocess.run([_GIT, "-C", str(repo), "add", rel], check=True)
 
 
-def _scan(repo: Path):
-    return plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS)
+def _scan(repo: Path, patterns=ALL_PATTERNS, *, extensions=plg.DEFAULT_EXTENSIONS, manifests=False, **options):
+    return plg.scan(plg.read_tracked(repo, extensions, manifests=manifests), patterns, **options)
 
 
 def _classes(matches) -> set[str]:
@@ -203,7 +203,7 @@ _LINE_CASES = [
 def _imports(repo: Path, files: dict[str, str]) -> dict[str, set[str]]:
     for rel, content in files.items():
         _add(repo, rel, content)
-    found = plg.sdk_imports(repo, plg.DEFAULT_EXTENSIONS, plg.ALL_PROVIDER_NAMES, manifests=True)
+    found = plg.sdk_imports(plg.read_tracked(repo, plg.DEFAULT_EXTENSIONS, manifests=True), plg.ALL_PROVIDER_NAMES)
     return {rel: {klass for _, klass in found.get(rel, ())} for rel in files}
 
 
@@ -225,9 +225,7 @@ def test_every_declared_sdk_is_found(tmp_path):
 def test_every_declared_line_name_is_found(tmp_path, rel, line, expected):
     repo = _git_repo(tmp_path)
     _add(repo, rel, f"K = '{line}'\n" if rel.endswith(".py") else f"{line}\n")
-    assert expected in _classes(plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS, extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    ))
+    assert expected in _classes(_scan(repo, ALL_PATTERNS, manifests=True))
 
 
 def test_a_near_miss_of_a_name_or_host_is_not_linkage(tmp_path):
@@ -282,7 +280,7 @@ def test_an_npm_dependency_is_a_dist_finding_only_with_include_dist(tmp_path, ca
 
 
 def test_a_source_file_that_cannot_be_parsed_is_flagged_and_named_not_passed(tmp_path, capsys):
-    files = {"a.py": "from cohere import (a\n", "a.ts": 'const x = "cohere-ai"; import {{ from ;\n'}
+    files = {"a.py": "from cohere import (a\n", "b.PY": "from cohere import (a\n", "a.ts": 'const x = "cohere-ai"; import {{ from ;\n'}
     found = _imports(_git_repo(tmp_path), files)
     out = capsys.readouterr().out
     for rel in files:
@@ -290,47 +288,59 @@ def test_a_source_file_that_cannot_be_parsed_is_flagged_and_named_not_passed(tmp
         assert f"file={rel}::could not be parsed" in out
 
 
-_LOCK = '{"lockfileVersion": 3, "packages": '
-
-
-@pytest.mark.parametrize(("rel", "content"), [
-    *(("web/package.json", c) for c in (
-        "", '{"dependencies":', "[]", '{"dependencies": ["cohere-ai"]}', '{"dependencies": null}',
-        '{"devDependencies": {"x": {"version": "1"}}}', '{"dependencies": {"cohere-ai": "1",}}',
-    )),
-    *(("package-lock.json", c) for c in (
-        "{}", '{"lockfileVersion": 4, "packages": {}}', '{"lockfileVersion": 3}', _LOCK, _LOCK + "[]}",
-        _LOCK + '{"node_modules/x": []}}', _LOCK + '{"node_modules/x": {"name": 1}}}',
-        _LOCK + '{"": {"dependencies": []}}}', '{"lockfileVersion": 1, "dependencies": {"x": "1"}}',
+_LOCK = '{"lockfileVersion": %s, "packages": %s}'
+_WHOLE = {
+    "a.py": "x = 1\n", "a.PY": "x = 1\n", "a.ts": "let x;\n", "a.sh": "ls\n", "a.yaml": "a: 1\n", "a.json": "{}\n",
+    "a.md": "text\n", "requirements.txt": "x==1\n", "package.json": '{"dependencies": {"x": "1"}}',
+    "package-lock.json": _LOCK % (3, '{"node_modules/x": {"name": "x"}}'), "npm-shrinkwrap.json": _LOCK % (2, "{}"),
+    "pyproject.toml": '[project]\ndependencies = ["x"]', "uv.lock": '[[package]]\nname = "x"',
+    "poetry.lock": '[[package]]\nname = "x"', "Pipfile.lock": '{"default": {}}',
+}
+_WRONG_TYPES = {
+    "package.json": ("[]", '{"dependencies": ["cohere-ai"]}', '{"dependencies": null}',
+                     '{"devDependencies": {"x": {"version": "1"}}}'),
+    **dict.fromkeys(("package-lock.json", "npm-shrinkwrap.json"), (
+        "{}", *(_LOCK % (v, "{}") for v in ("true", "3.0", '"3"', "4")), '{"lockfileVersion": 3}', _LOCK % (3, "[]"),
+        *(_LOCK % (1, p) for p in ("[]", '{"node_modules/x": []}', '{"node_modules/x": {"name": 1}}',
+                                   '{"": {"dependencies": []}}')),
+        '{"lockfileVersion": 1, "dependencies": {"x": "1"}}',
+        '{"lockfileVersion": 1, "dependencies": {"x": {"version": 1}}}',
         '{"lockfileVersion": 1, "dependencies": {"x": {"dependencies": []}}}',
     )),
-    ("pyproject.toml", "[project]\ndependencies = [\n"), ("uv.lock", '[[package]]\nname = "x\n'),
-    ("poetry.lock", "[[package"), ("Pipfile.lock", '{"default":'), ("Pipfile.lock", "[]"),
-    ("utf16.ts", "import\0"),
-    # An exemption is not earned by a file that was not read in full.
-    ("package.json", '{"scripts": {"guard": "provider_linkage_guard.py"}, "dependencies":'),
-])
-def test_a_file_that_cannot_be_read_in_full_is_an_incomplete_check_never_a_clean_one(
-    tmp_path, capsys, monkeypatch, rel, content,
-):
-    repo = _git_repo(tmp_path)
-    _add(repo, rel, content)
-    for today, code, level in ((_DAY_BEFORE, 0, "warning"), (_START, 1, "error")):
-        monkeypatch.setattr(plg, "_dt", types.SimpleNamespace(date=types.SimpleNamespace(today=lambda day=today: day)))
-        assert plg.main(["--repo", str(repo), "--include-dist"]) == code
-        assert f"::{level} file={rel}::could not be read in full" in capsys.readouterr().out
+    "Pipfile.lock": ("[]",),
+}
 
 
-def test_a_tracked_file_that_is_missing_is_an_incomplete_check(tmp_path):
+@pytest.mark.parametrize("rel", _WHOLE)
+def test_no_damage_to_any_kind_of_file_ends_as_a_pass(tmp_path, capsys, rel):
     repo = _git_repo(tmp_path)
-    for rel in ("a.py", "b.sh", "package.json"):
-        _add(repo, rel, "{}")
-        (repo / rel).unlink()
-    (repo / "gone.py").symlink_to("nowhere")
-    subprocess.run([_GIT, "-C", str(repo), "add", "gone.py"], check=True)
-    assert {(m.path, m.pattern_class) for m in _scan(repo)} == {
-        (rel, plg.INCOMPLETE) for rel in ("a.py", "b.sh", "package.json")
-    }
+    _add(repo, rel, _WHOLE[rel])
+    # Nothing clears it: not an exemption marker in the file, not a date.
+    marker = "# provider-linkage-guard: asserts-absence\n"
+
+    def verdict() -> int:
+        return plg.main(["--repo", str(repo), "--include-dist", "--include-docs"])
+
+    assert verdict() == 0
+    whole = _WHOLE[rel].encode()
+    damages = [whole.decode().encode("utf-16"), whole.decode().encode("utf-16-le"), marker.encode() + whole + b"\0",
+               marker.encode() + b"\xff" + whole, *(text.encode() for text in _WRONG_TYPES.get(rel, ()))]
+    if rel in plg._MANIFESTS:  # the other kinds have no overall structure to cut
+        damages.append(whole[:-1])
+    for damage in damages:
+        (repo / rel).write_bytes(damage)
+        assert verdict() == 2, damage
+        assert f"could not read in full: {rel} (" in capsys.readouterr().out
+    (repo / rel).unlink()
+    assert verdict() == 2
+    (repo / rel).symlink_to("nowhere")
+    assert verdict() == 2
+
+
+def test_a_repo_with_no_file_to_scan_is_not_a_pass(tmp_path, capsys):
+    repo = _git_repo(tmp_path)
+    assert plg.main(["--repo", str(repo)]) == 2
+    assert "no tracked file to scan" in capsys.readouterr().out
 
 
 _REPLY = {
@@ -362,9 +372,10 @@ def test_a_semgrep_reply_missing_any_part_never_passes_a_file(tmp_path, monkeypa
     tool.write_text("#!/bin/sh\n" + (stdout if stdout == "exit 2" else f"cat <<'END'\n{stdout}\nEND\n"))
     tool.chmod(0o755)
     monkeypatch.setattr(plg, "_semgrep", lambda: types.SimpleNamespace(name=str(tmp_path)))
-    # A suffix in another case is the same language in every pass.
-    files = {"a.py": "import os\nimport cohere\n", "b.PY": "import os\nimport cohere\n"}
-    assert _imports(_git_repo(tmp_path), files)["b.PY"] == {"cohere:sdk_client"}
+    repo = _git_repo(tmp_path)
+    for rel in ("a.py", "b.py"):
+        _add(repo, rel, "import os\nimport cohere\n")
+    assert plg.main(["--repo", str(repo)]) == 2
 
 
 def test_semgrep_that_cannot_be_installed_is_an_error_not_a_pass(tmp_path, monkeypatch, capsys):
@@ -396,9 +407,8 @@ def test_every_new_detection_warns_until_its_date_and_what_failed_before_still_f
     }
     for rel, content in (added | before).items():
         _add(repo, rel, content)
-    imports = plg.sdk_imports(repo, plg.DEFAULT_EXTENSIONS, plg.ALL_PROVIDER_NAMES, manifests=True)
-    matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS, imports=imports,
-                       extra_filename_re=plg.DEPENDENCY_FILENAME_RE)
+    imports = plg.sdk_imports(plg.read_tracked(repo, plg.DEFAULT_EXTENSIONS, manifests=True), plg.ALL_PROVIDER_NAMES)
+    matches = _scan(repo, ALL_PATTERNS, imports=imports, manifests=True)
     early = plg.evaluate(matches, [], _DAY_BEFORE)
     assert {m.path for m in early.unallowlisted} == set(before)
     assert set(added) <= {m.path for m in early.pending}
@@ -426,7 +436,7 @@ def test_no_output_repeats_text_from_a_scanned_or_configured_file(tmp_path, caps
         plg.main(["--repo", str(repo)])
         printed.append("".join(capsys.readouterr()))
     for start in (_DAY_BEFORE, _START):
-        matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS)
+        matches = _scan(repo)
         plg.render(plg.evaluate(matches, [], start), len(matches))
         printed.append("".join(capsys.readouterr()))
     assert all(printed)
@@ -661,14 +671,16 @@ def test_missing_allowlist_file_is_treated_as_empty(tmp_path):
 def test_markdown_is_not_scanned_by_default(tmp_path):
     """Policy prose discusses every vendor constantly; prose is not linkage."""
     repo = _git_repo(tmp_path)
+    _add(repo, "clean.py", "x = 1\n")
     _add(repo, "POLICY.md", "We must never call anthropic.Anthropic( directly.\n")
     assert _scan(repo) == []
-    with_docs = plg.scan(repo, plg.DEFAULT_EXTENSIONS | plg.DOC_EXTENSIONS, ALL_PATTERNS)
+    with_docs = _scan(repo, ALL_PATTERNS, extensions=plg.DEFAULT_EXTENSIONS | plg.DOC_EXTENSIONS)
     assert "anthropic:sdk_client" in _classes(with_docs)
 
 
 def test_untracked_file_is_not_scanned(tmp_path):
     repo = _git_repo(tmp_path)
+    _add(repo, "clean.py", "x = 1\n")
     (repo / "untracked.py").write_text("c = anthropic.Anthropic()\n")
     assert _scan(repo) == []
 
@@ -684,7 +696,7 @@ def test_scanner_never_scans_itself(tmp_path):
 def test_providers_subset_selects_only_those(tmp_path):
     repo = _git_repo(tmp_path)
     _add(repo, "h.py", "c = anthropic.Anthropic(api_key=OPENAI_API_KEY)\n")
-    only_openai = plg.scan(repo, plg.DEFAULT_EXTENSIONS, plg.compile_patterns(("openai",)))
+    only_openai = _scan(repo, plg.compile_patterns(("openai",)))
     assert _classes(only_openai) == {"openai:env_key"}
 
 
@@ -921,7 +933,7 @@ def test_a_declared_registry_file_is_not_a_call_site(tmp_path):
         "    env_key: ANTHROPIC_API_KEY\n"
         "    base_url: api.anthropic.com\n",
     )
-    assert plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS) == []
+    assert _scan(repo) == []
 
 
 def test_a_yaml_file_without_the_marker_is_still_scanned(tmp_path):
@@ -932,7 +944,7 @@ def test_a_yaml_file_without_the_marker_is_still_scanned(tmp_path):
     covers a YAML file that is neither marked nor conventionally named."""
     repo = _git_repo(tmp_path)
     _add(repo, "config/settings.yaml", "anthropic_key: ANTHROPIC_API_KEY\n")
-    matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS)
+    matches = _scan(repo)
     assert _classes(matches) == {"anthropic:env_key"}
 
 
@@ -952,7 +964,7 @@ def test_a_validator_naming_the_registry_is_exempt(tmp_path):
         '"""Validate private-docs/LLM_MODEL_REGISTRY.yaml."""\n'
         'KNOWN_HOSTS = ["api.anthropic.com", "openrouter.ai"]\n',
     )
-    matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS)
+    matches = _scan(repo)
     assert matches == []
 
 
@@ -973,7 +985,7 @@ def test_an_unrelated_file_naming_the_registry_stays_exempt_too(tmp_path):
         '# see private-docs/LLM_MODEL_REGISTRY.yaml for context\n'
         'x = "ANTHROPIC_API_KEY"\n',
     )
-    matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS)
+    matches = _scan(repo)
     assert matches == []
 
 
@@ -988,7 +1000,7 @@ def test_no_declared_registry_means_no_subject_exemption(tmp_path):
         '# see private-docs/LLM_MODEL_REGISTRY.yaml for context\n'
         'x = "ANTHROPIC_API_KEY"\n',
     )
-    matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS)
+    matches = _scan(repo)
     assert _classes(matches) == {"anthropic:env_key"}
 
 
@@ -1168,6 +1180,7 @@ def test_dist_is_excluded_from_the_default_cli_run(tmp_path):
     fleet's reusable workflow calls the script without `--include-dist`
     until each caller's baseline is measured and allowlisted."""
     repo = _git_repo(tmp_path)
+    _add(repo, "clean.py", "x = 1\n")
     _add(repo, "requirements.txt", "anthropic==0.34.0\n")
     assert plg.main(["--repo", str(repo)]) == 0
 
@@ -1183,20 +1196,14 @@ def test_dist_catches_a_pinned_requirements_txt_line(tmp_path):
 def test_dist_catches_requirements_in_and_extras(tmp_path):
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.in", "anthropic[bedrock]>=0.30\n")
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert "anthropic:dist" in _classes(matches)
 
 
 def test_dist_catches_a_pyproject_dependency_string(tmp_path):
     repo = _git_repo(tmp_path)
     _add(repo, "pyproject.toml", '[project]\ndependencies = ["openai>=1.0"]\n')
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert "openai:dist" in _classes(matches)
 
 
@@ -1206,20 +1213,14 @@ def test_dist_catches_a_uv_lock_package_table(tmp_path):
     exact blind spot."""
     repo = _git_repo(tmp_path)
     _add(repo, "uv.lock", '[[package]]\nname = "anthropic"\nversion = "0.34.0"\n')
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert "anthropic:dist" in _classes(matches)
 
 
 def test_dist_catches_a_pipfile_lock_json_key(tmp_path):
     repo = _git_repo(tmp_path)
     _add(repo, "Pipfile.lock", '{"default": {"anthropic": {"version": "==0.34.0"}}}\n')
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert "anthropic:dist" in _classes(matches)
 
 
@@ -1228,10 +1229,7 @@ def test_dist_matches_underscore_and_dot_variants_of_a_hyphenated_name(tmp_path)
     spell the google SDK any of the three ways."""
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.txt", "google_generativeai==0.3.0\n")
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert "google:dist" in _classes(matches)
 
 
@@ -1241,20 +1239,14 @@ def test_dist_does_not_false_positive_on_an_unrelated_bare_word(tmp_path):
     name is not a match either."""
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.txt", "# anthropic-adjacent tooling notes\nsomeotherpkg==1.0\n")
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert matches == []
 
 
 def test_dependency_filename_matches_a_nested_requirements_file(tmp_path):
     repo = _git_repo(tmp_path)
     _add(repo, "backend/requirements-dev.txt", "anthropic==0.34.0\n")
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert "anthropic:dist" in _classes(matches)
 
 
@@ -1263,9 +1255,10 @@ def test_a_bare_requirements_txt_stays_out_of_scope_without_the_filename_pattern
     scope through the ordinary extension path, only through the filename
     match. Regression guard for "cleaner, preferred" per the issue."""
     repo = _git_repo(tmp_path)
+    _add(repo, "clean.py", "x = 1\n")
     _add(repo, "requirements.txt", "anthropic==0.34.0\n")
-    assert plg.scan(repo, plg.DEFAULT_EXTENSIONS, _dist_patterns()) == []
-    assert plg.scan(repo, plg.DEFAULT_EXTENSIONS | plg.DOC_EXTENSIONS, _dist_patterns()) == []
+    assert _scan(repo, _dist_patterns()) == []
+    assert _scan(repo, _dist_patterns(), extensions=plg.DEFAULT_EXTENSIONS | plg.DOC_EXTENSIONS) == []
 
 
 def test_dist_is_a_known_allowlist_pattern_class():
@@ -1315,10 +1308,7 @@ def test_asserts_absence_exemption_does_not_redden_a_consumer(tmp_path):
 
 
 def _router_scan(repo: Path):
-    return plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    return _scan(repo, _dist_patterns(), manifests=True)
 
 
 @pytest.mark.parametrize("line", [
@@ -1433,11 +1423,8 @@ def test_router_aware_is_off_in_the_raw_staleness_scan(tmp_path):
     """The mechanism behind the test above, asserted directly."""
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.txt", "krepis[openai]==0.59.62\n")
-    raw = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        strip=False, registry_aware=False, absence_aware=False, router_aware=False,
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    raw = _scan(repo, _dist_patterns(),
+        strip=False, registry_aware=False, absence_aware=False, router_aware=False, manifests=True)
     assert _classes(raw) == {"openai:dist"}
 
 
@@ -1593,10 +1580,7 @@ def _reference_scan(repo: Path, patterns, *, strip: bool = True):
     selection and exemptions -- the oracle the prefiltered scan must equal."""
     dist_suffix = f":{plg.CLASS_DIST}"
     out = []
-    for fp in plg._tracked_files(repo, plg.DEFAULT_EXTENSIONS, plg.DEPENDENCY_FILENAME_RE):
-        rel = str(fp.relative_to(repo))
-        text = fp.read_text(errors="replace")
-        is_dep = plg.DEPENDENCY_FILENAME_RE.match(fp.name) is not None
+    for rel, (text, _, is_dep, _) in plg.read_tracked(repo, plg.DEFAULT_EXTENSIONS, manifests=True).items():
         applicable = [(k, r) for k, r in patterns if is_dep or not k.endswith(dist_suffix)]
         body = plg.strip_comments(rel, text) if strip else text
         for lineno, line in enumerate(body.splitlines(), 1):
@@ -1617,12 +1601,10 @@ def test_prefiltered_scan_equals_the_plain_per_line_loop(tmp_path):
     _add(repo, "web/a.ts", "// ANTHROPIC_API_KEY in a comment\nconst k = 'OPENAI_API_KEY';\n"
                            "/* from openai import OpenAI */ from /*c*/ openai import OpenAI\n")
     _add(repo, "quiet.py", "print('nothing to see')\n" * 50)
-    got = plg.scan(repo, plg.DEFAULT_EXTENSIONS, patterns, registry_aware=False,
-                   absence_aware=False, router_aware=False,
-                   extra_filename_re=plg.DEPENDENCY_FILENAME_RE)
-    raw = plg.scan(repo, plg.DEFAULT_EXTENSIONS, patterns, strip=False, registry_aware=False,
-                   absence_aware=False, router_aware=False,
-                   extra_filename_re=plg.DEPENDENCY_FILENAME_RE)
+    got = _scan(repo, patterns, registry_aware=False,
+                   absence_aware=False, router_aware=False, manifests=True)
+    raw = _scan(repo, patterns, strip=False, registry_aware=False,
+                   absence_aware=False, router_aware=False, manifests=True)
     as_tuples = lambda ms: [(m.path, m.line, m.pattern_class) for m in ms]  # noqa: E731
     assert as_tuples(got) == _reference_scan(repo, patterns)
     assert as_tuples(raw) == _reference_scan(repo, patterns, strip=False)

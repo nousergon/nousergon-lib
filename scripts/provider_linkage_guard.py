@@ -198,7 +198,7 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -392,10 +392,6 @@ class Provider:
             return True
         return self.line_regex(klass) is not None
 
-
-#: Reported for a file that could not be read in full. It is not a provider
-#: class, so no allowlist entry can clear it: the file has to be repaired.
-INCOMPLETE = "incomplete"
 
 #: When everything this script did not detect before starts to fail: new rows,
 #: imports, npm dependencies, added distributions and added file suffixes (see
@@ -613,8 +609,6 @@ def _starts(klass: str, rel: str, found: str | None = None) -> _dt.date | None:
     ``found`` is the text a line pattern matched, ``None`` for an import or an
     npm dependency.
     """
-    if klass == INCOMPLETE:
-        return _FLEET_BASELINE_DATE
     row = _row(klass)
     if row.enforce_from is not None:
         return row.enforce_from
@@ -726,9 +720,9 @@ _SOURCES = {".py": ("python", ".py")} | {
 }
 
 
-def _source_kind(rel: str) -> tuple[str, str] | None:
-    """``(language, Semgrep suffix)``: the only place a file's language is decided."""
-    return _SOURCES.get(Path(rel).suffix.lower())
+def _source_kind(rel: str) -> tuple[str, str]:
+    """``(language, Semgrep suffix)``, empty for a file in no language: the only place a file's language is decided."""
+    return _SOURCES.get(Path(rel).suffix.lower(), ("", ""))
 
 
 def _blank_hash_comments(text: str) -> str:
@@ -913,10 +907,10 @@ def strip_comments(rel: str, text: str) -> str:
     unchanged -- there is nothing to strip and inventing a rule for them would
     only create a way to hide a real literal.
     """
-    kind = _source_kind(rel)
-    if kind is not None:
-        if kind[0] == "python":
-            return _blank_python_docstrings(_blank_python_comments(text))
+    language = _source_kind(rel)[0]
+    if language == "python":
+        return _blank_python_docstrings(_blank_python_comments(text))
+    if language == "javascript":
         return _blank_slash_comments(text)
     if Path(rel).suffix.lower() in _COMMENT_HASH_EXTENSIONS:
         return _blank_hash_comments(text)
@@ -948,37 +942,71 @@ class GuardError(RuntimeError):
 # -- scanning ---------------------------------------------------------------
 
 
-def _tracked_files(
-    repo: Path,
-    extensions: frozenset[str],
-    extra_filename_re: re.Pattern[str] | None = None,
-) -> list[Path]:
-    """Tracked files matching `extensions` by suffix, plus, if given, any
-    tracked file whose BASENAME matches `extra_filename_re` regardless of
-    suffix (see DEPENDENCY_FILENAME_RE -- ``requirements.txt`` must enter
-    scope on its filename, independent of whatever `extensions`/`--include-
-    docs` says about ``.txt``).
+class _Damaged(ValueError):
+    """A file that is not whole. The message is ours, never text from the file."""
+
+
+class _File(NamedTuple):
+    """One tracked file read in full, with its language decided once."""
+
+    text: str
+    source: tuple[str, str]
+    dependency_file: bool
+    npm_names: frozenset[str]
+
+
+def read_tracked(
+    repo: Path, extensions: frozenset[str], *,
+    manifests: bool = False, skip: frozenset[str] = frozenset(),
+) -> dict[str, _File]:
+    """Every tracked file in scope, by path: the only reader of the scanned repo.
+
+    In scope are the files matching ``extensions`` by suffix and, when
+    ``manifests``, those matching DEPENDENCY_FILENAME_RE by name -- so
+    ``requirements.txt`` enters on its filename whatever is said about ``.txt``.
+    ``skip`` holds paths left out: the allowlist, whose prose names providers.
+
+    A file that cannot be read in full is an incomplete check, whatever else is
+    found: ``GuardError``, so exit 2 with no start date, allowlist or exemption.
     """
     git = shutil.which("git")
     if git is None:
         raise GuardError("`git` not found on PATH")
     result = subprocess.run(
-        [git, "-C", str(repo), "-c", "core.quotepath=off", "ls-files", "-z"],
+        [git, "-C", str(repo), "-c", "core.quotepath=off", "ls-files", "-s", "-z"],
         capture_output=True, timeout=60,
     )
     if result.returncode != 0:
         raise GuardError(f"`git ls-files` failed (exit {result.returncode})")
-    out = []
-    for rel in os.fsdecode(result.stdout).split("\0"):
-        if not rel:
+    files: dict[str, _File] = {}
+    damaged: list[str] = []
+    for entry in filter(None, os.fsdecode(result.stdout).split("\0")):
+        info, _, rel = entry.partition("\t")
+        fp = repo / rel
+        dependency_file = manifests and DEPENDENCY_FILENAME_RE.match(fp.name) is not None
+        if rel in skip or not (dependency_file or fp.suffix.lower() in extensions):
             continue
-        p = Path(rel)
-        by_ext = p.suffix.lower() in extensions
-        by_name = extra_filename_re is not None and extra_filename_re.match(p.name) is not None
-        if not (by_ext or by_name):
+        # A submodule is its own repo; a linked directory's files are listed themselves.
+        if info.startswith("160000") or (
+            info.startswith("120000") and fp.is_dir() and fp.resolve().is_relative_to(repo.resolve())
+        ):
             continue
-        out.append(repo / rel)
-    return out
+        parse, names = _MANIFESTS.get(fp.name, (None, None)) if manifests else (None, None)
+        try:
+            text = fp.read_text(encoding="utf-8-sig")
+            if "\0" in text:
+                raise _Damaged("contains a NUL character")
+            doc = _mapping(parse(text)) if parse else {}
+            npm_names = frozenset(names(doc)) if names else frozenset()
+        except (OSError, ValueError, RecursionError) as exc:
+            damaged.append(f"{_shown(rel)} ({exc if isinstance(exc, _Damaged) else type(exc).__name__})")
+            continue
+        files[rel] = _File(text, _source_kind(rel), dependency_file, npm_names)
+    if damaged:
+        raise GuardError(f"could not read in full: {', '.join(damaged)}")
+    if not files:
+        raise GuardError("no tracked file to scan")
+    return files
 
 
 # -- the scanner never scans itself -----------------------------------------
@@ -999,16 +1027,9 @@ _SCANNER_SELF_RE = re.compile(
 _SELF_PATH = Path(__file__).resolve()
 
 
-def _is_scanner_source(fp: Path, text: str) -> bool:
+def _is_scanner_source(rel: str, text: str) -> bool:
     """This module, or a file whose subject is this module (its tests)."""
-    try:
-        if fp.resolve() == _SELF_PATH:
-            return True
-    except OSError:  # pragma: no cover - resolve() on a broken symlink
-        pass
-    if fp.name == _SELF_PATH.name:
-        return True
-    return bool(_SCANNER_SELF_RE.search(text))
+    return Path(rel).name == _SELF_PATH.name or bool(_SCANNER_SELF_RE.search(text))
 
 
 # -- declared registries are not call sites ---------------------------------
@@ -1048,9 +1069,9 @@ _REGISTRY_SELF_RE = re.compile(r"^\s*#\s*provider-linkage-registry:\s*declared\b
 _REGISTRY_FILENAME_RE = re.compile(r"\b[A-Za-z0-9_]*_REGISTRY\.ya?ml\b")
 
 
-def _is_declared_registry(fp: Path, text: str) -> bool:
+def _is_declared_registry(rel: str, text: str) -> bool:
     """A file that IS a provider-linkage registry, by structural marker."""
-    if fp.suffix.lower() not in {".yaml", ".yml"}:
+    if Path(rel).suffix.lower() not in {".yaml", ".yml"}:
         return False
     return bool(_REGISTRY_SELF_RE.search(text))
 
@@ -1086,24 +1107,14 @@ def _is_asserts_absence(text: str) -> bool:
     return bool(_ASSERTS_ABSENCE_RE.search(text))
 
 
-def _registry_filenames(repo: Path, extensions: frozenset[str]) -> frozenset[str]:
+def _registry_filenames(files: Mapping[str, _File]) -> frozenset[str]:
     """Basenames of every declared registry tracked in the repo.
 
     A separate pass, not a hardcoded list: any file anywhere in the tree that
     carries the ``provider-linkage-registry: declared`` marker counts, so a
     new registry needs only that one line, never an edit here.
     """
-    names: set[str] = set()
-    for fp in _tracked_files(repo, extensions):
-        if fp.suffix.lower() not in {".yaml", ".yml"}:
-            continue
-        try:
-            text = fp.read_text(errors="replace")
-        except OSError:
-            continue
-        if _is_declared_registry(fp, text):
-            names.add(fp.name)
-    return frozenset(names)
+    return frozenset(Path(rel).name for rel, f in files.items() if _is_declared_registry(rel, f.text))
 
 
 def _is_registry_subject(text: str, registry_names: frozenset[str]) -> bool:
@@ -1245,14 +1256,6 @@ _JS_IMPORTS = (
 _NPM_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
 
 
-class _Source(NamedTuple):
-    """One file, with its language decided once and carried to every pass."""
-
-    text: str
-    language: str
-    suffix: str
-
-
 def _semgrep_rules(providers: tuple[str, ...]) -> dict[str, object]:
     """Two rules a provider, one a language, each named after the provider."""
     rules: list[dict[str, object]] = []
@@ -1298,12 +1301,12 @@ def _semgrep() -> tempfile.TemporaryDirectory[str]:
 
 
 def _semgrep_imports(
-    sources: Mapping[str, _Source], providers: tuple[str, ...],
+    sources: Mapping[str, _File], providers: tuple[str, ...],
 ) -> tuple[dict[str, set[tuple[int, str]]], set[str]]:
-    """``({path: {(line, provider)}}, unread)`` for each source file.
+    """``({path: {(line, provider)}}, unparsed)`` for each source file.
 
-    ``unread`` holds every path Semgrep did not read in full; a failed run
-    leaves all of them unread.
+    ``unparsed`` holds every path Semgrep reports an error in. A run that does
+    not account for every file is a ``GuardError``.
     """
     home = _semgrep().name
     env = {**os.environ, "PYTHONPATH": home, "PATH": f"{home}/bin{os.pathsep}{os.environ['PATH']}"}
@@ -1314,9 +1317,9 @@ def _semgrep_imports(
         rules = Path(scratch, "rules.json")
         rules.write_text(json.dumps(_semgrep_rules(providers)))
         names: dict[str, str] = {}
-        for i, (rel, source) in enumerate(sources.items()):
-            name = f"{i}{source.suffix}"
-            (tree / name).write_text(source.text.lstrip("\ufeff"), encoding="utf-8")
+        for i, (rel, file) in enumerate(sources.items()):
+            name = f"{i}{file.source[1]}"
+            (tree / name).write_text(file.text, encoding="utf-8")
             names[name] = rel
         try:
             run = subprocess.run(
@@ -1325,26 +1328,24 @@ def _semgrep_imports(
                  "--no-rewrite-rule-ids", "--max-target-bytes=0", "--config", str(rules), "."],
                 cwd=tree, env=env, capture_output=True, text=True, timeout=240,
             )
-            report = json.loads(run.stdout) if run.returncode == 0 else {}
-        except (subprocess.TimeoutExpired, json.JSONDecodeError):
-            report = {}
-        try:
+            if run.returncode != 0:
+                raise GuardError(f"Semgrep failed (exit {run.returncode})")
+            report = json.loads(run.stdout)
             for result in report["results"]:
                 hits[names[Path(result["path"]).name]].add((int(result["start"]["line"]), result["check_id"]))
-            read = {names[Path(path).name] for path in report["paths"]["scanned"]}
-            for error in report["errors"]:
-                read.discard(names[Path(error["path"]).name])
-            complete = report["skipped_rules"] == []
-        except (KeyError, TypeError, ValueError):
-            complete = False
-        if not complete:  # a reply missing any part may be missing findings
-            return {}, set(sources)
-    return hits, set(sources) - read
+            unparsed = {names[Path(error["path"]).name] for error in report["errors"]}
+            scanned = {names[Path(path).name] for path in report["paths"]["scanned"]}
+            whole = report["skipped_rules"] == [] and scanned | unparsed == set(sources)
+        except (subprocess.TimeoutExpired, KeyError, TypeError, ValueError) as exc:
+            raise GuardError(f"Semgrep did not finish or gave no usable reply ({type(exc).__name__})") from None
+    if not whole:
+        raise GuardError("Semgrep skipped a rule or a file")
+    return hits, unparsed
 
 
 def _mapping(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
-        raise ValueError("not a mapping")
+        raise _Damaged("not the expected mapping")
     return value
 
 
@@ -1356,73 +1357,50 @@ def _npm_names(node: Mapping[str, object], *, locked: bool = False) -> Iterator[
             yield name
             version = _mapping(spec).get("version", "") if locked else spec
             if not isinstance(version, str):
-                raise ValueError("version is not a string")
+                raise _Damaged("a version is not a string")
             if version.startswith("npm:"):
                 yield version[4:].rpartition("@")[0] or version[4:]
             if locked:
                 yield from _npm_names(_mapping(spec), locked=True)
 
 
-def _package_json(text: str) -> Iterator[str]:
-    yield from _npm_names(_mapping(json.loads(text)))
-
-
-def _package_lock(text: str) -> Iterator[str]:
-    doc = _mapping(json.loads(text))
+def _npm_lock_names(doc: Mapping[str, object]) -> Iterator[str]:
     version = doc.get("lockfileVersion")
-    if version not in (1, 2, 3):
-        raise ValueError("unknown lockfileVersion")
+    if type(version) is not int or version not in (1, 2, 3):
+        raise _Damaged("unknown lockfileVersion")
     yield from _npm_names(doc, locked=True)
-    packages = {} if version == 1 else doc.get("packages")
-    for path, value in _mapping(packages).items():
+    for path, value in _mapping(doc.get("packages", {} if version == 1 else None)).items():
         entry = _mapping(value)
         if "node_modules/" in path:
             yield path.rpartition("node_modules/")[2]
             name = entry.get("name", "")
             if not isinstance(name, str):
-                raise ValueError("name is not a string")
+                raise _Damaged("a name is not a string")
             yield name
         yield from _npm_names(entry)
 
 
-def _names_found_by_line(parse: Callable[[str], object]) -> Callable[[str], Iterable[str]]:
-    """Only check that the file is whole: `scan` finds its names on any line."""
-    def check(text: str) -> Iterable[str]:
-        _mapping(parse(text))
-        return ()
-    return check
-
-
-#: Dependency file -> a strict reader of the npm packages it names. Each raises
-#: ``ValueError`` on a file it cannot read in full. Matched by exact name, as
-#: the tools that own them do. A requirements file has no overall structure to
-#: break, so it is only read line by line.
-_MANIFESTS: Mapping[str, Callable[[str], Iterable[str]]] = {
-    "package.json": _package_json,
-    "package-lock.json": _package_lock,
-    "pyproject.toml": _names_found_by_line(tomllib.loads),
-    "uv.lock": _names_found_by_line(tomllib.loads),
-    "poetry.lock": _names_found_by_line(tomllib.loads),
-    "Pipfile.lock": _names_found_by_line(json.loads),
+#: Dependency file -> its parser and, for npm, the package names in the result.
+#: `scan` finds the names in the others on any line; parsing them only proves
+#: they are whole. Matched by exact name, as the tools that own them do. A
+#: requirements file has no overall structure to check.
+_MANIFESTS: Mapping[str, tuple[Callable[[str], object], Callable[[Mapping[str, object]], Iterator[str]] | None]] = {
+    "package.json": (json.loads, _npm_names),
+    "package-lock.json": (json.loads, _npm_lock_names),
+    "npm-shrinkwrap.json": (json.loads, _npm_lock_names),
+    "pyproject.toml": (tomllib.loads, None),
+    "uv.lock": (tomllib.loads, None),
+    "poetry.lock": (tomllib.loads, None),
+    "Pipfile.lock": (json.loads, None),
 }
 
 
-def _has_content(fp: Path) -> bool:
-    """False for a tracked directory (a submodule) and a symlink to nothing."""
-    return not fp.is_dir() and (fp.exists() or not fp.is_symlink())
+def sdk_imports(files: Mapping[str, _File], providers: tuple[str, ...]) -> dict[str, set[tuple[int, str]]]:
+    """``{path: {(line, class)}}`` for each provider SDK a file imports or, for
+    an npm package file, depends on.
 
-
-def sdk_imports(
-    repo: Path, extensions: frozenset[str], providers: tuple[str, ...], *,
-    manifests: bool, skip: frozenset[str] = frozenset(),
-) -> dict[str, set[tuple[int, str]]]:
-    """``{path: {(line, class)}}`` for each provider SDK a tracked file imports
-    or, when ``manifests``, an npm package file depends on.
-
-    Every manifest is parsed, whatever it names: a truncated one no longer
-    names what it lost, so it is reported as ``INCOMPLETE``. A source file is
-    parsed only if it names an SDK, which an import has to do; when the parse
-    fails, every line naming the SDK counts.
+    A source file is parsed only if it names an SDK, which an import has to do;
+    when its parse fails, every line naming the SDK counts.
     """
     # A dotted module may be split over `from google import genai`, so a
     # Python file is recognised by the last part of the name.
@@ -1431,78 +1409,45 @@ def sdk_imports(
         "javascript": {m: n for n in providers for m in PROVIDERS_BY_NAME[n].npm_packages},
     }
     mention = {
-        language: re.compile(rf"(?<!\w)({'|'.join(map(re.escape, names))})(?!\w)") if names else None
-        for language, names in named.items()
+        language: re.compile(rf"(?<!\w)({'|'.join(map(re.escape, names))})(?!\w)")
+        for language, names in named.items() if names
     }
-
-    def lines_naming_an_sdk(text: str, language: str, klass: str) -> set[tuple[int, str]]:
-        pattern = mention[language]
-        return set() if pattern is None else {
-            (line, pattern_class(named[language][m[1]], klass))
-            for line, content in enumerate(text.split("\n"), 1) for m in pattern.finditer(content)
-        }
-
     out: dict[str, set[tuple[int, str]]] = defaultdict(set)
-    sources: dict[str, _Source] = {}
-    for fp in _tracked_files(repo, extensions, DEPENDENCY_FILENAME_RE if manifests else None):
-        rel = str(fp.relative_to(repo))
-        kind = _source_kind(rel)
-        read_names = _MANIFESTS.get(fp.name) if manifests else None
-        if rel in skip or not (kind or read_names) or not _has_content(fp):
-            continue
-        try:
-            text = fp.read_text(errors="replace")
-        except OSError:
-            out[rel].add((1, INCOMPLETE))
-            continue
-        if kind is not None:
-            if "\0" in text:  # another encoding: no name in it can be recognised
-                out[rel].add((1, INCOMPLETE))
-            pattern = mention[kind[0]]
-            if pattern is not None and pattern.search(text):
-                sources[rel] = _Source(text, *kind)
-        elif read_names is not None:
-            try:
-                depends = set(read_names(fp.read_text(encoding="utf-8-sig")))
-            except (OSError, ValueError, RecursionError):
-                out[rel] |= {(1, INCOMPLETE)} | lines_naming_an_sdk(text, "javascript", CLASS_DIST)
-                continue
-            for package, name in named["javascript"].items():
-                for dependency in depends:
-                    if dependency == package or dependency.startswith(f"{package}/"):
-                        lines = text.split("\n")
-                        line = next((i for i, ln in enumerate(lines, 1) if f'{dependency}"' in ln), 1)
-                        out[rel].add((line, pattern_class(name, CLASS_DIST)))
-    if sources:
-        hits, unread = _semgrep_imports(sources, providers)
-        for rel, found in hits.items():
-            out[rel] |= {(line, pattern_class(name, CLASS_SDK_CLIENT)) for line, name in found}
-        for rel in sorted(unread):
-            print(f"::warning file={_shown(rel)}::could not be parsed; every line naming a "
-                  f"provider SDK counts and fails from {_FLEET_BASELINE_DATE}")
-            out[rel] |= lines_naming_an_sdk(sources[rel].text, sources[rel].language, CLASS_SDK_CLIENT)
+    sources: dict[str, _File] = {}
+    for rel, file in files.items():
+        if file.source[0] in mention and mention[file.source[0]].search(file.text):
+            sources[rel] = file
+        for package, name in named["javascript"].items():
+            for dependency in file.npm_names:
+                if dependency == package or dependency.startswith(f"{package}/"):
+                    lines = enumerate(file.text.split("\n"), 1)
+                    line = next((i for i, ln in lines if f'{dependency}"' in ln), 1)
+                    out[rel].add((line, pattern_class(name, CLASS_DIST)))
+    hits, unparsed = _semgrep_imports(sources, providers) if sources else ({}, set())
+    for rel, found in hits.items():
+        out[rel] |= {(line, pattern_class(name, CLASS_SDK_CLIENT)) for line, name in found}
+    for rel in sorted(unparsed):
+        print(f"::warning file={_shown(rel)}::could not be parsed; every line naming a "
+              f"provider SDK counts and fails from {_FLEET_BASELINE_DATE}")
+        text, (language, _) = sources[rel].text, sources[rel].source
+        for line, content in enumerate(text.split("\n"), 1):
+            for m in mention[language].finditer(content):
+                out[rel].add((line, pattern_class(named[language][m[1]], CLASS_SDK_CLIENT)))
     return out
 
 
 def scan(
-    repo: Path,
-    extensions: frozenset[str],
+    files: Mapping[str, _File],
     patterns: tuple[tuple[str, re.Pattern[str]], ...],
-    skip: frozenset[str] = frozenset(),
     *,
     strip: bool = True,
     registry_aware: bool = True,
     absence_aware: bool = True,
     router_aware: bool = True,
-    extra_filename_re: re.Pattern[str] | None = None,
     imports: Mapping[str, set[tuple[int, str]]] | None = None,
 ) -> list[Match]:
-    """Every pattern hit in every tracked, in-scope file, plus ``imports``: the
+    """Every pattern hit in every file of ``read_tracked``, plus ``imports``: the
     result of ``sdk_imports``, held to the same whole-file exemptions.
-
-    ``skip`` holds repo-relative paths excluded outright -- the allowlist file
-    itself, whose ``reason`` prose legitimately names these same strings and
-    would otherwise have to allowlist itself.
 
     ``registry_aware`` gates the declared-registry exemption (see
     ``_is_declared_registry`` / ``_is_registry_subject``) exactly the way
@@ -1526,7 +1471,7 @@ def scan(
     would stale a consumer's existing entry and redden their `main`
     (alpha-engine-config-I11017).
     """
-    registry_names = _registry_filenames(repo, extensions) if registry_aware else frozenset()
+    registry_names = _registry_filenames(files) if registry_aware else frozenset()
 
     # `dist` is meaningful ONLY inside a dependency/lock file -- a bare
     # distribution name like "anthropic" is a real word that shows up
@@ -1538,7 +1483,7 @@ def scan(
     # this class applied uniformly and produced 79 findings on
     # claude-code-config alone, nearly all inside .sh/.json prose. So `dist`
     # patterns are matched ONLY against files that ALSO match
-    # `extra_filename_re` (dependency-file shaped by name); every other
+    # DEPENDENCY_FILENAME_RE (dependency-file shaped by name); every other
     # pattern class still applies to the full `extensions`-selected set, same
     # as before this class existed.
     dist_suffix = f":{CLASS_DIST}"
@@ -1555,32 +1500,19 @@ def scan(
     }
 
     matches: list[Match] = []
-    for fp in _tracked_files(repo, extensions, extra_filename_re):
-        rel = str(fp.relative_to(repo))
-        if rel in skip or not _has_content(fp):
+    for rel, (text, _, is_dependency_file, _) in files.items():
+        if _is_scanner_source(rel, text):
             continue
-        try:
-            text = fp.read_text(errors="replace")
-        except OSError:
-            matches.append(Match(rel, 1, INCOMPLETE, _starts(INCOMPLETE, rel)))
-            continue
-        found = sorted((imports or {}).get(rel, ()))
-        # Before the exemptions: a file not read in full has not earned one.
-        matches.extend(Match(rel, line, k, _starts(k, rel)) for line, k in found if k == INCOMPLETE)
-        if _is_scanner_source(fp, text):
-            continue
-        if registry_aware and _is_declared_registry(fp, text):
+        if registry_aware and _is_declared_registry(rel, text):
             continue
         if registry_names and _is_registry_subject(text, registry_names):
             continue
         if absence_aware and _is_asserts_absence(text):
             continue
-        is_dependency_file = (
-            extra_filename_re is not None and extra_filename_re.match(fp.name) is not None
-        )
         body = strip_comments(rel, text) if strip else text
         matches.extend(
-            Match(rel, line, klass, _starts(klass, rel)) for line, klass in found if klass != INCOMPLETE
+            Match(rel, line, klass, _starts(klass, rel))
+            for line, klass in sorted((imports or {}).get(rel, ()))
         )
         # Exact prefilters. `required_literals`: a match CONSUMES one of these
         # strings, so a body without any of them has no line that can hit --
@@ -1794,10 +1726,6 @@ def render(report: Report, total_matches: int) -> int:
         )
     waiting: dict[tuple[str, _dt.date | None], set[str]] = defaultdict(set)
     for m in report.pending:
-        if m.pattern_class == INCOMPLETE:
-            print(f"::warning file={_shown(m.path)}::could not be read in full, so this check is "
-                  f"incomplete; repair the file, it fails this check from {m.enforce_from}")
-            continue
         waiting[_row(m.pattern_class).name, m.enforce_from].add(f"{_shown(m.path)}:{m.line} ({m.pattern_class})")
     for (name, start), hits in sorted(waiting.items(), key=str):
         print(
@@ -1813,10 +1741,6 @@ def render(report: Report, total_matches: int) -> int:
         return 0
 
     for m in sorted(report.unallowlisted, key=lambda m: (m.path, m.line)):
-        if m.pattern_class == INCOMPLETE:
-            print(f"::error file={_shown(m.path)}::could not be read in full, so this check is "
-                  f"incomplete; repair the file")
-            continue
         print(
             f"::error file={_shown(m.path)},line={m.line}::"
             f"unallowlisted direct provider linkage ({m.pattern_class}) "
@@ -1900,7 +1824,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     extensions = DEFAULT_EXTENSIONS | (DOC_EXTENSIONS if args.include_docs else frozenset())
     classes = PATTERN_CLASSES if args.include_dist else DEFAULT_PATTERN_CLASSES
-    dep_re = DEPENDENCY_FILENAME_RE if args.include_dist else None
 
     try:
         providers = _selected_providers(args.providers)
@@ -1911,17 +1834,12 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError:
             pass  # allowlist lives outside the repo (a test fixture) -- nothing to skip
         skip = frozenset({allowlist_rel}) if allowlist_rel else frozenset()
-        imports = sdk_imports(
-            repo, extensions, providers, manifests=args.include_dist, skip=skip,
-        )
-        matches = scan(
-            repo, extensions, patterns, skip=skip, extra_filename_re=dep_re, imports=imports,
-        )
+        files = read_tracked(repo, extensions, manifests=args.include_dist, skip=skip)
+        imports = sdk_imports(files, providers)
+        matches = scan(files, patterns, imports=imports)
         raw_matches = scan(
-            repo, extensions, patterns, skip=skip,
-            strip=False, registry_aware=False, absence_aware=False,
-            router_aware=False,
-            extra_filename_re=dep_re, imports=imports,
+            files, patterns, strip=False, registry_aware=False, absence_aware=False,
+            router_aware=False, imports=imports,
         )
         allowlist = load_allowlist(allowlist_path, all_pattern_classes())
     except GuardError as exc:
