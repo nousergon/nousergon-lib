@@ -1,0 +1,159 @@
+"""Each test is named for the failure it prevents."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+from nousergon_lib.component_registry import RegistryError, check, load, main
+
+EMITTED = {"status": "emitted", "reason": "one record per run"}
+ROW: dict[str, object] = {
+    "component_id": "example_deploy",
+    "owning_repo": "example-ops",
+    "substrate": "shared-box",
+    "origin": "systemd:example-deploy.timer",
+    "owner": "someone",
+    "lifecycle": "in-service",
+    "cadence_minutes": 5,
+    "cadence_source": "the timer",
+    "signals": dict.fromkeys(("execution", "cost", "resource", "data", "outcome"), EMITTED),
+    "authority_tier": "observe-only",
+    "log_location": "the journal",
+    "alert_channel": "an alarm",
+    "severity_source": "the record",
+    "console_surface": "the checks page",
+    "retention": "unknown",
+    "retention_reason": "not audited",
+}
+OFF = {"cadence_minutes": None, "cadence_source": None, "lifecycle_reason": "r", "lifecycle_owner": "o"}
+PENDING = {**OFF, "lifecycle": "pending", "pending_since": "2026-12-22", "promotes_when": "it is deployed"}
+
+
+def write(folder: Path, name: str = "example_deploy", **changes: object) -> Path:
+    folder.mkdir(exist_ok=True)
+    row = {key: value for key, value in {**ROW, "component_id": name, **changes}.items() if value is not None}
+    _ = (folder / f"{name}.yaml").write_text(yaml.safe_dump(row, sort_keys=False), encoding="utf-8")
+    return folder
+
+
+def test_a_valid_row_is_refused(tmp_path: Path) -> None:
+    write(tmp_path, "every_minute", cadence="continuous", interval_minutes=1, cadence_minutes=None)
+    write(tmp_path, "a_step", parent_component="example_deploy")
+    write(tmp_path, "not_yet", **PENDING, lifecycle_reexam="2027-01-05")
+    write(tmp_path, "gone", **OFF, lifecycle="retired", lifecycle_reexam="never")
+    write(tmp_path)
+    assert check([tmp_path]) == []
+    assert main([str(tmp_path)]) == 0
+    assert load(tmp_path)["example_deploy"]["origin"] == "systemd:example-deploy.timer"
+
+
+@pytest.mark.parametrize(
+    "second",
+    [{}, {"name": "other", "alias_ids": ["example_deploy"]}, {"name": "other", "alias_ids": "example_deploy"}],
+)
+def test_one_of_two_declarations_wins_silently(tmp_path: Path, second: dict[str, object]) -> None:
+    old, new = write(tmp_path / "old"), write(tmp_path / "new", **second)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(RegistryError, match="also declared by"):
+        _ = load(new, old)
+    assert any("also declared by" in problem for problem in check([new], beside=[old]))
+
+
+def test_old_rows_that_readers_accept_block_every_reader(tmp_path: Path) -> None:
+    """The old home is frozen: some of its rows repeat a key or share an alias, and nobody can fix them."""
+    old = write(tmp_path / "old", "first", alias_ids=["shared"])
+    _ = write(old, "second", alias_ids=["shared"])
+    with (old / "first.yaml").open("a", encoding="utf-8") as file:
+        _ = file.write("retention: again\n")
+    new = write(tmp_path / "new")
+    assert set(load(new, old)) == {"example_deploy", "first", "second"}
+    assert check([new], beside=[old]) == []
+    problems = check([old])
+    assert any("DuplicateKeyError" in problem for problem in problems)
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("broken.yaml", "a: [secret"),
+        ("no_id.yaml", "owner: secret"),
+        ("a_list.yaml", "- secret"),
+        ("a_date.yaml", "component_id: x\nsince: 2026-13-45"),
+        ("skipped.yml.bak", "secret"),
+    ],
+)
+def test_part_of_the_registry_reads_as_all_of_it(tmp_path: Path, name: str, text: str) -> None:
+    folder = write(tmp_path / "rows")
+    _ = (folder / name).write_text(text, encoding="utf-8")
+    with pytest.raises(RegistryError) as raised:
+        _ = load(folder)
+    assert name in str(raised.value) and "secret" not in str(raised.value)
+    assert len(check([folder])) == 1
+
+
+def test_an_empty_or_missing_folder_reads_as_no_components(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "empty").mkdir()
+    for folders in ([tmp_path / "empty"], [tmp_path / "missing"], []):
+        with pytest.raises(RegistryError):
+            _ = load(*folders)
+        assert check(folders)
+    assert main([str(tmp_path / "*" / "observability.d")]) == 1
+    assert "unreadable: FileNotFoundError" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"cadence_minute": 5}, "row: a key the schema does not have"),
+        ({"signals": {**dict.fromkeys(("execution", "cost", "resource", "data"), EMITTED)}}, "signals.outcome: "),
+        (
+            {
+                "signals": {
+                    **dict.fromkeys(("execution", "cost", "resource", "data"), EMITTED),
+                    "outcome": {"status": "absent"},
+                }
+            },
+            "needs a reason",
+        ),
+        (
+            {
+                "signals": {
+                    **dict.fromkeys(("execution", "cost", "resource", "data"), EMITTED),
+                    "outcome": {**EMITTED, "secret": None},
+                }
+            },
+            "signals.outcome: a key",
+        ),
+        ({"owner": "Unknown"}, "owner is unknown"),
+        ({"owning_repo": "example/ops"}, "owning_repo: "),
+        ({"alert_channel": "  "}, "alert_channel: "),
+        ({"alert_channel": "unknown"}, "needs alert_channel_reason"),
+        ({"substrate": "github-actions", "origin": "elsewhere/.github/workflows/x.yml"}, "starts with owning_repo"),
+        ({"cadence_minutes": 0}, "cadence_minutes: "),
+        ({"cadence_minutes": True}, "cadence_minutes: "),
+        ({"cadence_minutes": float("nan")}, "cadence_minutes: "),
+        ({"cadence_source": None}, "go together"),
+        ({"cadence": "event_driven"}, "not both"),
+        ({"cadence": "continuous", "cadence_minutes": None}, "interval_minutes go together"),
+        ({"lifecycle": "disabled"}, "needs lifecycle_reason"),
+        ({**OFF, "lifecycle": "disabled", "lifecycle_reexam": "later", "cadence_minutes": 5}, "has no cadence"),
+        ({**PENDING, "lifecycle_reexam": "2027-01-06"}, "within 14 days"),
+        ({**PENDING, "lifecycle_reexam": "soon"}, "dates for pending_since"),
+        ({"parent_component": "nobody"}, "names no other declared component"),
+        ({"event_trigger_anchor": "example_deploy"}, "names no other declared component"),
+    ],
+)
+def test_a_row_reads_as_declared_and_is_not(tmp_path: Path, changes: dict[str, object], reason: str) -> None:
+    problems = check([write(tmp_path / "rows", **changes)])  # pyright: ignore[reportArgumentType]
+    assert len(problems) == 1 and reason in problems[0]
+    assert "secret" not in problems[0]
+
+
+def test_a_row_can_not_be_found_by_its_id(tmp_path: Path) -> None:
+    folder = write(tmp_path / "rows")
+    _ = (folder / "example_deploy.yaml").rename(folder / "example-deploy.yaml")
+    assert check([folder]) == [
+        f"{folder / 'example-deploy.yaml'}: the file is named after its component_id, with .yaml"
+    ]
