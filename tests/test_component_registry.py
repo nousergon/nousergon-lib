@@ -43,7 +43,7 @@ def write(folder: Path, name: str = "example_deploy", **changes: object) -> Path
 
 def test_a_valid_row_is_refused(tmp_path: Path) -> None:
     write(tmp_path, "every_minute", cadence="continuous", interval_minutes=1, cadence_minutes=None)
-    write(tmp_path, "a_step", parent_component="example_deploy")
+    write(tmp_path, "a_step", parent_component="example_deploy", onboarded_on=date(2026, 12, 22))
     write(tmp_path, "on_demand", **EVENT, event_trigger_anchor="example_deploy", event_trigger_anchor_reason="r")
     write(tmp_path, "not_yet", **PENDING, lifecycle_reexam=date(2027, 1, 5))
     write(tmp_path, "gone", **OFF, lifecycle="retired", lifecycle_reexam="never")
