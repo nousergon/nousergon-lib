@@ -34,8 +34,9 @@ MAX_BLOCK = 20_000
 _DEPTH = 3
 _LINE = re.compile(r"- \*\*(\d[a-z]) [^*]+\.\*\* .+\.")
 _STATUS = re.compile(r"- `(\w+)` (passes|fails): .+\.")
+_LIST = re.compile(r"\s*(?:[-+]|\*(?!\*)|\d+[.)])")
 #: A damaged or quoted ``rubric:`` line still marks its fence as a rubric block.
-_RUBRIC_KEY = re.compile(r"^[^\w\n]*rubric[^\w\n]*:", re.MULTILINE)
+_RUBRIC_KEY = re.compile(r"^[^\w\n]*rubric[^\w\n]*:", re.MULTILINE | re.IGNORECASE)
 
 
 class Answer(BaseModel):
@@ -66,13 +67,15 @@ class Rubric(NamedTuple):
 def load_rubric() -> Rubric:
     """The packaged rubric. Raises unless every list line has its full form and the count is the stated one."""
     text = files("nousergon_lib").joinpath(RUBRIC_FILE).read_text(encoding="utf-8")
+    if not text.replace("\n", "").isprintable():
+        raise ValueError(f"{RUBRIC_FILE} holds a control character")
     rubric = Rubric([], [], [])
     for line in text.split("\n"):
         if match := _LINE.fullmatch(line):
             rubric.ids.append(match[1])
         elif match := _STATUS.fullmatch(line):
             (rubric.passing if match[2] == "passes" else rubric.failing).append(match[1])
-        elif line.lstrip().startswith("-") or not line.isprintable():
+        elif _LIST.match(line):
             raise ValueError(f"{RUBRIC_FILE} has a damaged line")
     names = [*rubric.ids, *rubric.passing, *rubric.failing]
     if not all(rubric) or len(set(names)) != len(names) or f"This rubric has {len(rubric.ids)} lines." not in text:
