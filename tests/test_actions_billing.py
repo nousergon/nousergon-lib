@@ -22,8 +22,8 @@ psycopg2 = pytest.importorskip("psycopg2")
 
 NOW = datetime(2030, 3, 4, 12, tzinfo=timezone.utc)
 NEWEST, DAY_BEFORE = date(2030, 3, 1), date(2030, 2, 28)  # settled 48 hours after their end
-ARGS = ["--org", "example", "--repo", "private-a", "--daily-cap", "100", "--days", "2", "--bucket", "example-bucket",
-        "--cadence-minutes", "1440", "--grace-minutes", "120", "--not-counted", "public-b", "--publish"]
+ARGS = ["--org", "example", "--daily-cap", "100", "--days", "2", "--bucket", "example-bucket",
+        "--cadence-minutes", "1440", "--grace-minutes", "120", "--free-repo", "public-b", "--publish"]
 
 
 def item(day: str, quantity: float, repo: str | None = "private-a", **changes: object) -> dict[str, object]:
@@ -81,17 +81,12 @@ def measured(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     return runs
 
 
-def fake_github(monkeypatch: pytest.MonkeyPatch, rows: list[dict], names: dict[str, str] | None = None) -> list[str]:
-    """GitHub's two endpoints: usage filtered by month, and a repository by its current full name or 404."""
+def fake_github(monkeypatch: pytest.MonkeyPatch, rows: list[dict]) -> list[str]:
+    """GitHub's usage endpoint, filtered by month."""
     asked: list[str] = []
 
     def api(_method, path, _token):
         asked.append(path)
-        if path.startswith("/repos/"):
-            name = {"private-a": "example/private-a", **(names or {})}.get(path.rpartition("/")[2])
-            if name is None:
-                raise urllib.error.HTTPError(path, 404, "Not Found", Message(), io.BytesIO())
-            return {"name": name.rpartition("/")[2], "full_name": name}, ""
         month = f"-{int(path.rpartition('=')[2]):02d}-"
         return {"usageItems": [row for row in rows if month in str(row["date"])]}, ""
 
@@ -109,8 +104,8 @@ def rows(database_url):
 
 def test_a_corrected_total_replaces_the_stored_one_and_a_rerun_changes_nothing(database_url, measured, monkeypatch, capsys):
     asked = fake_github(monkeypatch, [
-        item("2030-02-28", 60), item("2030-03-01", 70), item("2030-03-01", 80, "Example/Private-A"),
-        item("2030-03-01", 9, "public-b"), item("2030-03-02", 30),
+        item("2030-02-28", 60), item("2030-03-01", 70), item("2030-03-01", 80, "example/private-a"),
+        item("2030-03-01", 9, "Example/Public-B"), item("2030-03-02", 30),
     ])
     monkeypatch.setenv("DATABASE_URL", database_url)
     actions_billing.store(database_url, {NEWEST: {"github_billed_minutes": 149}}, "earlier", datetime(2020, 1, 1, tzinfo=timezone.utc))
@@ -126,8 +121,6 @@ def test_a_corrected_total_replaces_the_stored_one_and_a_rerun_changes_nothing(d
     assert asked[:2] == [f"/organizations/example/settings/billing/usage?year=2030&month={month}" for month in (2, 3)]
     assert measured[0] == {
         "day:2030-02-28": ("ok", "60 minutes, cap 100"), "day:2030-03-01": ("attention", "150 minutes, cap 100"),
-        "repo:private-a": ("ok", "GitHub knows it by this name"),
-        "scope": ("ok", "every repository with minutes from 2030-02-28 to 2030-03-01 is declared"),
     }
     assert "private-a" not in capsys.readouterr().out.lower()
 
@@ -158,38 +151,27 @@ def test_a_day_whose_row_was_refused_is_not_healthy(database_url, measured, monk
         "ok", ("unknown", "not stored, a run that started later wrote this row; 70 minutes, cap 100"))
 
 
-def test_a_stored_total_is_never_lowered_whatever_was_left_out(database_url, measured, monkeypatch):
-    both = [item("2030-02-28", 60), item("2030-03-01", 30), item("2030-03-01", 90, "private-c")]
-    renamed = [*both[:2], item("2030-03-01", 40, "private-c"), item("2030-03-01", 50, "private-d")]
-    c, d = {"private-c": "example/private-c"}, {"private-c": "example/private-d", "private-d": "example/private-d"}
+def test_no_rename_hides_minutes_and_a_partial_answer_never_lowers_a_stored_total(database_url, measured, monkeypatch):
+    """Each step is one run over the same settled day; 120 minutes are stored first."""
     monkeypatch.setenv("DATABASE_URL", database_url)
-
-    def grade(usage, names, *args):
-        fake_github(monkeypatch, usage, names)
-        actions_billing.main([*ARGS, *args])
-        return measured[-1]["day:2030-03-01"]
-
-    assert grade(both, c, "--repo", "private-x")[0] == "unknown"
-    assert rows(database_url) == {}  # nor is a partial total the first one stored
-    assert grade(both, c, "--repo", "private-c") == ("attention", "120 minutes, cap 100")
-    good = rows(database_url)
-    assert good[NEWEST]["github_billed_minutes"] == 120
-
-    for usage, names, args in ((both, c, ["--repo", "private-x"]), (renamed, d, ["--repo", "private-c"])):
-        state, detail = grade(usage, names, *args)
-        assert (state, detail.partition(";")[0]) == ("unknown", "a counted repository was not confirmed")
-        assert rows(database_url) == good
-
-    for usage, names, args, total in (
-        (renamed, d, ["--repo", "private-d"], 80),  # the operator switches to the new name
-        (renamed, d, ["--repo", "private-d", "--not-counted", "private-c"], 80),
-        (both, c, ["--not-counted", "private-c"], 30),  # a shortened list
-        (both[:2], c, ["--repo", "private-c"], 30),  # a partial answer
+    for used, total in (
+        ({"private-a": 30, "private-c": 90}, 120),
+        ({"private-a": 30, "private-d": 90}, 120),  # renamed: only the new name is left
+        ({"private-a": 30, "private-c": 40, "private-d": 50}, 120),  # renamed that day: split over both names
+        ({"private-a": 80, "private-c": 40, "private-d": 50}, 170),  # split, while another repository's figure rises
     ):
-        assert grade(usage, names, *args) == (
-            "unknown", f"not stored, the new total is lower than the stored 120; {total} minutes, cap 100")
-        assert measured[-1]["scope"][0] != "ok"
-        assert rows(database_url)[NEWEST] == good[NEWEST]
+        fake_github(monkeypatch, [item("2030-03-01", minutes, repo) for repo, minutes in used.items()])
+        actions_billing.main(ARGS)
+        assert measured[-1]["day:2030-03-01"] == ("attention", f"{total} minutes, cap 100")
+        report = rows(database_url)[NEWEST]
+        assert report["github_billed_minutes"] == total
+        assert {line["repo"]: int(line["minutes"]) for line in report["github_usage_by_repo_sku"]} == used
+
+    fake_github(monkeypatch, [item("2030-03-01", 80)])
+    actions_billing.main(ARGS)
+    assert measured[-1]["day:2030-03-01"] == (
+        "unknown", "not stored, the new total is lower than the stored 170; 80 minutes, cap 100")
+    assert rows(database_url)[NEWEST] == report
 
 
 def test_the_database_time_is_noted_before_github_is_read(monkeypatch, measured):
@@ -201,7 +183,7 @@ def test_the_database_time_is_noted_before_github_is_read(monkeypatch, measured)
     monkeypatch.setattr(actions_billing, "store", lambda *a: order.append("store") or {})
     monkeypatch.setenv("DATABASE_URL", "unused")
     actions_billing.main(ARGS)
-    assert order == ["clock", "github", "github", "github", "store"]  # two months, one repository
+    assert order == ["clock", "github", "github", "store"]  # two months
 
 
 def test_a_direct_run_touches_neither_the_database_nor_the_record(monkeypatch, capsys):
@@ -218,10 +200,10 @@ def test_a_direct_run_touches_neither_the_database_nor_the_record(monkeypatch, c
 SETTLED = [item("2030-02-28", 60), item("2030-03-01", 70)]
 
 
-def run(monkeypatch, measured, rows, *args, names=None):
+def run(monkeypatch, measured, rows, *args):
     """Measure with a stubbed database; ``({key: (state, detail)}, stored days)``."""
     stored: list[date] = []
-    fake_github(monkeypatch, rows, names)
+    fake_github(monkeypatch, rows)
     monkeypatch.setattr(actions_billing, "database_time", lambda _url: NOW)
     monkeypatch.setattr(actions_billing, "store", lambda _url, reports, *_: stored.extend(reports) or {})
     monkeypatch.setenv("DATABASE_URL", "unused")
@@ -233,7 +215,7 @@ def test_every_day_of_the_window_is_graded_after_an_outage(monkeypatch, measured
     facts, _ = run(monkeypatch, measured, [item("2030-02-27", 500), *SETTLED], "--days", "3")
     assert facts["day:2030-02-27"][0] == "attention"
     facts, _ = run(monkeypatch, measured, SETTLED, "--days", "3")
-    assert (facts["day:2030-02-27"][0], facts["scope"][0]) == ("unknown", "unknown")
+    assert facts["day:2030-02-27"][0] == "unknown"
 
 
 def test_storage_does_not_make_a_missing_day_measured(monkeypatch, measured):
@@ -243,10 +225,9 @@ def test_storage_does_not_make_a_missing_day_measured(monkeypatch, measured):
     assert facts["day:2030-03-01"][0] == "unknown"
 
 
-def test_a_new_repository_with_minutes_is_not_left_out_silently(monkeypatch, measured):
-    facts, _ = run(monkeypatch, measured, [*SETTLED, item("2030-03-01", 5, "new-one"), item("2030-03-01", 5, "Public-B")])
-    assert facts["scope"][0] == "attention"
-    assert facts["scope"][1].endswith(": new-one")
+def test_a_new_repository_is_counted_and_only_a_listed_one_is_free(monkeypatch, measured):
+    facts, _ = run(monkeypatch, measured, [*SETTLED, item("2030-03-01", 50, "new-one"), item("2030-03-01", 5, "Public-B")])
+    assert facts["day:2030-03-01"] == ("attention", "120 minutes, cap 100")
 
 
 def test_an_explicit_zero_is_measured(monkeypatch, measured):
@@ -264,7 +245,6 @@ def test_a_day_that_can_still_grow_is_neither_graded_nor_stored(monkeypatch, mea
                                                   item("2030-03-03", 5, "new-one")])
     assert [key for key in facts if key.startswith("day:")][-1] == f"day:{newest}"
     assert max(stored) == date.fromisoformat(newest)
-    assert facts["scope"][0] == "ok"
 
 
 @settings(deadline=None)  # a slow CI runner is not a failure
@@ -301,18 +281,7 @@ def test_a_line_that_cannot_be_counted_makes_its_day_unknown_and_keeps_the_store
     assert facts["day:2030-03-01"][1].endswith("at least 70 minutes counted, cap 100")
 
 
-def test_a_counted_repo_is_healthy_only_when_github_confirms_it(monkeypatch, measured):
-    facts, _ = run(monkeypatch, measured, SETTLED, "--repo", "Example/quiet", names={"quiet": "Example/quiet"})
-    assert facts["repo:quiet"] == ("ok", "GitHub knows it by this name")
-    # Renamed or moved to another owner (GitHub redirects both), then deleted or mistyped.
-    for names in ({"quiet": "example/new-name"}, {"quiet": "elsewhere/quiet"}, {}):
-        facts, _ = run(monkeypatch, measured, SETTLED, "--repo", "quiet", names=names)
-        assert facts["repo:quiet"][0] == "unknown"
-    facts, _ = run(monkeypatch, measured, SETTLED, "--repo", "example/PRIVATE-A")
-    assert [key for key in facts if key.startswith("repo:")] == ["repo:private-a"]
-
-
-@pytest.mark.parametrize("bad", [["--repo", "rejected-value/x"], ["--repo", "/rejected-value"], ["--not-counted", "example/rejected-value/"], ["--days", "rejected-value"], ["--repo", "public-b"]])
+@pytest.mark.parametrize("bad", [["--free-repo", "rejected-value/x"], ["--free-repo", "/rejected-value"], ["--free-repo", "example/rejected-value/"], ["--days", "rejected-value"]])
 def test_refused_arguments_are_not_echoed(bad, capsys):
     with pytest.raises(SystemExit) as refused:
         actions_billing.main([*ARGS, *bad])

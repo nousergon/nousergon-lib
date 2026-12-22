@@ -11,45 +11,41 @@ exit status come from :func:`nousergon_lib.run_check.run_check`. The declared ke
 
 * ``day:DATE``, each graded day: ``unknown`` with no counted line, which is never zero, or with a
   line that cannot be used (no product, SKU, unit or repository, minutes under a product other than
-  Actions, an unexpected unit, a negative or fractional quantity), when any counted repository is
-  ``unknown``, or when its row could not be stored: the stored total is higher, or a run that
-  started later had written it. Otherwise ``attention`` over the cap, else ``ok``.
-* ``repo:NAME``, each counted repository: ``ok`` when GitHub still resolves its full name, asked in
-  every run before anything is stored. ``unknown`` when it does not: renamed, moved, deleted or
-  mistyped. Its minutes may then be missing from any day, so no day is stored.
-* ``scope``: ``attention`` when a repository used minutes and is neither counted (``--repo``) nor
-  declared as not counted (``--not-counted``), such as a new private one. ``unknown`` when a graded
-  day is ``unknown``.
+  Actions, an unexpected unit, a negative or fractional quantity), or when its row could not be
+  stored: the stored total is higher, or a run that started later had written it. Otherwise
+  ``attention`` over the cap, else ``ok``.
+
+Every Actions minute GitHub bills to the organization is counted, except those of the repositories
+named by ``--free-repo``: standard runners are free in public repositories. So a new or renamed
+repository, or a mistyped name in that list, can only raise the total. A repository in the list
+whose minutes are billed, because it became private or uses larger runners, is not noticed.
 
 A breach stays in the graded days, and the check stays red, for at most ``--days`` days. After an
 outage longer than that, start the scheduled unit once with a larger ``--days``: it stores and
 grades the gap, and stays the only publisher.
 
 A day that is ``unknown`` is not stored, and a stored total is never replaced by a lower one: a lower
-figure for a settled day means a repository was renamed or left out, or GitHub's answer was partial,
-and the figures alone cannot tell that from a real correction. So a real downward correction, or
-taking a repository out of ``--repo``, keeps the higher total and leaves the day ``unknown`` until it
-leaves the graded days. A higher total is stored by the next run. A row carries the
-database's own time from before GitHub was read, and only a later time replaces it, so a run that
-started earlier cannot overwrite one that started later. That does not prove which of two GitHub
-answers is newer; the next run writes again. This module is the
-table's only writer.
+figure for a settled day can mean that GitHub's answer was partial, and the figures alone cannot
+tell that from a real correction. So a real downward correction, or adding a repository to
+``--free-repo``, keeps the higher total and leaves the day ``unknown`` until it leaves the graded
+days. A higher total is stored by the next run. A row carries the database's own time from before
+GitHub was read, and only a later time replaces it, so a run that started earlier cannot overwrite
+one that started later. That does not prove which of two GitHub answers is newer; the next run
+writes again. This module is the table's only writer.
 
 GitHub lists use, not zeros: an explicit zero line counts as measured, but a day with no line stays
 ``unknown``.
 
 Minutes are GitHub's own figures: whole job minutes on GitHub-hosted runners, every SKU at face
 value. GitHub no longer weights minutes by operating system (its plans count cost instead), so no
-multiplier is applied. Only the repositories the caller names are counted, because standard runners
-are free in public ones.
+multiplier is applied.
 
 GitHub budgets and included-usage alerts are the standard for spend, but they are monthly, in
 dollars, and keep no history. They cannot answer "was that day over the daily cap".
 
 ``python -m nousergon_lib.actions_billing --help`` lists the arguments. It reads
-``GITHUB_BILLING_TOKEN`` (allowed to read the organization's billing and the counted repositories)
-and, with ``--publish``, ``DATABASE_URL``. Without ``--publish`` it only prints: nothing is stored or
-published. Needs the ``[postgres]`` extra.
+``GITHUB_BILLING_TOKEN`` (allowed to read the organization's billing) and, with ``--publish``,
+``DATABASE_URL``. Without ``--publish`` it only prints: nothing is stored or published. Needs the ``[postgres]`` extra.
 """
 
 from __future__ import annotations
@@ -142,10 +138,6 @@ class UsageReport(_Strict):
     items: list[UsageItem] = Field(alias="usageItems")
 
 
-class Repository(_Strict):
-    full_name: str
-
-
 def fetch_usage(org: str, window: Sequence[date], token: str) -> list[UsageItem]:
     """The organization's usage lines for the days of ``window``, one request per month."""
     items: list[UsageItem] = []
@@ -167,25 +159,10 @@ def repository_name(text: str, org: str) -> str | None:
     return found[2]
 
 
-def confirm_repo(org: str, repo: str, token: str) -> str | None:
-    """Why ``repo``'s minutes cannot be trusted, or ``None`` when GitHub still knows it by its full name."""
-    path = f"/repos/{urllib.parse.quote(org, safe='')}/{urllib.parse.quote(repo, safe='')}"
-    try:
-        body, _ = api_json("GET", path, token)
-    except urllib.error.HTTPError as exc:
-        return f"GitHub answers HTTP {exc.code} for it"
-    # GitHub redirects a renamed or transferred repository to where it is now.
-    found = Repository.model_validate(body).full_name
-    return None if found.casefold() == f"{org}/{repo}".casefold() else "it was renamed or moved"
-
-
-def daily_usage(
-    items: Sequence[UsageItem], org: str, repos: Sequence[str]
-) -> tuple[dict[date, DayUsage], list[str]]:
-    """``(usage, uncounted)``: each day's usage of ``repos``, and the other repositories with minutes."""
-    wanted = {repo.casefold(): repo for repo in repos}
+def daily_usage(items: Sequence[UsageItem], org: str, free_repos: Sequence[str]) -> dict[date, DayUsage]:
+    """Each day's usage of every repository that is not in ``free_repos``."""
+    free = {repo.casefold() for repo in free_repos}
     days: defaultdict[date, DayUsage] = defaultdict(DayUsage)
-    uncounted: set[str] = set()
     for item in items:
         product, sku, unit = (text.strip().casefold() for text in (item.product, item.sku, item.unit_type))
         unusable = days[item.day].unusable
@@ -205,11 +182,9 @@ def daily_usage(
             unusable.append("an Actions line is not in minutes")
         elif item.quantity < 0 or not item.quantity.is_integer():
             unusable.append("an Actions line has a negative or fractional quantity")
-        elif repo := wanted.get(name.casefold()):
-            days[item.day].minutes[repo, sku] += int(item.quantity)
-        elif item.quantity:
-            uncounted.add(name)
-    return dict(days), sorted(uncounted)
+        elif name.casefold() not in free:
+            days[item.day].minutes[name, sku] += int(item.quantity)
+    return dict(days)
 
 
 def grade_day(usage: DayUsage, daily_cap: int) -> tuple[Literal["ok", "attention", "unknown"], str]:
@@ -289,56 +264,35 @@ def _window(args: argparse.Namespace, now: datetime) -> list[date]:
 
 def expected_keys(args: argparse.Namespace, now: datetime) -> tuple[str, ...]:
     """What must be measured, from the command line and the date alone."""
-    return *(f"day:{day}" for day in _window(args, now)), *(f"repo:{repo}" for repo in args.repo), "scope"
+    return tuple(f"day:{day}" for day in _window(args, now))
 
 
 def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measurement]:
-    """Read the usage, confirm every counted repository, store the usable days, then state each expected key."""
+    """Read the usage, store the usable days, then state each graded day."""
     window = _window(args, now)
-    newest = window[-1]
     cap: int = args.daily_cap
-
-    def state(key: str, value: Literal["ok", "attention", "unknown"], detail: str, day: date = newest) -> Measurement:
-        return Measurement(key=key, state=value, detail=detail, observed_at=now, max_age=MAX_AGE,
-                           final_at=_final_at(day, args.settle_hours))
-
     token = _env(TOKEN_ENV)
     observed_at = database_time(_env(DATABASE_URL_ENV)) if args.publish else None
+    grades: dict[date, tuple[Literal["ok", "attention", "unknown"], str]]
     try:
         items = fetch_usage(args.org, window, token)
     except urllib.error.HTTPError as exc:
-        why = f"GitHub billing usage answered HTTP {exc.code}"
-        return [state(key, "unknown", why) for key in expected_keys(args, now)]
-    days, uncounted = daily_usage(items, args.org, args.repo)
-    usages = {day: days.get(day, DayUsage()) for day in window}
-    unconfirmed = {repo: confirm_repo(args.org, repo, token) for repo in args.repo}
-    if any(unconfirmed.values()):
-        for usage in usages.values():
-            usage.unusable.append("a counted repository was not confirmed")
-    grades = {day: grade_day(usage, cap) for day, usage in usages.items()}
-    usable = [day for day in window if grades[day][0] != "unknown"]
-    _log("read", run_id, days={str(day): value for day, (value, _) in grades.items()})
-    if observed_at is not None:
-        reports = {day: day_report(day, usages[day].minutes, cap) for day in usable}
-        refused = store(_env(DATABASE_URL_ENV), reports, run_id, observed_at)
-        _log("store", run_id, stored=len(reports) - len(refused), refused=[str(day) for day in refused])
-        for day, why in refused.items():
-            grades[day] = "unknown", f"not stored, {why}; {grades[day][1]}"
-
-    measured = [state(f"day:{day}", value, detail, day) for day, (value, detail) in grades.items()]
-    for repo, why in unconfirmed.items():
-        measured.append(state(f"repo:{repo}", "unknown" if why else "ok", why or "GitHub knows it by this name"))
-
-    declared = {repo.casefold() for repo in args.not_counted}
-    undeclared = [repo for repo in uncounted if repo.casefold() not in declared]
-    if undeclared:
-        why = "used minutes, but neither counted nor declared as not counted: " + ", ".join(undeclared)
-        measured.append(state("scope", "attention", why))
-    elif any(value == "unknown" for value, _ in grades.values()):
-        measured.append(state("scope", "unknown", "a graded day was not measured"))
+        grades = dict.fromkeys(window, ("unknown", f"GitHub billing usage answered HTTP {exc.code}"))
     else:
-        measured.append(state("scope", "ok", f"every repository with minutes from {window[0]} to {newest} is declared"))
-    return measured
+        days = daily_usage(items, args.org, args.free_repo)
+        grades = {day: grade_day(days.get(day, DayUsage()), cap) for day in window}
+        _log("read", run_id, days={str(day): value for day, (value, _) in grades.items()})
+        if observed_at is not None:
+            reports = {day: day_report(day, days[day].minutes, cap) for day in window if grades[day][0] != "unknown"}
+            refused = store(_env(DATABASE_URL_ENV), reports, run_id, observed_at)
+            _log("store", run_id, stored=len(reports) - len(refused), refused=[str(day) for day in refused])
+            for day, why in refused.items():
+                grades[day] = "unknown", f"not stored, {why}; {grades[day][1]}"
+    return [
+        Measurement(key=f"day:{day}", state=value, detail=detail, observed_at=now, max_age=MAX_AGE,
+                    final_at=_final_at(day, args.settle_hours))
+        for day, (value, detail) in grades.items()
+    ]
 
 
 class _Parser(argparse.ArgumentParser):
@@ -346,24 +300,12 @@ class _Parser(argparse.ArgumentParser):
         self.exit(2, "invalid arguments; see --help\n")  # argparse's own text repeats the rejected value
 
 
-def _repo_names(values: Sequence[str], org: str) -> list[str]:
-    """Bare names from ``name`` or ``org/name``, each once whatever its case."""
-    names: dict[str, str] = {}
-    for value in values:
-        name = repository_name(value, org)
-        if name is None:
-            raise ValueError("a repository must be NAME or ORG/NAME in --org")
-        names.setdefault(name.casefold(), name)
-    return list(names.values())
-
-
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = _Parser(prog="python -m nousergon_lib.actions_billing", description=__doc__,
                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--org", required=True)
-    parser.add_argument("--repo", action="append", required=True, help="repository to count, NAME or ORG/NAME; repeat")
-    parser.add_argument("--not-counted", action="append", default=[],
-                        help="repository whose minutes are deliberately not counted, such as a public one; repeat")
+    parser.add_argument("--free-repo", action="append", default=[],
+                        help="repository whose minutes are free, NAME or ORG/NAME; every other one is counted; repeat")
     parser.add_argument("--daily-cap", type=int, required=True, help="minutes per UTC day")
     parser.add_argument("--days", type=int, default=3,
                         help="newest settled UTC days to store and grade, 1 to 31 (default %(default)s)")
@@ -377,12 +319,9 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--publish", action="store_true",
                         help="store the days and publish the record; only the scheduled unit passes this")
     args = parser.parse_args(argv)
-    try:
-        args.repo, args.not_counted = _repo_names(args.repo, args.org), _repo_names(args.not_counted, args.org)
-    except ValueError:
-        parser.exit(2, "--repo and --not-counted take NAME or ORG/NAME in --org\n")
-    if {repo.casefold() for repo in args.repo} & {repo.casefold() for repo in args.not_counted}:
-        parser.exit(2, "a repository is in both --repo and --not-counted\n")
+    args.free_repo = [repository_name(value, args.org) for value in args.free_repo]
+    if None in args.free_repo:
+        parser.exit(2, "--free-repo takes NAME or ORG/NAME in --org\n")
     if not 1 <= args.days <= 31 or not 1 <= args.settle_hours <= 240:
         parser.exit(2, "--days must be between 1 and 31, and --settle-hours between 1 and 240\n")
     if min(args.daily_cap, args.cadence_minutes, args.grace_minutes) <= 0:
