@@ -28,28 +28,33 @@ attention. An entry for a file that is not a scheduled workflow there makes the 
 schedule running: one where no schedule could be graded, because it has none or all are
 new or disabled, is ``unknown``, not ok.
 
-Each scheduled workflow gets one state, and its repository the worst of them:
+A workflow is ok only while its newest successful scheduled run is young enough: it must have
+started at or after the last fire but one of its schedule, or the last fire that GitHub, which
+starts runs late, has had time to act on, whichever is earlier. So one missed or failed run is
+not a fault. Nothing else makes a workflow ok. The other states say why there is no such
+success:
 
 =========== =====================================================================
-ok          runs on time, and recent runs succeed
-failing     its newest runs failed, or most recent runs did (see :func:`_failing`)
-stopped     no completed run for two cron intervals, or GitHub switched it off
-never_ran   declared for two cron intervals without a completed scheduled run
-unknown     it could not be measured; never counted healthy
+failing     a run since then failed
+stopped     no run since then, or GitHub switched the schedule off
+never_ran   no scheduled run has ever completed
+no_result   runs since then only ended cancelled or skipped
+unknown     it could not be read
 known       failing as declared in ``known_failing``: reported, not a fault
 disabled    a person switched it off: reported, not a fault
-new         file changed recently, first run still due: reported, not a fault
+new         the file had no schedule yet at that time: reported, not a fault
 =========== =====================================================================
 
-Only ``event=schedule`` runs count, so a manual run does not clear a fault; the next
-scheduled one does. ``GH_TOKEN`` needs read access to Actions and contents.
+The repository is ``unknown`` if any workflow is or if none could be graded, else
+``attention`` if any is at fault, else ok. Only ``event=schedule`` runs count, so a manual run
+does not clear a fault; the next scheduled one does. A workflow whose job usually skips itself
+has too few successes to be ok. ``GH_TOKEN`` needs read access to Actions and contents.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
-import http.client
 import json
 import os
 import sys
@@ -72,29 +77,28 @@ from pydantic import (
     field_validator,
 )
 
-from nousergon_lib.cron import cron_interval_minutes, read_schedule
+from nousergon_lib.cron import Schedule, last_fires, read_schedule
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import GitHubRateLimitFault, api_json
 from nousergon_lib.run_check import CLOCK_SKEW, Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
 
-State = Literal["ok", "failing", "stopped", "never_ran", "unknown", "known", "disabled", "new"]
-FAULTS: tuple[State, ...] = ("failing", "stopped", "never_ran")
+State = Literal["ok", "failing", "stopped", "never_ran", "no_result", "unknown", "known", "disabled", "new"]
+FAULTS: tuple[State, ...] = ("failing", "stopped", "never_ran", "no_result")
 #: At least one of these must hold in a repository, or nothing was graded there.
 GRADED: tuple[State, ...] = ("ok", "known", *FAULTS)
 
 WORKFLOW_DIR = ".github/workflows"
 RUNS_READ = 10
-#: GitHub starts scheduled runs hours late under load, so a fast cron gets at least this.
+#: GitHub starts scheduled runs hours late under load, so a run this young may still be missing.
 START_DELAY = timedelta(hours=6)
 #: Furthest a known failure may be accepted ahead, so that no entry becomes permanent.
 MAX_ACCEPTED = timedelta(days=60)
-DAY, WEEK = timedelta(days=1), timedelta(days=7)
+DAY = timedelta(days=1)
 FAILED = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
 
 Get = Callable[[str], object]
 Count = Annotated[StrictInt, Field(ge=0)]
-_READ_ERRORS = (OSError, ValueError, LookupError, yaml.YAMLError, http.client.HTTPException)
 
 
 class Repository(BaseModel):
@@ -141,7 +145,6 @@ class _WorkflowPage(BaseModel):
 class _Run(BaseModel):
     event: Literal["schedule"]  # what the query asked for; anything else is a wrong answer
     status: Literal["completed"]
-    #: Only success and :data:`FAILED` count; the others say nothing either way.
     conclusion: Literal["success", "failure", "timed_out", "startup_failure", "action_required",
                         "cancelled", "skipped", "neutral", "stale"]
     created_at: AwareDatetime
@@ -152,16 +155,8 @@ class _RunPage(BaseModel):
     workflow_runs: list[_Run]
 
 
-class _Signature(BaseModel):
-    date: AwareDatetime
-
-
-class _CommitDetail(BaseModel):
-    committer: _Signature
-
-
 class _Commit(BaseModel):
-    commit: _CommitDetail
+    sha: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40,64}$")]
 
 
 class _Entry(BaseModel):
@@ -180,61 +175,19 @@ class _File(BaseModel):
     size: Count
 
 
-def _failing(results: Sequence[bool], interval: timedelta) -> bool:
-    """Whether ``results`` (True = success, newest first, not empty) is a failing workflow.
-
-    Two equal results in a row decide; between them, a majority of the last five does, so
-    one flake is not a fault and one lucky success does not end one. A workflow that runs
-    weekly or slower, or has never succeeded, is failing on its newest run alone.
-    """
-    if interval >= WEEK or not any(results):
-        return not results[0]
-    if len(results) == 1 or results[0] == results[1]:
-        return not results[0]
-    recent = results[:5]
-    return recent.count(False) * 2 > len(recent)
-
-
 def _span(delta: timedelta) -> str:
     return f"{delta / DAY:.1f} days" if delta >= DAY else f"{delta / timedelta(hours=1):.1f} hours"
 
 
-def _age(moment: datetime, now: datetime) -> timedelta:
+def _past(moment: datetime, now: datetime) -> datetime:
     if moment - now > CLOCK_SKEW:
         raise ValueError("a date in the future")  # would read as recent for as long as it lies ahead
-    return now - moment
+    return moment
 
 
-def grade(state: str, crons: Sequence[str], runs: Sequence[_Run], declared_at: datetime,
-          now: datetime) -> tuple[State, str]:
-    """State and one-line reason, from the schedule and its newest completed runs (newest first)."""
-    if state == "disabled_manually":
-        return "disabled", "switched off by a person; the file still declares a schedule"
-    if state in ("disabled_inactivity", "disabled_fork"):
-        return "stopped", "GitHub switched the schedule off; re-enable it or remove the schedule"
-    if state != "active":
-        return "unknown", "GitHub reports a workflow state this check does not know"
-    minutes = cron_interval_minutes(crons)
-    if minutes is None:
-        return "unknown", "no interval can be read from its cron"
-    interval = timedelta(minutes=minutes)
-    limit = max(2 * interval, interval + START_DELAY)
-    if not runs:
-        age = _age(declared_at, now)
-        reason = f"no completed scheduled run; the file last changed {_span(age)} ago and a run is due every {_span(interval)}"
-        return ("new" if age <= limit else "never_ran"), reason
-    age = _age(runs[0].created_at, now)
-    if age > limit:
-        return "stopped", f"last completed scheduled run started {_span(age)} ago; one is due every {_span(interval)}"
-    ended = [run for run in runs if run.conclusion in FAILED | {"success"}]
-    if not ended or _age(ended[0].created_at, now) > limit:
-        return "unknown", (f"none of its last {len(runs)} scheduled runs is both recent ({_span(limit)}) "
-                           "and a success or a failure")
-    results = [run.conclusion == "success" for run in ended]
-    counted = f"{results.count(False)} of the last {len(results)} scheduled runs failed"
-    if _failing(results, interval):
-        return "failing", f"{counted}, newest run {'succeeded' if results[0] else 'failed'}"
-    return "ok", counted
+def _deadline(schedules: Sequence[Schedule], now: datetime) -> datetime:
+    """The oldest start of a successful run that still counts. One missed run is allowed for."""
+    return min(last_fires(schedules, now, 2)[1], last_fires(schedules, now - START_DELAY, 1)[0])
 
 
 def _list_workflows(repo: str, get: Get) -> dict[str, _Workflow]:
@@ -254,13 +207,15 @@ def _list_workflows(repo: str, get: Get) -> dict[str, _Workflow]:
     return by_path
 
 
-def _completed_runs(repo: str, workflow: _Workflow, get: Get) -> list[_Run]:
-    """The newest completed scheduled runs. An empty list is GitHub's own count of zero."""
-    query = f"event=schedule&status=completed&per_page={RUNS_READ}&exclude_pull_requests=true"
+def _runs(repo: str, workflow: _Workflow, status: Literal["success", "completed"], count: int, get: Get) -> list[_Run]:
+    """The ``count`` newest scheduled runs with ``status``. An empty list is GitHub's own count of zero."""
+    query = f"event=schedule&status={status}&per_page={count}&exclude_pull_requests=true"
     page = _RunPage.model_validate(get(f"/repos/{repo}/actions/workflows/{workflow.id}/runs?{query}"))
-    if len(page.workflow_runs) != min(RUNS_READ, page.total_count):
+    if len(page.workflow_runs) != min(count, page.total_count):
         raise ValueError("GitHub's run list does not match its own count")
-    return sorted(page.workflow_runs, key=lambda run: run.created_at, reverse=True)
+    if status == "success" and any(run.conclusion != "success" for run in page.workflow_runs):
+        raise ValueError("GitHub sent a run that did not succeed as a success")
+    return page.workflow_runs
 
 
 def _list_files(repo: str, get: Get) -> list[str]:
@@ -269,25 +224,58 @@ def _list_files(repo: str, get: Get) -> list[str]:
     return [entry.path for entry in tree if entry.type == "blob" and entry.path.endswith((".yml", ".yaml"))]
 
 
-def _check_file(repo: str, path: str, workflow: _Workflow | None, get: Get, now: datetime) -> tuple[State, str] | None:
-    """One workflow file's state, or None when it declares no schedule."""
-    quoted = urllib.parse.quote(path)
-    blob = _File.model_validate(get(f"/repos/{repo}/contents/{quoted}"))
+def _schedules(repo: str, path: str, get: Get, ref: str = "HEAD") -> list[Schedule]:
+    blob = _File.model_validate(get(f"/repos/{repo}/contents/{urllib.parse.quote(path)}?ref={ref}"))
     content = base64.b64decode(blob.content)
     if len(content) != blob.size:
         raise ValueError("the file is not the size GitHub says it is")
-    crons = read_schedule(content.decode())
-    if not crons:
+    return read_schedule(content.decode())
+
+
+def _schedules_at(repo: str, path: str, moment: datetime, get: Get) -> list[Schedule]:
+    """The schedules the file declared at ``moment``; ``[]`` when it did not exist or had none."""
+    query = urllib.parse.urlencode({"path": path, "until": moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    "per_page": 1})
+    commits = TypeAdapter(list[_Commit]).validate_python(get(f"/repos/{repo}/commits?{query}"))
+    return _schedules(repo, path, get, commits[0].sha) if commits else []
+
+
+def _check_file(repo: str, path: str, workflow: _Workflow | None, get: Get, now: datetime) -> tuple[State, str] | None:
+    """One workflow file's state and reason, or None when it declares no schedule."""
+    schedules = _schedules(repo, path, get)
+    if not schedules:
         return None
     if workflow is None:
         return "unknown", "the file declares a schedule, but GitHub has no workflow registered for it"
-    runs = _completed_runs(repo, workflow, get) if workflow.state == "active" else []
-    declared_at = workflow.created_at
-    if workflow.state == "active" and not runs:
-        # The schedule may be newer than the workflow, so its clock starts at the file's last change.
-        commits = TypeAdapter(list[_Commit]).validate_python(get(f"/repos/{repo}/commits?path={quoted}&per_page=1"))
-        declared_at = max(declared_at, commits[0].commit.committer.date)
-    return grade(workflow.state, crons, runs, declared_at, now)
+    if workflow.state == "disabled_manually":
+        return "disabled", "switched off by a person; the file still declares a schedule"
+    if workflow.state in ("disabled_inactivity", "disabled_fork"):
+        return "stopped", "GitHub switched the schedule off; re-enable it or remove the schedule"
+    if workflow.state != "active":
+        return "unknown", "GitHub reports a workflow state this check does not know"
+    deadline = _deadline(schedules, now)
+    success = next((_past(run.created_at, now) for run in _runs(repo, workflow, "success", 1, get)), None)
+    if success is None or success < deadline:
+        before = [] if _past(workflow.created_at, now) >= deadline else _schedules_at(repo, path, deadline, get)
+        if not before:
+            return "new", "it had no schedule yet when the last run it must show was due"
+        # A schedule that changed since then is held to the one it replaced.
+        deadline = min(deadline, _deadline(before, now))
+    if success is not None and success >= deadline:
+        return "ok", f"succeeded {_span(now - success)} ago"
+    last = f"last success {_span(now - success)} ago" if success else "it has never succeeded"
+    due = f"{last}, one was due within {_span(now - deadline)}"
+    runs = _runs(repo, workflow, "completed", RUNS_READ, get)
+    since = Counter(run.conclusion for run in runs if _past(run.created_at, now) >= deadline)
+    if since["success"]:
+        raise ValueError("GitHub's run lists disagree about a success")
+    if not runs:
+        return "never_ran", "no scheduled run has ever completed"
+    if not since:
+        return "stopped", f"no scheduled run completed since; {due}"
+    if failed := sum(since[conclusion] for conclusion in FAILED):
+        return "failing", f"{failed} of the newest {since.total()} scheduled runs failed; {due}"
+    return "no_result", f"its newest {since.total()} scheduled runs ended without a success or a failure; {due}"
 
 
 def _grade_files(repo: str, get: Get, now: datetime) -> Iterator[tuple[str, State, str]]:
@@ -299,7 +287,7 @@ def _grade_files(repo: str, get: Get, now: datetime) -> Iterator[tuple[str, Stat
             graded = _check_file(repo, path, registered.get(path), get, now)
         except GitHubRateLimitFault:
             raise  # every later read would wait out the same limit
-        except _READ_ERRORS as exc:
+        except Exception as exc:  # noqa: BLE001 - reported as unknown, so one bad answer stays in its own repository
             graded = ("unknown", f"could not be read: {failure_location(exc)}")
         if graded is not None:
             state, reason = graded
@@ -324,7 +312,7 @@ def measure_repository(repo: str, settings: Repository, get: Get, now: datetime,
         for name in sorted(unmatched):
             counts["unknown"] += 1
             faults.append(f"known_failing names {name}, which is not a scheduled workflow here")
-    except _READ_ERRORS as exc:
+    except Exception as exc:  # noqa: BLE001 - reported as unknown, so one bad answer stays in its own repository
         counts["unknown"] += 1
         faults.insert(0, f"the repository could not be read: {failure_location(exc)}")
     if not any(counts[state] for state in GRADED):

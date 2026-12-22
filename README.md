@@ -228,7 +228,8 @@ workflow-health-semantics --workflow-dir .github/workflows
 
 Reads each repository named in the caller's config file through the GitHub REST API and
 states one `Measurement` for it, so `run_check` derives the verdict, stores the record and
-sets the exit status. A workflow that cannot be measured is `unknown`, never healthy. A
+sets the exit status. A workflow is ok only while its newest successful scheduled run is
+younger than its schedule allows. One that cannot be measured is `unknown`, never healthy. A
 known failure can be declared with the last day on which it is accepted. The config format
 is in the module's help. Without `--publish` nothing is stored.
 

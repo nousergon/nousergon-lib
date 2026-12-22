@@ -1,7 +1,8 @@
-import pytest
-import yaml
+from datetime import datetime, timezone
 
-from nousergon_lib.cron import cron_interval_minutes, read_schedule, schedule_crons
+import pytest
+
+from nousergon_lib.cron import Schedule, cron_interval_minutes, last_fires, read_schedule, schedule_crons
 
 DAY = 1440
 
@@ -60,7 +61,7 @@ def test_an_unreadable_or_impossible_cron_has_no_interval(crons: list[str]) -> N
     "on:\n  schedule: &s\n    - cron: '0 7 * * *'\n",
 ])
 def test_every_yaml_spelling_of_a_schedule_is_read(text: str) -> None:
-    assert read_schedule(text) == ["0 7 * * *"]
+    assert [schedule.cron for schedule in read_schedule(text)] == ["0 7 * * *"]
 
 
 @pytest.mark.parametrize("text", [
@@ -76,10 +77,31 @@ def test_a_workflow_without_a_schedule_trigger_declares_none(text: str) -> None:
     "on:\n  schedule:\n    cron: '0 7 * * *'\n", "on:\n  schedule:\n    - cron: '0 7 * * *'\n    - corn: x\n",
     "on:\n  schedule:\n    - cron: '0 7 * * *\n",
     "on:\n  schedule:\n    - cron: '0 7 * * *'\non: push\n",
+    "on:\n  schedule:\n    - {cron: '0 7 * * *', timezone: 5}\n",
+    # Each of these makes PyYAML raise something other than a YAMLError.
+    "a: !!bool zz\n", "a: !!int ''\n", "a: !!timestamp zz\n", "a: " + "[" * 3000 + "]" * 3000,
 ])
 def test_an_unreadable_schedule_raises_and_never_stops_a_caller_of_schedule_crons(text: str) -> None:
-    with pytest.raises((ValueError, yaml.YAMLError)):
+    with pytest.raises(ValueError):
         read_schedule(text)
     # A caller that publishes many workflows in one run asks this way, and reports None as unreadable.
     # An exception here would stop it for all of them.
     assert cron_interval_minutes(schedule_crons(text)) is None
+
+
+def test_fires_follow_the_declared_timezone_across_daylight_saving() -> None:
+    text = "on:\n  schedule:\n    - {cron: '30 5 * * *', timezone: America/New_York}\n    - cron: '0 12 9 * *'\n"
+    schedules = read_schedule(text)
+    assert schedules == [Schedule("30 5 * * *", "America/New_York"), Schedule("0 12 9 * *")]
+    # Clocks went forward on 8 March 2026: 05:30 is 10:30 UTC before and 09:30 UTC from then on.
+    fires = last_fires(schedules, datetime(2026, 3, 9, 13, tzinfo=timezone.utc), 4)
+    assert [fire.astimezone(timezone.utc).strftime("%d %H:%M") for fire in fires] == [
+        "09 12:00", "09 09:30", "08 09:30", "07 10:30"]
+
+
+@pytest.mark.parametrize("schedule", [
+    Schedule("nonsense"), Schedule("0 0 30 2 *"), Schedule("0 7 * * *", "Mars/Olympus"), Schedule("0 7 * * *", "../x"),
+    Schedule("0 0 7 * * *")])
+def test_a_schedule_that_cannot_be_followed_raises(schedule: Schedule) -> None:
+    with pytest.raises(ValueError):
+        last_fires([schedule], datetime(2026, 3, 9, tzinfo=timezone.utc), 1)

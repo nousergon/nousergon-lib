@@ -11,32 +11,36 @@ from datetime import date, datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
 from typing import cast
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from nousergon_lib import run_check, workflow_health
+from nousergon_lib.cron import cron_interval_minutes
 from nousergon_lib.github_http import GitHubRateLimitFault
 from nousergon_lib.workflow_health import Repository, main, measure_repository
 
-NOW = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)  # a Tuesday
 REPO = "acme/widgets"
 FILE = ".github/workflows/nightly.yml"
-DAILY, WEEKLY, HOURLY = "17 6 * * *", "0 6 * * 1", "5 * * * *"
-RUNS = "/actions/workflows/7/runs?event=schedule&status=completed&per_page=10&exclude_pull_requests=true"
-LIST, TREE, TEXT, COMMITS = ("/actions/workflows?per_page=100&page=1", "/git/trees/HEAD:.github/workflows",
-                             f"/contents/{FILE}", f"/commits?path={FILE}&per_page=1")
+DAILY, WEEKLY, HOURLY, WEEKDAYS = "17 6 * * *", "0 6 * * 1", "5 * * * *", "0 6 * * MON-FRI"
+LIST, TREE, TEXT, RUNS, COMMITS, OLD = (
+    "/actions/workflows", "/git/trees/HEAD:.github/workflows", f"/contents/{FILE}?ref=HEAD", "/actions/workflows/7/runs",
+    "/commits", f"/contents/{FILE}?ref={'a' * 40}")
 
 
 def _at(days: float) -> str:
     return (NOW - timedelta(days=days)).isoformat().replace("+00:00", "Z")
 
 
-def _runs(conclusions: str, *, step: float = 1.0, newest: float = 0.2) -> dict[str, object]:
-    """Newest first: S success, F failure, T timed_out, C cancelled."""
-    names = {"S": "success", "F": "failure", "T": "timed_out", "C": "cancelled"}
-    return {"total_count": len(conclusions), "workflow_runs": [
-        {"id": i, "event": "schedule", "status": "completed", "conclusion": names[c], "created_at": _at(newest + i * step)}
-        for i, c in enumerate(conclusions)]}
+NAMES = {"S": "success", "F": "failure", "T": "timed_out", "C": "cancelled", "K": "skipped"}
+
+
+def _runs(conclusions: str, *, step: float = 1.0, newest: float = 0.2) -> list[tuple[float, str]]:
+    """``(age in days, conclusion)``, newest first, one letter of :data:`NAMES` each."""
+    return [(newest + i * step, NAMES[c]) for i, c in enumerate(conclusions)]
 
 
 def _file(text: str) -> dict[str, object]:
@@ -55,24 +59,37 @@ def _workflow(**changes: object) -> dict[str, object]:
 Replies = dict[str, object]
 
 
-def _github(cron: str = DAILY, runs: dict[str, object] | None = None, **changes: object) -> Replies:
+def _run_page(runs: list[tuple[float, str]], path: str) -> dict[str, object]:
+    """What GitHub answers: only runs with the asked status, newest first, and the count of all of them."""
+    query = parse_qs(urlsplit(path).query)
+    [status] = query["status"]
+    found = [{"id": i, "event": query["event"][0], "status": "completed", "conclusion": conclusion, "created_at": _at(age)}
+             for i, (age, conclusion) in enumerate(sorted(runs)) if status in ("completed", conclusion)]
+    return {"total_count": len(found), "workflow_runs": found[:int(query["per_page"][0])]}
+
+
+def _github(cron: str = DAILY, runs: list[tuple[float, str]] | None = None, **changes: object) -> Replies:
     return {
         LIST: {"total_count": 1, "workflows": [_workflow(**changes)]},
         TREE: {"sha": "0" * 40, "truncated": False, "tree": [
             {"path": "nightly.yml", "type": "blob"}, {"path": "README.md", "type": "blob"}]},
         TEXT: _scheduled(cron),
         RUNS: _runs("SSS") if runs is None else runs,
-        COMMITS: [{"sha": "0" * 40, "commit": {"committer": {"name": "a", "date": _at(100)}}}],
+        COMMITS: [{"sha": "a" * 40}],
+        OLD: _scheduled(cron),
     }
 
 
 def _get(replies: Replies) -> Callable[[str], object]:
     def get(path: str) -> object:
-        reply = replies.get(path.removeprefix(f"/repos/{REPO}"))
+        address = path.removeprefix(f"/repos/{REPO}")
+        reply = replies.get(address, replies.get(address.split("?")[0]))
         if reply is None:
             raise urllib.error.HTTPError(path, 404, "Not Found secret-host", Message(), None)
         if isinstance(reply, Exception):
             raise reply
+        if address.startswith(RUNS) and isinstance(reply, list):
+            return _run_page(cast("list[tuple[float, str]]", reply), path)
         return copy.deepcopy(reply)
     return get
 
@@ -83,25 +100,33 @@ def _measure(replies: Replies, **known: date) -> run_check.Measurement:
 
 
 @pytest.mark.parametrize(("cron", "runs", "state", "reported"), [
-    pytest.param(DAILY, _runs("SFSSS"), "ok", "1 ok", id="one-recovered-flake-is-not-a-fault"),
-    pytest.param(DAILY, _runs("FSSSS"), "ok", "1 ok", id="one-new-flake-is-not-a-fault"),
-    pytest.param(DAILY, _runs("SSFFF"), "ok", "1 ok", id="a-repaired-workflow-clears"),
+    pytest.param(DAILY, _runs("FSSSS"), "ok", "1 ok", id="one-flake-is-not-a-fault"),
+    pytest.param(DAILY, _runs("SFFFF"), "ok", "1 ok", id="a-repaired-workflow-clears"),
     pytest.param(DAILY, _runs("FTSSS"), "attention", "nightly.yml failing", id="a-timeout-counts-as-a-failure"),
-    pytest.param(DAILY, _runs("SFFFF"), "attention", "nightly.yml failing", id="one-lucky-success-does-not-clear"),
-    pytest.param(DAILY, _runs("F"), "attention", "nightly.yml failing", id="never-succeeded-is-failing-at-once"),
-    pytest.param(WEEKLY, _runs("FSSS", step=7), "attention", "nightly.yml failing", id="a-weekly-failure-does-not-wait"),
-    pytest.param(DAILY, _runs("CCCC"), "unknown", "nightly.yml unknown", id="all-cancelled-is-not-healthy"),
-    pytest.param(WEEKLY, _runs("CCCCCCCCCS", step=7), "unknown", "nightly.yml unknown", id="an-old-success-behind-cancelled-runs"),
-    pytest.param(DAILY, _runs("CCFS"), "unknown", "nightly.yml unknown", id="an-old-failure-behind-cancelled-runs"),
-    pytest.param(DAILY, _runs("SSS", newest=2.1), "attention", "nightly.yml stopped", id="green-but-no-longer-running"),
+    pytest.param(DAILY, _runs("F"), "attention", "nightly.yml failing", id="never-succeeded"),
+    pytest.param(DAILY, _runs("FCCCCCCCCS"), "attention", "nightly.yml failing", id="old-success-behind-cancelled-runs"),
+    pytest.param(DAILY, _runs("CFS"), "attention", "nightly.yml failing", id="success-just-too-old"),
+    pytest.param(WEEKLY, _runs("CCCCCCCCCS", step=7), "attention", "nightly.yml no_result", id="only-cancelled-runs"),
+    pytest.param(DAILY, _runs("KKKK"), "attention", "nightly.yml no_result", id="only-skipped-runs"),
+    pytest.param(DAILY, _runs("SSS", newest=2.3), "attention", "nightly.yml stopped", id="green-but-no-longer-running"),
+    pytest.param(DAILY, [], "attention", "nightly.yml never_ran", id="zero-runs-is-not-zero-failures"),
     pytest.param(HOURLY, _runs("SSS", newest=0.25), "ok", "1 ok", id="a-late-hourly-start-is-not-stopped"),
-    pytest.param("0 6 * * MON-FRI", _runs("SSS", newest=5.9), "ok", "1 ok", id="named-weekdays-over-a-weekend"),
-    pytest.param("0 8 1-3 * *", _runs("SSS", newest=30), "ok", "1 ok", id="days-of-the-month-gap-is-not-stopped"),
-    pytest.param(DAILY, _runs(""), "attention", "nightly.yml never_ran", id="zero-runs-is-not-zero-failures"),
+    pytest.param(WEEKDAYS, _runs("SSS", newest=1.2), "ok", "1 ok", id="named-weekdays"),
+    pytest.param(WEEKDAYS, _runs("FS", step=3, newest=1.2), "attention", "nightly.yml failing", id="friday-is-too-old"),
+    pytest.param("0 8 1-3 * *", _runs("SSS", newest=7.1), "ok", "1 ok", id="days-of-the-month-gap-is-not-stopped"),
 ])
-def test_state_from_runs(cron: str, runs: dict[str, object], state: str, reported: str) -> None:
+def test_state_from_runs(cron: str, runs: list[tuple[float, str]], state: str, reported: str) -> None:
     measured = _measure(_github(cron, runs))
     assert (measured.state, reported in measured.detail) == (state, True), measured.detail
+
+
+@given(cron=st.sampled_from([DAILY, WEEKLY, HOURLY, WEEKDAYS, "*/5 * * * *", "0 8 1-3 * *", "0 8 1 */3 *"]),
+       runs=st.lists(st.tuples(st.floats(0, 200), st.sampled_from(list(NAMES.values()))), max_size=25))
+def test_ok_always_means_a_recent_success(cron: str, runs: list[tuple[float, str]]) -> None:
+    gap = timedelta(minutes=cast(int, cron_interval_minutes([cron])))
+    successes = [timedelta(days=age) for age, conclusion in runs if conclusion == "success"]
+    if _measure(_github(cron, runs)).state == "ok":
+        assert successes and min(successes) <= max(2 * gap, gap + timedelta(hours=6))
 
 
 @pytest.mark.parametrize(("state", "expected"), [
@@ -112,32 +137,42 @@ def test_a_schedule_github_switched_off_is_not_read_as_a_persons_choice(state: s
     assert "something_new" not in measured.detail
 
 
-def test_a_disabled_or_new_workflow_is_reported_beside_a_healthy_one_without_a_fault() -> None:
+def test_a_disabled_workflow_is_reported_beside_a_healthy_one_without_a_fault() -> None:
     replies = _github()
     other = ".github/workflows/other.yml"
     replies[LIST] = {"total_count": 2, "workflows": [_workflow(), _workflow(id=8, path=other, state="disabled_manually")]}
     cast("list[object]", cast("dict[str, object]", replies[TREE])["tree"]).append({"path": "other.yml", "type": "blob"})
-    replies[f"/contents/{other}"] = _scheduled(DAILY)
+    replies[f"/contents/{other}?ref=HEAD"] = _scheduled(DAILY)
     measured = _measure(replies)
     assert measured.state == "ok"
     assert "other.yml disabled" in measured.detail
 
 
-@pytest.mark.parametrize("changed", [{"committed": 1, "registered": 400}, {"committed": 30, "registered": 1}])
-def test_a_schedule_merged_yesterday_is_not_reported_as_never_ran(changed: dict[str, float]) -> None:
-    replies = _github(runs=_runs(""), created_at=_at(changed["registered"]))
-    replies[COMMITS] = [{"commit": {"committer": {"date": _at(changed["committed"])}}}]
-    assert "nightly.yml new" in _measure(replies).detail
+@pytest.mark.parametrize(("changes", "reported"), [
+    pytest.param({LIST: {"total_count": 1, "workflows": [_workflow(created_at=_at(1))]}}, "new", id="new-workflow"),
+    pytest.param({OLD: _file("on: push\n")}, "new", id="schedule-added-to-an-old-workflow"),
+    pytest.param({COMMITS: []}, "new", id="file-newer-than-its-workflow"),
+    pytest.param({}, "never_ran", id="an-edit-that-keeps-the-schedule-gives-no-grace"),
+    pytest.param({OLD: _scheduled(WEEKLY)}, "never_ran", id="a-changed-schedule-gives-no-grace"),
+])
+def test_grace_is_only_for_a_schedule_that_did_not_exist_yet(changes: Replies, reported: str) -> None:
+    assert f"nightly.yml {reported}" in _measure({**_github(runs=[]), **changes}).detail
+
+
+def test_a_weekly_schedule_made_daily_is_not_stopped_at_once() -> None:
+    replies = _github(DAILY, _runs("SS", step=7, newest=8.2))
+    assert _measure({**replies, OLD: _scheduled(WEEKLY)}).state == "ok"
+    assert _measure(replies).state == "attention"
 
 
 @pytest.mark.parametrize(("runs", "until", "state"), [
     pytest.param(_runs("FFF"), NOW.date(), "ok", id="accepted-through-its-last-day"),
     pytest.param(_runs("FFF"), NOW.date() - timedelta(days=1), "attention", id="a-fault-again-after-it"),
     pytest.param(_runs("FFF", newest=9), NOW.date(), "attention", id="stopping-is-not-the-declared-failure"),
-    pytest.param(_runs("CCC"), NOW.date(), "unknown", id="unreadable-is-not-the-declared-failure"),
+    pytest.param(_runs("CCC"), NOW.date(), "attention", id="no-result-is-not-the-declared-failure"),
 ])
 def test_a_declared_failure_hides_only_that_failure_and_only_until_its_date(
-    runs: dict[str, object], until: date, state: str) -> None:
+    runs: list[tuple[float, str]], until: date, state: str) -> None:
     assert _measure(_github(runs=runs), nightly=until).state == state
 
 
@@ -145,6 +180,9 @@ def test_a_declared_failure_hides_only_that_failure_and_only_until_its_date(
 def test_a_declared_failure_for_a_workflow_that_does_not_exist_is_not_ignored(name: str) -> None:
     measured = _measure(_github(), **{name: NOW.date()})
     assert (measured.state, f"{name}.yml" in measured.detail) == ("unknown", True)
+
+
+QUERY = "/runs?event=schedule&status=success&per_page=1"
 
 
 def _changed(address: str, **fields: object) -> Replies:
@@ -161,9 +199,13 @@ def _changed(address: str, **fields: object) -> Replies:
     pytest.param(_changed(TEXT, size=9999), id="file-cut-short"),
     pytest.param(_changed(TEXT, encoding="none", content=""), id="file-too-large-to-send"),
     pytest.param(_changed(TREE, truncated=True), id="file-list-cut-short"),
-    pytest.param(_changed(RUNS, total_count=158), id="short-run-page"),
+    pytest.param({**_github(), RUNS: {"total_count": 0, "workflow_runs": _run_page(_runs("S"), QUERY)["workflow_runs"]}},
+                 id="more-runs-than-counted"),
+    pytest.param({**_github(), RUNS: _run_page(_runs("F"), QUERY.replace("success", "completed"))}, id="status-filter-ignored"),
+    pytest.param({**_github(runs=[]), COMMITS: None}, id="history-unreadable"),
+    pytest.param({**_github(), TEXT: _file("a: !!timestamp zz\n")}, id="yaml-that-breaks-its-parser"),
     pytest.param({**_github(), RUNS: {"total_count": 11, "workflow_runs": []}}, id="empty-run-page-but-runs-counted"),
-    pytest.param({**_github(), RUNS: {"total_count": True, "workflow_runs": _runs("S")["workflow_runs"]}}, id="true-is-not-1"),
+    pytest.param({**_github(), RUNS: {"total_count": True, "workflow_runs": _run_page(_runs("S"), QUERY)["workflow_runs"]}}, id="true-is-not-1"),
     pytest.param(_github(runs=_runs("SSS", newest=-2)), id="a-run-in-the-future"),
     pytest.param(_changed(LIST, total_count=101), id="workflow-list-shorter-than-its-count"),
     pytest.param(_changed(LIST, total_count=3, workflows=[]), id="empty-workflow-list"),
@@ -189,12 +231,16 @@ def _paths(value: object, at: tuple[str | int, ...] = ()) -> list[tuple[str | in
 
 
 #: Reply fields this check does not read, so their absence changes nothing.
-UNUSED = {"id", "name", "sha"}
+UNUSED = {"id", "name"}
 
 
-@pytest.mark.parametrize("runs", [_runs("FFF"), _runs("")])
-def test_no_missing_reply_field_makes_a_fault_look_healthy(runs: dict[str, object]) -> None:
-    faulty = _github(runs=runs)
+@pytest.mark.parametrize("runs", ["FFF", "CC", ""])
+def test_no_missing_reply_field_makes_a_fault_look_healthy(runs: str) -> None:
+    faulty = _github()
+    for status, count in (("success", 1), ("completed", 10)):
+        query = f"?event=schedule&status={status}&per_page={count}&exclude_pull_requests=true"
+        faulty[RUNS + query] = _run_page(_runs(runs), query)
+    del faulty[RUNS]
     for address, *path in _paths(faulty):
         if not path or path[-1] in UNUSED:
             continue
@@ -209,8 +255,8 @@ def test_no_missing_reply_field_makes_a_fault_look_healthy(runs: dict[str, objec
 def test_a_repository_with_more_workflows_than_one_page_is_read_to_the_end() -> None:
     replies = _github()
     first = [{"id": n, "path": "dynamic/x", "state": "active", "created_at": _at(9)} for n in range(100, 200)]
-    replies[LIST] = {"total_count": 101, "workflows": first}
-    replies["/actions/workflows?per_page=100&page=2"] = {"total_count": 101, "workflows": [_workflow()]}
+    replies[f"{LIST}?per_page=100&page=1"] = {"total_count": 101, "workflows": first}
+    replies[f"{LIST}?per_page=100&page=2"] = {"total_count": 101, "workflows": [_workflow()]}
     assert _measure(replies).state == "ok"
 
 
