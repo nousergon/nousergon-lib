@@ -12,15 +12,21 @@ resolved names from `metadata` and restate none of them:
     tag-prefix = "<product>-version"       # version anchors are `<tag-prefix>/X.Y.Z`
     first-anchor = "0.0.1"
     first-anchor-commit = "<40-hex SHA>"
-    extras = ["aws"]                           # optional; installed with the wheel on the host
-    ci-workflow = ".github/workflows/ci.yml"   # optional
-    ci-job = "checks"                          # optional
+    extras = ["aws"]                       # optional; installed with the wheel on the host
 
 `[tool.setuptools_scm]` must match the same anchors (setuptools-scm cannot read this table, so
 `load_channel` checks it). CI compiles the dependency pins (with hashes) into `host-deps.txt` in
 the wheel directory; `record` appends the wheel at its release URL and writes the manifest.
-`publish` refuses unless the repository's releases are immutable, then publishes (or, on a rerun,
-finds) the release and verifies every asset against the manifest without changing anything.
+
+The published release is the record; a release is never compared with a rebuilt candidate.
+`publish` reads the release state for the version's tag once: absent (create a draft at the
+source SHA), one draft (reuse it), or published (verify only). It uploads all three assets with
+`--clobber`, checks the draft's asset set and digests and the tag, and only then publishes; GitHub's
+immutable releases create and lock the tag and the assets. `verify_release` checks a published
+release against its own manifest, and `reconcile` does that for the newest settled main commit.
+
+A refusal exits 2 with `<command> refused: <code>`; any other failure exits 1 with the exception
+type and its line here, never gh's command line or output.
 """
 
 from __future__ import annotations
@@ -32,13 +38,14 @@ import re
 import shutil
 import subprocess
 import sys
-import time
+import traceback
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from datetime import datetime, timedelta, timezone
 from email.parser import BytesParser
 from pathlib import Path
-from typing import Any, Final, cast
-from zipfile import ZipFile
+from typing import Any, Final, Literal, cast
+from zipfile import BadZipFile, ZipFile
 
 from nousergon_lib.host_release import GITHUB_RELEASE_TAG_TEMPLATE, GITHUB_RELEASE_URL_TEMPLATE, release_asset_url
 
@@ -51,8 +58,27 @@ HOST_DEPS: Final = "host-deps.txt"
 VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.post[0-9]+)?")
 ANCHOR_VERSION: Final = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 SHA: Final = re.compile(r"[0-9a-f]{40}")
-CI_WAIT_SECONDS: Final = 720.0
 GITHUB_API: Final = "https://api.github.com"
+#: `reconcile` grades the newest main commit older than this, so a publish still in flight is not red.
+RECONCILE_GRACE: Final = timedelta(hours=2)
+MANIFEST_KEYS: Final = frozenset({"version", "source_sha", "sha256", "wheel", "host_lock_sha256"})
+
+Code = Literal[
+    "channel-table", "first-anchor", "first-anchor-commit", "scm-anchors", "version-anchor", "tool-missing",
+    "wheel-count", "wheel-metadata", "version-zero", "manifest-drift", "host-deps-missing",
+    "immutable-releases-off", "drafts", "not-a-draft", "draft-assets", "tag-moved",
+    "release-mutable", "release-draft", "release-tag", "release-manifest", "release-assets",
+    "no-settled-commit", "unreleased", "tags-ambiguous",
+]
+State = Literal["absent", "draft", "published"]
+
+
+class Refused(Exception):
+    """A check refused the input; `code` names which, and is the only text that leaves the process."""
+
+    def __init__(self, code: Code) -> None:
+        super().__init__(code)
+        self.code: Code = code
 
 
 @dataclass(frozen=True)
@@ -67,8 +93,6 @@ class Channel:
     first_anchor: str
     first_anchor_commit: str
     extras: tuple[str, ...] = ()
-    ci_workflow: str = ".github/workflows/ci.yml"
-    ci_job: str = "checks"
 
     @property
     def anchor(self) -> str:
@@ -93,7 +117,7 @@ class Channel:
         return {
             "dist": self.dist, "package": self.package, "manifest": self.manifest, "host_lock": self.host_lock,
             "tag_prefix": self.tag_prefix, "extras": list(self.extras), "requirement": self.requirement,
-            "ci_workflow": self.ci_workflow, "ci_job": self.ci_job, "ci_artifact": self.ci_artifact,
+            "ci_artifact": self.ci_artifact,
         }
 
 
@@ -109,7 +133,7 @@ def tool(name: str) -> str:
     """The absolute path of a required command-line tool."""
     path = shutil.which(name)
     if path is None:
-        raise ValueError(f"{name} is not on PATH")
+        raise Refused("tool-missing")
     return path
 
 
@@ -117,20 +141,24 @@ def load_channel(pyproject: Path) -> Channel:
     data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
     table = data.get("tool", {}).get("nousergon-release")
     if not isinstance(table, dict):
-        raise ValueError(f"{pyproject} has no [tool.nousergon-release] table")
-    fields: dict[str, Any] = {}  # pyright: ignore[reportExplicitAny] -- TOML wire data
+        raise Refused("channel-table")
+    known = {field.name for field in fields(Channel)} - {"dist"}
+    values: dict[str, Any] = {}  # pyright: ignore[reportExplicitAny] -- TOML wire data
     for key, value in table.items():  # pyright: ignore[reportUnknownVariableType] -- TOML wire data
-        if key == "extras" and isinstance(value, list) and all(isinstance(x, str) for x in value):  # pyright: ignore[reportUnknownVariableType]
-            fields[key] = tuple(value)  # pyright: ignore[reportUnknownArgumentType]
-        elif isinstance(key, str) and isinstance(value, str) and key != "extras":
-            fields[key.replace("-", "_")] = value
+        name = str(key).replace("-", "_")  # pyright: ignore[reportUnknownArgumentType]
+        if name == "extras" and isinstance(value, list) and all(isinstance(x, str) for x in value):  # pyright: ignore[reportUnknownVariableType]
+            values[name] = tuple(value)  # pyright: ignore[reportUnknownArgumentType]
+        elif name in known and name != "extras" and isinstance(value, str):
+            values[name] = value
         else:
-            raise ValueError(f"[tool.nousergon-release] {key!r} must be a string (extras: a list of strings)")
-    channel = Channel(dist=str(data["project"]["name"]), **fields)
+            raise Refused("channel-table")
+    if known - {"extras"} - values.keys():
+        raise Refused("channel-table")
+    channel = Channel(dist=str(data["project"]["name"]), **values)
     if not ANCHOR_VERSION.fullmatch(channel.first_anchor) or channel.first_anchor == "0.0.0":
-        raise ValueError("first-anchor must be a release version greater than 0.0.0")
+        raise Refused("first-anchor")
     if not SHA.fullmatch(channel.first_anchor_commit):
-        raise ValueError("first-anchor-commit must be a full lowercase SHA")
+        raise Refused("first-anchor-commit")
     scm_matches_channel(channel, data.get("tool", {}).get("setuptools_scm"))
     return channel
 
@@ -147,11 +175,16 @@ def scm_matches_channel(channel: Channel, scm: object) -> None:
     regex = settings.get("tag_regex")
     found = re.fullmatch(regex, sample) if isinstance(regex, str) else None
     if found is None or found.groupdict().get("version") != "1.2.3" or re.fullmatch(str(regex), f"x{sample}"):
-        raise ValueError(f"[tool.setuptools_scm] tag_regex must read versions from {channel.tag_prefix}/X.Y.Z only")
+        raise Refused("scm-anchors")
     describe = toml_table(toml_table(settings.get("scm")).get("git")).get("describe_command")
     command = [str(part) for part in cast("list[object]", describe)] if isinstance(describe, list) else []
     if ["--match", f"{channel.tag_prefix}/*"] not in [command[n:n + 2] for n in range(len(command))]:
-        raise ValueError(f"[tool.setuptools_scm.scm.git] describe_command must --match {channel.tag_prefix}/*")
+        raise Refused("scm-anchors")
+
+
+def run(*argv: str, timeout: float = 60) -> bytes:
+    """A tool's stdout; a nonzero exit or a timeout raises. Its stderr is captured and never echoed."""
+    return subprocess.run([tool(argv[0]), *argv[1:]], capture_output=True, check=True, timeout=timeout).stdout
 
 
 def ensure_version_anchor(channel: Channel) -> None:
@@ -163,130 +196,150 @@ def ensure_version_anchor(channel: Channel) -> None:
     if describe.returncode == 0:
         anchor = describe.stdout.strip()
         version = anchor.removeprefix(f"{channel.tag_prefix}/")
-        if anchor == version or not ANCHOR_VERSION.fullmatch(version):
-            raise ValueError(f"invalid version anchor {anchor}")
-        if version == "0.0.0":
-            raise ValueError("version anchor must be greater than 0.0.0")
+        if anchor == version or not ANCHOR_VERSION.fullmatch(version) or version == "0.0.0":
+            raise Refused("version-anchor")
         return
-    _ = subprocess.run([tool("git"), "merge-base", "--is-ancestor", channel.first_anchor_commit, "HEAD"],
-                       check=True, timeout=30)
-    _ = subprocess.run([tool("git"), "tag", channel.anchor, channel.first_anchor_commit], check=True, timeout=30)
+    _ = run("git", "merge-base", "--is-ancestor", channel.first_anchor_commit, "HEAD")
+    _ = run("git", "tag", channel.anchor, channel.first_anchor_commit)
 
 
-def github(path: str) -> Any:  # noqa: ANN401  # pyright: ignore[reportExplicitAny] -- GitHub JSON wire result
-    return json.loads(subprocess.check_output([tool("gh"), "api", path], text=True, timeout=30))
+def gh_json(*argv: str) -> Any:  # noqa: ANN401  # pyright: ignore[reportExplicitAny] -- GitHub JSON wire result
+    return json.loads(run("gh", *argv))
 
 
-def github_optional(path: str) -> Any | None:  # noqa: ANN401  # pyright: ignore[reportExplicitAny] -- GitHub JSON wire result
-    """A GitHub resource, or None when GitHub answers 404."""
-    result = subprocess.run([tool("gh"), "api", path], capture_output=True, text=True, timeout=30)
-    if result.returncode != 0:
-        if "HTTP 404" in result.stderr:
-            return None
-        raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
-    return json.loads(result.stdout)
+def gh_lines(*argv: str) -> list[str]:
+    return [line for line in run("gh", *argv).decode().splitlines() if line]
 
 
 def immutable_releases_enabled(repo: str) -> bool:
-    """Whether GitHub keeps this repository's published releases (assets and tag) unchangeable."""
-    path = f"repos/{repo}/immutable-releases"
-    try:
-        answer = github(path)
-    except subprocess.CalledProcessError:
-        # The endpoint accepts administration:read, which a workflow's GITHUB_TOKEN cannot hold;
-        # GitHub answers it without credentials for a public repository.
-        with urllib.request.urlopen(f"{GITHUB_API}/{path}", timeout=30) as response:  # noqa: S310 -- fixed https URL
-            answer = json.load(response)
-    return answer.get("enabled") is True
+    """Whether GitHub keeps this repository's published releases (assets and tag) unchangeable. The
+    endpoint needs administration:read, which a workflow token cannot hold, and answers a public
+    repository without credentials; any failure raises."""
+    with urllib.request.urlopen(f"{GITHUB_API}/repos/{repo}/immutable-releases", timeout=30) as response:  # noqa: S310 -- fixed https URL
+        answer = json.load(response)
+    enabled = answer["enabled"]
+    if not isinstance(enabled, bool):
+        raise TypeError("enabled")
+    return enabled
 
 
-def verify_release(channel: Channel, repo: str, sha: str, directory: Path, binding: dict[str, str]) -> None:
-    """Read-only: the immutable release at the version's tag carries exactly the CI candidate's assets."""
-    tag = release_tag(binding["version"])
-    root = f"repos/{repo}"
-    release = github(f"{root}/releases/tags/{tag}")
-    if release.get("immutable") is not True:
-        raise ValueError(f"Release {tag} is not immutable; it was left in place for an operator to inspect")
-    if github(f"{root}/git/ref/tags/{tag}")["object"]["sha"] != sha:
-        raise ValueError(f"Release {tag} tag does not match the source SHA")
-    if release["draft"] is not False:
-        raise ValueError(f"Release {tag} is a draft")
-    published = {asset.get("name"): asset.get("digest") for asset in release["assets"]}
-    expected = {
-        binding["wheel"]: binding["sha256"],
-        channel.host_lock: binding["host_lock_sha256"],
-        channel.manifest: sha256_file(directory / channel.manifest),
+def release_state(repo: str, tag: str) -> tuple[State, dict[str, Any] | None]:  # pyright: ignore[reportExplicitAny] -- GitHub JSON wire result
+    """The releases for the tag, in one paginated read: absent, one draft, or published."""
+    select = f".[] | select(.tag_name == {json.dumps(tag)}) | tojson"
+    releases = [json.loads(line) for line in gh_lines("api", "--paginate", f"repos/{repo}/releases?per_page=100",
+                                                      "--jq", select)]
+    published = [release for release in releases if release["draft"] is False]
+    drafts = [release for release in releases if release["draft"] is True]
+    if len(published) + len(drafts) != len(releases) or len(published) > 1:
+        raise TypeError("draft")
+    if published:
+        return "published", published[0]
+    if len(drafts) > 1:
+        raise Refused("drafts")
+    return ("draft", drafts[0]) if drafts else ("absent", None)
+
+
+def tag_commit(repo: str, tag: str) -> str | None:
+    """The commit the tag names, or None when GitHub answers 404 for the ref."""
+    result = subprocess.run([tool("gh"), "api", f"repos/{repo}/git/ref/tags/{tag}"],
+                            capture_output=True, text=True, timeout=60)
+    if result.returncode == 1 and "(HTTP 404)" in result.stderr:
+        return None
+    result.check_returncode()
+    answer = json.loads(result.stdout)
+    refs = cast("list[dict[str, Any]]", answer if isinstance(answer, list) else [answer])  # pyright: ignore[reportExplicitAny]
+    exact = [ref["object"] for ref in refs if ref["ref"] == f"refs/tags/{tag}"]
+    if not exact:
+        return None
+    if exact[0]["type"] != "commit":
+        raise Refused("tag-moved")
+    return str(exact[0]["sha"])
+
+
+def asset_digests(release: dict[str, Any]) -> dict[str, str]:  # pyright: ignore[reportExplicitAny] -- GitHub JSON wire result
+    return {str(asset["name"]): str(asset.get("digest")) for asset in release["assets"]}
+
+
+def expected_digests(channel: Channel, binding: dict[str, str], manifest_sha256: str) -> dict[str, str]:
+    """The exact asset set of a release, by name, with GitHub's `sha256:` digest of each."""
+    return {
+        binding["wheel"]: f"sha256:{binding['sha256']}",
+        channel.host_lock: f"sha256:{binding['host_lock_sha256']}",
+        channel.manifest: f"sha256:{manifest_sha256}",
     }
-    for name, digest in expected.items():
-        if published.get(name) != f"sha256:{digest}":
-            raise ValueError(f"Release {tag} asset {name} is missing or differs from the tested candidate")
 
 
-def publish(channel: Channel, repo: str, sha: str, directory: Path, ci_run: int, ci_attempt: int) -> str:
-    """Publish the verified candidate as the immutable release at its version's tag, or, when a
-    previous attempt already did, verify that release; deletes nothing. Returns the tag."""
+def publish(channel: Channel, repo: str, sha: str, directory: Path) -> str:
+    """R2-R7: bind the candidate, then create or reuse the draft, upload, check and publish it, or,
+    when the tag is already published, only verify it. Deletes nothing. Returns the tag."""
     binding = verify_candidate(channel, directory, sha)
-    if not immutable_releases_enabled(repo):
-        raise ValueError(f"{repo} does not have immutable releases enabled; refusing to publish a changeable release")
     tag = release_tag(binding["version"])
-    refs = github(f"repos/{repo}/git/matching-refs/tags/{tag}")
-    tagged = [ref["object"]["sha"] for ref in refs if ref["ref"] == f"refs/tags/{tag}"]
-    if not tagged:
-        _ = subprocess.run([tool("gh"), "api", "--method", "POST", f"repos/{repo}/git/refs",
-                            "-f", f"ref=refs/tags/{tag}", "-f", f"sha={sha}"],
-                           check=True, capture_output=True, timeout=60)
-    elif tagged != [sha]:
-        raise ValueError(f"tag {tag} already names another commit")
-    if github_optional(f"repos/{repo}/releases/tags/{tag}") is None:
-        notes = "\n".join([
-            f"- Version: {binding['version']}", f"- Source SHA: {sha}",
-            f"- Wheel SHA-256: {binding['sha256']}", f"- {channel.host_lock} SHA-256: {binding['host_lock_sha256']}",
-            f"- [Exact main CI](https://github.com/{repo}/actions/runs/{ci_run}/attempts/{ci_attempt})",
-        ])
+    state, _ = release_state(repo, tag)
+    if state != "published":
+        if not immutable_releases_enabled(repo):
+            raise Refused("immutable-releases-off")
+        if state == "absent":
+            _ = run("gh", "api", "--method", "POST", f"repos/{repo}/releases", "-f", f"tag_name={tag}",
+                    "-f", f"target_commitish={sha}", "-f", f"name={channel.dist} {binding['version']}",
+                    "-f", f"body=Source SHA {sha}. The digests are in {channel.manifest}.", "-F", "draft=true")
         assets = [str(directory / name) for name in (binding["wheel"], channel.manifest, channel.host_lock)]
-        _ = subprocess.run([tool("gh"), "release", "create", tag, *assets, "--repo", repo, "--verify-tag",
-                            "--title", f"{channel.dist} {binding['version']}", "--notes", notes],
-                           check=True, timeout=300)
-    verify_release(channel, repo, sha, directory, binding)
+        _ = run("gh", "release", "upload", tag, *assets, "--repo", repo, "--clobber", timeout=600)
+        if tag_commit(repo, tag) not in (None, sha):
+            raise Refused("tag-moved")
+        state, draft = release_state(repo, tag)
+        if state != "draft" or draft is None:
+            raise Refused("not-a-draft")
+        if asset_digests(draft) != expected_digests(channel, binding, sha256_file(directory / channel.manifest)):
+            raise Refused("draft-assets")
+        _ = run("gh", "release", "edit", tag, "--repo", repo, "--draft=false")
+    verify_release(channel, repo, sha, tag)
     return tag
 
 
-def successful_checks(
-    channel: Channel,
-    run: dict[str, Any],  # pyright: ignore[reportExplicitAny] -- GitHub JSON wire result
-    jobs: list[dict[str, Any]],  # pyright: ignore[reportExplicitAny] -- GitHub JSON wire result
-    repo: str,
-    sha: str,
-) -> None:
-    if (run["head_sha"] != sha or run["head_branch"] != "main" or run["event"] != "push"
-            or run["head_repository"]["full_name"] != repo or run["path"] != channel.ci_workflow
-            or run["status"] != "completed" or run["conclusion"] != "success"):
-        raise ValueError("main CI did not succeed at the exact source SHA")
-    checks = [job for job in jobs if job["name"] == channel.ci_job]
-    if (len(checks) != 1 or checks[0]["head_sha"] != sha
-            or checks[0]["status"] != "completed" or checks[0]["conclusion"] != "success"):
-        raise ValueError("required checks job did not succeed at the exact source SHA")
+def verify_release(channel: Channel, repo: str, sha: str, tag: str) -> None:
+    """R7, read-only: the published release is immutable, its tag names the SHA, and its assets are
+    exactly the three files of its own manifest, which binds that SHA and the tag's version."""
+    release = gh_json("api", f"repos/{repo}/releases/tags/{tag}")
+    if release.get("immutable") is not True:
+        raise Refused("release-mutable")
+    if release.get("draft") is not False:
+        raise Refused("release-draft")
+    if tag_commit(repo, tag) != sha:
+        raise Refused("release-tag")
+    raw = run("gh", "release", "download", tag, "--repo", repo, "-p", channel.manifest, "-O", "-")
+    try:
+        manifest = json.loads(raw)
+    except ValueError:
+        raise Refused("release-manifest") from None
+    if (not isinstance(manifest, dict) or manifest.keys() != MANIFEST_KEYS
+            or not all(isinstance(value, str) for value in manifest.values())):  # pyright: ignore[reportUnknownVariableType]
+        raise Refused("release-manifest")
+    binding = cast("dict[str, str]", manifest)
+    if (binding["source_sha"] != sha or release_tag(binding["version"]) != tag
+            or not wheel_name_matches(channel, binding["version"], binding["wheel"])):
+        raise Refused("release-manifest")
+    if asset_digests(release) != expected_digests(channel, binding, hashlib.sha256(raw).hexdigest()):
+        raise Refused("release-assets")
 
 
-def wait_for_ci(channel: Channel, repo: str, sha: str) -> tuple[int, int]:
-    root = f"repos/{repo}/actions"
-    workflow = Path(channel.ci_workflow).name
-    end = time.monotonic() + CI_WAIT_SECONDS
-    while time.monotonic() < end:
-        matched = github(f"{root}/workflows/{workflow}/runs?branch=main&event=push&head_sha={sha}")
-        if matched["total_count"] > 1:
-            raise ValueError("multiple main CI runs for the same source SHA")
-        if matched["total_count"] == 1:
-            run = matched["workflow_runs"][0]
-            if run["status"] == "completed":
-                run_id, attempt = int(run["id"]), int(run["run_attempt"])
-                jobs = github(f"{root}/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
-                if jobs["total_count"] != len(jobs["jobs"]):
-                    raise ValueError("incomplete CI jobs response")
-                successful_checks(channel, run, jobs["jobs"], repo, sha)
-                return run_id, attempt
-        time.sleep(10)
-    raise ValueError("timed out waiting for main CI at the exact source SHA")
+def reconcile(channel: Channel, repo: str, grace: timedelta = RECONCILE_GRACE) -> str:
+    """RC: the newest main commit older than `grace` has exactly one `v*` tag, and R7 passes on it."""
+    until = (datetime.now(timezone.utc) - grace).strftime("%Y-%m-%dT%H:%M:%SZ")
+    commits = gh_json("api", f"repos/{repo}/commits?sha=main&per_page=1&until={until}")
+    if not commits:
+        raise Refused("no-settled-commit")
+    sha = str(commits[0]["sha"])
+    if not SHA.fullmatch(sha):
+        raise TypeError("sha")
+    tags = [ref.removeprefix("refs/tags/") for ref in gh_lines(
+        "api", "--paginate", f"repos/{repo}/git/matching-refs/tags/v",
+        "--jq", f'.[] | select(.object.sha == "{sha}") | .ref')]
+    if not tags:
+        raise Refused("unreleased")
+    if len(tags) > 1:
+        raise Refused("tags-ambiguous")
+    verify_release(channel, repo, sha, tags[0])
+    return tags[0]
 
 
 def sha256_file(path: Path) -> str:
@@ -297,19 +350,29 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def wheel_name_matches(channel: Channel, version: str, name: str) -> bool:
+    return re.fullmatch(rf"{channel.wheel_stem}-{re.escape(version)}-[A-Za-z0-9_.-]+[.]whl", name) is not None
+
+
 def wheel_binding(channel: Channel, directory: Path, sha: str) -> dict[str, str]:
     wheels = list(directory.glob("*.whl"))
     if len(wheels) != 1:
-        raise ValueError("expected exactly one tested wheel")
+        raise Refused("wheel-count")
     wheel = wheels[0]
-    with ZipFile(wheel) as archive:
-        metadata, = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
-        headers = BytesParser().parsebytes(archive.read(metadata), headersonly=True)
+    try:
+        with ZipFile(wheel) as archive:
+            metadata = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
+            if len(metadata) != 1:
+                raise Refused("wheel-metadata")
+            headers = BytesParser().parsebytes(archive.read(metadata[0]), headersonly=True)
+    except BadZipFile:
+        raise Refused("wheel-metadata") from None
     version = headers["Version"] or ""
     if (normalized(headers["Name"] or "") != channel.wheel_stem or not VERSION.fullmatch(version)
-            or version.split(".post", 1)[0] == "0.0.0"
-            or not re.fullmatch(rf"{channel.wheel_stem}-{re.escape(version)}-[A-Za-z0-9_.-]+[.]whl", wheel.name)):
-        raise ValueError(f"invalid {channel.dist} wheel metadata")
+            or not wheel_name_matches(channel, version, wheel.name)):
+        raise Refused("wheel-metadata")
+    if version.split(".post", 1)[0] == "0.0.0":
+        raise Refused("version-zero")
     return {"version": version, "source_sha": sha, "sha256": sha256_file(wheel), "wheel": wheel.name}
 
 
@@ -325,6 +388,8 @@ def record(channel: Channel, directory: Path, sha: str) -> dict[str, str]:
     """Write the host lock (the compiled dependencies, then the tested wheel at its release URL) and
     the manifest binding the wheel and that lock to the source SHA."""
     wheel = wheel_binding(channel, directory, sha)
+    if not (directory / HOST_DEPS).is_file():
+        raise Refused("host-deps-missing")
     deps = (directory / HOST_DEPS).read_text(encoding="utf-8")
     lock = deps.rstrip("\n") + "\n" + lock_line(channel, wheel)
     _ = (directory / channel.host_lock).write_text(lock, encoding="utf-8")
@@ -337,7 +402,7 @@ def verify_candidate(channel: Channel, directory: Path, sha: str) -> dict[str, s
     """The manifest still matches the wheel, the lock and the source SHA."""
     actual = {**wheel_binding(channel, directory, sha), "host_lock_sha256": sha256_file(directory / channel.host_lock)}
     if json.loads((directory / channel.manifest).read_text(encoding="utf-8")) != actual:
-        raise ValueError("release candidate manifest does not match the wheel, host lock and source SHA")
+        raise Refused("manifest-drift")
     return actual
 
 
@@ -346,47 +411,52 @@ def release_view(channel: Channel, binding: dict[str, str]) -> dict[str, str]:
     return {**binding, "tag": release_tag(binding["version"]), "wheel_url": wheel_url(channel, binding)}
 
 
+def command(args: argparse.Namespace) -> str | None:
+    channel = load_channel(args.pyproject)
+    if args.command == "metadata":
+        return json.dumps(channel.metadata(), sort_keys=True)
+    if args.command == "ensure-version-anchor":
+        ensure_version_anchor(channel)
+        return None
+    if args.command == "reconcile":
+        return reconcile(channel, args.repo)
+    if args.command == "record":
+        return json.dumps(release_view(channel, record(channel, args.directory, args.sha)), sort_keys=True)
+    return publish(channel, args.repo, args.sha, args.directory)
+
+
+def failure_line(exc: BaseException) -> int:
+    """The last line of this module that the exception passed through."""
+    here = [frame.lineno or 0 for frame in traceback.extract_tb(exc.__traceback__) if frame.filename == __file__]
+    return here[-1] if here else 0
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--pyproject", type=Path, default=Path("pyproject.toml"))
     commands = parser.add_subparsers(dest="command", required=True)
     _ = commands.add_parser("metadata")
     _ = commands.add_parser("ensure-version-anchor")
-    wait_ci = commands.add_parser("wait-ci")
-    _ = wait_ci.add_argument("repo")
-    _ = wait_ci.add_argument("sha")
-    for operation in ("record", "verify-candidate"):
-        command = commands.add_parser(operation)
-        _ = command.add_argument("directory", type=Path)
-        _ = command.add_argument("sha")
+    recording = commands.add_parser("record")
+    _ = recording.add_argument("directory", type=Path)
+    _ = recording.add_argument("sha")
     release = commands.add_parser("publish")
     _ = release.add_argument("repo")
     _ = release.add_argument("sha")
     _ = release.add_argument("directory", type=Path)
-    _ = release.add_argument("--ci-run", type=int, required=True)
-    _ = release.add_argument("--ci-attempt", type=int, required=True)
+    reconciling = commands.add_parser("reconcile")
+    _ = reconciling.add_argument("repo")
     args = parser.parse_args(argv)
-    channel = load_channel(args.pyproject)
-    if args.command == "metadata":
-        print(json.dumps(channel.metadata(), sort_keys=True))
-        return
-    if args.command == "ensure-version-anchor":
-        ensure_version_anchor(channel)
-        return
-    if not SHA.fullmatch(args.sha):
+    if args.command in ("record", "publish") and not SHA.fullmatch(args.sha):
         parser.error("expected the full lowercase source SHA")
-    if args.command == "wait-ci":
-        run_id, attempt = wait_for_ci(channel, args.repo, args.sha)
-        print(run_id, attempt)
-    elif args.command == "publish":
-        try:
-            print(publish(channel, args.repo, args.sha, args.directory, args.ci_run, args.ci_attempt))
-        except (ValueError, OSError, subprocess.SubprocessError) as exc:
-            parser.exit(1, f"release publication failed: {exc}\n")
-    elif args.command == "record":
-        print(json.dumps(release_view(channel, record(channel, args.directory, args.sha)), sort_keys=True))
-    else:
-        print(json.dumps(release_view(channel, verify_candidate(channel, args.directory, args.sha)), sort_keys=True))
+    try:
+        output = command(args)
+    except Refused as exc:
+        parser.exit(2, f"{args.command} refused: {exc.code}\n")
+    except Exception as exc:  # noqa: BLE001 -- one handler: type and line only, never the text (1e)
+        parser.exit(1, f"{args.command} failed: {type(exc).__name__} at release_channel.py:{failure_line(exc)}\n")
+    if output is not None:
+        print(output)
 
 
 if __name__ == "__main__":

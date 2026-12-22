@@ -222,6 +222,9 @@ source = ["src"]
 # BaseHTTPRequestHandler; omit so the 92% ratchet is not dragged by ~440
 # lines that are exercised operationally / via integration, not pytest.
 omit = ["src/nousergon_lib/egress/proxy.py"]
+# The release channel's tests run it as a subprocess, so a SIGKILL after a write leaves the
+# state a dead run would; measure those processes too (coverage.py >= 7.10).
+patch = ["subprocess"]
 
 [tool.coverage.report]
 # Ratchet floor (config#2530): measured 92.78% with the same [dev,rag,
