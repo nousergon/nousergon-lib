@@ -36,8 +36,13 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
+    env:
+      # Set on one leg of a pull request: which test ran which line, for the report below.
+      CONTEXTS: ${{ matrix.python-version == '3.12' && github.event_name == 'pull_request' && '--cov-context=test' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 2  # HEAD^1 of a pull request's test merge is the base the report compares with
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
@@ -74,7 +79,13 @@ jobs:
           pip install -e ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-xs,quant-stats,contracts,github-app]" pytest-cov
 
       - name: Run pytest
-        run: python -m pytest -q --cov --cov-report=term-missing
+        run: python -m pytest -q --cov --cov-report=term-missing ${CONTEXTS}
+
+      # A question for the author, never a gate: it cannot fail this job.
+      - name: Report new tests that run no new code
+        if: env.CONTEXTS != ''
+        continue-on-error: true
+        run: python -m nousergon_lib.testing.new_tests --data .coverage --base HEAD^1 | tee -a "${GITHUB_STEP_SUMMARY}"
 
       # repository-baseline-policy.md §5.1 — a badge whose value is written by
       # a human is forbidden: it renders identically to a real one and becomes

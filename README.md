@@ -550,6 +550,10 @@ functions rather than a copy of the AST walk (alpha-engine-config-I10226 — lif
 adoption per `policy-shared-code` once the class was measured in five sibling repos). Stdlib +
 `pyyaml` only.
 
+### `testing.new_tests` — which new tests run no new code
+
+`python -m nousergon_lib.testing.new_tests --run` runs the whole suite and lists each new test function whose lines are all run by other tests too, with the test that shares most of them. It is a question, not a check: a listed test is fine if it checks a new input or result, and the exit status is 0 either way. Mark one with `@pytest.mark.regression("what broke")` to have it only counted (`--marker` names another marker). In CI, `--data .coverage --base HEAD^1` reads the file of a finished whole-suite `pytest --cov --cov-context=test` run. A missing file, one without contexts, or one from a few test files prints "Not measured". Needs `pytest-cov`.
+
 ### `http_retry` — bounded-backoff transient-API retry chokepoint
 
 `request_with_retry(url, *, params, session, transient_status, ...)` returns the final `requests.Response` after retrying the transient class — 429 + 5xx responses (honoring `Retry-After`) and `Timeout`/`ConnectionError` network errors — with exponential backoff + full jitter; an exhausted network error raises `HttpRetryError` (api-key-scrubbed), while a persistent transient-status response is returned for the caller to interpret (so a 403, not in the transient set, is handed back for e.g. polygon's `PolygonForbiddenError` conversion). Also exposes the low-level `backoff_delay(attempt, *, base, cap, retry_after)` and `scrub_api_keys(msg)` (masks `api_key=`/`apiKey=` querystring values) for consumers with bespoke loops (the rate-limited `polygon_client` keeps its own loop + 403 + JSON parse and reuses just the delay math + scrubber). Consolidates the four mirrored alpha-engine-data retry sites (FRED fetch, polygon client, preflight reachability, FRED repair) into one policy so they stop drifting (L4499). Stdlib + `requests` only.
