@@ -41,6 +41,12 @@ pip install "nousergon-lib[arcticdb] @ git+https://github.com/nousergon/nousergo
 
 `nousergon_lib.review_policy` resolves PR complexity labels and determines whether a cross-family review is required. A single `complexity:low` label allows landing on passing checks. Mid, high, missing, unknown, and ambiguous complexity require an exact-head cross-family PASS. Red-line approval remains a separate gate.
 
+## OpenTofu modules
+
+`tofu/` is not part of the Python package. Pin a module by commit: `source = "git::https://github.com/nousergon/nousergon-lib.git//tofu/edge-proxy?ref=<commit>"`.
+
+- `edge-proxy`: one Cloudflare Worker that proxies one path of each public host to another origin, its routes, and checks on every route in the zone. A route of its own that was lost or changed shows as a pending change, so a nightly check must run `tofu plan -detailed-exitcode` and treat 2 as a failure. Pass the maps from `locals`: OpenTofu prints the call's own line when it refuses a value. A failed live check names the configured route.
+
 ## Modules
 
 ### `logging` — structured logging + flow-doctor attach
