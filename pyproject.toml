@@ -228,6 +228,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = ["regression(what): kept for a failure it caught; nousergon_lib.testing.new_tests only counts it"]
 
 [tool.coverage.run]
 source = ["src"]

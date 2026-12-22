@@ -557,6 +557,20 @@ functions rather than a copy of the AST walk (alpha-engine-config-I10226 — lif
 adoption per `policy-shared-code` once the class was measured in five sibling repos). Stdlib +
 `pyyaml` only.
 
+### `testing.new_tests` — which new tests run no new code
+
+`python -m nousergon_lib.testing.new_tests --run` runs the whole suite and lists each new test function whose lines are all run by other tests too, with the test that shares most of them. It is a question, not a check: a listed test is fine if it checks a new input or result, and the exit status is 0 either way. Mark one with `@pytest.mark.regression("what broke")` to have it only counted (`--marker` names another marker). A missing file, one without contexts, one from a few test files, or one older than any Python file prints "Not measured". Needs `pytest-cov`.
+
+Each repository opts in. In CI it needs a checkout with `fetch-depth: 2` (so that `HEAD^1`, the pull request's base, is there) and, on Python 3.14, `COVERAGE_CORE=ctrace`: that version's default core credits a line only to the first test that ran it, so the report would wrongly list nothing.
+
+```yaml
+- run: python -m pytest --cov --cov-context=test
+  env: {COVERAGE_CORE: ctrace}
+- run: python -m nousergon_lib.testing.new_tests --data .coverage --base HEAD^1 | tee -a "$GITHUB_STEP_SUMMARY"
+  if: github.event_name == 'pull_request'
+  continue-on-error: true
+```
+
 ### `http_retry` — bounded-backoff transient-API retry chokepoint
 
 `request_with_retry(url, *, params, session, transient_status, ...)` returns the final `requests.Response` after retrying the transient class — 429 + 5xx responses (honoring `Retry-After`) and `Timeout`/`ConnectionError` network errors — with exponential backoff + full jitter; an exhausted network error raises `HttpRetryError` (api-key-scrubbed), while a persistent transient-status response is returned for the caller to interpret (so a 403, not in the transient set, is handed back for e.g. polygon's `PolygonForbiddenError` conversion). Also exposes the low-level `backoff_delay(attempt, *, base, cap, retry_after)` and `scrub_api_keys(msg)` (masks `api_key=`/`apiKey=` querystring values) for consumers with bespoke loops (the rate-limited `polygon_client` keeps its own loop + 403 + JSON parse and reuses just the delay math + scrubber). Consolidates the four mirrored alpha-engine-data retry sites (FRED fetch, polygon client, preflight reachability, FRED repair) into one policy so they stop drifting (L4499). Stdlib + `requests` only.
