@@ -13,6 +13,16 @@ after a stop at any step. The activation record is written before it starts and 
 once the release is proven; an open record always runs the whole path again. What to retire is
 read from the links on the host, never from another release's configuration, and what
 `[Install]` means is left to `systemctl enable`.
+
+The deployer never touches a file, link or mask at a unit path that it did not make: it changes
+nothing, and the run says which unit to move away. So a product whose units another deployer
+installed is moved once by hand, after that deployer has stopped installing them:
+
+    systemctl disable --now OLD_UNIT...
+    mv /etc/systemd/system/OLD_UNIT /some/folder/        # for each of them
+
+Then run this deployer once. To go back, disable every unit of this product the same way, its
+deploy timer included, move the old files back, and enable them.
 """
 
 from __future__ import annotations
@@ -59,6 +69,8 @@ SECTION: Final = re.compile(r"^[ \t]*\[([^\]\n]*)\][ \t]*$", re.MULTILINE)
 STARTED_BY: Final = re.compile(r"^[ \t]*(WantedBy|RequiredBy|UpheldBy)[ \t]*=[ \t]*\S", re.MULTILINE)
 #: Enabling a unit with this setting enables the units it names, whoever owns them.
 ALSO: Final = re.compile(r"^[ \t]*Also[ \t]*=[ \t]*\S", re.MULTILINE)
+#: Other names that enabling a unit links to it.
+ALIAS: Final = re.compile(r"^[ \t]*Alias[ \t]*=(.*)$", re.MULTILINE)
 #: CloudWatch's static comparisons that a 0 can breach and a 1 not.
 COMPARISONS: Final[Mapping[object, Callable[[float, float], bool]]] = {
     "LessThanThreshold": operator.lt,
@@ -82,7 +94,7 @@ class Units:
         return self.workers + self.enable
 
     def place(self, unit: str) -> str:
-        """Where the configuration declares `unit`, counted from 0: a refusal never quotes a name."""
+        """Where the configuration declares `unit`, counted from 0: only a name to move away is quoted."""
         return f"workers[{self.workers.index(unit)}]" if unit in self.workers else f"enable[{self.enable.index(unit)}]"
 
     def check(self, folder: Path, *, staged: bool = False) -> None:
@@ -368,34 +380,17 @@ def write_units(directory: Path, units: Mapping[str, str]) -> None:
         _ = (directory / unit).write_text(body)
 
 
-def swap(link: Path, target: Path) -> None:
-    """Point `link` at `target` atomically and durably: a rename over the old link, then the
-    directory synced so the rename survives a power loss."""
-    staged = link.with_name(link.name + ".new")
-    staged.unlink(missing_ok=True)
-    staged.symlink_to(target)
-    _ = staged.replace(link)
-    sync(link.parent)
-
-
 def point(link: Path, target: Path | None) -> None:
-    """`swap`, or remove `link` when there is no target."""
+    """Point `link` at `target`, or remove it without one, atomically and durably: a rename over the
+    old link, then the directory synced so the change survives a power loss."""
     if target is None:
         link.unlink(missing_ok=True)
-        sync(link.parent)
     else:
-        swap(link, target)
-
-
-def copy(source: Path, target: Path) -> None:
-    """Copy a file, or a symlink as itself, over `target` atomically and durably."""
-    staged = target.with_name(target.name + ".new")
-    staged.unlink(missing_ok=True)
-    _ = shutil.copy2(source, staged, follow_symlinks=False)
-    if not staged.is_symlink():
-        sync(staged)
-    _ = staged.replace(target)
-    sync(target.parent)
+        staged = link.with_name(link.name + ".new")
+        staged.unlink(missing_ok=True)
+        staged.symlink_to(target)
+        _ = staged.replace(link)
+    sync(link.parent)
 
 
 def sync(path: Path) -> None:
@@ -442,17 +437,6 @@ class Proof:
 
 
 @dataclass(frozen=True)
-class Displaced:
-    """Another owner's unit files that an activation replaces, by name, and which of their units
-    were active. The files are kept in `<root>/displaced` until the record closes: the release is
-    then proven, or the rollback has put them back. Their enablement links are never touched:
-    `displace` refuses a unit whose other links an activation would change."""
-
-    files: tuple[str, ...] = ()
-    active: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
 class Activation:
     """The write-ahead record of one activation: the release `current` named before it (`origin`,
     None for a first install), the `previous` link it replaces (`prior`) and the release it starts
@@ -464,7 +448,6 @@ class Activation:
     origin: Path | None
     prior: Path | None
     started_at: str
-    displaced: Displaced
 
     @staticmethod
     def path(root: Path) -> Path:
@@ -494,7 +477,6 @@ class Activation:
     def close(cls, root: Path) -> None:
         cls.path(root).unlink()
         sync(root)
-        shutil.rmtree(root / "displaced", ignore_errors=True)
 
 
 def linked(link: Path) -> Path | None:
@@ -661,14 +643,16 @@ class Deployer:
 
     def owned(self) -> dict[str, str]:
         """The links of this product: the unit files `converge` links through `current`, the links
-        `systemctl enable` makes to the release it resolved, and the other links that name one of
-        those unit files."""
-        links = self.links()
+        `systemctl enable` makes to the release it resolved, the other links that name one of those
+        unit files, and any link that is still as it was when the installed release was proven."""
+        links, proven = self.links(), Proof.read(self.spec.root)
         own = {name for name, target in links.items() if target.startswith(f"{self.spec.root}/")}
         return {
             name: target
             for name, target in links.items()
-            if name in own or (Path(target).parent == self.units_dir and Path(target).name in own)
+            if name in own
+            or (Path(target).parent == self.units_dir and Path(target).name in own)
+            or (proven and proven.links.get(name) == target)
         }
 
     def show(self, unit: str, *properties: str) -> list[str]:
@@ -679,33 +663,32 @@ class Deployer:
             raise Unproven(f"systemd reports no {', '.join(missing)}")
         return [found[name] for name in properties]
 
-    def converge(self, release: Path | None, displaced: Displaced) -> None:
+    def converge(self, release: Path | None) -> None:
         """Bring the unit directory and systemd to exactly what `release` declares; None or a staged
         release installs nothing. `current` already names it. The new timers are enabled and started
         before any old unit goes, so a renamed deploy timer never leaves the host without one."""
         units = self.units(release) if release else None
-        files = sorted(p.name for p in (release / "systemd").iterdir()) if release and units else []
+        files = {path.name for path in (release / "systemd").iterdir()} if release and units else set[str]()
         enabled = units.enabled if units else ()
         enabled_by_systemctl = f"{self.spec.root}/releases/"
         this_release = f"{release.resolve()}/systemd/" if units and release else None
-        giving_back = [name for name in displaced.files if name not in files]
-        self.refuse_foreign(files, displaced.files)
 
-        def stale() -> list[str]:
+        def stale() -> dict[str, str]:
             def kept(link: str, target: str) -> bool:
                 if target.startswith(enabled_by_systemctl):
                     return this_release is not None and target.startswith(this_release)
                 if "/" not in link:  # a unit file, or an alias of one
                     return link in files or (Path(target).parent == self.units_dir and Path(target).name in files)
-                return Path(link).name in enabled or Path(target).name in giving_back
+                return Path(link).name in enabled
 
-            return [link for link, target in self.owned().items() if not kept(link, target)]
+            return {link: target for link, target in self.owned().items() if not kept(link, target)}
 
-        for name in files:
-            swap(self.units_dir / name, self.spec.root / "current" / "systemd" / name)
+        shipped = self.spec.root / "current" / "systemd"
         for link, target in self.owned().items():  # aliases and instances, which systemctl refuses to move
-            if "/" not in link and Path(target).parent != self.spec.root / "current" / "systemd":
-                (self.units_dir / link).unlink()
+            if "/" not in link and Path(target).parent != shipped:
+                self.unlink(link, target)
+        for name in sorted(files - self.owned().keys()):
+            self.link(name, shipped / name)
         if files:
             _ = self.run(["systemctl", "daemon-reload"])
         if enabled:
@@ -719,7 +702,8 @@ class Deployer:
         }
         aliases = {link: Path(target).name for link, target in links.items() if Path(target).name != template(link)}
         for alias, unit in aliases.items():
-            swap(self.units_dir / alias, self.units_dir / unit)
+            self.unlink(alias, links[alias])
+            self.link(alias, self.units_dir / unit)
         if aliases:
             _ = self.run(["systemctl", "daemon-reload"])
         starts = units.enable if units else ()
@@ -731,33 +715,50 @@ class Deployer:
         for unit in sorted({Path(link).name for link in retired} - set(enabled)):
             if "@." not in unit and Path(unit).suffix in UNIT_SUFFIXES and template(unit) in owned:
                 self.stop(unit)
-        for link in retired:
-            (self.units_dir / link).unlink()
-        for name in giving_back:
-            if not os.path.lexists(self.units_dir / name):
-                copy(self.spec.root / "displaced" / name, self.units_dir / name)
-        if retired or giving_back:
+        for link, target in retired.items():
+            self.unlink(link, target)
+        if retired:
             _ = self.run(["systemctl", "daemon-reload"])
 
-        returned = [unit for unit in displaced.active if template(unit) in giving_back]
-        for worker in (*(units.workers if units else ()), *returned):
+        for worker in units.workers if units else ():
             # A crash loop of the release being left would have used up the start limit of this one.
             with suppress(CommandFailed):  # fails for a unit systemd has not loaded, which has no count
                 _ = self.run(["systemctl", "reset-failed", worker])
             _ = self.run(["systemctl", "restart", worker])
         if late := [unit for unit in starts if unit not in timers]:  # may need the address of a retired one
             _ = self.run(["systemctl", "start", "--no-block", *late])
-        self.log(
-            "units", "converged", release=release and release.name, retired=len(retired), given_back=len(giving_back)
-        )
+        self.log("units", "converged", release=release and release.name, retired=len(retired))
 
-    def refuse_foreign(self, names: Sequence[str], saved: Sequence[str]) -> None:
-        """Refuse to replace what another owner has put at a unit path of the product since it was
-        installed, a mask included: no copy of it is kept."""
-        owned = self.owned()
-        for number, name in enumerate(names):
-            if name not in owned and name not in saved and os.path.lexists(self.units_dir / name):
-                raise Refused(f"units: entry {number} by name was replaced by another owner: move it away")
+    def refuse_foreign(self, *releases: Path | None) -> None:
+        """Refuse when a unit path of one of `releases` holds something this product did not make: a
+        unit file it ships, a unit it enables or an alias of one. A staged release has none."""
+        names: set[str] = set()
+        for release in filter(None, releases):
+            try:
+                units = self.units(release)
+            except Exception:  # its configuration no longer reads; its files still name what it installed.
+                units = Units()
+            if units is not None:
+                files = list((release / "systemd").glob("*"))
+                aliases = " ".join(" ".join(ALIAS.findall(install_section(file) or "")) for file in files)
+                names |= {*(file.name for file in files), *units.enabled, *aliases.split()}
+        if foreign := [name for name in sorted(names - self.owned().keys()) if os.path.lexists(self.units_dir / name)]:
+            raise Refused(f"not this product's own link at its unit path: {', '.join(foreign)}: move it away")
+
+    def link(self, name: str, target: Path) -> None:
+        """Link a free unit path; whatever appeared there meanwhile is never replaced."""
+        try:
+            (self.units_dir / name).symlink_to(target)
+        except FileExistsError:
+            raise Refused(f"{name} was put at a unit path of this product during the run: move it away") from None
+        sync(self.units_dir)
+
+    def unlink(self, link: str, target: str) -> None:
+        """Remove a link of the product, unless it is no longer the one that was read."""
+        if self.links().get(link) == target:
+            (self.units_dir / link).unlink()
+        elif os.path.lexists(self.units_dir / link):
+            raise Refused(f"{link} was put at a unit path of this product during the run: move it away")
 
     def stop(self, unit: str) -> None:
         """Stop a unit that is leaving, unless it is the one this deploy runs in: that one finishes
@@ -808,84 +809,30 @@ class Deployer:
             raise Unproven("health.report names another release than the current one")
         return Proof(release.name, links, self.boot_id.read_text().strip(), invocations)
 
-    def prove(self, release: Path | None, record: Activation) -> None:
+    def prove(self, release: Path) -> None:
         """Record `release` as proven: the same units, enabled by the same links, and the same worker
-        invocations before and after the health window. What was given back to another owner is
-        proven with it, or alone when a first install is undone."""
-        if release is None and not self.returned(record.displaced):
-            return
-        window = self.pin(release or record.target).health_seconds
-        looks: list[tuple[Proof | None, dict[str, str]]] = []
-        for _ in range(2):
-            self.sleep(window)
-            looks.append((self.observe(release) if release else None, self.returned(record.displaced)))
-        if looks[0] != looks[1]:
+        invocations before and after the health window."""
+        window = self.pin(release).health_seconds
+        self.sleep(window)
+        first = self.observe(release)
+        self.sleep(window)
+        last = self.observe(release)
+        if last != first:
             raise Unproven("a worker restarted or a link changed during the health window")
-        if proof := looks[1][0]:
-            proof.write(self.spec.root)
+        last.write(self.spec.root)
 
-    def returned(self, displaced: Displaced) -> dict[str, str]:
-        """The invocation of each unit that ran before it was displaced and is its owner's again."""
-        owned, invocations = self.owned(), dict[str, str]()
-        for number, unit in enumerate(displaced.active):
-            if template(unit) not in owned:
-                state, invocations[unit] = self.show(unit, "ActiveState", "InvocationID")
-                if state != "active":
-                    raise Unproven(f"displaced unit {number} is not active again")
-        return invocations
-
-    def displace(self, release: Path, unfinished: Displaced) -> Displaced:
-        """Save the unit files of another owner that activating `release` will replace. Files an
-        unfinished activation still holds stay saved. Giving a file back restores nothing else, so a
-        unit is refused, with nothing touched, when it is itself a link, has an alias, or is enabled
-        by a link that activating `release` would not leave as it is."""
-        saved = self.spec.root / "displaced"
-        if not unfinished.files:
-            shutil.rmtree(saved, ignore_errors=True)  # left by a run that stopped before its record
-        units, owned = self.units(release), self.owned()
-        names = [p.name for p in sorted((release / "systemd").iterdir())] if units else []
-        files = [name for name in names if name not in owned and os.path.lexists(self.units_dir / name)]
-        for name in (*files, *(name for name in unfinished.files if name in names)):
-            path = self.units_dir / name
-            for link, target in self.links().items():
-                if link in owned and ("/" not in link or target != str(path)):
-                    continue  # ours
-                leads_here = (self.units_dir / link).resolve() == path.resolve()
-                kept = "/" in link and target == str(path) and units and Path(link).name in units.enabled
-                if leads_here and not kept:
-                    raise Refused(
-                        f"units: entry {names.index(name)} by name is linked by another owner: disable it first"
-                    )
-        active: list[str] = []
-        for name in files:
-            saved.mkdir(exist_ok=True)
-            copy(self.units_dir / name, saved / name)
-            enabled = [p for p in self.units_dir.glob("*/*") if p.is_symlink() and Path(os.readlink(p)).name == name]
-            for unit in {name, *(p.name for p in enabled)}:
-                state, invocation = self.show(unit, "ActiveState", "InvocationID") if "@." not in unit else ("", "")
-                if state == "activating" and invocation != os.environ.get("INVOCATION_ID"):
-                    raise Refused(
-                        f"units: entry {names.index(name)} by name is another owner's and starting: run again"
-                    )
-                if state in ("active", "reloading"):
-                    active.append(unit)
-        return Displaced(
-            tuple(dict.fromkeys((*unfinished.files, *files))), tuple(dict.fromkeys((*unfinished.active, *active)))
-        )
-
-    def restore(self, record: Activation) -> bool:
+    def restore(self, record: Activation) -> list[str]:
         """Hold `record.target`, put both links back as the record found them and converge on the
         restored release, proven as an activation is, or on nothing after a first install. Every
-        step is attempted even when an earlier one fails; whether all of them passed."""
+        step is attempted even when an earlier one fails; why each that failed did."""
         root, origin = self.spec.root, record.origin
         errors: list[str] = []
         steps: list[Callable[[], object]] = [
             (record.target / ".held").touch,
             lambda: point(root / "previous", record.prior),
             *([lambda: point(root / "current", origin)] if origin else []),
-            lambda: self.converge(origin, record.displaced),
-            *([] if origin else [lambda: point(root / "current", None)]),
-            lambda: self.prove(origin, record),
+            lambda: self.converge(origin),
+            (lambda: self.prove(origin)) if origin else (lambda: point(root / "current", None)),
         ]
         for step in steps:
             try:
@@ -893,7 +840,7 @@ class Deployer:
             except Exception as failure:  # whatever failed, the rest is still attempted.
                 errors.append(reason(failure))
         self.log("rollback", "incomplete" if errors else "ok", restored=origin.name if origin else None, errors=errors)
-        return not errors
+        return errors
 
     def prune(self) -> None:
         """Remove every release and virtualenv the links no longer name; called only with no
@@ -917,43 +864,42 @@ class Deployer:
         left a problem to report."""
         head = self.fetch()
         root = self.spec.root
-        if (unfinished := Activation.read(root)) is not None:
+        problem, unfinished = None, Activation.read(root)
+        self.refuse_foreign(linked(root / "current"), *((unfinished.target, unfinished.origin) if unfinished else ()))
+        if unfinished:
             self.log(
                 "activation",
                 "recover",
                 release=unfinished.target.name,
                 origin=unfinished.origin.name if unfinished.origin else None,
             )
-            _ = self.settle(unfinished)
+            problem = self.settle(unfinished)
             unfinished = Activation.read(root)
         release = root / "releases" / head
         current = linked(root / "current")
-        incomplete = "; rollback incomplete" if unfinished else ""
+        incomplete = f"; the last activation: {problem}" if unfinished else ""
         if (release / ".held").exists():
             self.log("release", "held", release=head)
-            if current and not unfinished:
-                self.tend(current)
+            if current and not unfinished and (problem := self.tend(current)):
+                incomplete = f"; {current.name[:12]} could not be reinstalled: {problem}"
             return "error", f"{head[:12]} held after a failed activation{incomplete}"
         if unfinished and unfinished.target == release:
-            return "error", f"{head[:12]} could not be reinstalled"
+            return "error", f"{head[:12]} could not be reinstalled: {problem}"
         if current != release or unfinished:
             if not release.exists():
                 self.build(release)
+            self.refuse_foreign(release)
             self.qualify(release)
             record = Activation(
                 release,
                 unfinished.origin if unfinished else current,
                 unfinished.prior if unfinished else linked(root / "previous"),
                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                self.displace(release, unfinished.displaced if unfinished else Displaced()),
             )
-            if not self.begin(record):
-                return "error", f"{head[:12]} failed activation and is held" + (
-                    "; rollback incomplete" if Activation.read(root) is not None else ""
-                )
-        self.tend(release)
-        if Activation.read(root) is not None:
-            return "error", f"{head[:12]} could not be reinstalled"
+            if problem := self.begin(record):
+                return "error", f"{head[:12]} failed activation and is held: {problem}"
+        if problem := self.tend(release):
+            return "error", f"{head[:12]} could not be reinstalled: {problem}"
         self.prune()
         outcome = "running" if self.units(release) else "staged: built and qualified, no unit installed"
         self.log("release", outcome, release=head)
@@ -965,24 +911,21 @@ class Deployer:
         may be well again by the next run, which would otherwise report nothing."""
         return self.spec.root / "problem.txt"
 
-    def tend(self, release: Path) -> None:
+    def tend(self, release: Path) -> str | None:
         """Prove the current release live and still installed as it was when it was proven. One that
         is not converges again; that, or a worker that restarted since the last run in the same
-        boot, is a `problem` to publish even though the host is now well."""
+        boot, is a `problem` to publish even though the host is now well. Why a repair failed, if one did."""
         root, proven = self.spec.root, Proof.read(self.spec.root)
         try:
             seen = self.observe(release)
             if proven is None or (proven.release, proven.links) != (release.name, seen.links):
                 raise Drift("the units are not installed as last proven")
         except Drift as drift:
-            names = sorted(p.name for p in (release / "systemd").iterdir()) if self.units(release) else []
-            self.refuse_foreign(names, ())
             found = reason(drift)
             self.log("units", "drifted", release=release.name, reason=found)
             write_record(self.problem, f"{release.name[:12]} reinstalled after {found}")
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            _ = self.begin(Activation(release, release, linked(root / "previous"), now, Displaced()))
-            return
+            return self.begin(Activation(release, release, linked(root / "previous"), now))
         if seen.boot == proven.boot and seen.invocations != proven.invocations:
             workers = self.pin(release).units.workers
             units = [
@@ -992,39 +935,44 @@ class Deployer:
             write_record(self.problem, f"{release.name[:12]} restarted since the last run: {', '.join(units)}")
         if seen != proven:
             seen.write(root)
+        return None
 
-    def begin(self, record: Activation) -> bool:
+    def begin(self, record: Activation) -> str | None:
         record.write(self.spec.root)
         self.log(
             "activation", "begin", release=record.target.name, origin=record.origin.name if record.origin else None
         )
         return self.settle(record)
 
-    def settle(self, record: Activation) -> bool:
-        """Carry an open record to a consistent host and report whether its target is active: link
+    def settle(self, record: Activation) -> str | None:
+        """Carry an open record to a consistent host; None when its target is active, else why not: link
         `previous` to its origin and `current` to its target, converge on it, prove it, then close
         the record. Any failure, or a target already held, is one rollback; a reinstallation of the
         current release has none and is retried by the next run, as is an incomplete rollback. Never
         the run's result: that is `deploy`'s, against the head it fetched."""
         root, release = self.spec.root, record.target
         reinstall = record.origin == release
+        problem = "held"
         if reinstall or not (release / ".held").exists():
             try:
                 if not reinstall:
                     point(root / "previous", record.origin)
                 point(root / "current", release)
                 self.log("swap", "ok", release=release.name, previous=record.origin.name if record.origin else None)
-                self.converge(release, record.displaced)
-                self.prove(release, record)
+                self.converge(release)
+                self.prove(release)
             except Exception as failure:  # the one boundary: any failure is rolled back or retried.
-                self.log("activate", "failed", release=release.name, reason=reason(failure))
+                problem = reason(failure)
+                self.log("activate", "failed", release=release.name, reason=problem)
             else:
                 Activation.close(root)
                 self.log("activate", "ok", release=release.name)
-                return True
-        if not reinstall and self.restore(record):
+                return None
+        if not reinstall:
+            if errors := self.restore(record):
+                return f"{problem}; rollback incomplete: {'; '.join(errors)}"
             Activation.close(root)
-        return False
+        return problem
 
 
 def main(

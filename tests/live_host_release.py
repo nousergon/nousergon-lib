@@ -246,21 +246,6 @@ def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(h
         _ = sh("systemctl", "enable", "--no-reload", f"other-{PRODUCT}.timer")
 
 
-def test_a_displaced_worker_runs_again_after_a_release_that_used_up_its_start_limit(host: Host) -> None:
-    """The limit belongs to the unit's name, so it outlives the file: the start that gave the unit
-    back to its owner was refused, and the rollback was reported complete."""
-    theirs = host.units[WORKER].replace(f"/usr/bin/python3 {ROOT}/current/config/worker.py", "/usr/bin/sleep infinity")
-    _ = (UNITS / WORKER).write_text(theirs)
-    _ = sh("systemctl", "enable", "--now", WORKER)
-    before = tree()
-    host.units[WORKER] = host.units[WORKER].replace("/usr/bin/python3", "/usr/bin/false")
-    _, since = host.commit(), f"@{time.time():.0f}"
-    assert host.deploy() == "error"
-    assert "Start request repeated too quickly" in sh("journalctl", f"--unit={WORKER}", f"--since={since}")
-    assert tree() == before and show(WORKER, "ActiveState") == "active" and show(WORKER, "MainPID") != "0"
-    assert not (ROOT / "displaced").exists() and not host_release.Activation.path(ROOT).exists()
-
-
 @pytest.mark.parametrize("command", ["systemctl daemon-reload", "systemctl enable", "systemctl restart"])
 @pytest.mark.parametrize("installed", [False, True])
 def test_a_deployer_killed_during_an_activation_is_completed_by_the_next_run(
@@ -275,22 +260,58 @@ def test_a_deployer_killed_during_an_activation_is_completed_by_the_next_run(
     host.assert_runs(release)
 
 
-@pytest.mark.parametrize("owner", ["linked", "aliased"])
-def test_a_unit_whose_links_could_not_be_given_back_is_not_taken_over(host: Host, tmp_path: Path, owner: str) -> None:
-    """The unit file and its running state were given back but not the link that enabled it, so the
-    job was gone after the next reboot."""
-    _ = (UNITS / f"{PRODUCT}-tick.service").write_text(ONESHOT)
-    theirs = "[Timer]\nOnCalendar=monthly\n[Install]\nWantedBy=timers.target\n"
-    if owner == "linked":
-        elsewhere = tmp_path / TICK
+def move(units: list[str], source: Path, target: Path) -> None:
+    """The two commands of the module's documentation, for each unit that is still there."""
+    _ = sh("systemctl", "disable", "--now", *units)
+    for name in units:
+        if os.path.lexists(source / name):
+            _ = sh("mv", str(source / name), f"{target}/")
+    _ = sh("systemctl", "daemon-reload")
+
+
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize("foreign", ["file", "link", "mask"])
+def test_a_foreign_unit_is_left_running_until_it_is_moved_away(
+    host: Host, tmp_path: Path, foreign: str, installed: bool
+) -> None:
+    """The deployer replaced such units and could not give every one of them back."""
+    release, theirs = host.commit(), f"{TIMER.replace('yearly', 'monthly')}Alias={ALIAS}\n"
+    if installed:
+        assert host.deploy() == "ok"
+        release = host.commit()
+        _ = sh("systemctl", "disable", "--now", TICK)
+        (UNITS / TICK).unlink(missing_ok=True)
+    else:
+        _ = (UNITS / f"{PRODUCT}-tick.service").write_text(ONESHOT)
+    moved, elsewhere = tmp_path / "moved", tmp_path / TICK
+    moved.mkdir()
+    if foreign == "file":
+        _ = (UNITS / TICK).write_text(theirs)
+    elif foreign == "link":
         _ = elsewhere.write_text(theirs)
         _ = sh("systemctl", "link", str(elsewhere))
     else:
-        _ = (UNITS / TICK).write_text(f"{theirs}Alias={ALIAS}\n")
-    _ = sh("systemctl", "enable", "--now", TICK)
-    release, before = host.commit(), tree()
+        _ = sh("systemctl", "mask", TICK)
+    _ = sh("systemctl", "daemon-reload")
+    if foreign != "mask":
+        _ = sh("systemctl", "enable", "--now", TICK)
+    before, state = tree(), show(TICK, "ActiveState")
     assert host.deploy() == "error"
-    assert tree() == before and show(TICK, "ActiveState") == "active"
-    _ = sh("systemctl", "disable", "--now", TICK)
+    assert (tree(), show(TICK, "ActiveState")) == (before, state) and not (release / ".held").exists()
+    old = [TICK] if installed else [TICK, f"{PRODUCT}-tick.service"]
+    if foreign == "mask":
+        (UNITS / TICK).unlink()
+        old.remove(TICK)
+    if old:
+        move(old, UNITS, moved)
     assert host.deploy() == "ok"
     host.assert_runs(release)
+    if foreign == "file" and not installed:  # and back
+        mine = [name for name in host.units if (UNITS / name).is_symlink() and "@." not in name]
+        ours = tmp_path / "ours"
+        ours.mkdir()
+        move(mine, UNITS, ours)
+        _ = sh("mv", *(str(moved / name) for name in old), f"{UNITS}/")
+        _ = sh("systemctl", "daemon-reload")
+        _ = sh("systemctl", "enable", "--now", TICK)
+        assert show(TICK, "ActiveState") == "active" and "monthly" in (UNITS / TICK).read_text()
