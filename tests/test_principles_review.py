@@ -465,30 +465,69 @@ def workflow_scan(package_scan, monkeypatch):
     return scan
 
 
+def _run_step(text):
+    return GOOD.replace("echo hi", text)
+
+
+NEED = "  test:\n    needs: {}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n"
+
+
 @pytest.mark.parametrize(
-    ("base", "head", "found"),
+    ("text", "line", "kind"),
     [
-        pytest.param(None, GOOD, [], id="valid"),
-        pytest.param(None, "on: push\njobs: [\n", [(2, "syntax-check")], id="parse-error"),
-        pytest.param(GOOD, OLD_KEY, [(2, "syntax-check")], id="unknown-key"),
-        pytest.param(OLD_KEY, "# A comment.\n" + OLD_KEY, [], id="old-finding-in-an-edited-file"),
-        pytest.param(OLD_KEY, None, [], id="deleted"),
-        pytest.param(None, "on: push\nconcurrency: {group: a, queue: max}\n" + JOBS, [], id="key-newer-than-actionlint"),
-        pytest.param(None, GOOD.replace("hi", "${{ github.newer }}"), [], id="property-newer-than-actionlint"),
-        pytest.param(None, GOOD.replace("hi", "${{ nothing.x }}"), [(6, "expression")], id="unknown-context"),
-        pytest.param(None, GOOD.replace("ubuntu-latest", "own-runner"), [], id="kind-that-github-accepts"),
+        pytest.param("on: push\njobs: [\n", 2, "syntax-check", id="parse-error"),
+        pytest.param(OLD_KEY, 2, "syntax-check", id="unknown-key"),
+        pytest.param(_run_step("${{ github.ref == }}"), 6, "expression", id="expression-syntax"),
+        pytest.param(_run_step('${{ github.ref == "a" }}'), 6, "expression", id="expression-double-quotes"),
+        pytest.param(_run_step("${{ nothing(1) }}"), 6, "expression", id="unknown-function"),
+        pytest.param(_run_step("${{ nothing.x }}"), 6, "expression", id="unknown-context"),
+        pytest.param(GOOD.replace("ubuntu-latest", "${{ env.X }}"), 4, "expression", id="context-not-allowed"),
+        pytest.param(_run_step("hi\n        name: ${{ success() }}"), 7, "expression", id="function-not-allowed"),
+        pytest.param("on: {schedule: [{cron: '0 0 * *'}]}\n" + JOBS, 1, "events", id="invalid-cron"),
+        pytest.param("on: pushed\n" + JOBS, 1, "events", id="unknown-event"),
+        pytest.param(GOOD + NEED.format("nothing"), 7, "job-needs", id="needs-a-missing-job"),
+        pytest.param(GOOD + NEED.format("test"), 7, "job-needs", id="needs-itself"),
     ],
 )
-def test_new_workflow_error_that_stops_every_check_is_flagged(workflow_scan, base, head, found):
-    path = ".github/workflows/ci.yml"
-    assert workflow_scan(base, head) == [
-        (path, line, f"Workflow error: {kind}") for line, kind in found
-    ]
+def test_new_workflow_that_github_refuses_is_flagged(workflow_scan, text, line, kind):
+    found = [(".github/workflows/ci.yml", line, f"Workflow error: {kind}")]
+    assert workflow_scan(None, text) == found
+    assert workflow_scan(GOOD, text) == found
 
 
-def test_untouched_old_workflow_finding_does_not_block_another_change(package_scan):
-    old = {**CONSUMER, ".github/workflows/ci.yml": OLD_KEY}  # The fixture has no actionlint report: it must not run.
-    assert package_scan(old, {**old, "app.py": "x = 2\n"}) == []
+CALL = "on: {workflow_call: {inputs: {a: {type: string, required: true, default: b}}}}\n"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(GOOD, id="valid"),
+        pytest.param(_run_step("echo ${{ github.head_ref }}"), id="branch-name-in-a-script"),
+        pytest.param(_run_step("echo ${{ github.event.pull_request.title }}"), id="title-in-a-script"),
+        pytest.param(_run_step("echo ${{ github.event }}"), id="object-in-a-script"),
+        pytest.param(_run_step("echo ${{ github.newer }}"), id="unknown-property"),
+        pytest.param(_run_step("echo ${{ github.ref.name }}"), id="receiver-of-object-dereference"),
+        pytest.param(_run_step("echo ${{ format('{0}', 1, 2) }}"), id="unused-format-argument"),
+        pytest.param("on: {schedule: [{cron: '*/1 * * * *'}]}\n" + JOBS, id="frequent-cron"),
+        pytest.param(CALL + JOBS, id="required-input-with-a-default"),
+        pytest.param(GOOD.replace("ubuntu-latest", "own-runner"), id="own-runner-label"),
+        pytest.param("on: push\nconcurrency: {group: a, queue: max}\n" + JOBS, id="key-newer-than-actionlint"),
+        pytest.param("on: push\nenv: &unused {A: b}\n" + JOBS, id="unused-anchor"),
+    ],
+)
+def test_workflow_that_github_accepts_is_not_flagged(workflow_scan, text):
+    assert workflow_scan(None, text) == []
+
+
+@pytest.mark.parametrize("head", [pytest.param("# A comment.\n" + OLD_KEY, id="edited"), pytest.param(None, id="deleted")])
+def test_old_workflow_finding_does_not_block_a_change_to_its_file(workflow_scan, head):
+    assert workflow_scan(OLD_KEY, head) == []
+
+
+@pytest.mark.parametrize("head", [{"app.py": "x = 2\n", ".github/workflows/ci.yml": OLD_KEY}, {"app.py": "x = 1\n"}])
+def test_change_that_adds_or_edits_no_workflow_does_not_need_actionlint(package_scan, head):
+    # The fixture gives no actionlint report, so a call to it is an error.
+    assert package_scan({"app.py": "x = 1\n", ".github/workflows/ci.yml": OLD_KEY}, head) == []
 
 
 @pytest.mark.parametrize(

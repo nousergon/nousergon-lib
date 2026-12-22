@@ -10,9 +10,16 @@ vulture:
   exclude: ['*/tests/*', '*/test/*', '*/test_*.py', '*/*_test.py', '*/conftest.py']
   report: [import, function, class, method, property, unreachable_code]
 actionlint:
-  # The kinds that can make GitHub refuse a workflow. A refused workflow runs no check, and nothing turns red.
-  report: [syntax-check, expression, events, id, job-needs, permissions, workflow-call]
-  # Regular expressions matched to actionlint's messages, for what GitHub accepts and the pinned release does not know.
+  # Regular expressions matched to "<kind>: <message>". Only what makes GitHub refuse a file is reported: it then
+  # runs none of the file's checks, and nothing turns red. actionlint's advice on style and security is left out.
+  report:
+    - '^syntax-check: '
+    - '^expression: (got unexpected|unexpected|scan error|parsing invalid|parser did not reach) '
+    - '^expression: undefined (function|variable) '
+    - '^expression: (context|calling function) "[^"]+" is not allowed here'
+    - '^events: (invalid CRON format|unknown Webhook event) '
+    - '^job-needs: (job "[^"]+" needs job|cyclic dependencies) '
+  # Syntax messages about files that GitHub accepts.
   ignore:
-    - '^unexpected key "queue" for "concurrency" section'
-    - '^property "[^"]+" is not defined in object type'  # GitHub reads an unknown property as empty.
+    - '^syntax-check: unexpected key "queue" for "concurrency" section'  # Newer than the pinned actionlint.
+    - '^syntax-check: anchor "[^"]+" is defined but not used'

@@ -151,15 +151,17 @@ def _actionlint(tree: Path, changed: set[str], config: Mapping[str, Sequence[str
     empty = scratch / "actionlint.yaml"
     empty.write_text("{}", encoding="utf-8")
     options = ["-shellcheck=", "-pyflakes=", "-config-file", str(empty), "-format", "{{json .}}"]
-    ignored = [part for pattern in config["ignore"] for part in ("-ignore", pattern)]
-    result = _run(["actionlint", *options, *ignored, *workflows], tree, (0, 1))
+    result = _run(["actionlint", *options, *workflows], tree, (0, 1))
     rows = json.loads(result.stdout)
     if bool(rows) != bool(result.returncode):
         raise RuntimeError("actionlint's report does not match its exit code")
     for row in rows:
-        if row["kind"] in config["report"]:
+        text = f"{row['kind']}: {row['message']}"
+        if any(re.search(rule, text) for rule in config["report"]) and not any(
+            re.search(rule, text) for rule in config["ignore"]
+        ):
             # The message can hold line numbers, which move when an old finding does.
-            identity = (row["kind"], row["filepath"], re.sub(r"\d+", "", row["message"]))
+            identity = (row["filepath"], re.sub(r"\d+", "", text))
             reason = f"Workflow error: {row['kind']}"
             yield Observation(Finding("valid_workflow", row["filepath"], row["line"], reason), identity)
 
@@ -392,7 +394,9 @@ def compare(
         minimum = int(str(jscpd["minLines"]))
         findings = [row for row in _new_duplicates(before, after, allowed, minimum) if row.file in changed_set]
         findings.extend(_new(*(_semgrep(tree, rules, scratch, required) for tree, required in trees)))
-        findings.extend(_new(*(_actionlint(tree, changed_set, actionlint, scratch) for tree, _ in trees)))
+        # The action installs actionlint only for a change that adds or edits a workflow, so a deleted one is not read.
+        kept = {name for name in changed_set if (head / name).is_file()}
+        findings.extend(_new(*(_actionlint(tree, kept, actionlint, scratch) for tree, _ in trees)))
         findings.extend(
             _new(
                 *(
