@@ -1,8 +1,7 @@
 """Read a GitHub Actions workflow's cron schedule and the longest gap it leaves.
 
 The gap answers "how long until this SHOULD have fired once" — the input to a
-staleness threshold. It is not a scheduler. Both readers are exact or refuse:
-a schedule that cannot be read is never reported as absent or estimated.
+staleness threshold. It is not a scheduler. The gap is exact or ``None``, never an estimate.
 """
 
 from __future__ import annotations
@@ -11,9 +10,11 @@ from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
 from typing import cast
 
+import yaml
+
 from nousergon_lib.yaml_strict import safe_load_unique
 
-__all__ = ["cron_interval_hours", "cron_interval_minutes", "schedule_crons"]
+__all__ = ["cron_interval_minutes", "read_schedule", "schedule_crons"]
 
 _MONTHS = {name: n for n, name in enumerate("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(), start=1)}
 _WEEKDAYS = {name: n for n, name in enumerate("SUN MON TUE WED THU FRI SAT".split())}
@@ -22,7 +23,7 @@ _WEEKDAYS = {name: n for n, name in enumerate("SUN MON TUE WED THU FRI SAT".spli
 _CALENDAR = [date(2024, 1, 1) + timedelta(days=n) for n in range(8 * 366)]
 
 
-def schedule_crons(text: str) -> list[str]:
+def read_schedule(text: str) -> list[str]:
     """Every cron expression a workflow file declares; ``[]`` when it has no schedule.
 
     Raises ``ValueError`` or ``yaml.YAMLError`` when the file, or a schedule in it, cannot
@@ -44,6 +45,18 @@ def schedule_crons(text: str) -> list[str]:
     if not readable or len(readable) != len(crons):
         raise ValueError("the file declares a schedule with an entry that has no readable cron")
     return readable
+
+
+def schedule_crons(text: str) -> list[str]:
+    """:func:`read_schedule`, with ``[]`` instead of an exception for a schedule it cannot read.
+
+    For callers that find out by other means that a file declares a schedule and report an
+    empty list as unreadable. New code uses :func:`read_schedule`, which tells the two apart.
+    """
+    try:
+        return read_schedule(text)
+    except (ValueError, yaml.YAMLError):
+        return []
 
 
 def _field_values(field: str, low: int, high: int, names: Mapping[str, int] | None = None) -> set[int] | None:
@@ -129,9 +142,3 @@ def cron_interval_minutes(crons: Sequence[str]) -> int | None:
             across = 0 if previous is None else index * 1440 + first - previous
             longest, previous = max(longest, inside, across), index * 1440 + last
     return longest or None
-
-
-def cron_interval_hours(crons: Sequence[str]) -> float | None:
-    """:func:`cron_interval_minutes` in hours."""
-    minutes = cron_interval_minutes(crons)
-    return minutes / 60 if minutes is not None else None

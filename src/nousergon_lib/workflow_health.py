@@ -10,6 +10,7 @@ exit status. Without ``--publish`` it prints the record and stores nothing.
 
 The config file is YAML (:class:`Config`)::
 
+    check_id: workflow-health
     bucket: example-bucket
     cadence_minutes: 1440
     grace_minutes: 360
@@ -18,10 +19,12 @@ The config file is YAML (:class:`Config`)::
       acme/gadgets:
         known_failing: {nightly.yml: 2026-01-31}
 
-An optional ``check_id`` names the published check. Repositories are written ``owner/name``.
+Repositories are written ``owner/name``.
 ``known_failing`` maps a workflow's file name to the last UTC day on which its failure is
-accepted, written as a plain YAML date without quotes. After it the workflow is a fault again, and until then only ``failing`` is
-accepted: a workflow that stops still needs attention. List only repositories that have a
+accepted, written as a plain YAML date without quotes. After it the workflow is a fault
+again, and until then only ``failing`` is accepted: a workflow that stops still needs
+attention. An entry for a file that is not a scheduled workflow there makes the repository
+``unknown``, and one that lies too far ahead stops the run. List only repositories that have a
 schedule running: one where no schedule could be graded, because it has none or all are
 new or disabled, is ``unknown``, not ok.
 
@@ -58,9 +61,18 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, StringConstraints, TypeAdapter
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StringConstraints,
+    TypeAdapter,
+    field_validator,
+)
 
-from nousergon_lib.cron import cron_interval_minutes, schedule_crons
+from nousergon_lib.cron import cron_interval_minutes, read_schedule
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import GitHubRateLimitFault, api_json
 from nousergon_lib.run_check import CLOCK_SKEW, Measurement, run_check
@@ -75,6 +87,8 @@ WORKFLOW_DIR = ".github/workflows"
 RUNS_READ = 10
 #: GitHub starts scheduled runs hours late under load, so a fast cron gets at least this.
 START_DELAY = timedelta(hours=6)
+#: Furthest a known failure may be accepted ahead, so that no entry becomes permanent.
+MAX_ACCEPTED = timedelta(days=60)
 DAY, WEEK = timedelta(days=1), timedelta(days=7)
 FAILED = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
 
@@ -89,13 +103,20 @@ class Repository(BaseModel):
     #: Workflow file name to the last UTC day on which its failure is accepted.
     known_failing: dict[str, date] = Field(default_factory=dict)
 
+    @field_validator("known_failing")
+    @classmethod
+    def _within_reach(cls, value: dict[str, date]) -> dict[str, date]:
+        if any(until > datetime.now(timezone.utc).date() + MAX_ACCEPTED for until in value.values()):
+            raise ValueError("an end date is too far ahead")
+        return value
+
 
 class Config(BaseModel):
     """The operator's config file."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    check_id: str = "scheduled_workflow_health"
+    check_id: str
     bucket: str
     #: How often the caller really runs this, and how late a run may be before its record is stale.
     cadence_minutes: Annotated[int, Field(gt=0)]
@@ -205,9 +226,11 @@ def grade(state: str, crons: Sequence[str], runs: Sequence[_Run], declared_at: d
     age = _age(runs[0].created_at, now)
     if age > limit:
         return "stopped", f"last completed scheduled run started {_span(age)} ago; one is due every {_span(interval)}"
-    results = [run.conclusion == "success" for run in runs if run.conclusion in FAILED | {"success"}]
-    if not results:
-        return "unknown", f"none of the last {len(runs)} scheduled runs ended in success or failure"
+    ended = [run for run in runs if run.conclusion in FAILED | {"success"}]
+    if not ended or _age(ended[0].created_at, now) > limit:
+        return "unknown", (f"none of its last {len(runs)} scheduled runs is both recent ({_span(limit)}) "
+                           "and a success or a failure")
+    results = [run.conclusion == "success" for run in ended]
     counted = f"{results.count(False)} of the last {len(results)} scheduled runs failed"
     if _failing(results, interval):
         return "failing", f"{counted}, newest run {'succeeded' if results[0] else 'failed'}"
@@ -253,7 +276,7 @@ def _check_file(repo: str, path: str, workflow: _Workflow | None, get: Get, now:
     content = base64.b64decode(blob.content)
     if len(content) != blob.size:
         raise ValueError("the file is not the size GitHub says it is")
-    crons = schedule_crons(content.decode())
+    crons = read_schedule(content.decode())
     if not crons:
         return None
     if workflow is None:
@@ -288,14 +311,19 @@ def measure_repository(repo: str, settings: Repository, get: Get, now: datetime,
     counts: Counter[State] = Counter()
     faults: list[str] = []
     notes: list[str] = []
+    unmatched = set(settings.known_failing)
     try:
         for name, state, reason in _grade_files(repo, get, now):
+            unmatched.discard(name)
             until = settings.known_failing.get(name)
             if state == "failing" and until is not None and now.astimezone(timezone.utc).date() <= until:
                 state, reason = "known", f"{reason}; accepted until {until}"
             counts[state] += 1
             if state != "ok":
                 (faults if state in (*FAULTS, "unknown") else notes).append(f"{name} {state}: {reason}")
+        for name in sorted(unmatched):
+            counts["unknown"] += 1
+            faults.append(f"known_failing names {name}, which is not a scheduled workflow here")
     except _READ_ERRORS as exc:
         counts["unknown"] += 1
         faults.insert(0, f"the repository could not be read: {failure_location(exc)}")
@@ -319,6 +347,7 @@ def measure(config: Config) -> Iterator[Measurement]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.workflow_health", description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.epilog = f"A known_failing date may lie at most {MAX_ACCEPTED.days} days ahead."
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--publish", action="store_true", help="store the record; only the unit file passes this")
     args, unknown = parser.parse_known_args(argv)

@@ -1,7 +1,7 @@
 import pytest
 import yaml
 
-from nousergon_lib.cron import cron_interval_hours, cron_interval_minutes, schedule_crons
+from nousergon_lib.cron import cron_interval_minutes, read_schedule, schedule_crons
 
 DAY = 1440
 
@@ -40,7 +40,6 @@ DAY = 1440
 )
 def test_the_interval_is_the_true_longest_gap(crons: list[str], minutes: int) -> None:
     assert cron_interval_minutes(crons) == minutes
-    assert cron_interval_hours(crons) == minutes / 60
 
 
 @pytest.mark.parametrize("crons", [
@@ -49,7 +48,6 @@ def test_the_interval_is_the_true_longest_gap(crons: list[str], minutes: int) ->
     ["0 7 * * */MON"]])
 def test_an_unreadable_or_impossible_cron_has_no_interval(crons: list[str]) -> None:
     assert cron_interval_minutes(crons) is None
-    assert cron_interval_hours(crons) is None
 
 
 @pytest.mark.parametrize("text", [
@@ -62,7 +60,7 @@ def test_an_unreadable_or_impossible_cron_has_no_interval(crons: list[str]) -> N
     "on:\n  schedule: &s\n    - cron: '0 7 * * *'\n",
 ])
 def test_every_yaml_spelling_of_a_schedule_is_read(text: str) -> None:
-    assert schedule_crons(text) == ["0 7 * * *"]
+    assert read_schedule(text) == ["0 7 * * *"]
 
 
 @pytest.mark.parametrize("text", [
@@ -70,7 +68,7 @@ def test_every_yaml_spelling_of_a_schedule_is_read(text: str) -> None:
     "on:\n  push:\n# - cron: '0 7 * * *'\njobs:\n  a:\n    schedule:\n      - cron: '0 7 * * *'\n",
 ])
 def test_a_workflow_without_a_schedule_trigger_declares_none(text: str) -> None:
-    assert schedule_crons(text) == []
+    assert read_schedule(text) == []
 
 
 @pytest.mark.parametrize("text", [
@@ -79,6 +77,9 @@ def test_a_workflow_without_a_schedule_trigger_declares_none(text: str) -> None:
     "on:\n  schedule:\n    - cron: '0 7 * * *\n",
     "on:\n  schedule:\n    - cron: '0 7 * * *'\non: push\n",
 ])
-def test_an_unreadable_schedule_raises_instead_of_reading_as_none(text: str) -> None:
+def test_an_unreadable_schedule_raises_and_never_stops_a_caller_of_schedule_crons(text: str) -> None:
     with pytest.raises((ValueError, yaml.YAMLError)):
-        schedule_crons(text)
+        read_schedule(text)
+    # A caller that publishes many workflows in one run asks this way, and reports None as unreadable.
+    # An exception here would stop it for all of them.
+    assert cron_interval_minutes(schedule_crons(text)) is None

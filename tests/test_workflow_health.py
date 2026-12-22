@@ -91,6 +91,8 @@ def _measure(replies: Replies, **known: date) -> run_check.Measurement:
     pytest.param(DAILY, _runs("F"), "attention", "nightly.yml failing", id="never-succeeded-is-failing-at-once"),
     pytest.param(WEEKLY, _runs("FSSS", step=7), "attention", "nightly.yml failing", id="a-weekly-failure-does-not-wait"),
     pytest.param(DAILY, _runs("CCCC"), "unknown", "nightly.yml unknown", id="all-cancelled-is-not-healthy"),
+    pytest.param(WEEKLY, _runs("CCCCCCCCCS", step=7), "unknown", "nightly.yml unknown", id="an-old-success-behind-cancelled-runs"),
+    pytest.param(DAILY, _runs("CCFS"), "unknown", "nightly.yml unknown", id="an-old-failure-behind-cancelled-runs"),
     pytest.param(DAILY, _runs("SSS", newest=2.1), "attention", "nightly.yml stopped", id="green-but-no-longer-running"),
     pytest.param(HOURLY, _runs("SSS", newest=0.25), "ok", "1 ok", id="a-late-hourly-start-is-not-stopped"),
     pytest.param("0 6 * * MON-FRI", _runs("SSS", newest=5.9), "ok", "1 ok", id="named-weekdays-over-a-weekend"),
@@ -137,6 +139,12 @@ def test_a_schedule_merged_yesterday_is_not_reported_as_never_ran(changed: dict[
 def test_a_declared_failure_hides_only_that_failure_and_only_until_its_date(
     runs: dict[str, object], until: date, state: str) -> None:
     assert _measure(_github(runs=runs), nightly=until).state == state
+
+
+@pytest.mark.parametrize("name", ["nightyl", "README"])
+def test_a_declared_failure_for_a_workflow_that_does_not_exist_is_not_ignored(name: str) -> None:
+    measured = _measure(_github(), **{name: NOW.date()})
+    assert (measured.state, f"{name}.yml" in measured.detail) == ("unknown", True)
 
 
 def _changed(address: str, **fields: object) -> Replies:
@@ -206,7 +214,7 @@ def test_a_repository_with_more_workflows_than_one_page_is_read_to_the_end() -> 
     assert _measure(replies).state == "ok"
 
 
-CONFIG = "bucket: example-bucket\ncadence_minutes: 60\ngrace_minutes: 30\nrepositories:\n  acme/widgets: {}\n"
+CONFIG = "check_id: workflow-health\nbucket: example-bucket\ncadence_minutes: 60\ngrace_minutes: 30\nrepositories:\n  acme/widgets: {}\n"
 
 
 @pytest.fixture
@@ -261,7 +269,7 @@ def test_a_missing_token_is_published_as_an_error(
 
 @pytest.mark.parametrize("line", [
     "  acme/gadgets: {known_failing: {a.yml: true}}", "  acme/gadgets: {known_failing: {a.yml: hunter2}}",
-    "  acme/gadgets: {known_failing: [a.yml]}", "  gadgets: {}", "  acme/widgets: {}", "hunter2: 1", "grace_minutes: 0"])
+    "  acme/gadgets: {known_failing: [a.yml]}", "  acme/gadgets: {known_failing: {a.yml: 2099-01-01}}", "  gadgets: {}", "  acme/widgets: {}", "hunter2: 1", "grace_minutes: 0"])
 def test_a_bad_config_line_stops_the_run_and_is_not_repeated(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
     stored: list[tuple[dict[str, object], str]], line: str) -> None:
