@@ -52,12 +52,12 @@ class Declared(BaseModel, extra="forbid", strict=True):
         return self
 
 
-class Stored(BaseModel):
+class Stored(BaseModel, strict=True):
     """A check at the vendor. A read-only key returns no `channels`, so it is refused here."""
 
     slug: str
     name: str
-    status: str
+    status: Literal["new", "up", "grace", "down", "paused"]
     channels: str
     grace: int
     timeout: int | None = None
@@ -71,9 +71,9 @@ class Stored(BaseModel):
         return self
 
 
-class Channel(BaseModel):
-    id: str
-    kind: str
+class Channel(BaseModel, strict=True):
+    id: Annotated[str, Field(min_length=1)]
+    kind: Annotated[str, Field(min_length=1)]
 
 
 CHECKS: Final = TypeAdapter(dict[Literal["checks"], list[Stored]])
@@ -125,9 +125,21 @@ def sync(declared: Sequence[Declared], maximum: int, kind: str, call: Call) -> l
     for check in (check for check in after if check.slug in wanted):
         if differs := sorted(field for field, _ in wanted[check.slug].items() - check.model_dump().items()):
             problems.append(f"{check.slug}: the vendor holds another {', '.join(differs)}")
-        if check.status in ("new", "paused"):
+        if check.status not in ("up", "grace", "down"):
             problems.append(f"{check.slug}: {check.status}, so its silence does not alarm; start its job once")
     return problems
+
+
+def _place(steps: tuple[int | str, ...]) -> str:
+    """Where a rule failed: list positions and our own field names, never a key from the input."""
+    ours = {*Declared.model_fields, *Stored.model_fields, *Channel.model_fields, "checks", "channels"}
+    lists = (None, "checks", "channels")
+    known = [
+        str(step)
+        for before, step in zip((None, *steps), steps, strict=False)
+        if (step in ours if isinstance(step, str) else before in lists)
+    ]
+    return ".".join(known) or "top level"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -149,10 +161,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except requests.HTTPError as error:
         problems = [f"not synced: HTTP {error} (401: wrong key; 403: at the check limit)"]
     except ValidationError as error:
-        # The rule, and where: positions and our own field names, never a name from the input.
-        known = {*Declared.model_fields, *Stored.model_fields, *Channel.model_fields, "checks", "channels"}
-        items = [([p for p in i["loc"] if isinstance(p, int) or p in known], i["msg"]) for i in error.errors()]
-        problems = [f"{'.'.join(map(str, where)) or 'top level'}: {message}" for where, message in items]
+        # The rule, and where. A key from the input can be any type, so only a list's own index counts as
+        # a position: the first step in checks.yaml, or the one below the vendor's "checks" or "channels".
+        problems = [f"{_place(item['loc'])}: {item['msg']}" for item in error.errors()]
     except Exception as error:  # noqa: BLE001 -- its text can hold the key
         problems = [f"not synced: {type(error).__name__}"]
     sys.stderr.writelines(f"{problem}\n" for problem in problems)

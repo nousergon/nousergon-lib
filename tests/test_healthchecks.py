@@ -21,7 +21,11 @@ class Vendor(BaseHTTPRequestHandler):
     limit: int
     redirect: bool
     busy: int
-    starts: str
+
+    @classmethod
+    def ping_all(cls):
+        for check in cls.checks:
+            check["status"] = "up"
 
     def do_GET(self):
         channels = [{"id": f"id-{kind}", "name": "", "kind": kind} for kind in self.kinds]
@@ -34,7 +38,7 @@ class Vendor(BaseHTTPRequestHandler):
         if found is None:
             if len(self.checks) >= self.limit:
                 return self.answer(403, None)
-            found = {"status": self.starts}
+            found = {"status": "new"}
             self.checks.append(found)
         found.update(spec)
         self.answer(200, found)
@@ -61,7 +65,7 @@ def vendor():
     handler = type(
         "Fresh",
         (Vendor,),
-        {"checks": [], "kinds": ["email", "telegram"], "limit": 20, "redirect": False, "busy": 0, "starts": "up"},
+        {"checks": [], "kinds": ["email", "telegram"], "limit": 20, "redirect": False, "busy": 0},
     )
     server = HTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
@@ -89,6 +93,8 @@ def run(vendor, tmp_path: Path, capsys, monkeypatch):
 
 
 def test_declared_checks_are_created_then_updated_in_place(run, vendor):
+    run()
+    vendor.ping_all()
     assert run() == (0, [])
     assert run(CHECKS.replace("3600", "7200")) == (0, [])
     assert [(check["slug"], check.get("timeout"), check.get("schedule")) for check in vendor.checks] == [
@@ -98,7 +104,6 @@ def test_declared_checks_are_created_then_updated_in_place(run, vendor):
 
 
 def test_a_check_that_was_never_pinged_is_an_error_from_the_run_that_creates_it(run, vendor):
-    vendor.starts = "new"
     said = [f"{slug}: new, so its silence does not alarm; start its job once" for slug in ("hourly", "nightly")]
     assert run() == (1, said)
     assert run() == (1, said)
@@ -106,6 +111,7 @@ def test_a_check_that_was_never_pinged_is_an_error_from_the_run_that_creates_it(
 
 def test_a_paused_check_is_an_error(run, vendor):
     run()
+    vendor.ping_all()
     vendor.checks[0]["status"] = "paused"
     assert run() == (1, ["hourly: paused, so its silence does not alarm; start its job once"])
 
@@ -122,6 +128,8 @@ def test_a_project_without_the_chosen_kind_of_channel_is_refused(run, vendor):
 
 
 def test_a_check_someone_made_by_hand_is_counted_and_kept_but_its_name_is_not_printed(run, vendor):
+    run()
+    vendor.ping_all()
     by_hand = {"name": "SECRET", "status": "up", "channels": "id-email", "grace": 60, "timeout": 60}
     vendor.checks += [{"slug": "", **by_hand}, {"slug": "secret", **by_hand}, {"slug": "secret", **by_hand}]
     assert run() == (1, ["checks not declared: 3; declare or delete them, see the project page"])
@@ -138,6 +146,7 @@ def ignore_writes(vendor, monkeypatch, reply):
 
 def test_a_write_the_vendor_did_not_keep_is_an_error(run, vendor, monkeypatch):
     run()
+    vendor.ping_all()
     vendor.checks[0]["channels"] = "id-email"
     ignore_writes(vendor, monkeypatch, lambda spec: {**vendor.checks[0], "slug": spec["slug"]})
     changed = CHECKS.replace("3600", "7200") + "- {slug: third, timeout: 60, grace: 60}\n"
@@ -156,17 +165,67 @@ def test_a_write_with_no_usable_answer_is_an_error_even_if_the_checks_already_ma
     run, vendor, monkeypatch, reply, said
 ):
     run()
+    vendor.ping_all()
     ignore_writes(vendor, monkeypatch, lambda _: {**vendor.checks[0], **reply} if reply else reply)
     code, problems = run()
     assert code == 1 and problems[0].startswith(said)
 
 
-@pytest.mark.parametrize("field", ["name", "status", "channels", "grace", "tz", "schedule"])
-def test_a_check_the_vendor_sends_without_a_compared_field_is_an_error(run, vendor, field):
+MISSING = object()
+
+
+@pytest.mark.parametrize(
+    ("at", "field", "value"),
+    [
+        (at, field, value)
+        for at, field, wrong_type, unknown in [
+            (0, "slug", 1, "other"),
+            (0, "name", 1, "other"),
+            (0, "status", 1, "started"),
+            (0, "channels", ["id-telegram"], "id-other"),
+            (0, "timeout", "3600", 3601),
+            (0, "grace", "60", 61),
+            (1, "schedule", 1, "0 4 * * *"),
+            (1, "tz", 1, "Europe/Riga"),
+        ]
+        for value in (MISSING, None, "", wrong_type, unknown)
+    ],
+)
+def test_a_vendor_field_that_is_missing_blank_mistyped_or_unknown_is_an_error(
+    run, vendor, monkeypatch, at, field, value
+):
     run()
-    del vendor.checks[1][field]
-    code, problems = run()
-    assert code == 1 and problems[0].startswith("checks.1")
+    vendor.ping_all()
+    assert run() == (0, [])
+    answers = {check["slug"]: check for check in vendor.checks}
+    ignore_writes(vendor, monkeypatch, lambda spec: answers[spec["slug"]])
+    if value is MISSING:
+        del vendor.checks[at][field]
+    else:
+        vendor.checks[at][field] = value
+    assert run()[0] == 1
+
+
+@pytest.mark.parametrize("field", ["id", "kind"])
+@pytest.mark.parametrize("value", [MISSING, None, "", 1, "other"])
+def test_a_channel_field_that_is_missing_blank_mistyped_or_unknown_is_an_error(run, vendor, monkeypatch, field, value):
+    run()
+    vendor.ping_all()
+    ignore_writes(vendor, monkeypatch, lambda spec: next(c for c in vendor.checks if c["slug"] == spec["slug"]))
+    assert run() == (0, [])
+    channel = {"id": "id-telegram", "kind": "telegram", field: value}
+    if value is MISSING:
+        del channel[field]
+    monkeypatch.setattr(vendor, "do_GET", lambda self: self.answer(200, {"channels": [channel], "checks": self.checks}))
+    assert run()[0] == 1
+
+
+@pytest.mark.parametrize("key", ["SECRET", "987654", "9.87654", "true", "2031-07-09", "slug: {987654: 1}, extra"])
+def test_an_unknown_key_in_the_list_is_refused_without_printing_it(run, vendor, key):
+    code, problems = run(f"- {{timeout: 60, grace: 60, {key}: 1}}")
+    assert code == 1 and problems
+    assert not [word for word in ("SECRET", "87654", "rue", "2031") if word in "".join(problems)]
+    assert vendor.checks == []
 
 
 @pytest.mark.parametrize(
@@ -209,5 +268,7 @@ def test_an_unreachable_vendor_is_an_error(run, vendor):
 @pytest.mark.parametrize(("busy", "code"), [(1, 0), (2, 1)])
 def test_one_transient_refusal_is_repeated_and_a_second_is_an_error(run, vendor, monkeypatch, busy, code):
     monkeypatch.setattr("krepis.http_retry.backoff_delay", lambda *_, **__: 0)
+    run()
+    vendor.ping_all()
     vendor.busy = busy
     assert run()[0] == code
