@@ -68,7 +68,7 @@ RULES = {
     "AWS resource name": re.compile(
         r"\b(?:FunctionName|StateMachineName|LogGroupName|RoleName|QueueName|StackName|TableName|"
         r"Bucket|RoleArn|Cluster|Service|TargetGroupName|RuleName|ScheduleName)['\"]?\s*[:=]\s*"
-        r"""['"](?:[A-Za-z0-9_]+[-./])+[A-Za-z0-9_.-]+['"]"""
+        r"""['"][A-Za-z0-9_]+[-./][A-Za-z0-9_./-]+['"]"""
         r"|--(?:function-name|state-machine-name|log-group-name|role-name|queue-name|stack-name|"
         r"table-name|bucket|cluster|service|rule|group-name)(?:=|\s+)['\"]?[A-Za-z0-9_]+(?:[-./][A-Za-z0-9_]+)+",
         re.IGNORECASE,
@@ -82,7 +82,7 @@ RULES = {
     ),
     "private issue text": re.compile(r"\b(?:private|internal) issue (?:body|text)\s*[:=]\s*\S", re.IGNORECASE),
     "personal email address": re.compile(
-        r"\b(?:[A-Z0-9._%+-]+)@(?:gmail\.com|icloud\.com|outlook\.com|yahoo\.com|proton(?:mail)?\.com)\b",
+        r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]{1,64}@(?:gmail\.com|icloud\.com|outlook\.com|yahoo\.com|proton(?:mail)?\.com)\b",
         re.IGNORECASE,
     ),
     "deployment home path": re.compile(
@@ -132,16 +132,16 @@ SHAPES = {
     ),
     # A bucket name looks like any other name, so it counts only as the value of something called a bucket.
     "deployment bucket name": re.compile(
-        r"bucket\w*['\"\]]*\s*(?:==?|:|,)\s*(?:default\s*=\s*)?"
-        r"(['\"]?)(?!example-|test-|dummy-|fixture-|my-)[a-z0-9]+(?:-[a-z0-9]+)+\1(?=['\"\s,)\\]|$)",
+        r"bucket\w{0,40}['\"\]]{0,4}\s{0,40}(?:==?|:|,)\s{0,40}(?:default\s?=\s?)?"
+        r"(['\"]?)(?!example-|test-|dummy-|fixture-|my-)[a-z0-9]{1,63}(?:-[a-z0-9]{1,63}){1,31}\1(?=['\"\s,)\\]|$)",
         re.IGNORECASE,
     ),
     # A rooted path with an UPPER_SNAKE_CASE leaf, one with a hyphenated root that ends in a formatted
     # leaf, or any rooted path on a line about parameters.
     "SSM parameter path or prefix": re.compile(
         rf"{_PARAMETER}(?:[\w.-]+/)*[A-Z][A-Z0-9]*_[A-Z0-9_]*(?![\w.])"
-        r"|f['\"]/[a-z0-9]+-[a-z0-9-]+/[^'\"]*\{"
-        rf"|(?i:\bssm|param(?:eter)?s?\b|_param|param_).*{_PARAMETER}|{_PARAMETER}.*(?i:\bssm|\bparameters?\b)"
+        r"|f['\"]/[a-z0-9]+-[a-z0-9-]+/[^'\"]{0,200}\{"
+        rf"|^(?=.*(?i:\bssm|param(?:eter)?s?\b|_param|param_)).*{_PARAMETER}"
     ),
 }
 EMBEDDED = frozenset({"private issue text", "personal email address", "unfixed security weakness", "credential value"})
@@ -188,7 +188,7 @@ class Facts:
         return {
             **(registered if self.account_ids or self.bucket_names or self.ssm_prefixes else SHAPES),
             "deployment hostname": re.compile(
-                rf"\b[a-z0-9][a-z0-9.-]*\.(?:{_alternatives((*HOSTING_SUFFIXES, *self.hostname_suffixes))}"
+                rf"(?<![a-z0-9.-])[a-z0-9][a-z0-9.-]{{0,253}}\.(?:{_alternatives((*HOSTING_SUFFIXES, *self.hostname_suffixes))}"
                 rf"|{TAILNET_SUFFIX})\b",
                 re.IGNORECASE,
             ),
@@ -210,34 +210,34 @@ def _string_list(doc: dict[str, object], key: str, where: str) -> frozenset[str]
 
 def environment_facts(registry: Path | None = None) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     """Account IDs, bucket names and SSM prefixes of every environment in the registry."""
-    import yaml
+    from nousergon_lib.yaml_strict import UnreadableError, load_private
 
     if registry is None:
         raise InputError("no environment registry given: pass the operator's private registry file "
                          "(nousergon-lib ships no deployment values)")
     path = registry
     try:
-        doc = cast(object, yaml.safe_load(path.read_text(encoding="utf-8")))
-    except (OSError, yaml.YAMLError) as exc:
-        raise InputError(f"cannot read the environment registry {path}: {type(exc).__name__}") from None
+        doc = load_private(path)
+    except UnreadableError as exc:
+        raise InputError(f"environment registry: {exc}") from None
     environments = cast(dict[str, object], doc).get("environments") if isinstance(doc, dict) else None
     if not isinstance(environments, dict) or not environments:
         raise InputError(f"{path}: expected an `environments` mapping")
     accounts: set[str] = set()
     buckets: set[str] = set()
     prefixes: set[str] = set()
-    for name, entry in cast(dict[str, object], environments).items():
+    for entry in cast(dict[str, object], environments).values():
         if not isinstance(entry, dict):
-            raise InputError(f"{path}: environment {name} must be a mapping")
+            raise InputError(f"{path}: every environment must be a mapping")
         row = cast(dict[str, object], entry)
         account = row.get("account")
         if not isinstance(account, str) or not account.isdigit():
-            raise InputError(f"{path}: environment {name} needs a numeric string `account`")
+            raise InputError(f"{path}: every environment needs a numeric string `account`")
         accounts.add(account)
         for key, into in (("buckets", buckets), ("ssm_prefixes", prefixes)):
             values = row.get(key, {})
             if not isinstance(values, dict):
-                raise InputError(f"{path}: environment {name}: {key} must be a mapping")
+                raise InputError(f"{path}: every environment's {key} must be a mapping")
             into.update(str(value) for value in cast(dict[str, object], values).values())
     return frozenset(accounts), frozenset(buckets), frozenset(prefixes)
 

@@ -9,10 +9,12 @@ import textwrap
 from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import get_args
 
 import pytest
 import yaml
 
+from nousergon_lib import transparency
 from nousergon_lib.transparency import (
     CheckResult,
     InventoryError,
@@ -199,12 +201,32 @@ def test_a_row_the_checker_would_skip_or_misread_is_refused(doc, needle, tmp_pat
         ({**RATE, "dimensions": {"StateMachineName": []}}, "StateMachineName"),
         ({**RATE, "dimensions": {"StateMachine": ["one"]}}, "does not know"),
         ({**COUNT, "dimensions": MACHINES}, "does not read dimensions"),
+        ({**RATE, "assert": {"op": "success_rate_pct_gte", "value": True}}, "assert.value"),
+        ({**JSON, "assert": [{"path": "a", "op": "gte", "value": True}]}, "assert.0.value"),
     ],
 )
 def test_a_source_whose_check_could_not_run_is_refused(source, needle, tmp_path, registry):
     """Inside a non-fatal row the same fault reads as "degraded", which emits SubstrateRowOK=1."""
     with pytest.raises(InventoryError, match=needle):
         load_inventory(_file(tmp_path, _inventory(sources=[source], non_fatal=True)))
+
+
+def _optional_fields() -> list[tuple[dict, str]]:
+    sources = {"s3_json": JSON, "s3_csv": CSV, "s3_parquet": {"kind": "s3_parquet", "key": "a"},
+               "sqlite_via_s3": {"kind": "sqlite_via_s3", "key": "a", "table": "t"}, "cloudwatch": COUNT}
+    return [
+        (sources[get_args(model.model_fields["kind"].annotation)[0]], field.alias or name)
+        for model in get_args(get_args(get_args(transparency._Row.model_fields["sources"].annotation)[0])[0])
+        for name, field in model.model_fields.items()
+        if not field.is_required()
+    ]
+
+
+@pytest.mark.parametrize(("source", "field"), _optional_fields())
+def test_a_field_with_no_value_is_refused(source, field, tmp_path, registry):
+    """YAML reads "assert:" with nothing after it as null, and the check would be skipped."""
+    with pytest.raises(InventoryError, match=f"{field}: a key with no value"):
+        load_inventory(_file(tmp_path, _inventory(sources=[{**source, field: None}])))
 
 
 def test_a_refused_inventory_prints_no_value_or_key_from_the_file(tmp_path, registry):
@@ -367,6 +389,14 @@ def test_s3_json_path_assertion_gte_passes():
         "daily", today=date(2026, 6, 1), inventory=inv, s3_client=s3
     )
     assert res[0].status == "ok"
+
+
+def test_a_true_in_the_artifact_does_not_pass_as_the_number_one():
+    source = {"kind": "s3_json", "bucket": "b", "key": "k.json", "assert": [{"path": "n", "op": "gte", "value": 1}]}
+    s3 = StubS3()
+    s3.put("b", "k.json", json.dumps({"n": True}).encode())
+    results = check_inventory("weekly", today=date(2026, 6, 1), inventory=_inventory(sources=[source]), s3_client=s3)
+    assert results[0].status == "fail"
 
 
 def test_s3_json_path_assertion_gte_fails_when_below_threshold():
@@ -1077,8 +1107,6 @@ def test_a_clean_report_has_no_exit_cause_line():
 
 
 from unittest.mock import MagicMock  # noqa: E402
-
-from nousergon_lib import transparency  # noqa: E402
 
 # ── config-I7412: a switched-off producer is GATED, not failing ─────────────
 # `cost_telemetry` failed EVERY week against decision_artifacts/_cost/, whose

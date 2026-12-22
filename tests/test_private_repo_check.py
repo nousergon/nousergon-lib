@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -139,6 +140,15 @@ def test_without_a_registry_a_module_with_a_private_fact_is_still_not_generic(li
     kind, findings, _ = check.private_findings("module.py", f"{line}\n", check.load_facts())
     assert [finding.fact for finding in findings] == ([fact] if fact else [])
     assert (kind == "generic") == (fact is None)
+
+
+@pytest.mark.parametrize("start", ["", "bucket=", "Bucket='", "param"])
+def test_a_very_long_line_is_searched_in_linear_time(start: str) -> None:
+    """A generated file with one long line would otherwise hang the check past its job's limit."""
+    began = time.process_time()
+    for unit in ("ssm /a/ ", "bucket", "a-", 'f"/a-b/', "/A_"):
+        check.private_findings(WORKFLOW, start + unit * (120_000 // len(unit)), check.load_facts())
+    assert time.process_time() - began < 10
 
 
 def test_a_registry_replaces_the_shapes(registry: Path) -> None:

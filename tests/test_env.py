@@ -169,19 +169,19 @@ def _mutated(mutate) -> dict:
     "mutate, needle",
     [
         (lambda d: d.update(surprise=1), "top level: has a key the schema does not know"),
-        (lambda d: d["environments"]["prod"].update(colour="blue"), "environments.prod: has a key"),
+        (lambda d: d["environments"]["prod"].update(colour="blue"), "environments.<key>: has a key"),
         (lambda d: d["environments"]["prod"]["state_store"].update(extra="x"), "state_store: has a key"),
         (lambda d: d["environments"]["prod"].pop("region"), "region"),
         (lambda d: d["environments"]["prod"]["state_store"].pop("neon_branch"), "neon_branch"),
         (lambda d: d["environments"]["prod"].update(account="12345"), "account"),
         (lambda d: d["environments"]["prod"].update(account=123456789012), "account"),
         (lambda d: d["environments"]["prod"].update(region="US-EAST-1"), "region"),
-        (lambda d: d["environments"]["prod"]["buckets"].update(bad="Not_A_Bucket"), "buckets.bad"),
+        (lambda d: d["environments"]["prod"]["buckets"].update(bad="Not_A_Bucket"), "buckets: every value must match"),
         (lambda d: d["environments"]["prod"]["buckets"].update({"Bad-Role": "ok-bucket"}), "buckets: every role must match"),
-        (lambda d: d["environments"]["prod"]["instances"].update(box="vm-1"), "instances.box"),
-        (lambda d: d["environments"]["prod"]["ssm_prefixes"].update(x="no-slash"), "ssm_prefixes.x"),
-        (lambda d: d["environments"]["prod"]["stores"]["crucible"].update(bucket="nope"), "not a declared bucket"),
-        (lambda d: d["environments"]["prod"]["universe"].update(bucket="nope"), "not a declared bucket"),
+        (lambda d: d["environments"]["prod"]["instances"].update(box="vm-1"), "instances: every value must match"),
+        (lambda d: d["environments"]["prod"]["ssm_prefixes"].update(x="no-slash"), "ssm_prefixes: every value must match"),
+        (lambda d: d["environments"]["prod"]["stores"]["crucible"].update(bucket="nope"), "a declared bucket role"),
+        (lambda d: d["environments"]["prod"]["universe"].update(bucket="nope"), "a declared bucket role"),
         (lambda d: d["environments"]["prod"]["universe"].update(scope="most"), "scope"),
         (lambda d: d["environments"]["prod"]["schedules_et"]["weekly"].update(time_et="7:00"), "time_et"),
         (lambda d: d["environments"]["prod"]["schedules_et"]["weekly"].update(days="SATURDAY"), "days"),
@@ -216,7 +216,7 @@ def test_non_mapping_registry_is_rejected(tmp_path):
 def test_invalid_yaml_and_missing_file_raise(tmp_path):
     p = tmp_path / "r.yaml"
     p.write_text("a: [unclosed\n")
-    with pytest.raises(env.RegistrySchemaError, match="not valid YAML"):
+    with pytest.raises(env.EnvRegistryError, match="ParserError at line"):
         env.load_registry(p)
     with pytest.raises(env.EnvRegistryError, match="cannot read"):
         env.load_registry(tmp_path / "missing.yaml")
@@ -234,6 +234,9 @@ def test_invalid_yaml_and_missing_file_raise(tmp_path):
         lambda d: d["environments"]["prod"]["buckets"].update(research="Secret_Bucket"),
         lambda d: d["environments"]["prod"]["buckets"].update({"Secret-Role": "ok-bucket"}),
         lambda d: d["environments"]["prod"]["buckets"].update({"secret-role": 1}),
+        lambda d: d["environments"]["prod"]["buckets"].update({"secret_role": 1}),
+        lambda d: d["environments"]["prod"]["buckets"].update({"secret_role": "Bad"}),
+        lambda d: d["environments"]["prod"]["stores"].update(secret={"bucket": "nope", "prefix": ""}),
         lambda d: d["environments"]["prod"]["stores"]["crucible"].update(bucket="secret"),
         lambda d: d["environments"]["prod"]["universe"].update(bucket="secret"),
         lambda d: d["environments"]["prod"]["trader"].update(routing_allowed=["Secret"]),
@@ -247,10 +250,23 @@ def test_a_rejected_registry_never_prints_its_values(mutate, tmp_path):
     assert "secret" not in str(raised.value).lower()
 
 
-def test_a_registry_that_is_not_yaml_never_prints_its_text(tmp_path):
+def test_an_account_id_used_as_a_key_is_not_printed(tmp_path):
+    doc = registry_document()
+    doc["environments"]["prod"]["buckets"][987654321098] = "example-bucket"
+    doc["environments"]["987654321098"] = {}
+    with pytest.raises(env.RegistrySchemaError, match="environments.<key>") as raised:
+        env.load_registry(_write(tmp_path, doc))
+    assert "987654321098" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"account: secret-account: x\n", b"secret: 1\nsecret: 2\n", b"secret: \xff\n", b"secret: 2026-02-31\n"],
+)
+def test_a_registry_that_cannot_be_parsed_never_prints_its_text(content, tmp_path):
     broken = tmp_path / "broken.yaml"
-    broken.write_text("account: secret-account: x\n")
-    with pytest.raises(env.RegistrySchemaError, match="line 1") as raised:
+    broken.write_bytes(content)
+    with pytest.raises(env.EnvRegistryError, match="cannot read") as raised:
         env.load_registry(broken)
     assert "secret" not in str(raised.value)
 

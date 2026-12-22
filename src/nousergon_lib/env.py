@@ -45,8 +45,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypeVar, cast
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
+
+from nousergon_lib.yaml_strict import UnreadableError, load_private
 
 __all__ = [
     "ALERT_ROUTING_DIGEST",
@@ -200,10 +201,10 @@ class _Environment(_Strict):
                 if not _ROLE_RE.match(role):
                     raise ValueError(f"{section}: every role must match {_ROLE}")
                 if value_re is not None and (not isinstance(value, str) or not re.match(value_re, value)):
-                    raise ValueError(f"{section}.{role} must match {value_re}")
-        for role, store in self.stores.items():
+                    raise ValueError(f"{section}: every value must match {value_re}")
+        for store in self.stores.values():
             if store.bucket not in self.buckets:
-                raise ValueError(f"stores.{role}.bucket is not a declared bucket role")
+                raise ValueError("stores: every bucket must be a declared bucket role")
         if self.universe.bucket not in self.buckets:
             raise ValueError("universe.bucket is not a declared bucket role")
         return self
@@ -232,8 +233,17 @@ class _Registry(_Strict):
         return self
 
 
-def schema_errors(exc: ValidationError) -> str:
-    """One line per error: the field and the rule it broke, never the rejected value or key."""
+def schema_errors(model: type[BaseModel], document: object, exc: ValidationError) -> str:
+    """One line per error in ``document``: the place in ``model`` and the rule broken.
+
+    A place is made of the model's own field names, its union tags and list
+    positions. A key that came from the file shows as ``<key>``, because a private
+    value can be one.
+    """
+    schema = model.model_json_schema()
+    objects = [schema, *cast(dict[str, dict[str, object]], schema.get("$defs", {})).values()]
+    fields = [cast(dict[str, dict[str, object]], part.get("properties", {})) for part in objects]
+    own = {str(word) for part in fields for name, rule in part.items() for word in (name, rule.get("const", name))}
     lines: list[str] = []
     for error in exc.errors(include_input=False, include_url=False):
         place, rule = list(error["loc"]), error["msg"]
@@ -241,8 +251,17 @@ def schema_errors(exc: ValidationError) -> str:
             place, rule = place[:-1], "has a key the schema does not know"
         elif error["type"] == "union_tag_invalid":
             rule = f"must be one of {error.get('ctx', {}).get('expected_tags')}"
-        shown = ".".join(str(part) if re.fullmatch(r"\w+", str(part)) else "<key>" for part in place)
-        lines.append(f"  {shown or 'top level'}: {rule}")
+        shown: list[str] = []
+        at = document
+        for part in place:
+            # A number is a list position only inside a list: YAML also allows it as a key.
+            position = isinstance(at, list) and isinstance(part, int)
+            shown.append(str(part) if position or part in own else "<key>")
+            if position:
+                at = cast(list[object], at)[cast(int, part)]
+            elif isinstance(at, Mapping) and part in at:
+                at = cast(Mapping[object, object], at)[part]
+        lines.append(f"  {'.'.join(shown) or 'top level'}: {rule}")
     return "\n".join(lines)
 
 
@@ -253,7 +272,8 @@ def validate_registry(doc: object) -> _Registry:
     try:
         return _Registry.model_validate(dict(cast(Mapping[object, object], doc)))
     except ValidationError as exc:
-        raise RegistrySchemaError(f"environment registry does not match the schema:\n{schema_errors(exc)}") from None
+        errors = schema_errors(_Registry, cast(object, doc), exc)
+        raise RegistrySchemaError(f"environment registry does not match the schema:\n{errors}") from None
 
 
 # ------------------------------------------------------------------- loading
@@ -272,23 +292,13 @@ def registry_path(path: str | os.PathLike[str] | None = None) -> Path:
     return Path(configured)
 
 
-def _read(path: Path) -> object:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise EnvRegistryError(f"cannot read environment registry {path}: {type(exc).__name__}") from None
-    try:
-        return cast(object, yaml.safe_load(text))
-    except yaml.YAMLError as exc:
-        # The parser's own message quotes the file, so only the position is repeated.
-        mark = exc.problem_mark if isinstance(exc, yaml.MarkedYAMLError) else None
-        where = f" at line {mark.line + 1}" if mark else ""
-        raise RegistrySchemaError(f"environment registry {path} is not valid YAML{where}") from None
-
-
 def load_registry(path: str | os.PathLike[str] | None = None) -> _Registry:
     """Read and validate the registry (``path``, else ``$NE_ENV_REGISTRY``)."""
-    return validate_registry(_read(registry_path(path)))
+    try:
+        document = load_private(registry_path(path))
+    except UnreadableError as exc:
+        raise EnvRegistryError(f"environment registry: {exc}") from None
+    return validate_registry(document)
 
 
 def environment_names(path: str | os.PathLike[str] | None = None) -> list[str]:

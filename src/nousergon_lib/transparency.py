@@ -43,6 +43,7 @@ import importlib
 import io
 import json
 import logging
+import operator
 import os
 import sqlite3
 import sys
@@ -51,12 +52,13 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, Protocol, cast, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from nousergon_lib.env import resolve as resolve_environment
 from nousergon_lib.env import schema_errors
+from nousergon_lib.yaml_strict import UnreadableError, load_private
 
 if TYPE_CHECKING:  # pragma: no cover
     import pandas as pd
@@ -151,13 +153,41 @@ class InventoryError(ValueError):
 _Text = Annotated[str, Field(min_length=1)]
 _Names = Annotated[list[_Text], Field(min_length=1)]
 _Number = Annotated[float, Field(allow_inf_nan=False)]
-_Op = Literal["gte", "gt", "lte", "lt", "eq"]
+_DatePattern = Annotated[str, Field(pattern=r"^[^{}]*\{date\}[^{}]*$")]
+
+#: What a source that leaves these out gets.
+_MAX_AGE_DAYS = 8
+_WINDOW_DAYS = 7
+
+
+def _one_of(table: Callable[[], Mapping[str, object]]) -> AfterValidator:
+    """A key of the table that dispatches on it, so what is accepted and what is handled cannot differ."""
+
+    def check(value: str) -> str:
+        if value not in table():
+            raise ValueError(f"must be one of {', '.join(table())}")
+        return value
+
+    return AfterValidator(check)
+
+
+_Op = Annotated[str, _one_of(lambda: _COMPARISONS)]
+_CloudWatchOp = Annotated[str, _one_of(lambda: _CLOUDWATCH_CHECKS)]
 
 
 class _Strict(BaseModel):
-    """A key the checker does not read is a check nobody runs, so it is refused."""
+    """A key the checker does not read, or one with no value, is a check nobody runs, so it is refused."""
 
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_null(cls, data: object) -> object:
+        values: Mapping[object, object] = cast(Mapping[object, object], data) if isinstance(data, Mapping) else {}
+        fields = {field.alias or name for name, field in cls.model_fields.items()}
+        if null := sorted(name for name in fields if name in values and values[name] is None):
+            raise ValueError(f"{', '.join(null)}: a key with no value; give it one or leave it out")
+        return cast(object, data)
 
 
 class _PathAssert(_Strict):
@@ -169,8 +199,8 @@ class _PathAssert(_Strict):
 class _S3Source(_Strict):
     bucket: _Text | None = None
     key: _Text | None = None
-    key_pattern: Annotated[str, Field(pattern=r"^[^{}]*\{date\}[^{}]*$")] | None = None
-    max_age_days: Annotated[int, Field(ge=0)] = 8
+    key_pattern: _DatePattern | None = None
+    max_age_days: Annotated[int, Field(ge=0, le=3650)] = _MAX_AGE_DAYS
 
     @model_validator(mode="after")
     def _one_key(self) -> _S3Source:
@@ -185,7 +215,7 @@ class _S3Json(_S3Source):
     asserts: Annotated[list[_PathAssert], Field(min_length=1)] | None = Field(default=None, alias="assert")
     non_fatal_statuses: _Names | None = None
     treat_absent_as: Literal["ok_if_companion_present"] | None = None
-    companion_key_pattern: Annotated[str, Field(pattern=r"^[^{}]*\{date\}[^{}]*$")] | None = None
+    companion_key_pattern: _DatePattern | None = None
 
     @model_validator(mode="after")
     def _companion(self) -> _S3Json:
@@ -245,7 +275,7 @@ class _Dimensions(_Strict):
 
 
 class _CloudWatchAssert(_Strict):
-    op: Literal["success_rate_pct_gte", "datapoints_gte"]
+    op: _CloudWatchOp
     value: Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
@@ -253,13 +283,13 @@ class _CloudWatch(_Strict):
     kind: Literal["cloudwatch"]
     namespace: _Text
     metric: _Text
-    window_days: Annotated[int, Field(ge=1)] = 7
+    window_days: Annotated[int, Field(ge=1, le=455)] = _WINDOW_DAYS  # CloudWatch keeps 455 days
     dimensions: _Dimensions | None = None
     asserts: _CloudWatchAssert = Field(alias="assert")
 
     @model_validator(mode="after")
     def _read_by_the_check(self) -> _CloudWatch:
-        rate = self.asserts.op == "success_rate_pct_gte"
+        rate = _CLOUDWATCH_CHECKS[self.asserts.op] is _check_cw_success_rate
         if rate and (self.dimensions is None or self.metric != "ExecutionsSucceeded" or self.asserts.value > 100):
             raise ValueError("success_rate_pct_gte needs dimensions, metric ExecutionsSucceeded and a value up to 100")
         if not rate and self.dimensions is not None:
@@ -312,26 +342,20 @@ def load_inventory(path: Path | None = None) -> dict[str, object]:
     checked: found inside a row, it would only read as a "degraded" row. A
     value of the right type that names the wrong thing is not caught.
 
-    Imports yaml lazily so the rest of the lib stays import-light for
-    consumers that don't use this module.
     """
-    import yaml
-
     configured = path or os.environ.get(INVENTORY_VAR, "").strip()
     if not configured:
         raise InventoryError(
             f"no transparency inventory: pass --inventory or set ${INVENTORY_VAR} to the operator's private file"
         )
     try:
-        document = cast(object, yaml.safe_load(Path(configured).read_text(encoding="utf-8")))
-    except yaml.YAMLError:
-        raise InventoryError(f"{configured} is not valid YAML") from None
-    except (OSError, UnicodeDecodeError) as exc:
-        raise InventoryError(f"cannot read {configured}: {type(exc).__name__}") from None
+        document = load_private(Path(configured))
+    except UnreadableError as exc:
+        raise InventoryError(str(exc)) from None
     try:
         _Inventory.model_validate(document)
     except ValidationError as exc:
-        raise InventoryError(f"{configured} does not match the schema:\n{schema_errors(exc)}") from None
+        raise InventoryError(f"{configured} does not match the schema:\n{schema_errors(_Inventory, document, exc)}") from None
     inventory = cast(dict[str, object], document)
     for row in cast(list[dict[str, object]], inventory["inventory"]):
         for source in cast(list[dict[str, object]], row["sources"]):
@@ -620,7 +644,7 @@ def _resolve_and_age(
     """Locate the artifact key + report its age. Common to all S3 kinds."""
     bucket = src["bucket"]
     key, mode = _resolve_key(src, today)
-    max_age = src.get("max_age_days", 8)
+    max_age = src.get("max_age_days", _MAX_AGE_DAYS)
     if mode == "fixed":
         age = _s3_age_days(s3_client, bucket, key)
         if age is None:
@@ -657,7 +681,7 @@ def _check_s3_json(
                 comp_key, _ = _walk_back(
                     comp_pattern,
                     today,
-                    src.get("max_age_days", 8),
+                    cast(dict[str, int], src).get("max_age_days", _MAX_AGE_DAYS),
                     lambda k: _s3_head(s3_client, bucket, k),
                 )
                 if comp_key:
@@ -854,6 +878,10 @@ def _check_sqlite_via_s3(
     return True, f"ok (age={age}d, table='{table}')", key
 
 
+class _CloudWatchClient(Protocol):
+    def get_metric_statistics(self, **kwargs: object) -> dict[str, list[dict[str, float]]]: ...
+
+
 def _check_cloudwatch(
     src: dict, today: date, _s3: Any, cloudwatch_client: Any
 ) -> tuple[bool, str, str | None]:
@@ -862,9 +890,8 @@ def _check_cloudwatch(
 
         cloudwatch_client = boto3.client("cloudwatch", region_name="us-east-1")
 
-    namespace = src["namespace"]
-    metric = src["metric"]
-    window_days = src.get("window_days", 7)
+    source = cast(dict[str, object], src)
+    window_days = cast(int, source.get("window_days", _WINDOW_DAYS))
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=window_days)
     # AWS GetMetricStatistics requires Period to be a multiple of 60. Aim
@@ -873,32 +900,24 @@ def _check_cloudwatch(
     raw_period = max(60, window_days * 86400 // 100)
     period = max(60, (raw_period // 60) * 60)
 
-    artifact = f"cw://{namespace}/{metric}"
-    assertion = src.get("assert", {})
-    op = assertion.get("op")
-
-    if op == "success_rate_pct_gte":
-        return _check_cw_success_rate(
-            cloudwatch_client, src, start, end, period, assertion["value"]
-        )
-    if op == "datapoints_gte":
-        return _check_cw_datapoints(
-            cloudwatch_client, namespace, metric, start, end, period,
-            assertion["value"], artifact,
-        )
-    return False, f"unsupported cloudwatch assert op: {op}", artifact
+    assertion = cast(dict[str, object], source.get("assert", {}))
+    op = str(assertion.get("op"))
+    check = _CLOUDWATCH_CHECKS.get(op)
+    if check is None:
+        return False, f"unsupported cloudwatch assert op: {op}", f"cw://{source['namespace']}/{source['metric']}"
+    return check(cast(_CloudWatchClient, cloudwatch_client), source, start, end, period, cast(float, assertion["value"]))
 
 
 def _check_cw_success_rate(
-    cw: Any, src: dict, start: datetime, end: datetime, period: int, threshold: float
+    cw: _CloudWatchClient, src: dict[str, object], start: datetime, end: datetime, period: int, threshold: float
 ) -> tuple[bool, str, str | None]:
     namespace = src["namespace"]
-    dim_field = src.get("dimensions", {})
-    arns = list(dim_field.get("StateMachineArn", [])) or [None]
+    dim_field = cast(dict[str, list[str]], src.get("dimensions", {}))
+    arns: list[str | None] = list(dim_field.get("StateMachineArn", [])) or [None]
 
     failures: list[str] = []
     for arn in arns:
-        kw = {
+        kw: dict[str, object] = {
             "Namespace": namespace,
             "Period": period,
             "Statistics": ["Sum"],
@@ -926,15 +945,10 @@ def _check_cw_success_rate(
 
 
 def _check_cw_datapoints(
-    cw: Any,
-    namespace: str,
-    metric: str,
-    start: datetime,
-    end: datetime,
-    period: int,
-    threshold: int,
-    artifact: str,
+    cw: _CloudWatchClient, src: dict[str, object], start: datetime, end: datetime, period: int, threshold: float
 ) -> tuple[bool, str, str | None]:
+    namespace, metric = src["namespace"], src["metric"]
+    artifact = f"cw://{namespace}/{metric}"
     resp = cw.get_metric_statistics(
         Namespace=namespace,
         MetricName=metric,
@@ -951,12 +965,24 @@ def _check_cw_datapoints(
     return True, f"ok (n={int(n)})", artifact
 
 
+_CLOUDWATCH_CHECKS: dict[
+    str, Callable[[_CloudWatchClient, dict[str, object], datetime, datetime, int, float], tuple[bool, str, str | None]]
+] = {
+    "success_rate_pct_gte": _check_cw_success_rate,
+    "datapoints_gte": _check_cw_datapoints,
+}
+
+def _kind(model: type[BaseModel]) -> str:
+    """The source kind a model validates, so each kind is named once."""
+    return str(get_args(model.model_fields["kind"].annotation)[0])
+
+
 _SOURCE_HANDLERS: dict[str, Callable] = {
-    "s3_json": _check_s3_json,
-    "s3_csv": _check_s3_csv,
-    "s3_parquet": _check_s3_parquet,
-    "sqlite_via_s3": _check_sqlite_via_s3,
-    "cloudwatch": _check_cloudwatch,
+    _kind(_S3Json): _check_s3_json,
+    _kind(_S3Csv): _check_s3_csv,
+    _kind(_S3Parquet): _check_s3_parquet,
+    _kind(_Sqlite): _check_sqlite_via_s3,
+    _kind(_CloudWatch): _check_cloudwatch,
 }
 
 
@@ -976,24 +1002,30 @@ def _eval_path_assertion(payload: Any, assertion: dict) -> tuple[bool, str]:
     return _eval_op(cur, assertion["op"], assertion["value"], path=path)
 
 
+#: Operator -> comparison, and how a result that holds or fails is written.
+_COMPARISONS: dict[str, tuple[Callable[[float, float], bool], str, str]] = {
+    "gte": (operator.ge, ">=", "<"),
+    "gt": (operator.gt, ">", "<="),
+    "lte": (operator.le, "<=", ">"),
+    "lt": (operator.lt, "<", ">="),
+    "eq": (operator.eq, "==", "!="),
+}
+
+
 def _eval_op(value: Any, op: str, target: Any, path: str | None = None) -> tuple[bool, str]:
     label = path or "value"
+    if isinstance(value, bool) != isinstance(target, bool):  # float(True) is 1.0
+        return False, f"{label}={value!r} not comparable to {target!r}"
     try:
         v = float(value) if not isinstance(value, bool) else value
         t = float(target) if not isinstance(target, bool) else target
     except (TypeError, ValueError):
         return False, f"{label}={value!r} not comparable to {target!r}"
-    if op == "gte":
-        return (v >= t, f"{label}={v} {'>=' if v >= t else '<'} {t}")
-    if op == "gt":
-        return (v > t, f"{label}={v} {'>' if v > t else '<='} {t}")
-    if op == "lte":
-        return (v <= t, f"{label}={v} {'<=' if v <= t else '>'} {t}")
-    if op == "lt":
-        return (v < t, f"{label}={v} {'<' if v < t else '>='} {t}")
-    if op == "eq":
-        return (v == t, f"{label}={v} {'==' if v == t else '!='} {t}")
-    return False, f"unsupported op '{op}'"
+    if op not in _COMPARISONS:
+        return False, f"unsupported op '{op}'"
+    compare, holds, fails = _COMPARISONS[op]
+    ok = compare(v, t)
+    return ok, f"{label}={v} {holds if ok else fails} {t}"
 
 
 # ---------------------------------------------------------------------------
