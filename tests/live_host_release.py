@@ -31,6 +31,8 @@ PRODUCT = "livefixture"
 ROOT, UNITS, STATE = Path("/opt") / PRODUCT, Path("/etc/systemd/system"), Path("/run") / PRODUCT / "state.json"
 WORKER, SLOT, TICK = f"{PRODUCT}.service", f"{PRODUCT}-slot@main.timer", f"{PRODUCT}-tick.timer"
 ALIAS = f"{PRODUCT}-alias.timer"
+#: Directories of the load path other than the one the deployer links into.
+OTHERS = {"vendor": Path("/usr/lib/systemd/system"), "run": Path("/run/systemd/system")}
 REGION = "us-east-1"
 TIMER = "[Timer]\nOnCalendar=yearly\n[Install]\nWantedBy=timers.target\n"
 ONESHOT = "[Service]\nType=oneshot\nExecStart=/usr/bin/true\n"
@@ -146,11 +148,11 @@ class Host:
         return status
 
     def killed_before(self, command: str, *, halfway: str = "") -> None:
-        """One run that SIGKILL ends just before it would run `command`, or once `command` has
+        """One run that SIGKILL ends just before its activation would run `command`, or once `command` has
         written the file `halfway` into a virtualenv."""
 
         def run(argv: Sequence[str]) -> str:
-            if " ".join(argv).startswith(command):
+            if " ".join(argv).startswith(command) and (halfway or host_release.Activation.path(ROOT).exists()):
                 if halfway:
                     started = subprocess.Popen(argv)
                     while not list(ROOT.glob(f"venvs/*/{halfway}")):
@@ -185,8 +187,8 @@ def clean() -> None:
     units = {Path(name).name for name in tree() if "@." not in name}
     if units:
         _ = subprocess.run(["systemctl", "stop", *units], check=False, capture_output=True)  # noqa: S607
-    for name in tree():
-        Path(name).unlink()
+    for path in (*map(Path, tree()), *(folder / WORKER for folder in OTHERS.values())):
+        path.unlink(missing_ok=True)
     shutil.rmtree(UNITS / f"{WORKER}.d", ignore_errors=True)
     _ = sh("systemctl", "daemon-reload")
     for path in ROOT.glob("*"):
@@ -255,14 +257,38 @@ def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(h
         _ = sh("systemctl", "enable", "--no-reload", f"other-{PRODUCT}.timer")
 
 
+@pytest.mark.parametrize("origin", [*OTHERS, "transient"])
+def test_a_running_unit_of_the_same_name_from_another_directory_is_refused(host: Host, origin: str) -> None:
+    """Only /etc/systemd/system was looked at, so it was overridden and restarted as this product's."""
+    if origin == "transient":
+        _ = sh("systemd-run", f"--unit={WORKER}", "/usr/bin/sleep", "infinity")
+    else:
+        _ = (OTHERS[origin] / WORKER).write_text("[Service]\nExecStart=/usr/bin/sleep infinity\n")
+        _ = sh("systemctl", "daemon-reload")
+        _ = sh("systemctl", "start", WORKER)
+    before = [show(WORKER, name) for name in ("FragmentPath", "InvocationID", "MainPID", "ActiveState")]
+    assert before[-1] == "active" and not before[0].startswith(f"{UNITS}/")
+    release = host.commit()
+    assert host.deploy() == "error"
+    assert [show(WORKER, name) for name in ("FragmentPath", "InvocationID", "MainPID", "ActiveState")] == before
+    assert tree() == {} and not (release / ".held").exists()
+    _ = sh("systemctl", "stop", WORKER)
+    if origin != "transient":
+        (OTHERS[origin] / WORKER).unlink()
+    assert host.deploy() == "ok"
+    host.assert_runs(release)
+
+
 @pytest.mark.parametrize("command", ["systemctl daemon-reload", "systemctl enable", "systemctl restart"])
 @pytest.mark.parametrize("installed", [False, True])
 def test_a_deployer_killed_during_an_activation_is_completed_by_the_next_run(
     host: Host, installed: bool, command: str
 ) -> None:
+    host.units[f"{PRODUCT}-old.service"] = ONESHOT
     release = host.commit()
     if installed:
         assert host.deploy() == "ok"
+        del host.units[f"{PRODUCT}-old.service"]  # its link leads nowhere until the next run
         release = host.commit()
     host.killed_before(command)
     assert host_release.Activation.path(ROOT).exists()

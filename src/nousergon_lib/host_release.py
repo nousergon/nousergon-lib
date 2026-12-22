@@ -14,8 +14,9 @@ once the release is proven; an open record always runs the whole path again. Wha
 read from the links on the host, never from another release's configuration, and what
 `[Install]` means is left to `systemctl enable`.
 
-The deployer never touches a file, link or mask at a unit path that it did not make: it changes
-nothing, and the run says which unit to move away. So a product whose units another deployer
+The deployer never replaces a unit that it did not make, wherever systemd loads it from: it changes
+nothing, and the run says which unit to move away (`systemctl show -p FragmentPath UNIT` says from
+where). So a product whose units another deployer
 installed is moved once by hand, after that deployer has stopped installing them:
 
     systemctl stop UNIT... && systemctl disable UNIT...
@@ -39,7 +40,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -666,13 +667,15 @@ class Deployer:
             or (proven and proven.links.get(name) == target)
         }
 
-    def show(self, unit: str, *properties: str) -> list[str]:
-        """The unit's systemd properties; one that systemd does not report is an error, not a default."""
-        output = self.run(["systemctl", "show", unit, *(f"--property={name}" for name in properties)])
-        found = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-        if missing := [name for name in properties if name not in found]:
-            raise Unproven(f"systemd reports no {', '.join(missing)}")
-        return [found[name] for name in properties]
+    def show(self, units: Collection[str], *properties: str) -> list[list[str]]:
+        """These systemd properties of each unit; one that systemd does not report is an error, not
+        a default."""
+        output = self.run(["systemctl", "show", *units, *(f"--property={name}" for name in properties)])
+        found = [dict(line.split("=", 1) for line in part.splitlines() if "=" in line) for part in output.split("\n\n")]
+        missing = {name for part in found for name in properties if name not in part}
+        if missing or len(found) != len(units):
+            raise Unproven(f"systemd reports no {', '.join(sorted(missing)) or 'answer for a unit'}")
+        return [[part[name] for name in properties] for part in found]
 
     def converge(self, release: Path | None) -> None:
         """Bring the unit directory and systemd to exactly what `release` declares; None or a staged
@@ -741,8 +744,11 @@ class Deployer:
         self.log("units", "converged", release=release and release.name, retired=len(retired))
 
     def refuse_foreign(self, *releases: Path | None) -> None:
-        """Refuse when a unit path of one of `releases` holds something this product did not make: a
-        unit file it ships, a unit it enables or an alias of one. A staged release has none."""
+        """Refuse when a unit name of one of `releases` is somebody else's: of a unit file it ships, a
+        unit it enables or an alias of one. A staged release has none. systemd is asked what each name
+        stands for, whichever directory of its load path that comes from: only nothing, or a file of
+        this product, is accepted. What it cannot say is that a file it does not load, such as a broken
+        link, is in the way at the path to link."""
         names: set[str] = set()
         for release in filter(None, releases):
             try:
@@ -753,8 +759,21 @@ class Deployer:
                 files = list((release / "systemd").glob("*"))
                 aliases = " ".join(" ".join(ALIAS.findall(install_section(file) or "")) for file in files)
                 names |= {*(file.name for file in files), *units.enabled, *aliases.split()}
-        if foreign := [name for name in sorted(names - self.owned().keys()) if os.path.lexists(self.units_dir / name)]:
-            raise Refused(f"not this product's own link at its unit path: {', '.join(foreign)}: move it away")
+        if not names:
+            return
+        # A template has no properties of its own, so an instance that nobody else uses answers for it.
+        asked = {name: name.replace("@.", f"@{self.spec.product}-deploy.") for name in sorted(names)}
+        _ = self.run(["systemctl", "daemon-reload"])
+        answers = dict(zip(asked, self.show(asked.values(), "LoadState", "FragmentPath")))
+        root, owned = self.spec.root.resolve(), self.owned()
+
+        def foreign(name: str) -> bool:
+            state, file = answers[name]
+            ours = Path(file).resolve().is_relative_to(root) if file else state == "not-found"
+            return not ours or (name not in owned and os.path.lexists(self.units_dir / name))
+
+        if found := list(filter(foreign, asked)):
+            raise Refused(f"a unit of another owner has a name of this product: {', '.join(found)}: move it away")
 
     def link(self, name: str, target: Path) -> None:
         """Link a free unit path; whatever appeared there meanwhile is never replaced."""
@@ -774,7 +793,7 @@ class Deployer:
     def stop(self, unit: str) -> None:
         """Stop a unit that is leaving, unless it is the one this deploy runs in: that one finishes
         its run and is not started again."""
-        state, invocation = self.show(unit, "ActiveState", "InvocationID")
+        state, invocation = self.show([unit], "ActiveState", "InvocationID")[0]
         if state not in ("inactive", "failed") and invocation != os.environ.get("INVOCATION_ID"):
             _ = self.run(["systemctl", "stop", unit])
 
@@ -799,14 +818,14 @@ class Deployer:
             place = units.place(unit) if units else ""
             if not any("/" in link and Path(link).name == unit for link in links):
                 raise Drift(f"{place} has no enablement link")
-            state, file = self.show(unit, "ActiveState", "FragmentPath")
+            state, file = self.show([unit], "ActiveState", "FragmentPath")[0]
             worker = units is not None and unit in units.workers
             if state != "active":
                 raise (Unproven if worker else Drift)(f"{place} is not active")
             if Path(file).resolve() != resolved / "systemd" / template(unit):
                 raise Drift(f"{place}: systemd has not loaded this release's unit file")
             if worker:  # only services have a main process
-                invocations[unit], pid = self.show(unit, "InvocationID", "MainPID")
+                invocations[unit], pid = self.show([unit], "InvocationID", "MainPID")[0]
                 if pid == "0":  # RemainAfterExit=, or a process systemd lost
                     raise Unproven(f"{place} has no running main process")
                 pids.add(pid)
