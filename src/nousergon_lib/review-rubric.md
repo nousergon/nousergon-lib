@@ -19,8 +19,8 @@ rubric:
 ```
 
 - `status` is `met`, `not_applicable` or `unknown`. Use `unknown` when you are unsure, have not tested it or have not met it yet. A change with an `unknown` is not ready for review.
-- `evidence` is always needed, at least 10 characters. For `not_applicable` it is the reason. Write `unknown`, never todo, tbd, fixme or xxx.
-- `python -m nousergon_lib.pr_rubric BODY.md` checks the form only. The reviewer checks that the evidence is true and that a `not_applicable` line really does not apply.
+- `evidence` is always needed and must be real text. For `not_applicable` it is the reason. If you have none yet, the status is `unknown`.
+- `python -m nousergon_lib.pr_rubric BODY.md` names any form rule an answer breaks. It needs `pip install "nousergon-lib[pr-body]"`. It checks the form only. The reviewer checks that the evidence is true and that a `not_applicable` line really does not apply.
 
 ## 1. Fixes the whole class of failure, and adds the alarm that would have caught it
 - **1a Fail closed.** Missing, stale, partial, malformed or unreadable data gives "unknown" or an error. It is never healthy, zero or empty, and it never overwrites good stored state.

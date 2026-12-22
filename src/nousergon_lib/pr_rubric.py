@@ -1,12 +1,15 @@
 """The review rubric answers in a pull request body, checked for form.
 
 ``review-rubric.md`` holds the rubric's lines and says how to answer them: one
-fenced ``yaml`` block, one entry per line. This module only checks that form.
+fenced ``yaml`` block, one entry per line. Only a fence at the top level of the
+body, labelled ``yaml`` or ``yml`` and opening with ``rubric:``, counts; one in
+a list, a quote or a comment, or with another label, is ignored. This module only checks that form.
 Whether the evidence is true, and whether a line really does not apply, is the
 reviewer's job. Problems name an id or a line number, never text from the body.
 
 ``python -m nousergon_lib.pr_rubric --blank`` prints the block to fill in, and
-``python -m nousergon_lib.pr_rubric BODY.md`` checks a body. Needs ``[pr-body]``.
+``python -m nousergon_lib.pr_rubric BODY.md`` checks a body. Only the check needs
+the ``[pr-body]`` extra.
 """
 
 from __future__ import annotations
@@ -16,22 +19,31 @@ import re
 import sys
 from collections.abc import Iterator
 from importlib.resources import files
+from itertools import islice
 from pathlib import Path
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal, cast, get_args
 
 import yaml
-from markdown_it import MarkdownIt
 from pydantic import AfterValidator, BaseModel, ConfigDict, ValidationError
 
 from nousergon_lib.yaml_strict import safe_load_unique
 
 RUBRIC_FILE = "review-rubric.md"
 MIN_EVIDENCE = 10
-_UNFINISHED = re.compile(r"\b(todo|tbd|fixme|xxx)\b", re.IGNORECASE)
+MIN_WORDS = 2
+UNFINISHED = ("todo", "tbd", "fixme", "xxx")
+#: A filled block is a few thousand characters; a longer one is not answers.
+MAX_BLOCK = 20_000
+#: The document, ``rubric`` and one answer.
+_DEPTH = 3
+_WORD = re.compile(r"[^\W_]+")
+
+Status = Literal["met", "not_applicable", "unknown"]
 
 
 def _evidence(text: str) -> str:
-    if len(text.strip()) < MIN_EVIDENCE or _UNFINISHED.search(text):
+    words = _WORD.findall(text.lower())
+    if len(text.strip()) < MIN_EVIDENCE or len(words) < MIN_WORDS or set(words) & set(UNFINISHED):
         raise ValueError("not evidence")
     return text
 
@@ -41,7 +53,7 @@ class Answer(BaseModel):
 
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    status: Literal["met", "not_applicable", "unknown"]
+    status: Status
     evidence: Annotated[str, AfterValidator(_evidence)]
 
 
@@ -54,8 +66,9 @@ class Block(BaseModel):
 
 
 _FIELD_RULES = {
-    "status": "status must be met, not_applicable or unknown",
-    "evidence": f"evidence must be text of at least {MIN_EVIDENCE} characters, without todo, tbd, fixme or xxx",
+    "status": f"status must be one of {', '.join(get_args(Status))}",
+    "evidence": f"evidence must be text of at least {MIN_EVIDENCE} characters and {MIN_WORDS} words, "
+    f"without {', '.join(UNFINISHED)}",
 }
 
 
@@ -74,20 +87,35 @@ def blank_block() -> str:
     return "\n".join(["```yaml", "rubric:", *lines, "```"])
 
 
+def _events(source: str) -> Iterator[yaml.Event]:
+    return cast(Iterator[yaml.Event], yaml.parse(source, Loader=yaml.SafeLoader))  # pyright: ignore[reportUnknownMemberType]
+
+
 def _opens_rubric(source: str) -> bool:
-    """Whether the first key of ``source`` is ``rubric``, even if a later line is not valid YAML."""
+    """Whether ``source`` is a mapping whose first key is ``rubric``, even if a later line is not valid YAML."""
     try:
-        events = cast(Iterator[yaml.Event], yaml.parse(source, Loader=yaml.SafeLoader))  # pyright: ignore[reportUnknownMemberType]
-        for event in events:
-            if isinstance(event, yaml.ScalarEvent):
-                return event.value == "rubric"
+        opening = list(islice(_events(source), 4))  # stream, document, mapping, first key
     except yaml.YAMLError:
-        pass
-    return False
+        return False
+    return isinstance(opening[-1], yaml.ScalarEvent) and opening[-1].value == "rubric"
+
+
+def _forbidden_line(source: str) -> int | None:
+    """The line, from 0, of the first list, anchor, alias or too deep mapping. The answers need none, and
+    each can make a short text expensive to load, so this stops at the first one."""
+    depth = 0
+    for event in _events(source):
+        depth += isinstance(event, yaml.MappingStartEvent) - isinstance(event, yaml.MappingEndEvent)
+        anchored = isinstance(event, yaml.NodeEvent) and event.anchor is not None
+        if anchored or depth > _DEPTH or isinstance(event, yaml.SequenceStartEvent):
+            return event.start_mark.line
+    return None
 
 
 def rubric_blocks(body: str) -> list[tuple[int, str]]:
-    """The first line number and text of each top-level ``yaml`` fence that opens with ``rubric:``."""
+    """The first line number and text of each fence in ``body`` that counts as a rubric block."""
+    from markdown_it import MarkdownIt  # only [pr-body] installs it
+
     return [
         (token.map[0] + 2, token.content)
         for token in MarkdownIt("commonmark").parse(body)
@@ -103,7 +131,11 @@ def check_rubric(body: str) -> list[str]:
     if len(blocks) != 1:
         return [f"{'more than one' if blocks else 'no'} top-level rubric block found; see {RUBRIC_FILE}"]
     first, source = blocks[0]
+    if len(source) > MAX_BLOCK:
+        return [f"the block is longer than {MAX_BLOCK} characters"]
     try:
+        if (forbidden := _forbidden_line(source)) is not None:
+            return [f"line {first + forbidden}: a list, an anchor, an alias or a nested mapping is not allowed"]
         answers = Block.model_validate(safe_load_unique(source)).rubric
     except yaml.YAMLError as error:
         mark = getattr(error, "problem_mark", None)
@@ -138,6 +170,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         prog="python -m nousergon_lib.pr_rubric",
         description="Check the form of the rubric answers in a pull request body. "
+        "Only a top-level fence labelled yaml or yml that opens with `rubric:` counts. "
         "Whether the evidence is true, and whether a line really does not apply, is the reviewer's job.",
     )
     source = parser.add_mutually_exclusive_group(required=True)
@@ -149,7 +182,7 @@ def main() -> int:
             print(blank_block())
             return 0
         problems = check_rubric(args.body.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
+    except (ImportError, OSError, ValueError) as error:
         print(f"the rubric could not be checked: {type(error).__name__}")
         return 2
     print("\n".join(problems) or "every rubric line is answered; the reviewer checks the evidence")

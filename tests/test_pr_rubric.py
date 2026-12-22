@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import re
+import sys
+import time
 from importlib.resources import files
+from typing import get_args
 
 import pytest
 
 from nousergon_lib import pr_rubric
-from nousergon_lib.pr_rubric import Block, blank_block, check_rubric, main, rubric_blocks, rubric_ids
+from nousergon_lib.pr_rubric import Block, Status, blank_block, check_rubric, main, rubric_blocks, rubric_ids
 from nousergon_lib.yaml_strict import safe_load_unique
 
 GOOD = blank_block().replace('unknown, evidence: ""', 'met, evidence: "s3cret text shows it"')
 RUBRIC = files("nousergon_lib").joinpath(pr_rubric.RUBRIC_FILE).read_text(encoding="utf-8")
-STATUS = "1b: status must be met, not_applicable or unknown"
-EVIDENCE = "1b: evidence must be text of at least 10 characters, without todo, tbd, fixme or xxx"
+STATUS = "1b: status must be one of met, not_applicable, unknown"
+EVIDENCE = "1b: evidence must be text of at least 10 characters and 2 words, without todo, tbd, fixme, xxx"
 NO_BLOCK = "no top-level rubric block found; see review-rubric.md"
 UNKNOWN_ID = "the block has an id that is not in review-rubric.md"
 
@@ -70,11 +73,14 @@ def test_complete_block_is_not_refused(body: str):
         (with_1b("  1b: {status: met}"), EVIDENCE),
         (with_1b("  1b: {status: met, evidence: '  short   '}"), EVIDENCE),
         (with_1b("  1b: {status: met, evidence: 'TODO: write the test'}"), EVIDENCE),
+        (with_1b("  1b: {status: met, evidence: 'see test_todo_list'}"), EVIDENCE),
+        (with_1b("  1b: {status: met, evidence: '.... <...> ....'}"), EVIDENCE),
+        (with_1b("  1b: {status: met, evidence: '" + "\u200b" * 20 + "'}"), EVIDENCE),
         (with_1b("  1b: {status: met, evidence: 12345678901}"), EVIDENCE),
         (with_1b("  1b: {status: met, evidence: true}"), EVIDENCE),
         (with_1b("  1b: {status: unknown, evidence: not yet seen running}"), "1b: unknown, so not ready for review"),
         (
-            GOOD.replace("rubric:", "rubric: []\ns3cret:"),
+            GOOD.replace("rubric:", "rubric: {}\ns3cret:"),
             "the block must hold `rubric:` with one entry per id, and nothing else",
         ),
     ],
@@ -85,6 +91,34 @@ def test_incomplete_or_unreadable_block_passes_or_leaks_its_text(body: str, prob
     assert "s3cret" not in "".join(found)
 
 
+NESTED = "line {}: a list, an anchor, an alias or a nested mapping is not allowed"
+BOMB = "\n".join(f"  a{n}: &a{n} {{x: *a{n - 1}, y: *a{n - 1}}}" for n in range(1, 30))
+
+
+@pytest.mark.parametrize(
+    ("body", "problem"),
+    [
+        (with_1b("  1b: &a {status: met, evidence: one text for all}\n  1c: *a"), NESTED.format(4)),
+        ("```yaml\nrubric:\n  a0: &a0 {x: 1}\n" + BOMB + "\n```", NESTED.format(3)),
+        ("```yaml\nrubric: " + "[" * 19_000 + "\n```", NESTED.format(2)),
+        ("```yaml\nrubric: " + "{" * 19_000 + "\n```", NESTED.format(2)),
+        ("```yaml\nrubric: " + "[" * 60_000 + "\n```", "the block is longer than 20000 characters"),
+        ("```yaml\n" + "[" * 60_000 + "\n```", NO_BLOCK),
+    ],
+)
+def test_small_hostile_block_ties_up_the_runner(body: str, problem: str):
+    start = time.monotonic()
+    assert check_rubric(body) == [problem]
+    assert time.monotonic() - start < 5
+
+
+def test_blank_block_needs_an_extra_the_author_lacks(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "markdown_it", None)
+    monkeypatch.setattr("sys.argv", ["pr_rubric", "--blank"])
+    assert main() == 0
+    assert capsys.readouterr().out.strip() == blank_block()
+
+
 def test_blank_block_left_unfilled_passes():
     assert [problem.split(":")[0] for problem in check_rubric(blank_block())] == rubric_ids()
 
@@ -93,6 +127,8 @@ def test_format_the_rubric_file_teaches_is_refused_by_the_check():
     [(_, example)] = rubric_blocks(RUBRIC)
     answers = Block.model_validate(safe_load_unique(example)).rubric
     assert set(answers) <= set(rubric_ids())
+    [statuses] = re.findall(r"(?m)^- `status` is ([^.]*)\.", RUBRIC)
+    assert re.findall("`(.*?)`", statuses) == list(get_args(Status))
 
 
 @pytest.mark.parametrize(
