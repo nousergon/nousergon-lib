@@ -27,31 +27,29 @@ variable "name" {
   description = "Name of the Worker."
 }
 
-variable "origins" {
-  type        = map(string)
-  description = "Public host => origin host, both lowercase."
+variable "proxies" {
+  type = map(object({
+    path   = string
+    origin = string
+    worker = optional(string)
+  }))
+  description = "Public host => the path pattern to proxy, such as /app*, and its origin host. worker names another Worker that answers the route instead, to back out a move. No plan deletes a route while this module's call stays in place; removing or renaming the call does. To drop a host, delete its route in Cloudflare, then remove it here before the next apply."
 
   validation {
     # DNS allows 63 characters a label and 253 in all. A scheme, port, path or IP address does not match.
     condition = alltrue([
-      for host in concat(keys(var.origins), values(var.origins)) :
+      for host in concat(keys(var.proxies), [for proxy in values(var.proxies) : proxy.origin]) :
       length(host) <= 253 && can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$", host))
     ])
     error_message = "Each host and origin must be a plain lowercase hostname."
   }
-}
-
-variable "routes" {
-  type        = map(string)
-  description = "Routes managed here: pattern => Worker that answers it. To back out a move, set the old Worker's name again. No plan deletes a route while this module's call stays in place; removing or renaming the call does. To drop a pattern, delete its route in Cloudflare, then remove it here before the next apply."
-
   validation {
-    condition     = alltrue([for pattern in keys(var.routes) : can(regex("^[^/:*?#]+/[^*?#]*\\*?$", pattern))])
-    error_message = "Each pattern must be host/path, with no scheme and with * only at the end."
+    condition     = length(setintersection(keys(var.proxies), [for proxy in values(var.proxies) : proxy.origin])) == 0
+    error_message = "An origin is also a proxied host, so the Worker would call itself."
   }
   validation {
-    condition     = alltrue([for pattern, script in var.routes : script != var.name || contains(keys(var.origins), split("/", pattern)[0])])
-    error_message = "A pattern given to this Worker has a host that is not in origins, so the Worker would answer it with 404."
+    condition     = alltrue([for proxy in values(var.proxies) : can(regex("^/[a-zA-Z0-9/_.~-]*\\*?$", proxy.path)) && proxy.worker != ""])
+    error_message = "Each path must start with / and may hold * only at the end. worker may be left out, but not empty."
   }
 }
 
@@ -60,30 +58,25 @@ variable "other_routes" {
   description = "Every other route in the zone: pattern => owning Worker, or \"\" for a route that disables Workers. Compared, never changed."
 
   validation {
-    condition     = length(setintersection(keys(var.other_routes), keys(var.routes))) == 0
-    error_message = "A pattern is in both routes and other_routes."
-  }
-  validation {
-    # A wildcard is probed at a filled-in address, which a longer pattern could win. An exact pattern is beaten only
-    # by the same one with a scheme. Schemes and case are ignored, so a doubtful pair is refused.
-    condition = alltrue(flatten([
-      for probed, address in local.probe_addresses : [
-        for other, bare in { for p in concat(keys(var.routes), keys(var.other_routes)) : p => lower(replace(p, "/^https?:\\/\\//", "")) } :
-        other == probed || length(bare) < length(probed) || (!endswith(probed, "*") && endswith(bare, "*")) ||
-        !(endswith(bare, "*") ? startswith(lower(address), trimsuffix(bare, "*")) : bare == lower(address))
-      ]
-    ]))
-    error_message = "Another pattern would answer the probe of a route given to this Worker, so that probe would prove nothing."
+    # One pattern a host leaves no question which route wins. Schemes and case are ignored, and a leading * matches any host it could.
+    condition = alltrue([
+      for pattern in keys(var.other_routes) : alltrue([
+        for host in keys(var.proxies) : !(
+          startswith(replace(lower(pattern), "/^https?:\\/\\//", ""), "*")
+          ? endswith(host, trimprefix(split("/", replace(lower(pattern), "/^https?:\\/\\//", ""))[0], "*"))
+          : split("/", replace(lower(pattern), "/^https?:\\/\\//", ""))[0] == host
+        )
+      ])
+    ])
+    error_message = "Another route covers a proxied host. A proxied host may have only its one route."
   }
 }
 
 locals {
-  declared = merge(var.other_routes, var.routes)
-
-  # The one definition of the probe: sent below, answered by the Worker through its PROBE binding.
-  probe = { header = "X-Edge-Probe", value = "edge-probe" }
-  # An address that only the named pattern should win: a wildcard is filled in, so an exact route cannot answer for it.
-  probe_addresses = tomap({ for pattern, script in var.routes : pattern => replace(pattern, "*", local.probe.value) if script == var.name })
+  routes = {
+    for host, proxy in var.proxies : host => { pattern = "${host}${proxy.path}", script = coalesce(proxy.worker, var.name) }
+  }
+  probe_header = "X-Edge-Probe"
 }
 
 resource "cloudflare_workers_script" "this" {
@@ -94,8 +87,9 @@ resource "cloudflare_workers_script" "this" {
   content_sha256     = filesha256("${path.module}/worker.js")
   compatibility_date = "2026-06-01"
   bindings = [
-    { name = "ORIGINS", type = "json", json = jsonencode(var.origins) },
-    { name = "PROBE", type = "json", json = jsonencode(local.probe) },
+    { name = "NAME", type = "plain_text", text = var.name },
+    { name = "ORIGINS", type = "json", json = jsonencode({ for host, proxy in var.proxies : host => proxy.origin }) },
+    { name = "PROBE_HEADER", type = "plain_text", text = local.probe_header },
   ]
 }
 
@@ -108,11 +102,10 @@ resource "cloudflare_workers_script_subdomain" "this" {
 }
 
 resource "cloudflare_workers_route" "this" {
-  for_each = var.routes
-  zone_id  = var.zone_id
-  pattern  = each.key
-  script   = each.value
-
+  for_each   = local.routes
+  zone_id    = var.zone_id
+  pattern    = each.value.pattern
+  script     = each.value.script
   depends_on = [cloudflare_workers_script.this]
 
   lifecycle {
@@ -128,33 +121,42 @@ data "cloudflare_workers_routes" "before" {
   lifecycle {
     postcondition {
       condition = (
-        jsonencode({ for r in self.result : r.pattern => r.script == null ? "" : r.script if !contains(keys(var.routes), r.pattern) })
-        == jsonencode(var.other_routes)
+        jsonencode(sort([
+          for route in self.result : "${route.pattern} ${route.script == null ? "" : route.script}"
+          if !contains([for managed in values(local.routes) : managed.pattern], route.pattern)
+        ]))
+        == jsonencode(sort([for pattern, script in var.other_routes : "${pattern} ${script}"]))
       )
       error_message = "The zone's unmanaged routes are not exactly other_routes, each with its declared Worker."
     }
   }
 }
 
-# Read after a pending route change, or during the plan when there is none: the zone holds every declared route.
+# Read after a pending route change, or during the plan when there is none: the zone holds exactly what is declared.
 data "cloudflare_workers_routes" "after" {
   zone_id    = var.zone_id
   depends_on = [cloudflare_workers_route.this]
 
   lifecycle {
     postcondition {
-      condition     = jsonencode({ for r in self.result : r.pattern => r.script == null ? "" : r.script }) == jsonencode(local.declared)
-      error_message = "The zone's routes are not exactly routes and other_routes, each with its declared Worker."
+      condition = (
+        jsonencode(sort([for route in self.result : "${route.pattern} ${route.script == null ? "" : route.script}"]))
+        == jsonencode(sort(concat(
+          [for managed in values(local.routes) : "${managed.pattern} ${managed.script}"],
+          [for pattern, script in var.other_routes : "${pattern} ${script}"],
+        )))
+      )
+      error_message = "The zone's routes are not exactly proxies and other_routes, each with its declared Worker."
     }
   }
 }
 
-# Asks through the public address, because a listed route can still be served by something else.
-# Only routes given to this Worker are probed. A route handed back to another Worker is only compared above.
+# Asks through the public address, because a listed route can still be served by something else, such as a redirect rule.
+# Only routes given to this Worker are probed. A route handed to another Worker is only compared above.
 data "http" "probe" {
-  for_each           = local.probe_addresses
+  for_each           = { for host, route in local.routes : host => trimsuffix(route.pattern, "*") if route.script == var.name }
   url                = "https://${each.value}"
-  request_headers    = { (local.probe.header) = local.probe.value }
+  request_headers    = { (local.probe_header) = "1" }
   request_timeout_ms = 10000
   depends_on         = [cloudflare_workers_route.this]
 
@@ -165,8 +167,9 @@ data "http" "probe" {
 
   lifecycle {
     postcondition {
-      condition     = lookup(self.response_headers, local.probe.header, "") == local.probe.value
-      error_message = "The Worker did not answer on this route. A route that moved seconds ago can still be spreading: plan again."
+      # The Worker answers with its own name and the address it saw, so an answer reached through a redirect does not count.
+      condition     = (lookup(self.response_headers, local.probe_header, "") == "${var.name} ${each.value}")
+      error_message = "This Worker did not answer at this route's address. A route that moved seconds ago can still be spreading: plan again."
     }
   }
 }
