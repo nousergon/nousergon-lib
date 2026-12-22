@@ -31,7 +31,7 @@ from nousergon_lib.quant.stats.trial_accumulator import (
     read_cumulative_trial_count,
 )
 
-BUCKET = "alpha-engine-research"
+BUCKET = "example-research-bucket"
 
 
 @pytest.fixture

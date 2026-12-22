@@ -23,8 +23,9 @@ rules:
   - id: hand-written-metric-beside-check-record
     languages: [python]
     severity: ERROR
-    message: The check record already carries this result. Publish it once, through nousergon_lib.fleet_check_result.
+    message: The check record already carries this result. Publish it once, through nousergon_lib.run_check.
     paths:
+      include: ['*.py']
       exclude: [src/nousergon_lib/**, '**/tests/**', '**/test_*.py']
     patterns:
       # Only a module that publishes checks: it loads the publisher and calls it.
@@ -33,20 +34,25 @@ rules:
             - pattern-regex: >-
                 (?smx)\A
                 (?=.*(?:
-                    ^\s*from\s+nousergon_lib\s+import\s+(?:\([^)]*|[^\n]*)\bfleet_check_result\b
-                  | ^\s*(?:from|import)\s+nousergon_lib\.fleet_check_result\b
-                  | import_module\(\s*["']nousergon_lib\.fleet_check_result["']
+                    ^\s*from\s+nousergon_lib\s+import\s+(?:\([^)]*|[^\n]*)\b(?:fleet_check_result|run_check)\b
+                  | ^\s*(?:from|import)\s+nousergon_lib\.(?:fleet_check_result|run_check)\b
+                  | import_module\(\s*["']nousergon_lib\.(?:fleet_check_result|run_check)["']
                   | \.publish_check\(
                 ))
                 (?=.*(?:\bemit\(|\b(?:emit_result|run_check|publish_check)\b))
                 .*\Z
-      - pattern: $CLIENT.put_metric_data(...)
+      # Only a healthy-or-not value repeats the record. A count or a duration is a fact of its own.
+      - pattern: '$CLIENT.put_metric_data(..., MetricData=[..., {..., "Value": $VALUE, ...}, ...], ...)'
+      - metavariable-regex:
+          metavariable: $VALUE
+          regex: (?s)^(?:[01](?:\.0)?(?:\s+if\s.*)?|(?:int|float)\(.*(?:[!=]=|\bnot\b|ok\b|healthy|success).*\))$
   - id: library-error-text-in-published-check
     languages: [python]
     severity: ERROR
-    message: A library's error text can quote a credential, a header or a rejected value. Report the exception type and code location only.
+    message: A library's error text can quote a credential, a header or a rejected value. Report nousergon_lib.fleet_check_result.failure_location of the exception instead.
     metadata: {condition: no_leaks}
     paths:
+      include: ['*.py']
       exclude: ['**/tests/**', '**/test_*.py']
     patterns:
       - pattern-inside: *publishes_checks
@@ -103,7 +109,6 @@ rules:
                           - pattern: repr($E)
                       - pattern-not-inside: str($E) if isinstance($E, ...) else $OTHER
                       - pattern-not-inside: $TEXT in str($E)
-                      - pattern-not-inside: failure_tail(...)
                   - pattern: f"...{$E}..."
                   - pattern: f"...{$E!r}..."
                   - pattern: print(..., $E, ...)
@@ -121,6 +126,7 @@ rules:
     message: An uncaught pydantic or YAML error prints the rejected value. Catch it and report the field and error type only.
     metadata: {condition: no_leaks}
     paths:
+      include: ['*.py']
       exclude: ['**/tests/**', '**/test_*.py']
     patterns:
       - pattern-inside: |

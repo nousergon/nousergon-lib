@@ -1,0 +1,3 @@
+errored_test.tfstate
+.terraform/
+.terraform.lock.hcl

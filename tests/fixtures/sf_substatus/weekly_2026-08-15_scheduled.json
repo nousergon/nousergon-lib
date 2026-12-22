@@ -70,7 +70,7 @@
      "has_drift": false,
      "stage_coverage": {
       "status": "UNMEASURED",
-      "reason": "registry unreadable: AccessDenied: An error occurred (AccessDenied) when calling the GetObject operation: User: arn:aws:sts::711398986525:assumed-role/alpha-engine-evaluator-role/alpha-engine-evaluator is not authorized to perform: s3:GetObject on resource: \"arn:aws:s3:::alpha-engine-research/_freshness_monitor/ARTIFACT_REGISTRY.yaml\" because no identity-based policy allows the s3:GetObject action"
+      "reason": "registry unreadable: AccessDenied: An error occurred (AccessDenied) when calling the GetObject operation: User: arn:aws:sts::123456789012:assumed-role/example-evaluator-role/example-evaluator is not authorized to perform: s3:GetObject on resource: \"arn:aws:s3:::example-research-bucket/_freshness_monitor/ARTIFACT_REGISTRY.yaml\" because no identity-based policy allows the s3:GetObject action"
      }
     },
     "SdkHttpMetadata": {
@@ -90,7 +90,7 @@
      "has_drift": false,
      "stage_coverage": {
       "status": "UNMEASURED",
-      "reason": "registry unreadable: AccessDenied: An error occurred (AccessDenied) when calling the GetObject operation: User: arn:aws:sts::711398986525:assumed-role/alpha-engine-evaluator-role/alpha-engine-evaluator-director is not authorized to perform: s3:GetObject on resource: \"arn:aws:s3:::alpha-engine-research/_freshness_monitor/ARTIFACT_REGISTRY.yaml\" because no identity-based policy allows the s3:GetObject action"
+      "reason": "registry unreadable: AccessDenied: An error occurred (AccessDenied) when calling the GetObject operation: User: arn:aws:sts::123456789012:assumed-role/example-evaluator-role/example-evaluator-director is not authorized to perform: s3:GetObject on resource: \"arn:aws:s3:::example-research-bucket/_freshness_monitor/ARTIFACT_REGISTRY.yaml\" because no identity-based policy allows the s3:GetObject action"
      }
     },
     "SdkHttpMetadata": {

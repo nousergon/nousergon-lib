@@ -1,8 +1,8 @@
 """Compare deterministic review tools across Git commits or prepared source trees."""
 
 import argparse
+import difflib
 import importlib.metadata
-import importlib.util
 import json
 import os
 import re
@@ -14,7 +14,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from typing import Optional
+from typing import Optional, cast
 
 import yaml
 
@@ -35,24 +35,63 @@ class Observation:
     identity: tuple[str, ...]
 
 
-def _run(argv: Sequence[str], cwd: Path, codes: tuple[int, ...] = (0,)) -> str:
+def _run(argv: Sequence[str], cwd: Path, codes: tuple[int, ...] = (0,)) -> "subprocess.CompletedProcess[str]":
     executable = shutil.which(argv[0])
     if executable is None:
         raise FileNotFoundError(argv[0])
-    result = subprocess.run([executable, *argv[1:]], cwd=cwd, capture_output=True, text=True, timeout=300)
+    # A Python tool prints warnings about the code it reads, such as an invalid escape, where it prints read errors.
+    env = {**os.environ, "PYTHONWARNINGS": "ignore"}
+    result = subprocess.run([executable, *argv[1:]], cwd=cwd, env=env, capture_output=True, text=True, timeout=300)
     if result.returncode not in codes:
-        raise RuntimeError(f"{argv[0]} exited {result.returncode}: {result.stderr or result.stdout}")
-    return result.stdout
+        raise RuntimeError(f"{argv[0]} exited {result.returncode}")
+    return result
 
 
-def _semgrep(tree: Path, rules: Path) -> Iterator[Observation]:
+def _files(root: Path) -> list[str]:
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+
+
+_SHEBANG = re.compile(rb"#!\s*\S*(?:/env\s+(?:-\S+\s+|\w+=\S*\s+)*)?(?:python|pypy|uv\s+run\b)[\w.]*(?:\s|$)")
+
+
+def _python_files(root: Path) -> list[str]:
+    """The Python files of a tree, for every tool: a Python suffix, or a Python shebang on a text file of any name."""
+
+    def script(data: bytes) -> bool:
+        return _SHEBANG.match(data[:512]) is not None and b"\0" not in data  # A zipapp has a shebang but is binary.
+
+    return [
+        name
+        for name in _files(root)
+        if name.lower().endswith((".py", ".pyi", ".pyw")) or script((root / name).read_bytes())
+    ]
+
+
+def _semgrep(tree: Path, rules: Path, scratch: Path, required: set[str]) -> Iterator[Observation]:
+    # Semgrep lists only files that some rule covers. This rule covers all and matches nothing.
+    every = {"id": "every-file", "languages": ["regex"], "severity": "INFO", "message": "-", "pattern-regex": "(?!)"}
+    config = scratch / "semgrep.yaml"
+    own = yaml.safe_load(rules.read_bytes())["rules"]
+    config.write_text(yaml.safe_dump({"rules": [*own, every]}), encoding="utf-8")
     options = (
-        "--json --strict --metrics=off --disable-version-check --no-git-ignore "
+        "--json --strict --metrics=off --disable-version-check --no-git-ignore --max-target-bytes 0 "
         "--x-ignore-semgrepignore-files --disable-nosem --no-rewrite-rule-ids"
     )
-    payload = json.loads(_run(["semgrep", "scan", *options.split(), "--config", str(rules), "."], tree))
-    if payload["errors"]:
-        raise RuntimeError(f"Semgrep scan errors: {payload['errors']}")
+    # Exit 3: it could not parse a file, or a part of one.
+    result = _run(["semgrep", "scan", *options.split(), "--config", str(config), "."], tree, (0, 3))
+    payload = json.loads(result.stdout)
+    unread = {error.get("path") for error in payload["errors"]}
+    if None in unread or (result.returncode and not unread):
+        raise RuntimeError("Semgrep failed for a reason that names no file")
+    if unread & required:
+        raise RuntimeError(f"Semgrep could not parse {', '.join(sorted(unread & required))}")
+    covered = {pattern for rule in own for pattern in rule.get("paths", {}).get("include", ["*"])}
+    for name in sorted(required.intersection(_files(tree)) - set(payload["paths"]["scanned"])):
+        if not any(PurePosixPath(name).match(pattern) for pattern in covered):
+            continue
+        data = (tree / name).read_bytes()
+        if b"\0" not in data and "\ufffd" not in data.decode("utf-8", "replace"):  # Semgrep skips binary files.
+            raise RuntimeError(f"Semgrep did not read {name}: it takes this text file for a binary one")
     for match in payload["results"]:
         path = match["path"]
         first, last = match["start"], match["end"]
@@ -66,68 +105,219 @@ def _semgrep(tree: Path, rules: Path) -> Iterator[Observation]:
 
 def _vulture(
     tree: Path,
-    changed: Iterable[str],
+    changed: set[str],
     confidence: int,
     scratch: Path,
     exclude: Sequence[str],
     report: Optional[Sequence[str]],
+    required: set[str],
 ) -> Iterator[Observation]:
-    python = [str(tree / path) for path in sorted(changed) if path.endswith(".py") and (tree / path).is_file()]
+    python = [str(tree / name) for name in _python_files(tree) if name in changed]
     if not python:
         return
     scope = ["--exclude", ",".join(exclude)] if exclude else []
     argv = ["vulture", "--min-confidence", str(confidence), *scope, *python]
-    for row in _run(argv, scratch, (0, 3)).splitlines():
+    result = _run(argv, scratch, (0, 1, 3))
+    # Vulture names each file it could not read on stderr, and still exits 3 for findings in the other files.
+    unread: dict[str, str] = {}
+    unknown = result.stderr.replace("Try to change the encoding to UTF-8.\n", "")
+    for path in python:
+        pattern = rf"^(?:Error: Could not read file )?{re.escape(path)}(?::(\d+|None))?(?:: | - ).*\n"
+        if match := re.search(pattern, unknown, re.MULTILINE):
+            name = Path(path).relative_to(tree).as_posix()
+            line = match[1] or ""
+            unread[name] = f"syntax error on line {line}" if line.isdigit() else "not valid Python text"
+            unknown = re.sub(pattern, "", unknown, flags=re.MULTILINE)
+    if unknown or (result.returncode == 1 and not unread):
+        raise RuntimeError("vulture failed for a reason that names no changed Python file")
+    if errors := [f"{name}: {reason}" for name, reason in unread.items() if name in required]:
+        raise RuntimeError(f"vulture could not read {'; '.join(errors)}")
+    for row in result.stdout.splitlines():
         match = re.fullmatch(r"(.+):(\d+): (.+) \(\d+% confidence\)", row)
         if match is None:
-            raise RuntimeError(f"Unexpected vulture output: {row}")
+            raise RuntimeError("Unexpected vulture output")
         name, line, reason = match.groups()
-        kind = reason.removeprefix("unused ").split(" ", 1)[0]
-        if report is not None and ("unreachable_code" if kind == "unreachable" else kind) not in report:
+        kind = reason.split(" ")[1] if reason.startswith("unused ") else "unreachable_code"
+        if report is not None and kind not in report:
             continue
         path = (scratch / name).resolve().relative_to(tree).as_posix()
-        yield Observation(Finding("delete_unused", path, int(line), reason), (path, reason))
+        yield Observation(Finding("delete_unused", path, int(line), f"Unused code: {kind}"), (path, reason))
+
+
+def _actionlint(tree: Path, changed: set[str], config: Mapping[str, Sequence[str]], scratch: Path) -> Iterator[Observation]:
+    """Errors in workflow files. GitHub refuses a file it cannot parse: its checks never run and nothing turns red."""
+    workflows = [
+        name
+        for name in _files(tree)
+        if name in changed and re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", name, re.DOTALL)
+    ]
+    if not workflows:
+        return
+    # The scanned tree must not configure the tool, so it gets an empty configuration.
+    empty = scratch / "actionlint.yaml"
+    empty.write_text("{}", encoding="utf-8")
+    options = ["-shellcheck=", "-pyflakes=", "-config-file", str(empty), "-format", "{{json .}}"]
+    result = _run(["actionlint", *options, *workflows], tree, (0, 1))
+    rows = json.loads(result.stdout)
+    if bool(rows) != bool(result.returncode):
+        raise RuntimeError("actionlint's report does not match its exit code")
+    for row in rows:
+        text = f"{row['kind']}: {row['message']}"
+        if any(re.search(rule, text) for rule in config["report"]) and not any(
+            re.search(rule, text) for rule in config["ignore"]
+        ):
+            # The message can hold line numbers, which move when an old finding does.
+            identity = (row["filepath"], re.sub(r"\d+", "", text))
+            reason = f"Workflow error: {row['kind']}"
+            yield Observation(Finding("valid_workflow", row["filepath"], row["line"], reason), identity)
+
+
+_MAX_BYTES = 1 << 20
+_LEAD = 200  # Lines put before each file, above jscpd's minimum size, so that it counts every file.
+Line = tuple[str, int]
+
+
+@dataclass(frozen=True)
+class Place:
+    """One spot in the scanned tree that holds a released block."""
+
+    file: str
+    source: str
+    held: tuple[tuple[int, Line], ...]  # Each line in the file, with the released line it holds.
+
+
+def _python_sources(root: Path, required: Optional[set[str]] = None) -> Iterator[tuple[str, str]]:
+    """Each readable Python file's path and text, as jscpd must see it. An unreadable required file is an error."""
+    for name in _python_files(root):
+        data = (root / name).read_bytes()
+        problem = f"over the {_MAX_BYTES} byte scan limit" if len(data) > _MAX_BYTES else ""
+        text = ""
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            problem = problem or "not UTF-8; save it as UTF-8"
+        if problem:
+            if required is None or name in required:
+                raise RuntimeError(f"{name} is {problem}")
+            continue
+        text = text.replace("\r\n", "\n").replace("\r", "\n")  # jscpd reads a lone CR as no line end; Python does not.
+        yield name, text.replace("jscpd:", "jscpd_")  # Its ignore markers would hide the code from the scan.
 
 
 def _jscpd(
-    tree: Path, references: Sequence[Path], config: Mapping[str, object], scratch: Path
-) -> Iterator[Observation]:
+    tree: Path, references: Sequence[Path], config: Mapping[str, object], scratch: Path, required: set[str]
+) -> list[Place]:
+    """Find every place in the tree that holds a released block.
+
+    jscpd sorts its inputs by path and pairs a block only with its first holder, so the inputs are numbered
+    copies, releases first. Only Python files are copied, so the tree cannot configure jscpd.
+    """
     config_path = scratch / "jscpd.json"
     config_path.write_text(json.dumps(dict(config)), encoding="utf-8")
-    options = "--format python --reporters json --silent --absolute --no-gitignore".split()
-    paths = [str(tree), *(str(root) for root in references if not root.is_relative_to(tree))]
-    output = scratch / "jscpd-report.json"
-    output.unlink(missing_ok=True)
-    _run(["jscpd", *options, "--config", str(config_path), "--output", str(scratch), *paths], scratch)
-    report = json.loads(output.read_text(encoding="utf-8"))
-    for duplicate in report["duplicates"]:
-        first, second = duplicate["firstFile"], duplicate["secondFile"]
-        for candidate, reference in ((first, second), (second, first)):
-            file = (scratch / candidate["name"]).resolve()
-            source = (scratch / reference["name"]).resolve()
-            if not file.is_relative_to(tree):
-                continue
-            for root in references:
-                if source.is_relative_to(root):
-                    path = file.relative_to(tree).as_posix()
-                    other = f"{root.name}/{source.relative_to(root).as_posix()}"
-                    yield Observation(
-                        Finding("no_duplication", path, candidate["start"], f"Duplicates {other}"),
-                        (path, other, duplicate["fragment"]),
-                    )
-                    break
+    options = f"--format python --reporters json --silent --absolute --no-gitignore --max-size {2 * _MAX_BYTES}".split()
+    report_path = scratch / "jscpd-report.json"
+    report_path.unlink(missing_ok=True)
+    files: list[tuple[str, str]] = []
+    for index, reference in enumerate(references):
+        sources = [(f"{index:03}/{reference.name}/{name}", text) for name, text in _python_sources(reference)]
+        if not sources:
+            raise RuntimeError(f"Reference package {reference.name} holds no Python files")
+        files.extend(sources)
+    releases = len(files)
+    files.extend(_python_sources(tree, required))
+    with TemporaryDirectory(prefix="jscpd-", dir=scratch) as temporary:
+        root = Path(temporary).resolve()
+        for number, (_, text) in enumerate(files):
+            lead = "".join(f"lead_{number}_{n}\n" for n in range(_LEAD))
+            (root / f"{number:09}.py").write_bytes((lead + text).encode("utf-8"))
+        _run(["jscpd", *options, "--config", str(config_path), "--output", str(scratch), str(root)], scratch)
+    pairs: list[tuple[int, int, range, range]] = []
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if report["statistics"]["total"]["sources"] != len(files):
+        raise RuntimeError("jscpd did not read every Python file")
+    for clone in report["duplicates"]:
+        sides = (clone["firstFile"], clone["secondFile"])
+        first, second = (int(Path(side["name"]).stem) for side in sides)
+        lines, copies = (range(side["start"] - _LEAD, side["end"] - _LEAD + 1) for side in sides)
+        if first > second:
+            raise RuntimeError("jscpd did not read the released packages first")
+        pairs.append((first, second, lines, copies))
+    # A block the releases hold several times is one block: join its lines to those of its first holder.
+    origin: dict[Line, Line] = {}
+
+    def released(line: Line) -> Line:
+        while line in origin:
+            line = origin[line]
+        return line
+
+    def aligned(first: int, lines: range, second: int, copies: range) -> Iterator[tuple[int, int]]:
+        # Comments, blank lines and line breaks can differ inside a clone, so its lines are matched by their text.
+        texts = (
+            [line.strip() for line in files[number][1].split("\n")[rows.start - 1 : rows.stop - 1]]
+            for number, rows in ((first, lines), (second, copies))
+        )
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, *texts, autojunk=False).get_opcodes():
+            if tag in ("equal", "replace"):
+                for n in range(i2 - i1):
+                    yield lines[i1 + n], copies[min(j1 + n, j2 - 1)]
+
+    for first, second, lines, copies in pairs:
+        if second < releases:
+            for line, copy in aligned(first, lines, second, copies):
+                kept, joined = released((files[first][0], line)), released((files[second][0], copy))
+                if kept != joined:
+                    origin[joined] = kept
+    return [
+        Place(
+            files[second][0],
+            files[first][0].split("/", 1)[1],
+            tuple((copy, released((files[first][0], line))) for line, copy in aligned(first, lines, second, copies)),
+        )
+        for first, second, lines, copies in pairs
+        if first < releases <= second
+    ]
+
+
+def _duplicated(places: Sequence[Place], allowed: Mapping[str, int]) -> Counter[tuple[str, Line]]:
+    """How often each file holds each released line that the tree holds more often than its package allows."""
+    holders = {(place.file, copy, line) for place in places for copy, line in place.held}
+    total = Counter(line for _, _, line in holders)
+    return Counter((file, line) for file, _, line in holders if total[line] > allowed[line[0].split("/", 1)[0]])
+
+
+def _new_duplicates(
+    base: Sequence[Place], head: Sequence[Place], allowed: Mapping[str, int], minimum: int
+) -> Iterator[Finding]:
+    """Places that duplicate at least `minimum` released lines more than the same file did in base.
+
+    Released lines stay fixed between the scans, so inserting code near an old duplicate changes nothing.
+    """
+    known, current = (_duplicated(places, allowed) for places in (base, head))
+    for place in head:
+        added = {line: copy for copy, line in place.held if current[place.file, line] > known[place.file, line]}
+        if len(added) >= minimum:
+            others = sorted(
+                {row.file for row in head if row is not place and any(line in added for _, line in row.held)}
+            )
+            reason = f"Duplicates {place.source}" + (f"; also in {', '.join(others)}" if others else "")
+            yield Finding("no_duplication", place.file, min(added.values()), reason)
 
 
 def _distribution(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()  # PEP 503 normalized name
 
 
-def _distributions(package: str) -> set[str]:
-    return {_distribution(name) for name in importlib.metadata.packages_distributions().get(package, ())}
+def _distributions(reference: Path) -> set[str]:
+    """The released distributions, installed beside a reference package, that own it."""
+    return {
+        _distribution(distribution.metadata["Name"])
+        for distribution in importlib.metadata.distributions(path=[str(reference.parent)])
+        if any(file.parts[0] == reference.name for file in distribution.files or ())
+    }
 
 
-def _project(tree: Path) -> Optional[str]:
-    """The distribution this source tree builds (PEP 621), or None if it declares no project table."""
+def _project(tree: Path, required: set[str]) -> Optional[str]:
+    """The distribution this source tree builds (PEP 621), or None if it declares no readable project table."""
     if sys.version_info >= (3, 11):
         import tomllib
     else:
@@ -135,38 +325,37 @@ def _project(tree: Path) -> Optional[str]:
     pyproject = tree / "pyproject.toml"
     if not pyproject.is_file():
         return None
-    table = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project")
-    if table is None:
-        return None
-    if not table.get("name"):
-        raise RuntimeError("pyproject.toml has a [project] table without a name")
-    return _distribution(table["name"])
+    try:
+        table: object = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project")
+        if table is None:
+            return None
+        name = cast(dict[str, object], table).get("name") if isinstance(table, dict) else None
+        if isinstance(name, str) and name:
+            return _distribution(name)
+        problem = "has a project table without a name"
+    except ValueError:
+        problem = "is not valid TOML"
+    if pyproject.name in required:
+        raise RuntimeError(f"pyproject.toml {problem}")
+    return None
 
 
-def _use_own_source(tree: Path, references: Sequence[Path], project: Optional[str]) -> list[Path]:
-    """Replace the installed copy of the package this tree builds with the tree's own source of it.
+def _places_allowed(base: Path, head: Path, references: Sequence[Path], required: set[str]) -> dict[str, int]:
+    """How many places in the tree may hold a block of each reference (by its index).
 
-    A release is an older version of the same files, so comparing with it flags every edit and move.
-    In its own repository, code is duplicated only if the tree holds a second copy.
+    None in a repository that uses the package. One in the repository that builds it: the original,
+    wherever it moved. The base names the project, and a change may not enter or leave that role.
     """
-    resolved: list[Path] = []
-    for reference in references:
-        package, distributions = reference.name, _distributions(reference.name)
-        layouts = (tree / "src" / package, tree / package)
-        own = next((path for path in layouts if any(path.rglob("*.py"))), None)
-        if project in distributions:
-            if own is None:
-                raise RuntimeError(f"Project {project} has no Python source for its package {package}")
-            reference, compared_with = own, "own_source"
-        elif project is None and own is not None:
-            raise RuntimeError(f"No project name says whether this repository is the source of {package}")
-        else:
-            # Only a path the caller chose can lack a distribution: _reference_paths refuses one by name.
-            compared_with = "installed_release" if distributions else "path_without_distribution"
-        row = {"event": "principles_reference", "tree": tree.name, "package": package, "project": project}
-        print(json.dumps({**row, "compared_with": compared_with}), file=sys.stderr)
-        resolved.append(reference)
-    return resolved
+    owners = [_distributions(reference) for reference in references]
+    project, renamed = _project(base, set()), _project(head, required)
+    if project != renamed and any({project, renamed} & names for names in owners):
+        raise RuntimeError("pyproject.toml changes the project name to or from a reference package's name")
+    allowed: dict[str, int] = {}
+    for index, (reference, names) in enumerate(zip(references, owners)):
+        allowed[f"{index:03}"] = int(project in names)
+        row = {"event": "principles_reference", "package": reference.name, "distribution": sorted(names)}
+        print(json.dumps({**row, "places_allowed": int(project in names)}), file=sys.stderr)
+    return allowed
 
 
 def _new(base: Iterable[Observation], head: Iterable[Observation]) -> Iterator[Finding]:
@@ -186,6 +375,7 @@ def compare(
     rules: Path,
     references: Sequence[Path],
     jscpd: Mapping[str, object],
+    actionlint: Mapping[str, Sequence[str]],
     vulture_confidence: int,
     vulture_exclude: Sequence[str] = (),
     vulture_report: Optional[Sequence[str]] = None,
@@ -194,6 +384,8 @@ def compare(
 
     The caller supplies plain-file snapshots and paths relative to their root.
     References and rules must be trusted and remain fixed for both scans.
+    A file that a tool cannot read is an error only if head adds or edits it. Otherwise the file is skipped, so
+    that old content blocks neither other changes nor the change that repairs or deletes it.
     """
     base, head, rules = base.resolve(strict=True), head.resolve(strict=True), rules.resolve(strict=True)
     references = [reference.resolve(strict=True) for reference in references]
@@ -202,17 +394,20 @@ def compare(
         raise ValueError("Changed paths must be relative to the source trees")
     with TemporaryDirectory(prefix="principles-") as temporary:
         scratch = Path(temporary).resolve()
-        project = _project(base)  # The base is trusted: a change cannot rename itself out of the comparison.
-        duplicates = _new(
-            *(_jscpd(tree, _use_own_source(tree, references, project), jscpd, scratch) for tree in (base, head))
-        )
-        findings = [row for row in duplicates if row.file in changed_set]
-        findings.extend(_new(_semgrep(base, rules), _semgrep(head, rules)))
+        trees: list[tuple[Path, set[str]]] = [(base, set()), (head, changed_set)]
+        allowed = _places_allowed(base, head, references, changed_set)
+        before, after = (_jscpd(tree, references, jscpd, scratch, required) for tree, required in trees)
+        minimum = int(str(jscpd["minLines"]))
+        findings = [row for row in _new_duplicates(before, after, allowed, minimum) if row.file in changed_set]
+        findings.extend(_new(*(_semgrep(tree, rules, scratch, required) for tree, required in trees)))
+        # The action installs actionlint only for a change that adds or edits a workflow, so a deleted one is not read.
+        kept = {name for name in changed_set if (head / name).is_file()}
+        findings.extend(_new(*(_actionlint(tree, kept, actionlint, scratch) for tree, _ in trees)))
         findings.extend(
             _new(
                 *(
-                    _vulture(tree, changed_set, vulture_confidence, scratch, vulture_exclude, vulture_report)
-                    for tree in (base, head)
+                    _vulture(tree, changed_set, vulture_confidence, scratch, vulture_exclude, vulture_report, required)
+                    for tree, required in trees
                 )
             )
         )
@@ -224,6 +419,11 @@ def git_command(repo: Path) -> list[str]:
     if git is None:
         raise FileNotFoundError("git")
     return [git, "--no-replace-objects", "-C", str(repo)]
+
+
+def _name(raw: bytes) -> str:
+    """A Git path as text that every tool can read and print."""
+    return raw.decode("utf-8", "backslashreplace")
 
 
 def snapshot(repo: Path, sha: str, root: Path) -> None:
@@ -243,7 +443,7 @@ def snapshot(repo: Path, sha: str, root: Path) -> None:
                 mode, _, oid = header.split()
                 if mode not in (b"100644", b"100755"):
                     continue
-                rel = PurePosixPath(os.fsdecode(raw))
+                rel = PurePosixPath(_name(raw))
                 if rel.is_absolute() or any(part.casefold() in {"..", ".git"} for part in rel.parts):
                     raise ValueError("Unsafe path in candidate tree")
                 stdin.write(oid + b"\n")
@@ -271,15 +471,11 @@ def snapshot(repo: Path, sha: str, root: Path) -> None:
             raise
 
 
-def _reference_paths(names: Sequence[str]) -> list[Path]:
-    references: list[Path] = []
-    for name in names:
-        spec = importlib.util.find_spec(name)
-        if spec is None or not spec.submodule_search_locations:
-            raise RuntimeError(f"Missing reference package {name}")
-        if len(_distributions(name)) != 1:
-            raise RuntimeError(f"Reference package {name} must come from exactly one installed distribution")
-        references.extend(Path(location) for location in spec.submodule_search_locations)
+def _reference_paths(root: Path, names: Sequence[str]) -> list[Path]:
+    references = [root / name for name in names]
+    for reference in references:
+        if len(_distributions(reference)) != 1:
+            raise RuntimeError(f"Reference package {reference.name} must come from exactly one released distribution")
     return references
 
 
@@ -293,10 +489,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--head", help="Full Git head commit SHA")
     parser.add_argument("--rules", type=Path, default=_DEFAULTS / "rules.semgrep.yaml")
     parser.add_argument("--config", type=Path, default=_DEFAULTS / "config.yaml")
-    parser.add_argument("--reference", type=Path, action="append", help="Override reference_packages from the config")
+    parser.add_argument("--references", type=Path, required=True, help="Folder holding the released packages")
     args = parser.parse_args(argv)
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-    references = args.reference if args.reference is not None else _reference_paths(config["reference_packages"])
+    references = _reference_paths(args.references, config["reference_packages"])
 
     def scan(base: Path, head: Path, changed: Iterable[str]) -> list[Finding]:
         return compare(
@@ -306,6 +502,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rules=args.rules,
             references=references,
             jscpd=config["jscpd"],
+            actionlint=config["actionlint"],
             vulture_confidence=config["vulture"]["min_confidence"],
             vulture_exclude=config["vulture"].get("exclude", ()),
             vulture_report=config["vulture"].get("report"),
@@ -331,7 +528,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             base_tree, head_tree = (Path(temporary) / name for name in ("base", "head"))
             snapshot(repo, base_sha, base_tree)
             snapshot(repo, args.head, head_tree)
-            findings = scan(base_tree, head_tree, filter(None, os.fsdecode(paths).split("\0")))
+            findings = scan(base_tree, head_tree, filter(None, _name(paths).split("\0")))
     print(json.dumps([asdict(row) for row in findings]))
     return int(bool(findings))
 

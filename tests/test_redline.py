@@ -65,7 +65,7 @@ def whole(file_text: str, *, from_line: str) -> rl.Change:
 # ── red line 1: access widening ───────────────────────────────────────────────
 
 IAM = {"Version": "2012-10-17", "Statement": [
-    {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::b/*"},
+    {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::example/*"},
     {"Effect": "Deny", "Action": "s3:DeleteObject", "Resource": "*"}]}
 
 
@@ -83,7 +83,7 @@ def _edited(**statement0: object) -> dict[str, Any]:
 
 @pytest.mark.parametrize(("new", "expected"), [
     (_edited(Action=["s3:GetObject", "s3:PutObject"]), [1]),
-    (_edited(Resource="arn:aws:s3:::b/reports/*"), []),
+    (_edited(Resource="arn:aws:s3:::example/reports/*"), []),
     ({"Statement": IAM["Statement"][:1]}, [1]),  # dropping a Deny widens
     ({"Statement": [{"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}]}, [1]),
     ({"Statement": [{"Effect": "Allow", "Action": "s3:*", "Resource": "*", "Principal": {"AWS": "x"}}]}, [1]),
@@ -113,7 +113,7 @@ def test_iam_manifest_is_not_a_policy_and_a_managed_attach_widens() -> None:
 
 
 def test_iam_widening_lists_new_allows_and_dropped_denies() -> None:
-    assert rl.iam_widening(None, json.dumps(IAM)) == ["allows s3:getobject on arn:aws:s3:::b/*"]
+    assert rl.iam_widening(None, json.dumps(IAM)) == ["allows s3:getobject on arn:aws:s3:::example/*"]
     assert rl.iam_widening(json.dumps(IAM), None) == ["drops Deny s3:deleteobject on *"]
     with pytest.raises(rl.Unclassifiable):
         rl.iam_widening(None, "[]")
@@ -405,6 +405,20 @@ import json, sys
 from importlib.metadata import version
 from pathlib import Path
 from nousergon_lib import redline as rl
+
+def _findings(mode, found):
+    if mode == "structured":  # what `redline classify` itself prints: one object per finding
+        return [{"line": f.line, "path": f.path, "rule": f.rule} for f in found]
+    if mode == "unparseable-text":
+        return ["not a red line finding"]
+    if mode == "no-path":
+        return [{"line": 1, "rule": "iam-widening"}]
+    if mode == "no-rule":
+        return [{"line": 1, "path": "infrastructure/iam/r/p.json"}]
+    if mode == "non-integer-line":
+        return [{"line": "five", "path": "infrastructure/iam/r/p.json", "rule": "iam-widening"}]
+    return [f.text() for f in found]
+
 policy = rl.load_policy(Path(sys.argv[1]))
 mode, shas = sys.argv[2], sys.argv[3:]
 if mode == "crash":
@@ -412,7 +426,7 @@ if mode == "crash":
 for i, sha in enumerate(shas if mode != "short" else shas[:-1]):
     found = rl.classify_git(Path.cwd(), "ops", sha, policy)
     lines = [4] if mode == "drift" and i == 0 else rl.lines_of(found)  # one wrong verdict
-    print(json.dumps({"sha": sha, "red_lines": lines, "findings": [f.text() for f in found]}))
+    print(json.dumps({"sha": sha, "red_lines": lines, "findings": _findings(mode, found)}))
 sys.exit(1 if mode == "red" else 0)
 """
 
@@ -450,6 +464,18 @@ def test_parity_selects_base_head_and_window_and_a_single_mismatch_turns_it_red(
 def test_parity_that_cannot_compare_every_commit_exits_2(
         clone: Path, tmp_path: Path, mode: str, head: str, window: str) -> None:
     assert _parity(clone, tmp_path, mode, head=head, window=window) == 2
+
+
+def test_parity_reads_structured_reference_findings_and_refuses_unparseable_ones(
+        clone: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A reference that prints one `{line, path, rule}` object per finding agrees; a finding it cannot
+    read either as that object or as the `red line N [rule] path: ` text is a refusal, not drift."""
+    assert _parity(clone, tmp_path, "structured") == 0
+    summary = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert summary["drift"] == 0 and summary["red"] == 2
+    for mode in ("unparseable-text", "no-path", "no-rule", "non-integer-line"):
+        assert _parity(clone, tmp_path, mode) == 2, mode
+        assert capsys.readouterr().err, f"{mode} was refused without saying why"
 
 
 # ── issues: red lines before any change exists ────────────────────────────────

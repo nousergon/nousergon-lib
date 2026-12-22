@@ -36,8 +36,13 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
+    env:
+      # Set on one leg of a pull request: which test ran which line, for the report below.
+      CONTEXTS: ${{ matrix.python-version == '3.12' && github.event_name == 'pull_request' && '--cov-context=test' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 2  # HEAD^1 of a pull request's test merge is the base the report compares with
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
@@ -52,7 +57,7 @@ jobs:
         #   - tests/test_rag_rerank.py + test_rag_retrieval_hybrid.py
         #     transit `alpha_engine_lib.rag.__init__` → `db.py` → psycopg2
         #     ([rag] extra)
-        #   - tests/test_transparency.py imports pandas ([arcticdb] extra)
+        #   - tests/test_arcticdb.py imports pandas ([arcticdb] extra)
         #   - tests/test_quant_factor_risk.py imports numpy ([quant] extra)
         #   - tests/test_quant_factor_risk_xs.py imports pandas + sklearn
         #     ([quant-xs] extra)
@@ -73,15 +78,31 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-xs,quant-stats,contracts,github-app]" pytest-cov
 
-      - name: Run pytest
-        run: python -m pytest -q --cov --cov-report=term-missing
+      # tests/test_principles_review.py runs the real clone detector, at the version the action pins.
+      - name: Install jscpd
+        run: npm install --global --ignore-scripts "$(grep -o 'jscpd@[0-9.]*' .github/actions/principles/action.yml)"
 
-      # Semgrep and its version are the scanner's own, in a venv away from the package's dependencies.
+      # The same tests run the real actionlint.
+      - name: Install actionlint
+        run: bash .github/actions/principles/install-actionlint.sh "$(dirname "$(command -v python)")"
+
+      - name: Run pytest
+        run: python -m pytest -q --cov --cov-report=term-missing ${CONTEXTS}
+
+      # A question for the author, never a gate: it cannot fail this job.
+      - name: New-test coverage
+        if: env.CONTEXTS != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash  # with pipefail, so a crash shows on this step
+        run: python -m nousergon_lib.testing.new_tests --data .coverage --base HEAD^1 | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      # The scanner's own Semgrep, in a venv away from the package's dependencies.
       - name: Test the principles rules against reviewed code
         if: matrix.python-version == '3.12'
         run: |
           python -m venv "$RUNNER_TEMP/semgrep"
-          "$RUNNER_TEMP/semgrep/bin/pip" install --quiet --only-binary :all: --requirement .github/actions/principles/requirements.txt
+          "$RUNNER_TEMP/semgrep/bin/pip" install --quiet --only-binary :all: --require-hashes --requirement scripts/semgrep.lock.txt
           PATH="$RUNNER_TEMP/semgrep/bin:$PATH" semgrep scan --test --metrics=off --disable-version-check \
             --config src/nousergon_lib/principles/rules.semgrep.yaml tests/fixtures/principles/rules.semgrep.py
 
@@ -182,12 +203,87 @@ jobs:
             fi
           fi
 
+  # success_share reads what a real systemd wrote to its journal; the unit tests only replay entries.
+  # The file fails instead of skipping where it cannot run, so this job cannot pass without it.
+  success-share-live:
+    name: success_share on a real systemd (${{ matrix.host }})
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [amazonlinux-2023, ubuntu-24.04]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    env:
+      HOST: ${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.12"
+      - name: Run units as root and read their journal
+        run: |
+          set -euo pipefail
+          on=(sudo env) python=$(command -v python)
+          if [ "$HOST" = amazonlinux-2023 ]; then
+            docker run --detach --name host --privileged --env container=docker --tmpfs /run \
+              --volume "$PWD:/src" --workdir /src public.ecr.aws/amazonlinux/amazonlinux:2023 \
+              sh -c 'dnf --quiet --assumeyes install systemd git python3.12 python3.12-pip && exec /usr/lib/systemd/systemd'
+            on=(docker exec host env) python=/usr/bin/python3.12
+            timeout 120 sh -c 'until docker exec host systemctl list-units >/dev/null 2>&1; do sleep 1; done' \
+              || { docker logs host; exit 1; }
+          fi
+          "${on[@]}" systemctl --version
+          "${on[@]}" "$python" -m pip install --quiet --editable ".[dev]"
+          "${on[@]}" SUCCESS_SHARE_LIVE=1 "$python" -m pytest -q --durations=3 tests/live_success_share.py
+
+  # host_release against a real systemd, which the unit tests only fake: Amazon Linux 2023's, booted
+  # in a container on the runner, and the runners' own: 252, 255 and 259. 259 links an alias
+  # differently, and 255 asks for a reload of every unit when any changed. Every version runs the one test command, and
+  # the file fails instead of skipping where it cannot run, so this job cannot pass without it.
+  host-release-live:
+    name: host_release on a real systemd (${{ matrix.host }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {host: amazonlinux-2023, runner: ubuntu-24.04}
+          - {host: ubuntu-24.04, runner: ubuntu-24.04}
+          - {host: ubuntu-26.04, runner: ubuntu-26.04}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 6
+    permissions:
+      contents: read
+    env:
+      HOST: ${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.12"
+      - name: Deploy a fixture product as root
+        run: |
+          set -euo pipefail
+          on=(sudo env) python=$(command -v python)
+          if [ "$HOST" = amazonlinux-2023 ]; then
+            docker run --detach --name host --privileged --env container=docker --tmpfs /run \
+              --volume "$PWD:/src" --workdir /src public.ecr.aws/amazonlinux/amazonlinux:2023 \
+              sh -c 'dnf --quiet --assumeyes install systemd git util-linux python3.12 python3.12-pip && exec /usr/lib/systemd/systemd'
+            on=(docker exec host env) python=/usr/bin/python3.12
+            timeout 120 sh -c 'until docker exec host systemctl list-units >/dev/null 2>&1; do sleep 1; done' \
+              || { docker logs host; exit 1; }
+          fi
+          "${on[@]}" systemctl --version
+          "${on[@]}" "$python" -m pip install --quiet --editable ".[dev]"
+          "${on[@]}" HOST_RELEASE_LIVE=1 "$python" -m pytest -q --durations=5 tests/live_host_release.py
+
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default
   # branch. PR-branch reds (mid-fix commits, cross-repo lib-tag merge-order
   # races) stay silent. Reusable workflow + transport in nousergon-lib.
   # See alpha-engine-config#1128.
   notify-main-failure:
-    needs: [test, pyright, uv-lock]
+    needs: [test, success-share-live, host-release-live, pyright, uv-lock]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
     uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@4193735c2417b4f5c2f7b73694b6da250e41fa0d # main
     secrets: inherit

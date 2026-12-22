@@ -28,6 +28,8 @@ Refs alpha-engine-config-I11228.
 from __future__ import annotations
 
 import re
+import sys
+from pathlib import Path
 
 import yaml
 
@@ -37,6 +39,20 @@ from nousergon_lib.cost_gate import resource_map as crm
 BUDGETS_PATH = grade.BUDGET_PREFIXES_PATH
 RMAP_PATH = crm.RESOURCE_MAP_PATH
 PACKAGED = [BUDGETS_PATH, RMAP_PATH]
+
+ROOT = Path(__file__).resolve().parents[1]
+#: In the source tree but not in the wheel.
+UNSHIPPED = {ROOT / "src/nousergon_lib/cost_gate/data/README.md"}
+
+
+def _shipped() -> set[Path]:
+    """The data files the wheel ships: pyproject.toml's closed list."""
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+    listed = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["setuptools"]["package-data"]
+    return {ROOT / "src" / package.replace(".", "/") / name for package, names in listed.items() for name in names}
 
 #: A currency amount in any of the spellings the private document uses:
 #: `$100`, `100 USD`, `monthly_budget_usd: 12.5`.
@@ -81,15 +97,30 @@ def test_every_packaged_document_exists_and_says_it_is_generated():
         assert "PRIVATE" in head.upper(), path
 
 
-def test_no_amount_or_identifier_survives_into_the_packaged_bytes():
+def test_every_data_file_is_on_the_closed_list_the_wheel_ships():
+    """A new file is otherwise published by accident, or is read in the source tree and missing from the wheel."""
+    tree = {
+        path for path in (ROOT / "src/nousergon_lib").rglob("*")
+        if path.is_file() and path.suffix not in {".py", ".pyi", ".pyc"}
+    }
+    assert tree - UNSHIPPED == _shipped(), "name a new data file in pyproject.toml's package-data; remove a deleted one"
+
+
+def test_no_shipped_file_holds_an_account_id_an_arn_or_an_instance_id():
+    """A deployment's registry was once published this way. A bare bucket or stack name has no shape, so none is found."""
+    for path in _shipped():
+        text = path.read_text()
+        assert not _ACCOUNT_ID.search(text), f"{path}: 12-digit account id"
+        assert not _ARN.search(text), f"{path}: ARN"
+        assert not _INSTANCE_ID.search(text), f"{path}: instance id"
+
+
+def test_no_amount_survives_into_the_packaged_bytes():
     """The load-bearing assertion. Over the BYTES, comments included — a
     rationale comment is as public as a data line once the file is pushed."""
     for path in PACKAGED:
         text = path.read_text()
         assert not _DOLLAR.search(text), f"{path}: currency amount"
-        assert not _ACCOUNT_ID.search(text), f"{path}: 12-digit account id"
-        assert not _ARN.search(text), f"{path}: ARN"
-        assert not _INSTANCE_ID.search(text), f"{path}: instance id"
         lowered = text.lower()
         for banned in _BANNED_SUBSTRINGS:
             assert banned.lower() not in lowered, f"{path}: {banned}"

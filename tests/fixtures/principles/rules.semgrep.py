@@ -10,8 +10,7 @@ import yaml
 from botocore.exceptions import ClientError
 from pydantic import BaseModel
 
-from nousergon_lib.fleet_check_result import emit_result
-from nousergon_lib.host_release import failure_tail
+from nousergon_lib.fleet_check_result import emit_result, failure_location
 
 logger = logging.getLogger(__name__)
 parser = argparse.ArgumentParser()
@@ -29,6 +28,26 @@ def publish_metric(namespace, healthy):
     # ruleid: hand-written-metric-beside-check-record
     boto3.client("cloudwatch").put_metric_data(
         Namespace=namespace, MetricData=[{"MetricName": "host_healthy", "Value": int(healthy), "Unit": "Count"}]
+    )
+
+
+def publish_heartbeat(namespace, status):
+    if status == "ok":
+        # ruleid: hand-written-metric-beside-check-record
+        boto3.client("cloudwatch").put_metric_data(
+            Namespace=namespace, MetricData=[{"MetricName": "deploy", "Value": 1, "Unit": "Count"}]
+        )
+
+
+def publish_counts(namespace, counts):
+    # ok: hand-written-metric-beside-check-record
+    boto3.client("cloudwatch").put_metric_data(
+        Namespace=namespace,
+        MetricData=[{"MetricName": name, "Value": float(count), "Unit": "Count"} for name, count in counts.items()],
+    )
+    # ok: hand-written-metric-beside-check-record
+    boto3.client("cloudwatch").put_metric_data(
+        Namespace=namespace, MetricData=[{"MetricName": "rows", "Value": int(counts["rows"]), "Unit": "Count"}]
     )
 
 
@@ -125,12 +144,12 @@ def absent(read):
         return "NoSuchKey" in str(exc)
 
 
-def masked_summary(run):
+def location_only(run):
     try:
         run()
     except Exception as exc:
         # ok: library-error-text-in-published-check
-        return failure_tail(str(exc))[:200]
+        return failure_location(exc)
 
 
 def main(argv=None):

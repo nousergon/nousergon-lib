@@ -17,6 +17,8 @@ surface exists to prevent.
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from datetime import datetime, timezone
 
 import pytest
@@ -187,7 +189,7 @@ def test_the_escape_hatch_lets_a_deliberate_write_through(monkeypatch):
 
     class _S3:
         def put_object(self, **kw):
-            wrote.append(kw["Key"])
+            wrote.append((kw["Bucket"], kw["Key"]))
 
     class _Boto:
         @staticmethod
@@ -196,7 +198,10 @@ def test_the_escape_hatch_lets_a_deliberate_write_through(monkeypatch):
 
     monkeypatch.setitem(__import__("sys").modules, "boto3", _Boto)
     assert fcr.emit(_ok()) is not None
-    assert wrote == [fcr.key_for(_ok()["check_id"])]
+    # A caller's own bucket must not fall back to the default one.
+    assert fcr.emit(_ok(), bucket="example-bucket") is not None
+    key = fcr.key_for(_ok()["check_id"])
+    assert wrote == [(fcr.RESEARCH_BUCKET, key), ("example-bucket", key)]
 
 
 def test_findings_default_to_an_empty_list_not_none():
@@ -207,3 +212,35 @@ def test_findings_default_to_an_empty_list_not_none():
 def test_emit_result_is_build_plus_emit():
     assert fcr.emit_result(check_id="c", label="C", status=fcr.STATUS_OK,
                            summary="s", cadence_minutes=60, dry_run=True) is None
+
+
+def test_emit_still_works_where_only_this_package_is_installed(tmp_path):
+    """Some callers install this package with no dependencies. An import of pydantic here would
+    stop them publishing, and their last ``ok`` would stand until it went stale."""
+    probe = (
+        "import sys; sys.modules['pydantic'] = None; "
+        "from nousergon_lib import fleet_check_result as f; "
+        "f.emit_result(check_id='c', label='C', status='ok', summary='s', cadence_minutes=60, dry_run=True)"
+    )
+    subprocess.run([sys.executable, "-c", probe], check=True, cwd=tmp_path)
+
+
+def test_a_record_without_a_grace_keeps_the_readers_own_stale_rule():
+    build = {"check_id": "c", "label": "C", "status": "ok", "summary": "s"}
+    assert "valid_until" not in fcr.build(**build, cadence_minutes=60)
+    for bad in ({"cadence_minutes": None, "grace_minutes": 5}, {"cadence_minutes": 60, "grace_minutes": 0}):
+        with pytest.raises(ValueError, match="grace_minutes"):
+            fcr.build(**build, **bad)
+
+
+def test_a_failed_publish_logs_neither_the_exception_text_nor_the_target(monkeypatch, caplog):
+    class Down:
+        def put_object(self, **_):
+            raise ConnectionError("proxy-password")
+
+    monkeypatch.setenv(fcr.ALLOW_TEST_WRITES_ENV, "1")
+    monkeypatch.setattr("boto3.client", lambda _name: Down())
+    assert fcr.emit(_ok(), bucket="example-bucket") is None
+    assert "ConnectionError at" in caplog.text
+    assert "example-bucket" not in caplog.text
+    assert "proxy-password" not in caplog.text
