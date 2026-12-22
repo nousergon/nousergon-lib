@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import os
@@ -30,12 +31,13 @@ TREE = {
     "app.py": b"# why\nx = 1\n\nprint(x)\n",
     "copy_of_app.py": b"# why\nx = 1\n\nprint(x)\n",
     ".github/workflows/ci.yml": b"on: push\njobs: {}\n",
+    ".hidden.toml": b"a = 1\n",
     "settings.json": b'{\n  "a": 1\n}\n',
     "job.service": b"[Service]\nType=oneshot\n",
     "uv.lock": b"[[package]]\nname = 'x'\n",
     "package-lock.json": b'{\n  "lockfileVersion": 3\n}\n',
     "README.md": b"# Title\n\nWords.\n",
-    "odd.sh": b"echo '\x81\x8d'\n",
+    "odd.sh": b"# coding: standards\necho '\x81\x8d'\n",
     "check": b"#!/bin/sh\necho no extension\n",
     "logo.png": b"\x89PNG\r\n\x1a\n\x00\x00",
 }
@@ -90,12 +92,23 @@ def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 def test_locks_copies_or_workflows_are_counted_wrongly(github: dict[str, bytes | int]) -> None:
     github["a"] = packed(TREE)
     lines = repo_lines.measure_repo("example", "a", "t")
-    # Code is app.py and odd.sh; config is the workflow, the unit and the JSON file without its brackets.
-    assert (lines.code, lines.config, lines.docs, lines.unknown_files) == (3, 5, 3, 1)
+    # Code is app.py and odd.sh; config is the workflow, the unit, the hidden file and the JSON file without its brackets.
+    assert (lines.code, lines.config, lines.docs) == (3, 6, 4)
+    assert (lines.unknown_files, lines.generated_files) == (1, 2)
     assert lines.languages["Python"] == {"files": 1, "source": 2, "comments": 1}
 
 
-@pytest.mark.parametrize("answer", [404, packed(TREE)[:-200], b"not a tarball", packed({"logo.png": b"\x00"})])
+def damaged() -> bytes:
+    """A complete tarball in which one member's header is wrong, so that tarfile takes it for the end."""
+    plain = bytearray(gzip.decompress(packed(TREE)))
+    whole = gzip.compress(bytes(plain))
+    plain[1024] ^= 1
+    return gzip.compress(bytes(plain))[:-8] + whole[-8:]
+
+
+@pytest.mark.parametrize(
+    "answer", [404, packed(TREE)[:-200], damaged(), b"not a tarball", packed({"logo.png": b"\x00"})]
+)
 def test_a_repository_that_was_not_counted_reads_as_empty(github: dict[str, bytes | int], answer: bytes | int) -> None:
     github["a"] = answer
     with pytest.raises(repo_lines.NotCounted) as raised:
@@ -132,9 +145,9 @@ def test_a_rerun_repeats_a_day_or_one_bad_repository_hides_the_others(
     github["a"], github["b"] = packed({"app.py": b"x = 1\n"}), packed(TREE)
     old = datetime.now(timezone.utc) - timedelta(days=repo_lines.HISTORY_DAYS)
     with psycopg2.connect(server) as conn, conn.cursor() as cursor:
-        cursor.execute(repo_lines.UPSERT, (old.date(), "a", "0" * 40, 1, 1, 1, 0, "{}", old, "r"))
+        cursor.execute(repo_lines.UPSERT, (old.date(), "a", "0" * 40, 1, 1, 1, 0, 0, "{}", old, "r"))
     conn.close()
     assert repo_lines.main([*ARGS, "--publish"]) == 0
-    assert [(row["repo"], row["lines"]) for row in published("rows.json")["rows"]] == [("a", 1), ("b", 11)]
+    assert [(row["repo"], row["lines"]) for row in published("rows.json")["rows"]] == [("a", 1), ("b", 13)]
     assert published("latest.json")["status"] == "ok"
     assert "secret" not in capsys.readouterr().out

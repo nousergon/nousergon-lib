@@ -573,7 +573,7 @@ The exit status is 0 only for a published `ok`, so anything else fails the syste
 
 ### `repo_lines` — lines per repository, once a day
 
-`python -m nousergon_lib.repo_lines --org ORG --repo NAME [--repo NAME] --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]` counts each repository's default branch with pygount and writes one `repo_lines_daily` row per repository and day: `code`, `config`, `docs`, `unknown_files` and the figures per language. The last 90 days are published as `ops/checks/repo-lines/rows.json`. A repository that can't be counted is `unknown` in the `run_check` record and gets no row. There is no limit to pass or fail. The token and database come from `GITHUB_TOKEN` and `DATABASE_URL`. Needs the `[repo-lines]` extra.
+`python -m nousergon_lib.repo_lines --org ORG --repo NAME [--repo NAME] --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]` counts each repository's default branch with pygount and writes one `repo_lines_daily` row per repository and day: `code`, `config`, `docs`, `unknown_files`, `generated_files` and the figures per language. The last 90 days are published as `ops/checks/repo-lines/rows.json`. A repository that can't be counted is `unknown` in the `run_check` record and gets no row. There is no limit to pass or fail. The token and database come from `GITHUB_TOKEN` and `DATABASE_URL`. Needs the `[repo-lines]` extra.
 
 ### `repo_roster` — a validated YAML roster that classifies an organisation's repositories by role
 
