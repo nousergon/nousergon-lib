@@ -271,8 +271,8 @@ def test_every_import_form_is_found_and_no_look_alike_is(tmp_path):
 
 @pytest.mark.parametrize(("rel", "content"), [
     ("web/package.json", '{"dependencies": {"c": "npm:@cursor/sdk@1.3.1"}}\n'),
-    ("package-lock.json", '{"packages": {"": {}, "node_modules/a/node_modules/@cursor/sdk": {}}}\n'),
-    ("package-lock.json", '{"dependencies": {"a": {"dependencies": {"@cursor/sdk": {}}}}}\n'),
+    ("package-lock.json", '{"lockfileVersion": 3, "packages": {"": {}, "node_modules/a/node_modules/@cursor/sdk": {}}}\n'),
+    ("package-lock.json", '{"lockfileVersion": 1, "dependencies": {"a": {"dependencies": {"@cursor/sdk": {}}}}}\n'),
 ])
 def test_an_npm_dependency_is_a_dist_finding_only_with_include_dist(tmp_path, capsys, rel, content):
     repo = _git_repo(tmp_path)
@@ -281,18 +281,56 @@ def test_an_npm_dependency_is_a_dist_finding_only_with_include_dist(tmp_path, ca
     assert "cursor" not in capsys.readouterr().out
 
 
-def test_an_unparseable_file_is_flagged_and_named_not_passed(tmp_path, capsys):
-    files = {
-        "a.py": "from cohere import (a\n",
-        "a.ts": 'const x = "cohere-ai"; import {{ from ;\n',
-        "package.json": '{"dependencies": {"cohere-ai": "1",}}\n',
-        "b/package.json": '["cohere-ai"]\n',
-    }
+def test_a_source_file_that_cannot_be_parsed_is_flagged_and_named_not_passed(tmp_path, capsys):
+    files = {"a.py": "from cohere import (a\n", "a.ts": 'const x = "cohere-ai"; import {{ from ;\n'}
     found = _imports(_git_repo(tmp_path), files)
     out = capsys.readouterr().out
     for rel in files:
-        assert found[rel] == {"cohere:dist" if rel.endswith(".json") else "cohere:sdk_client"}, rel
+        assert found[rel] == {"cohere:sdk_client"}, rel
         assert f"file={rel}::could not be parsed" in out
+
+
+_LOCK = '{"lockfileVersion": 3, "packages": '
+
+
+@pytest.mark.parametrize(("rel", "content"), [
+    *(("web/package.json", c) for c in (
+        "", '{"dependencies":', "[]", '{"dependencies": ["cohere-ai"]}', '{"dependencies": null}',
+        '{"devDependencies": {"x": {"version": "1"}}}', '{"dependencies": {"cohere-ai": "1",}}',
+    )),
+    *(("package-lock.json", c) for c in (
+        "{}", '{"lockfileVersion": 4, "packages": {}}', '{"lockfileVersion": 3}', _LOCK, _LOCK + "[]}",
+        _LOCK + '{"node_modules/x": []}}', _LOCK + '{"node_modules/x": {"name": 1}}}',
+        _LOCK + '{"": {"dependencies": []}}}', '{"lockfileVersion": 1, "dependencies": {"x": "1"}}',
+        '{"lockfileVersion": 1, "dependencies": {"x": {"dependencies": []}}}',
+    )),
+    ("pyproject.toml", "[project]\ndependencies = [\n"), ("uv.lock", '[[package]]\nname = "x\n'),
+    ("poetry.lock", "[[package"), ("Pipfile.lock", '{"default":'), ("Pipfile.lock", "[]"),
+    ("utf16.ts", "import\0"),
+    # An exemption is not earned by a file that was not read in full.
+    ("package.json", '{"scripts": {"guard": "provider_linkage_guard.py"}, "dependencies":'),
+])
+def test_a_file_that_cannot_be_read_in_full_is_an_incomplete_check_never_a_clean_one(
+    tmp_path, capsys, monkeypatch, rel, content,
+):
+    repo = _git_repo(tmp_path)
+    _add(repo, rel, content)
+    for today, code, level in ((_DAY_BEFORE, 0, "warning"), (_START, 1, "error")):
+        monkeypatch.setattr(plg, "_dt", types.SimpleNamespace(date=types.SimpleNamespace(today=lambda day=today: day)))
+        assert plg.main(["--repo", str(repo), "--include-dist"]) == code
+        assert f"::{level} file={rel}::could not be read in full" in capsys.readouterr().out
+
+
+def test_a_tracked_file_that_is_missing_is_an_incomplete_check(tmp_path):
+    repo = _git_repo(tmp_path)
+    for rel in ("a.py", "b.sh", "package.json"):
+        _add(repo, rel, "{}")
+        (repo / rel).unlink()
+    (repo / "gone.py").symlink_to("nowhere")
+    subprocess.run([_GIT, "-C", str(repo), "add", "gone.py"], check=True)
+    assert {(m.path, m.pattern_class) for m in _scan(repo)} == {
+        (rel, plg.INCOMPLETE) for rel in ("a.py", "b.sh", "package.json")
+    }
 
 
 _REPLY = {
@@ -324,8 +362,9 @@ def test_a_semgrep_reply_missing_any_part_never_passes_a_file(tmp_path, monkeypa
     tool.write_text("#!/bin/sh\n" + (stdout if stdout == "exit 2" else f"cat <<'END'\n{stdout}\nEND\n"))
     tool.chmod(0o755)
     monkeypatch.setattr(plg, "_semgrep", lambda: types.SimpleNamespace(name=str(tmp_path)))
-    files = {"a.py": "import os\nimport cohere\n", "b.py": "import os\nimport cohere\n"}
-    assert _imports(_git_repo(tmp_path), files)["b.py"] == {"cohere:sdk_client"}
+    # A suffix in another case is the same language in every pass.
+    files = {"a.py": "import os\nimport cohere\n", "b.PY": "import os\nimport cohere\n"}
+    assert _imports(_git_repo(tmp_path), files)["b.PY"] == {"cohere:sdk_client"}
 
 
 def test_semgrep_that_cannot_be_installed_is_an_error_not_a_pass(tmp_path, monkeypatch, capsys):
@@ -341,16 +380,18 @@ _START = plg._FLEET_BASELINE_DATE
 _DAY_BEFORE = _START - _dt.timedelta(days=1)
 
 
-def test_every_new_detection_warns_until_its_date_and_what_failed_before_still_fails(tmp_path):
+@pytest.mark.parametrize("setting", ["on", "off"])
+def test_every_new_detection_warns_until_its_date_and_what_failed_before_still_fails(tmp_path, setting):
     repo = _git_repo(tmp_path)
+    subprocess.run([_GIT, "-C", str(repo), "config", "core.quotepath", setting], check=True)
     added = {
         "a.py": "import anthropic\n", "b.py": "from openai import types\n", "c.py": "K = 'CO_API_KEY'\n",
         "a.ts": 'import x from "groq-sdk"\n', "a.jsx": "const k = 'OPENAI_API_KEY'\n",
-        "caf\u00e9.py": "K = 'OPENAI_API_KEY'\n",
+        'quote".py': "K = 'OPENAI_API_KEY'\n", "new\nline.py": "K = 'OPENAI_API_KEY'\n",
         "a/requirements.txt": "langchain-anthropic==1\n", "package.json": '{"dependencies": {"openai": "1"}}\n',
     }
     before = {
-        "d.py": "c = anthropic.Anthropic()\n", "e.js": "const k = 'OPENAI_API_KEY'\n",
+        "caf\u00e9.py": "K = 'OPENAI_API_KEY'\n", "d.py": "c = anthropic.Anthropic()\n", "e.js": "const k = 'OPENAI_API_KEY'\n",
         "b/requirements.txt": "anthropic==1\n", "c/requirements-x.txt": "langchain-openai openai\n",
     }
     for rel, content in (added | before).items():
@@ -374,8 +415,12 @@ def test_no_output_repeats_text_from_a_scanned_or_configured_file(tmp_path, caps
     for flags in ([], ["--include-dist"], ["--include-docs"], ["--list-providers"], ["--providers", secret]):
         plg.main(["--repo", str(repo), *flags])
         printed.append("".join(capsys.readouterr()))
+    _add(repo, "bad\nname.sh", "export OPENAI_API_KEY=x\n")
     entry = f"entries:\n  - {{path: a.sh, pattern: openai:env_key, reason: {secret}, tracking: {secret}, expires: %s}}\n"
+    lost = entry.replace("a.sh", secret)
     for text in (entry % PAST, entry % "2099-01-01", entry % secret, entry.replace("openai:", secret) % PAST,
+                 lost % PAST, lost % "2099-01-01", lost.replace("env_key", "dist") % "2099-01-01",
+                 entry.replace("a.sh", f"[{secret}]") % PAST, entry.replace("openai:env_key", f"[{secret}]") % PAST,
                  f"entries: [{secret}", secret):
         _allowlist(repo, text)
         plg.main(["--repo", str(repo)])
@@ -386,6 +431,10 @@ def test_no_output_repeats_text_from_a_scanned_or_configured_file(tmp_path, caps
         printed.append("".join(capsys.readouterr()))
     assert all(printed)
     assert secret not in "".join(printed)
+    assert not any("a.sh" in line or "openai" in line for text in printed for line in text.splitlines()
+                   if "allowlist entries[" in line)
+    assert all(f"{kind} entries[0]" in "".join(printed) for kind in ("::allowlist", "stale allowlist"))
+    assert "file=bad?name.sh" in "".join(printed)
     assert "file=a.sh,line=2" in printed[0]
     assert "a.sh:1 (cohere:env_key)" in printed[0]
 

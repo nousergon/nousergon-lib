@@ -87,6 +87,8 @@ distribution name. Two design choices, both deliberate:
      format-aware parser). PEP 503 normalizes ``-``/``_``/``.`` to a single
      separator and lowercases, so the pattern treats those three characters
      as interchangeable and matches case-insensitively, same as ``base_url``.
+     Each TOML or JSON file is also parsed once, only to prove it is whole: a
+     truncated one is an incomplete check, not a clean one (``_MANIFESTS``).
 
 A distribution appearing only in a **compiled lock file**, never in
 ``requirements.in`` itself (a transitive dependency), is still caught --
@@ -196,12 +198,18 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 import yaml
+
+try:
+    import tomllib
+except ImportError:  # Python 3.10: tomli is a declared dev dependency there
+    import tomli as tomllib
 
 # -- the provider table: the ONLY thing that changes when a vendor is added --
 
@@ -384,6 +392,10 @@ class Provider:
             return True
         return self.line_regex(klass) is not None
 
+
+#: Reported for a file that could not be read in full. It is not a provider
+#: class, so no allowlist entry can clear it: the file has to be repaired.
+INCOMPLETE = "incomplete"
 
 #: When everything this script did not detect before starts to fail: new rows,
 #: imports, npm dependencies, added distributions and added file suffixes (see
@@ -601,12 +613,15 @@ def _starts(klass: str, rel: str, found: str | None = None) -> _dt.date | None:
     ``found`` is the text a line pattern matched, ``None`` for an import or an
     npm dependency.
     """
+    if klass == INCOMPLETE:
+        return _FLEET_BASELINE_DATE
     row = _row(klass)
     if row.enforce_from is not None:
         return row.enforce_from
     added = found is None or Path(rel).suffix.lower() in _ADDED_SUFFIXES or (
-        # `git ls-files` quotes these names, so such a file used to be skipped.
-        re.search(r'[^ -~]|["\\]', rel) is not None
+        # Git quotes these names under every setting, so such a file used to be
+        # skipped. A Unicode name was read under `core.quotepath=off`: no date.
+        re.search(r'[\x00-\x1f\x7f"\\]', rel) is not None
     ) or (
         klass.endswith(f":{CLASS_DIST}")
         and re.fullmatch(_dist_boundary(*row.added_modules, "-"), found, re.IGNORECASE) is not None
@@ -700,7 +715,20 @@ _COMMENT_HASH_EXTENSIONS = frozenset({
     # (comments there are prose either way).
     ".in", ".lock", ".txt",
 })
-_COMMENT_SLASH_EXTENSIONS = frozenset({".ts", ".tsx", ".js", ".mjs"}) | _ADDED_SUFFIXES
+
+#: Source suffix -> its language and the suffix Semgrep is given (it picks a
+#: parser by suffix and skips the ones it does not know).
+_SOURCES = {".py": ("python", ".py")} | {
+    suffix: ("javascript", given) for suffix, given in {
+        ".ts": ".ts", ".mts": ".ts", ".cts": ".ts", ".tsx": ".tsx",
+        ".js": ".js", ".jsx": ".js", ".mjs": ".js", ".cjs": ".js",
+    }.items()
+}
+
+
+def _source_kind(rel: str) -> tuple[str, str] | None:
+    """``(language, Semgrep suffix)``: the only place a file's language is decided."""
+    return _SOURCES.get(Path(rel).suffix.lower())
 
 
 def _blank_hash_comments(text: str) -> str:
@@ -885,13 +913,13 @@ def strip_comments(rel: str, text: str) -> str:
     unchanged -- there is nothing to strip and inventing a rule for them would
     only create a way to hide a real literal.
     """
-    suffix = Path(rel).suffix.lower()
-    if suffix == ".py":
-        return _blank_python_docstrings(_blank_python_comments(text))
-    if suffix in _COMMENT_HASH_EXTENSIONS:
-        return _blank_hash_comments(text)
-    if suffix in _COMMENT_SLASH_EXTENSIONS:
+    kind = _source_kind(rel)
+    if kind is not None:
+        if kind[0] == "python":
+            return _blank_python_docstrings(_blank_python_comments(text))
         return _blank_slash_comments(text)
+    if Path(rel).suffix.lower() in _COMMENT_HASH_EXTENSIONS:
+        return _blank_hash_comments(text)
     return text
 
 
@@ -935,13 +963,13 @@ def _tracked_files(
     if git is None:
         raise GuardError("`git` not found on PATH")
     result = subprocess.run(
-        [git, "-C", str(repo), "ls-files", "-z"],
-        capture_output=True, text=True, timeout=60,
+        [git, "-C", str(repo), "-c", "core.quotepath=off", "ls-files", "-z"],
+        capture_output=True, timeout=60,
     )
     if result.returncode != 0:
         raise GuardError(f"`git ls-files` failed (exit {result.returncode})")
     out = []
-    for rel in result.stdout.split("\0"):
+    for rel in os.fsdecode(result.stdout).split("\0"):
         if not rel:
             continue
         p = Path(rel)
@@ -1202,12 +1230,6 @@ def required_literals(regex: re.Pattern[str]) -> tuple[bool, frozenset[str]] | N
 #: (the principles action's requirements); the file's header holds the command.
 _SEMGREP_LOCK = _SELF_PATH.with_name("semgrep.lock.txt")
 
-#: Source suffix -> the suffix Semgrep is given. It picks a parser by suffix and
-#: skips the ones it does not know.
-_SEMGREP_SUFFIX = {
-    ".py": ".py", ".ts": ".ts", ".mts": ".ts", ".cts": ".ts", ".tsx": ".tsx",
-    ".js": ".js", ".jsx": ".js", ".mjs": ".js", ".cjs": ".js",
-}
 _PY_IMPORTS = (
     "import $M", "from $M import $X", "from $M import *", "__import__(\"$M\", ...)",
     "importlib.import_module(\"$M\", ...)", "importlib.import_module(..., name=\"$M\", ...)",
@@ -1220,8 +1242,15 @@ _JS_IMPORTS = (
     "export * as $X from \"$M\"",
 )
 
-_NPM_MANIFESTS = frozenset({"package.json", "package-lock.json"})
 _NPM_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+
+
+class _Source(NamedTuple):
+    """One file, with its language decided once and carried to every pass."""
+
+    text: str
+    language: str
+    suffix: str
 
 
 def _semgrep_rules(providers: tuple[str, ...]) -> dict[str, object]:
@@ -1269,7 +1298,7 @@ def _semgrep() -> tempfile.TemporaryDirectory[str]:
 
 
 def _semgrep_imports(
-    sources: Mapping[str, str], providers: tuple[str, ...],
+    sources: Mapping[str, _Source], providers: tuple[str, ...],
 ) -> tuple[dict[str, set[tuple[int, str]]], set[str]]:
     """``({path: {(line, provider)}}, unread)`` for each source file.
 
@@ -1285,9 +1314,9 @@ def _semgrep_imports(
         rules = Path(scratch, "rules.json")
         rules.write_text(json.dumps(_semgrep_rules(providers)))
         names: dict[str, str] = {}
-        for i, (rel, text) in enumerate(sources.items()):
-            name = f"{i}{_SEMGREP_SUFFIX[Path(rel).suffix.lower()]}"
-            (tree / name).write_text(text.lstrip("\ufeff"), encoding="utf-8")
+        for i, (rel, source) in enumerate(sources.items()):
+            name = f"{i}{source.suffix}"
+            (tree / name).write_text(source.text.lstrip("\ufeff"), encoding="utf-8")
             names[name] = rel
         try:
             run = subprocess.run(
@@ -1313,95 +1342,145 @@ def _semgrep_imports(
     return hits, set(sources) - read
 
 
-def _npm_dependencies(node: object) -> Iterator[str]:
-    """Package names a parsed package.json or package-lock.json depends on."""
-    if not isinstance(node, dict):
-        return
+def _mapping(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError("not a mapping")
+    return value
+
+
+def _npm_names(node: Mapping[str, object], *, locked: bool = False) -> Iterator[str]:
+    """Package names in a node's dependency sections: ``name: range``, or, when
+    ``locked`` (the tree npm wrote before version 7), ``name: {version, ...}``."""
     for section in _NPM_SECTIONS:
-        deps = node.get(section)
-        for name, spec in deps.items() if isinstance(deps, dict) else ():
+        for name, spec in _mapping(node.get(section, {})).items():
             yield name
-            version = spec.get("version") if isinstance(spec, dict) else spec
-            if isinstance(version, str) and version.startswith("npm:"):
+            version = _mapping(spec).get("version", "") if locked else spec
+            if not isinstance(version, str):
+                raise ValueError("version is not a string")
+            if version.startswith("npm:"):
                 yield version[4:].rpartition("@")[0] or version[4:]
-            yield from _npm_dependencies(spec)
-    packages = node.get("packages")
-    for path, entry in packages.items() if isinstance(packages, dict) else ():
+            if locked:
+                yield from _npm_names(_mapping(spec), locked=True)
+
+
+def _package_json(text: str) -> Iterator[str]:
+    yield from _npm_names(_mapping(json.loads(text)))
+
+
+def _package_lock(text: str) -> Iterator[str]:
+    doc = _mapping(json.loads(text))
+    version = doc.get("lockfileVersion")
+    if version not in (1, 2, 3):
+        raise ValueError("unknown lockfileVersion")
+    yield from _npm_names(doc, locked=True)
+    packages = {} if version == 1 else doc.get("packages")
+    for path, value in _mapping(packages).items():
+        entry = _mapping(value)
         if "node_modules/" in path:
             yield path.rpartition("node_modules/")[2]
-            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
-                yield entry["name"]
-        yield from _npm_dependencies(entry)
+            name = entry.get("name", "")
+            if not isinstance(name, str):
+                raise ValueError("name is not a string")
+            yield name
+        yield from _npm_names(entry)
+
+
+def _names_found_by_line(parse: Callable[[str], object]) -> Callable[[str], Iterable[str]]:
+    """Only check that the file is whole: `scan` finds its names on any line."""
+    def check(text: str) -> Iterable[str]:
+        _mapping(parse(text))
+        return ()
+    return check
+
+
+#: Dependency file -> a strict reader of the npm packages it names. Each raises
+#: ``ValueError`` on a file it cannot read in full. Matched by exact name, as
+#: the tools that own them do. A requirements file has no overall structure to
+#: break, so it is only read line by line.
+_MANIFESTS: Mapping[str, Callable[[str], Iterable[str]]] = {
+    "package.json": _package_json,
+    "package-lock.json": _package_lock,
+    "pyproject.toml": _names_found_by_line(tomllib.loads),
+    "uv.lock": _names_found_by_line(tomllib.loads),
+    "poetry.lock": _names_found_by_line(tomllib.loads),
+    "Pipfile.lock": _names_found_by_line(json.loads),
+}
+
+
+def _has_content(fp: Path) -> bool:
+    """False for a tracked directory (a submodule) and a symlink to nothing."""
+    return not fp.is_dir() and (fp.exists() or not fp.is_symlink())
 
 
 def sdk_imports(
     repo: Path, extensions: frozenset[str], providers: tuple[str, ...], *,
     manifests: bool, skip: frozenset[str] = frozenset(),
 ) -> dict[str, set[tuple[int, str]]]:
-    """``{path: {(line, namespaced_class)}}`` for each provider SDK a tracked
-    file imports or, when ``manifests``, an npm package file depends on.
+    """``{path: {(line, class)}}`` for each provider SDK a tracked file imports
+    or, when ``manifests``, an npm package file depends on.
 
-    Only files naming an SDK are parsed. One that cannot be read in full is
-    named in a warning, and every line of it naming the SDK counts: it may be
-    flagged wrongly, but never passes unread.
+    Every manifest is parsed, whatever it names: a truncated one no longer
+    names what it lost, so it is reported as ``INCOMPLETE``. A source file is
+    parsed only if it names an SDK, which an import has to do; when the parse
+    fails, every line naming the SDK counts.
     """
     # A dotted module may be split over `from google import genai`, so a
     # Python file is recognised by the last part of the name.
     named = {
-        ".py": {m.rpartition(".")[2]: n for n in providers for m in PROVIDERS_BY_NAME[n].modules},
-        ".js": {m: n for n in providers for m in PROVIDERS_BY_NAME[n].npm_packages},
+        "python": {m.rpartition(".")[2]: n for n in providers for m in PROVIDERS_BY_NAME[n].modules},
+        "javascript": {m: n for n in providers for m in PROVIDERS_BY_NAME[n].npm_packages},
     }
     mention = {
-        kind: re.compile(rf"(?<!\w)({'|'.join(map(re.escape, names))})(?!\w)") if names else None
-        for kind, names in named.items()
+        language: re.compile(rf"(?<!\w)({'|'.join(map(re.escape, names))})(?!\w)") if names else None
+        for language, names in named.items()
     }
+
+    def lines_naming_an_sdk(text: str, language: str, klass: str) -> set[tuple[int, str]]:
+        pattern = mention[language]
+        return set() if pattern is None else {
+            (line, pattern_class(named[language][m[1]], klass))
+            for line, content in enumerate(text.split("\n"), 1) for m in pattern.finditer(content)
+        }
+
     out: dict[str, set[tuple[int, str]]] = defaultdict(set)
-    sources: dict[str, str] = {}
-    unread: dict[str, str] = {}
-    for fp in _tracked_files(repo, extensions):
+    sources: dict[str, _Source] = {}
+    for fp in _tracked_files(repo, extensions, DEPENDENCY_FILENAME_RE if manifests else None):
         rel = str(fp.relative_to(repo))
-        is_manifest = manifests and fp.name in _NPM_MANIFESTS
-        suffix = fp.suffix.lower()
-        # A symlink to nothing or to a directory has no content of its own.
-        if rel in skip or not fp.is_file() or not (is_manifest or suffix in _SEMGREP_SUFFIX):
+        kind = _source_kind(rel)
+        read_names = _MANIFESTS.get(fp.name) if manifests else None
+        if rel in skip or not (kind or read_names) or not _has_content(fp):
             continue
         try:
             text = fp.read_text(errors="replace")
-        except OSError as exc:
-            raise GuardError(f"could not read {rel} ({type(exc).__name__})") from exc
-        pattern = mention[".py" if suffix == ".py" else ".js"]
-        if pattern is None or pattern.search(text) is None:
+        except OSError:
+            out[rel].add((1, INCOMPLETE))
             continue
-        if not is_manifest:
-            sources[rel] = text
-            continue
-        try:
-            doc = json.loads(text)
-            if not isinstance(doc, dict):
-                raise ValueError("not a JSON object")
-            depends = set(_npm_dependencies(doc))
-        except (ValueError, RecursionError):
-            unread[rel] = text
-            continue
-        for package, name in named[".js"].items():
-            for dependency in depends:
-                if dependency == package or dependency.startswith(f"{package}/"):
-                    lines = text.split("\n")
-                    line = next((i for i, ln in enumerate(lines, 1) if f'{dependency}"' in ln), 1)
-                    out[rel].add((line, pattern_class(name, CLASS_DIST)))
+        if kind is not None:
+            if "\0" in text:  # another encoding: no name in it can be recognised
+                out[rel].add((1, INCOMPLETE))
+            pattern = mention[kind[0]]
+            if pattern is not None and pattern.search(text):
+                sources[rel] = _Source(text, *kind)
+        elif read_names is not None:
+            try:
+                depends = set(read_names(fp.read_text(encoding="utf-8-sig")))
+            except (OSError, ValueError, RecursionError):
+                out[rel] |= {(1, INCOMPLETE)} | lines_naming_an_sdk(text, "javascript", CLASS_DIST)
+                continue
+            for package, name in named["javascript"].items():
+                for dependency in depends:
+                    if dependency == package or dependency.startswith(f"{package}/"):
+                        lines = text.split("\n")
+                        line = next((i for i, ln in enumerate(lines, 1) if f'{dependency}"' in ln), 1)
+                        out[rel].add((line, pattern_class(name, CLASS_DIST)))
     if sources:
-        hits, unparsed = _semgrep_imports(sources, providers)
+        hits, unread = _semgrep_imports(sources, providers)
         for rel, found in hits.items():
             out[rel] |= {(line, pattern_class(name, CLASS_SDK_CLIENT)) for line, name in found}
-        unread.update((rel, sources[rel]) for rel in unparsed)
-    for rel, text in sorted(unread.items()):
-        kind = ".py" if rel.endswith(".py") else ".js"
-        klass = CLASS_DIST if Path(rel).name in _NPM_MANIFESTS else CLASS_SDK_CLIENT
-        print(f"::warning file={rel}::could not be parsed; every line naming a "
-              f"provider SDK counts and fails from {_FLEET_BASELINE_DATE}")
-        for line, content in enumerate(text.split("\n"), 1):
-            for m in mention[kind].finditer(content):
-                out[rel].add((line, pattern_class(named[kind][m[1]], klass)))
+        for rel in sorted(unread):
+            print(f"::warning file={_shown(rel)}::could not be parsed; every line naming a "
+                  f"provider SDK counts and fails from {_FLEET_BASELINE_DATE}")
+            out[rel] |= lines_naming_an_sdk(sources[rel].text, sources[rel].language, CLASS_SDK_CLIENT)
     return out
 
 
@@ -1478,13 +1557,16 @@ def scan(
     matches: list[Match] = []
     for fp in _tracked_files(repo, extensions, extra_filename_re):
         rel = str(fp.relative_to(repo))
-        if rel in skip:
+        if rel in skip or not _has_content(fp):
             continue
         try:
             text = fp.read_text(errors="replace")
-        except OSError as exc:
-            print(f"::warning::could not read {fp} ({type(exc).__name__})", file=sys.stderr)
+        except OSError:
+            matches.append(Match(rel, 1, INCOMPLETE, _starts(INCOMPLETE, rel)))
             continue
+        found = sorted((imports or {}).get(rel, ()))
+        # Before the exemptions: a file not read in full has not earned one.
+        matches.extend(Match(rel, line, k, _starts(k, rel)) for line, k in found if k == INCOMPLETE)
         if _is_scanner_source(fp, text):
             continue
         if registry_aware and _is_declared_registry(fp, text):
@@ -1498,8 +1580,7 @@ def scan(
         )
         body = strip_comments(rel, text) if strip else text
         matches.extend(
-            Match(rel, line, klass, _starts(klass, rel))
-            for line, klass in sorted((imports or {}).get(rel, ()))
+            Match(rel, line, klass, _starts(klass, rel)) for line, klass in found if klass != INCOMPLETE
         )
         # Exact prefilters. `required_literals`: a match CONSUMES one of these
         # strings, so a body without any of them has no line that can hit --
@@ -1562,7 +1643,9 @@ def load_allowlist(path: Path, known_classes: frozenset[str]) -> list[AllowlistE
         if missing:
             raise GuardError(f"{path}: entries[{i}] missing required keys: {sorted(missing)}")
         klass = e["pattern"]
-        if klass not in known_classes:
+        if not isinstance(e["path"], str):
+            raise GuardError(f"{path}: entries[{i}].path must be a string")
+        if not isinstance(klass, str) or klass not in known_classes:
             raise GuardError(
                 f"{path}: entries[{i}].pattern is not a known "
                 f"<provider>:<class> identifier. Known: {sorted(known_classes)}"
@@ -1694,17 +1777,28 @@ def evaluate(
 # -- reporting --------------------------------------------------------------
 
 
+def _shown(rel: str) -> str:
+    """A tracked path, unable to end the line it is printed on."""
+    return re.sub(r"[\x00-\x1f\x7f\ud800-\udfff]", "?", rel)
+
+
 def render(report: Report, total_matches: int) -> int:
-    for e in sorted(report.disabled, key=lambda e: (e.path, e.pattern_class)):
+    """Print the report. An allowlist entry is named by its position only: its
+    fields are free text, and a path in it need not name any tracked file."""
+    for e in report.disabled:
         print(
-            f"::notice file={e.path}::skipping staleness check for pattern="
-            f"{e.pattern_class} -- this pattern class is not enabled for this "
+            f"::notice::allowlist entries[{e.line_index}] (counted from 0): skipping staleness "
+            f"check -- its pattern class is not enabled for this "
             f"invocation, so whether the entry still matches anything is "
             f"unknowable here, not stale"
         )
     waiting: dict[tuple[str, _dt.date | None], set[str]] = defaultdict(set)
     for m in report.pending:
-        waiting[_row(m.pattern_class).name, m.enforce_from].add(f"{m.path}:{m.line} ({m.pattern_class})")
+        if m.pattern_class == INCOMPLETE:
+            print(f"::warning file={_shown(m.path)}::could not be read in full, so this check is "
+                  f"incomplete; repair the file, it fails this check from {m.enforce_from}")
+            continue
+        waiting[_row(m.pattern_class).name, m.enforce_from].add(f"{_shown(m.path)}:{m.line} ({m.pattern_class})")
     for (name, start), hits in sorted(waiting.items(), key=str):
         print(
             f"::warning::direct {name} linkage fails this check from {start}; before then route "
@@ -1719,21 +1813,24 @@ def render(report: Report, total_matches: int) -> int:
         return 0
 
     for m in sorted(report.unallowlisted, key=lambda m: (m.path, m.line)):
+        if m.pattern_class == INCOMPLETE:
+            print(f"::error file={_shown(m.path)}::could not be read in full, so this check is "
+                  f"incomplete; repair the file")
+            continue
         print(
-            f"::error file={m.path},line={m.line}::"
+            f"::error file={_shown(m.path)},line={m.line}::"
             f"unallowlisted direct provider linkage ({m.pattern_class}) "
             f"-- route this through krepis (address a model GROUP), or add a "
             f"justified, expiring entry to .provider-linkage-allowlist.yaml"
         )
-    for e in sorted(report.expired, key=lambda e: (e.path, e.pattern_class)):
+    for e in report.expired:
         print(
-            f"::error file={e.path}::allowlist entry EXPIRED {e.expires.isoformat()} "
-            f"for pattern={e.pattern_class} -- re-justify with a "
-            f"new expires date or remove the reference"
+            f"::error::allowlist entries[{e.line_index}] (counted from 0) has EXPIRED -- "
+            f"re-justify with a new expires date or remove the reference"
         )
-    for e in sorted(report.stale, key=lambda e: (e.path, e.pattern_class)):
+    for e in report.stale:
         print(
-            f"::error file={e.path}::stale allowlist entry (pattern={e.pattern_class}) -- "
+            f"::error::stale allowlist entries[{e.line_index}] (counted from 0) -- "
             f"no longer matches anything in the repo. Remove the entry: an allowlist "
             f"that outlives what it covers silently widens over time"
         )
