@@ -247,8 +247,9 @@ SCRIPT = """
 import logging, sys, threading, warnings
 from nousergon_lib import run_check as module
 SECRET = "invented" + "-secret"
+CODE = compile(ROUTE, "route", "exec")  # exec of a string makes Python 3.13 die of SIGINT later, even if caught
 def fail(): raise ValueError(SECRET)
-def run(): return module.run_check("c", lambda: exec(ROUTE, globals()) or [], label="C", expected=("a",),
+def run(): return module.run_check("c", lambda: exec(CODE, globals()) or [], label="C", expected=("a",),
                                    bucket="example-bucket", cadence_minutes=1, grace_minutes=1)
 def state(): return (logging.getLogRecordFactory(), logging.raiseExceptions, warnings.showwarning, sys.excepthook,
                      threading.excepthook, sys.unraisablehook, module._RUNNING.locked())
