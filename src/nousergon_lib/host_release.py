@@ -92,7 +92,9 @@ class Units:
             raise ValueError("a unit is declared twice")
         if absent := [unit for unit in self.enabled if "@." in unit or template(unit) not in files]:
             raise ValueError(f"declared but not shipped, or a template without an instance: {', '.join(absent)}")
-        undeclared = set() if staged else files.keys() - {template(unit) for unit in self.enabled}
+        if staged:
+            return
+        undeclared = files.keys() - {template(unit) for unit in self.enabled}
         if idle := sorted(name for name in undeclared if INSTALL.search(files[name].read_text())):
             raise ValueError(f"shipped with [Install] but not declared, so never started: {', '.join(idle)}")
 
