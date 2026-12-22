@@ -1,7 +1,7 @@
 name: PR rubric
 
-# Checks the form of the rubric answers in every pull request body; the format
-# is in src/nousergon_lib/review-rubric.md. Report only, not a required check:
+# Checks the form of the rubric answers in a pull request body; the format is
+# in src/nousergon_lib/review-rubric.md. Drafts and bots are skipped. Report only, not a required check:
 # requiring it needs a `merge_group` trigger too.
 #
 # pull_request_target: GitHub takes this file and the checkout from the default
@@ -23,7 +23,7 @@ concurrency:
 jobs:
   rubric:
     name: PR rubric
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
