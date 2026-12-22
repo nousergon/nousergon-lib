@@ -13,6 +13,10 @@ Commands are argv lists, run without a shell. `{release}` in them is the release
 (`{release}/config` is the product's folder, `{release}/venv` its virtualenv) and, in
 `render`, `{units}` is the directory to write.
 
+A failure is reported by section, position in it (counted from 0) and exit status, never by a
+value or a command's output. Qualification command 0 is the release's own `check`; the section's
+`qualify` list follows it. Run `check` on a file to see why it was refused.
+
 Sections of the file other than `deploy` belong to the product and are not read.
 """
 
@@ -41,7 +45,7 @@ from nousergon_lib.host_release import (
     ReleaseSpec,
     Run,
     Units,
-    failure_summary,
+    reason,
 )
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -53,13 +57,17 @@ class _Section(BaseModel):
     release may use keys only its own version knows, and its own version checks them when it is
     qualified. Refusing them here would leave a host unable to ever deploy that release."""
 
-    model_config = ConfigDict(extra="allow", frozen=True, hide_input_in_errors=True)
+    model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
 
-    @model_validator(mode="after")
-    def _known_keys(self, info: ValidationInfo) -> Self:
-        if self.model_extra and not info.context:
-            raise ValueError(f"unknown keys: {', '.join(sorted(self.model_extra))}")
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def _known_keys(cls, section: object, info: ValidationInfo) -> object:
+        if isinstance(section, dict):
+            keys = list(cast(dict[object, object], section))
+            unknown = [str(number) for number, key in enumerate(keys) if key not in cls.model_fields]
+            if unknown and not info.context:
+                raise ValueError(f"unknown key at position {', '.join(unknown)}")
+        return cast(object, section)
 
 
 class Release(_Section):
@@ -142,15 +150,16 @@ def load(config: Path, *, other_release: bool = False) -> Deploy:
     """The file's `deploy` section; `other_release` tolerates keys this version does not know."""
     try:
         document = safe_load_unique(config.read_text(encoding="utf-8"))
-    except yaml.YAMLError:  # its message quotes the rejected line
-        raise Refused(f"{config.name} is not valid YAML") from None
+    except yaml.YAMLError as failure:  # its message quotes the rejected line
+        mark = failure.problem_mark if isinstance(failure, yaml.MarkedYAMLError) else None
+        raise Refused("the configuration is not valid YAML" + (f" at line {mark.line + 1}" if mark else "")) from None
     if not isinstance(document, dict) or "deploy" not in document:
-        raise Refused(f"{config.name} has no deploy section")
+        raise Refused("the configuration has no deploy section")
     try:
         return Deploy.model_validate(cast(dict[str, object], document)["deploy"], context=other_release)
     except ValidationError as refused:
         problems = refused.errors(include_url=False, include_input=False, include_context=False)
-        reasons = [f"{'.'.join(map(str, problem['loc'])) or 'deploy'}: {problem['msg']}" for problem in problems]
+        reasons = [f"{'.'.join(map(str, ('deploy', *problem['loc'])))}: {problem['msg']}" for problem in problems]
         raise Refused("; ".join(reasons)) from None
 
 
@@ -205,16 +214,16 @@ def spec(block: Deploy) -> ReleaseSpec:
         if stated.release.staged:  # its units are not installed; it was qualified before activation
             return HealthObservation(None, config)
 
-        def passes(argv: Sequence[str]) -> str:
+        def passes(place: str, argv: Sequence[str]) -> str:
             try:
-                return run(argv)
-            except CommandFailed as failure:  # the program alone does not tell two `test` commands apart
-                raise CommandFailed(shlex.join(argv), failure.returncode, "") from failure
+                return run(filled(argv, release))
+            except CommandFailed as failure:
+                raise Refused(f"{place} exited {failure.returncode}") from None
 
-        for argv in stated.health.commands:
-            _ = passes(filled(argv, release))
+        for number, argv in enumerate(stated.health.commands):
+            _ = passes(f"commands[{number}]", argv)
         if stated.health.report:
-            state = cast(dict[str, object], json.loads(passes(filled(stated.health.report, release))))
+            state = cast(dict[str, object], json.loads(passes("report", stated.health.report)))
             return HealthObservation(str(state["pid"]), str(state["release"]))
         return HealthObservation(None, config)
 
@@ -273,7 +282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return step(args.step, args.config, getattr(args, "alarm", None))
     except Exception as failure:
-        print(json.dumps({"ok": False, "reason": failure_summary(failure)}, sort_keys=True), file=sys.stderr)
+        print(json.dumps({"ok": False, "reason": reason(failure)}, sort_keys=True), file=sys.stderr)
         return 1
 
 
@@ -286,7 +295,7 @@ def step(name: str, config: Path, alarm: Path | None) -> int:
     units = static_units(config.parent, block.render)
     if units:
         Units(block.workers, block.enable).check(units, staged=block.release.staged)
-    print(json.dumps({"ok": True, "product": block.product}, sort_keys=True))
+    print(json.dumps({"ok": True}))
     return 0
 
 

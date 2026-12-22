@@ -16,6 +16,7 @@ from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
+from botocore.exceptions import ReadTimeoutError
 
 from nousergon_lib import host_release as deploy
 from nousergon_lib.host_release import CommandFailed
@@ -96,7 +97,7 @@ class Systemd:
     def __call__(self, verb: str, *argv: str) -> str:
         units = [word for word in argv if not word.startswith("-")]
         if verb == "enable" and False in list(map(self.enable, units)):
-            raise CommandFailed("systemctl", 1, "")
+            raise CommandFailed(1)
         if verb in {"enable", "daemon-reload"}:
             self.loaded = self.tree()
         if verb == "show":
@@ -110,10 +111,10 @@ class Systemd:
             asked = [word.removeprefix("--property=") for word in argv if word.startswith("--property=")]
             return "\n".join(f"{name}={known[name]}" for name in asked if name in known)
         if verb == "reset-failed" and units[0] not in self.invocations:
-            raise CommandFailed("systemctl", 1, "")  # not loaded
+            raise CommandFailed(1)  # not loaded
         for unit in units if verb in {"start", "restart", "stop"} else ():
             if self.file(unit) is None and (verb != "stop" or unit not in self.invocations):
-                raise CommandFailed("systemctl", 5, "")
+                raise CommandFailed(5)
             if verb == "stop":
                 self.invocations.pop(unit, None)
             elif verb == "restart" or unit not in self.invocations:
@@ -121,8 +122,8 @@ class Systemd:
         return ""
 
 
-#: What an AWS refusal says, and no log or published summary may.
-PRIVATE = "User: arn:aws:sts::123456789012:assumed-role/private is not authorized"
+#: What a failure's text holds, and no log or published summary may.
+PRIVATE = "private-text"
 
 
 class Killed(BaseException):
@@ -130,19 +131,24 @@ class Killed(BaseException):
 
 
 class Aws:
-    """boto3 as the real publisher uses it. Each service in `failing` refuses its write."""
+    """boto3 as the real publisher uses it. Each service in `failing` raises `error`, which has no
+    `response`: a publisher that read one raised AttributeError out of `emit`."""
+
+    error: Exception = ReadTimeoutError(endpoint_url=f"https://{PRIVATE}.invalid", error=PRIVATE)
 
     def __init__(self) -> None:
         self.failing: set[str] = set()
         self.stored: list[str] = []
+        self.bodies: list[str] = []
         self.metric: list[int] = []
 
     def client(self, service: str, **_: object) -> Any:
         if service in self.failing:
-            raise RuntimeError(PRIVATE)
+            raise self.error
         return self
 
     def put_object(self, *, Body: bytes, **_: object) -> None:
+        self.bodies.append(Body.decode())
         self.stored.append(json.loads(Body)["status"])
 
     def put_metric_data(self, *, MetricData: list[dict[str, Any]], **_: object) -> None:
@@ -248,9 +254,9 @@ class Host:
         self.calls.append(line)
         if once := {word for word in self.fail_once if word in line}:
             self.fail_once -= once
-            raise CommandFailed(Path(argv[0]).name, 1, "refused")
+            raise CommandFailed(1)
         if any(word in line for word in self.fail):
-            raise CommandFailed(Path(argv[0]).name, 1, "refused")
+            raise CommandFailed(1)
         answer = ""
         if argv[0] == "systemctl":
             answer = self.systemd(*argv[1:])
@@ -281,7 +287,7 @@ class Host:
                 return report
             state = self.health(ready="--ready" in argv)
             if not state["healthy"]:
-                raise CommandFailed(self.product, 1, json.dumps(state))
+                raise CommandFailed(1)
             return json.dumps(state)
         return answer
 
@@ -334,8 +340,8 @@ def test_an_error_that_could_not_be_stored_is_kept_and_stored_by_the_next_run(
     assert host.main() == 1
     assert host.deployer().problem.exists()
     out, err = capfd.readouterr()
-    assert "123456789012" not in out + err + caplog.text
-    assert "RuntimeError at test_host_release.py:" in out or "RuntimeError" in caplog.text
+    assert PRIVATE not in out + err + caplog.text
+    assert "ReadTimeoutError at test_host_release.py:" in out + caplog.text
     aws.failing, aws.stored = set(), []
     assert (host.main(), host.main()) == (1, 0)
     assert aws.stored == ["error", "ok"] and aws.metric[-2:] == [0, 1]
@@ -361,7 +367,7 @@ def test_no_failure_of_a_run_leaves_main_with_its_text(
     assert host.main() == 1
     log = "".join([*sent, *capfd.readouterr()])
     assert f"deploy failed: {type(error).__name__} at mock.py:" in log and "FileExistsError at " in log
-    assert "123456789012" not in log
+    assert PRIVATE not in log
 
 
 def test_an_unchanged_head_with_a_stopped_or_stalled_worker_reports_failure_not_ok(tmp_path: Path) -> None:
@@ -596,7 +602,7 @@ def test_a_release_that_fails_qualification_never_replaces_the_running_one(tmp_p
     _ = host.deploy()
     first, host.commit = host.commit, "b" * 40
     host.fail = {" qualify"}
-    with pytest.raises(CommandFailed):
+    with pytest.raises(ValueError, match="qualification command 1 exited 1"):
         _ = host.deploy()
     assert (host.root / "current").resolve().name == first
     assert not any("restart" in line for line in host.calls)
@@ -690,7 +696,7 @@ def test_malformed_health_report_rolls_back_the_release(
     emit.assert_called_once()
     assert emit.call_args.args[0]["status"] == "error"
     log = capsys.readouterr().out
-    assert "health-probe: JSONDecodeError at decoder.py:" in log
+    assert "health: JSONDecodeError at decoder.py:" in log
     assert "{malformed" not in log
     boto3.client.return_value.put_metric_data.assert_called_once_with(
         Namespace=host.config.metric_namespace,
@@ -820,6 +826,7 @@ def test_an_alarm_that_does_not_page_on_the_contract_metric_going_missing_is_ref
     report = json.loads(capsys.readouterr().out)
     assert (code, report["ok"]) == ((0, True) if mismatch is None else (1, False))
     assert [line.split(":")[0] for line in report["mismatches"]] == ([mismatch] if mismatch else [])
+    assert ALARM["AlarmActions"][0] not in json.dumps(report)
 
 
 def test_a_second_product_keeps_its_commands_assets_and_signals_separate(
@@ -915,7 +922,7 @@ class WorkerlessHost(Host):
 
     def probe(self, current: Path, run: deploy.Run) -> deploy.HealthObservation:
         if self.unhealthy or current.resolve().name == self.failing:
-            raise CommandFailed(self.product, 1, "unready")
+            raise CommandFailed(1)
         return deploy.HealthObservation(None, os.path.realpath(current / "config/config.yaml"))
 
     def systemctl(self) -> list[str]:
@@ -962,7 +969,8 @@ def test_a_declared_unit_that_cannot_be_enabled_is_refused_before_activation(tmp
 
 
 @pytest.mark.parametrize(
-    "install", ["", "[Install]\nAlso=example-health.timer\n", "[Install]\nWantedBy=\nAlias=other.timer\n"]
+    "install",
+    ["", "[Install]\nAlso=example-health.timer\n", "[Install]\nAlias=other.timer\n[X-Notes]\nWantedBy=timers.target\n"],
 )
 def test_a_declared_unit_that_nothing_starts_at_boot_is_refused_before_activation(tmp_path: Path, install: str) -> None:
     """`systemctl enable` exits 0 for it. One enabled by an alias alone also kept running, and the
@@ -1134,7 +1142,7 @@ def test_a_link_out_of_the_products_folder_is_refused_because_its_content_would_
     (source.path / "example").mkdir()
     (source.path / "example/limits.conf").symlink_to("../shared/limits.conf")
     _ = source.commit("example/config.yaml", host.pin())
-    with pytest.raises(ValueError, match="limits.conf links outside"):
+    with pytest.raises(ValueError, match="entry 1 by path of the product's folder links outside"):
         _ = host.deploy()
     assert not (host.root / "current").exists()
 
@@ -1335,7 +1343,7 @@ def rolling_back(tmp_path: Path) -> WorkerlessHost:
     return host
 
 
-FAILURES = (Killed(), CommandFailed("example", 1, "refused"), ValueError(PRIVATE))
+FAILURES = (Killed(), CommandFailed(1), ValueError(PRIVATE))
 
 
 @pytest.mark.parametrize("failure", FAILURES, ids=["killed", "command failed", "error"])
@@ -1396,7 +1404,7 @@ def test_a_run_that_stops_or_fails_at_any_step_is_completed_by_the_next_runs(
         assert codes[1] == held and not host.deployer().problem.exists(), stop_at
         assert "error" in aws.stored or not (kept or held or start is repairing), stop_at
         assert 0 in aws.metric or not (kept or held or start is repairing), stop_at
-    assert "123456789012" not in "".join(capfd.readouterr())
+    assert PRIVATE not in "".join(capfd.readouterr())
 
 
 def test_a_release_that_can_no_longer_be_restored_does_not_block_the_next_one(tmp_path: Path) -> None:
@@ -1445,7 +1453,7 @@ def test_a_release_whose_configuration_stops_reading_during_activation_is_rolled
     assert host.state() == before
 
 
-@pytest.mark.parametrize("text", [b"", b"{", b"\xff", b"[]", b"{}", b'{"target": "x"}'])
+@pytest.mark.parametrize("text", [b"", b"{", b"\xff", b"[]", b"{}", b'{"target": "x"}', b"no displaced files"])
 def test_an_unreadable_activation_record_changes_nothing_and_publishes_the_action_to_take(
     tmp_path: Path, text: bytes
 ) -> None:
@@ -1453,6 +1461,10 @@ def test_an_unreadable_activation_record_changes_nothing_and_publishes_the_actio
     _ = host.deploy()
     before = deploy.linked(host.root / "current")
     record = deploy.Activation.path(host.root)
+    if text == b"no displaced files":  # which files are saved is not known, so it is not guessed
+        deploy.Activation(before or host.root, None, None, "", deploy.Displaced()).write(host.root)
+        text = record.read_bytes().replace(b'{"active": [], "files": []}', b"{}")
+        assert b'"displaced": {}' in text
     _ = record.write_bytes(text)
     sent: list[tuple[str, str]] = []
     deployer = host.deployer()

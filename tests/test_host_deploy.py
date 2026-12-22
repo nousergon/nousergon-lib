@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ import pytest
 import yaml
 
 from nousergon_lib import host_deploy, host_release
-from tests.test_host_release import Systemd
+from tests.test_host_release import Aws, Systemd, aws  # noqa: F401 -- a fixture.
 
 LOCK = b"example-lock"
 WORKER, TIMER = "example-apply.service", "example-deploy.timer"
@@ -62,7 +63,7 @@ class Host:
     def run(self, argv: Sequence[str]) -> str:
         self.calls.append(" ".join(argv))
         if self.failing and self.failing in " ".join(argv):
-            raise host_release.CommandFailed(Path(argv[0]).name, 1, "output of the command")
+            raise host_release.CommandFailed(1)
         if "FETCH_HEAD" in argv:
             _ = self.write(self.root / "source/example")
         elif "rev-parse" in argv:
@@ -137,7 +138,7 @@ def test_a_misspelled_deploy_key_is_refused_not_ignored(
     host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str], section: str | None
 ) -> None:
     (host.block if section is None else host.block[section])["stagd"] = True
-    assert "unknown keys: stagd" in refused(host.write(tmp_path / "product"), capsys)
+    assert "unknown key at position " in refused(host.write(tmp_path / "product"), capsys)
 
 
 def test_a_line_that_is_not_yaml_is_never_quoted_in_the_failure(
@@ -145,7 +146,7 @@ def test_a_line_that_is_not_yaml_is_never_quoted_in_the_failure(
 ) -> None:
     config = host.write(tmp_path / "product")
     _ = config.write_text("deploy: {\ntoken: hunter2: x\n")
-    assert refused(config, capsys) == "config.yaml is not valid YAML"
+    assert refused(config, capsys) == "the configuration is not valid YAML at line 2"
 
 
 def test_a_private_source_is_read_with_a_grant_the_credential_helper_accepts(host: Host, tmp_path: Path) -> None:
@@ -165,16 +166,69 @@ def test_a_product_with_both_or_neither_unit_source_is_refused(
     assert "exactly one unit source" in refused(host.write(tmp_path / "product"), capsys)
 
 
-def test_a_failed_health_command_is_named_in_the_log_with_its_secrets_masked_and_no_output(
-    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+GIT_ERROR = "fatal: unable to access 'https://user@private-git.invalid/private-text'"
+
+
+@pytest.mark.parametrize(
+    ("change", "clue"),
+    [
+        ({"health": {"seconds": 1, "commands": [["true"], ["private-probe", "private-text"]]}}, "commands[1] exited 1"),
+        ({"health": {"seconds": 1, "report": ["private-probe", "private-text"]}}, "report exited 1"),
+        ({"qualify": [["private-probe", "private-text"]]}, "qualification command 1 exited 1"),
+        ({"python": "/private-text/python"}, "CommandFailed at "),
+        ({"unit": "private-text.timer"}, "units: entry 3 by name has [Install]"),
+        ({"unit": "private-text.d"}, "units: entry 3 by name is not a unit file"),
+        ({"enable": [TIMER, "private-text.timer"]}, "enable[1] is not shipped"),
+        ({"private-text": 1}, "deploy: Value error, unknown key at position "),
+        ({"health": {"private-text": 1}}, "deploy.health: Value error, unknown key at position 0"),
+        ({"release": {"version": "1", "lock_sha256": "private-text"}}, "deploy.release.lock_sha256: "),
+        ({"git": GIT_ERROR}, "CommandFailed at host_release.py:"),
+        ({"alarm": "private-text"}, "MetricName: not "),
+    ],
+    ids=lambda value: str(value)[:40],
+)
+def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_or_a_command_says(
+    host: Host,
+    aws: Aws,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    change: dict[str, Any],
+    clue: str,
 ) -> None:
-    """Two commands of one program were indistinguishable: the log said only CommandFailed."""
-    host.block["health"]["commands"] = [["test", "/first"], ["test", "/second", "token=hunter2"]]
-    host.failing = "test /second"
-    assert host.deploy(host_deploy.load(host.write(tmp_path / "bootstrap"))) == "error"
-    log = capsys.readouterr().out
-    assert "health-probe: test /second token=[REDACTED] exited 1" in log
-    assert "hunter2" not in log and "output of the command" not in log
+    """Through the command, the real `run_command` and the real publisher: the record, stdout and
+    stderr hold a section, a position and an exit status."""
+    host.block |= {"workers": [], "enable": [TIMER], "health": {"seconds": 1}}
+    host.unit_content[WORKER] = "[Service]\n"
+    host.failing = "private-"
+    running = host.write(tmp_path / "bootstrap")
+    git, alarm = change.pop("git", None), change.pop("alarm", None)
+    if unit := change.pop("unit", None):
+        host.unit_content[unit] = f"[Timer]\n{INSTALL}"
+    host.block |= change
+
+    def run(argv: Sequence[str]) -> str:
+        if "fetch" in argv and git:
+            return host_release.run_command(["sh", "-c", 'echo "$0"; echo "$0" >&2; exit 128', git])
+        if argv[-1] == "check":  # the release's own, as it runs there
+            return host_release.run_command([sys.executable, "-m", "nousergon_lib.host_deploy", *argv[-3:]])
+        return host.run(argv)
+
+    real = host_release.Deployer
+    monkeypatch.setattr(
+        host_release, "Deployer", lambda spec: real(spec, run=run, units_dir=host.units, sleep=lambda _: None)
+    )
+    if alarm:
+        _ = (tmp_path / "alarm.json").write_text(json.dumps({"MetricName": alarm, "AlarmActions": [alarm, None]}))
+        assert host_deploy.main(["--config", str(running), "contract", "--alarm", str(tmp_path / "alarm.json")]) == 1
+    else:
+        assert host_deploy.main(["--config", str(running), "deploy"]) == 1
+        assert (aws.stored, aws.metric) == (["error"], [0])
+        changed = host.write(tmp_path / "changed")
+        _ = host_deploy.main(["--config", str(changed), "check"])
+    output = "".join([*capfd.readouterr(), *aws.bodies])
+    assert clue in output and ("exited 128" in output) == bool(git)
+    assert "private" not in output and "https://" not in output and "/python" not in output
 
 
 @pytest.mark.parametrize(
@@ -220,4 +274,4 @@ def test_a_units_folder_with_anything_but_unit_files_is_refused_by_check(
     assert host_deploy.main(["--config", str(config), "check"]) == 0
     _ = capsys.readouterr()
     (config.parent / "units" / name).mkdir()
-    assert "not unit files" in refused(config, capsys)
+    assert "is not a unit file" in refused(config, capsys)
