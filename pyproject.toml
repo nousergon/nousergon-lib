@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nousergon-lib"
-version = "0.124.299"
+version = "0.124.300"
 description = "Shared utilities for the Nous Ergon (Crucible) modules: preflight, logging, ArcticDB, dates, decision capture, cost telemetry, Claude API payload chokepoint, artifact freshness, windowed artifact resolution, RAG, agent schemas, SSM secrets, Telegram + SNS alerts, EC2 spot resilience, SSM log-capture, SSM dispatcher, Step-Functions execution-state projection, S3-conditional-PUT writer locks, and bounded-backoff HTTP retry. Full surface documented in README."
 readme = "README.md"
 # Floor is 3.10 (alpha-engine-config-I11251/I11253/I11254/I11255/I11256).
@@ -73,6 +73,8 @@ nousergon-redline = "nousergon_lib.redline.cli:main"
 # Git credential helper over the App (Git's credential-helper protocol): every
 # grant is a mode in the operator's config, none lives here. Needs [github_app].
 git-credential-github-app = "nousergon_lib.github_app:git_credential_main"
+# Opens and merges agent pull requests as the App; `request` asks the operator's workflow to. Needs [github_app].
+nousergon-agent-pr = "nousergon_lib.agent_pr:main"
 # Release channel: binds a product's tested CI wheel to the hash-locked GitHub release
 # that nousergon_lib.host_release installs. The product's facts live in its pyproject.
 nousergon-release-channel = "nousergon_lib.release_channel:main"
