@@ -5,14 +5,14 @@ from __future__ import annotations
 import re
 import sys
 import time
-from importlib.resources import files
+from pathlib import Path
 
 import pytest
 
-from nousergon_lib.pr_rubric import RUBRIC, RUBRIC_FILE, blank_block, check_rubric, main
+from nousergon_lib.pr_rubric import IDS, blank_block, check_rubric, main
+from nousergon_lib.review_rubric import FENCE_RULE, render
 
 GOOD = blank_block().replace('unknown, evidence: ""', 'met, evidence: "s3cret text shows it"')
-PROSE = files("nousergon_lib").joinpath(RUBRIC_FILE).read_text(encoding="utf-8")
 STATUS = "1b: status must be one of met, not_applicable, unknown"
 EVIDENCE = "1b: evidence needs words, not only one of todo, tbd, fixme, xxx, n/a, none, met, not_applicable, unknown"
 SHAPE = "1b: must hold a status and evidence, both text, and nothing else"
@@ -23,10 +23,7 @@ UNKNOWN_ID = "the block has an id that is not in review-rubric.md"
 
 
 def broken(line: int) -> str:
-    return (
-        f"line {line}: this `yaml` fence does not load; it needs valid YAML without repeated keys, "
-        "anchors or aliases, at most 20000 characters and 20 levels"
-    )
+    return f"line {line}: this `yaml` fence does not load; it must hold {FENCE_RULE}"
 
 
 def with_1b(entry: str) -> str:
@@ -67,6 +64,11 @@ def test_complete_block_is_not_refused(body: str):
         (with_1b("  1a: {status: met, evidence: s3cret again}"), broken(3)),
         (with_1b("  1b: {status: met, evidence: 2026-13-45}"), broken(2)),
         (with_1b("  1b: {status: met, evidence: !!bool s3cret}"), broken(2)),
+        (with_1b("  1b: {status: met, evidence: " + "59:" * 300 + "59.5}"), broken(2)),
+        (with_1b("  1b: {status: met, evidence: !own s3cret}"), broken(4)),
+        (with_1b("  1b: {<<: {status: met}, evidence: a test shows it}"), broken(4)),
+        (with_1b("  1b:\t{status: met, evidence: a test shows it}"), broken(4)),
+        (GOOD.replace("\n```", "\n---\nother: 1\n```"), broken(17)),
         (with_1b(""), "1b: missing"),
         (with_1b("  s3cret: {status: met, evidence: a test shows it}"), UNKNOWN_ID),
         (with_1b("  s3cret: {status: met}"), WHOLE),
@@ -116,16 +118,14 @@ def test_blank_block_needs_an_extra_the_author_lacks(monkeypatch, capsys):
 
 
 def test_blank_block_left_unfilled_passes():
-    assert [problem.split(":")[0] for problem in check_rubric(blank_block())] == list(RUBRIC.ids)
+    assert [problem.split(":")[0] for problem in check_rubric(blank_block())] == list(IDS)
 
 
 def test_rubric_file_and_the_check_disagree():
-    entries = re.findall(r"(?m)^- (\S+) (\w+)", PROSE)
-    assert [first.strip("*") for first, _ in entries if first.startswith("**")] == list(RUBRIC.ids)
-    statuses = [(first.strip("`"), verdict) for first, verdict in entries if not first.startswith("**")]
-    assert statuses == [(s, "passes") for s in RUBRIC.passing] + [(s, "fails") for s in RUBRIC.failing]
-    assert f"This rubric has {len(RUBRIC.ids)} lines." in PROSE
-    example = {problem.split(": ")[1] for problem in check_rubric(PROSE)}
+    committed = Path(__file__).parents[1] / "src/nousergon_lib/review-rubric.md"
+    command = "python -m nousergon_lib.review_rubric > src/nousergon_lib/review-rubric.md"
+    assert committed.read_bytes() == render().encode(), f"regenerate it: {command}"
+    example = {problem.split(": ")[1] for problem in check_rubric(render())}
     assert example == {"missing", "unknown, so not ready for review"}
 
 

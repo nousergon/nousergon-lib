@@ -1,10 +1,9 @@
 """The review rubric answers in a pull request body, checked for form.
 
-``RUBRIC`` declares the line ids and the statuses. ``review-rubric.md`` is the
-prose for them, says how to answer, and is never read here; a test holds the
-two together. Whether the evidence is true, and whether a line really does not
-apply, is the reviewer's job. Problems name an id or a line number, never text
-from the body.
+``review_rubric`` holds the rubric, the statuses and the rules this module
+applies. Whether the evidence is true, and whether a line really does not apply,
+is the reviewer's job. Problems name an id or a line number, never text from the
+body.
 
 ``python -m nousergon_lib.pr_rubric --blank`` prints the block to fill in, and
 ``python -m nousergon_lib.pr_rubric BODY.md`` checks a body. Only the check needs
@@ -17,35 +16,27 @@ import argparse
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import cast
 
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from nousergon_lib.review_rubric import (
+    EVIDENCE_RULE,
+    FENCE_RULE,
+    LINES,
+    MAX_DEPTH,
+    MAX_FENCE,
+    PLACEHOLDERS,
+    STATUSES,
+)
 from nousergon_lib.yaml_strict import safe_load_unique
 
 RUBRIC_FILE = "review-rubric.md"
 
 
-class Rubric(NamedTuple):
-    """The rubric's line ids, and the statuses that pass and fail."""
-
-    ids: tuple[str, ...]
-    passing: tuple[str, ...]
-    failing: tuple[str, ...]
-
-
-RUBRIC = Rubric(
-    ids=("1a", "1b", "1c", "1d", "1e", "2a", "2b", "2c", "2d", "3a", "3b", "4a", "4b", "4c"),
-    passing=("met", "not_applicable"),
-    failing=("unknown",),
-)
-STATUSES = (*RUBRIC.passing, *RUBRIC.failing)
-#: Refused when one is the whole evidence, whatever its case and punctuation. So is a status word.
-PLACEHOLDERS = ("todo", "tbd", "fixme", "xxx", "n/a", "none")
-#: What a fence may cost to load. A filled block is a few thousand characters, three levels deep.
-MAX_FENCE = 20_000
-MAX_DEPTH = 20
+IDS = tuple(line.id for line in LINES)
+PASSES = {status.name: status.passes for status in STATUSES}
 
 
 class Answer(BaseModel):
@@ -67,7 +58,8 @@ class Block(BaseModel):
 
 def blank_block() -> str:
     """The block to fill in. It fails the check until every line is answered."""
-    lines = [f'  {name}: {{status: {RUBRIC.failing[0]}, evidence: ""}}' for name in RUBRIC.ids]
+    failing = next(name for name, passes in PASSES.items() if not passes)
+    lines = [f'  {name}: {{status: {failing}, evidence: ""}}' for name in IDS]
     return "\n".join(["```yaml", "rubric:", *lines, "```"])
 
 
@@ -98,14 +90,19 @@ def check_rubric(body: str) -> list[str]:
             continue
         try:
             loaded = _load(token.content)
-        # PyYAML raises more than its own error on a bad tag or date.
-        except (yaml.YAMLError, ValueError, TypeError, LookupError, AttributeError, RecursionError) as error:
+        # PyYAML raises more than its own error on a bad tag, date or number.
+        except (
+            yaml.YAMLError,
+            ArithmeticError,
+            AttributeError,
+            LookupError,
+            RecursionError,
+            TypeError,
+            ValueError,
+        ) as error:
             mark = getattr(error, "problem_mark", None)
             line = token.map[0] + 2 + (mark.line if isinstance(mark, yaml.Mark) else 0)
-            problems.append(
-                f"line {line}: this `yaml` fence does not load; it needs valid YAML without repeated keys, "
-                f"anchors or aliases, at most {MAX_FENCE} characters and {MAX_DEPTH} levels"
-            )
+            problems.append(f"line {line}: this `yaml` fence does not load; it must hold {FENCE_RULE}")
             continue
         if isinstance(loaded, dict) and "rubric" in loaded:
             blocks.append(cast(object, loaded))
@@ -120,21 +117,21 @@ def check_rubric(body: str) -> list[str]:
     except ValidationError as error:
         named = {str(problem["loc"][1]) for problem in error.errors() if len(problem["loc"]) > 1}
         shape = "must hold a status and evidence, both text, and nothing else"
-        return [f"{name}: {shape}" for name in RUBRIC.ids if name in named] or [
+        return [f"{name}: {shape}" for name in IDS if name in named] or [
             f"the block must hold `rubric:` with one entry per id in {RUBRIC_FILE}, and nothing else"
         ]
-    if set(answers) - set(RUBRIC.ids):
+    if set(answers) - set(IDS):
         problems.append(f"the block has an id that is not in {RUBRIC_FILE}")
-    empty = {_bare(word) for word in (*PLACEHOLDERS, *STATUSES)}
-    for name in RUBRIC.ids:
+    empty = {_bare(word) for word in (*PLACEHOLDERS, *PASSES)}
+    for name in IDS:
         answer = answers.get(name)
         if answer is None:
             problems.append(f"{name}: missing")
-        elif answer.status not in STATUSES:
-            problems.append(f"{name}: status must be one of {', '.join(STATUSES)}")
+        elif answer.status not in PASSES:
+            problems.append(f"{name}: status must be one of {', '.join(PASSES)}")
         elif _bare(answer.evidence) in empty or not any(char.isalpha() for char in answer.evidence):
-            problems.append(f"{name}: evidence needs words, not only one of {', '.join((*PLACEHOLDERS, *STATUSES))}")
-        elif answer.status in RUBRIC.failing:
+            problems.append(f"{name}: evidence needs {EVIDENCE_RULE}")
+        elif not PASSES[answer.status]:
             problems.append(f"{name}: {answer.status}, so not ready for review")
     return problems
 

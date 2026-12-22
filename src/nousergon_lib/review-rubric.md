@@ -1,4 +1,5 @@
 # Review rubric
+<!-- Generated from review_rubric.py, which says how. Edit that file, not this one. -->
 
 Builders and reviewers read this same file. The author answers every line in the pull request body; the reviewer checks every line against the code.
 
@@ -23,11 +24,11 @@ The status is one of these words:
 - `not_applicable` passes: the line cannot apply to this change, and the evidence says why.
 - `unknown` fails: you are unsure, have not tested it or have not met it yet, so the change is not ready for review.
 
-Evidence is always needed, in words; a placeholder or a status word on its own is refused.
+Evidence is always needed: words, not only one of todo, tbd, fixme, xxx, n/a, none, met, not_applicable, unknown.
 
-Keep the block in the shape shown, with one entry per id. It is a fence labelled exactly `yaml` at the top level of the body; one in a list, a quote or a comment does not count. Every top-level `yaml` fence must load as YAML without repeated keys, anchors or aliases, and exactly one has the key `rubric`. Give any other example another label.
+Keep the block in the shape shown, with one entry per id. It is a fence labelled exactly `yaml` at the top level of the body; one in a list, a quote or a comment does not count. Every top-level `yaml` fence must hold one YAML document that PyYAML's safe loader reads, without repeated keys, anchors, aliases, merge keys, custom tags or tabs as separators, at most 20000 characters and 20 levels. Exactly one has the key `rubric`. Give any other example another label.
 
-`python -m nousergon_lib.pr_rubric BODY.md` checks the form and names each rule and limit the block breaks. It needs `pip install "nousergon-lib[pr-body]"`. The reviewer checks that the evidence is true and that a line marked as not applying really does not apply.
+`python -m nousergon_lib.pr_rubric BODY.md` checks the form and names each rule the block breaks. It needs `pip install "nousergon-lib[pr-body]"`. The reviewer checks that the evidence is true and that a line marked as not applying really does not apply.
 
 ## 1. Fixes the whole class of failure, and adds the alarm that would have caught it
 - **1a Fail closed.** Missing, stale, partial, malformed or unreadable data gives "unknown" or an error. It is never healthy, zero or empty, and it never overwrites good stored state.
