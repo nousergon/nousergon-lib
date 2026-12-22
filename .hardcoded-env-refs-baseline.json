@@ -4,11 +4,11 @@
   "tracker": "alpha-engine-config-I12492",
   "note": "Shrink-only ceiling of hard-coded account/bucket literals per file. Never raise an entry; lower it with `python3 hardcoded_env_refs.py --repo . --update` when a literal is removed.",
   "totals": {
-    "account_hits": 7,
-    "account_files": 4,
-    "bucket_hits": 51,
-    "bucket_files": 27,
-    "files": 29
+    "account_hits": 2,
+    "account_files": 2,
+    "bucket_hits": 41,
+    "bucket_files": 24,
+    "files": 26
   },
   "files": {
     ".github/workflows/changelog.yml": {
@@ -74,14 +74,6 @@
     "src/nousergon_lib/sources/protocols.py": {
       "bucket": 1
     },
-    "src/nousergon_lib/transparency.py": {
-      "account": 1,
-      "bucket": 1
-    },
-    "src/nousergon_lib/transparency_inventory.yaml": {
-      "account": 4,
-      "bucket": 8
-    },
     "src/nousergon_lib/universe.py": {
       "bucket": 1
     },
@@ -92,9 +84,6 @@
       "bucket": 1
     },
     "tests/test_rag.py": {
-      "bucket": 1
-    },
-    "tests/test_transparency.py": {
       "bucket": 1
     },
     "tests/test_universe.py": {
