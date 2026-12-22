@@ -278,6 +278,24 @@ def test_a_section_that_would_fail_during_activation_is_refused_by_check(
 
 
 @pytest.mark.parametrize(
+    ("stated", "fetched_from"),
+    [
+        ({}, host_release.GITHUB_RELEASE_URL_TEMPLATE),
+        ({"release_url_template": "https://releases.invalid/{asset}"}, "https://releases.invalid/{asset}"),
+    ],
+)
+def test_a_release_asset_section_passes_check_with_or_without_a_url_template_and_its_pin_keeps_the_address(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str], stated: dict[str, str], fetched_from: str
+) -> None:
+    """Host configurations that still name `release_url_template` keep deploying, and one that
+    leaves it out fetches from where the release channel publishes."""
+    host.block |= {"lock_path": None, "package": "example", "lock_asset": "example-host.lock", **stated}
+    config = host.write(tmp_path / "product")
+    assert host_deploy.main(["--config", str(config), "check"]) == 0, capsys.readouterr().err
+    assert host_deploy.spec(host_deploy.load(config)).load_pin(config).release_url_template == fetched_from
+
+
+@pytest.mark.parametrize(
     "setting",
     ["Alias=%p-alias.timer", "Alias \\\n# note\n = other.timer", "Also=other.timer"],
 )

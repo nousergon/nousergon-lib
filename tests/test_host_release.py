@@ -885,6 +885,26 @@ def test_an_alarm_that_does_not_page_on_the_contract_metric_going_missing_is_ref
     assert ALARM["AlarmActions"][0] not in json.dumps(report)
 
 
+@pytest.mark.parametrize(
+    ("stated", "url"),
+    [
+        ({}, "https://github.com/nousergon/example-wheel/releases/download/v1.0/example-host.lock"),
+        (
+            {"release_url_template": "https://releases.invalid/{package}/v{version}/{asset}"},
+            "https://releases.invalid/example-wheel/v1.0/example-host.lock",
+        ),
+    ],
+)
+def test_a_lock_is_fetched_from_the_pins_url_template_or_else_from_where_the_release_channel_publishes(
+    tmp_path: Path, stated: dict[str, str], url: str
+) -> None:
+    host = Host(tmp_path)
+    pin = replace(host.installs, version="1.0", lock_sha256=hashlib.sha256(host.lock).hexdigest(),
+                  release_url_template=deploy.GITHUB_RELEASE_URL_TEMPLATE)
+    assert host.deployer().lock(replace(pin, **stated)) == host.lock
+    assert host.urls == [url]
+
+
 def test_a_second_product_keeps_its_commands_assets_and_signals_separate(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
