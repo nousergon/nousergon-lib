@@ -132,6 +132,7 @@ class Host:
         """One run through the real publisher; the envelope status AWS received."""
         s3 = boto3.client("s3")
         _ = s3.create_bucket(Bucket=fleet_check_result.RESEARCH_BUCKET)
+
         def dbg(argv: Sequence[str]) -> str:
             out = host_release.run_command(argv)
             if "enable" in argv:
