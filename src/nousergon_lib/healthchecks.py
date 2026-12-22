@@ -10,12 +10,13 @@ systemd OnCalendar expression in UTC; a single past date after 2000 means "never
     - {slug: example-nightly, schedule: "0 3 * * *", grace: 3600}
 
 Each run creates or updates every declared check by slug and attaches the project's notification
-channels of the one kind asked for, and no other, then reads all checks back and compares both ways. Exit 1 names each difference; it
-never deletes. More checks than the maximum, or a repeated slug, is refused before anything is
-written. The vendor never reports the silence of a check that was never pinged, so one that an
-earlier run created and that is still new is an error too. A channel the vendor disabled, such as a
-chat that blocked its bot, looks attached: its API does not say so. The jobs ping with
-``nousergon_lib.healthchecks_ping``.
+channels of the one kind asked for, and no other. Then it reads all checks back and compares both
+ways. Exit 1 names each difference; it never deletes. More checks than the maximum, or a repeated
+slug, is refused before anything is written.
+
+The vendor never reports the silence of a check that was never pinged, so any such check is an error,
+also on the run that creates it: sync, start each job once, sync again. A channel the vendor
+disabled, such as a chat that blocked its bot, looks attached: its API does not say so.
 """
 
 from __future__ import annotations
@@ -61,11 +62,22 @@ class Stored(BaseModel):
     grace: int
     timeout: int | None = None
     schedule: str | None = None
-    tz: str = "UTC"  # returned with a schedule only
+    tz: str | None = None
+
+    @model_validator(mode="after")
+    def _complete(self) -> Stored:
+        if (self.timeout is None) == (self.schedule is None) or (self.schedule is None) != (self.tz is None):
+            raise ValueError("the vendor sends either a timeout, or a schedule with its time zone")
+        return self
+
+
+class Channel(BaseModel):
+    id: str
+    kind: str
 
 
 CHECKS: Final = TypeAdapter(dict[Literal["checks"], list[Stored]])
-CHANNELS: Final = TypeAdapter(dict[Literal["channels"], list[dict[str, str]]])
+CHANNELS: Final = TypeAdapter(dict[Literal["channels"], list[Channel]])
 Call = Callable[[str, dict[str, object] | None], bytes]
 
 
@@ -84,36 +96,37 @@ def _transient(error: BaseException) -> bool:  # every write is an upsert, so re
     return isinstance(error, requests.HTTPError) and error.args[0] in DEFAULT_TRANSIENT_STATUS
 
 
-def _repeated(checks: Sequence[Declared] | Sequence[Stored]) -> list[str]:
-    slugs = [check.slug for check in checks if check.slug]
-    return [f"{slug}: several checks have this slug" for slug in sorted(set(slugs)) if slugs.count(slug) > 1]
-
-
 def sync(declared: Sequence[Declared], maximum: int, kind: str, call: Call) -> list[str]:
-    """Write the declared checks, then return every way the vendor's checks differ from them."""
-    before = CHECKS.validate_json(call("checks/", None))["checks"]
-    known = {check.slug for check in before}
+    """Write the declared checks, then return every way the vendor's checks differ from them. Only
+    declared slugs are named: anything else the vendor holds was typed by someone else."""
+    before = [check.slug for check in CHECKS.validate_json(call("checks/", None))["checks"]]
     channels = CHANNELS.validate_json(call("channels/", None))["channels"]
-    attached = ",".join(sorted(item["id"] for item in channels if item["kind"] == kind))  # as the vendor lists them
-    same = {"channels": attached, "tz": "UTC"}
-    wanted = {c.slug: {**c.model_dump(exclude_none=True), "name": c.slug, **same} for c in declared}
-    refused = [] if attached else [f"the project has no {kind} channel"]
-    refused += _repeated(declared) + _repeated(before) + ([] if wanted else ["no check is declared"])
-    if (total := len(before) + len(wanted.keys() - known)) > maximum:
+    attached = ",".join(sorted(item.id for item in channels if item.kind == kind))  # as the vendor lists them
+    wanted: dict[str, dict[str, object]] = {
+        c.slug: {**c.model_dump(exclude_none=True), "name": c.slug, "channels": attached} for c in declared
+    }
+    refused = [] if attached else ["the project has no channel of the kind asked for"]
+    refused += [] if wanted else ["no check is declared"]
+    refused += [] if len(wanted) == len(declared) else ["a slug is declared twice"]
+    refused += [f"{slug}: several checks have this slug" for slug in wanted if before.count(slug) > 1]
+    if (total := len(before) + len(wanted.keys() - set(before))) > maximum:
         refused.append(f"{total} checks, declared or already there, are more than the maximum of {maximum}")
     if refused:
         return refused
-    for check in wanted.values():
-        _ = call("checks/", {**check, "unique": ["slug"]})
+    for slug, want in wanted.items():
+        want |= {"tz": "UTC"} if "schedule" in want else {}
+        if Stored.model_validate_json(call("checks/", {**want, "unique": ["slug"]})).slug != slug:
+            return [f"{slug}: the vendor answered the write with another check"]
     after = CHECKS.validate_json(call("checks/", None))["checks"]
-    problems = [f"{slug}: missing at the vendor" for slug in wanted if slug not in {check.slug for check in after}]
-    problems += _repeated(after)
-    problems += [f"{c.slug or c.name}: not declared; declare or delete it" for c in after if c.slug not in wanted]
-    for check in after:
-        if differs := sorted(field for field, _ in wanted.get(check.slug, {}).items() - check.model_dump().items()):
+    held = [check.slug for check in after]
+    problems = [f"{slug}: {held.count(slug)} checks have this slug" for slug in wanted if held.count(slug) != 1]
+    if undeclared := sum(slug not in wanted for slug in held):
+        problems.append(f"checks not declared: {undeclared}; declare or delete them, see the project page")
+    for check in (check for check in after if check.slug in wanted):
+        if differs := sorted(field for field, _ in wanted[check.slug].items() - check.model_dump().items()):
             problems.append(f"{check.slug}: the vendor holds another {', '.join(differs)}")
-        if check.status == "paused" or (check.status == "new" and check.slug in known):
-            problems.append(f"{check.slug}: {check.status}, so its silence does not alarm; run its job once")
+        if check.status in ("new", "paused"):
+            problems.append(f"{check.slug}: {check.status}, so its silence does not alarm; start its job once")
     return problems
 
 
@@ -133,12 +146,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return call_with_retry(partial(request, key, path, body), is_retryable=_transient, max_attempts=2)
 
         problems = sync(declared, cast(int, args.max_checks), cast(str, args.channel_kind), call)
-    except ValidationError as error:
-        # An unknown name in the list is rejected input, so only its entry's number is shown.
-        items = [(i["loc"][: -1 if i["type"] == "extra_forbidden" else None], i["msg"]) for i in error.errors()]
-        problems = [f"{'.'.join(map(str, where))}: {message}" for where, message in items]
     except requests.HTTPError as error:
         problems = [f"not synced: HTTP {error} (401: wrong key; 403: at the check limit)"]
+    except ValidationError as error:
+        # The rule, and where: positions and our own field names, never a name from the input.
+        known = {*Declared.model_fields, *Stored.model_fields, *Channel.model_fields, "checks", "channels"}
+        items = [([p for p in i["loc"] if isinstance(p, int) or p in known], i["msg"]) for i in error.errors()]
+        problems = [f"{'.'.join(map(str, where)) or 'top level'}: {message}" for where, message in items]
     except Exception as error:  # noqa: BLE001 -- its text can hold the key
         problems = [f"not synced: {type(error).__name__}"]
     sys.stderr.writelines(f"{problem}\n" for problem in problems)

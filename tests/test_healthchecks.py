@@ -21,6 +21,7 @@ class Vendor(BaseHTTPRequestHandler):
     limit: int
     redirect: bool
     busy: int
+    starts: str
 
     def do_GET(self):
         channels = [{"id": f"id-{kind}", "name": "", "kind": kind} for kind in self.kinds]
@@ -33,9 +34,9 @@ class Vendor(BaseHTTPRequestHandler):
         if found is None:
             if len(self.checks) >= self.limit:
                 return self.answer(403, None)
-            found = {"status": "new"}
+            found = {"status": self.starts}
             self.checks.append(found)
-        found.update(spec if "schedule" in spec else {k: v for k, v in spec.items() if k != "tz"})
+        found.update(spec)
         self.answer(200, found)
 
     def answer(self, code, body):
@@ -58,7 +59,9 @@ class Vendor(BaseHTTPRequestHandler):
 @pytest.fixture
 def vendor():
     handler = type(
-        "Fresh", (Vendor,), {"checks": [], "kinds": ["email", "telegram"], "limit": 20, "redirect": False, "busy": 0}
+        "Fresh",
+        (Vendor,),
+        {"checks": [], "kinds": ["email", "telegram"], "limit": 20, "redirect": False, "busy": 0, "starts": "up"},
     )
     server = HTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
@@ -87,8 +90,6 @@ def run(vendor, tmp_path: Path, capsys, monkeypatch):
 
 def test_declared_checks_are_created_then_updated_in_place(run, vendor):
     assert run() == (0, [])
-    for check in vendor.checks:
-        check["status"] = "up"
     assert run(CHECKS.replace("3600", "7200")) == (0, [])
     assert [(check["slug"], check.get("timeout"), check.get("schedule")) for check in vendor.checks] == [
         ("hourly", 7200, None),
@@ -96,11 +97,17 @@ def test_declared_checks_are_created_then_updated_in_place(run, vendor):
     ]
 
 
-@pytest.mark.parametrize("status", ["new", "paused"])
-def test_a_check_that_cannot_alarm_is_an_error_on_the_next_run(run, vendor, status):
+def test_a_check_that_was_never_pinged_is_an_error_from_the_run_that_creates_it(run, vendor):
+    vendor.starts = "new"
+    said = [f"{slug}: new, so its silence does not alarm; start its job once" for slug in ("hourly", "nightly")]
+    assert run() == (1, said)
+    assert run() == (1, said)
+
+
+def test_a_paused_check_is_an_error(run, vendor):
     run()
-    vendor.checks[0]["status"], vendor.checks[1]["status"] = status, "up"
-    assert run() == (1, [f"hourly: {status}, so its silence does not alarm; run its job once"])
+    vendor.checks[0]["status"] = "paused"
+    assert run() == (1, ["hourly: paused, so its silence does not alarm; start its job once"])
 
 
 def test_only_the_chosen_kind_of_channel_is_attached(run, vendor):
@@ -110,41 +117,63 @@ def test_only_the_chosen_kind_of_channel_is_attached(run, vendor):
 
 def test_a_project_without_the_chosen_kind_of_channel_is_refused(run, vendor):
     vendor.kinds = ["email"]
-    assert run() == (1, ["the project has no telegram channel"])
+    assert run() == (1, ["the project has no channel of the kind asked for"])
     assert vendor.checks == []
 
 
-def test_a_channel_the_vendor_did_not_attach_is_an_error(run, vendor, monkeypatch):
+def test_a_check_someone_made_by_hand_is_counted_and_kept_but_its_name_is_not_printed(run, vendor):
+    by_hand = {"name": "SECRET", "status": "up", "channels": "id-email", "grace": 60, "timeout": 60}
+    vendor.checks += [{"slug": "", **by_hand}, {"slug": "secret", **by_hand}, {"slug": "secret", **by_hand}]
+    assert run() == (1, ["checks not declared: 3; declare or delete them, see the project page"])
+    assert len(vendor.checks) == 5
+
+
+def ignore_writes(vendor, monkeypatch, reply):
+    def answer(self):
+        spec = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.answer(200, reply(spec))
+
+    monkeypatch.setattr(vendor, "do_POST", answer)
+
+
+def test_a_write_the_vendor_did_not_keep_is_an_error(run, vendor, monkeypatch):
     run()
-    vendor.checks[0].update(status="up", channels="id-email")
-    vendor.checks[1]["status"] = "up"
-    monkeypatch.setattr(vendor, "do_POST", lambda self: self.answer(200, {}))
-    assert run() == (1, ["hourly: the vendor holds another channels"])
-
-
-def test_an_undeclared_check_is_named_and_kept(run, vendor):
-    vendor.checks += [{"slug": "", "name": "By hand", "status": "up", "channels": "c1", "grace": 60, "timeout": 60}]
-    assert run() == (1, ["By hand: not declared; declare or delete it"])
-    assert len(vendor.checks) == 3
-
-
-def test_a_change_the_vendor_did_not_keep_is_an_error(run, vendor, monkeypatch):
-    def dropped(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
-        self.answer(200, {})
-
-    run()
-    vendor.checks[0]["status"] = vendor.checks[1]["status"] = "up"
-    monkeypatch.setattr(vendor, "do_POST", dropped)
+    vendor.checks[0]["channels"] = "id-email"
+    ignore_writes(vendor, monkeypatch, lambda spec: {**vendor.checks[0], "slug": spec["slug"]})
     changed = CHECKS.replace("3600", "7200") + "- {slug: third, timeout: 60, grace: 60}\n"
-    assert run(changed) == (1, ["third: missing at the vendor", "hourly: the vendor holds another timeout"])
+    assert run(changed) == (1, ["third: 0 checks have this slug", "hourly: the vendor holds another channels, timeout"])
+
+
+@pytest.mark.parametrize(
+    ("reply", "said"),
+    [
+        (None, "top level: Invalid JSON"),
+        ({}, "slug: Field required"),
+        ({"slug": "other"}, "hourly: the vendor answered the write with another check"),
+    ],
+)
+def test_a_write_with_no_usable_answer_is_an_error_even_if_the_checks_already_match(
+    run, vendor, monkeypatch, reply, said
+):
+    run()
+    ignore_writes(vendor, monkeypatch, lambda _: {**vendor.checks[0], **reply} if reply else reply)
+    code, problems = run()
+    assert code == 1 and problems[0].startswith(said)
+
+
+@pytest.mark.parametrize("field", ["name", "status", "channels", "grace", "tz", "schedule"])
+def test_a_check_the_vendor_sends_without_a_compared_field_is_an_error(run, vendor, field):
+    run()
+    del vendor.checks[1][field]
+    code, problems = run()
+    assert code == 1 and problems[0].startswith("checks.1")
 
 
 @pytest.mark.parametrize(
     ("checks", "maximum", "said"),
     [
         (CHECKS, 1, "2 checks, declared or already there, are more than the maximum of 1"),
-        (CHECKS + "- {slug: hourly, timeout: 60, grace: 60}", 20, "hourly: several checks have this slug"),
+        (CHECKS + "- {slug: hourly, timeout: 60, grace: 60}", 20, "a slug is declared twice"),
         ("[]", 20, "no check is declared"),
         ("- {slug: a, grace: 60}", 20, "0: Value error, state exactly one of timeout or schedule"),
         ("- {slug: A b, timeout: 60, grace: 60}", 20, "0.slug: String should match pattern '^[a-z0-9_-]+$'"),
@@ -170,11 +199,6 @@ def test_an_api_refusal_is_an_error_and_a_redirect_never_gets_the_key(run, vendo
         setattr(vendor, name, value)
     result, problems = run(key=key)
     assert result == 1 and problems[0].startswith(f"not synced: HTTP {code} ")
-
-
-def test_a_reply_without_channels_is_an_error_as_from_a_read_only_key(run, vendor):
-    vendor.checks.append({"slug": "hourly", "name": "hourly", "status": "up", "grace": 60, "timeout": 3600})
-    assert run() == (1, ["checks.0.channels: Field required"])
 
 
 def test_an_unreachable_vendor_is_an_error(run, vendor):
