@@ -62,10 +62,10 @@ PREPARE_SECONDS: Final = 600
 BUSY: Final = 75
 Run = Callable[[Sequence[str]], str]
 Publish = Callable[[str, str], None]
-#: The unit types a product may install (systemd.unit(5)); device, scope and snapshot have no files.
-UNIT_SUFFIXES: Final = frozenset(
-    {".service", ".socket", ".timer", ".target", ".path", ".mount", ".automount", ".swap", ".slice"}
-)
+#: The unit types a product may install (systemd.unit(5)); device, scope and snapshot have no files,
+#: and slices, mounts, automounts and swaps are left out because systemd makes units of those names
+#: by itself.
+UNIT_SUFFIXES: Final = frozenset({".service", ".socket", ".timer", ".target", ".path"})
 #: A unit file's section headers (systemd.syntax(7)).
 SECTION: Final = re.compile(r"^[ \t]*\[([^\]\n]*)\][ \t]*$", re.MULTILINE)
 #: The settings that make another unit start this one.
