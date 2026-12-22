@@ -174,7 +174,8 @@ jobs:
           fi
 
   # host_release against a real systemd, which the unit tests only fake: Amazon Linux 2023's, booted
-  # in a container on the runner, and the runner's own. Every version runs the one test command, and
+  # in a container on the runner, and the runner's own: 252 and 259, which link an alias differently
+  # (255 behaved as 252 in every test). Every version runs the one test command, and
   # the file fails instead of skipping where it cannot run, so this job cannot pass without it.
   host-release-live:
     name: host_release on a real systemd (${{ matrix.host }})
@@ -183,7 +184,6 @@ jobs:
       matrix:
         include:
           - {host: amazonlinux-2023, runner: ubuntu-24.04}
-          - {host: ubuntu-24.04, runner: ubuntu-24.04}
           - {host: ubuntu-26.04, runner: ubuntu-26.04}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 6
@@ -210,7 +210,6 @@ jobs:
           fi
           "${on[@]}" systemctl --version
           "${on[@]}" "$python" -m pip install --quiet --editable ".[dev]"
-          "${on[@]}" sh -c 'mkdir -p /opt/probe; printf "[Timer]\nOnCalendar=yearly\n[Install]\nWantedBy=timers.target\nAlias=probe-b.timer\n" >/opt/probe/probe-a.timer; printf "[Service]\nExecStart=/usr/bin/true\n" >/etc/systemd/system/probe-a.service; ln -s /opt/probe/probe-a.timer /etc/systemd/system/probe-a.timer; systemctl daemon-reload; systemctl enable probe-a.timer; systemctl start probe-a.timer; readlink /etc/systemd/system/probe-b.timer; systemctl show probe-b.timer -p ActiveState -p Id -p MainPID; systemctl show probe-a.timer -p MainPID; systemctl reset-failed probe-zz.service; echo "PROBE reset unloaded $?"; systemctl disable --now probe-a.timer; rm -f /etc/systemd/system/probe-*' 2>&1 | sed 's/^/PROBE /'
           "${on[@]}" HOST_RELEASE_LIVE=1 "$python" -m pytest -q --durations=5 tests/live_host_release.py
 
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default

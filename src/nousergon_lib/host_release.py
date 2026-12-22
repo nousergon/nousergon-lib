@@ -807,7 +807,7 @@ class Deployer:
             _ = self.run(["systemctl", "daemon-reload"])
         if enabled:
             _ = self.run(["systemctl", "enable", *enabled])
-        # systemd 255 links an alias to the release's file, outside its own directories, and then runs
+        # systemd 252 to 255 link an alias to the release's file, outside its own directories, and then runs
         # it as a second unit. Link it to the unit's own link, as systemd 259 does.
         links = {
             link: target
