@@ -34,6 +34,7 @@ import tarfile
 import tempfile
 import urllib.error
 import urllib.request
+import zlib
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
@@ -140,13 +141,13 @@ def fetch(org: str, repo: str, token: str, folder: Path) -> str:
 
 
 def count(folder: Path) -> list[Language]:
-    """Pygount's summary by language, names that start with a dot included, such as ``.github``.
+    """Pygount's summary by language. It skips some names by default, such as ``.github``; no name matches ``/``.
 
     Every file is read as latin-1, which accepts any byte, so no file can stop the count by its encoding.
     """
     counted = subprocess.run(  # noqa: S603 - a fixed command
-        [sys.executable, "-I", "-m", "pygount.command", "--format=json", "--folders-to-skip=__pycache__",
-         "--names-to-skip=*~", "--encoding=latin-1", folder.name],
+        [sys.executable, "-I", "-m", "pygount.command", "--format=json", "--folders-to-skip=/",
+         "--names-to-skip=/", "--encoding=latin-1", folder.name],
         cwd=folder.parent, capture_output=True, check=True, timeout=1200,
     )
     return _Summary.model_validate_json(counted.stdout).languages
@@ -183,8 +184,8 @@ def measure_repo(org: str, repo: str, token: str) -> Lines:
             return total(fetch(org, repo, token, folder), count(folder))
         except urllib.error.HTTPError as exc:
             raise NotCounted(f"GitHub answered HTTP {exc.code}") from None
-        except (OSError, EOFError, http.client.HTTPException, tarfile.TarError, subprocess.SubprocessError,
-                ValueError) as exc:
+        except (OSError, EOFError, http.client.HTTPException, tarfile.TarError, zlib.error,
+                subprocess.SubprocessError, ValueError) as exc:
             raise NotCounted(f"could not be read or counted: {type(exc).__name__}") from None
 
 

@@ -107,7 +107,8 @@ def damaged() -> bytes:
 
 
 @pytest.mark.parametrize(
-    "answer", [404, packed(TREE)[:-200], damaged(), b"not a tarball", packed({"logo.png": b"\x00"})]
+    "answer", [404, packed(TREE)[:-200], damaged(), b"not a tarball",
+               packed(TREE)[:100] + b"\xff" * 200 + packed(TREE)[300:], packed({"logo.png": b"\x00"})]
 )
 def test_a_repository_that_was_not_counted_reads_as_empty(github: dict[str, bytes | int], answer: bytes | int) -> None:
     github["a"] = answer
