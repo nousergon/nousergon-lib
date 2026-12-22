@@ -128,13 +128,18 @@ def _print_location(kind: type[BaseException], exc: BaseException | None) -> Non
     print(f"uncaught {failure_location(exc) if exc else kind.__name__}; its text is withheld", file=sys.stderr, flush=True)
 
 
+def _print_category(_message: object, category: type[Warning], *_where: object) -> None:
+    print(f"warning {category.__name__}; its text is withheld", file=sys.stderr, flush=True)
+
+
 @contextmanager
 def _text_withheld() -> Generator[None, None, None]:
     """Until it ends, text this package did not write stays out of the process's output.
 
-    A log record or a warning from elsewhere says only its logger and level: libraries log raw
-    exception text themselves, as botocore does when it cannot refresh credentials. An exception that
-    nothing catches, in a thread or a finalizer, says only its type and code location.
+    A log record from another package says only its logger and level, and a warning only its category:
+    libraries log raw exception text themselves, as botocore does when it cannot refresh credentials.
+    An exception that nothing catches, in a thread or a finalizer, says only its type and code
+    location. This package's own loggers are left alone.
     """
     if not _RUNNING.acquire(blocking=False):
         raise RuntimeError("another run_check is running in this process")
@@ -153,16 +158,14 @@ def _text_withheld() -> Generator[None, None, None]:
     try:
         logging.setLogRecordFactory(withheld)
         logging.raiseExceptions = False  # a failing log handler would print its own traceback
-        logging.captureWarnings(True)
+        warnings.showwarning = _print_category
         sys.excepthook = lambda kind, exc, _trace: _print_location(kind, exc)
         threading.excepthook = lambda args: _print_location(args.exc_type, args.exc_value)
         sys.unraisablehook = lambda args: _print_location(args.exc_type, args.exc_value)
         yield
     finally:
         sys.excepthook, threading.excepthook, sys.unraisablehook = hooks
-        if warnings.showwarning is not show_warning:  # else the caller had captured them already
-            logging.captureWarnings(False)
-            warnings.showwarning = show_warning
+        warnings.showwarning = show_warning
         logging.raiseExceptions = raise_exceptions
         logging.setLogRecordFactory(make_record)
         _RUNNING.release()
@@ -198,10 +201,11 @@ def run_check(
     publish the same check id at once are not supported: the last one to finish wins.
 
     The log line names the check, its status and the publish outcome. The findings are only in the
-    record. No exception leaves this function once it has checked its arguments: each is reported by
-    type and code location, and an interrupt exits 130. During the run, log records and warnings from
-    other packages show only their logger and level, for the whole process, so a second
-    ``run_check`` in the same process is refused.
+    record. An exception while measuring or publishing does not leave this function: it is reported by
+    type and code location. That includes an interrupt, which returns 130 and does not stop a host
+    program. What does raise is a refused argument, a second ``run_check`` in the same process while
+    one is running, and a log line that cannot be printed. The second run is refused because, for the
+    whole process, other packages' log records and warnings lose their text during the run.
     """
     if not re.fullmatch(r"[A-Za-z0-9._-]+", check_id):
         raise ValueError("check_id must be one path segment of letters, digits, '.', '_' and '-'")

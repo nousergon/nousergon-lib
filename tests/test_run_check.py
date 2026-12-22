@@ -209,7 +209,7 @@ class Bad(logging.Handler):
         try: fail()
         except ValueError: self.handleError(record)
 logging.getLogger('lib').addHandler(Bad()); logging.getLogger('lib').error('x')""", "lib logged at level ERROR"),
-    "warning": ("warnings.warn(SECRET)", "py.warnings logged at level WARNING"),
+    "warning": ("warnings.warn(SECRET)", "warning UserWarning; its text is withheld"),
     "thread": ("t = threading.Thread(target=fail); t.start(); t.join()", "uncaught ValueError at"),
     "finalizer": ("""
 class Bad:
