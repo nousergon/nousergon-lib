@@ -64,7 +64,7 @@ from pydantic import (
 from typing_extensions import Self
 
 from nousergon_lib import component_registry, host_release
-from nousergon_lib.github_app import CredentialConfig
+from nousergon_lib.github_app import CredentialConfig, GitHubAppTokenError, build_app_jwt
 from nousergon_lib.host_release import (
     GITHUB_RELEASE_URL_TEMPLATE,
     CommandFailed,
@@ -398,6 +398,8 @@ def step(name: str, config: Path, alarm: Path | None) -> int:
     if name == "contract":
         return host_release.describe(block.product, block.metric.namespace, alarm)
     check(config, block)
+    if block.credentials:  # run in the release's environment, so it tests what the host installs
+        app_signing_works()
     print(json.dumps({"ok": True}))
     return 0
 
@@ -405,6 +407,27 @@ def step(name: str, config: Path, alarm: Path | None) -> int:
 def check(config: Path, block: Deploy) -> None:
     if units := static_units(config.parent, block.render):
         Units(block.workers, block.enable).check(units, staged=block.release.staged)
+
+
+def app_signing_works() -> None:
+    """Sign a throwaway App JWT the way the credential helper does, with a key made here.
+
+    `deploy.credentials` fetches the source through the helper, which needs PyJWT and an RS256
+    backend (`nousergon-lib[github-app]`). A release installed without them fails every fetch,
+    so `check`, run in the release's own environment, refuses it before it reaches a host."""
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem = key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        ).decode()
+        _ = build_app_jwt("0", pem)
+    except (ImportError, GitHubAppTokenError):
+        raise Refused(
+            "deploy.credentials needs nousergon-lib[github-app] in this release: the credential helper cannot sign"
+        ) from None
 
 
 def check_repository(settings_file: Path) -> int:
