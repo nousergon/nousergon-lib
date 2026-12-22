@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -133,13 +134,7 @@ class Host:
         s3 = boto3.client("s3")
         _ = s3.create_bucket(Bucket=fleet_check_result.RESEARCH_BUCKET)
 
-        def dbg(argv: Sequence[str]) -> str:
-            out = host_release.run_command(argv)
-            if "enable" in argv:
-                print("DBG", sh("systemctl", "--version").splitlines()[0], tree())
-            return out
-
-        code = host_release.main(self.spec(), deployer=host_release.Deployer(self.spec(), run=dbg))
+        code = host_release.main(self.spec())
         key = fleet_check_result.key_for(f"{PRODUCT}_deploy")
         body = s3.get_object(Bucket=fleet_check_result.RESEARCH_BUCKET, Key=key)["Body"].read()
         status = json.loads(body)["status"]
@@ -221,11 +216,13 @@ def test_a_release_whose_worker_does_not_run_it_is_rolled_back(host: Host, failu
         (UNITS / f"{WORKER}.d").mkdir()
         pinned = f"[Service]\nExecStart=\nExecStart=/usr/bin/python3 {running}/config/worker.py\n"
         _ = (UNITS / f"{WORKER}.d" / "pin.conf").write_text(pinned)
-    held = host.commit()
+    held, since = host.commit(), f"@{time.time():.0f}"
     for _ in range(2):
         assert host.deploy() == "error"
         host.assert_runs(running)
     assert (ROOT / "held" / held.name).exists()  # kept by prune, unlike the release
+    if failure.startswith("worker crash-loops"):  # else this proved nothing about the limit
+        assert "Start request repeated too quickly" in sh("journalctl", f"--unit={WORKER}", f"--since={since}")
 
 
 @pytest.mark.parametrize("command", ["systemctl daemon-reload", "systemctl enable", "systemctl restart"])

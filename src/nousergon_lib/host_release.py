@@ -949,7 +949,7 @@ class Deployer:
 
     def owned(self) -> dict[str, str]:
         """The links of this product: the unit files `converge` links through `current`, the links
-        `systemctl enable` makes to the release it resolved, and enablement links that name one of
+        `systemctl enable` makes to the release it resolved, and the other links that name one of
         those unit files."""
         links = self.links()
         roots = (f"{self.spec.root}/", f"{self.spec.root.resolve()}/")
@@ -984,16 +984,16 @@ class Deployer:
             def kept(link: str, target: str) -> bool:
                 if target.startswith(enabled_by_systemctl):
                     return this_release is not None and target.startswith(this_release)
-                if "/" not in link:
-                    return link in files
+                if "/" not in link:  # a unit file, or an alias that systemd 259 links to one
+                    return link in files or (Path(target).parent == self.units_dir and Path(target).name in files)
                 return Path(link).name in enabled or Path(target).name in giving_back
 
             return [link for link, target in self.owned().items() if not kept(link, target)]
 
         for name in files:
             swap(self.units_dir / name, self.spec.root / "current" / "systemd" / name)
-        for link in stale():  # an alias or instance of another release: systemctl refuses to move it
-            if "/" not in link and os.readlink(self.units_dir / link).startswith(enabled_by_systemctl):
+        for link, target in self.owned().items():  # aliases and instances, which systemctl refuses to move
+            if "/" not in link and Path(target).parent != self.spec.root / "current" / "systemd":
                 (self.units_dir / link).unlink()
         if files:
             _ = self.run(["systemctl", "daemon-reload"])
@@ -1076,8 +1076,8 @@ class Deployer:
         pids: set[str] = set()
         invocations: dict[str, str] = {}
         for unit in units.enabled if units else ():
-            alias = f"{resolved}/systemd/{unit}"
-            if not any(Path(k).name == unit if "/" in k else v == alias for k, v in links.items()):
+            alias = (f"{resolved}/systemd/{unit}", str(self.units_dir / unit))  # systemd 255, systemd 259
+            if not any(Path(k).name == unit if "/" in k else v in alias for k, v in links.items()):
                 raise Drift(unit, "no enablement link: its [Install] section names none, or it was removed")
             (state,) = self.show(unit, "ActiveState")
             worker = units is not None and unit in units.workers
@@ -1125,7 +1125,7 @@ class Deployer:
         for name in (*files, *(name for name in unfinished.files if name in names)):
             path = self.units_dir / name
             for link, target in self.links().items():
-                if link in owned and target != str(path):
+                if link in owned and ("/" not in link or target != str(path)):
                     continue  # ours
                 leads_here = (self.units_dir / link).resolve() == path.resolve()
                 kept = "/" in link and target == str(path) and units and Path(link).name in units.enabled
