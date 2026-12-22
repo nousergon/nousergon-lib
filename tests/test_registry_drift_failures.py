@@ -160,7 +160,7 @@ def probe_config(tmp_path: Path) -> Path:
     path.write_text(
         json.dumps(
             {
-                "bucket": "synthetic-bucket",
+                "bucket": "example-bucket",
                 "prefix": "probes",
                 "contexts": ["worker"],
                 "cadence_minutes": 30,

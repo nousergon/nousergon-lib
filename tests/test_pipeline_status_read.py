@@ -50,10 +50,10 @@ from nousergon_lib.pipeline_status.registry import (
 )
 
 SATURDAY_ARN = (
-    "arn:aws:states:us-east-1:711398986525:stateMachine:ne-weekly-freshness-pipeline"
+    "arn:aws:states:us-east-1:123456789012:stateMachine:ne-weekly-freshness-pipeline"
 )
 EXECUTION_ARN = (
-    "arn:aws:states:us-east-1:711398986525:execution:"
+    "arn:aws:states:us-east-1:123456789012:execution:"
     "ne-weekly-freshness-pipeline:test-exec-1"
 )
 
@@ -412,12 +412,12 @@ def test_read_pipeline_state_history_access_denied_raises_typed() -> None:
 def test_access_denied_names_the_actual_denied_role_not_a_hardcoded_one() -> None:
     """alpha-engine-config-I8080: the remedy text used to hardcode "the
     dashboard EC2 role" regardless of which role was actually denied — on
-    2026-08-21 the real denied principal was ``alpha-engine-evaluator-role``,
+    2026-08-21 the real denied principal was ``example-evaluator-role``,
     and the message sent the reader to the wrong role every time it fired.
     The remedy must name whatever role IAM's own error text names.
     """
     denied_message = (
-        "User: arn:aws:sts::711398986525:assumed-role/alpha-engine-evaluator-role/"
+        "User: arn:aws:sts::123456789012:assumed-role/example-evaluator-role/"
         "alpha-engine-evaluator is not authorized to perform: "
         "states:GetExecutionHistory on resource: "
         "execution:ne-postclose-trading-pipeline:eod-2026-08-21-1787342451"
@@ -427,7 +427,7 @@ def test_access_denied_names_the_actual_denied_role_not_a_hardcoded_one() -> Non
     with pytest.raises(SFNAccessDenied) as exc_info:
         read_pipeline_state(SATURDAY_ARN, client=client)
     text = str(exc_info.value)
-    assert "alpha-engine-evaluator-role" in text
+    assert "example-evaluator-role" in text
     assert "dashboard EC2 role" not in text
 
 
@@ -477,15 +477,15 @@ def test_read_pipeline_state_unknown_status_string_raises() -> None:
 def test_pretty_label_for_each_known_pipeline() -> None:
     for arn, expected in [
         (
-            "arn:aws:states:us-east-1:711398986525:stateMachine:ne-weekly-freshness-pipeline",
+            "arn:aws:states:us-east-1:123456789012:stateMachine:ne-weekly-freshness-pipeline",
             "Weekly Freshness SF",
         ),
         (
-            "arn:aws:states:us-east-1:711398986525:stateMachine:ne-preopen-trading-pipeline",
+            "arn:aws:states:us-east-1:123456789012:stateMachine:ne-preopen-trading-pipeline",
             "Pre-open Trading SF",
         ),
         (
-            "arn:aws:states:us-east-1:711398986525:stateMachine:ne-postclose-trading-pipeline",
+            "arn:aws:states:us-east-1:123456789012:stateMachine:ne-postclose-trading-pipeline",
             "Post-close Trading SF",
         ),
     ]:
@@ -499,7 +499,7 @@ def test_pretty_label_falls_back_to_arn_suffix_for_unknown_sf() -> None:
     'Unknown SF' string) so an operator can still tell what pipeline they're
     looking at if a new SF appears before the registry is updated."""
     client = _make_sfn_mock()
-    arn = "arn:aws:states:us-east-1:711398986525:stateMachine:future-pipeline-name"
+    arn = "arn:aws:states:us-east-1:123456789012:stateMachine:future-pipeline-name"
     run = read_pipeline_state(arn, client=client)
     assert run.pretty_label == "future-pipeline-name"
 

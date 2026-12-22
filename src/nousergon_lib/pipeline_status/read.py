@@ -1002,13 +1002,13 @@ def _denied_role_hint(exc: Exception) -> str:
     """Best-effort extraction of the DENIED principal's role name from a
     boto3 ``AccessDenied`` message, e.g.::
 
-        User: arn:aws:sts::711398986525:assumed-role/alpha-engine-evaluator-role/alpha-engine-evaluator
+        User: arn:aws:sts::123456789012:assumed-role/example-evaluator-role/example-evaluator
         is not authorized to perform: states:GetExecutionHistory ...
 
     IAM's own error text always names the calling principal — this repo
     should never hardcode a guess at which role that is (a hardcoded
     "dashboard EC2 role" sent every reader to the wrong role when the
-    denied principal was actually ``alpha-engine-evaluator-role``;
+    denied principal was actually ``example-evaluator-role``;
     alpha-engine-config-I8080). Falls back to a role-agnostic instruction
     when the message shape doesn't match (e.g. a mocked/synthetic error).
     """

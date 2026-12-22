@@ -17,9 +17,9 @@ import boto3
 import pytest
 from moto import mock_aws
 
-from nousergon_lib.rag.parquet_mirror import mirror_document_to_parquet
+from nousergon_lib.rag.parquet_mirror import DEFAULT_BUCKET, mirror_document_to_parquet
 
-BUCKET = "alpha-engine-research"
+BUCKET = DEFAULT_BUCKET
 
 # nousergon-lib-I265: the `corpus` fixture below writes through
 # mirror_document_to_parquet, whose except-Exception swallow (deliberate —

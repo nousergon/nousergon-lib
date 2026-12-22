@@ -1,10 +1,29 @@
 # Adapted from nousergon/praxis (src/praxis/deploy.py and src/praxis/process.py).
 # Modified to support multiple products. See NOTICE and LICENSE-praxis.
-"""Reconcile a systemd host to a configuration commit and its hash-locked release.
+"""Reconcile a systemd host to its product's configuration and hash-locked release.
 
-The activation record is written before either link moves. It is the source of truth
-for rollback and interrupted activation recovery. Every successful run proves that
-the worker is live on the fetched head before publishing its success metric.
+A release is named by the Git tree id of the product's folder in the configuration
+repository, so a commit that changes only another product's files builds and restarts
+nothing. Every read of a release goes through its path, never its name: a release that
+an earlier version named by commit still runs and is still rolled back to.
+
+One path, `Deployer.converge`, installs, upgrades, repairs, rolls back and recovers. It brings
+the unit directory to what one release declares, whatever state it finds, so it can be rerun
+after a stop at any step. The activation record is written before it starts and is closed only
+once the release is proven; an open record always runs the whole path again. What to retire is
+read from the links on the host, never from another release's configuration, and what
+`[Install]` means is left to `systemctl enable`.
+
+The deployer never replaces a unit that it did not make, wherever systemd loads it from: it changes
+nothing, and the run says which unit to move away (it is in one of the directories that
+`systemd-analyze unit-paths` prints). So a product whose units another deployer
+installed is moved once by hand, after that deployer has stopped installing them:
+
+    systemctl stop UNIT... && systemctl disable UNIT...
+    mv /etc/systemd/system/UNIT /some/folder/        # for each that is still there
+
+Then run this deployer once. To go back, do the same with every unit of this product, its deploy
+timer first, move the old files back, and enable and start them.
 """
 
 from __future__ import annotations
@@ -13,87 +32,188 @@ import fcntl
 import hashlib
 import importlib
 import json
+import operator
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
-import traceback
-import urllib.error
 import urllib.request
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from contextlib import AbstractContextManager, contextmanager, suppress
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Final, Protocol, TypedDict, cast
+
+from pydantic import TypeAdapter
 
 from nousergon_lib.fleet_check_result import (
     RESEARCH_BUCKET,
     emit_result,  # pyright: ignore[reportUnknownVariableType] -- only typed envelope fields are supplied.
+    failure_location,
     key_for,
 )
 
 INTERVAL_MINUTES: Final = 90
 LOCK_WAIT_SECONDS: Final = 3600.0
+#: A backstop for one `prepare` command that hangs; timeout(1) then exits 124.
+PREPARE_SECONDS: Final = 600
 BUSY: Final = 75
 Run = Callable[[Sequence[str]], str]
 Publish = Callable[[str, str], None]
+#: The unit types a product may install (systemd.unit(5)); device, scope and snapshot have no files.
+UNIT_SUFFIXES: Final = frozenset(
+    {".service", ".socket", ".timer", ".target", ".path", ".mount", ".automount", ".swap", ".slice"}
+)
+#: A unit file's section headers (systemd.syntax(7)).
+SECTION: Final = re.compile(r"^[ \t]*\[([^\]\n]*)\][ \t]*$", re.MULTILINE)
+#: The settings that make another unit start this one.
+STARTED_BY: Final = re.compile(r"^[ \t]*(WantedBy|RequiredBy|UpheldBy)[ \t]*=[ \t]*\S", re.MULTILINE)
+#: The settings with which a unit file installs or enables names other than its own. systemd expands,
+#: unquotes and joins their lines, so they are refused, not read: any line that begins with the word is.
+#: A line ends at a NUL too; `read_text` has made a line end of every carriage return.
+NAMING: Final = re.compile(r"(?:^|\0)[^\w#;\n\0]*(Alias|Also)\b", re.MULTILINE)
+#: A unit name that systemctl takes as it is written; it escapes any other character.
+UNIT_NAME: Final = re.compile(r"[A-Za-z0-9:_.\\@-]+")
+#: CloudWatch's static comparisons that a 0 can breach and a 1 not.
+COMPARISONS: Final[Mapping[object, Callable[[float, float], bool]]] = {
+    "LessThanThreshold": operator.lt,
+    "LessThanOrEqualToThreshold": operator.le,
+}
 
 
 @dataclass(frozen=True)
+class Units:
+    """What a release declares about its units. Every unit file it ships is linked. `workers` are
+    services: enabled, restarted on every activation, and required to stay the same running process
+    through the health window. The units in `enable` start others (timers, paths, sockets): they are
+    enabled, started and must be active. A service is refused there, because a crash loop would
+    not show."""
+
+    workers: tuple[str, ...] = ()
+    enable: tuple[str, ...] = ()
+
+    @property
+    def enabled(self) -> tuple[str, ...]:
+        return self.workers + self.enable
+
+    def place(self, unit: str) -> str:
+        """Where the configuration declares `unit`, counted from 0: only a name to move away is quoted."""
+        return f"workers[{self.workers.index(unit)}]" if unit in self.workers else f"enable[{self.enable.index(unit)}]"
+
+    def check(self, folder: Path, *, staged: bool = False) -> None:
+        """Refuse a folder that holds anything but unit files, that lacks a declared unit, or that
+        ships a unit with an `[Install]` section and does not declare it: it would be linked, never
+        started, and the run would still report ok. A unit meant to stay off is not shipped, and a
+        release meant to run nothing is staged. A declared unit that nothing starts at boot is refused."""
+        files = {path.name: path for path in sorted(folder.iterdir())}
+        for number, path in enumerate(files.values()):
+            if path.suffix not in UNIT_SUFFIXES or not path.is_file():
+                raise Refused(f"units: entry {number} by name is not a unit file")
+            if template(path.name) != path.name:
+                raise Refused(f"units: entry {number} by name is an explicit instance: ship its template")
+            if found := NAMING.search(text := path.read_text(errors="replace")):
+                line = text.count("\n", 0, found.start(1)) + 1
+                raise Refused(f"units: entry {number} by name has {found[1]}= on line {line}, which is not supported")
+        if len(set(self.enabled)) != len(self.enabled):
+            raise Refused("a unit is declared twice")
+        if any(Path(unit).suffix != ".service" for unit in self.workers):
+            raise Refused("workers takes services only")
+        if any(Path(unit).suffix not in (".timer", ".path", ".socket") for unit in self.enable):
+            raise Refused("enable takes timers, paths and sockets only: a service belongs in workers")
+        for unit in self.enabled:
+            if "@." in unit or template(unit) not in files:
+                raise Refused(f"{self.place(unit)} is not shipped, or is a template without an instance")
+            if not UNIT_NAME.fullmatch(unit):
+                raise Refused(f"{self.place(unit)} is not a name that systemctl takes as it is written")
+            if not STARTED_BY.search(install_section(files[template(unit)]) or ""):
+                raise Refused(f"{self.place(unit)} is started by no other unit at boot")
+        if staged:
+            return
+        declared = {template(unit) for unit in self.enabled}
+        for number, (name, path) in enumerate(files.items()):
+            if name not in declared and install_section(path) is not None:
+                raise Refused(f"units: entry {number} by name has [Install] but is not declared, so would never start")
+
+
+def install_section(file: Path) -> str | None:
+    """The settings of a unit file's `[Install]` sections, or None when it has none."""
+    parts = SECTION.split(file.read_text(errors="replace"))
+    bodies = [body for name, body in zip(parts[1::2], parts[2::2]) if name == "Install"]
+    return "".join(bodies) if bodies else None
+
+
+def template(unit: str) -> str:
+    """The unit file an instance is started from; any other unit is its own."""
+    return re.sub(r"@.+(?=\.)", "@", unit)
+
+
+@dataclass(frozen=True, kw_only=True)
 class ReleasePin:
+    """What one configuration commit installs and how, read from that commit's own configuration:
+    the deployer that is running was installed by an earlier one.
+
+    The hash lock already names the packaged release and all its dependencies. It is a release
+    asset, whose URL template takes `{version}`, `{package}` and `{asset}`, or `lock_path`, a file
+    in the fetched configuration checkout, relative to its root.
+
+    A staged release is rendered under the deploy root and qualified, but its units are never
+    linked into systemd: during a strangler cutover another deployer still owns them. Staging a
+    release that was live removes its units, its own deploy timer included, so one bootstrap run
+    brings it back. Because the flag is read from each release's configuration, the commit that
+    clears it is the one that installs the units.
+    """
+
     version: str
     lock_sha256: str
+    units: Units
+    python: str
+    #: Who runs the qualification commands.
+    user: str
+    group: str
+    home: Path
+    health_seconds: float
+    package: str = ""
+    lock_asset: str = ""
+    release_url_template: str = ""
+    lock_path: Path | None = None
+    #: Commands, run as root, that finish the virtualenv; `{venv}` in them is its final path.
+    prepare: tuple[tuple[str, ...], ...] = ()
+    staged: bool = False
 
 
 @dataclass(frozen=True)
 class HealthObservation:
-    """A successful product readiness probe's process ID and resolved configuration path."""
+    """A successful product readiness probe's process ID, None when the probe names no process,
+    and its resolved configuration path."""
 
     pid: str | None
     config: str | None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ReleaseSpec:
-    """Product and host facts required to reconcile one installation.
+    """The facts about a product and its host that no release changes, and what reads a release.
 
-    The URL template takes `{version}`, `{package}` and `{asset}`; the verified lock
-    already names the packaged release and all its dependencies. The loader reads
-    the pin from the fetched configuration. The renderer runs with the staged
-    release's tools and writes into its systemd directory. Qualification returns
-    commands to run as the service user. The probe uses the current configuration
-    and reports the process and exact config path it observed ready. Any
-    exception raised by health_probe is a failed health check. During activation
-    it triggers the normal rollback and closes the activation record once
-    restoration succeeds. The deploy publishes an error envelope and a zero
-    deploy-ok metric. Logs use a recognized probe exception class or a generic
-    failure label and omit the exception message. Renderer command failures
-    should raise CommandFailed. Timer units may be empty. On a failed first
-    install, rollback disables the worker and the supplied rollback_stop_units
-    before unlinking the rendered units.
+    `load_pin` is called on the fetched configuration and on each release's own copy of it. The
+    renderer runs with the staged release's tools and writes into its systemd directory.
+    Qualification returns commands to run as the service user. The probe uses the current
+    configuration and reports the process and exact config path it observed ready; anything it
+    raises is a failed health check, which rolls an activation back.
+
+    The configuration checkout is `<root>/source`: it is this product's own, so no other
+    product's deploy can move it between the fetch and the build.
 
     The optional credential callback receives the running interpreter's bin dir
     and returns a Git credential-helper value. It can prepare scoped credentials
-    before returning. All source and host configuration is provided by the caller.
+    before returning.
     """
 
     product: str
-    package: str
-    lock_asset: str
-    release_url_template: str
-    user: str
-    group: str
-    home: Path
     root: Path
-    python: str
     source_repo: str
-    checkout: Path
     config_path: Path
-    worker_unit: str
-    timer_units: tuple[str, ...]
-    rollback_stop_units: tuple[str, ...]
     load_pin: Callable[[Path], ReleasePin]
     render_units: Callable[[Path, Path, Run], None]
     qualify_argv: Callable[[Path], Sequence[Sequence[str]]]
@@ -101,8 +221,15 @@ class ReleaseSpec:
     metric_namespace: str
     metric_region: str
     source_branch: str = "main"
-    health_seconds: float = 120
     credential_helper: Callable[[Path], str] | None = None
+
+    def __post_init__(self) -> None:
+        # systemctl links to resolved paths, and the links of a root that is a symlink must match them.
+        object.__setattr__(self, "root", self.root.resolve())
+
+    @property
+    def checkout(self) -> Path:
+        return self.root / "source"
 
 
 class ContractMetric(TypedDict):
@@ -130,33 +257,41 @@ def contract(product: str, namespace: str) -> Contract:
 
 def alarm_mismatches(alarm: Mapping[str, object], declared: Contract) -> list[str]:
     """Each way a CloudWatch alarm definition (`describe-alarms` / `put-metric-alarm` JSON) fails to
-    page on the contract's metric going missing, one line each; empty when it does. It must watch
-    the metric, treat missing data as breaching, span more than one run interval, and have actions
-    enabled with a target. The contract declares no recovery notice, so `OKActions` is free. A key
-    the definition lacks is a mismatch, never a pass."""
+    page on the contract's metric going missing or on one failed run, one line each, never quoting
+    the alarm; empty when it does. It must watch the metric, treat missing data as breaching, breach
+    on a 0 and not on a good run's 1, look at more than one run interval, and have actions enabled
+    with a target. How often a product runs is its own timer's fact, so many runs can share a period:
+    only the minimum of one period shows every failure among them. The contract declares no recovery
+    notice, so `OKActions` is free. A key the definition lacks is a mismatch, never a pass."""
     expected = {
         "MetricName": declared["metric"]["name"],
         "Namespace": declared["metric"]["namespace"],
         "TreatMissingData": "breaching",
+        "Statistic": "Minimum",
+        "EvaluationPeriods": 1,
     }
-    problems = [
-        f"{key}: alarm {alarm.get(key)!r}, contract {value!r}"
-        for key, value in expected.items()
-        if alarm.get(key) != value
-    ]
+    problems = [f"{key}: not {value!r}" for key, value in expected.items() if alarm.get(key) != value]
     if alarm.get("ActionsEnabled") is not True:  # a disabled alarm changes state and pages nobody
-        problems.append(f"ActionsEnabled: alarm {alarm.get('ActionsEnabled')!r}, required True")
+        problems.append("ActionsEnabled: not True")
     actions = alarm.get("AlarmActions")
-    if not (isinstance(actions, list) and actions):
-        problems.append(f"AlarmActions: alarm {actions!r}, required at least one target")
-    period, periods = alarm.get("Period"), alarm.get("EvaluationPeriods")
-    if not (isinstance(period, int) and isinstance(periods, int)):
-        problems.append(f"Period x EvaluationPeriods: alarm {period!r} x {periods!r} is not a window")
-    elif period * periods <= declared["interval_minutes"] * 60:
-        problems.append(
-            f"window: alarm {period * periods}s, contract interval "
-            f"{declared['interval_minutes'] * 60}s; a healthy run would page"
-        )
+    if not (
+        isinstance(actions, list)
+        and actions
+        and all(isinstance(target, str) and target for target in cast(list[object], actions))
+    ):
+        problems.append("AlarmActions: not a list of at least one target")
+    compare, threshold = alarm.get("ComparisonOperator"), alarm.get("Threshold")
+    breaches = COMPARISONS.get(compare) if isinstance(compare, str) else None
+    if (
+        breaches is None
+        or not isinstance(threshold, (int, float))
+        or not breaches(0, threshold)
+        or breaches(1, threshold)
+    ):
+        problems.append("condition: does not breach on 0 and not on 1")
+    period, interval = alarm.get("Period"), declared["interval_minutes"] * 60
+    if not isinstance(period, int) or period <= interval:
+        problems.append(f"Period: not over {interval}; a healthy run would page")
     return problems
 
 
@@ -172,114 +307,40 @@ def describe(product: str, namespace: str, alarm: Path | None) -> int:
     return 1 if problems else 0
 
 
-TAIL_LINES = 8
-TAIL_CHARS = 600
-_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-_SECRETS = (
-    # Credentials embedded in a URL: https://user:token@host/...
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@"), r"\1[REDACTED]@"),
-    (re.compile(r"(?i)\b(authorization|proxy-authorization)\s*:\s*\S+(\s+\S+)?"), r"\1: [REDACTED]"),
-    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{16,}"), r"\1 [REDACTED]"),
-    (
-        re.compile(
-            r"(?i)\b([a-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|credential)s?)"
-            r"(\s*[:=]\s*)[\"']?[^\s\"',;]+"
-        ),
-        r"\1\2[REDACTED]",
-    ),
-    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})"), "[REDACTED]"),
-    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"), "[REDACTED]"),
-)
-_OPAQUE = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
-
-
-def _opaque(match: re.Match[str]) -> str:
-    # A long run mixing upper case, lower case and digits is treated as a key; a
-    # hex object name, a path segment or a word keeps its diagnostic value.
-    word = match.group(0)
-    mixed = any(c.islower() for c in word) and any(c.isupper() for c in word) and any(c.isdigit() for c in word)
-    return "[REDACTED]" if mixed else word
-
-
-def masked(text: str) -> str:
-    """A child's output with terminal codes stripped and credentials masked. Callers mask the
-    whole stream before they cut it, so a secret is never split into an unmasked fragment."""
-    text = _ANSI.sub("", text)
-    for pattern, replacement in _SECRETS:
-        text = pattern.sub(replacement, text)
-    return _OPAQUE.sub(_opaque, text)
-
-
-def failure_tail(text: str) -> str:
-    """The last lines of a failed child's stderr, credentials masked, bounded for one log line."""
-    text = masked(text)
-    lines = [" ".join(line.split()) for line in text.splitlines()]
-    tail = " | ".join([line for line in lines if line][-TAIL_LINES:])
-    return tail if len(tail) <= TAIL_CHARS else "..." + tail[-(TAIL_CHARS - 3) :]
+class Refused(ValueError):
+    """A refusal in this package's own words: they name a section, a position in it (counted from 0)
+    or an exit status, and never quote a value, a name or an output that comes from elsewhere."""
 
 
 class CommandFailed(RuntimeError):
-    """A failed host command, with its program, exit status and masked stderr tail."""
+    """A host command that exited with `returncode`. Its output is dropped: it can hold anything."""
 
-    def __init__(self, program: str, returncode: int, detail: str) -> None:
-        self.program, self.returncode, self.detail = program, returncode, detail
-        super().__init__(f"adapter command failed: {program} exited {returncode}" + (f": {detail}" if detail else ""))
-
-
-_PROGRAM = re.compile(r"[A-Za-z0-9_.+-]{1,64}")
-_KNOWN_FAILURES = frozenset(
-    {
-        "JSONDecodeError",
-        "HTTPError",
-        "URLError",
-        "ValueError",
-        "TypeError",
-        "KeyError",
-        "RuntimeError",
-        "CommandFailed",
-        "TimeoutError",
-        "TimeoutExpired",
-        "PermissionError",
-        "FileNotFoundError",
-        "OSError",
-    }
-)
+    def __init__(self, returncode: int) -> None:
+        self.returncode = returncode
+        super().__init__(f"exited {returncode}")
 
 
-def failure_summary(exc: BaseException) -> str:
-    """Log structured failure facts and mask any forwarded diagnostics.
+class Unproven(Refused):
+    """The host is not in the state the release requires."""
 
-    Free-form messages are forwarded only from failures originating in this
-    module. Probe failures report the recognized class of their cause alone.
-    """
-    kind = type(exc).__name__
-    if kind not in _KNOWN_FAILURES:
-        return "unclassified child failure"
-    if isinstance(exc, json.JSONDecodeError):
-        return f"{kind} line={exc.lineno} column={exc.colno}"
-    if isinstance(exc, CommandFailed) and exc.program == "health-probe" and exc.__cause__ is not None:
-        cause = type(exc.__cause__).__name__
-        return f"health probe failed: {cause if cause in _KNOWN_FAILURES else 'unclassified child failure'}"
-    if isinstance(exc, CommandFailed) and _PROGRAM.fullmatch(exc.program):
-        return f"{kind}: {exc.program} exited {exc.returncode}" + (
-            f": {failure_tail(exc.detail)}" if exc.program == "git" and exc.detail else ""
-        )
-    if isinstance(exc, urllib.error.HTTPError):
-        return f"{kind} status={exc.code}"
-    frames = traceback.extract_tb(exc.__traceback__)
-    if frames and Path(frames[-1].filename) == Path(__file__):
-        message = failure_tail(str(exc))[:200]
-        return f"{kind}: {message}" if message else kind
-    return kind
+
+class Drift(Unproven):
+    """A unit is not installed as the release installs it: converging again repairs it."""
+
+
+def reason(failure: BaseException) -> str:
+    """What is logged and published of a failure: this package's own words, or its type and location."""
+    if isinstance(failure, Refused):
+        return str(failure)
+    location = failure_location(failure)
+    return f"{location} exited {failure.returncode}" if isinstance(failure, CommandFailed) else location
 
 
 def run_command(argv: Sequence[str]) -> str:
-    """A command's stdout; a non-zero exit raises `CommandFailed` with its masked stderr tail."""
+    """A command's stdout; a non-zero exit raises `CommandFailed`."""
     done = subprocess.run(list(argv), capture_output=True, text=True, check=False)
     if done.returncode:
-        raise CommandFailed(Path(argv[0]).name, done.returncode, failure_tail(done.stderr))
+        raise CommandFailed(done.returncode)
     return done.stdout.strip()
 
 
@@ -292,11 +353,12 @@ class _Boto3(Protocol):
 
 
 def publisher(spec: ReleaseSpec) -> Publish:
-    """Publish the envelope and a binary deploy-ok metric for each deploy result."""
+    """Publish the envelope and a binary deploy-ok metric for each deploy result. Both are tried;
+    it raises unless both were stored."""
     declared = contract(spec.product, spec.metric_namespace)
 
     def publish(status: str, summary: str) -> None:
-        _ = emit_result(
+        stored = emit_result(
             check_id=declared["component_id"],
             label=f"{spec.product.title()} deploy",
             status=status,
@@ -306,8 +368,16 @@ def publisher(spec: ReleaseSpec) -> Publish:
         boto3 = cast(_Boto3, importlib.import_module("boto3"))
         _ = boto3.client("cloudwatch", region_name=spec.metric_region).put_metric_data(
             Namespace=declared["metric"]["namespace"],
-            MetricData=[{"MetricName": declared["metric"]["name"], "Value": int(status == "ok"), "Unit": "Count"}],
+            MetricData=[
+                {
+                    "MetricName": declared["metric"]["name"],
+                    "Value": int(status == "ok" and stored is not None),
+                    "Unit": "Count",
+                }
+            ],
         )
+        if stored is None:
+            raise Refused("the check result was not stored")
 
     return publish
 
@@ -319,31 +389,60 @@ def write_units(directory: Path, units: Mapping[str, str]) -> None:
         _ = (directory / unit).write_text(body)
 
 
-def swap(link: Path, target: Path) -> None:
-    """Point `link` at `target` atomically and durably: a rename over the old link, then the
-    directory synced so the rename survives a power loss."""
-    staged = link.with_name(link.name + ".new")
-    staged.unlink(missing_ok=True)
-    staged.symlink_to(target)
-    _ = staged.replace(link)
+def point(link: Path, target: Path | None) -> None:
+    """Point `link` at `target`, or remove it without one, atomically and durably: a rename over the
+    old link, then the directory synced so the change survives a power loss."""
+    if target is None:
+        link.unlink(missing_ok=True)
+    else:
+        staged = link.with_name(link.name + ".new")
+        staged.unlink(missing_ok=True)
+        staged.symlink_to(target)
+        _ = staged.replace(link)
     sync(link.parent)
 
 
-def point(link: Path, target: Path | None) -> None:
-    """`swap`, or remove `link` when there is no target."""
-    if target is None:
-        link.unlink(missing_ok=True)
-        sync(link.parent)
-    else:
-        swap(link, target)
-
-
-def sync(directory: Path) -> None:
-    descriptor = os.open(directory, os.O_RDONLY)
+def sync(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
     try:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def write_record(path: Path, text: str) -> None:
+    """Persist a record atomically: a synced temporary file renamed over it."""
+    staged = path.with_name(path.name + ".new")
+    _ = staged.write_text(text)
+    sync(staged)
+    _ = staged.replace(path)
+    sync(path.parent)
+
+
+@dataclass(frozen=True)
+class Proof:
+    """What was observed when `release` was last proven, kept in `<root>/installed.json`: every
+    link of the product in the unit directory, and each worker's systemd invocation in this boot."""
+
+    release: str
+    links: dict[str, str]
+    boot: str
+    invocations: dict[str, str]
+
+    @staticmethod
+    def path(root: Path) -> Path:
+        return root / "installed.json"
+
+    @classmethod
+    def read(cls, root: Path) -> Proof | None:
+        """None when nothing valid is recorded: the release is then unproven and converges again."""
+        try:
+            return TypeAdapter(cls).validate_json(cls.path(root).read_bytes())
+        except (FileNotFoundError, ValueError):
+            return None
+
+    def write(self, root: Path) -> None:
+        write_record(self.path(root), json.dumps(asdict(self), sort_keys=True))
 
 
 @dataclass(frozen=True)
@@ -351,7 +450,8 @@ class Activation:
     """The write-ahead record of one activation: the release `current` named before it (`origin`,
     None for a first install), the `previous` link it replaces (`prior`) and the release it starts
     (`target`). It is the undo and redo image together: a run that finds it open finishes the
-    activation forward or restores both links from it, never from what the links say now."""
+    activation forward or restores both links from it, never from what the links say now. A
+    record whose origin is its target reinstalls the current release: there is nothing to undo."""
 
     target: Path
     origin: Path | None
@@ -364,37 +464,23 @@ class Activation:
 
     @classmethod
     def read(cls, root: Path) -> Activation | None:
-        """The open record, or None. An unreadable record raises: never guessed around."""
+        """The open record, or None. No run guesses what an unreadable one said."""
         try:
-            data = cast(dict[str, str | None], json.loads(cls.path(root).read_text()))
+            text = cls.path(root).read_bytes()
+            record = TypeAdapter(cls).validate_json(text)
+            if json.loads(text) != json.loads(record.text()):  # a field missing, filled in from a default
+                raise ValueError
+            return record
         except FileNotFoundError:
             return None
-
-        def release(key: str) -> Path | None:
-            value = data[key]
-            return None if value is None else Path(value)
-
-        try:
-            return cls(Path(cast(str, data["to"])), release("from"), release("previous"), str(data["started_at"]))
-        except (KeyError, TypeError) as malformed:
-            raise ValueError(f"{cls.path(root)} is not an activation record: {malformed!r}") from malformed
+        except ValueError:
+            raise Refused("activation.json is unreadable; set it aside and run the deploy again") from None
 
     def write(self, root: Path) -> None:
-        """Persist the record atomically: a synced temporary file renamed over the record."""
-        path = self.path(root)
-        staged = path.with_name(path.name + ".new")
-        body = {
-            "from": self.origin and str(self.origin),
-            "to": str(self.target),
-            "previous": self.prior and str(self.prior),
-            "started_at": self.started_at,
-        }
-        with staged.open("w") as handle:
-            _ = handle.write(json.dumps(body, sort_keys=True))
-            handle.flush()
-            os.fsync(handle.fileno())
-        _ = staged.replace(path)
-        sync(root)
+        write_record(self.path(root), self.text())
+
+    def text(self) -> str:
+        return json.dumps(asdict(self), sort_keys=True, default=str)
 
     @classmethod
     def close(cls, root: Path) -> None:
@@ -408,13 +494,29 @@ def linked(link: Path) -> Path | None:
 
 def download(url: str) -> bytes:
     if not url.startswith("https://"):
-        raise ValueError("release assets require HTTPS")
+        raise Refused("release assets require HTTPS")
     with urllib.request.urlopen(url, timeout=60) as response:  # noqa: S310 -- HTTPS checked above.
         return bytes(response.read())
 
 
-class StaleRelease(CommandFailed):
-    """The worker is healthy but runs another release than `current` links."""
+@contextmanager
+def deploy_lock(root: Path, *, shared: bool = True, wait: float = LOCK_WAIT_SECONDS) -> Generator[bool]:
+    """Hold the deploy lock of the product under `root`, released when the process ends however it
+    ends; yields False when it stayed taken for `wait` seconds. A job that holds it shared, which
+    needs only to read the file, keeps the release it runs from in place: the deployer waits."""
+    with (root / ".deploy.lock").open("r" if shared else "a") as handle:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(handle, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if time.monotonic() < deadline:
+                    time.sleep(1)
+                    continue
+                yield False
+                return
+            yield True
+            return
 
 
 @dataclass
@@ -424,6 +526,7 @@ class Deployer:
     units_dir: Path = Path("/etc/systemd/system")
     sleep: Callable[[float], None] = time.sleep
     fetch_url: Callable[[str], bytes] = download
+    boot_id: Path = Path("/proc/sys/kernel/random/boot_id")
     #: The running release's credential helper lives next to the interpreter.
     bin: Path = field(default_factory=lambda: Path(sys.executable).parent)
     run_id: str = field(init=False)
@@ -431,25 +534,10 @@ class Deployer:
     def __post_init__(self) -> None:
         self.run_id = f"{self.spec.product}-deploy:" + time.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    @contextmanager
-    def locked(self, wait: float = LOCK_WAIT_SECONDS) -> Generator[bool]:
-        """Hold the host's deploy lock (`flock`, released when the process ends however it ends);
-        yields False when another run kept it for `wait` seconds."""
-        root = self.spec.root
-        root.mkdir(parents=True, exist_ok=True)
-        with (root / ".deploy.lock").open("a") as handle:
-            deadline = time.monotonic() + wait
-            while True:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    if time.monotonic() < deadline:
-                        time.sleep(1)
-                        continue
-                    yield False
-                    return
-                yield True
-                return
+    def locked(self, wait: float = LOCK_WAIT_SECONDS) -> AbstractContextManager[bool]:
+        """The host's deploy lock, held exclusively: nothing on the host changes without it."""
+        self.spec.root.mkdir(parents=True, exist_ok=True)
+        return deploy_lock(self.spec.root, shared=False, wait=wait)
 
     def log(self, step: str, outcome: str, **fields: object) -> None:
         print(
@@ -466,38 +554,41 @@ class Deployer:
             flush=True,
         )
 
-    def venv(self, release: ReleasePin) -> Path:
-        """The virtualenv for the pinned release, built in place once from its verified lock
-        (each script's shebang names its directory)."""
-        target = self.spec.root / "venvs" / release.lock_sha256[:16]
-        if not (target / ".complete").exists():
-            url = self.spec.release_url_template.format(
-                package=self.spec.package, version=release.version, asset=self.spec.lock_asset
-            )
+    def lock(self, pin: ReleasePin) -> bytes:
+        """The pinned lock, from the fetched checkout or the release asset."""
+        if pin.lock_path is not None:
+            lock = (self.spec.checkout / pin.lock_path).read_bytes()
+        else:
+            url = pin.release_url_template.format(package=pin.package, version=pin.version, asset=pin.lock_asset)
             lock = self.fetch_url(url)
-            if hashlib.sha256(lock).hexdigest() != release.lock_sha256:
-                raise CommandFailed(
-                    self.spec.lock_asset, 1, f"v{release.version} lock does not match the pinned SHA-256"
-                )
+        if hashlib.sha256(lock).hexdigest() != pin.lock_sha256:
+            raise Refused("the lock does not match the pinned lock_sha256")
+        return lock
+
+    def venv(self, pin: ReleasePin) -> Path:
+        """The virtualenv of the pinned lock, Python and `prepare` commands, built in place once (each
+        script's shebang names its directory). One left unfinished is built again from nothing."""
+        identity = hashlib.sha256(json.dumps([pin.lock_sha256, pin.python, pin.prepare]).encode()).hexdigest()
+        target = self.spec.root / "venvs" / identity[:16]
+        if not (target / ".complete").exists():
+            lock, file = self.lock(pin), target / "host.lock"
             shutil.rmtree(target, ignore_errors=True)
-            _ = self.run([self.spec.python, "-m", "venv", str(target)])
-            _ = (target / self.spec.lock_asset).write_bytes(lock)
-            _ = self.run(
-                [
-                    str(target / "bin/pip"),
-                    "install",
-                    "--no-deps",
-                    "--require-hashes",
-                    "-r",
-                    str(target / self.spec.lock_asset),
-                ]
-            )
+            _ = self.run([pin.python, "-m", "venv", str(target)])
+            _ = file.write_bytes(lock)
+            _ = self.run([str(target / "bin/pip"), "install", "--no-deps", "--require-hashes", "-r", str(file)])
+            for number, argv in enumerate(pin.prepare):
+                command = [part.replace("{venv}", str(target)) for part in argv]
+                try:
+                    _ = self.run(["timeout", "--kill-after=10", str(PREPARE_SECONDS), *command])
+                except CommandFailed as failure:
+                    raise Refused(f"prepare[{number}] exited {failure.returncode}") from None
             (target / ".complete").touch()
-            self.log("venv", "built", venv=target.name, version=release.version)
+            self.log("venv", "built", venv=target.name)
         return target
 
     def fetch(self) -> str:
-        """Check out the source branch's head; create the checkout on first use."""
+        """Check out the source branch's head, creating the checkout on first use; the release id
+        of the product's folder in it."""
         repo = str(self.spec.checkout)
         helper = self.spec.credential_helper
         auth = ["-c", "credential.helper=", "-c", "credential.useHttpPath=true"]
@@ -505,102 +596,262 @@ class Deployer:
             auth += ["-c", f"credential.helper={helper(self.bin)}"]
         if not (self.spec.checkout / ".git").exists():
             _ = self.run(["git", "init", "--quiet", repo])
+        # Check files out byte for byte: these attributes take precedence over every .gitattributes
+        # (gitattributes(5)), one outside the folder included, which the folder's id does not cover.
+        attributes = self.spec.checkout / ".git/info/attributes"
+        attributes.parent.mkdir(parents=True, exist_ok=True)
+        _ = attributes.write_text("* -text -ident -filter -working-tree-encoding\n")
         _ = self.run(["git", "-C", repo, *auth, "fetch", "--quiet", self.spec.source_repo, self.spec.source_branch])
         _ = self.run(["git", "-C", repo, "checkout", "--quiet", "--force", "--detach", "FETCH_HEAD"])
-        return self.run(["git", "-C", repo, "rev-parse", "HEAD"])
+        _ = self.run(["git", "-C", repo, "clean", "--quiet", "-ffdx"])
+        folder = self.spec.config_path.parent
+        if (self.spec.checkout / folder).resolve() != self.spec.checkout.resolve() / folder:
+            raise Refused("the product's folder is reached through a symlink")  # its id is not its content's
+        commit, release = (
+            self.run(["git", "-C", repo, "rev-parse", name]) for name in ("HEAD", f"HEAD:{folder.as_posix()}")
+        )
+        if not re.fullmatch(r"[0-9a-f]{40,64}", commit) or not re.fullmatch(r"[0-9a-f]{40,64}", release):
+            raise Refused("git names no commit or folder id")
+        self.log("fetch", "ok", commit=commit, release=release)
+        return release
 
     def build(self, release: Path) -> None:
         """Stage configuration and units with the release's own tooling."""
         config = self.spec.checkout / self.spec.config_path
+        folder = config.parent.resolve()
+        for number, path in enumerate(sorted(folder.rglob("*"))):  # copied content the folder's tree id would not cover
+            if path.is_symlink() and not path.resolve().is_relative_to(folder):
+                raise Refused(f"entry {number} by path of the product's folder links outside it")
         staged = release.with_name(release.name + ".new")
         shutil.rmtree(staged, ignore_errors=True)
         _ = shutil.copytree(config.parent, staged / "config")
         (staged / "venv").symlink_to(self.venv(self.spec.load_pin(config)))
         self.spec.render_units(staged, staged / "systemd", self.run)
+        units = self.units(staged)
+        (units or Units()).check(staged / "systemd", staged=units is None)
         _ = staged.rename(release)
 
     def qualify(self, release: Path) -> None:
         """Qualify the release as the worker who will run it."""
-        worker = [
-            "setpriv",
-            f"--reuid={self.spec.user}",
-            f"--regid={self.spec.group}",
-            "--init-groups",
-            "env",
-            f"HOME={self.spec.home}",
-        ]
-        for argv in self.spec.qualify_argv(release):
-            _ = self.run([*worker, *argv])
+        pin = self.pin(release)
+        worker = ["setpriv", f"--reuid={pin.user}", f"--regid={pin.group}", "--init-groups", "env", f"HOME={pin.home}"]
+        for number, argv in enumerate(self.spec.qualify_argv(release)):
+            try:
+                _ = self.run([*worker, *argv])
+            except CommandFailed as failure:
+                raise Refused(f"qualification command {number} exited {failure.returncode}") from None
 
-    def activate(self, release: Path) -> None:
-        """Link the release's units through `current`, reload, and restart the worker."""
-        current = self.spec.root / "current"
-        for unit in sorted(p.name for p in (release / "systemd").iterdir()):
-            swap(self.units_dir / unit, current / "systemd" / unit)
-        _ = self.run(["systemctl", "daemon-reload"])
-        _ = self.run(["systemctl", "enable", self.spec.worker_unit, *self.spec.timer_units])
-        _ = self.run(["systemctl", "restart", self.spec.worker_unit])
-        if self.spec.timer_units:
-            _ = self.run(["systemctl", "start", *self.spec.timer_units])
+    def pin(self, release: Path) -> ReleasePin:
+        return self.spec.load_pin(release / "config" / self.spec.config_path.name)
 
-    def live(self, release: Path) -> str:
-        """Prove that the systemd main process reports ready on the expected release."""
-        current = self.spec.root / "current"
-        worker = self.spec.worker_unit
-        _ = self.run(["systemctl", "is-active", "--quiet", worker])
-        pid = self.run(["systemctl", "show", worker, "-p", "MainPID", "--value"])
+    def units(self, release: Path) -> Units | None:
+        """What `release` declares; None for a staged release."""
+        pin = self.pin(release)
+        return None if pin.staged else pin.units
+
+    def links(self) -> dict[str, str]:
+        """Every link in the unit directory, by its path there, with its target."""
+        return {
+            str(path.relative_to(self.units_dir)): os.readlink(path)
+            for path in (*self.units_dir.glob("*"), *self.units_dir.glob("*/*"))
+            if path.is_symlink() and not path.parent.is_symlink()
+        }
+
+    def owned(self) -> dict[str, str]:
+        """The links of this product: the unit files `converge` links through `current`, the links
+        `systemctl enable` makes to the release it resolved, and the other links that name one of
+        those unit files."""
+        links = self.links()
+        own = {name for name, target in links.items() if target.startswith(f"{self.spec.root}/")}
+        return {
+            name: target
+            for name, target in links.items()
+            if name in own or (Path(target).parent == self.units_dir and Path(target).name in own)
+        }
+
+    def show(self, unit: str, *properties: str) -> list[str]:
+        """The unit's systemd properties; one that systemd does not report is an error, not a default."""
+        output = self.run(["systemctl", "show", unit, *(f"--property={name}" for name in properties)])
+        found = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        if missing := [name for name in properties if name not in found]:
+            raise Unproven(f"systemd reports no {', '.join(missing)}")
+        return [found[name] for name in properties]
+
+    def converge(self, release: Path | None) -> None:
+        """Bring the unit directory and systemd to exactly what `release` declares; None or a staged
+        release installs nothing. `current` already names it. The new timers are enabled and started
+        before any old unit goes, so a renamed deploy timer never leaves the host without one."""
+        units = self.units(release) if release else None
+        files = {path.name for path in (release / "systemd").iterdir()} if release and units else set[str]()
+        enabled = units.enabled if units else ()
+        enabled_by_systemctl = f"{self.spec.root}/releases/"
+        this_release = f"{release.resolve()}/systemd/" if units and release else None
+
+        def stale() -> dict[str, str]:
+            def kept(link: str, target: str) -> bool:
+                if target.startswith(enabled_by_systemctl):
+                    return this_release is not None and target.startswith(this_release)
+                if "/" not in link:  # a unit file, or an instance of one
+                    return link in files or (Path(target).parent == self.units_dir and Path(target).name in files)
+                return Path(link).name in enabled
+
+            return {link: target for link, target in self.owned().items() if not kept(link, target)}
+
+        shipped = self.spec.root / "current" / "systemd"
+        for link, target in self.owned().items():  # instances, which systemctl refuses to move
+            if "/" not in link and Path(target).parent != shipped:
+                self.unlink(link, target)
+        for name in sorted(files - self.owned().keys()):
+            self.link(name, shipped / name)
+        if files:
+            _ = self.run(["systemctl", "daemon-reload"])
+        if enabled:
+            _ = self.run(["systemctl", "enable", *enabled])
+        starts = units.enable if units else ()
+        # Not waited for: a unit may be, or start, the one this deploy runs in.
+        if timers := [unit for unit in starts if unit.endswith(".timer")]:
+            _ = self.run(["systemctl", "start", "--no-block", *timers])
+
+        retired, owned = stale(), self.owned()
+        for unit in sorted({Path(link).name for link in retired} - set(enabled)):
+            if "@." not in unit and Path(unit).suffix in UNIT_SUFFIXES and template(unit) in owned:
+                self.stop(unit)
+        for link, target in retired.items():
+            self.unlink(link, target)
+        if retired:
+            _ = self.run(["systemctl", "daemon-reload"])
+
+        for worker in units.workers if units else ():
+            # A crash loop of the release being left would have used up the start limit of this one.
+            with suppress(CommandFailed):  # fails for a unit systemd has not loaded, which has no count
+                _ = self.run(["systemctl", "reset-failed", worker])
+            _ = self.run(["systemctl", "restart", worker])
+        if late := [unit for unit in starts if unit not in timers]:  # may need the address of a retired one
+            _ = self.run(["systemctl", "start", "--no-block", *late])
+        self.log("units", "converged", release=release and release.name, retired=len(retired))
+
+    def refuse_foreign(self, *releases: Path | None) -> None:
+        """Refuse when a file name that one of `releases` brings to systemd is somebody else's: of a
+        unit file or template it ships or an instance it enables. A staged release brings none. A name
+        is taken when any directory systemd loads units from holds a file, link or mask called that,
+        other than this product's own link. Runtime, transient and generated units are files there
+        too; a template and an explicit instance of it are two names."""
+        names: set[str] = set()
+        for release in filter(None, releases):
+            try:
+                units = self.units(release)
+            except Exception:  # its configuration no longer reads; its files still name what it installed.
+                units = Units()
+            if units is not None:
+                names |= {*(file.name for file in (release / "systemd").glob("*")), *units.enabled}
+        folders = [Path(line) for line in self.run(["systemd-analyze", "unit-paths"]).splitlines() if line.strip()]
+        if self.units_dir not in folders:
+            raise Refused("systemd-analyze unit-paths does not list the unit directory")
+        ours = {self.units_dir / name for name in self.owned()}
+        taken = {name for name in names for f in folders if f / name not in ours and os.path.lexists(f / name)}
+        # `systemctl enable` reads [Install] in a unit's own drop-ins too.
+        for drop in (d for name in names for f in folders for d in (f / f"{name}.d").glob("*.conf")):
+            if drop.is_file() and NAMING.search(drop.read_text(errors="replace")):
+                taken.add(f"{drop.parent.name}/{drop.name}")
+        if taken:
+            raise Refused(
+                f"a unit of another owner has a name of this product: {', '.join(sorted(taken))}: move it away"
+            )
+
+    def link(self, name: str, target: Path) -> None:
+        """Link a free unit path; whatever appeared there meanwhile is never replaced."""
+        try:
+            (self.units_dir / name).symlink_to(target)
+        except FileExistsError:
+            raise Refused(f"{name} was put at a unit path of this product during the run: move it away") from None
+        sync(self.units_dir)
+
+    def unlink(self, link: str, target: str) -> None:
+        """Remove a link of the product, unless it is no longer the one that was read."""
+        if self.links().get(link) == target:
+            (self.units_dir / link).unlink()
+        elif os.path.lexists(self.units_dir / link):
+            raise Refused(f"{link} was put at a unit path of this product during the run: move it away")
+
+    def stop(self, unit: str) -> None:
+        """Stop a unit that is leaving, unless it is the one this deploy runs in: that one finishes
+        its run and is not started again."""
+        state, invocation = self.show(unit, "ActiveState", "InvocationID")
+        if state not in ("inactive", "failed") and invocation != os.environ.get("INVOCATION_ID"):
+            _ = self.run(["systemctl", "stop", unit])
+
+    def observe(self, release: Path) -> Proof:
+        """Prove `release` live now, or raise: every file it ships is linked through `current`; every
+        unit it enables, of any type, has its own enablement link, is active and is loaded from the
+        release's file; and the probe reports ready on this release and, if it names a process, on a
+        worker's. Two answers of systemd are not used: is-enabled is yes for a template instance whose
+        enablement link is gone, and in 255 NeedDaemonReload is yes on every unit once any file of the
+        host has changed. It reloads first instead, so what it shows is what the files say now."""
+        units = self.units(release)
+        if units:
+            _ = self.run(["systemctl", "daemon-reload"])
+        links = self.owned()
+        current, resolved = self.spec.root / "current", release.resolve()
+        for number, name in enumerate(sorted(p.name for p in (release / "systemd").iterdir()) if units else ()):
+            if links.get(name) != str(current / "systemd" / name):
+                raise Drift(f"units: the link to entry {number} by name was overwritten, masked or removed")
+        pids: set[str] = set()
+        invocations: dict[str, str] = {}
+        for unit in units.enabled if units else ():
+            place = units.place(unit) if units else ""
+            if not any("/" in link and Path(link).name == unit for link in links):
+                raise Drift(f"{place} has no enablement link")
+            state, file = self.show(unit, "ActiveState", "FragmentPath")
+            worker = units is not None and unit in units.workers
+            if state != "active":
+                raise (Unproven if worker else Drift)(f"{place} is not active")
+            if Path(file).resolve() != resolved / "systemd" / template(unit):
+                raise Drift(f"{place}: systemd has not loaded this release's unit file")
+            if worker:  # only services have a main process
+                invocations[unit], pid = self.show(unit, "InvocationID", "MainPID")
+                if pid == "0":  # RemainAfterExit=, or a process systemd lost
+                    raise Unproven(f"{place} has no running main process")
+                pids.add(pid)
         try:
             observation = self.spec.health_probe(current, self.run)
         except BaseException as failure:  # A product CLI can exit from inside its probe.
-            raise CommandFailed("health-probe", 1, "") from failure
-        if observation.pid != pid:
-            raise CommandFailed(worker, 1, f"health is for generation {observation.pid}, not main PID {pid}")
-        expected = str(release.resolve() / "config" / self.spec.config_path.name)
-        if observation.config != expected:
-            raise StaleRelease(worker, 1, f"the worker runs {observation.config}, not {expected}")
-        return pid
+            raise Unproven(f"health: {reason(failure)}") from failure
+        if pids and observation.pid not in pids:
+            raise Unproven("health.report names a process that is no worker's main process")
+        if observation.config != str(resolved / "config" / self.spec.config_path.name):
+            raise Unproven("health.report names another release than the current one")
+        return Proof(release.name, links, self.boot_id.read_text().strip(), invocations)
 
-    def health(self, release: Path) -> None:
-        """The restarted worker is live on `release`, and still on the same main process after the
-        window."""
-        window = self.spec.health_seconds
+    def prove(self, release: Path) -> None:
+        """Record `release` as proven: the same units, enabled by the same links, and the same worker
+        invocations before and after the health window."""
+        window = self.pin(release).health_seconds
         self.sleep(window)
-        first = self.live(release)
+        first = self.observe(release)
         self.sleep(window)
-        if self.live(release) != first:
-            raise CommandFailed(self.spec.worker_unit, 1, "the worker restarted during the health window")
+        last = self.observe(release)
+        if last != first:
+            raise Unproven("a worker restarted or a link changed during the health window")
+        last.write(self.spec.root)
 
     def restore(self, record: Activation) -> list[str]:
-        """Hold `record.target`, then put both links back as the record found them, the restored
-        release proven healthy as an activation is, or remove a first install. Every step is
-        attempted even when an earlier one fails; the failures are returned, and any failure is an
-        incomplete rollback."""
-        root = self.spec.root
-        current, origin = root / "current", record.origin
+        """Hold `record.target`, put both links back as the record found them and converge on the
+        restored release, proven as an activation is, or on nothing after a first install. Every
+        step is attempted even when an earlier one fails; why each that failed did."""
+        root, origin = self.spec.root, record.origin
         errors: list[str] = []
         steps: list[Callable[[], object]] = [
             (record.target / ".held").touch,
             lambda: point(root / "previous", record.prior),
+            *([lambda: point(root / "current", origin)] if origin else []),
+            lambda: self.converge(origin),
+            (lambda: self.prove(origin)) if origin else (lambda: point(root / "current", None)),
         ]
-        if origin is not None:  # restored only when the same health proof holds for it
-            steps += [lambda: swap(current, origin), lambda: self.activate(origin), lambda: self.health(origin)]
-        else:
-            steps.append(
-                lambda: self.run(
-                    ["systemctl", "disable", "--now", self.spec.worker_unit, *self.spec.rollback_stop_units]
-                )
-            )
-            try:
-                units = sorted((record.target / "systemd").iterdir())
-                steps += [link.unlink for unit in units if (link := self.units_dir / unit.name).is_symlink()]
-            except OSError as failure:
-                errors.append(failure_summary(failure))
-            steps += [lambda: point(current, None), lambda: self.run(["systemctl", "daemon-reload"])]
         for step in steps:
             try:
                 _ = step()
-            except (CommandFailed, OSError) as failure:
-                errors.append(failure_summary(failure))
+            except Exception as failure:  # whatever failed, the rest is still attempted.
+                errors.append(reason(failure))
         self.log("rollback", "incomplete" if errors else "ok", restored=origin.name if origin else None, errors=errors)
         return errors
 
@@ -612,74 +863,129 @@ class Deployer:
         for old in (root / "releases").iterdir():
             if old not in keep:
                 shutil.rmtree(old)
-        venvs = {(release / "venv").resolve() for release in keep}
+        # The running deployer still imports from its own, which a recovered run may have left behind.
+        venvs = {*((release / "venv").resolve() for release in keep), self.bin.parent.resolve()}
         for old in (root / "venvs").iterdir():
             if old not in venvs:
                 shutil.rmtree(old)
 
     def deploy(self) -> tuple[str, str]:
         """One reconciliation to the fetched head: the envelope status and summary. An open
-        activation record is settled first; it never ends the run, which then reconciles to the
-        head. The one `ok` is returned only for the worker observed live on the head's release."""
-        commit = self.fetch()
+        activation record is settled first; it never ends the run, and one that cannot be settled is
+        superseded by a newer head. The one `ok` is returned only for the head's release observed
+        live, installed as it was when it was proven; `main` publishes it as an error when `tend`
+        left a problem to report."""
+        head = self.fetch()
         root = self.spec.root
-        if (open_record := Activation.read(root)) is not None:
+        problem, unfinished = None, Activation.read(root)
+        self.refuse_foreign(linked(root / "current"), *((unfinished.target, unfinished.origin) if unfinished else ()))
+        if unfinished:
             self.log(
                 "activation",
                 "recover",
-                commit=open_record.target.name,
-                started_at=open_record.started_at,
-                origin=open_record.origin.name if open_record.origin else None,
+                release=unfinished.target.name,
+                origin=unfinished.origin.name if unfinished.origin else None,
             )
-            _ = self.settle(open_record)
-            if Activation.read(root) is not None:
-                return "error", (f"activation of {open_record.target.name[:12]} still open: rollback incomplete")
-        release = root / "releases" / commit
+            problem = self.settle(unfinished)
+            unfinished = Activation.read(root)
+        release = root / "releases" / head
+        current = linked(root / "current")
+        incomplete = f"; the last activation: {problem}" if unfinished else ""
         if (release / ".held").exists():
-            self.log("release", "held", commit=commit)
-            return "error", f"{commit[:12]} held after a failed activation"
-        if (current := linked(root / "current")) != release:
+            self.log("release", "held", release=head)
+            if current and not unfinished and (problem := self.tend(current)):
+                incomplete = f"; {current.name[:12]} could not be reinstalled: {problem}"
+            return "error", f"{head[:12]} held after a failed activation{incomplete}"
+        if unfinished and unfinished.target == release:
+            return "error", f"{head[:12]} could not be reinstalled: {problem}"
+        if current != release or unfinished:
             if not release.exists():
                 self.build(release)
+            self.refuse_foreign(release)
             self.qualify(release)
             record = Activation(
-                release, current, linked(root / "previous"), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                release,
+                unfinished.origin if unfinished else current,
+                unfinished.prior if unfinished else linked(root / "previous"),
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             )
-            record.write(root)
-            self.log("activation", "begin", commit=commit, origin=current.name if current else None)
-            if not self.settle(record):
-                return "error", f"{commit[:12]} failed activation and is held" + (
-                    "; rollback incomplete" if Activation.read(root) is not None else ""
-                )
-        _ = self.live(release)  # the head's release, its worker live: the only success
+            if problem := self.begin(record):
+                return "error", f"{head[:12]} failed activation and is held: {problem}"
+        if problem := self.tend(release):
+            return "error", f"{head[:12]} could not be reinstalled: {problem}"
         self.prune()
-        self.log("release", "running", commit=commit)
-        return "ok", f"{commit[:12]} running"
+        outcome = "running" if self.units(release) else "staged: built and qualified, no unit installed"
+        self.log("release", outcome, release=head)
+        return "ok", f"{head[:12]} {outcome}"
 
-    def settle(self, record: Activation) -> bool:
-        """Carry an open record to a consistent host and report whether its target is active: link
-        `previous` to its origin and `current` to its target, restart onto it and prove it healthy,
-        then close it. A failure, or a target already held, is one rollback; the record closes only
-        once that rollback is complete, so an incomplete one is retried by the next run. Never the
-        run's result: that is `deploy`'s, against the head it fetched."""
+    @property
+    def problem(self) -> Path:
+        """What a run found wrong and has not yet published, kept until a publish succeeds: the host
+        may be well again by the next run, which would otherwise report nothing."""
+        return self.spec.root / "problem.txt"
+
+    def tend(self, release: Path) -> str | None:
+        """Prove the current release live and still installed as it was when it was proven. One that
+        is not converges again; that, or a worker that restarted since the last run in the same
+        boot, is a `problem` to publish even though the host is now well. Why a repair failed, if one did."""
+        root, proven = self.spec.root, Proof.read(self.spec.root)
+        try:
+            seen = self.observe(release)
+            if proven is None or (proven.release, proven.links) != (release.name, seen.links):
+                raise Drift("the units are not installed as last proven")
+        except Drift as drift:
+            found = reason(drift)
+            self.log("units", "drifted", release=release.name, reason=found)
+            write_record(self.problem, f"{release.name[:12]} reinstalled after {found}")
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            return self.begin(Activation(release, release, linked(root / "previous"), now))
+        if seen.boot == proven.boot and seen.invocations != proven.invocations:
+            workers = self.pin(release).units.workers
+            units = [
+                f"workers[{i}]" for i, w in enumerate(workers) if seen.invocations.get(w) != proven.invocations.get(w)
+            ]
+            self.log("worker", "restarted", release=release.name, units=units)
+            write_record(self.problem, f"{release.name[:12]} restarted since the last run: {', '.join(units)}")
+        if seen != proven:
+            seen.write(root)
+        return None
+
+    def begin(self, record: Activation) -> str | None:
+        record.write(self.spec.root)
+        self.log(
+            "activation", "begin", release=record.target.name, origin=record.origin.name if record.origin else None
+        )
+        return self.settle(record)
+
+    def settle(self, record: Activation) -> str | None:
+        """Carry an open record to a consistent host; None when its target is active, else why not: link
+        `previous` to its origin and `current` to its target, converge on it, prove it, then close
+        the record. Any failure, or a target already held, is one rollback; a reinstallation of the
+        current release has none and is retried by the next run, as is an incomplete rollback. Never
+        the run's result: that is `deploy`'s, against the head it fetched."""
         root, release = self.spec.root, record.target
-        commit = release.name
-        if not (release / ".held").exists():
+        reinstall = record.origin == release
+        problem = "held"
+        if reinstall or not (release / ".held").exists():
             try:
-                point(root / "previous", record.origin)
+                if not reinstall:
+                    point(root / "previous", record.origin)
                 point(root / "current", release)
-                self.log("swap", "ok", commit=commit, previous=record.origin.name if record.origin else None)
-                self.activate(release)
-                self.health(release)
-            except (CommandFailed, OSError) as failure:
-                self.log("activate", "failed", commit=commit, reason=failure_summary(failure))
+                self.log("swap", "ok", release=release.name, previous=record.origin.name if record.origin else None)
+                self.converge(release)
+                self.prove(release)
+            except Exception as failure:  # the one boundary: any failure is rolled back or retried.
+                problem = reason(failure)
+                self.log("activate", "failed", release=release.name, reason=problem)
             else:
                 Activation.close(root)
-                self.log("activate", "ok", commit=commit)
-                return True
-        if not self.restore(record):
+                self.log("activate", "ok", release=release.name)
+                return None
+        if not reinstall:
+            if errors := self.restore(record):
+                return f"{problem}; rollback incomplete: {'; '.join(errors)}"
             Activation.close(root)
-        return False
+        return problem
 
 
 def main(
@@ -690,17 +996,26 @@ def main(
     lock_wait: float = LOCK_WAIT_SECONDS,
 ) -> int:
     """Reconcile once under the host deploy lock and publish the result."""
+    _ = os.umask(0o022)  # the service user reads what this installs
     deployer = deployer or Deployer(spec)
-    with deployer.locked(lock_wait) as held:
-        if not held:
-            deployer.log("lock", "busy", waited_seconds=lock_wait, exit=BUSY)
-            return BUSY
-        status, summary = "error", "deploy failed"
-        try:
-            status, summary = deployer.deploy()
-        except (CommandFailed, OSError, ValueError) as failure:
-            deployer.log("deploy", "failed", reason=failure_summary(failure))
-            summary = f"deploy failed: {type(failure).__name__}"
-        finally:
+    try:
+        with deployer.locked(lock_wait) as held:
+            if not held:
+                deployer.log("lock", "busy", waited_seconds=lock_wait, exit=BUSY)
+                return BUSY
+            try:
+                status, summary = deployer.deploy()
+            except (Exception, SystemExit) as failure:  # every failure is published.
+                status, summary = "error", f"deploy failed: {reason(failure)}"
+                deployer.log("deploy", "failed", reason=reason(failure))
+            if status == "ok" and deployer.problem.exists():
+                status, summary = "error", deployer.problem.read_text()
+            if status != "ok":
+                with suppress(OSError):  # a full disk must not keep the failure from being published
+                    write_record(deployer.problem, summary)
             (publish or publisher(spec))(status, summary)
+            deployer.problem.unlink(missing_ok=True)
+    except Exception as failure:  # its text never leaves: an AWS refusal names the account
+        deployer.log("run", "failed", reason=reason(failure))
+        return 1
     return 0 if status == "ok" else 1

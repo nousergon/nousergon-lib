@@ -8,7 +8,7 @@ across the fleet — ``crucible-executor`` (``executor/health_status.py``),
 (``health_status.py``), ``crucible-research`` (``health_status.py``), and
 ``nousergon-data`` (an inline ``_write_module_health`` in
 ``weekly_collector.py``). All five PUT the *same* JSON schema to
-``s3://alpha-engine-research/health/{module}.json`` after every run, and
+``s3://<research-bucket>/health/{module}.json`` after every run, and
 three of them additionally re-implement identical ``read_health`` /
 ``check_upstream_health`` readers. This module is the single consolidation
 target (config#1727, Phase C of epic config#1724) the five call sites will
@@ -69,7 +69,7 @@ _ARTIFACT_FRESHNESS_BUFFER_SECONDS: Final[int] = 60
 # ── Canonical constants ──────────────────────────────────────────────────────
 
 #: The default research bucket every fleet module writes its health stamp to.
-#: Matches the live ``s3://alpha-engine-research/health/{module}.json`` path.
+#: Matches the live ``s3://<research-bucket>/health/{module}.json`` path.
 DEFAULT_HEALTH_BUCKET: Final[str] = "alpha-engine-research"
 
 Status = Literal["ok", "degraded", "failed"]

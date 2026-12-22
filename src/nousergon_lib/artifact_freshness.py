@@ -15,7 +15,7 @@ alert. None watches for silence.
 
 Same class as:
 
-* 2026-05-18 factor-profiles orphan (``s3://alpha-engine-research/factors/``
+* 2026-05-18 factor-profiles orphan (``s3://<research-bucket>/factors/``
   empty for ~2 weeks before audit caught it).
 * 2026-05-23 missing ``signals.json`` (visible only after SF Catch fired
   on the downstream Predictor inference Lambda's hard-fail).
@@ -563,7 +563,7 @@ class ArtifactSpec:
         artifact_id: Stable string identifier, unique across the
             registry. Used as the dedup-key prefix.
         s3_bucket: Bucket holding the artifact (typically
-            ``alpha-engine-research``).
+            ``example-research-bucket``).
         s3_key_template: Key with optional ``{date}`` / ``{trading_day}``
             placeholders. Resolved per-cycle via :func:`_format_key`.
         cadence: Cron-cadence symbol — one of :data:`CADENCE_SYMBOLS`.

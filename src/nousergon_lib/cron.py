@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 
+# Kept for its existing caller and deleted with it; new code reads schedules with workflow_health.read_schedule.
 __all__ = ["cron_interval_hours", "cron_interval_minutes", "schedule_crons"]
 
 # A cron LINE, with the expression left to `_cron_expr` to unwrap. "The rest of

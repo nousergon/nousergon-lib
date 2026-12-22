@@ -20,6 +20,7 @@ import pytest
 from moto import mock_aws
 
 from nousergon_lib.decision_capture import (
+    _DEFAULT_S3_BUCKET,
     _INPUT_SNAPSHOT_DEFAULT_CAP_BYTES,
     DecisionArtifact,
     DecisionCaptureWriteError,
@@ -307,7 +308,7 @@ class TestCaptureDecisionDeterministic:
     def test_capture_with_none_llm_fields(self):
         # Set up moto S3 bucket.
         s3 = boto3.client("s3", region_name="us-east-1")
-        s3.create_bucket(Bucket="alpha-engine-research")
+        s3.create_bucket(Bucket=_DEFAULT_S3_BUCKET)
 
         # Capture a deterministic decision.
         s3_key = capture_decision(
@@ -323,7 +324,7 @@ class TestCaptureDecisionDeterministic:
 
         # Verify object lands at the canonical path.
         assert s3_key == "decision_artifacts/2026/05/11/executor:entry_triggers/run-2026-05-11.json"
-        body = s3.get_object(Bucket="alpha-engine-research", Key=s3_key)["Body"].read()
+        body = s3.get_object(Bucket=_DEFAULT_S3_BUCKET, Key=s3_key)["Body"].read()
         artifact = DecisionArtifact.model_validate_json(body)
 
         # The persisted artifact carries None for both LLM fields.
@@ -511,7 +512,7 @@ def mocked_s3():
     """moto-mocked S3 client + pre-created bucket."""
     with mock_aws():
         client = boto3.client("s3", region_name="us-east-1")
-        client.create_bucket(Bucket="alpha-engine-research")
+        client.create_bucket(Bucket=_DEFAULT_S3_BUCKET)
         yield client
 
 
@@ -543,7 +544,7 @@ class TestCaptureDecisionHappyPath:
     def test_artifact_content_round_trips(self, mocked_s3):
         s3_key = capture_decision(**_minimal_capture_kwargs(mocked_s3))
         obj = mocked_s3.get_object(
-            Bucket="alpha-engine-research", Key=s3_key,
+            Bucket=_DEFAULT_S3_BUCKET, Key=s3_key,
         )
         body = json.loads(obj["Body"].read())
         # Round-trip via DecisionArtifact for full validation
@@ -559,7 +560,7 @@ class TestCaptureDecisionHappyPath:
     def test_content_type_is_json(self, mocked_s3):
         s3_key = capture_decision(**_minimal_capture_kwargs(mocked_s3))
         obj = mocked_s3.get_object(
-            Bucket="alpha-engine-research", Key=s3_key,
+            Bucket=_DEFAULT_S3_BUCKET, Key=s3_key,
         )
         assert obj["ContentType"] == "application/json"
 
@@ -569,23 +570,23 @@ class TestCaptureDecisionHappyPath:
             input_data_summary="Sector=Technology, 5 candidates",
         )
         s3_key = capture_decision(**kwargs)
-        obj = mocked_s3.get_object(Bucket="alpha-engine-research", Key=s3_key)
+        obj = mocked_s3.get_object(Bucket=_DEFAULT_S3_BUCKET, Key=s3_key)
         artifact = DecisionArtifact.model_validate(json.loads(obj["Body"].read()))
         assert artifact.input_data_summary == "Sector=Technology, 5 candidates"
 
     def test_custom_bucket_and_prefix(self, mocked_s3):
         # Pre-create the alternate bucket
-        mocked_s3.create_bucket(Bucket="my-alt-bucket")
+        mocked_s3.create_bucket(Bucket="example-alt-bucket")
         s3_key = capture_decision(
             **_minimal_capture_kwargs(
                 mocked_s3,
-                s3_bucket="my-alt-bucket",
+                s3_bucket="example-alt-bucket",
                 s3_prefix="staging/dec_arts",
             )
         )
         assert s3_key.startswith("staging/dec_arts/2026/04/29/")
         # Content should be in the custom bucket
-        obj = mocked_s3.get_object(Bucket="my-alt-bucket", Key=s3_key)
+        obj = mocked_s3.get_object(Bucket="example-alt-bucket", Key=s3_key)
         assert obj["ContentType"] == "application/json"
 
     def test_idempotent_overwrite_on_same_key(self, mocked_s3):
@@ -599,7 +600,7 @@ class TestCaptureDecisionHappyPath:
         kwargs2["agent_output"] = {"recommendations": [{"ticker": "MSFT"}]}
         s3_key = capture_decision(**kwargs2)
 
-        obj = mocked_s3.get_object(Bucket="alpha-engine-research", Key=s3_key)
+        obj = mocked_s3.get_object(Bucket=_DEFAULT_S3_BUCKET, Key=s3_key)
         body = json.loads(obj["Body"].read())
         # Second write wins
         assert body["agent_output"]["recommendations"][0]["ticker"] == "MSFT"
@@ -614,7 +615,7 @@ class TestCaptureDecisionTruncation:
             input_data_snapshot={"small": "ok", "huge_chunks": huge_field},
         )
         s3_key = capture_decision(**kwargs)
-        obj = mocked_s3.get_object(Bucket="alpha-engine-research", Key=s3_key)
+        obj = mocked_s3.get_object(Bucket=_DEFAULT_S3_BUCKET, Key=s3_key)
         artifact = DecisionArtifact.model_validate(json.loads(obj["Body"].read()))
 
         assert artifact.input_data_truncated_at is not None
@@ -633,7 +634,7 @@ class TestCaptureDecisionTruncation:
             input_data_snapshot={"a": "small", "b": [1, 2, 3]},
         )
         s3_key = capture_decision(**kwargs)
-        obj = mocked_s3.get_object(Bucket="alpha-engine-research", Key=s3_key)
+        obj = mocked_s3.get_object(Bucket=_DEFAULT_S3_BUCKET, Key=s3_key)
         artifact = DecisionArtifact.model_validate(json.loads(obj["Body"].read()))
         assert artifact.input_data_truncated_at is None
 
@@ -645,7 +646,7 @@ class TestCaptureDecisionTruncation:
             snapshot_cap_bytes=200,
         )
         s3_key = capture_decision(**kwargs)
-        obj = mocked_s3.get_object(Bucket="alpha-engine-research", Key=s3_key)
+        obj = mocked_s3.get_object(Bucket=_DEFAULT_S3_BUCKET, Key=s3_key)
         artifact = DecisionArtifact.model_validate(json.loads(obj["Body"].read()))
         assert artifact.input_data_truncated_at is not None
 
@@ -655,7 +656,7 @@ class TestCaptureDecisionTimestamp:
         ts = datetime(2026, 4, 29, 22, 30, 45, tzinfo=timezone.utc)
         kwargs = _minimal_capture_kwargs(mocked_s3, timestamp=ts)
         s3_key = capture_decision(**kwargs)
-        obj = mocked_s3.get_object(Bucket="alpha-engine-research", Key=s3_key)
+        obj = mocked_s3.get_object(Bucket=_DEFAULT_S3_BUCKET, Key=s3_key)
         artifact = DecisionArtifact.model_validate(json.loads(obj["Body"].read()))
         # ISO format starts with the supplied date+time
         assert artifact.timestamp.startswith("2026-04-29T22:30:45")
@@ -668,7 +669,7 @@ class TestCaptureDecisionTimestamp:
         s3_key = capture_decision(**kwargs)
         after = datetime.now(timezone.utc)
 
-        obj = mocked_s3.get_object(Bucket="alpha-engine-research", Key=s3_key)
+        obj = mocked_s3.get_object(Bucket=_DEFAULT_S3_BUCKET, Key=s3_key)
         artifact = DecisionArtifact.model_validate(json.loads(obj["Body"].read()))
         captured = datetime.fromisoformat(artifact.timestamp)
         assert before <= captured <= after
@@ -679,11 +680,11 @@ class TestCaptureDecisionTimestamp:
 
 class TestCaptureDecisionHardFail:
     def test_missing_bucket_raises(self, mocked_s3):
-        # mocked_s3 has only "alpha-engine-research"; route to a bucket
+        # mocked_s3 has only _DEFAULT_S3_BUCKET; route to a bucket
         # that doesn't exist
         kwargs = _minimal_capture_kwargs(
             mocked_s3,
-            s3_bucket="this-bucket-does-not-exist",
+            s3_bucket="example-missing-bucket",
         )
         with pytest.raises(DecisionCaptureWriteError, match=r"Failed to write"):
             capture_decision(**kwargs)
@@ -691,7 +692,7 @@ class TestCaptureDecisionHardFail:
     def test_error_message_names_the_s3_path(self, mocked_s3):
         kwargs = _minimal_capture_kwargs(
             mocked_s3,
-            s3_bucket="missing-bucket",
+            s3_bucket="example-missing-bucket",
             run_id="run-x",
             agent_id="cio",
         )
@@ -702,13 +703,13 @@ class TestCaptureDecisionHardFail:
             msg = str(e)
             # Bucket name + S3 key both named in the error so operator
             # can find the failed write quickly
-            assert "missing-bucket" in msg
+            assert "example-missing-bucket" in msg
             assert "decision_artifacts/2026/04/29/cio/run-x.json" in msg
 
     def test_error_chains_underlying_boto_exception(self, mocked_s3):
         kwargs = _minimal_capture_kwargs(
             mocked_s3,
-            s3_bucket="this-bucket-does-not-exist",
+            s3_bucket="example-missing-bucket",
         )
         try:
             capture_decision(**kwargs)
@@ -722,7 +723,7 @@ class TestCaptureDecisionHardFail:
         """Critical guard per feedback_no_silent_fails: capture_decision
         MUST raise on S3 failure, NOT log-and-continue."""
         kwargs = _minimal_capture_kwargs(
-            mocked_s3, s3_bucket="missing-bucket",
+            mocked_s3, s3_bucket="example-missing-bucket",
         )
         # If this test ever fails, it means someone has loosened the
         # hard-fail contract. Capture the regression at the source.
@@ -775,7 +776,7 @@ class TestReproducibilityProvenance:
             data_snapshot_id="arctic:universe@v812",
         )
         s3_key = capture_decision(**kwargs)
-        obj = mocked_s3.get_object(Bucket="alpha-engine-research", Key=s3_key)
+        obj = mocked_s3.get_object(Bucket=_DEFAULT_S3_BUCKET, Key=s3_key)
         art = DecisionArtifact.model_validate(json.loads(obj["Body"].read()))
         assert art.code_sha == "deadbee"
         assert art.data_snapshot_id == "arctic:universe@v812"
@@ -805,7 +806,7 @@ class TestTraceJoin:
             span_id="00f067aa0ba902b7",
         )
         s3_key = capture_decision(**kwargs)
-        obj = mocked_s3.get_object(Bucket="alpha-engine-research", Key=s3_key)
+        obj = mocked_s3.get_object(Bucket=_DEFAULT_S3_BUCKET, Key=s3_key)
         art = DecisionArtifact.model_validate(json.loads(obj["Body"].read()))
         assert art.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
         assert art.span_id == "00f067aa0ba902b7"
