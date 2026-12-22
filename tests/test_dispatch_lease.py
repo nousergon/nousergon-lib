@@ -56,7 +56,7 @@ class FakeS3:
         self._objects.pop((Bucket, Key), None)
 
 
-BUCKET = "alpha-engine-research-test"
+BUCKET = "example-research-test"
 LOCK_KEY = "locks/groom-lane-mid-only.lock"
 
 

@@ -1528,7 +1528,7 @@ def test_the_real_registry_row_component_id_shape_is_not_an_action(tmp_path):
         "origin: ne-weekly-freshness-pipeline:DataPhase1\n"
         "log_location_reason: Owning pipeline 'ne-weekly-freshness-pipeline:DataPhase1'\n"
         "  (plan 4.4).\n"
-        "alert_channel: sns:alpha-engine-alerts\n",
+        "alert_channel: sns:example-alerts\n",
     )
     assert issues == []
     assert counts["actions_context_fallback"] == 0
@@ -1743,10 +1743,10 @@ def test_the_iam_glob_helpers_match_the_private_resolver():
 
 
 @pytest.mark.parametrize("line", [
-    '    AUDIENCE = "dm:U0CK3S979JP"',
-    "    TARGETS = frozenset({'channel:C0CP7ST4THD'})",
+    '    AUDIENCE = "dm:U0AB12CD34E"',
+    "    TARGETS = frozenset({'channel:C0AB12CD34E'})",
     '    route = {"to": "dm:D0AB12CD34E"}',
-    '    targets = ["channel:C0CP7ST4THD", "dm:U0CK3S979JP"]',
+    '    targets = ["channel:C0AB12CD34E", "dm:U0AB12CD34E"]',
 ])
 def test_a_slack_target_id_is_not_an_entitlement(line):
     """An all-upper-case id after the colon is an opaque identifier, not a
@@ -1808,7 +1808,7 @@ def test_a_plain_word_under_an_action_key_is_not_a_grant(line):
 
 def test_a_slack_id_under_a_lowercase_action_key_is_not_a_grant():
     issues, _ = gate.findings(
-        _diff("scripts/notify.py", '    {"action": "dm:U0CK3S979JP"}'), DOC)
+        _diff("scripts/notify.py", '    {"action": "dm:U0AB12CD34E"}'), DOC)
     assert issues == []
 
 
@@ -1837,7 +1837,7 @@ def test_a_real_grant_beside_the_i14905_shapes_still_fails(line, needle):
 def test_a_slack_target_beside_a_real_grant_flags_only_the_grant():
     issues, counts = gate.findings(_diff(
         "scripts/build_policy.py",
-        '    AUDIENCE = "dm:U0CK3S979JP"',
+        '    AUDIENCE = "dm:U0AB12CD34E"',
         '    stmt = {"Effect": "Allow", "Action": "textract:DetectDocumentText"}',
     ), DOC)
     assert len(issues) == 1 and "textract" in issues[0]
@@ -1866,7 +1866,7 @@ def test_a_boto3_policy_document_still_fails(tmp_path):
 def test_a_json_policy_action_list_still_fails_beside_slack_targets(tmp_path):
     issues, _ = _graded(tmp_path, "infra/policy.json", (
         '{\n'
-        '  "audience": "dm:U0CK3S979JP",\n'
+        '  "audience": "dm:U0AB12CD34E",\n'
         '  "Statement": [\n'
         '    {"Effect": "Allow", "Action": ["s3:GetObject", "sagemaker:CreateEndpoint"]}\n'
         '  ]\n'

@@ -121,7 +121,7 @@ from nousergon_lib.alerts import publish
 
 spec = ArtifactSpec(
     artifact_id="backtest_pit_parity",
-    s3_bucket="alpha-engine-research",
+    s3_bucket="example-research-bucket",
     s3_key_template="backtest/{date}/pit_parity.json",
     cadence="saturday_sf",
     sla_minutes_after_cron=180,
@@ -152,7 +152,7 @@ from nousergon_lib.artifact_resolution import get_json_windowed
 # Walks back day-by-day from run_date (default 10d); skips corrupt mid-writes,
 # returns the freshest GOOD instance + its real provenance date.
 doc, src_date, age_days, key = get_json_windowed(
-    s3_client, "alpha-engine-research", "backtest/{date}/e2e_lift.json", run_date,
+    s3_client, "example-research-bucket", "backtest/{date}/e2e_lift.json", run_date,
 )
 if doc is None:
     ...  # genuinely N/A past the window — never silently graded "today"
@@ -168,7 +168,7 @@ Single source of truth, consolidating ≥4 independent reimplementations of this
 from nousergon_lib.decision_set import load_decision_set, DecisionSetUnavailable, CUT_SCANNER_CANDIDATES
 
 try:
-    result = load_decision_set(cut=CUT_SCANNER_CANDIDATES, bucket="alpha-engine-research")
+    result = load_decision_set(cut=CUT_SCANNER_CANDIDATES, bucket="example-research-bucket")
 except DecisionSetUnavailable:
     ...  # raised, never widened to signals.json::universe — see module docstring
 tickers = result["tickers"]
@@ -326,7 +326,7 @@ Requires the `[rag]` extra. Embeddings are Voyage `voyage-3-lite` (512d); the da
 
 #### S3 parquet batch tier + local ANN (config#2958)
 
-`ingest_document` mirrors every document + its chunks to `s3://alpha-engine-research/rag/parquet/doc_type=.../filed_date=.../<doc_id>.parquet` (Hive-partitioned, append-only, best-effort relative to the Neon insert — see `parquet_mirror.py`'s module docstring). Batch consumers (`filing_change_detection`, evals, backtests) read this partition set instead of querying Neon, so a full-corpus batch scan costs **zero Neon egress**:
+`ingest_document` mirrors every document + its chunks to `s3://<research-bucket>/rag/parquet/doc_type=.../filed_date=.../<doc_id>.parquet` (Hive-partitioned, append-only, best-effort relative to the Neon insert — see `parquet_mirror.py`'s module docstring). Batch consumers (`filing_change_detection`, evals, backtests) read this partition set instead of querying Neon, so a full-corpus batch scan costs **zero Neon egress**:
 
 ```python
 from nousergon_lib.rag.local_ann import list_parquet_keys, load_corpus_dataframe, build_local_ann_index
@@ -362,7 +362,7 @@ Exit 0 on `Success`; exit 1 on any terminal non-Success status, send-command fai
 
 ### `ssm_log_capture` — SSM-step log capture + S3 ship-on-exit chokepoint
 
-Pairs with `ssm_dispatcher` on the SSM target side. The dispatcher script tells the target instance to invoke `python -m nousergon_lib.ssm_log_capture run --slug X --log /var/log/X.log -- bash <launcher>`; the target wrapper tees the launcher's stdout/stderr to a local log file and to its own stdout (so the SSM `StandardOutputContent` channel still surfaces output to the dispatcher), then on exit ships the full local log to `s3://alpha-engine-research/_ssm_logs/{slug}/{date}/{host}-{time}.log` regardless of the inner exit code. Replaces the inline `trap 'aws s3 cp ...' EXIT` pattern that broke under ASL `States.Array` escape semantics (2026-05-22 Friday-PM dry-pass catch).
+Pairs with `ssm_dispatcher` on the SSM target side. The dispatcher script tells the target instance to invoke `python -m nousergon_lib.ssm_log_capture run --slug X --log /var/log/X.log -- bash <launcher>`; the target wrapper tees the launcher's stdout/stderr to a local log file and to its own stdout (so the SSM `StandardOutputContent` channel still surfaces output to the dispatcher), then on exit ships the full local log to `s3://<research-bucket>/_ssm_logs/{slug}/{date}/{host}-{time}.log` regardless of the inner exit code. Replaces the inline `trap 'aws s3 cp ...' EXIT` pattern that broke under ASL `States.Array` escape semantics (2026-05-22 Friday-PM dry-pass catch).
 
 ### `ec2_spot` — capacity-resilient spot-launch chokepoint
 
@@ -374,7 +374,7 @@ Extracted (config#2106) from two independent implementations of the same three p
 
 ### `locks` — producer-side writer locks via S3 conditional PUT
 
-`universe_writer_lock(writer_id, ttl_seconds=3600)` context manager that uses `PutObject(IfNoneMatch="*")` to claim a single-writer lease on `s3://alpha-engine-research/locks/universe-writer.lock`. The first writer's conditional PUT succeeds; subsequent writers get `LockHeldByAnotherWriterError` carrying the live `LockHolder` body (writer_id + started_at + ttl_epoch + hostname + pid) for operator diagnostics. Soft-TTL self-recovery deletes-and-re-acquires when the on-disk lock's `ttl_epoch` has elapsed; the operator-side S3 lifecycle on `locks/` (expires-after-days=1) is the hard backstop. Release on context exit is best-effort and never masks an inner exception. Closes the producer-side half of the same single-writer-per-resource invariant the SF MutualExclusionGuard (DynamoDB-side) covers at the Step Function entry point; the lib lift is the chokepoint that picks up the third adopter for free (predictor weight-promote, backfill loops, etc.).
+`universe_writer_lock(writer_id, ttl_seconds=3600)` context manager that uses `PutObject(IfNoneMatch="*")` to claim a single-writer lease on `s3://<research-bucket>/locks/universe-writer.lock`. The first writer's conditional PUT succeeds; subsequent writers get `LockHeldByAnotherWriterError` carrying the live `LockHolder` body (writer_id + started_at + ttl_epoch + hostname + pid) for operator diagnostics. Soft-TTL self-recovery deletes-and-re-acquires when the on-disk lock's `ttl_epoch` has elapsed; the operator-side S3 lifecycle on `locks/` (expires-after-days=1) is the hard backstop. Release on context exit is best-effort and never masks an inner exception. Closes the producer-side half of the same single-writer-per-resource invariant the SF MutualExclusionGuard (DynamoDB-side) covers at the Step Function entry point; the lib lift is the chokepoint that picks up the third adopter for free (predictor weight-promote, backfill loops, etc.).
 
 ### `dispatch_lease` — per-lane singleton dispatch lease (async-hold, TTL + forced override)
 

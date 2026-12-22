@@ -4,7 +4,7 @@
 
 ## What the marker says, and what it cannot say
 
-``s3://alpha-engine-research/_sf_completion/<pipeline>/<run_date>.json`` is
+``s3://<research-bucket>/_sf_completion/<pipeline>/<run_date>.json`` is
 written by the state machine itself, from a ``States.Format`` body::
 
     {"sf": "...", "execution_arn": "...", "status": "SUCCEEDED",
