@@ -10,8 +10,9 @@ This module declares what must be measured and measures it. The verdict, the pub
 exit status come from :func:`nousergon_lib.run_check.run_check`. The declared keys are:
 
 * ``day:DATE``, each graded day: ``unknown`` with no counted line, which is never zero, or with a
-  line that cannot be used (no product, SKU or repository, an unexpected unit, a negative or
-  fractional quantity). Otherwise ``attention`` over the cap, else ``ok``.
+  line that cannot be used (no product, SKU, unit or repository, minutes under a product other than
+  Actions, an unexpected unit, a negative or fractional quantity), or when its row could not be
+  stored because a run that started later had written it. Otherwise ``attention`` over the cap, else ``ok``.
 * ``repo:NAME``, each counted repository: ``ok`` with a line on the newest settled day, or when
   GitHub still resolves its full name (idle). ``unknown`` when it does not: renamed, moved, deleted
   or mistyped.
@@ -20,7 +21,8 @@ exit status come from :func:`nousergon_lib.run_check.run_check`. The declared ke
   day is ``unknown``.
 
 A breach stays in the graded days, and the check stays red, for at most ``--days`` days. After an
-outage longer than that, one run with a larger ``--days`` stores and grades the gap.
+outage longer than that, start the scheduled unit once with a larger ``--days``: it stores and
+grades the gap, and stays the only publisher.
 
 A day that is ``unknown`` is not stored, so a partial total never replaces a good one. If GitHub
 corrects a settled day, up or down, the next run stores the corrected total. A row carries the
@@ -177,8 +179,11 @@ def daily_usage(
     for item in items:
         product, sku, unit = (text.strip().casefold() for text in (item.product, item.sku, item.unit_type))
         unusable = days[item.day].unusable
-        if not product or not sku or not f"{product}{sku}".isprintable():
-            unusable.append("a line has no readable product or SKU")
+        if not (product and sku and unit) or not f"{product}{sku}{unit}".isprintable():
+            unusable.append("a line has no readable product, SKU or unit")
+            continue
+        if product != "actions" and unit == "minutes":
+            unusable.append("a line in minutes is not under the product Actions")
             continue
         # Every Actions SKU is runner time except the storage ones, which GitHub names "storage".
         if product != "actions" or ("storage" in sku and unit != "minutes"):
@@ -233,18 +238,19 @@ def database_time(database_url: str) -> datetime:
 
 def store(
     database_url: str, reports: Mapping[date, Mapping[str, object]], run_id: str, observed_at: datetime
-) -> int:
-    """Upsert every report in one transaction. Returns how many rows a run that started later had written."""
+) -> list[date]:
+    """Upsert every report in one transaction. Returns the days refused: a later run had written their row."""
     import psycopg2
 
-    kept = 0
+    refused: list[date] = []
     with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
         cursor.execute("SET LOCAL statement_timeout = '30s'")
         cursor.execute(DDL)
         for day, report in sorted(reports.items()):
             cursor.execute(UPSERT, (day, observed_at, run_id, json.dumps(report)))
-            kept += cursor.rowcount == 0
-    return kept
+            if cursor.rowcount != 1:
+                refused.append(day)
+    return refused
 
 
 def _log(step: str, run_id: str, **fields: object) -> None:
@@ -296,8 +302,10 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
     _log("read", run_id, days={str(day): value for day, (value, _) in grades.items()})
     if observed_at is not None:
         reports = {day: day_report(day, days[day].minutes, cap) for day in usable}
-        kept = store(_env(DATABASE_URL_ENV), reports, run_id, observed_at)
-        _log("store", run_id, stored=len(reports) - kept, kept_from_a_later_run=kept)
+        refused = store(_env(DATABASE_URL_ENV), reports, run_id, observed_at)
+        _log("store", run_id, stored=len(reports) - len(refused), refused=[str(day) for day in refused])
+        for day in refused:
+            grades[day] = "unknown", f"not stored, a run that started later wrote this row; {grades[day][1]}"
 
     measured = [state(f"day:{day}", value, detail, day) for day, (value, detail) in grades.items()]
     for repo in args.repo:

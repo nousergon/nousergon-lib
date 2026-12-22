@@ -133,9 +133,22 @@ def test_a_paused_run_does_not_put_older_minutes_back(database_url, first_to_com
     runs = [({"minutes": 70}, "early", early), ({"minutes": 150}, "late", late)]
     if first_to_commit == "started-second":
         runs.reverse()
-    kept = [actions_billing.store(database_url, {day: report}, run_id, at) for report, run_id, at in runs]
-    assert kept == ([0, 0] if first_to_commit == "started-first" else [0, 1])
+    refused = [actions_billing.store(database_url, {day: report}, run_id, at) for report, run_id, at in runs]
+    assert refused == ([[], []] if first_to_commit == "started-first" else [[], [day]])
     assert rows(database_url)[day] == {"minutes": 150}
+
+
+def test_a_day_whose_row_was_refused_is_not_healthy(database_url, measured, monkeypatch):
+    """A row dated in the future would otherwise refuse every write while the check stays ok."""
+    fake_github(monkeypatch, [item("2030-02-28", 60), item("2030-03-01", 70)])
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    actions_billing.store(database_url, {NEWEST: {}}, "future", datetime(2999, 1, 1, tzinfo=timezone.utc))
+    actions_billing.main(ARGS)
+    assert (measured[-1]["day:2030-02-28"][0], measured[-1]["day:2030-03-01"]) == (
+        "ok", ("unknown", "not stored, a run that started later wrote this row; 70 minutes, cap 100"))
+    with psycopg2.connect(database_url) as conn, conn.cursor() as cursor:
+        cursor.execute("DELETE FROM gha_billing_daily")
+    conn.close()
 
 
 def test_the_database_time_is_noted_before_github_is_read(monkeypatch, measured):
@@ -144,7 +157,7 @@ def test_the_database_time_is_noted_before_github_is_read(monkeypatch, measured)
     api = actions_billing.api_json
     monkeypatch.setattr(actions_billing, "api_json", lambda *a: order.append("github") or api(*a))
     monkeypatch.setattr(actions_billing, "database_time", lambda _url: order.append("clock") or NOW)
-    monkeypatch.setattr(actions_billing, "store", lambda *a: order.append("store") or 0)
+    monkeypatch.setattr(actions_billing, "store", lambda *a: order.append("store") or [])
     monkeypatch.setenv("DATABASE_URL", "unused")
     actions_billing.main(ARGS)
     assert order == ["clock", "github", "github", "store"]
@@ -169,7 +182,7 @@ def run(monkeypatch, measured, rows, *args, names=None):
     stored: list[date] = []
     fake_github(monkeypatch, rows, names)
     monkeypatch.setattr(actions_billing, "database_time", lambda _url: NOW)
-    monkeypatch.setattr(actions_billing, "store", lambda _url, reports, *_: stored.extend(reports) or 0)
+    monkeypatch.setattr(actions_billing, "store", lambda _url, reports, *_: stored.extend(reports) or [])
     monkeypatch.setenv("DATABASE_URL", "unused")
     actions_billing.main([*ARGS, *args])
     return measured[-1], stored
@@ -233,6 +246,8 @@ def test_no_unusable_line_or_empty_day_is_healthy_and_none_hides_a_breach(minute
     pytest.param({"repositoryName": "/private-a"}, id="a-name-with-an-empty-owner-is-counted-as-ours"),
     pytest.param({"repositoryName": "example/private-a/x"}, id="a-longer-path-is-counted-by-one-part"),
     pytest.param({"product": "acti\x00ons"}, id="a-damaged-product-is-taken-for-another-product"),
+    pytest.param({"product": "act"}, id="minutes-under-an-unknown-product-are-dropped"),
+    pytest.param({"unitType": ""}, id="a-line-without-a-unit-is-dropped"),
     pytest.param({"product": ""}, id="a-line-without-a-product-is-dropped"),
     pytest.param({"quantity": -40}, id="negative-minutes-cancel-real-usage"),
     pytest.param({"quantity": 1.5}, id="fractional-minutes-are-truncated"),
