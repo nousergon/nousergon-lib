@@ -40,6 +40,7 @@ DATA_FILES = {
     "rag/migrations/0001_content_tsv.sql": _SQL,
     "rag/migrations/0002_news_external_id.sql": _SQL,
     "rag/schema.sql": _SQL,
+    "review-rubric.md": "the review rubric, written for any repository",
 }
 
 
