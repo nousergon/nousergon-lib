@@ -16,7 +16,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # Says which changes a red-line check would hold, and holds none, not even when it fails itself.
-      - uses: nousergon/nousergon-lib/.github/actions/red-line@b347a608f140bfdf852de55ecdb2337751b8211a
+      - uses: nousergon/nousergon-lib/.github/actions/red-line@719de60f67665db2bd887ac5a96f7494daae2c80
         continue-on-error: true
         timeout-minutes: 5
         with:
