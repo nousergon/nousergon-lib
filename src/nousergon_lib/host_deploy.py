@@ -22,17 +22,27 @@ import argparse
 import json
 import shlex
 import shutil
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationInfo, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, ValidationInfo, model_validator
 from typing_extensions import Self
 
 from nousergon_lib import host_release
 from nousergon_lib.github_app import CredentialConfig
-from nousergon_lib.host_release import CommandFailed, HealthObservation, ReleasePin, ReleaseSpec, Run, Units
+from nousergon_lib.host_release import (
+    CommandFailed,
+    HealthObservation,
+    Refused,
+    ReleasePin,
+    ReleaseSpec,
+    Run,
+    Units,
+    failure_summary,
+)
 from nousergon_lib.yaml_strict import safe_load_unique
 
 Argv = tuple[str, ...]
@@ -61,8 +71,15 @@ class Release(_Section):
 class Source(_Section):
     #: `owner/name` on GitHub.
     repository: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
+    #: In the product's own folder.
     config: Path
     branch: str = "main"
+
+    @model_validator(mode="after")
+    def _own_folder(self) -> Self:
+        if self.config.is_absolute() or ".." in self.config.parts or self.config.parent == Path():
+            raise ValueError("config must be a relative path inside the product's own folder")
+        return self
 
 
 class Credentials(_Section):
@@ -80,11 +97,11 @@ class Metric(_Section):
 class Health(_Section):
     """What proves a release live, beyond what `host_release.Deployer.observe` proves of its units."""
 
-    seconds: float = Field(default=120, gt=0, le=host_release.HEALTH_SECONDS_MAX)
+    seconds: float = Field(default=120, gt=0, le=900)
     #: Each must exit 0.
     commands: tuple[Argv, ...] = ()
     #: Prints JSON with the `pid` that is ready and the configuration path (`release`) it started
-    #: from. Without it no process is compared: the worker runs the release its last restart activated.
+    #: from. Required with `workers`: nothing else says which release a process runs.
     report: Argv | None = None
 
 
@@ -101,7 +118,7 @@ class Deploy(_Section):
     health: Health = Health()
     credentials: Credentials | None = None
     package: str = ""
-    lock_asset: str = ""
+    lock_asset: Annotated[str, StringConstraints(pattern=r"^([A-Za-z0-9_][A-Za-z0-9_.-]*)?$")] = ""
     release_url_template: str = ""
     lock_path: Path | None = None
     #: What `host_release.Units` declares; every other unit file is only linked.
@@ -110,21 +127,36 @@ class Deploy(_Section):
     render: Argv | None = None
     qualify: tuple[Argv, ...] = ()
 
+    @model_validator(mode="after")
+    def _complete(self) -> Self:
+        if bool(self.lock_asset and self.release_url_template) == (self.lock_path is not None):
+            raise ValueError("takes exactly one lock source: lock_asset with release_url_template, or lock_path")
+        if self.lock_path and (self.lock_path.is_absolute() or ".." in self.lock_path.parts):
+            raise ValueError("lock_path must be relative to the configuration repository")
+        if self.workers and self.health.report is None:
+            raise ValueError("workers require health.report")
+        return self
+
 
 def load(config: Path, *, other_release: bool = False) -> Deploy:
     """The file's `deploy` section; `other_release` tolerates keys this version does not know."""
     try:
         document = safe_load_unique(config.read_text(encoding="utf-8"))
     except yaml.YAMLError:  # its message quotes the rejected line
-        raise ValueError(f"{config.name} is not valid YAML") from None
+        raise Refused(f"{config.name} is not valid YAML") from None
     if not isinstance(document, dict) or "deploy" not in document:
-        raise ValueError(f"{config.name} has no deploy section")
-    return Deploy.model_validate(cast(dict[str, object], document)["deploy"], context=other_release)
+        raise Refused(f"{config.name} has no deploy section")
+    try:
+        return Deploy.model_validate(cast(dict[str, object], document)["deploy"], context=other_release)
+    except ValidationError as refused:
+        problems = refused.errors(include_url=False, include_input=False, include_context=False)
+        reasons = [f"{'.'.join(map(str, problem['loc'])) or 'deploy'}: {problem['msg']}" for problem in problems]
+        raise Refused("; ".join(reasons)) from None
 
 
 def spec(block: Deploy) -> ReleaseSpec:
-    """The section as a `ReleaseSpec`. Facts a release owns (its pin, worker, commands and units)
-    are read from that release's copy of the file, never from the running one."""
+    """The section as a `ReleaseSpec`. Facts a release owns (its pin, install facts, commands and
+    units) are read from that release's copy of the file, never from the running one."""
     name = block.source.config.name
 
     def release_block(release: Path) -> Deploy:
@@ -132,8 +164,21 @@ def spec(block: Deploy) -> ReleaseSpec:
 
     def load_pin(config: Path) -> ReleasePin:
         stated = load(config, other_release=True)
-        pin = stated.release
-        return ReleasePin(pin.version, pin.lock_sha256, Units(stated.workers, stated.enable), pin.staged)
+        return ReleasePin(
+            version=stated.release.version,
+            lock_sha256=stated.release.lock_sha256,
+            units=Units(stated.workers, stated.enable),
+            python=stated.python,
+            user=stated.user,
+            group=stated.group,
+            home=stated.home,
+            health_seconds=stated.health.seconds,
+            package=stated.package,
+            lock_asset=stated.lock_asset,
+            release_url_template=stated.release_url_template,
+            lock_path=stated.lock_path,
+            staged=stated.release.staged,
+        )
 
     def render_units(release: Path, directory: Path, run: Run) -> None:
         render = release_block(release).render
@@ -190,11 +235,7 @@ def spec(block: Deploy) -> ReleaseSpec:
 
     return ReleaseSpec(
         product=block.product,
-        user=block.user,
-        group=block.group,
-        home=block.home,
         root=block.root,
-        python=block.python,
         source_repo=f"https://github.com/{block.source.repository}.git",
         source_branch=block.source.branch,
         config_path=block.source.config,
@@ -204,11 +245,6 @@ def spec(block: Deploy) -> ReleaseSpec:
         health_probe=health_probe,
         metric_namespace=block.metric.namespace,
         metric_region=block.metric.region,
-        package=block.package,
-        lock_asset=block.lock_asset,
-        release_url_template=block.release_url_template,
-        lock_path=block.lock_path,
-        health_seconds=block.health.seconds,
         credential_helper=credential_helper if block.credentials else None,
     )
 
@@ -217,7 +253,7 @@ def static_units(folder: Path, render: Argv | None) -> Path | None:
     """The folder's `units/`, or None when `render` writes the units; having both or neither is refused."""
     units = folder / "units"
     if (render is None) != units.is_dir():
-        raise ValueError("a deploy section takes exactly one unit source: units/ or render")
+        raise Refused("a deploy section takes exactly one unit source: units/ or render")
     return units if render is None else None
 
 
@@ -234,13 +270,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     contract = steps.add_parser("contract", help="print the published signals, or check an alarm against them")
     _ = contract.add_argument("--alarm", type=Path)
     args = parser.parse_args(argv)
-    config = cast(Path, args.config)
+    try:
+        return step(args.step, args.config, getattr(args, "alarm", None))
+    except Exception as failure:
+        print(json.dumps({"ok": False, "reason": failure_summary(failure)}, sort_keys=True), file=sys.stderr)
+        return 1
+
+
+def step(name: str, config: Path, alarm: Path | None) -> int:
     block = load(config)
-    release = spec(block)
-    if args.step == "deploy":
-        return host_release.main(release)
-    if args.step == "contract":
-        return host_release.describe(block.product, block.metric.namespace, cast("Path | None", args.alarm))
+    if name == "deploy":
+        return host_release.main(spec(block))
+    if name == "contract":
+        return host_release.describe(block.product, block.metric.namespace, alarm)
     units = static_units(config.parent, block.render)
     if units:
         Units(block.workers, block.enable).check(units, staged=block.release.staged)

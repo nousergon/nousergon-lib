@@ -6,11 +6,13 @@ import hashlib
 import json
 import os
 import shlex
+import sys
 import threading
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
@@ -119,6 +121,42 @@ class Systemd:
         return ""
 
 
+#: What an AWS refusal says, and no log or published summary may.
+PRIVATE = "User: arn:aws:sts::123456789012:assumed-role/private is not authorized"
+
+
+class Killed(BaseException):
+    """Ends a run as SIGKILL would: nothing in it handles this."""
+
+
+class Aws:
+    """boto3 as the real publisher uses it. Each service in `failing` refuses its write."""
+
+    def __init__(self) -> None:
+        self.failing: set[str] = set()
+        self.stored: list[str] = []
+        self.metric: list[int] = []
+
+    def client(self, service: str, **_: object) -> Any:
+        if service in self.failing:
+            raise RuntimeError(PRIVATE)
+        return self
+
+    def put_object(self, *, Body: bytes, **_: object) -> None:
+        self.stored.append(json.loads(Body)["status"])
+
+    def put_metric_data(self, *, MetricData: list[dict[str, Any]], **_: object) -> None:
+        self.metric.append(MetricData[0]["Value"])
+
+
+@pytest.fixture
+def aws(monkeypatch: pytest.MonkeyPatch) -> Aws:
+    fake = Aws()
+    monkeypatch.setitem(sys.modules, "boto3", cast(Any, fake))
+    monkeypatch.setenv("FLEET_CHECK_RESULT_ALLOW_TEST_WRITES", "1")
+    return fake
+
+
 class Host:
     """A fake host: config checkout, release assets, commands and worker readiness."""
 
@@ -146,6 +184,19 @@ class Host:
         self.running: str | None = None
         self.generation: str | None = None
         self.calls: list[str] = []
+        self.installs = deploy.ReleasePin(
+            version="",
+            lock_sha256="",
+            units=deploy.Units(),
+            python="/usr/bin/python3",
+            user="worker",
+            group="worker",
+            home=tmp_path / "home",
+            health_seconds=0,
+            package=f"{product}-wheel",
+            lock_asset=f"{product}-host.lock",
+            release_url_template="https://releases.invalid/{package}/v{version}/{asset}",
+        )
         self.unit_content = {
             self.worker: "[Service]\nUser=worker\n[Install]\nWantedBy=multi-user.target\n",
             self.deploy_unit: "[Service]\n",
@@ -156,7 +207,7 @@ class Host:
 
     def load_pin(self, path: Path) -> deploy.ReleasePin:
         units = deploy.Units((self.worker,), (self.timer, self.beat_timer))
-        return deploy.ReleasePin(**json.loads(path.read_text()), units=units)
+        return replace(self.installs, **json.loads(path.read_text()), units=units)
 
     def command(self, release: Path) -> list[str]:
         return [str(release / "venv/bin" / self.product), "--config", str(release / "config/config.yaml")]
@@ -180,14 +231,7 @@ class Host:
     def config(self) -> deploy.ReleaseSpec:
         return deploy.ReleaseSpec(
             product=self.product,
-            package=f"{self.product}-wheel",
-            lock_asset=f"{self.product}-host.lock",
-            release_url_template="https://releases.invalid/{package}/v{version}/{asset}",
-            user="worker",
-            group="worker",
-            home=self.root.parent / "home",
             root=self.root,
-            python="/usr/bin/python3",
             source_repo="example/host-config",
             config_path=self.config_path,
             load_pin=self.load_pin,
@@ -196,7 +240,6 @@ class Host:
             health_probe=self.probe,
             metric_namespace="Example/Infra",
             metric_region="example-region",
-            health_seconds=0,
             credential_helper=self.helper,
         )
 
@@ -275,17 +318,50 @@ class Host:
         _ = deploy.main(self.config, publish=lambda status, _: statuses.append(status), deployer=self.deployer())
         return statuses
 
-    def unpublished(self) -> None:
-        _ = deploy.main(self.config, publish=Mock(side_effect=OSError), deployer=self.deployer())
+    def main(self) -> int:
+        """One run with the real publisher; `Aws` answers it."""
+        return deploy.main(self.config, deployer=self.deployer())
 
 
-def test_an_error_that_could_not_be_published_is_published_by_the_next_run(tmp_path: Path) -> None:
+@pytest.mark.parametrize("service", ["s3", "cloudwatch"])
+def test_an_error_that_could_not_be_stored_is_kept_and_stored_by_the_next_run(
+    tmp_path: Path, aws: Aws, service: str, capfd: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """`emit_result` answers None for a refused write, which lost the alert; the refusal of the
+    metric left `main` with its whole text."""
     host = Host(tmp_path)
-    host.fail_once = {" fetch "}
-    with pytest.raises(OSError):
-        host.unpublished()
-    assert host.published() == ["error"]
-    assert host.published() == ["ok"]
+    host.fail_once, aws.failing = {" fetch "}, {service}
+    assert host.main() == 1
+    assert host.deployer().problem.exists()
+    out, err = capfd.readouterr()
+    assert "123456789012" not in out + err + caplog.text
+    assert "RuntimeError at test_host_release.py:" in out or "RuntimeError" in caplog.text
+    aws.failing, aws.stored = set(), []
+    assert (host.main(), host.main()) == (1, 0)
+    assert aws.stored == ["error", "ok"] and aws.metric[-2:] == [0, 1]
+
+
+def test_a_good_run_whose_record_was_not_stored_reports_no_success(tmp_path: Path, aws: Aws) -> None:
+    host = Host(tmp_path)
+    aws.failing = {"s3"}
+    assert (host.main(), aws.metric) == (1, [0])
+
+
+@pytest.mark.parametrize("error", [RuntimeError(PRIVATE), SystemExit(PRIVATE)])
+def test_no_failure_of_a_run_leaves_main_with_its_text(
+    tmp_path: Path, aws: Aws, capfd: pytest.CaptureFixture[str], error: BaseException
+) -> None:
+    host = Host(tmp_path)
+    sent: list[str] = []
+    deployer = host.deployer()
+    deployer.spec = replace(deployer.spec, render_units=Mock(side_effect=error))
+    assert deploy.main(host.config, publish=lambda _, summary: sent.append(summary), deployer=deployer) == 1
+    host.root.rename(tmp_path / "moved")
+    host.root.touch()  # not a directory: the lock cannot be taken
+    assert host.main() == 1
+    log = "".join([*sent, *capfd.readouterr()])
+    assert f"deploy failed: {type(error).__name__} at mock.py:" in log and "FileExistsError at pathlib.py:" in log
+    assert "123456789012" not in log
 
 
 def test_an_unchanged_head_with_a_stopped_or_stalled_worker_reports_failure_not_ok(tmp_path: Path) -> None:
@@ -481,6 +557,33 @@ def test_a_new_lock_builds_its_own_venv_and_prunes_to_current_and_previous(tmp_p
     assert (host.root / "previous").resolve().name == "b" * 40 and first not in str(host.calls)
 
 
+def test_a_release_is_installed_from_its_own_configuration_not_the_running_one(tmp_path: Path) -> None:
+    """The running deployer was installed by an earlier commit. It kept the virtualenv of the old
+    Python and said ok, and looked for a renamed lock under its old name on every run."""
+    host = WorkerlessHost(tmp_path)
+    assert host.deploy()[0] == "ok"
+    first = (host.root / "current/venv").resolve()
+    host.commit, host.installs = "b" * 40, replace(host.installs, python="/usr/bin/python3.99", user="other")
+    assert host.deploy()[0] == "ok"
+    assert (host.root / "current/venv").resolve() != first
+    assert any(call.startswith("/usr/bin/python3.99 -m venv") for call in host.calls)
+    assert any(call.startswith("setpriv --reuid=other ") for call in host.calls)
+    host.commit, host.lock = "c" * 40, b"lock-2"
+    host.lock_name = "renamed.lock"
+    assert host.deploy()[0] == "ok"
+
+
+def test_a_root_that_is_a_symlink_is_the_directory_it_leads_to(tmp_path: Path) -> None:
+    """Prune compared resolved releases with unresolved ones, deleted the live one and said ok."""
+    host = Host(tmp_path)
+    (tmp_path / "elsewhere").mkdir()
+    host.root.symlink_to(tmp_path / "elsewhere")
+    for host.commit in ("a" * 40, "b" * 40):
+        assert host.deploy() == ("ok", "1", host.commit)
+        assert host.deploy() == ("ok", "0", host.commit)
+    assert (host.root / "current/systemd").is_dir() and (host.root / "previous/systemd").is_dir()
+
+
 def test_a_lock_that_does_not_match_its_pinned_digest_is_never_installed(tmp_path: Path) -> None:
     host = Host(tmp_path)
     host.served = b"tampered"
@@ -587,7 +690,7 @@ def test_malformed_health_report_rolls_back_the_release(
     emit.assert_called_once()
     assert emit.call_args.args[0]["status"] == "error"
     log = capsys.readouterr().out
-    assert "health probe failed: JSONDecodeError" in log
+    assert "health-probe: JSONDecodeError at decoder.py:" in log
     assert "{malformed" not in log
     boto3.client.return_value.put_metric_data.assert_called_once_with(
         Namespace=host.config.metric_namespace,
@@ -642,8 +745,9 @@ def test_the_contract_names_exactly_what_a_run_publishes(tmp_path: Path, monkeyp
         def client(self, *_: object, **__: object) -> CloudWatch:
             return CloudWatch()
 
-    def emit(envelope: dict[str, Any], **_: object) -> None:
+    def emit(envelope: dict[str, Any], **_: object) -> str:
         sent.append(envelope)
+        return "stored"
 
     def import_module(name: str) -> Boto3:
         assert name == "boto3"
@@ -735,8 +839,9 @@ def test_a_second_product_keeps_its_commands_assets_and_signals_separate(
             assert (service, region_name) == ("cloudwatch", "other-region")
             return CloudWatch()
 
-    def emit(**envelope: object) -> None:
+    def emit(**envelope: object) -> str:
         sent.append(envelope)
+        return "stored"
 
     monkeypatch.setattr(deploy, "emit_result", emit)
     monkeypatch.setattr(deploy.importlib, "import_module", lambda _: Boto3())
@@ -750,7 +855,7 @@ def test_a_second_product_keeps_its_commands_assets_and_signals_separate(
     assert host.urls == ["https://releases.invalid/alternate-wheel/v1.0/alternate-host.lock"]
     assert "systemctl restart alternate.service" in host.calls
     assert any("/bin/alternate " in call and call.endswith(" qualify") for call in host.calls)
-    assert any("--require-hashes" in call and call.endswith("/alternate-host.lock") for call in host.calls)
+    assert any("--require-hashes" in call and call.endswith("/host.lock") for call in host.calls)
     assert (host.root / "current/config/config.yaml").is_file()
     assert sent[0]["check_id"] == "alternate_deploy"
     assert sent[1] == {
@@ -775,6 +880,7 @@ class WorkerlessHost(Host):
         self.failing: str | None = None
         self.workers: list[str] = []
         self.enable = [SLOT]
+        self.lock_name = "host.lock"
         #: Whether the product renders an enableable unit it does not declare.
         self.ships_undeclared = False
         self.unit_content = {
@@ -795,31 +901,22 @@ class WorkerlessHost(Host):
     def load_pin(self, path: Path) -> deploy.ReleasePin:
         pin = json.loads(path.read_text())
         units = deploy.Units(tuple(pin.pop("workers")), tuple(pin.pop("enable")))
-        return deploy.ReleasePin(**pin, units=units)
+        lock_path = self.config_path.parent / pin.pop("lock")
+        return replace(self.installs, **pin, units=units, package="", lock_asset="", lock_path=lock_path)
 
     def run(self, argv: Sequence[str]) -> str:
         out = super().run(argv)
         if "checkout" in argv and "FETCH_HEAD" in argv:
             path = self.checkout / self.config_path
-            stated = {"staged": self.staged, "workers": self.workers, "enable": self.enable}
+            stated = {"staged": self.staged, "workers": self.workers, "enable": self.enable, "lock": self.lock_name}
             _ = path.write_text(json.dumps({**json.loads(path.read_text()), **stated}))
-            _ = (path.parent / "host.lock").write_bytes(self.served or self.lock)
+            _ = (path.parent / self.lock_name).write_bytes(self.served or self.lock)
         return out
 
     def probe(self, current: Path, run: deploy.Run) -> deploy.HealthObservation:
         if self.unhealthy or current.resolve().name == self.failing:
             raise CommandFailed(self.product, 1, "unready")
         return deploy.HealthObservation(None, os.path.realpath(current / "config/config.yaml"))
-
-    @property
-    def config(self) -> deploy.ReleaseSpec:
-        return replace(
-            super().config,
-            package="",
-            lock_asset="",
-            release_url_template="",
-            lock_path=self.config_path.parent / "host.lock",
-        )
 
     def systemctl(self) -> list[str]:
         """The calls that change something."""
@@ -864,11 +961,22 @@ def test_a_declared_unit_that_cannot_be_enabled_is_refused_before_activation(tmp
     assert not (host.root / "current").exists() and list(host.units_dir.iterdir()) == []
 
 
-@pytest.mark.parametrize("install", ["", "[Install]\nAlso=example-health.timer\n", f"{INSTALL}WantedBy=\n"])
-def test_a_declared_unit_that_systemctl_enables_by_no_link_fails_its_activation(tmp_path: Path, install: str) -> None:
-    """`systemctl enable` exits 0 for it, so the unit would silently never start at boot."""
+@pytest.mark.parametrize(
+    "install", ["", "[Install]\nAlso=example-health.timer\n", "[Install]\nWantedBy=\nAlias=other.timer\n"]
+)
+def test_a_declared_unit_that_nothing_starts_at_boot_is_refused_before_activation(tmp_path: Path, install: str) -> None:
+    """`systemctl enable` exits 0 for it. One enabled by an alias alone also kept running, and the
+    run ok, after a release that still shipped it stopped declaring it."""
     host = WorkerlessHost(tmp_path)
     host.unit_content["example-boot.timer"] = f"[Timer]\n{install}"
+    host.enable = ["example-boot.timer"]
+    assert host.published() == ["error"]
+    assert host.systemctl() == [] and host.systemd.tree() == {}
+
+
+def test_a_declared_unit_that_systemctl_enables_by_no_link_fails_its_activation(tmp_path: Path) -> None:
+    host = WorkerlessHost(tmp_path)
+    host.unit_content["example-boot.timer"] = f"[Timer]\n{INSTALL}WantedBy=\n"  # the empty value resets it
     host.enable = ["example-boot.timer"]
     assert host.deploy() == ("error", "0", None)
     assert host.systemd.tree() == {} and host.systemd.active == set() and not host.state()["open"]
@@ -1117,7 +1225,7 @@ def drifting(tmp_path: Path) -> WorkerlessHost:
 @pytest.mark.parametrize("change", DRIFTS)
 @pytest.mark.parametrize("held", [False, True])
 def test_a_unit_no_longer_installed_as_proven_turns_the_run_red_and_is_reinstalled(
-    tmp_path: Path, change: str, held: bool
+    tmp_path: Path, aws: Aws, change: str, held: bool
 ) -> None:
     """The release proved healthy while systemd ran someone else's file, or would not start it at
     the next boot. The other timer stays healthy throughout."""
@@ -1128,8 +1236,8 @@ def test_a_unit_no_longer_installed_as_proven_turns_the_run_red_and_is_reinstall
         (host.root / "releases" / host.commit).mkdir()
         (host.root / "releases" / host.commit / ".held").touch()
     drift(host, change)
-    with pytest.raises(OSError):  # the repair is done, and nobody was told
-        host.unpublished()
+    aws.failing = {"s3"}
+    assert (host.main(), aws.stored) == (1, [])  # the repair is done, and nobody was told
     assert host.state() == installed
     host.calls.clear()
     assert host.published() == ["error"]
@@ -1137,7 +1245,7 @@ def test_a_unit_no_longer_installed_as_proven_turns_the_run_red_and_is_reinstall
     assert host.systemctl() == []
 
 
-def test_a_worker_that_restarts_between_runs_turns_each_of_those_runs_red(tmp_path: Path) -> None:
+def test_a_worker_that_restarts_between_runs_turns_each_of_those_runs_red(tmp_path: Path, aws: Aws) -> None:
     """Each look finds a worker in a restart loop active, with a consistent process."""
     host = Host(tmp_path)
     _ = host.deploy()
@@ -1146,8 +1254,8 @@ def test_a_worker_that_restarts_between_runs_turns_each_of_those_runs_red(tmp_pa
         assert host.published() == ["error"]
     assert host.published() == ["ok"]  # recovered: an old crash does not stay red
     host.systemd.start(WORKER)
-    with pytest.raises(OSError):
-        host.unpublished()
+    aws.failing = {"s3"}
+    assert (host.main(), aws.stored) == (1, [])
     assert host.published() == ["error"]
     assert host.published() == ["ok"]
     boot = tmp_path / "boot"
@@ -1227,13 +1335,22 @@ def rolling_back(tmp_path: Path) -> WorkerlessHost:
     return host
 
 
-@pytest.mark.parametrize("failure", [SystemExit("killed"), CommandFailed("example", 1, "refused"), ValueError("bad")])
+FAILURES = (Killed(), CommandFailed("example", 1, "refused"), ValueError(PRIVATE))
+
+
+@pytest.mark.parametrize("failure", FAILURES, ids=["killed", "command failed", "error"])
 @pytest.mark.parametrize("start", [taking_over, upgrading, repairing, rolling_back])
 def test_a_run_that_stops_or_fails_at_any_step_is_completed_by_the_next_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start: Any, failure: BaseException
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    aws: Aws,
+    capfd: pytest.CaptureFixture[str],
+    start: Any,
+    failure: BaseException,
 ) -> None:
-    """Every command and every change to a link or unit file, in turn. A killed run ends as if it had
-    not been; a failed step ends there or, rolled back, where the host began. No record stays open."""
+    """Every command, every change to a link or unit file and both AWS writes, in turn, through
+    `main` and the real publisher. A killed run ends as if it had not been; a failed step ends there
+    or, rolled back, where the host began. No record stays open, and no error goes unreported."""
     steps, stop_at = 0, 0
 
     def step(done: Any) -> Any:
@@ -1246,35 +1363,40 @@ def test_a_run_that_stops_or_fails_at_any_step_is_completed_by_the_next_runs(
 
         return wrapped
 
-    def prepared(name: str) -> WorkerlessHost:
+    def interrupted(name: str) -> WorkerlessHost:
+        nonlocal steps
         (tmp_path / name).mkdir()
-        return start(tmp_path / name)
-
-    host = prepared("uninterrupted")
-    before = {**host.state(), "open": False}
-    with monkeypatch.context() as patch:
-        patch.setattr(host, "run", step(host.run))
-        for name in ("swap", "copy", "point", "write_record"):
-            patch.setattr(deploy, name, step(getattr(deploy, name)))
-        _ = host.deploy()
-    last, ended = steps, [host.state()]
-    if not isinstance(failure, SystemExit):
-        ended.append(before)
-    assert last > 10
-    for stop_at in range(1, last + 1):
-        steps, host = 0, prepared(str(stop_at))
+        host = start(tmp_path / name)
+        steps = 0
+        aws.stored.clear()
+        aws.metric.clear()
         with monkeypatch.context() as patch:
             patch.setattr(host, "run", step(host.run))
-            for name in ("swap", "copy", "point", "write_record"):
-                patch.setattr(deploy, name, step(getattr(deploy, name)))
-            try:
-                _ = host.deploy()
-            except (SystemExit, CommandFailed, ValueError):
-                pass
-        _ = host.deploy()
-        _ = host.deploy()
+            for function in ("swap", "copy", "point", "write_record"):
+                patch.setattr(deploy, function, step(getattr(deploy, function)))
+            for call in ("put_object", "put_metric_data"):
+                patch.setattr(aws, call, step(getattr(aws, call)))
+            with suppress(Killed):
+                _ = host.main()
+        return host
+
+    (tmp_path / "before").mkdir()
+    before = {**start(tmp_path / "before").state(), "open": False}
+    host = interrupted("uninterrupted")
+    last, ended = steps, [host.state()]
+    if not isinstance(failure, Killed):
+        ended.append(before)
+    assert last > 10 and len(aws.stored) == len(aws.metric) == 1
+    for stop_at in range(1, last + 1):
+        host = interrupted(str(stop_at))
+        kept = host.deployer().problem.exists()
+        codes = [host.main(), host.main()]
         assert host.state() in ended, (stop_at, host.calls)
-        assert start is not repairing or host.deployer().problem.exists(), stop_at
+        held = (host.root / "releases" / host.commit / ".held").exists()
+        assert codes[1] == held and not host.deployer().problem.exists(), stop_at
+        assert "error" in aws.stored or not (kept or held or start is repairing), stop_at
+        assert 0 in aws.metric or not (kept or held or start is repairing), stop_at
+    assert "123456789012" not in "".join(capfd.readouterr())
 
 
 def test_a_release_that_can_no_longer_be_restored_does_not_block_the_next_one(tmp_path: Path) -> None:
@@ -1323,7 +1445,7 @@ def test_a_release_whose_configuration_stops_reading_during_activation_is_rolled
     assert host.state() == before
 
 
-@pytest.mark.parametrize("text", [b"", b"{", b"\xff", b"[]", b"{}", b'{"to": 1}', b'{"to": "x", "displaced": 1}'])
+@pytest.mark.parametrize("text", [b"", b"{", b"\xff", b"[]", b"{}", b'{"target": "x"}'])
 def test_an_unreadable_activation_record_changes_nothing_and_publishes_the_action_to_take(
     tmp_path: Path, text: bytes
 ) -> None:
@@ -1337,7 +1459,8 @@ def test_an_unreadable_activation_record_changes_nothing_and_publishes_the_actio
     assert (
         deploy.main(host.config, publish=lambda status, summary: sent.append((status, summary)), deployer=deployer) == 1
     )
-    assert sent == [("error", f"deploy failed: {deploy.UnreadableRecord.ACTION}")]
+    action = "activation.json is unreadable; set it aside and run the deploy again"
+    assert sent == [("error", f"deploy failed: {action}")]
     assert record.read_bytes() == text and deploy.linked(host.root / "current") == before
     record.unlink()
     assert host.deploy()[0] == "ok"
@@ -1353,13 +1476,3 @@ def test_a_shipped_enableable_unit_that_is_not_declared_is_refused_unless_staged
     assert host.published() == ["error"] and not (host.root / "current").exists()
     host.commit, host.staged = "b" * 40, True
     assert host.published() == ["ok"]
-
-
-def test_an_activation_record_written_before_displaced_files_were_recorded_is_still_recovered(tmp_path: Path) -> None:
-    host = Host(tmp_path)
-    _ = host.deploy()
-    target = host.root / "releases" / host.commit
-    record = {"from": None, "to": str(target), "previous": None, "started_at": "earlier"}
-    _ = deploy.Activation.path(host.root).write_text(json.dumps(record))
-    assert host.deploy()[0] == "ok"
-    assert not deploy.Activation.path(host.root).exists()

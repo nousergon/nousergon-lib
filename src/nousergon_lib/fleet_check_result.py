@@ -76,6 +76,7 @@ import os
 # The alpha-engine-config original could use it because that repo runs 3.12
 # only; the lib's CI matrix starts at 3.9, which is where it broke on the lift.
 from datetime import datetime, timezone
+from typing import cast
 
 from nousergon_lib import rehearsal
 
@@ -216,11 +217,13 @@ def emit(envelope: dict, *, dry_run: bool = False) -> str | None:
             Body=json.dumps(envelope, indent=2).encode(),
             ContentType="application/json",
         )
-    except Exception:  # noqa: BLE001 — a failed publish must not fail the check
+    except Exception as failure:  # noqa: BLE001 — a failed publish must not fail the check
+        # Its message is not logged: an AWS refusal names the account and the caller.
+        response = cast("dict[str, dict[str, str]]", getattr(failure, "response", {}))
         logger.warning(
             "could not publish check result to %s — the console will render this "
-            "check as `unreadable` (never `ok`), so the gap is visible", uri,
-            exc_info=True,
+            "check as `unreadable` (never `ok`), so the gap is visible: %s %s", uri,
+            type(failure).__name__, response.get("Error", {}).get("Code", ""),
         )
         return None
     return uri
