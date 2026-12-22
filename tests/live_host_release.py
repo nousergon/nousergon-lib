@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -215,11 +216,13 @@ def test_a_release_whose_worker_does_not_run_it_is_rolled_back(host: Host, failu
         (UNITS / f"{WORKER}.d").mkdir()
         pinned = f"[Service]\nExecStart=\nExecStart=/usr/bin/python3 {running}/config/worker.py\n"
         _ = (UNITS / f"{WORKER}.d" / "pin.conf").write_text(pinned)
-    held = host.commit()
+    held, since = host.commit(), f"@{time.time():.0f}"
     for _ in range(2):
         assert host.deploy() == "error"
         host.assert_runs(running)
     assert (held / ".held").exists()
+    if failure.startswith("worker crash-loops"):  # else this proved nothing about the limit
+        assert "Start request repeated too quickly" in sh("journalctl", f"--unit={WORKER}", f"--since={since}")
 
 
 @pytest.mark.parametrize("command", ["systemctl daemon-reload", "systemctl enable", "systemctl restart"])
