@@ -33,6 +33,11 @@ def _git(root: Path, *args: str) -> str:
     return subprocess.run([*git_command(root), *identity, *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
+def _run(number: int, conclusion: str | None, name: str = "test", workflow: int = 1) -> dict[str, object]:
+    return {"id": number, "name": name, "check_suite": {"id": workflow * 10 + number}, "conclusion": conclusion,
+            "status": "completed" if conclusion else "in_progress"}
+
+
 class GitHub:
     """Answers by (method, path); records every write."""
 
@@ -41,7 +46,7 @@ class GitHub:
         self.pull = {"state": "open", "draft": False, "mergeable": True, "body": BODY, "labels": [],
                      "html_url": "https://example.invalid/7", "base": {"ref": "main"},
                      "head": {"sha": head, "repo": {"full_name": "acme/app"}}}
-        self.runs = [{"id": 1, "name": "test", "app": {"id": 1}, "status": "completed", "conclusion": "success"}]
+        self.runs = [_run(1, "success")]
         self.required = ["test"]
         self.queue = False
         self.posted: object = None
@@ -63,6 +68,8 @@ class GitHub:
             "/pulls/7": self.pull,
             "/merge-async/u": {"status": "enqueued" if self.queue else "merged", "details": {"sha": "m"}},
             "/check-runs?per_page=100": {"check_runs": self.runs},
+            # Suites 10 to 19 are runs of workflow 1, suites 20 to 29 of workflow 2.
+            "&per_page=100": {"workflow_runs": [{"check_suite_id": n, "workflow_id": n // 10} for n in range(10, 30)]},
             "/status?per_page=100": {"total_count": 0, "statuses": []},
             "/rulesets": [{"id": 1, "enforcement": "active"}],
             "/rulesets/1": {"rules": rules},
@@ -137,16 +144,14 @@ def test_commit_nobody_asked_for_is_not_merged(case, field, value, reason):
     assert case.github.writes == []
 
 
-def _run(number: int, conclusion: str | None, name: str = "test") -> dict[str, object]:
-    return {"id": number, "name": name, "app": {"id": 1}, "conclusion": conclusion,
-            "status": "completed" if conclusion else "in_progress"}
-
-
 @pytest.mark.parametrize(("runs", "waiting"), [
     ([_run(1, "success"), _run(2, "failure")], ["test"]),
     ([_run(1, "success"), _run(2, None, "lint")], ["lint"]),
     ([_run(1, "success", "lint")], ["test"]),
     ([], ["no check has reported"]),
+    ([_run(1, "failure"), _run(2, "skipped")], ["test"]),
+    ([_run(1, None), _run(2, "skipped")], ["test"]),
+    ([_run(1, "failure"), _run(2, "success", workflow=2)], ["test"]),
 ])
 def test_unfinished_or_missing_check_holds_the_merge(case, runs, waiting):
     case.github.runs = runs
@@ -156,7 +161,7 @@ def test_unfinished_or_missing_check_holds_the_merge(case, runs, waiting):
 
 
 def test_check_that_failed_and_then_passed_does_not_hold_the_merge(case):
-    case.github.runs = [_run(1, "failure"), _run(2, "success")]
+    case.github.runs = [_run(1, "failure"), _run(2, "success"), _run(3, "skipped", "label")]
     assert case.run("merge")["outcome"] == "ok"
 
 

@@ -132,22 +132,34 @@ def open_pull(repo: Repository, *, head: str, title: str, body: str, draft: bool
 # ── merge ────────────────────────────────────────────────────────────────────
 
 
-def _check_runs(repo: Repository, sha: str) -> Iterable[Json]:
-    path = f"/repos/{repo.full_name}/commits/{sha}/check-runs?per_page=100"
+def _pages(repo: Repository, path: str, field: str) -> Iterable[Json]:
+    path = f"/repos/{repo.full_name}/{path}"
     while path:
         page, link = repo.call("GET", path)
-        yield from _rows(_obj(page).get("check_runs"))
+        yield from _rows(_obj(page).get(field))
         following = re.search(r'<([^>]+)>; rel="next"', link)
         path = following[1] if following else ""
 
 
+def _check_runs(repo: Repository, sha: str) -> Iterable[Json]:
+    """Every check run of the commit, each with the ``workflow`` it belongs to: two workflows may use one job
+    name. A run of no known workflow stands alone, by its suite."""
+    workflows = {run.get("check_suite_id"): run.get("workflow_id")
+                 for run in _pages(repo, f"actions/runs?head_sha={sha}&per_page=100", "workflow_runs")}
+    for run in _pages(repo, f"commits/{sha}/check-runs?per_page=100", "check_runs"):
+        suite = _obj(run.get("check_suite")).get("id")
+        yield {**run, "workflow": workflows.get(suite) or f"suite {suite}"}
+
+
 def not_green(runs: Iterable[Json], statuses: Iterable[Json], required: Iterable[str]) -> list[str]:
-    """The checks that are not green, required ones that never reported included. Only the newest run of a
-    name counts, as on GitHub: a check that failed on the body and passed after its edit is green."""
+    """The checks that are not green, required ones that never reported included. The newest run of a workflow's
+    job counts: a check that failed on the body and passed after its edit is green. A skipped run tested
+    nothing, so it never replaces one that did run or still runs."""
     newest: dict[tuple[object, str], Json] = {}
     for run in runs:
-        key = (_obj(run.get("app")).get("id"), str(run.get("name")))
-        if key not in newest or cast(int, run["id"]) > cast(int, newest[key]["id"]):
+        key = (run.get("workflow"), str(run.get("name")))
+        rank = (run.get("conclusion") != "skipped", cast(int, run["id"]))
+        if key not in newest or rank > (newest[key].get("conclusion") != "skipped", cast(int, newest[key]["id"])):
             newest[key] = run
     results = [(name, run.get("status") == "completed" and run.get("conclusion") in GREEN)
                for (_, name), run in newest.items()]
