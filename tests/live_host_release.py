@@ -238,13 +238,12 @@ def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(h
         assert host.deploy() == "ok"
         since = show(WORKER, "InvocationID")
         _ = sh("systemctl", "disable", "--no-reload", f"other-{PRODUCT}.timer")
-        _ = (UNITS / f"other-{PRODUCT}.timer").write_text(f"# changed for {release.name}\n{TIMER}")
         if sh("systemctl", "--version").startswith("systemd 255 "):  # else this proved nothing there
             assert show(WORKER, "NeedDaemonReload") == "yes"
         assert host.deploy() == "ok"
         assert show(WORKER, "InvocationID") == since
         host.assert_runs(release)
-        _ = (UNITS / f"other-{PRODUCT}.timer").write_text(TIMER)  # unreloaded while the next one activates
+        _ = sh("systemctl", "enable", "--no-reload", f"other-{PRODUCT}.timer")
 
 
 @pytest.mark.parametrize("command", ["systemctl daemon-reload", "systemctl enable", "systemctl restart"])
