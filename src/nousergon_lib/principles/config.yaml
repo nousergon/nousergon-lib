@@ -9,3 +9,10 @@ vulture:
   min_confidence: 80
   exclude: ['*/tests/*', '*/test/*', '*/test_*.py', '*/*_test.py', '*/conftest.py']
   report: [import, function, class, method, property, unreachable_code]
+actionlint:
+  # The kinds that can make GitHub refuse a workflow. A refused workflow runs no check, and nothing turns red.
+  report: [syntax-check, expression, events, id, job-needs, permissions, workflow-call]
+  # Regular expressions matched to actionlint's messages, for what GitHub accepts and the pinned release does not know.
+  ignore:
+    - '^unexpected key "queue" for "concurrency" section'
+    - '^property "[^"]+" is not defined in object type'  # GitHub reads an unknown property as empty.
