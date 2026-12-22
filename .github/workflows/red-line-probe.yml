@@ -1,0 +1,24 @@
+name: red-line-probe
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: read # the red-line report reads the owner's review
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Says which changes a red-line check would hold, and holds none, not even when it fails itself.
+      - uses: nousergon/nousergon-lib/.github/actions/red-line@b347a608f140bfdf852de55ecdb2337751b8211a
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          approver: cipher813
+          token: ${{ github.token }}
