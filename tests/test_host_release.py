@@ -44,6 +44,7 @@ class Systemd:
         self.invocations: dict[str, str] = {}  # of the active units
         self.states: dict[str, str] = {}  # of units in any state but active or inactive
         self.count = 0
+        self.elsewhere: dict[str, str] = {}  # units loaded from a directory that comes before units_dir
         self.loaded = self.tree()  # what systemd read at its last reload
 
     def tree(self) -> dict[str, str]:
@@ -104,8 +105,7 @@ class Systemd:
             known = {
                 "ActiveState": self.states.get(units[0], "active" if units[0] in self.invocations else "inactive"),
                 "InvocationID": self.invocations.get(units[0], ""),
-                "FragmentPath": str(self.file(units[0]) or ""),
-                "NeedDaemonReload": "no" if self.loaded == self.tree() else "yes",
+                "FragmentPath": self.elsewhere.get(units[0]) or str(self.file(units[0]) or ""),
                 **({"MainPID": "0"} if units[0].endswith(".service") else {}),
             }
             asked = [word.removeprefix("--property=") for word in argv if word.startswith("--property=")]
@@ -926,8 +926,11 @@ class WorkerlessHost(Host):
         return deploy.HealthObservation(None, os.path.realpath(current / "config/config.yaml"))
 
     def systemctl(self) -> list[str]:
-        """The calls that change something."""
-        return [line for line in self.calls if line.startswith("systemctl") and "systemctl show" not in line]
+        """The calls that change something; the reloads after the last of them only precede a look."""
+        calls = [line for line in self.calls if line.startswith("systemctl") and "systemctl show" not in line]
+        while calls and calls[-1] == "systemctl daemon-reload":
+            _ = calls.pop()
+        return calls
 
     def state(self) -> dict[str, object]:
         """Everything a deploy leaves on the host, apart from where the test put it."""
@@ -1196,7 +1199,6 @@ DRIFTS = (
     "enablement removed",
     "alias removed",
     "proof unreadable",
-    "not reloaded",
 )
 
 
@@ -1204,9 +1206,6 @@ def drift(host: WorkerlessHost, change: str) -> None:
     link = host.units_dir / HEALTH_TIMER
     if change == "timer stopped":
         del host.systemd.invocations[HEALTH_TIMER]
-        return
-    if change == "not reloaded":
-        host.systemd.loaded = {}
         return
     if change == "proof unreadable":
         _ = deploy.Proof.path(host.root).write_text("{")
@@ -1251,6 +1250,14 @@ def test_a_unit_no_longer_installed_as_proven_turns_the_run_red_and_is_reinstall
     assert host.published() == ["error"]
     assert host.published() == ["error" if held else "ok"]
     assert host.systemctl() == []
+
+
+def test_what_systemd_loaded_is_read_after_a_reload_and_must_be_the_release_file(tmp_path: Path) -> None:
+    host = drifting(tmp_path)
+    host.systemd.loaded = {}  # an edit that was reverted without a reload
+    assert host.deploy()[0] == "ok" and host.state()["loaded"]
+    host.systemd.elsewhere = {HEALTH_TIMER: "/etc/systemd/system.control/example-health.timer"}
+    assert host.published() == ["error"]
 
 
 def test_a_worker_that_restarts_between_runs_turns_each_of_those_runs_red(tmp_path: Path, aws: Aws) -> None:

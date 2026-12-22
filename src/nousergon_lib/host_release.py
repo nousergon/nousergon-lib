@@ -752,11 +752,15 @@ class Deployer:
 
     def observe(self, release: Path) -> Proof:
         """Prove `release` live now, or raise: every file it ships is linked through `current`; every
-        unit it enables, of any type, has its own enablement link, is active and was loaded from the
+        unit it enables, of any type, has its own enablement link, is active and is loaded from the
         release's file; and the probe reports ready on this release and, if it names a process, on a
-        worker's. systemctl is-enabled is not asked: it
-        answers yes for a template instance whose enablement link is gone."""
-        units, links = self.units(release), self.owned()
+        worker's. Two answers of systemd are not used: is-enabled is yes for a template instance whose
+        enablement link is gone, and in 255 NeedDaemonReload is yes on every unit once any file of the
+        host has changed. It reloads first instead, so what it shows is what the files say now."""
+        units = self.units(release)
+        if units:
+            _ = self.run(["systemctl", "daemon-reload"])
+        links = self.owned()
         current, resolved = self.spec.root / "current", release.resolve()
         for number, name in enumerate(sorted(p.name for p in (release / "systemd").iterdir()) if units else ()):
             if links.get(name) != str(current / "systemd" / name):
@@ -767,11 +771,11 @@ class Deployer:
             place = units.place(unit) if units else ""
             if not any("/" in link and Path(link).name == unit for link in links):
                 raise Drift(f"{place} has no enablement link")
-            state, file, reload = self.show(unit, "ActiveState", "FragmentPath", "NeedDaemonReload")
+            state, file = self.show(unit, "ActiveState", "FragmentPath")
             worker = units is not None and unit in units.workers
             if state != "active":
                 raise (Unproven if worker else Drift)(f"{place} is not active")
-            if Path(file).resolve() != resolved / "systemd" / template(unit) or reload != "no":
+            if Path(file).resolve() != resolved / "systemd" / template(unit):
                 raise Drift(f"{place}: systemd has not loaded this release's unit file")
             if worker:  # only services have a main process
                 invocations[unit], pid = self.show(unit, "InvocationID", "MainPID")
@@ -940,7 +944,9 @@ class Deployer:
             return
         if seen.boot == proven.boot and seen.invocations != proven.invocations:
             workers = self.pin(release).units.workers
-            units = [f"workers[{i}]" for i, w in enumerate(workers) if seen.invocations.get(w) != proven.invocations.get(w)]
+            units = [
+                f"workers[{i}]" for i, w in enumerate(workers) if seen.invocations.get(w) != proven.invocations.get(w)
+            ]
             self.log("worker", "restarted", release=release.name, units=units)
             write_record(self.problem, f"{release.name[:12]} restarted since the last run: {', '.join(units)}")
         if seen != proven:

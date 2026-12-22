@@ -227,6 +227,24 @@ def test_a_release_whose_worker_does_not_run_it_is_rolled_back(host: Host, failu
         assert "Start request repeated too quickly" in sh("journalctl", f"--unit={WORKER}", f"--since={since}")
 
 
+def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(host: Host) -> None:
+    """systemd 255 then answers NeedDaemonReload=yes for every unit of the host, so every deploy was
+    rolled back and every later run reinstalled the release."""
+    _ = (UNITS / f"other-{PRODUCT}.timer").write_text(TIMER)
+    _ = sh("systemctl", "enable", "--now", f"other-{PRODUCT}.timer")
+    for _ in range(2):
+        release = host.commit()
+        assert host.deploy() == "ok"
+        since = show(WORKER, "InvocationID")
+        _ = sh("systemctl", "disable", "--no-reload", f"other-{PRODUCT}.timer")
+        _ = (UNITS / f"other-{PRODUCT}.timer").write_text(f"# changed for {release.name}\n{TIMER}")
+        print("NeedDaemonReload", show(WORKER, "NeedDaemonReload"))
+        assert host.deploy() == "ok"
+        assert show(WORKER, "InvocationID") == since
+        host.assert_runs(release)
+        _ = (UNITS / f"other-{PRODUCT}.timer").write_text(TIMER)  # unreloaded while the next one activates
+
+
 @pytest.mark.parametrize("command", ["systemctl daemon-reload", "systemctl enable", "systemctl restart"])
 @pytest.mark.parametrize("installed", [False, True])
 def test_a_deployer_killed_during_an_activation_is_completed_by_the_next_run(
