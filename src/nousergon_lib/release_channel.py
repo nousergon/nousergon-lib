@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import Any, Final, Literal, cast
 from zipfile import BadZipFile, ZipFile
 
-from nousergon_lib.host_release import GITHUB_RELEASE_TAG_TEMPLATE, GITHUB_RELEASE_URL_TEMPLATE, release_asset_url
+from nousergon_lib.host_release import GITHUB_RELEASE_TAG_TEMPLATE, release_asset_url
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -386,7 +386,7 @@ def wheel_binding(channel: Channel, directory: Path, sha: str) -> dict[str, str]
 
 
 def wheel_url(channel: Channel, wheel: dict[str, str]) -> str:
-    return release_asset_url(GITHUB_RELEASE_URL_TEMPLATE, channel.package, wheel["version"], wheel["wheel"])
+    return release_asset_url(channel.package, wheel["version"], wheel["wheel"])
 
 
 def lock_line(channel: Channel, wheel: dict[str, str]) -> str:

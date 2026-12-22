@@ -210,7 +210,6 @@ class Host:
             health_seconds=0,
             package=f"{product}-wheel",
             lock_asset=f"{product}-host.lock",
-            release_url_template="https://releases.invalid/{package}/v{version}/{asset}",
         )
         self.unit_content = {
             self.worker: "[Service]\nUser=worker\n[Install]\nWantedBy=multi-user.target\n",
@@ -915,7 +914,7 @@ def test_a_second_product_keeps_its_commands_assets_and_signals_separate(
         metric_region="other-region",
     )
     assert deploy.main(worker.spec, deployer=worker) == 0
-    assert host.urls == ["https://releases.invalid/alternate-wheel/v1.0/alternate-host.lock"]
+    assert host.urls == ["https://github.com/nousergon/alternate-wheel/releases/download/v1.0/alternate-host.lock"]
     assert "systemctl restart alternate.service" in host.calls
     assert any("/bin/alternate " in call and call.endswith(" qualify") for call in host.calls)
     assert any("--require-hashes" in call and call.endswith("/host.lock") for call in host.calls)

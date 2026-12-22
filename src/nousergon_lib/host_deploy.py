@@ -152,7 +152,6 @@ class Deploy(_Section):
     credentials: Credentials | None = None
     package: str = ""
     lock_asset: Annotated[str, StringConstraints(pattern=r"^([A-Za-z0-9_][A-Za-z0-9_.-]*)?$")] = ""
-    release_url_template: str = ""
     lock_path: Path | None = None
     #: What `host_release.Units` declares; every other unit file is only linked.
     workers: tuple[str, ...] = ()
@@ -163,8 +162,8 @@ class Deploy(_Section):
 
     @model_validator(mode="after")
     def _complete(self) -> Self:
-        if bool(self.lock_asset and self.release_url_template) == (self.lock_path is not None):
-            raise ValueError("takes exactly one lock source: lock_asset with release_url_template, or lock_path")
+        if bool(self.package and self.lock_asset) == (self.lock_path is not None):
+            raise ValueError("takes exactly one lock source: package with lock_asset, or lock_path")
         if self.lock_path and (self.lock_path.is_absolute() or ".." in self.lock_path.parts):
             raise ValueError("lock_path must be relative to the configuration repository")
         if self.workers and self.health.report is None:
@@ -210,7 +209,6 @@ def spec(block: Deploy) -> ReleaseSpec:
             health_seconds=stated.health.seconds,
             package=stated.package,
             lock_asset=stated.lock_asset,
-            release_url_template=stated.release_url_template,
             lock_path=stated.lock_path,
             prepare=stated.prepare,
             staged=stated.release.staged,
