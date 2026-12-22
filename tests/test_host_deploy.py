@@ -164,6 +164,19 @@ def test_a_private_source_is_read_with_a_grant_the_credential_helper_accepts(hos
     assert any("credential.helper=!" in call and "--mode deploy" in call for call in host.calls if " fetch " in call)
 
 
+def test_a_release_whose_credential_helper_cannot_sign_is_refused_by_check(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host lock without `nousergon-lib[github-app]` failed every fetch of a private source
+    with `mint_failed` (console v0.1.0.post9): check now runs the helper's signing step."""
+    host.block["credentials"] = {"ssm_prefix": "/example/app/", "region": "example-region"}
+    config = host.write(tmp_path / "product")
+    assert host_deploy.main(["--config", str(config), "check"]) == 0, capsys.readouterr().err
+    _ = capsys.readouterr()
+    monkeypatch.setitem(sys.modules, "jwt", None)  # what `import jwt` meets in that release
+    assert "nousergon-lib[github-app]" in refused(config, capsys)
+
+
 def test_a_product_with_both_or_neither_unit_source_is_refused(
     host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
