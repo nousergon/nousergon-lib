@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import itertools
 import json
 import types
 from datetime import datetime, timedelta, timezone
@@ -88,6 +91,17 @@ def test_the_published_record_and_the_exit_status_agree(s3, state, code, status)
     assert (_record(s3)["status"], _record(s3)["cadence_minutes"]) == (status, 60)
 
 
+def test_an_early_alert_added_while_measuring_is_an_attention_not_an_undeclared_key(s3):
+    expected = ["a"]
+
+    def measure():
+        expected.append("early")
+        return [*_fresh("ok"), _fresh("attention")[0].model_copy(update={"key": "early"})]
+
+    assert _run(measure, expected=expected) == 0
+    assert (_record(s3)["status"], [f["key"] for f in _record(s3)["findings"]]) == ("attention", ["early"])
+
+
 def test_a_check_that_breaks_publishes_an_error_without_the_exception_text(s3, capsys):
     def leaks():
         yield from _fresh("ok")
@@ -157,14 +171,81 @@ def test_runs_that_always_overlap_cannot_hold_an_old_error_for_ever(s3):
         in_flight.append(run_check._read(s3, "example-bucket", KEY)[1])
         if len(in_flight) == 4:
             status = "error" if number == 10 else "ok"
-            body = json.dumps({"status": status, "run": number}).encode()
-            kept.append(run_check._publish(s3, "example-bucket", KEY, body, status, in_flight.pop(0)))
+            record = {"status": status, "run": number}
+            kept.append(run_check._publish(s3, "example-bucket", KEY, record, in_flight.pop(0)))
             if number == 10:
                 error_at = len(kept)
     after = kept[error_at:]
     assert after.index(True) == 3  # the three runs already in flight lose; the first to start afterwards wins
     assert all(after[3:])
     assert _record(s3)["status"] == "ok"
+
+
+class _MemoryS3:
+    """S3's conditional writes on one object, fast enough for thousands of cases. Its ETag is a content hash."""
+
+    def __init__(self):
+        self.body = None
+
+    def _etag(self):
+        return hashlib.md5(self.body, usedforsecurity=False).hexdigest()
+
+    def get_object(self, **_):
+        if self.body is None:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        return {"Body": io.BytesIO(self.body), "ETag": self._etag()}
+
+    def put_object(self, *, Body, IfMatch=None, IfNoneMatch=None, **_):  # noqa: N803 - S3's names
+        if IfNoneMatch and self.body is not None:
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+        if IfMatch and self.body is None:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "PutObject")
+        if IfMatch and IfMatch != self._etag():
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+        self.body = Body
+
+
+@pytest.mark.parametrize("first_ever", [True, False], ids=["no-record-yet", "over-an-old-error"])
+def test_no_order_of_three_runs_loses_an_alert_or_keeps_one_too_long(first_ever):
+    """Every order of three starts and finishes, with every verdict: 90 x 27 cases.
+
+    An ``ok`` is published exactly when every alert since the last ``ok`` finished before that run
+    began. So it never follows an alert it overlapped, and losing ``ok`` runs never hold one back.
+    """
+    orders = set(itertools.permutations([0, 0, 1, 1, 2, 2]))
+    cases = list(itertools.product(sorted(orders), itertools.product(["ok", "attention", "error"], repeat=3)))
+    assert len(cases) == 2430
+    for order, statuses in cases:
+        s3, noted, began, alerts = _MemoryS3(), {}, {}, []
+        if not first_ever:
+            run_check._publish(s3, "b", KEY, {"status": "error"}, {"IfNoneMatch": "*"})
+        for at, run in enumerate(order):
+            if run not in noted:
+                noted[run], began[run] = run_check._read(s3, "b", KEY)[1], at
+                continue
+            # The same content from two runs, which must still count as two versions.
+            published = run_check._publish(s3, "b", KEY, {"status": statuses[run]}, noted[run])
+            held = json.loads(s3.body)["status"]
+            if statuses[run] == "ok":
+                assert published == all(alert < began[run] for alert in alerts), (order, statuses)
+                if published:
+                    alerts = []
+            else:
+                alerts.append(at)
+            assert (held == "ok") == (not alerts), (order, statuses)
+
+
+def test_a_losing_attention_changes_only_the_version_of_the_record_that_stays(s3):
+    def measure():
+        assert _run(lambda: _fresh("unknown")) == 1
+        before.update(_record(s3))
+        return _fresh("attention")
+
+    before: dict[str, object] = {}
+    assert _run(measure) == 0
+    after = _record(s3)
+    assert before.pop("write_id") != after.pop("write_id")
+    assert before == after  # its age and findings too
 
 
 @pytest.mark.parametrize("raced", [b"not json", b"[]", b'{"status": "fine"}', None])

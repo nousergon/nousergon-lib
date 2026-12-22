@@ -4,16 +4,17 @@ Each run reads GitHub's billing usage report and upserts one ``gha_billing_daily
 UTC day. GitHub keeps adding to a day for some hours after it ends and does not say when it is
 complete, so a day counts as settled ``--settle-hours`` after its end (default 48). The last
 ``--days`` settled days (default 7) are graded and written again each run, so a rerun or a missed
-run needs nothing special, and two overlapping runs write the same figures. The verdict and the
-published record come from :func:`nousergon_lib.run_check.run_check`. This module declares what must
-be measured and measures it:
+run needs nothing special. If GitHub later corrects a settled day, up or down, the corrected total
+replaces the stored one. The verdict and the published record come from
+:func:`nousergon_lib.run_check.run_check`. This module declares what must be measured and measures it:
 
 * ``day:DATE``, each settled day of the window: ``attention`` over the cap. ``unknown`` without
   counted minutes, which is never zero, or with a line that cannot be accounted for (no product, SKU
   or repository, an unexpected unit, a negative or fractional quantity), because a partial total
   could look healthy.
-* ``unsettled``, the later days up to now: ``attention`` as soon as one is already over the cap.
-  ``ok`` says only that GitHub has reported none over the cap so far. These days are not stored.
+* ``day:DATE``, a later day, only once it is already over the cap: ``attention``. Until it settles, a
+  later day under the cap, or with a line that cannot be counted, is logged and nothing is said
+  about its health. It is graded and stored when it settles.
 * ``repo:NAME``, each counted repository: ``ok`` with minutes on the newest settled day, or when
   GitHub still resolves its full name (idle). ``unknown`` when it does not: renamed, moved, deleted
   or mistyped.
@@ -44,6 +45,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -61,6 +63,9 @@ from nousergon_lib.run_check import Measurement, run_check
 
 TOKEN_ENV = "GITHUB_BILLING_TOKEN"  # noqa: S105 - an env var NAME, not a secret
 DATABASE_URL_ENV = "DATABASE_URL"
+
+#: The two forms GitHub documents for a line's date.
+USAGE_DATE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?")
 
 #: A run that takes longer than this grades old figures.
 MAX_AGE = timedelta(hours=1)
@@ -100,13 +105,10 @@ class UsageItem(_Strict):
     @field_validator("day", mode="before")
     @classmethod
     def _whole_date(cls, value: object) -> date:
-        """``YYYY-MM-DD`` or a full UTC timestamp. Nothing after the day is ignored."""
-        if not isinstance(value, str):
-            raise ValueError("not a date")
-        parsed = datetime.fromisoformat(f"{value[:-1]}+00:00" if value.endswith("Z") else value)
-        if len(value) != 10 and parsed.utcoffset() != timedelta(0):
-            raise ValueError("not a UTC time")
-        return parsed.date()
+        """``YYYY-MM-DD`` or ``YYYY-MM-DDTHH:MM:SSZ``, and a real date and time."""
+        if not isinstance(value, str) or not USAGE_DATE.fullmatch(value):
+            raise ValueError("not a date in a documented form")
+        return datetime.fromisoformat(value.removesuffix("Z")).date()
 
 
 class UsageReport(_Strict):
@@ -225,11 +227,14 @@ def _window(args: argparse.Namespace, now: datetime) -> list[date]:
 def expected_keys(args: argparse.Namespace, now: datetime) -> list[str]:
     """What must be measured, from the command line and the date alone."""
     days, repos = (f"day:{day}" for day in _window(args, now)), (f"repo:{repo}" for repo in args.repo)
-    return [*days, "unsettled", *repos, "scope"]
+    return [*days, *repos, "scope"]
 
 
-def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measurement]:
-    """Read the usage, store the settled days, then state each expected key."""
+def measure(args: argparse.Namespace, expected: list[str], run_id: str, now: datetime) -> list[Measurement]:
+    """Read the usage, store the settled days, then state each expected key.
+
+    A later day that is already over the cap is added to ``expected`` and stated too.
+    """
     window = _window(args, now)
     newest = window[-1]
     settled = _final_at(newest, args.settle_hours)
@@ -243,12 +248,13 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
         items = fetch_usage(args.org, window[0], now.date(), token)
     except urllib.error.HTTPError as exc:
         why = f"GitHub billing usage answered HTTP {exc.code}"
-        return [state(key, "unknown", why, now) for key in expected_keys(args, now)]
+        return [state(key, "unknown", why, now) for key in expected]
     days, invalid, uncounted = daily_minutes(items, args.org, args.repo)
     totals = {day: sum(usage.values()) for day, usage in sorted(days.items())}
     reports = {day: day_report(day, days[day], cap) for day in window if day in days}
     _log("read", run_id, minutes={str(day): minutes for day, minutes in totals.items()},
-         invalid_days={str(day): why for day, why in invalid.items()})
+         invalid_days={str(day): why for day, why in invalid.items() if day <= newest},
+         uncountable_unsettled_days=sum(day > newest for day in invalid))
     if not args.dry_run:
         store(_env(DATABASE_URL_ENV), reports, run_id, now)
         _log("store", run_id, stored=len(reports))
@@ -264,14 +270,10 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
             why = invalid.get(day, "GitHub reports no counted Actions minutes")
             measured.append(state(f"day:{day}", "unknown", why, final_at))
 
-    so_far = {day: minutes for day, minutes in totals.items() if day > newest}
-    listed = ", ".join(f"{day} {minutes:,} minutes" for day, minutes in so_far.items()) or "no minutes reported"
-    if any(minutes > cap for minutes in so_far.values()):
-        measured.append(state("unsettled", "attention", f"already over the cap of {cap:,}: {listed}", now))
-    elif any(day > newest for day in invalid):
-        measured.append(state("unsettled", "unknown", f"a line cannot be counted; {listed}", now))
-    else:
-        measured.append(state("unsettled", "ok", f"none reported over the cap of {cap:,} so far: {listed}", now))
+    for day, minutes in totals.items():
+        if day > newest and minutes > cap:
+            expected.append(f"day:{day}")
+            measured.append(state(f"day:{day}", "attention", f"already {minutes:,} minutes, cap {cap:,}", now))
 
     active = {repo for repo, _ in days.get(newest, {})}
     for repo in args.repo:
@@ -344,9 +346,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
     now = datetime.now(timezone.utc)
     run_id = os.environ.get("INVOCATION_ID") or str(uuid4())
+    expected = expected_keys(args, now)
     return run_check(
-        args.check_id, lambda: measure(args, run_id, now), label="Daily Actions minutes",
-        expected=expected_keys(args, now), bucket=args.bucket, cadence_minutes=args.cadence_minutes,
+        args.check_id, lambda: measure(args, expected, run_id, now), label="Daily Actions minutes",
+        expected=expected, bucket=args.bucket, cadence_minutes=args.cadence_minutes,
         dry_run=args.dry_run,
     )
 

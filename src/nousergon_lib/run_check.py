@@ -11,9 +11,10 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Protocol, cast
+from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
@@ -117,7 +118,9 @@ class _S3(Protocol):
 
 
 class _Held(BaseModel):
-    """The one field of a published record that settles an overlap."""
+    """A published record. Only ``status`` settles an overlap; the other fields are kept as they are."""
+
+    model_config = ConfigDict(extra="allow")
 
     status: Literal["ok", "attention", "error"]
 
@@ -145,24 +148,35 @@ def _read(s3: _S3, bucket: str, key: str) -> tuple[bytes | None, dict[str, str]]
     return cast(_Body, held["Body"]).read(), {"IfMatch": str(held["ETag"])}
 
 
-def _publish(s3: _S3, bucket: str, key: str, body: bytes, status: str, condition: dict[str, str]) -> bool:
-    """Write ``body`` over the record ``condition`` names. ``False`` when an overlapping run's worse verdict stays."""
+def _publish(s3: _S3, bucket: str, key: str, record: Mapping[str, object], condition: dict[str, str]) -> bool:
+    """Write ``record`` over the one ``condition`` names. ``False`` when an overlapping run's worse verdict stays.
+
+    S3's ETag is a hash of the content, so every write carries its own ``write_id``: no two versions
+    look the same. A losing ``attention`` puts its ``write_id`` in the record that stays. Without
+    that, an ``ok`` that began before it finished would still find the version it noted, and clear an
+    alert it overlapped. A losing ``ok`` changes nothing, so it never keeps an old error standing.
+    """
+    status, write_id = record["status"], uuid4().hex
+    own = body = json.dumps({**record, "write_id": write_id}, indent=2).encode()
     for _ in range(PUBLISH_ATTEMPTS):
         try:
             s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json", **condition)
-            return True
+            return body is own
         except Exception as exc:
             if _error_code(exc) not in ("PreconditionFailed", "ConditionalRequestConflict", "NoSuchKey"):
                 raise
         raw, condition = _read(s3, bucket, key)
         if raw == body:
-            return True  # this run's own write, whose answer was lost and retried
+            return body is own  # this run's own write, whose answer was lost and retried
+        body = own
         try:
-            held = _Held.model_validate_json(raw or b"").status
+            held = _Held.model_validate_json(raw or b"")
         except ValidationError:
             continue  # gone or malformed: nothing to keep
-        if _WORSE.index(held) > _WORSE.index(status):
-            return False
+        if _WORSE.index(held.status) > _WORSE.index(status):
+            if status == STATUS_OK:
+                return False
+            body = json.dumps({**held.model_dump(), "write_id": write_id}, indent=2).encode()
     raise RuntimeError("the record kept changing")
 
 
@@ -179,17 +193,20 @@ def run_check(
     """Measure, derive the verdict with :func:`derive`, publish it, and return the exit status.
 
     The caller never states a verdict. ``expected`` comes from its declared configuration, never
-    from what ``measure`` found. The exit status is 1 for an ``error`` verdict or a failed publish.
-    After a failed publish the previous record stays, and its own ``ran_at`` and ``cadence_minutes``
-    make it stale, so a cadence is required here. This function does not page.
+    from what ``measure`` found. The one exception is an ``attention`` about something the declaration
+    does not require: ``measure`` may add its key to ``expected`` before it returns. The exit status
+    is 1 for an ``error`` verdict or a failed publish. After a failed publish the previous record
+    stays, and its own ``ran_at`` and ``cadence_minutes`` make it stale, so a cadence is required
+    here. This function does not page.
 
     The run notes the record's version before it measures and replaces only that version. If another
     run published meanwhile, the two overlapped and nothing can say which saw the newer facts, so the
-    worse verdict stays (``error``, ``attention``, ``ok``) until the next run. The run that lost logs
-    ``superseded``. No clocks are compared; ``ran_at`` only gives the record its age. A record that
-    cannot be read is never replaced: the publish fails. The caller's role therefore needs
-    ``s3:GetObject`` and ``s3:PutObject``, and ``s3:ListBucket``, without which S3 answers "denied"
-    instead of "missing" and the first publish fails.
+    worse verdict stays (``error``, ``attention``, ``ok``) until a run that starts afterwards. An
+    ``ok`` never replaces an alert from a run it overlapped, whichever of them published it or lost.
+    The run that lost logs ``superseded``. No clocks are compared; ``ran_at`` only gives the record
+    its age. A record that cannot be read is never replaced: the publish fails. The caller's role
+    therefore needs ``s3:GetObject`` and ``s3:PutObject``, and ``s3:ListBucket``, without which S3
+    answers "denied" instead of "missing" and the first publish fails.
 
     The log line names the check, its status and the publish outcome. The findings are only in the
     record, which a dry run prints instead of publishing.
@@ -221,13 +238,12 @@ def run_check(
         check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
         findings=findings, now=started,
     )
-    body = json.dumps(envelope, indent=2)
     outcome = "dry-run" if dry_run else "failed"
     if dry_run:
-        print(body, flush=True)
+        print(json.dumps(envelope, indent=2), flush=True)
     if key is not None and target is not None:
         try:
-            kept = _publish(target[0], bucket, key, body.encode(), status, target[1])
+            kept = _publish(target[0], bucket, key, envelope, target[1])
             outcome = "published" if kept else "superseded"
         except Exception as exc:  # noqa: BLE001 - reported here and in the exit status
             log_failed_publish(exc)

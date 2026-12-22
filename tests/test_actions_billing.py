@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -110,7 +111,6 @@ def test_a_run_keeps_fields_another_writer_stored(database_url, measured, monkey
     assert asked[:2] == [f"/organizations/example/settings/billing/usage?year=2030&month={month}" for month in (2, 3)]
     assert measured[0] == {
         "day:2030-02-28": ("ok", "60 minutes, cap 100"), "day:2030-03-01": ("attention", "150 minutes, cap 100"),
-        "unsettled": ("ok", "none reported over the cap of 100 so far: 2030-03-02 30 minutes"),
         "repo:private-a": ("ok", "had minutes on 2030-03-01"),
         "scope": ("ok", "every repository with minutes up to 2030-03-01 is declared"),
     }
@@ -168,10 +168,16 @@ def test_a_partial_day_is_neither_graded_nor_stored(monkeypatch, measured, now, 
 
 def test_an_unsettled_day_already_over_the_cap_does_not_wait_to_settle(monkeypatch, measured):
     facts, stored = run(monkeypatch, measured, [*SETTLED, item("2030-03-03", 101)])
-    assert facts["unsettled"] == ("attention", "already over the cap of 100: 2030-03-03 101 minutes")
+    assert facts["day:2030-03-03"] == ("attention", "already 101 minutes, cap 100")
+    assert "day:2030-03-02" not in facts
     assert stored == [DAY_BEFORE, NEWEST]
-    facts, _ = run(monkeypatch, measured, [*SETTLED, item("2030-03-03", 5), item("2030-03-03", -1)])
-    assert facts["unsettled"][0] == "unknown"
+
+
+def test_an_unsettled_day_that_cannot_be_judged_claims_no_health(monkeypatch, measured, capsys):
+    facts, _ = run(monkeypatch, measured, [*SETTLED, item("2030-03-02", 5), item("2030-03-03", 5), item("2030-03-03", -1)])
+    assert [key for key in facts if key.startswith("day:")] == ["day:2030-02-28", "day:2030-03-01"]
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith('{"component"')]
+    assert [line["uncountable_unsettled_days"] for line in lines if line["step"] == "read"] == [1]
 
 
 @pytest.mark.parametrize("bad", [
@@ -208,12 +214,23 @@ def test_refused_arguments_are_not_echoed(bad, capsys):
 
 
 @pytest.mark.parametrize("bad", [
-    {"quantity": True}, {"quantity": "5"}, {"quantity": float("nan")}, {"date": "2030-03-01T00:00:00Z?"},
-    {"date": "2030-03-01T00:00:00+09:00"},
+    {"quantity": True}, {"quantity": "5"}, {"quantity": float("nan")}, {"date": "2030-03-01x00:00Z"},
 ])
 def test_a_value_of_the_wrong_type_is_not_coerced_into_minutes(bad, monkeypatch, measured):
     with pytest.raises(ValueError, match="usageItems"):
         run(monkeypatch, measured, [*SETTLED, item("2030-03-01", 5) | bad])
+
+@pytest.mark.parametrize("text", [
+    "2030-03-01T00:00:00Z?", "2030-03-01T00:00:00+09:00", "2030-03-01x00:00Z", "2030-03-01T00:00Z", "2030-03-01T00:00:00",
+    "2030-W09-5", "20300301", "2030-3-1", "2030-02-30", "2030-03-01T25:00:00Z", "2030-03-01\n", "",
+])
+def test_a_date_in_an_undocumented_form_is_not_read_as_some_day(text):
+    line = item("2030-03-01", 5)
+    assert actions_billing.UsageItem.model_validate(line).day == NEWEST
+    assert actions_billing.UsageItem.model_validate(line | {"date": "2030-03-01"}).day == NEWEST
+    with pytest.raises(ValueError, match="date"):
+        actions_billing.UsageItem.model_validate(line | {"date": text})
+
 
 
 def test_a_report_that_ignores_the_month_filter_is_not_counted_twice(monkeypatch, measured):
