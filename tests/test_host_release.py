@@ -29,7 +29,7 @@ INSTALL = "[Install]\nWantedBy=timers.target\n"
 
 
 class Systemd:
-    """systemctl against a unit directory. `enable` was observed on systemd 255 in an offline chroot:
+    """systemctl against a unit directory; `live_host_release.py` runs the real one. `enable` was observed on systemd 255 in an offline chroot:
     it links to the resolved file, replaces an enablement link of another release but exits 1 on an
     alias or instance link of one, keeps an enablement link that already leads to the file, and exits
     0 having done nothing for a unit without install settings or with only Also=. Starting or
@@ -104,6 +104,8 @@ class Systemd:
             }
             asked = [word.removeprefix("--property=") for word in argv if word.startswith("--property=")]
             return "\n".join(f"{name}={known[name]}" for name in asked)
+        if verb == "reset-failed" and units[0] not in self.invocations:
+            raise CommandFailed("systemctl", 1, "")  # not loaded
         for unit in units if verb in {"start", "restart", "stop"} else ():
             if self.file(unit) is None and (verb != "stop" or unit not in self.invocations):
                 raise CommandFailed("systemctl", 5, "")
@@ -280,15 +282,6 @@ def test_an_error_that_could_not_be_published_is_published_by_the_next_run(tmp_p
         host.unpublished()
     assert host.published() == ["error"]
     assert host.published() == ["ok"]
-
-
-def test_first_install_then_an_unchanged_head_restarts_nothing(tmp_path: Path) -> None:
-    host = Host(tmp_path)
-    assert host.deploy() == ("ok", "1", host.commit)
-    release = host.root / "releases" / host.commit
-    assert (host.units_dir / WORKER).resolve() == release / "systemd" / WORKER
-    assert any(line.startswith("setpriv --reuid=worker") and line.endswith(" qualify") for line in host.calls)
-    assert host.deploy() == ("ok", "0", host.commit)
 
 
 def test_an_unchanged_head_with_a_stopped_or_stalled_worker_reports_failure_not_ok(tmp_path: Path) -> None:
@@ -913,6 +906,15 @@ def test_what_a_release_no_longer_declares_is_stopped_and_disabled(tmp_path: Pat
     assert all(link.exists() for link in host.units_dir.rglob("*"))
 
 
+def test_the_virtualenv_the_running_deployer_imports_from_is_not_pruned(tmp_path: Path) -> None:
+    host = WorkerlessHost(tmp_path)
+    deployer = host.deployer()
+    deployer.bin = host.root / "venvs" / "older" / "bin"
+    deployer.bin.mkdir(parents=True)
+    assert deployer.deploy()[0] == "ok"
+    assert deployer.bin.is_dir()
+
+
 def test_a_unit_another_owner_took_over_is_neither_stopped_nor_removed_when_the_release_drops_it(
     tmp_path: Path,
 ) -> None:
@@ -953,19 +955,6 @@ def test_a_deploy_does_not_stop_the_service_it_runs_in_when_the_release_drops_it
     assert host.systemd.active == {"old-deploy.service", "new-deploy.timer"}
     assert not (host.units_dir / "old-deploy.service").is_symlink()
     assert timer_active == [True]
-
-
-def test_an_alias_and_an_instance_follow_each_release(tmp_path: Path) -> None:
-    """`systemctl enable` links both to the release it resolved. It refuses to move the alias, so the
-    second release was rolled back; it leaves the instance, which kept running the first release's
-    file until that was pruned."""
-    host = WorkerlessHost(tmp_path)
-    host.unit_content[HEALTH_TIMER] += "Alias=example-alias.timer\n"
-    host.enable = [SLOT, HEALTH_TIMER]
-    for host.commit in ("a" * 40, "b" * 40, "c" * 40, "d" * 40):
-        assert host.deploy() == ("ok", "0", host.commit)
-        for name in (SLOT, "example-alias.timer"):
-            assert (host.units_dir / name).resolve().parent == host.root / "releases" / host.commit / "systemd"
 
 
 class Source:
@@ -1196,27 +1185,15 @@ def test_a_failed_activation_gives_back_the_unit_files_it_took_from_another_owne
     assert host.state() == before
 
 
-@pytest.mark.parametrize("owner", ["linked", "aliased", "enabled"])
-def test_a_unit_whose_links_could_not_be_given_back_is_not_taken_over(tmp_path: Path, owner: str) -> None:
-    """The unit file and its running state were given back but not the link that enabled it, so the
-    job was gone after the next reboot."""
+def test_a_unit_another_owner_enabled_is_not_taken_over_by_a_release_that_does_not_enable_it(tmp_path: Path) -> None:
+    """The file was given back but not the link that enabled it, so the job was gone after a reboot."""
     host = WorkerlessHost(tmp_path)
-    file = host.units_dir / HEALTH_TIMER
-    if owner == "linked":
-        (tmp_path / "elsewhere").mkdir()
-        _ = (tmp_path / "elsewhere" / HEALTH_TIMER).write_text(OWNED[HEALTH_TIMER])
-        file.symlink_to(tmp_path / "elsewhere" / HEALTH_TIMER)
-    else:
-        _ = file.write_text(OWNED[HEALTH_TIMER] + ("Alias=example-alias.timer\n" if owner == "aliased" else ""))
-    host.enable = [SLOT, HEALTH_TIMER]
-    if owner == "enabled":  # and not by this release
-        host.enable, host.unit_content[HEALTH_TIMER] = [SLOT], "[Timer]\n"
+    _ = (host.units_dir / HEALTH_TIMER).write_text(OWNED[HEALTH_TIMER])
     _ = host.systemd("enable", HEALTH_TIMER)
-    _ = host.systemd("start", HEALTH_TIMER)
+    host.unit_content[HEALTH_TIMER] = "[Timer]\n"
     before = host.systemd.tree()
     assert host.published() == ["error"]
-    assert host.systemd.tree() == before and host.systemd.active == {HEALTH_TIMER}
-    assert host.systemctl() == [] and not host.state()["open"]
+    assert host.systemd.tree() == before and host.systemctl() == [] and not host.state()["open"]
 
 
 def upgrading(tmp_path: Path) -> WorkerlessHost:

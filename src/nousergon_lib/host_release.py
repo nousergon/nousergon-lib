@@ -32,7 +32,7 @@ import traceback
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Final, Protocol, TypedDict, cast
@@ -117,9 +117,8 @@ class ReleasePin:
     A staged release is rendered under the deploy root and qualified, but its units are never
     linked into systemd: during a strangler cutover another deployer still owns them. Staging a
     release that was live removes its units, its own deploy timer included, so one bootstrap run
-    brings it back. Because the
-    flag is read from each release's configuration, the commit that clears it is the one that
-    installs the units.
+    brings it back. Because the flag is read from each release's configuration, the commit that
+    clears it is the one that installs the units.
     """
 
     version: str
@@ -825,8 +824,11 @@ class Deployer:
         if retired or giving_back:
             _ = self.run(["systemctl", "daemon-reload"])
 
-        if units and units.workers:
-            _ = self.run(["systemctl", "restart", *units.workers])
+        for worker in units.workers if units else ():
+            # A crash loop of the release being left would have used up the start limit of this one.
+            with suppress(CommandFailed):  # fails for a unit systemd has not loaded, which has no count
+                _ = self.run(["systemctl", "reset-failed", worker])
+            _ = self.run(["systemctl", "restart", worker])
         late = [unit for unit in starts if unit not in timers]  # a socket may need the address of a retired one
         late += [unit for unit in displaced.active if template(unit) in giving_back]
         if late:
