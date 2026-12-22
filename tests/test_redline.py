@@ -65,7 +65,7 @@ def whole(file_text: str, *, from_line: str) -> rl.Change:
 # ── red line 1: access widening ───────────────────────────────────────────────
 
 IAM = {"Version": "2012-10-17", "Statement": [
-    {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::b/*"},
+    {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::example/*"},
     {"Effect": "Deny", "Action": "s3:DeleteObject", "Resource": "*"}]}
 
 
@@ -83,7 +83,7 @@ def _edited(**statement0: object) -> dict[str, Any]:
 
 @pytest.mark.parametrize(("new", "expected"), [
     (_edited(Action=["s3:GetObject", "s3:PutObject"]), [1]),
-    (_edited(Resource="arn:aws:s3:::b/reports/*"), []),
+    (_edited(Resource="arn:aws:s3:::example/reports/*"), []),
     ({"Statement": IAM["Statement"][:1]}, [1]),  # dropping a Deny widens
     ({"Statement": [{"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}]}, [1]),
     ({"Statement": [{"Effect": "Allow", "Action": "s3:*", "Resource": "*", "Principal": {"AWS": "x"}}]}, [1]),
@@ -113,7 +113,7 @@ def test_iam_manifest_is_not_a_policy_and_a_managed_attach_widens() -> None:
 
 
 def test_iam_widening_lists_new_allows_and_dropped_denies() -> None:
-    assert rl.iam_widening(None, json.dumps(IAM)) == ["allows s3:getobject on arn:aws:s3:::b/*"]
+    assert rl.iam_widening(None, json.dumps(IAM)) == ["allows s3:getobject on arn:aws:s3:::example/*"]
     assert rl.iam_widening(json.dumps(IAM), None) == ["drops Deny s3:deleteobject on *"]
     with pytest.raises(rl.Unclassifiable):
         rl.iam_widening(None, "[]")

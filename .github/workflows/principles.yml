@@ -20,8 +20,7 @@ jobs:
         if: github.event_name == 'pull_request'
         id: pr-base
         run: printf 'sha=%s\n' "$(git rev-parse "${GITHUB_SHA}^1")" >> "$GITHUB_OUTPUT"
-      - uses: nousergon/nousergon-lib/.github/actions/principles@ed98bc3d0ab9a69bb36991a45cd72683cbfecb1c
+      - uses: nousergon/nousergon-lib/.github/actions/principles@75e654ef64a1c9dbff80b62b1450d8b0a1f84831
         with:
           base: ${{ steps.pr-base.outputs.sha || github.event.merge_group.base_sha }}
           head: ${{ github.sha }}
-          lib-version: '0.124.280'

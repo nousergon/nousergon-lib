@@ -6,7 +6,7 @@ the two routinely disagree in the direction nothing detects.
 
 ## The defect this module exists to close (``alpha-engine-config-I8186``)
 
-``s3://alpha-engine-research/_sf_completion/ne-weekly-freshness-pipeline/2026-08-22.json``
+``s3://<research-bucket>/_sf_completion/ne-weekly-freshness-pipeline/2026-08-22.json``
 reads ``status: SUCCEEDED`` and records **one** ``execution_arn``. That
 execution entered 14 states and dispatched ``Director``,
 ``ScannerLeaderboard`` and two health checks; the other ~21 stages of the

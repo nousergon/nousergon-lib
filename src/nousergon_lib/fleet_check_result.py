@@ -34,7 +34,7 @@ without a paired dashboard change silently blanks a console row.
 
 THE CONTRACT
 ------------
-    s3://alpha-engine-research/ops/checks/{check_id}/latest.json
+    s3://<research-bucket>/ops/checks/{check_id}/latest.json
 
     { "schema_version": 1,
       "check_id":  "lib_pin_drift",              # == the S3 path segment

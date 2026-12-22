@@ -191,6 +191,7 @@ def run_check(
     cadence_minutes: int,
     grace_minutes: int,
     publish: bool = False,
+    on_published: Callable[[], None] | None = None,
 ) -> int:
     """Measure, derive the verdict with :func:`derive`, publish the record, and return the exit status.
 
@@ -207,12 +208,18 @@ def run_check(
     joins the run in progress. The record is written with one plain put, so two processes that
     publish the same check id at once are not supported: the last one to finish wins.
 
+    ``on_published`` runs once, after an ``ok`` or ``attention`` record is stored: a check that reports
+    an event once marks it as reported there. An ``error`` record may lack a measurement, so the event
+    stays unmarked and the next run repeats it. A failure or a kill never loses it. If
+    ``on_published`` raises, the run failed: the exit status is not 0.
+
     The log line names the check, its status and the publish outcome. The findings are only in the
-    record. An exception while measuring or publishing does not leave this function: it is reported by
-    type and code location. That includes an interrupt, which returns 130 and does not stop a host
-    program. What does raise is a refused argument, a second ``run_check`` in the same process while
-    one is running, and a log line that cannot be printed. The second run is refused because, for the
-    whole process, other packages' log records and warnings lose their text during the run.
+    record. An exception while measuring, publishing or in ``on_published`` does not leave this
+    function: it is reported by type and code location. That includes an interrupt, which returns 130
+    and does not stop a host program. What does raise is a refused argument, a second ``run_check`` in
+    the same process while one is running, and a log line that cannot be printed. The second run is
+    refused because, for the whole process, other packages' log records and warnings lose their text
+    during the run.
     """
     if not re.fullmatch(r"[A-Za-z0-9._-]+", check_id):
         raise ValueError("check_id must be one path segment of letters, digits, '.', '_' and '-'")
@@ -240,6 +247,11 @@ def run_check(
             )
             if publish:
                 outcome = "failed" if emit(envelope, bucket=bucket) is None else "published"
+                if outcome == "published" and status != STATUS_ERROR and on_published is not None:
+                    try:
+                        on_published()
+                    except BaseException as exc:  # noqa: BLE001 - the record stands, but the run failed
+                        code, outcome = _exit_status(exc), f"published, then failed: {failure_location(exc)}"
             else:
                 outcome = "dry-run"
                 print(json.dumps(envelope, indent=2), flush=True)

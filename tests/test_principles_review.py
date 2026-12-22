@@ -1,6 +1,8 @@
 import json
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,54 +10,75 @@ import yaml
 
 from nousergon_lib import principles_review
 
+CONFIG = yaml.safe_load((principles_review._DEFAULTS / "config.yaml").read_text(encoding="utf-8"))
+JSCPD = CONFIG["jscpd"]
+RUN = principles_review._run
 
-def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, monkeypatch):
+
+def done(stdout="", code=0, stderr=""):
+    return subprocess.CompletedProcess([], code, stdout, stderr)
+
+
+def semgrep(tree, results=()):
+    """Semgrep's report when it read every file."""
+    scanned = [path.relative_to(tree).as_posix() for path in tree.rglob("*") if path.is_file()]
+    return done(json.dumps({"results": list(results), "errors": [], "paths": {"scanned": scanned}}))
+
+
+def release(root, package, distribution, files):
+    """Install a package the way pip lays out a wheel."""
+    for name, text in {
+        **{f"{package}/{name}": text for name, text in files.items()},
+        f"{package}-1.0.dist-info/METADATA": f"Metadata-Version: 2.1\nName: {distribution}\nVersion: 1.0\n",
+        f"{package}-1.0.dist-info/RECORD": "".join(f"{package}/{name},,\n" for name in files),
+    }.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+    return root / package
+
+
+@pytest.fixture(scope="session")
+def jscpd():
+    """The real tool: which copies it pairs decides every duplicate finding, so no fake stands in for it."""
+    if shutil.which("jscpd") is None:
+        if os.environ.get("CI"):
+            pytest.fail("jscpd is not installed; see the install step in test.yml")
+        pytest.skip("jscpd is not installed")
+    return RUN
+
+
+def block(name, lines=30):
+    return "".join(f"{name}_{n} = compute({name}, {n}) + offset[{n * 7}]\n" for n in range(lines))
+
+
+def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, monkeypatch, jscpd):
     base, head, reference = (tmp_path / name for name in ("base", "head", "reference"))
     for tree in (base, head, reference):
         tree.mkdir()
         (tree / "code.py").write_text("pin = 1\npin = 2\n", encoding="utf-8")
+    (reference / "code.py").write_text(block("old") + "\n\n" + block("new"), encoding="utf-8")
+    for tree, text in ((base, block("old")), (head, block("old") + "x = 1\n" + block("new"))):
+        (tree / "copies.py").write_text(text, encoding="utf-8")
+    (head / "unchanged.py").write_text(block("new"), encoding="utf-8")
     rules = tmp_path / "rules.yaml"
-    rules.touch()
+    rules.write_text("rules: []", encoding="utf-8")
     calls = []
 
     def tool(argv, cwd, codes=(0,)):
         command = argv[0]
         if command == "jscpd":
-            tree = Path(argv[-2])
-            calls.append((command, tree))
-            assert Path(argv[-1]) == reference
-            assert json.loads(Path(argv[argv.index("--config") + 1]).read_text()) == {"minTokens": 20}
-            clones = [
-                {
-                    "firstFile": {"name": str(reference / "code.py"), "start": 1},
-                    "secondFile": {"name": str(tree / "code.py"), "start": 2},
-                    "fragment": "existing",
-                }
-            ]
-            if tree == head:
-                clones += [
-                    dict(clones[0], fragment="new"),
-                    dict(
-                        clones[0],
-                        fragment="irrelevant",
-                        secondFile={
-                            "name": str(tree / "unchanged.py"),
-                            "start": 1,
-                        },
-                    ),
-                ]
-            (cwd / "jscpd-report.json").write_text(json.dumps({"duplicates": clones}), encoding="utf-8")
-            return ""
+            calls.append((command, base if len(calls) == 0 else head))
+            return jscpd(argv, cwd, codes)
         if command == "vulture":
-            path = Path(argv[-1])
+            path = Path(argv[-2])
+            assert path.name == "code.py"
             calls.append((command, path.parent))
             assert argv[1:3] == ["--min-confidence", "80"]
-            assert codes == (0, 3)
+            assert codes == (0, 1, 3)
             previous = f"{path}:1: unused import 'previous' (90% confidence)\n"
-            return previous + (f"{path}:2: unused import 'new' (90% confidence)\n" if path.parent == head else "")
+            return done(previous + (f"{path}:2: unused import 'new' (90% confidence)\n" if path.parent == head else ""), 3)
         assert command == "semgrep"
         calls.append((command, cwd))
-        assert str(rules) in argv
         match = {
             "check_id": "pin",
             "path": "code.py",
@@ -66,34 +89,359 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
         matches = [match]
         if cwd == head:
             matches.append(dict(match, start={"line": 2, "offset": 8}, end={"offset": 15}))
-        return json.dumps({"results": matches, "errors": []})
+        return semgrep(cwd, matches)
 
     monkeypatch.setattr(principles_review, "_run", tool)
     assert principles_review.compare(
         base,
         head,
-        changed=["code.py"],
+        changed=["code.py", "copies.py"],
         rules=rules,
         references=[reference],
-        jscpd={"minTokens": 20},
+        jscpd=JSCPD,
         vulture_confidence=80,
     ) == [
-        principles_review.Finding("delete_unused", "code.py", 2, "unused import 'new'"),
-        principles_review.Finding("no_duplication", "code.py", 2, "Duplicates reference/code.py"),
+        principles_review.Finding("delete_unused", "code.py", 2, "Unused code: import"),
         principles_review.Finding("one_home", "code.py", 2, "Use the pin file"),
+        principles_review.Finding("no_duplication", "copies.py", 32, "Duplicates reference/code.py; also in unchanged.py"),
     ]
     assert calls == [(name, tree) for name in ("jscpd", "semgrep", "vulture") for tree in (base, head)]
+
+
+@pytest.fixture
+def package_scan(tmp_path, monkeypatch, jscpd):
+    """Scan two trees against an installed release of `acme_core`, whose modules are env.py and util.py."""
+
+    def tool(argv, cwd, codes=(0,)):
+        if argv[0] == "jscpd":
+            return jscpd(argv, cwd, codes)
+        return semgrep(cwd) if argv[0] == "semgrep" else done()
+
+    monkeypatch.setattr(principles_review, "_run", tool)
+    installed = release(tmp_path / "site-packages", "acme_core", "Acme.Core", {"env.py": ENV, "util.py": UTIL})
+    rules = tmp_path / "rules.yaml"
+    rules.write_text("rules: [{id: any}]", encoding="utf-8")
+
+    def scan(base_files, head_files, reasons=False):
+        for side, files in (("base", base_files), ("head", head_files)):
+            (tmp_path / side).mkdir(exist_ok=True)
+            for path, text in files.items():
+                file = tmp_path / side / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+        findings = principles_review.compare(
+            tmp_path / "base",
+            tmp_path / "head",
+            changed=[path for path in {**base_files, **head_files} if base_files.get(path) != head_files.get(path)],
+            rules=rules,
+            references=[installed],
+            jscpd=JSCPD,
+            vulture_confidence=80,
+        )
+        if reasons:
+            return [(row.file, row.line, row.reason) for row in findings]
+        return [(row.file, row.reason.removeprefix("Duplicates acme_core/").split(";")[0]) for row in findings]
+
+    return scan
+
+
+def _named(project):
+    return {"pyproject.toml": f'[project]\nname = "{project}"\n'}
+
+
+A, B = block("alpha"), block("beta")
+ENV, UTIL = A + "\n\n" + B, block("util", 60)
+HOME = "src/acme_core/env.py"
+SOURCE = {**_named("acme-core"), HOME: ENV, "src/acme_core/util.py": UTIL}
+WITHOUT_ENV = {path: text for path, text in SOURCE.items() if path != HOME}
+OLD_COPY = {**SOURCE, "scripts/old.py": ENV}
+SPLIT = A + "\n\ninserted = other_call(1, 2, 3)\n\n" + B
+
+
+@pytest.mark.parametrize(
+    ("base", "head", "expected"),
+    [
+        pytest.param(SOURCE, {**SOURCE, HOME: SPLIT}, [], id="edit"),
+        pytest.param(SOURCE, {**WITHOUT_ENV, "src/acme_core/aa.py": ENV}, [], id="move-inside-package"),
+        pytest.param(SOURCE, {**WITHOUT_ENV, "scripts/env.py": ENV}, [], id="move-out-of-package"),
+        pytest.param(SOURCE, {**SOURCE, HOME: A, "src/acme_core/zz.py": B}, [], id="move-part"),
+        pytest.param(
+            SOURCE,
+            {**WITHOUT_ENV, "scripts/a.py": ENV, "tests/b.py": ENV},
+            [("scripts/a.py", "env.py"), ("tests/b.py", "env.py")],
+            id="move-to-two-places",
+        ),
+        pytest.param(SOURCE, {**SOURCE, "src/acme_core/zz.py": B}, [("src/acme_core/zz.py", "env.py")], id="copy"),
+        pytest.param(SOURCE, {**SOURCE, "aa.py": ENV}, [("aa.py", "env.py")], id="copy-sorted-before-the-original"),
+        pytest.param(SOURCE, {**SOURCE, HOME: ENV + "\n\n" + B}, [(HOME, "env.py")] * 2, id="second-paste-in-one-file"),
+        pytest.param(
+            OLD_COPY,
+            {**OLD_COPY, "src/acme_core/zz.py": ENV},
+            [("src/acme_core/zz.py", "env.py")],
+            id="copy-beside-an-older-copy",
+        ),
+        pytest.param(
+            {**WITHOUT_ENV, "scripts/env.py": ENV},
+            {**WITHOUT_ENV, "scripts/env.py": ENV, HOME: ENV},
+            [(HOME, "env.py")],
+            id="original-restored-beside-its-moved-copy",
+        ),
+        pytest.param(OLD_COPY, {**OLD_COPY, "scripts/old.py": SPLIT}, [], id="insertion-in-an-old-copy"),
+        pytest.param(OLD_COPY, {**OLD_COPY, HOME: SPLIT}, [], id="insertion-in-the-original-of-an-old-copy"),
+    ],
+)
+def test_source_repository_is_flagged_only_for_a_new_second_place(package_scan, base, head, expected):
+    assert package_scan(base, head) == expected
+
+
+def test_duplicate_inside_the_source_repository_names_the_other_place(package_scan):
+    assert package_scan(SOURCE, {**SOURCE, "scripts/new.py": "x = 1\n\n" + B}, reasons=True) == [
+        ("scripts/new.py", 3, f"Duplicates acme_core/env.py; also in {HOME}")
+    ]
+
+
+REPEATED = """\
+    if client is None:
+        import vendor
+        if not place:
+            from acme_core.places import find_place
+            place = find_place()
+        client = vendor.client("jobs", place=place)
+    try:
+        client.get_waiter("job_updated").wait(Name=name)
+    except Exception as exc:
+        LOG.debug("waiter skipped for %s: %s", name, exc)
+    try:
+        config = client.get_configuration(Name=name)
+    except Exception as exc:
+        raise MergeError(
+            f"could not read the settings of {name}: {exc}"
+        ) from exc
+    values = dict((config.get("Settings") or {}).get("Values") or {})
+"""
+
+
+@pytest.mark.parametrize("line", [1, 2, 9])
+def test_source_repository_edit_in_a_block_its_release_repeats_is_not_flagged(package_scan, tmp_path, line):
+    # The second copy breaks one call over three lines. After the edit jscpd pairs its lines with both copies.
+    rows = REPEATED.replace("LOG.debug(", "LOG.debug(\n            ").replace("name, exc)\n", "name, exc\n        )\n")
+    repeated, tail = rows.splitlines(keepends=True), "    absent = sorted(k for k in names if k not in values)\n"
+    before = REPEATED + rows + tail
+    after = REPEATED + "".join([*repeated[:line], "added = other_call(1, 2, 3)\n", *repeated[line:]]) + tail
+    (tmp_path / "site-packages/acme_core/env.py").write_text(before, encoding="utf-8")
+    assert package_scan({**SOURCE, HOME: before}, {**SOURCE, HOME: after}) == []
+
+
+CONSUMER = {**_named("consumer"), "app.py": "x = 1\n"}
+
+
+@pytest.mark.parametrize(
+    ("base", "path"),
+    [
+        pytest.param(CONSUMER, HOME, id="named-same-path"),
+        pytest.param(CONSUMER, "acme_core/env.py", id="named-flat-path"),
+        pytest.param(CONSUMER, "lib/copy.py", id="named-other-path"),
+        pytest.param({"app.py": "x = 1\n"}, HOME, id="no-pyproject"),
+        pytest.param({"pyproject.toml": "[tool.ruff]\nline-length = 120\n"}, HOME, id="no-project-table"),
+    ],
+)
+def test_consumer_copy_of_an_installed_package_is_flagged(package_scan, base, path):
+    assert package_scan(base, {**base, path: B}) == [(path, "env.py")]
+
+
+def test_consumer_insertion_in_an_old_copy_with_other_line_breaks_is_not_flagged(package_scan, tmp_path):
+    wrapped = B.replace("(", "(\n    ").replace(", ", ",\n    ")
+    (tmp_path / "site-packages/acme_core/env.py").write_text(wrapped, encoding="utf-8")
+    rows = B.splitlines(keepends=True)
+    edited = "".join([*rows[:15], "added = other_call(1, 2, 3)\n", *rows[15:]])
+    assert package_scan({**CONSUMER, "old.py": B}, {**CONSUMER, "old.py": edited}) == []
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "extra"),
+    [
+        pytest.param("lib/copy.py", B, {".ignore": "*.py\n"}, id="root-ignore-file"),
+        pytest.param("lib/copy.py", B, {"lib/.ignore": "*.py\n"}, id="folder-ignore-file"),
+        pytest.param("lib/copy.py", "# jscpd:ignore-start\n" + B + "# jscpd:ignore-end\n", {}, id="ignore-marker"),
+        pytest.param("lib/copy.py", B.replace("\n", "\r"), {}, id="carriage-return-line-ends"),
+        pytest.param("lib/copy.pyw", B, {}, id="extension-jscpd-does-not-know"),
+        pytest.param("bin/copy", "#!/usr/bin/env python3\n" + B, {}, id="script-without-extension"),
+        pytest.param("bin/copy.cgi", "#!/usr/bin/python3 -u\n" + B, {}, id="script-with-another-extension"),
+    ],
+)
+def test_a_change_cannot_hide_its_copy_from_the_scan(package_scan, path, text, extra):
+    assert package_scan(CONSUMER, {**CONSUMER, path: text, **extra}) == [(path, "env.py")]
+
+
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        pytest.param(b"# caf\xe9\n" + B.encode(), "copy.py is not UTF-8", id="not-utf-8"),
+        pytest.param(B.encode() + b"#" * (1 << 20), "copy.py is over the", id="too-large"),
+    ],
+)
+def test_a_file_jscpd_would_skip_is_an_error_not_a_clean_scan(package_scan, data, reason):
+    with pytest.raises(RuntimeError, match=reason):
+        package_scan(CONSUMER, {**CONSUMER, "copy.py": data})
+
+
+BROKEN = {"broken.py": "secret = (\n", "latin.py": b"# caf\xe9\n", "pyproject.toml": "[project\n", "text.sh": "%PDF-1.4\n"}
+
+
+@pytest.fixture
+def broken_scan(package_scan, monkeypatch):
+    """Scan trees whose BROKEN files the tools cannot read, with the reports the real tools give."""
+    others = principles_review._run
+
+    def run(argv, cwd, codes=(0,)):
+        if argv[0] == "semgrep":
+            payload = json.loads(semgrep(cwd).stdout)
+            read = [name for name in payload["paths"]["scanned"] if not (cwd / name).read_bytes().startswith(b"%PDF")]
+            payload["paths"]["scanned"] = read
+            return done(json.dumps(payload))
+        broken = [path for path in argv if path.endswith("broken.py") and "secret" in Path(path).read_text("utf-8")]
+        if argv[0] == "vulture" and broken:
+            return done("", 1, f"{broken[0]}:1: '(' was never closed at \"secret = (\"\n")
+        return others(argv, cwd, codes)
+
+    monkeypatch.setattr(principles_review, "_run", run)
+    return package_scan
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        pytest.param({**BROKEN, "app.py": "x = 2\n"}, id="untouched"),
+        pytest.param({"app.py": "x = 1\n"}, id="deleted"),
+        pytest.param({**dict.fromkeys(BROKEN, "y = 1\n"), "pyproject.toml": "[project]\nname = 'app'\n"}, id="repaired"),
+    ],
+)
+def test_old_unreadable_file_does_not_block_other_changes_or_its_own_repair(broken_scan, head):
+    assert broken_scan({**BROKEN, "app.py": "x = 1\n"}, head) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("broken.py", "vulture could not read broken.py: syntax error on line 1"),
+        ("latin.py", "latin.py is not UTF-8; save it as UTF-8"),
+        ("pyproject.toml", "pyproject.toml is not valid TOML"),
+        ("text.sh", "Semgrep did not read text.sh: it takes this text file for a binary one"),
+    ],
+)
+def test_new_unreadable_file_is_an_error_that_names_the_file_and_reason_only(broken_scan, name, reason):
+    with pytest.raises(RuntimeError) as error:
+        broken_scan({"app.py": "x = 1\n"}, {"app.py": "x = 1\n", name: BROKEN[name]})
+    assert str(error.value) == reason
+
+
+def test_honest_file_that_no_rule_or_tool_reads_is_not_an_error(broken_scan, tmp_path):
+    (tmp_path / "rules.yaml").write_text("rules: [{id: pin, paths: {include: ['*.yaml']}}]", encoding="utf-8")
+    zipapp = b"#!/usr/bin/env python3\nPK\x03\x04\x00\xff"
+    assert broken_scan(CONSUMER, {**CONSUMER, "text.sh": BROKEN["text.sh"], "tool": zipapp}) == []
+
+
+def test_tool_warning_about_the_code_it_reads_is_not_mistaken_for_a_read_error(tmp_path):
+    warn = "import ast; ast.parse(chr(34) + chr(92) + 'd' + chr(34))"  # A string that holds an invalid escape.
+    assert "invalid escape" in RUN([sys.executable, "-W", "default", "-c", warn], tmp_path).stderr
+    assert RUN([sys.executable, "-c", warn], tmp_path).stderr == ""
+
+
+def test_consumer_insertion_in_an_old_copy_is_not_flagged_but_a_second_copy_is(package_scan):
+    base = {**CONSUMER, "old.py": ENV}
+    assert package_scan(base, {**base, "old.py": SPLIT, "new.py": A}) == [("new.py", "env.py")]
+
+
+@pytest.mark.parametrize(
+    ("base", "head", "reason"),
+    [
+        pytest.param(_named("consumer"), _named("acme_core"), "changes the project name", id="takes-the-package-name"),
+        pytest.param({"app.py": ""}, _named("acme-core"), "changes the project name", id="adds-the-package-name"),
+        pytest.param(_named("acme-core"), _named("consumer"), "changes the project name", id="drops-the-package-name"),
+        pytest.param({}, {"pyproject.toml": "[project]\nversion = '1'\n"}, "without a name", id="project-without-name"),
+        pytest.param({}, {"pyproject.toml": "[project\n"}, "not valid TOML", id="unreadable-pyproject"),
+    ],
+)
+def test_unknown_or_changed_package_ownership_is_an_error_not_a_clean_scan(package_scan, base, head, reason):
+    with pytest.raises(RuntimeError, match=reason) as error:
+        package_scan(base, head)
+    assert not any(name in str(error.value) for name in ("consumer", "acme", "Expected"))  # No rejected value.
+
+
+def test_reference_package_without_one_known_distribution_is_an_error_not_a_clean_scan(tmp_path):
+    (tmp_path / "acme_core").mkdir()
+    with pytest.raises(RuntimeError, match="exactly one released distribution"):
+        principles_review._reference_paths(tmp_path, ["acme_core"])
+
+
+def test_reference_package_without_python_files_is_an_error_not_a_clean_scan(package_scan, tmp_path):
+    for name in ("env.py", "util.py"):
+        (tmp_path / "site-packages/acme_core" / name).unlink()
+    with pytest.raises(RuntimeError, match="acme_core holds no Python files"):
+        package_scan(CONSUMER, CONSUMER)
+
+
+def test_reference_path_without_a_distribution_is_compared_as_a_consumer_and_logged(package_scan, tmp_path, capsys):
+    (tmp_path / "site-packages/acme_core-1.0.dist-info/METADATA").unlink()
+    (tmp_path / "site-packages/acme_core-1.0.dist-info/RECORD").unlink()
+    assert package_scan(WITHOUT_ENV, {**WITHOUT_ENV, "copy.py": ENV}) == [("copy.py", "env.py")]
+    row = json.loads(capsys.readouterr().err)
+    assert (row["distribution"], row["places_allowed"]) == ([], 0)
 
 
 def test_failed_tool_cannot_reuse_the_previous_report(tmp_path, monkeypatch):
     report = tmp_path / "jscpd-report.json"
     report.write_text('{"duplicates": []}', encoding="utf-8")
-    monkeypatch.setattr(principles_review, "_run", lambda *_: "")
+    (tmp_path / "head").mkdir()
+    monkeypatch.setattr(principles_review, "_run", lambda *_: done())
     with pytest.raises(FileNotFoundError):
-        list(principles_review._jscpd(tmp_path / "head", [], {}, tmp_path))
+        principles_review._jscpd(tmp_path / "head", [], {}, tmp_path, set())
+
+
+def _partial_jscpd(change):
+    def tool(argv, cwd, jscpd):
+        jscpd(argv, cwd)
+        path = cwd / "jscpd-report.json"
+        report = json.loads(path.read_text(encoding="utf-8"))
+        report["duplicates"] = []
+        change(report)
+        path.write_text(json.dumps(report), encoding="utf-8")
+        return done()
+
+    return tool
+
+
+@pytest.mark.parametrize(
+    ("name", "tool"),
+    [
+        pytest.param("jscpd", _partial_jscpd(lambda row: row["statistics"]["total"].update(sources=2)), id="jscpd-partial"),
+        pytest.param("jscpd", _partial_jscpd(lambda row: row.pop("statistics")), id="jscpd-no-statistics"),
+        pytest.param(
+            "semgrep",
+            lambda *_: done(json.dumps({"results": [], "errors": [], "paths": {"scanned": ["app.py"]}})),
+            id="semgrep-partial",
+        ),
+        pytest.param(
+            "vulture",
+            lambda argv, *_: done(f"{argv[-1]}:1: unused import 'os' (90% confidence)\n", 3, "bad.py:1: invalid syntax"),
+            id="vulture-partial",
+        ),
+    ],
+)
+def test_tool_that_read_only_part_is_an_error_not_a_clean_scan(package_scan, monkeypatch, jscpd, name, tool):
+    others = principles_review._run
+
+    def run(argv, cwd, codes=(0,)):
+        return tool(argv, cwd, jscpd) if argv[0] == name else others(argv, cwd, codes)
+
+    monkeypatch.setattr(principles_review, "_run", run)
+    with pytest.raises((RuntimeError, KeyError), match="did not read|names no changed|statistics"):
+        package_scan(CONSUMER, {**CONSUMER, "lib/copy.py": B})
 
 
 def test_omitted_flags_load_shipped_rules_and_installed_reference_packages(tmp_path, monkeypatch, capsys):
+    release(tmp_path / "references", "nousergon_lib", "nousergon-lib", {"env.py": ENV})
+    release(tmp_path / "references", "krepis", "krepis", {"env.py": ENV})
     changed = tmp_path / "changed"
     changed.write_bytes(b"source.py\0")
 
@@ -110,12 +458,14 @@ def test_omitted_flags_load_shipped_rules_and_installed_reference_packages(tmp_p
         return []
 
     monkeypatch.setattr(principles_review, "compare", compare)
-    assert principles_review.main([str(tmp_path), str(tmp_path), "--changed", str(changed)]) == 0
+    assert principles_review.main(
+        [str(tmp_path), str(tmp_path), "--changed", str(changed), "--references", str(tmp_path / "references")]
+    ) == 0
     assert json.loads(capsys.readouterr().out) == []
 
 
 @pytest.fixture
-def git_scan(tmp_path, monkeypatch):
+def git_scan(tmp_path, monkeypatch, jscpd):
     repo = tmp_path / "repo"
     repo.mkdir()
     git = shutil.which("git")
@@ -152,46 +502,31 @@ def git_scan(tmp_path, monkeypatch):
     base = run("rev-parse", "HEAD")
     run("switch", "-c", "candidate", fork)
 
-    reference = tmp_path / "reference"
-    reference.mkdir()
-    original = reference / "original.py"
-    original.write_text("duplicated = True\n", encoding="utf-8")
+    release(tmp_path / "references", "acme_core", "acme-core", {"original.py": block("duplicated")})
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump({**CONFIG, "reference_packages": ["acme_core"]}), encoding="utf-8")
 
     def tool(argv, cwd, codes=(0,)):
         if argv[0] == "jscpd":
-            tree = Path(argv[-2])
-            candidate = tree / "source.py"
-            assert not (tree / "link.py").is_symlink()
-            assert not (tree / "link.py").exists()
-            assert not (tree / "upstream.py").exists()
-            duplicates = []
-            if candidate.read_bytes() == original.read_bytes():
-                duplicates.append(
-                    {
-                        "firstFile": {"name": str(original), "start": 1},
-                        "secondFile": {"name": str(candidate), "start": 1},
-                        "fragment": candidate.read_text(encoding="utf-8"),
-                    }
-                )
-            (cwd / "jscpd-report.json").write_text(json.dumps({"duplicates": duplicates}), encoding="utf-8")
-            return ""
+            assert len(list(Path(argv[-1]).iterdir())) == 2  # The reference and source.py: no link.py or upstream.py.
+            return jscpd(argv, cwd, codes)
         if argv[0] == "semgrep":
-            return '{"results": [], "errors": []}'
+            return semgrep(cwd)
         assert argv[0] == "vulture"
-        return ""
+        return done()
 
     monkeypatch.setattr(principles_review, "_run", tool)
 
     def scan(content, working_copy):
         source.write_text(content, encoding="utf-8")
         (repo / "link.py").symlink_to("source.py")
-        run("add", "source.py", "link.py")
+        (repo / os.fsdecode(b"caf\xe9.txt")).touch()  # A name that is not UTF-8.
+        run("add", "--all")
         run("commit", "-m", "candidate")
         head = run("rev-parse", "HEAD")
         source.write_text(working_copy, encoding="utf-8")
-        status = principles_review.main(
-            ["--repo", str(repo), "--base", base, "--head", head, "--reference", str(reference)]
-        )
+        inputs = ["--references", str(tmp_path / "references"), "--config", str(config)]
+        status = principles_review.main(["--repo", str(repo), "--base", base, "--head", head, *inputs])
         assert source.read_text(encoding="utf-8") == working_copy
         assert run("rev-parse", "HEAD") == head
         return status
@@ -200,12 +535,12 @@ def git_scan(tmp_path, monkeypatch):
 
 
 def test_git_mode_fails_on_new_duplicate_in_commit_even_with_clean_working_copy(git_scan, capsys):
-    assert git_scan("duplicated = True\n", "working_copy = True\n") == 1
+    assert git_scan(block("duplicated"), "working_copy = True\n") == 1
     assert json.loads(capsys.readouterr().out) == [
-        {"condition": "no_duplication", "file": "source.py", "line": 1, "reason": "Duplicates reference/original.py"}
+        {"condition": "no_duplication", "file": "source.py", "line": 1, "reason": "Duplicates acme_core/original.py"}
     ]
 
 
 def test_git_mode_passes_clean_diff_even_with_duplicate_in_working_copy(git_scan, capsys):
-    assert git_scan("changed = True\n", "duplicated = True\n") == 0
+    assert git_scan("changed = True\n", block("duplicated")) == 0
     assert json.loads(capsys.readouterr().out) == []

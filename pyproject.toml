@@ -21,8 +21,8 @@ requires-python = ">=3.10"
 authors = [{ name = "Brian McMahon" }]
 license = { text = "AGPL-3.0-only" }
 dependencies = [
-    "cronsim>=2.6",  # nousergon_lib.success_share
-    "boto3>=1.34",
+    "cronsim>=2.6",  # workflow_health, success_share; 2.6 is the first version that iterates backwards
+    "boto3>=1.35.69",  # first S3 PutObject with IfMatch (nousergon_lib.spend.store)
     "pydantic>=2.0",
     "pyyaml>=6.0",
     "requests>=2.31",
@@ -35,7 +35,11 @@ dependencies = [
     # alpha-engine-config-I10141: krepis PR206 fixes the NYSE trading-day
     # guard (only guarded its future edge, so pre-2025 weekdays answered True).
     # The reachability validator uses entry_transport, added in 0.59.116.
-    "krepis>=0.59.116",
+    # The spend monitor uses agent_slot.secret_files.ssm_secret, added in 0.59.167.
+    # env reports a rejected registry through safe_errors, complete in 0.59.172.
+    "krepis>=0.59.172",
+    # principles_review reads pyproject.toml; `tomllib` is in the standard library from 3.11.
+    "tomli>=2.0; python_version < '3.11'",
     # No eval_type_backport: it existed only for Python 3.9, where Pydantic V2
     # cannot eval PEP 604 unions. requires-python >=3.10 makes its marker
     # unsatisfiable, so it was a dead declaration (alpha-engine-config-I11735).
@@ -117,7 +121,7 @@ contracts = ["jsonschema>=4.21"]
 # console that renders it as state -- so the dependency is declared rather than
 # guarded by a try/except that would publish unvalidated.
 gates = ["jsonschema>=4.21"]
-# Postgres driver alone, for writers that need no vector stack (nousergon_lib.success_share).
+# Postgres driver alone, for writers that need no vector stack (actions_billing, success_share).
 postgres = ["psycopg2-binary>=2.9"]
 rag = [
     "psycopg2-binary>=2.9",
@@ -177,16 +181,15 @@ rerank = [
 # Kept as its own extra so json_count_field/csv_row_count-only consumers of
 # check_completeness don't pull it.
 artifact-completeness-parquet = ["pyarrow>=14.0"]
+# The rubric check (nousergon_lib.pr_rubric) finds its block with a CommonMark parser.
+pr-body = ["markdown-it-py>=3.0"]
 dev = [
+    "nousergon-lib[pr-body]",
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "moto>=5.0",
     "hypothesis>=6.0",
     "pyarrow>=14.0",
-    # tests/test_coverage_scope.py parses this file; `tomllib` is 3.11+ and
-    # test.yml's matrix includes 3.9/3.10, where collection fails without
-    # this (alpha-engine-config-I10434).
-    "tomli>=2.0; python_version < '3.11'",
 ]
 # Stub-only package for pyright's benefit — gives pipeline_status/read.py's
 # `if TYPE_CHECKING: from mypy_boto3_stepfunctions.client import SFNClient`
@@ -200,20 +203,35 @@ type-check = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-# The fleet environment registry, a verbatim copy of nous-ergon-ops
-# governance/environments.yaml (nousergon_lib.env; alpha-engine-config-I12491).
-"nousergon_lib" = ["environments.yaml", "principles/*.yaml", "py.typed"]
-"nousergon_lib.contracts" = ["*.schema.json"]
-"nousergon_lib.gates" = ["schemas/*.json"]
+# The closed list of data files this public package ships: no wildcards, so a new
+# file ships only once it is named here (tests/test_cost_gate_no_leak.py). None
+# holds a deployment's settings: a loader reads those from a path the operator gives.
+"nousergon_lib" = ["principles/config.yaml", "principles/rules.semgrep.yaml", "py.typed", "review-rubric.md"]
+"nousergon_lib.contracts" = [
+    "apply_audit.schema.json",
+    "arena_cycle.schema.json",
+    "attractiveness_eval.schema.json",
+    "data_run_manifest.schema.json",
+    "experiment.schema.json",
+    "experiment_record.schema.json",
+    "outcome_record.schema.json",
+    "predictions.schema.json",
+    "producer_champion_audit.schema.json",
+    "report_card.schema.json",
+    "research_intel.schema.json",
+    "signals.schema.json",
+]
+"nousergon_lib.gates" = ["schemas/phase_ladder.v1.json"]
 # The derived, prefix-only cost SSoT the gate grades against. GENERATED in
 # the private repo and published by PR — see cost_gate/data/README.md.
-"nousergon_lib.cost_gate" = ["data/*.yaml", "data/*.txt"]
-"nousergon_lib.rag" = ["schema.sql", "migrations/*.sql"]
+"nousergon_lib.cost_gate" = ["data/aws_iam_prefixes.txt", "data/budget_prefixes.yaml", "data/resource_map.yaml"]
+"nousergon_lib.rag" = ["schema.sql", "migrations/0001_content_tsv.sql", "migrations/0002_news_external_id.sql"]
 "nousergon_lib.egress" = ["gitleaks-egress.toml", "gitleaks-custom.toml", "routes.v1.json", "routes.schema.v1.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = ["regression(what): kept for a failure it caught; nousergon_lib.testing.new_tests only counts it"]
 
 [tool.coverage.run]
 source = ["src"]

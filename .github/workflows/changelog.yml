@@ -1,6 +1,6 @@
 name: System-wide deploy changelog
 
-# Emits one JSON entry to s3://alpha-engine-research/changelog/ on every
+# Emits one JSON entry to s3://<research-bucket>/changelog/ on every
 # push-to-main. See alpha-engine-docs/.github/actions/append-changelog/README.md.
 
 on:
