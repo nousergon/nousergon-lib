@@ -9,7 +9,7 @@ Each line has a stable id. This rubric has 14 lines. A new kind of finding adds 
 **Re-reviews.** Check the earlier findings and the new diff. Do not start over. A new blocking finding in unchanged code counts only if it breaks a line on a production path, and says why the earlier round missed it.
 
 ## How to answer
-The pull request body holds exactly one fenced `yaml` block that starts with `rubric:` and has one entry for every line below. `python -m nousergon_lib.pr_rubric --blank` prints the block to fill in. This example shows three of the entries:
+The pull request body holds one fenced `yaml` block like this one, with an entry for every numbered line below. The example shows three of them. `python -m nousergon_lib.pr_rubric --blank` prints the whole block to fill in.
 
 ```yaml
 rubric:
@@ -18,9 +18,16 @@ rubric:
   1d: {status: unknown, evidence: "alarm not yet seen firing; needs a live run"}
 ```
 
-- `status` is `met`, `not_applicable` or `unknown`. Use `unknown` when you are unsure, have not tested it or have not met it yet. A change with an `unknown` is not ready for review.
-- `evidence` is always needed and must be real text. For `not_applicable` it is the reason. If you have none yet, the status is `unknown`.
-- `python -m nousergon_lib.pr_rubric BODY.md` names any form rule an answer breaks. It needs `pip install "nousergon-lib[pr-body]"`. It checks the form only. The reviewer checks that the evidence is true and that a `not_applicable` line really does not apply.
+The status is one of these words:
+- `met` passes: the change meets the line, and the evidence says where to see it.
+- `not_applicable` passes: the line cannot apply to this change, and the evidence says why.
+- `unknown` fails: you are unsure, have not tested it or have not met it yet, so the change is not ready for review.
+
+Evidence is always needed, in words; a placeholder or a status word on its own is refused.
+
+Keep the block in the shape shown: one entry per id, no lists, anchors or aliases. Put it at the top level of the body, because a block in a list, a quote or a comment does not count. Any other top-level fence with a `rubric:` line counts as a second block, which is refused.
+
+`python -m nousergon_lib.pr_rubric BODY.md` checks the form and names each rule and limit the block breaks. It needs `pip install "nousergon-lib[pr-body]"`. The reviewer checks that the evidence is true and that a line marked as not applying really does not apply.
 
 ## 1. Fixes the whole class of failure, and adds the alarm that would have caught it
 - **1a Fail closed.** Missing, stale, partial, malformed or unreadable data gives "unknown" or an error. It is never healthy, zero or empty, and it never overwrites good stored state.
