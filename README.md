@@ -41,6 +41,12 @@ pip install "nousergon-lib[arcticdb] @ git+https://github.com/nousergon/nousergo
 
 `nousergon_lib.review_policy` resolves PR complexity labels and determines whether a cross-family review is required. A single `complexity:low` label allows landing on passing checks. Mid, high, missing, unknown, and ambiguous complexity require an exact-head cross-family PASS. Red-line approval remains a separate gate.
 
+## OpenTofu modules
+
+`tofu/` is not part of the Python package. Pin a module by commit: `source = "git::https://github.com/nousergon/nousergon-lib.git//tofu/edge-proxy?ref=<commit>"`.
+
+- `edge-proxy`: one Cloudflare Worker that proxies some paths of a public host to another origin, its routes, and checks on every route in the zone.
+
 ## Modules
 
 ### `logging` — structured logging + flow-doctor attach
@@ -549,18 +555,6 @@ so a consumer's own `tests/test_no_debug_only_swallows.py` is a few lines callin
 functions rather than a copy of the AST walk (alpha-engine-config-I10226 — lifted on second
 adoption per `policy-shared-code` once the class was measured in five sibling repos). Stdlib +
 `pyyaml` only.
-
-### `host_health` — what no systemd unit can report about itself (console entry: `nousergon-host-health`)
-
-One scheduled check of a systemd host, from outside its units: timers that are late or will never
-fire, long-running services that are down, failed units that do not call a run-outcome recorder,
-expiring certificates, and a count of unit files still on a retired path. An input it cannot read is
-an error, never healthy. The module docstring has the signals; `Config` has the config file's fields.
-Needs `[host-health]`.
-
-```bash
-nousergon-host-health --config host-health.yaml --dry-run
-```
 
 ### `http_retry` — bounded-backoff transient-API retry chokepoint
 

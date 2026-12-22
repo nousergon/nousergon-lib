@@ -41,8 +41,6 @@ dependencies = [
 ]
 
 [project.scripts]
-# What no systemd unit can report about itself: late timers, dead services, expiring certificates.
-nousergon-host-health = "nousergon_lib.host_health:main"
 check-port-registry-drift = "nousergon_lib.registry_validation.check_port_registry_drift:main"
 check-exercise-cadence-registry-drift = "nousergon_lib.registry_validation.check_exercise_cadence_registry_drift:main"
 check-registry-active-reachability = "nousergon_lib.registry_validation.check_registry_active_reachability:main"
@@ -111,8 +109,6 @@ flow_doctor = ["krepis[flow-doctor]"]  # delegate the pin to krepis (owns the fl
 # GitHub App installation-token minting (nousergon_lib.github_app) — RS256
 # App JWTs need PyJWT with its crypto backend (config-I2785).
 github_app = ["PyJWT[crypto]>=2.8"]
-# The history row of nousergon_lib.host_health; connect_store ships from krepis 0.59.169.
-host-health = ["krepis>=0.59.169", "psycopg2-binary>=2.9"]
 contracts = ["jsonschema>=4.21"]
 # The gate engine (nousergon_lib.gates) validates every ladder document against
 # its shipped JSON Schema before the bytes reach a store. Producer-side
