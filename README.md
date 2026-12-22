@@ -639,6 +639,10 @@ The exit status is 0 only for a published `ok`, 3 only for a published `attentio
 
 `python -m nousergon_lib.success_share --config FILE [--publish]` counts, once a day, the runs of each declared systemd timer and scheduled GitHub Actions workflow from the journal and GitHub's run list, stores them, and grades the last four weeks against one target through `run_check`. The jobs report nothing themselves. The config format and the rules are in the module's docstring (`--help` prints it). Needs the `[postgres]` extra.
 
+### `open_asks` — which open asks have met their closing condition
+
+`python -m nousergon_lib.open_asks --repo OWNER/NAME [--repo OWNER/NAME] --label LABEL [--label LABEL] --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]` reads the `Closes-when:` line of every open issue with one of the labels and measures it with `gates.closes_when`. Each ask gets one row in `ops/checks/open-asks/rows.json`: `MET`, `UNMET`, `UNMEASURABLE`, `NO_LINE` or `BAD_LINE`, with its conditions. It closes nothing. A repository that can't be read makes the `run_check` record an error and leaves the rows as they were. The token comes from `GITHUB_TOKEN`.
+
 ### `repo_lines` — lines per repository, once a day
 
 `python -m nousergon_lib.repo_lines --org ORG --repo NAME [--repo NAME] --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]` counts each repository's default branch with pygount and writes one `repo_lines_daily` row per repository and day: `code`, `config`, `docs`, `unknown_files`, `generated_files` and the figures per language. The last 90 days are published as `ops/checks/repo-lines/rows.json`. A repository that can't be counted is `unknown` in the `run_check` record and gets no row. There is no limit to pass or fail. The token and database come from `GITHUB_TOKEN` and `DATABASE_URL`. Needs the `[repo-lines]` extra.
