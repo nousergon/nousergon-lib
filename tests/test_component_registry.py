@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -30,7 +31,7 @@ ROW: dict[str, object] = {
 }
 OFF = {"cadence_minutes": None, "cadence_source": None, "lifecycle_reason": "r", "lifecycle_owner": "o"}
 EVENT = {"cadence": "event_driven", "cadence_minutes": None}
-PENDING = {**OFF, "lifecycle": "pending", "pending_since": "2026-12-22", "promotes_when": "it is deployed"}
+PENDING = {**OFF, "lifecycle": "pending", "pending_since": date(2026, 12, 22), "promotes_when": "it is deployed"}
 
 
 def write(folder: Path, name: str = "example_deploy", **changes: object) -> Path:
@@ -44,7 +45,7 @@ def test_a_valid_row_is_refused(tmp_path: Path) -> None:
     write(tmp_path, "every_minute", cadence="continuous", interval_minutes=1, cadence_minutes=None)
     write(tmp_path, "a_step", parent_component="example_deploy")
     write(tmp_path, "on_demand", **EVENT, event_trigger_anchor="example_deploy", event_trigger_anchor_reason="r")
-    write(tmp_path, "not_yet", **PENDING, lifecycle_reexam="2027-01-05")
+    write(tmp_path, "not_yet", **PENDING, lifecycle_reexam=date(2027, 1, 5))
     write(tmp_path, "gone", **OFF, lifecycle="retired", lifecycle_reexam="never")
     write(tmp_path)
     assert check([tmp_path]) == []
@@ -157,8 +158,10 @@ def test_an_empty_or_missing_folder_reads_as_no_components(tmp_path: Path, capsy
         ({"cadence": "continuous", "cadence_minutes": None}, "interval_minutes go together"),
         ({"lifecycle": "disabled"}, "needs lifecycle_reason"),
         ({**OFF, "lifecycle": "disabled", "lifecycle_reexam": "later", "cadence_minutes": 5}, "has no cadence"),
-        ({**PENDING, "lifecycle_reexam": "2027-01-06"}, "within 14 days"),
-        ({**PENDING, "lifecycle_reexam": "soon"}, "dates for pending_since"),
+        ({**PENDING, "lifecycle_reexam": date(2027, 1, 6)}, "within 14 days"),
+        ({**PENDING, "lifecycle_reexam": "2027-01-05"}, "dates for pending_since"),
+        ({"owner": b"secret"}, "owner: "),
+        ({"alias_ids": {"secret"}}, "alias_ids: "),
         ({"parent_component": "nobody"}, "names no other declared component"),
         ({**EVENT, "event_trigger_anchor": "example_deploy"}, "names no other declared component"),
         ({"event_trigger_anchor": "example_deploy"}, "read only when cadence is event_driven"),

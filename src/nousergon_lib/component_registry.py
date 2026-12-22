@@ -28,16 +28,16 @@ from nousergon_lib.yaml_strict import safe_load_unique
 #: The longest a component may be declared before it is deployed.
 PENDING_MAX = timedelta(days=14)
 
-#: Readers get the file's own value, not the one checked here, so outer spaces are refused, never stripped.
 Text = Annotated[str, StringConstraints(pattern=r"^\S(?s:.*\S)?$")]
 RepositoryName = Annotated[str, StringConstraints(pattern=r"^[\w.-]+$")]
-Minutes = Annotated[float, Field(gt=0, strict=True, allow_inf_nan=False)]
+Minutes = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 Row = dict[str, object]
 
 
 class _Model(BaseModel):
-    # A misspelt key is refused; ignored, it would read as declared and do nothing.
-    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    # Readers get the file's own value, not the one checked here, so nothing is stripped or converted: another type
+    # is refused, and so is a misspelt key, which would read as declared and do nothing.
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", strict=True)
 
 
 class Signal(_Model):
