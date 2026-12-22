@@ -556,8 +556,8 @@ repeated key at any depth), the one duplicate-refusing loader for fleet config r
 ### `component_registry` — one declaration per component, from several folders
 
 One YAML file per component says who owns it, where it runs and where its signals are. `load(*folders)` reads
-folders from several homes as one registry and raises if an id or alias is declared in two of them or any file
-can't be read. `python -m nousergon_lib.component_registry FOLDER... [--beside FOLDER]` checks every field too.
+folders from several homes as one registry, gives each row with the file it came from, and raises if an id or alias
+is declared in two of them or any file can't be read. `python -m nousergon_lib.component_registry FOLDER... [--beside FOLDER]` checks every field too.
 
 ### `egress.routes` — published LLM egress-proxy route contract
 

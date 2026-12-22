@@ -50,7 +50,8 @@ def test_a_valid_row_is_refused(tmp_path: Path) -> None:
     write(tmp_path)
     assert check([tmp_path]) == []
     assert main([str(tmp_path)]) == 0
-    assert load(tmp_path)["example_deploy"]["origin"] == "systemd:example-deploy.timer"
+    row, file = load(tmp_path)["example_deploy"]
+    assert (row["origin"], file) == ("systemd:example-deploy.timer", tmp_path / "example_deploy.yaml")
 
 
 @pytest.mark.parametrize(
@@ -184,3 +185,11 @@ def test_a_row_can_not_be_found_by_its_id(tmp_path: Path) -> None:
     assert check([folder]) == [
         f"{folder / 'example-deploy.yaml'}: the file is named after its component_id, with .yaml"
     ]
+
+
+def test_a_row_is_credited_to_another_components_file(tmp_path: Path) -> None:
+    folder = write(write(tmp_path / "rows", "alpha"), "beta")
+    _ = (folder / "alpha.yaml").rename(folder / "swap")
+    _ = (folder / "beta.yaml").rename(folder / "alpha.yaml")
+    _ = (folder / "swap").rename(folder / "beta.yaml")
+    assert {name: file.stem for name, (_, file) in load(folder).items()} == {"alpha": "beta", "beta": "alpha"}
