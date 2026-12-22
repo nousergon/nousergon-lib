@@ -11,7 +11,9 @@ release enables takes over. Rerun it if it stops.
 
 Commands are argv lists, run without a shell. `{release}` in them is the release directory
 (`{release}/config` is the product's folder, `{release}/venv` its virtualenv) and, in
-`render`, `{units}` is the directory to write.
+`render`, `{units}` is the directory to write. `prepare` runs earlier, as root, to finish the
+virtualenv (for example to generate code into it): there only `{venv}`, its path, is replaced, a
+command may be repeated, and one that takes over ten minutes is stopped with exit status 124.
 
 A failure is reported by section, position in it (counted from 0) and exit status, never by a
 value or a command's output. Qualification command 0 is the release's own `check`; the section's
@@ -132,6 +134,7 @@ class Deploy(_Section):
     #: What `host_release.Units` declares; every other unit file is only linked.
     workers: tuple[str, ...] = ()
     enable: tuple[str, ...] = ()
+    prepare: tuple[Argv, ...] = ()
     render: Argv | None = None
     qualify: tuple[Argv, ...] = ()
 
@@ -186,6 +189,7 @@ def spec(block: Deploy) -> ReleaseSpec:
             lock_asset=stated.lock_asset,
             release_url_template=stated.release_url_template,
             lock_path=stated.lock_path,
+            prepare=stated.prepare,
             staged=stated.release.staged,
         )
 

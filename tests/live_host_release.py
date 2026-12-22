@@ -82,6 +82,7 @@ class Host:
             TICK: f"{TIMER}Alias={ALIAS}\n",
             f"{PRODUCT}-tick.service": ONESHOT,
         }
+        self.prepare: list[list[str]] = []
         self.version = 0
         _ = sh("git", "init", "--quiet", "--initial-branch=main", str(self.source))
         # The section names a GitHub repository; git reads this one instead.
@@ -116,6 +117,7 @@ class Host:
             "release": {"version": f"1.{self.version}", "lock_sha256": sh("sha256sum", str(folder / "host.lock"))[:64]},
             "source": {"repository": "example/host-config", "config": f"{PRODUCT}/config.yaml"},
             "lock_path": f"{PRODUCT}/host.lock",
+            "prepare": self.prepare,
             "workers": [WORKER],
             "enable": [SLOT, TICK],
             "health": {"seconds": 1, "report": ["cat", str(STATE)]},
@@ -143,11 +145,18 @@ class Host:
         assert code == (0 if status == "ok" else 1)
         return status
 
-    def killed_before(self, command: str) -> None:
-        """One run that SIGKILL ends just before it would run `command`."""
+    def killed_before(self, command: str, *, halfway: str = "") -> None:
+        """One run that SIGKILL ends just before it would run `command`, or once `command` has
+        written the file `halfway` into a virtualenv."""
 
         def run(argv: Sequence[str]) -> str:
             if " ".join(argv).startswith(command):
+                if halfway:
+                    started = subprocess.Popen(argv)
+                    while not list(ROOT.glob(f"venvs/*/{halfway}")):
+                        time.sleep(0.05)
+                    started.terminate()
+                    _ = started.wait()
                 os.kill(os.getpid(), signal.SIGKILL)
             return host_release.run_command(argv)
 
@@ -156,7 +165,7 @@ class Host:
         child = multiprocessing.get_context("fork").Process(target=host_release.main, args=(spec,), kwargs=arguments)
         child.start()
         child.join()
-        assert child.exitcode == -signal.SIGKILL and host_release.Activation.path(ROOT).exists()
+        assert child.exitcode == -signal.SIGKILL
 
     def assert_runs(self, release: Path) -> None:
         """systemd runs exactly `release`: the process, every unit file it loaded and every link."""
@@ -256,6 +265,7 @@ def test_a_deployer_killed_during_an_activation_is_completed_by_the_next_run(
         assert host.deploy() == "ok"
         release = host.commit()
     host.killed_before(command)
+    assert host_release.Activation.path(ROOT).exists()
     assert host.deploy() == "ok"
     host.assert_runs(release)
 
@@ -279,3 +289,22 @@ def test_a_unit_whose_links_could_not_be_given_back_is_not_taken_over(host: Host
     _ = sh("systemctl", "disable", "--now", TICK)
     assert host.deploy() == "ok"
     host.assert_runs(release)
+
+
+def test_a_deployer_killed_while_preparing_an_environment_never_runs_a_release_on_it(host: Host) -> None:
+    """The command refuses to run twice in one environment, and the service user reads its output,
+    whatever umask the deployer was started with."""
+    running = host.commit()
+    assert host.deploy() == "ok"
+    script = 'cd "$0" && mkdir client && echo half > client/state && sleep 2 && echo done > client/state'
+    host.prepare = [["sh", "-c", script, "{venv}"]]
+    release, umask = host.commit(), os.umask(0o077)
+    try:
+        host.killed_before("timeout", halfway="client/state")
+        host.assert_runs(running)
+        assert host.deploy() == "ok"
+    finally:
+        _ = os.umask(umask)
+    host.assert_runs(release)
+    state = str(release / "venv/client/state")
+    assert sh("setpriv", "--reuid=nobody", "--clear-groups", "cat", state) == "done"

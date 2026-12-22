@@ -270,6 +270,12 @@ class Host:
             return self.commit
         elif argv[1:3] == ["-m", "venv"]:
             (Path(argv[3]) / "bin").mkdir(parents=True)
+        elif argv[0] == "timeout":  # a prepare command: it does not finish an environment it left half done
+            prepared = Path(argv[-1]) / "prepared"
+            if prepared.exists():
+                raise CommandFailed(1)
+            _ = prepared.write_text("half")
+            deploy.write_record(prepared, "done")
         elif "--render" in argv:
             deploy.write_units(Path(argv[-1]), self.shipped())
         elif line == f"systemctl restart {self.worker}":
@@ -577,6 +583,21 @@ def test_a_release_is_installed_from_its_own_configuration_not_the_running_one(t
     host.commit, host.lock = "c" * 40, b"lock-2"
     host.lock_name = "renamed.lock"
     assert host.deploy()[0] == "ok"
+
+
+def test_a_release_whose_environment_cannot_be_prepared_leaves_the_current_one_running(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    assert host.deploy()[0] == "ok"
+    before = host.systemd.tree(), host.systemd.invocations.copy(), (host.root / "current").resolve()
+    host.commit = "b" * 40
+    host.installs = replace(host.installs, prepare=(("example-prepare", "{venv}"), ("example-late", "{venv}")))
+    for _ in range(2):  # the second command always finds the work of the first, and is refused
+        with pytest.raises(ValueError, match=r"prepare\[1\] exited 1"):
+            _ = host.deploy()
+        assert (host.systemd.tree(), host.systemd.invocations, (host.root / "current").resolve()) == before
+    host.commit, host.installs = "c" * 40, replace(host.installs, prepare=(("example-prepare", "{venv}"),))
+    assert host.deploy() == ("ok", "1", host.commit)  # the same lock and Python, another environment
+    assert (host.root / "current/venv/prepared").read_text() == "done"
 
 
 def test_a_root_that_is_a_symlink_is_the_directory_it_leads_to(tmp_path: Path) -> None:
@@ -923,7 +944,8 @@ class WorkerlessHost(Host):
     def probe(self, current: Path, run: deploy.Run) -> deploy.HealthObservation:
         if self.unhealthy or current.resolve().name == self.failing:
             raise CommandFailed(1)
-        return deploy.HealthObservation(None, os.path.realpath(current / "config/config.yaml"))
+        pid = "0" if self.workers else None  # the fake systemd's MainPID
+        return deploy.HealthObservation(pid, os.path.realpath(current / "config/config.yaml"))
 
     def systemctl(self) -> list[str]:
         """The calls that change something; the reloads after the last of them only precede a look."""
@@ -937,7 +959,9 @@ class WorkerlessHost(Host):
 
         current, previous = (deploy.linked(self.root / name) for name in ("current", "previous"))
         units = self.systemd.tree()
+        prepared = self.root / "current/venv/prepared"
         return {
+            "prepared": prepared.read_text() if prepared.exists() else None,
             "units": {name: text.replace(str(self.root.parent), "") for name, text in units.items()},
             "loaded": self.systemd.loaded == units,
             "active": self.systemd.active,
@@ -1329,6 +1353,7 @@ def test_a_unit_another_owner_enabled_is_not_taken_over_by_a_release_that_does_n
 
 def upgrading(tmp_path: Path) -> WorkerlessHost:
     host = drifting(tmp_path)
+    host.installs = replace(host.installs, prepare=(("example-prepare", "{venv}"),))
     host.commit, host.enable, host.workers = "b" * 40, ["example-next.timer", SLOT], ["example-next.service"]
     host.unit_content |= {
         "example-next.timer": f"[Timer]\n{INSTALL}Alias=example-alias.timer\n",
@@ -1398,6 +1423,8 @@ def test_a_run_that_stops_or_fails_at_any_step_is_completed_by_the_next_runs(
     (tmp_path / "before").mkdir()
     before = {**start(tmp_path / "before").state(), "open": False}
     host = interrupted("uninterrupted")
+    assert (host.state()["current"] == host.commit) == (start is not rolling_back)
+    assert host.state()["prepared"] == ("done" if start is upgrading else None)
     last, ended = steps, [host.state()]
     if not isinstance(failure, Killed):
         ended.append(before)

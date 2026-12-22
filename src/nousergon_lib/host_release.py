@@ -46,6 +46,8 @@ from nousergon_lib.fleet_check_result import (
 
 INTERVAL_MINUTES: Final = 90
 LOCK_WAIT_SECONDS: Final = 3600.0
+#: A backstop for one `prepare` command that hangs; timeout(1) then exits 124.
+PREPARE_SECONDS: Final = 600
 BUSY: Final = 75
 Run = Callable[[Sequence[str]], str]
 Publish = Callable[[str, str], None]
@@ -155,6 +157,8 @@ class ReleasePin:
     lock_asset: str = ""
     release_url_template: str = ""
     lock_path: Path | None = None
+    #: Commands, run as root, that finish the virtualenv; `{venv}` in them is its final path.
+    prepare: tuple[tuple[str, ...], ...] = ()
     staged: bool = False
 
 
@@ -566,9 +570,9 @@ class Deployer:
         return lock
 
     def venv(self, pin: ReleasePin) -> Path:
-        """The virtualenv of the pinned lock and Python, built in place once (each script's shebang
-        names its directory)."""
-        identity = hashlib.sha256(f"{pin.lock_sha256} {pin.python}".encode()).hexdigest()
+        """The virtualenv of the pinned lock, Python and `prepare` commands, built in place once (each
+        script's shebang names its directory). One left unfinished is built again from nothing."""
+        identity = hashlib.sha256(json.dumps([pin.lock_sha256, pin.python, pin.prepare]).encode()).hexdigest()
         target = self.spec.root / "venvs" / identity[:16]
         if not (target / ".complete").exists():
             lock, file = self.lock(pin), target / "host.lock"
@@ -576,6 +580,12 @@ class Deployer:
             _ = self.run([pin.python, "-m", "venv", str(target)])
             _ = file.write_bytes(lock)
             _ = self.run([str(target / "bin/pip"), "install", "--no-deps", "--require-hashes", "-r", str(file)])
+            for number, argv in enumerate(pin.prepare):
+                command = [part.replace("{venv}", str(target)) for part in argv]
+                try:
+                    _ = self.run(["timeout", "--kill-after=10", str(PREPARE_SECONDS), *command])
+                except CommandFailed as failure:
+                    raise Refused(f"prepare[{number}] exited {failure.returncode}") from None
             (target / ".complete").touch()
             self.log("venv", "built", venv=target.name)
         return target
@@ -994,6 +1004,7 @@ def main(
     lock_wait: float = LOCK_WAIT_SECONDS,
 ) -> int:
     """Reconcile once under the host deploy lock and publish the result."""
+    _ = os.umask(0o022)  # the service user reads what this installs
     deployer = deployer or Deployer(spec)
     try:
         with deployer.locked(lock_wait) as held:

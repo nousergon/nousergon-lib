@@ -121,6 +121,7 @@ def test_a_running_deployer_moves_to_a_release_whose_worker_and_keys_it_does_not
     host.block |= {"workers": ["example-next.service"], "key_of_a_newer_version": 1}
     host.block |= {"python": "/usr/bin/python3.99", "user": "other", "lock_path": "example/renamed.lock"}
     host.block["health"] = {"seconds": 2, "report": ["report"]}
+    host.block["prepare"] = [["{venv}/bin/example", "prepare"]]
     host.unit_content["example-next.service"] = host.unit_content.pop(WORKER)
     for stale in (host.root / "source/example/units").iterdir():
         stale.unlink()
@@ -131,6 +132,8 @@ def test_a_running_deployer_moves_to_a_release_whose_worker_and_keys_it_does_not
     assert any(call.startswith("/usr/bin/python3.99 -m venv ") for call in host.calls)
     assert any(call.startswith("setpriv --reuid=other ") for call in host.calls)
     assert host.slept == [1, 1, 2, 2]
+    venv = (host.root / "current/venv").resolve()
+    assert f"timeout --kill-after=10 600 {venv}/bin/example prepare" in host.calls
 
 
 @pytest.mark.parametrize("section", [None, "release", "source", "health", "metric"])
@@ -175,6 +178,7 @@ GIT_ERROR = "fatal: unable to access 'https://user@private-git.invalid/private-t
         ({"health": {"seconds": 1, "commands": [["true"], ["private-probe", "private-text"]]}}, "commands[1] exited 1"),
         ({"health": {"seconds": 1, "report": ["private-probe", "private-text"]}}, "report exited 1"),
         ({"qualify": [["private-probe", "private-text"]]}, "qualification command 1 exited 1"),
+        ({"prepare": [["true"], ["private-probe", "private-text"]]}, "prepare[1] exited 1"),
         ({"python": "/private-text/python"}, "CommandFailed at "),
         ({"unit": "private-text.timer"}, "units: entry 3 by name has [Install]"),
         ({"unit": "private-text.d"}, "units: entry 3 by name is not a unit file"),
