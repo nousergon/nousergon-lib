@@ -110,6 +110,27 @@ def test_a_dying_run_writes_failed_with_its_cause_and_reraises():
     assert contracts.conformance_errors("data_run_manifest", manifest) == []
 
 
+@pytest.mark.parametrize(
+    "exc, expected_reason",
+    [(ValueError(), "ValueError"), (ValueError("boom"), "ValueError: boom")],
+)
+def test_the_failure_reason_names_the_class_alone_when_the_message_is_empty(exc, expected_reason):
+    """An exception with no message records `"ValueError"`, not `"ValueError: "`
+    — the class name, colon and trailing space the dead `or` fallback allowed."""
+    sink = RecordingSink()
+
+    def body(ctx: UnitRun):
+        raise exc
+
+    with pytest.raises(type(exc)):
+        _run(body, sink)
+
+    manifest = sink.writes[0][1]
+    assert manifest["status"] == "failed"
+    assert manifest["reason"] == expected_reason
+    assert contracts.conformance_errors("data_run_manifest", manifest) == []
+
+
 def test_a_keyboard_interrupt_still_writes_a_manifest():
     """A BaseException is still a dying run, and the record is what says so."""
     sink = RecordingSink()
