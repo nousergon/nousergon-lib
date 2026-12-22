@@ -230,6 +230,19 @@ cannot disagree. Stdlib + `pyyaml` only.
 workflow-health-semantics --workflow-dir .github/workflows
 ```
 
+### `workflow_health` — scheduled workflows that stopped, never ran, or keep failing
+
+Reads each repository named in the caller's config file through the GitHub REST API and
+states one `Measurement` for it, so `run_check` derives the verdict, stores the record and
+sets the exit status. A workflow is ok only while its newest successful scheduled run is
+younger than its schedule allows. One that cannot be measured is `unknown`, never healthy. A
+known failure can be declared with the last day on which it is accepted. The config format
+is in the module's help. Without `--publish` nothing is stored.
+
+```bash
+python -m nousergon_lib.workflow_health --config workflow-health.yaml
+```
+
 ### `workflow_filters` — GitHub Actions filter grammar and trigger-scope audit
 
 Evaluates `branches`/`paths` filters with GitHub's documented pattern grammar (`*` stops at
