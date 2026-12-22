@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nousergon-lib"
-version = "0.124.283"
+version = "0.124.285"
 description = "Shared utilities for the Nous Ergon (Crucible) modules: preflight, logging, ArcticDB, dates, decision capture, cost telemetry, Claude API payload chokepoint, artifact freshness, windowed artifact resolution, RAG, agent schemas, SSM secrets, Telegram + SNS alerts, EC2 spot resilience, SSM log-capture, SSM dispatcher, Step-Functions execution-state projection, S3-conditional-PUT writer locks, and bounded-backoff HTTP retry. Full surface documented in README."
 readme = "README.md"
 # Floor is 3.10 (alpha-engine-config-I11251/I11253/I11254/I11255/I11256).
@@ -201,7 +201,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 # The fleet environment registry, a verbatim copy of nous-ergon-ops
 # governance/environments.yaml (nousergon_lib.env; alpha-engine-config-I12491).
-"nousergon_lib" = ["transparency_inventory.yaml", "environments.yaml", "review-rubric.md", "principles/*.yaml", "py.typed"]
+"nousergon_lib" = ["environments.yaml", "review-rubric.md", "principles/*.yaml", "py.typed"]
 "nousergon_lib.contracts" = ["*.schema.json"]
 "nousergon_lib.gates" = ["schemas/*.json"]
 # The derived, prefix-only cost SSoT the gate grades against. GENERATED in
