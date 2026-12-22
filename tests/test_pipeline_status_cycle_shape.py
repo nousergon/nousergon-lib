@@ -456,7 +456,7 @@ def test_an_unknown_state_name_declares_nothing():
 def test_the_accessor_resolves_an_arn_like_the_other_registry_readers():
     from nousergon_lib.pipeline_status.registry import declared_skip_stages_for
 
-    arn = f"arn:aws:states:us-east-1:711398986525:stateMachine:{PIPELINE}"
+    arn = f"arn:aws:states:us-east-1:123456789012:stateMachine:{PIPELINE}"
     assert declared_skip_stages_for(arn, [PARITY_MARKER]) == frozenset(
         {"ParityParallel", "PitParityCompare"}
     )

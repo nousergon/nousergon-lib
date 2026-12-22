@@ -747,7 +747,7 @@ def _load_arctic_frames(
     per batch rather than once per thread hop. The pool size is set by
     :func:`configure_arcticdb_io_threads` (default 32; an explicit
     ``ARCTICDB_VersionStore_NumIOThreads_int`` wins) before arcticdb is
-    imported. Measured 2026-08-20 against the live ``alpha-engine-research``
+    imported. Measured 2026-08-20 against the live research bucket's
     universe library, 905 symbols, ``columns=["Close"]``:
 
     ==========================  ==========  =========

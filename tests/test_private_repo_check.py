@@ -2,24 +2,23 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from nousergon_lib import private_repo_check as check
+from tests.test_env import registry_document
 
 WORKFLOW = ".github/workflows/audit.yml"
-REGISTRY = """\
-environments:
-  one:
-    account: "123456789012"
-    buckets: {data: fixture-org-data}
-    ssm_prefixes: {app: /fixture-app/}
-  two:
-    account: "210987654321"
-    buckets: {}
-"""
+REGISTRY = registry_document()
+REGISTRY["environments"]["prod"].update(
+    account="123456789012", buckets={"research": "fixture-org-data", "crucible": "b-one"}, ssm_prefixes={"app": "/fixture-app/"},
+)
+REGISTRY["environments"]["staging"]["account"] = "210987654321"
 CATALOG = {
     "resource_names": ["fixture-dispatcher", "single"],
     "hostname_suffixes": ["fixture.example"],
@@ -30,7 +29,7 @@ CATALOG = {
 @pytest.fixture
 def registry(tmp_path: Path) -> Path:
     path = tmp_path / "environments.yaml"
-    path.write_text(REGISTRY, encoding="utf-8")
+    path.write_text(yaml.safe_dump(REGISTRY), encoding="utf-8")
     return path
 
 
@@ -110,14 +109,51 @@ def test_a_malformed_catalog_or_registry_is_refused(registry: Path, tmp_path: Pa
     catalog.write_text(json.dumps({"resource_names": "not-a-list"}), encoding="utf-8")
     with pytest.raises(check.InputError, match="list of non-empty strings"):
         check.load_facts(registry, catalog)
-    registry.write_text("environments:\n  one: {account: unknown}\n", encoding="utf-8")
-    with pytest.raises(check.InputError, match="numeric string"):
+    misspelled = copy.deepcopy(REGISTRY)
+    misspelled["environments"]["prod"]["bucket"] = misspelled["environments"]["prod"].pop("buckets")
+    registry.write_text(yaml.safe_dump(misspelled), encoding="utf-8")
+    with pytest.raises(check.InputError, match="buckets: missing"):
         check.load_facts(registry)
 
 
-def test_the_packaged_registry_supplies_account_facts() -> None:
-    accounts, _buckets, _prefixes = check.environment_facts()
-    assert accounts and all(account.isdigit() for account in accounts)
+@pytest.mark.parametrize(
+    ("line", "fact"),
+    [
+        ('ACCOUNT = "987654321098"', "account ID"),
+        ("# aws://987654321098/us-east-1/example", "account ID"),
+        ("url = 'https://sqs.us-east-1.amazonaws.com/987654321098/example'", "account ID"),
+        ('token = read("/example-app/API_TOKEN")', "SSM parameter path or prefix"),
+        ('key = f"/example-app/workers/{name}/{field}"', "SSM parameter path or prefix"),
+        ('"DRILL_PARAM", "/example-app/power/drill-window"', "SSM parameter path or prefix"),
+        ('BUCKET = os.environ.get("STORE_BUCKET", "acme-data-lake")', "deployment bucket name"),
+        ('ACCOUNT = "123456789012"', None),
+        ("measured on job `100074071115`", None),
+        ('path = "/etc/app/settings.json"', None),
+        ('if "/check-suites/" in path:', None),
+        ('config = "/opt/routing/MODEL_REGISTRY.yaml"', None),
+        ('ami = "/aws/service/ami-amazon-linux-latest/"', None),
+        ('{"bucket": "b"}', None),
+    ],
+)
+def test_without_a_registry_a_module_with_a_private_fact_is_still_not_generic(line: str, fact: str | None) -> None:
+    """A private repository that runs the check with no registry would otherwise refuse such a module."""
+    kind, findings, _ = check.private_findings("module.py", f"{line}\n", check.load_facts())
+    assert [finding.fact for finding in findings] == ([fact] if fact else [])
+    assert (kind == "generic") == (fact is None)
+
+
+@pytest.mark.parametrize("start", ["", "bucket=", "Bucket='", "param"])
+def test_a_very_long_line_is_searched_in_linear_time(start: str) -> None:
+    """A generated file with one long line would otherwise hang the check past its job's limit."""
+    began = time.process_time()
+    for unit in ("ssm /a/ ", "bucket", "a-", 'f"/a-b/', "/A_"):
+        check.private_findings(WORKFLOW, start + unit * (120_000 // len(unit)), check.load_facts())
+    assert time.process_time() - began < 10
+
+
+def test_a_registry_replaces_the_shapes(registry: Path) -> None:
+    line = 'ACCOUNT = "987654321098"\n'
+    assert check.private_findings("module.py", line, check.load_facts(registry))[0] == "generic"
 
 
 def commit_all(root: Path, message: str) -> str:
