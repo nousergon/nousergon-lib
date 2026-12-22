@@ -71,9 +71,9 @@ SECTION: Final = re.compile(r"^[ \t]*\[([^\]\n]*)\][ \t]*$", re.MULTILINE)
 #: The settings that make another unit start this one.
 STARTED_BY: Final = re.compile(r"^[ \t]*(WantedBy|RequiredBy|UpheldBy)[ \t]*=[ \t]*\S", re.MULTILINE)
 #: The settings with which a unit file installs or enables names other than its own. systemd expands,
-#: unquotes and joins their values, so they are refused, not read: on any line but a comment, and with
-#: the `=` on the next line.
-NAMING: Final = re.compile(r"^(?![ \t]*[#;]).*(Alias|Also)[\s\\]*=", re.MULTILINE)
+#: unquotes and joins their lines, so they are refused, not read: any line that begins with the word is.
+#: A line ends at a NUL too; `read_text` has made a line end of every carriage return.
+NAMING: Final = re.compile(r"(?:^|\0)[^\w#;\n\0]*(Alias|Also)\b", re.MULTILINE)
 #: A unit name that systemctl takes as it is written; it escapes any other character.
 UNIT_NAME: Final = re.compile(r"[A-Za-z0-9:_.\\@-]+")
 #: CloudWatch's static comparisons that a 0 can breach and a 1 not.
@@ -113,7 +113,7 @@ class Units:
                 raise Refused(f"units: entry {number} by name is not a unit file")
             if template(path.name) != path.name:
                 raise Refused(f"units: entry {number} by name is an explicit instance: ship its template")
-            if found := NAMING.search(text := path.read_text()):
+            if found := NAMING.search(text := path.read_text(errors="replace")):
                 line = text.count("\n", 0, found.start(1)) + 1
                 raise Refused(f"units: entry {number} by name has {found[1]}= on line {line}, which is not supported")
         if len(set(self.enabled)) != len(self.enabled):
@@ -139,7 +139,7 @@ class Units:
 
 def install_section(file: Path) -> str | None:
     """The settings of a unit file's `[Install]` sections, or None when it has none."""
-    parts = SECTION.split(file.read_text())
+    parts = SECTION.split(file.read_text(errors="replace"))
     bodies = [body for name, body in zip(parts[1::2], parts[2::2]) if name == "Install"]
     return "".join(bodies) if bodies else None
 
@@ -732,9 +732,10 @@ class Deployer:
 
     def refuse_foreign(self, *releases: Path | None) -> None:
         """Refuse when a file name that one of `releases` brings to systemd is somebody else's: of a
-        unit file or template it ships or an instance it enables. A staged release brings none. A name is taken when any directory systemd loads units from holds a file, link or mask
-        called that, other than this product's own link. Runtime, transient and generated units are
-        files there too; a template and an explicit instance of it are two names."""
+        unit file or template it ships or an instance it enables. A staged release brings none. A name
+        is taken when any directory systemd loads units from holds a file, link or mask called that,
+        other than this product's own link. Runtime, transient and generated units are files there
+        too; a template and an explicit instance of it are two names."""
         names: set[str] = set()
         for release in filter(None, releases):
             try:
@@ -750,7 +751,7 @@ class Deployer:
         taken = {name for name in names for f in folders if f / name not in ours and os.path.lexists(f / name)}
         # `systemctl enable` reads [Install] in a unit's own drop-ins too.
         for drop in (d for name in names for f in folders for d in (f / f"{name}.d").glob("*.conf")):
-            if drop.is_file() and NAMING.search(drop.read_text()):
+            if drop.is_file() and NAMING.search(drop.read_text(errors="replace")):
                 taken.add(f"{drop.parent.name}/{drop.name}")
         if taken:
             raise Refused(
