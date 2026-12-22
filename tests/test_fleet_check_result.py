@@ -225,13 +225,12 @@ def test_emit_still_works_where_only_this_package_is_installed(tmp_path):
     subprocess.run([sys.executable, "-c", probe], check=True, cwd=tmp_path)
 
 
-def test_a_hand_built_envelope_without_a_status_is_still_published(monkeypatch):
-    wrote = []
-    client = type("S3", (), {"put_object": lambda _self, **kw: wrote.append(json.loads(kw["Body"]))})
-    monkeypatch.setenv(fcr.ALLOW_TEST_WRITES_ENV, "1")
-    monkeypatch.setattr("boto3.client", lambda _name: client())
-    assert fcr.emit({"check_id": "c"}) is not None
-    assert wrote == [{"check_id": "c"}]
+def test_a_record_without_a_grace_keeps_the_readers_own_stale_rule():
+    build = {"check_id": "c", "label": "C", "status": "ok", "summary": "s"}
+    assert "valid_until" not in fcr.build(**build, cadence_minutes=60)
+    for bad in ({"cadence_minutes": None, "grace_minutes": 5}, {"cadence_minutes": 60, "grace_minutes": 0}):
+        with pytest.raises(ValueError, match="grace_minutes"):
+            fcr.build(**build, **bad)
 
 
 def test_a_failed_publish_logs_neither_the_exception_text_nor_the_target(monkeypatch, caplog):

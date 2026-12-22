@@ -21,7 +21,7 @@ requires-python = ">=3.10"
 authors = [{ name = "Brian McMahon" }]
 license = { text = "AGPL-3.0-only" }
 dependencies = [
-    "boto3>=1.35.69",  # first S3 PutObject with IfMatch (nousergon_lib.run_check)
+    "boto3>=1.34",
     "pydantic>=2.0",
     "pyyaml>=6.0",
     "requests>=2.31",
@@ -116,8 +116,6 @@ contracts = ["jsonschema>=4.21"]
 # console that renders it as state -- so the dependency is declared rather than
 # guarded by a try/except that would publish unvalidated.
 gates = ["jsonschema>=4.21"]
-# Postgres driver alone, for writers that need no vector stack (nousergon_lib.actions_billing).
-postgres = ["psycopg2-binary>=2.9"]
 rag = [
     "psycopg2-binary>=2.9",
     "pgvector>=0.2",
@@ -180,6 +178,7 @@ dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "moto>=5.0",
+    "hypothesis>=6.0",
     "pyarrow>=14.0",
     # tests/test_coverage_scope.py parses this file; `tomllib` is 3.11+ and
     # test.yml's matrix includes 3.9/3.10, where collection fails without

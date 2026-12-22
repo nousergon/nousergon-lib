@@ -43,6 +43,7 @@ THE CONTRACT
       "status":    "ok" | "attention" | "error",
       "summary":   "one line an operator can act on",
       "cadence_minutes": 1440,                   # what it CLAIMS its cadence is
+      "valid_until": "2026-07-30T16:00:00+00:00", # optional: stale after this
       "deep_link": "https://…",                  # optional, per-check evidence
       "findings":  [{"key": "...", "detail": "..."}] }
 
@@ -76,8 +77,7 @@ import traceback
 # `datetime.UTC` is 3.11+, and this package declares requires-python >=3.9.
 # The alpha-engine-config original could use it because that repo runs 3.12
 # only; the lib's CI matrix starts at 3.9, which is where it broke on the lift.
-from datetime import datetime, timezone
-from typing import cast
+from datetime import datetime, timedelta, timezone
 
 from nousergon_lib import rehearsal
 
@@ -103,6 +103,7 @@ def build(
     findings: list[dict] | None = None,
     deep_link: str | None = None,
     now: datetime | None = None,
+    grace_minutes: int | None = None,
 ) -> dict:
     """The envelope. Pure — every producer's tests assert against this.
 
@@ -119,6 +120,10 @@ def build(
     the false positive this parameter exists to prevent. `None` still writes
     the key (`"cadence_minutes": null`) rather than omitting it — the
     consumer contract enumerates the field as always-present.
+
+    `grace_minutes` adds `valid_until`: `now` plus the cadence plus the grace.
+    A reader shows the record as stale after it. Without it the record has no
+    such field and the reader's own rule applies.
     """
     if status not in _VALID:
         raise ValueError(f"status must be one of {_VALID}, got {status!r}")
@@ -130,17 +135,23 @@ def build(
             f"— the console derives its staleness threshold from it, and a "
             f"zero or negative cadence makes every publish instantly stale"
         )
-    return {
+    if grace_minutes is not None and (cadence_minutes is None or grace_minutes <= 0):
+        raise ValueError("grace_minutes must be positive and needs a cadence")
+    ran_at = now or datetime.now(timezone.utc)
+    envelope: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
         "check_id": check_id,
         "label": label,
-        "ran_at": (now or datetime.now(timezone.utc)).isoformat(),
+        "ran_at": ran_at.isoformat(),
         "status": status,
         "summary": summary,
         "cadence_minutes": cadence_minutes,
         "deep_link": deep_link,
         "findings": list(findings or []),
     }
+    if grace_minutes is not None and cadence_minutes is not None:
+        envelope["valid_until"] = (ran_at + timedelta(minutes=cadence_minutes + grace_minutes)).isoformat()
+    return envelope
 
 
 def key_for(check_id: str) -> str:
@@ -194,12 +205,23 @@ def emit(envelope: dict, *, dry_run: bool = False, bucket: str | None = None) ->
     where it is harmless and lands in production exactly where it is not.
     Stubbing the two known tests fixes two tests; this fixes the class.
     """
-    check_id = cast(str, envelope["check_id"])
+    # alpha-engine-config-I12351: a rehearsal's row goes to its own namespace
+    # (`ops/.rehearsal/<token>/checks/<id>/latest.json`), outside the
+    # `ops/checks/` listing the console and the freshness monitor enumerate.
+    # `rehearsal-2026-10-16-2` overwrote ops/checks/ae-research-self-test.
+    key = rehearsal.namespaced_key(
+        key_for(envelope["check_id"]), rehearsal.rehearsal_token()
+    )
+    bucket = bucket or RESEARCH_BUCKET
+    uri = f"s3://{bucket}/{key}"
     if dry_run:
-        logger.info("[dry-run] would publish a check result (%s)", cast("dict[str, object]", envelope).get("status"))
+        logger.info("[dry-run] would publish %s (%s)", uri, envelope["status"])
         return None
-    bucket, key = bucket or RESEARCH_BUCKET, writable_key(check_id)
-    if key is None:
+    if _running_under_test() and os.environ.get(ALLOW_TEST_WRITES_ENV) != "1":
+        logger.warning(
+            "REFUSING to publish %s from a test process — %s is a live console "
+            "surface. Stub this call in the test, or set %s=1 if the write is "
+            "the thing under test.", uri, key, ALLOW_TEST_WRITES_ENV)
         return None
     try:
         import boto3
@@ -209,30 +231,11 @@ def emit(envelope: dict, *, dry_run: bool = False, bucket: str | None = None) ->
             ContentType="application/json",
         )
     except Exception as exc:  # noqa: BLE001 — a failed publish must not fail the check
-        log_failed_publish(exc)
-        return None
-    return f"s3://{bucket}/{key}"
-
-
-def writable_key(check_id: str) -> str | None:
-    """The record's key, or ``None`` in a test process, which must not write it."""
-    if _running_under_test() and os.environ.get(ALLOW_TEST_WRITES_ENV) != "1":
         logger.warning(
-            "REFUSING to publish a check result from a test process — it is a live console "
-            "surface. Stub this call in the test, or set %s=1 if the write is "
-            "the thing under test.", ALLOW_TEST_WRITES_ENV)
+            "could not publish the check result (%s) — the console keeps the previous "
+            "record until it is stale, or renders `unreadable`", failure_location(exc))
         return None
-    # alpha-engine-config-I12351: a rehearsal's row goes to its own namespace
-    # (`ops/.rehearsal/<token>/checks/<id>/latest.json`), outside the
-    # `ops/checks/` listing the console and the freshness monitor enumerate.
-    # `rehearsal-2026-10-16-2` overwrote ops/checks/ae-research-self-test.
-    return rehearsal.namespaced_key(key_for(check_id), rehearsal.rehearsal_token())
-
-
-def log_failed_publish(exc: BaseException) -> None:
-    logger.warning(
-        "could not publish the check result (%s) — the console will render this "
-        "check as `unreadable` or stale (never a fresh `ok`), so the gap is visible", failure_location(exc))
+    return uri
 
 
 def failure_location(exc: BaseException) -> str:
