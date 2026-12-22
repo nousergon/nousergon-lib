@@ -1,0 +1,3 @@
+# The released packages that every repository is compared with. The scanner's own install is never compared.
+krepis==0.59.166 --hash=sha256:c0c7e082fd2ca7c98b99a09ec81750fcaf1866b49072b3b12b474549b4a7cfb4
+nousergon-lib==0.124.280 --hash=sha256:fce6d74b3bc42c77aeed07cfb67e96b4d81bfe64a510c1ff5dd8ae999ca10f08

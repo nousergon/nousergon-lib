@@ -1,4 +1,3 @@
-import importlib.metadata
 import json
 import os
 import shutil
@@ -10,8 +9,31 @@ import yaml
 
 from nousergon_lib import principles_review
 
-JSCPD = {"minLines": 12, "minTokens": 100, "mode": "weak"}
+CONFIG = yaml.safe_load((principles_review._DEFAULTS / "config.yaml").read_text(encoding="utf-8"))
+JSCPD = CONFIG["jscpd"]
 RUN = principles_review._run
+
+
+def done(stdout="", code=0, stderr=""):
+    return subprocess.CompletedProcess([], code, stdout, stderr)
+
+
+def semgrep(tree, results=()):
+    """Semgrep's report when it read every file."""
+    scanned = [path.relative_to(tree).as_posix() for path in tree.rglob("*") if path.is_file()]
+    return done(json.dumps({"results": list(results), "errors": [], "paths": {"scanned": scanned}}))
+
+
+def release(root, package, distribution, files):
+    """Install a package the way pip lays out a wheel."""
+    for name, text in {
+        **{f"{package}/{name}": text for name, text in files.items()},
+        f"{package}-1.0.dist-info/METADATA": f"Metadata-Version: 2.1\nName: {distribution}\nVersion: 1.0\n",
+        f"{package}-1.0.dist-info/RECORD": "".join(f"{package}/{name},,\n" for name in files),
+    }.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+    return root / package
 
 
 @pytest.fixture(scope="session")
@@ -38,7 +60,7 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
         (tree / "copies.py").write_text(text, encoding="utf-8")
     (head / "unchanged.py").write_text(block("new"), encoding="utf-8")
     rules = tmp_path / "rules.yaml"
-    rules.touch()
+    rules.write_text("rules: []", encoding="utf-8")
     calls = []
 
     def tool(argv, cwd, codes=(0,)):
@@ -53,10 +75,9 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
             assert argv[1:3] == ["--min-confidence", "80"]
             assert codes == (0, 3)
             previous = f"{path}:1: unused import 'previous' (90% confidence)\n"
-            return previous + (f"{path}:2: unused import 'new' (90% confidence)\n" if path.parent == head else "")
+            return done(previous + (f"{path}:2: unused import 'new' (90% confidence)\n" if path.parent == head else ""), 3)
         assert command == "semgrep"
         calls.append((command, cwd))
-        assert str(rules) in argv
         match = {
             "check_id": "pin",
             "path": "code.py",
@@ -67,7 +88,7 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
         matches = [match]
         if cwd == head:
             matches.append(dict(match, start={"line": 2, "offset": 8}, end={"offset": 15}))
-        return json.dumps({"results": matches, "errors": []})
+        return semgrep(cwd, matches)
 
     monkeypatch.setattr(principles_review, "_run", tool)
     assert principles_review.compare(
@@ -79,7 +100,7 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
         jscpd=JSCPD,
         vulture_confidence=80,
     ) == [
-        principles_review.Finding("delete_unused", "code.py", 2, "unused import 'new'"),
+        principles_review.Finding("delete_unused", "code.py", 2, "Unused code: import"),
         principles_review.Finding("one_home", "code.py", 2, "Use the pin file"),
         principles_review.Finding("no_duplication", "copies.py", 32, "Duplicates reference/code.py; also in unchanged.py"),
     ]
@@ -93,16 +114,12 @@ def package_scan(tmp_path, monkeypatch, jscpd):
     def tool(argv, cwd, codes=(0,)):
         if argv[0] == "jscpd":
             return jscpd(argv, cwd, codes)
-        return '{"results": [], "errors": []}' if argv[0] == "semgrep" else ""
+        return semgrep(cwd) if argv[0] == "semgrep" else done()
 
     monkeypatch.setattr(principles_review, "_run", tool)
-    monkeypatch.setattr(importlib.metadata, "packages_distributions", lambda: {"acme_core": ["Acme.Core"]})
-    installed = tmp_path / "site-packages" / "acme_core"
-    installed.mkdir(parents=True)
-    (installed / "env.py").write_text(ENV, encoding="utf-8")
-    (installed / "util.py").write_text(UTIL, encoding="utf-8")
+    installed = release(tmp_path / "site-packages", "acme_core", "Acme.Core", {"env.py": ENV, "util.py": UTIL})
     rules = tmp_path / "rules.yaml"
-    rules.touch()
+    rules.write_text("rules: []", encoding="utf-8")
 
     def scan(base_files, head_files, reasons=False):
         for side, files in (("base", base_files), ("head", head_files)):
@@ -248,6 +265,7 @@ def test_consumer_insertion_in_an_old_copy_with_other_line_breaks_is_not_flagged
         pytest.param("lib/copy.py", B.replace("\n", "\r"), {}, id="carriage-return-line-ends"),
         pytest.param("lib/copy.pyw", B, {}, id="extension-jscpd-does-not-know"),
         pytest.param("bin/copy", "#!/usr/bin/env python3\n" + B, {}, id="script-without-extension"),
+        pytest.param("bin/copy.cgi", "#!/usr/bin/python3 -u\n" + B, {}, id="script-with-another-extension"),
     ],
 )
 def test_a_change_cannot_hide_its_copy_from_the_scan(package_scan, path, text, extra):
@@ -289,22 +307,22 @@ def test_unknown_or_changed_package_ownership_is_an_error_not_a_clean_scan(packa
     assert not any(name in str(error.value) for name in ("consumer", "acme", "Expected"))  # No rejected value.
 
 
-@pytest.mark.parametrize("owners", [{}, {"krepis": ["one", "two"]}])
-def test_reference_package_without_one_known_distribution_is_an_error_not_a_clean_scan(monkeypatch, owners):
-    monkeypatch.setattr(importlib.metadata, "packages_distributions", lambda: owners)
-    with pytest.raises(RuntimeError, match="exactly one installed distribution"):
-        principles_review._reference_paths(["krepis"])
+def test_reference_package_without_one_known_distribution_is_an_error_not_a_clean_scan(tmp_path):
+    (tmp_path / "acme_core").mkdir()
+    with pytest.raises(RuntimeError, match="exactly one released distribution"):
+        principles_review._reference_paths(tmp_path, ["acme_core"])
 
 
 def test_reference_package_without_python_files_is_an_error_not_a_clean_scan(package_scan, tmp_path):
-    for file in (tmp_path / "site-packages/acme_core").iterdir():
-        file.unlink()
+    for name in ("env.py", "util.py"):
+        (tmp_path / "site-packages/acme_core" / name).unlink()
     with pytest.raises(RuntimeError, match="acme_core holds no Python files"):
         package_scan(CONSUMER, CONSUMER)
 
 
-def test_reference_path_without_a_distribution_is_compared_as_a_consumer_and_logged(package_scan, monkeypatch, capsys):
-    monkeypatch.setattr(importlib.metadata, "packages_distributions", dict)
+def test_reference_path_without_a_distribution_is_compared_as_a_consumer_and_logged(package_scan, tmp_path, capsys):
+    (tmp_path / "site-packages/acme_core-1.0.dist-info/METADATA").unlink()
+    (tmp_path / "site-packages/acme_core-1.0.dist-info/RECORD").unlink()
     assert package_scan(WITHOUT_ENV, {**WITHOUT_ENV, "copy.py": ENV}) == [("copy.py", "env.py")]
     row = json.loads(capsys.readouterr().err)
     assert (row["distribution"], row["places_allowed"]) == ([], 0)
@@ -314,12 +332,55 @@ def test_failed_tool_cannot_reuse_the_previous_report(tmp_path, monkeypatch):
     report = tmp_path / "jscpd-report.json"
     report.write_text('{"duplicates": []}', encoding="utf-8")
     (tmp_path / "head").mkdir()
-    monkeypatch.setattr(principles_review, "_run", lambda *_: "")
+    monkeypatch.setattr(principles_review, "_run", lambda *_: done())
     with pytest.raises(FileNotFoundError):
         principles_review._jscpd(tmp_path / "head", [], {}, tmp_path)
 
 
+def _partial_jscpd(change):
+    def tool(argv, cwd, jscpd):
+        jscpd(argv, cwd)
+        path = cwd / "jscpd-report.json"
+        report = json.loads(path.read_text(encoding="utf-8"))
+        report["duplicates"] = []
+        change(report)
+        path.write_text(json.dumps(report), encoding="utf-8")
+        return done()
+
+    return tool
+
+
+@pytest.mark.parametrize(
+    ("name", "tool"),
+    [
+        pytest.param("jscpd", _partial_jscpd(lambda row: row["statistics"]["total"].update(sources=2)), id="jscpd-partial"),
+        pytest.param("jscpd", _partial_jscpd(lambda row: row.pop("statistics")), id="jscpd-no-statistics"),
+        pytest.param(
+            "semgrep",
+            lambda *_: done(json.dumps({"results": [], "errors": [], "paths": {"scanned": ["app.py"]}})),
+            id="semgrep-partial",
+        ),
+        pytest.param(
+            "vulture",
+            lambda argv, *_: done(f"{argv[-1]}:1: unused import 'os' (90% confidence)\n", 3, "bad.py:1: invalid syntax"),
+            id="vulture-partial",
+        ),
+    ],
+)
+def test_tool_that_read_only_part_is_an_error_not_a_clean_scan(package_scan, monkeypatch, jscpd, name, tool):
+    others = principles_review._run
+
+    def run(argv, cwd, codes=(0,)):
+        return tool(argv, cwd, jscpd) if argv[0] == name else others(argv, cwd, codes)
+
+    monkeypatch.setattr(principles_review, "_run", run)
+    with pytest.raises((RuntimeError, KeyError), match="did not read|could not read|statistics"):
+        package_scan(CONSUMER, {**CONSUMER, "lib/copy.py": B})
+
+
 def test_omitted_flags_load_shipped_rules_and_installed_reference_packages(tmp_path, monkeypatch, capsys):
+    release(tmp_path / "references", "nousergon_lib", "nousergon-lib", {"env.py": ENV})
+    release(tmp_path / "references", "krepis", "krepis", {"env.py": ENV})
     changed = tmp_path / "changed"
     changed.write_bytes(b"source.py\0")
 
@@ -336,7 +397,9 @@ def test_omitted_flags_load_shipped_rules_and_installed_reference_packages(tmp_p
         return []
 
     monkeypatch.setattr(principles_review, "compare", compare)
-    assert principles_review.main([str(tmp_path), str(tmp_path), "--changed", str(changed)]) == 0
+    assert principles_review.main(
+        [str(tmp_path), str(tmp_path), "--changed", str(changed), "--references", str(tmp_path / "references")]
+    ) == 0
     assert json.loads(capsys.readouterr().out) == []
 
 
@@ -378,19 +441,18 @@ def git_scan(tmp_path, monkeypatch, jscpd):
     base = run("rev-parse", "HEAD")
     run("switch", "-c", "candidate", fork)
 
-    reference = tmp_path / "reference"
-    reference.mkdir()
-    original = reference / "original.py"
-    original.write_text(block("duplicated"), encoding="utf-8")
+    release(tmp_path / "references", "acme_core", "acme-core", {"original.py": block("duplicated")})
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump({**CONFIG, "reference_packages": ["acme_core"]}), encoding="utf-8")
 
     def tool(argv, cwd, codes=(0,)):
         if argv[0] == "jscpd":
             assert len(list(Path(argv[-1]).iterdir())) == 2  # The reference and source.py: no link.py or upstream.py.
             return jscpd(argv, cwd, codes)
         if argv[0] == "semgrep":
-            return '{"results": [], "errors": []}'
+            return semgrep(cwd)
         assert argv[0] == "vulture"
-        return ""
+        return done()
 
     monkeypatch.setattr(principles_review, "_run", tool)
 
@@ -401,9 +463,8 @@ def git_scan(tmp_path, monkeypatch, jscpd):
         run("commit", "-m", "candidate")
         head = run("rev-parse", "HEAD")
         source.write_text(working_copy, encoding="utf-8")
-        status = principles_review.main(
-            ["--repo", str(repo), "--base", base, "--head", head, "--reference", str(reference)]
-        )
+        inputs = ["--references", str(tmp_path / "references"), "--config", str(config)]
+        status = principles_review.main(["--repo", str(repo), "--base", base, "--head", head, *inputs])
         assert source.read_text(encoding="utf-8") == working_copy
         assert run("rev-parse", "HEAD") == head
         return status
@@ -414,7 +475,7 @@ def git_scan(tmp_path, monkeypatch, jscpd):
 def test_git_mode_fails_on_new_duplicate_in_commit_even_with_clean_working_copy(git_scan, capsys):
     assert git_scan(block("duplicated"), "working_copy = True\n") == 1
     assert json.loads(capsys.readouterr().out) == [
-        {"condition": "no_duplication", "file": "source.py", "line": 1, "reason": "Duplicates reference/original.py"}
+        {"condition": "no_duplication", "file": "source.py", "line": 1, "reason": "Duplicates acme_core/original.py"}
     ]
 
 
