@@ -4,9 +4,7 @@ Builders and reviewers read this same file. The author answers every line in the
 
 Each line has a stable id. This rubric has 14 lines. A new kind of finding adds a line. A kind that repeats also gets an automated check.
 
-**What blocks.** A finding fails the change only if it breaks a numbered line on a path production uses. The reviewer cites the line id, the input and the result. Everything else is a note for later and does not fail the change.
-
-**Re-reviews.** Check the earlier findings and the new diff. Do not start over. A new blocking finding in unchanged code counts only if it breaks a line on a production path, and says why the earlier round missed it.
+**What blocks.** A finding fails the change only if the fault will really happen and a rerun cannot fix it: a silent wrong answer, lost or wrong data, a leak, a wrong trade or spend, or something stuck until a person acts. Show how it happens. Everything else is a note. A re-review looks only at the earlier findings and what changed since.
 
 **Small changes.** Low-complexity changes may answer all lines that do not apply together, with one reason: `- rest: n/a, documentation only`.
 
