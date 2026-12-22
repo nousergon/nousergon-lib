@@ -211,3 +211,23 @@ def test_the_files_and_the_check_of_a_repair_are_given_together(tmp_path: Path) 
     for changes in (*halves, *({"source_paths": path} for path in paths)):
         bad = write(tmp_path / "bad", **{**repair, **changes})  # pyright: ignore[reportArgumentType]
         assert len(check([bad])) == 1, changes
+
+
+def test_a_component_names_the_alerts_that_are_not_repaired_automatically(tmp_path: Path) -> None:
+    """An exception that is misread sends an alert that needs a person to an automatic repair."""
+    others = {"goes_to": "incident", "action": "Read the journal."}
+    named = {"name": "mismatch", "goes_to": "person", "action": "Compare both ledgers."}
+    good = write(tmp_path / "good", "first", alerts=[others, named])
+    _ = write(good, "second", alerts=[named])
+    assert check([good]) == []
+    row, _file = load(good)["first"]
+    assert row["alerts"] == [others, named]
+    refused: list[list[dict[str, str]]] = [
+        [],
+        [{"name": "mismatch", "goes_to": "person"}],
+        [{**named, "goes_to": "fix"}],
+        [named, {**others, "name": "mismatch"}],
+        [others, others],
+    ]
+    for alerts in refused:
+        assert len(check([write(tmp_path / "bad", alerts=alerts)])) == 1, alerts

@@ -68,6 +68,16 @@ class Signals(_Model):
     outcome: Signal
 
 
+class AlertException(_Model):
+    """An alert that is not repaired automatically although the component is."""
+
+    #: The class of alert the component sends, or its cloud alarm's name. Without one, every alert not named beside it.
+    name: Text | None = None
+    goes_to: Literal["incident", "person"]
+    #: The first step for whoever gets it.
+    action: Text
+
+
 class Component(_Model):
     """The fields of one file."""
 
@@ -132,6 +142,14 @@ class Component(_Model):
     #: component's code, and the command, run from that repository's root, that proves a repair.
     source_paths: Annotated[list[SourcePath], Field(min_length=1)] | None = None
     check: Text | None = None
+    alerts: Annotated[list[AlertException], Field(min_length=1)] | None = None
+
+    @model_validator(mode="after")
+    def _one_exception_for_each_alert(self) -> Component:
+        names = [alert.name for alert in self.alerts or []]
+        if len(set(names)) != len(names):
+            raise ValueError("two entries of alerts have the same name, or none: only one of them would count")
+        return self
 
     @model_validator(mode="after")
     def _repair_is_whole(self) -> Component:
