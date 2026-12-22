@@ -254,6 +254,8 @@ jobs:
           echo "url=$review" >> "$GITHUB_OUTPUT"
           test -s out || exit 1
           test -s log || exit 1
+          test -s two || missing=1
+          review=$(python -m release verify)
           python -c 'import sys; sys.exit(1 if grown else 0)'
           exit "$missing"
       - run: cd web && npm run build
@@ -291,6 +293,9 @@ def _workflow_edit(old: str, new: str) -> list[str]:
     ("test -s out || exit 1", "echo ignored"),
     ("test -s out || exit 1", "exit 0"),
     ("          test -s out || exit 1\n", ""),
+    ("          test -s two || missing=1\n", ""),
+    ("          review=$(python -m release verify)\n", "          review=ok\n"),
+    ("      - run: npx stryker run --mutate src\n", "      - uses: org/repo/act@v1\n"),
     ('          exit "$missing"\n', ""),
     ('exit "$missing"', "exit 0"),
     ("sys.exit(1 if grown else 0)", "sys.exit(0)"),

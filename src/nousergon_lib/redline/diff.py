@@ -419,12 +419,11 @@ _IF = re.compile(r"^\s*(?:-\s*)?if\s*:")
 #: Steps that only prepare or report. Losing any other step is losing something that could fail the run.
 _PREPARES_ACTION = re.compile(r"actions/(?:checkout|cache|setup-[\w-]+|upload-artifact|download-artifact)$|[\w-]+/setup-[\w-]+$")
 #: A script line that prepares, reports or only shapes the script, with nothing chained behind it. Any other
-#: line that goes counts: what can fail a run has no fixed words (`sys.exit(1)`, `exit "$missing"`, `npx tsc`).
+#: line that goes counts: what can fail a run has no fixed words (`exit "$missing"`, `fail=1`, `npx tsc`).
 _PREPARES = re.compile(
     r"(?:sudo\s+)?(?:(?:python3?\s+-m\s+)?pip\s+install|uv\s+(?:sync|venv|pip\s+install)|npm\s+(?:ci|install)|corepack"
     r"|apt-get|echo(?!.*::error)|printf|mkdir|cp|cd|sleep|export|git\s+(?:fetch|config|checkout))\b[^;&|]*"
-    r"|(?:for|while)\s[^;&|]*(?:;\s*do)?|do|done|then|else|fi|esac|\{|\}"
-    r"|[A-Za-z_]\w*=(?:\"?\$\([^;&]*\)\"?|\"[^\"]*\"|'[^']*'|[^\s;&|]*)")
+    r"|(?:for|while)\s[^;&|]*(?:;\s*do)?|do|done|then|else|fi|esac|\{|\}")
 #: A pinned commit or a dotted version. A bare number stays: `exit 0` is not `exit 1`.
 _PIN = re.compile(r"\b[0-9a-f]{7,40}\b|\b\d+(?:\.\d+)+")
 
@@ -528,8 +527,8 @@ def _program(step: _Node) -> str:
 
 def _step_lost(old: _Node, new: _Node) -> str | None:
     """What an edited step no longer does that could fail the run."""
-    if _action(old) != _action(new):
-        return _action(old) or None
+    if _action(old) and _action(old) != _action(new):
+        return _action(old)
     held = _texts(_get(old, "if")) - _texts(_get(new, "if"))
     if not _PREPARES_ACTION.fullmatch(_action(old)):
         held += _texts(_get(old, "with")) - _texts(_get(new, "with"))
