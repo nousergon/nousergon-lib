@@ -116,6 +116,7 @@ contracts = ["jsonschema>=4.21"]
 # console that renders it as state -- so the dependency is declared rather than
 # guarded by a try/except that would publish unvalidated.
 gates = ["jsonschema>=4.21"]
+repo-lines = ["psycopg2-binary>=2.9", "pygount>=3.2,<4"]
 rag = [
     "psycopg2-binary>=2.9",
     "pgvector>=0.2",
@@ -179,6 +180,7 @@ dev = [
     "pytest-cov>=4.0",
     "moto>=5.0",
     "hypothesis>=6.0",
+    "pygount>=3.2,<4",
     "pyarrow>=14.0",
     # tests/test_coverage_scope.py parses this file; `tomllib` is 3.11+ and
     # test.yml's matrix includes 3.9/3.10, where collection fails without
