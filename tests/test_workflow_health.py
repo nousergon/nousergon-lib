@@ -31,6 +31,7 @@ LIST, TREE, TEXT, RUNS, COMMITS, OLD = (
     "/actions/workflows", "/git/trees/HEAD:.github/workflows", f"/contents/{FILE}?ref=HEAD", "/actions/workflows/7/runs",
     "/commits", f"/contents/{FILE}?ref={'a' * 40}")
 PUSHES = f"{RUNS}?event=push&branch=main&per_page=10&exclude_pull_requests=true"
+NEWEST = f"{RUNS}?branch=main&status=success&per_page=1&exclude_pull_requests=true"
 
 
 def _at(days: float) -> str:
@@ -54,6 +55,10 @@ def _scheduled(cron: str) -> dict[str, object]:
     return _file(f"name: Nightly\non:\n  schedule:\n    - cron: '{cron}'  # comment\njobs: {{}}\n")
 
 
+def _both(cron: str) -> dict[str, object]:
+    return _file(f"on:\n  push:\n  schedule:\n    - cron: '{cron}'\njobs: {{}}\n")
+
+
 def _workflow(**changes: object) -> dict[str, object]:
     return {"id": 7, "name": "Nightly", "path": FILE, "state": "active", "created_at": _at(400), **changes}
 
@@ -68,8 +73,12 @@ def _run_page(runs: list[tuple[float, str]], path: str) -> dict[str, object]:
     if "created" in query:
         limit = datetime.fromisoformat(query["created"][0].removeprefix("<").replace("Z", "+00:00"))
         runs = [run for run in runs if NOW - timedelta(days=run[0]) < limit]
-    found = [{"id": i, "event": query["event"][0], "status": "completed", "conclusion": conclusion, "created_at": _at(age)}
+    found = [{"id": i, "event": query.get("event", ["schedule"])[0], "status": "completed",
+              "conclusion": conclusion, "created_at": _at(age)}
              for i, (age, conclusion) in enumerate(sorted(runs)) if status in ("completed", conclusion)]
+    if "event" not in query:
+        for run in found:
+            run["updated_at"] = run["created_at"]
     return {"total_count": len(found), "workflow_runs": found[:int(query["per_page"][0])]}
 
 
@@ -163,7 +172,7 @@ def test_state_from_runs(cron: str, runs: list[tuple[float, str]], state: str, r
 def test_state_of_the_default_branch(
     pushes: list[dict[str, object]], accepted: bool, state: str, reported: str) -> None:
     known = {"nightly": NOW.date()} if accepted else {}
-    measured = _measure(_github(pushes=pushes), **known)
+    measured = _measure({**_github(pushes=pushes), TEXT: _both(DAILY)}, **known)
     assert (measured.state, reported in measured.detail) == (state, True), measured.detail
     assert "nightly.yml green" not in measured.detail
     if any(push["conclusion"] == "cancelled" for push in pushes) and state == "attention":
@@ -458,3 +467,68 @@ def test_fires_follow_the_declared_timezone_across_daylight_saving() -> None:
 def test_a_schedule_that_cannot_be_followed_raises(schedule: Schedule) -> None:
     with pytest.raises(ValueError):
         last_fires([schedule], datetime(2026, 3, 9, tzinfo=timezone.utc), 1)
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out", "startup_failure", "action_required"])
+def test_an_old_push_fault_that_no_push_can_clear_is_dropped(conclusion: str) -> None:
+    measured = _measure(_github(pushes=[_push(conclusion, 200)]))
+    assert measured.state == "ok", measured.detail
+    assert "red" not in measured.detail
+
+
+@pytest.mark.parametrize("successes", [[(0.2, "success")], [(0.1, "success")], []])
+def test_a_push_failure_without_a_strictly_newer_success_stays_red(successes: list[tuple[float, str]]) -> None:
+    measured = _measure({**_github(pushes=[_push("failure", 0.1)]), NEWEST: _run_page(successes, NEWEST)})
+    assert measured.state == "attention", measured.detail
+    assert "nightly.yml red" in measured.detail
+
+
+def test_a_file_still_declaring_push_stays_red_despite_a_newer_scheduled_success() -> None:
+    replies = {**_github(pushes=[_push("failure", 1)]), TEXT: _both(DAILY), NEWEST: AssertionError("unneeded read")}
+    measured = _measure(replies)
+    assert measured.state == "attention", measured.detail
+    assert "nightly.yml red" in measured.detail
+
+
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch", "push", "repository_dispatch"])
+def test_successes_of_any_event_can_clear_a_push_fault_only_after_push_is_removed(event: str) -> None:
+    replies = {**_github(pushes=[_push("failure", 200)]),
+               NEWEST: {"total_count": 1, "workflow_runs": [_push(event=event)]}}
+    measured = _measure(replies)
+    assert measured.state == "ok", measured.detail
+    assert "red" not in measured.detail
+
+
+@pytest.mark.parametrize("page", [
+    pytest.param({"total_count": 1, "workflow_runs": []}, id="page-cut-short"),
+    pytest.param({"total_count": 0, "workflow_runs": [_push()]}, id="more-runs-than-counted"),
+    pytest.param({"total_count": True, "workflow_runs": [_push()]}, id="boolean-count"),
+    pytest.param({"total_count": 1, "workflow_runs": [_push("failure")]}, id="not-a-success"),
+    pytest.param({"total_count": 1, "workflow_runs": [_push(status="in_progress")]}, id="unfinished"),
+    pytest.param({"total_count": 1, "workflow_runs": [_push(age=-2)]}, id="future-created"),
+    pytest.param({"total_count": 1, "workflow_runs": [_push(updated_at=_at(-2))]}, id="future-updated"),
+    pytest.param({"total_count": 1, "workflow_runs": [_push(event=None)]}, id="unreadable-event"),
+])
+def test_an_unreadable_newer_success_page_cannot_clear_red(page: dict[str, object]) -> None:
+    measured = _measure({**_github(pushes=[_push("failure", 200)]), NEWEST: page})
+    assert measured.state == "unknown", measured.detail
+
+
+@pytest.mark.parametrize(("text", "declared"), [
+    ("on: push\n", True),
+    ("'on': push\n", True),
+    ("on: [push, pull_request]\n", True),
+    ("on:\n  push:\n    branches: [main]\n", True),
+    ("on: [pull_request]\n", False),
+    ("on:\n  pull_request:\n", False),
+    ("on:\n  schedule:\n    - cron: '0 7 * * *'\n", False),
+    ("on:\n", False),
+])
+def test_every_yaml_form_of_push_is_detected(text: str, declared: bool) -> None:
+    assert workflow_health.declares_push(text) is declared
+
+
+@pytest.mark.parametrize("text", ["", "- a\n", "on: [push", "a: !!timestamp zz\n", "on: push\non: schedule\n"])
+def test_an_unreadable_push_trigger_raises_value_error(text: str) -> None:
+    with pytest.raises(ValueError):
+        workflow_health.declares_push(text)
