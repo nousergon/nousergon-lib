@@ -864,6 +864,23 @@ def test_a_products_own_failed_check_is_reported_and_not_passed_over(
     assert "own: check.yaml: commands[0] exited 3" in capsys.readouterr().err
 
 
+def test_a_live_product_is_not_taken_off_by_a_staged_pin(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A staged release installs no unit, so `staged: true` copied into a live product's config would
+    remove its units at the next deploy: a live product keeps its alarm, a staged one has none."""
+    repository.host.block["release"]["staged"] = True
+    _ = repository.host.write(repository.root / "example")
+    assert repository.check() == 1
+    assert (
+        "example: a staged product has no deploy-alarm.json: delete it, or set staged to false"
+        in capsys.readouterr().err
+    )
+    (repository.root / "example/deploy-alarm.json").unlink()
+    _ = capsys.readouterr()
+    assert repository.check() == 0
+
+
 def test_a_lock_that_is_not_the_pinned_one_is_never_installed(repository: Repository) -> None:
     repository.put("own/host.lock", "other")
     _ = (repository.root / "example/host.lock").write_text("other")

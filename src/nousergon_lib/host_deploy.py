@@ -40,7 +40,7 @@ Sections of the file other than `deploy` belong to the product and are not read.
 `--config SETTINGS check-repository` checks a configuration repository whole, before a merge:
 `RepositorySettings` is its settings file, at the root. It builds each product as its host will, in a
 temporary directory and from the tracked files: lock, digest, install, render, `check`, deploy alarm.
-A product that is not staged must have its alarm, in `deploy-alarm.json`.
+A product has its alarm, in `deploy-alarm.json`, exactly when it is not staged.
 A product is a folder with a `config.yaml`, so that name is kept for products. What its deploy
 section doesn't say is in `check.yaml` beside it (`ProductCheck`). `prepare` and `qualify` need the
 host and are not run. The host's sites and first-boot file are given to the programs that read them
@@ -675,6 +675,8 @@ def _check_product(
         raise Refused("deploy.release is 0.0.0 exactly while check.yaml says `first_release: true`")
     if (source / file.with_name("expected-units")).is_dir() != extra.expected_units:
         raise Refused("expected-units/ exists exactly when check.yaml says `expected_units: true`")
+    if release.staged and (source / file.with_name("deploy-alarm.json")).exists():
+        raise Refused("a staged product has no deploy-alarm.json: delete it, or set staged to false")
     if extra.first_release:
         if own or not release.staged:
             raise Refused("only a staged product may wait for its first release")
@@ -706,8 +708,8 @@ def _check_product(
     if block:
         host_deploy = [python, "-I", "-m", "nousergon_lib.host_deploy", "--config", str(values["config"])]
         checks["host_deploy check"] = [*host_deploy, "check"]
-        if (alarm := built / "config/deploy-alarm.json").exists() or not release.staged:
-            checks["deploy-alarm.json"] = [*host_deploy, "contract", "--alarm", str(alarm)]
+        if not release.staged:
+            checks["deploy-alarm.json"] = [*host_deploy, "contract", "--alarm", str(built / "config/deploy-alarm.json")]
     for place, argv in checks.items():
         try:
             _ = run(argv)
