@@ -283,7 +283,8 @@ def run(ledger: Ledger) -> dict[str, object]:
     ledger.step = "publish table"
     windows_file = config.uncapped_windows_file
     uncapped = uncapped_windows(read_local_json(Path(windows_file)) if windows_file else None, now)
-    rows = page_rows(state.month, state.period, uncapped, now.astimezone(UTC).date(), credited_lines(config))
+    missing = missing_sources(doc, state.period)
+    rows = page_rows(state.month, state.period, uncapped, now.astimezone(UTC).date(), credited_lines(config), missing)
     usage = usage_rows(state.weeks, now, config.usage) if config.usage is not None else []
     source = f"local ledger view of {config.cost_relation}, {config.usage_relation}"
     ledger.put(config.table_key, artifact(rows, usage, doc, now, source))
@@ -297,15 +298,19 @@ def run(ledger: Ledger) -> dict[str, object]:
         now,
         track(previous, aws, ref.at, ts(doc.get("checked_at")), now),
         state.pending_since,
+        missing,
     )
-    ledger.put(config.health_key, h)
+    # Deliver before publishing the health line, which records any clear that was not delivered: the
+    # next run reads it back and sends that clear again, so a failed clear is never lost.
     sent: list[str] = []
     ledger.step = "alerts"
     if config.alerts and not config.shadow and ledger.alerts is not None:
-        try:
-            sent = send_alerts(h, previous, ledger.alerts, config.page_url)
-        except Exception as exc:  # noqa: BLE001 - the page is published; the run fails so the timer sees it
-            errors.append(f"alerts: {type(exc).__name__}")
+        delivery = send_alerts(h, previous, ledger.alerts, config.page_url)
+        sent = delivery.sent
+        h["pending_clears"] = delivery.pending_clears
+        errors.extend(f"alerts: {e}" for e in delivery.errors)
+    ledger.step = "publish health"
+    ledger.put(config.health_key, h)
     closed: list[str] = []
     ledger.step = "closed months"
     for month in closed_months(now):
@@ -327,6 +332,17 @@ def run(ledger: Ledger) -> dict[str, object]:
         "errors": errors,
         "published": [f"s3://{config.bucket}/{config.table_key}", f"s3://{config.bucket}/{config.health_key}"],
     }
+
+
+def missing_sources(doc: Mapping[str, object], period: str) -> list[tuple[str, str]]:
+    """The month's required sources that gave nothing: (scope, name). ``aws`` makes the AWS subtotal and
+    the total unknown; ``providers`` makes the total unknown."""
+    missing: list[tuple[str, str]] = []
+    if "totals" not in doc:
+        missing.append(("aws", f"the AWS CUR export for {period}"))
+    if "providers" not in doc:
+        missing.append(("providers", f"the spend monitor's provider snapshot for {period}"))
+    return missing
 
 
 def trust_checks(

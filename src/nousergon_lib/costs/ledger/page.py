@@ -211,6 +211,7 @@ def page_rows(
     uncapped: Mapping[str, str] | None = None,
     today: date | None = None,
     credits: Mapping[str, LineSpec] | None = None,
+    missing: Sequence[tuple[str, str]] = (),
 ) -> list[Row]:
     """The page's rows from the stored month: each line's newest reading, its paid month to date,
     paid forecast and paid spend per day, then a total row and an AWS subtotal row in front.
@@ -218,6 +219,10 @@ def page_rows(
     ``credits`` maps each line with a credit to its settings. Its newest row's stored split gives its
     paid figures, and its paid trend comes from splitting the stored days again: a day whose split
     cannot be known is unknown, never counted as cash.
+
+    ``missing`` names the month's required sources that gave nothing, as (scope, name): a missing
+    ``aws`` source makes the AWS subtotal unknown, and any missing source makes the total unknown.
+    A total built from the other lines would understate the month.
     """
     by_line: dict[str, list[Values]] = {}
     for r in stored:
@@ -260,24 +265,46 @@ def page_rows(
         )
         rows.append(row)
     rows.sort(key=_order)
-    if rows:
-        aws = [r for r in rows if r["provider"] == "aws"]
-        if aws:
-            rows.insert(0, _sum_row(aws, period, AWS_SUBTOTAL_ID, "aws", "AWS (subtotal)", aws_subtotal))
-        rows.insert(
-            0,
-            _sum_row(
-                [r for r in rows if r["line_id"] != AWS_SUBTOTAL_ID],
-                period,
-                TOTAL_ID,
-                "all",
-                "All services (total)",
-                fleet_paid_total,
-            ),
+    lines = list(rows)
+    aws = [r for r in lines if r["provider"] == "aws"]
+    aws_missing = [name for scope, name in missing if scope == "aws"]
+    if aws or aws_missing:
+        subtotal = (
+            _sum_row(aws, period, AWS_SUBTOTAL_ID, "aws", "AWS (subtotal)", aws_subtotal)
+            if aws
+            else _row(AWS_SUBTOTAL_ID, "aws", "AWS (subtotal)", None, None, None, None, {}, today or date.min, period)
         )
+        rows.insert(0, _unknown(subtotal, aws_missing) if aws_missing else subtotal)
+    if lines or missing:
+        total = (
+            _sum_row(lines, period, TOTAL_ID, "all", "All services (total)", fleet_paid_total)
+            if lines
+            else _row(TOTAL_ID, "all", "All services (total)", None, None, None, None, {}, today or date.min, period)
+        )
+        rows.insert(0, _unknown(total, [name for _, name in missing]) if missing else total)
     for i, r in enumerate(rows):
         r["rank"] = i
     return rows
+
+
+def _unknown(row: Row, sources: Sequence[str]) -> Row:
+    """A sum missing a whole source: its figures are unknown, never the sum of what did arrive."""
+    trend = cast(Mapping[str, object], row["mtd_trend"])
+    row.update(
+        mtd_usd=None,
+        forecast_usd=None,
+        gross_mtd_usd=None,
+        credit_usd=None,
+        gross_forecast_usd=None,
+        mtd_trend=dict.fromkeys(trend),
+        daily_usd=dict.fromkeys(trend),
+        day_usd=None,
+        status="unknown",
+        state=STATE["unknown"],
+        verdict=VERDICT["unknown"],
+        note=f"unknown: no figures from {' or '.join(sources)}, so a sum of the other lines would understate it",
+    )
+    return row
 
 
 def _sum_row(

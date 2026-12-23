@@ -743,7 +743,7 @@ def test_live_alerts_page_and_a_failing_transport_fails_the_run(world: tuple[Fak
 
     lg2 = ledger(tmp, s3, db, OUT_OF_WINDOW, shadow=False, alerts=True)
     lg2.alerts = Broken()
-    assert run(lg2)["errors"] == ["alerts: RuntimeError"]
+    assert run(lg2)["errors"] == ["alerts: stale: RuntimeError"]
 
 
 # ----------------------------------------------------------------------------- the fence
@@ -935,3 +935,69 @@ def test_only_the_needed_parquet_columns_are_read(
     run(ledger(tmp, s3, db))
     assert asked and all(set(cols) <= set(CUR_COLUMNS) for cols in asked)
     assert "identity_line_item_id" not in asked[0]
+
+
+# ----------------------------------------------------------------------------- source completeness and clears
+
+
+def test_no_cur_export_yet_makes_the_total_and_aws_subtotal_unknown(tmp_path: Path) -> None:
+    """Codex's case: a new month whose CUR export has not arrived, with the provider snapshot populated."""
+    s3, db = FakeS3(), FakeDb()
+    seed(s3)
+    del s3.objects[(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-03/part-0.parquet")]
+    run(ledger(tmp_path, s3, db))
+    table = s3.json("ops/checks/ledger/shadow/table.json")
+    rows = {r["line_id"]: r for r in table["rows"]}
+    assert rows["vendor_a"]["mtd_usd"] == 19.0  # the other lines still read
+    for key in (TOTAL_ID, AWS_SUBTOTAL_ID):
+        assert rows[key]["mtd_usd"] is None and rows[key]["forecast_usd"] is None, key
+        assert rows[key]["status"] == "unknown"
+        assert "the AWS CUR export for 2026-03" in rows[key]["note"]
+    assert table["fleet_totals"]["mtd_usd"] is None and "aws" in table["fleet_totals"]["missing_mtd"]
+    health = s3.json("ops/checks/ledger/shadow/health.json")
+    assert health["missing_sources"] == ["the AWS CUR export for 2026-03"] and health["status"] != "ok"
+
+
+def test_no_provider_snapshot_makes_the_total_unknown_but_not_the_aws_subtotal(tmp_path: Path) -> None:
+    s3, db = FakeS3(), FakeDb()
+    seed(s3)
+    del s3.objects[(BUCKET, "ops/monitor/latest.json")]
+    run(ledger(tmp_path, s3, db))
+    rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
+    assert rows[TOTAL_ID]["mtd_usd"] is None
+    assert "provider snapshot" in rows[TOTAL_ID]["note"]
+    assert rows[AWS_SUBTOTAL_ID]["mtd_usd"] == pytest.approx(31.5)
+
+
+def test_a_failed_clear_is_sent_again_on_the_next_run(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    stale_monitor = {
+        "checked_at": "2026-03-20T00:01:00+00:00",
+        "expenses_as_of": "2026-03-10T00:00:00+00:00",
+        "providers": [{"key": "vendor_a", "mtd_usd": 10.0}],
+    }
+    fresh_monitor = json.loads(s3.objects[(BUCKET, "ops/monitor/latest.json")][0])
+    s3.add(BUCKET, "ops/monitor/latest.json", stale_monitor)
+    lg = ledger(tmp, s3, db, OUT_OF_WINDOW, shadow=False, alerts=True)
+    lg.alerts = FakeAlerts()
+    run(lg)
+    assert "stale" in s3.json("ops/checks/ledger/health.json")["conditions"]
+
+    class ClearFails(FakeAlerts):
+        def publish_clear(self, message: str, **kwargs: object) -> object:
+            raise RuntimeError("down")
+
+    s3.add(BUCKET, "ops/monitor/latest.json", fresh_monitor)
+    lg2 = ledger(tmp, s3, db, OUT_OF_WINDOW + timedelta(minutes=5), shadow=False, alerts=True)
+    lg2.alerts = ClearFails()
+    assert run(lg2)["errors"] == ["alerts: cleared:stale: RuntimeError"]
+    h = s3.json("ops/checks/ledger/health.json")
+    assert "stale" not in h["conditions"] and h["pending_clears"] == ["stale"]
+
+    lg3 = ledger(tmp, s3, db, OUT_OF_WINDOW + timedelta(minutes=10), shadow=False, alerts=True)
+    delivered = FakeAlerts()
+    lg3.alerts = delivered
+    summary = run(lg3)
+    assert "cleared:stale" in summary["alerts"] and summary["errors"] == []
+    assert delivered.sent == ["Costs page: stale cleared."]
+    assert s3.json("ops/checks/ledger/health.json")["pending_clears"] == []

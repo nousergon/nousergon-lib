@@ -345,6 +345,7 @@ def health(
     now: datetime,
     tracked: Track | None = None,
     pending_since: datetime | None = None,
+    missing: Sequence[tuple[str, str]] = (),
 ) -> Row:
     """``health.json``: last refresh, stale lines, the reconciliation and its gap, and how long rows have
     waited for the database. ``attention`` lists conditions that turn the status amber and never page."""
@@ -364,7 +365,7 @@ def health(
     )
     outbox_age = now - pending_since if pending_since is not None else None
     attention = ["outbox-unflushed"] if outbox_age is not None and outbox_age > OUTBOX_ATTENTION_AFTER else []
-    status = "error" if conditions else "attention" if amber or aws_held or attention else "ok"
+    status = "error" if conditions else "attention" if amber or aws_held or attention or missing else "ok"
     stale_text = ", ".join(
         f"{r['service']} (through {str(r.get('data_through') or 'unknown')[5:]})" for r in stale[:8]
     ) + (" and more" if len(stale) > 8 else "")
@@ -393,6 +394,8 @@ def health(
             f"Rows have waited {cast(timedelta, outbox_age).total_seconds() / 3600:,.1f} hours for the database "
             f"(attention after {OUTBOX_ATTENTION_AFTER.total_seconds() / 3600:,.0f}); read the unit's journal"
         )
+    if missing:
+        parts.append("Total unknown: no figures from " + " or ".join(name for _, name in missing))
     headline = "Every line is fresh and the AWS lines agree with AWS's own figure" if not parts else ". ".join(parts)
     if aws_paged or provider_failed:
         recon = "fail"
@@ -412,6 +415,8 @@ def health(
         "status": status,
         "conditions": conditions,
         "attention": attention,
+        "pending_clears": [],
+        "missing_sources": [name for _, name in missing],
         "outbox_oldest_utc": pending_since.isoformat() if pending_since is not None else None,
         "outbox_age_minutes": round(outbox_age.total_seconds() / 60) if outbox_age is not None else None,
         "headline": headline,
@@ -467,35 +472,62 @@ ALERT_TEXT: dict[str, tuple[str, str, str]] = {
 }
 
 
+@dataclass(frozen=True)
+class Delivery:
+    """What reached the transport: pages and clears sent, clears to send again, and failures by type."""
+
+    sent: list[str]
+    pending_clears: list[str]
+    errors: list[str]
+
+
 def send_alerts(
     h: Mapping[str, object], previous: Mapping[str, object] | None, alerts: AlertsModule, page_url: str | None
-) -> list[str]:
-    """Page each red condition (the transport holds a repeat for its window), and clear one that closed."""
+) -> Delivery:
+    """Page each red condition (the transport holds a repeat for its window), and clear one that closed.
+
+    A closed condition is cleared when the previous health line had it open, or listed its clear as not
+    yet delivered (``pending_clears``). A clear that fails stays pending; a page that fails is sent again
+    next run because its condition is still open. One failure never stops the others.
+    """
     now_open = [str(c) for c in cast(list[object], h.get("conditions") or [])]
-    before = previous.get("conditions") if previous is not None else None
-    was_open: set[str] = {str(c) for c in cast(list[object], before)} if isinstance(before, list) else set()
+    was_open: set[str] = set()
+    for name in ("conditions", "pending_clears"):
+        before = previous.get(name) if previous is not None else None
+        if isinstance(before, list):
+            was_open |= {str(c) for c in cast(list[object], before)}
     sent: list[str] = []
+    pending: list[str] = []
+    errors: list[str] = []
     for cond in now_open:
         impact, auto_fix, you = ALERT_TEXT[cond]
-        _ = alerts.publish(
-            f"Costs page not trustworthy: {h.get('headline')}.",
-            severity="error",
-            source="cost-ledger",
-            dedup_key=f"cost-ledger:{cond}",
-            identity_key=f"cost-ledger:{cond}",
-            dedup_window_min=ALERT_WINDOW_MIN[cond],
-            impact=impact,
-            auto_fix=auto_fix,
-            action=you,
-            details_url=page_url,
-        )
-        sent.append(cond)
+        try:
+            _ = alerts.publish(
+                f"Costs page not trustworthy: {h.get('headline')}.",
+                severity="error",
+                source="cost-ledger",
+                dedup_key=f"cost-ledger:{cond}",
+                identity_key=f"cost-ledger:{cond}",
+                dedup_window_min=ALERT_WINDOW_MIN[cond],
+                impact=impact,
+                auto_fix=auto_fix,
+                action=you,
+                details_url=page_url,
+            )
+            sent.append(cond)
+        except Exception as exc:  # noqa: BLE001 - the condition stays open, so the next run pages again
+            errors.append(f"{cond}: {type(exc).__name__}")
     for cond in sorted(was_open - set(now_open)):
-        if cond in ALERT_TEXT:
+        if cond not in ALERT_TEXT:
+            continue
+        try:
             _ = alerts.publish_clear(
                 f"Costs page: {cond.replace('-', ' ')} cleared.",
                 identity_key=f"cost-ledger:{cond}",
                 source="cost-ledger",
             )
             sent.append(f"cleared:{cond}")
-    return sent
+        except Exception as exc:  # noqa: BLE001 - kept pending in the health line and sent again next run
+            pending.append(cond)
+            errors.append(f"cleared:{cond}: {type(exc).__name__}")
+    return Delivery(sent, pending, errors)
