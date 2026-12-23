@@ -769,6 +769,17 @@ def close(s3: S3Client, export: CurExport, config: LedgerConfig, month: date, no
     prefix = out_prefix(spec)
     bucket = config.bucket
     report_key = f"{prefix}{month:%Y-%m}.json"
+    # Reads in the REVERSE of the writers' order. Every writer of these keys writes the report JSON, then
+    # the .md, then latest.json: this module below, and the old job (alpha-engine-config
+    # scripts/monthly_budget_review.py write_outputs, line 1140 at 6dd38464: json, md, latest.json). So
+    # this run reads latest.json, then the .md, then the JSON last, each with its ETag, and writes each
+    # only over the version it read (_Writer.put_over). If another writer's JSON lands before our JSON
+    # read, we build from it (and keep it if it is FINAL). If it lands after, its .md and index land
+    # after our reads of them too, so our conditional puts of them fail (Changed) or its later writes
+    # replace ours: its set ends whole. The invariant holds only while every writer keeps that order.
+    md_key = f"{prefix}{month:%Y-%m}.md"
+    index, index_tag = _read_tagged(s3, bucket, prefix + INDEX)
+    stored_md, md_tag = _get(s3, bucket, md_key)
     stored, stored_tag = _read_tagged(s3, bucket, report_key)
     stored_aws = _map((stored or {}).get("aws"))
     revision = record["revision"]
@@ -785,11 +796,6 @@ def close(s3: S3Client, export: CurExport, config: LedgerConfig, month: date, no
     if stored_final and was is not None and round(was, 2) == total:
         return "kept"
     moved = stored_final and was is not None
-    # The document and the index as they stand now, read after the report JSON and before anything is
-    # built or written: every write below is conditional on the version read here (see _Writer.put_over).
-    md_key = f"{prefix}{month:%Y-%m}.md"
-    stored_md, md_tag = _get(s3, bucket, md_key)
-    index, index_tag = _read_tagged(s3, bucket, prefix + INDEX)
     recon_key = f"{spec.reconciliation_prefix}{month:%Y-%m}.json"
     recon = _read(s3, bucket, recon_key)
     if same and stored is not None and stored.get("status") == PRELIMINARY and _text(stored.get("status_reason")):

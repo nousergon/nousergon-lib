@@ -414,6 +414,68 @@ def test_the_old_jobs_whole_set_stands_when_it_writes_after_our_report(s3: S3) -
     assert s3.puts == [] and {k: s3.objects[(BUCKET, k)] for k in (key, md, index)} == theirs
 
 
+JSON_KEY, MD_KEY, INDEX_KEY = f"{OUT}2026-02.json", f"{OUT}2026-02.md", f"{OUT}latest.json"
+#: Every point at which another writer can land inside one run: after each of our reads, after each of our writes.
+INTERLEAVES = [
+    ("get", INDEX_KEY),
+    ("get", MD_KEY),
+    ("get", JSON_KEY),
+    ("put", JSON_KEY),
+    ("put", MD_KEY),
+    ("put", INDEX_KEY),
+]
+
+
+def old_job_set(s3: S3) -> dict[str, bytes]:
+    """The old job's FINAL, written as it writes: the JSON, then the document, then the index."""
+    final = old_job_report("FINAL", export_total=36.4, sent={"sent_at": "2026-03-05T13:30:05+00:00"})
+    bodies = {
+        JSON_KEY: json.dumps(final).encode(),
+        MD_KEY: b"# the old job's final document",
+        INDEX_KEY: json.dumps({"months": [{"month": "2026-02", "status": "FINAL"}]}).encode(),
+    }
+    for key, body in bodies.items():
+        s3.add(BUCKET, key, body)
+    return bodies
+
+
+def interleave(s3: S3, at: tuple[str, str]) -> dict[str, bytes]:
+    """Run one review with the old job writing its whole set at ``at``; it writes after the run if ``at``
+    never comes. Returns the old job's set."""
+    written: dict[str, bytes] = {}
+    hooks = s3.after_get if at[0] == "get" else s3.after_put
+    hooks[at[1]] = [lambda: written.update(old_job_set(s3))]
+    try:
+        close(s3, ON_THE_3RD + timedelta(hours=8))
+    except rv.Changed:
+        pass
+    hooks.pop(at[1], None)
+    return written or old_job_set(s3)
+
+
+def assert_one_whole_set(s3: S3, theirs: dict[str, bytes]) -> None:
+    assert {k: s3.objects[(BUCKET, k)][0] for k in theirs} == theirs  # the old job's whole set, byte for byte
+    s3.puts.clear()
+    assert close(s3, ON_THE_3RD + timedelta(hours=9)) == "kept"
+    assert s3.puts == []
+
+
+@pytest.mark.parametrize("at", INTERLEAVES)
+def test_the_old_job_landing_anywhere_in_a_restoring_run_leaves_its_whole_set(s3: S3, at: tuple[str, str]) -> None:
+    s3.add(BUCKET, JSON_KEY, old_job_report())  # the old job's PRELIMINARY: this run restores ours over it
+    s3.add(BUCKET, MD_KEY, b"# the old job's preliminary document")
+    s3.add(BUCKET, INDEX_KEY, {"months": [{"month": "2026-02", "status": "PRELIMINARY"}]})
+    assert_one_whole_set(s3, interleave(s3, at))
+
+
+@pytest.mark.parametrize("at", INTERLEAVES)
+def test_the_old_job_landing_anywhere_in_a_repairing_run_leaves_its_whole_set(s3: S3, at: tuple[str, str]) -> None:
+    close(s3)  # ours, then a document and an index left behind by a run that died after the JSON
+    s3.add(BUCKET, MD_KEY, b"# stale")
+    s3.add(BUCKET, INDEX_KEY, {"months": []})
+    assert_one_whole_set(s3, interleave(s3, at))
+
+
 def test_a_run_that_died_after_the_report_writes_only_the_rest_next_time(s3: S3) -> None:
     s3.fail_put = {f"{OUT}2026-02.md"}
     with pytest.raises(RuntimeError):
