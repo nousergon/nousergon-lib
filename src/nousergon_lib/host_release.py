@@ -74,6 +74,9 @@ STARTED_BY: Final = re.compile(r"^[ \t]*(WantedBy|RequiredBy|UpheldBy)[ \t]*=[ \
 #: unquotes and joins their lines, so they are refused, not read: any line that begins with the word is.
 #: A line ends at a NUL too; `read_text` has made a line end of every carriage return.
 NAMING: Final = re.compile(r"(?:^|\0)[^\w#;\n\0]*(Alias|Also)\b", re.MULTILINE)
+#: What makes a oneshot stay active once it ended well (systemd.service(5)).
+ONESHOT: Final = re.compile(r"^[ \t]*Type[ \t]*=[ \t]*oneshot[ \t]*$", re.MULTILINE)
+REMAINS: Final = re.compile(r"^[ \t]*RemainAfterExit[ \t]*=[ \t]*(?:yes|true|on|1)[ \t]*$", re.MULTILINE)
 #: A unit name that systemctl takes as it is written; it escapes any other character.
 UNIT_NAME: Final = re.compile(r"[A-Za-z0-9:_.\\@-]+")
 #: CloudWatch's static comparisons that a 0 can breach and a 1 not.
@@ -87,20 +90,28 @@ COMPARISONS: Final[Mapping[object, Callable[[float, float], bool]]] = {
 class Units:
     """What a release declares about its units. Every unit file it ships is linked. `workers` are
     services: enabled, restarted on every activation, and required to stay the same running process
-    through the health window. The units in `enable` start others (timers, paths, sockets): they are
-    enabled, started and must be active. A service is refused there, because a crash loop would
-    not show."""
+    through the health window. `oneshots` are services that apply something and end: enabled, run
+    again on every activation, before the workers, and required to have ended well. The units in
+    `enable` start others (timers, paths, sockets): they are enabled, started and must be active. A
+    service is refused there, because a crash loop would not show.
+
+    A deploy may start while a oneshot still runs at boot and would call it unproven: order the
+    deploy service `After=` it."""
 
     workers: tuple[str, ...] = ()
     enable: tuple[str, ...] = ()
+    oneshots: tuple[str, ...] = ()
 
     @property
     def enabled(self) -> tuple[str, ...]:
-        return self.workers + self.enable
+        return self.oneshots + self.workers + self.enable
 
     def place(self, unit: str) -> str:
         """Where the configuration declares `unit`, counted from 0: only a name to move away is quoted."""
-        return f"workers[{self.workers.index(unit)}]" if unit in self.workers else f"enable[{self.enable.index(unit)}]"
+        for name, units in (("workers", self.workers), ("oneshots", self.oneshots), ("enable", self.enable)):
+            if unit in units:
+                return f"{name}[{units.index(unit)}]"
+        raise ValueError("not a declared unit")
 
     def check(self, folder: Path, *, staged: bool = False) -> None:
         """Refuse a folder that holds anything but unit files, that lacks a declared unit, or that
@@ -118,8 +129,8 @@ class Units:
                 raise Refused(f"units: entry {number} by name has {found[1]}= on line {line}, which is not supported")
         if len(set(self.enabled)) != len(self.enabled):
             raise Refused("a unit is declared twice")
-        if any(Path(unit).suffix != ".service" for unit in self.workers):
-            raise Refused("workers takes services only")
+        if any(Path(unit).suffix != ".service" for unit in self.workers + self.oneshots):
+            raise Refused("workers and oneshots take services only")
         if any(Path(unit).suffix not in (".timer", ".path", ".socket") for unit in self.enable):
             raise Refused("enable takes timers, paths and sockets only: a service belongs in workers")
         for unit in self.enabled:
@@ -129,6 +140,10 @@ class Units:
                 raise Refused(f"{self.place(unit)} is not a name that systemctl takes as it is written")
             if not STARTED_BY.search(install_section(files[template(unit)]) or ""):
                 raise Refused(f"{self.place(unit)} is started by no other unit at boot")
+        for unit in self.oneshots:
+            text = files[template(unit)].read_text(errors="replace")
+            if not (ONESHOT.search(text) and REMAINS.search(text)):
+                raise Refused(f"{self.place(unit)} needs Type=oneshot and RemainAfterExit=yes: how it ended must show")
         if staged:
             return
         declared = {template(unit) for unit in self.enabled}
@@ -214,7 +229,8 @@ class ReleaseSpec:
 
     `load_pin` is called on the fetched configuration and on each release's own copy of it. The
     renderer runs with the staged release's tools and writes into its systemd directory.
-    Qualification returns commands to run as the service user. The probe uses the current
+    Qualification returns commands to run as the service user; when it is asked for a rehearsal, it
+    leaves out those that change anything outside this host. The probe uses the current
     configuration and reports the process and exact config path it observed ready; anything it
     raises is a failed health check, which rolls an activation back.
 
@@ -232,7 +248,7 @@ class ReleaseSpec:
     config_path: Path
     load_pin: Callable[[Path], ReleasePin]
     render_units: Callable[[Path, Path, Run], None]
-    qualify_argv: Callable[[Path], Sequence[Sequence[str]]]
+    qualify_argv: Callable[[Path, bool], Sequence[Sequence[str]]]
     health_probe: Callable[[Path, Run], HealthObservation]
     metric_namespace: str
     metric_region: str
@@ -650,11 +666,11 @@ class Deployer:
         (units or Units()).check(staged / "systemd", staged=units is None)
         _ = staged.rename(release)
 
-    def qualify(self, release: Path) -> None:
+    def qualify(self, release: Path, *, rehearsal: bool = False) -> None:
         """Qualify the release as the worker who will run it."""
         pin = self.pin(release)
         worker = ["setpriv", f"--reuid={pin.user}", f"--regid={pin.group}", "--init-groups", "env", f"HOME={pin.home}"]
-        for number, argv in enumerate(self.spec.qualify_argv(release)):
+        for number, argv in enumerate(self.spec.qualify_argv(release, rehearsal)):
             try:
                 _ = self.run([*worker, *argv])
             except CommandFailed as failure:
@@ -740,7 +756,7 @@ class Deployer:
         if retired:
             _ = self.run(["systemctl", "daemon-reload"])
 
-        for worker in units.workers if units else ():
+        for worker in units.oneshots + units.workers if units else ():
             # A crash loop of the release being left would have used up the start limit of this one.
             with suppress(CommandFailed):  # fails for a unit systemd has not loaded, which has no count
                 _ = self.run(["systemctl", "reset-failed", worker])
@@ -822,8 +838,8 @@ class Deployer:
                 raise Drift(f"{place} has no enablement link")
             state, file = self.show(unit, "ActiveState", "FragmentPath")
             worker = units is not None and unit in units.workers
-            if state != "active":
-                raise (Unproven if worker else Drift)(f"{place} is not active")
+            if state != "active":  # converging again would interrupt a oneshot that still runs
+                raise (Unproven if worker or state == "activating" else Drift)(f"{place} is not active")
             if Path(file).resolve() != resolved / "systemd" / template(unit):
                 raise Drift(f"{place}: systemd has not loaded this release's unit file")
             if worker:  # only services have a main process
@@ -937,6 +953,19 @@ class Deployer:
         self.log("release", outcome, release=head)
         return "ok", f"{head[:12]} {outcome}"
 
+    def rehearse(self) -> str:
+        """Fetch the head, build it and qualify it, and stop there: no unit, link or record of this host
+        changes, and nothing outside it. A later `deploy` of the same head activates what this built.
+        The head's release id."""
+        head = self.fetch()
+        release = self.spec.root / "releases" / head
+        if not release.exists():
+            self.build(release)
+        self.refuse_foreign(release)
+        self.qualify(release, rehearsal=True)
+        self.log("release", "rehearsed", release=head, lock_sha256=self.pin(release).lock_sha256)
+        return head
+
     @property
     def problem(self) -> Path:
         """What a run found wrong and has not yet published, kept until a publish succeeds: the host
@@ -1038,3 +1067,20 @@ def main(
         deployer.log("run", "failed", reason=reason(failure))
         return 1
     return 0 if status == "ok" else 1
+
+
+def rehearse(spec: ReleaseSpec, *, deployer: Deployer | None = None, lock_wait: float = LOCK_WAIT_SECONDS) -> int:
+    """`Deployer.rehearse` under the host deploy lock. The result is only logged: a published one would
+    be read as the real host's."""
+    _ = os.umask(0o022)
+    deployer = deployer or Deployer(spec)
+    try:
+        with deployer.locked(lock_wait) as held:
+            if not held:
+                deployer.log("lock", "busy", waited_seconds=lock_wait, exit=BUSY)
+                return BUSY
+            _ = deployer.rehearse()
+    except (Exception, SystemExit) as failure:
+        deployer.log("rehearse", "failed", reason=reason(failure))
+        return 1
+    return 0

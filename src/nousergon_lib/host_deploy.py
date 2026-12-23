@@ -18,6 +18,20 @@ runs earlier, as root, to finish the virtualenv (for example to generate code in
 `{venv}`, its path, is replaced, a command may be repeated, and one that outlasts
 `host_release.PREPARE_SECONDS` exits 124.
 
+`oneshots` are services that apply something and end, such as a host's own settings
+(`host_release.Units`). `qualify_changes` says how many commands at the end of `qualify` change
+something outside this host, such as a database migration.
+
+`--config LIST deploy-missing --repository CHECKOUT` installs each product of a host that nothing
+keeps up to date yet: `ProductList` is the file. A product is left alone once it is live, because its
+own timer deploys it. The others are still tried when one fails, and the run then exits 1.
+
+A candidate is a machine built to prove that a host can be rebuilt, which must not act as that host.
+Both commands take `--candidate FILE`, which holds the id of such a machine (`is_candidate`). There,
+`deploy` installs but prints its result instead of publishing it, and `deploy-missing` only
+rehearses every product: it builds and qualifies it, without the `qualify_changes` commands, and
+installs no unit. Once the disk belongs to another machine, both do their work.
+
 A failure is reported by section, position in it (counted from 0) and exit status, never by a
 value or a command's output. Qualification command 0 is the release's own `check`; the section's
 `qualify` list follows it. Run `check` on a file to see why it was refused.
@@ -187,14 +201,25 @@ class Deploy(LockSource):
     #: What `host_release.Units` declares; every other unit file is only linked.
     workers: tuple[str, ...] = ()
     enable: tuple[str, ...] = ()
+    oneshots: tuple[str, ...] = ()
     prepare: tuple[Argv, ...] = ()
     render: Argv | None = None
     qualify: tuple[Argv, ...] = ()
+    #: How many commands at the end of `qualify` change something outside this host. A rehearsal
+    #: leaves them out. A count, not a second list: a running deployer too old to know this key
+    #: still runs them all.
+    qualify_changes: int = Field(default=0, ge=0)
+
+    @property
+    def units(self) -> Units:
+        return Units(self.workers, self.enable, self.oneshots)
 
     @model_validator(mode="after")
     def _complete(self) -> Self:
         if self.workers and self.health.report is None:
             raise ValueError("workers require health.report")
+        if self.qualify_changes > len(self.qualify):
+            raise ValueError("qualify_changes counts more commands than qualify has")
         return self
 
 
@@ -215,6 +240,13 @@ class ProductCheck(_Section):
     first_release: bool = False
     #: The rendered units must equal the files in `expected-units/`, comments aside.
     expected_units: bool = False
+
+
+class ProductList(_Section):
+    """What `deploy-missing` is given."""
+
+    #: Each product's configuration file, relative to the checkout, in the order to install them.
+    products: Annotated[tuple[PlainPath, ...], Field(min_length=1)]
 
 
 class RepositorySettings(_Section):
@@ -278,7 +310,7 @@ def spec(block: Deploy) -> ReleaseSpec:
         return ReleasePin(
             version=stated.release.version,
             lock_sha256=stated.release.lock_sha256,
-            units=Units(stated.workers, stated.enable),
+            units=stated.units,
             python=stated.python,
             user=stated.user,
             group=stated.group,
@@ -302,7 +334,7 @@ def spec(block: Deploy) -> ReleaseSpec:
         else:
             _ = run(_filled(filled(render or (), release), {"units": directory}))
 
-    def qualify_argv(release: Path) -> Sequence[Sequence[str]]:
+    def qualify_argv(release: Path, rehearsal: bool) -> Sequence[Sequence[str]]:
         own = [
             "{release}/venv/bin/python",
             "-I",
@@ -312,7 +344,9 @@ def spec(block: Deploy) -> ReleaseSpec:
             "{config}",
             "check",
         ]
-        return [filled(argv, release) for argv in (own, *release_block(release).qualify)]
+        stated = release_block(release)
+        kept = len(stated.qualify) - (stated.qualify_changes if rehearsal else 0)
+        return [filled(argv, release) for argv in (own, *stated.qualify[:kept])]
 
     def health_probe(current: Path, run: Run) -> HealthObservation:
         release = current.resolve()
@@ -376,25 +410,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="host_deploy", description="Deploy a product from its deploy section.")
     _ = parser.add_argument("--config", type=Path, required=True)
     steps = parser.add_subparsers(dest="step", required=True)
-    _ = steps.add_parser("deploy", help="reconcile this host once with the configuration repository")
+    deploy = steps.add_parser("deploy", help="reconcile this host once with the configuration repository")
+    missing = steps.add_parser("deploy-missing", help="install the listed products that are not live yet")
+    _ = missing.add_argument("--repository", type=Path, required=True)
+    for command in (deploy, missing):
+        _ = command.add_argument("--candidate", type=Path)
     _ = steps.add_parser("check", help="validate the section and the static units beside it")
     _ = steps.add_parser("check-repository", help="check every product of a configuration repository")
     contract = steps.add_parser("contract", help="print the published signals, or check an alarm against them")
     _ = contract.add_argument("--alarm", type=Path)
     args = parser.parse_args(argv)
     try:
-        return step(args.step, args.config, getattr(args, "alarm", None))
+        candidate = getattr(args, "candidate", None)
+        rehearsal = candidate is not None and is_candidate(candidate)
+        if args.step == "deploy-missing":
+            return deploy_missing(args.config, args.repository, rehearsal=rehearsal)
+        return step(args.step, args.config, getattr(args, "alarm", None), candidate=rehearsal)
     except Exception as failure:
         print(json.dumps({"ok": False, "reason": reason(failure)}, sort_keys=True), file=sys.stderr)
         return 1
 
 
-def step(name: str, config: Path, alarm: Path | None) -> int:
+def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False) -> int:
     if name == "check-repository":
         return check_repository(config)
     block = load(config)
     if name == "deploy":
-        return host_release.main(spec(block))
+        return host_release.main(spec(block), publish=_print_result if candidate else None)
     if name == "contract":
         return host_release.describe(block.product, block.metric.namespace, alarm)
     check(config, block)
@@ -404,9 +446,59 @@ def step(name: str, config: Path, alarm: Path | None) -> int:
     return 0
 
 
+#: Where cloud-init keeps the id of the machine it last ran on; it runs before any product starts.
+MACHINE_ID: Path = Path("/var/lib/cloud/data/instance-id")
+
+
+def is_candidate(file: Path) -> bool:
+    """Whether this machine is the candidate that `file` names. Without the file it is not; with one and
+    no readable id it is, because a candidate that acts as the real host does harm."""
+    try:
+        named = file.read_text().strip()
+    except FileNotFoundError:
+        return False
+    try:
+        return named == MACHINE_ID.read_text().strip()
+    except OSError:
+        return True
+
+
+def _print_result(status: str, summary: str) -> None:
+    print(json.dumps({"candidate": True, "status": status, "summary": summary}, sort_keys=True), flush=True)
+
+
+def _deploys_itself(wanted: ReleaseSpec) -> bool:
+    """Whether the product is live with its own units, so that its own timer deploys it from here. A
+    staged one has no timer, and an open activation record is a first run that was stopped."""
+    current = wanted.root / "current"
+    if not current.is_symlink() or host_release.Activation.path(wanted.root).exists():
+        return False
+    return Deployer(wanted).units(current.resolve()) is not None
+
+
+def deploy_missing(listed: Path, repository: Path, *, rehearsal: bool) -> int:
+    failed: list[str] = []
+    for file in _validated(ProductList, _document(listed)).products:
+        try:
+            wanted = spec(load(repository / file))
+            if rehearsal:
+                outcome = "rehearsed" if host_release.rehearse(wanted) == 0 else "failed"
+            elif _deploys_itself(wanted):
+                outcome = "deploys itself"
+            else:
+                outcome = "installed" if host_release.main(wanted) == 0 else "failed"
+        except Exception as failure:  # the other products are still installed
+            outcome = f"failed: {reason(failure)}"
+        if outcome.startswith("failed"):
+            failed.append(str(file))
+        print(json.dumps({"step": "deploy-missing", "product": str(file), "outcome": outcome}), flush=True)
+    print(json.dumps({"ok": not failed, "failed": failed}), flush=True)
+    return 1 if failed else 0
+
+
 def check(config: Path, block: Deploy) -> None:
     if units := static_units(config.parent, block.render):
-        Units(block.workers, block.enable).check(units, staged=block.release.staged)
+        block.units.check(units, staged=block.release.staged)
 
 
 def app_signing_works() -> None:
@@ -581,7 +673,7 @@ def _own_spec(own: OwnDeployer, file: Path) -> ReleaseSpec:
         config_path=file,
         load_pin=load_pin,
         render_units=render_units,
-        qualify_argv=lambda _: (),
+        qualify_argv=lambda _release, _rehearsal: (),
         health_probe=health_probe,
         metric_namespace="",
         metric_region="",

@@ -30,6 +30,8 @@ from nousergon_lib import fleet_check_result, host_deploy, host_release
 PRODUCT = "livefixture"
 ROOT, UNITS, STATE = Path("/opt") / PRODUCT, Path("/etc/systemd/system"), Path("/run") / PRODUCT / "state.json"
 WORKER, SLOT, TICK = f"{PRODUCT}.service", f"{PRODUCT}-slot@main.timer", f"{PRODUCT}-tick.timer"
+APPLY = f"{PRODUCT}-apply.service"
+BOOT = "[Install]\nWantedBy=multi-user.target\n"
 VENDOR, RUNTIME = Path("/usr/lib/systemd/system"), Path("/run/systemd/system")
 REGION = "us-east-1"
 TIMER = "[Timer]\nOnCalendar=yearly\n[Install]\nWantedBy=timers.target\n"
@@ -80,6 +82,7 @@ class Host:
             f"{PRODUCT}-slot@.timer": TIMER,
             f"{PRODUCT}-slot@.service": ONESHOT,
             TICK: TIMER,
+            APPLY: f"[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/true\n{BOOT}",
             f"{PRODUCT}-tick.service": ONESHOT,
         }
         self.prepare: list[list[str]] = []
@@ -119,6 +122,7 @@ class Host:
             "lock_path": f"{PRODUCT}/host.lock",
             "prepare": self.prepare,
             "workers": [WORKER],
+            "oneshots": [APPLY],
             "enable": [SLOT, TICK],
             "health": {"seconds": 1, "report": ["cat", str(STATE)]},
             "metric": {"namespace": "Example/Infra", "region": REGION},
@@ -171,7 +175,7 @@ class Host:
         """systemd runs exactly `release`: the process, every unit file it loaded and every link."""
         state = json.loads(STATE.read_text())
         assert state == {"pid": int(show(WORKER, "MainPID")), "release": str(release / "config/config.yaml")}
-        for unit, file in {WORKER: WORKER, SLOT: f"{PRODUCT}-slot@.timer", TICK: TICK}.items():
+        for unit, file in {WORKER: WORKER, APPLY: APPLY, SLOT: f"{PRODUCT}-slot@.timer", TICK: TICK}.items():
             assert (show(unit, "ActiveState"), show(unit, "NeedDaemonReload")) == ("active", "no"), unit
             assert Path(show(unit, "FragmentPath")).resolve() == release / "systemd" / file
         for name in tree():
@@ -233,6 +237,17 @@ def test_a_release_whose_worker_does_not_run_it_is_rolled_back(host: Host, failu
     assert (held / ".held").exists()
     if failure.startswith("worker crash-loops"):  # else this proved nothing about the limit
         assert "Start request repeated too quickly" in sh("journalctl", f"--unit={WORKER}", f"--since={since}")
+
+
+def test_a_release_whose_oneshot_fails_is_rolled_back(host: Host) -> None:
+    running = host.commit()
+    assert host.deploy() == "ok"
+    before = show(APPLY, "InvocationID")
+    host.units[APPLY] = host.units[APPLY].replace("/usr/bin/true", "/usr/bin/false")
+    held = host.commit()
+    assert host.deploy() == "error"
+    host.assert_runs(running)
+    assert (held / ".held").exists() and show(APPLY, "InvocationID") != before  # run again for the restored one
 
 
 def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(host: Host) -> None:

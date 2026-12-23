@@ -256,7 +256,10 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         ({"enable": ["example-absent.timer"]}, "not shipped"),
         ({"workers": [], "enable": [WORKER]}, "enable takes"),
         ({"enable": ["example-deploy.service"]}, "enable takes"),
-        ({"workers": [TIMER], "enable": []}, "workers takes"),
+        ({"workers": [TIMER], "enable": []}, "take services only"),
+        ({"oneshots": ["example-deploy.service"]}, "oneshots[0] is started by no other unit"),
+        ({"oneshots": [WORKER], "workers": []}, "oneshots[0] needs Type=oneshot and RemainAfterExit=yes"),
+        ({"qualify_changes": 1}, "qualify_changes counts"),
         ({"workers": [], "enable": [TIMER], "health": {"seconds": -5}}, "greater than 0"),
         ({"workers": [], "enable": [TIMER], "health": {"seconds": 0}}, "greater than 0"),
         ({"workers": [], "enable": [TIMER], "health": {"seconds": float("nan")}}, "health.seconds"),
@@ -288,6 +291,129 @@ def test_a_section_that_would_fail_during_activation_is_refused_by_check(
         host.unit_content["example-slot@.timer"] = template
     host.block |= change
     assert reason in refused(host.write(tmp_path / "product"), capsys)
+
+
+@pytest.fixture
+def on_host(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
+    """The command line of `host_deploy` acts on the fake host."""
+    real = host_release.Deployer
+
+    def deployer(spec: host_release.ReleaseSpec) -> host_release.Deployer:
+        return real(spec, run=host.run, units_dir=host.units, sleep=host.slept.append)
+
+    monkeypatch.setattr(host_release, "Deployer", deployer)
+    monkeypatch.setattr(host_deploy, "Deployer", deployer)
+    return host
+
+
+def deploy_missing(host: Host, tmp_path: Path, *arguments: str) -> int:
+    """One run over a list that also names a product whose file is missing, first."""
+    host.calls.clear()
+    _ = host.write(tmp_path / "checkout/example")
+    listed = tmp_path / "products.yaml"
+    _ = listed.write_text(yaml.safe_dump({"products": ["absent/config.yaml", "example/config.yaml"]}))
+    argv = ["--config", str(listed), "deploy-missing", "--repository", str(tmp_path / "checkout"), *arguments]
+    return host_deploy.main(argv)
+
+
+def test_a_missing_product_is_installed_once_and_a_failed_one_neither_stops_the_others_nor_passes(
+    on_host: Host,
+    tmp_path: Path,
+    aws: Aws,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert deploy_missing(on_host, tmp_path) == 1
+    assert on_host.systemd.active == {WORKER, TIMER} and aws.stored == ["ok"]
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"ok": False, "failed": ["absent/config.yaml"]}
+    assert (deploy_missing(on_host, tmp_path), on_host.calls) == (1, [])  # its own timer deploys it from here
+
+
+def test_a_staged_product_and_a_stopped_first_install_are_deployed_again(
+    on_host: Host,
+    tmp_path: Path,
+    aws: Aws,  # noqa: F811
+) -> None:
+    """Neither has a timer of its own that would."""
+    on_host.block["release"]["staged"] = True
+    _ = deploy_missing(on_host, tmp_path)
+    assert (on_host.root / "current").is_symlink() and not on_host.systemd.active
+    on_host.block["release"]["staged"], on_host.tree = False, "b" * 40
+    _ = deploy_missing(on_host, tmp_path)
+    assert on_host.systemd.active == {WORKER, TIMER}
+    current = (on_host.root / "current").resolve()
+    host_release.Activation(current, None, None, "").write(on_host.root)
+    _ = deploy_missing(on_host, tmp_path)
+    assert on_host.calls and not host_release.Activation.path(on_host.root).exists()
+    assert aws.stored == ["ok"] * 3
+
+
+@pytest.mark.parametrize("machine", ["the candidate", None], ids=["same id", "unreadable id"])
+def test_a_candidate_never_acts_as_the_real_host_until_its_disk_is_on_another_machine(
+    on_host: Host,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    aws: Aws,  # noqa: F811
+    machine: str | None,
+) -> None:
+    """Two hosts running one product's jobs, a migration of the live database, or a metric that says the
+    real host deployed, are each harm that a rebuild test must not do."""
+    marker, machine_id = tmp_path / "candidate", tmp_path / "instance-id"
+    _ = marker.write_text("the candidate\n")
+    monkeypatch.setattr(host_deploy, "MACHINE_ID", machine_id)
+    if machine:
+        _ = machine_id.write_text(machine)
+    on_host.block |= {"qualify": [["looks"], ["migrates"]], "qualify_changes": 1}
+    assert deploy_missing(on_host, tmp_path, "--candidate", str(marker)) == 1
+    calls = "\n".join(on_host.calls)
+    assert "looks" in calls and "migrates" not in calls and "systemctl" not in calls
+    assert not list(on_host.units.iterdir()) and not (on_host.root / "current").exists()
+    assert (aws.stored, aws.metric) == ([], [])
+    config = on_host.write(tmp_path / "bootstrap")
+    assert host_deploy.main(["--config", str(config), "deploy", "--candidate", str(marker)]) == 0
+    assert on_host.systemd.active == {WORKER, TIMER} and (aws.stored, aws.metric) == ([], [])
+
+    _ = machine_id.write_text("the real host")
+    on_host.tree = "b" * 40
+    assert host_deploy.main(["--config", str(config), "deploy", "--candidate", str(marker)]) == 0
+    assert any("migrates" in call for call in on_host.calls) and aws.stored == ["ok"]
+
+
+def test_a_failed_rehearsal_fails_the_run(on_host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = tmp_path / "candidate"
+    _ = marker.write_text("the candidate")
+    monkeypatch.setattr(host_deploy, "MACHINE_ID", marker)
+    _ = on_host.write(tmp_path / "checkout/example")
+    listed = tmp_path / "products.yaml"
+    _ = listed.write_text("products: [example/config.yaml]")
+    argv = ["--config", str(listed), "deploy-missing", "--repository", str(tmp_path / "checkout")]
+    assert host_deploy.main([*argv, "--candidate", str(marker)]) == 0
+    on_host.failing = "setpriv"
+    assert host_deploy.main([*argv, "--candidate", str(marker)]) == 1
+
+
+APPLY = "example-settings.service"
+
+
+@pytest.mark.parametrize("ended", ["active", "failed", "activating"])
+def test_a_oneshot_is_run_by_every_release_and_must_have_ended_well(host: Host, tmp_path: Path, ended: str) -> None:
+    host.unit_content[APPLY] = f"[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/true\n{INSTALL}"
+    host.block["oneshots"] = [APPLY]
+    host.systemd.exited = {APPLY}
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert host.deploy(running) == "ok"
+    order = [host.calls.index(f"systemctl restart {unit}") for unit in (APPLY, WORKER)]
+    assert order == sorted(order)
+    assert host.deploy(running) == "ok" and f"systemctl restart {APPLY}" not in host.calls
+    host.tree = "b" * 40
+    assert host.deploy(running) == "ok" and f"systemctl restart {APPLY}" in host.calls
+
+    host.systemd.states[APPLY] = ended  # as it stands after a boot
+    if ended == "activating":
+        with pytest.raises(host_release.Unproven, match="is not active"):
+            _ = host.deploy(running)
+    else:
+        assert host.deploy(running) == ("ok" if ended == "active" else "error")
+    assert (f"systemctl restart {APPLY}" in host.calls) == (ended == "failed")  # one that runs is not interrupted
 
 
 @pytest.mark.parametrize(
