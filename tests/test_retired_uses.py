@@ -28,6 +28,8 @@ class Host:
         _ = self.config.write_text(
             "check_id: retired-uses\nbucket: example-bucket\ncadence_minutes: 1440\ngrace_minutes: 120\n"
             f"names: [old-home]\nreleases: ['{root}/opt/*/releases/*']\n")
+        _ = self.write("cgroup/cgroup.controllers", "cpu memory\n")
+        _ = self.write("proc/1/cmdline", "/sbin/init\0")
         monkeypatch.setattr(retired_uses, "CGROUPS", root / "cgroup")
         monkeypatch.setattr(retired_uses, "PROCESSES", root / "proc")
         monkeypatch.setattr(retired_uses, "run_command", self.systemctl)
@@ -122,3 +124,28 @@ def test_an_unreadable_unit_or_a_host_without_moved_units_is_not_ok(host: Host) 
     (host.root / "opt/widgets/releases/1/systemd/widgets.service").unlink()
     code, status, summary = host.check()
     assert (code, status) == (1, "error") and "widgets.service could not be read: FileNotFoundError" in summary
+
+
+@pytest.mark.parametrize("sign", ["cgroup/cgroup.controllers", "proc/1/cmdline"], ids=["other control groups", "hidden processes"])
+def test_a_host_whose_processes_cannot_be_seen_is_not_ok(host: Host, sign: str) -> None:
+    host.unit("widgets.service", CLEAN, moved=True, process="python\0/srv/old-home/job.py\0")
+    (host.root / sign).unlink()
+    code, status, summary = host.check()
+    assert (code, status) == (1, "error") and "FileNotFoundError" in summary
+
+
+@pytest.mark.parametrize("place", ["cgroup/system.slice/widgets.service/cgroup.procs", "proc/42/cmdline"])
+def test_a_process_that_may_not_be_read_makes_its_unit_unknown(
+    host: Host, monkeypatch: pytest.MonkeyPatch, place: str
+) -> None:
+    host.unit("widgets.service", CLEAN, moved=True, process="widgets\0")
+    read = Path.read_bytes
+
+    def refuse(path: Path) -> bytes:  # not chmod: a test may run as root
+        if path == host.root / place:
+            raise PermissionError(13, "Permission denied")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+    code, status, summary = host.check()
+    assert (code, status) == (1, "error") and "widgets.service could not be read: PermissionError" in summary
