@@ -37,14 +37,14 @@ LINTER = REPO_ROOT / "scripts" / "lint_extras.py"
 #
 # Skipping is safe here and only here: this file tests a REPO-HYGIENE checker,
 # and the packaged image is not the repo. The check itself is not weakened —
-# `lint-extras` runs it against the real tree in its own CI job, so a genuinely
+# the required `pyright` job runs it against the real tree, so a genuinely
 # broken linter still fails the build. The skip is loud (a stated reason) and
 # scoped to the one condition where the file cannot exist by design; it never
 # fires in a checkout, where `test_this_repo_is_clean` would catch a deletion.
 if not LINTER.exists():  # pragma: no cover - image-context guard
     pytest.skip(
         f"{LINTER} absent — running inside a packaged image, not a checkout. "
-        "The linter is exercised against the real tree by the `lint-extras` CI job.",
+        "The linter is exercised against the real tree by the `pyright` CI job.",
         allow_module_level=True,
     )
 
