@@ -1,0 +1,92 @@
+"""The spend monitor's config and its published document."""
+
+from __future__ import annotations
+
+from typing import Annotated, Literal
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from typing_extensions import Self
+
+Usd = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+Positive = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
+class SpendError(RuntimeError):
+    """A failure whose message is safe to publish: it holds no input, credential or response text."""
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+
+class DeepInfraSource(_Model):
+    """A spend line metered by DeepInfra's billing API."""
+
+    meter: Literal["deepinfra"]
+    #: The document's row key, and ``line:<line>`` in the check.
+    line: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]*$")]
+    label: Annotated[str, Field(min_length=1)]
+    budget_usd: Positive
+    #: Percentages of the budget. Each is reported once a month, when month-to-date spend passes it.
+    alert_at_percent: Annotated[list[Positive], Field(min_length=1)]
+    #: While a line cannot be read, its last good reading stands for this long. Then it is unknown.
+    max_unread_hours: Annotated[float, Field(gt=0, le=72)]
+    #: Full name of the SSM parameter that holds the API key. The key needs the billing:read scope.
+    secret: Annotated[str, Field(pattern=r"^(/[A-Za-z0-9_.-]+)+$")]
+
+
+class SpendConfig(_Model):
+    #: The fleet check this publishes, and the owner of ``document``: a document of another check is refused.
+    check_id: Annotated[str, Field(min_length=1)]
+    #: Bucket of the fleet check records.
+    checks_bucket: Annotated[str, Field(min_length=1)]
+    #: How often the caller runs this, and how much later its record may still count as current.
+    cadence_minutes: Annotated[int, Field(gt=0)]
+    grace_minutes: Annotated[int, Field(gt=0)]
+    #: Each run writes ``<document>YYYY-MM.json``.
+    document: Annotated[str, Field(pattern=r"^s3://[^/]+/(?:[^/]+/)+$")]
+    sources: Annotated[list[DeepInfraSource], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def _each_line_once(self) -> Self:
+        if len({source.line for source in self.sources}) != len(self.sources):
+            raise ValueError("a line is configured twice")
+        return self
+
+
+class LastRead(_Model):
+    """A good reading: month-to-date dollars, and the budget they were compared with."""
+
+    at: AwareDatetime
+    mtd_cost_usd: Usd
+    budget_usd: Positive
+
+    @property
+    def percent(self) -> float:
+        return round(self.mtd_cost_usd / self.budget_usd * 100, 6)
+
+
+class Row(_Model):
+    """One line, in the field names the fleet's cost rollup readers already use."""
+
+    key: str
+    label: str
+    #: ``ok`` only when this run read the line. Then ``mtd_cost_usd`` holds the figure, else it is null.
+    status: Literal["ok", "error"]
+    mtd_cost_usd: Usd | None
+    budget_usd: Positive
+    error: str | None
+    #: The newest good reading, which is this run's when ``status`` is ``ok``. Otherwise not current spend.
+    last_read: LastRead | None
+    #: The share of the budget up to which passed thresholds are in a published record this month.
+    reported_percent: Usd
+
+
+class Document(_Model):
+    #: UTC calendar month, ``YYYY-MM``.
+    period: str
+    #: When the run that wrote this started.
+    as_of: AwareDatetime
+    check_id: str
+    run_id: str
+    providers: list[Row]

@@ -40,7 +40,7 @@ Usage::
 
     from nousergon_lib.run_manifest import S3ManifestSink, run_unit
 
-    sink = S3ManifestSink(bucket="alpha-engine-research")
+    sink = S3ManifestSink(bucket="example-research-bucket")
 
     def collect(ctx):
         ctx.record_input("metron/holdings_universe.json", etag=etag)
@@ -406,9 +406,9 @@ class S3ManifestSink:
     Every identity that runs a unit needs ``s3:PutObject`` on
     ``<bucket>/data_collection/runs/*`` — this is NOT implied by a unit's own
     ``writes[]`` grants. The earlier claim here, that collector identities
-    already held ``alpha-engine-research/*``, was false for the dashboard box's
-    ``alpha-engine-dashboard-role``: D36 daily-news wrote all of its data and
-    then died on AccessDenied at this sink (2026-09-15). The grant is asserted
+    already held the whole bucket, was false for the dashboard box's role: D36
+    daily-news wrote all of its data and then died on AccessDenied at this sink
+    (2026-09-15). The grant is asserted
     per writer role in ``nous-ergon-ops``.
     """
 
@@ -840,7 +840,10 @@ def run_unit(
         )
     except BaseException as exc:  # noqa: BLE001 -- recorded and RE-RAISED below
         status = "failed"
-        raw_reason = f"{type(exc).__name__}: {exc}" or type(exc).__name__
+        # An exception with an empty message records its class name alone, not
+        # `"ValueError: "` (class name, colon, trailing space): the f-string
+        # always contains the class name, so an `or` fallback would be dead.
+        raw_reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
         reason, reason_truncated_bytes = _truncate_reason(raw_reason)
         raise
     finally:

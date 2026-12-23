@@ -121,3 +121,10 @@ def test_codebuild_lane_installs_python_and_later_steps_use_it():
         if "-m pip install" in run or "krepis.alerts" in run:
             assert '"${PY:-python}" -m' in run, run
         assert not re.search(r"(^|\n)\s*pip install", run), run
+
+
+def test_nothing_can_silence_the_red_main_alert():
+    """The alert once stayed silent whenever a hand-off to another repository was accepted, with nobody listening."""
+    alert = [s for s in _job()["steps"] if "krepis.alerts publish" in s.get("run", "")]
+    assert len(alert) == 1, alert
+    assert "if" not in alert[0], alert[0]

@@ -1,11 +1,11 @@
 """The coverage sweep, replayed against the 2026-08-22 weekly run.
 
 ``alpha-engine-config-I8154``. Every fixture under
-``tests/fixtures/coverage_sweep_260822/`` is a VERBATIM capture of live state
-taken 2026-08-22 — the registry's ``pipeline_stages`` section, the verdict
-objects the run itself wrote to ``s3://alpha-engine-research/_stage_coverage/``,
+``tests/fixtures/coverage_sweep_260822/`` is a capture of live state taken
+2026-08-22, verbatim except that deployment identifiers are invented — the registry's ``pipeline_stages`` section, the verdict
+objects the run itself wrote to ``s3://example-research-bucket/_stage_coverage/``,
 and the entered-state union of the cycle's four contributing executions read
-from ``GetExecutionHistory``. Nothing here is invented, so a test that passes
+from ``GetExecutionHistory``. No outcome here is invented, so a test that passes
 is a claim about a real run rather than about a mock.
 """
 

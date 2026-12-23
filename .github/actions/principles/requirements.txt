@@ -1,0 +1,4 @@
+# Pin the tools so a new release cannot change a scan.
+semgrep==1.190.0
+setuptools==84.2.1
+vulture==2.16

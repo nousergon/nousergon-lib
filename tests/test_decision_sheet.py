@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from nousergon_lib.decision_sheet import check, grade_delta, main
+from nousergon_lib.decision_sheet import AskBlockGrade, check, delta_text, grade_ask_block, grade_delta, main
 
 SOTA_PICK = """\
 **Ask:** adopt the bounded admission rule by merging.
@@ -129,3 +129,89 @@ def test_an_unreadable_input_is_never_a_pass(monkeypatch: pytest.MonkeyPatch, tm
     sheet = tmp_path / "sheet.md"
     sheet.write_text(SOTA_PICK, encoding="utf-8")
     assert main(["--check", str(sheet)]) == 0
+
+
+_ASK_FIELDS = ("Ask", "Recommendation", "SOTA", "Delta", "Closes when")
+_FULL_ASK = (
+    "**Ask:** Which format?\n**Recommendation:** CSV\n**SOTA:** CSV\n"
+    "**Delta:** None.\n**Closes when:** The export is ready.\n"
+)
+_AUTOMATED_ASK = "**Ask:** Check the export.\n**SOTA:** Run the validator.\n"
+_CLOSURE = "**Closes when:** The export is ready."
+
+
+def _grade_ask(body: str, author: str = "writer", created_at: str = "2025-02-01") -> AskBlockGrade:
+    return grade_ask_block(
+        {"id": "item-1", "body": body, "author": author, "created_at": created_at, "labels": ["decision", "unrelated"]},
+        ask_fields=_ASK_FIELDS,
+        decision_labels={"decision"},
+        automated_authors={"export-bot"},
+        automated_markers=("Filed by the export job",),
+        grandfather_before="2024-01-01",
+        delta_grade_from="2025-01-01",
+    )
+
+
+@pytest.mark.parametrize(
+    "body, form",
+    [
+        (_FULL_ASK, "bold"),
+        ("x" * 9000 + "\n" + _FULL_ASK, "bold"),
+        (
+            "## Ask / Recommendation / SOTA / Delta\n\nCSV export.\n\n## Closes-when\n\nExport ready.",
+            "heading_combined",
+        ),
+        (_FULL_ASK.replace("**Ask:** Which format?", "## Ask (format choice)\n\nWhich format?"), "heading"),
+        (
+            _FULL_ASK.replace("**Ask:**", "**Ask (format choice):**").replace("CSV\n**Delta:**", "CSV. **Delta:**"),
+            "bold",
+        ),
+    ],
+)
+def test_ask_block_accepts_bold_and_heading_fields(body: str, form: str) -> None:
+    grade = _grade_ask(body)
+    assert grade["compliant"]
+    assert grade["fields"]["Ask"] == form
+    assert grade["labels"] == ["decision"]
+    assert grade["body_chars"] == len(body)
+
+
+@pytest.mark.parametrize(
+    "body, missing, plain",
+    [
+        (_FULL_ASK.replace(_CLOSURE, ""), ["Closes when"], []),
+        (_FULL_ASK.replace("**Closes when:**", "Closes when:"), ["Closes when"], ["Closes when"]),
+        (_FULL_ASK.replace("**Closes when:**", "`Closes-when`:"), ["Closes when"], ["Closes when"]),
+        (_FULL_ASK.replace("**Delta:** None.", "**Delta:**"), ["Delta"], []),
+        ("```\n" + _FULL_ASK + "```", list(_ASK_FIELDS), []),
+    ],
+)
+def test_ask_block_reports_missing_fields(body: str, missing: list[str], plain: list[str]) -> None:
+    grade = _grade_ask(body)
+    assert not grade["compliant"]
+    assert grade["missing"] == missing
+    assert grade["plain_label_only"] == plain
+
+
+def test_automated_ask_block_still_requires_closure() -> None:
+    assert _grade_ask(_AUTOMATED_ASK, author="export-bot")["missing"] == ["Closes when"]
+    body = _AUTOMATED_ASK + _CLOSURE
+    assert _grade_ask(body, author="export-bot")["compliant"]
+    assert _grade_ask("Filed by the export job\n" + body)["compliant"]
+    assert _grade_ask(body)["missing"] == ["Recommendation", "Delta"]
+    assert _grade_ask("", created_at="2023-12-31")["compliant"]
+    assert not _grade_ask("", created_at="2024-01-01")["compliant"]
+
+
+def test_ask_block_grades_delta_from_cutoff() -> None:
+    body = _FULL_ASK.replace("None.", "A custom format.")
+    assert _grade_ask(body, created_at="2024-12-31")["compliant"]
+    assert _grade_ask(body, created_at="2025-01-01")["delta_finding"]
+    assert _grade_ask(
+        body.replace("A custom format.", "(a) custom format (b) smaller data\n(c) measured size (d) CSV fallback")
+    )["compliant"]
+
+
+def test_delta_text_prefers_field_start_and_stops_at_inline_field() -> None:
+    body = "Example `**Delta:**` label.\n**Delta:** No\n delta. **Closes when:** Export ready."
+    assert delta_text(body, ask_fields=_ASK_FIELDS) == "No delta."

@@ -3,7 +3,7 @@
 ``alpha-engine-config-I10161``. Every number in this file is a VERBATIM
 measurement of the live 2026-09-04 weekly cycle, taken 2026-09-08:
 
-- ``s3://alpha-engine-research/_stage_coverage/_sweep/ne-weekly-freshness-pipeline/2026-09-04.json``
+- ``s3://example-research-bucket/_stage_coverage/_sweep/ne-weekly-freshness-pipeline/2026-09-04.json``
   recorded ``counts {expected: 43, covered: 26, findings: 3, absent: 13,
   unmeasured: 1, not_entered: 9}``, ``should_alert: true``, and — in the SAME
   object — ``cycle.verdict: in_flight`` / ``cycle.reason: still_running`` with
@@ -41,7 +41,7 @@ PIPELINE = "ne-weekly-freshness-pipeline"
 RUN_DATE = "2026-09-04"
 SPINE = ("A", "B", "C")
 OBSERVER = (
-    "arn:aws:states:us-east-1:711398986525:execution:"
+    "arn:aws:states:us-east-1:123456789012:execution:"
     "ne-weekly-freshness-pipeline:watch-rerun-2026-09-04-4"
 )
 NOW = datetime(2026, 9, 5, 21, 39, 18, tzinfo=timezone.utc)

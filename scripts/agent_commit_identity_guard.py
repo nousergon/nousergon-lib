@@ -34,6 +34,13 @@ token holder by construction, not by choice, so its author and committer are
 not judged. Its ``Signed-off-by:`` lines still are: a sign-off is text the
 session wrote.
 
+AND THE OPENER, WITH ``--require-bot-opener``. Commits made as the agent still
+reach main under a person's name when a person's login opens or merges the PR:
+a squash is authored by the opener. With this flag, a ``pull_request`` event
+whose PR holds an agent-session commit and was opened by a human ``User``
+fails, and the message gives the command that opens it as the App. It is off
+by default, so a caller chooses when it binds.
+
 FAILS CLOSED. If GitHub cannot be asked who an agent commit resolves to, the
 guard has not checked anything and exits 2 rather than pass.
 
@@ -182,6 +189,17 @@ def findings(commits: list[Commit], owner: Owner) -> list[str]:
             if why:
                 out.append(f"{short}: agent-session commit carries a Signed-off-by for the owner ({why})")
     return out
+
+
+def opener_finding(opener: str | None, agent_commits: int, github_repo: str, branch: str) -> str | None:
+    """Why the PR's opener is wrong, with the command that puts it right. ``opener`` is a human login or None."""
+    if not opener or not agent_commits:
+        return None
+    return (
+        f"{agent_commits} agent-session commit(s) in a pull request opened by the person `{opener}`. Close it, keep its "
+        f"branch, and open it as the App: nousergon-agent-pr request open --repo {github_repo.rpartition('/')[2]} "
+        f"--head {branch or '<branch>'} --title '<title>' --body-file <file>"
+    )
 
 
 # ── I/O ──────────────────────────────────────────────────────────────────────
@@ -360,17 +378,23 @@ def main(argv: list[str] | None = None, get: Getter | None = None) -> int:
     ap.add_argument("--base")
     ap.add_argument("--head")
     ap.add_argument("--github-repo")
+    ap.add_argument("--require-bot-opener", action="store_true",
+                    help="with --event: an agent-session commit in a PR a person opened fails")
     ap.add_argument("--owner-login", action="append", default=[], help="repeatable; comma lists accepted")
     args = ap.parse_args(argv)
 
     base, head, github_repo = args.base, args.head, args.github_repo
     owner = Owner()
+    opener, branch = None, ""
     if args.event:
         e_base, e_head, e_repo, e_login, e_id = from_event(args.event)
         if e_base is None:
             print("Not a pull_request event: GitHub synthesises these commits as the opener — nothing to judge.")
             return 0
         base, head, github_repo = base or e_base, head or e_head, github_repo or e_repo
+        if args.require_bot_opener:
+            opener = e_login
+            branch = json.loads(args.event.read_text(encoding="utf-8"))["pull_request"]["head"].get("ref") or ""
         if e_login:
             owner.logins.add(e_login.lower())
         if e_id is not None:
@@ -385,10 +409,15 @@ def main(argv: list[str] | None = None, get: Getter | None = None) -> int:
         return 0
     getter = get or api_getter(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))
     try:
-        return run(args.repo, base, head, github_repo, owner, getter)
+        status = run(args.repo, base, head, github_repo, owner, getter)
+        agent = sum(is_agent_commit(c.message) for c in git_commits(args.repo, base, head)) if opener else 0
     except VerifyError as exc:
         print(f"::error::agent-commit identity guard could not verify, failing closed: {exc}")
         return 2
+    if wrong := opener_finding(opener, agent, github_repo, branch):
+        print(f"::error::{wrong}")
+        return 1
+    return status
 
 
 if __name__ == "__main__":

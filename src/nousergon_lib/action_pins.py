@@ -9,8 +9,8 @@ Two questions, answered once for every guard that has to ask them:
    mistakes (an abbreviated SHA pasted from ``git log``, a SHA with a stray
    suffix) and deserve different words than a branch or tag name does.
 2. **Is that SHA a commit?** :func:`classify_object` asks the GitHub REST API
-   through an *injected* ``get`` callable, so this module owns no transport,
-   token or retry policy and a test can answer from a table. It separates three
+   through an *injected* ``get`` callable. The classifier is independent of
+   transport and credentials, so a test can answer from a table. It separates three
    outcomes that must never be merged:
 
    * ``COMMIT`` -- the SHA resolves to a commit;
@@ -33,8 +33,12 @@ guard and a table row in another.
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Callable
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
 
@@ -47,6 +51,8 @@ __all__ = [
     "ResolutionError",
     "UsesKind",
     "classify_object",
+    "get_github_object",
+    "iter_uses_lines",
     "parse_uses",
     "ref_shape",
 ]
@@ -63,6 +69,18 @@ _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 _USES_RE = re.compile(r"^(?P<owner>[A-Za-z0-9._-]+)/(?P<repo>[A-Za-z0-9._-]+)(?P<path>/[^@]*)?@(?P<ref>.+)$")
 
 
+# Locate plain workflow values and their source lines without matching comments.
+_USES_LINE_RE = re.compile(r"""^[ 	]*(?:-[ 	]+)?uses:[ 	]*(?P<value>[^\s#'"]+)""")
+
+
+def iter_uses_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Yield the 1-based line and plain value of each workflow ``uses:`` key."""
+    for line_number, line in enumerate(text.splitlines(), 1):
+        match = _USES_LINE_RE.match(line)
+        if match:
+            yield line_number, match.group("value")
+
+
 class ResolutionError(RuntimeError):
     """The check could not be completed -- not a finding, an infrastructure fault."""
 
@@ -72,6 +90,35 @@ class ResolutionError(RuntimeError):
 #: object of that type) and are returned; any other failure raises
 #: :class:`ResolutionError`.
 GetFn = Callable[[str], "tuple[int, object]"]
+
+
+def get_github_object(path: str, token: str | None) -> tuple[int, object]:
+    """GET an object from GitHub using the :data:`GetFn` status contract."""
+    req = urllib.request.Request(f"https://api.github.com/{path}")  # noqa: S310 -- fixed HTTPS host
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("X-GitHub-Api-Version", "2022-11-28")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+
+    # Keep diagnostic messages independent of request headers and response bodies.
+    attempt = 0
+    while True:
+        if attempt:
+            time.sleep(attempt)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:  # noqa: S310 -- fixed HTTPS host
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            if exc.code in (404, 422):
+                return exc.code, None
+            if attempt == 2 or (exc.code not in (403, 429) and exc.code < 500):
+                raise ResolutionError(f"GET /{path} -> HTTP {exc.code}") from exc
+        except OSError as exc:
+            if attempt == 2:
+                raise ResolutionError(f"GET /{path} -> {type(exc).__name__}") from exc
+        except ValueError as exc:
+            raise ResolutionError(f"GET /{path} -> invalid JSON") from exc
+        attempt += 1
 
 
 # ── parsing ──────────────────────────────────────────────────────────────────
