@@ -11,6 +11,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 from pydantic import ValidationError
 
 from nousergon_lib.costs.ledger import review as rv
@@ -58,14 +59,6 @@ CONSOLE_FIELDS = {
 CONSOLE_REPORT = re.compile(r"^ops/review/monthly/(?P<month>\d{4}-\d{2})\.md$")
 
 
-class ClientError(Exception):
-    """The shape of botocore's ClientError: the code is in ``response``, never in the text."""
-
-    def __init__(self, code: str) -> None:
-        super().__init__("an error")
-        self.response = {"Error": {"Code": code}}
-
-
 class S3(FakeS3):
     """Missing keys fail like S3 (NoSuchKey); ``deny`` makes a key fail like a refused read. Every write
     gets a new ETag, and a conditional put (``IfMatch``, ``IfNoneMatch``) fails like S3's
@@ -88,10 +81,10 @@ class S3(FakeS3):
 
     def put_object(self, **kwargs: object) -> object:
         held = self.objects.get((str(kwargs["Bucket"]), str(kwargs["Key"])))
-        if "IfMatch" in kwargs and (held is None or held[1] != kwargs["IfMatch"]):
-            raise ClientError("PreconditionFailed")
-        if kwargs.get("IfNoneMatch") == "*" and held is not None:
-            raise ClientError("PreconditionFailed")
+        mismatch = "IfMatch" in kwargs and (held is None or held[1] != kwargs["IfMatch"])
+        exists = kwargs.get("IfNoneMatch") == "*" and held is not None
+        if mismatch or exists:
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         out = super().put_object(**kwargs)
         waiting = self.after_put.get(str(kwargs["Key"]))
         if waiting:
@@ -102,9 +95,7 @@ class S3(FakeS3):
         key = str(kwargs["Key"])
         self.gets.append((str(kwargs["Bucket"]), key))
         if key in self.deny:
-            raise ClientError("AccessDenied")
-        if (str(kwargs["Bucket"]), key) not in self.objects:
-            raise ClientError("NoSuchKey")
+            raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
         got = super().get_object(**kwargs)
         waiting = self.after_get.get(key)
         if waiting:
