@@ -5106,16 +5106,6 @@
                 }
             }
         ],
-        "./src/nousergon_lib/rag/__init__.py": [
-            {
-                "code": "reportUnknownVariableType",
-                "range": {
-                    "startColumn": 23,
-                    "endColumn": 34,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./src/nousergon_lib/rag/local_ann.py": [
             {
                 "code": "reportExplicitAny",

@@ -45,6 +45,14 @@ def _load_module():
 
 
 plg = _load_module()
+_INSTALL_SEMGREP = plg._semgrep
+
+
+@pytest.fixture(autouse=True)
+def _installed_semgrep(monkeypatch):
+    """Scan with the Semgrep of the `dev` extra, so no test needs the network. The guard's own
+    workflow, which runs on every pull request here, still installs it from the hash lock."""
+    monkeypatch.setattr(plg, "_semgrep", lambda: types.SimpleNamespace(name=sys.prefix))
 
 _GIT = shutil.which("git")
 
@@ -380,7 +388,7 @@ def test_a_semgrep_reply_missing_any_part_never_passes_a_file(tmp_path, monkeypa
 
 def test_semgrep_that_cannot_be_installed_is_an_error_not_a_pass(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("PIP_NO_INDEX", "1")
-    monkeypatch.setattr(plg, "_semgrep", plg._semgrep.__wrapped__)
+    monkeypatch.setattr(plg, "_semgrep", _INSTALL_SEMGREP.__wrapped__)
     repo = _git_repo(tmp_path)
     _add(repo, "a.py", "import cohere\n")
     assert plg.main(["--repo", str(repo)]) == 2
@@ -450,9 +458,11 @@ def test_no_output_repeats_text_from_a_scanned_or_configured_file(tmp_path, caps
 
 
 def test_the_semgrep_lock_was_generated_from_the_one_version_pin():
-    pin = Path(__file__).parents[1] / ".github/actions/principles/requirements.txt"
+    root = Path(__file__).parents[1]
+    pin = root / ".github/actions/principles/requirements.txt"
     version = next(line for line in pin.read_text().splitlines() if line.startswith("semgrep=="))
     assert f"\n{version} \\\n" in plg._SEMGREP_LOCK.read_text()
+    assert f'"{version}",' in (root / "pyproject.toml").read_text()
 
 
 def test_a_row_must_declare_each_signal_or_say_why_not():

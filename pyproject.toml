@@ -199,6 +199,8 @@ dev = [
     "hypothesis>=6.0",
     "pygount>=3.2,<4",
     "pyarrow>=14.0",
+    # tests/test_provider_linkage_guard.py scans with it, offline; the principles action's pin.
+    "semgrep==1.190.0",
 ]
 # Stub-only package for pyright's benefit — gives pipeline_status/read.py's
 # `if TYPE_CHECKING: from mypy_boto3_stepfunctions.client import SFNClient`
