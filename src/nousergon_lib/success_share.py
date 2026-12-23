@@ -18,6 +18,11 @@ workflow. The config file is YAML (:class:`Config`)::
       nightly-report: {owner: reports, timer: nightly-report.timer}
       stock-check: {owner: shop, timer: stock-check.timer, run_check: true}
       link-scan: {owner: web, repository: acme/widgets, workflow: links.yml}
+    releases: [/opt/*/releases/*]
+    not_counted: {one-off-import.timer: runs once, by hand}
+
+Setting ``releases`` grades every timer that a release installed: one that no component declares must be
+excused in ``not_counted``, with the reason, or the check is not ok.
 
 What counts is an occasion, one time the job was due: each time a calendar timer names (with every start
 before the next one), each start of an interval timer (with its automatic restarts), or each scheduled run of
@@ -73,6 +78,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, Str
 from nousergon_lib.cron import schedule_crons
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.github_http import api_json
+from nousergon_lib.retired_uses import Unit, from_release, loaded_units
 from nousergon_lib.run_check import ATTENTION_EXIT, Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -114,6 +120,10 @@ UPSERT = """INSERT INTO component_run_day (component, day, schedule, due, good, 
         rerun = excluded.rerun, bad = excluded.bad"""
 
 Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")]
+Timer = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9:_.@\\-]*\.timer$")]
+
+#: The key of the measurement that names the timers a release installed and nobody declared.
+UNDECLARED = "undeclared"
 
 
 class Component(BaseModel):
@@ -121,7 +131,7 @@ class Component(BaseModel):
 
     #: Who takes the fix as their next item.
     owner: str = Field(min_length=1)
-    timer: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9:_.@\\-]*\.timer$")] | None = None
+    timer: Timer | None = None
     #: The timer's service runs ``run_check``, so ``ATTENTION_EXIT`` is a correct finish.
     run_check: bool = False
     repository: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")] | None = None
@@ -150,6 +160,18 @@ class Config(BaseModel):
     target: Annotated[float, Field(gt=0, le=1)]
     window_days: Annotated[int, Field(ge=1, le=366)] = 28
     components: dict[Name, Component] = Field(min_length=1)
+    #: ``fnmatch`` patterns of the files that releases install; ``*`` crosses folders. Empty turns this part off.
+    releases: list[Annotated[str, StringConstraints(min_length=1)]] = Field(default_factory=list)
+    #: A timer that a release installs and that is left out on purpose, with the reason.
+    not_counted: dict[Timer, Annotated[str, StringConstraints(min_length=1)]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _excused_need_releases(self) -> Config:
+        if self.not_counted and not self.releases:
+            raise ValueError("not_counted needs releases: without them nothing is known to be installed")
+        if UNDECLARED in self.components:
+            raise ValueError(f"a component may not be named {UNDECLARED}: that is the key of the new measurement")
+        return self
 
 
 class Occasion(NamedTuple):
@@ -613,6 +635,25 @@ def _env(name: str) -> str:
     return value
 
 
+def undeclared(config: Config, units: Iterable[Unit], now: datetime) -> Measurement:
+    """The timers a release installed that the config does not declare, and the excuses that excuse nothing.
+
+    A timer that a release installed must be declared or excused, or the check is not ok.
+    """
+    installed = {unit.name for unit in units if unit.name.endswith(".timer") and from_release(unit, config.releases)}
+    declared = {component.timer for component in config.components.values() if component.timer is not None}
+    missing = installed - declared - set(config.not_counted)
+    stale = [timer for timer in config.not_counted if timer not in installed or timer in declared]
+    found = [f"{timer} is neither declared nor excused" for timer in missing]
+    found += [f"not_counted: {timer} excuses nothing; remove it" for timer in stale]
+    if installed:
+        state, detail = ("attention", "; ".join(sorted(found))) if found else (
+            "ok", f"{len(installed)} timers from releases, all declared or excused")
+    else:
+        state, detail = "unknown", "no loaded timer comes from a release"
+    return Measurement(key=UNDECLARED, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now)
+
+
 def _read(component: Component, start: datetime, end: datetime, now: datetime) -> tuple[str, Days]:
     if component.timer is not None:
         return timer_days(component.timer, component.run_check, start, end, now)
@@ -645,6 +686,13 @@ def measure(config: Config, days: int, publish: bool, now: datetime) -> list[Mea
         measured.append(Measurement(key=name, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=end))
         table.append({"component": name, "owner": component.owner, **result._asdict(), "state": state,
                       "target": config.target, "as_of": now.isoformat()})
+    if config.releases:
+        try:
+            measured.append(undeclared(config, loaded_units(), now))
+        except Exception as exc:  # noqa: BLE001 - reported as unknown, as a component's unreadable source is
+            measured.append(Measurement(key=UNDECLARED, state="unknown",
+                                        detail=f"the host's units could not be read: {failure_location(exc)}",
+                                        observed_at=now, max_age=MAX_AGE, final_at=end))
     if publish:
         body = {"generated_at": now.isoformat(), "window_days": config.window_days, "rows": table}
         _ = cast("_S3", importlib.import_module("boto3").client("s3")).put_object(
@@ -671,8 +719,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     now = datetime.now(timezone.utc)
     return run_check(
         config.check_id, lambda: measure(config, args.days, args.publish, now), label="Share of runs that finished correctly",
-        expected=frozenset(config.components), bucket=config.bucket, cadence_minutes=config.cadence_minutes,
-        grace_minutes=config.grace_minutes, publish=args.publish)
+        expected=frozenset([*config.components, *([UNDECLARED] if config.releases else [])]),
+        bucket=config.bucket, cadence_minutes=config.cadence_minutes, grace_minutes=config.grace_minutes,
+        publish=args.publish)
 
 
 if __name__ == "__main__":
