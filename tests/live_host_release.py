@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ import pytest
 import yaml
 from moto import mock_aws
 
-from nousergon_lib import fleet_check_result, host_deploy, host_release
+from nousergon_lib import fleet_check_result, host_deploy, host_release, retired_uses
 
 PRODUCT = "livefixture"
 ROOT, UNITS, STATE = Path("/opt") / PRODUCT, Path("/etc/systemd/system"), Path("/run") / PRODUCT / "state.json"
@@ -252,6 +253,20 @@ def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(h
         assert show(WORKER, "InvocationID") == since
         host.assert_runs(release)
         _ = sh("systemctl", "enable", "--no-reload", f"other-{PRODUCT}.timer")
+
+
+def test_a_drop_in_that_still_uses_the_old_home_is_found_among_the_units_of_a_real_host(host: Host) -> None:
+    """retired_uses reads systemctl's own output here; its other tests write that output themselves."""
+    _ = host.commit()
+    assert host.deploy() == "ok"
+    (UNITS / f"{WORKER}.d").mkdir()
+    _ = (UNITS / f"{WORKER}.d" / "old.conf").write_text("[Service]\nEnvironment=DATA=/srv/old-home/x\n")
+    _ = sh("systemctl", "daemon-reload")
+    config = retired_uses.Config(check_id="retired-uses", bucket="example-bucket", cadence_minutes=1440,
+                                 grace_minutes=120, names=["old-home"], releases=["/opt/*/releases/*"])
+    moved, others = retired_uses.measure(config, datetime.now(timezone.utc))
+    assert moved.state == "attention" and f"{WORKER} (drop-in old.conf: old-home)" in moved.detail
+    assert others.state == "ok" and " of 0 units" not in others.detail
 
 
 SLEEP = "[Service]\nExecStart=/usr/bin/sleep infinity\n"
