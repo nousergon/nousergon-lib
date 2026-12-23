@@ -60,7 +60,6 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, Optional
 
@@ -178,7 +177,7 @@ def _opaque_log_line(message: str) -> str:
     return f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {''.join(parts)}\n"
 
 
-def log(message: str) -> None:
+def log(message):
     # Mask credential-length tokens so secrets never reach the log file or
     # stderr in clear text — same self-masking used for forensic excerpts.
     # Timestamp is baked inside _opaque_log_line after length-only redaction.
@@ -193,12 +192,12 @@ def log(message: str) -> None:
     sys.stderr.write(line)
 
 
-def die(message: str) -> None:
+def die(message):
     sys.stderr.write("FATAL: " + _opaque_log_line(message))
     sys.exit(1)
 
 
-def _collect_strings(value: object, out: list[str]) -> None:
+def _collect_strings(value, out: list) -> None:
     """Recursively collect every string leaf in a decoded JSON value.
 
     Provider request bodies (Anthropic Messages, OpenAI Chat Completions/
@@ -223,7 +222,7 @@ def _collect_strings(value: object, out: list[str]) -> None:
     # numbers/bools/None carry no secret-shaped content
 
 
-def _mask_token(match: re.Match[str]) -> str:
+def _mask_token(match):
     tok = match.group(0)
     return f"***[len={len(tok)}]"
 
@@ -248,7 +247,7 @@ class LeafScanCache:
     Thread-safe: the proxy serves concurrent sessions from a threading server.
     """
 
-    def __init__(self, capacity: int = 100_000) -> None:
+    def __init__(self, capacity: int = 100_000):
         self._capacity = capacity
         self._clean = OrderedDict()
         self._lock = threading.Lock()
@@ -257,7 +256,7 @@ class LeafScanCache:
         self.misses = 0
 
     @staticmethod
-    def _config_signature() -> tuple[tuple[str, int | None, int | None], ...]:
+    def _config_signature():
         sig = []
         paths = [GITLEAKS_CONFIG]
         try:
@@ -277,9 +276,7 @@ class LeafScanCache:
     def digest(leaf: str) -> bytes:
         return hashlib.sha256(leaf.encode("utf-8", errors="replace")).digest()
 
-    def refresh_config(
-        self,
-    ) -> None:
+    def refresh_config(self):
         sig = self._config_signature()
         with self._lock:
             if sig != self._config_sig:
@@ -297,7 +294,7 @@ class LeafScanCache:
             self.misses += 1
             return False
 
-    def mark_clean(self, digests: Iterable[bytes]) -> None:
+    def mark_clean(self, digests):
         with self._lock:
             for d in digests:
                 self._clean[d] = True
@@ -305,7 +302,7 @@ class LeafScanCache:
             while len(self._clean) > self._capacity:
                 self._clean.popitem(last=False)
 
-    def stats(self) -> dict[str, int]:
+    def stats(self):
         with self._lock:
             return {"size": len(self._clean), "capacity": self._capacity,
                     "hits": self.hits, "misses": self.misses}
@@ -375,12 +372,12 @@ def scan_for_secrets(body: bytes, port: int = 0, path: str = "") -> tuple:
         # enough to treat with suspicion.
         return "dlp_block", "request body is not valid JSON -- failing closed", 0.0, 0.0
 
-    leaves: list[str] = []
+    leaves: list = []
     _collect_strings(parsed, leaves)
     _scan_cache.refresh_config()
 
-    new_leaves: list[str] = []
-    new_digests: list[bytes] = []
+    new_leaves = []
+    new_digests = []
     seen_this_request = set()
     for leaf in leaves:
         d = LeafScanCache.digest(leaf)
@@ -575,18 +572,18 @@ class ProxyHandler(BaseHTTPRequestHandler):
     _counters_lock = threading.Lock()
 
     @classmethod
-    def _count(cls, key: str, n: int = 1) -> None:
+    def _count(cls, key, n=1):
         with cls._counters_lock:
             cls.counters[key] += n
 
-    def log_message(self, fmt: str, *args: object) -> None:
+    def log_message(self, fmt, *args):
         pass  # suppress default stderr access logging; we log decisions ourselves
 
     def _read_body(self) -> bytes:
         length = int(self.headers.get("Content-Length", 0))
         return self.rfile.read(length) if length else b""
 
-    def _send_error_response(self, status: int, err_type: str, message: str) -> None:
+    def _send_error_response(self, status: int, err_type: str, message: str):
         """Hybrid error body readable by both Anthropic-wire and OpenAI-wire
         clients: Anthropic parses top-level type/error, OpenAI clients read
         .error.message. Status codes are the contract: 400 = do not retry
@@ -675,7 +672,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 conn.close()
         raise UpstreamError(f"{type(last_exc).__name__}: {last_exc}")  # unreachable
 
-    def _relay(self, resp: http.client.HTTPResponse) -> None:
+    def _relay(self, resp) -> None:
         """Stream an upstream response to the client, distinguishing whose
         socket failed: upstream read errors raise UpstreamStreamAbort, client
         write errors raise ClientDisconnected. Once this method has sent
@@ -745,7 +742,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             except OSError as exc:
                 raise ClientDisconnected(str(exc)) from exc
 
-    def _send_health(self) -> None:
+    def _send_health(self):
         payload = json.dumps({
             "status": "ok",
             "version": __version__,
@@ -762,7 +759,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def _handle(self, method: str) -> None:
+    def _handle(self, method: str):
         if self.path == "/__proxy_health__":
             self._send_health()
             return
@@ -817,20 +814,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 f"LLM egress proxy could not reach upstream "
                 f"{self.upstream_host}: {exc}")
 
-    def do_POST(self) -> None:
+    def do_POST(self):
         self._handle("POST")
 
-    def do_GET(self) -> None:
+    def do_GET(self):
         self._handle("GET")
 
-    def do_PUT(self) -> None:
+    def do_PUT(self):
         self._handle("PUT")
 
-    def do_DELETE(self) -> None:
+    def do_DELETE(self):
         self._handle("DELETE")
 
 
-def main() -> None:
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument(
