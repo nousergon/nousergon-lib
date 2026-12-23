@@ -279,7 +279,9 @@ def test_a_send_index_routes_a_class_by_an_accident_or_leaves_one_out(tmp_path: 
     stored = {"name": "timer_failed", "goes_to": "incident", "action": "Read the journal.", "send": "stored"}
     folder = write(tmp_path / "good", "box", alerts=[page, stored, {"goes_to": "person", "action": "Look."}])
     out = tmp_path / "index.json"
-    assert main([str(folder), "--send-index", str(out)]) == 0
+    assert main([str(folder), "--send-index", str(out), "--muted-topic", "alerts=alerts-muted"]) == 0
+    assert json.loads(out.read_text())["muted_topics"] == {"alerts": "alerts-muted"}
+    assert main([str(folder), "--send-index", str(tmp_path / "bad.json"), "--muted-topic", "alerts"]) == 1
     assert json.loads(out.read_text())["kinds"] == {
         "service_down": {"send": "page", "component_id": "box"},
         "timer_failed": {"send": "stored", "component_id": "box"},
@@ -288,6 +290,6 @@ def test_a_send_index_routes_a_class_by_an_accident_or_leaves_one_out(tmp_path: 
     assert main([str(folder), "--send-index", str(tmp_path / "twice.json")]) == 1
     gathered = write(tmp_path / "gathered", "trader", alerts=[{**stored, "name": "trader_unit_failed"}])
     assert main([str(gathered), "--send-index", str(tmp_path / "muted.json")]) == 1
-    assert not (tmp_path / "twice.json").exists() and not (tmp_path / "muted.json").exists()
+    assert not any((tmp_path / name).exists() for name in ("twice.json", "muted.json", "bad.json"))
     nameless = write(tmp_path / "nameless", alerts=[{**page, "name": None}])
     assert check([nameless]) != []

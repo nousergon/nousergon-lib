@@ -416,6 +416,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument(
         "--send-index", type=Path, help="write the send decision of every alert class in the folders to this file"
     )
+    _ = parser.add_argument(
+        "--muted-topic",
+        action="append",
+        default=[],
+        metavar="TOPIC=SIBLING",
+        help="with --send-index: the topic without an email subscriber that a non-paging alert goes to instead",
+    )
     args = parser.parse_args(argv)
     folders, beside = cast(list[Path], args.folders), cast(list[Path], args.beside)
     out = cast("Path | None", args.send_index)
@@ -424,6 +431,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             index, problems = send_index(load(*folders))
         except RegistryError as error:
             index, problems = {}, error.problems
+        muted: dict[str, str] = {}
+        for pair in cast(list[str], args.muted_topic):
+            topic, _, sibling = pair.partition("=")
+            if not topic or not sibling or topic in muted:
+                problems.append("--muted-topic takes TOPIC=SIBLING, once for each topic")
+            muted[topic] = sibling
+        index["muted_topics"] = muted
         for problem in problems:
             print(problem, file=sys.stderr)
         if problems:
