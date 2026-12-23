@@ -32,7 +32,7 @@ A product is a folder with a `config.yaml`, so that name is kept for products. W
 section doesn't say is in `check.yaml` beside it (`ProductCheck`). `prepare` and `qualify` need the
 host and are not run. All products are checked, and one failure fails the run. A failed command's
 output is shown, because the reader has the repository. `retired_repositories` names repositories
-no tracked file may name, outside comments and issue or pull request references, and
+no tracked file or a unit it renders may name, outside comments and issue or pull request references, and
 `retired_uses` lists the files or folders still allowed to name them, each with a reason.
 """
 
@@ -511,13 +511,25 @@ def check_repository(settings_file: Path) -> int:
                 print(f"::warning::{name} has {lines} lines, over {settings.warn_file_lines}")
         fetch = cache(host_release.download)
         paths = [Path(name) for name in tracked]
+        product_uses: set[str] = set()
         for folder in sorted({p.parent for p in paths if p.name in ("config.yaml", "check.yaml", "deploy-alarm.json")}):
+            key = _covering_key(str(folder), settings.retired_uses)
             try:
-                units = _check_product(root, folder / "config.yaml", fetch)
+                units = _check_product(
+                    root,
+                    folder / "config.yaml",
+                    fetch,
+                    retired=settings.retired_repositories,
+                    allowed=key is not None,
+                    found=product_uses,
+                )
                 checked += units is not None
                 print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
             except Exception as failure:  # the other products are still checked
                 problems.append(f"{folder}: {reason(failure)}")
+        for folder in product_uses:
+            if (key := _covering_key(folder, settings.retired_uses)) is not None:
+                used.add(key)
         registries = sorted({tree / p.parent for p in paths if p.parent.name == "observability.d"})
         problems += [problem.replace(f"{tree}/", "") for problem in component_registry.check(registries)]
     if not checked and not problems:
@@ -528,7 +540,15 @@ def check_repository(settings_file: Path) -> int:
     return 1 if problems else 0
 
 
-def _check_product(root: Path, file: Path, fetch: Callable[[str], bytes]) -> list[str] | None:
+def _check_product(
+    root: Path,
+    file: Path,
+    fetch: Callable[[str], bytes],
+    *,
+    retired: Sequence[str] = (),
+    allowed: bool = False,
+    found: set[str] | None = None,
+) -> list[str] | None:
     """The names of the units that the product at `<root>/source/<file>` renders; None when it is staged
     and waits for its first release. Raises when anything is wrong."""
     source = root / "source"
@@ -585,6 +605,12 @@ def _check_product(root: Path, file: Path, fetch: Callable[[str], bytes]) -> lis
         except CommandFailed as failure:
             raise Refused(f"{place} exited {failure.returncode}") from None
     rendered = _unit_lines(built / "systemd")
+    for unit in sorted(rendered):
+        if uses := retired_names_in("\n".join(rendered[unit]), retired):
+            if not allowed:
+                raise Refused(f"{unit}: uses {uses[0][1]}, which is retired")
+            if found is not None:
+                found.add(str(file.parent))
     if extra.expected_units and _unit_lines(built / "config/expected-units") != rendered:
         raise Refused("the rendered units differ from expected-units/")
     return sorted(rendered)

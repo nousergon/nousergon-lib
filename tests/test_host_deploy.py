@@ -370,6 +370,7 @@ class Repository:
     def __init__(self, host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.host, self.root = host, tmp_path / "repository"
         self.calls: list[str] = []
+        self.unit_line: str = ""
         host.block["package"] = "example"
         self.put(
             "repository.yaml",
@@ -424,7 +425,7 @@ class Repository:
             (Path(argv[3]) / "bin").mkdir(parents=True)
         elif "render" in argv:
             Path(argv[-1]).mkdir()
-            _ = (Path(argv[-1]) / "own.service").write_text("# rendered\n[Service]\n")
+            _ = (Path(argv[-1]) / "own.service").write_text("# rendered\n[Service]\n" + self.unit_line)
         elif "-c" in argv:
             return {"example": "1.0", "own": "2.0"}[argv[-1]]
         elif self.host.failing and self.host.failing in argv:
@@ -591,6 +592,63 @@ def test_a_tracked_file_that_still_names_a_retired_repository_is_refused(
     )
     for name, body in files.items():
         repository.put(name, body)
+    code = repository.check()
+    err = capsys.readouterr().err
+    if reason is None:
+        assert code == 0, err
+    else:
+        assert code == 1
+        assert reason in err
+
+
+@pytest.mark.parametrize(
+    ("files", "unit_line", "retired_uses", "reason"),
+    [
+        (
+            {},
+            "Environment=DATA=/srv/old-home/x\n",
+            {},
+            "own: own.service: uses old-home, which is retired",
+        ),
+        (
+            {"own/check.yaml": {**OWN_CHECK, "expected_units": False}, "own/expected-units/own.service": None},
+            "Environment=DATA=/srv/old-home/x\n",
+            {"own": "until it moves"},
+            None,
+        ),
+        ({}, "", {"own": "until it moves"}, "retired_uses: own allowed nothing; remove it"),
+        ({}, "# was /srv/old-home/x\n", {}, None),
+    ],
+    ids=[
+        "a-rendered-use-is-not-accepted",
+        "a-rendered-use-keeps-its-allowance-from-reading-as-stale",
+        "an-allowance-with-no-use-anywhere-is-not-accepted",
+        "a-comment-in-a-rendered-unit-is-not-a-use",
+    ],
+)
+def test_a_rendered_unit_that_names_a_retired_repository_is_refused(
+    repository: Repository,
+    capsys: pytest.CaptureFixture[str],
+    files: dict[str, object],
+    unit_line: str,
+    retired_uses: dict[str, str],
+    reason: str | None,
+) -> None:
+    repository.put(
+        "repository.yaml",
+        {
+            "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
+            "refusal": "configuration only",
+            "warn_file_lines": 40,
+            "retired_repositories": ["old-home"],
+            "retired_uses": retired_uses,
+        },
+    )
+    repository.unit_line = unit_line
+    for name, body in files.items():
+        (repository.root / name).unlink(missing_ok=True)
+        if body is not None:
+            repository.put(name, body)
     code = repository.check()
     err = capsys.readouterr().err
     if reason is None:
