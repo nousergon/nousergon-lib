@@ -43,12 +43,12 @@ import sys
 import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from importlib.resources import files
 from io import BytesIO
 from pathlib import Path
 from typing import cast
 
 from nousergon_lib.cost_gate.grade import MergeBaseUnreachable, merge_base, resolve_root
+from nousergon_lib.egress import krepis_dlp_config_dir
 
 CLASSES = ("private", "split", "generic")
 WORKFLOW = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$")
@@ -58,16 +58,6 @@ TEST_FILE = re.compile(r"(?:^|/)(?:tests?/|test_[^/]*\.py$|[^/]*_test\.py$|conft
 DEFAULT_EXEMPTIONS = "governance/private-code-exemptions.json"
 DEFAULT_PUBLIC_HOME = "a public repository"
 CATALOG_KEYS = frozenset({"resource_names", "hostname_suffixes", "ruling_authors"})
-
-
-def _krepis_gitleaks_config() -> Path:
-    """Scanner rules from the installed krepis package. A missing file is an error."""
-    config = Path(str(files("krepis") / "dlp_config" / "gitleaks-custom.toml"))
-    if not config.is_file():
-        raise RuntimeError("krepis scanner rules missing: dlp_config/gitleaks-custom.toml")
-    return config
-
-
 _REEXAM = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # Shapes that are private wherever they appear. Deployment values are matched in Facts below.
@@ -311,7 +301,7 @@ def credential_hits(sources: dict[str, str], config: Path | None = None) -> dict
     """Lines gitleaks flags as credential-shaped, per path. Values are redacted and never kept."""
     if not sources:
         return {}
-    config = config or _krepis_gitleaks_config()
+    config = config or Path(krepis_dlp_config_dir()) / "gitleaks-custom.toml"
     if not config.is_file():
         raise RuntimeError(f"gitleaks config missing: {config}")
     with tempfile.TemporaryDirectory() as directory:

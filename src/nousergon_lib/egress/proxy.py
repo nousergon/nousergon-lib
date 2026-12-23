@@ -64,6 +64,8 @@ from collections.abc import Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, Optional
 
+from nousergon_lib.egress import krepis_dlp_config_dir
+
 __version__ = "2.1.0"
 
 # config-I3007 dev-security 1/5: when run as a PyInstaller-frozen binary (the
@@ -76,25 +78,6 @@ __version__ = "2.1.0"
 #   DATA_DIR:   where blocked-events/ and per-instance logs go (must be writable)
 # Resolution order (configs): $LLM_ROUTING_DIR > krepis dlp_config
 # Resolution order (data):    $LLM_ROUTING_DIR > $LLM_EGRESS_DATA_DIR > ~/.llm-routing
-_KREPIS_RULE_FILES = ("gitleaks-egress.toml", "gitleaks-custom.toml")
-
-
-def _krepis_dlp_config_dir() -> str:
-    """Filesystem directory of the scanner rules shipped in the installed krepis package."""
-    from importlib.resources import files as _rf
-
-    config_dir = str(_rf("krepis") / "dlp_config")
-    missing = [
-        name for name in _KREPIS_RULE_FILES
-        if not os.path.isfile(os.path.join(config_dir, name))
-    ]
-    if missing:
-        raise FileNotFoundError(
-            "krepis scanner rules missing: " + ", ".join(missing)
-        )
-    return config_dir
-
-
 def _resolve_dirs() -> tuple[str, str]:
     env_override = os.environ.get("LLM_ROUTING_DIR")
     if env_override:
@@ -105,7 +88,7 @@ def _resolve_dirs() -> tuple[str, str]:
         d = os.path.expanduser("~/Development/.llm-routing")
         return d, d
 
-    config_dir = _krepis_dlp_config_dir()
+    config_dir = krepis_dlp_config_dir()
 
     # Data: writable directory for logs + blocked-events
     data_dir = os.environ.get(
@@ -275,27 +258,28 @@ class LeafScanCache:
 
     @staticmethod
     def _config_signature() -> tuple[tuple[str, int | None, int | None], ...]:
+        sig = []
         paths = [GITLEAKS_CONFIG]
         try:
-            with open(GITLEAKS_CONFIG, encoding="utf-8", errors="replace") as handle:
-                paths.extend(re.findall(r'^\s*path\s*=\s*"([^"]+)"', handle.read(), re.M))
+            with open(GITLEAKS_CONFIG, encoding="utf-8", errors="replace") as f:
+                paths.extend(re.findall(r'^\s*path\s*=\s*"([^"]+)"', f.read(), re.M))
         except OSError:
             pass
-        signature: list[tuple[str, int | None, int | None]] = []
-        for path in paths:
+        for p in paths:
             try:
-                info = os.stat(path)
+                st = os.stat(p)
+                sig.append((p, st.st_mtime_ns, st.st_size))
             except OSError:
-                signature.append((path, None, None))
-            else:
-                signature.append((path, info.st_mtime_ns, info.st_size))
-        return tuple(signature)
+                sig.append((p, None, None))
+        return tuple(sig)
 
     @staticmethod
     def digest(leaf: str) -> bytes:
         return hashlib.sha256(leaf.encode("utf-8", errors="replace")).digest()
 
-    def refresh_config(self) -> None:
+    def refresh_config(
+        self,
+    ) -> None:
         sig = self._config_signature()
         with self._lock:
             if sig != self._config_sig:
@@ -383,10 +367,6 @@ def scan_for_secrets(body: bytes, port: int = 0, path: str = "") -> tuple:
     client's automatic retry of a near-identical body stays cheap.
     """
     t0 = time.monotonic()
-    custom_rules = os.path.join(CONFIG_DIR, "gitleaks-custom.toml")
-    if not os.path.isfile(GITLEAKS_CONFIG) or not os.path.isfile(custom_rules):
-        return "scan_error", "gitleaks config missing -- failing closed", \
-            (time.monotonic() - t0) * 1000.0, 0.0
     try:
         parsed = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
