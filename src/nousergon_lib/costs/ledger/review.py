@@ -14,8 +14,10 @@ it is put back by the next run.
   to date, marked not final. A budgeted line with neither is listed, never totalled.
 - Finality: FINAL only when every row of the month's export carries an invoice id
   (``bill_invoice_id``); otherwise PRELIMINARY, with the reason. No invoicing or Cost Explorer call.
-- When: from ``not_before_day`` of the next month. A month is reviewed again while it is PRELIMINARY
-  and when its record's export revision changes; a FINAL report that changes is marked ``restated``.
+- When: from ``not_before_day`` of the next month, and never for a month before ``first_month``. A month is reviewed again while it is PRELIMINARY
+  and when its record's export revision or the reconciliation's ``as_of`` changes; a FINAL report
+  whose AWS figure changes is marked ``restated``. A stored report's ``telegram`` key, the old job's
+  record of what it sent, is carried into the report and never compared.
 - Fail closed: a source that cannot be read raises, the stored report stays, and the ledger's run
   fails. The month just closed must carry the ledger's month-end lines; the month before it is
   skipped without them, so a report another writer made for it stands.
@@ -53,13 +55,16 @@ MOVER_MIN_USD = 1.0
 MOVERS = 3
 TAX = "Tax"
 INDEX = "latest.json"
+#: The old job's record of what it sent to Telegram. Carried over from a stored report, so the old job
+#: does not send the same month again while it still runs, and never compared.
+SENT = "telegram"
 
 Doc = Mapping[str, object]
 JsonDict = dict[str, object]
 
 
 class OutsideReviewPrefix(ValueError):
-    """A review prefix that overlaps the ledger's, or a write outside the review's prefix."""
+    """A write outside the review's prefix: refused before any request."""
 
 
 class NotReviewable(ValueError):
@@ -84,13 +89,10 @@ class _Parquet(Protocol):
 
 
 def spec_of(config: LedgerConfig) -> ReviewSpec:
-    """The review's settings, refused when its prefix overlaps the ledger's."""
+    """The review's settings. :class:`.config.LedgerConfig` refuses a review prefix that overlaps the ledger's."""
     spec = config.review
     if spec is None:
         raise ValueError("the ledger has no review")
-    mine, ledger = spec.output_prefix, config.prefix
-    if mine.startswith(ledger) or ledger.startswith(mine):
-        raise OutsideReviewPrefix("the review's prefix overlaps the ledger's")
     return spec
 
 
@@ -110,6 +112,9 @@ class _Writer:
         _ = self.s3.put_object(Bucket=self.bucket, Key=key, Body=body.encode("utf-8"), ContentType=content_type)
 
 
+# Not ``nousergon_lib.artifact_resolution.get_json``: it logs the exception's text with the bucket and key,
+# which the ledger never prints (it reports a failure by type only), and it returns a JSON array as if it
+# were an object. These two keep its rule otherwise: only NoSuchKey or 404 is "missing", anything else raises.
 def _missing(exc: BaseException) -> bool:
     response = getattr(exc, "response", None)
     error = cast(Doc, response).get("Error") if isinstance(response, Mapping) else None
@@ -328,11 +333,11 @@ def _no_final(row: Doc | None, present: bool) -> str:
         return "no month-close reconciliation"
     if not row:
         return "not in the month-close reconciliation"
+    # Only the status: the row's free-text note is the provider's wording and is not copied into the report.
     status = _text(row.get("status")) or "no status"
     if status == "ok":
         return "month-close reconciliation has no final figure"
-    note = _text(row.get("note"))
-    return f"month-close reconciliation {status}" + (f": {note[:79]}" if note else "")
+    return f"month-close reconciliation {status}"
 
 
 def reconciliation_rows(recon: Doc | None, month: date) -> dict[str, Doc]:
@@ -650,6 +655,7 @@ def _comparable(report: Doc) -> object:
     """The report without the time it was written: what decides whether a run changes anything."""
     plain = cast(JsonDict, _plain(report))
     plain.pop("checked_at", None)
+    plain.pop(SENT, None)
     if isinstance(plain.get("restated"), dict):
         cast(JsonDict, plain["restated"]).pop("at", None)
     return plain
@@ -697,7 +703,7 @@ def close(s3: S3Client, export: CurExport, config: LedgerConfig, month: date, no
     yet time. Raises on any source it cannot read, before writing anything."""
     spec = spec_of(config)
     today = now.astimezone(UTC).date()
-    if today.day < spec.not_before_day:
+    if today.day < spec.not_before_day or f"{month:%Y-%m}" < spec.first_month:
         return None
     found = _record(s3, config, month, required=month == previous_month(today))
     if isinstance(found, str):
@@ -711,18 +717,26 @@ def close(s3: S3Client, export: CurExport, config: LedgerConfig, month: date, no
     revision = record["revision"]
     ours = stored is not None and _text(stored_aws.get("export_revision")) is not None
     same = ours and stored_aws.get("export_revision") == revision
-    if same and stored is not None and stored.get("status") == FINAL:
+    recon_key = f"{spec.reconciliation_prefix}{month:%Y-%m}.json"
+    recon = _read(s3, bucket, recon_key)
+    stored_recon = _map(_map(_map((stored or {}).get("non_aws")).get("reconciliation")))
+    if (
+        same
+        and stored is not None
+        and stored.get("status") == FINAL
+        and stored_recon.get("as_of") == (recon or {}).get("as_of")
+    ):
         return "final"
     if same and stored is not None and stored.get("status") == PRELIMINARY and _text(stored.get("status_reason")):
         # The export has not changed since the stored report, so neither has its finality.
         status, reason = PRELIMINARY, str(stored["status_reason"])
     else:
         status, reason = finality(s3, export, month)
-    recon_key = f"{spec.reconciliation_prefix}{month:%Y-%m}.json"
-    recon = _read(s3, bucket, recon_key)
     prior = _read(s3, bucket, f"{prefix}{previous_month(month):%Y-%m}.json")
     src = Sources(bucket, config.monthly_key(month), record, month_end, status, reason, recon, recon_key, prior)
     report = build_report(month, now, src)
+    if stored is not None and SENT in stored:
+        report[SENT] = stored[SENT]
     if ours and stored is not None:
         if isinstance(stored.get("restated"), Mapping):
             report["restated"] = stored["restated"]

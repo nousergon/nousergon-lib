@@ -119,6 +119,8 @@ class ReviewSpec(_Model):
     output_prefix: Prefix
     #: The expense collector's month-close bills, ``<prefix>YYYY-MM.json``.
     reconciliation_prefix: Prefix
+    #: The first month reviewed, ``YYYY-MM``. Earlier months are skipped: the ledger did not hold them.
+    first_month: Annotated[str, Field(pattern=r"^\d{4}-(?:0[1-9]|1[0-2])$")]
     #: The first day of the month on which the month before is reviewed.
     not_before_day: Annotated[int, Field(ge=1, le=28)] = 3
 
@@ -157,6 +159,14 @@ class LedgerConfig(_Model):
     def _shadow_is_quiet(self) -> Self:
         if self.shadow and self.alerts:
             raise ValueError("a shadow ledger does not page: set alerts to false")
+        return self
+
+    @model_validator(mode="after")
+    def _review_apart(self) -> Self:
+        if self.review is not None:
+            mine, ledger = self.review.output_prefix, self.prefix
+            if mine.startswith(ledger) or ledger.startswith(mine):
+                raise ValueError("the review's prefix overlaps the ledger's")
         return self
 
     # ------------------------------------------------------------------ where it writes

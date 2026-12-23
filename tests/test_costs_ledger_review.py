@@ -11,6 +11,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from nousergon_lib.costs.ledger import review as rv
 from nousergon_lib.costs.ledger.config import LedgerConfig
@@ -82,7 +83,12 @@ class S3(FakeS3):
 
 
 def config(**review: object) -> LedgerConfig:
-    spec: dict[str, object] = {"shadow": False, "output_prefix": OUT, "reconciliation_prefix": "ops/recon/"}
+    spec: dict[str, object] = {
+        "shadow": False,
+        "output_prefix": OUT,
+        "reconciliation_prefix": "ops/recon/",
+        "first_month": "2026-01",
+    }
     spec.update(review)
     return settings(review=spec)
 
@@ -238,7 +244,10 @@ def test_a_final_bill_comes_from_the_reconciliation_otherwise_the_ledger_not_fin
     lines = {ln["key"]: ln for ln in r["lines"]}
     assert lines["vendor_a"]["actual_usd"] == 23.5 and lines["vendor_a"]["final"] is True
     assert lines["vendor_b"]["actual_usd"] == 3.0 and lines["vendor_b"]["final"] is False  # paid after credits
-    assert "not final" in lines["vendor_b"]["basis"] and "statement not yet issued" in lines["vendor_b"]["basis"]
+    assert (
+        "not final" in lines["vendor_b"]["basis"] and "month-close reconciliation error" in lines["vendor_b"]["basis"]
+    )
+    assert "statement not yet issued" not in json.dumps(r)  # the provider's note text is never copied
     assert "aws" not in lines  # the reconciliation's own AWS row is not a provider line
     assert r["non_aws"]["not_collected"] == [
         {"key": "metered", "label": "Metered", "budget_usd": 8.0, "reason": "not in the month-close reconciliation"}
@@ -277,15 +286,36 @@ def test_an_unchanged_rerun_writes_nothing(s3: S3) -> None:
 def test_a_report_another_writer_put_over_is_restored_on_the_next_run(s3: S3) -> None:
     close(s3)
     ours = {k: s3.objects[(BUCKET, f"{OUT}{k}")][0] for k in ("2026-02.json", "2026-02.md", "latest.json")}
-    other = {"month": "2026-02", "month_name": "February 2026", "status": "PRELIMINARY", "checked_at": "x"}
-    for k in ours:
-        s3.add(BUCKET, f"{OUT}{k}", {"from": "the old job", **other} if k != "latest.json" else {"months": [other]})
+    # The old job's shape (alpha-engine-config scripts/monthly_budget_review.py): invoice-based AWS fields,
+    # its Telegram record, and no export revision.
+    sent = {"sent_at": "2026-03-03T13:30:05+00:00", "status": "PRELIMINARY", "total_usd": 61.0, "aws_usd": 36.4}
+    old_job = {
+        "schema_version": 1,
+        "month": "2026-02",
+        "month_name": "February 2026",
+        "checked_at": "2026-03-03T13:30:00+00:00",
+        "status": "PRELIMINARY",
+        "status_reason": "the billing export ($36.40) does not match the invoiced $4.10 yet",
+        "totals": {"actual_usd": 61.0, "budget_usd": 70.0, "pace": "under", "over_usd": -9.0, "over_pct": -0.1286},
+        "aws": {"actual_usd": 36.4, "budget_usd": 35.0, "invoiced_net_usd": 4.1, "invoice_documents": []},
+        "lines": [],
+        "over": [],
+        "telegram": sent,
+    }
+    row = {"month": "2026-02", "month_name": "February 2026", "status": "PRELIMINARY", "checked_at": "x"}
+    s3.add(BUCKET, f"{OUT}2026-02.json", old_job)
+    s3.add(BUCKET, f"{OUT}2026-02.md", b"# the old job's document")
+    s3.add(BUCKET, f"{OUT}latest.json", {"months": [row]})
     s3.puts.clear()
     assert close(s3, ON_THE_3RD + timedelta(hours=8)) == "written PRELIMINARY"
     assert s3.puts == [f"{OUT}2026-02.md", f"{OUT}latest.json", f"{OUT}2026-02.json"]  # the compared JSON last
     restored = report(s3)
-    assert "from" not in restored and restored["status_reason"] == "export carries no invoice id"
+    assert "invoiced_net_usd" not in restored["aws"] and restored["status_reason"] == "export carries no invoice id"
+    assert restored["telegram"] == sent  # so the old job does not send February again on the 5th
     assert s3.objects[(BUCKET, f"{OUT}2026-02.md")][0] == ours["2026-02.md"].replace(b"06:00:00", b"14:00:00")
+    s3.puts.clear()
+    assert close(s3, ON_THE_3RD + timedelta(hours=9)) == "unchanged PRELIMINARY"  # the carried key is not compared
+    assert s3.puts == []
 
 
 def test_a_preliminary_month_is_reviewed_again_and_becomes_final(s3: S3) -> None:
@@ -313,6 +343,19 @@ def test_a_final_month_whose_export_changes_is_restated(s3: S3) -> None:
 
 
 # ----------------------------------------------------------------------------- when
+
+
+def test_a_final_month_is_reviewed_again_when_the_reconciliation_changes(s3: S3) -> None:
+    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(["INV-1"]))
+    close(s3)
+    recon = s3.json(RECON)
+    recon["as_of"] = "2026-03-04T09:00:00+00:00"
+    recon["providers"]["vendor_b"] = {"status": "ok", "actual_final": 3.25}
+    s3.add(BUCKET, RECON, recon)
+    assert close(s3, ON_THE_3RD + timedelta(days=1)) == "written FINAL"
+    lines = {ln["key"]: ln for ln in report(s3)["lines"]}
+    assert lines["vendor_b"]["actual_usd"] == 3.25 and lines["vendor_b"]["final"] is True
+    assert close(s3, ON_THE_3RD + timedelta(days=1, minutes=5)) == "final"
 
 
 def test_nothing_happens_before_not_before_day(s3: S3) -> None:
@@ -366,10 +409,17 @@ def test_a_shadow_review_writes_only_under_shadow(s3: S3) -> None:
 
 
 @pytest.mark.parametrize("prefix", ["ops/checks/ledger/", "ops/checks/ledger/review/", "ops/checks/"])
-def test_a_review_prefix_that_overlaps_the_ledger_is_refused(s3: S3, prefix: str) -> None:
-    with pytest.raises(rv.OutsideReviewPrefix):
-        close(s3, output_prefix=prefix)
-    assert s3.puts == []
+def test_a_review_prefix_that_overlaps_the_ledger_is_refused_at_load(prefix: str) -> None:
+    with pytest.raises(ValidationError, match="overlaps the ledger"):
+        config(output_prefix=prefix)
+
+
+def test_first_month_is_required_and_earlier_months_are_skipped_quietly(s3: S3) -> None:
+    with pytest.raises(ValidationError):
+        settings(review={"shadow": False, "output_prefix": OUT, "reconciliation_prefix": "ops/recon/"})
+    s3.deny = {"ops/checks/ledger/shadow/monthly/2026-01.json"}  # nothing is even read
+    assert close(s3, month=JAN, first_month="2026-02") is None
+    assert close(s3, first_month="2026-02") == "written PRELIMINARY"
 
 
 def test_a_write_outside_the_review_prefix_is_refused(s3: S3) -> None:
