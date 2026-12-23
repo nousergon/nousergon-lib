@@ -55,6 +55,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import posixpath
 import re
 import shlex
 import shutil
@@ -714,6 +715,8 @@ def _check_product(
         except CommandFailed as failure:
             raise Refused(f"{place} exited {failure.returncode}") from None
     rendered = _unit_lines(built / "systemd")
+    if block and not release.staged:
+        _check_deploy_home(block, rendered)
     for unit in sorted(rendered):
         for _, name in retired_names_in("\n".join(rendered[unit]), retired):
             if not allowed:
@@ -723,6 +726,44 @@ def _check_product(
     if extra.expected_units and _unit_lines(built / "config/expected-units") != rendered:
         raise Refused("the rendered units differ from expected-units/")
     return sorted(rendered)
+
+
+def _check_deploy_home(block: Deploy, units: Mapping[str, list[str]]) -> None:
+    home = Path(posixpath.normpath(str(block.home)))
+    if not any(home.is_relative_to(parent) for parent in ("/home", "/root", "/run/user")):
+        return
+    config = str(block.root / "current/config" / block.source.config.name)
+    for unit, lines in units.items():
+        if not unit.endswith(".service"):
+            continue
+        service, protect = False, ""
+        starts: list[str] = []
+        for line in lines:
+            line = line.strip()
+            if line.startswith("["):
+                service = line == "[Service]"
+            if not service:
+                continue
+            name, separator, value = line.partition("=")
+            if separator and name.strip() == "ProtectHome":
+                protect = value.strip().lower()
+            if separator and name.strip() == "ExecStart":
+                if value.strip():
+                    starts.append(value)
+                else:
+                    starts.clear()
+        if protect not in {"yes", "true", "on", "1", "tmpfs"}:
+            continue
+        for command in starts:
+            if "nousergon_lib.host_deploy" not in command:
+                continue
+            argv = shlex.split(command)
+            if "-m" not in argv:
+                continue
+            args = argv[argv.index("-m") + 1:]
+            if (args[:4] == ["nousergon_lib.host_deploy", "--config", config, "deploy"]
+                    or args[:3] == ["nousergon_lib.host_deploy", f"--config={config}", "deploy"]):
+                raise Refused(f"{block.product}: {block.home}: the deploy unit hides this home from its own commands")
 
 
 def _unit_lines(folder: Path) -> dict[str, list[str]]:
