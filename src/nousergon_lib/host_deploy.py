@@ -32,7 +32,9 @@ A product is a folder with a `config.yaml`, so that name is kept for products. W
 section doesn't say is in `check.yaml` beside it (`ProductCheck`). `prepare` and `qualify` need the
 host and are not run. The host's sites and first-boot file are given to the programs that read them
 (`host_files`). All products are checked, and one failure fails the run. A failed command's
-output is shown, because the reader has the repository.
+output is shown, because the reader has the repository. `retired_repositories` names repositories
+no tracked file may name, outside comments and issue or pull request references, and
+`retired_uses` lists the files or folders still allowed to name them, each with a reason.
 """
 
 from __future__ import annotations
@@ -230,6 +232,41 @@ class RepositorySettings(_Section):
     #: match nothing yet.
     nginx_sites: tuple[str, ...] = ()
     first_boot: tuple[str, ...] = ()
+    #: Short names of repositories the operator has retired, for example `old-home`.
+    retired_repositories: tuple[str, ...] = ()
+    #: Tracked files or folders, relative to the root, allowed to name retired repositories, with reasons.
+    retired_uses: dict[str, Annotated[str, StringConstraints(min_length=1)]] = {}
+
+
+def retired_names_in(text: str, names: Sequence[str]) -> list[tuple[int, str]]:
+    """The 1-based line number and the name of each use of a retired repository in `text`."""
+    if not names:
+        return []
+    pattern = re.compile(
+        r"(?<!\w)(?<!-)(" + "|".join(map(re.escape, names)) + r")(?!\w|-|#[0-9]|/issues/|/pull/)", re.ASCII
+    )
+    found: list[tuple[int, str]] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if line.lstrip().startswith(";"):
+            continue
+        for index, character in enumerate(line):
+            if character == "#" and (index == 0 or line[index - 1] in " \t"):
+                line = line[:index]
+                break
+        found += [(number, match.group(1)) for match in pattern.finditer(line)]
+    return found
+
+
+def _covering_key(path: str, retired_uses: Mapping[str, str]) -> str | None:
+    """The key equal to `path` or naming a folder above it, if any."""
+    for key in retired_uses:
+        if path == key or path.startswith(key.rstrip("/") + "/"):
+            return key
+    return None
+
+
+def _is_lock(name: str) -> bool:
+    return any(fnmatch.fnmatchcase(Path(name).name, kind) for kind in ("*.lock", "*.lock.*", "*-lock.*"))
 
 
 S = TypeVar("S", bound=_Section)
@@ -444,6 +481,22 @@ def check_repository(settings_file: Path) -> int:
         for name in tracked
         if not any(fnmatch.fnmatchcase(name, pattern) for pattern in settings.allowed_files)
     ]
+    if settings.retired_repositories:
+        used: set[str] = set()
+        itself = settings_file.resolve().relative_to(repository).as_posix()
+        for name in tracked:
+            if name.endswith(".md") or _is_lock(name) or "observability.d" in Path(name).parts or name == itself:
+                continue
+            text = (repository / name).read_text(encoding="utf-8", errors="replace")
+            for line, repo in retired_names_in(text, settings.retired_repositories):
+                key = _covering_key(name, settings.retired_uses)
+                if key is None:
+                    problems.append(f"{name}:{line}: uses {repo}, which is retired")
+                else:
+                    used.add(key)
+        for key in sorted(settings.retired_uses):
+            if key not in used:
+                problems.append(f"retired_uses: {key} allowed nothing; remove it")
     checked = 0
     with tempfile.TemporaryDirectory(prefix="check-repository-") as temporary:
         # `Deployer` keeps its checkout in `source`. A file that was not added to Git is missing here too.
@@ -454,8 +507,7 @@ def check_repository(settings_file: Path) -> int:
             _ = shutil.copy2(repository / name, tree / name, follow_symlinks=False)
         for name in tracked:
             lines = (tree / name).read_bytes().count(b"\n")
-            locked = any(fnmatch.fnmatchcase(Path(name).name, kind) for kind in ("*.lock", "*.lock.*", "*-lock.*"))
-            if lines > settings.warn_file_lines and not locked:
+            if lines > settings.warn_file_lines and not _is_lock(name):
                 print(f"::warning::{name} has {lines} lines, over {settings.warn_file_lines}")
         fetch = cache(host_release.download)
         paths = [Path(name) for name in tracked]

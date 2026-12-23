@@ -579,6 +579,102 @@ def test_a_broken_site_or_first_boot_file_fails_before_it_can_merge(
     assert "::warning::nginx is not installed here" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    ("files", "retired_uses", "reason"),
+    [
+        (
+            {"example/settings.yaml": "a: 1\npath: /srv/old-home/x\n"},
+            {},
+            "example/settings.yaml:2: uses old-home, which is retired",
+        ),
+        ({"example/settings.yaml": "# /srv/old-home/x\na: 1  # was old-home\n"}, {}, None),
+        (
+            {
+                "example/settings.yaml": (
+                    "a: old-home-I12\nb: old-home-PR12\nc: old-home#12\n"
+                    "d: https://github.com/example/old-home/issues/12\n"
+                )
+            },
+            {},
+            None,
+        ),
+        ({"example/settings.yaml": "a: old-home-2\nb: my-old-home\n"}, {}, None),
+        (
+            {
+                "example/observability.d/example.yaml": {
+                    "component_id": "example",
+                    "owning_repo": "example",
+                    "substrate": "shared-box",
+                    "origin": "systemd:example",
+                    "owner": "example",
+                    "lifecycle": "in-service",
+                    "signals": {
+                        name: {"status": "emitted"} for name in ("execution", "cost", "resource", "data", "outcome")
+                    },
+                    **dict.fromkeys(
+                        (
+                            "authority_tier",
+                            "log_location",
+                            "alert_channel",
+                            "severity_source",
+                            "console_surface",
+                            "retention",
+                        ),
+                        "stated",
+                    ),
+                    "log_location": "/srv/old-home/x",
+                }
+            },
+            {},
+            None,
+        ),
+        ({"example/settings.yaml": "path: /srv/old-home/x\n"}, {"example/settings.yaml": "until it moves"}, None),
+        ({"example/settings.yaml": "path: /srv/old-home/x\n"}, {"example": "until it moves"}, None),
+        (
+            {},
+            {"example/settings.yaml": "until it moves"},
+            "retired_uses: example/settings.yaml allowed nothing; remove it",
+        ),
+    ],
+    ids=[
+        "retired-path-is-not-accepted",
+        "comments-are-not-uses",
+        "references-are-not-uses",
+        "longer-names-are-not-uses",
+        "registry-rows-are-not-scanned",
+        "file-allowance-is-not-refused",
+        "folder-allowance-is-not-refused",
+        "stale-allowance-is-not-accepted",
+    ],
+)
+def test_a_tracked_file_that_still_names_a_retired_repository_is_refused(
+    repository: Repository,
+    capsys: pytest.CaptureFixture[str],
+    files: dict[str, object],
+    retired_uses: dict[str, str],
+    reason: str | None,
+) -> None:
+    repository.put(
+        "repository.yaml",
+        {
+            "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
+            "refusal": "configuration only",
+            "warn_file_lines": 40,
+            "retired_repositories": ["old-home"],
+            "retired_uses": retired_uses,
+        },
+    )
+    for name, body in files.items():
+        repository.put(name, body)
+    code = repository.check()
+    err = capsys.readouterr().err
+    if reason is None:
+        assert code == 0, err
+    else:
+        assert code == 1
+        assert reason in err
+
+
 def test_a_products_own_failed_check_is_reported_and_not_passed_over(
     repository: Repository, capsys: pytest.CaptureFixture[str]
 ) -> None:
