@@ -33,7 +33,7 @@ section doesn't say is in `check.yaml` beside it (`ProductCheck`). `prepare` and
 host and are not run. The host's sites and first-boot file are given to the programs that read them
 (`host_files`). All products are checked, and one failure fails the run. A failed command's
 output is shown, because the reader has the repository. `retired_repositories` names repositories
-no tracked file may name, outside comments and issue or pull request references, and
+no tracked file or a unit it renders may name, outside comments and issue or pull request references, and
 `retired_uses` lists the files or folders still allowed to name them, each with a reason.
 """
 
@@ -481,8 +481,9 @@ def check_repository(settings_file: Path) -> int:
         for name in tracked
         if not any(fnmatch.fnmatchcase(name, pattern) for pattern in settings.allowed_files)
     ]
+    used: set[str] = set()
+    product_uses: set[str] = set()
     if settings.retired_repositories:
-        used: set[str] = set()
         itself = settings_file.resolve().relative_to(repository).as_posix()
         for name in tracked:
             if name.endswith(".md") or _is_lock(name) or "observability.d" in Path(name).parts or name == itself:
@@ -494,9 +495,6 @@ def check_repository(settings_file: Path) -> int:
                     problems.append(f"{name}:{line}: uses {repo}, which is retired")
                 else:
                     used.add(key)
-        for key in sorted(settings.retired_uses):
-            if key not in used:
-                problems.append(f"retired_uses: {key} allowed nothing; remove it")
     checked = 0
     with tempfile.TemporaryDirectory(prefix="check-repository-") as temporary:
         # `Deployer` keeps its checkout in `source`. A file that was not added to Git is missing here too.
@@ -513,11 +511,27 @@ def check_repository(settings_file: Path) -> int:
         paths = [Path(name) for name in tracked]
         for folder in sorted({p.parent for p in paths if p.name in ("config.yaml", "check.yaml", "deploy-alarm.json")}):
             try:
-                units = _check_product(root, folder / "config.yaml", fetch)
+                key = _covering_key(str(folder), settings.retired_uses)
+                units = _check_product(
+                    root,
+                    folder / "config.yaml",
+                    fetch,
+                    retired=settings.retired_repositories,
+                    allowed=key is not None,
+                    found=product_uses,
+                )
                 checked += units is not None
                 print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
             except Exception as failure:  # the other products are still checked
                 problems.append(f"{folder}: {reason(failure)}")
+        if settings.retired_repositories:
+            for product_folder in product_uses:
+                key = _covering_key(product_folder, settings.retired_uses)
+                if key is not None:
+                    used.add(key)
+            for key in sorted(settings.retired_uses):
+                if key not in used:
+                    problems.append(f"retired_uses: {key} allowed nothing; remove it")
         run = partial(run_command, show_failure=True)
         for name, patterns, check_files in (
             ("nginx_sites", settings.nginx_sites, host_files.check_sites),
@@ -539,7 +553,15 @@ def check_repository(settings_file: Path) -> int:
     return 1 if problems else 0
 
 
-def _check_product(root: Path, file: Path, fetch: Callable[[str], bytes]) -> list[str] | None:
+def _check_product(
+    root: Path,
+    file: Path,
+    fetch: Callable[[str], bytes],
+    *,
+    retired: Sequence[str] = (),
+    allowed: bool = False,
+    found: set[str] | None = None,
+) -> list[str] | None:
     """The names of the units that the product at `<root>/source/<file>` renders; None when it is staged
     and waits for its first release. Raises when anything is wrong."""
     source = root / "source"
@@ -596,6 +618,12 @@ def _check_product(root: Path, file: Path, fetch: Callable[[str], bytes]) -> lis
         except CommandFailed as failure:
             raise Refused(f"{place} exited {failure.returncode}") from None
     rendered = _unit_lines(built / "systemd")
+    for unit in sorted(rendered):
+        for _, name in retired_names_in("\n".join(rendered[unit]), retired):
+            if not allowed:
+                raise Refused(f"{unit}: uses {name}, which is retired")
+            if found is not None:
+                found.add(str(file.parent))
     if extra.expected_units and _unit_lines(built / "config/expected-units") != rendered:
         raise Refused("the rendered units differ from expected-units/")
     return sorted(rendered)

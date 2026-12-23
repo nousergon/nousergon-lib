@@ -1439,7 +1439,7 @@ wheels = [
 
 [[package]]
 name = "nousergon-lib"
-version = "0.124.310"
+version = "0.124.314"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },
@@ -1463,6 +1463,10 @@ artifact-completeness-parquet = [
 ]
 contracts = [
     { name = "jsonschema" },
+]
+costs-ledger = [
+    { name = "psycopg2-binary" },
+    { name = "pyarrow" },
 ]
 dev = [
     { name = "hypothesis", version = "6.168.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -1571,10 +1575,12 @@ requires-dist = [
     { name = "pandas", marker = "extra == 'rag-parquet'", specifier = ">=2.0" },
     { name = "pandas", marker = "extra == 'series-contract'", specifier = ">=2.0" },
     { name = "pgvector", marker = "extra == 'rag'", specifier = ">=0.2" },
+    { name = "psycopg2-binary", marker = "extra == 'costs-ledger'", specifier = ">=2.9" },
     { name = "psycopg2-binary", marker = "extra == 'postgres'", specifier = ">=2.9" },
     { name = "psycopg2-binary", marker = "extra == 'rag'", specifier = ">=2.9" },
     { name = "psycopg2-binary", marker = "extra == 'repo-lines'", specifier = ">=2.9" },
     { name = "pyarrow", marker = "extra == 'artifact-completeness-parquet'", specifier = ">=14.0" },
+    { name = "pyarrow", marker = "extra == 'costs-ledger'", specifier = ">=14.0" },
     { name = "pyarrow", marker = "extra == 'dev'", specifier = ">=14.0" },
     { name = "pyarrow", marker = "extra == 'rag-local-ann'", specifier = ">=14.0" },
     { name = "pyarrow", marker = "extra == 'rag-parquet'", specifier = ">=14.0" },
@@ -1592,7 +1598,7 @@ requires-dist = [
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0" },
     { name = "typing-extensions", specifier = ">=4.4" },
 ]
-provides-extras = ["arcticdb", "quant", "quant-xs", "series-contract", "quant-stats", "flow-doctor", "github-app", "contracts", "gates", "postgres", "repo-lines", "rag", "rag-parquet", "rag-local-ann", "rerank", "artifact-completeness-parquet", "pr-body", "dev", "type-check"]
+provides-extras = ["arcticdb", "quant", "quant-xs", "series-contract", "quant-stats", "flow-doctor", "github-app", "contracts", "gates", "postgres", "costs-ledger", "repo-lines", "rag", "rag-parquet", "rag-local-ann", "rerank", "artifact-completeness-parquet", "pr-body", "dev", "type-check"]
 
 [[package]]
 name = "numpy"

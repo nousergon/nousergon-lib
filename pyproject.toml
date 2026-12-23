@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nousergon-lib"
-version = "0.124.310"
+version = "0.124.314"
 description = "Shared utilities for the Nous Ergon (Crucible) modules: preflight, logging, ArcticDB, dates, decision capture, cost telemetry, Claude API payload chokepoint, artifact freshness, windowed artifact resolution, RAG, agent schemas, SSM secrets, Telegram + SNS alerts, EC2 spot resilience, SSM log-capture, SSM dispatcher, Step-Functions execution-state projection, S3-conditional-PUT writer locks, and bounded-backoff HTTP retry. Full surface documented in README."
 readme = "README.md"
 # Floor is 3.10 (alpha-engine-config-I11251/I11253/I11254/I11255/I11256).
@@ -128,6 +128,8 @@ contracts = ["jsonschema>=4.21"]
 gates = ["jsonschema>=4.21"]
 # Postgres driver alone, for writers that need no vector stack (actions_billing, success_share).
 postgres = ["psycopg2-binary>=2.9"]
+# The cost ledger (nousergon_lib.costs.ledger): its Postgres tables and the CUR 2.0 export's parquet files.
+costs-ledger = ["psycopg2-binary>=2.9", "pyarrow>=14.0"]
 repo-lines = ["psycopg2-binary>=2.9", "pygount>=3.2,<4"]
 rag = [
     "psycopg2-binary>=2.9",

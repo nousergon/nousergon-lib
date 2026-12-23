@@ -186,6 +186,10 @@ Captures every agent decision as a structured artifact: prompt metadata (id + ve
 
 Token-aware cost computation following Anthropic's prompt-caching semantics (cache-write vs cache-read pricing). Used by every LLM call site to attach a `cost_usd` to its output.
 
+### `costs.monthly_review` — a closed month's final cost per line, against its budget
+
+`python -m nousergon_lib.costs.monthly_review --config FILE [--month YYYY-MM] [--publish]` reviews the previous calendar month (or `--month`). AWS per service comes from the cost ledger's closed-month record (`<ledger_prefix>monthly/YYYY-MM.json`), each line's budget from the `budget_usd` fields of the ledger's `table.json`, and every other provider from the expense collector's month-close bill (`<reconciliation_prefix>YYYY-MM.json`), else the month's last provider snapshot, marked as an estimate with the reason. A month is FINAL when AWS has issued its invoice and the export equals the invoiced net, invoices less credit memos, to the cent, or when the export stopped updating before the invoice was issued and differs by less than the configured `frozen_export_gap_usd`, which the report names as unattributed (`invoicing:ListInvoiceSummaries`; Cost Explorer is never called); otherwise PRELIMINARY. A failed re-read of the month before also fails the run. It writes `<output_prefix>YYYY-MM.json`, `YYYY-MM.md` and `latest.json` (one row per month; only the newest is graded live). A rerun that finds the same report writes nothing, and the run for the default month rebuilds the month before when AWS changed it after it was FINAL. Every location comes from the operator's file (`ReviewConfig`); this package holds none. Without `--publish` it prints the report and writes nothing.
+
 ### `cost_gate` — pre-merge cost gate (console entry: `nousergon-cost-gate`)
 
 Prices the **diff**: refuses a change that adds spend with no budget line. Grades four
@@ -642,6 +646,10 @@ The exit status is 0 only for a published `ok`, 3 only for a published `attentio
 ### `alert_delivery` — does an alert sent from here reach the alert log
 
 `python -m nousergon_lib.alert_delivery --bus BUS --log s3://BUCKET/PREFIX/ --identity NAME --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]` sends one alert marked as a synthetic probe to the EventBridge bus and looks for its nonce in the log that readers of alerts use. It is `attention` when the bus answers that it did not take it or it does not arrive in time, and `unknown` when the call itself fails or the log can't be read. The probe is also the log's coverage marker: readers close nothing while the last one is too old, so run it well within the longest gap they allow. Without `--publish` nothing is sent. The caller needs `events:PutEvents` on the bus and read and list on the log.
+
+### `costs.ledger` — every cost line's month, in Postgres and as the cost page's one table
+
+`python -m nousergon_lib.costs.ledger --config FILE --publish` (extra `[costs-ledger]`) reads the CUR 2.0 export's parquet files, the spend monitor's provider snapshot and `spend` documents, folds one row per line per day into two Postgres tables, and publishes `table.json` and `health.json` under its prefix. Forecasts use `costs.forecast_line` (recent pace; fixed fees and configured one-off days stay out of the pace; stopped lanes hold their month to date), credits `costs.split_credit`, and the total row and the AWS subtotal row count paid spend only: credit is never cash, and an unknown split is unknown. Rows are written only in the first five minutes of each UTC hour, from an outbox kept in `$STATE_DIRECTORY`; a failed or ambiguous commit is replayed and only a later reading of a day replaces it. `shadow: true` (required, no default) writes under `<prefix>shadow/` and to `_shadow` tables and never pages. The bucket, keys, schema and every budget come from the operator's file (`costs.ledger.config.LedgerConfig`); this package holds none. Without `--publish` it prints the lines and the reconciliation and writes nothing.
 
 ### `actions_billing` — daily GitHub Actions minutes against a daily cap
 
