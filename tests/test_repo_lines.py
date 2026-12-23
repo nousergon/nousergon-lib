@@ -10,10 +10,11 @@ import shutil
 import subprocess
 import tarfile
 import urllib.error
-from collections.abc import Iterator
-from datetime import datetime, timedelta, timezone
+from collections.abc import Callable, Iterator
+from datetime import date, datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
+from typing import cast
 
 import boto3
 import pytest
@@ -21,6 +22,7 @@ from moto import mock_aws
 
 from nousergon_lib import repo_lines
 from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV
+from nousergon_lib.run_check import ATTENTION_EXIT
 
 psycopg2 = pytest.importorskip("psycopg2")
 
@@ -165,3 +167,105 @@ def test_a_rerun_repeats_a_day_or_one_bad_repository_hides_the_others(
     assert [(row["repo"], row["lines"]) for row in published("rows.json")["rows"]] == [("a", 1), ("b", 16)]
     assert published("latest.json")["status"] == "ok"
     assert "secret" not in capsys.readouterr().out
+
+
+Growth = tuple[date, dict[str, object], list[str], Callable[[], dict[str, object]]]
+
+
+@pytest.fixture
+def growth(github: dict[str, bytes | int], server: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[Growth]:
+    github["a"] = github["b"] = packed(TREE)
+    today = datetime.now(timezone.utc).date()
+    monkeypatch.setenv("DATABASE_URL", server)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    with psycopg2.connect(server) as conn, conn.cursor() as cursor:
+        cursor.execute(repo_lines.DDL)
+        cursor.execute("TRUNCATE repo_lines_daily")
+        for repo, age, count in (("a", 8, 1), ("a", 7, 4), ("a", 6, 15), ("b", 3, 2)):
+            cursor.execute(repo_lines.UPSERT, (today - timedelta(days=age), repo, "1" * 40,
+                                              count, 0, 0, 0, 0, "{}", datetime.now(timezone.utc), "r"))
+    conn.close()
+    compare: dict[str, object] = {"files": [
+        {"filename": "src/app.py", "additions": 20, "deletions": 2},
+        {"filename": "src/old.py", "additions": 0, "deletions": 4},
+        {"filename": "tests/test_app.py", "additions": 9, "deletions": 0},
+        {"filename": "docs/guide.md", "additions": 3, "deletions": 0},
+        {"filename": "misc/sample.txt", "additions": 1, "deletions": 0},
+    ]}
+    calls: list[str] = []
+    api = repo_lines.api_json
+
+    def github_api(method: str, path: str, token: str) -> tuple[object, str]:
+        if "/compare/" not in path:
+            return api(method, path, token)
+        assert (method, token) == ("GET", "t")
+        calls.append(path)
+        if compare.get("unavailable"):
+            raise urllib.error.HTTPError(path, 503, "private input", Message(), None)
+        return compare, ""
+
+    monkeypatch.setattr(repo_lines, "api_json", github_api)
+    with mock_aws():
+        client = boto3.client("s3")
+        client.create_bucket(Bucket=BUCKET)
+
+        def published() -> dict[str, object]:
+            return json.loads(client.get_object(Bucket=BUCKET, Key="ops/checks/repo-lines/latest.json")["Body"].read())
+
+        yield today, compare, calls, published
+
+
+def test_growth_past_the_line_asks_for_attention_and_names_the_folders(growth: Growth) -> None:
+    today, _, calls, published = growth
+    assert repo_lines.main([*ARGS, "--publish", "--growth-line", "a=11"]) == ATTENTION_EXIT
+    result = published()
+    assert result["status"] == "attention"
+    [finding] = cast("list[dict[str, str]]", result["findings"])
+    assert finding["key"] == "repo:a"
+    assert "12 lines" in finding["detail"] and str(today - timedelta(days=7)) in finding["detail"]
+    assert "src (+14), tests (+9), docs (+3)" in finding["detail"]
+    assert calls == [f"/repos/example/a/compare/{'1' * 40}...{'0' * 40}"]
+
+
+def test_growth_under_the_line_stays_ok(growth: Growth) -> None:
+    _, _, calls, published = growth
+    assert repo_lines.main([*ARGS, "--publish", "--growth-line", "a=12"]) == 0
+    assert published()["status"] == "ok"
+    assert not calls
+
+
+@pytest.mark.parametrize("unavailable", [True, False], ids=["http-error", "file-limit"])
+def test_a_failed_compare_still_reports_the_growth(growth: Growth, unavailable: bool) -> None:
+    today, compare, _, published = growth
+    if unavailable:
+        compare["unavailable"] = True
+    else:
+        compare["files"] = [{"filename": f"src/file{n}.py", "additions": 1, "deletions": 0} for n in range(300)]
+    assert repo_lines.main([*ARGS, "--publish", "--growth-line", "b=13"]) == ATTENTION_EXIT
+    [finding] = cast("list[dict[str, str]]", published()["findings"])
+    assert "14 lines" in finding["detail"] and str(today - timedelta(days=3)) in finding["detail"]
+    assert "folders unknown" in finding["detail"] and "private input" not in finding["detail"]
+
+
+def test_a_repository_without_a_line_is_never_judged(
+    growth: Growth, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, _, calls, published = growth
+    args = [*ARGS, "--growth-line", "a=12"]
+    assert repo_lines.main([*args, "--publish"]) == 0
+    assert published()["findings"] == []
+    _ = capsys.readouterr()
+    assert repo_lines.main([*ARGS, "--growth-line", "a=1"]) == 1  # dry runs always exit nonzero
+    assert '"status": "ok"' in capsys.readouterr().out
+    assert not calls
+
+
+@pytest.mark.parametrize("line", ["missing=2", "a=0", "a=-2", "a=2.5", "a", "a=1_0"])
+def test_a_growth_line_without_a_counted_repo_or_positive_integer_is_refused(
+    line: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        _ = repo_lines.main([*ARGS, "--growth-line", line])
+    assert raised.value.code == 2
+    assert "requires a counted repository" in capsys.readouterr().err

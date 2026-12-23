@@ -37,6 +37,7 @@ import tempfile
 import urllib.error
 import urllib.request
 import zlib
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import closing, suppress
 from datetime import date, datetime, timedelta, timezone
@@ -87,10 +88,25 @@ UPSERT = """INSERT INTO repo_lines_daily (day, repo, commit_sha, code, config, d
         languages = excluded.languages, observed_at = excluded.observed_at, run_id = excluded.run_id"""
 HISTORY = """SELECT day, repo, commit_sha, code, config, docs, unknown_files, generated_files, observed_at
     FROM repo_lines_daily WHERE day > %s ORDER BY day, repo"""
+BASELINES = """SELECT DISTINCT ON (repo) repo, day, commit_sha, code + config + docs
+    FROM repo_lines_daily WHERE day < %s AND repo = ANY(%s)
+    ORDER BY repo, CASE WHEN day <= %s THEN day END DESC NULLS LAST, day"""
+COMPARE_FILES_LIMIT = 300
+Baseline = tuple[date, str, int]
 
 
 class _Commit(BaseModel):
     sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
+class _ChangedFile(BaseModel):
+    filename: str = Field(min_length=1)
+    additions: int = Field(ge=0, strict=True)
+    deletions: int = Field(ge=0, strict=True)
+
+
+class _Comparison(BaseModel):
+    files: list[_ChangedFile] = Field(max_length=COMPARE_FILES_LIMIT - 1)
 
 
 class Language(BaseModel):
@@ -213,10 +229,12 @@ def measure_repo(org: str, repo: str, token: str) -> Lines:
 
 
 def store(database_url: str, day: date, found: Mapping[str, Lines], observed_at: datetime, run_id: str,
-          ) -> list[dict[str, object]]:
-    """Write the day's rows and return the last ``HISTORY_DAYS`` days, in one transaction."""
+          tracked: Sequence[str] = (),
+          ) -> tuple[list[dict[str, object]], dict[str, Baseline]]:
+    """Write today's rows and read publication history and growth baselines in one transaction."""
     import psycopg2
 
+    baselines: dict[str, Baseline] = {}
     with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
         cursor.execute("SET LOCAL statement_timeout = '30s'")
         cursor.execute(DDL)
@@ -225,12 +243,34 @@ def store(database_url: str, day: date, found: Mapping[str, Lines], observed_at:
                                     lines.generated_files, json.dumps(lines.languages), observed_at, run_id))
         cursor.execute(HISTORY, (day - timedelta(days=HISTORY_DAYS),))
         rows = cast("list[tuple[date, str, str, int, int, int, int, int, datetime]]", cursor.fetchall())
+        if tracked:
+            cursor.execute(BASELINES, (day, list(tracked), day - timedelta(days=7)))
+            older = cast("list[tuple[str, date, str, int]]", cursor.fetchall())
+            baselines = {repo: (kept, commit, lines) for repo, kept, commit, lines in older}
     return [
         {"day": kept.isoformat(), "repo": repo, "commit": commit, "code": code, "config": config, "docs": docs,
          "lines": code + config + docs, "unknown_files": unknown_files,
          "generated_files": generated_files, "observed_at": seen.isoformat()}
         for kept, repo, commit, code, config, docs, unknown_files, generated_files, seen in rows
-    ]
+    ], baselines
+
+
+def growth_folders(org: str, repo: str, token: str, before: str, after: str) -> str:
+    """Summarize positive net changes from GitHub's comparison, or report incomplete evidence."""
+    try:
+        before = _Commit(sha=before).sha
+        after = _Commit(sha=after).sha
+        body, _ = api_json("GET", f"/repos/{org}/{repo}/compare/{before}...{after}", token)
+        files = _Comparison.model_validate(body).files
+    except (OSError, EOFError, http.client.HTTPException, ValueError):
+        # GitHub returns at most 300 files and doesn't say how many were omitted.
+        return "folders unknown"
+    net: Counter[str] = Counter()
+    for item in files:
+        folder, slash, _ = item.filename.partition("/")
+        net[folder if slash else "(root)"] += item.additions - item.deletions
+    biggest = sorted(net.items(), key=lambda pair: (-pair[1], pair[0]))[:3]
+    return ", ".join(f"{folder} ({count:+,})" for folder, count in biggest if count > 0) or "no folders grew"
 
 
 def _log(step: str, run_id: str, **fields: object) -> None:
@@ -244,7 +284,8 @@ def _env(name: str) -> str:
     return value
 
 
-def measure(org: str, repos: Sequence[str], bucket: str, check_id: str, publish: bool, now: datetime) -> list[Measurement]:
+def measure(org: str, repos: Sequence[str], bucket: str, check_id: str, publish: bool, now: datetime,
+            growth_lines: Mapping[str, int] | None = None) -> list[Measurement]:
     """Count every repository, store and publish the figures, then state each expected key."""
     run_id, token = uuid4().hex, _env("GITHUB_TOKEN")
     database_url = _env("DATABASE_URL") if publish else ""
@@ -260,7 +301,19 @@ def measure(org: str, repos: Sequence[str], bucket: str, check_id: str, publish:
         measured.append(Measurement(key=f"repo:{repo}", state=state, detail=detail, observed_at=now,
                                     max_age=MAX_AGE, final_at=now))
     if publish:
-        rows = store(database_url, now.date(), found, now, run_id)
+        limits = growth_lines or {}
+        rows, baselines = store(database_url, now.date(), found, now, run_id,
+                                [repo for repo in limits if repo in found])
+        for index, repo in enumerate(repos):
+            if repo not in baselines:
+                continue
+            day, commit, baseline = baselines[repo]
+            lines = found[repo]
+            growth = lines.code + lines.config + lines.docs - baseline
+            if growth > limits[repo]:
+                folders = growth_folders(org, repo, token, commit, lines.commit)
+                detail = f"Grew by {growth:,} lines since {day}: {folders}"
+                measured[index] = measured[index].model_copy(update={"state": "attention", "detail": detail})
         body = json.dumps({"generated_utc": now.isoformat(), "rows": rows}).encode()
         key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/rows.json", rehearsal.rehearsal_token())
         _ = cast("_S3", importlib.import_module("boto3").client("s3")).put_object(
@@ -280,6 +333,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("--org", required=True, type=_name)
     _ = parser.add_argument("--repo", action="append", required=True, type=_name, help="repository to count; repeat")
+    _ = parser.add_argument("--growth-line", action="append", default=[], metavar="REPO=LINES",
+                            help="report weekly growth above LINES for REPO; repeat")
     _ = parser.add_argument("--bucket", required=True, help="S3 bucket the check and the rows are published to")
     _ = parser.add_argument("--check-id", default="repo-lines", type=_name, help="default %(default)s")
     _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
@@ -287,11 +342,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--publish", action="store_true", help="store and publish; only the scheduled unit does")
     args = parser.parse_args(argv)
     repos = tuple(dict.fromkeys(cast("list[str]", args.repo)))
+    limits: dict[str, int] = {}
+    for entry in cast("list[str]", args.growth_line):
+        repo, _, value = entry.partition("=")
+        try:
+            limit = int(value) if re.fullmatch(r"[0-9]+", value) else 0
+        except ValueError:
+            limit = 0
+        if repo not in repos or limit <= 0:
+            parser.error("--growth-line requires a counted repository and a positive integer (REPO=LINES)")
+        if repo in limits:
+            parser.error("--growth-line may be set only once per repository")
+        limits[repo] = limit
     org, bucket, check_id, publish = (cast(str, args.org), cast(str, args.bucket), cast(str, args.check_id),
                                       cast(bool, args.publish))
     now = datetime.now(timezone.utc)
     return run_check(
-        check_id, lambda: measure(org, repos, bucket, check_id, publish, now), label="Lines per repository",
+        check_id, lambda: measure(org, repos, bucket, check_id, publish, now, limits), label="Lines per repository",
         expected=tuple(f"repo:{repo}" for repo in repos), bucket=bucket,
         cadence_minutes=cast(int, args.cadence_minutes), grace_minutes=cast(int, args.grace_minutes), publish=publish,
     )
