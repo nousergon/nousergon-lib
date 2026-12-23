@@ -396,6 +396,42 @@ def test_a_rerun_of_the_check_changes_nothing_and_one_unreadable_component_does_
     assert "RuntimeError at" in record["summary"] and "journalctl" not in record["summary"] + capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("components", "not_counted", "installed", "state", "reason"), [
+    ({"report": {"owner": "reports", "timer": "report.timer"}}, {},
+     ["report.timer", "backup.timer"], "attention", "backup.timer is neither declared nor excused"),
+    ({"report": {"owner": "reports", "timer": "report.timer"}}, {"backup.timer": "runs once a year"},
+     ["report.timer", "backup.timer"], "ok", None),
+    ({"report": {"owner": "reports", "timer": "report.timer"}}, {"gone.timer": "was removed"},
+     ["report.timer"], "attention", "not_counted: gone.timer excuses nothing; remove it"),
+    ({"report": {"owner": "reports", "timer": "report.timer"}}, {},
+     [], "unknown", "no loaded timer comes from a release"),
+], ids=["an-installed-timer-nobody-declared-goes-unseen", "an-excused-timer-is-not-blamed",
+        "an-excuse-for-a-timer-that-is-gone-is-itself-a-fault", "a-timer-outside-the-release-folders-proves-nothing"])
+def test_a_timer_that_nobody_declared_does_not_go_unseen(tmp_path, components, not_counted, installed, state, reason):
+    releases = tmp_path / "releases"
+    releases.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    units = []
+    for name in ["report.timer", "backup.timer", "gone.timer", "stray.timer"]:
+        folder = releases if name in installed else elsewhere
+        file = folder / name
+        file.write_text("[Unit]\n", encoding="utf-8")
+        units.append(success_share.Unit(name, file, (), ""))
+    if not installed:  # nothing comes from a release; a timer outside its folders is loaded
+        units = [unit for unit in units if not unit.name.endswith(".timer")]
+        units.append(success_share.Unit("stray.timer", elsewhere / "stray.timer", (), ""))
+    config = success_share.Config.model_validate({
+        "check_id": "success-share", "bucket": "example-bucket", "cadence_minutes": 1440, "grace_minutes": 60,
+        "target": 0.99, "components": components, "releases": [str(releases / "*")], "not_counted": not_counted})
+    found = success_share.undeclared(config, units, T0)
+    assert (found.key, found.state) == ("undeclared", state)
+    if reason is None:
+        assert found.detail == "2 timers from releases, all declared or excused"
+    else:
+        assert reason in found.detail
+
+
 def test_a_component_with_two_sources_or_half_a_source_is_refused():
     for bad in ({"timer": "a.timer", "repository": "o/r", "workflow": "w.yml"}, {"repository": "o/r"}, {},
                 {"repository": "o/r", "workflow": "w.yml", "run_check": True}):
