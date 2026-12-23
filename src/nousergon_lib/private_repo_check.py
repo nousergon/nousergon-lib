@@ -22,7 +22,7 @@ Every deployment-specific fact is an INPUT, never a constant here:
 * registered resource names, organisation hostname suffixes and ruling authors come from
   ``--resource-catalog`` (a JSON file the private repository owns). Without it those three checks
   are skipped and the run says so;
-* credential-shaped values are found by ``gitleaks`` with the library's packaged config.
+* credential-shaped values are found by ``gitleaks`` with krepis's packaged scanner rules.
 
 Exit codes are the contract: 0 nothing refused, 1 at least one new generic module, 2 could not
 grade (missing scanner, bad input file, unreachable merge base). Stdlib + ``pyyaml``.
@@ -43,6 +43,7 @@ import sys
 import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from importlib.resources import files
 from io import BytesIO
 from pathlib import Path
 from typing import cast
@@ -56,9 +57,17 @@ MAX_SPLIT_SETTINGS = 8
 TEST_FILE = re.compile(r"(?:^|/)(?:tests?/|test_[^/]*\.py$|[^/]*_test\.py$|conftest\.py$)")
 DEFAULT_EXEMPTIONS = "governance/private-code-exemptions.json"
 DEFAULT_PUBLIC_HOME = "a public repository"
-_PACKAGE = Path(__file__).resolve().parent
-DEFAULT_GITLEAKS_CONFIG = _PACKAGE / "egress" / "gitleaks-custom.toml"
 CATALOG_KEYS = frozenset({"resource_names", "hostname_suffixes", "ruling_authors"})
+
+
+def _krepis_gitleaks_config() -> Path:
+    """Scanner rules from the installed krepis package. A missing file is an error."""
+    config = Path(str(files("krepis") / "dlp_config" / "gitleaks-custom.toml"))
+    if not config.is_file():
+        raise RuntimeError("krepis scanner rules missing: dlp_config/gitleaks-custom.toml")
+    return config
+
+
 _REEXAM = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # Shapes that are private wherever they appear. Deployment values are matched in Facts below.
@@ -302,7 +311,9 @@ def credential_hits(sources: dict[str, str], config: Path | None = None) -> dict
     """Lines gitleaks flags as credential-shaped, per path. Values are redacted and never kept."""
     if not sources:
         return {}
-    config = config or DEFAULT_GITLEAKS_CONFIG
+    config = config or _krepis_gitleaks_config()
+    if not config.is_file():
+        raise RuntimeError(f"gitleaks config missing: {config}")
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         scan = work / "sources"
@@ -491,7 +502,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                              "omitted, those are recognised by shape")
     parser.add_argument("--exemptions", default=DEFAULT_EXEMPTIONS,
                         help=f"reviewed exemptions file, read at --head (default: {DEFAULT_EXEMPTIONS})")
-    parser.add_argument("--gitleaks-config", type=Path, help="gitleaks config (default: the packaged fleet config)")
+    parser.add_argument("--gitleaks-config", type=Path, help="gitleaks config (default: krepis packaged scanner rules)")
     parser.add_argument("--public-home", default=DEFAULT_PUBLIC_HOME,
                         help="where generic code belongs, named in each refusal")
     args = parser.parse_args(argv)

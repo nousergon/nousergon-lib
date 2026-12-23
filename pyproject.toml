@@ -37,6 +37,9 @@ dependencies = [
     # The reachability validator uses entry_transport, added in 0.59.116.
     # The spend monitor uses agent_slot.secret_files.ssm_secret, added in 0.59.167.
     # env reports a rejected registry through safe_errors, complete in 0.59.172.
+    # Scanner rules for egress.proxy and private_repo_check are krepis package
+    # data (`dlp_config/gitleaks-custom.toml` and `gitleaks-egress.toml`).
+    # 0.59.172 already ships both files.
     "krepis>=0.59.172",
     # principles_review and release_channel read pyproject.toml; `tomllib` is stdlib from 3.11.
     "tomli>=2.0; python_version < '3.11'",
@@ -201,6 +204,7 @@ dev = [
     "pyarrow>=14.0",
     # tests/test_provider_linkage_guard.py scans with it, offline; the principles action's pin.
     "semgrep==1.190.0",
+    "pytest-socket>=0.7",
 ]
 # Stub-only package for pyright's benefit — gives pipeline_status/read.py's
 # `if TYPE_CHECKING: from mypy_boto3_stepfunctions.client import SFNClient`
@@ -237,11 +241,12 @@ where = ["src"]
 # the private repo and published by PR — see cost_gate/data/README.md.
 "nousergon_lib.cost_gate" = ["data/aws_iam_prefixes.txt", "data/budget_prefixes.yaml", "data/resource_map.yaml"]
 "nousergon_lib.rag" = ["schema.sql", "migrations/0001_content_tsv.sql", "migrations/0002_news_external_id.sql"]
-"nousergon_lib.egress" = ["gitleaks-egress.toml", "gitleaks-custom.toml", "routes.v1.json", "routes.schema.v1.json"]
+"nousergon_lib.egress" = ["routes.v1.json", "routes.schema.v1.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+addopts = "--disable-socket --allow-hosts=127.0.0.1,::1 --allow-unix-socket"
 markers = ["regression(what): kept for a failure it caught; nousergon_lib.testing.new_tests only counts it"]
 
 [tool.coverage.run]

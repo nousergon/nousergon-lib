@@ -19,5 +19,5 @@ Or via entry point::
         --api-key-env DEEPSEEK_API_KEY
 """
 # No public API — the proxy is a standalone CLI entry point.
-# The module exists for importlib.resources (gitleaks configs) and
+# The module exists for importlib.resources (route contract files) and
 # for the pyproject.toml [project.scripts] entry point.

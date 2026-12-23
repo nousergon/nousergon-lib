@@ -19,8 +19,7 @@ Usage
 Gitleaks configs are resolved from:
     1. ``$LLM_ROUTING_DIR`` env var (if set — contains gitleaks-egress.toml,
        gitleaks-custom.toml)
-    2. The ``nousergon_lib.egress`` package directory (when pip-installed)
-    3. The directory containing this file (when run from source)
+    2. The installed ``krepis`` package's ``dlp_config/`` directory
 
 Fail-closed throughout: missing gitleaks/config/API key, a scan error, or a
 gitleaks finding all result in the request being blocked, never silently
@@ -31,6 +30,7 @@ v2 (2026-07-22) - incremental scanning, error taxonomy, response salvage,
     alpha-engine-config#3482 for the full v2 changelog.
 v2.1 (2026-07-25) - consolidated into nousergon-lib as a proper installable
     package; CONFIG_DIR now supports importlib.resources when pip-installed.
+    Scanner rules are read from the installed krepis package's dlp_config/.
     The ``shutil.which("gitleaks")`` improvement from the vendored copy is
     canonicalised.
 ---
@@ -60,6 +60,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, Optional
 
@@ -73,8 +74,27 @@ __version__ = "2.1.0"
 # v2.1 (config-I3482): consolidated under nousergon-lib.
 #   CONFIG_DIR: where gitleaks-egress.toml lives (read-only is fine)
 #   DATA_DIR:   where blocked-events/ and per-instance logs go (must be writable)
-# Resolution order (configs): $LLM_ROUTING_DIR > importlib.resources > __file__
+# Resolution order (configs): $LLM_ROUTING_DIR > krepis dlp_config
 # Resolution order (data):    $LLM_ROUTING_DIR > $LLM_EGRESS_DATA_DIR > ~/.llm-routing
+_KREPIS_RULE_FILES = ("gitleaks-egress.toml", "gitleaks-custom.toml")
+
+
+def _krepis_dlp_config_dir() -> str:
+    """Filesystem directory of the scanner rules shipped in the installed krepis package."""
+    from importlib.resources import files as _rf
+
+    config_dir = str(_rf("krepis") / "dlp_config")
+    missing = [
+        name for name in _KREPIS_RULE_FILES
+        if not os.path.isfile(os.path.join(config_dir, name))
+    ]
+    if missing:
+        raise FileNotFoundError(
+            "krepis scanner rules missing: " + ", ".join(missing)
+        )
+    return config_dir
+
+
 def _resolve_dirs() -> tuple[str, str]:
     env_override = os.environ.get("LLM_ROUTING_DIR")
     if env_override:
@@ -85,22 +105,7 @@ def _resolve_dirs() -> tuple[str, str]:
         d = os.path.expanduser("~/Development/.llm-routing")
         return d, d
 
-    # Configs: find the package_data gitleaks-egress.toml
-    config_dir = None
-    try:
-        from importlib.resources import files as _rf
-        _pkg_cfg = _rf("nousergon_lib.egress") / "gitleaks-egress.toml"
-        if _pkg_cfg.is_file():
-            config_dir = str(_rf("nousergon_lib.egress"))
-    except (ModuleNotFoundError, TypeError, OSError, AttributeError):
-        # (a) package resources unavailable (editable install / missing
-        #     package_data / Traversable without is_file) — not a hard
-        #     failure: CONFIG_DIR falls back to __file__ dirname below.
-        # (c) recording surface: this fallback path; no separate log —
-        #     proxy start still fails loud later if gitleaks config missing.
-        config_dir = None
-    if config_dir is None:
-        config_dir = os.path.dirname(os.path.abspath(__file__))
+    config_dir = _krepis_dlp_config_dir()
 
     # Data: writable directory for logs + blocked-events
     data_dir = os.environ.get(
@@ -190,7 +195,7 @@ def _opaque_log_line(message: str) -> str:
     return f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {''.join(parts)}\n"
 
 
-def log(message):
+def log(message: str) -> None:
     # Mask credential-length tokens so secrets never reach the log file or
     # stderr in clear text — same self-masking used for forensic excerpts.
     # Timestamp is baked inside _opaque_log_line after length-only redaction.
@@ -205,12 +210,12 @@ def log(message):
     sys.stderr.write(line)
 
 
-def die(message):
+def die(message: str) -> None:
     sys.stderr.write("FATAL: " + _opaque_log_line(message))
     sys.exit(1)
 
 
-def _collect_strings(value, out: list) -> None:
+def _collect_strings(value: object, out: list[str]) -> None:
     """Recursively collect every string leaf in a decoded JSON value.
 
     Provider request bodies (Anthropic Messages, OpenAI Chat Completions/
@@ -235,7 +240,7 @@ def _collect_strings(value, out: list) -> None:
     # numbers/bools/None carry no secret-shaped content
 
 
-def _mask_token(match):
+def _mask_token(match: re.Match[str]) -> str:
     tok = match.group(0)
     return f"***[len={len(tok)}]"
 
@@ -260,7 +265,7 @@ class LeafScanCache:
     Thread-safe: the proxy serves concurrent sessions from a threading server.
     """
 
-    def __init__(self, capacity: int = 100_000):
+    def __init__(self, capacity: int = 100_000) -> None:
         self._capacity = capacity
         self._clean = OrderedDict()
         self._lock = threading.Lock()
@@ -269,7 +274,7 @@ class LeafScanCache:
         self.misses = 0
 
     @staticmethod
-    def _config_signature():
+    def _config_signature() -> tuple[tuple[str, int | None, int | None], ...]:
         sig = []
         paths = [GITLEAKS_CONFIG]
         try:
@@ -289,7 +294,7 @@ class LeafScanCache:
     def digest(leaf: str) -> bytes:
         return hashlib.sha256(leaf.encode("utf-8", errors="replace")).digest()
 
-    def refresh_config(self):
+    def refresh_config(self) -> None:
         sig = self._config_signature()
         with self._lock:
             if sig != self._config_sig:
@@ -307,7 +312,7 @@ class LeafScanCache:
             self.misses += 1
             return False
 
-    def mark_clean(self, digests):
+    def mark_clean(self, digests: Iterable[bytes]) -> None:
         with self._lock:
             for d in digests:
                 self._clean[d] = True
@@ -315,7 +320,7 @@ class LeafScanCache:
             while len(self._clean) > self._capacity:
                 self._clean.popitem(last=False)
 
-    def stats(self):
+    def stats(self) -> dict[str, int]:
         with self._lock:
             return {"size": len(self._clean), "capacity": self._capacity,
                     "hits": self.hits, "misses": self.misses}
@@ -377,6 +382,10 @@ def scan_for_secrets(body: bytes, port: int = 0, path: str = "") -> tuple:
     client's automatic retry of a near-identical body stays cheap.
     """
     t0 = time.monotonic()
+    custom_rules = os.path.join(CONFIG_DIR, "gitleaks-custom.toml")
+    if not os.path.isfile(GITLEAKS_CONFIG) or not os.path.isfile(custom_rules):
+        return "scan_error", "gitleaks config missing -- failing closed", \
+            (time.monotonic() - t0) * 1000.0, 0.0
     try:
         parsed = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -385,12 +394,12 @@ def scan_for_secrets(body: bytes, port: int = 0, path: str = "") -> tuple:
         # enough to treat with suspicion.
         return "dlp_block", "request body is not valid JSON -- failing closed", 0.0, 0.0
 
-    leaves: list = []
+    leaves: list[str] = []
     _collect_strings(parsed, leaves)
     _scan_cache.refresh_config()
 
-    new_leaves = []
-    new_digests = []
+    new_leaves: list[str] = []
+    new_digests: list[bytes] = []
     seen_this_request = set()
     for leaf in leaves:
         d = LeafScanCache.digest(leaf)
@@ -585,18 +594,18 @@ class ProxyHandler(BaseHTTPRequestHandler):
     _counters_lock = threading.Lock()
 
     @classmethod
-    def _count(cls, key, n=1):
+    def _count(cls, key: str, n: int = 1) -> None:
         with cls._counters_lock:
             cls.counters[key] += n
 
-    def log_message(self, fmt, *args):
+    def log_message(self, fmt: str, *args: object) -> None:
         pass  # suppress default stderr access logging; we log decisions ourselves
 
     def _read_body(self) -> bytes:
         length = int(self.headers.get("Content-Length", 0))
         return self.rfile.read(length) if length else b""
 
-    def _send_error_response(self, status: int, err_type: str, message: str):
+    def _send_error_response(self, status: int, err_type: str, message: str) -> None:
         """Hybrid error body readable by both Anthropic-wire and OpenAI-wire
         clients: Anthropic parses top-level type/error, OpenAI clients read
         .error.message. Status codes are the contract: 400 = do not retry
@@ -685,7 +694,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 conn.close()
         raise UpstreamError(f"{type(last_exc).__name__}: {last_exc}")  # unreachable
 
-    def _relay(self, resp) -> None:
+    def _relay(self, resp: http.client.HTTPResponse) -> None:
         """Stream an upstream response to the client, distinguishing whose
         socket failed: upstream read errors raise UpstreamStreamAbort, client
         write errors raise ClientDisconnected. Once this method has sent
@@ -755,7 +764,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             except OSError as exc:
                 raise ClientDisconnected(str(exc)) from exc
 
-    def _send_health(self):
+    def _send_health(self) -> None:
         payload = json.dumps({
             "status": "ok",
             "version": __version__,
@@ -772,7 +781,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def _handle(self, method: str):
+    def _handle(self, method: str) -> None:
         if self.path == "/__proxy_health__":
             self._send_health()
             return
@@ -827,20 +836,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 f"LLM egress proxy could not reach upstream "
                 f"{self.upstream_host}: {exc}")
 
-    def do_POST(self):
+    def do_POST(self) -> None:
         self._handle("POST")
 
-    def do_GET(self):
+    def do_GET(self) -> None:
         self._handle("GET")
 
-    def do_PUT(self):
+    def do_PUT(self) -> None:
         self._handle("PUT")
 
-    def do_DELETE(self):
+    def do_DELETE(self) -> None:
         self._handle("DELETE")
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument(
