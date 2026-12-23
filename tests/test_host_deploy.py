@@ -370,6 +370,7 @@ class Repository:
     def __init__(self, host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.host, self.root = host, tmp_path / "repository"
         self.calls: list[str] = []
+        self.render_extra = ""
         host.block["package"] = "example"
         self.put(
             "repository.yaml",
@@ -424,7 +425,7 @@ class Repository:
             (Path(argv[3]) / "bin").mkdir(parents=True)
         elif "render" in argv:
             Path(argv[-1]).mkdir()
-            _ = (Path(argv[-1]) / "own.service").write_text("# rendered\n[Service]\n")
+            _ = (Path(argv[-1]) / "own.service").write_text(f"# rendered\n[Service]\n{self.render_extra}")
         elif "-c" in argv:
             return {"example": "1.0", "own": "2.0"}[argv[-1]]
         elif self.host.failing and self.host.failing in argv:
@@ -517,3 +518,83 @@ def test_a_lock_that_is_not_the_pinned_one_is_never_installed(repository: Reposi
     _ = (repository.root / "example/host.lock").write_text("other")
     assert repository.check() == 1
     assert not [call for call in repository.calls if " -m venv " in call or " install " in call]
+
+
+@pytest.mark.parametrize(
+    ("name", "body", "uses", "reason"),
+    [
+        ("example/settings.yaml", "home: /srv/old-home/x\n", {}, "example/settings.yaml:1: uses old-home"),
+        ("rendered", "Environment=HOME=/srv/old-home/x\n", {}, "own: own.service: line 3 uses old-home"),
+        ("example/settings.yaml", "# old-home\nhome: /srv/new # old-home\n ; old-home\n", {}, ""),
+        (
+            "example/settings.yaml",
+            "refs: [old-home-I12, old-home-PR12, old-home#12]\n"
+            "issue: https://github.com/example/old-home/issues/12\n"
+            "pull: https://github.com/example/old-home/pull/12\n",
+            {},
+            "",
+        ),
+        ("example/settings.yaml", "home: /srv/old-home-2/x\nother: my-old-home\n", {}, ""),
+        ("example/observability.d/example.yaml", "/srv/old-home/x", {}, ""),
+        ("example/notes.md", "/srv/old-home/x", {}, ""),
+        ("example/other.lock", "/srv/old-home/x", {}, ""),
+        ("example/other.lock.json", "/srv/old-home/x", {}, ""),
+        ("example/package-lock.json", "/srv/old-home/x", {}, ""),
+        ("example/settings.yaml", "home: /srv/old-home/x\n", {"example/settings.yaml": "until it moves"}, ""),
+        ("example/settings.yaml", "home: /srv/old-home/x\n", {"example": "until it moves"}, ""),
+        (
+            "example/settings.yaml",
+            "home: /srv/new-home/x\n",
+            {"example/settings.yaml": "until it moves"},
+            "example/settings.yaml: retired_uses allows no use",
+        ),
+        ("rendered", "Environment=HOME=/srv/old-home/x\n", {"own": "until it moves"}, ""),
+        (
+            "rendered",
+            "Environment=HOME=/srv/old-home/x\n",
+            {"own/own.service": "until it moves"},
+            "own: own.service: line 3 uses old-home",
+        ),
+        (
+            "rendered",
+            "Environment=HOME=/srv/old-home/x\n",
+            {".": "until it moves"},
+            "own: own.service: line 3 uses old-home",
+        ),
+        ("example/settings.yaml", "home: /srv/old-home/x\n", {"example": ""}, "retired_uses.example"),
+        ("example/settings.yaml", "home: /srv/old-home/x\n", {"example": "  "}, "retired_uses.example"),
+        (
+            "example/settings.yaml",
+            "home: /srv/old-home/x\n",
+            {"../example": "until it moves"},
+            "retired_uses keys must be paths relative",
+        ),
+    ],
+)
+def test_a_product_that_still_names_a_retired_repository_is_refused(
+    repository: Repository,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    body: str,
+    uses: dict[str, str],
+    reason: str,
+) -> None:
+    """A moved product must not keep reading its retired checkout, even through a generated unit."""
+    settings = yaml.safe_load((repository.root / "repository.yaml").read_text())
+    settings.update(retired_repositories=["old-home"], retired_uses=uses)
+    settings["allowed_files"].append("*.md")
+    repository.put("repository.yaml", settings)
+    if name == "rendered":
+        repository.render_extra = body
+        repository.put("own/check.yaml", {**OWN_CHECK, "expected_units": False})
+        (repository.root / "own/expected-units/own.service").unlink()
+        (repository.root / "own/expected-units").rmdir()
+    elif "observability.d" in name:
+        row = yaml.safe_load((repository.root / name).read_text())
+        row["log_location"] = body
+        repository.put(name, row)
+    else:
+        repository.put(name, body)
+    assert repository.check() == int(bool(reason)), capsys.readouterr().err
+    if reason:
+        assert reason in capsys.readouterr().err
