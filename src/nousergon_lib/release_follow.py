@@ -92,6 +92,7 @@ class Settings(BaseModel):
 class GitHub(Protocol):
     def get(self, path: str) -> object: ...
     def post(self, path: str, body: Json) -> object: ...
+    def patch(self, path: str, body: Json) -> object: ...
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,9 @@ class RestGitHub:
 
     def post(self, path: str, body: Json) -> object:
         return api_json("POST", path, self.token, body)[0]
+
+    def patch(self, path: str, body: Json) -> object:
+        return api_json("PATCH", path, self.token, body)[0]
 
 
 @dataclass(frozen=True)
@@ -296,21 +300,38 @@ class Follower:
             return {**result, "outcome": "current"}
         now = self.now or datetime.now(timezone.utc)
         hours = round((now - newest.behind_since).total_seconds() / 3600, 1)
-        result |= {"behind_hours": hours, "branch": (branch := f"{BRANCH_PREFIX}{deploy.product}-{newest.version}")}
+        result |= {"behind_hours": hours, "branch": (branch := f"{BRANCH_PREFIX}{deploy.product}")}
         result["outcome"] = self.offer(config, deploy, newest, branch)
         if hours > self.settings.max_behind_hours:
             return {**result, "outcome": "failed", "reason": "behind_too_long", "pull": result["outcome"]}
         return result
 
     def offer(self, config: str, deploy: host_deploy.Deploy, newest: Newest, branch: str) -> str:
-        """``pull_open``, ``declined``, ``would_open`` or ``opened``."""
+        """``declined``, ``pull_open``, ``would_open``, ``would_update``, ``opened`` or ``updated``.
+
+        One branch and at most one open pull request per product, like Renovate's branch per dependency: a newer
+        release, or a pin proposal that no longer merges, moves that branch to the newest version on the current
+        base and retitles its pull request, so two proposals never race for the same line. A person who closed the
+        proposal for a version without merging it declined that version; a later version is offered again.
+        """
+        title = f"chore({deploy.product}): follow release {newest.version}"
+        api = f"/repos/{self.repository}"
         owner = self.repository.split("/")[0]
-        pulls = _rows(self.github.get(f"/repos/{self.repository}/pulls?state=all&per_page=100"
-                                      f"&head={owner}:{urllib.parse.quote(branch, safe='/')}"))
-        if any(pull.get("state") == "open" for pull in pulls):
-            return "pull_open"
-        if any(not pull.get("merged_at") for pull in pulls):
+        pulls = _rows(self.github.get(
+            f"{api}/pulls?state=all&per_page=100&head={owner}:{urllib.parse.quote(branch, safe='/')}"))
+        if any(pull.get("state") == "closed" and not pull.get("merged_at") and pull.get("title") == title
+               for pull in pulls):
             return "declined"
+        open_pull = next((pull for pull in pulls if pull.get("state") == "open"), None)
+        refs = _rows(self.github.get(f"{api}/git/matching-refs/heads/{branch}"))
+        head = next((_obj(ref.get("object")).get("sha") for ref in refs
+                     if ref.get("ref") == f"refs/heads/{branch}"), None)
+        if open_pull is not None and head is not None:
+            commit = _obj(self.github.get(f"{api}/git/commits/{head}"))
+            same = str(commit.get("message", "")).splitlines()[:1] == [title]
+            pull = _obj(self.github.get(f"{api}/pulls/{open_pull.get('number')}"))
+            if same and pull.get("mergeable") is not False:
+                return "pull_open"
         files = {config: moved_release_line((self.root / config).read_text(encoding="utf-8"), newest.version,
                                             sha256(newest.lock))}
         moved = _load(self.root / config, files[config])
@@ -319,24 +340,32 @@ class Follower:
         if deploy.lock_path is not None:
             files[deploy.lock_path.as_posix()] = newest.lock.decode("utf-8")
         if self.dry_run:
-            return "would_open"
-        refs = _rows(self.github.get(f"/repos/{self.repository}/git/matching-refs/heads/{branch}"))
-        if not any(ref.get("ref") == f"refs/heads/{branch}" for ref in refs):
-            self.push(branch, files, f"chore({deploy.product}): follow release {newest.version}")
-        title = f"chore({deploy.product}): follow release {newest.version}"
-        if self.open_pull is None or not self.open_pull(branch, title, self.body(config, deploy, newest)):
+            return "would_update" if open_pull is not None else "would_open"
+        commit_sha = self.commit(files, title)
+        if head is None:
+            _ = self.github.post(f"{api}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit_sha})
+        else:
+            # The branch belongs to this follower alone; it is rebuilt on the current base, never merged into.
+            _ = self.github.patch(f"{api}/git/refs/heads/{branch}", {"sha": commit_sha, "force": True})
+        body = self.body(config, deploy, newest)
+        if open_pull is not None:
+            _ = self.github.patch(f"{api}/pulls/{open_pull.get('number')}", {"title": title, "body": body})
+            return "updated"
+        if self.open_pull is None or not self.open_pull(branch, title, body):
             raise Failed("pull_not_opened")
         return "opened"
 
-    def push(self, branch: str, files: Mapping[str, str], message: str) -> None:
+    def commit(self, files: Mapping[str, str], message: str) -> str:
         api = f"/repos/{self.repository}/git"
         base_tree = _obj(_obj(self.github.get(f"{api}/commits/{self.base_sha}")).get("tree")).get("sha")
         entries: list[object] = [{"path": path, "mode": "100644", "type": "blob", "content": content}
                                  for path, content in files.items()]
         tree = _obj(self.github.post(f"{api}/trees", {"base_tree": base_tree, "tree": entries})).get("sha")
-        commit = _obj(self.github.post(f"{api}/commits", {"message": message, "tree": tree,
-                                                          "parents": [self.base_sha]})).get("sha")
-        _ = self.github.post(f"{api}/refs", {"ref": f"refs/heads/{branch}", "sha": commit})
+        sha = _obj(self.github.post(f"{api}/commits", {"message": message, "tree": tree,
+                                                       "parents": [self.base_sha]})).get("sha")
+        if not isinstance(sha, str):
+            raise Failed("answer_malformed")
+        return sha
 
     def body(self, config: str, deploy: host_deploy.Deploy, newest: Newest) -> str:
         source = (f"`{deploy.lock_path}`, compiled again by its header's command" if deploy.lock_path is not None

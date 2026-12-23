@@ -12,8 +12,10 @@ TEMPLATE = "https://github.com/example/product/releases/download/v{version}/{ass
 
 
 class FakeGitHub:
-    def __init__(self, *, assets: list[str], pulls: list[Json]) -> None:
-        self.assets, self.pulls = assets, pulls
+    def __init__(self, *, assets: list[str], pulls: list[Json], head: str | None = None,
+                 head_message: str = "", mergeable: bool | None = True) -> None:
+        self.assets, self.pulls, self.head = assets, pulls, head
+        self.head_message, self.mergeable = head_message, mergeable
         self.posted: list[str] = []
 
     def get(self, path: str) -> object:
@@ -28,14 +30,23 @@ class FakeGitHub:
         if "/pulls?" in path:
             return self.pulls
         if "/git/matching-refs/" in path:
-            return []
+            return [] if self.head is None else [{"ref": "refs/heads/release-follow/example",
+                                                  "object": {"sha": self.head}}]
+        if self.head is not None and path.endswith(f"/git/commits/{self.head}"):
+            return {"message": self.head_message, "tree": {"sha": "h" * 40}}
         if "/git/commits/" in path:
             return {"tree": {"sha": "t" * 40}}
+        if "/pulls/" in path:
+            return {"mergeable": self.mergeable}
         raise AssertionError(path)
 
     def post(self, path: str, body: Json) -> object:
         self.posted.append(path)
         return {"sha": "c" * 40}
+
+    def patch(self, path: str, body: Json) -> object:
+        self.posted.append(f"PATCH {path} {json.dumps(body, sort_keys=True)}")
+        return {}
 
 
 def follower(tmp_path: Path, github: FakeGitHub, opened: list[str]) -> Follower:
@@ -76,14 +87,38 @@ def test_a_pin_pull_request_already_open_is_not_opened_twice(tmp_path: Path, cap
     opened: list[str] = []
     github = FakeGitHub(assets=["host.lock"], pulls=[])
     assert run(follower(tmp_path, github, opened), "test") == 0
-    assert opened == ["release-follow/example-1.0.1"]
+    assert opened == ["release-follow/example"]
     assert github.posted == ["/repos/example/config/git/trees", "/repos/example/config/git/commits",
                              "/repos/example/config/git/refs"]
     tree = (tmp_path / "product" / "config.yaml").read_text()
     assert '"version": "1.0.0"' in tree  # the checkout is never edited; the commit carries the change
 
-    github.pulls, github.posted = [{"state": "open", "merged_at": None}], []
+    title = "chore(example): follow release 1.0.1"
+    github.pulls, github.posted = [{"number": 5, "state": "open", "merged_at": None, "title": title}], []
+    github.head, github.head_message = "h" * 40, title
     (again := tmp_path / "again").mkdir()
     assert run(follower(again, github, opened), "test") == 0
-    assert opened == ["release-follow/example-1.0.1"] and not github.posted
+    assert opened == ["release-follow/example"] and not github.posted
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["outcome"] == "pull_open"
+
+
+def test_a_newer_release_moves_the_open_proposal_and_a_declined_version_is_not_offered_again(
+        tmp_path: Path, capsys) -> None:
+    opened: list[str] = []
+    stale = "chore(example): follow release 1.0.0.9"
+    old: Json = {"number": 5, "state": "open", "merged_at": None, "title": stale}
+    github = FakeGitHub(assets=["host.lock"], pulls=[old], head="h" * 40, head_message=stale)
+    assert run(follower(tmp_path, github, opened), "test") == 0
+    assert not opened  # no second proposal for the same pin
+    assert github.posted[:2] == ["/repos/example/config/git/trees", "/repos/example/config/git/commits"]
+    assert github.posted[2] == 'PATCH /repos/example/config/git/refs/heads/release-follow/example {"force": true, "sha": "' + "c" * 40 + '"}'
+    assert github.posted[3].startswith('PATCH /repos/example/config/pulls/5 {"body": ')
+    assert '"title": "chore(example): follow release 1.0.1"' in github.posted[3]
+    assert json.loads(capsys.readouterr().out)["outcome"] == "updated"
+
+    declined: Json = {"number": 6, "state": "closed", "merged_at": None, "title": "chore(example): follow release 1.0.1"}
+    github.pulls, github.posted, github.head = [declined], [], None
+    (again := tmp_path / "again").mkdir()
+    assert run(follower(again, github, opened), "test") == 0
+    assert not opened and not github.posted
+    assert json.loads(capsys.readouterr().out)["outcome"] == "declined"
