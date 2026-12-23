@@ -633,7 +633,7 @@ The exit status is 0 only for a published `ok`, 3 only for a published `attentio
 
 ### `alert_delivery` — does an alert sent from here reach the alert log
 
-`python -m nousergon_lib.alert_delivery --bus BUS --log s3://BUCKET/PREFIX/ --identity NAME --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]` sends one alert marked as a synthetic probe to the EventBridge bus and looks for its nonce in the log that readers of alerts use. It is `attention` when the bus refuses it or it does not arrive in time, and `unknown` when the log can't be read. The probe is also the log's coverage marker: readers close nothing while the last one is too old, so run it well within the longest gap they allow. Without `--publish` nothing is sent. The caller needs `events:PutEvents` on the bus and read and list on the log.
+`python -m nousergon_lib.alert_delivery --bus BUS --log s3://BUCKET/PREFIX/ --identity NAME --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]` sends one alert marked as a synthetic probe to the EventBridge bus and looks for its nonce in the log that readers of alerts use. It is `attention` when the bus answers that it did not take it or it does not arrive in time, and `unknown` when the call itself fails or the log can't be read. The probe is also the log's coverage marker: readers close nothing while the last one is too old, so run it well within the longest gap they allow. Without `--publish` nothing is sent. The caller needs `events:PutEvents` on the bus and read and list on the log.
 
 ### `actions_billing` — daily GitHub Actions minutes against a daily cap
 

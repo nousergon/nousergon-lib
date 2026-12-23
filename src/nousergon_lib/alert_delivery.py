@@ -10,9 +10,10 @@ event carries a fresh nonce, so another alert that arrives at the same time prov
 The probe is also the log's coverage marker: a reader that finds no probe for longer than the interval knows
 that the log is incomplete, and that a quiet log is no proof of health. So the origin is fixed.
 
-It is ``attention`` when the bus refuses the event or the event does not arrive within ``--wait-seconds``, and
-``unknown`` when the log can't be read. :func:`nousergon_lib.run_check.run_check` publishes the verdict. Without
-``--publish`` nothing is sent, because a sent probe is a write: the run only shows that the log can be listed.
+It is ``attention`` when the bus answers that it did not take the event or the event does not arrive within
+``--wait-seconds``, and ``unknown`` when the call itself fails or the log can't be read. Neither passes.
+:func:`nousergon_lib.run_check.run_check` publishes the verdict. Without ``--publish`` nothing is sent, because a
+sent probe is a write: the run only shows that the log can be listed.
 """
 
 from __future__ import annotations
@@ -86,7 +87,8 @@ class Log:
 
     def holds(self, text: bytes) -> bool:
         """Whether an object that arrived since the last call holds ``text``."""
-        for day in sorted({self.start.date(), _now().date()}):
+        # An object carries the date of its oldest event, so just after midnight that can be yesterday.
+        for day in sorted({(self.start - SKEW).date(), _now().date()}):
             pages = self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=f"{self.prefix}dt={day}/")
             for item in [item for page in pages for item in _Page.model_validate(page).Contents]:
                 if item.Key in self.read or item.LastModified < self.start - SKEW:

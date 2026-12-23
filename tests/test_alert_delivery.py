@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator
+from datetime import timedelta
 from typing import Any
 
 import boto3
@@ -66,6 +67,12 @@ def test_a_delivered_alert_reads_as_lost_or_is_not_a_coverage_marker(bus: dict[s
     detail = json.loads(event["Detail"])
     assert (event["EventBusName"], event["DetailType"], detail["origin"], detail["severity"], detail["state"]) == (
         "example-bus", "nousergon.alert.v1", "alert-transport-liveness", "info", None)
+
+
+def test_a_delivered_alert_reads_as_lost_just_after_midnight(bus: dict[str, Any]) -> None:
+    midnight = alert_delivery._now().replace(hour=0, minute=0, second=10)  # pyright: ignore[reportPrivateUsage]
+    land(f"{midnight - timedelta(days=1):%Y-%m-%d}", "a")("nonce")
+    assert alert_delivery.Log(boto3.client("s3"), BUCKET, "alerts/", midnight).holds(b"nonce")
 
 
 def test_another_alert_in_the_log_passes_for_the_probe(bus: dict[str, Any]) -> None:
