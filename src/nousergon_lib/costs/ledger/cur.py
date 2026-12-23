@@ -263,20 +263,44 @@ def closed_report(result: BillingPeriod, month: date, revision: str, last_modifi
     }
 
 
-def publish_closed_period(s3: S3Client, export: CurExport, read: Read, put: Put, key: str, month: date) -> bool:
+def publish_closed_period(
+    s3: S3Client,
+    export: CurExport,
+    read: Read,
+    put: Put,
+    key: str,
+    month: date,
+    lines: Mapping[str, Mapping[str, object]] | None = None,
+) -> bool:
     """Publish a closed month once per export revision, through the ledger's own ``read`` and ``put``
-    (which refuses a key outside its prefix). Returns whether it wrote."""
+    (which refuses a key outside its prefix). Returns whether it wrote.
+
+    ``lines`` are the month's lines as the ledger held them at month end: each line's budget_usd, and
+    its credit and paid split where it has credits. A month is graded against these, never against the
+    config's budgets, which by then are the next month's. Without them the record says so (``lines``
+    is null) rather than borrowing today's budgets. A record that lacked them is rewritten once they
+    are known, and a later export revision keeps the ones an earlier record carried."""
     objects = export.objects(s3, month)
     if not objects:
         return False
     versions = sorted((str(o["Key"]), str(o["ETag"]), cast(datetime, o["LastModified"]).isoformat()) for o in objects)
     revision = hashlib.sha256(json.dumps(versions).encode()).hexdigest()
     previous = read(key)
-    if previous is not None and previous.get("revision") == revision:
+    kept = previous.get("lines") if previous is not None else None
+    if lines:
+        month_end: object = {k: dict(v) for k, v in lines.items()}
+    else:
+        # A later export revision keeps the month-end lines an earlier record carried.
+        month_end = cast(dict[str, object], kept) if isinstance(kept, dict) and kept else None
+    if previous is not None and previous.get("revision") == revision and (not lines or kept):
         return False
     result, count = export.aggregate(s3, month, objects, closed=True)
     if not result.charge_types:
         raise ValueError(f"No billing rows for {month:%Y-%m} in the CUR export")
     report = closed_report(result, month, revision, max(v[2] for v in versions), count)
+    report["lines"] = month_end
+    report["lines_source"] = (
+        "ledger at month end" if month_end else "unknown: the ledger did not hold this month at its end"
+    )
     put(key, report)
     return True

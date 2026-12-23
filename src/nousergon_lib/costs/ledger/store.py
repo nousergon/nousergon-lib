@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
@@ -287,6 +287,9 @@ class LedgerState:
     window: datetime | None = None
     #: When the outbox last went from empty to holding rows; cleared by a flush.
     pending_since: datetime | None = None
+    #: Each recently closed month's lines as the ledger held them at month end (see month_end_lines),
+    #: kept until the month's closed record carries them: the config by then holds the next month's budgets.
+    closed: dict[str, dict[str, dict[str, object]]] = field(default_factory=lambda: {})
 
     def note_pending(self, now: datetime) -> None:
         if not (self.costs or self.usage):
@@ -316,6 +319,7 @@ class LedgerState:
             for m, resets, rows in cast(list[tuple[str, str, object]], body["weeks"])
         ]
         window, since = body.get("window"), body.get("pending_since")
+        closed = body.get("closed")
         return cls(
             str(body["period"]),
             _decode(body["month"]),
@@ -324,6 +328,7 @@ class LedgerState:
             _decode(body["usage"]),
             datetime.fromisoformat(window) if isinstance(window, str) else None,
             datetime.fromisoformat(since) if isinstance(since, str) else None,
+            cast(dict[str, dict[str, dict[str, object]]], closed) if isinstance(closed, dict) else {},
         )
 
     def save(self, path: Path) -> None:
@@ -337,8 +342,37 @@ class LedgerState:
             "usage": _encode(self.usage),
             "window": self.window.isoformat() if self.window is not None else None,
             "pending_since": self.pending_since.isoformat() if self.pending_since is not None else None,
+            "closed": self.closed,
         }
         atomic_write(path, json.dumps(body))
+
+
+def _usd(value: object) -> float | None:
+    return None if value is None else round(float(cast(float, value)), 2)
+
+
+def month_end_lines(month: Sequence[Values], credited: Collection[str]) -> dict[str, dict[str, object]]:
+    """Each line's month-end budget and figures from its last day in the readback. A credited line also
+    carries its credit and paid split, unknown (None) when the split was unknown."""
+    last: dict[str, Values] = {}
+    for r in sorted(month, key=lambda r: cast(date, r[DAY])):
+        last[str(r[LINE])] = r
+    out: dict[str, dict[str, object]] = {}
+    for line_id, r in sorted(last.items()):
+        mtd = _usd(r[MTD])
+        entry: dict[str, object] = {
+            "provider": r[PROVIDER],
+            "label": r[LABEL],
+            "day": cast(date, r[DAY]).isoformat(),
+            "budget_usd": _usd(r[BUDGET]),
+            "mtd_usd": mtd,
+        }
+        if line_id in credited:
+            credit = _usd(r[CREDIT])
+            entry["credit_usd"] = credit
+            entry["paid_usd"] = None if credit is None or mtd is None else round(mtd - credit, 2)
+        out[line_id] = entry
+    return out
 
 
 def buffer(

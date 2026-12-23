@@ -1001,3 +1001,27 @@ def test_a_failed_clear_is_sent_again_on_the_next_run(world: tuple[FakeS3, FakeD
     assert "cleared:stale" in summary["alerts"] and summary["errors"] == []
     assert delivered.sent == ["Costs page: stale cleared."]
     assert s3.json("ops/checks/ledger/health.json")["pending_clears"] == []
+
+
+def test_a_closed_month_carries_its_month_end_budgets_not_the_next_months(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    """The monthly review graded March against April's budgets when only table.json held budgets."""
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db))
+    april_budgets = settings().model_dump(mode="python", exclude_none=True)["providers"]
+    april_budgets["vendor_a"]["monthly_budget_usd"] = 99.0
+    april = datetime(2026, 4, 2, 0, 12, tzinfo=UTC)
+    assert run(ledger(tmp, s3, db, april, providers=april_budgets))["closed"] == ["2026-03"]
+    record = s3.json("ops/checks/ledger/shadow/monthly/2026-03.json")
+    lines = record["lines"]
+    assert record["lines_source"] == "ledger at month end"
+    assert lines["vendor_a"]["budget_usd"] == 40.0  # March's budget, not April's 99
+    assert "credit_usd" not in lines["vendor_a"]
+    b = lines["vendor_b"]
+    assert b["budget_usd"] == 20.0 and b["credit_usd"] is not None
+    assert b["paid_usd"] == pytest.approx(b["mtd_usd"] - b["credit_usd"])
+    assert lines["aws:Example Compute"]["budget_usd"] == 40.0
+    # A later run with no month-end view (a lost state directory) keeps the record's lines.
+    fresh = tmp / "fresh"
+    fresh.mkdir()
+    assert run(ledger(fresh, s3, db, april + timedelta(minutes=5)))["closed"] == []
+    assert s3.json("ops/checks/ledger/shadow/monthly/2026-03.json")["lines"] == lines

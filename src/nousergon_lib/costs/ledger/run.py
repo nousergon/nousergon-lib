@@ -71,6 +71,7 @@ from nousergon_lib.costs.ledger.store import (
     Values,
     buffer,
     flush,
+    month_end_lines,
 )
 from nousergon_lib.costs.ledger.trust import (
     AlertsModule,
@@ -143,6 +144,10 @@ def collect_month(
     day = read_at.astimezone(UTC).date()
     # The reading's month: read_current gives the document the month of the time it stamps as checked_at.
     period = day.strftime("%Y-%m")
+    if state.period and state.period != period and state.month:
+        # The month closed: keep its lines as they stood, budgets included, for its closed record.
+        state.closed[state.period] = month_end_lines(state.month, credited_lines(config))
+        state.closed = {p: state.closed[p] for p in sorted(state.closed)[-2:]}
     pending: dict[RowKey, Values] = {(r[2], r[1]): r for r in state.costs}
     stored: dict[RowKey, Values] = {(r[LINE], r[DAY]): r for r in state.month} if state.period == period else {}
     keys = ("line_id", "day")
@@ -315,7 +320,9 @@ def run(ledger: Ledger) -> dict[str, object]:
     ledger.step = "closed months"
     for month in closed_months(now):
         try:
-            if publish_closed_period(ledger.s3, export, ledger.read, ledger.put, config.monthly_key(month), month):
+            lines = state.closed.get(f"{month:%Y-%m}")
+            key = config.monthly_key(month)
+            if publish_closed_period(ledger.s3, export, ledger.read, ledger.put, key, month, lines):
                 closed.append(f"{month:%Y-%m}")
         except Exception as exc:  # noqa: BLE001 - one closed month must not hide the other
             errors.append(f"closed {month:%Y-%m}: {type(exc).__name__}")
