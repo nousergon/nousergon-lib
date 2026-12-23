@@ -54,6 +54,27 @@ class SpendConfig(_Model):
         return self
 
 
+class CodexPlanSource(_Model):
+    """Read a plan usage window through the Codex app-server, without a model call."""
+
+    meter: Literal["codex_plan"]
+    codex_bin: Annotated[str, Field(pattern=r"^/")]
+    codex_home: Annotated[str, Field(pattern=r"^/")]
+    window_minutes: Annotated[int, Field(gt=0)]
+    timeout_seconds: Annotated[float, Field(gt=0, le=60)]
+
+
+class PlanConfig(_Model):
+    """One plan usage record and its fleet check, separate from dollar spend."""
+
+    check_id: Annotated[str, Field(min_length=1)]
+    checks_bucket: Annotated[str, Field(min_length=1)]
+    cadence_minutes: Annotated[int, Field(gt=0)]
+    grace_minutes: Annotated[int, Field(gt=0)]
+    record: Annotated[str, Field(pattern=r"^s3://[^/]+/.+\.json$")]
+    source: CodexPlanSource
+
+
 class LastRead(_Model):
     """A good reading: month-to-date dollars, and the budget they were compared with."""
 
