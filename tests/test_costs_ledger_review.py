@@ -372,24 +372,31 @@ def test_a_stored_final_whose_aws_figure_changed_is_restated(s3: S3) -> None:
     assert s3.puts == []
 
 
-def test_a_send_record_the_old_job_writes_during_the_run_is_kept(s3: S3) -> None:
+def test_a_final_the_old_job_writes_during_the_run_is_never_overwritten(s3: S3) -> None:
     s3.add(BUCKET, f"{OUT}2026-02.json", old_job_report())
-    sent = {"sent_at": "2026-03-05T13:30:05+00:00", "status": "PRELIMINARY", "total_usd": 61.0, "aws_usd": 36.4}
     key = f"{OUT}2026-02.json"
-    s3.after_get[key] = [lambda: s3.add(BUCKET, key, old_job_report(sent=sent))]  # after this run's first read
-    assert close(s3) == "written PRELIMINARY"
-    assert report(s3)["telegram"] == sent
-
-
-def test_a_write_racing_the_old_job_fails_rather_than_lose_its_send_record(s3: S3) -> None:
-    s3.add(BUCKET, f"{OUT}2026-02.json", old_job_report())
-    sent = {"sent_at": "2026-03-05T13:30:05+00:00", "status": "PRELIMINARY", "total_usd": 61.0, "aws_usd": 36.4}
-    key = f"{OUT}2026-02.json"
-    s3.after_get[key] = [lambda: None, lambda: s3.add(BUCKET, key, old_job_report(sent=sent))]  # after the re-read
-    with pytest.raises(ClientError):
+    final = old_job_report("FINAL", export_total=36.4, sent={"sent_at": "2026-03-05T13:30:05+00:00"})
+    s3.after_get[key] = [lambda: s3.add(BUCKET, key, final)]  # right after this run's read
+    with pytest.raises(rv.Changed):
         close(s3)
-    assert report(s3)["telegram"] == sent
-    assert close(s3) == "written PRELIMINARY" and report(s3)["telegram"] == sent  # the next run writes it
+    assert s3.puts == []  # neither the document nor the index was written
+    before = s3.objects[(BUCKET, key)]
+    assert close(s3) == "kept"  # the next run starts over and keeps the old job's FINAL
+    assert s3.puts == [] and s3.objects[(BUCKET, key)] == before
+
+
+def test_a_run_that_died_after_the_report_writes_only_the_rest_next_time(s3: S3) -> None:
+    s3.fail_put = {f"{OUT}2026-02.md"}
+    with pytest.raises(RuntimeError):
+        close(s3)
+    assert s3.puts == [f"{OUT}2026-02.json"]
+    s3.fail_put = set()
+    s3.puts.clear()
+    assert close(s3, ON_THE_3RD + timedelta(minutes=5)) == "document and index written PRELIMINARY"
+    assert s3.puts == [f"{OUT}2026-02.md", f"{OUT}latest.json"]
+    s3.puts.clear()
+    assert close(s3, ON_THE_3RD + timedelta(minutes=10)) == "unchanged PRELIMINARY"
+    assert s3.puts == []
 
 
 def test_a_report_another_writer_put_over_is_restored_on_the_next_run(s3: S3) -> None:
@@ -417,7 +424,7 @@ def test_a_report_another_writer_put_over_is_restored_on_the_next_run(s3: S3) ->
     s3.add(BUCKET, f"{OUT}latest.json", {"months": [row]})
     s3.puts.clear()
     assert close(s3, ON_THE_3RD + timedelta(hours=8)) == "written PRELIMINARY"
-    assert s3.puts == [f"{OUT}2026-02.md", f"{OUT}latest.json", f"{OUT}2026-02.json"]  # the compared JSON last
+    assert s3.puts == [f"{OUT}2026-02.json", f"{OUT}2026-02.md", f"{OUT}latest.json"]  # the conditional JSON first
     restored = report(s3)
     assert "invoiced_net_usd" not in restored["aws"] and restored["status_reason"] == "export carries no invoice id"
     assert restored["telegram"] == sent  # so the old job does not send February again on the 5th

@@ -123,11 +123,25 @@ class _Writer:
 # Not ``nousergon_lib.artifact_resolution.get_json``: it logs the exception's text with the bucket and key,
 # which the ledger never prints (it reports a failure by type only), and it returns a JSON array as if it
 # were an object. These two keep its rule otherwise: only NoSuchKey or 404 is "missing", anything else raises.
-def _missing(exc: BaseException) -> bool:
+def _code(exc: BaseException) -> object:
+    """The AWS error code of a botocore ClientError, else ``None``."""
     response = getattr(exc, "response", None)
     error = cast(Doc, response).get("Error") if isinstance(response, Mapping) else None
-    code = cast(Doc, error).get("Code") if isinstance(error, Mapping) else None
-    return code in ("NoSuchKey", "404")
+    return cast(Doc, error).get("Code") if isinstance(error, Mapping) else None
+
+
+def _missing(exc: BaseException) -> bool:
+    return _code(exc) in ("NoSuchKey", "404")
+
+
+def _read_bytes(s3: S3Client, bucket: str, key: str) -> bytes | None:
+    """The object's bytes, or ``None`` only when S3 says there is none."""
+    try:
+        return cast(Body, s3.get_object(Bucket=bucket, Key=key)["Body"]).read()
+    except Exception as exc:
+        if _missing(exc):
+            return None
+        raise
 
 
 def _read(s3: S3Client, bucket: str, key: str) -> Doc | None:
@@ -216,6 +230,14 @@ def grade(actual: float | None, budget: float | None) -> Grade:
 
 
 # ── is the month invoiced? ─────────────────────────────────────────────────
+
+
+#: S3's answers to a conditional put whose object moved.
+PRECONDITION_CODES = ("PreconditionFailed", "ConditionalRequestConflict", "412", "409")
+
+
+class Changed(RuntimeError):
+    """The stored report changed between this run's read and its write: nothing was written."""
 
 
 class ExportMoved(ValueError):
@@ -738,7 +760,7 @@ def close(s3: S3Client, export: CurExport, config: LedgerConfig, month: date, no
     prefix = out_prefix(spec)
     bucket = config.bucket
     report_key = f"{prefix}{month:%Y-%m}.json"
-    stored = _read(s3, bucket, report_key)
+    stored, stored_tag = _read_tagged(s3, bucket, report_key)
     stored_aws = _map((stored or {}).get("aws"))
     revision = record["revision"]
     ours = stored is not None and _text(stored_aws.get("export_revision")) is not None
@@ -777,24 +799,33 @@ def close(s3: S3Client, export: CurExport, config: LedgerConfig, month: date, no
     kept, changed = settle(stored, report)
     new_index = update_index(index, kept, prefix)
     writer = _Writer(s3, bucket, prefix)
+    md_key = f"{prefix}{month:%Y-%m}.md"
+    document = render_markdown(kept)
     if changed:
-        # The report's JSON goes last: it is what the next run compares, so a run that dies part way
-        # leaves it old and the next run writes all three again.
-        writer.put(f"{prefix}{month:%Y-%m}.md", render_markdown(kept), "text/markdown; charset=utf-8")
+        # The report's JSON goes first, and only over the very version this run read and built from (S3's
+        # conditional put; absent: only if still absent). If another writer, such as the old job, wrote in
+        # between, nothing is written and the run fails as Changed; the next run starts over from what it
+        # wrote. The JSON carries the telegram record of the version it replaces.
+        condition = {"IfMatch": stored_tag} if stored_tag else {"IfNoneMatch": "*"}
+        try:
+            writer.put(report_key, _dumps(kept), "application/json", **condition)
+        except Exception as exc:
+            if _code(exc) in PRECONDITION_CODES:
+                raise Changed("the report changed after this run read it") from None
+            raise
+        writer.put(md_key, document, "text/markdown; charset=utf-8")
         writer.put(prefix + INDEX, _dumps(new_index), "application/json")
-        # The old job may have written since this run read the report: read it again just before the write,
-        # carry its newest Telegram record, and write only if it is still that object (S3's conditional
-        # put), so a record of a send is never lost. A conflict fails this run; the next run writes again.
-        latest, tag = _read_tagged(s3, bucket, report_key)
-        if latest is not None and SENT in latest:
-            kept[SENT] = latest[SENT]
-        condition = {"IfMatch": tag} if tag else {"IfNoneMatch": "*"}
-        writer.put(report_key, _dumps(kept), "application/json", **condition)
         return f"written {status}"
+    # The JSON is this run's already. A run that died after writing it left the document or the index
+    # behind: write whichever differs from what this report renders, and nothing when both match.
+    wrote: list[str] = []
+    if _read_bytes(s3, bucket, md_key) != document.encode("utf-8"):
+        writer.put(md_key, document, "text/markdown; charset=utf-8")
+        wrote.append("document")
     if _plain(new_index) != _plain(index):
         writer.put(prefix + INDEX, _dumps(new_index), "application/json")
-        return f"index written {status}"
-    return f"unchanged {status}"
+        wrote.append("index")
+    return f"{' and '.join(wrote)} written {status}" if wrote else f"unchanged {status}"
 
 
 def _dumps(doc: Doc) -> str:
