@@ -13,6 +13,16 @@ updates:
       interval: weekly
     cooldown:
       semver-major-days: 30
+    # Generated from the semgrep pin alone; its header has the command. An update of one line in it breaks Semgrep.
+    exclude-paths:
+      - scripts/semgrep.lock.txt
+    # The semgrep pin in the dev extra allows no newer ones, and one impossible update stops the whole group.
+    # When the pin moves, compare these with its requirements.
+    ignore:
+      - dependency-name: jsonschema
+        versions: [">=4.26"]
+      - dependency-name: tomli
+        versions: [">=2.5"]
     groups:
       minor-and-patch:
         update-types:
