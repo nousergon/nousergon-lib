@@ -504,6 +504,89 @@ def test_a_fault_in_one_product_or_nothing_to_check_fails_and_the_others_are_sti
     assert json.loads(out.splitlines()[-1])["ok"] is False and '"product": "waiting", "ok": true' in out
 
 
+REGISTRY_ROW = {
+    "component_id": "example",
+    "owning_repo": "example",
+    "substrate": "shared-box",
+    "origin": "systemd:example",
+    "owner": "example",
+    "lifecycle": "in-service",
+    "signals": {name: {"status": "emitted"} for name in ("execution", "cost", "resource", "data", "outcome")},
+    **dict.fromkeys(
+        ("authority_tier", "log_location", "alert_channel", "severity_source", "console_surface", "retention"),
+        "stated",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("files", "retired_uses", "reason"),
+    [
+        (
+            {"example/settings.yaml": "a: 1\npath: /srv/old-home/x\n"},
+            {},
+            "example/settings.yaml:2: uses old-home, which is retired",
+        ),
+        ({"example/settings.yaml": "# /srv/old-home/x\na: 1  # was old-home\n"}, {}, None),
+        (
+            {
+                "example/settings.yaml": (
+                    "a: old-home-I12\nb: old-home-PR12\nc: old-home#12\n"
+                    "d: https://github.com/example/old-home/issues/12\n"
+                )
+            },
+            {},
+            None,
+        ),
+        ({"example/settings.yaml": "a: old-home-2\nb: my-old-home\n"}, {}, None),
+        (
+            {"example/observability.d/example.yaml": {**REGISTRY_ROW, "log_location": "/srv/old-home/x"}},
+            {},
+            None,
+        ),
+        ({"example/settings.yaml": "path: /srv/old-home/x\n"}, {"example/settings.yaml": "until it moves"}, None),
+        ({"example/settings.yaml": "path: /srv/old-home/x\n"}, {"example": "until it moves"}, None),
+        ({}, {"example/settings.yaml": "until it moves"}, "retired_uses: example/settings.yaml allowed nothing"),
+    ],
+    ids=[
+        "a-file-that-names-a-retired-repository",
+        "a-name-only-in-comments",
+        "a-name-only-as-references",
+        "a-name-inside-longer-names",
+        "a-name-in-a-registry-row",
+        "allowed-by-its-file",
+        "allowed-by-its-folder",
+        "a-stale-allowance",
+    ],
+)
+def test_a_tracked_file_that_still_names_a_retired_repository_is_refused(
+    repository: Repository,
+    capsys: pytest.CaptureFixture[str],
+    files: dict[str, object],
+    retired_uses: dict[str, str],
+    reason: str | None,
+) -> None:
+    repository.put(
+        "repository.yaml",
+        {
+            "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
+            "refusal": "configuration only",
+            "warn_file_lines": 40,
+            "retired_repositories": ["old-home"],
+            "retired_uses": retired_uses,
+        },
+    )
+    for name, body in files.items():
+        repository.put(name, body)
+    code = repository.check()
+    out, err = capsys.readouterr()
+    if reason is None:
+        assert code == 0, err
+    else:
+        assert code == 1
+        assert reason in err
+
+
 def test_a_products_own_failed_check_is_reported_and_not_passed_over(
     repository: Repository, capsys: pytest.CaptureFixture[str]
 ) -> None:
