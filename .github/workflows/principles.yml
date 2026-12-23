@@ -26,7 +26,7 @@ jobs:
           base: ${{ steps.pr-base.outputs.sha || github.event.merge_group.base_sha }}
           head: ${{ github.sha }}
       # Says which changes a red-line check would hold, and holds none, not even when it fails itself.
-      - uses: nousergon/nousergon-lib/.github/actions/red-line@719de60f67665db2bd887ac5a96f7494daae2c80
+      - uses: nousergon/nousergon-lib/.github/actions/red-line@497b08c40810cb36549f8866b4315d9911e83f35
         continue-on-error: true
         timeout-minutes: 5
         with:

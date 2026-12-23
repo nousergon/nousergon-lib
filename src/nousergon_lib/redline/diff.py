@@ -368,7 +368,7 @@ _IAM_LINE = re.compile(
 
 def _template_findings(c: Change) -> list[Finding]:
     """An infrastructure tree's templates and scripts (not its tests); a grant in its other code is
-    the general ``iam-grant-in-script`` rule's, which this class turns off."""
+    the general ``iam-grant-in-script`` rule's."""
     if is_test(c.path) or not c.path.endswith(TEMPLATE_SUFFIXES):
         return []
     hits = [ln.strip() for ln in code_lines(c.path, c.added) if _IAM_LINE.search(ln)]
@@ -824,8 +824,13 @@ def _authority_hit(path: str, scope: Scope) -> str | None:
     return scope.authority([path]) if scope.authority else None
 
 
+#: A module that by its name decides risk, size, orders or halts. It counts in every repository, so one that
+#: starts to trade can't be missed because nobody listed it.
+_TRADES = re.compile(r"hard_risk|risk_limits?|position_(?:limits?|sizing)|order_(?:book|intent|router)|kill_switch|gap_stop")
+
+
 def _trading(c: Change, scope: Scope) -> list[Finding]:
-    changed = c.status != "removed" and (code_lines(c.path, c.added) or code_lines(c.path, c.removed))
+    changed = c.status == "removed" or code_lines(c.path, c.added) or code_lines(c.path, c.removed)
     return [Finding(2, c.path, "trading-config", "changes trading configuration")] if changed else []
 
 
@@ -862,7 +867,8 @@ PATH_RULES: tuple[PathRule, ...] = (
     PathRule("template", (1,), "an infrastructure tree: its change may grant access",
              match=lambda p, s: p.startswith(tuple(s.policy.template_roots)), grade=lambda c, s: _template_findings(c)),
     PathRule("trading-config", (2,), "trading configuration", after="stop-if-found", grade=_trading,
-             match=lambda p, s: p.startswith(tuple(s.policy.trading_paths.get(s.repo, ())))),
+             match=lambda p, s: p.startswith(tuple(s.policy.trading_paths.get(s.repo, ())))
+             or bool(_TRADES.fullmatch(PurePosixPath(p).stem)) and not is_test(p)),
     PathRule("check-script", (3,), "a check script: its change may remove a check", tests=False,
              match=lambda p, s: bool(_CHECK_SCRIPT.search(PurePosixPath(p).name)), grade=_check_script),
     PathRule("exemption-list", (3,), "an exemption list: an added entry exempts something", tests=False,
@@ -954,7 +960,7 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
             if dels:
                 out.append(Finding(4, c.path, "irreversible-delete", dels[0]))
             iam_calls = [a.strip() for a in added if re.search(r"\baws\s+iam\s+(?:put|attach|create|update-assume)", a)]
-            if iam_calls and "template" not in names:
+            if iam_calls and not any(f.rule == "iam-grant-in-template" for f in found):
                 out.append(Finding(1, c.path, "iam-grant-in-script", iam_calls[0]))
             exempt = exemptions(c, added)
             if exempt:

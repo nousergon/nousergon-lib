@@ -126,6 +126,7 @@ def test_iam_widening_lists_new_allows_and_dropped_denies() -> None:
     (".github/workflows/x.yml", "      TOKEN: ${{ secrets.DEPLOY_KEY }}", [1]),
     (".github/workflows/x.yml", "      TOKEN: ${{ secrets.GITHUB_TOKEN }}", []),
     ("infrastructure/stack.yaml", "              - s3:PutObject", [1]),
+    ("infrastructure/grant.py", "aws iam put-role-policy --role-name r", [1]),
     ("scripts/grant.sh", "aws iam put-role-policy --role-name r", [1]),
 ])
 def test_new_token_scope_secret_or_grant_is_red_line_1(path: str, added: str, expected: list[int]) -> None:
@@ -141,6 +142,9 @@ def test_trading_value_anywhere_and_any_change_in_a_repos_trading_paths_is_red_l
     assert lines(change("scripts/x.py", "MAX_POSITION_PCT = 0.05", "MAX_POSITION_PCT = 0.04")) == [2]
     assert lines(change("executor/risk.yaml", "  stop: 3", "  stop: 4"), repo="trading-repo") == [2]
     assert lines(change("executor/risk.yaml", "  stop: 3", "  stop: 4")) == [], "trading paths are per repo"
+    assert lines(change("app/hard_risk.py", "FLOOR = 3", "FLOOR = 4"), repo="nobody-listed-me") == [2]
+    assert lines(change("tests/test_hard_risk.py", "FLOOR = 3", "FLOOR = 4"), repo="nobody-listed-me") == []
+    assert lines(rl.Change("app/kill_switch.py", "removed", None), repo="nobody-listed-me") == [2]
 
 
 # ── red line 3: removing or loosening a check, alarm, limit, hold or approval step ──
@@ -621,11 +625,13 @@ def _commit(root: Path, message: str, files: dict[str, str]) -> str:
 
 def test_a_repository_policy_is_read_at_the_base_and_no_answer_is_never_an_empty_policy(clone: Path) -> None:
     without = _git(clone, "rev-parse", "HEAD")
-    assert rl.policy_at(clone, without).guard_code == [rl.POLICY_FILE]
+    shared = rl.policy_at(clone, without)
+    assert {rl.POLICY_FILE, ".github/CODEOWNERS", ".gitleaks"} <= set(shared.guard_code)
+    assert "iam/" in shared.template_roots
     held = _commit(clone, "policy", {rl.POLICY_FILE: "schema_version: 1\nguard_code: [gate/]\n"})
     loosened = _commit(clone, "loosen", {rl.POLICY_FILE: "schema_version: 1\n", "gate/a.py": "x = 1\n"})
     policy = rl.policy_at(clone, held)
-    assert policy.guard_code == ["gate/", rl.POLICY_FILE]
+    assert policy.guard_code == ["gate/", *shared.guard_code]
     assert {f.path for f in rl.classify_change(clone, REPO, held, loosened, policy)} == {"gate/a.py", rl.POLICY_FILE}
     for text in ("schema_version: 2\n", "[", "schema_version: 1\nruleset_globs: [r/*.json]\n"):
         with pytest.raises(rl.PolicyError):
