@@ -77,7 +77,7 @@ jobs:
         run: bash .github/actions/principles/install-actionlint.sh "$(dirname "$(command -v python)")"
 
       - name: Run pytest
-        run: python -m pytest -q --cov --cov-report=term-missing ${CONTEXTS}
+        run: python -m pytest -q -n auto --cov --cov-report=term-missing ${CONTEXTS}
 
       # A question for the author, never a gate: it cannot fail this job.
       - name: New-test coverage
