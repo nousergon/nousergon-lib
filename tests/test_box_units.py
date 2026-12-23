@@ -1,0 +1,285 @@
+"""Recorded systemd answers: no live host, credentials or version-specific clock APIs."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from nousergon_lib import box_units
+from nousergon_lib.host_release import CommandFailed
+from nousergon_lib.run_check import derive
+
+NOW = datetime.fromtimestamp(1700000100, timezone.utc)
+CONFIG = box_units.Config(check_id="example-units", bucket="example-bucket", cadence_minutes=5,
+                          grace_minutes=2, unit_prefixes=["example-"])
+# systemd writes the other timestamps as @<seconds> and LastTriggerUSec as @<microseconds>.
+RUNNING = """Id=example-worker@one.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+Result=success
+UnitFileState=enabled
+InvocationID=0123456789abcdef0123456789abcdef
+TriggeredBy=example-worker.timer
+ActiveEnterTimestamp=@1700000000
+StateChangeTimestamp=@1700000001
+ExecMainStartTimestamp=@1700000000
+ExecMainExitTimestamp=@0
+CPUUsageNSec=20000000000
+MemoryCurrent=4096
+TasksCurrent=3
+NRestarts=0
+ControlGroup=/example.slice/worker
+LastTriggerUSec=@0"""
+FINISHED = """Id=example-job.service
+LoadState=loaded
+ActiveState=inactive
+SubState=dead
+Result=success
+UnitFileState=static
+InvocationID=
+TriggeredBy=example-job.timer
+ActiveEnterTimestamp=
+StateChangeTimestamp=@1700000005
+ExecMainStartTimestamp=@1700000000
+ExecMainExitTimestamp=@1700000005
+CPUUsageNSec=1000000000
+MemoryCurrent=[not set]
+TasksCurrent=18446744073709551615
+NRestarts=0
+ControlGroup=
+LastTriggerUSec="""
+
+
+@pytest.fixture
+def host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(box_units, "CGROUP_ROOT", tmp_path / "cgroup")
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 8192 kB\nMemAvailable: 2048 kB\n", encoding="utf-8")
+    monkeypatch.setattr(box_units, "MEMINFO", meminfo)
+    monkeypatch.setattr(box_units.os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(box_units.os, "getloadavg", lambda: (0.5, 1.0, 2.0))
+    monkeypatch.setenv("INVOCATION_ID", "example-run")
+    peak = box_units.CGROUP_ROOT / "example.slice/worker/memory.peak"
+    peak.parent.mkdir(parents=True)
+    peak.write_text("8192\n", encoding="utf-8")
+
+
+def recorded(monkeypatch: pytest.MonkeyPatch, loaded: str, installed: str, shown: str) -> list[list[str]]:
+    calls: list[list[str]] = []
+
+    def run(argv: Sequence[str]) -> str:
+        calls.append(list(argv))
+        return {"list-units": loaded, "list-unit-files": installed, "show": shown}[argv[1]]
+
+    monkeypatch.setattr(box_units, "run_command", run)
+    return calls
+
+
+def test_a_missing_value_is_null_and_never_zero(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = recorded(monkeypatch, "example-worker@one.service loaded active running\nexample-job.service loaded inactive dead",
+                     "example-job.service static", RUNNING + "\n\n" + FINISHED)
+    document, measured = box_units.read_units(CONFIG, NOW)
+    assert measured.state == "ok"
+    assert measured.detail == "2 units read"
+    assert document.model_dump() == {
+        "generated_utc": "2023-11-14T22:15:00+00:00",
+        "host": {"vcpus": 4, "load_1m": 0.5, "mem_available_bytes": 2097152},
+        "rows": [
+            {"unit": "example-job.service", "kind": "service", "template": None,
+             "active_state": "inactive", "sub_state": "dead", "result": "success", "enabled_state": "static",
+             "started_by": ["example-job.timer"], "invocation_id": None, "since": None,
+             "changed": "2023-11-14T22:13:25+00:00", "last_trigger": None, "cpu_seconds": 1.0,
+             "avg_cpu_share_pct": None, "last_run_seconds": 5.0, "memory_current_bytes": None,
+             "memory_peak_bytes": None, "tasks": None, "restarts": 0},
+            {"unit": "example-worker@one.service", "kind": "service", "template": "example-worker@.service",
+             "active_state": "active", "sub_state": "running", "result": "success", "enabled_state": "enabled",
+             "started_by": ["example-worker.timer"], "invocation_id": "0123456789abcdef0123456789abcdef",
+             "since": "2023-11-14T22:13:20+00:00", "changed": "2023-11-14T22:13:21+00:00", "last_trigger": None,
+             "cpu_seconds": 20.0, "avg_cpu_share_pct": 5.0, "last_run_seconds": None,
+             "memory_current_bytes": 4096, "memory_peak_bytes": 8192, "tasks": 3, "restarts": 0},
+        ],
+    }
+    assert calls == [
+        ["systemctl", "list-units", "--all", "--plain", "--no-legend", "--full", "--type=service,timer,slice"],
+        ["systemctl", "list-unit-files", "--plain", "--no-legend", "--full", "--type=service,timer,slice"],
+        ["systemctl", "show", "--timestamp=unix", "--property=" + ",".join(box_units.PROPERTIES), "--",
+         "example-job.service", "example-worker@one.service"],
+    ]
+    with pytest.raises(ValidationError):
+        document.rows[0].tasks = 0
+
+
+@pytest.mark.parametrize("loaded,shown", [
+    ("example-worker@one.service\nexample-job.service", RUNNING),
+    ("", ""),
+    ("example-worker@one.service\nexample-job.service", RUNNING + "\n\nActiveState=inactive"),
+    ("example-worker@one.service\nexample-job.service", RUNNING + "\n\n" + RUNNING),
+])
+def test_a_unit_that_gave_no_answer_makes_the_record_unknown(
+    host: None, monkeypatch: pytest.MonkeyPatch, loaded: str, shown: str
+) -> None:
+    calls = recorded(monkeypatch, loaded, "", shown)
+    _, measured = box_units.read_units(CONFIG, NOW)
+    assert measured.state == "unknown"
+    status, _, findings = derive([measured], ("systemd-read",), NOW, NOW)
+    assert status == "error"  # run_check represents an unknown measurement as an error record
+    assert findings[0]["key"] == "systemd-read"
+    assert len(calls) == (3 if loaded else 2)
+
+
+def test_a_finished_unit_that_systemd_unloaded_is_still_listed(
+    host: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = recorded(monkeypatch, "other-worker.service loaded active running\nexample-worker@.service loaded inactive dead",
+                     "example-job.service static\nexample-worker@.service disabled\nother-job.service enabled", FINISHED)
+    document, measured = box_units.read_units(CONFIG, NOW)
+    assert [row.unit for row in document.rows] == ["example-job.service"]
+    assert measured.state == "ok"
+    assert calls[-1][-2:] == ["--", "example-job.service"]
+
+
+@pytest.mark.parametrize("kind,active", [("timer", "active"), ("slice", "active"), ("service", "failed")])
+def test_component_failure_is_not_a_collector_finding_and_only_active_services_have_cpu_share(
+    host: None, monkeypatch: pytest.MonkeyPatch, kind: str, active: str
+) -> None:
+    name = f"example-clock.{kind}"
+    shown = RUNNING.replace("example-worker@one.service", name).replace("ActiveState=active", f"ActiveState={active}")
+    # A real systemd answer: LastTriggerUSec is microseconds since the epoch (1700000000.5 s).
+    shown = shown.replace("LastTriggerUSec=@0", "LastTriggerUSec=@1700000000500000")
+    shown = shown.replace("Result=success", "Result=exit-code").replace("ControlGroup=/example.slice/worker", "ControlGroup=/gone")
+    recorded(monkeypatch, name, "", shown)
+    document, measured = box_units.read_units(CONFIG, NOW)
+    row = document.rows[0]
+    assert measured.state == "ok"
+    assert row.kind == kind
+    assert row.avg_cpu_share_pct is None
+    assert row.last_trigger == "2023-11-14T22:13:20.500000+00:00"
+    assert row.memory_peak_bytes is None
+    assert row.result == "exit-code"
+
+
+def test_a_timestamp_systemd_does_not_give_is_null(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    shown = RUNNING.replace("LastTriggerUSec=@0", "LastTriggerUSec=@18446744073709551615")
+    recorded(monkeypatch, "example-worker@one.service", "", shown)
+    document, measured = box_units.read_units(CONFIG, NOW)
+    assert measured.state == "ok"
+    assert document.rows[0].last_trigger is None
+
+
+@pytest.mark.parametrize("missing", ["", "[not set]", "infinity", "18446744073709551615"])
+def test_unavailable_counters_do_not_become_zero(
+    host: None, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    shown = RUNNING.replace("CPUUsageNSec=20000000000", f"CPUUsageNSec={missing}")
+    shown = shown.replace("NRestarts=0", f"NRestarts={missing}").replace("TasksCurrent=3", f"TasksCurrent={missing}")
+    recorded(monkeypatch, "example-worker@one.service", "", shown)
+    document, _ = box_units.read_units(CONFIG, NOW)
+    row = document.rows[0]
+    assert (row.cpu_seconds, row.avg_cpu_share_pct, row.restarts, row.tasks) == (None, None, None, None)
+
+
+def test_unavailable_host_values_are_null(host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(box_units, "MEMINFO", tmp_path / "missing")
+    monkeypatch.setattr(box_units.os, "cpu_count", lambda: None)
+
+    def unavailable() -> tuple[float, float, float]:
+        raise OSError("private error text")
+
+    monkeypatch.setattr(box_units.os, "getloadavg", unavailable)
+    recorded(monkeypatch, "example-worker@one.service", "", RUNNING)
+    document, _ = box_units.read_units(CONFIG, NOW)
+    assert document.host.model_dump() == {"vcpus": None, "load_1m": None, "mem_available_bytes": None}
+    assert document.rows[0].avg_cpu_share_pct is None
+
+
+def test_command_failure_is_unknown_without_command_output(
+    host: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def failed(_argv: Sequence[str]) -> str:
+        raise CommandFailed(1)
+
+    monkeypatch.setattr(box_units, "run_command", failed)
+    measured = box_units.measure(CONFIG, NOW, False)
+    assert measured[0].state == "unknown"
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert lines[0] == {"component": "box-units", "step": "read", "run_id": "example-run", "state": "unknown", "units": 0}
+    assert lines[1]["rows"] == []
+
+
+@pytest.mark.parametrize("text", [
+    "unit_prefixes: []", "unit_prefixes: ['']", "unit_prefixes: [7]", "unit_prefixes: ['   ']",
+    "cadence_minutes: '5'", "cadence_minutes: true", "cadence_minutes: 0", "grace_minutes: 0",
+    "check_id: bad/id", "bucket: ''", "unexpected: secret", "bucket: first\nbucket: secret",
+])
+def test_bad_config_prints_one_safe_json_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str
+) -> None:
+    settings = CONFIG.model_dump()
+    # Replace the tested key rather than introduce an unintended duplicate.
+    key = text.partition(":")[0]
+    settings.pop(key, None)
+    import yaml
+
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(settings) + text + "\n", encoding="utf-8")
+    assert box_units.main(["--config", str(config)]) == 1
+    output = capsys.readouterr().out
+    assert len(output.splitlines()) == 1
+    assert json.loads(output)["step"] == "config"
+    assert "secret" not in output
+
+
+def test_cli_prints_record_and_publish_uses_rehearsal_namespace(
+    host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import yaml
+
+    from nousergon_lib import run_check as checks
+
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(CONFIG.model_dump()), encoding="utf-8")
+    recorded(monkeypatch, "example-job.service", "", FINISHED)
+    stored: list[dict[str, object]] = []
+
+    class S3:
+        def put_object(self, **fields: object) -> None:
+            stored.append(fields)
+
+    class Boto:
+        @staticmethod
+        def client(service: str) -> S3:
+            assert service == "s3"
+            return S3()
+
+    # Patch only this module's dynamic import; changing importlib globally would
+    # break unrelated imports in the complete Python-version test matrix.
+    class Imports:
+        @staticmethod
+        def import_module(name: str) -> type[Boto]:
+            assert name == "boto3"
+            return Boto
+
+    monkeypatch.setattr(box_units, "importlib", Imports)
+    monkeypatch.setattr(box_units.rehearsal, "rehearsal_token", lambda: "example-rehearsal")
+    monkeypatch.setattr(checks, "emit", lambda envelope, **_kwargs: envelope)
+    assert box_units.main(["--config", str(config)]) == 1  # run_check dry runs return 1
+    output = capsys.readouterr().out
+    assert '"status": "ok"' in output
+    assert '"rows":[{' in output
+    assert stored == []
+    assert box_units.main(["--config", str(config), "--publish"]) == 0
+    assert len(stored) == 1
+    assert stored[0]["Key"] == box_units.rehearsal.namespaced_key(
+        "ops/checks/example-units/units.json", "example-rehearsal")
+    assert stored[0]["Bucket"] == CONFIG.bucket
+    assert stored[0]["ContentType"] == "application/json"
+    assert json.loads(stored[0]["Body"])["rows"][0]["unit"] == "example-job.service"
+    output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [line["step"] for line in output] == ["read", "published", "check"]
+    assert all(line["run_id"] == "example-run" for line in output[:2])
