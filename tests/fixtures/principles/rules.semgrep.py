@@ -240,3 +240,5 @@ class Installer:
 # dependencies = ["krepis==0.54.0"]
 # ruleid: fleet-dependency-pin-home
 #   "krepis==0.54.0",
+# ruleid: fleet-dependency-pin-home
+# constraint-dependencies = ["krepis==0.54.0"]

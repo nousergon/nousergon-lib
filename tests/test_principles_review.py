@@ -303,8 +303,30 @@ BROKEN = {"broken.py": "secret = (\n", "latin.py": b"# caf\xe9\n", "pyproject.to
 
 
 @pytest.fixture
-def broken_scan(package_scan, monkeypatch):
-    """Scan trees whose BROKEN files the tools cannot read, with the reports the real tools give."""
+def real_scan(package_scan, monkeypatch):
+    """Scan with the real vulture and ruff."""
+    for name in ("vulture", "ruff"):
+        if shutil.which(name) is None:
+            if os.environ.get("CI"):
+                pytest.fail(f"{name} is not installed; see the install step in test.yml")
+            pytest.skip(f"{name} is not installed")
+    others = principles_review._run
+
+    def run(argv, cwd, codes=(0,)):
+        return (RUN if argv[0] in ("vulture", "ruff") else others)(argv, cwd, codes)
+
+    monkeypatch.setattr(principles_review, "_run", run)
+    return package_scan
+
+
+@pytest.fixture
+def unused_scan(real_scan):
+    return lambda name, text: real_scan({"app.py": "x = 1\n"}, {"app.py": "x = 1\n", name: text}, reasons=True)
+
+
+@pytest.fixture
+def broken_scan(real_scan, monkeypatch):
+    """Scan trees whose BROKEN files the tools cannot read. Only Semgrep's report is made up."""
     others = principles_review._run
 
     def run(argv, cwd, codes=(0,)):
@@ -313,13 +335,10 @@ def broken_scan(package_scan, monkeypatch):
             read = [name for name in payload["paths"]["scanned"] if not (cwd / name).read_bytes().startswith(b"%PDF")]
             payload["paths"]["scanned"] = read
             return done(json.dumps(payload))
-        broken = [path for path in argv if path.endswith("broken.py") and "secret" in (cwd / path).read_text("utf-8")]
-        if argv[0] == "vulture" and broken:
-            return done("", 1, f"{broken[0]}:1: '(' was never closed at \"secret = (\"\n")
         return others(argv, cwd, codes)
 
     monkeypatch.setattr(principles_review, "_run", run)
-    return package_scan
+    return real_scan
 
 
 @pytest.mark.parametrize(
@@ -353,23 +372,6 @@ def test_honest_file_that_no_rule_or_tool_reads_is_not_an_error(broken_scan, tmp
     (tmp_path / "rules.yaml").write_text("rules: [{id: pin, paths: {include: ['*.yaml']}}]", encoding="utf-8")
     zipapp = b"#!/usr/bin/env python3\nPK\x03\x04\x00\xff"
     assert broken_scan(CONSUMER, {**CONSUMER, "text.sh": BROKEN["text.sh"], "tool": zipapp}) == []
-
-
-@pytest.fixture
-def unused_scan(package_scan, monkeypatch):
-    """Scan with the real vulture and ruff."""
-    for name in ("vulture", "ruff"):
-        if shutil.which(name) is None:
-            if os.environ.get("CI"):
-                pytest.fail(f"{name} is not installed; see the install step in test.yml")
-            pytest.skip(f"{name} is not installed")
-    others = principles_review._run
-
-    def run(argv, cwd, codes=(0,)):
-        return (RUN if argv[0] in ("vulture", "ruff") else others)(argv, cwd, codes)
-
-    monkeypatch.setattr(principles_review, "_run", run)
-    return lambda name, text: package_scan({"app.py": "x = 1\n"}, {"app.py": "x = 1\n", name: text}, reasons=True)
 
 
 UNREACHABLE = "def f():\n    return 1\n    print()\n"

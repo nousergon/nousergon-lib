@@ -133,7 +133,7 @@ def _unused_imports(tree: Path, names: Sequence[str], required: set[str]) -> Ite
     if not names:
         return
     options = "check --isolated --no-cache --exit-zero --select F401 --target-version py314 --output-format json"
-    for row in json.loads(_run(["ruff", *options.split(), "--", *names], tree).stdout):
+    for row in json.loads(_run(["ruff", *options.split(), *(f"./{name}" for name in names)], tree).stdout):
         path = Path(row["filename"]).relative_to(tree).as_posix()
         line = int(row["location"]["row"])
         if row["code"] == "F401":
@@ -147,16 +147,15 @@ def _unused_imports(tree: Path, names: Sequence[str], required: set[str]) -> Ite
 def _vulture(
     tree: Path, names: Sequence[str], confidence: int, report: Optional[Sequence[str]], required: set[str]
 ) -> Iterator[Observation]:
-    python = [str(tree / name) for name in names]
-    argv = ["vulture", "--min-confidence", str(confidence), *python]
+    argv = ["vulture", "--min-confidence", str(confidence), *(str(tree / name) for name in names)]
     result = _run(argv, tree, (0, 1, 3))
     # Vulture names each file it could not read on stderr, and still exits 3 for findings in the other files.
     unread: dict[str, str] = {}
     unknown = result.stderr.replace("Try to change the encoding to UTF-8.\n", "")
-    for path in python:
-        pattern = rf"^(?:Error: Could not read file )?{re.escape(path)}(?::(\d+|None))?(?:: | - ).*\n"
+    for name in names:
+        # A syntax error names the path from the folder it runs in; text it can't decode, the whole path.
+        pattern = rf"^(?:Error: Could not read file {re.escape(str(tree))}/)?{re.escape(name)}(?::(\d+|None))?(?:: | - ).*\n"
         if match := re.search(pattern, unknown, re.MULTILINE):
-            name = Path(path).relative_to(tree).as_posix()
             line = match[1] or ""
             unread[name] = f"syntax error on line {line}" if line.isdigit() else "not valid Python text"
             unknown = re.sub(pattern, "", unknown, flags=re.MULTILINE)
