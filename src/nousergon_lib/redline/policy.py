@@ -27,6 +27,9 @@ from nousergon_lib.yaml_strict import safe_load_unique
 
 #: Where a repository keeps its policy.
 POLICY_FILE = "redline-policy.yaml"
+#: Guard code and infrastructure trees by the names every repository gives them.
+_GUARDS = (POLICY_FILE, "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".gitleaks")
+_TEMPLATES = ("aws/", "iam/", "infrastructure/", "tofu/")
 
 
 class Topic(BaseModel):
@@ -59,6 +62,7 @@ class RedLinePolicy(BaseModel):
     #: The authority card and core rules: any change is red line 3.
     core: list[str] = Field(default_factory=lambda: list[str]())
     #: Per repository name, the trees whose every changed value is trading configuration (red line 2).
+    #: A module named for what it decides (``hard_risk``, ``order_router``) needs no entry in any repository.
     trading_paths: dict[str, list[str]] = Field(default_factory=lambda: dict[str, list[str]]())
     #: Regenerated from sources that are graded themselves: never a finding.
     generated: list[str] = Field(default_factory=lambda: list[str]())
@@ -128,8 +132,9 @@ def load_policy(path: Path) -> RedLinePolicy:
 
 def policy_at(root: Path, base: str) -> RedLinePolicy:
     """The policy a repository keeps in :data:`POLICY_FILE`, read from its clone at the trusted commit
-    ``base``, so that a change can't alter the rules it is judged by. A repository without the file has
-    the content rules alone. The file is always guard code. Raises :class:`PolicyError` when the commit
+    ``base``, so that a change can't alter the rules it is judged by. The file adds to what holds in every
+    repository, so one without it is held to that: code owners, the secret scan and the file itself are
+    guard code, and the usual infrastructure trees can grant access. Raises :class:`PolicyError` when the commit
     or the file can't be read."""
     git = git_command(root)
     try:
@@ -143,4 +148,5 @@ def policy_at(root: Path, base: str) -> RedLinePolicy:
         raise PolicyError(f"{POLICY_FILE} is unreadable at {base} ({type(exc).__name__})") from None
     if policy.ruleset_globs:
         raise PolicyError(f"{POLICY_FILE}: name the checks in required_contexts; ruleset_globs is for load_policy")
-    return policy.model_copy(update={"guard_code": [*policy.guard_code, POLICY_FILE]})
+    return policy.model_copy(update={"guard_code": [*policy.guard_code, *_GUARDS],
+                                      "template_roots": [*policy.template_roots, *_TEMPLATES]})

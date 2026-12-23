@@ -91,6 +91,7 @@ def case(tmp_path, monkeypatch, capsys):
     _git(origin, "init", "-q", "-b", "main")
     (origin / "code.py").write_text("a = 1\n")
     (origin / "limits.yaml").write_text("max_position: 5\n")
+    (origin / "redline-policy.yaml").write_text("schema_version: 1\ntrading_paths: {app: [limits.yaml]}\n")
     _git(origin, "add", ".")
     _git(origin, "commit", "-qm", "base")
     _git(origin, "checkout", "-qb", "fix")
@@ -105,7 +106,7 @@ def case(tmp_path, monkeypatch, capsys):
 
         def run(self, command: str, **extra: str) -> dict[str, object]:
             values = {"config": str(tmp_path / "app.yaml"), "repo": "app"}
-            values |= ({"head": self.head, "pull": "7", "policy": str(tmp_path / "policy.yaml")} if command == "merge"
+            values |= ({"head": self.head, "pull": "7"} if command == "merge"
                        else {"head": "fix", "title": "Fix it", "body-file": str(tmp_path / "body.md")})
             code = agent_pr.main([command, *(f"--{key}={value}" for key, value in (values | extra).items())])
             self.output = capsys.readouterr().out
@@ -115,7 +116,6 @@ def case(tmp_path, monkeypatch, capsys):
 
     (tmp_path / "app.yaml").write_text(APP)
     (tmp_path / "body.md").write_text(BODY)
-    (tmp_path / "policy.yaml").write_text("schema_version: 1\ntrading_paths: {app: [limits.yaml]}\n")
     monkeypatch.setattr(agent_pr, "GITHUB", f"file://{tmp_path}")
     monkeypatch.setattr(agent_pr, "POLL_SECONDS", 0)
     monkeypatch.setattr(agent_pr, "mode_token", lambda config, mode, repo: "secret-token")
@@ -177,8 +177,16 @@ def test_red_line_change_waits_for_a_person(case):
     assert case.github.writes == []
 
 
-def test_change_that_cannot_be_classified_is_not_merged(case, tmp_path):
-    (tmp_path / "policy.yaml").write_text("schema_version: 1\nguard_cod: [x]\n")
+def test_change_is_not_judged_by_the_rules_it_brings_along(case):
+    case.change("redline-policy.yaml", "schema_version: 1\n")
+    case.change("limits.yaml", "max_position: 50\n")
+    assert case.run("merge")["red_lines"] == [2, 3]
+
+
+def test_change_that_cannot_be_classified_is_not_merged(case, monkeypatch):
+    def unreadable(*_: object) -> None:
+        raise ValueError("unreadable")
+    monkeypatch.setattr(agent_pr, "policy_at", unreadable)
     assert case.run("merge")["reason"] == "red_line_unclassifiable"
     assert case.github.writes == []
 

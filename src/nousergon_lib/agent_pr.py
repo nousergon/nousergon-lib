@@ -3,11 +3,12 @@
 Two commands run where the App's credentials are, inside the operator's own workflow::
 
     nousergon-agent-pr open  --config APP.yaml --repo NAME --head BRANCH --title TITLE --body-file FILE [--draft]
-    nousergon-agent-pr merge --config APP.yaml --policy REDLINES.yaml --repo NAME --pull N --head SHA
+    nousergon-agent-pr merge --config APP.yaml --repo NAME --pull N --head SHA
 
 ``--config`` is the ``github_app`` file :class:`~nousergon_lib.github_app.CredentialConfig` reads. Its ``open``
 and ``merge`` modes say which repositories each command may act on and with which permissions; the token is
-minted for that one repository. ``--policy`` is a :class:`~nousergon_lib.redline.RedLinePolicy` file.
+minted for that one repository. What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
+shared rules and the repository's own file on ``main``, as the pull request check reads them.
 
 ``merge`` lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
 head moved, a check is not green, the pull request is a draft, or the change is on a red line or cannot be
@@ -43,7 +44,7 @@ from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_tok
 from nousergon_lib.github_http import api_json
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
-from nousergon_lib.redline import classify, commits, declared, git_changes, git_message, lines_of, load_policy
+from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
 from nousergon_lib.review_policy import complexity_of
 
 COMPONENT = "agent-pr"
@@ -170,9 +171,8 @@ def not_green(runs: Iterable[Json], statuses: Iterable[Json], required: Iterable
     return sorted({name for name, green in results if not green} | (set(required) - {name for name, _ in results}))
 
 
-def red_lines(repo: Repository, *, head: str, body: str, policy: Path) -> list[int]:
+def red_lines(repo: Repository, *, head: str, body: str) -> list[int]:
     """The red lines of what the merge would change on ``main``, with every one its author declared."""
-    rules = load_policy(policy)
     basic = base64.b64encode(f"x-access-token:{repo.token}".encode()).decode()
     auth = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{GITHUB}/.extraHeader",
             "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}", "GIT_TERMINAL_PROMPT": "0"}
@@ -186,9 +186,8 @@ def red_lines(repo: Repository, *, head: str, body: str, policy: Path) -> list[i
         git("init", "--quiet")
         git("fetch", "--quiet", "--no-tags", f"{GITHUB}/{repo.full_name}.git",
             f"{head}:refs/heads/head", f"refs/heads/{BASE}:refs/heads/base", env=auth)
-        fork = git("merge-base", "base", head)
-        said = declared("\n".join([body, *(git_message(root, sha) for sha in commits(root, f"{fork}..{head}"))]))
-        return lines_of(classify(repo.name, git_changes(root, head, base=fork), rules, declared=said))
+        found = classify_change(root, repo.name, "base", head, policy_at(root, "base"))
+        return sorted({*lines_of(found), *declared(body)})
 
 
 def merge_refusal(pull: Json, *, repo: Repository, head: str) -> str | None:
@@ -268,7 +267,7 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "checks_not_green", checks=waiting)
     log.step("checks")
     try:
-        lines = red_lines(repo, head=head, body=str(pull.get("body") or ""), policy=Path(args.policy))
+        lines = red_lines(repo, head=head, body=str(pull.get("body") or ""))
     except Exception as exc:  # noqa: BLE001 -- whatever stops the classifier, an unclassified change is held
         raise Stopped("refused", "red_line_unclassifiable", error=type(exc).__name__) from None
     if lines:
@@ -346,8 +345,6 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
             command.add_argument("--head", required=True, help="open: the branch; merge: the full commit SHA")
             if group is commands:
                 command.add_argument("--config", required=True)
-        if group is commands:
-            merging.add_argument("--policy", required=True)
     return parser.parse_args(argv)
 
 
