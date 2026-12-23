@@ -420,6 +420,11 @@ def test_a_file_that_counts_is_deleted_or_renamed_away_unseen(path: str, line: i
         assert line in lines(c, repo="trading-repo"), c.path
 
 
+def test_a_lost_template_that_cannot_be_read_counts() -> None:
+    assert lines(rl.Change("infrastructure/a.sh", "removed", None)) == [3]
+    assert lines(rl.Change("old/a.sh", "renamed", "", "infrastructure/a.sh", read=lambda _side: None)) == [1]
+
+
 def test_a_trading_setting_renamed_in_its_own_folder_is_gone_for_its_reader() -> None:
     assert lines(rl.Change("executor/risk2.yaml", "renamed", "", "executor/risk.yaml"), repo="trading-repo") == [2]
     assert lines(rl.Change(".github/workflows/tests.yml", "renamed", "", ".github/workflows/ci.yml")) == []
@@ -623,6 +628,7 @@ def test_git_reads_a_commit_as_github_does(clone: Path) -> None:
     assert [c.status for c in rl.git_changes(clone, root)] == ["added", "added"]
     (renamed,) = rl.git_changes(clone, "HEAD")
     assert (renamed.status, renamed.old_path, renamed.path) == ("renamed", "logo.png", "icon.png")
+    assert renamed.text("old") is None, "bytes that are no text are unreadable, not a crash"
 
 
 def _commit(root: Path, message: str, files: dict[str, str]) -> str:
