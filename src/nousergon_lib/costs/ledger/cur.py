@@ -107,11 +107,11 @@ def read_json_strict(s3: S3Client, bucket: str, key: str) -> Mapping[str, object
                 return None
             raise
         parsed: object = json.loads(cast(Body, found["Body"]).read(), parse_constant=_invalid_json_constant)
-        if isinstance(parsed, Mapping):
-            return cast(Mapping[str, object], parsed)
-    except Exception:  # noqa: BLE001 - retrieval and decoding errors have the same safe result
-        pass
-    raise LedgerReadError(key)
+    except Exception:  # noqa: BLE001 - do not retain the retrieval or decoding exception
+        parsed = None
+    if not isinstance(parsed, Mapping):
+        raise LedgerReadError(key)
+    return cast(Mapping[str, object], parsed)
 
 
 def read_local_json(path: Path) -> Mapping[str, object] | None:
