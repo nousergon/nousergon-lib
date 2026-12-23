@@ -245,6 +245,14 @@ is in the module's help. Without `--publish` nothing is stored.
 python -m nousergon_lib.workflow_health --config workflow-health.yaml
 ```
 
+### `workflow_dispatch` — start workflows at a fixed time from a host timer
+
+GitHub starts scheduled workflows hours late under load. `python -m nousergon_lib.workflow_dispatch --config FILE [--publish]`
+mints a GitHub App token with `actions: write` for each configured repository (`github_app`) and sends one
+`workflow_dispatch` event per target through `github_http`. A target is `ok` only on HTTP 204, `attention` on any other
+answer and `unknown` when no token or no answer came; `run_check` derives the verdict. Without `--publish` it mints the
+tokens and starts nothing. No output holds a token or a response body. Needs the `[github-app]` extra.
+
 ### `workflow_filters` — GitHub Actions filter grammar and trigger-scope audit
 
 Evaluates `branches`/`paths` filters with GitHub's documented pattern grammar (`*` stops at
