@@ -43,8 +43,9 @@ verdict. A run that resolves zero actions on the gated roles is UNGRADED, never 
 THE BREAKER SET. Rule 6 needs to know which services carry a live breaker. ``breaker_services`` in
 the config declares them. With a :class:`BudgetsReader` (``--verify-breakers``), the live set is the
 declared set intersected with the services whose budget has an action not in
-``EXECUTION_FAILURE``; a failed Budgets read counts as no live breaker, so every ``deny`` service
-grades as unenforced, a finding rather than a silent pass. Without a reader the declared set is used
+``EXECUTION_FAILURE``. A failed Budgets read makes the live state unknown: no breaker is counted,
+so a ``deny`` service still grades as a finding, worded "breaker live state unknown (Budgets read
+failed: <code>)" rather than as a missing breaker. Without a reader the declared set is used
 as it stands, and the report and the record say "breakers declared, not verified live". IAM is read
 through one action, ``iam:GetAccountAuthorizationDetails``, which carries no charge.
 
@@ -430,8 +431,19 @@ def _policies_by_arn(auth_details: Mapping[str, object]) -> dict[str, dict[str, 
 
 
 def _statements_of(doc: object) -> list[Statement]:
-    statements = _as_list(_parse_policy_document(doc).get("Statement"))
-    return [cast("dict[str, object]", st) for st in statements if isinstance(st, dict)]
+    """The document's statements. A missing or malformed ``Statement``, or a statement that is not an
+    object, raises :class:`PolicyUnreadable`: what such a policy grants is unknown, never nothing."""
+    raw = _parse_policy_document(doc).get("Statement")
+    if isinstance(raw, dict):
+        raw = [cast("dict[str, object]", raw)]
+    if not isinstance(raw, list):
+        raise PolicyUnreadable("policy Statement is missing or not a list or object")
+    statements: list[Statement] = []
+    for st in cast("list[object]", raw):
+        if not isinstance(st, dict):
+            raise PolicyUnreadable("a policy statement is not an object")
+        statements.append(cast("dict[str, object]", st))
+    return statements
 
 
 def _collect(principal: Principal, source: str, doc: object) -> None:
@@ -608,14 +620,34 @@ class _Sts(Protocol):
     def get_caller_identity(self) -> Mapping[str, object]: ...
 
 
+#: How the breaker set was established: ``declared`` (config only, Budgets not read), ``live`` (the
+#: Budgets read succeeded) or ``unknown`` (the read failed, so no breaker is counted).
+BreakerState = Literal["declared", "live", "unknown"]
+
+
 @dataclass(frozen=True)
 class Breakers:
-    """The breaker set rule 6 grades with, and one line saying how it was established."""
+    """The breaker set rule 6 grades with, and how it was established."""
 
+    #: The services counted as carrying a breaker. Empty when ``state`` is ``unknown``.
     live: frozenset[str]
     note: str
-    #: Whether Budgets was asked. Without it the set is only what the config declares.
-    verified: bool
+    state: BreakerState = "declared"
+    #: The configured services, whatever the read found.
+    declared: frozenset[str] = frozenset()
+    #: The Budgets error code or exception type, when ``state`` is ``unknown``.
+    failure: str | None = None
+
+    @classmethod
+    def from_config(cls, config: CapabilityConfig) -> Breakers:
+        declared = frozenset(config.breaker_services)
+        return cls(declared, f"breakers declared, not verified live: {len(declared)} service(s)",
+                   "declared", declared)
+
+    def lead(self) -> str:
+        """How the OK line names the breaker an unbounded action sits behind."""
+        return {"declared": "declared breaker (not verified live)", "live": "live breaker",
+                "unknown": f"breaker (live state unknown: Budgets read failed: {self.failure})"}[self.state]
 
 
 def resolve_breakers(config: CapabilityConfig,
@@ -626,19 +658,21 @@ def resolve_breakers(config: CapabilityConfig,
     """
     declared = frozenset(config.breaker_services)
     if budgets is None:
-        return Breakers(declared, f"breakers declared, not verified live: {len(declared)} service(s)", False)
+        return Breakers.from_config(config)
     try:
         reader = budgets() if callable(budgets) else budgets
         live = reader.services_with_a_live_breaker()
     except Exception as exc:  # noqa: BLE001 - fails toward findings, reported without its text
-        return Breakers(frozenset(), f"breakers NOT verified: the Budgets read failed ({_unreadable(exc)}), "
-                                     f"so every deny service grades as unenforced", True)
+        code = _unreadable(exc)
+        return Breakers(frozenset(), f"breaker live state unknown (Budgets read failed: {code}): no breaker "
+                                     f"is counted, so every deny service grades as unenforced",
+                        "unknown", declared, code)
     kept = declared & live
     missing = sorted(declared - live)
     note = f"breakers verified live: {len(kept)} of {len(declared)} declared service(s)"
     if missing:
         note += " (no live action: " + ", ".join(missing) + ")"
-    return Breakers(kept, note, True)
+    return Breakers(kept, note, "live", declared)
 
 
 class StaticIam:
@@ -737,9 +771,7 @@ class _Ctx:
     today: date
     mapping: Mapping[str, str]
     budgets: Mapping[str, float]
-    breakers: frozenset[str]
-    #: True when ``breakers`` was read live from Budgets; finding text says "declared" otherwise.
-    breakers_verified: bool
+    breakers: Breakers
     gated: frozenset[str]
     free: frozenset[str]
     free_actions: Mapping[str, list[str]]
@@ -753,14 +785,14 @@ class _Ctx:
         return line is not None and line.zero_because == "measured-zero"
 
 
-def _ctx(config: CapabilityConfig, today: date | None, breakers_verified: bool = False) -> _Ctx:
+def _ctx(config: CapabilityConfig, today: date | None, breakers: Breakers | None = None) -> _Ctx:
     day = today or datetime.now(timezone.utc).date()
     gate = config.capability_gate
     mapping = {pref: name for name, line in config.services.items() for pref in line.iam_prefixes}
     return _Ctx(
         config, day, mapping,
         {name: effective_budget(line, day) for name, line in config.services.items()},
-        frozenset(config.breaker_services), breakers_verified, frozenset(gate.gated_roles),
+        breakers or Breakers.from_config(config), frozenset(gate.gated_roles),
         frozenset(prefix.lower() for prefix in gate.free_prefixes),
         {prefix.lower(): list(actions) for prefix, actions in gate.free_actions.items()},
     )
@@ -819,11 +851,19 @@ def _unbounded_findings(ctx: _Ctx, kind: str, name: str, action: str, via: list[
                 f"grant the action."]
     if required_enforcement(line, budget, ctx.config.enforcement) != "deny":
         return []  # `alert` is the computed outcome for this line
-    if service not in ctx.breakers:
-        where = "" if ctx.breakers_verified else " among the declared breaker_services (not verified live)"
+    breakers = ctx.breakers
+    if service not in breakers.live:
+        if breakers.state == "unknown" and service in breakers.declared:
+            missing = f"breaker live state unknown (Budgets read failed: {breakers.failure})"
+        elif breakers.state == "live":
+            missing = "NO breaker exists for it"
+        else:
+            missing = "NO breaker exists for it among the declared breaker_services"
+            if breakers.state == "declared":
+                missing += " (not verified live)"
         return [f"{who}: `{action}` is PER-REQUEST BILLED ({why}), granted by {how}, "
-                f"and its service `{service}` computes to `deny`, but NO breaker "
-                f"exists for it{where}. A budget line bounds the month, never the loop."]
+                f"and its service `{service}` computes to `deny`, but {missing}. "
+                f"A budget line bounds the month, never the loop."]
     if kind != "role":
         return [f"{who}: `{action}` is PER-REQUEST BILLED ({why}), granted by {how}. "
                 f"`{service}` computes to `deny`, but its breaker attaches to ROLES "
@@ -833,7 +873,7 @@ def _unbounded_findings(ctx: _Ctx, kind: str, name: str, action: str, via: list[
         return []  # the breaker names it, or it is exempt
     return [f"{who}: `{action}` is PER-REQUEST BILLED ({why}), granted by {how}. "
             f"`{service}` computes to `deny` and a "
-            f"{'breaker exists' if ctx.breakers_verified else 'declared breaker exists (not verified live)'}, "
+            f"{'breaker exists' if breakers.state == 'live' else 'declared breaker exists (not verified live)'}, "
             f"but this role is "
             f"not in capability_gate.gated_roles or the line's breaker_exemptions, "
             f"so the breaker never names it — it is unbounded when the breaker fires."]
@@ -985,12 +1025,13 @@ def _caps_from(actions: Iterable[Capability | str]) -> tuple[list[Capability], l
 
 
 def evaluate(config: CapabilityConfig, role_actions: Mapping[str, Sequence[Capability | str]], *,
-             today: date | None = None, breakers_verified: bool = False) -> tuple[list[str], int]:
+             today: date | None = None, breakers: Breakers | None = None) -> tuple[list[str], int]:
     """Grade roles given as ``{role: [action patterns or Capability]}``. Returns ``(findings, graded)``.
 
-    ``breakers_verified`` says ``config.breaker_services`` was read live; it only changes wording.
+    ``breakers`` (from :func:`resolve_breakers`) replaces ``config.breaker_services``; without it the
+    configured list counts, worded as declared, not verified live.
     """
-    ctx = _ctx(config, today, breakers_verified)
+    ctx = _ctx(config, today, breakers)
     findings: list[str] = []
     graded = 0
     for role, actions in sorted(role_actions.items()):
@@ -1005,10 +1046,10 @@ def evaluate(config: CapabilityConfig, role_actions: Mapping[str, Sequence[Capab
 def evaluate_declared_principals(config: CapabilityConfig,
                                  principal_actions: Mapping[str, Principal | Sequence[Capability | str]], *,
                                  today: date | None = None, kind: str = "user",
-                                 breakers_verified: bool = False) -> list[str]:
+                                 breakers: Breakers | None = None) -> list[str]:
     """Grade users or groups. A spend-bearing, wildcard, unknown or unresolvable capability needs a
     current declaration covering it, and each per-request biller must be controlled. Pass is ``[]``."""
-    ctx = _ctx(config, today, breakers_verified)
+    ctx = _ctx(config, today, breakers)
     findings: list[str] = []
     for name, actions in sorted(principal_actions.items()):
         if isinstance(actions, Principal):
@@ -1174,12 +1215,13 @@ class Report:
 
 
 def grade_inventory(config: CapabilityConfig, inventory: Mapping[str, Principal], *,
-                    today: date | None = None, breakers_verified: bool = False) -> Report:
+                    today: date | None = None, breakers: Breakers | None = None) -> Report:
     """Grade every principal in the inventory with one rule set.
 
-    ``breakers_verified`` says ``config.breaker_services`` was read live; it only changes wording.
+    ``breakers`` (from :func:`resolve_breakers`) replaces ``config.breaker_services``; without it the
+    configured list counts, worded as declared, not verified live.
     """
-    ctx = _ctx(config, today, breakers_verified)
+    ctx = _ctx(config, today, breakers)
     gate = config.capability_gate
     findings: list[str] = []
     graded = 0
@@ -1334,8 +1376,7 @@ def grade_account(config: CapabilityConfig, iam: IamClient | Callable[[], IamCli
         )
 
     breakers = resolve_breakers(config, budgets)
-    graded_config = config.model_copy(update={"breaker_services": sorted(breakers.live)})
-    report = grade_inventory(graded_config, inventory, today=today, breakers_verified=breakers.verified)
+    report = grade_inventory(config, inventory, today=today, breakers=breakers)
     c = report.counts
     scope_line = (
         f"{report.graded} granted action pattern(s) graded across {c['roles']} "
@@ -1351,7 +1392,7 @@ def grade_account(config: CapabilityConfig, iam: IamClient | Callable[[], IamCli
         lines = [f"OK: {scope_line} Every graded grant maps to an approved service line, "
                  f"a free prefix within its declared actions, or a declaration covering "
                  f"it; every per-request biller is behind a "
-                 f"{'live breaker' if breakers.verified else 'declared breaker (not verified live)'}, an exemption or "
+                 f"{breakers.lead()}, an exemption or "
                  f"a standing deny; every creation grant is semantically bounded or "
                  f"declared."]
         code = 0

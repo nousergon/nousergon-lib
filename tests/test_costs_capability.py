@@ -835,15 +835,40 @@ def test_a_live_action_on_an_undeclared_service_adds_nothing():
     assert breakers.live == frozenset()
 
 
-def test_a_failed_budgets_read_counts_as_no_live_breaker():
+def test_a_failed_budgets_read_counts_no_breaker_and_says_the_live_state_is_unknown():
     def factory():
         return mod.Boto3Budgets(FakeBudgets(error="AccessDeniedException"), "000000000000")
 
     outcome = mod.grade_account(_ce_config(), FakeIam(pages=[_ce_auth()]), today=TODAY, budgets=factory)
-    assert outcome.exit_code == 1
-    assert any("NO breaker exists" in line for line in outcome.lines)
-    assert "Budgets read failed (AccessDeniedException)" in outcome.lines[-1]
-    assert "private message text" not in "\n".join(outcome.lines)
+    assert outcome.exit_code == 1  # still a finding: no breaker is counted
+    text = "\n".join(outcome.lines)
+    assert ("`Example Cost API` computes to `deny`, but breaker live state unknown "
+            "(Budgets read failed: AccessDeniedException).") in text
+    assert "NO breaker exists" not in text
+    assert outcome.lines[-1].startswith("BREAKERS: breaker live state unknown (Budgets read failed: AccessDeniedException)")
+    assert "private message text" not in text
+    now = datetime(2030, 4, 15, tzinfo=timezone.utc)
+    coverage = mod.measure(_ce_config(), FakeIam(pages=[_ce_auth()]), now, budgets=factory)[1]
+    assert coverage.state == "attention"
+    assert "breaker live state unknown (Budgets read failed: AccessDeniedException)" in coverage.detail
+    assert "NO breaker exists" not in coverage.detail and "live breaker" not in coverage.detail
+
+
+def test_an_unknown_read_still_says_no_breaker_for_a_service_never_declared():
+    breakers = mod.resolve_breakers(cfg(breaker_services=[]), lambda: (_ for _ in ()).throw(RuntimeError("x")))
+    assert breakers.state == "unknown" and breakers.failure == "RuntimeError"
+    findings, _ = mod.evaluate(cfg(breaker_services=[]), {"example-agent-role": ["ce:GetCostAndUsage"]},
+                               today=TODAY, breakers=breakers)
+    assert "NO breaker exists for it among the declared breaker_services." in findings[0]
+
+
+def test_an_unknown_read_with_nothing_needing_a_breaker_is_ok_and_says_so():
+    breakers = mod.resolve_breakers(cfg(), mod.Boto3Budgets(FakeBudgets(error="Throttling"), "000000000000"))
+    outcome = mod.grade_account(cfg(), FakeIam(pages=[_gated_auth()]), today=TODAY,
+                                budgets=mod.Boto3Budgets(FakeBudgets(error="Throttling"), "000000000000"))
+    assert breakers.live == frozenset() and breakers.declared == frozenset({"Example Cost API"})
+    assert outcome.exit_code == 0
+    assert "behind a breaker (live state unknown: Budgets read failed: Throttling)" in outcome.lines[0]
 
 
 def test_no_reader_keeps_the_declared_set_and_says_it_is_not_verified():
@@ -978,3 +1003,29 @@ def test_a_verified_run_calls_breakers_live():
     assert "breakers verified live: 1 of 1" in found.detail
     assert "computes to `deny` and a breaker exists, but" in found.detail
     assert "declared breaker" not in found.detail
+
+
+@pytest.mark.parametrize("document", [
+    {"Version": "2012-10-17"},                                  # no Statement
+    {"Statement": "Allow everything"},                          # a string
+    {"Statement": 7},
+    {"Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}, "not an object"]},
+    {"Statement": [None]},
+])
+def test_a_malformed_statement_is_ungraded_not_an_empty_grant(document):
+    auth = _auth(roles=[_role("example-agent-role", [_allow("iam:ListRoles")]),
+                        {"RoleName": "r", "Path": "/", "AttachedManagedPolicies": [],
+                         "RolePolicyList": [{"PolicyName": "bad", "PolicyDocument": document}]}])
+    inv = mod.build_inventory(auth)
+    assert inv["role:r"].unresolved == ["inline:bad"]
+    assert inv["role:r"].capabilities() == []
+    report = mod.grade_inventory(cfg(), inv, today=TODAY)
+    assert any("r: UNGRADED grant `inline:bad`" in f for f in report.findings)
+
+
+def test_a_single_statement_object_is_still_read():
+    doc = {"Statement": {"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}}
+    inv = mod.build_inventory(_auth(roles=[{"RoleName": "r", "Path": "/", "AttachedManagedPolicies": [],
+                                            "RolePolicyList": [{"PolicyName": "one", "PolicyDocument": doc}]}]))
+    assert [c.pattern for c in inv["role:r"].capabilities()] == ["s3:GetObject"]
+    assert inv["role:r"].unresolved == []
