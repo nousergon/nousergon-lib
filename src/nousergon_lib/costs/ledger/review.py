@@ -13,7 +13,10 @@ it is put back by the next run.
   (``providers.<key>.actual_final`` where ``status`` is ``ok``); otherwise the ledger's month-end month
   to date, marked not final. A budgeted line with neither is listed, never totalled.
 - Finality: FINAL only when every row of the month's export carries an invoice id
-  (``bill_invoice_id``); otherwise PRELIMINARY, with the reason. No invoicing or Cost Explorer call.
+  (``bill_invoice_id``) of the revision the record was built from; otherwise PRELIMINARY, with the
+  reason. No invoicing or Cost Explorer call. A stored FINAL (this review's or another writer's) is never
+  downgraded for want of that evidence: it stays FINAL, its reason naming the report it was kept from,
+  and is replaced only when the AWS figure changes (``restated``).
 - When: from ``not_before_day`` of the next month, and never for a month before ``first_month``. A month is reviewed again while it is PRELIMINARY
   and when its record's export revision or the reconciliation's ``as_of`` changes; a FINAL report
   whose AWS figure changes is marked ``restated``. A stored report's ``telegram`` key, the old job's
@@ -28,6 +31,7 @@ overlap the ledger's, and every write outside it is refused before any request.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import io
 import json
@@ -55,6 +59,8 @@ MOVER_MIN_USD = 1.0
 MOVERS = 3
 TAX = "Tax"
 INDEX = "latest.json"
+#: The prefix of a FINAL kept from a stored report that this review has no evidence against.
+KEPT = "final: kept from the stored report of"
 #: The old job's record of what it sent to Telegram. Carried over from a stored report, so the old job
 #: does not send the same month again while it still runs, and never compared.
 SENT = "telegram"
@@ -106,10 +112,13 @@ class _Writer:
     bucket: str
     prefix: str
 
-    def put(self, key: str, body: str, content_type: str) -> None:
+    def put(self, key: str, body: str, content_type: str, **condition: str) -> None:
+        """``condition`` is S3's ``IfMatch`` or ``IfNoneMatch``: the write fails if the object moved."""
         if not key.startswith(self.prefix):
             raise OutsideReviewPrefix("refused a write outside the review's prefix")
-        _ = self.s3.put_object(Bucket=self.bucket, Key=key, Body=body.encode("utf-8"), ContentType=content_type)
+        _ = self.s3.put_object(
+            Bucket=self.bucket, Key=key, Body=body.encode("utf-8"), ContentType=content_type, **condition
+        )
 
 
 # Not ``nousergon_lib.artifact_resolution.get_json``: it logs the exception's text with the bucket and key,
@@ -124,16 +133,21 @@ def _missing(exc: BaseException) -> bool:
 
 def _read(s3: S3Client, bucket: str, key: str) -> Doc | None:
     """The JSON object at ``key``, or ``None`` only when S3 says there is none. Anything else raises."""
+    return _read_tagged(s3, bucket, key)[0]
+
+
+def _read_tagged(s3: S3Client, bucket: str, key: str) -> tuple[Doc | None, str | None]:
+    """:func:`_read` and the object's ETag, for a write conditional on what was read."""
     try:
-        raw = cast(Body, s3.get_object(Bucket=bucket, Key=key)["Body"]).read()
+        got = s3.get_object(Bucket=bucket, Key=key)
     except Exception as exc:
         if _missing(exc):
-            return None
+            return None, None
         raise
-    doc = cast(object, json.loads(raw))
+    doc = cast(object, json.loads(cast(Body, got["Body"]).read()))
     if not isinstance(doc, dict):
         raise ValueError("not a JSON object")
-    return cast(Doc, doc)
+    return cast(Doc, doc), _text(got.get("ETag"))
 
 
 # ── small helpers ──────────────────────────────────────────────────────────
@@ -205,13 +219,26 @@ def grade(actual: float | None, budget: float | None) -> Grade:
 # ── is the month invoiced? ─────────────────────────────────────────────────
 
 
-def finality(s3: S3Client, export: CurExport, month: date) -> tuple[str, str]:
-    """FINAL only when every row of every export file carries an invoice id. Each listed version is
+class ExportMoved(ValueError):
+    """The export's files are not the revision the closed record was built from: the next run, which
+    publishes the record again first, reviews the month."""
+
+
+def export_revision(objects: Sequence[Mapping[str, object]]) -> str:
+    """The revision :func:`.cur.publish_closed_period` stamps on a closed record, from the same listing.
+    ``test_the_run_reviews_the_closed_month_after_its_record`` fails if the two ever differ."""
+    versions = sorted((str(o["Key"]), str(o["ETag"]), cast(datetime, o["LastModified"]).isoformat()) for o in objects)
+    return hashlib.sha256(json.dumps(versions).encode()).hexdigest()
+
+
+def finality(s3: S3Client, export: CurExport, month: date, revision: str) -> tuple[str, str]:
+    """FINAL only when every row of every export file carries an invoice id. The files must be the
+    record's ``revision``, so the totals and the finality come from one export; each listed version is
     read ``IfMatch`` its ETag, so a file replaced mid-read fails the run."""
     parquet = cast(_Parquet, importlib.import_module("pyarrow.parquet"))
     objects = export.objects(s3, month)
-    if not objects:
-        return PRELIMINARY, "the export has no files for the month"
+    if export_revision(objects) != revision:
+        raise ExportMoved("the export changed after its closed record was published")
     for obj in sorted(objects, key=lambda item: str(item["Key"])):
         raw = cast(Body, s3.get_object(Bucket=export.bucket, Key=obj["Key"], IfMatch=obj["ETag"])["Body"]).read()
         if INVOICE_COLUMN not in parquet.read_schema(io.BytesIO(raw)).names:
@@ -731,22 +758,27 @@ def close(s3: S3Client, export: CurExport, config: LedgerConfig, month: date, no
         # The export has not changed since the stored report, so neither has its finality.
         status, reason = PRELIMINARY, str(stored["status_reason"])
     else:
-        status, reason = finality(s3, export, month)
+        status, reason = finality(s3, export, month, str(revision))
+    # A verified close is never downgraded for want of evidence: the export carries no invoice id, so a
+    # PRELIMINARY here means "not shown", not "not final". Only a different AWS figure replaces a FINAL.
+    stored_final = stored is not None and stored.get("status") == FINAL
+    was = _num(stored_aws.get("export_total_usd"))
+    was = _num(stored_aws.get("actual_usd")) if was is None else was
+    moved = stored_final and was is not None and round(was, 2) != round(cast(float, _num(record["total"])), 2)
+    if stored_final and stored is not None and status != FINAL and not moved:
+        old = _text(stored.get("status_reason")) or ""
+        reason = old if old.startswith(KEPT) else f"{KEPT} {stored.get('checked_at')} ({reason})"
+        status = FINAL
     prior = _read(s3, bucket, f"{prefix}{previous_month(month):%Y-%m}.json")
     src = Sources(bucket, config.monthly_key(month), record, month_end, status, reason, recon, recon_key, prior)
     report = build_report(month, now, src)
     if stored is not None and SENT in stored:
         report[SENT] = stored[SENT]
-    if ours and stored is not None:
-        if isinstance(stored.get("restated"), Mapping):
-            report["restated"] = stored["restated"]
-        elif (
-            stored.get("status") == FINAL
-            and not same
-            and stored_aws.get("actual_usd") != _map(report["aws"]).get("actual_usd")
-        ):
-            # AWS changed a month it had invoiced. A new export revision with the same figures is no restatement.
-            report["restated"] = {"from": stored_aws.get("actual_usd"), "at": report["checked_at"]}
+    if moved:
+        # AWS changed a month that was reported final. A new export revision with the same figure is no restatement.
+        report["restated"] = {"from": stored_aws.get("actual_usd"), "at": report["checked_at"]}
+    elif ours and stored is not None and isinstance(stored.get("restated"), Mapping):
+        report["restated"] = stored["restated"]
     index = _read(s3, bucket, prefix + INDEX)
     kept, changed = settle(stored, report)
     new_index = update_index(index, kept, prefix)
@@ -756,7 +788,14 @@ def close(s3: S3Client, export: CurExport, config: LedgerConfig, month: date, no
         # leaves it old and the next run writes all three again.
         writer.put(f"{prefix}{month:%Y-%m}.md", render_markdown(kept), "text/markdown; charset=utf-8")
         writer.put(prefix + INDEX, _dumps(new_index), "application/json")
-        writer.put(report_key, _dumps(kept), "application/json")
+        # The old job may have written since this run read the report: read it again just before the write,
+        # carry its newest Telegram record, and write only if it is still that object (S3's conditional
+        # put), so a record of a send is never lost. A conflict fails this run; the next run writes again.
+        latest, tag = _read_tagged(s3, bucket, report_key)
+        if latest is not None and SENT in latest:
+            kept[SENT] = latest[SENT]
+        condition = {"IfMatch": tag} if tag else {"IfNoneMatch": "*"}
+        writer.put(report_key, _dumps(kept), "application/json", **condition)
         return f"written {status}"
     if _plain(new_index) != _plain(index):
         writer.put(prefix + INDEX, _dumps(new_index), "application/json")

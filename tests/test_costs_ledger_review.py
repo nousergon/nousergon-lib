@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import ModuleType
@@ -67,11 +67,28 @@ class ClientError(Exception):
 
 
 class S3(FakeS3):
-    """Missing keys fail like S3 (NoSuchKey); ``deny`` makes a key fail like a refused read."""
+    """Missing keys fail like S3 (NoSuchKey); ``deny`` makes a key fail like a refused read. Every write
+    gets a new ETag, and a conditional put (``IfMatch``, ``IfNoneMatch``) fails like S3's
+    PreconditionFailed. ``after_get[key]`` runs once, right after that key is next read: another writer."""
 
     def __init__(self) -> None:
         super().__init__()
         self.deny: set[str] = set()
+        self.after_get: dict[str, list[Callable[[], None]]] = {}
+        self._etags = 0
+
+    def add(self, bucket: str, key: str, data: bytes | Mapping[str, object]) -> None:
+        raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+        self._etags += 1
+        self.objects[(bucket, key)] = (raw, f'"etag-{self._etags}"')
+
+    def put_object(self, **kwargs: object) -> object:
+        held = self.objects.get((str(kwargs["Bucket"]), str(kwargs["Key"])))
+        if "IfMatch" in kwargs and (held is None or held[1] != kwargs["IfMatch"]):
+            raise ClientError("PreconditionFailed")
+        if kwargs.get("IfNoneMatch") == "*" and held is not None:
+            raise ClientError("PreconditionFailed")
+        return super().put_object(**kwargs)
 
     def get_object(self, **kwargs: object) -> Mapping[str, object]:
         key = str(kwargs["Key"])
@@ -79,7 +96,11 @@ class S3(FakeS3):
             raise ClientError("AccessDenied")
         if (str(kwargs["Bucket"]), key) not in self.objects:
             raise ClientError("NoSuchKey")
-        return super().get_object(**kwargs)
+        got = super().get_object(**kwargs)
+        waiting = self.after_get.get(key)
+        if waiting:
+            waiting.pop(0)()
+        return got
 
 
 def config(**review: object) -> LedgerConfig:
@@ -162,11 +183,16 @@ def record(revision: str = "rev-1", compute: float = 33.6, lines: object = None)
     }
 
 
+def publish(s3: S3, invoice: list[str | None] | None = None, **figures: Any) -> None:
+    """A new export revision for February and the ledger's closed record of it, as the ledger publishes."""
+    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(invoice))
+    s3.add(BUCKET, RECORD, record(revision=rv.export_revision(EXPORT.objects(s3, FEB)), **figures))
+
+
 @pytest.fixture
 def s3() -> S3:
     s = S3()
-    s.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(None))
-    s.add(BUCKET, RECORD, record())
+    publish(s)
     s.add(
         BUCKET,
         RECON,
@@ -201,13 +227,13 @@ def test_an_export_without_invoice_ids_is_preliminary_and_names_why(s3: S3) -> N
 
 
 def test_an_invoice_id_on_every_row_is_final(s3: S3) -> None:
-    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(["INV-1"]))
+    publish(s3, ["INV-1"])
     assert close(s3) == "written FINAL"
     assert report(s3)["status"] == "FINAL"
 
 
 def test_one_row_without_an_invoice_id_keeps_the_month_preliminary(s3: S3) -> None:
-    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(["INV-1", "INV-1", ""]))
+    publish(s3, ["INV-1", "INV-1", ""])
     close(s3)
     assert report(s3)["status"] == "PRELIMINARY"
 
@@ -258,7 +284,7 @@ def test_a_final_bill_comes_from_the_reconciliation_otherwise_the_ledger_not_fin
 def test_an_unreadable_reconciliation_fails_and_the_stored_report_stays(s3: S3) -> None:
     close(s3)
     before = s3.objects[(BUCKET, f"{OUT}2026-02.json")]
-    s3.add(BUCKET, RECORD, record(revision="rev-2", compute=40.0))
+    publish(s3, compute=40.0)
     s3.deny = {RECON}
     s3.puts.clear()
     with pytest.raises(ClientError):
@@ -281,6 +307,86 @@ def test_an_unchanged_rerun_writes_nothing(s3: S3) -> None:
     s3.puts.clear()
     assert close(s3, ON_THE_3RD + timedelta(minutes=5)) == "unchanged PRELIMINARY"
     assert s3.puts == []
+
+
+def old_job_report(status: str = "PRELIMINARY", aws_usd: float = 36.4, sent: object = None) -> dict[str, object]:
+    """The old job's shape (alpha-engine-config scripts/monthly_budget_review.py): invoice-based AWS fields,
+    its Telegram record, and no export revision."""
+    return {
+        "schema_version": 1,
+        "month": "2026-02",
+        "month_name": "February 2026",
+        "checked_at": "2026-03-03T13:30:00+00:00",
+        "status": status,
+        "status_reason": "the billing export matches AWS's invoiced $36.40 to the cent",
+        "totals": {"actual_usd": 61.0, "budget_usd": 70.0, "pace": "under", "over_usd": -9.0, "over_pct": -0.1286},
+        "aws": {
+            "actual_usd": aws_usd,
+            "budget_usd": 35.0,
+            "invoiced_net_usd": aws_usd,
+            "export_total_usd": aws_usd,
+            "invoice_documents": [],
+        },
+        "lines": [],
+        "over": [],
+        "telegram": sent,
+    }
+
+
+def test_an_export_that_moved_since_its_record_is_not_reviewed(s3: S3) -> None:
+    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(["INV-1"]))
+    with pytest.raises(rv.ExportMoved):
+        close(s3)  # the totals are one revision's: the finality may not come from another
+    assert s3.puts == []
+
+
+def test_a_stored_final_is_never_downgraded_for_want_of_invoice_ids(s3: S3) -> None:
+    s3.add(BUCKET, f"{OUT}2026-02.json", old_job_report("FINAL"))
+    assert close(s3) == "written FINAL"
+    r = report(s3)
+    assert r["status"] == "FINAL" and "restated" not in r
+    assert r["status_reason"] == (
+        "final: kept from the stored report of 2026-03-03T13:30:00+00:00 (export carries no invoice id)"
+    )
+    s3.puts.clear()
+    assert close(s3, ON_THE_3RD + timedelta(minutes=5)) == "final"  # an unchanged rerun writes nothing
+    assert s3.puts == []
+    publish(s3)  # a new export revision with the same AWS figure: still FINAL, from the same report
+    recon = s3.json(RECON)
+    recon["as_of"] = "2026-03-04T09:00:00+00:00"
+    s3.add(BUCKET, RECON, recon)
+    close(s3, ON_THE_3RD + timedelta(days=1))
+    assert report(s3)["status"] == "FINAL" and report(s3)["status_reason"] == r["status_reason"]
+
+
+def test_a_stored_final_whose_aws_figure_changed_is_restated(s3: S3) -> None:
+    s3.add(BUCKET, f"{OUT}2026-02.json", old_job_report("FINAL", aws_usd=30.0))
+    assert close(s3) == "written PRELIMINARY"
+    r = report(s3)
+    assert r["restated"] == {"from": 30.0, "at": r["checked_at"]}
+    s3.puts.clear()
+    assert close(s3, ON_THE_3RD + timedelta(minutes=5)) == "unchanged PRELIMINARY"
+    assert s3.puts == []
+
+
+def test_a_send_record_the_old_job_writes_during_the_run_is_kept(s3: S3) -> None:
+    s3.add(BUCKET, f"{OUT}2026-02.json", old_job_report())
+    sent = {"sent_at": "2026-03-05T13:30:05+00:00", "status": "PRELIMINARY", "total_usd": 61.0, "aws_usd": 36.4}
+    key = f"{OUT}2026-02.json"
+    s3.after_get[key] = [lambda: s3.add(BUCKET, key, old_job_report(sent=sent))]  # after this run's first read
+    assert close(s3) == "written PRELIMINARY"
+    assert report(s3)["telegram"] == sent
+
+
+def test_a_write_racing_the_old_job_fails_rather_than_lose_its_send_record(s3: S3) -> None:
+    s3.add(BUCKET, f"{OUT}2026-02.json", old_job_report())
+    sent = {"sent_at": "2026-03-05T13:30:05+00:00", "status": "PRELIMINARY", "total_usd": 61.0, "aws_usd": 36.4}
+    key = f"{OUT}2026-02.json"
+    s3.after_get[key] = [lambda: None, lambda: s3.add(BUCKET, key, old_job_report(sent=sent))]  # after the re-read
+    with pytest.raises(ClientError):
+        close(s3)
+    assert report(s3)["telegram"] == sent
+    assert close(s3) == "written PRELIMINARY" and report(s3)["telegram"] == sent  # the next run writes it
 
 
 def test_a_report_another_writer_put_over_is_restored_on_the_next_run(s3: S3) -> None:
@@ -320,22 +426,21 @@ def test_a_report_another_writer_put_over_is_restored_on_the_next_run(s3: S3) ->
 
 def test_a_preliminary_month_is_reviewed_again_and_becomes_final(s3: S3) -> None:
     close(s3)
-    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(["INV-1"]))
-    s3.add(BUCKET, RECORD, record(revision="rev-2"))
+    publish(s3, ["INV-1"])
     assert close(s3, datetime(2026, 4, 3, 6, 0, tzinfo=UTC)) == "written FINAL"
     assert report(s3)["status"] == "FINAL" and "restated" not in report(s3)
 
 
 def test_a_final_month_whose_export_changes_is_restated(s3: S3) -> None:
-    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(["INV-1"]))
+    publish(s3, ["INV-1"])
     close(s3)
     s3.puts.clear()
     assert close(s3, ON_THE_3RD + timedelta(hours=1)) == "final"  # same revision: not read again
     assert s3.puts == []
-    s3.add(BUCKET, RECORD, record(revision="rev-2"))
+    publish(s3, ["INV-1"])
     assert close(s3, ON_THE_3RD + timedelta(hours=2)) == "written FINAL"  # a new revision, the same figures
     assert "restated" not in report(s3)
-    s3.add(BUCKET, RECORD, record(revision="rev-3", compute=35.0))
+    publish(s3, ["INV-1"], compute=35.0)
     close(s3, ON_THE_3RD + timedelta(days=1))
     r = report(s3)
     assert r["restated"] == {"from": 36.4, "at": r["checked_at"]} and r["aws"]["actual_usd"] == 37.8
@@ -346,7 +451,7 @@ def test_a_final_month_whose_export_changes_is_restated(s3: S3) -> None:
 
 
 def test_a_final_month_is_reviewed_again_when_the_reconciliation_changes(s3: S3) -> None:
-    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(["INV-1"]))
+    publish(s3, ["INV-1"])
     close(s3)
     recon = s3.json(RECON)
     recon["as_of"] = "2026-03-04T09:00:00+00:00"
