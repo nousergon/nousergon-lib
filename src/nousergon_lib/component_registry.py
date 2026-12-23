@@ -90,7 +90,11 @@ class Signals(_Model):
 
 
 class AlertException(_Model):
-    """An alert that is not repaired automatically although the component is."""
+    """An alert that is not repaired automatically although the component is, or a known wait, or only a send.
+
+    An entry with only ``name`` and ``send`` decides whether the alert reaches a person and nothing else: who
+    handles it is unchanged.
+    """
 
     #: The class of alert the component sends, or its cloud alarm's name. Without one, every alert not named beside it.
     name: Text | None = None
@@ -116,8 +120,10 @@ class AlertException(_Model):
         if self.wait_until is not None:
             if self.reason is None or self.goes_to is not None or self.action is not None:
                 raise ValueError("a wait gives wait_until and reason, without goes_to or action")
-        elif self.goes_to is None or self.action is None or self.reason is not None:
-            raise ValueError("an alert entry gives goes_to and action, or wait_until and reason")
+        elif self.reason is not None or (self.goes_to is None) != (self.action is None):
+            raise ValueError("an alert entry gives goes_to and action, or wait_until and reason, or only name and send")
+        elif self.goes_to is None and (self.send is None or self.name is None):
+            raise ValueError("an entry without goes_to and action only decides a send: it needs name and send")
         return self
 
 

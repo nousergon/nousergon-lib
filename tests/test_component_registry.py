@@ -293,3 +293,16 @@ def test_a_send_index_routes_a_class_by_an_accident_or_leaves_one_out(tmp_path: 
     assert not any((tmp_path / name).exists() for name in ("twice.json", "muted.json", "bad.json"))
     nameless = write(tmp_path / "nameless", alerts=[{**page, "name": None}])
     assert check([nameless]) != []
+
+
+def test_a_send_only_entry_reroutes_who_handles_the_alert_or_is_refused(tmp_path: Path) -> None:
+    """A send decision that needed goes_to would move an alert from automatic repair to a person or an incident."""
+    assert check([write(tmp_path / "good", alerts=[{"name": "timer_failed", "send": "stored"}])]) == []
+    refused: list[dict[str, object]] = [
+        {"name": "timer_failed"},
+        {"send": "stored"},
+        {"name": "timer_failed", "send": "stored", "goes_to": "incident"},
+        {"name": "timer_failed", "send": "stored", "action": "Look."},
+    ]
+    for index, entry in enumerate(refused):
+        assert check([write(tmp_path / f"bad{index}", alerts=[entry])]) != [], entry
