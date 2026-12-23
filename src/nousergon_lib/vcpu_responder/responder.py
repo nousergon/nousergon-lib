@@ -50,14 +50,16 @@ Two failures are absorbed, both narrow and both reported:
 (b) a ``DescribeInstanceTypes`` failure, used only to render vCPU totals.
     Rendered as ``vCPU unknown``, never as 0.
 
-Metric emission failing is logged and not fatal. Everything else raises.
+Metric emission failing is logged and not fatal. An unset ``METRIC_NAMESPACE``
+raises ``ConfigIncomplete`` after the stop and the page. Everything else raises.
 ``DescribeInstances`` failing is fatal: a partial instance list is a partial
 decision. Telegram failing raises ``PagingFailed``, but only AFTER the stop has
 been attempted and verified, so a paging outage is never the reason a runaway
 kept running.
 
 Missing declarations fail closed: an empty allow-list, protected set, Name-tag
-prefix or watched-alarm set makes the run decline and report, never act.
+prefix or watched-alarm set, a max-stops bound below 1, or an empty protect tag
+key or value makes the run decline and report, never act.
 
 CONFIGURATION
 -------------
@@ -109,6 +111,12 @@ class PagingFailed(RuntimeError):
     """Telegram could not be reached. Raised AFTER any stop has been attempted."""
 
 
+class ConfigIncomplete(RuntimeError):
+    """A required non-decision setting is missing. Raised AFTER the stop and the page,
+    so the invocation errors (and the -errors alarm and the drill see it) without the
+    missing setting ever costing a stop."""
+
+
 # ── configuration ───────────────────────────────────────────────────────────
 
 
@@ -149,8 +157,8 @@ class Config:
             max_stops=int(e.get("VCPU_RESPONDER_MAX_STOPS", "10")),
             allowed_types=_csv(e.get("DECLARED_INSTANCE_TYPES")),
             protected_ids=_csv(e.get("PROTECTED_INSTANCE_IDS")),
-            protect_tag_key=e.get("PROTECT_TAG_KEY", "cost-responder"),
-            protect_tag_value=e.get("PROTECT_TAG_VALUE", "protect"),
+            protect_tag_key=e.get("PROTECT_TAG_KEY", "cost-responder").strip(),
+            protect_tag_value=e.get("PROTECT_TAG_VALUE", "protect").strip(),
             name_tag_prefix=e.get("NAME_TAG_PREFIX", "").strip(),
             watched_alarms=_csv(e.get("WATCHED_ALARMS")),
             telegram_token_param=e.get("TELEGRAM_TOKEN_PARAM", "").strip(),
@@ -393,12 +401,18 @@ def verify_stopped(ec2: Ec2Client, ids: list[str]) -> dict[str, str]:
 # ── metrics ─────────────────────────────────────────────────────────────────
 
 
-def put_metrics(values: Mapping[str, float], config: Config, cloudwatch: object | None = None) -> None:
-    """Emit the run's counters. Failure is logged, never fatal: the Telegram
-    message is the primary surface and must not be lost to a metrics outage."""
+def put_metrics(values: Mapping[str, float], config: Config, cloudwatch: object | None = None) -> bool:
+    """Emit the run's counters; return whether they were emitted.
+
+    A transient failure is logged, never fatal: the Telegram message is the
+    primary surface and must not be lost to a metrics outage. An unset
+    ``METRIC_NAMESPACE`` emits nothing and returns False; :func:`respond` then
+    raises :class:`ConfigIncomplete` after the page.
+    """
+    if not config.metric_namespace:
+        print("ERROR: vcpu_responder_metrics_not_emitted METRIC_NAMESPACE is unset")
+        return False
     try:
-        if not config.metric_namespace:
-            raise LookupError("METRIC_NAMESPACE is unset")
         cw = cast(_CloudWatchClient, cloudwatch or _client("cloudwatch", config.region))
         cw.put_metric_data(
             Namespace=config.metric_namespace,
@@ -406,6 +420,8 @@ def put_metrics(values: Mapping[str, float], config: Config, cloudwatch: object 
         )
     except Exception as exc:  # noqa: BLE001
         print(f"WARN: vcpu_responder_metrics_failed {type(exc).__name__}")
+        return False
+    return True
 
 
 # ── paging ──────────────────────────────────────────────────────────────────
@@ -626,6 +642,13 @@ def _declined_reason(state: str, alarm: str, config: Config) -> str | None:
         )
     if not config.enabled:
         return "VCPU_RESPONDER_ENABLED=false (operator kill switch) — report only"
+    if config.max_stops < 1 or not config.protect_tag_key or not config.protect_tag_value:
+        # Fail CLOSED: a bound below 1 is a deploy defect, and an empty protect
+        # tag key or value no longer matches the IAM condition that backs rule 1.
+        return (
+            "VCPU_RESPONDER_MAX_STOPS is below 1, or PROTECT_TAG_KEY or PROTECT_TAG_VALUE is empty — "
+            "refusing to act on a malformed bound or protect tag."
+        )
     if not config.allowed_types or not config.protected_ids or not config.name_tag_prefix:
         # Fail CLOSED. An empty allow-list or Name prefix changes which instances
         # are candidates, and an empty protected set removes the long-lived
@@ -640,7 +663,14 @@ def _declined_reason(state: str, alarm: str, config: Config) -> str | None:
 
 
 Pager = Callable[[str], None]
-MetricsSink = Callable[[Mapping[str, float]], None]
+MetricsSink = Callable[[Mapping[str, float]], object]
+
+
+def _require_complete(config: Config) -> None:
+    """Called after the page: a missing namespace blinds the counter alarms, so the
+    invocation must error, but only once the stop and the message are done."""
+    if not config.metric_namespace:
+        raise ConfigIncomplete("METRIC_NAMESPACE is unset; this run's counters were not emitted")
 
 
 def respond(
@@ -674,6 +704,7 @@ def respond(
         print(text)
         emit({"vcpu_responder_invocations": 1, "vcpu_responder_declined": 1})
         send(text)
+        _require_complete(config)
         return {"alarm": alarm, "state": state, "declined": declined, "drill": drill}
 
     client = ec2 or ec2_client(config.region)
@@ -708,6 +739,7 @@ def respond(
 
     # LAST: the stop must never be hostage to paging.
     send(text)
+    _require_complete(config)
 
     return {
         "alarm": alarm,

@@ -314,6 +314,17 @@ def test_an_unstoppable_spot_instance_is_reported_never_terminated() -> None:
     assert "NOT escalated to terminate" in (res["needs_human_reason"] or "")
 
 
+def test_an_instance_gone_before_the_stop_is_a_reported_failure_not_a_crash() -> None:
+    # Between describe and stop an instance can vanish; EC2 answers
+    # InvalidInstanceID.NotFound. The other candidates must still be stopped.
+    gone = inst(iid="i-0bbbbbbbbbbbbbbbb", itype="x2gd.16xlarge")
+    fake = FakeEC2([_page(gone, CANDIDATE)], refuse={"i-0bbbbbbbbbbbbbbbb": "InvalidInstanceID.NotFound"})
+    _, sent, _, metrics = _run([], {"alarmName": ONDEMAND, "state": "ALARM"}, ec2=fake)
+    assert fake.stopped == ["i-0aaaaaaaaaaaaaaaa"]
+    assert "i-0bbbbbbbbbbbbbbbb: STOP FAILED — InvalidInstanceID.NotFound" in sent[0]
+    assert metrics[0]["vcpu_responder_stop_failed"] == 1 and metrics[0]["vcpu_responder_needs_human"] == 0
+
+
 def test_a_stop_refusal_reports_its_code_never_the_service_message() -> None:
     res = r.stop_one(FakeEC2(refuse={"i-0aaaaaaaaaaaaaaaa": "UnauthorizedOperation"}), "i-0aaaaaaaaaaaaaaaa", "spot")
     assert res == {
@@ -470,6 +481,22 @@ def test_an_empty_injected_declaration_fails_closed(field: str) -> None:
     assert "Auto-fix: none, the responder declined" in sent[0]
 
 
+@pytest.mark.parametrize(
+    "override", [{"max_stops": 0}, {"max_stops": -1}, {"protect_tag_key": ""}, {"protect_tag_value": ""}]
+)
+def test_a_malformed_bound_or_protect_tag_declines(override: dict[str, object]) -> None:
+    # max_stops < 1 is a deploy defect; an empty protect tag key or value no
+    # longer matches the IAM condition backing rule 1.
+    cfg = r.Config(**{**CONFIG.__dict__, **override})
+    out, _, fake, _ = _run([inst(itype="x2gd.16xlarge")], {"alarmName": ONDEMAND, "state": "ALARM"}, config=cfg)
+    assert fake.stopped == [] and "malformed bound or protect tag" in str(out["declined"])
+
+
+def test_from_env_blank_protect_tag_reads_empty_so_the_run_declines() -> None:
+    cfg = r.Config.from_env({"PROTECT_TAG_KEY": "  ", "PROTECT_TAG_VALUE": "", "VCPU_RESPONDER_MAX_STOPS": "0"})
+    assert (cfg.protect_tag_key, cfg.protect_tag_value, cfg.max_stops) == ("", "", 0)
+
+
 def test_a_non_alarm_state_acts_on_nothing() -> None:
     out, sent, fake, _ = _run(
         [inst(itype="x2gd.16xlarge")],
@@ -560,13 +587,33 @@ def test_comma_joined_lists_survive_the_environment() -> None:
 
 
 def test_handler_reads_the_environment_and_fails_closed_without_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in ("WATCHED_ALARMS", "DECLARED_INSTANCE_TYPES", "PROTECTED_INSTANCE_IDS", "NAME_TAG_PREFIX"):
+    keys = (
+        "WATCHED_ALARMS",
+        "DECLARED_INSTANCE_TYPES",
+        "PROTECTED_INSTANCE_IDS",
+        "NAME_TAG_PREFIX",
+        "METRIC_NAMESPACE",
+    )
+    for key in keys:
         monkeypatch.delenv(key, raising=False)
     sent: list[str] = []
     monkeypatch.setattr(r, "send_telegram", lambda text, _cfg: sent.append(text))
-    monkeypatch.setattr(r, "put_metrics", lambda _values, _cfg: None)
-    out = r.handler(None)
-    assert "WATCHED_ALARMS is empty" in str(out["declined"]) and len(sent) == 1
+    monkeypatch.setattr(r, "put_metrics", lambda _values, _cfg: False)
+    # The decline is paged first; the unset namespace then fails the invocation.
+    with pytest.raises(r.ConfigIncomplete):
+        r.handler(None)
+    assert len(sent) == 1 and "WATCHED_ALARMS is empty" in sent[0]
+
+
+def test_an_unset_metric_namespace_errors_only_after_the_stop_and_the_page() -> None:
+    # The counter alarms go blind without a namespace, so the invocation must
+    # error (the -errors alarm and the drill catch it) -- but never before the stop.
+    cfg = r.Config(**{**CONFIG.__dict__, "metric_namespace": ""})
+    sent: list[str] = []
+    fake = FakeEC2([_page(CANDIDATE)])
+    with pytest.raises(r.ConfigIncomplete, match="METRIC_NAMESPACE"):
+        r.respond({"alarmName": ONDEMAND, "state": "ALARM"}, cfg, ec2=fake, page=sent.append)
+    assert fake.stopped == ["i-0aaaaaaaaaaaaaaaa"] and len(sent) == 1
 
 
 # ── metrics and paging ──────────────────────────────────────────────────────
@@ -586,7 +633,7 @@ class _FakeCW:
 
 def test_metrics_go_to_the_configured_namespace() -> None:
     cw = _FakeCW()
-    r.put_metrics({"vcpu_responder_invocations": 1}, CONFIG, cw)
+    assert r.put_metrics({"vcpu_responder_invocations": 1}, CONFIG, cw) is True
     assert cw.calls == [
         {
             "Namespace": "Example/Infra",
@@ -595,12 +642,14 @@ def test_metrics_go_to_the_configured_namespace() -> None:
     ]
 
 
-def test_a_metrics_failure_or_missing_namespace_is_logged_never_fatal(capsys: pytest.CaptureFixture[str]) -> None:
-    r.put_metrics({"x": 1}, CONFIG, _FakeCW(_client_error("Throttling", "PutMetricData")))
-    r.put_metrics({"x": 1}, r.Config(), _FakeCW())
+def test_a_metrics_failure_or_missing_namespace_reports_nothing_emitted(capsys: pytest.CaptureFixture[str]) -> None:
+    cw = _FakeCW()
+    assert r.put_metrics({"x": 1}, CONFIG, _FakeCW(_client_error("Throttling", "PutMetricData"))) is False
+    assert r.put_metrics({"x": 1}, r.Config(), cw) is False
+    assert cw.calls == []
     out = capsys.readouterr().out
     assert "vcpu_responder_metrics_failed ClientError" in out
-    assert "vcpu_responder_metrics_failed LookupError" in out
+    assert "vcpu_responder_metrics_not_emitted METRIC_NAMESPACE is unset" in out
 
 
 class _FakeSSM:

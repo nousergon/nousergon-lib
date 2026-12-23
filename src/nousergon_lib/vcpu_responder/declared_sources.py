@@ -116,7 +116,7 @@ def _policies_under(base: Path, suffix: str, policy_file: str) -> dict[str, obje
             continue
         policy = sub / policy_file
         if policy.is_file():
-            out[f"{base.name}/{sub.name}"] = _load_json(policy)
+            out[str(sub)] = _load_json(policy)
     return out
 
 
@@ -236,8 +236,8 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--min-policies",
         type=int,
-        default=0,
-        help="fewer policy documents than this is a broken source (at least 1 when --policies-dir is given)",
+        default=None,
+        help="fewer policy documents than this is a broken source; required with --policies-dir",
     )
     ap.add_argument(
         "--protected",
@@ -250,7 +250,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.policies_dir and args.min_policies is None:
+        parser.error("--min-policies is required with --policies-dir: the floor is what catches a short read")
     what = cast(str, args.what)
 
     def types() -> tuple[list[str], dict[str, list[str]]]:
@@ -259,7 +262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cast(list[Path], args.policies_dir),
             policy_suffix=cast(str, args.policy_suffix),
             policy_file=cast(str, args.policy_file),
-            min_policies=cast(int, args.min_policies),
+            min_policies=cast("int | None", args.min_policies) or 0,
         )
 
     def protected() -> tuple[list[str], dict[str, list[str]]]:

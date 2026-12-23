@@ -73,10 +73,23 @@ def test_the_allowlist_union_is_assembled_not_empty(tree: dict[str, Path]) -> No
     assert len(types) == 12
     assert "x2gd.16xlarge" not in types, "a non-matching subdirectory leaked into the union"
     assert provenance["launch-types.json"] == ["c5.large", "t3.medium"]
-    assert sum(1 for k in provenance if k.startswith("lambdas/")) == 11
+    assert sum(1 for k in provenance if k.startswith(str(tree["lambdas"]))) == 11
     # A dispatcher with no type condition is RECORDED, so a condition that
     # disappears shows in the provenance rather than just shrinking the union.
-    assert provenance["lambdas/unconstrained-dispatcher"] == []
+    assert provenance[str(tree["lambdas"] / "unconstrained-dispatcher")] == []
+
+
+def test_two_policy_dirs_with_the_same_base_name_do_not_collide(tmp_path: Path) -> None:
+    # Keyed on base name, the second directory's policy would overwrite the
+    # first's and silently drop its types from the union.
+    allow = _write(tmp_path / "a.json", {"instance_types": ["c5.large"]})
+    one = tmp_path / "repo-a" / "lambdas"
+    two = tmp_path / "repo-b" / "lambdas"
+    _write(one / "x-dispatcher" / "iam-policy.json", _policy("m5.large"))
+    _write(two / "x-dispatcher" / "iam-policy.json", _policy("r5.large"))
+    types, provenance = ds.instance_type_allowlist([allow], [one, two], min_policies=2)
+    assert types == ["c5.large", "m5.large", "r5.large"]
+    assert len(provenance) == 3
 
 
 def test_a_missing_declared_source_raises_rather_than_narrowing(tree: dict[str, Path], tmp_path: Path) -> None:
@@ -184,3 +197,12 @@ def test_cli_fails_the_deploy_on_a_broken_source(tree: dict[str, Path], capsys: 
     assert ds.main(["types", *_cli_args(tree), "--min-policies", "99"]) == 1
     assert capsys.readouterr().err.startswith("ERROR: read only 11 policy document(s)")
     assert ds.main(["protected"]) == 1
+
+
+def test_cli_requires_a_floor_with_a_policies_dir(tree: dict[str, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    # Without a floor, a checkout that lost most of its policies reads as a
+    # smaller fleet instead of a broken source.
+    with pytest.raises(SystemExit) as e:
+        ds.main(["types", "--allowlist", str(tree["allowlist"]), "--policies-dir", str(tree["lambdas"])])
+    assert e.value.code == 2
+    assert "--min-policies is required" in capsys.readouterr().err
