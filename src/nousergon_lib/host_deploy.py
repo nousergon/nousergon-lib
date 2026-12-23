@@ -43,7 +43,8 @@ temporary directory and from the tracked files: lock, digest, install, render, `
 A product that is not staged must have its alarm, in `deploy-alarm.json`.
 A product is a folder with a `config.yaml`, so that name is kept for products. What its deploy
 section doesn't say is in `check.yaml` beside it (`ProductCheck`). `prepare` and `qualify` need the
-host and are not run. All products are checked, and one failure fails the run. A failed command's
+host and are not run. The host's sites and first-boot file are given to the programs that read them
+(`host_files`). All products are checked, and one failure fails the run. A failed command's
 output is shown, because the reader has the repository. `retired_repositories` names repositories
 no tracked file or a unit it renders may name, outside comments and issue or pull request references, and
 `retired_uses` lists the files or folders still allowed to name them, each with a reason.
@@ -78,7 +79,7 @@ from pydantic import (
 )
 from typing_extensions import Self
 
-from nousergon_lib import component_registry, host_release
+from nousergon_lib import component_registry, host_files, host_release
 from nousergon_lib.github_app import CredentialConfig, GitHubAppTokenError, build_app_jwt
 from nousergon_lib.host_release import (
     GITHUB_RELEASE_URL_TEMPLATE,
@@ -253,6 +254,10 @@ class RepositorySettings(_Section):
     refusal: str
     #: A longer file, unless it is a lock file, is named in a warning.
     warn_file_lines: Annotated[int, Field(gt=0)]
+    #: The host's nginx sites, loaded together in this order, and its cloud-config files (`host_files`). A pattern may
+    #: match nothing yet.
+    nginx_sites: tuple[str, ...] = ()
+    first_boot: tuple[str, ...] = ()
     #: Short names of repositories the operator has retired, for example `old-home`.
     retired_repositories: tuple[str, ...] = ()
     #: Tracked files or folders, relative to the root, allowed to name retired repositories, with reasons.
@@ -577,12 +582,7 @@ def check_repository(settings_file: Path) -> int:
     if settings.retired_repositories:
         itself = settings_file.resolve().relative_to(repository).as_posix()
         for name in tracked:
-            if (
-                name.endswith(".md")
-                or _is_lock(name)
-                or "observability.d" in Path(name).parts
-                or name == itself
-            ):
+            if name.endswith(".md") or _is_lock(name) or "observability.d" in Path(name).parts or name == itself:
                 continue
             text = (repository / name).read_text(encoding="utf-8", errors="replace")
             for line, repo in retired_names_in(text, settings.retired_repositories):
@@ -628,6 +628,17 @@ def check_repository(settings_file: Path) -> int:
             for key in sorted(settings.retired_uses):
                 if key not in used:
                     problems.append(f"retired_uses: {key} allowed nothing; remove it")
+        run = partial(run_command, show_failure=True)
+        for name, patterns, check_files in (
+            ("nginx_sites", settings.nginx_sites, host_files.check_sites),
+            ("first_boot", settings.first_boot, host_files.check_first_boot),
+        ):
+            named = dict.fromkeys(file for kind in patterns for file in tracked if fnmatch.fnmatchcase(file, kind))
+            (scratch := root / name).mkdir()
+            try:
+                check_files([tree / file for file in named], scratch, run)
+            except Exception as failure:
+                problems.append(f"{name}: {reason(failure)}")
         registries = sorted({tree / p.parent for p in paths if p.parent.name == "observability.d"})
         problems += [problem.replace(f"{tree}/", "") for problem in component_registry.check(registries)]
     if not checked and not problems:
