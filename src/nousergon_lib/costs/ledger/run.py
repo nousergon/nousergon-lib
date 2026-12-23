@@ -14,7 +14,8 @@ nothing anywhere. The steps, in order, and what is true if the run dies after ea
    only a later reading win, so a replay is harmless.
 4. Publish ``table.json`` and ``health.json`` from the local view, changes waiting for the next
    window included. Dying between the two leaves a newer table beside an older health line.
-5. Page (never while ``shadow``), and publish a closed month once per export revision.
+5. Page (never while ``shadow``), and publish a closed month once per export revision. With a
+   ``review``, review each closed month after its record (:mod:`.review`).
 
 While ``shadow`` is true every S3 key is under ``<prefix>shadow/`` and both tables carry the
 ``_shadow`` suffix; a key outside the ledger's own prefix is refused before any request.
@@ -36,6 +37,7 @@ from pathlib import Path
 from typing import cast
 
 from nousergon_lib.costs.ledger import config as cfg
+from nousergon_lib.costs.ledger import review
 from nousergon_lib.costs.ledger.cur import (
     CurExport,
     S3Client,
@@ -317,6 +319,7 @@ def run(ledger: Ledger) -> dict[str, object]:
     ledger.step = "publish health"
     ledger.put(config.health_key, h)
     closed: list[str] = []
+    reviewed: list[str] = []
     ledger.step = "closed months"
     for month in closed_months(now):
         try:
@@ -326,6 +329,12 @@ def run(ledger: Ledger) -> dict[str, object]:
                 closed.append(f"{month:%Y-%m}")
         except Exception as exc:  # noqa: BLE001 - one closed month must not hide the other
             errors.append(f"closed {month:%Y-%m}: {type(exc).__name__}")
+        if config.review is not None:
+            try:
+                if outcome := review.close(ledger.s3, export, config, month, now):
+                    reviewed.append(f"{month:%Y-%m} {outcome}")
+            except Exception as exc:  # noqa: BLE001 - the stored report stays; the run fails
+                errors.append(f"review {month:%Y-%m}: {type(exc).__name__}")
     return {
         "shadow": config.shadow,
         "postgres": postgres,
@@ -336,6 +345,7 @@ def run(ledger: Ledger) -> dict[str, object]:
         "conditions": h["conditions"],
         "alerts": sent,
         "closed": closed,
+        "reviewed": reviewed,
         "errors": errors,
         "published": [f"s3://{config.bucket}/{config.table_key}", f"s3://{config.bucket}/{config.health_key}"],
     }

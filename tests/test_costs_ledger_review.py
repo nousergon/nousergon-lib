@@ -1,0 +1,417 @@
+"""The monthly budget review as the ledger's month close. Every figure, name and key here is invented."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+from nousergon_lib.costs.ledger import review as rv
+from nousergon_lib.costs.ledger.config import LedgerConfig
+from nousergon_lib.costs.ledger.cur import CurExport
+from nousergon_lib.costs.ledger.run import Ledger, run
+from tests.test_costs_ledger import (
+    BUCKET,
+    CUR_BUCKET,
+    CUR_PREFIX,
+    FakeDb,
+    FakeS3,
+    cur_row,
+    parquet,
+    seed,
+    settings,
+)
+
+UTC = timezone.utc
+FEB = date(2026, 2, 1)
+JAN = date(2026, 1, 1)
+ON_THE_3RD = datetime(2026, 3, 3, 6, 0, tzinfo=UTC)
+RECORD = "ops/checks/ledger/shadow/monthly/2026-02.json"
+OUT = "ops/review/monthly/"
+RECON = "ops/recon/2026-02.json"
+EXPORT = CurExport(CUR_BUCKET, CUR_PREFIX)
+#: The fields the console's monthly-review page reads from each latest.json row.
+CONSOLE_FIELDS = {
+    "month",
+    "month_name",
+    "status",
+    "pace",
+    "actual_usd",
+    "budget_usd",
+    "over_usd",
+    "over_pct",
+    "aws_usd",
+    "aws_budget_usd",
+    "over_lines",
+    "verdicts",
+    "report_key",
+    "checked_at",
+    "grade",
+}
+CONSOLE_REPORT = re.compile(r"^ops/review/monthly/(?P<month>\d{4}-\d{2})\.md$")
+
+
+class ClientError(Exception):
+    """The shape of botocore's ClientError: the code is in ``response``, never in the text."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__("an error")
+        self.response = {"Error": {"Code": code}}
+
+
+class S3(FakeS3):
+    """Missing keys fail like S3 (NoSuchKey); ``deny`` makes a key fail like a refused read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.deny: set[str] = set()
+
+    def get_object(self, **kwargs: object) -> Mapping[str, object]:
+        key = str(kwargs["Key"])
+        if key in self.deny:
+            raise ClientError("AccessDenied")
+        if (str(kwargs["Bucket"]), key) not in self.objects:
+            raise ClientError("NoSuchKey")
+        return super().get_object(**kwargs)
+
+
+def config(**review: object) -> LedgerConfig:
+    spec: dict[str, object] = {"shadow": False, "output_prefix": OUT, "reconciliation_prefix": "ops/recon/"}
+    spec.update(review)
+    return settings(review=spec)
+
+
+def month_end() -> dict[str, dict[str, object]]:
+    """The ledger's lines at month end. The budgets differ from the config's on purpose."""
+    return {
+        "aws:Example Compute": {
+            "provider": "aws",
+            "label": "Example Compute",
+            "day": "2026-02-28",
+            "budget_usd": 30.0,
+            "mtd_usd": 33.0,
+        },
+        "aws:Example Commitment": {
+            "provider": "aws",
+            "label": "Example Commitment",
+            "day": "2026-02-28",
+            "budget_usd": 3.0,
+            "mtd_usd": 2.8,
+        },
+        "vendor_a": {
+            "provider": "vendor_a",
+            "label": "Vendor A",
+            "day": "2026-02-28",
+            "budget_usd": 25.0,
+            "mtd_usd": 21.0,
+        },
+        "vendor_b": {
+            "provider": "vendor_b",
+            "label": "Vendor B",
+            "day": "2026-02-28",
+            "budget_usd": 5.0,
+            "mtd_usd": 18.0,
+            "credit_usd": 15.0,
+            "paid_usd": 3.0,
+        },
+        "metered": {"provider": "metered", "label": "Metered", "day": "2026-02-28", "budget_usd": 8.0, "mtd_usd": None},
+    }
+
+
+def export_rows(invoice: list[str | None] | None) -> bytes:
+    rows: list[dict[str, object]] = []
+    for n in range(1, 29):
+        for row in (
+            cur_row(date(2026, 2, n), 1.2, "Example Compute"),
+            cur_row(date(2026, 2, n), 0.1, "Example Commitment"),
+        ):
+            row["bill_billing_period_start_date"] = "2026-02-01T00:00:00Z"
+            rows.append(row)
+    if invoice is not None:
+        for i, row in enumerate(rows):
+            row["bill_invoice_id"] = invoice[i % len(invoice)]
+    return parquet(rows)
+
+
+def record(revision: str = "rev-1", compute: float = 33.6, lines: object = None) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "billing_period": "2026-02",
+        "revision": revision,
+        "export_last_modified": "2026-03-02T08:00:00+00:00",
+        "export_rows": 56,
+        "total": round(compute + 2.8, 2),
+        "by_service": {"Example Compute": compute, "Example Commitment": 2.8},
+        "by_usage": {"Example Compute": {"BoxUsage": compute - 0.6, "DataTransfer": 0.6}},
+        "line_types": {"Usage": round(compute + 2.8, 2)},
+        "days": [f"2026-02-{n:02d}" for n in range(1, 29)],
+        "lines": month_end() if lines is None else lines,
+        "lines_source": "ledger at month end",
+    }
+
+
+@pytest.fixture
+def s3() -> S3:
+    s = S3()
+    s.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(None))
+    s.add(BUCKET, RECORD, record())
+    s.add(
+        BUCKET,
+        RECON,
+        {
+            "period": "2026-02",
+            "as_of": "2026-03-02T09:00:00+00:00",
+            "providers": {
+                "vendor_a": {"status": "ok", "actual_final": 23.5},
+                "vendor_b": {"status": "error", "note": "statement not yet issued"},
+                "aws": {"status": "ok", "actual_final": 1.0},
+            },
+        },
+    )
+    return s
+
+
+def close(s3: S3, now: datetime = ON_THE_3RD, month: date = FEB, **review: object) -> str | None:
+    return rv.close(s3, EXPORT, config(**review), month, now)
+
+
+def report(s3: S3, month: str = "2026-02", prefix: str = OUT) -> dict[str, Any]:
+    return s3.json(f"{prefix}{month}.json")
+
+
+# ----------------------------------------------------------------------------- finality
+
+
+def test_an_export_without_invoice_ids_is_preliminary_and_names_why(s3: S3) -> None:
+    assert close(s3) == "written PRELIMINARY"
+    r = report(s3)
+    assert r["status"] == "PRELIMINARY" and r["status_reason"] == "export carries no invoice id"
+
+
+def test_an_invoice_id_on_every_row_is_final(s3: S3) -> None:
+    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(["INV-1"]))
+    assert close(s3) == "written FINAL"
+    assert report(s3)["status"] == "FINAL"
+
+
+def test_one_row_without_an_invoice_id_keeps_the_month_preliminary(s3: S3) -> None:
+    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(["INV-1", "INV-1", ""]))
+    close(s3)
+    assert report(s3)["status"] == "PRELIMINARY"
+
+
+def test_the_review_imports_no_aws_client_and_calls_no_invoicing(s3: S3, monkeypatch: pytest.MonkeyPatch) -> None:
+    imported: list[str] = []
+    real = rv.importlib.import_module
+
+    def spy(name: str) -> ModuleType:
+        imported.append(name)
+        return real(name)
+
+    monkeypatch.setattr(rv.importlib, "import_module", spy)
+    close(s3)
+    assert imported == ["pyarrow.parquet"]
+
+
+# ----------------------------------------------------------------------------- figures
+
+
+def test_grades_use_the_month_end_budgets_never_the_config(s3: S3) -> None:
+    close(s3)
+    lines = {ln["key"]: ln for ln in report(s3)["lines"]}
+    assert config().aws.services["Example Compute"].monthly_budget_usd != 30.0
+    assert lines["Example Compute"]["budget_usd"] == 30.0
+    assert lines["Example Compute"]["pace"] == "over" and lines["Example Compute"]["over_usd"] == 3.6
+    assert "BoxUsage" in lines["Example Compute"]["why"]
+    assert report(s3)["aws"]["budget_usd"] == 33.0  # the AWS lines' month-end budgets
+
+
+def test_a_final_bill_comes_from_the_reconciliation_otherwise_the_ledger_not_final(s3: S3) -> None:
+    close(s3)
+    r = report(s3)
+    lines = {ln["key"]: ln for ln in r["lines"]}
+    assert lines["vendor_a"]["actual_usd"] == 23.5 and lines["vendor_a"]["final"] is True
+    assert lines["vendor_b"]["actual_usd"] == 3.0 and lines["vendor_b"]["final"] is False  # paid after credits
+    assert "not final" in lines["vendor_b"]["basis"] and "statement not yet issued" in lines["vendor_b"]["basis"]
+    assert "aws" not in lines  # the reconciliation's own AWS row is not a provider line
+    assert r["non_aws"]["not_collected"] == [
+        {"key": "metered", "label": "Metered", "budget_usd": 8.0, "reason": "not in the month-close reconciliation"}
+    ]
+    assert r["totals"]["actual_usd"] == round(36.4 + 23.5 + 3.0, 2)
+
+
+def test_an_unreadable_reconciliation_fails_and_the_stored_report_stays(s3: S3) -> None:
+    close(s3)
+    before = s3.objects[(BUCKET, f"{OUT}2026-02.json")]
+    s3.add(BUCKET, RECORD, record(revision="rev-2", compute=40.0))
+    s3.deny = {RECON}
+    s3.puts.clear()
+    with pytest.raises(ClientError):
+        close(s3)
+    assert s3.puts == [] and s3.objects[(BUCKET, f"{OUT}2026-02.json")] == before
+
+
+def test_a_reconciliation_for_another_month_fails_the_run(s3: S3) -> None:
+    s3.add(BUCKET, RECON, {"period": "2026-01", "providers": {}})
+    with pytest.raises(ValueError, match="another month"):
+        close(s3)
+    assert s3.puts == []
+
+
+# ----------------------------------------------------------------------------- reruns and restatement
+
+
+def test_an_unchanged_rerun_writes_nothing(s3: S3) -> None:
+    close(s3)
+    s3.puts.clear()
+    assert close(s3, ON_THE_3RD + timedelta(minutes=5)) == "unchanged PRELIMINARY"
+    assert s3.puts == []
+
+
+def test_a_report_another_writer_put_over_is_restored_on_the_next_run(s3: S3) -> None:
+    close(s3)
+    ours = {k: s3.objects[(BUCKET, f"{OUT}{k}")][0] for k in ("2026-02.json", "2026-02.md", "latest.json")}
+    other = {"month": "2026-02", "month_name": "February 2026", "status": "PRELIMINARY", "checked_at": "x"}
+    for k in ours:
+        s3.add(BUCKET, f"{OUT}{k}", {"from": "the old job", **other} if k != "latest.json" else {"months": [other]})
+    s3.puts.clear()
+    assert close(s3, ON_THE_3RD + timedelta(hours=8)) == "written PRELIMINARY"
+    assert s3.puts == [f"{OUT}2026-02.md", f"{OUT}latest.json", f"{OUT}2026-02.json"]  # the compared JSON last
+    restored = report(s3)
+    assert "from" not in restored and restored["status_reason"] == "export carries no invoice id"
+    assert s3.objects[(BUCKET, f"{OUT}2026-02.md")][0] == ours["2026-02.md"].replace(b"06:00:00", b"14:00:00")
+
+
+def test_a_preliminary_month_is_reviewed_again_and_becomes_final(s3: S3) -> None:
+    close(s3)
+    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(["INV-1"]))
+    s3.add(BUCKET, RECORD, record(revision="rev-2"))
+    assert close(s3, datetime(2026, 4, 3, 6, 0, tzinfo=UTC)) == "written FINAL"
+    assert report(s3)["status"] == "FINAL" and "restated" not in report(s3)
+
+
+def test_a_final_month_whose_export_changes_is_restated(s3: S3) -> None:
+    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(["INV-1"]))
+    close(s3)
+    s3.puts.clear()
+    assert close(s3, ON_THE_3RD + timedelta(hours=1)) == "final"  # same revision: not read again
+    assert s3.puts == []
+    s3.add(BUCKET, RECORD, record(revision="rev-2"))
+    assert close(s3, ON_THE_3RD + timedelta(hours=2)) == "written FINAL"  # a new revision, the same figures
+    assert "restated" not in report(s3)
+    s3.add(BUCKET, RECORD, record(revision="rev-3", compute=35.0))
+    close(s3, ON_THE_3RD + timedelta(days=1))
+    r = report(s3)
+    assert r["restated"] == {"from": 36.4, "at": r["checked_at"]} and r["aws"]["actual_usd"] == 37.8
+    assert "Restated 2026-03-04: AWS was $36.40." in s3.objects[(BUCKET, f"{OUT}2026-02.md")][0].decode()
+
+
+# ----------------------------------------------------------------------------- when
+
+
+def test_nothing_happens_before_not_before_day(s3: S3) -> None:
+    assert close(s3, datetime(2026, 3, 2, 23, 59, tzinfo=UTC)) is None
+    assert s3.puts == []
+    assert close(s3, datetime(2026, 3, 1, 12, 0, tzinfo=UTC), not_before_day=1) == "written PRELIMINARY"
+
+
+def test_the_month_just_closed_needs_its_month_end_lines(s3: S3) -> None:
+    s3.add(BUCKET, RECORD, record(lines={}))
+    with pytest.raises(rv.NotReviewable):
+        close(s3)
+    s3.objects.pop((BUCKET, RECORD))
+    with pytest.raises(rv.NotReviewable):
+        close(s3)
+    assert s3.puts == []
+
+
+def test_the_month_before_without_month_end_lines_is_skipped_and_its_report_stands(s3: S3) -> None:
+    s3.add(
+        BUCKET,
+        "ops/checks/ledger/shadow/monthly/2026-01.json",
+        {**record(), "billing_period": "2026-01", "lines": None},
+    )
+    s3.add(BUCKET, f"{OUT}2026-01.json", {"month": "2026-01", "from": "the old job"})
+    assert close(s3, month=JAN) == "skipped: no month-end lines"
+    assert s3.puts == []
+
+
+# ----------------------------------------------------------------------------- outputs and fences
+
+
+def test_index_rows_carry_exactly_the_console_fields_and_only_the_md_is_a_report(s3: S3) -> None:
+    close(s3)
+    index = s3.json(f"{OUT}latest.json")
+    assert [set(row) for row in index["months"]] == [CONSOLE_FIELDS]
+    assert index["months"][0]["report_key"] == f"{OUT}2026-02.md"
+    assert [k for k in s3.puts if CONSOLE_REPORT.match(k)] == [f"{OUT}2026-02.md"]
+
+
+def test_a_live_review_beside_a_shadow_ledger_writes_only_the_review_keys(s3: S3) -> None:
+    assert config().shadow is True
+    close(s3)
+    assert sorted(s3.puts) == sorted(f"{OUT}{k}" for k in ("2026-02.json", "2026-02.md", "latest.json"))
+
+
+def test_a_shadow_review_writes_only_under_shadow(s3: S3) -> None:
+    close(s3, shadow=True)
+    assert s3.puts and all(k.startswith(f"{OUT}shadow/") for k in s3.puts)
+    assert s3.json(f"{OUT}shadow/latest.json")["months"][0]["report_key"] == f"{OUT}shadow/2026-02.md"
+
+
+@pytest.mark.parametrize("prefix", ["ops/checks/ledger/", "ops/checks/ledger/review/", "ops/checks/"])
+def test_a_review_prefix_that_overlaps_the_ledger_is_refused(s3: S3, prefix: str) -> None:
+    with pytest.raises(rv.OutsideReviewPrefix):
+        close(s3, output_prefix=prefix)
+    assert s3.puts == []
+
+
+def test_a_write_outside_the_review_prefix_is_refused(s3: S3) -> None:
+    with pytest.raises(rv.OutsideReviewPrefix):
+        rv._Writer(s3, BUCKET, OUT).put("ops/elsewhere.json", "{}", "application/json")  # pyright: ignore[reportPrivateUsage]
+    assert s3.puts == []
+
+
+# ----------------------------------------------------------------------------- inside the ledger's run
+
+
+def test_without_a_review_the_run_is_unchanged(tmp_path: Path) -> None:
+    s = S3()
+    seed(s)
+    summary = run(
+        Ledger(settings(), s, tmp_path, FakeDb().connect, clock=lambda: datetime(2026, 3, 20, 0, 2, tzinfo=UTC))
+    )
+    assert summary["reviewed"] == [] and summary["errors"] == []
+    assert all(k.startswith("ops/checks/ledger/shadow/") for k in s.puts)
+
+
+def test_the_run_reviews_the_closed_month_after_its_record(tmp_path: Path) -> None:
+    s = S3()
+    seed(s)
+    s.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(None))
+    s.add(BUCKET, RECORD, record(revision="stale"))  # the record is republished and keeps its month-end lines
+    lg = Ledger(config(), s, tmp_path, FakeDb().connect, clock=lambda: datetime(2026, 3, 20, 0, 2, tzinfo=UTC))
+    summary = run(lg)
+    assert summary["errors"] == []
+    assert summary["closed"] == ["2026-02"] and summary["reviewed"] == [
+        "2026-02 written PRELIMINARY",
+        "2026-01 skipped: no closed record",
+    ]
+    assert report(s)["aws"]["export_revision"] == s.json(RECORD)["revision"] != "stale"
+
+
+def test_a_failed_review_fails_the_run_by_type_only(tmp_path: Path) -> None:
+    s = S3()
+    seed(s)
+    s.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", export_rows(None))
+    lg = Ledger(config(), s, tmp_path, FakeDb().connect, clock=lambda: datetime(2026, 3, 20, 0, 2, tzinfo=UTC))
+    summary = run(lg)  # a fresh ledger did not hold February at its end
+    assert summary["errors"] == ["review 2026-02: NotReviewable"]
+    assert "ops/checks/ledger/shadow/table.json" in s.puts and not any(k.startswith(OUT) for k in s.puts)
+    assert json.dumps(summary).count("NotReviewable") == 1
