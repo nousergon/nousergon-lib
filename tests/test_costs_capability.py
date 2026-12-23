@@ -770,3 +770,147 @@ def test_retire_by_may_be_quoted_or_bare(tmp_path, written):
     path.write_text(yaml.safe_dump(doc).replace("RETIRE_BY", written))
     entry = mod.load_config(path).capability_gate.declared_principals["r"]
     assert entry.retire_by == date(2030, 1, 1)
+
+
+# ── rule 6, verified live: an optional Budgets reader ────────────────────────────────────────
+
+class FakeBudgets:
+    """A boto3-shaped Budgets client: budgets with their actions, or a ClientError."""
+
+    def __init__(self, budgets=(), actions=None, error=None):
+        self.budgets, self.actions, self.error, self.asked = list(budgets), actions or {}, error, []
+
+    def get_paginator(self, name):
+        assert name == "describe_budgets"
+        if self.error:
+            raise ClientError({"Error": {"Code": self.error, "Message": "private message text"}}, "DescribeBudgets")
+        return self
+
+    def paginate(self, **kwargs):
+        assert kwargs == {"AccountId": "000000000000"}
+        return [{"Budgets": self.budgets}]
+
+    def describe_budget_actions_for_budget(self, *, AccountId, BudgetName):
+        self.asked.append(BudgetName)
+        if BudgetName == "daily":
+            raise ClientError({"Error": {"Code": "InvalidParameterException", "Message": "x"}}, "Op")
+        return {"Actions": self.actions.get(BudgetName, [])}
+
+
+def _budget(name, service, unit="MONTHLY"):
+    return {"BudgetName": name, "TimeUnit": unit, "CostFilters": {"Service": [service]}}
+
+
+def _ce_auth():
+    return _gated_auth(_role("example-agent-role-2", [_allow("ce:GetCostAndUsage")]))
+
+
+def _ce_config():
+    return cfg(capability_gate=gate(gated_roles=["example-agent-role", "example-agent-role-2"]))
+
+
+def test_a_live_action_keeps_the_declared_breaker():
+    client = FakeBudgets([_budget("daily", "Example Cost API", "DAILY"), _budget("ce", "Example Cost API")],
+                         {"ce": [{"Status": "STANDBY"}]})
+    reader = mod.Boto3Budgets(client, "000000000000")
+    assert reader.services_with_a_live_breaker() == {"Example Cost API"}
+    assert client.asked == ["ce"]  # a daily budget is never asked for actions
+    outcome = mod.grade_account(_ce_config(), FakeIam(pages=[_ce_auth()]), today=TODAY, budgets=reader)
+    assert outcome.exit_code == 0, outcome.lines
+    assert outcome.lines[-1] == "BREAKERS: breakers verified live: 1 of 1 declared service(s)."
+
+
+def test_an_action_in_execution_failure_is_no_breaker():
+    client = FakeBudgets([_budget("ce", "Example Cost API")], {"ce": [{"Status": "EXECUTION_FAILURE"}]})
+    outcome = mod.grade_account(_ce_config(), FakeIam(pages=[_ce_auth()]), today=TODAY,
+                                budgets=mod.Boto3Budgets(client, "000000000000"))
+    assert outcome.exit_code == 1
+    assert any("NO breaker exists" in line for line in outcome.lines)
+    assert outcome.breakers == "breakers verified live: 0 of 1 declared service(s) (no live action: Example Cost API)"
+
+
+def test_a_live_action_on_an_undeclared_service_adds_nothing():
+    client = FakeBudgets([_budget("logs", "Example Logs")], {"logs": [{"Status": "STANDBY"}]})
+    breakers = mod.resolve_breakers(cfg(breaker_services=[]), mod.Boto3Budgets(client, "000000000000"))
+    assert breakers.live == frozenset()
+
+
+def test_a_failed_budgets_read_counts_as_no_live_breaker():
+    def factory():
+        return mod.Boto3Budgets(FakeBudgets(error="AccessDeniedException"), "000000000000")
+
+    outcome = mod.grade_account(_ce_config(), FakeIam(pages=[_ce_auth()]), today=TODAY, budgets=factory)
+    assert outcome.exit_code == 1
+    assert any("NO breaker exists" in line for line in outcome.lines)
+    assert "Budgets read failed (AccessDeniedException)" in outcome.lines[-1]
+    assert "private message text" not in "\n".join(outcome.lines)
+
+
+def test_no_reader_keeps_the_declared_set_and_says_it_is_not_verified():
+    outcome = mod.grade_account(_ce_config(), FakeIam(pages=[_ce_auth()]), today=TODAY)
+    assert outcome.exit_code == 0
+    assert outcome.lines[-1] == "BREAKERS: breakers declared, not verified live: 1 service(s)."
+    now = datetime(2030, 4, 15, tzinfo=timezone.utc)
+    coverage = mod.measure(_ce_config(), FakeIam(pages=[_ce_auth()]), now)[1]
+    assert coverage.state == "ok" and coverage.detail.endswith("breakers declared, not verified live: 1 service(s).")
+
+
+def test_the_record_names_the_breaker_state_and_caps_the_findings():
+    roles = [_role(f"r{n:02d}", [_allow(f"svc{n:02d}:Thing")]) for n in range(30)]
+    now = datetime(2030, 4, 15, tzinfo=timezone.utc)
+    coverage = mod.measure(cfg(), FakeIam(pages=[_gated_auth(*roles)]), now)[1]
+    assert coverage.state == "attention"
+    assert coverage.detail.startswith("30 finding(s); breakers declared, not verified live: 1 service(s): ")
+    assert coverage.detail.endswith(" | +5 more")
+
+
+def test_the_verify_flag_reads_budgets_for_the_callers_account(tmp_path, capsys):
+    fixture = tmp_path / "auth.json"
+    fixture.write_text(json.dumps(_gated_auth()))
+    budgets = FakeBudgets([_budget("ce", "Example Cost API")], {"ce": [{"Status": "STANDBY"}]})
+
+    class Sts:
+        def get_caller_identity(self):
+            return {"Account": "000000000000"}
+
+    clients = {"sts": Sts(), "budgets": budgets}
+    with patch("boto3.client", side_effect=lambda name, **kw: clients[name]) as client:
+        code = mod.main(["--config", str(_write_config(tmp_path)), "--report", "--verify-breakers",
+                         "--auth-details-fixture", str(fixture)])
+    assert code == 0
+    assert "BREAKERS: breakers verified live: 1 of 1" in capsys.readouterr().out
+    assert client.call_args_list[-1].kwargs == {"region_name": "us-east-1"}
+
+
+def test_a_reader_needs_an_account():
+    with pytest.raises(ValueError, match="account_id"):
+        mod.Boto3Budgets(FakeBudgets(), "")
+
+
+# ── an unreadable policy document fails closed ───────────────────────────────────────────────
+
+@pytest.mark.parametrize("document", ["%5B%22not%22%2C%22an%22%2C%22object%22%5D", "not json at all", ["a", "list"], 7])
+def test_an_inline_document_that_is_not_an_object_is_ungraded(document):
+    auth = _auth(roles=[_role("example-agent-role", [_allow("iam:ListRoles")]),
+                        {"RoleName": "r", "Path": "/", "AttachedManagedPolicies": [],
+                         "RolePolicyList": [{"PolicyName": "bad", "PolicyDocument": document}]}])
+    inv = mod.build_inventory(auth)
+    assert inv["role:r"].unresolved == ["inline:bad"]
+    report = mod.grade_inventory(cfg(), inv, today=TODAY)
+    assert any("r: UNGRADED grant `inline:bad`" in f for f in report.findings)
+
+
+def test_a_managed_document_that_is_not_an_object_is_ungraded_not_the_fallback_table():
+    arn = "arn:aws:iam::aws:policy/AdministratorAccess"
+    auth = _auth(roles=[_role("r", managed=[{"PolicyName": "AdministratorAccess", "PolicyArn": arn}])],
+                 policies=[{"Arn": arn, "PolicyVersionList": [{"IsDefaultVersion": True, "Document": "%5B%5D"}]}])
+    principal = mod.build_inventory(auth)["role:r"]
+    assert principal.unresolved == ["managed:AdministratorAccess"]
+    assert principal.capabilities() == []
+
+
+def test_an_absent_inline_document_is_an_empty_grant():
+    auth = _auth(roles=[{"RoleName": "r", "Path": "/", "AttachedManagedPolicies": [],
+                         "RolePolicyList": [{"PolicyName": "empty"}]}])
+    principal = mod.build_inventory(auth)["role:r"]
+    assert principal.unresolved == [] and principal.capabilities() == []

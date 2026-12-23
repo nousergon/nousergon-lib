@@ -1,6 +1,6 @@
 """Every capability that can spend must name a budgeted service.
 
-Run with ``python -m nousergon_lib.costs.capability --config FILE [--publish | --report]``.
+Run with ``python -m nousergon_lib.costs.capability --config FILE [--publish | --report] [--verify-breakers]``.
 
 THE RULE. For every principal in the account (each non-service-linked role, each user, each group),
 every ``Allow`` it holds (inline, attached managed, and for users every group it belongs to) resolves
@@ -40,10 +40,13 @@ free, so the prefix map is explicit and reviewed.
 WHAT ITS SILENCE LOOKS LIKE. The check reports how many action patterns it graded, not only its
 verdict. A run that resolves zero actions on the gated roles is UNGRADED, never a pass.
 
-THE BREAKER SET. Rule 6 reads which services carry a live breaker from ``breaker_services`` in the
-config. The infrastructure code that creates the breakers proves the live state; this check makes
-no Budgets call and needs no Budgets permission. It reads IAM only, through one action,
-``iam:GetAccountAuthorizationDetails``, which carries no charge.
+THE BREAKER SET. Rule 6 needs to know which services carry a live breaker. ``breaker_services`` in
+the config declares them. With a :class:`BudgetsReader` (``--verify-breakers``), the live set is the
+declared set intersected with the services whose budget has an action not in
+``EXECUTION_FAILURE``; a failed Budgets read counts as no live breaker, so every ``deny`` service
+grades as unenforced, a finding rather than a silent pass. Without a reader the declared set is used
+as it stands, and the report and the record say "breakers declared, not verified live". IAM is read
+through one action, ``iam:GetAccountAuthorizationDetails``, which carries no charge.
 
 ``--report`` prints the text report and exits 0 (pass), 1 (findings) or 2 (UNGRADED), publishing
 nothing. Otherwise :func:`nousergon_lib.run_check.run_check` derives the verdict and, with
@@ -195,8 +198,8 @@ class CapabilityConfig(_Model):
     cadence_minutes: Annotated[int, Field(gt=0)]
     grace_minutes: Annotated[int, Field(gt=0)]
     enforcement: Enforcement
-    #: Services with a live breaker (a budget action that denies the service's actions). The
-    #: infrastructure code that owns the breakers proves this list; the check never reads Budgets.
+    #: Services declared to carry a breaker (a budget action that denies the service's actions).
+    #: Verified live only when the check is given a :class:`BudgetsReader`.
     breaker_services: list[str] = []
     services: dict[str, ServiceLine]
     capability_gate: CapabilityGate
@@ -273,11 +276,27 @@ def _mapping(value: object) -> dict[str, object]:
     return cast("dict[str, object]", value) if isinstance(value, dict) else {}
 
 
+class PolicyUnreadable(ValueError):
+    """A policy document that does not decode to a JSON object. Its policy is UNRESOLVED, never empty."""
+
+
 def _parse_policy_document(doc: object) -> dict[str, object]:
-    """Documents arrive as dicts through boto3, but as URL-encoded JSON through the raw API."""
+    """Documents arrive as dicts through boto3, but as URL-encoded JSON through the raw API.
+
+    An absent document is empty. Anything that does not decode to an object raises
+    :class:`PolicyUnreadable`, so its caller marks the policy unresolved (UNGRADED) instead of
+    reading it as a grant of nothing.
+    """
+    if doc is None:
+        return {}
     if isinstance(doc, str):
-        return _mapping(json.loads(urllib.parse.unquote(doc)))
-    return _mapping(doc)
+        try:
+            doc = json.loads(urllib.parse.unquote(doc))
+        except ValueError:
+            raise PolicyUnreadable("policy document is not JSON") from None
+    if not isinstance(doc, dict):
+        raise PolicyUnreadable("policy document is not a JSON object")
+    return cast("dict[str, object]", doc)
 
 
 def _service_part(pattern: str) -> str:
@@ -391,13 +410,20 @@ def _default_version_document(policy_detail: Mapping[str, object]) -> dict[str, 
     return None
 
 
-def _policies_by_arn(auth_details: Mapping[str, object]) -> dict[str, dict[str, object]]:
-    out: dict[str, dict[str, object]] = {}
+def _policies_by_arn(auth_details: Mapping[str, object]) -> dict[str, dict[str, object] | None]:
+    """Each policy's default-version document; ``None`` for one whose document cannot be read."""
+    out: dict[str, dict[str, object] | None] = {}
     for p in _as_list(auth_details.get("Policies")):
         policy = _mapping(p)
         arn = policy.get("Arn")
-        doc = _default_version_document(policy)
-        if arn and doc is not None:
+        if not arn:
+            continue
+        try:
+            doc = _default_version_document(policy)
+        except PolicyUnreadable:
+            out[str(arn)] = None
+            continue
+        if doc is not None:
             out[str(arn)] = doc
     return out
 
@@ -408,7 +434,12 @@ def _statements_of(doc: object) -> list[Statement]:
 
 
 def _collect(principal: Principal, source: str, doc: object) -> None:
-    for st in _statements_of(doc):
+    try:
+        statements = _statements_of(doc)
+    except PolicyUnreadable:
+        principal.unresolved.append(source)
+        return
+    for st in statements:
         grant = Grant(source, st)
         if st.get("Effect") == "Allow":
             principal.allows.append(grant)
@@ -417,15 +448,18 @@ def _collect(principal: Principal, source: str, doc: object) -> None:
 
 
 def _attach(principal: Principal, entity: Mapping[str, object], inline_key: str,
-            policies_by_arn: Mapping[str, dict[str, object]]) -> None:
+            policies_by_arn: Mapping[str, dict[str, object] | None]) -> None:
     for item in _as_list(entity.get(inline_key)):
         entry = _mapping(item)
-        _collect(principal, f"inline:{entry.get('PolicyName')}", entry.get("PolicyDocument") or {})
+        _collect(principal, f"inline:{entry.get('PolicyName')}", entry.get("PolicyDocument"))
     for item in _as_list(entity.get("AttachedManagedPolicies")):
         ap = _mapping(item)
         arn = str(ap.get("PolicyArn") or "")
         name = str(ap.get("PolicyName") or "")
         source = f"managed:{name or arn}"
+        if arn in policies_by_arn and policies_by_arn[arn] is None:
+            principal.unresolved.append(source)  # in the payload, but unreadable: never the fallback table
+            continue
         doc: object = policies_by_arn.get(arn) if arn else None
         if doc is None and arn.startswith(_AWS_MANAGED_PREFIX):
             known = _KNOWN_MANAGED_POLICY_STATEMENTS.get(name)
@@ -511,6 +545,97 @@ def fetch_account_authorization_details(iam: IamClient) -> dict[str, list[object
         for key in _AUTH_KEYS:
             out[key].extend(_as_list(page.get(key)))
     return out
+
+
+class _BudgetsPaginator(Protocol):
+    def paginate(self, **kwargs: object) -> Iterable[Mapping[str, object]]: ...
+
+
+class BudgetsClient(Protocol):
+    """The part of a boto3 Budgets client the live breaker read uses."""
+
+    def get_paginator(self, operation_name: str) -> _BudgetsPaginator: ...
+
+    def describe_budget_actions_for_budget(self, *, AccountId: str, BudgetName: str) -> Mapping[str, object]: ...
+
+
+class BudgetsReader(Protocol):
+    """Which services have a budget with a live action. Raises when it cannot tell."""
+
+    def services_with_a_live_breaker(self) -> set[str]: ...
+
+
+class Boto3Budgets:
+    """A :class:`BudgetsReader` over a boto3 Budgets client and the account it reads.
+
+    A service counts when a budget filtered to it carries an action whose status is not
+    ``EXECUTION_FAILURE``. A DAILY budget is skipped: Budgets refuses actions on one, and asking
+    would fail the whole read.
+    """
+
+    def __init__(self, client: BudgetsClient, account_id: str) -> None:
+        if not account_id:
+            raise ValueError("account_id must be named")
+        self._client, self._account = client, account_id
+
+    def services_with_a_live_breaker(self) -> set[str]:
+        out: set[str] = set()
+        for page in self._client.get_paginator("describe_budgets").paginate(AccountId=self._account):
+            for item in _as_list(page.get("Budgets")):
+                budget = _mapping(item)
+                if budget.get("TimeUnit") == "DAILY":
+                    continue
+                actions = _as_list(self._client.describe_budget_actions_for_budget(
+                    AccountId=self._account, BudgetName=str(budget["BudgetName"])).get("Actions"))
+                live = [a for a in actions if _mapping(a).get("Status") != "EXECUTION_FAILURE"]
+                services = _strs(_mapping(budget.get("CostFilters")).get("Service"))
+                if services and live:
+                    out.add(services[0])
+        return out
+
+
+def _boto3_budgets() -> BudgetsReader:
+    import boto3  # pyright: ignore[reportMissingTypeStubs] - untyped SDK
+
+    sts = cast("_Sts", boto3.client("sts"))  # pyright: ignore[reportUnknownMemberType] - SDK boundary
+    account = str(sts.get_caller_identity()["Account"])
+    client = cast(BudgetsClient, boto3.client("budgets", region_name="us-east-1"))  # pyright: ignore[reportUnknownMemberType] - SDK boundary
+    return Boto3Budgets(client, account)
+
+
+class _Sts(Protocol):
+    def get_caller_identity(self) -> Mapping[str, object]: ...
+
+
+@dataclass(frozen=True)
+class Breakers:
+    """The breaker set rule 6 grades with, and one line saying how it was established."""
+
+    live: frozenset[str]
+    note: str
+
+
+def resolve_breakers(config: CapabilityConfig,
+                     budgets: BudgetsReader | Callable[[], BudgetsReader] | None) -> Breakers:
+    """Declared breakers, intersected with the live read when a reader is given.
+
+    A failed read counts as no live breaker: every ``deny`` service then grades as unenforced.
+    """
+    declared = frozenset(config.breaker_services)
+    if budgets is None:
+        return Breakers(declared, f"breakers declared, not verified live: {len(declared)} service(s)")
+    try:
+        reader = budgets() if callable(budgets) else budgets
+        live = reader.services_with_a_live_breaker()
+    except Exception as exc:  # noqa: BLE001 - fails toward findings, reported without its text
+        return Breakers(frozenset(), f"breakers NOT verified: the Budgets read failed ({_unreadable(exc)}), "
+                                     f"so every deny service grades as unenforced")
+    kept = declared & live
+    missing = sorted(declared - live)
+    note = f"breakers verified live: {len(kept)} of {len(declared)} declared service(s)"
+    if missing:
+        note += " (no live action: " + ", ".join(missing) + ")"
+    return Breakers(kept, note)
 
 
 class StaticIam:
@@ -709,8 +834,8 @@ def _unbounded_findings(ctx: _Ctx, kind: str, name: str, action: str, via: list[
 _Collected = dict[tuple[str, str], list[tuple[str, list[Capability]]]]
 
 
-def _shown(items: list[str]) -> str:
-    return "; ".join(items[:6]) + (f"; +{len(items) - 6} more" if len(items) > 6 else "")
+def _shown(items: list[str], limit: int = 6, sep: str = "; ") -> str:
+    return sep.join(items[:limit]) + (f"{sep}+{len(items) - limit} more" if len(items) > limit else "")
 
 
 def grade_principal(ctx: _Ctx, kind: str, name: str, caps: list[Capability], *,
@@ -1141,6 +1266,8 @@ class Outcome:
     #: Set when nothing could be graded: why, without exception text.
     ungraded: str | None
     scope_line: str | None = None
+    #: How the breaker set was established; set once grading ran.
+    breakers: str | None = None
 
 
 def _unreadable(exc: Exception) -> str:
@@ -1155,8 +1282,12 @@ def _ungraded(reason: str, iam_read: str | None = None) -> Outcome:
 
 
 def grade_account(config: CapabilityConfig, iam: IamClient | Callable[[], IamClient], *,
-                  today: date | None = None) -> Outcome:
-    """Read IAM through ``iam`` (a client, or a factory called once) and grade the whole account."""
+                  today: date | None = None,
+                  budgets: BudgetsReader | Callable[[], BudgetsReader] | None = None) -> Outcome:
+    """Read IAM through ``iam`` (a client, or a factory called once) and grade the whole account.
+
+    ``budgets``, when given, verifies the declared breakers live (:func:`resolve_breakers`).
+    """
     gate = config.capability_gate
     roles = gate.gated_roles
     if not roles:
@@ -1187,7 +1318,9 @@ def grade_account(config: CapabilityConfig, iam: IamClient | Callable[[], IamCli
             iam_read,
         )
 
-    report = grade_inventory(config, inventory, today=today)
+    breakers = resolve_breakers(config, budgets)
+    graded_config = config.model_copy(update={"breaker_services": sorted(breakers.live)})
+    report = grade_inventory(graded_config, inventory, today=today)
     c = report.counts
     scope_line = (
         f"{report.graded} granted action pattern(s) graded across {c['roles']} "
@@ -1221,12 +1354,18 @@ def grade_account(config: CapabilityConfig, iam: IamClient | Callable[[], IamCli
                   f"launch-capable principal(s) carry no permissions boundary — their "
                   f"bound is per-statement conditions only (graded above): "
                   + ", ".join(report.notices)]
-    return Outcome(code, lines, iam_read, report, None, scope_line)
+    lines += ["", f"BREAKERS: {breakers.note}."]
+    return Outcome(code, lines, iam_read, report, None, scope_line, breakers.note)
 
 
-def measure(config: CapabilityConfig, iam: IamClient | Callable[[], IamClient], now: datetime) -> list[Measurement]:
+#: Findings written into the record's ``coverage`` detail; the rest are counted.
+DETAIL_FINDINGS = 25
+
+
+def measure(config: CapabilityConfig, iam: IamClient | Callable[[], IamClient], now: datetime, *,
+            budgets: BudgetsReader | Callable[[], BudgetsReader] | None = None) -> list[Measurement]:
     """The record's three keys: ``iam`` (read), ``coverage`` (rules 1-8) and ``boundary`` (rule 9)."""
-    outcome = grade_account(config, iam, today=now.astimezone(timezone.utc).date())
+    outcome = grade_account(config, iam, today=now.astimezone(timezone.utc).date(), budgets=budgets)
 
     def item(key: str, state: Literal["ok", "attention", "unknown"], detail: str) -> Measurement:
         return Measurement(key=key, state=state, detail=detail, observed_at=now, final_at=now, max_age=MAX_AGE)
@@ -1239,9 +1378,10 @@ def measure(config: CapabilityConfig, iam: IamClient | Callable[[], IamClient], 
                 item("boundary", "unknown", "not graded")]
     if report.findings:
         coverage = item("coverage", "attention",
-                        f"{len(report.findings)} finding(s): " + " | ".join(report.findings))
+                        f"{len(report.findings)} finding(s); {outcome.breakers}: "
+                        + _shown(report.findings, DETAIL_FINDINGS, " | "))
     else:
-        coverage = item("coverage", "ok", outcome.scope_line or "")
+        coverage = item("coverage", "ok", f"{outcome.scope_line} {outcome.breakers}.")
     boundary = item("boundary", "ok",
                     f"{len(report.notices)} launch-capable principal(s) with no permissions boundary "
                     f"(non-failing): {', '.join(report.notices)}" if report.notices
@@ -1275,6 +1415,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode.add_argument("--publish", action="store_true", help="publish the fleet check record")
     mode.add_argument("--report", action="store_true",
                       help="print the text report and exit 0, 1 or 2; publishes nothing")
+    parser.add_argument("--verify-breakers", action="store_true",
+                        help="read AWS Budgets and keep only declared breakers with a live action")
     parser.add_argument("--auth-details-fixture", type=Path,
                         help="a saved get-account-authorization-details JSON document instead of a live IAM read")
     args = parser.parse_args(argv)
@@ -1291,13 +1433,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return StaticIam(_mapping(json.loads(fixture.read_text(encoding="utf-8"))))
         return _iam_client()
 
+    budgets = _boto3_budgets if args.verify_breakers else None
     now = datetime.now(timezone.utc)
     if args.report:
-        outcome = grade_account(config, iam, today=now.date())
+        outcome = grade_account(config, iam, today=now.date(), budgets=budgets)
         print("\n".join(outcome.lines), flush=True)
         return outcome.exit_code
     return run_check(
-        config.check_id, lambda: measure(config, iam, now), label="Capability budget coverage",
+        config.check_id, lambda: measure(config, iam, now, budgets=budgets), label="Capability budget coverage",
         expected=EXPECTED, bucket=config.checks_bucket, cadence_minutes=config.cadence_minutes,
         grace_minutes=config.grace_minutes, publish=args.publish,
     )
