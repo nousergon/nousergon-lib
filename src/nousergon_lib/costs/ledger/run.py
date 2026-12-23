@@ -139,7 +139,8 @@ def collect_month(
     config = ledger.config
     read_at = ts(doc.get("checked_at")) or now
     day = read_at.astimezone(UTC).date()
-    period = str(doc.get("billing_period") or day.strftime("%Y-%m"))
+    # The reading's month: read_current gives the document the month of the time it stamps as checked_at.
+    period = day.strftime("%Y-%m")
     pending: dict[RowKey, Values] = {(r[2], r[1]): r for r in state.costs}
     stored: dict[RowKey, Values] = {(r[LINE], r[DAY]): r for r in state.month} if state.period == period else {}
     keys = ("line_id", "day")
