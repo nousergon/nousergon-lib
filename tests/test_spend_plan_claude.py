@@ -117,6 +117,15 @@ def test_measured_claude_snapshot_writes_the_same_record_shape_as_codex() -> Non
         _snapshot(row={"weekly_pct": 101}),
         _snapshot(row={"weekly_resets_at": (NOW - timedelta(minutes=1)).isoformat()}),
         _snapshot(row={"weekly_resets_at": None}),
+        {k: v for k, v in _snapshot().items() if k != "schema_version"},
+        _snapshot(schema_version=2),
+        _snapshot(schema_version=True),
+        _snapshot(row={"state": None}),
+        _snapshot(row={"state": "unknown_state"}),
+        _snapshot(row={"meter": None}),
+        _snapshot(row={"meter": "example-daily"}),
+        _snapshot(rows=["not-a-dict"]),
+        _snapshot(rows=[_snapshot()["rows"][0], _snapshot()["rows"][0]]),
     ],
 )
 def test_stale_unmeasured_or_invalid_claude_snapshot_is_unknown_and_never_zero(bad_doc: dict[str, object]) -> None:
@@ -192,3 +201,26 @@ def test_cli_runs_claude_plan_from_local_measured_file_and_publishes_to_s3(
             s3.get_object(Bucket="example-bucket", Key="ops/checks/example-claude-plan/latest.json")["Body"].read()
         )
         assert check["status"] == "ok"
+
+
+@pytest.mark.parametrize("state", ["on_pace", "over_pace", "limit_reached"])
+def test_all_recognized_measured_claude_states_are_accepted(state: str) -> None:
+    s3 = FakeS3(payload=json.dumps(_snapshot(row={"state": state})).encode())
+    measured = {m.key: m for m in measure(_config("s3://example-bucket/measured.json"), NOW, "run-1",
+                                          publish=True, s3=s3, s3_read=s3)}
+    assert measured["plan:claude"].state == "ok"
+    assert len(s3.puts) == 1
+
+
+def test_sample_observed_before_new_window_start_is_unknown_across_rollover() -> None:
+    rollover_resets = NOW + timedelta(minutes=WEEK - 2)
+    doc = _snapshot(
+        generated_at=(NOW - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        row={"weekly_resets_at": rollover_resets.isoformat()},
+    )
+    s3 = FakeS3(payload=json.dumps(doc).encode())
+    measured = {m.key: m for m in measure(_config("s3://example-bucket/measured.json"), NOW, "run-1",
+                                          publish=True, s3=s3, s3_read=s3)}
+    assert measured["plan:claude"].state == "unknown"
+    assert measured["record"].detail == "nothing to write"
+    assert s3.puts == []

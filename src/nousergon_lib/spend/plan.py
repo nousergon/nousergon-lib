@@ -277,6 +277,9 @@ def build_record(windows: list[dict[str, object]], source: CodexPlanSource, now:
     return None
 
 
+_CLAUDE_MEASURED_STATES = frozenset({"on_pace", "over_pace", "limit_reached"})
+
+
 def read_claude_snapshot(
     source: ClaudePlanSource, now: datetime, *, s3: S3Reader | None = None
 ) -> tuple[PlanRecord, datetime] | None:
@@ -288,6 +291,9 @@ def read_claude_snapshot(
     else:
         payload = Path(source.measured).read_bytes()
     doc = _object(json.loads(payload))
+    schema_version = doc.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != 1:
+        return None
     generated_at = _aware_iso(doc.get("generated_at"))
     if generated_at is None:
         return None
@@ -297,15 +303,26 @@ def read_claude_snapshot(
     raw_rows = doc.get("rows")
     if not isinstance(raw_rows, list) or not raw_rows:
         return None
-    row = _object(cast(list[object], raw_rows)[0])
-    if row.get("state") == "unmeasured" or row.get("error"):
+    rows: list[dict[str, object]] = []
+    for item in cast(list[object], raw_rows):
+        if not isinstance(item, dict):
+            return None
+        rows.append(cast(dict[str, object], item))
+    weekly_rows = [
+        r for r in rows
+        if isinstance(r.get("meter"), str) and cast(str, r["meter"]).endswith("-weekly")
+    ]
+    if len(weekly_rows) != 1:
+        return None
+    row = weekly_rows[0]
+    if row.get("state") not in _CLAUDE_MEASURED_STATES or row.get("error") is not None:
         return None
     used = _number(row.get("weekly_pct"))
     resets = _aware_iso(row.get("weekly_resets_at"))
     if used is None or not 0 <= used <= 100 or resets is None or resets <= now:
         return None
     week_start = resets - timedelta(minutes=source.window_minutes)
-    if week_start > now:
+    if not week_start <= generated_at < resets:
         return None
     window: dict[str, object] = {
         "name": "primary",
