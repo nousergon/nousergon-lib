@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 from collections.abc import Sequence
@@ -373,7 +374,7 @@ server {
     access_log /var/log/nginx/site.log vhost;
     ssl_certificate     /etc/ssl/certs/origin.pem;
     ssl_certificate_key /etc/ssl/private/origin.key;
-    location / { proxy_pass https://127.0.0.1; proxy_ssl_trusted_certificate /etc/pki/bundle.crt; return 301 https://$host/x; }
+    location / { proxy_pass https://127.0.0.1; proxy_ssl_trusted_certificate /etc/pki/bundle.crt return 301 https://$host/x; }
 }
 """
 
@@ -540,6 +541,7 @@ def test_a_broken_site_or_first_boot_file_fails_before_it_can_merge(
             given[argv[0]] = main.read_text() + "".join(p.read_text() for p in sorted(main.parent.glob("*+*.conf")))
             if argv[0] in failing:
                 raise host_release.CommandFailed(1)
+            return "Valid schema"
         else:
             return repository.run(argv, show_failure=show_failure)
         return ""
@@ -558,7 +560,10 @@ def test_a_broken_site_or_first_boot_file_fails_before_it_can_merge(
     # What only the host has is replaced: no path of its own, and no port that needs root.
     assert not [path for path in ("/etc/", "/var/log/", "/opt/") if path in nginx.replace(str(repository.root), "")]
     assert "listen 20443 ssl;" in nginx and "listen [::]:20080;" in nginx and "listen 8443;" in nginx
-    assert "$host/x" in nginx and 'content: "x"' in given["cloud-init"]
+    # The missing semicolon in SITE is still missing, so nginx refuses it.
+    assert re.search(r"certificate\.pem return 301 https://\$host/x;", nginx)
+    assert "include /dev/null;" in nginx
+    assert 'content: "x"' in given["cloud-init"]
 
     for program, setting in (("nginx", "nginx_sites"), ("cloud-init", "first_boot")):
         failing[:] = [program]
