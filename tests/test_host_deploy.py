@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -364,6 +365,19 @@ ALARM = {
 STAGED_PLACEHOLDER = {"release": {"version": "0.0.0", "lock_sha256": "0" * 64, "staged": True}}
 
 
+SITE = """\
+server {
+    listen 443 ssl;
+    listen [::]:80;
+    listen 8443;
+    access_log /var/log/nginx/site.log vhost;
+    ssl_certificate     /etc/ssl/certs/origin.pem;
+    ssl_certificate_key /etc/ssl/private/origin.key;
+    location / { proxy_pass https://127.0.0.1; proxy_ssl_trusted_certificate /etc/pki/bundle.crt; return 301 https://$host/x; }
+}
+"""
+
+
 class Repository:
     """A Git repository with a product of this module's, one that deploys itself and one that waits for a release."""
 
@@ -502,6 +516,62 @@ def test_a_fault_in_one_product_or_nothing_to_check_fails_and_the_others_are_sti
     out, err = capsys.readouterr()
     assert reason in err
     assert json.loads(out.splitlines()[-1])["ok"] is False and '"product": "waiting", "ok": true' in out
+
+
+def test_a_broken_site_or_first_boot_file_fails_before_it_can_merge(
+    repository: Repository, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings: dict[str, list[str]] = yaml.safe_load((repository.root / "repository.yaml").read_text())
+    settings["allowed_files"].append("*.conf")
+    repository.put(
+        "repository.yaml", {**settings, "nginx_sites": ["*/first.conf", "*/site.conf"], "first_boot": ["*/boot.yaml"]}
+    )
+    repository.put("example/first.conf", "log_format vhost '$host';\ninclude /opt/other/site.conf;\n")
+    repository.put("example/site.conf", SITE)
+    repository.put("example/boot.yaml", 'write_files: [{path: /a, content: "${base64encode(config)}"}]\n')
+    given: dict[str, str] = {}
+
+    def run(argv: Sequence[str], *, show_failure: bool = False) -> str:
+        if argv[0] == "openssl":
+            key = Path(argv[argv.index("-keyout") + 1])
+            _ = key.write_text("key\n"), Path(f"{key}.crt").write_text("certificate\n")
+        elif argv[0] in ("nginx", "cloud-init"):
+            main = Path(argv[-1])
+            given[argv[0]] = main.read_text() + "".join(p.read_text() for p in sorted(main.parent.glob("*+*.conf")))
+            if argv[0] in failing:
+                raise host_release.CommandFailed(1)
+        else:
+            return repository.run(argv, show_failure=show_failure)
+        return ""
+
+    def find(name: str) -> str | None:
+        return name if name in installed else None
+
+    failing: list[str] = []
+    installed = ["nginx", "cloud-init"]
+    monkeypatch.setattr(host_deploy, "run_command", run)
+    monkeypatch.setattr(shutil, "which", find)
+    monkeypatch.setenv("CI", "true")
+    assert repository.check() == 0
+    nginx = given["nginx"]
+    assert nginx.index("first.conf") < nginx.index("site.conf")
+    # What only the host has is replaced: no path of its own, and no port that needs root.
+    assert not [path for path in ("/etc/", "/var/log/", "/opt/") if path in nginx.replace(str(repository.root), "")]
+    assert "listen 20443 ssl;" in nginx and "listen [::]:20080;" in nginx and "listen 8443;" in nginx
+    assert "$host/x" in nginx and 'content: "x"' in given["cloud-init"]
+
+    for program, setting in (("nginx", "nginx_sites"), ("cloud-init", "first_boot")):
+        failing[:] = [program]
+        assert repository.check() == 1
+        err = capsys.readouterr().err
+        assert err.startswith(f"{setting}: ") and "exited 1" in err
+    failing.clear()
+    installed.clear()
+    assert repository.check() == 1  # CI never passes files that nothing looked at
+    assert "nginx_sites: nginx is not installed" in capsys.readouterr().err
+    monkeypatch.delenv("CI")
+    assert repository.check() == 0
+    assert "::warning::nginx is not installed here" in capsys.readouterr().out
 
 
 def test_a_products_own_failed_check_is_reported_and_not_passed_over(
