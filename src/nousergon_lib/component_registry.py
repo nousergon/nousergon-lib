@@ -43,6 +43,15 @@ RepositoryName = Annotated[str, StringConstraints(pattern=r"^[\w.-]+$")]
 Minutes = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 Row = dict[str, object]
 
+
+def _calendar_date(value: str) -> str:
+    _ = date.fromisoformat(value)
+    return value
+
+
+#: A day written as quoted text, which YAML does not turn into a date.
+WaitDate = Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$"), AfterValidator(_calendar_date)]
+
 #: Kinds whose alert reaches a person whatever its row says: trading, the order book, money, security, data loss and
 #: a host or service that is down or out of disk or memory. No row may store an alert whose name or component matches.
 ALWAYS_SEND_PATTERN = re.compile(
@@ -84,12 +93,25 @@ class AlertException(_Model):
 
     #: The class of alert the component sends, or its cloud alarm's name. Without one, every alert not named beside it.
     name: Text | None = None
-    goes_to: Literal["incident", "person"]
+    goes_to: Literal["incident", "person"] | None = None
     #: The first step for whoever gets it.
-    action: Text
+    action: Text | None = None
+    #: A known wait: the alert is reported as waiting, not filed, through the end of this day in UTC. The alert
+    #: sorter refuses one more than 30 days ahead. Such an entry gives ``reason`` instead of ``goes_to`` and ``action``.
+    wait_until: Annotated[date | WaitDate, Field(union_mode="left_to_right")] | None = None
+    reason: Text | None = None
     #: Whether the alert reaches a person: ``page`` (chat with a buzz), ``silent`` (chat, no buzz) or ``stored`` (the
     #: alert log and the console only). Absent leaves the sender's behaviour as it is.
     send: Literal["page", "silent", "stored"] | None = None
+
+    @model_validator(mode="after")
+    def _routed_or_waiting(self) -> AlertException:
+        if self.wait_until is not None:
+            if self.reason is None or self.goes_to is not None or self.action is not None:
+                raise ValueError("a wait gives wait_until and reason, without goes_to or action")
+        elif self.goes_to is None or self.action is None or self.reason is not None:
+            raise ValueError("an alert entry gives goes_to and action, or wait_until and reason")
+        return self
 
 
 class Component(_Model):

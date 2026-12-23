@@ -249,3 +249,24 @@ def test_a_send_field_mutes_an_alert_that_must_always_reach_a_person(tmp_path: P
     ]
     for index, (name, alert) in enumerate(refused):
         assert len(check([write(tmp_path / f"bad{index}", name, alerts=[alert])])) == 1, (name, alert)
+
+
+def test_a_known_wait_is_refused_or_reads_as_routed(tmp_path: Path) -> None:
+    """A wait the schema refuses blocks the row; one it misreads files the alert or mutes it without an end."""
+    waits: list[dict[str, object]] = [
+        {"name": "lag", "wait_until": "2027-01-10", "reason": "the vendor fixes it on the 10th"},
+        {"wait_until": date(2027, 1, 10), "reason": "the vendor fixes it on the 10th"},
+    ]
+    for index, wait in enumerate(waits):
+        assert check([write(tmp_path / f"good{index}", alerts=[wait])]) == [], wait
+    refused: list[dict[str, object]] = [
+        {"wait_until": "2027-01-10"},
+        {"wait_until": "2027-01-10", "reason": " "},
+        {"wait_until": "2027-02-30", "reason": "r"},
+        {"wait_until": "soon", "reason": "r"},
+        {"wait_until": "2027-01-10", "reason": "r", "goes_to": "person", "action": "a"},
+        {"goes_to": "person", "action": "a", "reason": "r"},
+        {"reason": "r"},
+    ]
+    for index, wait in enumerate(refused):
+        assert check([write(tmp_path / f"bad{index}", alerts=[wait])]) != [], wait
