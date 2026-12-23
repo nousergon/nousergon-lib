@@ -1,22 +1,21 @@
 """Can this PUBLIC repo carry the cost map without carrying a single amount?
 
 This is the tiering control for the packaged documents under
-``src/nousergon_lib/cost_gate/data/``. They are derived from a PRIVATE cost
-single-source-of-truth that holds monthly ceilings, what each line was sized
-against, reduction markers, owners, and prose about live infrastructure. None
-of that may reach an AGPL repo on a public remote.
+``src/nousergon_lib/cost_gate/data/``. They are edited in this repository by
+pull request and ship in a public, AGPL package, so a monthly ceiling, a sizing
+rationale, a resource identifier or a private name that reaches one of them is
+published. None of that may reach an AGPL repo on a public remote.
 
 Two independent assertions, because each catches what the other cannot:
 
 * **over the serialised bytes** — what leaks is what is written to a file, not
   what a dict happens to hold. Regexes for a digit-dollar amount, a 12-digit
-  account id and an ARN, plus a blocklist of the private document's field
-  names.
+  account id and an ARN, plus a blocklist of the field names an amount would
+  arrive under.
 * **over the key shape** — a blocklist only catches the fields someone thought
-  of. Every key in both documents must be one of a CLOSED set, so a field
-  added to the private source tomorrow cannot appear here at all: it is absent
-  until someone names it in the producing script's allowlist, in a reviewed PR
-  on the private repo.
+  of. Every key in both documents must be one of a CLOSED set, so a new field
+  cannot appear here at all: it is absent until someone adds it here, in a
+  reviewed pull request, together with this list.
 
 Service names such as "Amazon EC2 Container Registry (ECR)" are the cloud
 vendor's own public product names and carry digits, which is why the byte
@@ -54,7 +53,7 @@ def _shipped() -> set[Path]:
     listed = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["setuptools"]["package-data"]
     return {ROOT / "src" / package.replace(".", "/") / name for package, names in listed.items() for name in names}
 
-#: A currency amount in any of the spellings the private document uses:
+#: A currency amount in any of the spellings a hand edit might use:
 #: `$100`, `100 USD`, `monthly_budget_usd: 12.5`.
 _DOLLAR = re.compile(r"\$\s*\d|\d\s*(?:usd|USD)\b")
 
@@ -67,34 +66,38 @@ _ARN = re.compile(r"arn:[a-z0-9-]*:", re.IGNORECASE)
 #: An EC2 instance id.
 _INSTANCE_ID = re.compile(r"\bi-[0-9a-f]{8,17}\b")
 
-#: Field names from the private document. Every one of these is a tier-3 fact.
+#: Field names an amount or a private rationale would arrive under. Every one
+#: of these is a tier-3 fact.
 _BANNED_SUBSTRINGS = (
     "monthly_budget_usd", "limit_usd", "sized_against", "flagged",
     "revisit", "owner:", "notification_ladder", "subscriber",
 )
 
-#: The CLOSED key set of the derived budget document.
+#: The CLOSED key set of the budget document.
 _BUDGET_KEYS = {"schema_version", "_doc", "providers", "capability_gate"}
 
-#: The CLOSED key set of the published resource map. `schedule_rules` carries
+#: The CLOSED key set of the resource map. `schedule_rules` carries
 #: two integers — a retry ceiling and a cron-interval floor. They are grading
 #: bounds, not spend: the same two numbers are this package's own
 #: ``DEFAULT_MAX_RETRY_ATTEMPTS`` / ``DEFAULT_MIN_GHA_CRON_INTERVAL_MINUTES``.
-#: They ship so a bound tightened in the private source reaches every caller
-#: instead of silently diverging from the library defaults.
+#: They ship so a bound tightened here reaches every caller instead of
+#: silently diverging from the library defaults.
 _RMAP_KEYS = {
     "schema_version", "resource_types", "schedule_rules", "updated", "updated_by",
 }
 _SCHEDULE_RULE_KEYS = {"max_retry_attempts", "min_gha_cron_interval_minutes"}
 
 
-def test_every_packaged_document_exists_and_says_it_is_generated():
+def test_every_packaged_map_exists_and_its_header_says_it_is_public():
+    """The maps are edited here by pull request, so the file has to say what a
+    hand-editor must not add: no amounts, no account ids, no private names."""
     for path in PACKAGED:
         assert path.is_file(), path
         head = path.read_text()[:1200]
-        assert "GENERATED" in head, path
-        assert "DO NOT EDIT" in head.upper(), path
-        assert "PRIVATE" in head.upper(), path
+        assert "PUBLIC" in head.upper(), path
+        body = path.read_text().lower()
+        assert "no amounts" in body, path
+        assert "no account ids" in body, path
 
 
 def test_every_data_file_is_on_the_closed_list_the_wheel_ships():
@@ -133,8 +136,8 @@ def test_the_budget_document_keys_are_a_closed_set():
         assert set(provider) == {"services"}
         for name, row in provider["services"].items():
             # `approved` (alpha-engine-config-I11674) is a BOOLEAN approval-state
-            # discriminator — `amount > 0 or measured-zero` computed privately —
-            # and carries no amount. Anything but a bool is a leak shape.
+            # discriminator — approved spend or measured-zero, computed
+            # elsewhere — and carries no amount. Anything but a bool is a leak shape.
             assert "iam_prefixes" in row and set(row) <= {"iam_prefixes", "approved"}, name
             assert all(isinstance(p, str) for p in row["iam_prefixes"]), name
             if "approved" in row:
@@ -150,9 +153,9 @@ def test_the_budget_document_keys_are_a_closed_set():
             assert re.fullmatch(r"[a-z0-9-]+:[A-Za-z0-9*?]+", a), a
     for prefix, reason in doc["capability_gate"]["free_prefixes"].items():
         assert re.fullmatch(r"[a-z0-9-]+", prefix), prefix
-        # The private document carries a written REASON per entry, and a
+        # The vendor's own document carries a written REASON per entry, and a
         # reason is prose someone wrote about our infrastructure. The gate
-        # reads the KEYS; the values are replaced with one constant.
+        # reads the KEYS; the values are one constant.
         assert isinstance(reason, str)
     assert len(set(doc["capability_gate"]["free_prefixes"].values())) == 1
 
