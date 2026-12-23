@@ -126,6 +126,7 @@ def test_iam_widening_lists_new_allows_and_dropped_denies() -> None:
     (".github/workflows/x.yml", "      TOKEN: ${{ secrets.DEPLOY_KEY }}", [1]),
     (".github/workflows/x.yml", "      TOKEN: ${{ secrets.GITHUB_TOKEN }}", []),
     ("infrastructure/stack.yaml", "              - s3:PutObject", [1]),
+    ("infrastructure/grant.py", "aws iam put-role-policy --role-name r", [1]),
     ("scripts/grant.sh", "aws iam put-role-policy --role-name r", [1]),
 ])
 def test_new_token_scope_secret_or_grant_is_red_line_1(path: str, added: str, expected: list[int]) -> None:
@@ -143,6 +144,7 @@ def test_trading_value_anywhere_and_any_change_in_a_repos_trading_paths_is_red_l
     assert lines(change("executor/risk.yaml", "  stop: 3", "  stop: 4")) == [], "trading paths are per repo"
     assert lines(change("app/hard_risk.py", "FLOOR = 3", "FLOOR = 4"), repo="nobody-listed-me") == [2]
     assert lines(change("tests/test_hard_risk.py", "FLOOR = 3", "FLOOR = 4"), repo="nobody-listed-me") == []
+    assert lines(rl.Change("app/kill_switch.py", "removed", None), repo="nobody-listed-me") == [2]
 
 
 # ── red line 3: removing or loosening a check, alarm, limit, hold or approval step ──

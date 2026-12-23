@@ -368,7 +368,7 @@ _IAM_LINE = re.compile(
 
 def _template_findings(c: Change) -> list[Finding]:
     """An infrastructure tree's templates and scripts (not its tests); a grant in its other code is
-    the general ``iam-grant-in-script`` rule's, which this class turns off."""
+    the general ``iam-grant-in-script`` rule's."""
     if is_test(c.path) or not c.path.endswith(TEMPLATE_SUFFIXES):
         return []
     hits = [ln.strip() for ln in code_lines(c.path, c.added) if _IAM_LINE.search(ln)]
@@ -830,7 +830,7 @@ _TRADES = re.compile(r"hard_risk|risk_limits?|position_(?:limits?|sizing)|order_
 
 
 def _trading(c: Change, scope: Scope) -> list[Finding]:
-    changed = c.status != "removed" and (code_lines(c.path, c.added) or code_lines(c.path, c.removed))
+    changed = c.status == "removed" or code_lines(c.path, c.added) or code_lines(c.path, c.removed)
     return [Finding(2, c.path, "trading-config", "changes trading configuration")] if changed else []
 
 
@@ -960,7 +960,7 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
             if dels:
                 out.append(Finding(4, c.path, "irreversible-delete", dels[0]))
             iam_calls = [a.strip() for a in added if re.search(r"\baws\s+iam\s+(?:put|attach|create|update-assume)", a)]
-            if iam_calls and "template" not in names:
+            if iam_calls and not any(f.rule == "iam-grant-in-template" for f in found):
                 out.append(Finding(1, c.path, "iam-grant-in-script", iam_calls[0]))
             exempt = exemptions(c, added)
             if exempt:
