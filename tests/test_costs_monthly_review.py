@@ -387,9 +387,18 @@ def test_preliminary_previous_month_is_reviewed_again_and_closes_without_a_perso
     assert nov["status"] == mr.FINAL and "restated" not in nov
 
 
-def test_previous_month_that_cannot_be_read_again_does_not_stop_the_review() -> None:
+def test_previous_month_that_cannot_be_read_again_still_reviews_this_month_but_fails_the_run() -> None:
     s3 = world()
     s3.objects["reports/2026-11.json"] = json.dumps({"month": "2026-11", "status": mr.PRELIMINARY}).encode()
-    logged = run(s3)
+    logged = run(s3, code=1)
     assert report(s3)["status"] == mr.FINAL
+    assert any(x["step"] == "restatement" and x["outcome"] == "error" for x in logged)
+
+
+def test_final_previous_month_with_unreadable_invoices_keeps_its_report_and_fails_the_run() -> None:
+    s3 = world(**{"ledger/monthly/2026-11.json": ledger_month("2026-11")})
+    run(s3, invoices({"2026-11": [invoice(45.0, "2026-12-01")]}), month=date(2026, 11, 1))
+    stored = s3.objects["reports/2026-11.json"]
+    logged = run(s3, invoices({"2026-11": None, "2026-12": [invoice(45.0)]}), code=1)
+    assert s3.objects["reports/2026-11.json"] == stored and report(s3)["status"] == mr.FINAL
     assert any(x["step"] == "restatement" and x["outcome"] == "error" for x in logged)

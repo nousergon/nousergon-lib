@@ -15,9 +15,10 @@ month (``--month YYYY-MM`` another one). Without ``--publish`` it prints the rep
   A line without one takes the last dated provider snapshot of the month (``estimate_key``) and stays
   marked an estimate, and its basis says why. A budgeted line with neither is listed, never totalled.
 - Finality: AWS's invoice documents (``invoicing:ListInvoiceSummaries``, not billed per request). A
-  month is FINAL only when an invoice was issued and the export equals the invoiced net, invoices less
-  credit memos, to the cent (:func:`nousergon_lib.costs.close_month`). Anything else is PRELIMINARY,
-  and a rerun reads it again. Cost Explorer is never called.
+  month is FINAL when an invoice was issued and the export equals the invoiced net, invoices less
+  credit memos, to the cent, or when the export stopped updating before the invoice was issued and the
+  two differ by less than ``frozen_export_gap_usd``; the report then names that gap as unattributed
+  (:func:`nousergon_lib.costs.close_month`). Anything else is PRELIMINARY, and a rerun reads it again. Cost Explorer is never called.
 
 **Outputs**, under ``output_prefix``: ``YYYY-MM.json`` (the report), ``YYYY-MM.md`` (the same report as a
 document) and ``latest.json`` (one row per reviewed month, newest first; only the newest is graded live,
@@ -801,33 +802,38 @@ def settle(stored: Doc | None, report: JsonDict) -> tuple[JsonDict, bool]:
 
 
 def restatement(s3: Storage, invoices: Invoices, config: ReviewConfig, month: date, now: datetime,
-                log: Log) -> JsonDict | None:
+                log: Log) -> tuple[JsonDict | None, bool]:
     """The month before ``month`` again: rebuilt and marked restated when AWS issued another document
     after it was reported FINAL, and reviewed again while it is PRELIMINARY, so it closes without a
-    person. ``None`` when nothing needs doing or it could not be read: the stored report then stands."""
+    person. The report is ``None`` when nothing needs doing or it could not be read, and the stored
+    report then stands; the flag is true when it could not be read, which fails the run."""
     prev = previous_month(month)
     try:
         stored = read_optional(s3, config.bucket, f"{config.output_prefix}{prev:%Y-%m}.json")
         if not stored or stored.get("status") not in (FINAL, PRELIMINARY):
-            return None
+            return None, False
         if stored.get("status") == PRELIMINARY:
             log("restatement", month=f"{prev:%Y-%m}", outcome="reviewed again: preliminary")
             again = review(s3, invoices, config, prev, now, log)
             if isinstance(stored.get("restated"), dict):
                 again["restated"] = stored["restated"]
-            return again
+            return again, False
         was = _num(_map(stored.get("aws")).get("invoiced_net_usd"))
-        position = invoice_position(invoices(prev)[0])
+        summaries, invoice_error = invoices(prev)
+        if invoice_error:
+            log("restatement", month=f"{prev:%Y-%m}", outcome="error", error=invoice_error)
+            return None, True
+        position = invoice_position(summaries)
         if position is None or was is None or abs(position["net_usd"] - was) < 0.01:
             log("restatement", month=f"{prev:%Y-%m}", outcome="unchanged")
-            return None
+            return None, False
         rebuilt = review(s3, invoices, config, prev, now, log)
     except Exception as exc:  # noqa: BLE001 - the month under review still runs; this one keeps its report
         log("restatement", month=f"{prev:%Y-%m}", outcome="error", error=_error(exc), where=failure_location(exc))
-        return None
+        return None, True
     rebuilt["restated"] = {"was_aws_usd": was, "detected_at": rebuilt["checked_at"]}
     log("restatement", month=f"{prev:%Y-%m}", outcome="restated")
-    return rebuilt
+    return rebuilt, False
 
 
 def write(s3: Storage, config: ReviewConfig, report: Doc, index: Doc) -> None:
@@ -859,11 +865,14 @@ def run(s3: Storage, invoices: Invoices, config: ReviewConfig, *, month: date | 
     one: a month already reviewed keeps its report. A month never reviewed gets this one, marked."""
     target = month or previous_month(now.date())
     reports: list[JsonDict] = []
-    if month is None and (restated := restatement(s3, invoices, config, target, now, log)) is not None:
-        reports.append(restated)
+    code = 0
+    if month is None:
+        restated, restatement_failed = restatement(s3, invoices, config, target, now, log)
+        code = int(restatement_failed)
+        if restated is not None:
+            reports.append(restated)
     reports.append(review(s3, invoices, config, target, now, log))
     index = read_optional(s3, config.bucket, f"{config.output_prefix}latest.json")
-    code = 0
     for report in reports:
         stored = read_optional(s3, config.bucket, f"{config.output_prefix}{report['month']}.json")
         if failed := unreadable(report):
