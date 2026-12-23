@@ -193,11 +193,21 @@ def test_a_past_day_is_counted_at_a_branch_that_was_merged_later(monkeypatch: py
     assert list(repo_lines.commits_at("example", "a", "t", first, MOMENTS)) == [(NOW - timedelta(days=1)).date()]
 
 
-def test_a_change_without_an_earlier_day_reads_as_no_change() -> None:
-    rows = [{"day": day, "repo": repo, "lines": lines} for day, repo, lines in
-            [("2026-05-01", "a", 50), ("2026-05-30", "a", 90), ("2026-05-30", "gone", 7), ("2026-05-31", "a", 80)]]
-    assert repo_lines.changes(rows, ["a"]) == [
-        {"day": "2026-05-31", "repo": "a", "lines": 80, "change_1d": -10, "change_7d": None, "change_30d": 30}]
+def test_an_unknown_change_reads_as_no_change_or_an_archived_repository_stays(server: str) -> None:
+    today = NOW.date()
+
+    def lines(code: int) -> repo_lines.Lines:
+        return repo_lines.Lines(commit=HEAD, code=code, config=0, docs=0, unknown_files=0, generated_files=0, languages={})
+
+    found = {(today, "kept"): lines(80), (today - timedelta(days=1), "kept"): lines(90),
+             (today - timedelta(days=30), "kept"): lines(50), (today, "archived"): lines(5)}
+    _ = repo_lines.store(server, today, ["kept", "archived"], found, NOW, "r")
+    _ = repo_lines.store(server, today, ["kept"], {}, NOW, "r")
+    with psycopg2.connect(server) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT repo, lines, change_1d, change_7d, change_30d, stale FROM repo_lines_page")
+        assert cursor.fetchall() == [("kept", 80, -10, None, 30, True)]
+        cursor.execute("DELETE FROM repo_lines_daily WHERE run_id = 'r'")
+    conn.close()
 
 
 @mock_aws
@@ -215,7 +225,10 @@ def test_a_day_that_was_missed_leaves_a_gap_for_good(
     assert repo_lines.main([*ARGS, "--publish"]) == 0
     body = json.loads(client.get_object(Bucket=BUCKET, Key="ops/checks/repo-lines/rows.json")["Body"].read())
     assert [row["commit"] for row in body["rows"] if row["repo"] == "c"] == ["e" * 40] * 3 + [HEAD]
-    assert [(row["repo"], row["change_1d"], row["change_30d"]) for row in body["repos"]] == [("c", 0, 0)]
+    with psycopg2.connect(server) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT repo, change_1d, change_30d, stale FROM repo_lines_page")
+        assert cursor.fetchall() == [("c", 0, 0, False)]
+    conn.close()
 
 
 @mock_aws

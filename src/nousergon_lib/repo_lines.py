@@ -3,7 +3,9 @@
 Each run counts every repository of ``--org`` that is not archived, at its default branch's newest commit, with
 pygount, and writes one ``repo_lines_daily`` row per repository for the run's UTC day. A second run that day
 replaces the rows. The last ``HISTORY_DAYS`` days are then published as one document for the console's record
-reader. Its ``repos`` list has each repository's newest row with the change in lines since 1, 7 and 30 days before.
+reader. The view ``repo_lines_page`` has each repository's newest total with the change since 1, 7 and 30 days before,
+unknown where the earlier day has no row, and ``stale`` when the newest row is over 26 hours old. A repository that
+is archived or gone leaves the view and keeps its rows.
 
 A change needs a row for that earlier day. When there is none, because the day was missed or came before the first
 run, the run counts the commit the default branch was at then. A repository that did not exist yet, or that can't
@@ -59,7 +61,7 @@ from nousergon_lib.run_check import Measurement, run_check
 
 #: Days in the published document.
 HISTORY_DAYS = 90
-#: The published changes in lines, each since this many days before.
+#: How far back the view's changes in lines look, in days.
 CHANGE_DAYS = (1, 7, 30)
 #: A run that takes longer than this grades old figures.
 MAX_AGE = timedelta(hours=2)
@@ -93,6 +95,18 @@ UPSERT = """INSERT INTO repo_lines_daily (day, repo, commit_sha, code, config, d
         config = excluded.config, docs = excluded.docs, unknown_files = excluded.unknown_files,
         generated_files = excluded.generated_files,
         languages = excluded.languages, observed_at = excluded.observed_at, run_id = excluded.run_id"""
+ACTIVE = """ALTER TABLE repo_lines_daily ADD COLUMN IF NOT EXISTS active boolean NOT NULL DEFAULT true;
+    UPDATE repo_lines_daily SET active = NOT active WHERE active <> (repo = ANY(%s))"""
+VIEW = """CREATE OR REPLACE VIEW repo_lines_page AS
+    WITH sizes AS (SELECT day, repo, code + config + docs AS lines, observed_at FROM repo_lines_daily WHERE active),
+        newest AS (SELECT DISTINCT ON (repo) repo, day, lines, observed_at FROM sizes ORDER BY repo, day DESC)
+    SELECT newest.repo, newest.lines, newest.day AS snapshot_day, newest.observed_at,
+        newest.lines - d1.lines AS change_1d, newest.lines - d7.lines AS change_7d,
+        newest.lines - d30.lines AS change_30d, newest.observed_at < now() - interval '26 hours' AS stale
+    FROM newest
+    LEFT JOIN sizes d1 ON d1.repo = newest.repo AND d1.day = newest.day - 1
+    LEFT JOIN sizes d7 ON d7.repo = newest.repo AND d7.day = newest.day - 7
+    LEFT JOIN sizes d30 ON d30.repo = newest.repo AND d30.day = newest.day - 30"""
 HISTORY = """SELECT day, repo, commit_sha, code, config, docs, unknown_files, generated_files, observed_at
     FROM repo_lines_daily WHERE day > %s ORDER BY day, repo"""
 
@@ -270,8 +284,8 @@ def measure_repo(org: str, repo: str, commit: str, token: str) -> Lines:
         return total(commit, count(folder))
 
 
-def store(database_url: str, today: date, found: Mapping[tuple[date, str], Lines], observed_at: datetime, run_id: str,
-          ) -> list[dict[str, object]]:
+def store(database_url: str, today: date, repos: Sequence[str], found: Mapping[tuple[date, str], Lines],
+          observed_at: datetime, run_id: str) -> list[dict[str, object]]:
     """Write a row per day and repository and return the last ``HISTORY_DAYS`` days, in one transaction."""
     import psycopg2
 
@@ -281,6 +295,8 @@ def store(database_url: str, today: date, found: Mapping[tuple[date, str], Lines
         for (day, repo), lines in sorted(found.items()):
             cursor.execute(UPSERT, (day, repo, lines.commit, lines.code, lines.config, lines.docs, lines.unknown_files,
                                     lines.generated_files, json.dumps(lines.languages), observed_at, run_id))
+        cursor.execute(ACTIVE, (list(repos),))
+        cursor.execute(VIEW)
         cursor.execute(HISTORY, (today - timedelta(days=HISTORY_DAYS),))
         rows = cast("list[tuple[date, str, str, int, int, int, int, int, datetime]]", cursor.fetchall())
     return [
@@ -323,20 +339,6 @@ def missing_days(org: str, token: str, now: datetime, heads: Mapping[str, _Commi
     return found
 
 
-def changes(rows: Sequence[Mapping[str, object]], repos: Sequence[str]) -> list[dict[str, object]]:
-    """Each repository's newest row, with its change in lines or None where the earlier day has no row."""
-    lines = {(row["day"], row["repo"]): cast(int, row["lines"]) for row in rows}
-    listed: list[dict[str, object]] = []
-    for row in {row["repo"]: row for row in rows}.values():  # rows come oldest day first
-        if row["repo"] not in repos:
-            continue
-        day, size = date.fromisoformat(cast(str, row["day"])), cast(int, row["lines"])
-        before = {days: lines.get(((day - timedelta(days=days)).isoformat(), row["repo"])) for days in CHANGE_DAYS}
-        listed.append({**row, **{f"change_{days}d": None if then is None else size - then
-                                 for days, then in before.items()}})
-    return listed
-
-
 def measure(org: str, repos: Sequence[str], bucket: str, check_id: str, publish: bool, now: datetime) -> list[Measurement]:
     """Count every repository, store and publish the figures, then state each expected key."""
     if not repos:
@@ -358,10 +360,10 @@ def measure(org: str, repos: Sequence[str], bucket: str, check_id: str, publish:
         measured.append(Measurement(key=f"repo:{repo}", state=state, detail=detail, observed_at=now,
                                     max_age=MAX_AGE, final_at=now))
     if publish:
-        rows = store(database_url, now.date(), found, now, run_id)
+        rows = store(database_url, now.date(), repos, found, now, run_id)
         earlier = missing_days(org, token, now, heads, rows, run_id)
-        rows = store(database_url, now.date(), earlier, now, run_id)
-        body = json.dumps({"generated_utc": now.isoformat(), "repos": changes(rows, repos), "rows": rows}).encode()
+        rows = store(database_url, now.date(), repos, earlier, now, run_id)
+        body = json.dumps({"generated_utc": now.isoformat(), "rows": rows}).encode()
         key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/rows.json", rehearsal.rehearsal_token())
         _ = cast("_S3", importlib.import_module("boto3").client("s3")).put_object(
             Bucket=bucket, Key=key, Body=body, ContentType="application/json")
