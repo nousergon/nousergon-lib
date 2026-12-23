@@ -21,8 +21,7 @@ A session that has no App credentials asks the workflow, through ``gh api``, and
     nousergon-agent-pr request --workflow OWNER/REPO/FILE.yml merge --repo NAME --pull N --head SHA
 
 Each step prints one JSON line. The last one is the result: ``outcome`` is ``ok``, ``refused`` (a rule said no)
-or ``failed`` (a rerun may work), with a fixed ``reason`` code. GitHub's sentence on why it won't
-merge is printed as ``github_said``; no other provider text is. Exit 0 is ``ok``.
+or ``failed`` (a rerun may work), with a fixed ``reason`` code. A provider's error text is never printed. Exit 0 is ``ok``.
 """
 
 from __future__ import annotations
@@ -216,18 +215,14 @@ ENQUEUE = ("mutation($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: 
            "expectedHeadOid: $head}) { mergeQueueEntry { id } } }")
 
 
-def _said(message: object) -> str:
-    """GitHub's own sentence on why a pull request can't merge: its state, never a credential."""
-    return " ".join(str(message or "nothing").split())[:200]
-
-
 def _enqueue(repo: Repository, pull: Json, head: str) -> Json:
     answer = _obj(repo.call("POST", "/graphql", {
         "query": ENQUEUE, "variables": {"id": pull.get("node_id"), "head": head}})[0])
     entry = _obj(_obj(_obj(answer.get("data")).get("enqueuePullRequest")).get("mergeQueueEntry")).get("id")
     if answer.get("errors") or not entry:
-        said = "; ".join(_said(error.get("message")) for error in _rows(answer.get("errors") or []))
-        raise Stopped("failed", "merge_refused_by_github", merge_action="merge_queue", github_said=_said(said))
+        types = [str(error.get("type")) for error in _rows(answer.get("errors") or [])]
+        raise Stopped("failed", "merge_refused_by_github", merge_action="merge_queue",
+                      github_types=[kind if re.fullmatch(r"[A-Z_]{1,40}", kind) else "unknown" for kind in types])
     return {"state": "enqueued", "merge_action": "merge_queue"}
 
 
@@ -243,11 +238,10 @@ def submit_merge(repo: Repository, pull: Json, head: str) -> Json:
     while answer.get("status") == "pending" and time.monotonic() < deadline:
         time.sleep(POLL_SECONDS)
         answer = _obj(repo.get(f"{path}/{uuid}"))
-    state, details = answer.get("status"), _obj(answer.get("details"))
+    state = answer.get("status")
     if state != "merged":
-        raise Stopped("failed", "merge_still_pending" if state == "pending" else "merge_refused_by_github",
-                      github_said=_said(details.get("message")), **how)
-    return {"state": state, **how, "merge_sha": details.get("sha")}
+        raise Stopped("failed", "merge_still_pending" if state == "pending" else "merge_refused_by_github", **how)
+    return {"state": state, **how, "merge_sha": _obj(answer.get("details")).get("sha")}
 
 
 # ── in the workflow ──────────────────────────────────────────────────────────

@@ -50,7 +50,6 @@ class GitHub:
         self.required = ["test"]
         self.queue = False
         self.enqueued: object = {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "Q"}}}}
-        self.merged: object = {"status": "merged", "details": {"sha": "m"}}
         self.posted: object = None
         self.open_pulls: list[object] = []
 
@@ -70,7 +69,7 @@ class GitHub:
             rules.append({"type": "merge_queue", "parameters": {}})
         for suffix, answer in {
             "/pulls/7": self.pull,
-            "/merge-async/u": self.merged,
+            "/merge-async/u": {"status": "merged", "details": {"sha": "m"}},
             "/check-runs?filter=all&per_page=100": {"check_runs": self.runs},
             # GitHub's default: only the last run of each name in a suite.
             "/check-runs?per_page=100": {"check_runs": self.runs[-1:]},
@@ -142,13 +141,13 @@ def test_merge_queue_is_given_the_exact_commit(case):
         "query": agent_pr.ENQUEUE, "variables": {"id": "PR_7", "head": case.head}})]
 
 
-@pytest.mark.parametrize("queue", [False, True])
-def test_refused_merge_says_why(case, queue):
-    case.github.queue = queue
-    case.github.enqueued = {"data": {"enqueuePullRequest": None}, "errors": [{"message": "Not allowed"}]}
-    case.github.merged = {"status": "failed", "details": {"message": "Not allowed"}}
+def test_pull_request_the_queue_refused_is_not_reported_as_queued(case):
+    case.github.queue = True
+    case.github.enqueued = {"data": {"enqueuePullRequest": None},
+                            "errors": [{"type": "UNPROCESSABLE", "message": "secret-token"}]}
     result = case.run("merge")
-    assert (result["reason"], result["github_said"]) == ("merge_refused_by_github", "Not allowed")
+    assert (result["reason"], result["github_types"]) == ("merge_refused_by_github", ["UNPROCESSABLE"])
+    assert "secret-token" not in case.output
 
 
 @pytest.mark.parametrize(("field", "value", "reason"), [
