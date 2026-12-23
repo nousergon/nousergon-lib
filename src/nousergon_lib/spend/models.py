@@ -54,6 +54,34 @@ class SpendConfig(_Model):
         return self
 
 
+class CodexPlanSource(_Model):
+    """The Codex plan's weekly window, read from ``codex app-server`` with no model call."""
+
+    meter: Literal["codex_plan"]
+    #: The absolute path of the ``codex`` binary; the app-server subcommand is appended.
+    codex_bin: Annotated[str, Field(pattern=r"^/")]
+    #: The absolute path of the Codex home directory, passed as ``CODEX_HOME``.
+    codex_home: Annotated[str, Field(pattern=r"^/")]
+    #: The length of the weekly window, in minutes (e.g. 10080).
+    window_minutes: Annotated[int, Field(gt=0)]
+    timeout_seconds: Annotated[float, Field(gt=0, le=60)]
+
+
+class PlanConfig(_Model):
+    """A plan meter's config: one usage window, one record, one check."""
+
+    #: The fleet check this publishes.
+    check_id: Annotated[str, Field(min_length=1)]
+    #: Bucket of the fleet check records.
+    checks_bucket: Annotated[str, Field(min_length=1)]
+    #: How often the caller runs this, and how much later its record may still count as current.
+    cadence_minutes: Annotated[int, Field(gt=0)]
+    grace_minutes: Annotated[int, Field(gt=0)]
+    #: The one record a budget reader already understands.
+    record: Annotated[str, Field(pattern=r"^s3://[^/]+/.+\.json$")]
+    source: CodexPlanSource
+
+
 class LastRead(_Model):
     """A good reading: month-to-date dollars, and the budget they were compared with."""
 
