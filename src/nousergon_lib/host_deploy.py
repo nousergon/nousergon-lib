@@ -483,6 +483,11 @@ def deploy_missing(listed: Path, repository: Path, *, rehearsal: bool) -> int:
                 outcome = "deploys itself"
             else:
                 _ = load(repository / file)  # this run acts on the section, so it must know every key
+                if not (wanted.root / "current").is_symlink():
+                    # A first install that failed is tried again: nothing runs that holding it protects, and on
+                    # a new host the cause is often what another product or the network did not bring yet.
+                    for held in (wanted.root / "releases").glob("*/.held"):
+                        held.unlink()
                 run = host_release.rehearse if rehearsal else host_release.main
                 outcome = ("rehearsed" if rehearsal else "installed") if run(wanted) == 0 else "failed"
         except Exception as failure:  # the other products are still installed

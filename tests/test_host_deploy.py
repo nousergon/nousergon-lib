@@ -328,6 +328,24 @@ def test_a_missing_product_is_installed_once_and_a_failed_one_neither_stops_the_
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["failed"] == ["absent/config.yaml"]
 
 
+def test_a_first_install_that_failed_is_tried_again_and_a_held_upgrade_is_not(
+    on_host: Host,
+    tmp_path: Path,
+    aws: Aws,  # noqa: F811
+) -> None:
+    on_host.failing = "/config/probe"
+    _ = deploy_missing(on_host, tmp_path)
+    assert aws.stored == ["error"] and not on_host.systemd.active
+    on_host.failing = ""
+    _ = deploy_missing(on_host, tmp_path)
+    assert aws.stored[-1] == "ok" and on_host.systemd.active == {WORKER, TIMER}
+    held = on_host.root / "releases" / ("b" * 40) / ".held"
+    held.parent.mkdir()
+    held.touch()
+    _ = deploy_missing(on_host, tmp_path)
+    assert held.exists()
+
+
 def test_a_staged_product_and_a_stopped_first_install_are_deployed_again(
     on_host: Host,
     tmp_path: Path,
