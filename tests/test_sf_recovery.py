@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import io
 import json
+import logging
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import cast
@@ -47,6 +48,12 @@ def execution(
     }
 
 
+class NoSuchKey(Exception):
+    """What boto3 raises for a missing S3 object: a ClientError carrying the code."""
+
+    response = {"Error": {"Code": "NoSuchKey"}}
+
+
 class Fake:
     """All five clients; `calls` keeps their order."""
 
@@ -82,7 +89,8 @@ class Fake:
         return {"executionArn": f"{stateMachineArn.replace('stateMachine', 'execution')}:{name}"}
 
     def get_object(self, **_: object) -> dict[str, object]:
-        assert self.marker is not None, "no marker read on a FAILED run"
+        if self.marker is None:
+            raise NoSuchKey
         return {"Body": io.BytesIO(json.dumps(self.marker).encode())}
 
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> None:
@@ -157,7 +165,7 @@ def test_state_machine_outside_the_allowed_pattern_is_refused_and_nothing_starts
     assert out["verdict"] == sfr.REFUSED
     assert any("outside the allowed pattern" in str(r) for r in out["reasons"])
     assert started(fake) == []
-    assert fake.sent == [f"SF recovery REFUSED: {state_machine.rsplit(':', 1)[-1]}"]
+    assert fake.sent == ["SF recovery REFUSED"]
 
 
 @pytest.mark.parametrize(
@@ -222,7 +230,7 @@ def _github_down(_: str) -> Mapping[str, object]:
     ("fix_ref", "gh", "text"),
     [
         (None, lambda _: {"merged": False, "base": {"ref": "main"}}, "is not merged"),
-        (None, lambda _: {"merged": True, "base": {"ref": "release"}}, "not 'main'"),
+        (None, lambda _: {"merged": True, "base": {"ref": "release"}}, "other than 'main'"),
         ("nousergon-data@" + "c" * 40, lambda _: {"status": "diverged"}, "is not on main"),
         ("https://github.com/someone/else/pull/1", merged, "is not 'nousergon'"),
         (None, _github_down, "could not be verified: OSError at"),
@@ -261,7 +269,7 @@ def test_a_clean_success_is_never_restarted(marker: dict[str, object]) -> None:
 )
 def test_a_run_superseded_for_its_run_date_is_never_restarted(other: dict[str, object]) -> None:
     fake = Fake(others=(other,))
-    refused_with(fake, go(fake, request()), "not the latest execution for run_date 2026-12-23")
+    refused_with(fake, go(fake, request()), "not the latest execution for its run_date")
 
 
 @pytest.mark.parametrize(
@@ -295,5 +303,48 @@ def test_a_failed_start_is_recorded_alerted_and_raised_without_its_error_text() 
         go(fake, request())
     outcome = next(v for k, v in fake.puts.items() if k.endswith("-outcome.json"))
     assert str(outcome["start_error"]).startswith("RuntimeError at")
-    assert fake.sent == [f"SF recovery ACCEPTED, start FAILED: {SM}"]
+    assert fake.sent == ["SF recovery ACCEPTED, start FAILED"]
     assert all("secret-host" not in t for t in (str(raised.value), json.dumps(outcome), *fake.messages))
+
+
+def test_a_missing_completion_marker_does_not_block_a_degraded_run() -> None:
+    fake = Fake(status="SUCCEEDED", output=json.dumps({"degraded": True}))
+    out = go(fake, request())
+    assert out["verdict"] == sfr.ACCEPTED, out["reasons"]
+
+
+def _unmerged(_: str) -> Mapping[str, object]:
+    return {"merged": False, "base": {"ref": "main"}}
+
+
+@pytest.mark.parametrize(
+    ("values", "gh", "marks"),
+    [
+        (
+            {"state_machine": "zz-mark-sm", "failed_execution_arn": FAILED.replace(SM, "zz-mark-arn")},
+            _unmerged,
+            ["zz-mark"],
+        ),
+        (
+            {"fix_ref": "https://github.com/nousergon/zz-mark-repo/pull/1", "input": {"run_date": "zz-mark-date"}},
+            _unmerged,
+            ["zz-mark"],
+        ),
+        ({"fix_ref": "zz-mark-ref"}, _unmerged, ["zz-mark"]),
+        ({"fix_ref": "https://github.com/zz-mark-owner/x/pull/1"}, _unmerged, ["zz-mark"]),
+        ({}, merged, [SM, "pull/2130"]),
+    ],
+    ids=["machine-and-arn", "pr-and-run-date", "unparseable-fix-ref", "foreign-owner", "accepted"],
+)
+def test_request_values_never_reach_reasons_alerts_or_logs(
+    values: dict[str, object],
+    gh: Callable[[str], Mapping[str, object]],
+    marks: list[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake = Fake()
+    with caplog.at_level(logging.INFO, logger=sfr.__name__):
+        out = go(fake, request(**values), gh)
+    record = json.dumps(next(iter(fake.puts.values()))["request"])
+    leaked = json.dumps([out["reasons"], out["record"], fake.sent, fake.messages, caplog.text])
+    assert all(m in record and m not in leaked for m in marks)

@@ -18,9 +18,11 @@ An agent that holds no Step Functions verb asks this function to start a run aga
 On acceptance it starts the deployed definition (the unqualified ARN) under the deterministic name
 ``recovery-<run_date>-<sha256(request)[:12]>``, so a re-sent request cannot start a second run. Every decision is
 written to ``s3://<RECOVERY_BUCKET>/<DECISION_PREFIX>`` before anything starts and is published to
-``ALERT_TOPIC_ARN``. A failed record write, a failed publish or a failed start after acceptance raises, so it shows on
-the function's error alarm. Step Functions' ``RedriveExecution`` is not used: it re-runs the original definition with
-the original input and cannot follow a SUCCEEDED-but-degraded run, and the request is for the revised definition.
+``ALERT_TOPIC_ARN``. The request's values (state machine, execution ARN, fix_ref, run_date) are kept only in the
+record's ``request`` field: reasons, alerts and logs carry fixed reason codes and the record's location. A failed
+record write, a failed publish or a failed start after acceptance raises, so it shows on the function's error alarm.
+Step Functions' ``RedriveExecution`` is not used: it re-runs the original definition with the original input and
+cannot follow a SUCCEEDED-but-degraded run, and the request is for the revised definition.
 
 ``{"drill": true}`` starts nothing, writes nothing and alerts nothing: it reads the four live dependencies a real
 request needs (the GitHub token parameter, GitHub, the market-hours gate, ``ListExecutions``) and returns ``ok``.
@@ -37,13 +39,13 @@ import logging
 import os
 import re
 import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, time, timezone
 from typing import Protocol, TypeAlias, cast
 
 from nousergon_lib.fleet_check_result import failure_location
+from nousergon_lib.github_http import api_json
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -254,7 +256,7 @@ def input_refusals(run_input: Json | None, failed_run_date: str) -> list[str]:
         out.append("input carries market_hours_override; that crossing stays a human act (sf-pipeline-policy §3).")
     rd = run_input.get("run_date")
     if rd is not None and rd != failed_run_date:
-        out.append(f"input run_date {rd!r} differs from the failed run's {failed_run_date!r}.")
+        out.append("input run_date differs from the failed run's run_date.")
     if len(json.dumps(run_input)) > MAX_INPUT_BYTES:
         out.append("input exceeds the 256 KiB StartExecution limit.")
     return out
@@ -322,17 +324,9 @@ def newer_or_running_same_run(
 
 
 def github_get(path: str, token: str) -> Mapping[str, object]:
-    req = urllib.request.Request(  # noqa: S310 - fixed https host
-        f"https://api.github.com/{path}",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "sf-recovery",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310 - fixed https host
-        return _obj(cast("bytes", resp.read()).decode()) or {}
+    """A GET through the shared GitHub client (https only, bounded timeout, transient retries)."""
+    data, _ = api_json("GET", f"/{path}", token)
+    return _obj(data) or {}
 
 
 def _github_get_as(token: str, path: str) -> Mapping[str, object]:
@@ -362,10 +356,10 @@ def verify_fix_ref(fix_ref: str, get: GitHubGet) -> tuple[Json, str | None]:
     """(evidence, refusal or None). Any failure to verify refuses."""
     ref = parse_fix_ref(fix_ref)
     if ref is None:
-        return {}, f"fix_ref {fix_ref!r} is not a PR URL, commit URL or <repo>@<sha> under github.com/{GITHUB_OWNER}."
+        return {}, f"fix_ref is not a PR URL, commit URL or <repo>@<sha> under github.com/{GITHUB_OWNER}."
     ev: Json = dict(ref)
     if ref["owner"] != GITHUB_OWNER:
-        return ev, f"fix_ref owner {ref['owner']!r} is not {GITHUB_OWNER!r}."
+        return ev, f"fix_ref owner is not {GITHUB_OWNER!r}."
     repo = f"repos/{GITHUB_OWNER}/{ref['repo']}"
     try:
         if ref["kind"] == "pr":
@@ -373,15 +367,15 @@ def verify_fix_ref(fix_ref: str, get: GitHubGet) -> tuple[Json, str | None]:
             base = (_obj(pr.get("base")) or {}).get("ref")
             ev.update(merged=pr.get("merged"), base=base, merge_commit_sha=pr.get("merge_commit_sha"))
             if pr.get("merged") is not True:
-                return ev, f"fix_ref {fix_ref} is not merged."
+                return ev, "fix_ref PR is not merged."
             if base != GITHUB_MAIN:
-                return ev, f"fix_ref {fix_ref} merged into {base!r}, not {GITHUB_MAIN!r}."
+                return ev, f"fix_ref PR merged into a branch other than {GITHUB_MAIN!r}."
             return ev, None
         cmp = get(f"{repo}/compare/{GITHUB_MAIN}...{ref['sha']}")
         ev.update(compare_status=cmp.get("status"), behind_by=cmp.get("behind_by"), ahead_by=cmp.get("ahead_by"))
         # main...sha is "identical" at main's head and "behind" for an ancestor of main; anything else is off main.
         if cmp.get("status") not in ("identical", "behind"):
-            return ev, f"fix_ref commit {ref['sha']} is not on {GITHUB_MAIN} (compare status {cmp.get('status')!r})."
+            return ev, f"fix_ref commit is not on {GITHUB_MAIN} (see checks.fix_ref.compare_status)."
         return ev, None
     except urllib.error.HTTPError as exc:
         return ev, f"fix_ref could not be verified: GitHub answered HTTP {exc.code}."
@@ -409,9 +403,11 @@ def decide(event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc
     checks: Json = {}
     fix_ref = str(event.get("fix_ref") or "")
     failed_arn = str(event.get("failed_execution_arn") or "")
+    run_input = _obj(event.get("input"))
+    request = {k: event.get(k) for k in ("state_machine", "failed_execution_arn", "fix_ref", "requested_by")}
     rec: Json = {
         "decided_at": _iso(now_utc),
-        "request": {k: event.get(k) for k in ("state_machine", "failed_execution_arn", "fix_ref", "requested_by")},
+        "request": {**request, "input_run_date": (run_input or {}).get("run_date")},
         "checks": checks,
     }
     if "source" in event or "detail-type" in event:
@@ -421,16 +417,15 @@ def decide(event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc
     rec["state_machine_arn"] = sm_arn
     if not cfg.allowed(sm_arn):
         reasons.append(
-            f"state machine {sm_arn!r} is outside the allowed pattern "
-            f"(stateMachine:{{{','.join(cfg.prefixes)}}}* in {cfg.account}/{cfg.region}, unqualified)."
+            "state machine is outside the allowed pattern "
+            f"(stateMachine:{{{','.join(cfg.prefixes)}}}* in the configured account and region, unqualified)."
         )
     m = EXECUTION_ARN_RE.match(failed_arn)
     if not m:
-        reasons.append(f"failed_execution_arn {failed_arn!r} is not a Step Functions execution ARN.")
+        reasons.append("failed_execution_arn is not a Step Functions execution ARN.")
     elif (m["sm"], m["account"], m["region"]) != (sm_name, cfg.account, cfg.region):
-        reasons.append(f"failed_execution_arn belongs to {m['sm']!r}, not {sm_name!r}.")
+        reasons.append("failed_execution_arn belongs to another state machine, account or region.")
 
-    run_input = _obj(event.get("input"))
     failed_run_date: str | None = None
     if not reasons:
         desc = clients.sfn.describe_execution(executionArn=failed_arn)
@@ -440,7 +435,7 @@ def decide(event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc
         failed_run_date = run_date_of(_obj(desc.get("input")) or {}, start)
         rec["failed_execution"] = {"status": status, "start": start and _iso(start), "run_date": failed_run_date}
         if desc.get("stateMachineArn") != sm_arn:
-            reasons.append(f"failed execution runs on {desc.get('stateMachineArn')!r}, not {sm_arn!r}.")
+            reasons.append("failed execution runs on another state machine.")
         if status in FAILED_STATUSES:
             checks["failed"] = f"status {status}"
         elif status == "SUCCEEDED":
@@ -461,8 +456,9 @@ def decide(event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc
             if partial:
                 reasons.append(partial)
             elif blockers:
-                names = ", ".join(f"{str(b['execution_arn']).rsplit(':', 1)[-1]} ({b['status']})" for b in blockers)
-                reasons.append(f"not the latest execution for run_date {failed_run_date}: {names}.")
+                reasons.append(
+                    f"not the latest execution for its run_date: {len(blockers)} newer or running (checks.latest)."
+                )
 
     fallback_rd = (run_input or {}).get("run_date")
     reasons.extend(input_refusals(run_input, failed_run_date or (fallback_rd if isinstance(fallback_rd, str) else "")))
@@ -486,11 +482,10 @@ def decide(event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc
 
 def decision_key(cfg: Settings, rec: Json, suffix: str = "") -> str:
     ts = datetime.fromisoformat(str(rec["decided_at"]).replace("Z", "+00:00"))
-    sm = re.sub(r"[^A-Za-z0-9_-]", "-", str(rec["state_machine_arn"]).rsplit(":", 1)[-1])[:80]
     verdict = str(rec["verdict"]).lower()
     return (
         f"{cfg.decision_prefix}{ts.date().isoformat()}/{ts.strftime('%H%M%S')}Z-"
-        f"{verdict}-{sm}-{str(rec['request_digest'])[:12]}{suffix}.json"
+        f"{verdict}-{str(rec['request_digest'])[:12]}{suffix}.json"
     )
 
 
@@ -505,26 +500,16 @@ def write_record(cfg: Settings, s3: S3Client, key: str, rec: Json) -> None:
 
 
 def alert(cfg: Settings, sns: SNSClient, rec: Json, key: str) -> None:
-    sm = str(rec["state_machine_arn"]).rsplit(":", 1)[-1]
-    request = cast("Json", rec["request"])
+    """Verdict, reason codes and where the record is. The request's values stay in the record."""
     if rec["verdict"] == REFUSED:
-        head = f"SF recovery REFUSED: {sm}"
+        head = "SF recovery REFUSED"
     elif rec.get("started_execution_arn"):
-        head = f"SF recovery STARTED: {sm}"
+        head = "SF recovery STARTED"
     else:
-        head = f"SF recovery ACCEPTED, start FAILED: {sm}"
-    lines = [
-        head,
-        f"failed execution: {request.get('failed_execution_arn')}",
-        f"fix_ref: {request.get('fix_ref')}",
-        f"requested_by: {request.get('requested_by') or '(not given)'}",
-    ]
-    lines += [
-        f"{label}: {rec[k]}"
-        for label, k in (("started", "started_execution_arn"), ("start error", "start_error"))
-        if rec.get(k)
-    ]
-    lines += [f"- {r}" for r in cast("list[str]", rec["reasons"])]
+        head = "SF recovery ACCEPTED, start FAILED"
+    lines = [head, *(f"- {r}" for r in cast("list[str]", rec["reasons"]))]
+    if rec.get("start_error"):
+        lines.append(f"start error: {rec['start_error']}")
     lines.append(f"record: s3://{cfg.bucket}/{key}")
     sns.publish(TopicArn=cfg.alert_topic_arn, Subject=head[:99], Message="\n".join(lines))
 
@@ -601,7 +586,7 @@ def run(
             rec["start_error"] = failure_location(exc)
         key = decision_key(cfg, rec, suffix="-outcome")
         write_record(cfg, clients.s3, key, rec)
-        logger.info("sf_recovery outcome %s started=%s", key, rec.get("started_execution_arn"))
+        logger.info("sf_recovery outcome %s started=%s", key, bool(rec.get("started_execution_arn")))
 
     alert(cfg, clients.sns, rec, key)
     if rec.get("start_error"):
