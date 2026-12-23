@@ -49,7 +49,7 @@ from pydantic import BaseModel, Field
 from nousergon_lib import rehearsal
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX
 from nousergon_lib.github_http import GITHUB_API, api_json, safe_urlopen
-from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.run_check import Measurement, add_arguments, run_check
 
 #: Days in the published document.
 HISTORY_DAYS = 90
@@ -280,12 +280,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("--org", required=True, type=_name)
     _ = parser.add_argument("--repo", action="append", required=True, type=_name, help="repository to count; repeat")
-    _ = parser.add_argument("--bucket", required=True, help="S3 bucket the check and the rows are published to")
-    _ = parser.add_argument("--check-id", default="repo-lines", type=_name, help="default %(default)s")
-    _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
-    _ = parser.add_argument("--grace-minutes", type=int, required=True, help="minutes a run may be late")
-    _ = parser.add_argument("--publish", action="store_true", help="store and publish; only the scheduled unit does")
+    add_arguments(parser, check_id="repo-lines")
     args = parser.parse_args(argv)
+    try:
+        _ = _name(cast(str, args.check_id))
+    except argparse.ArgumentTypeError as exc:
+        parser.error(f"argument --check-id: {exc}")
     repos = tuple(dict.fromkeys(cast("list[str]", args.repo)))
     org, bucket, check_id, publish = (cast(str, args.org), cast(str, args.bucket), cast(str, args.check_id),
                                       cast(bool, args.publish))
