@@ -367,18 +367,19 @@ STAGED_PLACEHOLDER = {"release": {"version": "0.0.0", "lock_sha256": "0" * 64, "
 class Repository:
     """A Git repository with a product of this module's, one that deploys itself and one that waits for a release."""
 
+    SETTINGS: dict[str, Any] = {
+        "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
+        "refusal": "configuration only",
+        "warn_file_lines": 40,
+    }
+
     def __init__(self, host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.host, self.root = host, tmp_path / "repository"
         self.calls: list[str] = []
+        #: An extra line the product with its own deployer writes into its rendered unit.
+        self.render_extra = ""
         host.block["package"] = "example"
-        self.put(
-            "repository.yaml",
-            {
-                "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
-                "refusal": "configuration only",
-                "warn_file_lines": 40,
-            },
-        )
+        self.put("repository.yaml", dict(self.SETTINGS))
         _ = host.write(self.root / "example")
         self.put("own/config.yaml", {"deploy": OWN_DEPLOY})
         self.put("own/check.yaml", OWN_CHECK)
@@ -424,7 +425,8 @@ class Repository:
             (Path(argv[3]) / "bin").mkdir(parents=True)
         elif "render" in argv:
             Path(argv[-1]).mkdir()
-            _ = (Path(argv[-1]) / "own.service").write_text("# rendered\n[Service]\n")
+            extra = f"\n{self.render_extra}" if self.render_extra else ""
+            _ = (Path(argv[-1]) / "own.service").write_text(f"# rendered\n[Service]\n{extra}")
         elif "-c" in argv:
             return {"example": "1.0", "own": "2.0"}[argv[-1]]
         elif self.host.failing and self.host.failing in argv:
@@ -517,3 +519,78 @@ def test_a_lock_that_is_not_the_pinned_one_is_never_installed(repository: Reposi
     _ = (repository.root / "example/host.lock").write_text("other")
     assert repository.check() == 1
     assert not [call for call in repository.calls if " -m venv " in call or " install " in call]
+
+
+RETIRED = "old-home"
+
+
+def name_retired(repository: Repository, uses: dict[str, str] | None = None) -> None:
+    """`old-home` is retired in the settings, with these `retired_uses` allowed for now."""
+    repository.put(
+        "repository.yaml",
+        {**Repository.SETTINGS, "retired_repositories": [RETIRED], "retired_uses": uses or {}},
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "body", "where"),
+    [
+        ("example/settings.yaml", "home: /srv/old-home/x\n", "example/settings.yaml:1: uses old-home, which is retired"),
+        ("example/settings.yaml", "home: /srv/old-home-2/x\nmy-old-home: 1\n", None),
+        ("example/settings.yaml", "# /srv/old-home/x\nhome: /srv/new # was old-home\n;/srv/old-home/y\n", None),
+        (
+            "example/settings.yaml",
+            "refs: [old-home-I12, old-home-PR12, old-home#12]\n"
+            "link: https://github.com/example/old-home/issues/12\n"
+            "pr: https://github.com/example/old-home/pull/12\n",
+            None,
+        ),
+        ("example/observability.d/example.yaml", "home: /srv/old-home/x\n", None),
+        ("example/notes.md", "home: /srv/old-home/x\n", None),
+        ("example/host.lock", "home: /srv/old-home/x\n", None),
+    ],
+    ids=lambda value: str(value)[:44],
+)
+def test_a_product_that_still_names_a_retired_repository_is_refused(
+    repository: Repository,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    body: str,
+    where: str | None,
+) -> None:
+    """A product moved to a new repository kept running on the old checkout's settings, and nothing
+    said so. `check-repository` refuses a settings line a host reads that names a retired one, and
+    passes a comment, another name, an issue reference or a file a host does not read."""
+    repository.put(name, body)
+    name_retired(repository)
+    if where is None:
+        assert repository.check() == 0, capsys.readouterr().err
+    else:
+        assert repository.check() == 1
+        assert where in capsys.readouterr().err
+
+
+def test_a_rendered_unit_that_names_a_retired_repository_is_refused_and_only_its_product_may_allow_it(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The product with its own deployer writes its unit where no tracked file is, so a file's
+    `retired_uses` entry may not excuse it, while the product's own folder does."""
+    repository.render_extra = f"Environment=HOME=/srv/{RETIRED}/x"
+    name_retired(repository, {"example/settings.yaml": "until it moves"})
+    assert repository.check() == 1
+    assert f"own: own.service: line 3 uses {RETIRED}, which is retired" in capsys.readouterr().err
+    name_retired(repository, {"own": "until it moves"})
+    assert repository.check() == 0, capsys.readouterr().err
+
+
+def test_a_retired_uses_entry_that_allows_nothing_is_refused_and_one_that_does_is_kept(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`retired_uses` may only shrink: an entry whose path no longer names a retired repository is
+    refused, and one over a file that does keeps it allowed."""
+    repository.put("example/settings.yaml", "home: /srv/old-home/x\n")
+    name_retired(repository, {"example/settings.yaml": "until it moves"})
+    assert repository.check() == 0, capsys.readouterr().err
+    repository.put("example/settings.yaml", "home: /srv/new-home/x\n")
+    assert repository.check() == 1
+    assert "example/settings.yaml: retired_uses allows no use of a retired repository" in capsys.readouterr().err

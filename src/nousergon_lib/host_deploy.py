@@ -32,6 +32,11 @@ A product is a folder with a `config.yaml`, so that name is kept for products. W
 section doesn't say is in `check.yaml` beside it (`ProductCheck`). `prepare` and `qualify` need the
 host and are not run. All products are checked, and one failure fails the run. A failed command's
 output is shown, because the reader has the repository.
+
+The settings file may name `retired_repositories`, repositories the operator has moved off: no
+tracked file that a host reads (markdown, lock files and `observability.d/` aside) and no rendered
+unit may still name one. `retired_uses` maps a tracked file, or a folder above it, to why it may
+for now, and a key that allows nothing is refused, so the list can only shrink.
 """
 
 from __future__ import annotations
@@ -44,7 +49,7 @@ import shlex
 import shutil
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from functools import cache, partial
 from pathlib import Path
@@ -81,6 +86,9 @@ from nousergon_lib.host_release import (
 from nousergon_lib.yaml_strict import safe_load_unique
 
 Argv = tuple[str, ...]
+
+#: The names `fnmatch` matches a lock file by, which no host reads as a settings line.
+LOCK_FILES = ("*.lock", "*.lock.*", "*-lock.*")
 
 
 def _plain(path: Path) -> Path:
@@ -225,9 +233,58 @@ class RepositorySettings(_Section):
     refusal: str
     #: A longer file, unless it is a lock file, is named in a warning.
     warn_file_lines: Annotated[int, Field(gt=0)]
+    #: Repositories the operator has retired: no file a host reads, and no rendered unit, may still name one.
+    retired_repositories: tuple[str, ...] = ()
+    #: Why a tracked file, or a folder above it, may still name one for now; a key that allows nothing is refused.
+    retired_uses: dict[str, str] = {}
 
 
 S = TypeVar("S", bound=_Section)
+
+
+def _is_lock_file(name: str) -> bool:
+    """Whether `name` is a lock file, which no host reads as a settings line."""
+    return any(fnmatch.fnmatchcase(name, kind) for kind in LOCK_FILES)
+
+
+def _used_retired(text: str, retired: Sequence[str]) -> list[tuple[int, str]]:
+    """The 1-based number of each line that uses a retired repository, and the name it uses.
+
+    A comment is dropped first: from a `#` at the start of the line or after white space to the
+    end, and a whole line that starts with `;`. A name counts when it stands alone: not preceded
+    by a letter, a digit, `_` or `-`, and not followed by an issue or pull request reference, or by
+    a letter, a digit, `_` or `-`, so `old-home-2` and `my-old-home` are other names."""
+    if not retired:
+        return []
+    names = sorted((re.escape(name) for name in retired), key=len, reverse=True)
+    pattern = re.compile("(?<![A-Za-z0-9_-])(" + "|".join(names) + r")(?![A-Za-z0-9_-]|-[IP]R?\d|#\d|/issues/|/pull/)")
+    found: list[tuple[int, str]] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if line.lstrip().startswith(";"):
+            continue
+        stripped = re.sub(r"(^|\s)#.*$", "", line)
+        found += [(number, match.group(1)) for match in pattern.finditer(stripped)]
+    return found
+
+
+def _uses_retired(
+    settings: RepositorySettings, where: str, text: str, *, file: str | None
+) -> tuple[list[str], set[str]]:
+    """What `text`, which a host reads as `where`, is refused for naming a retired repository, and
+    the `retired_uses` keys that allowed it.
+
+    A tracked file is allowed by a key naming it or a folder above it. A rendered unit is allowed
+    only by a key naming a folder above the product's `file`, since no tracked file holds it."""
+    problems, used = [], set()
+    for line, name in _used_retired(text, settings.retired_repositories):
+        keys = {key for key in settings.retired_uses if Path(key) in Path(where).parents}
+        if file is not None and file in settings.retired_uses:
+            keys.add(file)
+        if keys:
+            used |= keys
+        else:
+            problems.append(f"{where}:{line}: uses {name}, which is retired")
+    return problems, used
 
 
 def _document(config: Path) -> object:
@@ -430,16 +487,30 @@ def app_signing_works() -> None:
         ) from None
 
 
+def _tracked(repository: Path) -> list[str]:
+    return [name for name in run_command(["git", "-C", str(repository), "ls-files", "-z"]).split("\0") if name]
+
+
+def _read_by_a_host(name: str) -> bool:
+    """Whether a host reads a file's lines as settings: not a document, a lock file or a row for observability."""
+    return not (name.endswith(".md") or "observability.d" in name or _is_lock_file(Path(name).name))
+
+
 def check_repository(settings_file: Path) -> int:
     settings = _validated(RepositorySettings, _document(settings_file))
     repository = settings_file.resolve().parent
-    tracked = [name for name in run_command(["git", "-C", str(repository), "ls-files", "-z"]).split("\0") if name]
+    tracked = _tracked(repository)
     problems = [
         f"{name}: {settings.refusal}"
         for name in tracked
         if not any(fnmatch.fnmatchcase(name, pattern) for pattern in settings.allowed_files)
     ]
-    checked = 0
+    used: set[str] = set()
+    for name in filter(_read_by_a_host, tracked):
+        found, keys = _uses_retired(settings, name, (repository / name).read_text("utf-8", "replace"), file=name)
+        problems += found
+        used |= keys
+    units: list[str] = []
     with tempfile.TemporaryDirectory(prefix="check-repository-") as temporary:
         # `Deployer` keeps its checkout in `source`. A file that was not added to Git is missing here too.
         root = Path(temporary).resolve()
@@ -449,31 +520,36 @@ def check_repository(settings_file: Path) -> int:
             _ = shutil.copy2(repository / name, tree / name, follow_symlinks=False)
         for name in tracked:
             lines = (tree / name).read_bytes().count(b"\n")
-            locked = any(fnmatch.fnmatchcase(Path(name).name, kind) for kind in ("*.lock", "*.lock.*", "*-lock.*"))
-            if lines > settings.warn_file_lines and not locked:
+            if lines > settings.warn_file_lines and not _is_lock_file(Path(name).name):
                 print(f"::warning::{name} has {lines} lines, over {settings.warn_file_lines}")
         fetch = cache(host_release.download)
         paths = [Path(name) for name in tracked]
         for folder in sorted({p.parent for p in paths if p.name in ("config.yaml", "check.yaml", "deploy-alarm.json")}):
             try:
-                units = _check_product(root, folder / "config.yaml", fetch)
-                checked += units is not None
-                print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
+                rendered, keys = _check_product(root, folder / "config.yaml", fetch, settings)
+                used |= keys
+                if rendered is not None:
+                    units.append(str(folder))
+                print(json.dumps({"product": str(folder), "ok": True, "units": rendered or "waiting for a release"}))
             except Exception as failure:  # the other products are still checked
                 problems.append(f"{folder}: {reason(failure)}")
         registries = sorted({tree / p.parent for p in paths if p.parent.name == "observability.d"})
         problems += [problem.replace(f"{tree}/", "") for problem in component_registry.check(registries)]
-    if not checked and not problems:
+    problems += [f"{key}: retired_uses allows no use of a retired repository" for key in sorted(set(settings.retired_uses) - used)]
+    if not units and not problems:
         problems.append("no product was checked")
     for problem in problems:
         print(problem, file=sys.stderr)
-    print(json.dumps({"ok": not problems, "products": checked, "registries": len(registries)}))
+    print(json.dumps({"ok": not problems, "products": len(units), "registries": len(registries)}))
     return 1 if problems else 0
 
 
-def _check_product(root: Path, file: Path, fetch: Callable[[str], bytes]) -> list[str] | None:
+def _check_product(
+    root: Path, file: Path, fetch: Callable[[str], bytes], settings: RepositorySettings | None = None
+) -> tuple[list[str] | None, set[str]]:
     """The names of the units that the product at `<root>/source/<file>` renders; None when it is staged
-    and waits for its first release. Raises when anything is wrong."""
+    and waits for its first release, with the `retired_uses` keys its units needed. Raises when anything
+    is wrong."""
     source = root / "source"
     config, beside = source / file, source / file.with_name("check.yaml")
     extra = _validated(ProductCheck, _document(beside), "check.yaml") if beside.exists() else ProductCheck()
@@ -493,7 +569,7 @@ def _check_product(root: Path, file: Path, fetch: Callable[[str], bytes]) -> lis
         if own or not release.staged:
             raise Refused("only a staged product may wait for its first release")
         check(config, load(config))
-        return None
+        return None, set()
 
     def load_pin(path: Path) -> ReleasePin:
         pin = wanted.load_pin(path)
@@ -530,7 +606,23 @@ def _check_product(root: Path, file: Path, fetch: Callable[[str], bytes]) -> lis
     rendered = _unit_lines(built / "systemd")
     if extra.expected_units and _unit_lines(built / "config/expected-units") != rendered:
         raise Refused("the rendered units differ from expected-units/")
-    return sorted(rendered)
+    return sorted(rendered), _refuse_retired_units(settings, file, rendered)
+
+
+def _refuse_retired_units(
+    settings: RepositorySettings | None, file: Path, rendered: Mapping[str, Sequence[str]]
+) -> set[str]:
+    """Refuses a rendered unit that uses a retired repository, unless `retired_uses` has the product's
+    own folder; the keys those uses needed. Without `retired_repositories` nothing changes."""
+    if settings is None or not settings.retired_repositories:
+        return set()
+    used: set[str] = set()
+    for name, lines in rendered.items():
+        found, keys = _uses_retired(settings, f"{file.parent}/{name}", "\n".join(lines), file=None)
+        if found:
+            raise Refused(f"{name}: {found[0]} (in the unit the product renders)")
+        used |= keys
+    return used
 
 
 def _unit_lines(folder: Path) -> dict[str, list[str]]:
