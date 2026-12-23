@@ -1,0 +1,19 @@
+# One-off probe, never merged: can uv install a wheel that is a GitHub release asset?
+name: uv probe
+on:
+  push:
+    branches: [claude/project-thread-4j65iw-uv-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          enable-cache: false
+      - run: |
+          uv --version
+          uv --no-config venv -q --python 3.12 env
+          uv --no-config pip install --python env/bin/python --no-deps https://github.com/nousergon/praxis/releases/download/v0.0.1.post187/praxis_sweep-0.0.1.post187-py3-none-any.whl https://github.com/nousergon/nousergon-console/releases/download/v0.1.0.post28/nousergon_console-0.1.0.post28-py3-none-any.whl
