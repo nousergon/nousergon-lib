@@ -884,7 +884,9 @@ def run(s3: Storage, invoices: Invoices, config: ReviewConfig, *, month: date | 
         code = int(restatement_failed)
         if restated is not None:
             reports.append(restated)
-    reports.append(review(s3, invoices, config, target, now, log, reports[0] if reports else None))
+    # A restated month is this month's prior only when it will be written; otherwise the stored one is.
+    prior = reports[0] if reports and not unreadable(reports[0]) else None
+    reports.append(review(s3, invoices, config, target, now, log, prior))
     index = read_optional(s3, config.bucket, f"{config.output_prefix}latest.json")
     for report in reports:
         stored = read_optional(s3, config.bucket, f"{config.output_prefix}{report['month']}.json")
