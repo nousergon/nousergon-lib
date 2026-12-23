@@ -26,15 +26,16 @@ two measurements, and :func:`nousergon_lib.run_check.run_check` derives the verd
 ``moved``   attention names each moved unit with a use, and where. No moved unit at all is unknown.
 ``others``  the units that have not moved and still have a use. They are named, and are no fault.
 
-A unit file that cannot be read makes its measurement unknown. It needs no privileges, so it does not
-open environment files, which hold secrets, nor the files a process has open. What it says of a use is
-the unit, the place and the retired name, never the line. The unit that runs this must not set
-``ProtectProc=``, which would hide the processes.
+A unit file or a process that cannot be read makes its measurement unknown, and a host that hides its
+processes makes the run an error. It needs no privileges, so it does not open environment files, which
+hold secrets, nor the files a process has open. What it says of a use is the unit, the place and the
+retired name, never the line.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import fnmatch
 import json
 import sys
@@ -54,6 +55,8 @@ from nousergon_lib.yaml_strict import safe_load_unique
 
 CGROUPS = Path("/sys/fs/cgroup")
 PROCESSES = Path("/proc")
+#: What reading a control group or a process that has ended says.
+ENDED = {errno.ENOENT, errno.ENODEV, errno.ESRCH}
 
 Text = Annotated[str, StringConstraints(min_length=1)]
 
@@ -103,20 +106,23 @@ def from_release(unit: Unit, releases: Sequence[str]) -> bool:
     return any(fnmatch.fnmatchcase(file, pattern) for pattern in releases)
 
 
+def _read(path: Path) -> bytes:
+    """The content, or nothing once the process or control group has ended. Any other failure is raised."""
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        if exc.errno not in ENDED:
+            raise
+        return b""
+
+
 def _command_lines(group: str) -> Iterator[str]:
     """What the processes of a unit were started with. One that ends meanwhile is left out."""
     if not group:
         return
     for members in (CGROUPS / group.lstrip("/")).rglob("cgroup.procs"):
-        try:
-            processes = members.read_text(encoding="ascii").split()
-        except OSError:
-            continue
-        for process in processes:
-            try:
-                line = (PROCESSES / process / "cmdline").read_bytes()
-            except OSError:
-                continue
+        for process in _read(members).decode("ascii").split():
+            line = _read(PROCESSES / process / "cmdline")
             yield line.replace(b"\0", b" ").decode("utf-8", errors="replace")
 
 
@@ -133,6 +139,10 @@ def measure(config: Config, now: datetime) -> list[Measurement]:
     found: dict[bool, list[str]] = {True: [], False: []}
     unread: dict[bool, list[str]] = {True: [], False: []}
     total = {True: 0, False: 0}
+    # Where these are missing, every process looks as if it had ended: control groups of the first version, or a
+    # /proc that hides the processes of others (ProtectProc=, hidepid=).
+    for sign in (CGROUPS / "cgroup.controllers", PROCESSES / "1" / "cmdline"):
+        _ = sign.read_bytes()
     units = loaded_units()
     installed = {unit.name for unit in units if from_release(unit, config.releases)}
     folders = {unit.file.resolve().parent for unit in units if unit.name in installed}
