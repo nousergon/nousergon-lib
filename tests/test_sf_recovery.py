@@ -15,7 +15,7 @@ import pytest
 from nousergon_lib import sf_recovery as sfr
 
 ACCT, REGION = "123456789012", "us-east-1"
-SM = "ne-example-pipeline"
+SM = "ex-example-pipeline"
 SM_ARN = f"arn:aws:states:{REGION}:{ACCT}:stateMachine:{SM}"
 FAILED = f"arn:aws:states:{REGION}:{ACCT}:execution:{SM}:run-1"
 NOW = datetime(2026, 12, 23, 23, 0, tzinfo=timezone.utc)
@@ -23,7 +23,7 @@ CLOSED = {"verdict": "proceed", "is_market_hours": False, "reason": "after-close
 ENV = {
     "ACCOUNT_ID": ACCT,
     "AWS_REGION": REGION,
-    "ALLOWED_STATE_MACHINE_PREFIXES": "ne-,alpha-engine-",
+    "ALLOWED_STATE_MACHINE_PREFIXES": "ex-,demo-",
     "RECOVERY_BUCKET": "bucket",
     "DECISION_PREFIX": "ops/sf-recovery/decisions/",
     "ALERT_TOPIC_ARN": f"arn:aws:sns:{REGION}:{ACCT}:alerts",
@@ -130,9 +130,11 @@ def request(**over: object) -> dict[str, object]:
     return {**req, **over}
 
 
-def go(fake: Fake, event: dict[str, object], gh: Callable[[str], Mapping[str, object]] = merged) -> dict[str, object]:
+def go(
+    fake: Fake, event: dict[str, object], gh: Callable[[str], Mapping[str, object]] = merged, cfg: sfr.Settings = CFG
+) -> dict[str, object]:
     clients = sfr.Clients(sfn=fake, s3=fake, ssm=fake, sns=fake, lam=fake)
-    return sfr.run(event, CFG, clients, NOW, gh_get=gh)
+    return sfr.run(event, cfg, clients, NOW, gh_get=gh)
 
 
 def refused_with(fake: Fake, out: dict[str, object], text: str) -> None:
@@ -206,9 +208,7 @@ def test_drill_key_starts_records_and_alerts_nothing() -> None:
     assert fake.calls == []
 
 
-@pytest.mark.parametrize(
-    "name", [SM, "alpha-engine-example", "ne-", "nebula-x", "x-ne-y", f"{SM}:live", "alpha-enginex"]
-)
+@pytest.mark.parametrize("name", [SM, "demo-example", "ex-", "exa-x", "x-ex-y", f"{SM}:live", "demox"])
 def test_code_admits_no_state_machine_the_iam_grant_built_from_the_same_prefixes_denies(name: str) -> None:
     """system-ops builds the grant as stateMachine:<prefix>* from the list it also passes here."""
     arn = CFG.sm_arn(name)
@@ -246,7 +246,7 @@ def test_an_unverified_fix_ref_never_restarts_a_run(
 
 def test_a_run_that_has_not_failed_is_never_restarted() -> None:
     fake = Fake(status="RUNNING")
-    refused_with(fake, go(fake, request()), "is RUNNING")
+    refused_with(fake, go(fake, request()), "failed execution is not FAILED")
 
 
 @pytest.mark.parametrize(
@@ -287,13 +287,13 @@ def test_an_input_that_changes_the_run_never_starts(run_input: dict[str, object]
 
 
 def test_an_execution_described_on_another_machine_is_never_restarted() -> None:
-    fake = Fake(stateMachineArn=SM_ARN.replace(SM, "ne-other-pipeline"))
+    fake = Fake(stateMachineArn=SM_ARN.replace(SM, "ex-other-pipeline"))
     refused_with(fake, go(fake, request()), "failed execution runs on")
 
 
 def test_an_execution_arn_of_another_machine_is_never_restarted() -> None:
     fake = Fake()
-    refused_with(fake, go(fake, request(failed_execution_arn=FAILED.replace(SM, "ne-other-pipeline"))), "belongs to")
+    refused_with(fake, go(fake, request(failed_execution_arn=FAILED.replace(SM, "ex-other-pipeline"))), "belongs to")
 
 
 def test_a_failed_start_is_recorded_alerted_and_raised_without_its_error_text() -> None:
@@ -346,5 +346,49 @@ def test_request_values_never_reach_reasons_alerts_or_logs(
     with caplog.at_level(logging.INFO, logger=sfr.__name__):
         out = go(fake, request(**values), gh)
     record = json.dumps(next(iter(fake.puts.values()))["request"])
-    leaked = json.dumps([out["reasons"], out["record"], fake.sent, fake.messages, caplog.text])
+    leaked = json.dumps([out["reasons"], out["decision_id"], fake.sent, fake.messages, caplog.text])
     assert all(m in record and m not in leaked for m in marks)
+
+
+ZZ_CFG = sfr.Settings.from_env(
+    {
+        **ENV,
+        "RECOVERY_BUCKET": "zz-cfg-bucket",
+        "DECISION_PREFIX": "zz-cfg-prefix/",
+        "MARKET_GATE_FUNCTION": "zz-cfg-gate",
+        "DRILL_STATE_MACHINE": "ex-zz-cfg-drill",
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("gate", "event", "fail_start"),
+    [
+        ({"zz-gate-raw": 1}, request(), False),
+        (
+            {"verdict": "halt", "is_market_hours": True, "reason": "zz-gate-reason", "now_et": "zz-gate-now"},
+            request(),
+            False,
+        ),
+        (
+            {"verdict": "proceed", "is_market_hours": False, "reason": "pre-open", "now_et": "zz-gate-now"},
+            request(),
+            False,
+        ),
+        (CLOSED, request(), False),
+        (CLOSED, request(), True),
+        ({"zz-gate-raw": 1}, {"drill": True}, False),
+    ],
+    ids=["unreadable-gate", "in-session", "unparseable-now", "accepted", "start-failure", "drill"],
+)
+def test_settings_and_gate_answers_never_reach_reasons_alerts_or_logs(
+    gate: object, event: dict[str, object], fail_start: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = Fake(gate=gate)
+    fake.fail_start = RuntimeError("x") if fail_start else None
+    with caplog.at_level(logging.INFO, logger=sfr.__name__):
+        try:
+            out: object = go(fake, event, cfg=ZZ_CFG)
+        except RuntimeError as exc:
+            out = str(exc)
+    assert "zz-" not in json.dumps([out, fake.sent, fake.messages, caplog.text], default=str)

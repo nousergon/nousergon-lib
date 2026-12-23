@@ -16,11 +16,12 @@ An agent that holds no Step Functions verb asks this function to start a run aga
 6. ``input`` is a JSON object with no ``market_hours_override`` and no run_date other than the failed run's.
 
 On acceptance it starts the deployed definition (the unqualified ARN) under the deterministic name
-``recovery-<run_date>-<sha256(request)[:12]>``, so a re-sent request cannot start a second run. Every decision is
+``recovery-<run_date>-<sha256(request)[:12]>``, so an identical request never starts twice. Every decision is
 written to ``s3://<RECOVERY_BUCKET>/<DECISION_PREFIX>`` before anything starts and is published to
 ``ALERT_TOPIC_ARN``. The request's values (state machine, execution ARN, fix_ref, run_date) are kept only in the
-record's ``request`` field: reasons, alerts and logs carry fixed reason codes and the record's location. A failed
-record write, a failed publish or a failed start after acceptance raises, so it shows on the function's error alarm.
+record's ``request`` field, and settings and the gate's answer only in the record: reasons, alerts and logs carry
+fixed reason codes and the record's opaque ``decision_id``. A failed record write, a failed publish or a failed
+start after acceptance raises, so it shows on the function's error alarm.
 Step Functions' ``RedriveExecution`` is not used: it re-runs the original definition with the original input and
 cannot follow a SUCCEEDED-but-degraded run, and the request is for the revised definition.
 
@@ -39,6 +40,7 @@ import logging
 import os
 import re
 import urllib.error
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, time, timezone
@@ -230,21 +232,20 @@ def parse_fix_ref(fix_ref: str) -> dict[str, str] | None:
     return None
 
 
-def market_refusal(gate: Json | None, gate_name: str) -> str | None:
-    """Why the gate's answer refuses a start, or None. An answer that cannot be read refuses."""
+def market_refusal(gate: Json | None) -> str | None:
+    """Why the gate's answer refuses a start, or None. An answer that cannot be read refuses. The answer itself
+    is kept in the record's ``checks.market_gate``, never in the reason."""
     if gate is None or "verdict" not in gate or "is_market_hours" not in gate:
-        return f"market-hours gate unverifiable: {gate_name} answered {json.dumps(gate, default=str)[:300]}. Refusing."
+        return "market-hours gate unverifiable; refusing (checks.market_gate)."
     if gate.get("is_market_hours") is True:
-        return (
-            f"inside NYSE market hours ({gate.get('now_et')}, {gate.get('reason')!r}). Recoveries wait for the close."
-        )
+        return "inside NYSE market hours. Recoveries wait for the close."
     if gate.get("reason") == "pre-open":
         try:
             clock = datetime.fromisoformat(str(gate.get("now_et") or "")).time()
         except ValueError:
-            return f"market-hours gate returned an unparseable now_et {gate.get('now_et')!r}. Refusing."
+            return "market-hours gate returned an unparseable now_et; refusing (checks.market_gate)."
         if clock >= PRE_SESSION_START_ET:
-            return f"inside the pre-session window [08:00, 09:30) ET ({gate.get('now_et')}) on a trading day."
+            return "inside the pre-session window [08:00, 09:30) ET on a trading day."
     return None
 
 
@@ -312,7 +313,7 @@ def newer_or_running_same_run(
             if listed >= MAX_LISTED:
                 return [], f"more than {MAX_LISTED} executions to compare; refusing on a partial view."
     if len(candidates) > MAX_DESCRIBED:
-        return [], f"{len(candidates)} newer or running executions, past the {MAX_DESCRIBED} bound; refusing."
+        return [], f"more than {MAX_DESCRIBED} newer or running executions to describe; refusing."
     blockers: list[Json] = []
     for arn in candidates:
         desc = sfn.describe_execution(executionArn=arn)
@@ -406,6 +407,7 @@ def decide(event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc
     run_input = _obj(event.get("input"))
     request = {k: event.get(k) for k in ("state_machine", "failed_execution_arn", "fix_ref", "requested_by")}
     rec: Json = {
+        "decision_id": uuid.uuid4().hex,
         "decided_at": _iso(now_utc),
         "request": {**request, "input_run_date": (run_input or {}).get("run_date")},
         "checks": checks,
@@ -417,8 +419,8 @@ def decide(event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc
     rec["state_machine_arn"] = sm_arn
     if not cfg.allowed(sm_arn):
         reasons.append(
-            "state machine is outside the allowed pattern "
-            f"(stateMachine:{{{','.join(cfg.prefixes)}}}* in the configured account and region, unqualified)."
+            "state machine is outside the allowed pattern (an allowed prefix, the configured account and region, "
+            "unqualified)."
         )
     m = EXECUTION_ARN_RE.match(failed_arn)
     if not m:
@@ -449,7 +451,7 @@ def decide(event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc
             if not (degraded["output_flag"] or degraded["marker_degraded"]):
                 reasons.append("failed execution SUCCEEDED clean: no DEGRADED marker for it and no degraded flag.")
         else:
-            reasons.append(f"failed execution is {status}, not FAILED/TIMED_OUT/ABORTED or degraded SUCCEEDED.")
+            reasons.append("failed execution is not FAILED/TIMED_OUT/ABORTED or degraded SUCCEEDED (failed_execution).")
         if start is not None:
             blockers, partial = newer_or_running_same_run(clients.sfn, sm_arn, failed_arn, start, failed_run_date)
             checks["latest"] = {"blockers": blockers}
@@ -457,7 +459,7 @@ def decide(event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc
                 reasons.append(partial)
             elif blockers:
                 reasons.append(
-                    f"not the latest execution for its run_date: {len(blockers)} newer or running (checks.latest)."
+                    "not the latest execution for its run_date: newer or running ones exist (checks.latest)."
                 )
 
     fallback_rd = (run_input or {}).get("run_date")
@@ -470,7 +472,7 @@ def decide(event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc
 
     gate = ask_market_gate(cfg, clients.lam, now_utc)
     checks["market_gate"] = gate
-    refusal = market_refusal(gate, cfg.market_gate_function)
+    refusal = market_refusal(gate)
     if refusal:
         reasons.append(refusal)
 
@@ -485,7 +487,7 @@ def decision_key(cfg: Settings, rec: Json, suffix: str = "") -> str:
     verdict = str(rec["verdict"]).lower()
     return (
         f"{cfg.decision_prefix}{ts.date().isoformat()}/{ts.strftime('%H%M%S')}Z-"
-        f"{verdict}-{str(rec['request_digest'])[:12]}{suffix}.json"
+        f"{verdict}-{rec['decision_id']}{suffix}.json"
     )
 
 
@@ -499,8 +501,8 @@ def write_record(cfg: Settings, s3: S3Client, key: str, rec: Json) -> None:
     )
 
 
-def alert(cfg: Settings, sns: SNSClient, rec: Json, key: str) -> None:
-    """Verdict, reason codes and where the record is. The request's values stay in the record."""
+def alert(cfg: Settings, sns: SNSClient, rec: Json) -> None:
+    """Verdict, reason codes and the opaque decision id. Values and settings stay in the record."""
     if rec["verdict"] == REFUSED:
         head = "SF recovery REFUSED"
     elif rec.get("started_execution_arn"):
@@ -510,7 +512,7 @@ def alert(cfg: Settings, sns: SNSClient, rec: Json, key: str) -> None:
     lines = [head, *(f"- {r}" for r in cast("list[str]", rec["reasons"]))]
     if rec.get("start_error"):
         lines.append(f"start error: {rec['start_error']}")
-    lines.append(f"record: s3://{cfg.bucket}/{key}")
+    lines.append(f"decision_id: {rec['decision_id']}")
     sns.publish(TopicArn=cfg.alert_topic_arn, Subject=head[:99], Message="\n".join(lines))
 
 
@@ -537,19 +539,15 @@ def drill(cfg: Settings, clients: Clients, now_utc: datetime, gh_get: GitHubGet 
 
     gate = ask_market_gate(cfg, clients.lam, now_utc) or {}
     if gate.get("_error") or "is_market_hours" not in gate:
-        checks["market_gate"] = {"ok": False, "error": str(gate.get("_error") or f"unparseable answer {gate!r}")[:300]}
+        checks["market_gate"] = {"ok": False, "error": str(gate.get("_error") or "unparseable answer")}
     else:
         checks["market_gate"] = {"ok": True, "is_market_hours": gate.get("is_market_hours")}
 
     try:
         clients.sfn.list_executions(stateMachineArn=cfg.sm_arn(cfg.drill_state_machine), maxResults=1)
-        checks["list_executions"] = {"ok": True, "state_machine": cfg.drill_state_machine}
+        checks["list_executions"] = {"ok": True}
     except Exception as exc:  # noqa: BLE001
-        checks["list_executions"] = {
-            "ok": False,
-            "state_machine": cfg.drill_state_machine,
-            "error": failure_location(exc),
-        }
+        checks["list_executions"] = {"ok": False, "error": failure_location(exc)}
 
     return {
         "drill": True,
@@ -572,7 +570,11 @@ def run(
     key = decision_key(cfg, rec)
     # Written BEFORE the start: a start with no record is out of contract, so a failed write raises here.
     write_record(cfg, clients.s3, key, rec)
-    logger.info("sf_recovery decision %s %s", key, json.dumps({"verdict": rec["verdict"], "reasons": rec["reasons"]}))
+    logger.info(
+        "sf_recovery decision %s %s",
+        rec["decision_id"],
+        json.dumps({"verdict": rec["verdict"], "reasons": rec["reasons"]}),
+    )
 
     if rec["verdict"] == ACCEPTED:
         try:
@@ -586,17 +588,19 @@ def run(
             rec["start_error"] = failure_location(exc)
         key = decision_key(cfg, rec, suffix="-outcome")
         write_record(cfg, clients.s3, key, rec)
-        logger.info("sf_recovery outcome %s started=%s", key, bool(rec.get("started_execution_arn")))
+        logger.info("sf_recovery outcome %s started=%s", rec["decision_id"], bool(rec.get("started_execution_arn")))
 
-    alert(cfg, clients.sns, rec, key)
+    alert(cfg, clients.sns, rec)
     if rec.get("start_error"):
-        raise RuntimeError(f"StartExecution failed after acceptance: {rec['start_error']} (s3://{cfg.bucket}/{key})")
+        raise RuntimeError(
+            f"StartExecution failed after acceptance: {rec['start_error']} (decision {rec['decision_id']})"
+        )
     return {
         "verdict": rec["verdict"],
         "reasons": rec["reasons"],
         "execution_name": rec["execution_name"],
         "execution_arn": rec.get("started_execution_arn"),
-        "record": f"s3://{cfg.bucket}/{key}",
+        "decision_id": rec["decision_id"],
     }
 
 
