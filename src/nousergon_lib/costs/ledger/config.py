@@ -110,6 +110,21 @@ class UsageSpec(_Model):
         return self
 
 
+class ReviewSpec(_Model):
+    """The monthly budget review, run as the ledger's month close (:mod:`.review`)."""
+
+    #: Required and apart from the ledger's own ``shadow``: ``true`` writes under ``<output_prefix>shadow/``.
+    shadow: bool
+    #: Where the reports and ``latest.json`` go. Never inside the ledger's prefix, nor it inside this.
+    output_prefix: Prefix
+    #: The expense collector's month-close bills, ``<prefix>YYYY-MM.json``.
+    reconciliation_prefix: Prefix
+    #: The first month reviewed, ``YYYY-MM``. Earlier months are skipped: the ledger did not hold them.
+    first_month: Annotated[str, Field(pattern=r"^\d{4}-(?:0[1-9]|1[0-2])$")]
+    #: The first day of the month on which the month before is reviewed.
+    not_before_day: Annotated[int, Field(ge=1, le=28)] = 3
+
+
 class LedgerConfig(_Model):
     #: ``true`` writes beside the live ledger: S3 keys under ``<prefix>shadow/`` and ``<table>_shadow`` tables.
     #: Required, so no file reaches the live keys by leaving it out.
@@ -137,11 +152,21 @@ class LedgerConfig(_Model):
     aws: AwsSpec
     providers: dict[str, LineSpec] = {}
     usage: UsageSpec | None = None
+    #: The monthly budget review. ``None``: no review.
+    review: ReviewSpec | None = None
 
     @model_validator(mode="after")
     def _shadow_is_quiet(self) -> Self:
         if self.shadow and self.alerts:
             raise ValueError("a shadow ledger does not page: set alerts to false")
+        return self
+
+    @model_validator(mode="after")
+    def _review_apart(self) -> Self:
+        if self.review is not None:
+            mine, ledger = self.review.output_prefix, self.prefix
+            if mine.startswith(ledger) or ledger.startswith(mine):
+                raise ValueError("the review's prefix overlaps the ledger's")
         return self
 
     # ------------------------------------------------------------------ where it writes
