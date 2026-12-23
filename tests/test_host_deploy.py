@@ -257,6 +257,7 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         ({"workers": [], "enable": [WORKER]}, "enable takes"),
         ({"enable": ["example-deploy.service"]}, "enable takes"),
         ({"workers": [TIMER], "enable": []}, "workers takes"),
+        ({"qualify_changes": 1}, "qualify_changes counts"),
         ({"workers": [], "enable": [TIMER], "health": {"seconds": -5}}, "greater than 0"),
         ({"workers": [], "enable": [TIMER], "health": {"seconds": 0}}, "greater than 0"),
         ({"workers": [], "enable": [TIMER], "health": {"seconds": float("nan")}}, "health.seconds"),
@@ -288,6 +289,133 @@ def test_a_section_that_would_fail_during_activation_is_refused_by_check(
         host.unit_content["example-slot@.timer"] = template
     host.block |= change
     assert reason in refused(host.write(tmp_path / "product"), capsys)
+
+
+@pytest.fixture
+def on_host(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
+    """The command line of `host_deploy` acts on the fake host."""
+    real = host_release.Deployer
+
+    def deployer(spec: host_release.ReleaseSpec) -> host_release.Deployer:
+        return real(spec, run=host.run, units_dir=host.units, sleep=host.slept.append)
+
+    monkeypatch.setattr(host_release, "Deployer", deployer)
+    monkeypatch.setattr(host_deploy, "Deployer", deployer)
+    return host
+
+
+def deploy_missing(host: Host, tmp_path: Path, *arguments: str) -> int:
+    """One run over a list that also names a product whose file is missing, first."""
+    host.calls.clear()
+    _ = host.write(tmp_path / "checkout/example")
+    listed = tmp_path / "products.yaml"
+    _ = listed.write_text(yaml.safe_dump({"products": ["absent/config.yaml", "example/config.yaml"]}))
+    argv = ["--config", str(listed), "deploy-missing", "--repository", str(tmp_path / "checkout"), *arguments]
+    return host_deploy.main(argv)
+
+
+def test_a_missing_product_is_installed_once_and_a_failed_one_neither_stops_the_others_nor_passes(
+    on_host: Host,
+    tmp_path: Path,
+    aws: Aws,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert deploy_missing(on_host, tmp_path) == 1
+    assert on_host.systemd.active == {WORKER, TIMER} and aws.stored == ["ok"]
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"ok": False, "failed": ["absent/config.yaml"]}
+    on_host.block["key_of_a_newer_version"] = 1
+    assert (deploy_missing(on_host, tmp_path), on_host.calls) == (1, [])  # its own timer deploys it from here
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["failed"] == ["absent/config.yaml"]
+
+
+def test_a_first_install_that_failed_is_tried_again_and_a_held_upgrade_is_not(
+    on_host: Host,
+    tmp_path: Path,
+    aws: Aws,  # noqa: F811
+) -> None:
+    on_host.failing = "/config/probe"
+    _ = deploy_missing(on_host, tmp_path)
+    assert aws.stored == ["error"] and not on_host.systemd.active
+    on_host.failing = ""
+    _ = deploy_missing(on_host, tmp_path)
+    assert aws.stored[-1] == "ok" and on_host.systemd.active == {WORKER, TIMER}
+    held = on_host.root / "releases" / ("b" * 40) / ".held"
+    held.parent.mkdir()
+    held.touch()
+    _ = deploy_missing(on_host, tmp_path)
+    assert held.exists()
+
+
+def test_a_staged_product_and_a_stopped_first_install_are_deployed_again(
+    on_host: Host,
+    tmp_path: Path,
+    aws: Aws,  # noqa: F811
+) -> None:
+    """Neither has a timer of its own that would."""
+    on_host.block["release"]["staged"] = True
+    _ = deploy_missing(on_host, tmp_path)
+    assert (on_host.root / "current").is_symlink() and not on_host.systemd.active
+    on_host.block["release"]["staged"], on_host.tree = False, "b" * 40
+    _ = deploy_missing(on_host, tmp_path)
+    assert on_host.systemd.active == {WORKER, TIMER}
+    current = (on_host.root / "current").resolve()
+    host_release.Activation(current, None, None, "").write(on_host.root)
+    _ = deploy_missing(on_host, tmp_path)
+    assert on_host.calls and not host_release.Activation.path(on_host.root).exists()
+    assert aws.stored == ["ok"] * 3
+
+
+@pytest.mark.parametrize("machine", ["the candidate", "", None], ids=["same id", "empty id", "unreadable id"])
+def test_a_candidate_never_acts_as_the_real_host_until_its_disk_is_on_another_machine(
+    on_host: Host,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    aws: Aws,  # noqa: F811
+    machine: str | None,
+) -> None:
+    """Two hosts running one product's jobs, a migration of the live database, or a metric that says the
+    real host deployed, are each harm that a rebuild test must not do."""
+    marker, machine_id = tmp_path / "candidate", tmp_path / "instance-id"
+    _ = marker.write_text("the candidate\n")
+    monkeypatch.setattr(host_deploy, "MACHINE_ID", machine_id)
+    if machine is not None:
+        _ = machine_id.write_text(machine)
+    on_host.block |= {"qualify": [["looks"], ["migrates"]], "qualify_changes": 1}
+    assert deploy_missing(on_host, tmp_path, "--candidate", str(marker)) == 1
+    calls = "\n".join(on_host.calls)
+    assert "looks" in calls and "migrates" not in calls and "systemctl" not in calls
+    assert not list(on_host.units.iterdir()) and not (on_host.root / "current").exists()
+    assert (aws.stored, aws.metric) == ([], [])
+    changes = {key: on_host.block.pop(key) for key in ("qualify", "qualify_changes")}
+    config = on_host.write(tmp_path / "bootstrap")  # what runs says nothing of a migration; the release it fetches does
+    on_host.block |= changes
+    assert host_deploy.main(["--config", str(config), "deploy", "--candidate", str(marker)]) == 1
+    assert not on_host.systemd.active and not any("migrates" in call for call in on_host.calls)
+    del on_host.block["qualify_changes"], on_host.block["qualify"]
+    on_host.tree = "c" * 40
+    config = on_host.write(tmp_path / "bootstrap")
+    assert host_deploy.main(["--config", str(config), "deploy", "--candidate", str(marker)]) == 0
+    assert on_host.systemd.active == {WORKER, TIMER} and (aws.stored, aws.metric) == ([], [])
+
+    on_host.block |= {"qualify": [["looks"], ["migrates"]], "qualify_changes": 1}
+    config = on_host.write(tmp_path / "bootstrap")
+    _ = machine_id.write_text("the real host")
+    on_host.tree = "b" * 40
+    assert host_deploy.main(["--config", str(config), "deploy", "--candidate", str(marker)]) == 0
+    assert any("migrates" in call for call in on_host.calls) and aws.stored == ["ok"]
+
+
+def test_a_failed_rehearsal_fails_the_run(on_host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = tmp_path / "candidate"
+    _ = marker.write_text("the candidate")
+    monkeypatch.setattr(host_deploy, "MACHINE_ID", marker)
+    _ = on_host.write(tmp_path / "checkout/example")
+    listed = tmp_path / "products.yaml"
+    _ = listed.write_text("products: [example/config.yaml]")
+    argv = ["--config", str(listed), "deploy-missing", "--repository", str(tmp_path / "checkout")]
+    assert host_deploy.main([*argv, "--candidate", str(marker)]) == 0
+    on_host.failing = "setpriv"
+    assert host_deploy.main([*argv, "--candidate", str(marker)]) == 1
 
 
 @pytest.mark.parametrize(

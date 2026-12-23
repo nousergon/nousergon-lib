@@ -230,7 +230,7 @@ class Host:
     def render(self, release: Path, out: Path, run: deploy.Run) -> None:
         _ = run([*self.command(release), "deploy", "--render", str(out)])
 
-    def qualify(self, release: Path) -> list[list[str]]:
+    def qualify(self, release: Path, _rehearsal: bool = False) -> list[list[str]]:
         argv = self.command(release)
         return [[*argv, "config", "check"], [*argv, "qualify"]]
 
