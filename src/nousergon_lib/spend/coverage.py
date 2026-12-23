@@ -157,6 +157,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--names-file", type=Path, help="JSON list of parameter names instead of live SSM")
     parser.add_argument("--publish", action="store_true", help="publish the check record; only the unit does")
     args = parser.parse_args(argv)
+    if args.names_file is not None and args.publish:
+        print(json.dumps({"step": "config", "error": "--names-file cannot be used with --publish"}), flush=True)
+        return 1
     try:
         config = CoverageConfig.model_validate(safe_load_unique(args.config.read_text(encoding="utf-8")))
     except Exception as exc:  # noqa: BLE001 - validation messages may quote rejected values

@@ -124,8 +124,8 @@ def test_live_ssm_paginates_describe_parameters_and_never_reads_values(monkeypat
         assert sorted(found) == expected
 
 
-def test_cli_supports_names_file_and_publishes_only_when_told(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_names_file_can_dry_run_and_is_refused_with_publish(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     for name, value in {"AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "x", "AWS_REGION": "us-east-1"}.items():
         monkeypatch.setenv(name, value)
@@ -134,22 +134,44 @@ def test_cli_supports_names_file_and_publishes_only_when_told(
     cfg_path.write_text(yaml.safe_dump(CONFIG), encoding="utf-8")
     names_path = tmp_path / "names.json"
     names_path.write_text(json.dumps([
-        "/example/billing/API_KEY",
-        "/example/beta/ACCESS_TOKEN",
-        "/example/notify/WEBHOOK_SECRET",
-        "/example/db/LOCAL_PASSWORD",
+        "/example/billing/API_KEY", "/example/beta/ACCESS_TOKEN",
+        "/example/notify/WEBHOOK_SECRET", "/example/db/LOCAL_PASSWORD",
     ]), encoding="utf-8")
     with mock_aws():
         s3 = boto3.client("s3", region_name="us-east-1")
         s3.create_bucket(Bucket="example-bucket")
         assert coverage.main(["--config", str(cfg_path), "--names-file", str(names_path)]) == 1
         assert "Contents" not in s3.list_objects_v2(Bucket="example-bucket")
-        assert coverage.main(["--config", str(cfg_path), "--names-file", str(names_path), "--publish"]) == 0
+        capsys.readouterr()
+        assert coverage.main(["--config", str(cfg_path), "--names-file", str(names_path), "--publish"]) == 1
+        assert "--names-file cannot be used with --publish" in capsys.readouterr().out
+        assert "Contents" not in s3.list_objects_v2(Bucket="example-bucket")
+
+
+def test_live_ssm_cli_publishes_ok_and_attention_records(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name, value in {"AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "x", "AWS_REGION": "us-east-1"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    cfg_path = tmp_path / "coverage.yaml"
+    cfg_path.write_text(yaml.safe_dump(CONFIG), encoding="utf-8")
+    with mock_aws():
+        s3 = boto3.client("s3", region_name="us-east-1")
+        s3.create_bucket(Bucket="example-bucket")
+        ssm = boto3.client("ssm", region_name="us-east-1")
+        for param in (
+            "/example/billing/API_KEY", "/example/beta/ACCESS_TOKEN",
+            "/example/notify/WEBHOOK_SECRET", "/example/db/LOCAL_PASSWORD",
+        ):
+            ssm.put_parameter(Name=param, Value="v", Type="SecureString")
+        assert coverage.main(["--config", str(cfg_path)]) == 1
+        assert "Contents" not in s3.list_objects_v2(Bucket="example-bucket")
+        assert coverage.main(["--config", str(cfg_path), "--publish"]) == 0
         body = s3.get_object(Bucket="example-bucket", Key="ops/checks/example-vendor-coverage/latest.json")["Body"].read()
         assert json.loads(body)["status"] == "ok"
-        names_path.write_text(json.dumps(["/example/billing/API_KEY", "/example/untracked/NEW_TOKEN"]), encoding="utf-8")
-        assert coverage.main(["--config", str(cfg_path), "--names-file", str(names_path), "--publish"]) == ATTENTION_EXIT
-
+        ssm.put_parameter(Name="/example/untracked/NEW_TOKEN", Value="v", Type="SecureString")
+        assert coverage.main(["--config", str(cfg_path), "--publish"]) == ATTENTION_EXIT
 
 @pytest.mark.parametrize(
     ("change", "reason"),
