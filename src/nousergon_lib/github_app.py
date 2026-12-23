@@ -59,6 +59,7 @@ _USER_AGENT = "nousergon-lib-github-app"
 # token minted by one consumer be served to a narrowed one in the same process,
 # silently undoing §4's narrowest-grant rule.
 _cache: dict[tuple[str, str, str], InstallationToken] = {}
+_repository_ids: dict[tuple[str, str, str], int] = {}
 _cache_lock = threading.Lock()
 
 
@@ -93,7 +94,8 @@ class GitHubAppTokenError(CredentialError, RuntimeError):
     """An installation token could not be minted (fail loud, no fallback here).
 
     ``reason`` is ``mint`` (the provider was unavailable or refused), ``malformed`` (it answered
-    with no usable token), ``secret_unavailable`` (the App key could not be read) or
+    with no usable token), ``repository_unresolved`` (repository lookup failed),
+    ``secret_unavailable`` (the App key could not be read) or
     ``unexpected_<ExceptionClass>`` (see :func:`_provider_token`).
     """
 
@@ -153,6 +155,7 @@ def mint_installation_token(
     private_key_pem: str,
     permissions: dict[str, str] | None = None,
     repositories: Sequence[str] | None = None,
+    repository_ids: Sequence[int] | None = None,
     api: str = GITHUB_API,
 ) -> InstallationToken:
     """POST /app/installations/{id}/access_tokens → short-lived ``ghs_`` token.
@@ -175,20 +178,24 @@ def mint_installation_token(
     the installation covers. **A token narrowed this way 404s on any other
     repository the installation has access to** — that is GitHub's documented
     behavior for a repo-narrowed installation token used outside its granted
-    repos, not a bug in the caller. Only repo *names* are sent
-    (``repository_ids`` is not exposed here — no caller has needed it; add it
-    if one does). Omit to leave the token scoped to every repo the installation
+    repos, not a bug in the caller. Alternatively, ``repository_ids`` accepts
+    stable IDs that survive renames. Names and IDs are mutually exclusive.
+    Omit both to leave the token scoped to every repo the installation
     covers (unchanged default, matches existing callers byte-for-byte).
 
     Raises :class:`GitHubAppTokenError` on any transport or contract failure —
     consumers own the decision to fall back to a PAT, this module never does.
     """
+    if repositories is not None and repository_ids is not None:
+        raise ValueError("repositories and repository_ids are mutually exclusive")
     app_jwt = build_app_jwt(app_id, private_key_pem)
     payload: dict[str, object] = {}
     if permissions:
         payload["permissions"] = permissions
     if repositories:
         payload["repositories"] = list(repositories)
+    if repository_ids is not None:
+        payload["repository_ids"] = list(repository_ids)
     body = json.dumps(payload).encode() if payload else b"{}"
     url = f"{api}/app/installations/{installation_id}/access_tokens"
     # S310 can't see through the ``api`` parameter indirection (kept for
@@ -220,6 +227,37 @@ def mint_installation_token(
     # A missing expiry degrades to +55 min (safe: an early expiry only causes a premature re-mint).
     expires_at = parsed.expires_at or datetime.now(timezone.utc) + timedelta(minutes=55)
     return InstallationToken(token=parsed.token, expires_at=expires_at)
+
+
+class _RepositoryResponse(BaseModel):
+    """Only a positive JSON integer identifies a repository; booleans are refused."""
+
+    model_config = ConfigDict(strict=True, extra="ignore")
+
+    id: int = Field(gt=0)
+
+
+def repository_id(owner: str, name: str, *, token: str, api: str = GITHUB_API) -> int:
+    """Resolve a name through GitHub's GET redirects to its stable repository ID.
+
+    All lookup failures are sanitized as ``repository_unresolved``.
+    """
+    try:
+        req = urllib.request.Request(  # noqa: S310 -- scheme validated in _safe_urlopen
+            f"{api}/repos/{owner}/{name}",
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": _USER_AGENT,
+            },
+        )
+        with _safe_urlopen(req, timeout=30) as resp:
+            return _RepositoryResponse.model_validate_json(resp.read()).id
+    except Exception as exc:
+        status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+        raise GitHubAppTokenError("repository lookup failed", status=status, reason="repository_unresolved") from None
 
 
 class _TokenResponse(BaseModel):
@@ -263,6 +301,7 @@ def installation_token(
     region: str | None = None,
     permissions: dict[str, str] | None = None,
     repositories: Sequence[str] | None = None,
+    owner: str | None = None,
     api: str = GITHUB_API,
 ) -> str:
     """Cached installation token from SSM-held App credentials.
@@ -272,7 +311,9 @@ def installation_token(
     repos (no owner prefix) instead of every repo the installation covers —
     **a token narrowed this way 404s on any other repo the installation has
     access to**. Narrowed tokens are cached under a key that includes both the
-    requested permissions and the requested repositories, so a caller that
+    requested permissions and the requested repositories. When ``owner`` is
+    supplied, names are resolved to stable IDs using a metadata-only token.
+    Without ``owner``, the original name-based request is preserved. A caller that
     asked for a repo-narrowed (or permission-narrowed) token can never be
     served a cached token minted for a wider request by a different consumer
     in the same process — which would silently undo the narrowing.
@@ -295,12 +336,29 @@ def installation_token(
         app_id = _read_credential("github_app_id", ssm_prefix, region)
         inst_id = _read_credential("github_app_installation_id", ssm_prefix, region)
         pem = normalize_pem(_read_credential("github_app_private_key", ssm_prefix, region))
+        ids: list[int] | None = None
+        if owner is not None and repositories:
+            missing = [name for name in repositories if (api, owner, name) not in _repository_ids]
+            if missing:
+                resolver = mint_installation_token(
+                    app_id=app_id,
+                    installation_id=inst_id,
+                    private_key_pem=pem,
+                    permissions={"metadata": "read"},
+                    api=api,
+                )
+                for name in missing:
+                    key = (api, owner, name)
+                    if key not in _repository_ids:
+                        _repository_ids[key] = repository_id(owner, name, token=resolver.token, api=api)
+            ids = [_repository_ids[(api, owner, name)] for name in repositories]
         minted = mint_installation_token(
             app_id=app_id,
             installation_id=inst_id,
             private_key_pem=pem,
             permissions=permissions,
-            repositories=repositories,
+            repositories=repositories if ids is None else None,
+            repository_ids=ids,
             api=api,
         )
         _cache[cache_key] = minted
@@ -308,9 +366,10 @@ def installation_token(
 
 
 def clear_cache() -> None:
-    """Drop cached tokens (tests / credential rotation)."""
+    """Drop cached tokens and repository IDs (tests / credential rotation)."""
     with _cache_lock:
         _cache.clear()
+        _repository_ids.clear()
 
 
 # ── Git credential helper ────────────────────────────────────────────────────
@@ -443,7 +502,11 @@ def _provider_token(config: CredentialConfig, permissions: dict[str, str], repo:
     """
     try:
         return installation_token(
-            ssm_prefix=config.ssm_prefix, region=config.region, permissions=permissions, repositories=[repo]
+            ssm_prefix=config.ssm_prefix,
+            region=config.region,
+            permissions=permissions,
+            repositories=[repo],
+            owner=config.owner,
         )
     except Exception as exc:  # noqa: BLE001 -- the total boundary; classified by class below
         status = exc.status if isinstance(exc, CredentialError) else None
@@ -456,7 +519,8 @@ def _failure_reason(exc: Exception) -> str:
     Each provider call classifies its own failure classes where it catches them, into a
     :class:`GitHubAppTokenError` reason: the SSM read's SDK errors (``BotoCoreError``,
     ``ClientError``) as ``secret_unavailable``, the mint's ``HTTPError``/``URLError`` as ``mint``, the
-    response model's ``ValidationError`` as ``malformed``. Anything that escapes them: an ``OSError``
+    response model's ``ValidationError`` as ``malformed``, and repository lookup failures as
+    ``repository_unresolved``. Anything that escapes them: an ``OSError``
     (a network error or timeout during the read) is ``mint``; any other class is
     ``unexpected_<ExceptionClass>``.
     """

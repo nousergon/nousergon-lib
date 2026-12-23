@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import traceback
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -313,3 +314,136 @@ def test_expiring_within():
     at = datetime(2029, 12, 31, 23, 56, tzinfo=timezone.utc)  # 4 min left
     assert tok.expiring_within(300, now=at)
     assert not tok.expiring_within(120, now=at)
+
+
+@pytest.mark.parametrize("ids", [[42], []])
+def test_mint_narrows_by_repository_ids_in_the_request_body(rsa_keys, ids):
+    pem, _ = rsa_keys
+    with mock.patch.object(github_app.urllib.request, "urlopen", return_value=_mint_response()) as opened:
+        github_app.mint_installation_token(
+            app_id="1",
+            installation_id="99",
+            private_key_pem=pem,
+            permissions={"contents": "read"},
+            repository_ids=ids,
+        )
+    assert json.loads(opened.call_args.args[0].data) == {
+        "permissions": {"contents": "read"},
+        "repository_ids": ids,
+    }
+
+
+@pytest.mark.parametrize("names, ids", [(["old"], [42]), ([], []), ([], [42]), (["old"], [])])
+def test_names_and_ids_together_are_refused_before_any_request(names, ids):
+    with mock.patch.object(github_app, "build_app_jwt") as sign:
+        with mock.patch.object(github_app.urllib.request, "urlopen") as opened:
+            with pytest.raises(ValueError, match="mutually exclusive"):
+                github_app.mint_installation_token(
+                    app_id="1",
+                    installation_id="99",
+                    private_key_pem="unused",
+                    repositories=names,
+                    repository_ids=ids,
+                )
+    sign.assert_not_called()
+    opened.assert_not_called()
+
+
+@pytest.fixture
+def repository_api(monkeypatch):
+    _patch_secrets(monkeypatch)
+    monkeypatch.setattr(github_app, "build_app_jwt", lambda *_: "jwt")
+    calls = []
+
+    def open_url(req, *, timeout):
+        assert timeout == 30
+        calls.append(req)
+        if req.get_method() == "GET" and req.full_url == f"{github_app.GITHUB_API}/repos/o/old":
+            return io.BytesIO(b'{"id": 42, "name": "new"}')
+        assert req.get_method() == "POST"
+        assert req.full_url == f"{github_app.GITHUB_API}/app/installations/99/access_tokens"
+        if json.loads(req.data) == {"permissions": {"metadata": "read"}}:
+            return _mint_response(token="ghs_resolver")
+        # Force another mint on the next call, so the ID cache is actually tested.
+        return _mint_response(expires_at="2000-01-01T00:00:00Z")
+
+    monkeypatch.setattr(github_app.urllib.request, "urlopen", open_url)
+    return calls
+
+
+def test_a_renamed_repository_resolves_to_its_id_from_its_old_name(repository_api):
+    permissions = {"contents": "write"}
+    assert github_app.installation_token(owner="o", repositories=["old"], permissions=permissions) == "ghs_testtoken"
+    assert [req.get_method() for req in repository_api] == ["POST", "GET", "POST"]
+    assert repository_api[1].full_url == f"{github_app.GITHUB_API}/repos/o/old"
+    assert json.loads(repository_api[-1].data) == {"permissions": permissions, "repository_ids": [42]}
+
+
+def test_a_repository_id_is_resolved_once_per_process(repository_api):
+    for _ in range(2):
+        github_app.installation_token(owner="o", repositories=["old"], permissions={"contents": "read"})
+    assert [req.get_method() for req in repository_api] == ["POST", "GET", "POST", "POST"]
+    assert json.loads(repository_api[-1].data)["repository_ids"] == [42]
+    github_app.clear_cache()
+    github_app.installation_token(owner="o", repositories=["old"], permissions={"contents": "read"})
+    assert [req.get_method() for req in repository_api[4:]] == ["POST", "GET", "POST"]
+
+
+def test_the_resolver_token_can_only_read_metadata(repository_api):
+    github_app.installation_token(owner="o", repositories=["old"], permissions={"contents": "write"})
+    assert json.loads(repository_api[0].data) == {"permissions": {"metadata": "read"}}
+    lookup = repository_api[1]
+    assert lookup.get_header("Authorization") == "Bearer ghs_resolver"
+    assert lookup.get_header("Accept") == "application/vnd.github+json"
+    assert lookup.get_header("X-github-api-version") == "2022-11-28"
+    assert lookup.get_header("User-agent") == "nousergon-lib-github-app"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        b"{}",
+        b'{"id": true}',
+        b'{"id": 0}',
+        b'{"id": -1}',
+        b'{"id": "42"}',
+        b'{"id": 1.5}',
+        b"[]",
+        b"null",
+        b"lookup-sentinel",
+        b"\xff",
+        urllib.error.URLError("lookup-sentinel"),
+        TimeoutError("lookup-sentinel"),
+        OSError("lookup-sentinel"),
+        RuntimeError("lookup-sentinel"),
+        "http404",
+    ],
+)
+def test_an_unresolvable_repository_mints_no_narrowed_token(monkeypatch, repository_api, failure):
+    original = github_app.urllib.request.urlopen
+
+    def open_url(req, *, timeout):
+        if req.get_method() == "GET":
+            assert req.full_url == f"{github_app.GITHUB_API}/repos/o/old"
+            if failure == "http404":
+                raise urllib.error.HTTPError(req.full_url, 404, "lookup-sentinel", None, io.BytesIO(b"lookup-sentinel"))
+            if isinstance(failure, Exception):
+                raise failure
+            return io.BytesIO(failure)
+        return original(req, timeout=timeout)
+
+    monkeypatch.setattr(github_app.urllib.request, "urlopen", open_url)
+    with pytest.raises(github_app.GitHubAppTokenError) as raised:
+        github_app.installation_token(owner="o", repositories=["old"], permissions={"contents": "write"})
+    assert raised.value.reason == "repository_unresolved"
+    assert raised.value.status == (404 if failure == "http404" else None)
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+    assert "lookup-sentinel" not in "".join(traceback.format_exception(raised.value))
+    assert [json.loads(req.data) for req in repository_api] == [{"permissions": {"metadata": "read"}}]
+    assert github_app._repository_ids == {}
+
+
+def test_a_call_without_owner_still_narrows_by_name(repository_api):
+    github_app.installation_token(repositories=["old"], permissions={"contents": "read"})
+    assert len(repository_api) == 1
+    assert repository_api[0].data == b'{"permissions": {"contents": "read"}, "repositories": ["old"]}'
