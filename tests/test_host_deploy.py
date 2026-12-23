@@ -83,7 +83,11 @@ class Host:
     def deploy(self, running: host_deploy.Deploy) -> str:
         self.calls.clear()
         deployer = host_release.Deployer(
-            host_deploy.spec(running), run=self.run, units_dir=self.units, sleep=self.slept.append
+            host_deploy.spec(running),
+            run=self.run,
+            units_dir=self.units,
+            sleep=self.slept.append,
+            clock=lambda: sum(self.slept),
         )
         with deployer.locked():
             return deployer.deploy()[0]
@@ -114,6 +118,100 @@ def test_a_product_deploys_from_its_section_and_static_units_alone(host: Host, t
     assert any(call.startswith("setpriv ") and call.endswith(own_check) for call in host.calls)
 
 
+@pytest.mark.parametrize("limit", [12.5, 20])
+def test_a_slow_start_within_its_limit_is_not_rolled_back(
+    host: Host,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    limit: float,
+) -> None:
+    host.block["health"] = {"seconds": limit, "soak_seconds": 2, "report": ["report"]}
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    run, attempts = host.run, []
+
+    def slow(argv: Sequence[str]) -> str:
+        if "report" in argv:
+            attempts.append(sum(host.slept))
+            if len(attempts) <= 3:
+                raise host_release.CommandFailed(1)
+        return run(argv)
+
+    monkeypatch.setattr(host, "run", slow)
+    assert host.deploy(running) == "ok"
+    ready = min(15, limit)
+    assert host.slept == [5, 5, ready - 10, 2]
+    # Reconciliation observes the live release once more after the soak.
+    assert attempts == [0, 5, 10, ready, ready + 2, ready + 2]
+    assert (host.root / "current").resolve().name == host.tree
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    activated = next(record for record in records if record["step"] == "activate")
+    assert activated["outcome"] == "ok"
+    assert activated["ready_after_seconds"] == round(ready, 1)
+    assert activated["ready_limit_seconds"] == limit
+
+
+def test_a_release_that_is_never_ready_is_rolled_back_at_its_limit(
+    host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert host.deploy(running) == "ok"
+    old = (host.root / "current").resolve()
+    host.slept.clear()
+    _ = capsys.readouterr()
+    host.tree = "b" * 40
+    host.block["health"] = {"seconds": 12, "soak_seconds": 2, "report": ["report"]}
+    run, attempts = host.run, []
+
+    def never(argv: Sequence[str]) -> str:
+        if "report" in argv and (host.root / "current").resolve().name == host.tree:
+            attempts.append(sum(host.slept))
+            raise host_release.CommandFailed(1)
+        return run(argv)
+
+    monkeypatch.setattr(host, "run", never)
+    assert host.deploy(running) == "error"
+    assert attempts == [0, 5, 10, 12]
+    assert host.slept == [5, 5, 2, 1]  # The old release keeps its own soak.
+    assert (host.root / "current").resolve() == old
+    assert host.systemd.active == {WORKER, TIMER}
+    assert (host.root / "releases" / host.tree / ".held").exists()
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    failed = next(record for record in records if record["step"] == "activate")
+    assert failed["outcome"] == "failed" and failed["reason"] == "health: report exited 1"
+
+
+def test_a_worker_that_restarts_while_soaking_is_rolled_back(
+    host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert host.deploy(running) == "ok"
+    old = (host.root / "current").resolve()
+    host.tree = "b" * 40
+    run, attempts = host.run, []
+
+    def restarted(argv: Sequence[str]) -> str:
+        if "report" in argv and (host.root / "current").resolve().name == host.tree:
+            attempts.append(1)
+            if len(attempts) == 1:
+                host.systemd.start(WORKER)  # Same PID, new invocation after the first observation.
+        return run(argv)
+
+    monkeypatch.setattr(host, "run", restarted)
+    assert host.deploy(running) == "error"
+    assert (host.root / "current").resolve() == old
+    assert host.systemd.active == {WORKER, TIMER}
+    assert (host.root / "releases" / host.tree / ".held").exists()
+    assert "a worker restarted or a link changed during the health window" in capsys.readouterr().out
+
+
+def test_a_configuration_without_soak_seconds_keeps_its_window(host: Host, tmp_path: Path) -> None:
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert running.health.soak_seconds is None
+    assert host.deploy(running) == "ok"
+    assert host.slept == [running.health.seconds]
+
+
 def test_a_running_deployer_moves_to_a_release_whose_worker_and_keys_it_does_not_know(
     host: Host, tmp_path: Path
 ) -> None:
@@ -135,7 +233,7 @@ def test_a_running_deployer_moves_to_a_release_whose_worker_and_keys_it_does_not
     assert host.systemd.active == {"example-next.service", TIMER}
     assert any(call.startswith("/usr/bin/python3.99 -m venv ") for call in host.calls)
     assert any(call.startswith("setpriv --reuid=other ") for call in host.calls)
-    assert host.slept == [1, 1, 2, 2]
+    assert host.slept == [1, 2]
     venv = (host.root / "current/venv").resolve()
     assert f"timeout --kill-after=10 600 {venv}/bin/example prepare" in host.calls
 
@@ -237,7 +335,11 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
 
     real = host_release.Deployer
     monkeypatch.setattr(
-        host_release, "Deployer", lambda spec: real(spec, run=run, units_dir=host.units, sleep=lambda _: None)
+        host_release,
+        "Deployer",
+        lambda spec: real(
+            spec, run=run, units_dir=host.units, sleep=host.slept.append, clock=lambda: sum(host.slept)
+        ),
     )
     if alarm:
         _ = (tmp_path / "alarm.json").write_text(json.dumps({"MetricName": alarm, "AlarmActions": [alarm, None]}))
@@ -263,6 +365,10 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         ({"workers": [], "enable": [TIMER], "health": {"seconds": -5}}, "greater than 0"),
         ({"workers": [], "enable": [TIMER], "health": {"seconds": 0}}, "greater than 0"),
         ({"workers": [], "enable": [TIMER], "health": {"seconds": float("nan")}}, "health.seconds"),
+        ({"health": {"soak_seconds": 0}}, "greater than 0"),
+        ({"health": {"soak_seconds": -1}}, "greater than 0"),
+        ({"health": {"soak_seconds": 901}}, "less than or equal to 900"),
+        ({"health": {"soak_seconds": float("nan")}}, "health.soak_seconds"),
         (
             {"health": {"seconds": 1, "commands": [["probe"]]}},
             "health.report",
@@ -299,7 +405,7 @@ def on_host(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
     real = host_release.Deployer
 
     def deployer(spec: host_release.ReleaseSpec) -> host_release.Deployer:
-        return real(spec, run=host.run, units_dir=host.units, sleep=host.slept.append)
+        return real(spec, run=host.run, units_dir=host.units, sleep=host.slept.append, clock=lambda: sum(host.slept))
 
     monkeypatch.setattr(host_release, "Deployer", deployer)
     monkeypatch.setattr(host_deploy, "Deployer", deployer)

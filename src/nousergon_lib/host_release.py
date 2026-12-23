@@ -24,6 +24,11 @@ installed is moved once by hand, after that deployer has stopped installing them
 
 Then run this deployer once. To go back, do the same with every unit of this product, its deploy
 timer first, move the old files back, and enable and start them.
+
+Readiness is retried up to `health_seconds`, then must hold through `soak_seconds`
+(or `health_seconds` when omitted), with the same worker invocations and links.
+This separates the readiness deadline from the soak, as Kubernetes does with
+`progressDeadlineSeconds` and `minReadySeconds`.
 """
 
 from __future__ import annotations
@@ -183,6 +188,7 @@ class ReleasePin:
     group: str
     home: Path
     health_seconds: float
+    soak_seconds: float | None = None
     package: str = ""
     lock_asset: str = ""
     release_url_template: str = GITHUB_RELEASE_URL_TEMPLATE
@@ -545,6 +551,7 @@ class Deployer:
     run: Run = run_command
     units_dir: Path = Path("/etc/systemd/system")
     sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], float] = time.monotonic
     fetch_url: Callable[[str], bytes] = download
     boot_id: Path = Path("/proc/sys/kernel/random/boot_id")
     #: The running release's credential helper lives next to the interpreter.
@@ -842,17 +849,30 @@ class Deployer:
             raise Unproven("health.report names another release than the current one")
         return Proof(release.name, links, self.boot_id.read_text().strip(), invocations)
 
-    def prove(self, release: Path) -> None:
+    def prove(self, release: Path) -> float:
         """Record `release` as proven: the same units, enabled by the same links, and the same worker
-        invocations before and after the health window."""
-        window = self.pin(release).health_seconds
-        self.sleep(window)
-        first = self.observe(release)
-        self.sleep(window)
+        invocations through the soak window. Return the seconds taken to become ready."""
+        pin = self.pin(release)
+        started = self.clock()
+        while True:
+            try:
+                first = self.observe(release)
+            except Drift:
+                raise
+            except Unproven:
+                remaining = pin.health_seconds - (self.clock() - started)
+                if remaining <= 0:
+                    raise
+                self.sleep(min(5, remaining))
+            else:
+                break
+        seconds = self.clock() - started
+        self.sleep(pin.health_seconds if pin.soak_seconds is None else pin.soak_seconds)
         last = self.observe(release)
         if last != first:
             raise Unproven("a worker restarted or a link changed during the health window")
         last.write(self.spec.root)
+        return seconds
 
     def restore(self, record: Activation) -> list[str]:
         """Hold `record.target`, put both links back as the record found them and converge on the
@@ -1006,13 +1026,19 @@ class Deployer:
                 point(root / "current", release)
                 self.log("swap", "ok", release=release.name, previous=record.origin.name if record.origin else None)
                 self.converge(release)
-                self.prove(release)
+                seconds = self.prove(release)
             except Exception as failure:  # the one boundary: any failure is rolled back or retried.
                 problem = reason(failure)
                 self.log("activate", "failed", release=release.name, reason=problem)
             else:
                 Activation.close(root)
-                self.log("activate", "ok", release=release.name)
+                self.log(
+                    "activate",
+                    "ok",
+                    release=release.name,
+                    ready_after_seconds=round(seconds, 1),
+                    ready_limit_seconds=self.pin(release).health_seconds,
+                )
                 return None
         if not reinstall:
             if errors := self.restore(record):

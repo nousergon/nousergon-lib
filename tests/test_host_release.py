@@ -348,6 +348,19 @@ class Host:
         return deploy.main(self.config, deployer=self.deployer())
 
 
+def test_an_uninstalled_unit_fails_at_once_and_is_not_waited_for(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    assert host.deploy()[0] == "ok"
+    (host.units_dir / WORKER).unlink()
+    host.installs = replace(host.installs, health_seconds=20)
+    slept: list[float] = []
+    deployer = host.deployer()
+    deployer.sleep, deployer.clock = slept.append, lambda: sum(slept)
+    with pytest.raises(deploy.Drift, match="overwritten, masked or removed"):
+        _ = deployer.prove((host.root / "current").resolve())
+    assert slept == []
+
+
 @pytest.mark.parametrize("service", ["s3", "cloudwatch"])
 def test_an_error_that_could_not_be_stored_is_kept_and_stored_by_the_next_run(
     tmp_path: Path, aws: Aws, service: str, capfd: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
