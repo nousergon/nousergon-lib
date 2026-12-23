@@ -16,7 +16,7 @@ the status spelling, the timestamp format, the float rendering of
 
 **Provenance of the fixtures** (``tests/fixtures/run_manifest/``). Each is a
 real manifest the collector wrote to
-``s3://alpha-engine-research/data_collection/runs/`` (fetched read-only on
+``s3://example-research-bucket/data_collection/runs/`` (fetched read-only on
 2026-10-05), one per status:
 
 * ``ok_D24.json``             — ``D24/2026-10-01/01M3WS6S6SAFC863RKA7AV78QW.json``
@@ -51,7 +51,7 @@ from nousergon_lib.run_manifest import (
 )
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "run_manifest"
-BUCKET = "alpha-engine-research"
+BUCKET = "example-research-bucket"
 
 GOLDEN = {
     "ok": "ok_D24.json",

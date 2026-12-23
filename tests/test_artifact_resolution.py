@@ -21,7 +21,7 @@ from nousergon_lib.artifact_resolution import (
     resolve_windowed_artifact,
 )
 
-BUCKET = "alpha-engine-research"
+BUCKET = "example-research-bucket"
 RUN_DATE = "2026-06-20"
 TPL = "backtest/{date}/e2e_lift.json"
 

@@ -1,6 +1,6 @@
-"""The roster loader in ``nousergon_lib.repo_roster`` fails loud on every malformed shape.
+"""Synthetic tests for the roster and its declared mirrors.
 
-Every test writes a synthetic roster to ``tmp_path``; no real roster is read.
+Tests exercise only synthetic roster documents and source snippets.
 """
 
 from __future__ import annotations
@@ -47,6 +47,48 @@ def _write(tmp_path: Path, body: str, name: str = "roster.yaml") -> Path:
     path = tmp_path / name
     path.write_text(textwrap.dedent(body))
     return path
+
+
+def test_literal_assignment_scan_reports_source_lines_and_skips_derived_lists() -> None:
+    source = (
+        'FALLBACK_REPOS = ("example/a",)\n'
+        "CODE_REPOS = roster.code_repos()\n"
+        'const CODE_REPOS = ["example/b"];\n'
+        'export let MORE_REPOS = ["example/c"];\n'
+        'OTHER = ["example/d"];\n'
+        'var _REPOS_FALLBACK = ["example/e"];\n'
+    )
+    assert list(rr.literal_assignments(source)) == [
+        ("FALLBACK_REPOS", 1),
+        ("CODE_REPOS", 3),
+        ("MORE_REPOS", 4),
+        ("_REPOS_FALLBACK", 6),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "entries"),
+    [
+        ("```js\nexport const CODE_REPOS = ['a', \"b\"];\n```", ["a", "b"]),
+        ('UNRELATED_REPOS = ["other"]\nCODE_REPOS = ("a", "b")', ["a", "b"]),
+        ('CODE_REPOS = [["nested"], "next"]', ["nested", "next"]),
+        ("CODE_REPOS = []", []),
+        ("CODE_REPOS = build_repos()", None),
+        ('CODE_REPOS = ["unclosed"', None),
+    ],
+)
+def test_mirror_extraction_distinguishes_literal_absence_from_empty_entries(
+    source: str, entries: list[str] | None
+) -> None:
+    assert rr.extract_literal_entries(source, "CODE_REPOS") == entries
+
+
+def test_missing_inserted_reordered_and_repeated_entries_all_diverge() -> None:
+    expected = ["a", "b"]
+    assert rr.mirror_difference(expected, ("a", "b")) is None
+    assert rr.mirror_difference(expected, ["a", "c"]) == rr.MirrorDifference(["b"], ["c"])
+    assert rr.mirror_difference(expected, ["b", "a"]) == rr.MirrorDifference([], [])
+    assert rr.mirror_difference(expected, ["a", "a", "b"]) == rr.MirrorDifference([], [])
 
 
 # ── Roles and order ──────────────────────────────────────────────────────────

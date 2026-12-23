@@ -10,8 +10,8 @@ roster instead::
     for repo in repo_roster.backlog_repos(ROSTER_PATH):
         ...
 
-Every public function takes the roster path as its first argument; the library
-holds no roster and no default location. A consumer binds its own path once
+Functions that read the roster take its path as their first argument; the
+library holds no roster and no default location. A consumer binds its own path once
 (for example with a thin module that passes its path through). Parsing and
 validation are cached per resolved path; :func:`cache_clear` drops the cache.
 
@@ -57,9 +57,11 @@ from __future__ import annotations
 
 import datetime as _dt
 import os
+import re
+from collections.abc import Iterator, Sequence
 from functools import cache
 from pathlib import Path
-from typing import TypedDict, Union, cast
+from typing import NamedTuple, TypedDict, Union, cast
 
 import yaml
 from typing_extensions import Required
@@ -69,6 +71,7 @@ __all__ = [
     "VALID_MIRROR_FORMS",
     "VALID_ROLES",
     "ExcludedRosterRow",
+    "MirrorDifference",
     "MirrorRow",
     "RepoRosterError",
     "RosterDoc",
@@ -79,7 +82,10 @@ __all__ = [
     "code_repos",
     "excluded_repos",
     "expected_mirror_entries",
+    "extract_literal_entries",
+    "literal_assignments",
     "load_rows",
+    "mirror_difference",
     "mirrors",
     "repos_with_role",
 ]
@@ -94,6 +100,12 @@ VALID_MIRROR_FORMS = frozenset({"qualified", "bare"})
 
 #: Every key a ``mirrors:`` row must carry, each a non-blank string.
 MIRROR_REQUIRED_KEYS = ("repo", "path", "symbol", "role", "form", "reason")
+
+_LITERAL_ASSIGNMENT = re.compile(
+    r"^(?:export\s+)?(?:const|let|var)?\s*"
+    r"(?P<symbol>[A-Za-z_][A-Za-z0-9_]*REPOS[A-Za-z0-9_]*)\s*=\s*[\[(]",
+    re.MULTILINE,
+)
 
 
 class RosterRow(TypedDict, total=False):
@@ -114,6 +126,16 @@ class MirrorRow(TypedDict):
     role: str
     form: str
     reason: str
+
+
+class MirrorDifference(NamedTuple):
+    """Membership differences for two unequal ordered mirror lists.
+
+    Both lists are empty when only entry order or repetition differs.
+    """
+
+    missing: list[str]
+    extra: list[str]
 
 
 class ExcludedRosterRow(TypedDict):
@@ -333,6 +355,50 @@ def expected_mirror_entries(path: RosterPath, row: dict[str, str]) -> list[str]:
     if row["form"] == "bare":
         return [r.split("/", 1)[1] for r in repos]
     return list(repos)
+
+
+def literal_assignments(text: str) -> Iterator[tuple[str, int]]:
+    """Yield repository-list symbols and their one-based match lines.
+
+    Recognizes bracket and tuple assignments to identifiers containing
+    ``REPOS``. The same shapes work in source files and fenced code blocks.
+    """
+    for match in _LITERAL_ASSIGNMENT.finditer(text):
+        yield match.group("symbol"), text.count("\n", 0, match.start()) + 1
+
+
+def extract_literal_entries(text: str, symbol: str) -> list[str] | None:
+    """Read quoted entries from the first literal assignment to ``symbol``.
+
+    Returns ``None`` if no assignment matches or its delimiter is unclosed.
+    An empty literal returns an empty list.
+    """
+    for match in _LITERAL_ASSIGNMENT.finditer(text):
+        if match.group("symbol") != symbol:
+            continue
+        start = match.end()
+        opener = text[start - 1]
+        closer = "]" if opener == "[" else ")"
+        depth = 1
+        for index in range(start, len(text)):
+            if text[index] == opener:
+                depth += 1
+            elif text[index] == closer:
+                depth -= 1
+                if depth == 0:
+                    return re.findall(r"""['"]([^'"]+)['"]""", text[start:index])
+        return None
+    return None
+
+
+def mirror_difference(expected: Sequence[str], actual: Sequence[str]) -> MirrorDifference | None:
+    """Return ``None`` for an exact ordered match, otherwise list membership differences."""
+    if list(expected) == list(actual):
+        return None
+    return MirrorDifference(
+        [entry for entry in expected if entry not in actual],
+        [entry for entry in actual if entry not in expected],
+    )
 
 
 def cache_clear() -> None:

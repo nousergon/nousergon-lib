@@ -110,6 +110,27 @@ def test_a_dying_run_writes_failed_with_its_cause_and_reraises():
     assert contracts.conformance_errors("data_run_manifest", manifest) == []
 
 
+@pytest.mark.parametrize(
+    "exc, expected_reason",
+    [(ValueError(), "ValueError"), (ValueError("boom"), "ValueError: boom")],
+)
+def test_the_failure_reason_names_the_class_alone_when_the_message_is_empty(exc, expected_reason):
+    """An exception with no message records `"ValueError"`, not `"ValueError: "`
+    — the class name, colon and trailing space the dead `or` fallback allowed."""
+    sink = RecordingSink()
+
+    def body(ctx: UnitRun):
+        raise exc
+
+    with pytest.raises(type(exc)):
+        _run(body, sink)
+
+    manifest = sink.writes[0][1]
+    assert manifest["status"] == "failed"
+    assert manifest["reason"] == expected_reason
+    assert contracts.conformance_errors("data_run_manifest", manifest) == []
+
+
 def test_a_keyboard_interrupt_still_writes_a_manifest():
     """A BaseException is still a dying run, and the record is what says so."""
     sink = RecordingSink()
@@ -418,7 +439,7 @@ class FakeS3:
 
 
 def _s3_run(body, client, **sink_kw):
-    sink = S3ManifestSink(bucket="alpha-engine-research", s3_client=client, **sink_kw)
+    sink = S3ManifestSink(bucket="example-research-bucket", s3_client=client, **sink_kw)
     _run(body, sink)
     return client.puts[0][1]
 
@@ -426,7 +447,7 @@ def _s3_run(body, client, **sink_kw):
 def test_record_output_measures_etag_version_and_bytes_without_the_caller_passing_them():
     client = FakeS3(
         {
-            ("alpha-engine-research", "market_data/close_history/A.json"): {
+            ("example-research-bucket", "market_data/close_history/A.json"): {
                 "ETag": '"abc123"',
                 "VersionId": "v-3HL4kqtJlcpXroDTDmJ",
                 "ContentLength": 48213,
@@ -443,7 +464,7 @@ def test_record_output_measures_etag_version_and_bytes_without_the_caller_passin
 
 
 def test_an_unversioned_objects_null_version_id_is_recorded_as_none():
-    client = FakeS3({("alpha-engine-research", "k.json"): {"ETag": '"e"', "VersionId": "null", "ContentLength": 3}})
+    client = FakeS3({("example-research-bucket", "k.json"): {"ETag": '"e"', "VersionId": "null", "ContentLength": 3}})
     out = _s3_run(lambda ctx: ctx.record_output("k.json", rows_out=1), client)["outputs"][0]
     assert out["etag"] == "e"
     assert out["version_id"] is None
@@ -484,7 +505,7 @@ def test_caller_supplied_fields_win_and_skip_the_lookup():
 
 
 def test_a_partially_supplied_record_is_completed_from_the_head_without_overwriting():
-    client = FakeS3({("alpha-engine-research", "k.json"): {"ETag": '"store"', "VersionId": "v9", "ContentLength": 7}})
+    client = FakeS3({("example-research-bucket", "k.json"): {"ETag": '"store"', "VersionId": "v9", "ContentLength": 7}})
     out = _s3_run(lambda ctx: ctx.record_output("k.json", rows_out=1, etag="caller-etag"), client)["outputs"][0]
     assert (out["etag"], out["version_id"], out["bytes"]) == ("caller-etag", "v9", 7)
     assert out["version_capture"] == "head_object"
@@ -493,7 +514,7 @@ def test_a_partially_supplied_record_is_completed_from_the_head_without_overwrit
 def test_head_key_redirects_the_lookup_and_s3_uris_address_their_own_bucket():
     client = FakeS3(
         {
-            ("alpha-engine-research", "shadow/2026-09-14/k.json"): {"ETag": '"s"', "VersionId": "vs", "ContentLength": 1},
+            ("example-research-bucket", "shadow/2026-09-14/k.json"): {"ETag": '"s"', "VersionId": "vs", "ContentLength": 1},
             ("other-bucket", "x/y.parquet"): {"ETag": '"o"', "VersionId": "vo", "ContentLength": 2},
         }
     )

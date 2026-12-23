@@ -114,5 +114,5 @@ jobs:
     needs: [cost-gate]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
     permissions: {}
-    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@4193735c2417b4f5c2f7b73694b6da250e41fa0d
+    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@2343bd841ac6526ada7ea5a60422ca90fc169b5c
     secrets: inherit

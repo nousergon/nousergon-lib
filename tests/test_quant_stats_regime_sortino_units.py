@@ -2,7 +2,7 @@
 
 Measured 2026-08-18/21 against live state:
 
-* ``s3://alpha-engine-research/regime/stratified_sortino/latest.json``
+* ``s3://example-research-bucket/regime/stratified_sortino/latest.json``
   (run_id 2608151626, trading_day 2026-08-14) publishes
   ``caution``/10d ``mean_log_alpha = -6.436916136981`` and
   ``annualized_sortino = -1.9051784434380492`` — computed by feeding 2dp

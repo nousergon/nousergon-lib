@@ -225,16 +225,17 @@ def safe_urlopen(req: str | urllib.request.Request, *, timeout: float | None = N
         raise _sharpen(exc, url, req, attempts) from None
 
 
-def api_json(method: str, path: str, token: str,
-             body: Mapping[str, object] | None = None) -> tuple[object, str]:
-    """One GitHub REST call through :func:`safe_urlopen`.
+def api_request(method: str, path: str, token: str,
+                body: Mapping[str, object] | None = None) -> urllib.request.Request:
+    """A GitHub REST request with the fleet's headers, to open with :func:`safe_urlopen`.
 
     ``path`` is an API path (``/repos/o/r``) or an absolute https URL such as a
-    pagination ``Link``. Returns ``(decoded JSON or None, Link header or "")``.
+    pagination ``Link``. For a caller that needs the status code, which
+    :func:`api_json` does not return.
     """
     url = path if path.startswith("https://") else GITHUB_API + path
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(  # noqa: S310 - opened by safe_urlopen, which checks the scheme
+    return urllib.request.Request(  # noqa: S310 - opened by safe_urlopen, which checks the scheme
         url, data=data, method=method,
         headers={
             "Authorization": f"Bearer {token}",
@@ -243,6 +244,15 @@ def api_json(method: str, path: str, token: str,
             "Content-Type": "application/json",
             "User-Agent": "nousergon-lib-github-http",
         })
+
+
+def api_json(method: str, path: str, token: str,
+             body: Mapping[str, object] | None = None) -> tuple[object, str]:
+    """One GitHub REST call through :func:`safe_urlopen`.
+
+    ``path`` is as for :func:`api_request`. Returns ``(decoded JSON or None, Link header or "")``.
+    """
+    req = api_request(method, path, token, body)
     with safe_urlopen(req) as resp:
         raw = resp.read()
         link = resp.headers.get("Link") or ""

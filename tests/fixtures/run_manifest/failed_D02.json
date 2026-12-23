@@ -22,7 +22,7 @@
     }
   ],
   "inputs": [],
-  "log_location": "s3://alpha-engine-research/data_collection/logs/weekly-phase-one/2026-10-02/i-0123456789abcdef2.log",
+  "log_location": "s3://example-research-bucket/data_collection/logs/weekly-phase-one/2026-10-02/i-0123456789abcdef2.log",
   "metrics": [
     {
       "criticality": "supporting",

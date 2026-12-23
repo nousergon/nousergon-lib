@@ -95,7 +95,6 @@ def test_docs_changelogs_history_and_registry_are_exempt(tmp_path):
             "audits/2026-10/evidence.json": f'"{ACCOUNT}"\n',
             "CHANGELOG.json": f'"{ACCOUNT}"\n',
             "governance/environments.yaml": f'account: "{ACCOUNT}"\n',
-            "src/nousergon_lib/environments.yaml": f"research: {RESEARCH}\n",
             "bin/noshebang": f"{RESEARCH}\n",
         },
     )

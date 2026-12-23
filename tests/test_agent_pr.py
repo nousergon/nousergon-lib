@@ -1,0 +1,251 @@
+"""What must not happen when an agent's pull request is opened or merged as the App.
+
+GitHub is a table of answers; the commits are in a real Git repository, read by the real classifier.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import urllib.error
+from pathlib import Path
+
+import pytest
+
+from nousergon_lib import agent_pr
+from nousergon_lib.principles_review import git_command
+
+BODY = "Fixes it.\n"
+APP = """
+github_app:
+  owner: acme
+  ssm_prefix: /example/
+  modes:
+    open: {permissions: {pull_requests: write}, repositories: [app]}
+    merge: {permissions: {contents: write}, repositories: [app]}
+"""
+PULL = "/repos/acme/app/pulls/7"
+
+
+def _git(root: Path, *args: str) -> str:
+    identity = ["-c", "user.name=a", "-c", "user.email=a@example.invalid", "-c", "commit.gpgsign=false"]
+    return subprocess.run([*git_command(root), *identity, *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _run(number: int, conclusion: str | None, name: str = "test", workflow: int = 1) -> dict[str, object]:
+    return {"id": number, "name": name, "check_suite": {"id": workflow * 10 + number}, "conclusion": conclusion,
+            "status": "completed" if conclusion else "in_progress"}
+
+
+class GitHub:
+    """Answers by (method, path); records every write."""
+
+    def __init__(self, head: str) -> None:
+        self.writes: list[tuple[str, str, object]] = []
+        self.pull = {"state": "open", "draft": False, "mergeable": True, "body": BODY, "labels": [],
+                     "html_url": "https://example.invalid/7", "base": {"ref": "main"},
+                     "head": {"sha": head, "repo": {"full_name": "acme/app"}}}
+        self.runs = [_run(1, "success")]
+        self.required = ["test"]
+        self.queue = False
+        self.posted: object = None
+        self.open_pulls: list[object] = []
+
+    def __call__(self, method: str, path: str, token: str, body: object = None) -> tuple[object, str]:
+        if method != "GET":
+            self.writes.append((method, path, body))
+            if method == "PUT":
+                return {"status": "pending", "details": {"uuid": "u"}}, ""
+            if isinstance(self.posted, Exception):
+                raise self.posted
+            return self.posted, ""
+        rules = [{"type": "required_status_checks",
+                  "parameters": {"required_status_checks": [{"context": name} for name in self.required]}}]
+        if self.queue:
+            rules.append({"type": "merge_queue", "parameters": {}})
+        for suffix, answer in {
+            "/pulls/7": self.pull,
+            "/merge-async/u": {"status": "enqueued" if self.queue else "merged", "details": {"sha": "m"}},
+            "/check-runs?filter=all&per_page=100": {"check_runs": self.runs},
+            # GitHub's default: only the last run of each name in a suite.
+            "/check-runs?per_page=100": {"check_runs": self.runs[-1:]},
+            # Suites 10 to 19 are runs of workflow 1, suites 20 to 29 of workflow 2.
+            "&per_page=100": {"workflow_runs": [{"check_suite_id": n, "workflow_id": n // 10} for n in range(10, 30)]},
+            "/status?per_page=100": {"total_count": 0, "statuses": []},
+            "/rulesets": [{"id": 1, "enforcement": "active"}],
+            "/rulesets/1": {"rules": rules},
+            "/branches/main/protection": {},
+            "head=acme:fix": self.open_pulls,
+        }.items():
+            if path.endswith(suffix):
+                return answer, ""
+        raise AssertionError(f"unexpected call {method} {path}")
+
+
+@pytest.fixture
+def case(tmp_path, monkeypatch, capsys):
+    """A pull request that changes one file, and ``run(command, ...)`` returning the last step's record."""
+    origin = tmp_path / "acme" / "app.git"
+    origin.mkdir(parents=True)
+    _git(origin, "init", "-q", "-b", "main")
+    (origin / "code.py").write_text("a = 1\n")
+    (origin / "limits.yaml").write_text("max_position: 5\n")
+    (origin / "redline-policy.yaml").write_text("schema_version: 1\ntrading_paths: {app: [limits.yaml]}\n")
+    _git(origin, "add", ".")
+    _git(origin, "commit", "-qm", "base")
+    _git(origin, "checkout", "-qb", "fix")
+
+    class Case:
+        def change(self, file: str, text: str, message: str = "fix") -> None:
+            (origin / file).write_text(text)
+            _git(origin, "commit", "-qam", message)
+            self.head = _git(origin, "rev-parse", "HEAD")
+            self.github = GitHub(self.head)
+            monkeypatch.setattr(agent_pr, "api_json", self.github)
+
+        def run(self, command: str, **extra: str) -> dict[str, object]:
+            values = {"config": str(tmp_path / "app.yaml"), "repo": "app"}
+            values |= ({"head": self.head, "pull": "7"} if command == "merge"
+                       else {"head": "fix", "title": "Fix it", "body-file": str(tmp_path / "body.md")})
+            code = agent_pr.main([command, *(f"--{key}={value}" for key, value in (values | extra).items())])
+            self.output = capsys.readouterr().out
+            last = json.loads(self.output.splitlines()[-1])
+            assert (code == 0) == (last["outcome"] == "ok")
+            return last
+
+    (tmp_path / "app.yaml").write_text(APP)
+    (tmp_path / "body.md").write_text(BODY)
+    monkeypatch.setattr(agent_pr, "GITHUB", f"file://{tmp_path}")
+    monkeypatch.setattr(agent_pr, "POLL_SECONDS", 0)
+    monkeypatch.setattr(agent_pr, "mode_token", lambda config, mode, repo: "secret-token")
+    made = Case()
+    made.change("code.py", "a = 2\n")
+    return made
+
+
+@pytest.mark.parametrize(("queue", "how"), [
+    (False, {"merge_action": "direct_merge", "merge_method": "squash"}), (True, {"merge_action": "merge_queue"})])
+def test_green_change_lands_at_the_exact_commit(case, queue, how):
+    case.github.queue = queue
+    result = case.run("merge")
+    assert (result["step"], result["state"]) == ("merge", "enqueued" if queue else "merged")
+    assert case.github.writes == [("PUT", f"{PULL}/merge-async", {"sha": case.head, **how})]
+
+
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    ("head", {"sha": "0" * 40, "repo": {"full_name": "acme/app"}}, "head_moved"),
+    ("head", None, "head_moved"),
+    ("draft", True, "draft"),
+    ("base", {"ref": "other"}, "base_is_not_main"),
+    ("state", "closed", "not_open"),
+])
+def test_commit_nobody_asked_for_is_not_merged(case, field, value, reason):
+    case.github.pull[field] = value
+    assert case.run("merge")["reason"] == reason
+    assert case.github.writes == []
+
+
+@pytest.mark.parametrize(("runs", "waiting"), [
+    ([_run(1, "success"), _run(2, "failure")], ["test"]),
+    ([_run(1, "success"), _run(2, None, "lint")], ["lint"]),
+    ([_run(1, "success", "lint")], ["test"]),
+    ([], ["no check has reported"]),
+    ([_run(1, "failure"), _run(2, "skipped")], ["test"]),
+    ([_run(1, None), _run(2, "skipped")], ["test"]),
+    ([_run(1, "failure"), _run(2, "success", workflow=2)], ["test"]),
+])
+def test_unfinished_or_missing_check_holds_the_merge(case, runs, waiting):
+    case.github.runs = runs
+    result = case.run("merge")
+    assert (result["reason"], result["checks"]) == ("checks_not_green", waiting)
+    assert case.github.writes == []
+
+
+def test_check_that_failed_and_then_passed_does_not_hold_the_merge(case):
+    case.github.runs = [_run(1, "failure"), _run(2, "success"), _run(3, "skipped", "label")]
+    assert case.run("merge")["outcome"] == "ok"
+
+
+def test_red_line_change_waits_for_a_person(case):
+    case.change("limits.yaml", "max_position: 50\n")
+    assert case.run("merge")["red_lines"] == [2]
+    case.change("limits.yaml", "max_position: 5\n")  # the net change is harmless, but a commit still declares a line
+    assert case.run("merge")["outcome"] == "ok"
+    case.change("code.py", "a = 3\n", "fix\n\nRed-line: 5")
+    assert case.run("merge")["red_lines"] == [5]
+    assert case.github.writes == []
+
+
+def test_change_is_not_judged_by_the_rules_it_brings_along(case):
+    case.change("redline-policy.yaml", "schema_version: 1\n")
+    case.change("limits.yaml", "max_position: 50\n")
+    assert case.run("merge")["red_lines"] == [2, 3]
+
+
+def test_repository_without_its_own_list_is_still_held_by_the_central_one(case, tmp_path):
+    central = tmp_path / "central.yaml"
+    central.write_text("schema_version: 1\ntrading_paths: {app: [code.py]}\n")
+    assert case.run("merge", policy=str(central))["red_lines"] == [2]
+    case.change("limits.yaml", "max_position: 50\n")
+    central.write_text("schema_version: 1\n")
+    assert case.run("merge", policy=str(central))["red_lines"] == [2]
+    assert case.run("merge", policy=str(tmp_path / "gone.yaml"))["reason"] == "red_line_unclassifiable"
+    assert case.github.writes == []
+
+
+def test_change_that_cannot_be_classified_is_not_merged(case, monkeypatch):
+    def unreadable(*_: object) -> None:
+        raise ValueError("unreadable")
+    monkeypatch.setattr(agent_pr, "policy_at", unreadable)
+    assert case.run("merge")["reason"] == "red_line_unclassifiable"
+    assert case.github.writes == []
+
+
+def _refusal(status: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://example.invalid", status, "secret-token", {}, io.BytesIO(b"secret-token"))
+
+
+def test_lost_answer_does_not_leave_the_open_pull_request_unknown(case):
+    case.github.posted = _refusal(422)
+    case.github.open_pulls = [{"number": 7, "html_url": "u", "head": {"sha": "s"}, "user": {"type": "Bot"}}]
+    assert case.run("open")["url"] == "u"
+    case.github.open_pulls = [{"number": 7, "html_url": "u", "head": {"sha": "s"}, "user": {"type": "User"}}]
+    assert case.run("open")["reason"] == "already_open_by_a_person_close_it_first"
+
+
+def test_provider_error_text_and_token_stay_out_of_the_log(case):
+    case.github.posted = _refusal(403)
+    assert case.run("open")["reason"] == "github_http_403"
+    assert "secret-token" not in case.output
+
+
+@pytest.mark.parametrize("extra", [{"head": "main"}, {"head": "a..b"}, {"title": " "}, {"body-file": "/dev/null"}])
+def test_bad_input_opens_nothing(case, extra):
+    assert case.run("open", **extra)["reason"] == "input"
+    assert case.github.writes == []
+
+
+@pytest.mark.parametrize(("last", "conclusion", "reason"), [
+    ('"step": "stopped", "outcome": "refused", "reason": "head_moved"', "failure", "head_moved"),
+    ('"step": "token", "outcome": "ok"', "cancelled", "run_stopped_early"),
+])
+def test_session_is_told_why_nothing_was_merged(monkeypatch, capsys, last, conclusion, reason):
+    """A run cut off between two steps ends its log with an ok step: that is not a merge."""
+    log = f'2026-01-01T00:00:00Z {{"component": "agent-pr", {last}}}\n'
+    sent = {}
+
+    def gh(path, body=None):
+        if body is not None:
+            sent.update(body)
+            return '{"workflow_run_id": 5, "html_url": "run-url"}'
+        return {"repos/acme/ops/actions/runs/5": json.dumps({"status": "completed", "conclusion": conclusion}),
+                "repos/acme/ops/actions/runs/5/jobs": '{"jobs": [{"id": 9}]}',
+                "repos/acme/ops/actions/jobs/9/logs": log + "2026-01-01T00:00:01Z cleanup\n"}[path]
+
+    monkeypatch.setattr(agent_pr, "_gh", gh)
+    monkeypatch.setattr(agent_pr, "POLL_SECONDS", 0)
+    assert agent_pr.main(["request", "--workflow=acme/ops/agent-pr.yml", "merge", "--repo=app", "--pull=7", "--head=abc"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert (result["reason"], result["run"]) == (reason, "run-url")
+    assert sent["inputs"] == {"action": "merge", "repo": "app", "head": "abc", "pull": "7"}

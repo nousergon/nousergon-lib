@@ -3,7 +3,7 @@
 Every fixture under ``tests/fixtures/pipeline_status/`` was captured live
 from ``ne-weekly-freshness-pipeline`` on 2026-08-21 (``describe-execution``
 plus a fully-paged ``get-execution-history``); each carries its provenance
-inline. They are the four shapes the sweep in alpha-engine-config-I8045
+inline, and its account id and resource names are invented. They are the four shapes the sweep in alpha-engine-config-I8045
 found, and the point of the suite is that a status-only reader calls three
 of the four green:
 

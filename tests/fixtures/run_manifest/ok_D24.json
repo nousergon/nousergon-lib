@@ -22,7 +22,7 @@
     }
   ],
   "inputs": [],
-  "log_location": "s3://alpha-engine-research/data_collection/logs/post-market-data/2026-10-01/i-0123456789abcdef0.log",
+  "log_location": "s3://example-research-bucket/data_collection/logs/post-market-data/2026-10-01/i-0123456789abcdef0.log",
   "metrics": [
     {
       "criticality": "supporting",

@@ -6,7 +6,7 @@ Unlike ``tests/test_arcticdb.py`` (stub-based, no real arcticdb needed),
 these exercise a REAL ArcticDB instance backed by a local ``lmdb://`` file
 URI (no S3/AWS credentials, no network) — this is the closest thing to a
 production round-trip we can validate from a sandbox with no path to the
-live ``alpha-engine-research`` bucket. ``pytest.importorskip("arcticdb")``
+live ``example-research-bucket`` bucket. ``pytest.importorskip("arcticdb")``
 keeps this file a no-op skip (not a failure) on any environment that
 doesn't have the ``[arcticdb]`` extra installed, matching the rest of the
 suite's precedent for arcticdb-optional tests (see

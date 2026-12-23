@@ -20,6 +20,8 @@ Deploy-mechanism: N/A
 Merge: auto · Operator: none
 
 <!--
+Rubric: agent-authored PRs add the block that `python -m nousergon_lib.pr_rubric --blank` prints, filled in as
+  src/nousergon_lib/review-rubric.md says.
 Tracker: always. Add ` · Closes #<N>` only for an issue in THIS repo (the keyword is inert across repos).
 Deploy-mechanism: the workflow the merge triggers, or N/A. Machine-read keys (Tracker, Deploy-mechanism,
   Depends-on, Verified-when) each start their own line; human-read fields share the Merge line.

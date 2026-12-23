@@ -168,7 +168,7 @@ def test_repo_narrowed_token_is_rejected_outside_its_granted_repos(rsa_keys):
     )
     with mock.patch.object(github_app.urllib.request, "urlopen", side_effect=sibling_404):
         with pytest.raises(urllib.error.HTTPError) as exc_info:
-            github_app._safe_urlopen(sibling_req)
+            github_app._safe_urlopen(sibling_req, timeout=30)
     assert exc_info.value.code == 404
 
 
@@ -227,11 +227,12 @@ def test_mint_missing_token_field_raises(rsa_keys):
             github_app.mint_installation_token(app_id="1", installation_id="99", private_key_pem=pem)
 
 
-def test_parse_expiry_degrades_to_55min():
+def test_missing_expiry_degrades_to_55min(rsa_keys):
+    pem, _ = rsa_keys
     before = datetime.now(timezone.utc)
-    parsed = github_app._parse_expiry("not-a-date")
-    assert parsed - before >= timedelta(minutes=54)
-    assert github_app._parse_expiry("2099-01-01T00:00:00Z") == datetime(2099, 1, 1, tzinfo=timezone.utc)
+    with mock.patch.object(github_app.urllib.request, "urlopen", return_value=_mint_response(expires_at=None)):
+        minted = github_app.mint_installation_token(app_id="1", installation_id="99", private_key_pem=pem)
+    assert minted.expires_at - before >= timedelta(minutes=54)
 
 
 # ── cached SSM-backed convenience ───────────────────────────────────────────

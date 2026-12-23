@@ -258,7 +258,7 @@ def load_latest_eval_artifact(
 
     Args:
         s3_client: boto3-like S3 client.
-        bucket: S3 bucket name (e.g. ``"alpha-engine-research"``).
+        bucket: S3 bucket name (e.g. ``"example-research-bucket"``).
         prefix: S3 prefix root for the pipeline (e.g. ``"regime"``,
             ``"predictor/variant_gates/triple_barrier"``).
 

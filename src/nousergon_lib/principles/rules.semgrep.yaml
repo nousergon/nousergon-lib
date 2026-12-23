@@ -1,0 +1,179 @@
+rules:
+  - id: fleet-dependency-pin-home
+    languages: [generic]
+    severity: ERROR
+    message: Put fleet Python dependency revisions in the owning requirements or pin file.
+    pattern-regex: '(?i)(?:nousergon[-_]lib|krepis|praxis[-_]sweep)\s*(?:==\s*v?\d+(?:\.\d+)+|@\s*git\+[^\s''"]+@(?:[0-9a-f]{7,40}|v?[0-9]+(?:\.[0-9]+)+)(?=[\s''"#;]|$))'
+    paths:
+      include: ['*.sh', '*.py', '*.yaml', '*.yml', 'Containerfile*', 'Dockerfile*']
+      exclude:
+        - '**/tests/**'
+        - '**/test_*.py'
+        - '**/fixtures/**'
+  - id: workflow-cron-location
+    languages: [generic]
+    severity: ERROR
+    message: Put GitHub Actions cron declarations in a workflow under .github/workflows.
+    pattern-regex: '(?m)^[ \t]*-[ \t]+cron:[ \t]*["'']?[0-9*/,-]+(?:[ \t]+[0-9*/,-]+){4}(?=[ \t"''#]|$)'
+    paths:
+      include: ['*.yaml', '*.yml']
+      exclude: ['.github/workflows/**', '**/tests/**', '**/fixtures/**']
+  # Each rule below comes from code a reviewer rejected. tests/fixtures/principles/rules.semgrep.py
+  # holds that code and the accepted code next to it.
+  - id: hand-written-metric-beside-check-record
+    languages: [python]
+    severity: ERROR
+    message: The check record already carries this result. Publish it once, through nousergon_lib.run_check.
+    paths:
+      include: ['*.py']
+      exclude: [src/nousergon_lib/**, '**/tests/**', '**/test_*.py']
+    patterns:
+      # Only a module that publishes checks: it loads the publisher and calls it.
+      - pattern-inside: &publishes_checks
+          patterns:
+            - pattern-regex: >-
+                (?smx)\A
+                (?=.*(?:
+                    ^[\s\x{FEFF}]*from\s+nousergon_lib\s+import\s+(?:\([^)]*|[^\n]*)\b(?:fleet_check_result|run_check)\b
+                  | ^[\s\x{FEFF}]*(?:from|import)\s+nousergon_lib\.(?:fleet_check_result|run_check)\b
+                  | import_module\(\s*["']nousergon_lib\.(?:fleet_check_result|run_check)["']
+                  | \.publish_check\(
+                ))
+                (?=.*(?:\bemit\(|\b(?:emit_result|run_check|publish_check)\b))
+                .*\Z
+      # Only a healthy-or-not value repeats the record. A count or a duration is a fact of its own.
+      - pattern: '$CLIENT.put_metric_data(..., MetricData=[..., {..., "Value": $VALUE, ...}, ...], ...)'
+      - metavariable-regex:
+          metavariable: $VALUE
+          regex: (?s)^(?:[01](?:\.0)?(?:\s+if\s.*)?|(?:int|float)\(.*(?:[!=]=|\bnot\b|ok\b|healthy|success).*\))$
+  - id: library-error-text-in-published-check
+    languages: [python]
+    severity: ERROR
+    message: A library's error text can quote a credential, a header or a rejected value. Report nousergon_lib.fleet_check_result.failure_location of the exception instead.
+    metadata: {condition: no_leaks}
+    paths:
+      include: ['*.py']
+      exclude: ['**/tests/**', '**/test_*.py']
+    patterns:
+      - pattern-inside: *publishes_checks
+      - pattern-either:
+          - pattern: traceback.format_exc(...)
+          - patterns:
+              - pattern-either:
+                  - patterns:
+                      # The four forms of try; semgrep matches each one separately.
+                      - pattern-either:
+                          - pattern-inside: |
+                              try:
+                                  ...
+                              except $TYPES as $E:
+                                  ...
+                          - pattern-inside: |
+                              try:
+                                  ...
+                              except $TYPES as $E:
+                                  ...
+                              else:
+                                  ...
+                          - pattern-inside: |
+                              try:
+                                  ...
+                              except $TYPES as $E:
+                                  ...
+                              finally:
+                                  ...
+                          - pattern-inside: |
+                              try:
+                                  ...
+                              except $TYPES as $E:
+                                  ...
+                              else:
+                                  ...
+                              finally:
+                                  ...
+                      # Not a module's own error class, whose text its author wrote.
+                      - metavariable-regex:
+                          metavariable: $TYPES
+                          regex: (?s).*\b(?:Exception|BaseException|OSError|ValidationError|YAMLError|ClientError|BotoCoreError|RequestException)\b
+                  - patterns:
+                      - pattern-inside: |
+                          def $FUNCTION(..., $E: $TYPE, ...):
+                              ...
+                      - metavariable-regex:
+                          metavariable: $TYPE
+                          regex: ^(?:Base)?Exception$
+              - pattern-either:
+                  - patterns:
+                      - pattern-either:
+                          - pattern: str($E)
+                          - pattern: repr($E)
+                      - pattern-not-inside: str($E) if isinstance($E, ...) else $OTHER
+                      - pattern-not-inside: $TEXT in str($E)
+                  - pattern: f"...{$E}..."
+                  # A file with newer syntax, such as match, goes to Semgrep's second Python parser. The form
+                  # above finds nothing there, and strings written side by side do not count as an f-string.
+                  - patterns:
+                      - pattern: $E
+                      - pattern-not-inside: f"...{$E}..."
+                      - pattern-either:
+                          - pattern-inside: f"..."
+                          - pattern-inside:
+                              patterns:
+                                - pattern-regex: \{\s*\(*\s*[^\W\d]\w*\s*\)*\s*(?:[!:}]|=(?!=))
+                      - pattern-not-inside: $E.$ATTRIBUTE
+                      - pattern-not-inside: $CALL(..., $E, ...)
+                      - pattern-not-inside: '{..., $E, ...}'
+                      - pattern-not-inside: '{..., $E: $ANY, ...}'
+                  - pattern: print(..., $E, ...)
+                  - patterns:
+                      - pattern: $LOGGER.$LEVEL(..., $E, ...)
+                      - metavariable-regex:
+                          metavariable: $LEVEL
+                          regex: ^(?:debug|info|warning|error|exception|critical|log)$
+              - pattern-not-inside: |
+                  if isinstance($E, ...):
+                      ...
+  - id: rejected-config-value-in-traceback
+    languages: [python]
+    severity: ERROR
+    message: An uncaught pydantic or YAML error prints the rejected value. Catch it and report the field and error type only.
+    metadata: {condition: no_leaks}
+    paths:
+      include: ['*.py']
+      exclude: ['**/tests/**', '**/test_*.py']
+    patterns:
+      - pattern-inside: |
+          def main(...):
+              ...
+      - pattern: $MODEL.model_validate($LOAD(...), ...)
+      - metavariable-regex:
+          metavariable: $LOAD
+          regex: .*load
+      - pattern-not-inside: |
+          try:
+              ...
+          except ...:
+              ...
+      - pattern-not-inside: |
+          try:
+              ...
+          except ...:
+              ...
+          else:
+              ...
+      - pattern-not-inside: |
+          try:
+              ...
+          except ...:
+              ...
+          finally:
+              ...
+      - pattern-not-inside: |
+          try:
+              ...
+          except ...:
+              ...
+          else:
+              ...
+          finally:
+              ...

@@ -1,0 +1,375 @@
+"""Open and merge an agent's pull request as the operator's GitHub App, never as the person it runs for.
+
+Two commands run where the App's credentials are, inside the operator's own workflow::
+
+    nousergon-agent-pr open  --config APP.yaml --repo NAME --head BRANCH --title TITLE --body-file FILE [--draft]
+    nousergon-agent-pr merge --config APP.yaml --repo NAME --pull N --head SHA
+
+``--config`` is the ``github_app`` file :class:`~nousergon_lib.github_app.CredentialConfig` reads. Its ``open``
+and ``merge`` modes say which repositories each command may act on and with which permissions; the token is
+minted for that one repository. What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
+shared rules and the repository's own file on ``main``, as the pull request check reads them. A central file
+given with ``--policy`` can only hold more; it goes once each repository keeps its own.
+
+``merge`` lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
+head moved, a check is not green, the pull request is a draft, or the change is on a red line or cannot be
+classified. It never approves, and never asks GitHub to bypass a rule.
+
+A session that has no App credentials asks the workflow, through ``gh api``, and waits for its result::
+
+    nousergon-agent-pr request --workflow OWNER/REPO/FILE.yml open  --repo NAME --head BRANCH ...
+    nousergon-agent-pr request --workflow OWNER/REPO/FILE.yml merge --repo NAME --pull N --head SHA
+
+Each step prints one JSON line. The last one is the result: ``outcome`` is ``ok``, ``refused`` (a rule said no)
+or ``failed`` (a rerun may work), with a fixed ``reason`` code. A provider's error text is never printed. Exit 0 is ``ok``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+from typing import Literal, cast
+
+from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
+from nousergon_lib.github_http import api_json
+from nousergon_lib.merge_queue import active_merge_queue, required_contexts
+from nousergon_lib.principles_review import git_command
+from nousergon_lib.redline import classify_change, declared, lines_of, load_policy, policy_at
+from nousergon_lib.review_policy import complexity_of
+
+COMPONENT = "agent-pr"
+BASE = "main"
+GITHUB = "https://github.com"
+GREEN = frozenset({"success", "neutral", "skipped"})
+POLL_SECONDS = 5
+MERGE_WAIT_SECONDS = 180
+REQUEST_WAIT_SECONDS = 900
+
+Json = dict[str, object]
+
+
+class Stopped(Exception):
+    """The command ends here. ``reason`` is a fixed code, safe to log."""
+
+    def __init__(self, outcome: Literal["refused", "failed"], reason: str, **fields: object) -> None:
+        super().__init__(reason)
+        self.outcome, self.reason, self.fields = outcome, reason, fields
+
+
+def _obj(value: object) -> Json:
+    return cast(Json, value) if isinstance(value, dict) else {}
+
+
+def _rows(value: object) -> list[Json]:
+    if not isinstance(value, list):
+        raise Stopped("failed", "github_answer_malformed")
+    return [_obj(row) for row in cast(list[object], value)]
+
+
+class Repository:
+    """GitHub calls on one repository. A failure is a :class:`Stopped` with its status or class, never its text."""
+
+    def __init__(self, owner: str, name: str, token: str) -> None:
+        self.owner, self.name, self.full_name, self.token = owner, name, f"{owner}/{name}", token
+
+    def call(self, method: str, path: str, body: Json | None = None) -> tuple[object, str]:
+        try:
+            return api_json(method, path, self.token, body)
+        except urllib.error.HTTPError as exc:
+            raise Stopped("failed", f"github_http_{exc.code}") from None
+        except (OSError, ValueError) as exc:
+            raise Stopped("failed", f"github_{type(exc).__name__}") from None
+
+    def get(self, path: str) -> object:
+        return self.call("GET", path)[0]
+
+    def repo(self, path: str) -> object:
+        return self.get(f"/repos/{self.full_name}/{path}")
+
+
+# ── open ─────────────────────────────────────────────────────────────────────
+
+
+def open_refusal(head: str, title: str, body: str) -> list[str]:
+    """Why this pull request may not be opened; empty when it may. The same check runs before the dispatch."""
+    out: list[str] = []
+    if head == BASE or ".." in head or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}", head):
+        out.append("head is not a topic branch name")
+    if not title.strip() or "\n" in title:
+        out.append("title is empty or longer than one line")
+    if not body.strip():
+        out.append("body is empty")
+    return out
+
+
+def open_pull(repo: Repository, *, head: str, title: str, body: str, draft: bool) -> Json:
+    """Open the pull request, or return the one the App already has open for this branch."""
+    payload: Json = {"base": BASE, "head": head, "title": title, "body": body, "draft": draft}
+    try:
+        pull = _obj(repo.call("POST", f"/repos/{repo.full_name}/pulls", payload)[0])
+    except Stopped as exc:
+        if exc.reason != "github_http_422":
+            raise
+        found = _rows(repo.repo(f"pulls?state=open&base={BASE}&head={repo.owner}:{head}"))
+        if not found:
+            raise Stopped("refused", "branch_missing_or_nothing_to_merge") from None
+        pull = found[0]
+    result: Json = {"pull": pull.get("number"), "url": pull.get("html_url"), "head_sha": _obj(pull.get("head")).get("sha")}
+    if _obj(pull.get("user")).get("type") != "Bot":
+        raise Stopped("refused", "already_open_by_a_person_close_it_first", **result)
+    return result
+
+
+# ── merge ────────────────────────────────────────────────────────────────────
+
+
+def _pages(repo: Repository, path: str, field: str) -> Iterable[Json]:
+    path = f"/repos/{repo.full_name}/{path}"
+    while path:
+        page, link = repo.call("GET", path)
+        yield from _rows(_obj(page).get(field))
+        following = re.search(r'<([^>]+)>; rel="next"', link)
+        path = following[1] if following else ""
+
+
+def _check_runs(repo: Repository, sha: str) -> Iterable[Json]:
+    """Every check run of the commit (GitHub's default leaves out what a rerun replaced, even when that rerun was
+    skipped), each with the ``workflow`` it belongs to: two workflows may use one job
+    name. A run of no known workflow stands alone, by its suite."""
+    workflows = {run.get("check_suite_id"): run.get("workflow_id")
+                 for run in _pages(repo, f"actions/runs?head_sha={sha}&per_page=100", "workflow_runs")}
+    for run in _pages(repo, f"commits/{sha}/check-runs?filter=all&per_page=100", "check_runs"):
+        suite = _obj(run.get("check_suite")).get("id")
+        yield {**run, "workflow": workflows.get(suite) or f"suite {suite}"}
+
+
+def not_green(runs: Iterable[Json], statuses: Iterable[Json], required: Iterable[str]) -> list[str]:
+    """The checks that are not green, required ones that never reported included. The newest run of a workflow's
+    job counts: a check that failed on the body and passed after its edit is green. A skipped run tested
+    nothing, so it never replaces one that did run or still runs."""
+    newest: dict[tuple[object, str], Json] = {}
+    for run in runs:
+        key = (run.get("workflow"), str(run.get("name")))
+        rank = (run.get("conclusion") != "skipped", cast(int, run["id"]))
+        if key not in newest or rank > (newest[key].get("conclusion") != "skipped", cast(int, newest[key]["id"])):
+            newest[key] = run
+    results = [(name, run.get("status") == "completed" and run.get("conclusion") in GREEN)
+               for (_, name), run in newest.items()]
+    results += [(str(status.get("context")), status.get("state") == "success") for status in statuses]
+    if not results:
+        return ["no check has reported"]
+    return sorted({name for name, green in results if not green} | (set(required) - {name for name, _ in results}))
+
+
+def red_lines(repo: Repository, *, head: str, body: str, central: str | None = None) -> list[int]:
+    """The red lines of what the merge would change on ``main``, with every one its author declared."""
+    basic = base64.b64encode(f"x-access-token:{repo.token}".encode()).decode()
+    auth = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{GITHUB}/.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}", "GIT_TERMINAL_PROMPT": "0"}
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+
+        def git(*args: str, env: dict[str, str] | None = None) -> str:
+            return subprocess.run([*git_command(root), *args], env={**os.environ, **(env or {})}, check=True,
+                                  capture_output=True, text=True, timeout=600).stdout.strip()
+
+        git("init", "--quiet")
+        git("fetch", "--quiet", "--no-tags", f"{GITHUB}/{repo.full_name}.git",
+            f"{head}:refs/heads/head", f"refs/heads/{BASE}:refs/heads/base", env=auth)
+        policies = [policy_at(root, "base"), *([load_policy(Path(central))] if central else [])]
+        found = [f for policy in policies for f in classify_change(root, repo.name, "base", head, policy)]
+        return sorted({*lines_of(found), *declared(body)})
+
+
+def merge_refusal(pull: Json, *, repo: Repository, head: str) -> str | None:
+    """Why this pull request may not merge at ``head``, from its own state; ``None`` when it may."""
+    source, target = _obj(pull.get("head")), _obj(pull.get("base"))
+    for refused, reason in (
+        (pull.get("merged") is True, "already_merged"),
+        (pull.get("state") != "open", "not_open"),
+        (source.get("sha") != head, "head_moved"),
+        (pull.get("draft") is not False, "draft"),
+        (target.get("ref") != BASE, "base_is_not_main"),
+        (_obj(source.get("repo")).get("full_name") != repo.full_name, "from_a_fork"),
+        (pull.get("mergeable") is False, "conflicts_with_main"),
+    ):
+        if refused:
+            return reason
+    return None
+
+
+def submit_merge(repo: Repository, number: int, head: str) -> Json:
+    """Hand GitHub the exact commit, then wait for it to be merged or queued. GitHub cancels the request if
+    the head moves, and applies every branch rule."""
+    queue = active_merge_queue(repo.full_name, api=repo.get) is not None
+    how: Json = {"merge_action": "merge_queue"} if queue else {"merge_action": "direct_merge", "merge_method": "squash"}
+    path = f"/repos/{repo.full_name}/pulls/{number}/merge-async"
+    answer = _obj(repo.call("PUT", path, {"sha": head, **how})[0])
+    uuid, deadline = _obj(answer.get("details")).get("uuid"), time.monotonic() + MERGE_WAIT_SECONDS
+    while answer.get("status") == "pending" and time.monotonic() < deadline:
+        time.sleep(POLL_SECONDS)
+        answer = _obj(repo.get(f"{path}/{uuid}"))
+    state = answer.get("status")
+    if state not in ("merged", "enqueued"):
+        raise Stopped("failed", "merge_still_pending" if state == "pending" else "merge_refused_by_github", **how)
+    return {"state": state, **how, "merge_sha": _obj(answer.get("details")).get("sha")}
+
+
+# ── in the workflow ──────────────────────────────────────────────────────────
+
+
+class Log:
+    """One JSON line per step, each with the run's id and what it acts on."""
+
+    def __init__(self, **run: object) -> None:
+        self.run = {"component": COMPONENT, "run_id": os.environ.get("GITHUB_RUN_ID"),
+                    "actor": os.environ.get("GITHUB_ACTOR"), **run}
+
+    def step(self, name: str, **fields: object) -> None:
+        print(json.dumps({**self.run, "step": name, "outcome": "ok", **fields}), flush=True)
+
+
+def _open(args: argparse.Namespace, log: Log) -> None:
+    body = Path(args.body_file).read_text(encoding="utf-8")
+    if problems := open_refusal(args.head, args.title, body):
+        raise Stopped("refused", "input", problems=problems)
+    config = CredentialConfig.load(args.config)
+    repo = Repository(config.owner, args.repo, mode_token(config, "open", args.repo))
+    log.step("token")
+    log.step("open", **open_pull(repo, head=args.head, title=args.title, body=body, draft=args.draft))
+
+
+def _merge(args: argparse.Namespace, log: Log) -> None:
+    head: str = args.head
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise Stopped("refused", "head_is_not_a_full_sha")
+    config = CredentialConfig.load(args.config)
+    repo = Repository(config.owner, args.repo, mode_token(config, "merge", args.repo))
+    log.step("token")
+    pull = _obj(repo.repo(f"pulls/{args.pull}"))
+    if reason := merge_refusal(pull, repo=repo, head=head):
+        raise Stopped("refused", reason)
+    log.step("pull", complexity=complexity_of(str(row.get("name")) for row in _rows(pull.get("labels"))))
+    combined = _obj(repo.repo(f"commits/{head}/status?per_page=100"))
+    statuses = _rows(combined.get("statuses"))
+    if combined.get("total_count") != len(statuses):
+        raise Stopped("refused", "checks_unreadable")
+    if waiting := not_green(_check_runs(repo, head), statuses, required_contexts(repo.full_name, api=repo.get)):
+        raise Stopped("refused", "checks_not_green", checks=waiting)
+    log.step("checks")
+    try:
+        lines = red_lines(repo, head=head, body=str(pull.get("body") or ""), central=args.policy)
+    except Exception as exc:  # noqa: BLE001 -- whatever stops the classifier, an unclassified change is held
+        raise Stopped("refused", "red_line_unclassifiable", error=type(exc).__name__) from None
+    if lines:
+        raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
+    log.step("red-line")
+    log.step("merge", url=pull.get("html_url"), **submit_merge(repo, args.pull, head))
+
+
+# ── from a session ───────────────────────────────────────────────────────────
+
+
+def _gh(path: str, body: Json | None = None) -> str:
+    gh = shutil.which("gh")
+    if gh is None:
+        raise Stopped("failed", "gh_not_installed")
+    sent = [] if body is None else ["--method", "POST", "--input", "-"]
+    done = subprocess.run([gh, "api", path, *sent], input=None if body is None else json.dumps(body),
+                          stdout=subprocess.PIPE, text=True, check=False)  # gh's own error stays on this terminal
+    if done.returncode:
+        raise Stopped("failed", "gh_api_failed")
+    return done.stdout
+
+
+def _request(args: argparse.Namespace) -> Json:
+    """Dispatch the workflow, wait for its run and return the run's last step record."""
+    inputs: Json = {"action": args.action, "repo": args.repo, "head": args.head}
+    if args.action == "open":
+        body = Path(args.body_file).read_text(encoding="utf-8")
+        if problems := open_refusal(args.head, args.title, body):
+            raise Stopped("refused", "input", problems=problems)
+        inputs |= {"title": args.title, "body": body, "draft": args.draft}
+    else:
+        inputs["pull"] = str(args.pull)
+    repository, _, file = str(args.workflow).rpartition("/")
+    api = f"repos/{repository}/actions"
+    run = _obj(json.loads(_gh(f"{api}/workflows/{file}/dispatches",
+                              {"ref": BASE, "inputs": inputs, "return_run_details": True})))
+    where, deadline = {"run": run.get("html_url")}, time.monotonic() + REQUEST_WAIT_SECONDS
+    state: Json = {}
+    while state.get("status") != "completed":
+        if time.monotonic() > deadline:
+            raise Stopped("failed", "run_not_finished", **where)
+        time.sleep(POLL_SECONDS)
+        state = _obj(json.loads(_gh(f"{api}/runs/{run['workflow_run_id']}")))
+    for job in _rows(_obj(json.loads(_gh(f"{api}/runs/{run['workflow_run_id']}/jobs"))).get("jobs")):
+        for line in reversed(_gh(f"{api}/jobs/{job['id']}/logs").splitlines()):
+            _, brace, rest = line.partition("{")
+            if brace and rest.startswith(f'"component": "{COMPONENT}"'):
+                last = _obj(json.loads(brace + rest))
+                if last.get("outcome") == "ok" and state.get("conclusion") != "success":
+                    raise Stopped("failed", "run_stopped_early", after=last.get("step"), **where)
+                return {**last, **where}
+    raise Stopped("failed", "run_left_no_result", **where)
+
+
+# ── command line ─────────────────────────────────────────────────────────────
+
+
+def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="nousergon-agent-pr", description=(__doc__ or "").splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    request = commands.add_parser("request", help="ask the operator's workflow to do it, and wait")
+    request.add_argument("--workflow", default=os.environ.get("AGENT_PR_WORKFLOW"),
+                         required="AGENT_PR_WORKFLOW" not in os.environ, metavar="OWNER/REPO/FILE.yml")
+    asked = request.add_subparsers(dest="action", required=True)
+    for group in (commands, asked):
+        opening = group.add_parser("open", help="open a pull request from a pushed branch into main")
+        opening.add_argument("--title", required=True)
+        opening.add_argument("--body-file", required=True)
+        opening.add_argument("--draft", action="store_true")
+        merging = group.add_parser("merge", help="merge a pull request at one exact commit")
+        merging.add_argument("--pull", required=True, type=int)
+        for command in (opening, merging):
+            command.add_argument("--repo", required=True, help="repository name, without its owner")
+            command.add_argument("--head", required=True, help="open: the branch; merge: the full commit SHA")
+            if group is commands:
+                command.add_argument("--config", required=True)
+        if group is commands:
+            merging.add_argument("--policy")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _arguments(argv)
+    log = Log(command=args.command, repo=args.repo, head=args.head, pull=getattr(args, "pull", None))
+    try:
+        if args.command == "request":
+            result = _request(args)
+            print(json.dumps(result))
+            return 0 if result.get("outcome") == "ok" else 1
+        (_open if args.command == "open" else _merge)(args, log)
+        return 0
+    except Stopped as exc:
+        log.step("stopped", outcome=exc.outcome, reason=exc.reason, **exc.fields)
+    except CredentialError as exc:
+        log.step("stopped", outcome="refused" if exc.outcome == "refused" else "failed", reason=exc.reason, status=exc.status)
+    except Exception as exc:  # noqa: BLE001 -- a traceback could carry provider text; the class is enough
+        log.step("stopped", outcome="failed", reason=f"unexpected_{type(exc).__name__}")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
