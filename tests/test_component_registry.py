@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from pathlib import Path
 
@@ -270,3 +271,23 @@ def test_a_known_wait_is_refused_or_reads_as_routed(tmp_path: Path) -> None:
     ]
     for index, wait in enumerate(refused):
         assert check([write(tmp_path / f"bad{index}", alerts=[wait])]) != [], wait
+
+
+def test_a_send_index_routes_a_class_by_an_accident_or_leaves_one_out(tmp_path: Path) -> None:
+    """Two rows deciding one class, or a bad entry skipped, would send that class the old way without a word."""
+    page = {"name": "service_down", "goes_to": "person", "action": "Restart it.", "send": "page"}
+    stored = {"name": "timer_failed", "goes_to": "incident", "action": "Read the journal.", "send": "stored"}
+    folder = write(tmp_path / "good", "box", alerts=[page, stored, {"goes_to": "person", "action": "Look."}])
+    out = tmp_path / "index.json"
+    assert main([str(folder), "--send-index", str(out)]) == 0
+    assert json.loads(out.read_text())["kinds"] == {
+        "service_down": {"send": "page", "component_id": "box"},
+        "timer_failed": {"send": "stored", "component_id": "box"},
+    }
+    _ = write(folder, "other", alerts=[page])
+    assert main([str(folder), "--send-index", str(tmp_path / "twice.json")]) == 1
+    gathered = write(tmp_path / "gathered", "trader", alerts=[{**stored, "name": "trader_unit_failed"}])
+    assert main([str(gathered), "--send-index", str(tmp_path / "muted.json")]) == 1
+    assert not (tmp_path / "twice.json").exists() and not (tmp_path / "muted.json").exists()
+    nameless = write(tmp_path / "nameless", alerts=[{**page, "name": None}])
+    assert check([nameless]) != []

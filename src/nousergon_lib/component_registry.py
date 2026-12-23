@@ -8,12 +8,13 @@ because one of the two would silently win. It returns all rows or raises, becaus
 registry takes the missing components for undeclared.
 
 ``python -m nousergon_lib.component_registry FOLDER... [--beside FOLDER]`` also checks every field of the rows
-in FOLDER. ``--beside`` names folders that were checked elsewhere: they count only for ids and anchors.
+in FOLDER. With ``--send-index FILE`` it instead writes every named alert entry's ``send`` decision, by class, to FILE. ``--beside`` names folders that were checked elsewhere: they count only for ids and anchors.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from collections.abc import Sequence
@@ -103,6 +104,12 @@ class AlertException(_Model):
     #: Whether the alert reaches a person: ``page`` (chat with a buzz), ``silent`` (chat, no buzz) or ``stored`` (the
     #: alert log and the console only). Absent leaves the sender's behaviour as it is.
     send: Literal["page", "silent", "stored"] | None = None
+
+    @model_validator(mode="after")
+    def _send_names_its_kind(self) -> AlertException:
+        if self.send is not None and self.name is None:
+            raise ValueError("send needs the name of the alert class it decides, which senders look it up by")
+        return self
 
     @model_validator(mode="after")
     def _routed_or_waiting(self) -> AlertException:
@@ -368,12 +375,62 @@ def check(folders: Sequence[Path], beside: Sequence[Path] = ()) -> list[str]:
     return problems
 
 
+#: The version of the send index that :func:`send_index` writes and krepis's ``alert_send`` reads.
+SEND_INDEX_SCHEMA_VERSION = 1
+
+
+def send_index(rows: dict[str, tuple[Row, Path]]) -> tuple[dict[str, object], list[str]]:
+    """The send decision of every named alert entry, by alert class, and one line per fault.
+
+    An entry is validated again here, because a folder gathered from another repository was checked there with
+    that repository's rules. A class two rows decide is a fault: which of them wins would be an accident.
+    """
+    kinds: dict[str, dict[str, str]] = {}
+    problems: list[str] = []
+    for component_id, (row, path) in sorted(rows.items()):
+        entries: object = row.get("alerts") or []
+        for entry in cast(list[object], entries) if isinstance(entries, list) else [entries]:
+            try:
+                alert = AlertException.model_validate(entry)
+            except ValidationError:
+                problems.append(f"{path}: an alerts entry is not valid")
+                continue
+            if alert.send is None or alert.name is None:
+                continue
+            if alert.send == "stored" and (
+                component_id in ALWAYS_SEND_COMPONENTS or ALWAYS_SEND_PATTERN.search(f"{alert.name} {component_id}")
+            ):
+                problems.append(f"{path}: {alert.name} must always reach a person and can't be stored")
+                continue
+            if alert.name in kinds:
+                problems.append(f"{path}: {alert.name} is also decided by {kinds[alert.name]['component_id']}")
+                continue
+            kinds[alert.name] = {"send": alert.send, "component_id": component_id}
+    return {"schema_version": SEND_INDEX_SCHEMA_VERSION, "kinds": kinds}, problems
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.component_registry")
     _ = parser.add_argument("folders", nargs="+", type=Path, help="folders whose rows are checked")
     _ = parser.add_argument("--beside", action="append", default=[], type=Path, help="a folder checked elsewhere")
+    _ = parser.add_argument(
+        "--send-index", type=Path, help="write the send decision of every alert class in the folders to this file"
+    )
     args = parser.parse_args(argv)
     folders, beside = cast(list[Path], args.folders), cast(list[Path], args.beside)
+    out = cast("Path | None", args.send_index)
+    if out is not None:
+        try:
+            index, problems = send_index(load(*folders))
+        except RegistryError as error:
+            index, problems = {}, error.problems
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        if problems:
+            return 1  # a partial index would quietly route its missing classes the old way
+        _ = out.write_text(json.dumps(index, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"send index: {len(cast(dict[str, object], index['kinds']))} alert classes from {len(folders)} folders")
+        return 0
     problems = check(folders, beside)
     for problem in problems:
         print(problem, file=sys.stderr)
