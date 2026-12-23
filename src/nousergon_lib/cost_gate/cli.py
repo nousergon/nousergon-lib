@@ -21,6 +21,7 @@ Refs alpha-engine-config-I11228.
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from nousergon_lib.cost_gate import grade
@@ -72,6 +73,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # `coverage` is a separate subcommand: importing it here keeps the grader's own
+    # import cost where it was, and every other argument set is graded as before.
+    argv_args = sys.argv[1:] if argv is None else argv
+    if argv_args[:1] == ["coverage"]:
+        from nousergon_lib.cost_gate import coverage
+
+        return coverage.main(argv_args[1:])
     args = build_parser().parse_args(argv)
 
     doc = grade.load_ssot(args.ssot) if args.ssot else grade.load_ssot()
