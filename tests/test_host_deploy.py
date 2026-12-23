@@ -256,9 +256,7 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         ({"enable": ["example-absent.timer"]}, "not shipped"),
         ({"workers": [], "enable": [WORKER]}, "enable takes"),
         ({"enable": ["example-deploy.service"]}, "enable takes"),
-        ({"workers": [TIMER], "enable": []}, "take services only"),
-        ({"oneshots": ["example-deploy.service"]}, "oneshots[0] is started by no other unit"),
-        ({"oneshots": [WORKER], "workers": []}, "oneshots[0] needs Type=oneshot and RemainAfterExit=yes"),
+        ({"workers": [TIMER], "enable": []}, "workers takes"),
         ({"qualify_changes": 1}, "qualify_changes counts"),
         ({"workers": [], "enable": [TIMER], "health": {"seconds": -5}}, "greater than 0"),
         ({"workers": [], "enable": [TIMER], "health": {"seconds": 0}}, "greater than 0"),
@@ -389,31 +387,6 @@ def test_a_failed_rehearsal_fails_the_run(on_host: Host, tmp_path: Path, monkeyp
     assert host_deploy.main([*argv, "--candidate", str(marker)]) == 0
     on_host.failing = "setpriv"
     assert host_deploy.main([*argv, "--candidate", str(marker)]) == 1
-
-
-APPLY = "example-settings.service"
-
-
-@pytest.mark.parametrize("ended", ["active", "failed", "activating"])
-def test_a_oneshot_is_run_by_every_release_and_must_have_ended_well(host: Host, tmp_path: Path, ended: str) -> None:
-    host.unit_content[APPLY] = f"[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/true\n{INSTALL}"
-    host.block["oneshots"] = [APPLY]
-    host.systemd.exited = {APPLY}
-    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
-    assert host.deploy(running) == "ok"
-    order = [host.calls.index(f"systemctl restart {unit}") for unit in (APPLY, WORKER)]
-    assert order == sorted(order)
-    assert host.deploy(running) == "ok" and f"systemctl restart {APPLY}" not in host.calls
-    host.tree = "b" * 40
-    assert host.deploy(running) == "ok" and f"systemctl restart {APPLY}" in host.calls
-
-    host.systemd.states[APPLY] = ended  # as it stands after a boot
-    if ended == "activating":
-        with pytest.raises(host_release.Unproven, match="is not active"):
-            _ = host.deploy(running)
-    else:
-        assert host.deploy(running) == ("ok" if ended == "active" else "error")
-    assert (f"systemctl restart {APPLY}" in host.calls) == (ended == "failed")  # one that runs is not interrupted
 
 
 @pytest.mark.parametrize(

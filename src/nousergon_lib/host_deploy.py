@@ -18,9 +18,8 @@ runs earlier, as root, to finish the virtualenv (for example to generate code in
 `{venv}`, its path, is replaced, a command may be repeated, and one that outlasts
 `host_release.PREPARE_SECONDS` exits 124.
 
-`oneshots` are services that apply something and end, such as a host's own settings
-(`host_release.Units`). `qualify_changes` says how many commands at the end of `qualify` change
-something outside this host, such as a database migration.
+`qualify_changes` says how many commands at the end of `qualify` change something outside this host,
+such as a database migration.
 
 `--config LIST deploy-missing --repository CHECKOUT` installs each product of a host that nothing
 keeps up to date yet: `ProductList` is the file. A product is left alone once it is live, because its
@@ -201,7 +200,6 @@ class Deploy(LockSource):
     #: What `host_release.Units` declares; every other unit file is only linked.
     workers: tuple[str, ...] = ()
     enable: tuple[str, ...] = ()
-    oneshots: tuple[str, ...] = ()
     prepare: tuple[Argv, ...] = ()
     render: Argv | None = None
     qualify: tuple[Argv, ...] = ()
@@ -209,10 +207,6 @@ class Deploy(LockSource):
     #: leaves them out. A count, not a second list: a running deployer too old to know this key
     #: still runs them all.
     qualify_changes: int = Field(default=0, ge=0)
-
-    @property
-    def units(self) -> Units:
-        return Units(self.workers, self.enable, self.oneshots)
 
     @model_validator(mode="after")
     def _complete(self) -> Self:
@@ -310,7 +304,7 @@ def spec(block: Deploy) -> ReleaseSpec:
         return ReleasePin(
             version=stated.release.version,
             lock_sha256=stated.release.lock_sha256,
-            units=stated.units,
+            units=Units(stated.workers, stated.enable),
             python=stated.python,
             user=stated.user,
             group=stated.group,
@@ -498,7 +492,7 @@ def deploy_missing(listed: Path, repository: Path, *, rehearsal: bool) -> int:
 
 def check(config: Path, block: Deploy) -> None:
     if units := static_units(config.parent, block.render):
-        block.units.check(units, staged=block.release.staged)
+        Units(block.workers, block.enable).check(units, staged=block.release.staged)
 
 
 def app_signing_works() -> None:
