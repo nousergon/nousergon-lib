@@ -75,6 +75,8 @@ class S3(FakeS3):
         super().__init__()
         self.deny: set[str] = set()
         self.after_get: dict[str, list[Callable[[], None]]] = {}
+        #: ``after_put[key]`` runs once, right after that key is next written: another writer.
+        self.after_put: dict[str, list[Callable[[], None]]] = {}
         #: Every (bucket, key) read, in order.
         self.gets: list[tuple[str, str]] = []
         self._etags = 0
@@ -90,7 +92,11 @@ class S3(FakeS3):
             raise ClientError("PreconditionFailed")
         if kwargs.get("IfNoneMatch") == "*" and held is not None:
             raise ClientError("PreconditionFailed")
-        return super().put_object(**kwargs)
+        out = super().put_object(**kwargs)
+        waiting = self.after_put.get(str(kwargs["Key"]))
+        if waiting:
+            waiting.pop(0)()
+        return out
 
     def get_object(self, **kwargs: object) -> Mapping[str, object]:
         key = str(kwargs["Key"])
@@ -383,6 +389,29 @@ def test_a_final_the_old_job_writes_during_the_run_is_never_overwritten(s3: S3) 
     before = s3.objects[(BUCKET, key)]
     assert close(s3) == "kept"  # the next run starts over and keeps the old job's FINAL
     assert s3.puts == [] and s3.objects[(BUCKET, key)] == before
+
+
+def test_the_old_jobs_whole_set_stands_when_it_writes_after_our_report(s3: S3) -> None:
+    key, md, index = f"{OUT}2026-02.json", f"{OUT}2026-02.md", f"{OUT}latest.json"
+    s3.add(BUCKET, key, old_job_report())
+    s3.add(BUCKET, md, b"# the old job's preliminary document")
+    s3.add(BUCKET, index, {"months": [{"month": "2026-02", "status": "PRELIMINARY"}]})
+    final = old_job_report("FINAL", export_total=36.4, sent={"sent_at": "2026-03-05T13:30:05+00:00"})
+
+    def old_job_writes() -> None:  # its JSON, document and index, right after our JSON put
+        s3.add(BUCKET, key, final)
+        s3.add(BUCKET, md, b"# the old job's final document")
+        s3.add(BUCKET, index, {"months": [{"month": "2026-02", "status": "FINAL"}]})
+
+    s3.after_put[key] = [old_job_writes]
+    with pytest.raises(rv.Changed):
+        close(s3)
+    assert s3.puts == [key]  # our document and index were never written
+    theirs = {k: s3.objects[(BUCKET, k)] for k in (key, md, index)}
+    assert json.loads(theirs[key][0])["status"] == "FINAL" and theirs[md][0] == b"# the old job's final document"
+    s3.puts.clear()
+    assert close(s3) == "kept"
+    assert s3.puts == [] and {k: s3.objects[(BUCKET, k)] for k in (key, md, index)} == theirs
 
 
 def test_a_run_that_died_after_the_report_writes_only_the_rest_next_time(s3: S3) -> None:
