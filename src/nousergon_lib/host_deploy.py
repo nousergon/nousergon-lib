@@ -291,9 +291,10 @@ def _filled(argv: Sequence[str], values: Mapping[str, Path]) -> list[str]:
     return list(argv)
 
 
-def spec(block: Deploy) -> ReleaseSpec:
+def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
     """The section as a `ReleaseSpec`. Facts a release owns (its pin, install facts, commands and
-    units) are read from that release's copy of the file, never from the running one."""
+    units) are read from that release's copy of the file, never from the running one. A `candidate`
+    refuses to deploy a release with commands that change something outside this host."""
     name = block.source.config.name
 
     def release_block(release: Path) -> Deploy:
@@ -339,6 +340,8 @@ def spec(block: Deploy) -> ReleaseSpec:
             "check",
         ]
         stated = release_block(release)
+        if candidate and not rehearsal and stated.qualify_changes:
+            raise Refused("deploy.qualify_changes: a candidate only rehearses this release, with deploy-missing")
         kept = len(stated.qualify) - (stated.qualify_changes if rehearsal else 0)
         return [filled(argv, release) for argv in (own, *stated.qualify[:kept])]
 
@@ -430,9 +433,7 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
         return check_repository(config)
     block = load(config)
     if name == "deploy":
-        if candidate and block.qualify_changes:
-            raise Refused("deploy.qualify_changes: a candidate only rehearses this product, with deploy-missing")
-        return host_release.main(spec(block), publish=_print_result if candidate else None)
+        return host_release.main(spec(block, candidate=candidate), publish=_print_result if candidate else None)
     if name == "contract":
         return host_release.describe(block.product, block.metric.namespace, alarm)
     check(config, block)

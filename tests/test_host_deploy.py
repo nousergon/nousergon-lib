@@ -386,10 +386,13 @@ def test_a_candidate_never_acts_as_the_real_host_until_its_disk_is_on_another_ma
     assert "looks" in calls and "migrates" not in calls and "systemctl" not in calls
     assert not list(on_host.units.iterdir()) and not (on_host.root / "current").exists()
     assert (aws.stored, aws.metric) == ([], [])
-    config = on_host.write(tmp_path / "bootstrap")
+    changes = {key: on_host.block.pop(key) for key in ("qualify", "qualify_changes")}
+    config = on_host.write(tmp_path / "bootstrap")  # what runs says nothing of a migration; the release it fetches does
+    on_host.block |= changes
     assert host_deploy.main(["--config", str(config), "deploy", "--candidate", str(marker)]) == 1
-    assert not on_host.systemd.active  # it would have migrated
+    assert not on_host.systemd.active and not any("migrates" in call for call in on_host.calls)
     del on_host.block["qualify_changes"], on_host.block["qualify"]
+    on_host.tree = "c" * 40
     config = on_host.write(tmp_path / "bootstrap")
     assert host_deploy.main(["--config", str(config), "deploy", "--candidate", str(marker)]) == 0
     assert on_host.systemd.active == {WORKER, TIMER} and (aws.stored, aws.metric) == ([], [])
