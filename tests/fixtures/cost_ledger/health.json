@@ -1,0 +1,11 @@
+{
+  "_comment": "Shaped like the ops ledger's health.json (field names only). Every number is invented.",
+  "schema_version": 2, "generated_utc": "2026-03-20T00:02:00+00:00", "status": "attention", "conditions": [],
+  "headline": "x", "last_refresh": "x", "summary_read": "x", "lines": 3, "stale_sources": 0, "stale_lines": "none",
+  "reconciliation": "cannot check", "aws_result": "unavailable", "aws_ledger_usd": 30, "aws_reference_usd": null,
+  "aws_gap_usd": null, "aws_reference": "x", "reconciliation_text": "x", "last_graded": "none yet",
+  "aws_fails_in_row": 0, "aws_graded": [], "graded_clock_utc": "2026-03-20T00:02:00+00:00", "providers_text": "x",
+  "stale_after_days": 2, "tolerance": "x",
+  "checks": [{"check": "aws", "label": "x", "result": "unavailable", "ledger_usd": 30, "reference_usd": null,
+              "gap_usd": null, "reference": "x", "why": "x"}]
+}
