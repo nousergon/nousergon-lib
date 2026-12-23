@@ -16,6 +16,7 @@ from typing import Any, cast
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from botocore.exceptions import ClientError
 from pydantic import ValidationError
 
 from nousergon_lib.costs.ledger import config as cfg
@@ -48,10 +49,6 @@ OUT_OF_WINDOW = datetime(2026, 3, 20, 0, 12, tzinfo=UTC)
 # ----------------------------------------------------------------------------- fakes
 
 
-class Missing(Exception):
-    pass
-
-
 class Body:
     def __init__(self, data: bytes) -> None:
         self._data = data
@@ -81,6 +78,7 @@ class FakeS3:
         self.objects: dict[tuple[str, str], tuple[bytes, str]] = {}
         self.puts: list[str] = []
         self.fail_put: set[str] = set()
+        self.fail_get: dict[str, str] = {}
         self.swap_on_get: set[str] = set()
 
     def add(self, bucket: str, key: str, data: bytes | Mapping[str, object]) -> None:
@@ -89,8 +87,10 @@ class FakeS3:
 
     def get_object(self, **kwargs: object) -> Mapping[str, object]:
         key = (str(kwargs["Bucket"]), str(kwargs["Key"]))
+        if code := self.fail_get.get(key[1]):
+            raise ClientError({"Error": {"Code": code, "Message": "fixture response"}}, "GetObject")
         if key not in self.objects:
-            raise Missing(key)
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         data, etag = self.objects[key]
         if key[1] in self.swap_on_get:  # the export replaced the file after it was listed
             etag = '"replaced"'
@@ -361,6 +361,14 @@ def test_shadow_is_required_and_never_pages() -> None:
         cfg.LedgerConfig.model_validate(raw)
     with pytest.raises(ValidationError, match="does not page"):
         settings(alerts=True)
+
+
+def test_unknown_usage_timezone_is_refused_at_load() -> None:
+    raw = settings().model_dump(mode="python")
+    raw["usage"]["timezone"] = "Mars/Olympus"
+    with pytest.raises(ValidationError, match="timezone: unknown zone") as caught:
+        cfg.LedgerConfig.model_validate(raw)
+    assert "Mars/Olympus" not in str(caught.value)
 
 
 def test_shadow_and_live_keys_and_tables() -> None:
@@ -705,6 +713,43 @@ def test_main_refuses_to_publish_without_a_state_directory(tmp_path: Path, monke
     assert main(["--config", str(path), "--publish"]) == 2
 
 
+def test_missing_previous_health_is_a_first_run(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    lg = ledger(tmp, s3, db)
+    assert (BUCKET, lg.config.health_key) not in s3.objects
+    assert run(lg)["errors"] == []
+    assert lg.config.health_key in s3.puts
+
+
+@pytest.fixture
+def previous_health_run(world: tuple[FakeS3, FakeDb, Path], monkeypatch: pytest.MonkeyPatch):
+    s3, db, tmp = world
+    config = settings()
+    path = tmp / "ledger.yaml"
+    path.write_text(json.dumps(config.model_dump(mode="json", exclude_none=True)))
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run._client", lambda name, _: s3 if name == "s3" else None)
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run._account", lambda _: None)
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run.database_connection", lambda _: db.connect())
+    return s3, db, config.health_key, ["--config", str(path), "--publish", "--state-dir", str(tmp)]
+
+
+def test_unreadable_previous_health_fails_the_run_and_writes_nothing(previous_health_run, capsys) -> None:
+    s3, db, key, argv = previous_health_run
+    s3.fail_get[key] = "SlowDown"
+    assert main(argv) == 1
+    assert json.loads(capsys.readouterr().out) == {"step": "run: read previous health", "error": "LedgerReadError"}
+    assert s3.puts == [] and db.connects == 0
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[]", b'{"value": NaN}'])
+def test_corrupt_previous_health_fails_the_run(previous_health_run, capsys, body) -> None:
+    s3, db, key, argv = previous_health_run
+    s3.add(BUCKET, key, body)
+    assert main(argv) == 1
+    assert json.loads(capsys.readouterr().out) == {"step": "run: read previous health", "error": "LedgerReadError"}
+    assert s3.puts == [] and db.connects == 0
+
+
 def test_a_failed_closed_month_fails_the_run_but_not_the_page(world: tuple[FakeS3, FakeDb, Path]) -> None:
     s3, db, tmp = world
     feb = [cur_row(date(2026, 2, 3), 1.0, "Example Compute")]
@@ -859,7 +904,7 @@ def test_main_names_only_the_step_and_the_type(
     def boom(*_: object) -> None:
         raise RuntimeError("secret-looking text postgres://user:pw@host")
 
-    monkeypatch.setattr("nousergon_lib.costs.ledger.run._client", lambda *_: None)
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run._client", lambda name, _: FakeS3() if name == "s3" else None)
     monkeypatch.setattr("nousergon_lib.costs.ledger.run._account", lambda *_: None)
     monkeypatch.setattr("nousergon_lib.costs.ledger.run.read_current", boom)
     assert main(["--config", str(path), "--publish", "--state-dir", str(tmp_path)]) == 1

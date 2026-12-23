@@ -9,8 +9,9 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 from typing import Annotated
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing_extensions import Self
 
 from nousergon_lib.yaml_strict import safe_load_unique
@@ -103,6 +104,15 @@ class UsageSpec(_Model):
     cap_pct: Annotated[float, Field(gt=0, le=100)]
     timezone: str = "UTC"
 
+    @field_validator("timezone")
+    @classmethod
+    def _known_timezone(cls, value: str) -> str:
+        try:
+            _ = ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("timezone: unknown zone") from None
+        return value
+
     @model_validator(mode="after")
     def _live_names_its_model(self) -> Self:
         if (self.live_meter_key is None) != (self.live_meter_model is None):
@@ -126,6 +136,8 @@ class ReviewSpec(_Model):
 
 
 class LedgerConfig(_Model):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     #: ``true`` writes beside the live ledger: S3 keys under ``<prefix>shadow/`` and ``<table>_shadow`` tables.
     #: Required, so no file reaches the live keys by leaving it out.
     shadow: bool

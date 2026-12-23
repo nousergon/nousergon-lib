@@ -44,6 +44,7 @@ from nousergon_lib.costs.ledger.cur import (
     publish_closed_period,
     read_current,
     read_json,
+    read_json_strict,
     read_local_json,
 )
 from nousergon_lib.costs.ledger.lines import (
@@ -115,6 +116,11 @@ class Ledger:
 
     def read(self, key: str) -> Mapping[str, object] | None:
         return read_json(self.s3, self.config.bucket, key)
+
+    def read_strict(self, key: str) -> Mapping[str, object] | None:
+        if not key.startswith(self.config.out_prefix):
+            raise OutsidePrefix("refused a strict read outside the ledger's prefix")
+        return read_json_strict(self.s3, self.config.bucket, key)
 
     def put(self, key: str, body: Mapping[str, object]) -> None:
         if not key.startswith(self.config.out_prefix):
@@ -246,6 +252,8 @@ def run(ledger: Ledger) -> dict[str, object]:
     """One publishing run. Returns the run's summary; ``errors`` non-empty fails the run."""
     config = ledger.config
     now = ledger.clock()
+    ledger.step = "read previous health"
+    previous = ledger.read_strict(config.health_key)
     ledger.step = "read sources"
     monitor = ledger.read(config.monitor_key)
     export = CurExport(config.aws.cur_bucket, config.aws.cur_prefix)
@@ -255,7 +263,6 @@ def run(ledger: Ledger) -> dict[str, object]:
         ledger.read(f"{config.spend_document_prefix}{period}.json") if config.spend_document_prefix else None
     )
     checks, provider_note, ref = trust_checks(ledger, doc, monitor, now)
-    previous = ledger.read(config.health_key)
     path = ledger.state_dir / config.state_file
     ledger.step = "load state"
     state = LedgerState.load(path)
