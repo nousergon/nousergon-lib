@@ -82,6 +82,10 @@ jobs:
       - name: Install jscpd
         run: npm install --global --ignore-scripts "$(grep -o 'jscpd@[0-9.]*' .github/actions/principles/action.yml)"
 
+      # The same tests run the real vulture and ruff.
+      - name: Install vulture and ruff
+        run: grep -E '^(ruff|vulture)==' .github/actions/principles/requirements.txt | xargs pip install
+
       # The same tests run the real actionlint.
       - name: Install actionlint
         run: bash .github/actions/principles/install-actionlint.sh "$(dirname "$(command -v python)")"
@@ -163,7 +167,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-xs,quant-stats,contracts,github-app,type-check]"
-          pip install basedpyright==1.40.2 ruff==0.14.14 uv==0.12.24
+          pip install basedpyright==1.40.2 "$(grep ^ruff== .github/actions/principles/requirements.txt)" uv==0.12.24
 
       # Errors recorded in `.basedpyright/baseline.json` are tolerated; any new
       # one fails. On a PR the baseline may only shrink: a count that grew for
