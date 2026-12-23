@@ -909,8 +909,72 @@ def test_a_managed_document_that_is_not_an_object_is_ungraded_not_the_fallback_t
     assert principal.capabilities() == []
 
 
-def test_an_absent_inline_document_is_an_empty_grant():
+def test_an_absent_inline_document_is_ungraded():
     auth = _auth(roles=[{"RoleName": "r", "Path": "/", "AttachedManagedPolicies": [],
-                         "RolePolicyList": [{"PolicyName": "empty"}]}])
-    principal = mod.build_inventory(auth)["role:r"]
-    assert principal.unresolved == [] and principal.capabilities() == []
+                         "RolePolicyList": [{"PolicyName": "empty"}, {"PolicyName": "null", "PolicyDocument": None}]}])
+    inv = mod.build_inventory(auth)
+    assert inv["role:r"].unresolved == ["inline:empty", "inline:null"]
+    assert inv["role:r"].capabilities() == []
+    report = mod.grade_inventory(cfg(), inv, today=TODAY)
+    assert any("r: UNGRADED grant `inline:empty`" in f for f in report.findings)
+
+
+@pytest.mark.parametrize("versions", [
+    [{"IsDefaultVersion": True}],                                   # default version, no document
+    [{"IsDefaultVersion": False, "Document": {"Statement": []}}],   # no default version
+    [],
+])
+def test_a_managed_policy_without_its_default_document_is_ungraded(versions):
+    arn = "arn:aws:iam::000000000000:policy/example-policy"
+    auth = _auth(roles=[_role("r", managed=[{"PolicyName": "example-policy", "PolicyArn": arn}])],
+                 policies=[{"Arn": arn, "PolicyVersionList": versions}])
+    inv = mod.build_inventory(auth)
+    assert inv["role:r"].unresolved == ["managed:example-policy"]
+    report = mod.grade_inventory(cfg(), inv, today=TODAY)
+    assert any("r: UNGRADED grant `managed:example-policy`" in f for f in report.findings)
+
+
+def test_the_auth_details_fixture_path_still_grades_inline_and_managed_documents(tmp_path, capsys):
+    arn = "arn:aws:iam::000000000000:policy/example-policy"
+    auth = _auth(roles=[_role("example-agent-role", [_allow("iam:ListRoles")],
+                              managed=[{"PolicyName": "example-policy", "PolicyArn": arn}])],
+                 policies=[{"Arn": arn, "PolicyVersionList": [
+                     {"IsDefaultVersion": True, "Document": {"Statement": [_allow("s3:GetObject")]}}]}])
+    fixture = tmp_path / "auth.json"
+    fixture.write_text(json.dumps(auth))
+    code = mod.main(["--config", str(_write_config(tmp_path)), "--report", "--auth-details-fixture", str(fixture)])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert out.startswith("OK: 2 granted action pattern(s) graded")
+
+
+# ── every line says what the breaker evidence is ─────────────────────────────────────────────
+
+def test_the_default_run_calls_breakers_declared_on_every_line():
+    outcome = mod.grade_account(_ce_config(), FakeIam(pages=[_ce_auth()]), today=TODAY)
+    text = "\n".join(outcome.lines)
+    assert "behind a declared breaker (not verified live)" in outcome.lines[0]
+    assert "live breaker" not in text
+    now = datetime(2030, 4, 15, tzinfo=timezone.utc)
+    detail = mod.measure(_ce_config(), FakeIam(pages=[_ce_auth()]), now)[1].detail
+    assert detail.endswith("breakers declared, not verified live: 1 service(s).") and "breakers verified live" not in detail
+    findings = mod.grade_account(cfg(breaker_services=[]), FakeIam(pages=[_ce_auth()]), today=TODAY).lines
+    assert any("NO breaker exists for it among the declared breaker_services (not verified live)" in x for x in findings)
+    stray = mod.evaluate(cfg(), {"some-new-ci-role": ["ce:GetCostAndUsage"]}, today=TODAY)[0]
+    assert "a declared breaker exists (not verified live)" in stray[0]
+
+
+def test_a_verified_run_calls_breakers_live():
+    client = FakeBudgets([_budget("ce", "Example Cost API")], {"ce": [{"Status": "STANDBY"}]})
+    reader = mod.Boto3Budgets(client, "000000000000")
+    outcome = mod.grade_account(_ce_config(), FakeIam(pages=[_ce_auth()]), today=TODAY, budgets=reader)
+    assert "behind a live breaker, an exemption" in outcome.lines[0]
+    assert "declared breaker" not in "\n".join(outcome.lines)
+    now = datetime(2030, 4, 15, tzinfo=timezone.utc)
+    extra = _role("some-new-ci-role", [_allow("ce:GetCostAndUsage")])
+    found = mod.measure(_ce_config(), FakeIam(pages=[_gated_auth(extra, _role("example-agent-role-2",
+                                                    [_allow("ce:GetCostAndUsage")]))]), now, budgets=reader)[1]
+    assert found.state == "attention"
+    assert "breakers verified live: 1 of 1" in found.detail
+    assert "computes to `deny` and a breaker exists, but" in found.detail
+    assert "declared breaker" not in found.detail
