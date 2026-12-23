@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from pathlib import Path
 
@@ -231,3 +232,77 @@ def test_a_component_names_the_alerts_that_are_not_repaired_automatically(tmp_pa
     ]
     for alerts in refused:
         assert len(check([write(tmp_path / "bad", alerts=alerts)])) == 1, alerts
+
+
+def test_a_send_field_mutes_an_alert_that_must_always_reach_a_person(tmp_path: Path) -> None:
+    """A stored trading, box-down or alert-pipeline alarm would never reach anyone."""
+    entry = {"name": "rate_limited", "goes_to": "incident", "action": "Read the journal.", "send": "stored"}
+    timer = {**entry, "name": "box_health.timer_failed"}
+    good = write(tmp_path / "good", "router_probe", alerts=[entry, timer, {**entry, "name": "fill", "send": "page"}])
+    assert check([good]) == []
+    refused: list[tuple[str, dict[str, str]]] = [
+        ("router_probe", {**entry, "name": "trader_unit_failed"}),
+        ("router_probe", {**entry, "name": "box_health.service_down"}),
+        ("router_probe", {**entry, "name": "box_health.disk_critical"}),
+        ("alert-sorter", entry),
+        ("workflow-health", entry),
+        ("router_probe", {**entry, "send": "loud"}),
+    ]
+    for index, (name, alert) in enumerate(refused):
+        assert len(check([write(tmp_path / f"bad{index}", name, alerts=[alert])])) == 1, (name, alert)
+
+
+def test_a_known_wait_is_refused_or_reads_as_routed(tmp_path: Path) -> None:
+    """A wait the schema refuses blocks the row; one it misreads files the alert or mutes it without an end."""
+    waits: list[dict[str, object]] = [
+        {"name": "lag", "wait_until": "2027-01-10", "reason": "the vendor fixes it on the 10th"},
+        {"wait_until": date(2027, 1, 10), "reason": "the vendor fixes it on the 10th"},
+    ]
+    for index, wait in enumerate(waits):
+        assert check([write(tmp_path / f"good{index}", alerts=[wait])]) == [], wait
+    refused: list[dict[str, object]] = [
+        {"wait_until": "2027-01-10"},
+        {"wait_until": "2027-01-10", "reason": " "},
+        {"wait_until": "2027-02-30", "reason": "r"},
+        {"wait_until": "soon", "reason": "r"},
+        {"wait_until": "2027-01-10", "reason": "r", "goes_to": "person", "action": "a"},
+        {"goes_to": "person", "action": "a", "reason": "r"},
+        {"reason": "r"},
+    ]
+    for index, wait in enumerate(refused):
+        assert check([write(tmp_path / f"bad{index}", alerts=[wait])]) != [], wait
+
+
+def test_a_send_index_routes_a_class_by_an_accident_or_leaves_one_out(tmp_path: Path) -> None:
+    """Two rows deciding one class, or a bad entry skipped, would send that class the old way without a word."""
+    page = {"name": "service_down", "goes_to": "person", "action": "Restart it.", "send": "page"}
+    stored = {"name": "timer_failed", "goes_to": "incident", "action": "Read the journal.", "send": "stored"}
+    folder = write(tmp_path / "good", "box", alerts=[page, stored, {"goes_to": "person", "action": "Look."}])
+    out = tmp_path / "index.json"
+    assert main([str(folder), "--send-index", str(out), "--muted-topic", "alerts=alerts-muted"]) == 0
+    assert json.loads(out.read_text())["muted_topics"] == {"alerts": "alerts-muted"}
+    assert main([str(folder), "--send-index", str(tmp_path / "bad.json"), "--muted-topic", "alerts"]) == 1
+    assert json.loads(out.read_text())["kinds"] == {
+        "service_down": {"send": "page", "component_id": "box"},
+        "timer_failed": {"send": "stored", "component_id": "box"},
+    }
+    _ = write(folder, "other", alerts=[page])
+    assert main([str(folder), "--send-index", str(tmp_path / "twice.json")]) == 1
+    gathered = write(tmp_path / "gathered", "trader", alerts=[{**stored, "name": "trader_unit_failed"}])
+    assert main([str(gathered), "--send-index", str(tmp_path / "muted.json")]) == 1
+    assert not any((tmp_path / name).exists() for name in ("twice.json", "muted.json", "bad.json"))
+    nameless = write(tmp_path / "nameless", alerts=[{**page, "name": None}])
+    assert check([nameless]) != []
+
+
+def test_a_send_only_entry_reroutes_who_handles_the_alert_or_is_refused(tmp_path: Path) -> None:
+    """A send decision that needed goes_to would move an alert from automatic repair to a person or an incident."""
+    assert check([write(tmp_path / "good", alerts=[{"name": "timer_failed", "send": "stored"}])]) == []
+    refused: list[dict[str, object]] = [
+        {"name": "timer_failed"},
+        {"send": "stored"},
+        {"name": "timer_failed", "send": "stored", "goes_to": "incident"},
+        {"name": "timer_failed", "send": "stored", "action": "Look."},
+    ]
+    for index, entry in enumerate(refused):
+        assert check([write(tmp_path / f"bad{index}", alerts=[entry])]) != [], entry
