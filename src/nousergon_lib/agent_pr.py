@@ -21,7 +21,8 @@ A session that has no App credentials asks the workflow, through ``gh api``, and
     nousergon-agent-pr request --workflow OWNER/REPO/FILE.yml merge --repo NAME --pull N --head SHA
 
 Each step prints one JSON line. The last one is the result: ``outcome`` is ``ok``, ``refused`` (a rule said no)
-or ``failed`` (a rerun may work), with a fixed ``reason`` code. A provider's error text is never printed. Exit 0 is ``ok``.
+or ``failed`` (a rerun may work), with a fixed ``reason`` code. GitHub's sentence on why it won't
+merge is printed as ``github_said``; no other provider text is. Exit 0 is ``ok``.
 """
 
 from __future__ import annotations
@@ -209,21 +210,44 @@ def merge_refusal(pull: Json, *, repo: Repository, head: str) -> str | None:
     return None
 
 
-def submit_merge(repo: Repository, number: int, head: str) -> Json:
-    """Hand GitHub the exact commit, then wait for it to be merged or queued. GitHub cancels the request if
-    the head moves, and applies every branch rule."""
-    queue = active_merge_queue(repo.full_name, api=repo.get) is not None
-    how: Json = {"merge_action": "merge_queue"} if queue else {"merge_action": "direct_merge", "merge_method": "squash"}
-    path = f"/repos/{repo.full_name}/pulls/{number}/merge-async"
+#: The merge queue takes the App's request through this mutation. ``merge-async`` answers ``failed`` for the
+#: same green commit, so it is used only where a pull request merges directly.
+ENQUEUE = ("mutation($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, "
+           "expectedHeadOid: $head}) { mergeQueueEntry { id } } }")
+
+
+def _said(message: object) -> str:
+    """GitHub's own sentence on why a pull request can't merge: its state, never a credential."""
+    return " ".join(str(message or "nothing").split())[:200]
+
+
+def _enqueue(repo: Repository, pull: Json, head: str) -> Json:
+    answer = _obj(repo.call("POST", "/graphql", {
+        "query": ENQUEUE, "variables": {"id": pull.get("node_id"), "head": head}})[0])
+    entry = _obj(_obj(_obj(answer.get("data")).get("enqueuePullRequest")).get("mergeQueueEntry")).get("id")
+    if answer.get("errors") or not entry:
+        said = "; ".join(_said(error.get("message")) for error in _rows(answer.get("errors") or []))
+        raise Stopped("failed", "merge_refused_by_github", merge_action="merge_queue", github_said=_said(said))
+    return {"state": "enqueued", "merge_action": "merge_queue"}
+
+
+def submit_merge(repo: Repository, pull: Json, head: str) -> Json:
+    """Hand GitHub the exact commit: to the branch's merge queue, or merged by squash. GitHub refuses if
+    the head moved, and applies every branch rule."""
+    if active_merge_queue(repo.full_name, api=repo.get) is not None:
+        return _enqueue(repo, pull, head)
+    how: Json = {"merge_action": "direct_merge", "merge_method": "squash"}
+    path = f"/repos/{repo.full_name}/pulls/{pull['number']}/merge-async"
     answer = _obj(repo.call("PUT", path, {"sha": head, **how})[0])
     uuid, deadline = _obj(answer.get("details")).get("uuid"), time.monotonic() + MERGE_WAIT_SECONDS
     while answer.get("status") == "pending" and time.monotonic() < deadline:
         time.sleep(POLL_SECONDS)
         answer = _obj(repo.get(f"{path}/{uuid}"))
-    state = answer.get("status")
-    if state not in ("merged", "enqueued"):
-        raise Stopped("failed", "merge_still_pending" if state == "pending" else "merge_refused_by_github", **how)
-    return {"state": state, **how, "merge_sha": _obj(answer.get("details")).get("sha")}
+    state, details = answer.get("status"), _obj(answer.get("details"))
+    if state != "merged":
+        raise Stopped("failed", "merge_still_pending" if state == "pending" else "merge_refused_by_github",
+                      github_said=_said(details.get("message")), **how)
+    return {"state": state, **how, "merge_sha": details.get("sha")}
 
 
 # ── in the workflow ──────────────────────────────────────────────────────────
@@ -275,7 +299,7 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     if lines:
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
     log.step("red-line")
-    log.step("merge", url=pull.get("html_url"), **submit_merge(repo, args.pull, head))
+    log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))
 
 
 # ── from a session ───────────────────────────────────────────────────────────
