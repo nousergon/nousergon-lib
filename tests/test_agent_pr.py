@@ -183,6 +183,17 @@ def test_change_is_not_judged_by_the_rules_it_brings_along(case):
     assert case.run("merge")["red_lines"] == [2, 3]
 
 
+def test_repository_without_its_own_list_is_still_held_by_the_central_one(case, tmp_path):
+    central = tmp_path / "central.yaml"
+    central.write_text("schema_version: 1\ntrading_paths: {app: [code.py]}\n")
+    assert case.run("merge", policy=str(central))["red_lines"] == [2]
+    case.change("limits.yaml", "max_position: 50\n")
+    central.write_text("schema_version: 1\n")
+    assert case.run("merge", policy=str(central))["red_lines"] == [2]
+    assert case.run("merge", policy=str(tmp_path / "gone.yaml"))["reason"] == "red_line_unclassifiable"
+    assert case.github.writes == []
+
+
 def test_change_that_cannot_be_classified_is_not_merged(case, monkeypatch):
     def unreadable(*_: object) -> None:
         raise ValueError("unreadable")

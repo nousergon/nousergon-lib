@@ -8,7 +8,8 @@ Two commands run where the App's credentials are, inside the operator's own work
 ``--config`` is the ``github_app`` file :class:`~nousergon_lib.github_app.CredentialConfig` reads. Its ``open``
 and ``merge`` modes say which repositories each command may act on and with which permissions; the token is
 minted for that one repository. What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
-shared rules and the repository's own file on ``main``, as the pull request check reads them.
+shared rules and the repository's own file on ``main``, as the pull request check reads them. A central file
+given with ``--policy`` can only hold more; it goes once each repository keeps its own.
 
 ``merge`` lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
 head moved, a check is not green, the pull request is a draft, or the change is on a red line or cannot be
@@ -44,7 +45,7 @@ from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_tok
 from nousergon_lib.github_http import api_json
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
-from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
+from nousergon_lib.redline import classify_change, declared, lines_of, load_policy, policy_at
 from nousergon_lib.review_policy import complexity_of
 
 COMPONENT = "agent-pr"
@@ -171,7 +172,7 @@ def not_green(runs: Iterable[Json], statuses: Iterable[Json], required: Iterable
     return sorted({name for name, green in results if not green} | (set(required) - {name for name, _ in results}))
 
 
-def red_lines(repo: Repository, *, head: str, body: str) -> list[int]:
+def red_lines(repo: Repository, *, head: str, body: str, central: str | None = None) -> list[int]:
     """The red lines of what the merge would change on ``main``, with every one its author declared."""
     basic = base64.b64encode(f"x-access-token:{repo.token}".encode()).decode()
     auth = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{GITHUB}/.extraHeader",
@@ -186,7 +187,8 @@ def red_lines(repo: Repository, *, head: str, body: str) -> list[int]:
         git("init", "--quiet")
         git("fetch", "--quiet", "--no-tags", f"{GITHUB}/{repo.full_name}.git",
             f"{head}:refs/heads/head", f"refs/heads/{BASE}:refs/heads/base", env=auth)
-        found = classify_change(root, repo.name, "base", head, policy_at(root, "base"))
+        policies = [policy_at(root, "base"), *([load_policy(Path(central))] if central else [])]
+        found = [f for policy in policies for f in classify_change(root, repo.name, "base", head, policy)]
         return sorted({*lines_of(found), *declared(body)})
 
 
@@ -267,7 +269,7 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "checks_not_green", checks=waiting)
     log.step("checks")
     try:
-        lines = red_lines(repo, head=head, body=str(pull.get("body") or ""))
+        lines = red_lines(repo, head=head, body=str(pull.get("body") or ""), central=args.policy)
     except Exception as exc:  # noqa: BLE001 -- whatever stops the classifier, an unclassified change is held
         raise Stopped("refused", "red_line_unclassifiable", error=type(exc).__name__) from None
     if lines:
@@ -345,6 +347,8 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
             command.add_argument("--head", required=True, help="open: the branch; merge: the full commit SHA")
             if group is commands:
                 command.add_argument("--config", required=True)
+        if group is commands:
+            merging.add_argument("--policy")
     return parser.parse_args(argv)
 
 
