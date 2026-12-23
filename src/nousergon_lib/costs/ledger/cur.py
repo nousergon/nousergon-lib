@@ -16,7 +16,9 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from math import fsum
 from pathlib import Path
-from typing import Protocol, cast
+from typing import NoReturn, Protocol, cast
+
+from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
 
 from nousergon_lib.costs import BillingPeriod, CostLine, aggregate_billing_period, forecast_tax, line_verdict
 from nousergon_lib.costs import normalize_cur_row as _normalize
@@ -84,6 +86,32 @@ def read_json(s3: S3Client, bucket: str, key: str) -> Mapping[str, object] | Non
     except Exception:  # noqa: BLE001 - a missing or unreadable object is a gap, not a failure
         return None
     return cast(Mapping[str, object], parsed) if isinstance(parsed, Mapping) else None
+
+
+class LedgerReadError(RuntimeError):
+    """A ledger object exists or may exist, but could not be read as JSON."""
+
+
+def _invalid_json_constant(_value: str) -> NoReturn:
+    raise ValueError("not a JSON constant")
+
+
+def read_json_strict(s3: S3Client, bucket: str, key: str) -> Mapping[str, object] | None:
+    """Read an object, distinguishing a missing key from an unreadable record."""
+    try:
+        try:
+            found = s3.get_object(Bucket=bucket, Key=key)
+        except ClientError as exc:
+            response = cast("dict[str, dict[str, str]]", exc.response)
+            if response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+                return None
+            raise
+        parsed: object = json.loads(cast(Body, found["Body"]).read(), parse_constant=_invalid_json_constant)
+    except Exception:  # noqa: BLE001 - do not retain the retrieval or decoding exception
+        parsed = None
+    if not isinstance(parsed, Mapping):
+        raise LedgerReadError(key)
+    return cast(Mapping[str, object], parsed)
 
 
 def read_local_json(path: Path) -> Mapping[str, object] | None:
