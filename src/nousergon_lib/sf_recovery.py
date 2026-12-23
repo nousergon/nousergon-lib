@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 Json: TypeAlias = "dict[str, object]"
-GitHubGet: TypeAlias = "Callable[[str], Mapping[str, object]]"
+GitHubGet: TypeAlias = Callable[[str], Mapping[str, object]]
 
 ACCEPTED = "ACCEPTED"
 REFUSED = "REFUSED"
