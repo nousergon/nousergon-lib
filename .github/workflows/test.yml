@@ -1,7 +1,7 @@
 name: Tests
 
 # The tests run on the one Python that the fleet runs, 3.12. basedpyright reads the source as 3.11, the oldest
-# version pyproject.toml accepts, so syntax or a library call that 3.11 lacks fails there.
+# version pyproject.toml accepts, on 3.11 itself, so syntax or a library call that 3.11 lacks fails there.
 
 permissions: {}
 
@@ -126,7 +126,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
-          python-version: "3.12"
+          python-version: "3.11"  # the floor, so the packages it reads are the ones that 3.11 gets
           cache: pip
           cache-dependency-path: pyproject.toml
 
