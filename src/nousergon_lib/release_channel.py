@@ -43,7 +43,7 @@ import json
 import re
 import shutil
 import subprocess
-import sys
+import tomllib
 import traceback
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta, timezone
@@ -53,11 +53,6 @@ from typing import Any, Final, Literal, cast
 from zipfile import BadZipFile, ZipFile
 
 from nousergon_lib.host_release import GITHUB_RELEASE_TAG_TEMPLATE, GITHUB_RELEASE_URL_TEMPLATE, release_asset_url
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
 
 HOST_DEPS: Final = "host-deps.txt"
 VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.post[0-9]+)?")

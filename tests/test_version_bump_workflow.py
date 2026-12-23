@@ -174,8 +174,8 @@ def test_static_checks_run_in_the_required_job():
     # Each was once a job of its own that nothing required, so a pull request with a red one could merge.
     yaml = pytest.importorskip("yaml")
     wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "test.yml").read_text())
-    job = wf["jobs"]["pyright"]
+    job = wf["jobs"]["types"]
     runs = [s.get("run", "") for s in job["steps"]]
     assert {"ruff check .", "uv lock --check", "python scripts/lint_extras.py ."} <= {r.strip() for r in runs}
     assert any(re.search(r'uv==\d+\.\d+\.\d+', r) for r in runs), "uv must be pinned"
-    assert "pyright" in wf["jobs"]["notify-main-failure"]["needs"]
+    assert "types" in wf["jobs"]["notify-main-failure"]["needs"]
