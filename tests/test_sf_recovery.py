@@ -5,7 +5,9 @@ from __future__ import annotations
 import fnmatch
 import io
 import json
-from datetime import datetime, timezone
+from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta, timezone
+from typing import cast
 
 import pytest
 
@@ -29,35 +31,59 @@ ENV = {
     "DRILL_STATE_MACHINE": SM,
 }
 CFG = sfr.Settings.from_env(ENV)
+T0 = datetime(2026, 12, 23, 22, 0, tzinfo=timezone.utc)
+
+
+def execution(
+    arn: str = FAILED, status: str = "FAILED", start: datetime = T0, run_date: str = "2026-12-23", **over: object
+) -> dict[str, object]:
+    return {
+        "executionArn": arn,
+        "status": status,
+        "stateMachineArn": SM_ARN,
+        "startDate": start,
+        "input": json.dumps({"run_date": run_date}),
+        **over,
+    }
 
 
 class Fake:
     """All five clients; `calls` keeps their order."""
 
-    def __init__(self, gate: object = CLOSED, fail_put: bool = False) -> None:
+    def __init__(
+        self,
+        gate: object = CLOSED,
+        fail_put: bool = False,
+        others: tuple[dict[str, object], ...] = (),
+        marker: dict[str, object] | None = None,
+        **failed: object,
+    ) -> None:
         self.calls: list[str] = []
         self.gate = gate
         self.fail_put = fail_put
+        self.marker = marker
+        self.fail_start: Exception | None = None
         self.puts: dict[str, dict[str, object]] = {}
         self.sent: list[str] = []
+        self.messages: list[str] = []
+        self.runs = {e["executionArn"]: e for e in (execution(**failed), *others)}
 
     def describe_execution(self, *, executionArn: str) -> dict[str, object]:
-        return {
-            "status": "FAILED",
-            "stateMachineArn": SM_ARN,
-            "startDate": datetime(2026, 12, 23, 22, 0, tzinfo=timezone.utc),
-            "input": json.dumps({"run_date": "2026-12-23"}),
-        }
+        return self.runs[executionArn]
 
-    def list_executions(self, **_: object) -> dict[str, object]:
-        return {"executions": []}
+    def list_executions(self, *, statusFilter: str | None = None, **_: object) -> dict[str, object]:
+        runs = sorted(self.runs.values(), key=lambda e: cast("datetime", e["startDate"]), reverse=True)
+        return {"executions": [e for e in runs if statusFilter in (None, e["status"])]}
 
     def start_execution(self, *, stateMachineArn: str, name: str, input: str) -> dict[str, object]:
+        if self.fail_start:
+            raise self.fail_start
         self.calls.append(f"start {stateMachineArn} {name}")
         return {"executionArn": f"{stateMachineArn.replace('stateMachine', 'execution')}:{name}"}
 
     def get_object(self, **_: object) -> dict[str, object]:
-        raise AssertionError("no marker read on a FAILED run")
+        assert self.marker is not None, "no marker read on a FAILED run"
+        return {"Body": io.BytesIO(json.dumps(self.marker).encode())}
 
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> None:
         if self.fail_put:
@@ -71,6 +97,7 @@ class Fake:
     def publish(self, *, TopicArn: str, Subject: str, Message: str) -> None:
         self.calls.append("publish")
         self.sent.append(Subject)
+        self.messages.append(Message)
 
     def invoke(self, *, FunctionName: str, Payload: bytes) -> dict[str, object]:
         if isinstance(self.gate, Exception):
@@ -95,9 +122,15 @@ def request(**over: object) -> dict[str, object]:
     return {**req, **over}
 
 
-def go(fake: Fake, event: dict[str, object]) -> dict[str, object]:
+def go(fake: Fake, event: dict[str, object], gh: Callable[[str], Mapping[str, object]] = merged) -> dict[str, object]:
     clients = sfr.Clients(sfn=fake, s3=fake, ssm=fake, sns=fake, lam=fake)
-    return sfr.run(event, CFG, clients, NOW, gh_get=merged)
+    return sfr.run(event, CFG, clients, NOW, gh_get=gh)
+
+
+def refused_with(fake: Fake, out: dict[str, object], text: str) -> None:
+    assert out["verdict"] == sfr.REFUSED
+    assert any(text in r for r in cast("list[str]", out["reasons"])), out["reasons"]
+    assert started(fake) == []
 
 
 def started(fake: Fake) -> list[str]:
@@ -179,3 +212,88 @@ def test_code_admits_no_state_machine_the_iam_grant_built_from_the_same_prefixes
 def test_missing_deployment_setting_fails_before_any_call(missing: str) -> None:
     with pytest.raises(RuntimeError, match=missing):
         sfr.Settings.from_env({k: v for k, v in ENV.items() if k != missing})
+
+
+def _github_down(_: str) -> Mapping[str, object]:
+    raise OSError("network down")
+
+
+@pytest.mark.parametrize(
+    ("fix_ref", "gh", "text"),
+    [
+        (None, lambda _: {"merged": False, "base": {"ref": "main"}}, "is not merged"),
+        (None, lambda _: {"merged": True, "base": {"ref": "release"}}, "not 'main'"),
+        ("nousergon-data@" + "c" * 40, lambda _: {"status": "diverged"}, "is not on main"),
+        ("https://github.com/someone/else/pull/1", merged, "is not 'nousergon'"),
+        (None, _github_down, "could not be verified: OSError at"),
+    ],
+    ids=["unmerged-pr", "non-main-base", "off-main-commit", "foreign-owner", "github-error"],
+)
+def test_an_unverified_fix_ref_never_restarts_a_run(
+    fix_ref: str | None, gh: Callable[[str], Mapping[str, object]], text: str
+) -> None:
+    fake = Fake()
+    refused_with(fake, go(fake, request(**({"fix_ref": fix_ref} if fix_ref else {})), gh), text)
+
+
+def test_a_run_that_has_not_failed_is_never_restarted() -> None:
+    fake = Fake(status="RUNNING")
+    refused_with(fake, go(fake, request()), "is RUNNING")
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [{"status": "SUCCEEDED", "execution_arn": FAILED}, {"status": "DEGRADED", "execution_arn": FAILED + "-other"}],
+    ids=["clean-success", "marker-of-another-execution"],
+)
+def test_a_clean_success_is_never_restarted(marker: dict[str, object]) -> None:
+    fake = Fake(status="SUCCEEDED", output=json.dumps({"ok": True}), marker=marker)
+    refused_with(fake, go(fake, request()), "SUCCEEDED clean")
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        execution(FAILED + "-rerun", start=T0 + timedelta(hours=1)),
+        execution(FAILED + "-live", status="RUNNING", start=T0 - timedelta(hours=1)),
+    ],
+    ids=["newer-execution", "running-execution"],
+)
+def test_a_run_superseded_for_its_run_date_is_never_restarted(other: dict[str, object]) -> None:
+    fake = Fake(others=(other,))
+    refused_with(fake, go(fake, request()), "not the latest execution for run_date 2026-12-23")
+
+
+@pytest.mark.parametrize(
+    ("run_input", "text"),
+    [
+        ({"run_date": "2026-12-23", "market_hours_override": {"reason": "x"}}, "market_hours_override"),
+        ({"run_date": "2026-12-22"}, "differs from the failed run's"),
+        ({"run_date": "2026-12-23", "pad": "x" * sfr.MAX_INPUT_BYTES}, "256 KiB"),
+    ],
+    ids=["market-hours-override", "other-run-date", "oversized"],
+)
+def test_an_input_that_changes_the_run_never_starts(run_input: dict[str, object], text: str) -> None:
+    fake = Fake()
+    refused_with(fake, go(fake, request(input=run_input)), text)
+
+
+def test_an_execution_described_on_another_machine_is_never_restarted() -> None:
+    fake = Fake(stateMachineArn=SM_ARN.replace(SM, "ne-other-pipeline"))
+    refused_with(fake, go(fake, request()), "failed execution runs on")
+
+
+def test_an_execution_arn_of_another_machine_is_never_restarted() -> None:
+    fake = Fake()
+    refused_with(fake, go(fake, request(failed_execution_arn=FAILED.replace(SM, "ne-other-pipeline"))), "belongs to")
+
+
+def test_a_failed_start_is_recorded_alerted_and_raised_without_its_error_text() -> None:
+    fake = Fake()
+    fake.fail_start = RuntimeError("secret-host.internal refused")
+    with pytest.raises(RuntimeError, match="StartExecution failed after acceptance: RuntimeError at") as raised:
+        go(fake, request())
+    outcome = next(v for k, v in fake.puts.items() if k.endswith("-outcome.json"))
+    assert str(outcome["start_error"]).startswith("RuntimeError at")
+    assert fake.sent == [f"SF recovery ACCEPTED, start FAILED: {SM}"]
+    assert all("secret-host" not in t for t in (str(raised.value), json.dumps(outcome), *fake.messages))

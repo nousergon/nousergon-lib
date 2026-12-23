@@ -43,6 +43,8 @@ from dataclasses import dataclass
 from datetime import datetime, time, timezone
 from typing import Protocol, TypeAlias, cast
 
+from nousergon_lib.fleet_check_result import failure_location
+
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
@@ -384,7 +386,7 @@ def verify_fix_ref(fix_ref: str, get: GitHubGet) -> tuple[Json, str | None]:
     except urllib.error.HTTPError as exc:
         return ev, f"fix_ref could not be verified: GitHub answered HTTP {exc.code}."
     except Exception as exc:  # noqa: BLE001 - any failure to verify refuses
-        return ev, f"fix_ref could not be verified: {type(exc).__name__}: {exc}"
+        return ev, f"fix_ref could not be verified: {failure_location(exc)}."
 
 
 def ask_market_gate(cfg: Settings, lam: LambdaClient, now_utc: datetime) -> Json | None:
@@ -395,7 +397,7 @@ def ask_market_gate(cfg: Settings, lam: LambdaClient, now_utc: datetime) -> Json
             return {"_error": f"FunctionError {resp.get('FunctionError')}"}
         return _obj(cast("_Body", resp["Payload"]).read().decode("utf-8", "replace"))
     except Exception as exc:  # noqa: BLE001 - an unreadable gate refuses
-        return {"_error": f"{type(exc).__name__}: {exc}"}
+        return {"_error": failure_location(exc)}
 
 
 # ── the decision ─────────────────────────────────────────────────────────────
@@ -531,9 +533,6 @@ def drill(cfg: Settings, clients: Clients, now_utc: datetime, gh_get: GitHubGet 
     """Read every live dependency a real request needs; report each failure, start and write nothing."""
     checks: dict[str, Json] = {}
 
-    def err(exc: Exception) -> str:
-        return f"{type(exc).__name__}: {exc}"[:300]
-
     get = gh_get
     if get is None:
         try:
@@ -541,7 +540,7 @@ def drill(cfg: Settings, clients: Clients, now_utc: datetime, gh_get: GitHubGet 
             checks["github_pat"] = {"ok": bool(token)}
             get = functools.partial(_github_get_as, token)
         except Exception as exc:  # noqa: BLE001 - reported, not raised
-            checks["github_pat"] = {"ok": False, "error": err(exc)}
+            checks["github_pat"] = {"ok": False, "error": failure_location(exc)}
     if get is None:
         checks["github_api"] = {"ok": False, "error": "no token"}
     else:
@@ -549,7 +548,7 @@ def drill(cfg: Settings, clients: Clients, now_utc: datetime, gh_get: GitHubGet 
             full_name = get(f"repos/{GITHUB_OWNER}/nousergon-data").get("full_name")
             checks["github_api"] = {"ok": bool(full_name), "full_name": full_name}
         except Exception as exc:  # noqa: BLE001
-            checks["github_api"] = {"ok": False, "error": err(exc)}
+            checks["github_api"] = {"ok": False, "error": failure_location(exc)}
 
     gate = ask_market_gate(cfg, clients.lam, now_utc) or {}
     if gate.get("_error") or "is_market_hours" not in gate:
@@ -561,7 +560,11 @@ def drill(cfg: Settings, clients: Clients, now_utc: datetime, gh_get: GitHubGet 
         clients.sfn.list_executions(stateMachineArn=cfg.sm_arn(cfg.drill_state_machine), maxResults=1)
         checks["list_executions"] = {"ok": True, "state_machine": cfg.drill_state_machine}
     except Exception as exc:  # noqa: BLE001
-        checks["list_executions"] = {"ok": False, "state_machine": cfg.drill_state_machine, "error": err(exc)}
+        checks["list_executions"] = {
+            "ok": False,
+            "state_machine": cfg.drill_state_machine,
+            "error": failure_location(exc),
+        }
 
     return {
         "drill": True,
@@ -595,7 +598,7 @@ def run(
             )
             rec["started_execution_arn"] = resp["executionArn"]
         except Exception as exc:  # noqa: BLE001 - recorded and alerted, then raised
-            rec["start_error"] = f"{type(exc).__name__}: {exc}"
+            rec["start_error"] = failure_location(exc)
         key = decision_key(cfg, rec, suffix="-outcome")
         write_record(cfg, clients.s3, key, rec)
         logger.info("sf_recovery outcome %s started=%s", key, rec.get("started_execution_arn"))
