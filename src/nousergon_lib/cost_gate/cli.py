@@ -21,6 +21,7 @@ Refs alpha-engine-config-I11228.
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from nousergon_lib.cost_gate import grade
@@ -72,6 +73,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # `coverage` is its own command with its own options, dispatched here rather
+    # than in pyproject.toml so the console entry stays one name. Imported inside
+    # the branch so grading a diff never pays for it.
+    raw = sys.argv[1:] if argv is None else argv
+    if raw[:1] == ["coverage"]:
+        from nousergon_lib.cost_gate import coverage
+
+        return coverage.main(raw[1:])
+
     args = build_parser().parse_args(argv)
 
     doc = grade.load_ssot(args.ssot) if args.ssot else grade.load_ssot()
