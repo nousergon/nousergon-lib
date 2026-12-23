@@ -21,7 +21,15 @@ from hypothesis import strategies as st
 from nousergon_lib import run_check, workflow_health
 from nousergon_lib.github_http import GitHubRateLimitFault
 from nousergon_lib.run_check import ATTENTION_EXIT
-from nousergon_lib.workflow_health import Repository, Schedule, last_fires, main, measure_repository, read_schedule
+from nousergon_lib.workflow_health import (
+    Repository,
+    Schedule,
+    declares_push,
+    last_fires,
+    main,
+    measure_repository,
+    read_schedule,
+)
 
 NOW = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)  # a Tuesday
 REPO = "acme/widgets"
@@ -31,6 +39,7 @@ LIST, TREE, TEXT, RUNS, COMMITS, OLD = (
     "/actions/workflows", "/git/trees/HEAD:.github/workflows", f"/contents/{FILE}?ref=HEAD", "/actions/workflows/7/runs",
     "/commits", f"/contents/{FILE}?ref={'a' * 40}")
 PUSHES = f"{RUNS}?event=push&branch=main&per_page=10&exclude_pull_requests=true"
+NEWEST = f"{RUNS}?branch=main&status=success&per_page=1&exclude_pull_requests=true"
 
 
 def _at(days: float) -> str:
@@ -54,6 +63,11 @@ def _scheduled(cron: str) -> dict[str, object]:
     return _file(f"name: Nightly\non:\n  schedule:\n    - cron: '{cron}'  # comment\njobs: {{}}\n")
 
 
+def _both(cron: str) -> dict[str, object]:
+    """A file that runs on pushes as well as on a schedule."""
+    return _file(f"name: Nightly\non:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '{cron}'\njobs: {{}}\n")
+
+
 def _workflow(**changes: object) -> dict[str, object]:
     return {"id": 7, "name": "Nightly", "path": FILE, "state": "active", "created_at": _at(400), **changes}
 
@@ -68,8 +82,19 @@ def _run_page(runs: list[tuple[float, str]], path: str) -> dict[str, object]:
     if "created" in query:
         limit = datetime.fromisoformat(query["created"][0].removeprefix("<").replace("Z", "+00:00"))
         runs = [run for run in runs if NOW - timedelta(days=run[0]) < limit]
-    found = [{"id": i, "event": query["event"][0], "status": "completed", "conclusion": conclusion, "created_at": _at(age)}
+    found = [{"id": i, "event": query["event"][0] if "event" in query else "schedule", "status": "completed",
+              "conclusion": conclusion, "created_at": _at(age)}
              for i, (age, conclusion) in enumerate(sorted(runs)) if status in ("completed", conclusion)]
+    return {"total_count": len(found), "workflow_runs": found[:int(query["per_page"][0])]}
+
+
+def _successes(runs: list[tuple[float, str]], path: str) -> dict[str, object]:
+    """What GitHub answers to a query without ``event``: the newest successful run of any event."""
+    query = parse_qs(urlsplit(path).query)
+    [status] = query["status"]
+    found = [{"id": i, "event": "schedule", "status": "completed", "conclusion": conclusion, "created_at": _at(age),
+              "updated_at": _at(age)}
+             for i, (age, conclusion) in enumerate(sorted(runs)) if conclusion == status or status == "completed"]
     return {"total_count": len(found), "workflow_runs": found[:int(query["per_page"][0])]}
 
 
@@ -79,12 +104,13 @@ def _push(conclusion: str | None = "success", age: float = 0.2, **changes: objec
 
 
 def _github(cron: str = DAILY, runs: list[tuple[float, str]] | None = None,
-            pushes: list[dict[str, object]] | None = None, **changes: object) -> Replies:
+            pushes: list[dict[str, object]] | None = None, text: dict[str, object] | None = None,
+            **changes: object) -> Replies:
     return {
         LIST: {"total_count": 1, "workflows": [_workflow(**changes)]},
         TREE: {"sha": "0" * 40, "truncated": False, "tree": [
             {"path": "nightly.yml", "type": "blob"}, {"path": "README.md", "type": "blob"}]},
-        TEXT: _scheduled(cron),
+        TEXT: _scheduled(cron) if text is None else text,
         RUNS: _runs("SSS") if runs is None else runs,
         PUSHES: [_push()] if pushes is None else pushes,
         COMMITS: [{"sha": "a" * 40}],
@@ -108,6 +134,8 @@ def _get(replies: Replies) -> Callable[[str], object]:
                 assert "status" not in query
                 return {"total_count": len(reply),
                         "workflow_runs": copy.deepcopy(reply[:int(query["per_page"][0])])}
+            if "event" not in query:  # a success of any event, as the newer-success query asks
+                return _successes(cast("list[tuple[float, str]]", reply), path)
             return _run_page(cast("list[tuple[float, str]]", reply), path)
         return copy.deepcopy(reply)
     return get
@@ -163,7 +191,8 @@ def test_state_from_runs(cron: str, runs: list[tuple[float, str]], state: str, r
 def test_state_of_the_default_branch(
     pushes: list[dict[str, object]], accepted: bool, state: str, reported: str) -> None:
     known = {"nightly": NOW.date()} if accepted else {}
-    measured = _measure(_github(pushes=pushes), **known)
+    # A file that also declares a push trigger, so that no red here is dropped for want of one.
+    measured = _measure(_github(pushes=pushes, text=_both(DAILY)), **known)
     assert (measured.state, reported in measured.detail) == (state, True), measured.detail
     assert "nightly.yml green" not in measured.detail
     if any(push["conclusion"] == "cancelled" for push in pushes) and state == "attention":
@@ -458,3 +487,56 @@ def test_fires_follow_the_declared_timezone_across_daylight_saving() -> None:
 def test_a_schedule_that_cannot_be_followed_raises(schedule: Schedule) -> None:
     with pytest.raises(ValueError):
         last_fires([schedule], datetime(2026, 3, 9, tzinfo=timezone.utc), 1)
+
+
+def test_an_old_push_failure_that_no_push_can_ever_clear_is_not_red() -> None:
+    # The class this fixes: the file no longer runs on pushes, so nothing would ever clear the red.
+    measured = _measure(_github(pushes=[_push("failure", 200)]))
+    assert measured.state == "ok", measured.detail
+    assert "red" not in measured.detail
+
+
+def test_a_lonely_cancelled_push_run_of_a_file_without_the_trigger_is_not_red() -> None:
+    measured = _measure(_github(pushes=[_push("cancelled", 200)]))
+    assert measured.state == "ok", measured.detail
+    assert "red" not in measured.detail
+
+
+def test_a_push_failure_newer_than_every_success_stays_red() -> None:
+    # It failed 0.1 days ago; the newest success of any event is 0.2 days old, so it is older.
+    measured = _measure(_github(pushes=[_push("failure", 0.1)]))
+    assert measured.state == "attention", measured.detail
+    assert "nightly.yml red" in measured.detail
+
+
+def test_a_file_that_still_declares_push_stays_red_however_its_schedule_ran() -> None:
+    # Its scheduled run succeeded after the push failed, but a later push can still clear that.
+    measured = _measure(_github(pushes=[_push("failure", 1)], text=_both(DAILY)))
+    assert measured.state == "attention", measured.detail
+    assert "nightly.yml red" in measured.detail
+
+
+def test_a_newer_success_page_cut_short_is_unknown_and_not_a_dropped_red() -> None:
+    replies = {**_github(pushes=[_push("failure", 200)]), NEWEST: {"total_count": 1, "workflow_runs": []}}
+    measured = _measure(replies)
+    assert measured.state == "unknown", measured.detail
+    assert "nightly.yml red" not in measured.detail
+
+
+@pytest.mark.parametrize(("text", "declared"), [
+    ("on: push\n", True),  # the string form
+    ("on: [push, pull_request]\n", True),  # the list form
+    ("on:\n  push:\n    branches: [main]\n", True),  # the mapping form
+    ("on: [pull_request]\n", False),
+    ("on:\n  pull_request:\n", False),
+    ("on:\n  schedule:\n    - cron: '0 7 * * *'\n", False),
+    ("on:\n", False),
+])
+def test_every_yaml_spelling_of_a_push_trigger_is_read(text: str, declared: bool) -> None:
+    assert declares_push(text) is declared
+
+
+@pytest.mark.parametrize("text", ["", "- a\n", "on: [push", "a: !!timestamp zz\n"])
+def test_an_unreadable_file_raises_value_error_for_its_push_trigger(text: str) -> None:
+    with pytest.raises(ValueError):
+        declares_push(text)
