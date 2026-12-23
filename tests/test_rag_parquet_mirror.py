@@ -13,7 +13,9 @@ import boto3
 import pytest
 from moto import mock_aws
 
-BUCKET = "alpha-engine-research"
+from nousergon_lib.rag.parquet_mirror import DEFAULT_BUCKET
+
+BUCKET = DEFAULT_BUCKET
 
 # nousergon-lib-I265: mirror_document_to_parquet's except-Exception swallow
 # (parquet_mirror.py, deliberate — a mirror failure must never break an
@@ -97,7 +99,7 @@ def test_mirror_document_failure_is_logged_not_raised(s3_client, caplog):
     key = mirror_document_to_parquet(
         document_id="doc-3", ticker="AAPL", sector=None, doc_type="10-K",
         source="sec_edgar", filed_date=date(2026, 7, 1), title=None, url=None,
-        chunks=_sample_chunks(1), s3_client=s3_client, bucket="does-not-exist",
+        chunks=_sample_chunks(1), s3_client=s3_client, bucket="example-missing-bucket",
     )
     assert key is None
     assert "Parquet mirror failed" in caplog.text

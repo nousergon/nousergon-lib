@@ -18,12 +18,12 @@ from nousergon_lib.pipeline_status import templates
 def test_format_success_message_basic_shape():
     out = templates.format_success_message(
         pretty_label="Weekly Freshness SF",
-        execution_arn="arn:aws:states:us-east-1:711398986525:execution:ne-weekly-freshness-pipeline:run-abc",
+        execution_arn="arn:aws:states:us-east-1:123456789012:execution:ne-weekly-freshness-pipeline:run-abc",
     )
     expected = (
         "Weekly Freshness SF SUCCEEDED\n"
         "Console: https://dashboard.nousergon.ai/pipeline-status"
-        "?run=arn:aws:states:us-east-1:711398986525:execution:"
+        "?run=arn:aws:states:us-east-1:123456789012:execution:"
         "ne-weekly-freshness-pipeline:run-abc"
     )
     assert out == expected
@@ -51,14 +51,14 @@ def test_format_success_message_is_two_lines():
 def test_format_failure_message_basic_shape():
     out = templates.format_failure_message(
         pretty_label="Pre-open Trading SF",
-        execution_arn="arn:aws:states:us-east-1:711398986525:execution:ne-preopen-trading-pipeline:run-xyz",
+        execution_arn="arn:aws:states:us-east-1:123456789012:execution:ne-preopen-trading-pipeline:run-xyz",
         failing_state="MorningEnrich",
         cause="States.TaskFailed: exit 1",
     )
     assert out.startswith("Pre-open Trading SF FAILED at state MorningEnrich\n")
     assert (
         "Console: https://dashboard.nousergon.ai/pipeline-status"
-        "?run=arn:aws:states:us-east-1:711398986525:execution:"
+        "?run=arn:aws:states:us-east-1:123456789012:execution:"
         "ne-preopen-trading-pipeline:run-xyz" in out
     )
     assert "Cause (first 280 chars):\nStates.TaskFailed: exit 1" in out

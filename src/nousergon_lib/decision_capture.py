@@ -2,7 +2,7 @@
 Decision-artifact persistence schema for Alpha Engine agent capture.
 
 Every LLM agent invocation across the Alpha Engine stack persists a
-``DecisionArtifact`` to S3 at ``s3://alpha-engine-research/decision_artifacts/
+``DecisionArtifact`` to S3 at ``s3://<research-bucket>/decision_artifacts/
 {YYYY}/{MM}/{DD}/{agent_id}/{run_id}.json``. The artifact captures the full
 prompt + input data snapshot + agent output + cost so each decision can be:
 
@@ -398,7 +398,7 @@ def capture_decision(
         ``LLMResult.span_id``. ``None`` when the call was not traced.
     s3_bucket, s3_prefix
         S3 location overrides. Defaults to
-        ``s3://alpha-engine-research/decision_artifacts/`` per the
+        ``s3://<research-bucket>/decision_artifacts/`` per the
         workstream design.
     s3_client
         For testing — pass a moto-mocked or otherwise stubbed boto3 S3

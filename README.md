@@ -37,6 +37,18 @@ pip install "nousergon-lib[arcticdb] @ git+https://github.com/nousergon/nousergo
 | `[rag-local-ann]` | `pandas`, `pyarrow`, `hnswlib` | `rag.local_ann` — in-process HNSW index over the parquet tier for batch consumers (no Neon egress) |
 | `[dev]` | `pytest`, lint tooling | Local development |
 
+## Shared policy
+
+`nousergon_lib.merge_policy` says who writes a change, who reviews it and what it waits for before it merges, from its complexity label and whether it is a red line. A low change that is no red line merges on green checks. Mid, high, missing, unknown and ambiguous complexity need a pass on that exact head from another model family. A red line needs that pass and the owner's approval.
+
+`nousergon_lib.redline` says what a red line is. Its rules read the change; a repository adds its own paths in `redline-policy.yaml` at its root, read from the base of a change by both the pull request check and `agent_pr`. `python -m nousergon_lib.redline.approval --approver LOGIN` checks the owner's approval in GitHub Actions.
+
+## OpenTofu modules
+
+`tofu/` is not part of the Python package. Pin a module by commit: `source = "git::https://github.com/nousergon/nousergon-lib.git//tofu/edge-proxy?ref=<commit>"`.
+
+- `edge-proxy`: one Cloudflare Worker that proxies one path of each public host to another origin, its routes, and checks on every route in the zone. A route of its own that was lost or changed shows as a pending change, so a nightly check must run `tofu plan -detailed-exitcode` and treat 2 as a failure. Pass the maps from `locals`: OpenTofu prints the call's own line when it refuses a value. A failed live check names the configured route.
+
 ## Modules
 
 ### `logging` — structured logging + flow-doctor attach
@@ -90,7 +102,7 @@ Pure-Python NYSE calendar through 2030. No `pandas-market-calendars` dependency.
 
 ### `env` — environment registry resolver (environment is one setting)
 
-The only reader of the fleet environment registry (`environments.yaml`, a packaged copy of the governance file). Resolves the environment from `NE_ENV` (default `prod`) and returns its account, region, buckets, stores, stacks, topics, instances, SSM prefixes, LLM cap, universe and schedule times (ET) by role, so code never names a literal. Unknown environments, roles and registry keys raise. `NE_ENV_REGISTRY` points it at another registry file. CLI: `python -m nousergon_lib.env check|parity|show`.
+The only reader of the fleet environment registry (the operator's private YAML file; this library ships the schema and the loader, no values). Resolves the environment from `NE_ENV` (default `prod`) and returns its account, region, buckets, stores, stacks, topics, instances, SSM prefixes, LLM cap, universe and schedule times (ET) by role, so code never names a literal. Unknown environments, roles and registry keys raise. `NE_ENV_REGISTRY` (or `registry=`) names the file and is required: with neither, it raises. CLI: `python -m nousergon_lib.env check|show`; `check --registry <path>` also exits 1 when a non-default environment is not isolated from the default one (shared account or bucket, order routes, unmuted pages, fixed instances, same start times). It compares the resource names themselves, whatever role either environment gives them, and the roles both ways: one that is missing, or that the default environment lacks, is an error (a role removed from every environment at once is not seen). The operator names each allowed exception with `--default-route`, `--default-only`, `--shared-store` and `--same-time`.
 
 ```python
 from nousergon_lib import env
@@ -111,7 +123,7 @@ from nousergon_lib.alerts import publish
 
 spec = ArtifactSpec(
     artifact_id="backtest_pit_parity",
-    s3_bucket="alpha-engine-research",
+    s3_bucket="example-research-bucket",
     s3_key_template="backtest/{date}/pit_parity.json",
     cadence="saturday_sf",
     sla_minutes_after_cron=180,
@@ -142,7 +154,7 @@ from nousergon_lib.artifact_resolution import get_json_windowed
 # Walks back day-by-day from run_date (default 10d); skips corrupt mid-writes,
 # returns the freshest GOOD instance + its real provenance date.
 doc, src_date, age_days, key = get_json_windowed(
-    s3_client, "alpha-engine-research", "backtest/{date}/e2e_lift.json", run_date,
+    s3_client, "example-research-bucket", "backtest/{date}/e2e_lift.json", run_date,
 )
 if doc is None:
     ...  # genuinely N/A past the window — never silently graded "today"
@@ -158,7 +170,7 @@ Single source of truth, consolidating ≥4 independent reimplementations of this
 from nousergon_lib.decision_set import load_decision_set, DecisionSetUnavailable, CUT_SCANNER_CANDIDATES
 
 try:
-    result = load_decision_set(cut=CUT_SCANNER_CANDIDATES, bucket="alpha-engine-research")
+    result = load_decision_set(cut=CUT_SCANNER_CANDIDATES, bucket="example-research-bucket")
 except DecisionSetUnavailable:
     ...  # raised, never widened to signals.json::universe — see module docstring
 tickers = result["tickers"]
@@ -220,6 +232,27 @@ cannot disagree. Stdlib + `pyyaml` only.
 workflow-health-semantics --workflow-dir .github/workflows
 ```
 
+### `workflow_health` — scheduled workflows that stopped, never ran, or keep failing
+
+Reads each repository named in the caller's config file through the GitHub REST API and
+states one `Measurement` for it, so `run_check` derives the verdict, stores the record and
+sets the exit status. A workflow is ok only while its newest successful scheduled run is
+younger than its schedule allows. One that cannot be measured is `unknown`, never healthy. A
+known failure can be declared with the last day on which it is accepted. The config format
+is in the module's help. Without `--publish` nothing is stored.
+
+```bash
+python -m nousergon_lib.workflow_health --config workflow-health.yaml
+```
+
+### `workflow_dispatch` — start workflows at a fixed time from a host timer
+
+GitHub starts scheduled workflows hours late under load. `python -m nousergon_lib.workflow_dispatch --config FILE [--publish]`
+mints a GitHub App token with `actions: write` for each configured repository (`github_app`) and sends one
+`workflow_dispatch` event per target through `github_http`. A target is `ok` only on HTTP 204, `attention` on any other
+answer and `unknown` when no token or no answer came; `run_check` derives the verdict. Without `--publish` it mints the
+tokens and starts nothing. No output holds a token or a response body. Needs the `[github-app]` extra.
+
 ### `workflow_filters` — GitHub Actions filter grammar and trigger-scope audit
 
 Evaluates `branches`/`paths` filters with GitHub's documented pattern grammar (`*` stops at
@@ -243,14 +276,15 @@ warned. A reviewed exemption file read at the head (`--exemptions`, default
 refusal into a notice; a malformed or stale entry cannot be graded.
 
 Deployment facts are inputs, never constants: account IDs, buckets and SSM prefixes come from
-the packaged environment registry (or `--environments`); registered resource names,
+the operator's environment registry (`--environments`); registered resource names,
 organisation hostname suffixes and ruling authors come from `--resource-catalog` (JSON with
-`resource_names`, `hostname_suffixes`, `ruling_authors`). Without a catalog those three checks
-are skipped and the run prints a notice. Exit **0** nothing refused, **1** a new generic module,
-**2** could not grade. Needs `git` and `gitleaks` on `PATH`; stdlib + `pyyaml`.
+`resource_names`, `hostname_suffixes`, `ruling_authors`). Without a
+catalog its three checks are skipped; without a registry those facts are recognised by shape,
+which misses some. Either way the run prints a notice. Exit **0** nothing refused, **1** a new generic
+module, **2** could not grade. Needs `git` and `gitleaks` on `PATH`; stdlib + `pyyaml`.
 
 ```bash
-nousergon-private-repo-check --base origin/main --head HEAD --resource-catalog catalog.json
+nousergon-private-repo-check --base origin/main --head HEAD --environments environments.yaml --resource-catalog catalog.json
 ```
 
 ### `agent_schemas` — canonical LLM-output Pydantic schemas
@@ -315,7 +349,7 @@ Requires the `[rag]` extra. Embeddings are Voyage `voyage-3-lite` (512d); the da
 
 #### S3 parquet batch tier + local ANN (config#2958)
 
-`ingest_document` mirrors every document + its chunks to `s3://alpha-engine-research/rag/parquet/doc_type=.../filed_date=.../<doc_id>.parquet` (Hive-partitioned, append-only, best-effort relative to the Neon insert — see `parquet_mirror.py`'s module docstring). Batch consumers (`filing_change_detection`, evals, backtests) read this partition set instead of querying Neon, so a full-corpus batch scan costs **zero Neon egress**:
+`ingest_document` mirrors every document + its chunks to `s3://<research-bucket>/rag/parquet/doc_type=.../filed_date=.../<doc_id>.parquet` (Hive-partitioned, append-only, best-effort relative to the Neon insert — see `parquet_mirror.py`'s module docstring). Batch consumers (`filing_change_detection`, evals, backtests) read this partition set instead of querying Neon, so a full-corpus batch scan costs **zero Neon egress**:
 
 ```python
 from nousergon_lib.rag.local_ann import list_parquet_keys, load_corpus_dataframe, build_local_ann_index
@@ -351,7 +385,7 @@ Exit 0 on `Success`; exit 1 on any terminal non-Success status, send-command fai
 
 ### `ssm_log_capture` — SSM-step log capture + S3 ship-on-exit chokepoint
 
-Pairs with `ssm_dispatcher` on the SSM target side. The dispatcher script tells the target instance to invoke `python -m nousergon_lib.ssm_log_capture run --slug X --log /var/log/X.log -- bash <launcher>`; the target wrapper tees the launcher's stdout/stderr to a local log file and to its own stdout (so the SSM `StandardOutputContent` channel still surfaces output to the dispatcher), then on exit ships the full local log to `s3://alpha-engine-research/_ssm_logs/{slug}/{date}/{host}-{time}.log` regardless of the inner exit code. Replaces the inline `trap 'aws s3 cp ...' EXIT` pattern that broke under ASL `States.Array` escape semantics (2026-05-22 Friday-PM dry-pass catch).
+Pairs with `ssm_dispatcher` on the SSM target side. The dispatcher script tells the target instance to invoke `python -m nousergon_lib.ssm_log_capture run --slug X --log /var/log/X.log -- bash <launcher>`; the target wrapper tees the launcher's stdout/stderr to a local log file and to its own stdout (so the SSM `StandardOutputContent` channel still surfaces output to the dispatcher), then on exit ships the full local log to `s3://<research-bucket>/_ssm_logs/{slug}/{date}/{host}-{time}.log` regardless of the inner exit code. Replaces the inline `trap 'aws s3 cp ...' EXIT` pattern that broke under ASL `States.Array` escape semantics (2026-05-22 Friday-PM dry-pass catch).
 
 ### `ec2_spot` — capacity-resilient spot-launch chokepoint
 
@@ -363,7 +397,7 @@ Extracted (config#2106) from two independent implementations of the same three p
 
 ### `locks` — producer-side writer locks via S3 conditional PUT
 
-`universe_writer_lock(writer_id, ttl_seconds=3600)` context manager that uses `PutObject(IfNoneMatch="*")` to claim a single-writer lease on `s3://alpha-engine-research/locks/universe-writer.lock`. The first writer's conditional PUT succeeds; subsequent writers get `LockHeldByAnotherWriterError` carrying the live `LockHolder` body (writer_id + started_at + ttl_epoch + hostname + pid) for operator diagnostics. Soft-TTL self-recovery deletes-and-re-acquires when the on-disk lock's `ttl_epoch` has elapsed; the operator-side S3 lifecycle on `locks/` (expires-after-days=1) is the hard backstop. Release on context exit is best-effort and never masks an inner exception. Closes the producer-side half of the same single-writer-per-resource invariant the SF MutualExclusionGuard (DynamoDB-side) covers at the Step Function entry point; the lib lift is the chokepoint that picks up the third adopter for free (predictor weight-promote, backfill loops, etc.).
+`universe_writer_lock(writer_id, ttl_seconds=3600)` context manager that uses `PutObject(IfNoneMatch="*")` to claim a single-writer lease on `s3://<research-bucket>/locks/universe-writer.lock`. The first writer's conditional PUT succeeds; subsequent writers get `LockHeldByAnotherWriterError` carrying the live `LockHolder` body (writer_id + started_at + ttl_epoch + hostname + pid) for operator diagnostics. Soft-TTL self-recovery deletes-and-re-acquires when the on-disk lock's `ttl_epoch` has elapsed; the operator-side S3 lifecycle on `locks/` (expires-after-days=1) is the hard backstop. Release on context exit is best-effort and never masks an inner exception. Closes the producer-side half of the same single-writer-per-resource invariant the SF MutualExclusionGuard (DynamoDB-side) covers at the Step Function entry point; the lib lift is the chokepoint that picks up the third adopter for free (predictor weight-promote, backfill loops, etc.).
 
 ### `dispatch_lease` — per-lane singleton dispatch lease (async-hold, TTL + forced override)
 
@@ -500,6 +534,55 @@ token minted through `nousergon_lib.github_app` narrowed to `issues: write`.
 headline, because the headline's indispensable content is that comment's permalink. Both tracker
 calls raise, so a failed post means the job's manifest is `failed` and no message is sent.
 
+### `github_app` — App installation tokens and the Git credential helper (console entry: `git-credential-github-app`)
+
+`installation_token()` mints a short-lived token narrowed by permissions and repositories. The helper
+puts it behind Git's credential-helper protocol. Every grant is a **mode** in the operator's own
+config: exact permissions (GitHub's documented repository permission names, `read`/`write` only) and an
+explicit repository allow-list. The library holds no grant. The config names the SSM parameter *name*
+prefix that holds the App credentials, never their values. Nothing is cached on disk. Each request writes one `key=value` line to stderr
+(`op`, `mode`, `repo`, `outcome=issued|refused|mint_failed`, a stable `reason` code, `status`), never the
+token. Every failure, a bad config file included, ends in that one event; a host alarms on
+`outcome=refused|mint_failed`. `mode_token()` raises the same pair as `CredentialError` (`outcome`,
+`reason`: `secret_unavailable` when the App key cannot be read, `mint` when the provider is unavailable,
+`malformed` when it returns no usable token, else `unexpected_<ExceptionClass>`); both entry points reach
+the provider through one boundary that catches every exception, so no failure leaves either untyped.
+
+```yaml
+github_app:                      # top-level key of the operator's YAML config
+  owner: <org>
+  ssm_prefix: <ssm-name-prefix>   # a parameter NAME prefix; reads <prefix>github_app_id, _installation_id, _private_key
+  modes:
+    <mode>: {permissions: {<repository-permission>: read|write}, repositories: [<repo>]}
+```
+
+`git config credential.https://github.com.helper "github-app --config <file> --mode <mode>"` and
+`credential.https://github.com.useHttpPath true`. `git-credential-github-app --config <file> --mode <mode>
+token <repo>` prints a token for API calls. In-process callers use `CredentialConfig.load()` and
+`mode_token(config, mode, repo)`. A repository or owner outside the mode exits 1 with nothing minted. The file is
+read with `nousergon_lib.yaml_strict.safe_load_unique` (`UniqueKeyLoader`: PyYAML's safe loader refusing a
+repeated key at any depth), the one duplicate-refusing loader for fleet config readers.
+
+### `agent_pr` — agent pull requests opened and merged as the App (console entry: `nousergon-agent-pr`)
+
+`open` and `merge` run in the operator's own workflow, where the App's credentials are; `request` runs in an agent's
+session, asks that workflow to do it and waits for the result. Which repositories each may act on is the `open` and
+`merge` modes of the `github_app` config above. `merge` lands one exact commit, by the merge queue or by squash, and
+refuses a moved head, a draft, a check that is not green, and a change that is on a red line or can't be classified.
+It never approves. Every step prints one JSON line; a refusal carries a fixed `reason`.
+
+```bash
+export AGENT_PR_WORKFLOW=<owner>/<repo>/agent-pr.yml
+nousergon-agent-pr request open --repo <name> --head <pushed-branch> --title "<title>" --body-file body.md
+nousergon-agent-pr request merge --repo <name> --pull <number> --head <full-commit-sha>
+```
+
+### `component_registry` — one declaration per component, from several folders
+
+One YAML file per component says who owns it, where it runs and where its signals are. `load(*folders)` reads
+folders from several homes as one registry, gives each row with the file it came from, and raises if an id or alias
+is declared in two of them or any file can't be read. `python -m nousergon_lib.component_registry FOLDER... [--beside FOLDER]` checks every field too.
+
 ### `egress.routes` — published LLM egress-proxy route contract
 
 `nousergon_lib.egress.routes` publishes, as a versioned artifact with a JSON Schema beside it, **which upstream hosts a multi-tenant LLM egress-proxy deployment serves and how each is authenticated** — `box_upstream_hosts()`, `laptop_upstream_hosts()`, `upstream_hosts(table)`, `table(name)`, `load_contract()`, `load_schema()`. A request naming a host absent from the table is refused by the proxy with `unknown upstream host`, so anything deciding which model rows are *servable* has to know the table; publishing it here is what lets a consumer read it with **no credential** instead of checking out the private repo that configures the proxy (alpha-engine-config-I8337). The artifact carries upstream host, path prefix and auth mode only — no key-environment names, no ports, no host of ours — and `tests/test_egress_routes_contract.py` asserts that. Deployments are never unioned: `box` and `laptop` are different tables. Stdlib only.
@@ -517,6 +600,20 @@ functions rather than a copy of the AST walk (alpha-engine-config-I10226 — lif
 adoption per `policy-shared-code` once the class was measured in five sibling repos). Stdlib +
 `pyyaml` only.
 
+### `testing.new_tests` — which new tests run no new code
+
+`python -m nousergon_lib.testing.new_tests --run` runs the whole suite and lists each new test function whose lines are all run by other tests too, with the test that shares most of them. It is a question, not a check: a listed test is fine if it checks a new input or result, and the exit status is 0 either way. Mark one with `@pytest.mark.regression("what broke")` to have it only counted (`--marker` names another marker). A missing file, one without contexts, one from a few test files, or one older than any Python file prints "Not measured". Needs `pytest-cov`.
+
+Each repository opts in. In CI it needs a checkout with `fetch-depth: 2` (so that `HEAD^1`, the pull request's base, is there) and, on Python 3.14, `COVERAGE_CORE=ctrace`: that version's default core credits a line only to the first test that ran it, so the report would wrongly list nothing.
+
+```yaml
+- run: python -m pytest --cov --cov-context=test
+  env: {COVERAGE_CORE: ctrace}
+- run: python -m nousergon_lib.testing.new_tests --data .coverage --base HEAD^1 | tee -a "$GITHUB_STEP_SUMMARY"
+  if: github.event_name == 'pull_request'
+  continue-on-error: true
+```
+
 ### `http_retry` — bounded-backoff transient-API retry chokepoint
 
 `request_with_retry(url, *, params, session, transient_status, ...)` returns the final `requests.Response` after retrying the transient class — 429 + 5xx responses (honoring `Retry-After`) and `Timeout`/`ConnectionError` network errors — with exponential backoff + full jitter; an exhausted network error raises `HttpRetryError` (api-key-scrubbed), while a persistent transient-status response is returned for the caller to interpret (so a 403, not in the transient set, is handed back for e.g. polygon's `PolygonForbiddenError` conversion). Also exposes the low-level `backoff_delay(attempt, *, base, cap, retry_after)` and `scrub_api_keys(msg)` (masks `api_key=`/`apiKey=` querystring values) for consumers with bespoke loops (the rate-limited `polygon_client` keeps its own loop + 403 + JSON parse and reuses just the delay math + scrubber). Consolidates the four mirrored alpha-engine-data retry sites (FRED fetch, polygon client, preflight reachability, FRED repair) into one policy so they stop drifting (L4499). Stdlib + `requests` only.
@@ -531,6 +628,32 @@ from nousergon_lib.quant.factor_risk import estimate_factor_model, portfolio_ris
 `github_http.safe_urlopen(req, *, timeout=None, absent_ok=False)` enforces https, bounds every call with a default timeout, and retries on top of `krepis.http_retry.call_with_retry` using GitHub's own rules: 429/5xx and dropped connections; a 403 only on rate-limit evidence (`x-ratelimit-remaining: 0`, `Retry-After`, or a "rate limit" body), waiting until `Retry-After` or `x-ratelimit-reset`, capped; a 404 on a `/repos/{owner}/{name}/…` sub-resource only while the repository itself resolves. A persistent rate-limit 403 raises `GitHubRateLimitFault` and a persistent sub-resource 404 raises `GitHubApiFault` (both `HTTPError`s), so the message says the token's scope is not the cause. `api_json(method, path, token, body)` is one REST call returning `(json, Link)`.
 
 `github_repos` takes the organisation as an argument: `list_org_repos(org, token)` and `list_org_repos_archived_flags(org, token)` page `/orgs/{org}/repos` live; `search_prs_org_wide(org, query_suffix, token, ...)` and `gh_search_prs_org_wide(org, gh_json_fn, search_args, ...)` search open PRs org-wide and fall back to a per-repository loop; `open_issues(repo, fields=...)`, `open_issue_count(repo)` and `search_issues(repo, search, fields=...)` raise rather than return a truncated listing. Each accepts an injected transport (`rest_fn` / `gh_json_fn`). Stdlib + `krepis` only.
+
+### `run_check` — one verdict for every scheduled check
+
+`run_check(check_id, measure, *, label, expected, bucket, cadence_minutes, grace_minutes, publish=False, on_published=None)` runs `measure()`, derives the verdict, publishes the record the console reads and returns the exit status. `measure` returns `Measurement(key, state, detail, observed_at, max_age, final_at)` with state `ok`, `attention` or `unknown`; it never states a verdict. `expected` is a tuple or frozenset of the keys the check's configuration declares, fixed before measuring. The verdict is `error` when nothing is declared, a declared key is missing, a key is undeclared or measured twice, a measurement is `unknown`, older than its `max_age` when the run ends, `ok` with a `final_at` later than its reading or the start of the run, or not a valid `Measurement`, or `measure` raises (published as the exception type and code location, never its text); `attention` when any measurement says so; else `ok`. A refused measurement is published as the rule it broke, with the declared key it measured or, if it is invalid or its key is not declared, its position. An undeclared key and a refused measurement's detail are never published. During the run, log records from other packages show only logger name and level, warnings only their category, and uncaught exceptions only type and code location; this holds for the whole process, so a second `run_check` in it at the same time is refused. An interrupt returns 130.
+
+The exit status is 0 only for a published `ok`, 3 only for a published `attention`, and 1 for an `error` or a failed publish, so anything but `ok` fails the systemd unit that runs the check, and the unit's failure hook is the alarm. `run_check` does not page. The record says when it goes stale: `valid_until` is the start plus the cadence plus the grace. `on_published()` runs after an `ok` or `attention` record is stored, and a check that reports an event once marks it as reported there, so an event in an `error` run is reported again; if it raises, the exit status is not 0. Without `publish` nothing is written: the record is printed and the exit status is 1. Run each check id from one unit, which alone publishes; two processes publishing one check id at once are not supported. Import it with `from nousergon_lib.run_check import Measurement, run_check`.
+
+### `spend` — month-to-date spend per line, as one document and one check
+
+`python -m nousergon_lib.spend.monitor --config FILE --publish` reads each configured line's month-to-date dollars (DeepInfra so far), writes `<document>YYYY-MM.json` and runs as one `run_check`. A row's `status` is `ok` only when this run read the line; a failed read is `error` with no figure, never zero. A line is `attention` while it is past a threshold in `alert_at_percent` that no published record has reported this month. The document marks it as reported only after a record that is not `error` is stored, so a failed or killed run repeats a report and never loses it. After that the line is `ok`, which means "nothing new to act on", and its detail gives the share of the budget spent. While the check is already failing, a service that messages only on a change sends nothing for any new threshold, on the same line or another: read the record. A reading below one from earlier in the month counts as unread; if the provider corrected its bill, the operator may delete the month's document, and then every line reports the thresholds it is past again. A threshold passed after the month's last run is not reported. An unreadable line keeps its last good reading for `max_unread_hours`, then the check is an error. The config is `spend.models.SpendConfig`. The document is replaced only if it is still the version the run read; a conflict fails the run and is not retried. The caller needs read, write and list permission on the prefix. Without `--publish` nothing is written.
+
+### `alert_delivery` — does an alert sent from here reach the alert log
+
+`python -m nousergon_lib.alert_delivery --bus BUS --log s3://BUCKET/PREFIX/ --identity NAME --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]` sends one alert marked as a synthetic probe to the EventBridge bus and looks for its nonce in the log that readers of alerts use. It is `attention` when the bus answers that it did not take it or it does not arrive in time, and `unknown` when the call itself fails or the log can't be read. The probe is also the log's coverage marker: readers close nothing while the last one is too old, so run it well within the longest gap they allow. Without `--publish` nothing is sent. The caller needs `events:PutEvents` on the bus and read and list on the log.
+
+### `actions_billing` — daily GitHub Actions minutes against a daily cap
+
+`python -m nousergon_lib.actions_billing --org ORG --daily-cap N --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]` (`--help` lists the rest) reads the organization's billing usage report, writes one `actions_usage_daily` row for each of the newest settled UTC days and grades those days through `run_check`. It counts every Actions minute billed to the organization except standard runners in public repositories, which are free. GitHub says what is public now, not what was, so each run first stores the list of repositories in `github_repository_snapshots`, and a day is judged only by the lists from the last one before it to the first one after it. If they do not all agree about a repository that used minutes, the day is `unknown`. So the first days after the first run are `unknown`. A day with no usage line, or with any line that cannot be used, is `unknown` too; a day with only free minutes is `ok`. An `unknown` day is not stored, and a row is never replaced by one with a lower total of all lines. A day over the cap is `attention`. Days that have not settled are not graded, stored or mentioned, so a breach is reported only once its day has settled. A row is replaced only by a run that started later by the database's clock. Without `--publish` nothing is stored or published, and the stored lists are only read. The token (billing, and the list of all repositories) and database come from `GITHUB_BILLING_TOKEN` and `DATABASE_URL`. Needs the `[postgres]` extra.
+
+### `success_share` — the share of each component's runs that finished correctly, reruns included
+
+`python -m nousergon_lib.success_share --config FILE [--publish]` counts, once a day, the runs of each declared systemd timer and scheduled GitHub Actions workflow from the journal and GitHub's run list, stores them, and grades the last four weeks against one target through `run_check`. The jobs report nothing themselves. The config format and the rules are in the module's docstring (`--help` prints it). Needs the `[postgres]` extra.
+
+### `repo_lines` — lines per repository, once a day
+
+`python -m nousergon_lib.repo_lines --org ORG --repo NAME [--repo NAME] --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]` counts each repository's default branch with pygount and writes one `repo_lines_daily` row per repository and day: `code`, `config`, `docs`, `unknown_files`, `generated_files` and the figures per language. The last 90 days are published as `ops/checks/repo-lines/rows.json`. A repository that can't be counted is `unknown` in the `run_check` record and gets no row. There is no limit to pass or fail. The token and database come from `GITHUB_TOKEN` and `DATABASE_URL`. Needs the `[repo-lines]` extra.
 
 ### `repo_roster` — a validated YAML roster that classifies an organisation's repositories by role
 

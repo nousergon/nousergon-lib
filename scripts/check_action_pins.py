@@ -46,7 +46,7 @@ every object endpoint — byte-identical to a deleted SHA. That case names the
 access problem instead, because the fix is a token, not a repin.
 
 **The logic lives in ``nousergon_lib.action_pins``, not here.** This file is the
-CLI: it walks workflow files, owns the HTTP transport, and words each finding.
+CLI: it walks workflow files, chooses credentials, and words each finding.
 Parsing ``uses:`` values, the 40-hex SHA rule, and the commit/blob/tag/unreadable
 classification are the shared module's, so a second guard asks the same
 question and gets the same answer.
@@ -62,11 +62,8 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
-import urllib.error
-import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
@@ -90,35 +87,9 @@ from nousergon_lib.action_pins import (  # noqa: E402 -- bootstrap must precede
     parse_uses,
     ref_shape,
 )
-
-_API = "https://api.github.com"
-
-
-# ── GitHub reads ─────────────────────────────────────────────────────────────
-
-
-def _get(path: str, token: str | None) -> tuple[int, Any]:
-    """GET *path* off the API. Returns (status, decoded-body-or-None).
-
-    404 and 422 are answers, not faults: they are how the API says "no such
-    object of that type". Everything else raises, because a guard that cannot
-    reach GitHub has not checked anything and must not say it has.
-    """
-    req = urllib.request.Request(f"{_API}/{path}")  # noqa: S310 -- literal https host
-    req.add_header("Accept", "application/vnd.github+json")
-    req.add_header("X-GitHub-Api-Version", "2022-11-28")
-    if token:
-        req.add_header("Authorization", f"Bearer {token}")
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 -- as above
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code in (404, 422):
-            return exc.code, None
-        detail = exc.read().decode("utf-8", "replace")[:400]
-        raise ResolutionError(f"GET /{path} -> HTTP {exc.code}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise ResolutionError(f"GET /{path} -> {exc.reason}") from exc
+from nousergon_lib.action_pins import (
+    get_github_object as _get,
+)
 
 
 def classify_ref(owner_repo: str, sha: str, token: str | None = None) -> str | None:

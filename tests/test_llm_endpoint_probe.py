@@ -76,7 +76,7 @@ class TestParityWithFundedDepthProbe:
         assert probe.classify(404, "model not found") == "not_served"
 
     #: Shape reproduced from the dashboard box's
-    #: s3://alpha-engine-research/ops/router-funded-depth/latest.json,
+    #: s3://example-research-bucket/ops/router-funded-depth/latest.json,
     #: ran_at 2026-08-25T11:31:47Z (a live "unknown upstream host" refusal),
     #: with the provider hostnames replaced by placeholders — this test
     #: exercises `classify()`'s marker match, not any specific provider, and
