@@ -8,7 +8,8 @@ jscpd:
 vulture:
   min_confidence: 80
   exclude: ['*/tests/*', '*/test/*', '*/test_*.py', '*/*_test.py', '*/conftest.py']
-  report: [import, function, class, method, property, unreachable_code]
+  # Ruff reports unused imports, in the files this list leaves in.
+  report: [function, class, method, property, unreachable_code]
 actionlint:
   # Regular expressions matched to "<kind>: <message>". Only what makes GitHub refuse a file is reported: it then
   # runs none of the file's checks, and nothing turns red. actionlint's advice on style and security is left out.

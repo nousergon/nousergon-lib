@@ -3,7 +3,16 @@ rules:
     languages: [generic]
     severity: ERROR
     message: Put fleet Python dependency revisions in the owning requirements or pin file.
-    pattern-regex: '(?i)(?:nousergon[-_]lib|krepis|praxis[-_]sweep)\s*(?:==\s*v?\d+(?:\.\d+)+|@\s*git\+[^\s''"]+@(?:[0-9a-f]{7,40}|v?[0-9]+(?:\.[0-9]+)+)(?=[\s''"#;]|$))'
+    patterns:
+      - pattern-regex: '(?i)(?:nousergon[-_]lib|krepis|praxis[-_]sweep)\s*(?:==\s*v?\d+(?:\.\d+)+|@\s*git\+[^\s''"]+@(?:[0-9a-f]{7,40}|v?[0-9]+(?:\.[0-9]+)+)(?=[\s''"#;]|$))'
+      # A comment. Not a line of a script's inline metadata, whose pins are installed (PEP 723).
+      - pattern-not-regex: '(?m)^[ \t]*#(?![ \t]*(?:dependencies[ \t]*=[ \t]*\[[^\n]*)?["''])[^\n]*|[ \t]#[^''"\n]*$'
+      # A docstring, the first string of a Python file, or of a def or class. \K starts the match at the string.
+      - pattern-not-regex: >-
+          (?smx)
+          (?:\A(?:\s|\x{FEFF}|\#[^\n]*\n)*
+          |^[ \t]*(?:(?:async[ \t]+)?def\b|class\b|\))[^\n]*:[ \t]*(?:\#[^\n]*)?\n(?:\s|\#[^\n]*\n)*)
+          \K[rRuU]?("""|'''|"|').*?\1
     paths:
       include: ['*.sh', '*.py', '*.yaml', '*.yml', 'Containerfile*', 'Dockerfile*']
       exclude:

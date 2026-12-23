@@ -212,3 +212,31 @@ def main(argv=None):
     # ok: rejected-config-value-in-traceback
     print(json.dumps(Config.model_validate(config).model_dump()))
     return 0
+
+
+def install(run, name: str = "tool") -> None:  # a header with a colon in it
+    # ok: fleet-dependency-pin-home
+    """Install what the lock names. A lock with krepis==0.54.0 failed."""
+    # ok: fleet-dependency-pin-home
+    # nousergon-lib==0.124.130 was the last release without it.
+    run(name)  # ok: fleet-dependency-pin-home
+    run(name)  # as krepis==0.54.0 did
+    # ruleid: fleet-dependency-pin-home
+    run(name, "krepis==0.54.0")  # why
+    # ruleid: fleet-dependency-pin-home
+    run("""pip install 'nousergon-lib @ git+https://example.com/lib@v0.124.130#egg=lib'""")
+
+
+class Installer:
+    # ok: fleet-dependency-pin-home
+    """Replaces krepis==0.54.0."""
+
+    # ruleid: fleet-dependency-pin-home
+    needs = ["krepis==0.54.0"]
+
+
+# The inline metadata of a script is what an installer reads.
+# ruleid: fleet-dependency-pin-home
+# dependencies = ["krepis==0.54.0"]
+# ruleid: fleet-dependency-pin-home
+#   "krepis==0.54.0",

@@ -51,6 +51,11 @@ def block(name, lines=30):
     return "".join(f"{name}_{n} = compute({name}, {n}) + offset[{n * 7}]\n" for n in range(lines))
 
 
+def _unused(cwd, line, name):
+    message = f"`{name}` imported but unused"
+    return {"code": "F401", "filename": str(cwd / "code.py"), "location": {"row": line}, "message": message}
+
+
 def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, monkeypatch, jscpd):
     base, head, reference = (tmp_path / name for name in ("base", "head", "reference"))
     for tree in (base, head, reference):
@@ -69,14 +74,14 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
         if command == "jscpd":
             calls.append((command, base if len(calls) == 0 else head))
             return jscpd(argv, cwd, codes)
-        if command == "vulture":
-            path = Path(argv[-2])
-            assert path.name == "code.py"
-            calls.append((command, path.parent))
-            assert argv[1:3] == ["--min-confidence", "80"]
-            assert codes == (0, 1, 3)
-            previous = f"{path}:1: unused import 'previous' (90% confidence)\n"
-            return done(previous + (f"{path}:2: unused import 'new' (90% confidence)\n" if path.parent == head else ""), 3)
+        if command in ("vulture", "ruff"):
+            assert [Path(name).name for name in argv[-2:]] == ["code.py", "copies.py"]
+            tree = head if "x = 1" in (cwd / "copies.py").read_text(encoding="utf-8") else base
+            calls.append((command, tree))
+            if command == "vulture":
+                assert argv[1:3] == ["--min-confidence", "80"]
+                return done("code.py:1: unreachable code after 'return' (100% confidence)\n", 3)
+            return done(json.dumps([_unused(cwd, 1, "previous"), *([_unused(cwd, 2, "new")] if tree == head else [])]))
         assert command == "semgrep"
         calls.append((command, cwd))
         match = {
@@ -109,7 +114,9 @@ def test_comparison_reports_only_new_findings_and_scans_both_trees(tmp_path, mon
         principles_review.Finding("one_home", "code.py", 2, "Use the pin file"),
         principles_review.Finding("no_duplication", "copies.py", 32, "Duplicates reference/code.py; also in unchanged.py"),
     ]
-    assert calls == [(name, tree) for name in ("jscpd", "semgrep", "vulture") for tree in (base, head)]
+    assert calls == [(name, tree) for name in ("jscpd", "semgrep") for tree in (base, head)] + [
+        (name, tree) for tree in (base, head) for name in ("vulture", "ruff")
+    ]
 
 
 @pytest.fixture
@@ -119,7 +126,7 @@ def package_scan(tmp_path, monkeypatch, jscpd):
     def tool(argv, cwd, codes=(0,)):
         if argv[0] == "jscpd":
             return jscpd(argv, cwd, codes)
-        return semgrep(cwd) if argv[0] == "semgrep" else done()
+        return semgrep(cwd) if argv[0] == "semgrep" else done("[]" if argv[0] == "ruff" else "")
 
     monkeypatch.setattr(principles_review, "_run", tool)
     installed = release(tmp_path / "site-packages", "acme_core", "Acme.Core", {"env.py": ENV, "util.py": UTIL})
@@ -142,6 +149,8 @@ def package_scan(tmp_path, monkeypatch, jscpd):
             jscpd=JSCPD,
             actionlint=CONFIG["actionlint"],
             vulture_confidence=80,
+            vulture_exclude=CONFIG["vulture"]["exclude"],
+            vulture_report=CONFIG["vulture"]["report"],
         )
         if reasons:
             return [(row.file, row.line, row.reason) for row in findings]
@@ -304,7 +313,7 @@ def broken_scan(package_scan, monkeypatch):
             read = [name for name in payload["paths"]["scanned"] if not (cwd / name).read_bytes().startswith(b"%PDF")]
             payload["paths"]["scanned"] = read
             return done(json.dumps(payload))
-        broken = [path for path in argv if path.endswith("broken.py") and "secret" in Path(path).read_text("utf-8")]
+        broken = [path for path in argv if path.endswith("broken.py") and "secret" in (cwd / path).read_text("utf-8")]
         if argv[0] == "vulture" and broken:
             return done("", 1, f"{broken[0]}:1: '(' was never closed at \"secret = (\"\n")
         return others(argv, cwd, codes)
@@ -344,6 +353,55 @@ def test_honest_file_that_no_rule_or_tool_reads_is_not_an_error(broken_scan, tmp
     (tmp_path / "rules.yaml").write_text("rules: [{id: pin, paths: {include: ['*.yaml']}}]", encoding="utf-8")
     zipapp = b"#!/usr/bin/env python3\nPK\x03\x04\x00\xff"
     assert broken_scan(CONSUMER, {**CONSUMER, "text.sh": BROKEN["text.sh"], "tool": zipapp}) == []
+
+
+@pytest.fixture
+def unused_scan(package_scan, monkeypatch):
+    """Scan with the real vulture and ruff."""
+    for name in ("vulture", "ruff"):
+        if shutil.which(name) is None:
+            if os.environ.get("CI"):
+                pytest.fail(f"{name} is not installed; see the install step in test.yml")
+            pytest.skip(f"{name} is not installed")
+    others = principles_review._run
+
+    def run(argv, cwd, codes=(0,)):
+        return (RUN if argv[0] in ("vulture", "ruff") else others)(argv, cwd, codes)
+
+    monkeypatch.setattr(principles_review, "_run", run)
+    return lambda name, text: package_scan({"app.py": "x = 1\n"}, {"app.py": "x = 1\n", name: text}, reasons=True)
+
+
+UNREACHABLE = "def f():\n    return 1\n    print()\n"
+
+
+@pytest.mark.parametrize("comment", ["# type: a note, not a type", "#type: xpub=BIP44, old", "x = []  # type: list of names"])
+def test_words_after_a_type_comment_do_not_stop_the_scan_or_hide_unused_code(unused_scan, comment):
+    assert unused_scan("note.py", f"import os\n{comment}\n{UNREACHABLE}") == [
+        ("note.py", 1, "Unused code: import"),
+        ("note.py", 5, "Unused code: unreachable_code"),
+    ]
+
+
+def test_import_used_only_in_a_quoted_type_is_used(unused_scan):
+    text = """\
+from __future__ import annotations
+from typing import TYPE_CHECKING, SupportsFloat, cast
+if TYPE_CHECKING:
+    from email.message import Message, Unused
+def f(message: "Message") -> float:
+    return float(cast("str | SupportsFloat", message))
+"""
+    assert unused_scan("quoted.py", text) == [("quoted.py", 4, "Unused code: import")]
+
+
+def test_import_that_asks_whether_a_package_is_installed_is_used(unused_scan):
+    assert unused_scan("probe.py", "try:\n    import boto3\nexcept ImportError:\n    print('no boto3')\n") == []
+
+
+@pytest.mark.parametrize("name", ["pkg/__init__.py", "tests/helper.py", "test_it.py"])
+def test_unused_import_is_not_reported_in_a_package_file_or_a_test(unused_scan, name):
+    assert unused_scan(name, "import os\n") == []
 
 
 def test_tool_warning_about_the_code_it_reads_is_not_mistaken_for_a_read_error(tmp_path):
@@ -431,6 +489,11 @@ def _partial_jscpd(change):
             lambda argv, *_: done(f"{argv[-1]}:1: unused import 'os' (90% confidence)\n", 3, "bad.py:1: invalid syntax"),
             id="vulture-partial",
         ),
+        pytest.param(
+            "ruff",
+            lambda argv, cwd, _: done(json.dumps([{**_unused(cwd, 1, "x"), "code": None, "filename": str(cwd / "lib/copy.py")}])),
+            id="ruff-partial",
+        ),
     ],
 )
 def test_tool_that_read_only_part_is_an_error_not_a_clean_scan(package_scan, monkeypatch, jscpd, name, tool):
@@ -440,7 +503,7 @@ def test_tool_that_read_only_part_is_an_error_not_a_clean_scan(package_scan, mon
         return tool(argv, cwd, jscpd) if argv[0] == name else others(argv, cwd, codes)
 
     monkeypatch.setattr(principles_review, "_run", run)
-    with pytest.raises((RuntimeError, KeyError), match="did not read|names no changed|statistics"):
+    with pytest.raises((RuntimeError, KeyError), match="(did|could) not read|names no changed|statistics"):
         package_scan(CONSUMER, {**CONSUMER, "lib/copy.py": B})
 
 
@@ -633,8 +696,8 @@ def git_scan(tmp_path, monkeypatch, jscpd):
             return jscpd(argv, cwd, codes)
         if argv[0] == "semgrep":
             return semgrep(cwd)
-        assert argv[0] == "vulture"
-        return done()
+        assert argv[0] in ("vulture", "ruff")
+        return done("[]" if argv[0] == "ruff" else "")
 
     monkeypatch.setattr(principles_review, "_run", tool)
 
