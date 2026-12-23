@@ -586,6 +586,35 @@ def repository(host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> R
     return Repository(host, tmp_path, monkeypatch)
 
 
+def _write_deploy_service(repository: Repository, home: str, protect: str) -> None:
+    host = repository.host
+    host.block["home"] = home
+    config = host.root / "current/config/config.yaml"
+    host.unit_content["example-deploy.service"] = (
+        "[Service]\nType=oneshot\n"
+        f"ExecStart=/usr/bin/python3 -I -m nousergon_lib.host_deploy --config {config} deploy\n{protect}"
+    )
+    _ = host.write(repository.root / "example")
+
+
+@pytest.mark.parametrize("home, value", [("/home/x", "yes"), ("/root", "true"), ("/run/user/1", "tmpfs"),
+                                         ("/home", "on"), ("/root/x", "1")])
+def test_a_home_that_the_deploy_unit_hides_is_refused(
+    repository: Repository, capsys: pytest.CaptureFixture[str], home: str, value: str,
+) -> None:
+    _write_deploy_service(repository, home, f"ProtectHome={value}\n")
+    assert repository.check() == 1
+    output = capsys.readouterr().err
+    assert home in output and "the deploy unit hides this home from its own commands" in output
+
+
+@pytest.mark.parametrize("home, protect", [("/", "ProtectHome=yes\n"), ("/opt/x", "ProtectHome=yes\n"),
+                                           ("/home/x", ""), ("/home-sibling", "ProtectHome=yes\n")])
+def test_a_home_that_the_deploy_unit_can_see_passes(repository: Repository, home: str, protect: str) -> None:
+    _write_deploy_service(repository, home, protect)
+    assert repository.check() == 0
+
+
 def test_a_long_file_is_named_but_never_blocks_a_merge(
     repository: Repository, capsys: pytest.CaptureFixture[str]
 ) -> None:
