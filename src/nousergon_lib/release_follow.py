@@ -319,19 +319,28 @@ class Follower:
         owner = self.repository.split("/")[0]
         pulls = _rows(self.github.get(
             f"{api}/pulls?state=all&per_page=100&head={owner}:{urllib.parse.quote(branch, safe='/')}"))
-        if any(pull.get("state") == "closed" and not pull.get("merged_at") and pull.get("title") == title
-               for pull in pulls):
+        # A decline is read from the closed proposal's own head commit, which never changes, not from its title,
+        # which a failed retitle can leave behind.
+        if any(self.proposes(_obj(pull.get("head")).get("sha")) == title
+               for pull in pulls if pull.get("state") == "closed" and not pull.get("merged_at")):
             return "declined"
         open_pull = next((pull for pull in pulls if pull.get("state") == "open"), None)
         refs = _rows(self.github.get(f"{api}/git/matching-refs/heads/{branch}"))
         head = next((_obj(ref.get("object")).get("sha") for ref in refs
                      if ref.get("ref") == f"refs/heads/{branch}"), None)
-        if open_pull is not None and head is not None:
-            commit = _obj(self.github.get(f"{api}/git/commits/{head}"))
-            same = str(commit.get("message", "")).splitlines()[:1] == [title]
+        body = self.body(config, deploy, newest)
+        if open_pull is not None and head is not None and self.proposes(head) == title:
             pull = _obj(self.github.get(f"{api}/pulls/{open_pull.get('number')}"))
-            if same and pull.get("mergeable") is not False:
-                return "pull_open"
+            if pull.get("mergeable") is not False:
+                # The branch already carries this version: only the pull request's words may lag (a retitle that
+                # failed after the branch moved). Repair them here rather than leave a proposal that misdescribes
+                # its own diff.
+                if (pull.get("title"), pull.get("body")) == (title, body):
+                    return "pull_open"
+                if self.dry_run:
+                    return "would_update"
+                _ = self.github.patch(f"{api}/pulls/{open_pull.get('number')}", {"title": title, "body": body})
+                return "updated"
         files = {config: moved_release_line((self.root / config).read_text(encoding="utf-8"), newest.version,
                                             sha256(newest.lock))}
         moved = _load(self.root / config, files[config])
@@ -347,13 +356,19 @@ class Follower:
         else:
             # The branch belongs to this follower alone; it is rebuilt on the current base, never merged into.
             _ = self.github.patch(f"{api}/git/refs/heads/{branch}", {"sha": commit_sha, "force": True})
-        body = self.body(config, deploy, newest)
         if open_pull is not None:
             _ = self.github.patch(f"{api}/pulls/{open_pull.get('number')}", {"title": title, "body": body})
             return "updated"
         if self.open_pull is None or not self.open_pull(branch, title, body):
             raise Failed("pull_not_opened")
         return "opened"
+
+    def proposes(self, sha: object) -> str | None:
+        """The first line of a proposal commit's message: the version it proposes, fixed for good with the commit."""
+        if not isinstance(sha, str):
+            raise Failed("answer_malformed")
+        message = _obj(self.github.get(f"/repos/{self.repository}/git/commits/{sha}")).get("message")
+        return str(message).splitlines()[0] if isinstance(message, str) and message else None
 
     def commit(self, files: Mapping[str, str], message: str) -> str:
         api = f"/repos/{self.repository}/git"
@@ -373,7 +388,7 @@ class Follower:
         return (f"Moves the release pin in `{config}` from {deploy.release.version} to {newest.version}.\n\n"
                 f"The lock is {source}; its sha256 is `{sha256(newest.lock)}`. Only `version` and `lock_sha256` "
                 f"change on the release line. This repository's checks install and qualify the new release.\n\n"
-                f"Opened by `nousergon_lib.release_follow`, run {os.environ.get('GITHUB_RUN_ID', 'local')}.\n")
+                "Opened by `nousergon_lib.release_follow`.\n")
 
 
 # ── command line ─────────────────────────────────────────────────────────────

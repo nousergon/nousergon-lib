@@ -13,9 +13,11 @@ TEMPLATE = "https://github.com/example/product/releases/download/v{version}/{ass
 
 class FakeGitHub:
     def __init__(self, *, assets: list[str], pulls: list[Json], head: str | None = None,
-                 head_message: str = "", mergeable: bool | None = True) -> None:
+                 head_message: str = "", mergeable: bool | None = True, pull: Json | None = None,
+                 commits: dict[str, str] | None = None) -> None:
         self.assets, self.pulls, self.head = assets, pulls, head
-        self.head_message, self.mergeable = head_message, mergeable
+        self.head_message, self.mergeable, self.pull = head_message, mergeable, pull or {}
+        self.commits = commits or {}
         self.posted: list[str] = []
 
     def get(self, path: str) -> object:
@@ -34,10 +36,12 @@ class FakeGitHub:
                                                   "object": {"sha": self.head}}]
         if self.head is not None and path.endswith(f"/git/commits/{self.head}"):
             return {"message": self.head_message, "tree": {"sha": "h" * 40}}
+        if (sha := path.rsplit("/", 1)[-1]) in self.commits:
+            return {"message": self.commits[sha]}
         if "/git/commits/" in path:
             return {"tree": {"sha": "t" * 40}}
         if "/pulls/" in path:
-            return {"mergeable": self.mergeable}
+            return {"mergeable": self.mergeable, **self.pull}
         raise AssertionError(path)
 
     def post(self, path: str, body: Json) -> object:
@@ -47,6 +51,9 @@ class FakeGitHub:
     def patch(self, path: str, body: Json) -> object:
         self.posted.append(f"PATCH {path} {json.dumps(body, sort_keys=True)}")
         return {}
+
+
+BODIES: list[str] = []
 
 
 def follower(tmp_path: Path, github: FakeGitHub, opened: list[str]) -> Follower:
@@ -70,7 +77,7 @@ def follower(tmp_path: Path, github: FakeGitHub, opened: list[str]) -> Follower:
 """)
     settings = Settings(agent_pr_workflow="example/config/agent-pr.yml", follow=("product/config.yaml",))
     return Follower(settings, tmp_path, "example/config", "b" * 40, github, fetch=lambda url: NEW,
-                    open_pull=lambda branch, title, body: opened.append(branch) or True,
+                    open_pull=lambda branch, title, body: opened.append(branch) or BODIES.append(body) or True,
                     now=datetime(2026, 12, 23, 6, tzinfo=timezone.utc))
 
 
@@ -95,14 +102,14 @@ def test_a_pin_pull_request_already_open_is_not_opened_twice(tmp_path: Path, cap
 
     title = "chore(example): follow release 1.0.1"
     github.pulls, github.posted = [{"number": 5, "state": "open", "merged_at": None, "title": title}], []
-    github.head, github.head_message = "h" * 40, title
+    github.head, github.head_message, github.pull = "h" * 40, title, {"title": title, "body": BODIES[-1]}
     (again := tmp_path / "again").mkdir()
     assert run(follower(again, github, opened), "test") == 0
     assert opened == ["release-follow/example"] and not github.posted
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["outcome"] == "pull_open"
 
 
-def test_a_newer_release_moves_the_open_proposal_and_a_declined_version_is_not_offered_again(
+def test_a_newer_release_moves_the_open_proposal_its_words_are_repaired_and_a_decline_holds(
         tmp_path: Path, capsys) -> None:
     opened: list[str] = []
     stale = "chore(example): follow release 1.0.0.9"
@@ -116,8 +123,17 @@ def test_a_newer_release_moves_the_open_proposal_and_a_declined_version_is_not_o
     assert '"title": "chore(example): follow release 1.0.1"' in github.posted[3]
     assert json.loads(capsys.readouterr().out)["outcome"] == "updated"
 
-    declined: Json = {"number": 6, "state": "closed", "merged_at": None, "title": "chore(example): follow release 1.0.1"}
+    # The branch moved but the retitle failed: the next run repairs the words and touches nothing else.
+    github.posted, github.head_message, github.pull = [], "chore(example): follow release 1.0.1", {"title": stale}
+    (repair := tmp_path / "repair").mkdir()
+    assert run(follower(repair, github, opened), "test") == 0
+    assert len(github.posted) == 1 and github.posted[0].startswith("PATCH /repos/example/config/pulls/5 ")
+    assert json.loads(capsys.readouterr().out)["outcome"] == "updated"
+
+    # Closed unmerged under a stale title: the decline is read from its head commit, so 1.0.1 stays declined.
+    declined: Json = {"number": 6, "state": "closed", "merged_at": None, "title": stale, "head": {"sha": "d" * 40}}
     github.pulls, github.posted, github.head = [declined], [], None
+    github.commits = {"d" * 40: "chore(example): follow release 1.0.1"}
     (again := tmp_path / "again").mkdir()
     assert run(follower(again, github, opened), "test") == 0
     assert not opened and not github.posted
