@@ -586,6 +586,42 @@ def repository(host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> R
     return Repository(host, tmp_path, monkeypatch)
 
 
+@pytest.mark.parametrize("case", ["missing", "misspelled-key", "valid"])
+def test_a_missing_or_bad_artifact_registry_fails_check_repository(
+    repository: Repository, capsys: pytest.CaptureFixture[str], case: str,
+) -> None:
+    repository.put(
+        "repository.yaml",
+        {
+            "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
+            "refusal": "configuration only",
+            "warn_file_lines": 40,
+            "artifact_registry": "registry.yaml",
+            "artifact_registry_extra_keys": [],
+        },
+    )
+    row: dict[str, object] = {
+        "artifact_id": "a",
+        "s3_bucket": "example-bucket",
+        "s3_key_template": "x/{date}.json",
+        "cadence": "weekday_sf",
+        "sla_minutes_after_cron": 30,
+        "severity": "warning",
+        "owner_repo": "example",
+        "created_at": "2026-01-01",
+    }
+    if case == "misspelled-key":
+        row["sla_minutes_after_crom"] = 30
+    if case != "missing":
+        repository.put("registry.yaml", {"artifacts": [row]})
+    assert repository.check() == (0 if case == "valid" else 1)
+    err = capsys.readouterr().err
+    if case == "missing":
+        assert "registry.yaml: the artifact registry is missing" in err
+    elif case == "misspelled-key":
+        assert "registry.yaml:" in err and "sla_minutes_after_crom" in err
+
+
 def _write_deploy_service(repository: Repository, home: str, protect: str) -> None:
     host = repository.host
     host.block["home"] = home
