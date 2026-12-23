@@ -157,11 +157,13 @@ jobs:
         # needs to resolve SFNClient. [rerank]/[flow_doctor] stay excluded
         # (heavy torch/transformers + flow-doctor glue, deferred at runtime
         # and unresolved-import-ignored in the two call sites that touch
-        # them — see rag/rerank.py). ruff is pinned to ruff.yml's version.
+        # them — see rag/rerank.py). ruff's version is also in
+        # .pre-commit-config.yaml. uv is pinned because a lock written by one uv
+        # can need rewriting by another.
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-xs,quant-stats,contracts,github-app,type-check]"
-          pip install basedpyright==1.40.2 ruff==0.14.14
+          pip install basedpyright==1.40.2 ruff==0.14.14 uv==0.12.24
 
       # Errors recorded in `.basedpyright/baseline.json` are tolerated; any new
       # one fails. On a PR the baseline may only shrink: a count that grew for
@@ -209,6 +211,32 @@ jobs:
           PY
             fi
           fi
+
+      # The steps below are here, not in jobs of their own, because this job is
+      # required to merge: a job that isn't can be red and the PR still merges.
+      # Each runs even when an earlier one failed, so one run shows every fault.
+      - name: Lint (ruff, rules in pyproject.toml)
+        if: ${{ !cancelled() }}
+        run: ruff check .
+
+      # The merge-time version bump pushes straight to main, so a lock it leaves
+      # behind would otherwise show nowhere (alpha-engine-config-I12753).
+      - name: Lockfile is current
+        if: ${{ !cancelled() }}
+        run: uv lock --check
+
+      # pip before 23.3 installs nothing for `pkg[flow_doctor]` when the package
+      # declares `flow-doctor`, and still exits 0; Amazon Linux 2023 ships 23.2.1
+      # (alpha-engine-config-I6963). Static, because CI's own pip is newer.
+      - name: Lint dependency extras (no underscores)
+        if: ${{ !cancelled() }}
+        run: python scripts/lint_extras.py .
+
+      # Shrink-only guard against hard-coded account/bucket literals
+      # (alpha-engine-config-I12492). It only reports; I12504 adds `--mode enforce`.
+      - name: Hard-coded environment references (observe)
+        if: ${{ !cancelled() }}
+        run: python scripts/hardcoded_env_refs.py --repo .
 
   # success_share reads what a real systemd wrote to its journal; the unit tests only replay entries.
   # The file fails instead of skipping where it cannot run, so this job cannot pass without it.
@@ -290,56 +318,7 @@ jobs:
   # races) stay silent. Reusable workflow + transport in nousergon-lib.
   # See alpha-engine-config#1128.
   notify-main-failure:
-    needs: [test, success-share-live, host-release-live, pyright, uv-lock]
+    needs: [test, success-share-live, host-release-live, pyright]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
     uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@2343bd841ac6526ada7ea5a60422ca90fc169b5c # main
     secrets: inherit
-
-  # Rejects any dependency extra written with an underscore. pip <23.3 does not
-  # normalise `_` to `-` in a REQUESTED extra while setuptools always normalises
-  # the DECLARED one, so `pkg[flow_doctor]` matches nothing against
-  # `Provides-Extra: flow-doctor` — and pip reports that as a WARNING on a
-  # SUCCESSFUL exit. Measured 2026-08-12: pip 23.2.1 resolves 18 packages with
-  # flow-doctor absent, 23.3.2/24.0/25.0 resolve 30 with it present. Amazon
-  # Linux 2023 ships pip 23.2.1, which is how it reached production
-  # (alpha-engine-config-I6963).
-  #
-  # This is a STATIC check on purpose. Every resolve job in this fleet upgrades
-  # pip before resolving, so CI runs on a pip that normalises correctly and can
-  # never reproduce the production resolver. A green resolve is not evidence.
-  lint-extras:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
-        with:
-          python-version: "3.12"
-      - name: Lint dependency extras (no underscores)
-        run: python3 scripts/lint_extras.py .
-      # Shrink-only guard against hard-coded account/bucket literals (plan
-      # S-04, alpha-engine-config-I12492; clause ENV-NO-LITERALS). Observe
-      # mode: reports new hits and stale baseline entries against
-      # .hardcoded-env-refs-baseline.json and exits 0. S-16
-      # (alpha-engine-config-I12504) adds `--mode enforce`. A step in this
-      # existing job, not a new workflow: stdlib only, ~1s.
-      - name: Hard-coded environment references (observe)
-        run: python3 scripts/hardcoded_env_refs.py --repo .
-
-  # uv.lock must match pyproject.toml (alpha-engine-config-I12753). The
-  # merge-time auto-bump pushes straight to main and, until I12753, left the
-  # lock's own project version behind on every release, so `uv lock --check`
-  # failed on main with nothing red. scripts/autobump.py now sets that line in
-  # the bump commit; this job proves it on every PR, merge group and push.
-  # uv is pinned (a lock written by one uv can need rewriting by another).
-  uv-lock:
-    name: uv lock --check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
-        with:
-          python-version: "3.12"
-      - name: Install uv (pinned)
-        run: python -m pip install --quiet "uv==0.12.24"
-      - name: Lockfile is current
-        run: uv lock --check
