@@ -19,8 +19,8 @@ it is put back by the next run.
   (``kept``): its figure may be another writer's, such as an invoiced net. It is rebuilt only when the
   export total differs from its stored ``export_total_usd`` (``restated``, with this review's finality).
 - When: from ``not_before_day`` of the next month, and never for a month before ``first_month``. A month is reviewed again while it is PRELIMINARY
-  and when its record's export revision or the reconciliation's ``as_of`` changes; a FINAL report
-  whose AWS figure changes is marked ``restated``. A stored report's ``telegram`` key, the old job's
+  and when its record's export revision or the reconciliation's ``as_of`` changes; a FINAL report is
+  left as stored unless its export total changes, and is then marked ``restated``. A stored report's ``telegram`` key, the old job's
   record of what it sent, is carried into the report and never compared.
 - Fail closed: a source that cannot be read raises, the stored report stays, and the ledger's run
   fails. The month just closed must carry the ledger's month-end lines; the month before it is
@@ -743,30 +743,26 @@ def close(s3: S3Client, export: CurExport, config: LedgerConfig, month: date, no
     revision = record["revision"]
     ours = stored is not None and _text(stored_aws.get("export_revision")) is not None
     same = ours and stored_aws.get("export_revision") == revision
+    # A verified close is never downgraded or re-figured for want of evidence: the export carries no
+    # invoice id, so a PRELIMINARY here would mean "not shown", not "not final". A stored FINAL is left
+    # byte for byte, since its AWS figure may be another writer's (an invoiced net), and only a changed
+    # export total against its own stored export total replaces it, as a restatement. An unchanged one is
+    # decided here, before any export file or other source is read.
+    stored_final = stored is not None and stored.get("status") == FINAL
+    was = _num(stored_aws.get("export_total_usd"))
+    total = round(cast(float, _num(record["total"])), 2)
+    if stored_final and was is not None and round(was, 2) == total:
+        return "kept"
+    moved = stored_final and was is not None
     recon_key = f"{spec.reconciliation_prefix}{month:%Y-%m}.json"
     recon = _read(s3, bucket, recon_key)
-    stored_recon = _map(_map(_map((stored or {}).get("non_aws")).get("reconciliation")))
-    if (
-        same
-        and stored is not None
-        and stored.get("status") == FINAL
-        and stored_recon.get("as_of") == (recon or {}).get("as_of")
-    ):
-        return "final"
     if same and stored is not None and stored.get("status") == PRELIMINARY and _text(stored.get("status_reason")):
         # The export has not changed since the stored report, so neither has its finality.
         status, reason = PRELIMINARY, str(stored["status_reason"])
     else:
         status, reason = finality(s3, export, month, str(revision))
-    # A verified close is never downgraded or re-figured for want of evidence: the export carries no
-    # invoice id, so a PRELIMINARY here means "not shown", not "not final". A stored FINAL is then left
-    # byte for byte, since its AWS figure may be another writer's (an invoiced net), and only a changed
-    # export total against its own stored export total replaces it, as a restatement.
-    stored_final = stored is not None and stored.get("status") == FINAL
-    was = _num(stored_aws.get("export_total_usd"))
-    moved = stored_final and was is not None and round(was, 2) != round(cast(float, _num(record["total"])), 2)
     if stored_final and status != FINAL and not moved:
-        return "kept"
+        return "kept"  # a stored FINAL without an export total to compare: nothing shows it changed
     prior = _read(s3, bucket, f"{prefix}{previous_month(month):%Y-%m}.json")
     src = Sources(bucket, config.monthly_key(month), record, month_end, status, reason, recon, recon_key, prior)
     report = build_report(month, now, src)

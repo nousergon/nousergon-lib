@@ -75,6 +75,8 @@ class S3(FakeS3):
         super().__init__()
         self.deny: set[str] = set()
         self.after_get: dict[str, list[Callable[[], None]]] = {}
+        #: Every (bucket, key) read, in order.
+        self.gets: list[tuple[str, str]] = []
         self._etags = 0
 
     def add(self, bucket: str, key: str, data: bytes | Mapping[str, object]) -> None:
@@ -92,6 +94,7 @@ class S3(FakeS3):
 
     def get_object(self, **kwargs: object) -> Mapping[str, object]:
         key = str(kwargs["Key"])
+        self.gets.append((str(kwargs["Bucket"]), key))
         if key in self.deny:
             raise ClientError("AccessDenied")
         if (str(kwargs["Bucket"]), key) not in self.objects:
@@ -435,11 +438,11 @@ def test_a_final_month_whose_export_changes_is_restated(s3: S3) -> None:
     publish(s3, ["INV-1"])
     close(s3)
     s3.puts.clear()
-    assert close(s3, ON_THE_3RD + timedelta(hours=1)) == "final"  # same revision: not read again
+    assert close(s3, ON_THE_3RD + timedelta(hours=1)) == "kept"  # the same export total
     assert s3.puts == []
     publish(s3, ["INV-1"])
-    assert close(s3, ON_THE_3RD + timedelta(hours=2)) == "written FINAL"  # a new revision, the same figures
-    assert "restated" not in report(s3)
+    assert close(s3, ON_THE_3RD + timedelta(hours=2)) == "kept"  # a new revision, the same export total
+    assert s3.puts == [] and "restated" not in report(s3)
     publish(s3, ["INV-1"], compute=35.0)
     close(s3, ON_THE_3RD + timedelta(days=1))
     r = report(s3)
@@ -450,17 +453,21 @@ def test_a_final_month_whose_export_changes_is_restated(s3: S3) -> None:
 # ----------------------------------------------------------------------------- when
 
 
-def test_a_final_month_is_reviewed_again_when_the_reconciliation_changes(s3: S3) -> None:
+def test_a_final_month_is_kept_without_reading_the_export_or_the_reconciliation(s3: S3) -> None:
     publish(s3, ["INV-1"])
     close(s3)
+    before = s3.objects[(BUCKET, f"{OUT}2026-02.json")]
     recon = s3.json(RECON)
     recon["as_of"] = "2026-03-04T09:00:00+00:00"
     recon["providers"]["vendor_b"] = {"status": "ok", "actual_final": 3.25}
     s3.add(BUCKET, RECON, recon)
-    assert close(s3, ON_THE_3RD + timedelta(days=1)) == "written FINAL"
-    lines = {ln["key"]: ln for ln in report(s3)["lines"]}
-    assert lines["vendor_b"]["actual_usd"] == 3.25 and lines["vendor_b"]["final"] is True
-    assert close(s3, ON_THE_3RD + timedelta(days=1, minutes=5)) == "final"
+    s3.gets.clear()
+    s3.puts.clear()
+    assert close(s3, ON_THE_3RD + timedelta(days=1)) == "kept"  # a FINAL month needs no evidence of ours
+    assert (BUCKET, RECORD) in s3.gets
+    assert not any(bucket == CUR_BUCKET for bucket, _ in s3.gets)  # no export file read
+    assert (BUCKET, RECON) not in s3.gets
+    assert s3.puts == [] and s3.objects[(BUCKET, f"{OUT}2026-02.json")] == before
 
 
 def test_nothing_happens_before_not_before_day(s3: S3) -> None:
