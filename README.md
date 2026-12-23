@@ -582,6 +582,18 @@ nousergon-agent-pr request open --repo <name> --head <pushed-branch> --title "<t
 nousergon-agent-pr request merge --repo <name> --pull <number> --head <full-commit-sha>
 ```
 
+### `release_follow` — a pull request for each followed pin that a newer release has passed
+
+`python -m nousergon_lib.release_follow --config FILE [--dry-run]` runs in a configuration repository's own
+scheduled workflow. The file lists the product configurations whose `deploy.release` pin may move. For each, it finds
+the newest release where the deploy section says the lock comes from (a GitHub release asset through
+`release_url_template`, or PyPI for a `lock_path` compiled by `uv pip compile`), hashes the lock, and, when the pin
+is behind, commits the moved line (and lock) to `release-follow/<product>` and asks `agent_pr` to open one
+pull request. Each product has one branch and at most one open proposal: a newer release, or a proposal that no
+longer merges, rebuilds that branch on the current base and retitles the open pull request. A version whose proposal a
+person closed without merging is not offered again. A release without its lock, an
+unreadable file, or a pin still behind after `max_behind_hours` fails the run with a fixed reason.
+
 ### `component_registry` — one declaration per component, from several folders
 
 One YAML file per component says who owns it, where it runs and where its signals are. `load(*folders)` reads
