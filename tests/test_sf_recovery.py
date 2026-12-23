@@ -214,6 +214,14 @@ def test_drill_key_starts_records_and_alerts_nothing() -> None:
     assert fake.calls == []
 
 
+def test_failed_drill_raises_so_the_error_alarm_pages(caplog: pytest.LogCaptureFixture) -> None:
+    fake = Fake(gate=TimeoutError("gate did not answer"))
+    with caplog.at_level(logging.INFO), pytest.raises(RuntimeError, match=f"{sfr.FAILED_CODE}: DrillFailed at "):
+        go(fake, {"drill": True})
+    assert fake.calls == []
+    assert sfr.DRILL_FAILED in caplog.text and "market_gate" in caplog.text
+
+
 @pytest.mark.parametrize("name", [SM, "demo-example", "ex-", "exa-x", "x-ex-y", f"{SM}:live", "demox"])
 def test_code_admits_no_state_machine_the_iam_grant_built_from_the_same_prefixes_denies(name: str) -> None:
     """system-ops builds the grant as stateMachine:<prefix>* from the list it also passes here."""
@@ -356,7 +364,7 @@ def _said(value: BaseException | None, seen: set[int]) -> list[str]:
         (request(), "", merged, False),
         (request(), "", _github_names_a_resource, False),
         (request(), "gate", merged, False),
-        ({"drill": True}, "gate", _github_names_a_resource, False),
+        ({"drill": True}, "gate", _github_names_a_resource, True),
         (request(), "fail_put", merged, True),
         (request(), "fail_publish", merged, True),
         (request(), "fail_start", merged, True),
