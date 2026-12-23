@@ -546,6 +546,7 @@ class Sources(TypedDict):
     invoice_error: str | None
     prior_report: Doc | None
     prior_position: InvoicePosition | None
+    prior_invoice_error: str | None
 
 
 def build_report(config: ReviewConfig, month: date, now: datetime, record: Doc, src: Sources) -> JsonDict:
@@ -601,7 +602,8 @@ def build_report(config: ReviewConfig, month: date, now: datetime, record: Doc, 
         "lines": lines,
         "over": [r["key"] for r in over],
         "notable": movers(lines, prior_aws, aws_actual),
-        "prior_month": {"month": f"{previous_month(month):%Y-%m}", "aws_usd": prior_aws, "source": prior_source},
+        "prior_month": {"month": f"{previous_month(month):%Y-%m}", "aws_usd": prior_aws, "source": prior_source,
+                        "error": src["prior_invoice_error"]},
         "non_aws": {
             "source": f"s3://{config.bucket}/{src['snapshot_key']}" if src["snapshot_key"] else None,
             "as_of": (src["snapshot"] or {}).get("expenses_as_of"),
@@ -741,7 +743,10 @@ class Log(Protocol):
     def __call__(self, step: str, **fields: object) -> None: ...
 
 
-def gather(s3: Storage, invoices: Invoices, config: ReviewConfig, month: date, log: Log) -> tuple[Doc, Sources]:
+def gather(s3: Storage, invoices: Invoices, config: ReviewConfig, month: date, log: Log,
+           prior: Doc | None = None) -> tuple[Doc, Sources]:
+    """What the month's report is built from. ``prior`` is the month before's report when this run has
+    just rebuilt it, so both reports it writes agree; otherwise the stored one is read."""
     record, ledger_key = read_ledger_month(s3, config, month)
     log("ledger", month=f"{month:%Y-%m}", key=ledger_key, export_rows=record.get("export_rows"))
     table_key = f"{config.ledger_prefix}table.json"
@@ -760,16 +765,23 @@ def gather(s3: Storage, invoices: Invoices, config: ReviewConfig, month: date, l
     snapshot, snapshot_key = last_snapshot(s3, config, month)
     log("estimate", found=snapshot is not None, key=snapshot_key)
     prev = previous_month(month)
-    prior_report = read_optional(s3, config.bucket, f"{config.output_prefix}{prev:%Y-%m}.json")
-    prior_position = None if prior_report else invoice_position(invoices(prev)[0])
+    prior_report = prior or read_optional(s3, config.bucket, f"{config.output_prefix}{prev:%Y-%m}.json")
+    prior_position, prior_invoice_error = None, None
+    if not prior_report:
+        prior_summaries, prior_invoice_error = invoices(prev)
+        prior_position = invoice_position(prior_summaries)
+        log("invoices", month=f"{prev:%Y-%m}", documents=None if prior_summaries is None else len(prior_summaries),
+            error=prior_invoice_error)
     return record, {"ledger_key": ledger_key, "budgets": budgets, "recon": recon, "recon_key": recon_key,
                     "recon_error": recon_error, "snapshot": snapshot, "snapshot_key": snapshot_key,
                     "position": invoice_position(summaries), "invoice_error": invoice_error,
-                    "prior_report": prior_report, "prior_position": prior_position}
+                    "prior_report": prior_report, "prior_position": prior_position,
+                    "prior_invoice_error": prior_invoice_error}
 
 
-def review(s3: Storage, invoices: Invoices, config: ReviewConfig, month: date, now: datetime, log: Log) -> JsonDict:
-    record, src = gather(s3, invoices, config, month, log)
+def review(s3: Storage, invoices: Invoices, config: ReviewConfig, month: date, now: datetime, log: Log,
+           prior: Doc | None = None) -> JsonDict:
+    record, src = gather(s3, invoices, config, month, log, prior)
     report = build_report(config, month, now, record, src)
     log("report", month=report["month"], status=report["status"], lines=len(cast(list[object], report["lines"])),
         over=len(cast(list[object], report["over"])))
@@ -852,6 +864,7 @@ def write(s3: Storage, config: ReviewConfig, report: Doc, index: Doc) -> None:
 def unreadable(report: Doc) -> list[str]:
     """The sources this report could not read: its figures are then worse than a report that could."""
     errors = {"invoices": _map(report.get("aws")).get("invoice_error"),
+              "previous month's invoices": _map(report.get("prior_month")).get("error"),
               "reconciliation": _map(_map(report.get("non_aws")).get("reconciliation")).get("error")}
     return [name for name, error in errors.items() if error]
 
@@ -871,7 +884,7 @@ def run(s3: Storage, invoices: Invoices, config: ReviewConfig, *, month: date | 
         code = int(restatement_failed)
         if restated is not None:
             reports.append(restated)
-    reports.append(review(s3, invoices, config, target, now, log))
+    reports.append(review(s3, invoices, config, target, now, log, reports[0] if reports else None))
     index = read_optional(s3, config.bucket, f"{config.output_prefix}latest.json")
     for report in reports:
         stored = read_optional(s3, config.bucket, f"{config.output_prefix}{report['month']}.json")

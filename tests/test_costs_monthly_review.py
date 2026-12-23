@@ -402,3 +402,25 @@ def test_final_previous_month_with_unreadable_invoices_keeps_its_report_and_fail
     logged = run(s3, invoices({"2026-11": None, "2026-12": [invoice(45.0)]}), code=1)
     assert s3.objects["reports/2026-11.json"] == stored and report(s3)["status"] == mr.FINAL
     assert any(x["step"] == "restatement" and x["outcome"] == "error" for x in logged)
+
+
+def test_unreadable_previous_month_invoices_keep_the_stored_report_and_fail_the_run() -> None:
+    s3 = world()
+    run(s3)
+    stored = s3.objects["reports/2026-12.json"]
+    s3.puts.clear()
+    logged = run(s3, invoices({"2026-11": None, "2026-12": [invoice(45.0)]}), month=date(2026, 12, 1), code=1)
+    assert s3.objects["reports/2026-12.json"] == stored and s3.puts == []
+    assert any(x["step"] == "write" and x["outcome"] == "kept the stored report" for x in logged)
+
+
+def test_restated_previous_month_is_what_this_month_is_compared_against() -> None:
+    s3 = world(**{"ledger/monthly/2026-11.json": ledger_month("2026-11")})
+    run(s3, invoices({"2026-11": [invoice(45.0, "2026-12-01")]}), month=date(2026, 11, 1))
+    s3.objects["ledger/monthly/2026-11.json"] = json.dumps(ledger_month(
+        "2026-11", total=40.0, by_service={"Example Compute": 25.0, "Example Storage": 12.5, "Tax": 2.5})).encode()
+    run(s3, invoices({"2026-11": [invoice(45.0, "2026-12-01"), invoice(5.0, "2026-12-20", "CREDIT_MEMO", "CM")],
+                      "2026-12": [invoice(45.0)]}))
+    nov, dec = report(s3, "2026-11"), report(s3)
+    assert "restated" in nov and nov["aws"]["actual_usd"] == 40.0  # type: ignore[index]
+    assert dec["prior_month"]["aws_usd"] == nov["aws"]["actual_usd"]  # type: ignore[index]
