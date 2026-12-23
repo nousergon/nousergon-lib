@@ -387,6 +387,10 @@ BOOTSTRAP
 
 Exit 0 on `Success`; exit 1 on any terminal non-Success status, send-command failure, or unrecoverable poll failure; exit 2 on bad CLI input. `InvocationDoesNotExist` during the first 60s after SendCommand counts as a registration race and keeps polling — closes the 2026-05-23 Saturday SF substrate weakness at the chokepoint rather than per-SF-JSON Retry block.
 
+### `sf_recovery` — restart a failed fleet Step Functions run after a fix
+
+An AWS Lambda handler (`nousergon_lib.sf_recovery.handler`), packaged as this wheel: stdlib plus the runtime's boto3. An agent that holds no Step Functions verb invokes it with `{"state_machine", "failed_execution_arn", "fix_ref", "input", "requested_by"}`; it starts the deployed definition only if the run failed or is degraded, is the latest for its run_date, the fix is merged to `main`, the market-hours gate says closed and outside [08:00, 09:30) ET, and the input carries no `market_hours_override`. Every decision is written to S3 before anything starts and published to SNS; `{"drill": true}` checks the live dependencies and starts nothing. Every account value (prefixes, bucket, topic, gate function, token parameter) comes from the environment the deployment sets; see `Settings.from_env`.
+
 ### `ssm_log_capture` — SSM-step log capture + S3 ship-on-exit chokepoint
 
 Pairs with `ssm_dispatcher` on the SSM target side. The dispatcher script tells the target instance to invoke `python -m nousergon_lib.ssm_log_capture run --slug X --log /var/log/X.log -- bash <launcher>`; the target wrapper tees the launcher's stdout/stderr to a local log file and to its own stdout (so the SSM `StandardOutputContent` channel still surfaces output to the dispatcher), then on exit ships the full local log to `s3://<research-bucket>/_ssm_logs/{slug}/{date}/{host}-{time}.log` regardless of the inner exit code. Replaces the inline `trap 'aws s3 cp ...' EXIT` pattern that broke under ASL `States.Array` escape semantics (2026-05-22 Friday-PM dry-pass catch).
