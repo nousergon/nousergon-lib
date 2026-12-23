@@ -53,10 +53,10 @@ def _calendar_date(value: str) -> str:
 #: A day written as quoted text, which YAML does not turn into a date.
 WaitDate = Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$"), AfterValidator(_calendar_date)]
 
-#: Kinds whose alert reaches a person whatever its row says: trading, the order book, money, security, data loss and
+#: Kinds whose alert reaches a person whatever its row says: trading, the order book, security, data loss and
 #: a host or service that is down or out of disk or memory. No row may store an alert whose name or component matches.
 ALWAYS_SEND_PATTERN = re.compile(
-    r"secur|secret|credential|leak|trad(?:e|er|ing)|\border|broker|payment|billing|money|(?<![a-z])balance|"
+    r"secur|secret|credential|leak|trad(?:e|er|ing)|\border|broker|"
     r"data[ _-]?loss|deleted|outage|unreachable|(?<![a-z])(?:down|disk|memory|oom)(?![a-z])",
     re.IGNORECASE,
 )
