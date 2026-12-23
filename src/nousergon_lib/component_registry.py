@@ -14,6 +14,7 @@ in FOLDER. ``--beside`` names folders that were checked elsewhere: they count on
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from collections.abc import Sequence
 from datetime import date, timedelta
@@ -41,6 +42,16 @@ SourcePath = Annotated[Text, AfterValidator(_inside_repository)]
 RepositoryName = Annotated[str, StringConstraints(pattern=r"^[\w.-]+$")]
 Minutes = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 Row = dict[str, object]
+
+#: Kinds whose alert reaches a person whatever its row says: trading, the order book, money, security, data loss and
+#: a host or service that is down or out of disk or memory. No row may store an alert whose name or component matches.
+ALWAYS_SEND_PATTERN = re.compile(
+    r"secur|secret|credential|leak|trad(?:e|er|ing)|\border|broker|payment|billing|money|(?<![a-z])balance|"
+    r"data[ _-]?loss|deleted|outage|unreachable|(?<![a-z])(?:down|disk|memory|oom)(?![a-z])",
+    re.IGNORECASE,
+)
+#: Components that carry the alarm of the alert pipeline itself, so a send gate can never mute its own failure.
+ALWAYS_SEND_COMPONENTS: frozenset[str] = frozenset({"alert-sorter", "workflow-health"})
 
 
 class _Model(BaseModel):
@@ -76,6 +87,9 @@ class AlertException(_Model):
     goes_to: Literal["incident", "person"]
     #: The first step for whoever gets it.
     action: Text
+    #: Whether the alert reaches a person: ``page`` (chat with a buzz), ``silent`` (chat, no buzz) or ``stored`` (the
+    #: alert log and the console only). Absent leaves the sender's behaviour as it is.
+    send: Literal["page", "silent", "stored"] | None = None
 
 
 class Component(_Model):
@@ -149,6 +163,18 @@ class Component(_Model):
         names = [alert.name for alert in self.alerts or []]
         if len(set(names)) != len(names):
             raise ValueError("two entries of alerts have the same name, or none: only one of them would count")
+        return self
+
+    @model_validator(mode="after")
+    def _always_send_is_never_stored(self) -> Component:
+        """A stored trading, security, data-loss or box-down alert, or a muted alarm of the alert pipeline, is lost."""
+        for alert in self.alerts or []:
+            if alert.send != "stored":
+                continue
+            if self.component_id in ALWAYS_SEND_COMPONENTS or ALWAYS_SEND_PATTERN.search(
+                f"{alert.name or ''} {self.component_id}"
+            ):
+                raise ValueError("an alert that must always reach a person can't have send: stored")
         return self
 
     @model_validator(mode="after")

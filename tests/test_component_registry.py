@@ -231,3 +231,21 @@ def test_a_component_names_the_alerts_that_are_not_repaired_automatically(tmp_pa
     ]
     for alerts in refused:
         assert len(check([write(tmp_path / "bad", alerts=alerts)])) == 1, alerts
+
+
+def test_a_send_field_mutes_an_alert_that_must_always_reach_a_person(tmp_path: Path) -> None:
+    """A stored trading, box-down or alert-pipeline alarm would never reach anyone."""
+    entry = {"name": "rate_limited", "goes_to": "incident", "action": "Read the journal.", "send": "stored"}
+    timer = {**entry, "name": "box_health.timer_failed"}
+    good = write(tmp_path / "good", "router_probe", alerts=[entry, timer, {**entry, "name": "fill", "send": "page"}])
+    assert check([good]) == []
+    refused: list[tuple[str, dict[str, str]]] = [
+        ("router_probe", {**entry, "name": "trader_unit_failed"}),
+        ("router_probe", {**entry, "name": "box_health.service_down"}),
+        ("router_probe", {**entry, "name": "box_health.disk_critical"}),
+        ("alert-sorter", entry),
+        ("workflow-health", entry),
+        ("router_probe", {**entry, "send": "loud"}),
+    ]
+    for index, (name, alert) in enumerate(refused):
+        assert len(check([write(tmp_path / f"bad{index}", name, alerts=[alert])])) == 1, (name, alert)
