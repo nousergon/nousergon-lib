@@ -30,6 +30,8 @@ MATCH_WITHIN = timedelta(hours=6)
 UNGRADED_AFTER = timedelta(hours=48)
 STAND_DOWN_DAYS = 2
 FAILS_TO_PAGE = 2
+#: Rows waiting for the database longer than this turn the health line amber: two hourly windows missed.
+OUTBOX_ATTENTION_AFTER = timedelta(hours=2)
 #: Per condition: how long a repeat page is held.
 ALERT_WINDOW_MIN = {"stale": 1440, "reconciliation-failed": 1440, "reconciliation-ungraded": 1440}
 
@@ -342,8 +344,10 @@ def health(
     doc: Mapping[str, object],
     now: datetime,
     tracked: Track | None = None,
+    pending_since: datetime | None = None,
 ) -> Row:
-    """``health.json``: last refresh, stale lines, the reconciliation and its gap."""
+    """``health.json``: last refresh, stale lines, the reconciliation and its gap, and how long rows have
+    waited for the database. ``attention`` lists conditions that turn the status amber and never page."""
     lines = [r for r in rows if r.get("line_id") not in (TOTAL_ID, AWS_SUBTOTAL_ID)]
     stale = [r for r in lines if r.get("status") == "stale"]
     aws = next((c for c in checks if c.check_id == "aws"), None)
@@ -358,7 +362,9 @@ def health(
         + (["reconciliation-failed"] if aws_paged or provider_failed else [])
         + (["reconciliation-ungraded"] if ungraded else [])
     )
-    status = "error" if conditions else "attention" if amber or aws_held else "ok"
+    outbox_age = now - pending_since if pending_since is not None else None
+    attention = ["outbox-unflushed"] if outbox_age is not None and outbox_age > OUTBOX_ATTENTION_AFTER else []
+    status = "error" if conditions else "attention" if amber or aws_held or attention else "ok"
     stale_text = ", ".join(
         f"{r['service']} (through {str(r.get('data_through') or 'unknown')[5:]})" for r in stale[:8]
     ) + (" and more" if len(stale) > 8 else "")
@@ -382,6 +388,11 @@ def health(
             f"No graded AWS check for {(now - tr.clock_from).total_seconds() / 3600:,.0f} hours "
             f"(pages after {UNGRADED_AFTER.total_seconds() / 3600:,.0f})"
         )
+    if attention:
+        parts.append(
+            f"Rows have waited {cast(timedelta, outbox_age).total_seconds() / 3600:,.1f} hours for the database "
+            f"(attention after {OUTBOX_ATTENTION_AFTER.total_seconds() / 3600:,.0f}); read the unit's journal"
+        )
     headline = "Every line is fresh and the AWS lines agree with AWS's own figure" if not parts else ". ".join(parts)
     if aws_paged or provider_failed:
         recon = "fail"
@@ -400,6 +411,9 @@ def health(
         "generated_utc": now.isoformat(),
         "status": status,
         "conditions": conditions,
+        "attention": attention,
+        "outbox_oldest_utc": pending_since.isoformat() if pending_since is not None else None,
+        "outbox_age_minutes": round(outbox_age.total_seconds() / 60) if outbox_age is not None else None,
         "headline": headline,
         "last_refresh": _stamp(now),
         "summary_read": _stamp(read) if read is not None else None,

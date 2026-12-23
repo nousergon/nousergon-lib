@@ -95,6 +95,7 @@ def note(
     uncapped_until: str | None = None,
     through: date | None = None,
     today: date | None = None,
+    label: str | None = None,
 ) -> str:
     if st == "unknown":
         return "paid month-to-date spend is unavailable"
@@ -116,6 +117,8 @@ def note(
     if st == "going over":
         return f"forecast ${(forecast or 0) - (budget or 0):,.0f} over its budget"
     if st == "too early":
+        if forecast is None and mtd is not None and days is not None and days >= HOLD_DAYS:
+            return f"forecast unknown: {label or 'this line'} is missing a day of data"
         return f"{days or 0} of {HOLD_DAYS} days of data; no verdict yet"
     if st == "no budget":
         return "spending with no budget line"
@@ -178,7 +181,7 @@ def _row(
         "state": STATE[st],
         "verdict": verdict,
         "data_through": through.isoformat() if through is not None else None,
-        "note": note(st, days, budget, mtd, forecast, uncapped_until, through, today),
+        "note": note(st, days, budget, mtd, forecast, uncapped_until, through, today, label),
         "as_of": as_of.isoformat(),
     }
 
@@ -329,6 +332,11 @@ def _sum_row(
         out["budget_usd"] = summed_budget
         st = line_verdict(summed_budget, mtd, forecast, cast("int | None", out["data_days"]))
         out.update(status=st, state=STATE[st], verdict=VERDICT[st])
+    unknown = [str(r["service"]) for r in rows if r.get("forecast_usd") is None and r.get("mtd_usd") is not None]
+    if forecast is None and unknown:
+        named = f"{', '.join(unknown[:5])}{' and more' if len(unknown) > 5 else ''}"
+        lead = f"forecast unknown: {len(unknown)} line{'s' if len(unknown) != 1 else ''} missing a day of data: {named}"
+        out["note"] = lead if budget is not None else f"{lead}. {out['note']}"
     over = [str(r["service"]) for r in rows if r["status"] in ("over now", "going over")]
     if over:
         out["note"] = (

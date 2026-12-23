@@ -11,7 +11,7 @@ import hashlib
 import importlib
 import io
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from math import fsum
@@ -22,6 +22,7 @@ from nousergon_lib.costs import BillingPeriod, CostLine, aggregate_billing_perio
 from nousergon_lib.costs import normalize_cur_row as _normalize
 from nousergon_lib.costs.ledger.config import AwsSpec, LineSpec
 from nousergon_lib.costs.ledger.lines import credit_split, line_forecast, num, recent_pace
+from nousergon_lib.costs.ledger.store import atomic_write
 
 Row = dict[str, object]
 
@@ -44,8 +45,35 @@ class _Table(Protocol):
     def to_pylist(self) -> list[Row]: ...
 
 
+class _Schema(Protocol):
+    @property
+    def names(self) -> list[str]: ...
+
+
 class _Parquet(Protocol):
-    def read_table(self, source: io.BytesIO) -> _Table: ...
+    def read_table(self, source: io.BytesIO, *, columns: list[str]) -> _Table: ...
+    def read_schema(self, where: io.BytesIO) -> _Schema: ...
+
+
+#: The CUR 2.0 columns ``normalize_cur_row`` reads. Only these are decoded; one a file lacks is left out.
+CUR_COLUMNS = (
+    "line_item_usage_start_date",
+    "line_item_usage_end_date",
+    "line_item_line_item_type",
+    "line_item_usage_type",
+    "line_item_product_code",
+    "product_service_name",
+    "line_item_unblended_cost",
+    "line_item_net_unblended_cost",
+    "bill_billing_period_start_date",
+    "savings_plan_net_savings_plan_effective_cost",
+    "savings_plan_savings_plan_effective_cost",
+    "reservation_net_effective_cost",
+    "reservation_effective_cost",
+)
+
+Read = Callable[[str], "Mapping[str, object] | None"]
+Put = Callable[[str, Mapping[str, object]], None]
 
 
 def read_json(s3: S3Client, bucket: str, key: str) -> Mapping[str, object] | None:
@@ -88,7 +116,9 @@ class CurExport:
         lines: list[CostLine] = []
         for obj in sorted(objects, key=lambda item: str(item["Key"])):
             data = s3.get_object(Bucket=self.bucket, Key=obj["Key"], IfMatch=obj["ETag"])
-            table = parquet.read_table(io.BytesIO(cast(Body, data["Body"]).read()))
+            raw = cast(Body, data["Body"]).read()
+            present = set(parquet.read_schema(io.BytesIO(raw)).names)
+            table = parquet.read_table(io.BytesIO(raw), columns=[c for c in CUR_COLUMNS if c in present])
             lines.extend(_normalize(row, daily_export=True) for row in table.to_pylist())
         return aggregate_billing_period(lines, month, include_adjustments=closed), len(lines)
 
@@ -206,9 +236,7 @@ def read_current(
             else {"billing_period": month.strftime("%Y-%m"), "checked_at": now.isoformat()}
         )
         if cache is not None:
-            tmp = cache.with_suffix(".tmp")
-            _ = tmp.write_text(json.dumps({"revision": revision, "document": doc}))
-            _ = tmp.replace(cache)
+            atomic_write(cache, json.dumps({"revision": revision, "document": doc}))
     doc["checked_at"] = now.isoformat()
     if monitor is not None and str(monitor.get("checked_at") or "") >= month.isoformat():
         doc["providers"] = monitor.get("providers", [])
@@ -235,19 +263,20 @@ def closed_report(result: BillingPeriod, month: date, revision: str, last_modifi
     }
 
 
-def publish_closed_period(s3: S3Client, export: CurExport, bucket: str, key: str, month: date) -> bool:
-    """Publish a closed month once per export revision. Returns whether it wrote."""
+def publish_closed_period(s3: S3Client, export: CurExport, read: Read, put: Put, key: str, month: date) -> bool:
+    """Publish a closed month once per export revision, through the ledger's own ``read`` and ``put``
+    (which refuses a key outside its prefix). Returns whether it wrote."""
     objects = export.objects(s3, month)
     if not objects:
         return False
     versions = sorted((str(o["Key"]), str(o["ETag"]), cast(datetime, o["LastModified"]).isoformat()) for o in objects)
     revision = hashlib.sha256(json.dumps(versions).encode()).hexdigest()
-    previous = read_json(s3, bucket, key)
+    previous = read(key)
     if previous is not None and previous.get("revision") == revision:
         return False
     result, count = export.aggregate(s3, month, objects, closed=True)
     if not result.charge_types:
         raise ValueError(f"No billing rows for {month:%Y-%m} in the CUR export")
     report = closed_report(result, month, revision, max(v[2] for v in versions), count)
-    _ = s3.put_object(Bucket=bucket, Key=key, Body=json.dumps(report).encode(), ContentType="application/json")
+    put(key, report)
     return True

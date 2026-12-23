@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -18,10 +19,20 @@ import pytest
 from pydantic import ValidationError
 
 from nousergon_lib.costs.ledger import config as cfg
+from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period
 from nousergon_lib.costs.ledger.lines import Line, credit_split, line_forecast, trend_line
 from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, TOTAL_ID, page_rows
 from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run
-from nousergon_lib.costs.ledger.store import COLUMNS, MONTH_FIELDS, USAGE_COLUMNS, WEEK_FIELDS, LedgerState, Statements
+from nousergon_lib.costs.ledger.store import (
+    COLUMNS,
+    MONTH_FIELDS,
+    USAGE_COLUMNS,
+    WEEK_FIELDS,
+    LedgerState,
+    StateFormatError,
+    Statements,
+    atomic_write,
+)
 from nousergon_lib.costs.ledger.window import write_window
 
 UTC = timezone.utc
@@ -114,6 +125,8 @@ class FakeDb:
         self.fail_commit = False
         self.lose_commit_answer = False
         self.connects = 0
+        self.columns: set[str] = set()
+        self.column_lookups: list[tuple[object, ...]] = []
 
     def connect(self) -> FakeConn:
         self.connects += 1
@@ -128,7 +141,12 @@ class FakeCursor:
     def execute(self, query: str, values: Any = None) -> object:
         db, staged = self.conn.db, self.conn.staged
         db.sql.append(query)
-        if query.startswith("INSERT"):
+        if query.startswith("ALTER"):
+            db.columns.add(query.split("ADD COLUMN IF NOT EXISTS ")[1].split()[0])
+        elif "information_schema" in query:
+            db.column_lookups.append(tuple(values))
+            self.rows = [(c,) for c in sorted(db.columns)]
+        elif query.startswith("INSERT"):
             table = "cost" if "line_id" in query.split("(")[1] else "usage"
             columns = COLUMNS if table == "cost" else USAGE_COLUMNS
             row = dict(zip(columns, values))
@@ -367,8 +385,13 @@ def test_shadow_run_writes_only_shadow_keys_and_tables(world: tuple[FakeS3, Fake
     summary = run(lg)
     assert summary["errors"] == [] and summary["postgres"] == "written"
     assert s3.puts and all(k.startswith("ops/checks/ledger/shadow/") for k in s3.puts)
-    touched = [q for q in db.sql if q.startswith(("INSERT", "SELECT", "CREATE TABLE", "ALTER"))]
+    touched = [
+        q
+        for q in db.sql
+        if q.startswith(("INSERT", "SELECT", "CREATE TABLE", "ALTER")) and "information_schema" not in q
+    ]
     assert touched and all("_shadow" in q for q in touched)
+    assert db.column_lookups == [("example", "cost_line_day_shadow")]
     assert alerts.sent == []
 
 
@@ -456,7 +479,8 @@ def test_table_json_has_the_live_shape(world: tuple[FakeS3, FakeDb, Path]) -> No
     health = s3.json("ops/checks/ledger/shadow/health.json")
     expected = json.loads((FIXTURES / "health.json").read_text())
     expected.pop("_comment")
-    assert set(health) == set(expected)
+    assert set(expected) <= set(health)
+    assert {"attention", "outbox_oldest_utc", "outbox_age_minutes"} <= set(health)
     assert set(health["checks"][0]) == set(expected["checks"][0])
 
 
@@ -738,3 +762,176 @@ def test_the_fence_refuses_any_statement_outside_the_two_tables() -> None:
     ):
         with pytest.raises(ValueError):
             sql.check(bad)
+
+
+# ----------------------------------------------------------------------------- review fixes
+
+
+def test_an_ops_ledger_state_file_is_refused_not_read(tmp_path: Path) -> None:
+    """The ops ledger's table-copy.json has 13-wide cost rows and no version: reading it raised KeyError."""
+    ops = {
+        "period": "2026-03",
+        "month": [
+            [
+                "vendor_a",
+                "vendor_a",
+                "Vendor A",
+                {"d": "2026-03-01"},
+                1.0,
+                1.0,
+                2.0,
+                1,
+                "reading",
+                {"t": "2026-03-01T00:00:00+00:00"},
+                {"d": "2026-03-01"},
+            ]
+        ],
+        "weeks": [],
+        "costs": [
+            [
+                "2026-03",
+                {"d": "2026-03-01"},
+                "vendor_a",
+                "vendor_a",
+                "Vendor A",
+                1.0,
+                1.0,
+                2.0,
+                1,
+                "reading",
+                {"t": "2026-03-01T00:00:00+00:00"},
+                {"t": "2026-03-01T00:00:00+00:00"},
+                {"d": "2026-03-01"},
+            ]
+        ],
+        "usage": [],
+        "window": None,
+    }
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(ops))
+    with pytest.raises(StateFormatError, match="version 2"):
+        LedgerState.load(path)
+    path.write_text(json.dumps({**ops, "version": 2}))
+    with pytest.raises(StateFormatError, match="month row is not 13 wide"):
+        LedgerState.load(path)
+
+
+def test_state_names_never_collide_with_the_ops_ledger(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    (tmp / "table-copy.json").write_text("ops ledger's")
+    (tmp / "cur-copy.json").write_text("ops ledger's")
+    for shadow in (True, False):
+        c = settings(shadow=shadow)
+        assert {c.state_file, c.cur_cache_file}.isdisjoint({"table-copy.json", "cur-copy.json"})
+    run(ledger(tmp, s3, db))
+    assert (tmp / "table-copy.json").read_text() == "ops ledger's"
+    assert (tmp / "cur-copy.json").read_text() == "ops ledger's"
+
+
+def test_a_closed_month_cannot_be_written_outside_the_prefix(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    feb = [cur_row(date(2026, 2, 3), 1.0, "Example Compute")]
+    feb[0]["bill_billing_period_start_date"] = "2026-02-01T00:00:00Z"
+    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", parquet(feb))
+    lg = ledger(tmp, s3, db)
+    with pytest.raises(OutsidePrefix):
+        publish_closed_period(
+            s3, CurExport(CUR_BUCKET, CUR_PREFIX), lg.read, lg.put, "ops/elsewhere.json", date(2026, 2, 1)
+        )
+    assert "ops/elsewhere.json" not in s3.puts
+
+
+def test_writes_are_flushed_to_disk_before_the_rename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    synced: list[int] = []
+    real = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(fd), real(fd))[1])
+    atomic_write(tmp_path / "x.json", "{}")
+    assert len(synced) == 2  # the file, then its directory
+    assert (tmp_path / "x.json").read_text() == "{}" and not list(tmp_path.glob("*.tmp"))
+
+
+def test_main_names_only_the_step_and_the_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "ledger.yaml"
+    path.write_text(json.dumps(settings().model_dump(mode="json", exclude_none=True)))
+
+    def boom(*_: object) -> None:
+        raise RuntimeError("secret-looking text postgres://user:pw@host")
+
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run._client", lambda *_: None)
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run._account", lambda *_: None)
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run.read_current", boom)
+    assert main(["--config", str(path), "--publish", "--state-dir", str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    assert json.loads(out.strip().splitlines()[-1]) == {"step": "run: read sources", "error": "RuntimeError"}
+    assert "pw@host" not in out
+
+
+def test_a_missing_day_says_forecast_unknown_and_the_total_names_the_line(tmp_path: Path) -> None:
+    s3, db = FakeS3(), FakeDb()
+    seed(s3, skip_day=10)
+    run(ledger(tmp_path, s3, db))
+    rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
+    assert rows["aws:Example Compute"]["note"] == "forecast unknown: AWS Example Compute is missing a day of data"
+    assert "AWS Example Compute" in rows[TOTAL_ID]["note"]
+    assert rows[TOTAL_ID]["note"].startswith("forecast unknown:")
+
+
+def test_rows_waiting_over_two_hours_turn_the_health_line_amber(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db, OUT_OF_WINDOW))
+    first = s3.json("ops/checks/ledger/shadow/health.json")
+    assert first["outbox_age_minutes"] == 0 and first["attention"] == []
+    db.fail_commit = True
+    later = OUT_OF_WINDOW + timedelta(hours=3)  # 03:12, so 03:02 is in a window and 2h50m on
+    run(ledger(tmp, s3, db, later.replace(minute=2)))
+    stuck = s3.json("ops/checks/ledger/shadow/health.json")
+    assert stuck["attention"] == ["outbox-unflushed"] and stuck["status"] in ("attention", "error")
+    assert stuck["outbox_oldest_utc"] == OUT_OF_WINDOW.isoformat()
+    db.fail_commit = False
+    run(ledger(tmp, s3, db, later.replace(minute=2) + timedelta(hours=1)))
+    assert s3.json("ops/checks/ledger/shadow/health.json")["outbox_oldest_utc"] is None
+
+
+def test_columns_are_added_only_when_missing(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db))
+    assert sum(q.startswith("ALTER") for q in db.sql) == 3
+    db.sql.clear()
+    s3.add(
+        BUCKET,
+        "ops/checks/spend/2026-03.json",
+        {
+            "period": "2026-03",
+            "providers": [
+                {
+                    "key": "metered",
+                    "label": "Metered",
+                    "last_read": {"at": "2026-03-20T01:01:00+00:00", "mtd_cost_usd": 6.0},
+                }
+            ],
+        },
+    )
+    assert run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))["postgres"] == "written"
+    assert not any(q.startswith("ALTER") for q in db.sql)
+
+
+def test_only_the_needed_parquet_columns_are_read(
+    world: tuple[FakeS3, FakeDb, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s3, db, tmp = world
+    asked: list[list[str]] = []
+    real = pq.read_table
+
+    def spy(source: Any, *, columns: list[str]) -> Any:
+        asked.append(columns)
+        return real(source, columns=columns)
+
+    monkeypatch.setattr(pq, "read_table", spy)
+    row = cur_row(date(2026, 3, 1), 1.0, "Example Compute")
+    row["identity_line_item_id"] = "not read"
+    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-03/part-0.parquet", parquet([row]))
+    run(ledger(tmp, s3, db))
+    assert asked and all(set(cols) <= set(CUR_COLUMNS) for cols in asked)
+    assert "identity_line_item_id" not in asked[0]

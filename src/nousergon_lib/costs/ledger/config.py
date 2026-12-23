@@ -175,7 +175,13 @@ class LedgerConfig(_Model):
     @property
     def state_file(self) -> str:
         """The local readback and outbox, apart for a shadow ledger so the two never share one."""
-        return "table-copy.shadow.json" if self.shadow else "table-copy.json"
+        return "ledger-state-v2.shadow.json" if self.shadow else "ledger-state-v2.json"
+
+    @property
+    def cur_cache_file(self) -> str:
+        """The CUR aggregate cache. Versioned names: the ops ledger's table-copy.json and cur-copy.json
+        may sit in the same state directory and are never read or written here."""
+        return "cur-state-v2.shadow.json" if self.shadow else "cur-state-v2.json"
 
     # ------------------------------------------------------------------ lines
 

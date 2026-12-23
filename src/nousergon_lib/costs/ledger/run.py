@@ -107,6 +107,8 @@ class Ledger:
     account_id: str | None = None
     alerts: AlertsModule | None = None
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
+    #: The step the run is on, so a failure names it (and only it, with the exception's type).
+    step: str = "start"
 
     def read(self, key: str) -> Mapping[str, object] | None:
         return read_json(self.s3, self.config.bucket, key)
@@ -237,10 +239,10 @@ def run(ledger: Ledger) -> dict[str, object]:
     """One publishing run. Returns the run's summary; ``errors`` non-empty fails the run."""
     config = ledger.config
     now = ledger.clock()
+    ledger.step = "read sources"
     monitor = ledger.read(config.monitor_key)
     export = CurExport(config.aws.cur_bucket, config.aws.cur_prefix)
-    suffix = ".shadow" if config.shadow else ""
-    doc = read_current(ledger.s3, export, config.aws, now, monitor, ledger.state_dir / f"cur-copy{suffix}.json")
+    doc = read_current(ledger.s3, export, config.aws, now, monitor, ledger.state_dir / config.cur_cache_file)
     period = str(doc["billing_period"])
     spend_document = (
         ledger.read(f"{config.spend_document_prefix}{period}.json") if config.spend_document_prefix else None
@@ -248,7 +250,9 @@ def run(ledger: Ledger) -> dict[str, object]:
     checks, provider_note, ref = trust_checks(ledger, doc, monitor, now)
     previous = ledger.read(config.health_key)
     path = ledger.state_dir / config.state_file
+    ledger.step = "load state"
     state = LedgerState.load(path)
+    ledger.step = "collect"
     collect_month(state, ledger, doc, now, monitor, spend_document)
     if config.usage is not None:
         collect_usage(state, ledger.read, now, usage_readings(ledger), config.usage)
@@ -258,10 +262,13 @@ def run(ledger: Ledger) -> dict[str, object]:
         state.window = window
     # Save the outbox and claim the window before connecting: a crash or a failed commit is replayed
     # in the next window, and the tables' keys make a replay of an ambiguous commit harmless.
+    state.note_pending(now)
+    ledger.step = "save state"
     state.save(path)
     errors: list[str] = []
     postgres = "buffered" if state.costs or state.usage else "unchanged"
     if first and (state.costs or state.usage) and write_window(ledger.clock()) == window:
+        ledger.step = "flush"
         try:
             conn = ledger.connect()
             try:
@@ -273,6 +280,7 @@ def run(ledger: Ledger) -> dict[str, object]:
         except Exception as exc:  # noqa: BLE001 - publish and alert from the local view; the run fails
             errors.append(f"flush: {type(exc).__name__}")
             postgres = "failed"
+    ledger.step = "publish table"
     windows_file = config.uncapped_windows_file
     uncapped = uncapped_windows(read_local_json(Path(windows_file)) if windows_file else None, now)
     rows = page_rows(state.month, state.period, uncapped, now.astimezone(UTC).date(), credited_lines(config))
@@ -280,18 +288,29 @@ def run(ledger: Ledger) -> dict[str, object]:
     source = f"local ledger view of {config.cost_relation}, {config.usage_relation}"
     ledger.put(config.table_key, artifact(rows, usage, doc, now, source))
     aws = next((c for c in checks if c.check_id == "aws"), None)
-    h = health(rows, checks, provider_note, doc, now, track(previous, aws, ref.at, ts(doc.get("checked_at")), now))
+    ledger.step = "publish health"
+    h = health(
+        rows,
+        checks,
+        provider_note,
+        doc,
+        now,
+        track(previous, aws, ref.at, ts(doc.get("checked_at")), now),
+        state.pending_since,
+    )
     ledger.put(config.health_key, h)
     sent: list[str] = []
+    ledger.step = "alerts"
     if config.alerts and not config.shadow and ledger.alerts is not None:
         try:
             sent = send_alerts(h, previous, ledger.alerts, config.page_url)
         except Exception as exc:  # noqa: BLE001 - the page is published; the run fails so the timer sees it
             errors.append(f"alerts: {type(exc).__name__}")
     closed: list[str] = []
+    ledger.step = "closed months"
     for month in closed_months(now):
         try:
-            if publish_closed_period(ledger.s3, export, config.bucket, config.monthly_key(month), month):
+            if publish_closed_period(ledger.s3, export, ledger.read, ledger.put, config.monthly_key(month), month):
                 closed.append(f"{month:%Y-%m}")
         except Exception as exc:  # noqa: BLE001 - one closed month must not hide the other
             errors.append(f"closed {month:%Y-%m}: {type(exc).__name__}")
@@ -370,7 +389,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="the readback and outbox; default $STATE_DIRECTORY, which systemd sets",
     )
     args = parser.parse_args(argv)
+    where = ["config"]
+    try:
+        return _main(args, where)
+    except Exception as exc:  # noqa: BLE001 - name the step and the type only: a message can hold a value or a host
+        print(json.dumps({"step": where[-1], "error": type(exc).__name__}))
+        return 1
+
+
+def _main(args: argparse.Namespace, where: list[str]) -> int:
+    """``where`` ends with the step main is on; a run adds the step it failed in."""
     config = cfg.load(cast(Path, args.config))
+    where.append("clients")
     s3 = cast(S3Client, _client("s3", config.region))
     ledger = Ledger(
         config,
@@ -382,6 +412,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _account(config.region),
     )
     if not cast(bool, args.publish):
+        where.append("dry run")
         now = ledger.clock()
         monitor = ledger.read(config.monitor_key)
         doc = read_current(s3, CurExport(config.aws.cur_bucket, config.aws.cur_prefix), config.aws, now, monitor, None)
@@ -403,7 +434,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not mine:
             print(json.dumps({"skipped": "another run holds the state directory"}))
             return 0
-        summary = run(ledger)
+        where.append("run")
+        try:
+            summary = run(ledger)
+        except Exception:
+            where.append(f"run: {ledger.step}")
+            raise
     print(json.dumps(summary, default=str))
     return 1 if summary["errors"] else 0
 

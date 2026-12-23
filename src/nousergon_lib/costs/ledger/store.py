@@ -10,6 +10,7 @@ replaces anything, so a replayed outbox changes nothing that a newer run wrote.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -66,6 +67,11 @@ USAGE_COLUMNS = (
 )
 WEEK_FIELDS = ("model", "hour", "week_resets_at", "meter_pct", "backstop_pct", "read_at", "source", "night")
 
+#: Nullable columns the cost table gained after its first shape (name, type).
+ADDED_COLUMNS = (("data_through", "date"), ("credit_usd", "numeric(12,2)"), ("paid_forecast_usd", "numeric(12,2)"))
+#: The state file's format. A file of another format, such as the ops ledger's, is refused, never read.
+STATE_VERSION = 2
+
 #: Positions in a MONTH_FIELDS row.
 LINE, PROVIDER, LABEL, DAY, BUDGET, MTD, FORECAST, DAYS, SOURCE, READ_AT, THROUGH, CREDIT, PAID_FORECAST = range(13)
 
@@ -108,13 +114,23 @@ class Statements:
         )
 
     @property
+    def added(self) -> dict[str, str]:
+        """Nullable columns added after the table's first shape, by name: nothing is dropped or rewritten."""
+        return {name: f"ALTER TABLE {self.cost} ADD COLUMN IF NOT EXISTS {name} {kind}" for name, kind in ADDED_COLUMNS}
+
+    @property
     def added_columns(self) -> tuple[str, ...]:
-        """Nullable columns added after the table's first shape: nothing is dropped or rewritten."""
-        return (
-            f"ALTER TABLE {self.cost} ADD COLUMN IF NOT EXISTS data_through date",
-            f"ALTER TABLE {self.cost} ADD COLUMN IF NOT EXISTS credit_usd numeric(12,2)",
-            f"ALTER TABLE {self.cost} ADD COLUMN IF NOT EXISTS paid_forecast_usd numeric(12,2)",
-        )
+        return tuple(self.added.values())
+
+    @property
+    def present_columns(self) -> str:
+        """The cost table's columns, so a schema change runs only when one is missing."""
+        return "SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND table_name = %s"
+
+    @property
+    def cost_table_parts(self) -> tuple[str, str]:
+        schema, _, table = self.cost.partition(".")
+        return schema, table
 
     @property
     def create_usage(self) -> str:
@@ -174,6 +190,7 @@ class Statements:
             self.create_schema,
             self.create_cost,
             *self.added_columns,
+            self.present_columns,
             self.create_usage,
             self.upsert_reading,
             self.insert_backfill,
@@ -186,8 +203,8 @@ class Statements:
     def check(self, query: str) -> None:
         """Every statement stays inside the ledger's two tables: refuse anything else before it runs."""
         sql = re.sub(r"'[a-z_]*'", "''", query.lower()).strip()
-        if sql in (q.lower() for q in self.added_columns):
-            return  # the schema changes, by exact text: nullable columns, nothing dropped
+        if sql in (q.lower() for q in (*self.added_columns, self.present_columns)):
+            return  # by exact text: the schema changes (nullable columns, nothing dropped) and their lookup
         if re.search(r"[;\"$]|--|/\*|\b(drop|truncate|grant|revoke|alter|copy|call|execute|delete|returning)\b", sql):
             raise ValueError("statement outside the cost ledger fence")
         if sql == self.create_schema.lower():
@@ -200,6 +217,27 @@ class Statements:
 
 
 # ----------------------------------------------------------------------------- local state
+
+
+class StateFormatError(ValueError):
+    """The state file is not this ledger's format (another writer's, or an older one): refused, not read."""
+
+
+def atomic_write(path: Path, text: str) -> None:
+    """Write a sibling file, flush it to disk, rename it over ``path`` and flush the directory, so a
+    crash or power loss leaves the old file or the new one, whole."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        _ = handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    _ = tmp.replace(path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
 
 Week = tuple[str, datetime, list[Values]]
 
@@ -247,18 +285,37 @@ class LedgerState:
     costs: list[Values] = field(default_factory=lambda: [])
     usage: list[Values] = field(default_factory=lambda: [])
     window: datetime | None = None
+    #: When the outbox last went from empty to holding rows; cleared by a flush.
+    pending_since: datetime | None = None
+
+    def note_pending(self, now: datetime) -> None:
+        if not (self.costs or self.usage):
+            self.pending_since = None
+        elif self.pending_since is None:
+            self.pending_since = now
 
     @classmethod
     def load(cls, path: Path) -> LedgerState:
         """A missing file is a first run. An unreadable one raises: the outbox in it is not thrown away."""
         if not path.exists():
             return cls()
-        body = cast(dict[str, object], json.loads(path.read_text()))
+        parsed: object = json.loads(path.read_text())
+        body = cast(dict[str, object], parsed) if isinstance(parsed, dict) else {}
+        if body.get("version") != STATE_VERSION:
+            raise StateFormatError(f"{path.name} is not a version {STATE_VERSION} cost ledger state file")
+        widths = {"month": len(MONTH_FIELDS), "costs": len(COLUMNS), "usage": len(USAGE_COLUMNS)}
+        for name, width in widths.items():
+            rows = cast(list[list[object]], body[name])
+            if any(len(row) != width for row in rows):
+                raise StateFormatError(f"{path.name}: a {name} row is not {width} wide")
+        for _, _, rows in cast(list[tuple[str, str, list[list[object]]]], body["weeks"]):
+            if any(len(row) != len(WEEK_FIELDS) for row in rows):
+                raise StateFormatError(f"{path.name}: a weeks row is not {len(WEEK_FIELDS)} wide")
         weeks: list[Week] = [
             (m, datetime.fromisoformat(resets), _decode(rows))
             for m, resets, rows in cast(list[tuple[str, str, object]], body["weeks"])
         ]
-        window = body.get("window")
+        window, since = body.get("window"), body.get("pending_since")
         return cls(
             str(body["period"]),
             _decode(body["month"]),
@@ -266,21 +323,22 @@ class LedgerState:
             _decode(body["costs"]),
             _decode(body["usage"]),
             datetime.fromisoformat(window) if isinstance(window, str) else None,
+            datetime.fromisoformat(since) if isinstance(since, str) else None,
         )
 
     def save(self, path: Path) -> None:
         """Write a sibling file and rename it over the old one: a kill leaves one whole file or the other."""
         body = {
+            "version": STATE_VERSION,
             "period": self.period,
             "month": _encode(self.month),
             "weeks": [[m, resets.isoformat(), _encode(rows)] for m, resets, rows in self.weeks],
             "costs": _encode(self.costs),
             "usage": _encode(self.usage),
             "window": self.window.isoformat() if self.window is not None else None,
+            "pending_since": self.pending_since.isoformat() if self.pending_since is not None else None,
         }
-        tmp = path.with_suffix(".tmp")
-        _ = tmp.write_text(json.dumps(body))
-        _ = tmp.replace(path)
+        atomic_write(path, json.dumps(body))
 
 
 def buffer(
@@ -331,8 +389,13 @@ def flush(conn: Connection, sql: Statements, state: LedgerState) -> None:
         sql.check(query)
     cur = conn.cursor()
     try:
-        for query in (sql.create_schema, sql.create_cost, *sql.added_columns, sql.create_usage):
+        for query in (sql.create_schema, sql.create_cost, sql.create_usage):
             cur.execute(query)
+        cur.execute(sql.present_columns, sql.cost_table_parts)
+        present = {str(row[0]) for row in cur.fetchall()}
+        for name, query in sql.added.items():
+            if name not in present:
+                cur.execute(query)
         for cost in state.costs:
             cur.execute(
                 sql.insert_backfill if cost[COLUMNS.index("source")] == "backfill" else sql.upsert_reading, cost
@@ -357,3 +420,4 @@ def flush(conn: Connection, sql: Statements, state: LedgerState) -> None:
     state.month, state.weeks = month, weeks
     state.costs.clear()
     state.usage.clear()
+    state.pending_since = None
