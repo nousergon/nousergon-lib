@@ -57,7 +57,8 @@ class Host:
             group = f"/system.slice/{name}"
             _ = self.write(f"cgroup{group}/cgroup.procs", "41\n42\n")  # 41 has ended
             _ = self.write("proc/42/cmdline", process)
-        self.blocks[name] = f"ControlGroup={group}\nId={name}\nFragmentPath={etc}\nDropInPaths={added}\n"
+        of_service = f"ControlGroup={group}\n" if name.endswith(".service") else ""  # as systemd answers
+        self.blocks[name] = f"{of_service}Id={name}\nFragmentPath={etc}\nDropInPaths={added}\n"
 
     def check(self) -> tuple[int, str, str]:
         """The exit status, the verdict and what it says."""
@@ -83,7 +84,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
     (OLD, "", "", "unit file: old-home"),
     (CLEAN, "[Service]\nEnvironment=DATA=/srv/old-home/x\n", "", "drop-in local.conf: old-home"),
     (CLEAN, "", "python\0/srv/old-home/job.py\0", "process: old-home"),
-], ids=["written over", "a drop-in from before the move", "a child that runs the old checkout"])
+], ids=["a release that names it", "a drop-in from before the move", "a child that runs the old checkout"])
 def test_a_moved_unit_that_still_uses_the_old_home_does_not_pass(
     host: Host, text: str, drop_in: str, process: str, place: str
 ) -> None:
@@ -91,6 +92,18 @@ def test_a_moved_unit_that_still_uses_the_old_home_does_not_pass(
     code, status, summary = host.check()
     assert (code, status) == (ATTENTION_EXIT, "attention")
     assert f"widgets.service ({place})" in summary
+
+
+def test_a_moved_unit_whose_file_was_replaced_is_not_counted_among_the_others(host: Host) -> None:
+    host.unit("widgets-deploy.timer", "[Timer]\nOnCalendar=daily\n", moved=True)
+    for name in ("widgets.service", "widgets-slot@.service"):  # the release ships both
+        _ = host.write(f"opt/widgets/releases/1/systemd/{name}", CLEAN)
+    host.unit("widgets.service", CLEAN, moved=False)
+    host.unit("widgets-slot@main.service", OLD, moved=False)
+    code, status, summary = host.check()
+    assert (code, status) == (ATTENTION_EXIT, "attention")
+    assert "widgets.service (its file is not the release's)" in summary
+    assert "widgets-slot@main.service (its file is not the release's, unit file: old-home)" in summary
 
 
 def test_a_unit_that_has_not_moved_is_counted_and_raises_no_alarm(host: Host) -> None:

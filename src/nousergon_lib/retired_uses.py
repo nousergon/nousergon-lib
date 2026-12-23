@@ -18,15 +18,18 @@ The config file is YAML (:class:`Config`)::
     names: [old-home]
     releases: [/opt/*/releases/*]
 
-A unit has moved when its file, with links followed, matches one of ``releases``. There are two
-measurements, and :func:`nousergon_lib.run_check.run_check` derives the verdict from them:
+A unit has moved when its file, with links followed, matches one of ``releases``, or when another unit
+of that release is installed and the release ships this one too: then something replaced its file, which
+is reported whatever the new file says. A product whose release installs no unit has not moved. There are
+two measurements, and :func:`nousergon_lib.run_check.run_check` derives the verdict from them:
 
 ``moved``   attention names each moved unit with a use, and where. No moved unit at all is unknown.
 ``others``  the units that have not moved and still have a use. They are named, and are no fault.
 
 A unit file that cannot be read makes its measurement unknown. It needs no privileges, so it does not
 open environment files, which hold secrets, nor the files a process has open. What it says of a use is
-the unit, the place and the retired name, never the line.
+the unit, the place and the retired name, never the line. The unit that runs this must not set
+``ProtectProc=``, which would hide the processes.
 """
 
 from __future__ import annotations
@@ -45,7 +48,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.host_deploy import retired_names_in
-from nousergon_lib.host_release import run_command
+from nousergon_lib.host_release import run_command, template
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -87,10 +90,17 @@ def loaded_units() -> list[Unit]:
     units: dict[str, Unit] = {}
     for block in shown.split("\n\n"):
         values = dict(line.split("=", 1) for line in block.splitlines())
-        if values["FragmentPath"]:
+        if values.get("FragmentPath"):  # a unit that was only referred to has none
             units[values["Id"]] = Unit(values["Id"], Path(values["FragmentPath"]),
-                                       tuple(map(Path, values["DropInPaths"].split())), values["ControlGroup"])
+                                       tuple(map(Path, values["DropInPaths"].split())),
+                                       values.get("ControlGroup", ""))  # a timer has no such property
     return list(units.values())
+
+
+def from_release(unit: Unit, releases: Sequence[str]) -> bool:
+    """Whether the unit's file, with links followed, matches one of the patterns."""
+    file = str(unit.file.resolve())
+    return any(fnmatch.fnmatchcase(file, pattern) for pattern in releases)
 
 
 def _command_lines(group: str) -> Iterator[str]:
@@ -123,12 +133,16 @@ def measure(config: Config, now: datetime) -> list[Measurement]:
     found: dict[bool, list[str]] = {True: [], False: []}
     unread: dict[bool, list[str]] = {True: [], False: []}
     total = {True: 0, False: 0}
-    for unit in loaded_units():
-        file = str(unit.file.resolve())
-        moved = any(fnmatch.fnmatchcase(file, pattern) for pattern in config.releases)
+    units = loaded_units()
+    installed = {unit.name for unit in units if from_release(unit, config.releases)}
+    folders = {unit.file.resolve().parent for unit in units if unit.name in installed}
+    shipped = {file.name for folder in folders if folder.is_dir() for file in folder.iterdir()}
+    for unit in units:
+        replaced = unit.name not in installed and not shipped.isdisjoint({unit.name, template(unit.name)})
+        moved = replaced or unit.name in installed
         total[moved] += 1
         try:
-            places = uses(unit, config.names)
+            places = ["its file is not the release's"] * replaced + uses(unit, config.names)
         except OSError as exc:
             unread[moved].append(f"{unit.name} could not be read: {failure_location(exc)}")
             continue
@@ -140,7 +154,8 @@ def measure(config: Config, now: datetime) -> list[Measurement]:
                       "moved_uses": sorted(found[True]), "other_uses": sorted(found[False])}), flush=True)
 
     def measurement(key: str, moved: bool) -> Measurement:
-        counted = f"{len(found[moved])} of {total[moved]} units use a retired repository"
+        counted = f"{len(found[moved])} of {total[moved]} units do not run on their release alone" if moved else (
+            f"{len(found[moved])} of {total[moved]} units use a retired repository")
         return Measurement(
             key=key, state="unknown" if unread[moved] else "attention" if moved and found[moved] else "ok",
             detail="; ".join([*unread[moved], counted, *sorted(found[moved])]),
