@@ -275,20 +275,21 @@ class LeafScanCache:
 
     @staticmethod
     def _config_signature() -> tuple[tuple[str, int | None, int | None], ...]:
-        sig = []
         paths = [GITLEAKS_CONFIG]
         try:
-            with open(GITLEAKS_CONFIG, encoding="utf-8", errors="replace") as f:
-                paths.extend(re.findall(r'^\s*path\s*=\s*"([^"]+)"', f.read(), re.M))
+            with open(GITLEAKS_CONFIG, encoding="utf-8", errors="replace") as handle:
+                paths.extend(re.findall(r'^\s*path\s*=\s*"([^"]+)"', handle.read(), re.M))
         except OSError:
             pass
-        for p in paths:
+        signature: list[tuple[str, int | None, int | None]] = []
+        for path in paths:
             try:
-                st = os.stat(p)
-                sig.append((p, st.st_mtime_ns, st.st_size))
+                info = os.stat(path)
             except OSError:
-                sig.append((p, None, None))
-        return tuple(sig)
+                signature.append((path, None, None))
+            else:
+                signature.append((path, info.st_mtime_ns, info.st_size))
+        return tuple(signature)
 
     @staticmethod
     def digest(leaf: str) -> bytes:
