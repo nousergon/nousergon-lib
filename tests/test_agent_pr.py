@@ -43,18 +43,21 @@ class GitHub:
 
     def __init__(self, head: str) -> None:
         self.writes: list[tuple[str, str, object]] = []
-        self.pull = {"state": "open", "draft": False, "mergeable": True, "body": BODY, "labels": [],
+        self.pull = {"number": 7, "node_id": "PR_7", "state": "open", "draft": False, "mergeable": True, "body": BODY, "labels": [],
                      "html_url": "https://example.invalid/7", "base": {"ref": "main"},
                      "head": {"sha": head, "repo": {"full_name": "acme/app"}}}
         self.runs = [_run(1, "success")]
         self.required = ["test"]
         self.queue = False
+        self.enqueued: object = {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "Q"}}}}
         self.posted: object = None
         self.open_pulls: list[object] = []
 
     def __call__(self, method: str, path: str, token: str, body: object = None) -> tuple[object, str]:
         if method != "GET":
             self.writes.append((method, path, body))
+            if path == "/graphql":
+                return self.enqueued, ""
             if method == "PUT":
                 return {"status": "pending", "details": {"uuid": "u"}}, ""
             if isinstance(self.posted, Exception):
@@ -66,7 +69,7 @@ class GitHub:
             rules.append({"type": "merge_queue", "parameters": {}})
         for suffix, answer in {
             "/pulls/7": self.pull,
-            "/merge-async/u": {"status": "enqueued" if self.queue else "merged", "details": {"sha": "m"}},
+            "/merge-async/u": {"status": "merged", "details": {"sha": "m"}},
             "/check-runs?filter=all&per_page=100": {"check_runs": self.runs},
             # GitHub's default: only the last run of each name in a suite.
             "/check-runs?per_page=100": {"check_runs": self.runs[-1:]},
@@ -124,13 +127,27 @@ def case(tmp_path, monkeypatch, capsys):
     return made
 
 
-@pytest.mark.parametrize(("queue", "how"), [
-    (False, {"merge_action": "direct_merge", "merge_method": "squash"}), (True, {"merge_action": "merge_queue"})])
-def test_green_change_lands_at_the_exact_commit(case, queue, how):
-    case.github.queue = queue
+def test_green_change_lands_at_the_exact_commit(case):
     result = case.run("merge")
-    assert (result["step"], result["state"]) == ("merge", "enqueued" if queue else "merged")
-    assert case.github.writes == [("PUT", f"{PULL}/merge-async", {"sha": case.head, **how})]
+    assert (result["step"], result["state"]) == ("merge", "merged")
+    assert case.github.writes == [
+        ("PUT", f"{PULL}/merge-async", {"sha": case.head, "merge_action": "direct_merge", "merge_method": "squash"})]
+
+
+def test_merge_queue_is_given_the_exact_commit(case):
+    case.github.queue = True
+    assert case.run("merge")["state"] == "enqueued"
+    assert case.github.writes == [("POST", "/graphql", {
+        "query": agent_pr.ENQUEUE, "variables": {"id": "PR_7", "head": case.head}})]
+
+
+def test_pull_request_the_queue_refused_is_not_reported_as_queued(case):
+    case.github.queue = True
+    case.github.enqueued = {"data": {"enqueuePullRequest": None},
+                            "errors": [{"type": "UNPROCESSABLE", "message": "secret-token"}]}
+    result = case.run("merge")
+    assert (result["reason"], result["github_types"]) == ("merge_refused_by_github", ["UNPROCESSABLE"])
+    assert "secret-token" not in case.output
 
 
 @pytest.mark.parametrize(("field", "value", "reason"), [
