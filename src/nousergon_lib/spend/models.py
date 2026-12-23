@@ -64,6 +64,16 @@ class CodexPlanSource(_Model):
     timeout_seconds: Annotated[float, Field(gt=0, le=60)]
 
 
+class ClaudePlanSource(_Model):
+    """Read a Claude plan usage window from a measured snapshot file, without a model call or login."""
+
+    meter: Literal["claude_plan"]
+    #: S3 URI (``s3://bucket/key.json``) or absolute local file path to the measured snapshot JSON.
+    measured: Annotated[str, Field(pattern=r"^(?:s3://[^/]+/.+|/.+)$")]
+    window_minutes: Annotated[int, Field(gt=0)]
+    max_age_minutes: Annotated[int, Field(gt=0)]
+
+
 class PlanConfig(_Model):
     """One plan usage record and its fleet check, separate from dollar spend."""
 
@@ -72,7 +82,7 @@ class PlanConfig(_Model):
     cadence_minutes: Annotated[int, Field(gt=0)]
     grace_minutes: Annotated[int, Field(gt=0)]
     record: Annotated[str, Field(pattern=r"^s3://[^/]+/.+\.json$")]
-    source: CodexPlanSource
+    source: Annotated[CodexPlanSource | ClaudePlanSource, Field(discriminator="meter")]
 
 
 class LastRead(_Model):
