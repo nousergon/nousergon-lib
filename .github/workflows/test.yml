@@ -324,5 +324,5 @@ jobs:
   notify-main-failure:
     needs: [test, success-share-live, host-release-live, pyright]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
-    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@2343bd841ac6526ada7ea5a60422ca90fc169b5c # main
+    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@184e4bbd5c11c5fcbf62ef656a5da5049310fba7 # main
     secrets: inherit
