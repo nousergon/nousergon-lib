@@ -14,9 +14,10 @@ it is put back by the next run.
   to date, marked not final. A budgeted line with neither is listed, never totalled.
 - Finality: FINAL only when every row of the month's export carries an invoice id
   (``bill_invoice_id``) of the revision the record was built from; otherwise PRELIMINARY, with the
-  reason. No invoicing or Cost Explorer call. A stored FINAL (this review's or another writer's) is never
-  downgraded for want of that evidence: it stays FINAL, its reason naming the report it was kept from,
-  and is replaced only when the AWS figure changes (``restated``).
+  reason. No invoicing or Cost Explorer call. A stored FINAL (this review's or another writer's) that
+  this review has no invoice evidence for is left exactly as stored, its files and index row untouched
+  (``kept``): its figure may be another writer's, such as an invoiced net. It is rebuilt only when the
+  export total differs from its stored ``export_total_usd`` (``restated``, with this review's finality).
 - When: from ``not_before_day`` of the next month, and never for a month before ``first_month``. A month is reviewed again while it is PRELIMINARY
   and when its record's export revision or the reconciliation's ``as_of`` changes; a FINAL report
   whose AWS figure changes is marked ``restated``. A stored report's ``telegram`` key, the old job's
@@ -59,8 +60,6 @@ MOVER_MIN_USD = 1.0
 MOVERS = 3
 TAX = "Tax"
 INDEX = "latest.json"
-#: The prefix of a FINAL kept from a stored report that this review has no evidence against.
-KEPT = "final: kept from the stored report of"
 #: The old job's record of what it sent to Telegram. Carried over from a stored report, so the old job
 #: does not send the same month again while it still runs, and never compared.
 SENT = "telegram"
@@ -759,16 +758,15 @@ def close(s3: S3Client, export: CurExport, config: LedgerConfig, month: date, no
         status, reason = PRELIMINARY, str(stored["status_reason"])
     else:
         status, reason = finality(s3, export, month, str(revision))
-    # A verified close is never downgraded for want of evidence: the export carries no invoice id, so a
-    # PRELIMINARY here means "not shown", not "not final". Only a different AWS figure replaces a FINAL.
+    # A verified close is never downgraded or re-figured for want of evidence: the export carries no
+    # invoice id, so a PRELIMINARY here means "not shown", not "not final". A stored FINAL is then left
+    # byte for byte, since its AWS figure may be another writer's (an invoiced net), and only a changed
+    # export total against its own stored export total replaces it, as a restatement.
     stored_final = stored is not None and stored.get("status") == FINAL
     was = _num(stored_aws.get("export_total_usd"))
-    was = _num(stored_aws.get("actual_usd")) if was is None else was
     moved = stored_final and was is not None and round(was, 2) != round(cast(float, _num(record["total"])), 2)
-    if stored_final and stored is not None and status != FINAL and not moved:
-        old = _text(stored.get("status_reason")) or ""
-        reason = old if old.startswith(KEPT) else f"{KEPT} {stored.get('checked_at')} ({reason})"
-        status = FINAL
+    if stored_final and status != FINAL and not moved:
+        return "kept"
     prior = _read(s3, bucket, f"{prefix}{previous_month(month):%Y-%m}.json")
     src = Sources(bucket, config.monthly_key(month), record, month_end, status, reason, recon, recon_key, prior)
     report = build_report(month, now, src)
@@ -776,7 +774,7 @@ def close(s3: S3Client, export: CurExport, config: LedgerConfig, month: date, no
         report[SENT] = stored[SENT]
     if moved:
         # AWS changed a month that was reported final. A new export revision with the same figure is no restatement.
-        report["restated"] = {"from": stored_aws.get("actual_usd"), "at": report["checked_at"]}
+        report["restated"] = {"from": was, "at": report["checked_at"]}
     elif ours and stored is not None and isinstance(stored.get("restated"), Mapping):
         report["restated"] = stored["restated"]
     index = _read(s3, bucket, prefix + INDEX)

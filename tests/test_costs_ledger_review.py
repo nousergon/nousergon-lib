@@ -309,7 +309,9 @@ def test_an_unchanged_rerun_writes_nothing(s3: S3) -> None:
     assert s3.puts == []
 
 
-def old_job_report(status: str = "PRELIMINARY", aws_usd: float = 36.4, sent: object = None) -> dict[str, object]:
+def old_job_report(
+    status: str = "PRELIMINARY", aws_usd: float = 36.4, sent: object = None, export_total: float | None = None
+) -> dict[str, object]:
     """The old job's shape (alpha-engine-config scripts/monthly_budget_review.py): invoice-based AWS fields,
     its Telegram record, and no export revision."""
     return {
@@ -324,7 +326,8 @@ def old_job_report(status: str = "PRELIMINARY", aws_usd: float = 36.4, sent: obj
             "actual_usd": aws_usd,
             "budget_usd": 35.0,
             "invoiced_net_usd": aws_usd,
-            "export_total_usd": aws_usd,
+            "export_total_usd": aws_usd if export_total is None else export_total,
+            "unattributed_usd": None if export_total is None else round(aws_usd - export_total, 2),
             "invoice_documents": [],
         },
         "lines": [],
@@ -340,23 +343,20 @@ def test_an_export_that_moved_since_its_record_is_not_reviewed(s3: S3) -> None:
     assert s3.puts == []
 
 
-def test_a_stored_final_is_never_downgraded_for_want_of_invoice_ids(s3: S3) -> None:
-    s3.add(BUCKET, f"{OUT}2026-02.json", old_job_report("FINAL"))
-    assert close(s3) == "written FINAL"
-    r = report(s3)
-    assert r["status"] == "FINAL" and "restated" not in r
-    assert r["status_reason"] == (
-        "final: kept from the stored report of 2026-03-03T13:30:00+00:00 (export carries no invoice id)"
-    )
-    s3.puts.clear()
-    assert close(s3, ON_THE_3RD + timedelta(minutes=5)) == "final"  # an unchanged rerun writes nothing
-    assert s3.puts == []
-    publish(s3)  # a new export revision with the same AWS figure: still FINAL, from the same report
+def test_a_frozen_export_final_from_the_old_job_is_left_byte_for_byte(s3: S3) -> None:
+    # The old job closed a frozen export on the invoiced net (40.10), above the export's lines (36.40).
+    frozen = old_job_report("FINAL", aws_usd=40.1, export_total=36.4)
+    keys = {f"{OUT}2026-02.json": json.dumps(frozen).encode(), f"{OUT}2026-02.md": b"# old", f"{OUT}latest.json": b"{}"}
+    for key, body in keys.items():
+        s3.add(BUCKET, key, body)
+    before = {k: s3.objects[(BUCKET, k)] for k in keys}
+    assert close(s3) == "kept"
+    publish(s3)  # a new export revision, the same export total
     recon = s3.json(RECON)
     recon["as_of"] = "2026-03-04T09:00:00+00:00"
     s3.add(BUCKET, RECON, recon)
-    close(s3, ON_THE_3RD + timedelta(days=1))
-    assert report(s3)["status"] == "FINAL" and report(s3)["status_reason"] == r["status_reason"]
+    assert close(s3, ON_THE_3RD + timedelta(days=1)) == "kept"
+    assert s3.puts == [] and {k: s3.objects[(BUCKET, k)] for k in keys} == before
 
 
 def test_a_stored_final_whose_aws_figure_changed_is_restated(s3: S3) -> None:
