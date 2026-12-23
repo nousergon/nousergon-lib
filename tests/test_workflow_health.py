@@ -30,6 +30,7 @@ DAILY, WEEKLY, HOURLY, WEEKDAYS = "17 4 * * *", "0 4 * * 1", "5 * * * *", "0 4 *
 LIST, TREE, TEXT, RUNS, COMMITS, OLD = (
     "/actions/workflows", "/git/trees/HEAD:.github/workflows", f"/contents/{FILE}?ref=HEAD", "/actions/workflows/7/runs",
     "/commits", f"/contents/{FILE}?ref={'a' * 40}")
+PUSHES = f"{RUNS}?event=push&branch=main&per_page=10&exclude_pull_requests=true"
 
 
 def _at(days: float) -> str:
@@ -72,13 +73,20 @@ def _run_page(runs: list[tuple[float, str]], path: str) -> dict[str, object]:
     return {"total_count": len(found), "workflow_runs": found[:int(query["per_page"][0])]}
 
 
-def _github(cron: str = DAILY, runs: list[tuple[float, str]] | None = None, **changes: object) -> Replies:
+def _push(conclusion: str | None = "success", age: float = 0.2, **changes: object) -> dict[str, object]:
+    return {"event": "push", "status": "completed", "conclusion": conclusion,
+            "created_at": _at(age), "updated_at": _at(age), **changes}
+
+
+def _github(cron: str = DAILY, runs: list[tuple[float, str]] | None = None,
+            pushes: list[dict[str, object]] | None = None, **changes: object) -> Replies:
     return {
         LIST: {"total_count": 1, "workflows": [_workflow(**changes)]},
         TREE: {"sha": "0" * 40, "truncated": False, "tree": [
             {"path": "nightly.yml", "type": "blob"}, {"path": "README.md", "type": "blob"}]},
         TEXT: _scheduled(cron),
         RUNS: _runs("SSS") if runs is None else runs,
+        PUSHES: [_push()] if pushes is None else pushes,
         COMMITS: [{"sha": "a" * 40}],
         OLD: _scheduled(cron),
     }
@@ -87,12 +95,19 @@ def _github(cron: str = DAILY, runs: list[tuple[float, str]] | None = None, **ch
 def _get(replies: Replies) -> Callable[[str], object]:
     def get(path: str) -> object:
         address = path.removeprefix(f"/repos/{REPO}").removeprefix("/repos/acme/gadgets")
+        if not address:
+            return {"default_branch": "main"}
         reply = replies.get(address, replies.get(address.split("?")[0]))
         if reply is None:
             raise urllib.error.HTTPError(path, 404, "Not Found secret-host", Message(), None)
         if isinstance(reply, Exception):
             raise reply
         if address.startswith(RUNS) and isinstance(reply, list):
+            query = parse_qs(urlsplit(path).query)
+            if query.get("event") == ["push"]:
+                assert "status" not in query
+                return {"total_count": len(reply),
+                        "workflow_runs": copy.deepcopy(reply[:int(query["per_page"][0])])}
             return _run_page(cast("list[tuple[float, str]]", reply), path)
         return copy.deepcopy(reply)
     return get
@@ -124,6 +139,49 @@ def _measure(replies: Replies, **known: date) -> run_check.Measurement:
 def test_state_from_runs(cron: str, runs: list[tuple[float, str]], state: str, reported: str) -> None:
     measured = _measure(_github(cron, runs))
     assert (measured.state, reported in measured.detail) == (state, True), measured.detail
+
+
+@pytest.mark.parametrize(("pushes", "accepted", "state", "reported"), [
+    pytest.param([_push(), _push("failure", 1)], False, "ok", "1 green",
+                 id="a-repaired-default-branch-clears-the-old-failure"),
+    pytest.param([_push("failure"), _push(age=1)], False, "attention", "nightly.yml red",
+                 id="an-old-success-does-not-hide-a-red-default-branch"),
+    pytest.param([_push("timed_out")], False, "attention", "nightly.yml red",
+                 id="a-push-timeout-is-red"),
+    pytest.param([_push("skipped"), _push("failure", 1)], False, "attention", "nightly.yml red",
+                 id="a-skipped-push-does-not-clear-a-failure"),
+    pytest.param([_push(None, status="in_progress"), _push("failure", 1)], False, "attention", "nightly.yml red",
+                 id="an-unfinished-push-does-not-clear-a-failure"),
+    pytest.param([_push(None, status="in_progress", created_at=_at(0.5 - 2 / 1440)),
+                  _push("cancelled", 1, updated_at=_at(0.5)), _push(age=2)],
+                 False, "ok", "1 green", id="a-replacement-run-clears-the-cancelled-one"),
+    pytest.param([_push("cancelled"), _push(age=1)], False, "attention", "nightly.yml red",
+                 id="a-cancelled-run-without-a-replacement-is-red"),
+    pytest.param([_push("failure")], True, "ok", "nightly.yml known",
+                 id="an-accepted-red-is-not-a-fault-until-tomorrow"),
+])
+def test_state_of_the_default_branch(
+    pushes: list[dict[str, object]], accepted: bool, state: str, reported: str) -> None:
+    known = {"nightly": NOW.date()} if accepted else {}
+    measured = _measure(_github(pushes=pushes), **known)
+    assert (measured.state, reported in measured.detail) == (state, True), measured.detail
+    assert "nightly.yml green" not in measured.detail
+    if any(push["conclusion"] == "cancelled" for push in pushes) and state == "attention":
+        assert "cancelled" in measured.detail and "time limit" in measured.detail
+
+
+@pytest.mark.parametrize(("scheduled", "pushes", "state"), [
+    pytest.param(False, [_push()], "ok", id="a-push-only-repository-can-be-healthy"),
+    pytest.param(False, [], "unknown", id="no-push-result-is-not-healthy"),
+    pytest.param(True, [_push()], "unknown", id="a-green-push-does-not-replace-a-required-schedule"),
+    pytest.param(True, [], "unknown", id="no-schedule-and-no-push-is-not-healthy"),
+])
+def test_a_repository_without_schedules_is_graded_by_its_default_branch(
+    scheduled: bool, pushes: list[dict[str, object]], state: str) -> None:
+    replies = {**_github(pushes=pushes), TEXT: _file("on: push\n")}
+    settings = Repository() if scheduled else Repository(scheduled=False)
+    measured = measure_repository(REPO, settings, _get(replies), NOW, timedelta(days=1))
+    assert measured.state == state, measured.detail
 
 
 #: The longest time between two fires of each, in days.
@@ -230,6 +288,10 @@ def _changed(address: str, **fields: object) -> Replies:
     pytest.param({**_github(), RUNS: None}, id="runs-unreadable"),
     pytest.param({**_github(), TREE: None}, id="files-hidden-from-the-token"),
     pytest.param({**_github(), RUNS: GitHubRateLimitFault("u", 403, "m", Message(), None)}, id="rate-limited"),
+    pytest.param({**_github(), PUSHES: {"total_count": 1, "workflow_runs": []}}, id="push-page-cut-short"),
+    pytest.param(_github(pushes=[_push(age=-2)]), id="push-created-in-the-future"),
+    pytest.param(_github(pushes=[_push(event="workflow_dispatch")]), id="push-event-filter-ignored"),
+    pytest.param({**_github(), PUSHES: GitHubRateLimitFault("u", 403, "m", Message(), None)}, id="pushes-rate-limited"),
 ])
 def test_an_incomplete_or_unreadable_answer_is_unknown(replies: Replies) -> None:
     measured = _measure(replies)
