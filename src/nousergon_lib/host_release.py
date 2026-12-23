@@ -214,7 +214,8 @@ class ReleaseSpec:
 
     `load_pin` is called on the fetched configuration and on each release's own copy of it. The
     renderer runs with the staged release's tools and writes into its systemd directory.
-    Qualification returns commands to run as the service user. The probe uses the current
+    Qualification returns commands to run as the service user; when it is asked for a rehearsal, it
+    leaves out those that change anything outside this host. The probe uses the current
     configuration and reports the process and exact config path it observed ready; anything it
     raises is a failed health check, which rolls an activation back.
 
@@ -232,7 +233,7 @@ class ReleaseSpec:
     config_path: Path
     load_pin: Callable[[Path], ReleasePin]
     render_units: Callable[[Path, Path, Run], None]
-    qualify_argv: Callable[[Path], Sequence[Sequence[str]]]
+    qualify_argv: Callable[[Path, bool], Sequence[Sequence[str]]]
     health_probe: Callable[[Path, Run], HealthObservation]
     metric_namespace: str
     metric_region: str
@@ -650,11 +651,11 @@ class Deployer:
         (units or Units()).check(staged / "systemd", staged=units is None)
         _ = staged.rename(release)
 
-    def qualify(self, release: Path) -> None:
+    def qualify(self, release: Path, *, rehearsal: bool = False) -> None:
         """Qualify the release as the worker who will run it."""
         pin = self.pin(release)
         worker = ["setpriv", f"--reuid={pin.user}", f"--regid={pin.group}", "--init-groups", "env", f"HOME={pin.home}"]
-        for number, argv in enumerate(self.spec.qualify_argv(release)):
+        for number, argv in enumerate(self.spec.qualify_argv(release, rehearsal)):
             try:
                 _ = self.run([*worker, *argv])
             except CommandFailed as failure:
@@ -937,6 +938,19 @@ class Deployer:
         self.log("release", outcome, release=head)
         return "ok", f"{head[:12]} {outcome}"
 
+    def rehearse(self) -> str:
+        """Fetch the head, build it and qualify it, and stop there: no unit, link or record of this host
+        changes, and nothing outside it. A later `deploy` of the same head activates what this built.
+        The head's release id."""
+        head = self.fetch()
+        release = self.spec.root / "releases" / head
+        if not release.exists():
+            self.build(release)
+        self.refuse_foreign(release)
+        self.qualify(release, rehearsal=True)
+        self.log("release", "rehearsed", release=head, lock_sha256=self.pin(release).lock_sha256)
+        return head
+
     @property
     def problem(self) -> Path:
         """What a run found wrong and has not yet published, kept until a publish succeeds: the host
@@ -1038,3 +1052,20 @@ def main(
         deployer.log("run", "failed", reason=reason(failure))
         return 1
     return 0 if status == "ok" else 1
+
+
+def rehearse(spec: ReleaseSpec, *, deployer: Deployer | None = None, lock_wait: float = LOCK_WAIT_SECONDS) -> int:
+    """`Deployer.rehearse` under the host deploy lock. The result is only logged: a published one would
+    be read as the real host's."""
+    _ = os.umask(0o022)
+    deployer = deployer or Deployer(spec)
+    try:
+        with deployer.locked(lock_wait) as held:
+            if not held:
+                deployer.log("lock", "busy", waited_seconds=lock_wait, exit=BUSY)
+                return BUSY
+            _ = deployer.rehearse()
+    except (Exception, SystemExit) as failure:
+        deployer.log("rehearse", "failed", reason=reason(failure))
+        return 1
+    return 0
