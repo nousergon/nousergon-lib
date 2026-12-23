@@ -197,6 +197,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -205,11 +206,6 @@ from pathlib import Path
 from typing import NamedTuple
 
 import yaml
-
-try:
-    import tomllib
-except ImportError:  # Python 3.10: tomli is a declared dev dependency there
-    import tomli as tomllib
 
 # -- the provider table: the ONLY thing that changes when a vendor is added --
 

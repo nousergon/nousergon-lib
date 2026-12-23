@@ -29,13 +29,8 @@ So these tests assert what a passing suite cannot otherwise notice:
 from __future__ import annotations
 
 import re
+import tomllib
 from pathlib import Path
-
-try:  # Python 3.11+
-    import tomllib
-except ModuleNotFoundError:  # 3.9 / 3.10 are still in test.yml's matrix — this
-    import tomli as tomllib  # guard must run on EVERY leg. A scope check that
-    # skips on one interpreter is indistinguishable from one that passed.
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PYPROJECT = REPO_ROOT / "pyproject.toml"
