@@ -1701,7 +1701,7 @@ type-check = [
 
 [package.metadata]
 requires-dist = [
-    { name = "arcticdb", marker = "extra == 'arcticdb'", specifier = ">=6.11,<8" },
+    { name = "arcticdb", marker = "extra == 'arcticdb'", specifier = ">=6.11,<7" },
     { name = "boto3", specifier = ">=1.35.69" },
     { name = "cronsim", specifier = ">=2.6" },
     { name = "hnswlib", marker = "extra == 'rag-local-ann'", specifier = ">=0.8" },
