@@ -83,7 +83,8 @@ class Host:
     def deploy(self, running: host_deploy.Deploy) -> str:
         self.calls.clear()
         deployer = host_release.Deployer(
-            host_deploy.spec(running), run=self.run, units_dir=self.units, sleep=self.slept.append
+            host_deploy.spec(running), run=self.run, units_dir=self.units,
+            sleep=self.slept.append, clock=lambda: sum(self.slept)
         )
         with deployer.locked():
             return deployer.deploy()[0]
@@ -114,6 +115,17 @@ def test_a_product_deploys_from_its_section_and_static_units_alone(host: Host, t
     assert any(call.startswith("setpriv ") and call.endswith(own_check) for call in host.calls)
 
 
+@pytest.mark.parametrize("soak", [None, 3])
+def test_a_configuration_without_soak_seconds_keeps_its_window(
+    host: Host, tmp_path: Path, soak: float | None
+) -> None:
+    if soak is not None:
+        host.block["health"]["soak_seconds"] = soak
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert host.deploy(running) == "ok"
+    assert host.slept == [running.health.seconds if soak is None else soak]
+
+
 def test_a_running_deployer_moves_to_a_release_whose_worker_and_keys_it_does_not_know(
     host: Host, tmp_path: Path
 ) -> None:
@@ -135,7 +147,7 @@ def test_a_running_deployer_moves_to_a_release_whose_worker_and_keys_it_does_not
     assert host.systemd.active == {"example-next.service", TIMER}
     assert any(call.startswith("/usr/bin/python3.99 -m venv ") for call in host.calls)
     assert any(call.startswith("setpriv --reuid=other ") for call in host.calls)
-    assert host.slept == [1, 1, 2, 2]
+    assert host.slept == [1, 2]
     venv = (host.root / "current/venv").resolve()
     assert f"timeout --kill-after=10 600 {venv}/bin/example prepare" in host.calls
 
@@ -299,7 +311,7 @@ def on_host(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
     real = host_release.Deployer
 
     def deployer(spec: host_release.ReleaseSpec) -> host_release.Deployer:
-        return real(spec, run=host.run, units_dir=host.units, sleep=host.slept.append)
+        return real(spec, run=host.run, units_dir=host.units, sleep=host.slept.append, clock=lambda: sum(host.slept))
 
     monkeypatch.setattr(host_release, "Deployer", deployer)
     monkeypatch.setattr(host_deploy, "Deployer", deployer)
