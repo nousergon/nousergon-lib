@@ -60,7 +60,7 @@ class Fake:
     def __init__(
         self,
         gate: object = CLOSED,
-        fail_put: bool = False,
+        fail_put: Exception | None = None,
         others: tuple[dict[str, object], ...] = (),
         marker: dict[str, object] | None = None,
         **failed: object,
@@ -70,6 +70,7 @@ class Fake:
         self.fail_put = fail_put
         self.marker = marker
         self.fail_start: Exception | None = None
+        self.fail_publish: Exception | None = None
         self.puts: dict[str, dict[str, object]] = {}
         self.sent: list[str] = []
         self.messages: list[str] = []
@@ -95,7 +96,7 @@ class Fake:
 
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> None:
         if self.fail_put:
-            raise RuntimeError("AccessDenied")
+            raise self.fail_put
         self.calls.append(f"put {Key}")
         self.puts[Key] = json.loads(Body)
 
@@ -103,6 +104,8 @@ class Fake:
         return {"Parameter": {"Value": "token"}}
 
     def publish(self, *, TopicArn: str, Subject: str, Message: str) -> None:
+        if self.fail_publish:
+            raise self.fail_publish
         self.calls.append("publish")
         self.sent.append(Subject)
         self.messages.append(Message)
@@ -150,10 +153,13 @@ def started(fake: Fake) -> list[str]:
 def test_accepted_request_records_then_starts_the_deployed_definition_once() -> None:
     fake = Fake()
     out = go(fake, request())
-    assert out["verdict"] == sfr.ACCEPTED, out["reasons"]
     assert [c.split()[0] for c in fake.calls] == ["put", "start", "put", "publish"]
-    assert started(fake) == [f"start {SM_ARN} {out['execution_name']}"]
-    assert out["execution_name"] == go(Fake(), request())["execution_name"]  # a re-sent request gets the same name
+    assert out["verdict"] == sfr.STARTED
+    names = {str(r["execution_name"]) for r in fake.puts.values()}
+    assert started(fake) == [f"start {SM_ARN} {n}" for n in names]
+    again = Fake()
+    go(again, request())
+    assert {str(r["execution_name"]) for r in again.puts.values()} == names  # an identical request gets the same name
 
 
 @pytest.mark.parametrize(
@@ -188,8 +194,8 @@ def test_request_the_market_gate_does_not_clear_is_refused(gate: object) -> None
 
 
 def test_failed_decision_record_write_raises_and_starts_nothing() -> None:
-    fake = Fake(fail_put=True)
-    with pytest.raises(RuntimeError, match="AccessDenied"):
+    fake = Fake(fail_put=RuntimeError("AccessDenied"))
+    with pytest.raises(RuntimeError, match=sfr.FAILED_CODE):
         go(fake, request())
     assert started(fake) == []
 
@@ -204,7 +210,7 @@ def test_eventbridge_event_is_refused_not_retried() -> None:
 def test_drill_key_starts_records_and_alerts_nothing() -> None:
     fake = Fake()
     out = go(fake, request(drill=True))
-    assert out["drill"] is True and out["ok"] is True
+    assert out["verdict"] == "DRILL_OK", out["reasons"]
     assert fake.calls == []
 
 
@@ -296,99 +302,86 @@ def test_an_execution_arn_of_another_machine_is_never_restarted() -> None:
     refused_with(fake, go(fake, request(failed_execution_arn=FAILED.replace(SM, "ex-other-pipeline"))), "belongs to")
 
 
-def test_a_failed_start_is_recorded_alerted_and_raised_without_its_error_text() -> None:
+def test_a_failed_start_is_recorded_alerted_and_fails_the_invocation() -> None:
     fake = Fake()
-    fake.fail_start = RuntimeError("secret-host.internal refused")
-    with pytest.raises(RuntimeError, match="StartExecution failed after acceptance: RuntimeError at") as raised:
+    fake.fail_start = RuntimeError("ExecutionAlreadyExists")
+    with pytest.raises(RuntimeError, match=sfr.FAILED_CODE):
         go(fake, request())
     outcome = next(v for k, v in fake.puts.items() if k.endswith("-outcome.json"))
     assert str(outcome["start_error"]).startswith("RuntimeError at")
-    assert fake.sent == ["SF recovery ACCEPTED, start FAILED"]
-    assert all("secret-host" not in t for t in (str(raised.value), json.dumps(outcome), *fake.messages))
+    assert fake.sent == ["SF recovery START_FAILED"]
 
 
 def test_a_missing_completion_marker_does_not_block_a_degraded_run() -> None:
     fake = Fake(status="SUCCEEDED", output=json.dumps({"degraded": True}))
     out = go(fake, request())
-    assert out["verdict"] == sfr.ACCEPTED, out["reasons"]
+    assert out["verdict"] == sfr.STARTED, out["reasons"]
 
 
-def _unmerged(_: str) -> Mapping[str, object]:
-    return {"merged": False, "base": {"ref": "main"}}
-
-
-@pytest.mark.parametrize(
-    ("values", "gh", "marks"),
-    [
-        (
-            {"state_machine": "zz-mark-sm", "failed_execution_arn": FAILED.replace(SM, "zz-mark-arn")},
-            _unmerged,
-            ["zz-mark"],
-        ),
-        (
-            {"fix_ref": "https://github.com/nousergon/zz-mark-repo/pull/1", "input": {"run_date": "zz-mark-date"}},
-            _unmerged,
-            ["zz-mark"],
-        ),
-        ({"fix_ref": "zz-mark-ref"}, _unmerged, ["zz-mark"]),
-        ({"fix_ref": "https://github.com/zz-mark-owner/x/pull/1"}, _unmerged, ["zz-mark"]),
-        ({}, merged, [SM, "pull/2130"]),
-    ],
-    ids=["machine-and-arn", "pr-and-run-date", "unparseable-fix-ref", "foreign-owner", "accepted"],
-)
-def test_request_values_never_reach_reasons_alerts_or_logs(
-    values: dict[str, object],
-    gh: Callable[[str], Mapping[str, object]],
-    marks: list[str],
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    fake = Fake()
-    with caplog.at_level(logging.INFO, logger=sfr.__name__):
-        out = go(fake, request(**values), gh)
-    record = json.dumps(next(iter(fake.puts.values()))["request"])
-    leaked = json.dumps([out["reasons"], out["decision_id"], fake.sent, fake.messages, caplog.text])
-    assert all(m in record and m not in leaked for m in marks)
-
-
-ZZ_CFG = sfr.Settings.from_env(
+SENTINEL = "zz-sentinel"
+SENTINEL_CFG = sfr.Settings.from_env(
     {
         **ENV,
-        "RECOVERY_BUCKET": "zz-cfg-bucket",
-        "DECISION_PREFIX": "zz-cfg-prefix/",
-        "MARKET_GATE_FUNCTION": "zz-cfg-gate",
-        "DRILL_STATE_MACHINE": "ex-zz-cfg-drill",
+        "RECOVERY_BUCKET": f"{SENTINEL}-bucket",
+        "DECISION_PREFIX": f"{SENTINEL}-prefix/",
+        "ALERT_TOPIC_ARN": f"arn:aws:sns:{REGION}:{ACCT}:{SENTINEL}-topic",
+        "MARKET_GATE_FUNCTION": f"{SENTINEL}-gate",
+        "GITHUB_PAT_SSM_PARAM": f"/{SENTINEL}-pat",
+        "DRILL_STATE_MACHINE": f"ex-{SENTINEL}-drill",
     }
 )
 
 
+def _sdk_error() -> Exception:
+    """What an AWS SDK error looks like: it names the principal and the resource."""
+    return RuntimeError(f"{SENTINEL} denied arn:aws:iam::{ACCT}:role/{SENTINEL}-role")
+
+
+def _github_names_a_resource(_: str) -> Mapping[str, object]:
+    raise _sdk_error()
+
+
+def _said(value: BaseException | None, seen: set[int]) -> list[str]:
+    """str and repr of an exception and of everything chained to it."""
+    if value is None or id(value) in seen:
+        return []
+    seen.add(id(value))
+    return [str(value), repr(value), *_said(value.__cause__, seen), *_said(value.__context__, seen)]
+
+
 @pytest.mark.parametrize(
-    ("gate", "event", "fail_start"),
+    ("event", "failing", "gh", "fails"),
     [
-        ({"zz-gate-raw": 1}, request(), False),
-        (
-            {"verdict": "halt", "is_market_hours": True, "reason": "zz-gate-reason", "now_et": "zz-gate-now"},
-            request(),
-            False,
-        ),
-        (
-            {"verdict": "proceed", "is_market_hours": False, "reason": "pre-open", "now_et": "zz-gate-now"},
-            request(),
-            False,
-        ),
-        (CLOSED, request(), False),
-        (CLOSED, request(), True),
-        ({"zz-gate-raw": 1}, {"drill": True}, False),
+        (request(fix_ref=f"{SENTINEL}-ref", input={"run_date": f"{SENTINEL}-date"}), "", merged, False),
+        (request(), "", merged, False),
+        (request(), "", _github_names_a_resource, False),
+        (request(), "gate", merged, False),
+        ({"drill": True}, "gate", _github_names_a_resource, False),
+        (request(), "fail_put", merged, True),
+        (request(), "fail_publish", merged, True),
+        (request(), "fail_start", merged, True),
     ],
-    ids=["unreadable-gate", "in-session", "unparseable-now", "accepted", "start-failure", "drill"],
+    ids=["refuse", "accept", "github-error", "gate-error", "drill", "s3-failure", "sns-failure", "start-failure"],
 )
-def test_settings_and_gate_answers_never_reach_reasons_alerts_or_logs(
-    gate: object, event: dict[str, object], fail_start: bool, caplog: pytest.LogCaptureFixture
+def test_nothing_but_codes_and_the_decision_id_leaves_the_module(
+    event: dict[str, object],
+    failing: str,
+    gh: Callable[[str], Mapping[str, object]],
+    fails: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    fake = Fake(gate=gate)
-    fake.fail_start = RuntimeError("x") if fail_start else None
-    with caplog.at_level(logging.INFO, logger=sfr.__name__):
+    fake = Fake(gate=_sdk_error() if failing == "gate" else CLOSED)
+    if failing != "gate" and failing:
+        setattr(fake, failing, _sdk_error())
+    with caplog.at_level(logging.DEBUG):
         try:
-            out: object = go(fake, event, cfg=ZZ_CFG)
+            out = go(fake, event, gh, cfg=SENTINEL_CFG)
         except RuntimeError as exc:
-            out = str(exc)
-    assert "zz-" not in json.dumps([out, fake.sent, fake.messages, caplog.text], default=str)
+            assert fails, _said(exc, set())
+            said = _said(exc, set())
+        else:
+            assert not fails and set(out) == {"verdict", "reasons", "decision_id"}
+            said = [json.dumps(out)]
+    said += [*fake.sent, *fake.messages, caplog.text]
+    leaked = [t for t in said if SENTINEL in t or "arn:" in t or ACCT in t]
+    assert leaked == []

@@ -18,15 +18,17 @@ An agent that holds no Step Functions verb asks this function to start a run aga
 On acceptance it starts the deployed definition (the unqualified ARN) under the deterministic name
 ``recovery-<run_date>-<sha256(request)[:12]>``, so an identical request never starts twice. Every decision is
 written to ``s3://<RECOVERY_BUCKET>/<DECISION_PREFIX>`` before anything starts and is published to
-``ALERT_TOPIC_ARN``. The request's values (state machine, execution ARN, fix_ref, run_date) are kept only in the
-record's ``request`` field, and settings and the gate's answer only in the record: reasons, alerts and logs carry
-fixed reason codes and the record's opaque ``decision_id``. A failed record write, a failed publish or a failed
-start after acceptance raises, so it shows on the function's error alarm.
+``ALERT_TOPIC_ARN``. ``outward`` builds everything that leaves the module (the response, the alert, every log
+line): a verdict, fixed reason codes and an opaque ``decision_id``. Request values, settings, ARNs, run names and
+service answers are kept in the S3 record only. Any failure leaves as one ``RuntimeError`` with a fixed code, the
+exception's type and code location and the decision id, never a dependency's message; a failed record write, a
+failed publish or a failed start after acceptance so fails the invocation and shows on the function's error alarm.
 Step Functions' ``RedriveExecution`` is not used: it re-runs the original definition with the original input and
 cannot follow a SUCCEEDED-but-degraded run, and the request is for the revised definition.
 
 ``{"drill": true}`` starts nothing, writes nothing and alerts nothing: it reads the four live dependencies a real
-request needs (the GitHub token parameter, GitHub, the market-hours gate, ``ListExecutions``) and returns ``ok``.
+request needs (the GitHub token parameter, GitHub, the market-hours gate, ``ListExecutions``) and returns
+``DRILL_OK`` or ``DRILL_FAILED`` with one reason per failed read.
 
 Every account-specific value comes from the environment; see ``Settings.from_env``.
 """
@@ -57,6 +59,10 @@ GitHubGet: TypeAlias = Callable[[str], Mapping[str, object]]
 
 ACCEPTED = "ACCEPTED"
 REFUSED = "REFUSED"
+STARTED = "STARTED"
+START_FAILED = "START_FAILED"
+START_FAILED_REASON = "StartExecution failed after acceptance (see the record's start_error)."
+FAILED_CODE = "sf_recovery failed"
 FAILED_STATUSES = frozenset({"FAILED", "TIMED_OUT", "ABORTED"})
 GITHUB_OWNER = "nousergon"
 GITHUB_MAIN = "main"
@@ -398,7 +404,9 @@ def ask_market_gate(cfg: Settings, lam: LambdaClient, now_utc: datetime) -> Json
 # ── the decision ─────────────────────────────────────────────────────────────
 
 
-def decide(event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc: datetime, gh_get: GitHubGet) -> Json:
+def decide(
+    event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc: datetime, gh_get: GitHubGet, decision_id: str
+) -> Json:
     """Run every check and return the decision record. Starts nothing."""
     reasons: list[str] = []
     checks: Json = {}
@@ -407,7 +415,7 @@ def decide(event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc
     run_input = _obj(event.get("input"))
     request = {k: event.get(k) for k in ("state_machine", "failed_execution_arn", "fix_ref", "requested_by")}
     rec: Json = {
-        "decision_id": uuid.uuid4().hex,
+        "decision_id": decision_id,
         "decided_at": _iso(now_utc),
         "request": {**request, "input_run_date": (run_input or {}).get("run_date")},
         "checks": checks,
@@ -501,81 +509,74 @@ def write_record(cfg: Settings, s3: S3Client, key: str, rec: Json) -> None:
     )
 
 
-def alert(cfg: Settings, sns: SNSClient, rec: Json) -> None:
-    """Verdict, reason codes and the opaque decision id. Values and settings stay in the record."""
-    if rec["verdict"] == REFUSED:
-        head = "SF recovery REFUSED"
-    elif rec.get("started_execution_arn"):
-        head = "SF recovery STARTED"
-    else:
-        head = "SF recovery ACCEPTED, start FAILED"
-    lines = [head, *(f"- {r}" for r in cast("list[str]", rec["reasons"]))]
-    if rec.get("start_error"):
-        lines.append(f"start error: {rec['start_error']}")
-    lines.append(f"decision_id: {rec['decision_id']}")
-    sns.publish(TopicArn=cfg.alert_topic_arn, Subject=head[:99], Message="\n".join(lines))
+def outward(verdict: str, reasons: list[str], decision_id: str) -> Json:
+    """The only thing that leaves this module: the response, the alert and every log line are built from it.
+
+    Fixed reason codes and an opaque id. Request values, settings, ARNs, run names and service answers go to the
+    S3 record only, which the id names.
+    """
+    return {"verdict": verdict, "reasons": list(reasons), "decision_id": decision_id}
 
 
-def drill(cfg: Settings, clients: Clients, now_utc: datetime, gh_get: GitHubGet | None = None) -> Json:
+def _log(out: Json) -> None:
+    logger.info("sf_recovery %s", json.dumps(out, sort_keys=True))
+
+
+def announce(cfg: Settings, sns: SNSClient, out: Json) -> None:
+    subject = f"SF recovery {out['verdict']}"
+    sns.publish(TopicArn=cfg.alert_topic_arn, Subject=subject, Message=json.dumps(out, indent=2, sort_keys=True))
+
+
+def drill(cfg: Settings, clients: Clients, now_utc: datetime, decision_id: str, gh_get: GitHubGet | None) -> Json:
     """Read every live dependency a real request needs; report each failure, start and write nothing."""
-    checks: dict[str, Json] = {}
+    failed: list[str] = []
+
+    def check(name: str, probe: Callable[[], bool], fixed: str) -> None:
+        try:
+            if not probe():
+                failed.append(f"drill check {name} failed: {fixed}.")
+        except Exception as exc:  # noqa: BLE001 - reported, not raised
+            failed.append(f"drill check {name} failed: {failure_location(exc)}.")
 
     get = gh_get
     if get is None:
         try:
-            token = github_pat(cfg, clients.ssm)
-            checks["github_pat"] = {"ok": bool(token)}
-            get = functools.partial(_github_get_as, token)
+            get = functools.partial(_github_get_as, github_pat(cfg, clients.ssm))
         except Exception as exc:  # noqa: BLE001 - reported, not raised
-            checks["github_pat"] = {"ok": False, "error": failure_location(exc)}
-    if get is None:
-        checks["github_api"] = {"ok": False, "error": "no token"}
-    else:
-        try:
-            full_name = get(f"repos/{GITHUB_OWNER}/nousergon-data").get("full_name")
-            checks["github_api"] = {"ok": bool(full_name), "full_name": full_name}
-        except Exception as exc:  # noqa: BLE001
-            checks["github_api"] = {"ok": False, "error": failure_location(exc)}
-
+            failed.append(f"drill check github_pat failed: {failure_location(exc)}.")
+    if get is not None:
+        reader = get
+        check("github_api", lambda: bool(reader(f"repos/{GITHUB_OWNER}/nousergon-data").get("full_name")), "no repo")
     gate = ask_market_gate(cfg, clients.lam, now_utc) or {}
-    if gate.get("_error") or "is_market_hours" not in gate:
-        checks["market_gate"] = {"ok": False, "error": str(gate.get("_error") or "unparseable answer")}
-    else:
-        checks["market_gate"] = {"ok": True, "is_market_hours": gate.get("is_market_hours")}
+    check("market_gate", lambda: not gate.get("_error") and "is_market_hours" in gate, "unreadable answer")
+    sm_arn = cfg.sm_arn(cfg.drill_state_machine)
 
-    try:
-        clients.sfn.list_executions(stateMachineArn=cfg.sm_arn(cfg.drill_state_machine), maxResults=1)
-        checks["list_executions"] = {"ok": True}
-    except Exception as exc:  # noqa: BLE001
-        checks["list_executions"] = {"ok": False, "error": failure_location(exc)}
+    def list_one() -> bool:
+        clients.sfn.list_executions(stateMachineArn=sm_arn, maxResults=1)
+        return True
 
-    return {
-        "drill": True,
-        "ok": all(c.get("ok") for c in checks.values()),
-        "checks": checks,
-        "drilled_at": _iso(now_utc),
-    }
+    check("list_executions", list_one, "")
+    return outward("DRILL_FAILED" if failed else "DRILL_OK", failed, decision_id)
 
 
-def run(
-    event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc: datetime, gh_get: GitHubGet | None = None
+def _run(
+    event: Mapping[str, object],
+    cfg: Settings,
+    clients: Clients,
+    now_utc: datetime,
+    gh_get: GitHubGet | None,
+    decision_id: str,
 ) -> Json:
-    """Decide, record, start if accepted, record the outcome, alert. A drill key anywhere makes it a drill."""
     if "drill" in event:
-        out = drill(cfg, clients, now_utc, gh_get)
-        logger.info("sf_recovery drill %s", json.dumps(out, default=str))
+        out = drill(cfg, clients, now_utc, decision_id, gh_get)
+        _log(out)
         return out
 
-    rec = decide(event, cfg, clients, now_utc, gh_get or _lazy_github(cfg, clients.ssm))
-    key = decision_key(cfg, rec)
+    rec = decide(event, cfg, clients, now_utc, gh_get or _lazy_github(cfg, clients.ssm), decision_id)
     # Written BEFORE the start: a start with no record is out of contract, so a failed write raises here.
-    write_record(cfg, clients.s3, key, rec)
-    logger.info(
-        "sf_recovery decision %s %s",
-        rec["decision_id"],
-        json.dumps({"verdict": rec["verdict"], "reasons": rec["reasons"]}),
-    )
-
+    write_record(cfg, clients.s3, decision_key(cfg, rec), rec)
+    _log(outward(str(rec["verdict"]), cast("list[str]", rec["reasons"]), decision_id))
+    verdict, reasons = str(rec["verdict"]), cast("list[str]", rec["reasons"])
     if rec["verdict"] == ACCEPTED:
         try:
             resp = clients.sfn.start_execution(
@@ -584,40 +585,59 @@ def run(
                 input=json.dumps(rec["_input"], sort_keys=True),
             )
             rec["started_execution_arn"] = resp["executionArn"]
+            verdict = STARTED
         except Exception as exc:  # noqa: BLE001 - recorded and alerted, then raised
             rec["start_error"] = failure_location(exc)
-        key = decision_key(cfg, rec, suffix="-outcome")
-        write_record(cfg, clients.s3, key, rec)
-        logger.info("sf_recovery outcome %s started=%s", rec["decision_id"], bool(rec.get("started_execution_arn")))
+            verdict, reasons = START_FAILED, [*reasons, START_FAILED_REASON]
+        write_record(cfg, clients.s3, decision_key(cfg, rec, suffix="-outcome"), rec)
+    out = outward(verdict, reasons, decision_id)
+    _log(out)
+    announce(cfg, clients.sns, out)
+    if verdict == START_FAILED:
+        raise RuntimeError(START_FAILED_REASON)
+    return out
 
-    alert(cfg, clients.sns, rec)
-    if rec.get("start_error"):
-        raise RuntimeError(
-            f"StartExecution failed after acceptance: {rec['start_error']} (decision {rec['decision_id']})"
-        )
-    return {
-        "verdict": rec["verdict"],
-        "reasons": rec["reasons"],
-        "execution_name": rec["execution_name"],
-        "execution_arn": rec.get("started_execution_arn"),
-        "decision_id": rec["decision_id"],
-    }
+
+def _contained(decision_id: str, step: Callable[[], Json]) -> Json:
+    """Any failure leaves as one fixed code, its type and code location, and the decision id; never SDK text.
+
+    The RuntimeError is raised outside the ``except`` block, so it carries no ``__context__`` either.
+    """
+    failure = ""
+    try:
+        return step()
+    except Exception as exc:  # noqa: BLE001 - nothing a dependency says leaves the module
+        failure = failure_location(exc)
+    raise RuntimeError(f"{FAILED_CODE}: {failure} (decision {decision_id})") from None
+
+
+def run(
+    event: Mapping[str, object], cfg: Settings, clients: Clients, now_utc: datetime, gh_get: GitHubGet | None = None
+) -> Json:
+    """Decide, record, start if accepted, record the outcome, alert. A drill key anywhere makes it a drill."""
+    decision_id = uuid.uuid4().hex
+    return _contained(decision_id, lambda: _run(event, cfg, clients, now_utc, gh_get, decision_id))
 
 
 def handler(event: object, context: object = None) -> Json:
     """Lambda entry point: handler ``nousergon_lib.sf_recovery.handler``."""
     del context
-    cfg = Settings.from_env(os.environ)
-    import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs; the Lambda runtime has it
+    decision_id = uuid.uuid4().hex
 
-    def client(service: str) -> object:
-        return cast("object", boto3.client(service, region_name=cfg.region))  # pyright: ignore[reportUnknownMemberType]
+    def step() -> Json:
+        cfg = Settings.from_env(os.environ)
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs; the Lambda runtime has it
 
-    clients = Clients(
-        sfn=cast("SFNClient", client("stepfunctions")),
-        s3=cast("S3Client", client("s3")),
-        ssm=cast("SSMClient", client("ssm")),
-        sns=cast("SNSClient", client("sns")),
-        lam=cast("LambdaClient", client("lambda")),
-    )
-    return run(_obj(event) or {}, cfg, clients, datetime.now(timezone.utc))
+        def client(service: str) -> object:
+            return cast("object", boto3.client(service, region_name=cfg.region))  # pyright: ignore[reportUnknownMemberType]
+
+        clients = Clients(
+            sfn=cast("SFNClient", client("stepfunctions")),
+            s3=cast("S3Client", client("s3")),
+            ssm=cast("SSMClient", client("ssm")),
+            sns=cast("SNSClient", client("sns")),
+            lam=cast("LambdaClient", client("lambda")),
+        )
+        return _run(_obj(event) or {}, cfg, clients, datetime.now(timezone.utc), None, decision_id)
+
+    return _contained(decision_id, step)
