@@ -1,0 +1,740 @@
+"""The cost ledger: shadow switch, write window, page projection, forecasts, credits and injected failures.
+
+Every figure here is invented. None is any account's spend or budget.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+from collections.abc import Iterable, Mapping
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, cast
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from pydantic import ValidationError
+
+from nousergon_lib.costs.ledger import config as cfg
+from nousergon_lib.costs.ledger.lines import Line, credit_split, line_forecast, trend_line
+from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, TOTAL_ID, page_rows
+from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run
+from nousergon_lib.costs.ledger.store import COLUMNS, MONTH_FIELDS, USAGE_COLUMNS, WEEK_FIELDS, LedgerState, Statements
+from nousergon_lib.costs.ledger.window import write_window
+
+UTC = timezone.utc
+FIXTURES = Path(__file__).parent / "fixtures" / "cost_ledger"
+BUCKET = "example-bucket"
+CUR_BUCKET = "example-cur"
+CUR_PREFIX = "cur/example/data/"
+MARCH = date(2026, 3, 1)
+IN_WINDOW = datetime(2026, 3, 20, 0, 2, tzinfo=UTC)
+OUT_OF_WINDOW = datetime(2026, 3, 20, 0, 12, tzinfo=UTC)
+
+
+# ----------------------------------------------------------------------------- fakes
+
+
+class Missing(Exception):
+    pass
+
+
+class Body:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def read(self) -> bytes:
+        return self._data
+
+
+class Paginator:
+    def __init__(self, s3: FakeS3) -> None:
+        self._s3 = s3
+
+    def paginate(self, **kwargs: object) -> Iterable[Mapping[str, object]]:
+        bucket, prefix = str(kwargs["Bucket"]), str(kwargs["Prefix"])
+        found = [
+            {"Key": k, "ETag": etag, "LastModified": datetime(2026, 3, 19, tzinfo=UTC)}
+            for (b, k), (_, etag) in sorted(self._s3.objects.items())
+            if b == bucket and k.startswith(prefix)
+        ]
+        return [{"Contents": found}]
+
+
+class FakeS3:
+    """Objects by (bucket, key). ``fail_put`` and ``swap_on_get`` inject failures."""
+
+    def __init__(self) -> None:
+        self.objects: dict[tuple[str, str], tuple[bytes, str]] = {}
+        self.puts: list[str] = []
+        self.fail_put: set[str] = set()
+        self.swap_on_get: set[str] = set()
+
+    def add(self, bucket: str, key: str, data: bytes | Mapping[str, object]) -> None:
+        raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+        self.objects[(bucket, key)] = (raw, f'"{len(self.objects)}-{len(raw)}"')
+
+    def get_object(self, **kwargs: object) -> Mapping[str, object]:
+        key = (str(kwargs["Bucket"]), str(kwargs["Key"]))
+        if key not in self.objects:
+            raise Missing(key)
+        data, etag = self.objects[key]
+        if key[1] in self.swap_on_get:  # the export replaced the file after it was listed
+            etag = '"replaced"'
+        if "IfMatch" in kwargs and kwargs["IfMatch"] != etag:
+            raise RuntimeError("PreconditionFailed")
+        return {"Body": Body(data), "ETag": etag}
+
+    def put_object(self, **kwargs: object) -> object:
+        key = str(kwargs["Key"])
+        if key in self.fail_put:
+            raise RuntimeError("injected put failure")
+        self.add(str(kwargs["Bucket"]), key, cast(bytes, kwargs["Body"]))
+        self.puts.append(key)
+        return {}
+
+    def get_paginator(self, operation_name: str) -> Paginator:
+        assert operation_name == "list_objects_v2"
+        return Paginator(self)
+
+    def json(self, key: str) -> dict[str, Any]:
+        return json.loads(self.objects[(BUCKET, key)][0])
+
+
+class FakeDb:
+    """The two tables, with the ledger's own upsert precedence, shared by every connection."""
+
+    def __init__(self) -> None:
+        self.cost: dict[tuple[object, object], dict[str, object]] = {}
+        self.usage: dict[tuple[object, object], dict[str, object]] = {}
+        self.sql: list[str] = []
+        self.commits = 0
+        self.fail_commit = False
+        self.lose_commit_answer = False
+        self.connects = 0
+
+    def connect(self) -> FakeConn:
+        self.connects += 1
+        return FakeConn(self)
+
+
+class FakeCursor:
+    def __init__(self, conn: FakeConn) -> None:
+        self.conn = conn
+        self.rows: list[tuple[object, ...]] = []
+
+    def execute(self, query: str, values: Any = None) -> object:
+        db, staged = self.conn.db, self.conn.staged
+        db.sql.append(query)
+        if query.startswith("INSERT"):
+            table = "cost" if "line_id" in query.split("(")[1] else "usage"
+            columns = COLUMNS if table == "cost" else USAGE_COLUMNS
+            row = dict(zip(columns, values))
+            key = (row["line_id"], row["day"]) if table == "cost" else (row["model"], row["hour"])
+            current = staged[table].get(key)
+            if current is None or (
+                "DO UPDATE" in query and (current["source"] == "backfill" or current["read_at"] <= row["read_at"])
+            ):
+                staged[table][key] = row
+        elif query.startswith("SELECT"):
+            if "billing_period = %s" in query:
+                self.rows = [
+                    tuple(r[f] for f in MONTH_FIELDS)
+                    for _, r in sorted(staged["cost"].items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1])))
+                    if r["billing_period"] == values[0]
+                ]
+            else:
+                self.rows = [
+                    tuple(r[f] for f in WEEK_FIELDS)
+                    for _, r in sorted(staged["usage"].items(), key=lambda kv: str(kv[0][1]))
+                    if r["model"] == values[0] and r["week_resets_at"] == values[1]
+                ]
+        return None
+
+    def fetchall(self) -> list[tuple[object, ...]]:
+        return self.rows
+
+    def close(self) -> None:
+        pass
+
+
+class FakeConn:
+    def __init__(self, db: FakeDb) -> None:
+        self.db = db
+        self.staged = {"cost": dict(db.cost), "usage": dict(db.usage)}
+        self.rolled_back = False
+
+    def cursor(self) -> FakeCursor:
+        return FakeCursor(self)
+
+    def commit(self) -> None:
+        if self.db.fail_commit:
+            raise RuntimeError("injected commit failure")
+        self.db.cost, self.db.usage = self.staged["cost"], self.staged["usage"]
+        self.db.commits += 1
+        if self.db.lose_commit_answer:
+            raise ConnectionError("the commit's answer was lost")
+
+    def rollback(self) -> None:
+        self.rolled_back = True
+
+    def close(self) -> None:
+        pass
+
+
+class FakeAlerts:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    def publish(self, message: str, **kwargs: object) -> object:
+        self.sent.append(message)
+        return None
+
+    def publish_clear(self, message: str, **kwargs: object) -> object:
+        self.sent.append(message)
+        return None
+
+
+# ----------------------------------------------------------------------------- inputs
+
+
+def settings(**overrides: object) -> cfg.LedgerConfig:
+    base: dict[str, object] = {
+        "shadow": True,
+        "bucket": BUCKET,
+        "prefix": "ops/checks/ledger/",
+        "monitor_key": "ops/monitor/latest.json",
+        "snapshot_key": "ops/monitor/{day}.json",
+        "spend_document_prefix": "ops/checks/spend/",
+        "schema_name": "example",
+        "region": "us-east-1",
+        "aws": {
+            "monthly_budget_usd": 60.0,
+            "cur_bucket": CUR_BUCKET,
+            "cur_prefix": CUR_PREFIX,
+            "services": {
+                "Example Compute": {"monthly_budget_usd": 40.0},
+                "Example Commitment": {"monthly_budget_usd": 3.1, "fixed": {"daily_usd": 0.1}},
+            },
+        },
+        "providers": {
+            "vendor_a": {"label": "Vendor A", "monthly_budget_usd": 40.0},
+            "vendor_b": {
+                "label": "Vendor B",
+                "monthly_budget_usd": 20.0,
+                "credits": [{"amount_usd": 15.0, "start": date(2026, 3, 1), "end": date(2026, 3, 31)}],
+            },
+            "metered": {"label": "Metered", "monthly_budget_usd": 10.0},
+        },
+        "usage": {
+            "backstop_key": "ops/usage/backstop.json",
+            "backstop_night_key": "ops/usage/{night}.json",
+            "labels": {"alpha": "Alpha"},
+            "pace_hours": 150.0,
+            "cap_pct": 95.0,
+        },
+    }
+    base.update(overrides)
+    return cfg.LedgerConfig.model_validate(base)
+
+
+def cur_row(day: date, amount: float, product: str, kind: str = "Usage", usage: str = "BoxUsage") -> dict[str, object]:
+    return {
+        "line_item_usage_start_date": f"{day.isoformat()}T00:00:00Z",
+        "line_item_usage_end_date": f"{(day + timedelta(days=1)).isoformat()}T00:00:00Z",
+        "line_item_line_item_type": kind,
+        "line_item_usage_type": usage,
+        "line_item_product_code": product,
+        "product_service_name": product,
+        "line_item_unblended_cost": amount,
+        "line_item_net_unblended_cost": amount,
+        "bill_billing_period_start_date": "2026-03-01T00:00:00Z",
+    }
+
+
+def parquet(rows: list[dict[str, object]]) -> bytes:
+    out = io.BytesIO()
+    pq.write_table(pa.Table.from_pylist(rows), out)
+    return out.getvalue()
+
+
+def seed(s3: FakeS3, *, through: int = 20, skip_day: int | None = None) -> None:
+    """March 1 to ``through`` (the last one partial): compute at 2.0 a day, then 0.5 a day from the 14th;
+    a daily commitment of 0.1; two providers and a metered line."""
+    rows: list[dict[str, object]] = []
+    for n in range(1, through + 1):
+        if n == skip_day:
+            continue
+        d = date(2026, 3, n)
+        rows.append(cur_row(d, 2.0 if n < 14 else 0.5, "Example Compute"))
+        rows.append(cur_row(d, 0.1, "Example Commitment", usage="Commitment"))
+    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-03/part-0.parquet", parquet(rows))
+    s3.add(
+        BUCKET,
+        "ops/monitor/latest.json",
+        {
+            "checked_at": "2026-03-20T00:01:00+00:00",
+            "expenses_as_of": "2026-03-19T23:00:00+00:00",
+            "providers": [
+                {"key": "aws", "mtd_usd": 1.0},
+                {"key": "vendor_a", "label": "Vendor A", "mtd_usd": 19.0, "budget_usd": 999.0},
+                {"key": "vendor_b", "label": "Vendor B", "mtd_usd": 19.0},
+            ],
+        },
+    )
+    for n in range(1, 20):  # each day's month to date: one a day for both providers
+        s3.add(
+            BUCKET,
+            f"ops/monitor/2026-03-{n:02d}.json",
+            {"providers": [{"key": "vendor_a", "mtd_usd": float(n)}, {"key": "vendor_b", "mtd_usd": float(n)}]},
+        )
+    s3.add(
+        BUCKET,
+        "ops/checks/spend/2026-03.json",
+        {
+            "period": "2026-03",
+            "providers": [
+                {
+                    "key": "metered",
+                    "label": "Metered",
+                    "last_read": {"at": "2026-03-19T23:30:00+00:00", "mtd_cost_usd": 4.0},
+                }
+            ],
+        },
+    )
+    s3.add(
+        BUCKET,
+        "ops/usage/backstop.json",
+        {
+            "read_at": "2026-03-19T23:40:00+00:00",
+            "rows": [
+                {
+                    "meter": "alpha",
+                    "week_resets_at": "2026-03-21T00:00:00+00:00",
+                    "meter_pct": 40.0,
+                    "backstop_pct": 60.0,
+                    "night": "2026-03-19",
+                }
+            ],
+        },
+    )
+
+
+def ledger(tmp_path: Path, s3: FakeS3, db: FakeDb, now: datetime = IN_WINDOW, **overrides: object) -> Ledger:
+    return Ledger(settings(**overrides), s3, tmp_path, db.connect, clock=lambda: now)
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> tuple[FakeS3, FakeDb, Path]:
+    s3 = FakeS3()
+    seed(s3)
+    return s3, FakeDb(), tmp_path
+
+
+# ----------------------------------------------------------------------------- shadow switch
+
+
+def test_shadow_is_required_and_never_pages() -> None:
+    raw = settings().model_dump(mode="python")
+    del raw["shadow"]
+    with pytest.raises(ValidationError):
+        cfg.LedgerConfig.model_validate(raw)
+    with pytest.raises(ValidationError, match="does not page"):
+        settings(alerts=True)
+
+
+def test_shadow_and_live_keys_and_tables() -> None:
+    shadow, live = settings(), settings(shadow=False)
+    assert shadow.table_key == "ops/checks/ledger/shadow/table.json"
+    assert shadow.health_key == "ops/checks/ledger/shadow/health.json"
+    assert shadow.monthly_key(MARCH) == "ops/checks/ledger/shadow/monthly/2026-03.json"
+    assert (shadow.cost_relation, shadow.usage_relation) == (
+        "example.cost_line_day_shadow",
+        "example.usage_meter_hour_shadow",
+    )
+    assert live.table_key == "ops/checks/ledger/table.json"
+    assert live.cost_relation == "example.cost_line_day"
+    assert shadow.state_file != live.state_file
+
+
+def test_shadow_run_writes_only_shadow_keys_and_tables(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    alerts = FakeAlerts()
+    lg = ledger(tmp, s3, db)
+    lg.alerts = alerts
+    summary = run(lg)
+    assert summary["errors"] == [] and summary["postgres"] == "written"
+    assert s3.puts and all(k.startswith("ops/checks/ledger/shadow/") for k in s3.puts)
+    touched = [q for q in db.sql if q.startswith(("INSERT", "SELECT", "CREATE TABLE", "ALTER"))]
+    assert touched and all("_shadow" in q for q in touched)
+    assert alerts.sent == []
+
+
+def test_a_write_outside_the_prefix_is_refused(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    lg = ledger(tmp, s3, db)
+    with pytest.raises(OutsidePrefix):
+        lg.put("ops/checks/ledger/table.json", {})  # the live key, from a shadow ledger
+    assert s3.puts == []
+
+
+# ----------------------------------------------------------------------------- write window
+
+
+@pytest.mark.parametrize(
+    ("at", "inside"),
+    [((0, 0, 0), True), ((0, 4, 59), True), ((0, 5, 0), False), ((0, 59, 59), False), ((13, 3, 0), True)],
+)
+def test_write_window_is_the_first_five_minutes_of_each_utc_hour(at: tuple[int, int, int], inside: bool) -> None:
+    now = datetime(2026, 3, 20, *at, tzinfo=UTC)
+    start = write_window(now)
+    assert (start is not None) is inside
+    if start is not None:
+        assert start == now.replace(minute=0, second=0)
+
+
+def test_write_window_refuses_a_naive_time() -> None:
+    with pytest.raises(ValueError, match="aware"):
+        write_window(datetime(2026, 3, 20, 0, 1))
+
+
+def test_outside_the_window_nothing_connects_and_the_page_still_publishes(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    summary = run(ledger(tmp, s3, db, OUT_OF_WINDOW))
+    assert summary["postgres"] == "buffered" and db.connects == 0
+    assert "ops/checks/ledger/shadow/table.json" in s3.puts
+
+
+def test_only_the_first_run_in_a_window_flushes(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    assert run(ledger(tmp, s3, db))["postgres"] == "written"
+    s3.add(
+        BUCKET,
+        "ops/checks/spend/2026-03.json",
+        {
+            "period": "2026-03",
+            "providers": [
+                {
+                    "key": "metered",
+                    "label": "Metered",
+                    "last_read": {"at": "2026-03-20T00:03:00+00:00", "mtd_cost_usd": 5.0},
+                }
+            ],
+        },
+    )
+    second = run(ledger(tmp, s3, db, IN_WINDOW + timedelta(minutes=2)))
+    assert second["postgres"] == "buffered" and db.connects == 1
+    assert run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))["postgres"] == "written"
+
+
+def test_a_window_that_closes_during_the_run_does_not_flush(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    times = iter([IN_WINDOW.replace(minute=4, second=59), IN_WINDOW.replace(minute=5, second=1)])
+    lg = ledger(tmp, s3, db)
+    lg.clock = lambda: next(times)
+    assert run(lg)["postgres"] == "buffered" and db.connects == 0
+
+
+# ----------------------------------------------------------------------------- projection to table.json
+
+
+def test_table_json_has_the_live_shape(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db))
+    table = s3.json("ops/checks/ledger/shadow/table.json")
+    shape = json.loads((FIXTURES / "table.json").read_text())
+    shape.pop("_comment")
+    assert set(table) == set(shape)
+    for name in ("rows", "services", "daily_charts", "usage"):
+        assert table[name], name
+        assert set(shape[name][0]) <= set(table[name][0]), name
+    assert set(shape["providers"][0]) <= set(table["providers"][0])
+    assert set(shape["fleet_totals"]) == set(table["fleet_totals"])
+    assert set(shape["aws"]) <= set(table["aws"])
+    health = s3.json("ops/checks/ledger/shadow/health.json")
+    expected = json.loads((FIXTURES / "health.json").read_text())
+    expected.pop("_comment")
+    assert set(health) == set(expected)
+    assert set(health["checks"][0]) == set(expected["checks"][0])
+
+
+def test_the_total_is_paid_only_and_aws_has_a_subtotal(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db))
+    rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
+    total, aws = rows[TOTAL_ID], rows[AWS_SUBTOTAL_ID]
+    assert total["rank"] == 0 and aws["rank"] == 1
+    lines = [r for k, r in rows.items() if k not in (TOTAL_ID, AWS_SUBTOTAL_ID)]
+    assert total["mtd_usd"] == pytest.approx(sum(r["mtd_usd"] for r in lines))
+    assert aws["mtd_usd"] == pytest.approx(sum(r["mtd_usd"] for r in lines if r["provider"] == "aws"))
+    # Vendor B's 15.0 promotional credit paid its first 15.0: only the rest is spend.
+    assert rows["vendor_b"]["gross_mtd_usd"] == 19.0
+    assert rows["vendor_b"]["credit_usd"] == 15.0 and rows["vendor_b"]["mtd_usd"] == 4.0
+    assert total["credit_usd"] == 15.0
+    assert total["mtd_usd"] == pytest.approx(total["gross_mtd_usd"] - 15.0)
+
+
+def test_budgets_come_from_the_config_never_the_source(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db))
+    rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
+    assert rows["vendor_a"]["budget_usd"] == 40.0  # the monitor said 999.0
+
+
+# ----------------------------------------------------------------------------- forecast
+
+
+def test_forecast_runs_at_recent_pace_not_the_month_average(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db))
+    rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
+    compute = rows["aws:Example Compute"]
+    # Through the 19th: 13 days at 2.0 and 6 at 0.5 is 29.0; today's partial 0.5 makes 29.5.
+    # The last seven paced days: one 2.0 and six 0.5, a pace of 5/7; twelve days remain.
+    assert compute["mtd_usd"] == pytest.approx(29.5)
+    assert compute["forecast_usd"] == pytest.approx(round(29.0 + 12 * 5 / 7, 2))
+    month_average = 29.0 / 19 * 31
+    assert compute["forecast_usd"] < month_average
+
+
+def test_a_daily_fixed_fee_forecasts_the_whole_month(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db))
+    rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
+    assert rows["aws:Example Commitment"]["forecast_usd"] == pytest.approx(3.1)
+
+
+def test_line_forecast_one_off_fixed_and_stopped() -> None:
+    daily = {date(2026, 3, n): (10.0 if n == 1 else 1.0) for n in range(1, 11)}
+    through = date(2026, 3, 10)
+    plain = cfg.LineSpec()
+    assert line_forecast(daily, MARCH, through, 19.0, cfg.LineSpec(one_off_days=[1])) == pytest.approx(19.0 + 21 * 1.0)
+    assert line_forecast(daily, MARCH, through, 19.0, cfg.LineSpec(stopped=True)) == 19.0
+    fixed = cfg.LineSpec(fixed=cfg.Fixed(monthly_usd=25.0))
+    assert line_forecast(daily, MARCH, through, 19.0, fixed) == 25.0
+    assert line_forecast(daily, MARCH, through, None, plain) is None
+    assert line_forecast(daily, MARCH, None, 19.0, plain) is None  # no complete day: no guess
+
+
+def test_trend_line_keeps_an_earlier_lump_out_of_the_pace() -> None:
+    line = Line("vendor_a", "vendor_a", "Vendor A", 40.0, 30.0, None, 9)
+    trend = {date(2026, 3, 5): 20.0, **{date(2026, 3, n): 20.0 + (n - 5) for n in range(6, 10)}}
+    out = trend_line(line, trend, date(2026, 3, 10), cfg.LineSpec())
+    # The 5th holds every earlier day: one-off. The pace is 1.0 a day over the 6th to the 9th.
+    assert out.forecast_usd == pytest.approx(24.0 + 22 * 1.0)
+
+
+def test_fixed_needs_exactly_one_amount() -> None:
+    with pytest.raises(ValidationError):
+        cfg.Fixed()
+    with pytest.raises(ValidationError):
+        cfg.Fixed(monthly_usd=1.0, daily_usd=1.0)
+
+
+# ----------------------------------------------------------------------------- credit
+
+
+def test_credit_pays_first_and_covers_the_rest_of_its_window() -> None:
+    spec = cfg.LineSpec(credits=[cfg.CreditSpec(amount_usd=10.0, start=date(2026, 3, 1), end=date(2026, 3, 31))])
+    daily = {date(2026, 3, n): 1.0 for n in range(1, 5)}
+    split = credit_split(daily, spec, MARCH, forecast=31.0, mtd=4.0)
+    assert split.credit_usd == 4.0
+    # 6.0 of credit is left for the 27.0 still to come: 21.0 of it is cash.
+    assert split.paid_forecast_usd == pytest.approx(21.0)
+
+
+def test_a_credit_whose_balance_is_unknown_makes_paid_unknown() -> None:
+    spec = cfg.LineSpec(credits=[cfg.CreditSpec(amount_usd=10.0, start=date(2026, 2, 20), end=date(2026, 3, 31))])
+    daily = {date(2026, 3, n): 1.0 for n in range(1, 5)}
+    assert credit_split(daily, spec, MARCH, forecast=31.0, mtd=4.0).credit_usd is None
+    with_balance = cfg.LineSpec(credits=[cfg.CreditSpec(amount_usd=10.0, start=date(2026, 2, 20), remaining_usd=2.0)])
+    assert credit_split(daily, with_balance, MARCH, forecast=31.0, mtd=4.0).credit_usd == 2.0
+
+
+def test_an_unknown_paid_line_makes_the_total_unknown_not_smaller() -> None:
+    day = date(2026, 3, 10)
+    at = datetime(2026, 3, 10, 12, tzinfo=UTC)
+    stored = [
+        ("vendor_a", "vendor_a", "Vendor A", day, 40.0, 10.0, 30.0, 9, "reading", at, day, 0.0, 30.0),
+        ("vendor_b", "vendor_b", "Vendor B", day, 20.0, 10.0, 30.0, 9, "reading", at, day, None, None),
+    ]
+    spec = cfg.LineSpec(credits=[cfg.CreditSpec(amount_usd=5.0, start=date(2026, 2, 1))])
+    rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=day, credits={"vendor_b": spec})}
+    assert rows["vendor_b"]["mtd_usd"] is None and rows["vendor_b"]["status"] == "unknown"
+    assert rows[TOTAL_ID]["mtd_usd"] is None
+
+
+# ----------------------------------------------------------------------------- injected failures
+
+
+def test_a_failed_commit_keeps_the_outbox_and_the_next_window_replays_it(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    db.fail_commit = True
+    summary = run(ledger(tmp, s3, db))
+    assert summary["postgres"] == "failed" and summary["errors"] == ["flush: RuntimeError"]
+    assert db.cost == {}
+    assert "ops/checks/ledger/shadow/table.json" in s3.puts  # the page publishes from the local view
+    kept = LedgerState.load(tmp / settings().state_file)
+    assert kept.costs and kept.usage
+    db.fail_commit = False
+    assert run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))["postgres"] == "written"
+    assert db.cost and LedgerState.load(tmp / settings().state_file).costs == []
+
+
+def test_a_lost_commit_answer_replays_without_changing_the_rows(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    db.lose_commit_answer = True
+    assert run(ledger(tmp, s3, db))["postgres"] == "failed"
+    committed = {k: dict(v) for k, v in db.cost.items()}
+    assert committed
+    db.lose_commit_answer = False
+    assert run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))["postgres"] == "written"
+    for key, row in committed.items():
+        if row["source"] == "backfill":
+            assert db.cost[key] == row  # a filled day is never replaced
+
+
+class Killed(BaseException):
+    pass
+
+
+def test_death_after_claiming_the_window_is_replayed_next_window(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+
+    def die() -> FakeConn:
+        raise Killed
+
+    lg = ledger(tmp, s3, db)
+    lg.connect = die
+    with pytest.raises(Killed):
+        run(lg)
+    state = LedgerState.load(tmp / settings().state_file)
+    assert state.window == IN_WINDOW.replace(minute=0) and state.costs  # claimed, outbox kept
+    assert run(ledger(tmp, s3, db, IN_WINDOW + timedelta(minutes=1)))["postgres"] == "buffered"
+    assert run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))["postgres"] == "written"
+
+
+def test_death_between_the_table_and_the_health_line(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    s3.fail_put = {"ops/checks/ledger/shadow/health.json"}
+    with pytest.raises(RuntimeError, match="injected put"):
+        run(ledger(tmp, s3, db))
+    assert s3.puts == ["ops/checks/ledger/shadow/table.json"]
+    s3.fail_put = set()
+    run(ledger(tmp, s3, db, OUT_OF_WINDOW))
+    assert "ops/checks/ledger/shadow/health.json" in s3.puts
+
+
+def test_an_export_file_replaced_mid_read_fails_before_anything_is_written(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    s3.swap_on_get = {f"{CUR_PREFIX}BILLING_PERIOD=2026-03/part-0.parquet"}
+    with pytest.raises(RuntimeError, match="PreconditionFailed"):
+        run(ledger(tmp, s3, db))
+    assert s3.puts == [] and db.connects == 0
+    assert not (tmp / settings().state_file).exists()
+
+
+def test_a_day_missing_from_the_export_is_an_unknown_forecast(tmp_path: Path) -> None:
+    s3, db = FakeS3(), FakeDb()
+    seed(s3, skip_day=10)
+    run(ledger(tmp_path, s3, db))
+    rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
+    assert rows["aws:Example Compute"]["forecast_usd"] is None
+    assert rows["aws:Example Compute"]["status"] == "too early"
+
+
+def test_an_unreadable_state_file_is_not_overwritten(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    path = tmp / settings().state_file
+    path.write_text("{not json")
+    with pytest.raises(ValueError):
+        run(ledger(tmp, s3, db))
+    assert path.read_text() == "{not json" and s3.puts == []
+
+
+def test_two_runs_never_overlap_on_one_state_directory(tmp_path: Path) -> None:
+    lock = tmp_path / "x.lock"
+    with exclusive(lock) as first, exclusive(lock) as second:
+        assert first is True and second is False
+    with exclusive(lock) as again:
+        assert again is True
+
+
+def test_main_skips_while_another_run_holds_the_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "ledger.yaml"
+    raw = settings().model_dump(mode="json", exclude_none=True)
+    path.write_text(json.dumps(raw))  # JSON is YAML
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run._client", lambda *_: None)
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run._account", lambda *_: None)
+    with exclusive(tmp_path / f"{settings().state_file}.lock"):
+        assert main(["--config", str(path), "--publish", "--state-dir", str(tmp_path)]) == 0
+
+
+def test_main_refuses_to_publish_without_a_state_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "ledger.yaml"
+    path.write_text(json.dumps(settings().model_dump(mode="json", exclude_none=True)))
+    monkeypatch.delenv("STATE_DIRECTORY", raising=False)
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run._client", lambda *_: None)
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run._account", lambda *_: None)
+    assert main(["--config", str(path), "--publish"]) == 2
+
+
+def test_a_failed_closed_month_fails_the_run_but_not_the_page(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    feb = [cur_row(date(2026, 2, 3), 1.0, "Example Compute")]
+    for r in feb:
+        r["bill_billing_period_start_date"] = "2026-02-01T00:00:00Z"
+    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-02/part-0.parquet", parquet(feb))
+    s3.fail_put = {"ops/checks/ledger/shadow/monthly/2026-02.json"}
+    summary = run(ledger(tmp, s3, db))
+    assert summary["errors"] == ["closed 2026-02: RuntimeError"]
+    assert "ops/checks/ledger/shadow/table.json" in s3.puts
+    s3.fail_put = set()
+    assert run(ledger(tmp, s3, db, OUT_OF_WINDOW))["closed"] == ["2026-02"]
+    assert run(ledger(tmp, s3, db, OUT_OF_WINDOW + timedelta(minutes=5)))["closed"] == []  # once per revision
+
+
+def test_live_alerts_page_and_a_failing_transport_fails_the_run(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    s3.add(
+        BUCKET,
+        "ops/monitor/latest.json",
+        {
+            "checked_at": "2026-03-20T00:01:00+00:00",
+            "expenses_as_of": "2026-03-10T00:00:00+00:00",
+            "providers": [{"key": "vendor_a", "mtd_usd": 10.0}],
+        },
+    )
+    lg = ledger(tmp, s3, db, shadow=False, alerts=True)
+    alerts = FakeAlerts()
+    lg.alerts = alerts
+    run(lg)
+    assert alerts.sent  # vendor lines read through the 10th are stale
+
+    class Broken(FakeAlerts):
+        def publish(self, message: str, **kwargs: object) -> object:
+            raise RuntimeError("down")
+
+    lg2 = ledger(tmp, s3, db, OUT_OF_WINDOW, shadow=False, alerts=True)
+    lg2.alerts = Broken()
+    assert run(lg2)["errors"] == ["alerts: RuntimeError"]
+
+
+# ----------------------------------------------------------------------------- the fence
+
+
+def test_the_fence_refuses_any_statement_outside_the_two_tables() -> None:
+    sql = Statements("example", "example.cost_line_day_shadow", "example.usage_meter_hour_shadow")
+    for query in sql.all():
+        sql.check(query)
+    for bad in (
+        "DROP TABLE example.cost_line_day_shadow",
+        "SELECT * FROM example.cost_line_day",
+        "INSERT INTO example.other (a) VALUES (%s)",
+        "DELETE FROM example.cost_line_day_shadow",
+        "SELECT 1; DROP TABLE x",
+    ):
+        with pytest.raises(ValueError):
+            sql.check(bad)

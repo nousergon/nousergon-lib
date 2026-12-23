@@ -1,0 +1,48 @@
+{
+  "_comment": "Shaped like the ops ledger's table.json (field names only). Every number is invented.",
+  "schema_version": 1,
+  "generated_utc": "2026-03-20T00:02:00+00:00",
+  "source": "local ledger view of example.cost_line_day, example.usage_meter_hour",
+  "rows": [
+    {"line_id": "total", "service": "All services (total)", "provider": "all", "billing_period": "2026-03",
+     "budget_usd": 100.0, "mtd_usd": 50.0, "forecast_usd": 80.0, "mtd_trend": {"2026-03-01": 2.5},
+     "daily_usd": {"2026-03-01": 2.5}, "day_usd": 2.5, "data_days": 19, "status": "on track",
+     "uncapped_until": null, "state": "HEALTHY", "verdict": "On track", "data_through": "2026-03-19",
+     "note": "$20 to spare", "as_of": "2026-03-20", "rank": 0}
+  ],
+  "usage": [
+    {"model": "alpha", "label": "Alpha", "week_resets_at": "2026-03-21T00:00:00+00:00", "week_resets": "Sat 03-21 00:00 UTC",
+     "week_started_at": "2026-03-14T00:00:00+00:00", "used_pct": {"Sat 03-14 00:00": 1.0},
+     "backstop_pct": {"Sat 03-14 00:00": 9.0}, "pace_pct": {"Sat 03-14 00:00": 0.0}, "meter_pct": 1.0,
+     "backstop_now_pct": 9.0, "pace_now_pct": 0.0, "room_pct": 8.0, "state": "under_backstop",
+     "status_text": "8 points below its backstop", "last_read": "Fri 03-20 00:00 UTC", "as_of": "2026-03-20T00:00:00+00:00"}
+  ],
+  "billing_period": "2026-03",
+  "aws": {"mtd_usd": 30.0, "budget_usd": 60.0, "projected_usd": 45.0, "status": "on track", "complete_days": 19,
+          "through": "2026-03-19"},
+  "services": [
+    {"line_id": "aws:Example Compute", "service": "AWS Example Compute", "provider": "aws", "billing_period": "2026-03",
+     "budget_usd": 40.0, "mtd_usd": 20.0, "forecast_usd": 30.0, "mtd_trend": {"2026-03-01": 1.0},
+     "daily_usd": {"2026-03-01": 1.0}, "day_usd": 1.0, "data_days": 19, "status": "on track", "uncapped_until": null,
+     "state": "HEALTHY", "verdict": "On track", "data_through": "2026-03-19", "note": "$10 to spare",
+     "as_of": "2026-03-20", "rank": 2, "key": "Example Compute", "pace": "under", "projected_usd": 30.0,
+     "top_usage_types": "BoxUsage $20.00", "recent_daily_usd": 1.0, "why": "$10 to spare"}
+  ],
+  "providers": [
+    {"budget_usd": 60.0, "complete_days": 19, "key": "aws", "label": "AWS (billing export)", "mtd_usd": 30.0,
+     "pace": "under", "projected_usd": 45.0, "status": "ok", "through": "2026-03-19"},
+    {"budget_usd": 40.0, "key": "vendor_a", "mtd_usd": 20.0, "pace": "under", "projected_usd": 35.0, "why": "$5 to spare"}
+  ],
+  "daily_charts": [
+    {"as_of": "2026-03-20", "billing_period": "2026-03", "budget_usd": 40.0, "daily_budget_usd": 1.29,
+     "daily_usd": [{"date": "2026-03-01", "usd": 1.0}], "data_days": 19, "data_through": "2026-03-19", "day_usd": 1.0,
+     "days_over_daily_budget": 0, "forecast_usd": 30.0, "key": "Example Compute", "line_id": "aws:Example Compute",
+     "mtd_trend": {"2026-03-01": 1.0}, "mtd_usd": 20.0, "note": "$10 to spare", "pace": "under", "peak_day_usd": 1.0,
+     "projected_usd": 30.0, "provider": "aws", "rank": 2, "recent_daily_usd": 1.0, "service": "AWS Example Compute",
+     "state": "HEALTHY", "status": "on track", "through": "2026-03-19", "top_usage_types": "BoxUsage $20.00",
+     "uncapped_until": null, "verdict": "On track", "why": "$10 to spare"}
+  ],
+  "fleet_totals": {"budget_usd": 100.0, "missing_budget": [], "missing_mtd": [], "missing_projection": [],
+                   "mtd_usd": 50.0, "pace": "under", "projected_usd": 80.0, "providers": 2},
+  "checked_at": "2026-03-20T00:02:00+00:00"
+}
