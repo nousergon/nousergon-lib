@@ -430,6 +430,8 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
         return check_repository(config)
     block = load(config)
     if name == "deploy":
+        if candidate and block.qualify_changes:
+            raise Refused("deploy.qualify_changes: a candidate only rehearses this product, with deploy-missing")
         return host_release.main(spec(block), publish=_print_result if candidate else None)
     if name == "contract":
         return host_release.describe(block.product, block.metric.namespace, alarm)
@@ -440,21 +442,23 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
     return 0
 
 
-#: Where cloud-init keeps the id of the machine it last ran on; it runs before any product starts.
+#: Where cloud-init keeps the id of the machine it last ran on. Until it has run on another machine, a
+#: moved disk still reads as the candidate's, and the next run finds the new id.
 MACHINE_ID: Path = Path("/var/lib/cloud/data/instance-id")
 
 
 def is_candidate(file: Path) -> bool:
-    """Whether this machine is the candidate that `file` names. Without the file it is not; with one and
-    no readable id it is, because a candidate that acts as the real host does harm."""
+    """Whether this machine is the candidate that `file` names. Without the file it is not; with one, it is
+    unless both ids can be read and differ, because a candidate that acts as the real host does harm."""
     try:
         named = file.read_text().strip()
     except FileNotFoundError:
         return False
     try:
-        return named == MACHINE_ID.read_text().strip()
+        machine = MACHINE_ID.read_text().strip()
     except OSError:
         return True
+    return not named or not machine or named == machine
 
 
 def _print_result(status: str, summary: str) -> None:
@@ -474,13 +478,13 @@ def deploy_missing(listed: Path, repository: Path, *, rehearsal: bool) -> int:
     failed: list[str] = []
     for file in _validated(ProductList, _document(listed)).products:
         try:
-            wanted = spec(load(repository / file))
-            if rehearsal:
-                outcome = "rehearsed" if host_release.rehearse(wanted) == 0 else "failed"
-            elif _deploys_itself(wanted):
+            wanted = spec(load(repository / file, other_release=True))
+            if not rehearsal and _deploys_itself(wanted):
                 outcome = "deploys itself"
             else:
-                outcome = "installed" if host_release.main(wanted) == 0 else "failed"
+                _ = load(repository / file)  # this run acts on the section, so it must know every key
+                run = host_release.rehearse if rehearsal else host_release.main
+                outcome = ("rehearsed" if rehearsal else "installed") if run(wanted) == 0 else "failed"
         except Exception as failure:  # the other products are still installed
             outcome = f"failed: {reason(failure)}"
         if outcome.startswith("failed"):

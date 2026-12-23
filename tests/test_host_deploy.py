@@ -323,7 +323,9 @@ def test_a_missing_product_is_installed_once_and_a_failed_one_neither_stops_the_
     assert deploy_missing(on_host, tmp_path) == 1
     assert on_host.systemd.active == {WORKER, TIMER} and aws.stored == ["ok"]
     assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"ok": False, "failed": ["absent/config.yaml"]}
+    on_host.block["key_of_a_newer_version"] = 1
     assert (deploy_missing(on_host, tmp_path), on_host.calls) == (1, [])  # its own timer deploys it from here
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["failed"] == ["absent/config.yaml"]
 
 
 def test_a_staged_product_and_a_stopped_first_install_are_deployed_again(
@@ -345,7 +347,7 @@ def test_a_staged_product_and_a_stopped_first_install_are_deployed_again(
     assert aws.stored == ["ok"] * 3
 
 
-@pytest.mark.parametrize("machine", ["the candidate", None], ids=["same id", "unreadable id"])
+@pytest.mark.parametrize("machine", ["the candidate", "", None], ids=["same id", "empty id", "unreadable id"])
 def test_a_candidate_never_acts_as_the_real_host_until_its_disk_is_on_another_machine(
     on_host: Host,
     tmp_path: Path,
@@ -358,7 +360,7 @@ def test_a_candidate_never_acts_as_the_real_host_until_its_disk_is_on_another_ma
     marker, machine_id = tmp_path / "candidate", tmp_path / "instance-id"
     _ = marker.write_text("the candidate\n")
     monkeypatch.setattr(host_deploy, "MACHINE_ID", machine_id)
-    if machine:
+    if machine is not None:
         _ = machine_id.write_text(machine)
     on_host.block |= {"qualify": [["looks"], ["migrates"]], "qualify_changes": 1}
     assert deploy_missing(on_host, tmp_path, "--candidate", str(marker)) == 1
@@ -367,9 +369,15 @@ def test_a_candidate_never_acts_as_the_real_host_until_its_disk_is_on_another_ma
     assert not list(on_host.units.iterdir()) and not (on_host.root / "current").exists()
     assert (aws.stored, aws.metric) == ([], [])
     config = on_host.write(tmp_path / "bootstrap")
+    assert host_deploy.main(["--config", str(config), "deploy", "--candidate", str(marker)]) == 1
+    assert not on_host.systemd.active  # it would have migrated
+    del on_host.block["qualify_changes"], on_host.block["qualify"]
+    config = on_host.write(tmp_path / "bootstrap")
     assert host_deploy.main(["--config", str(config), "deploy", "--candidate", str(marker)]) == 0
     assert on_host.systemd.active == {WORKER, TIMER} and (aws.stored, aws.metric) == ([], [])
 
+    on_host.block |= {"qualify": [["looks"], ["migrates"]], "qualify_changes": 1}
+    config = on_host.write(tmp_path / "bootstrap")
     _ = machine_id.write_text("the real host")
     on_host.tree = "b" * 40
     assert host_deploy.main(["--config", str(config), "deploy", "--candidate", str(marker)]) == 0
