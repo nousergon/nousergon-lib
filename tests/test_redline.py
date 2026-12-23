@@ -11,7 +11,7 @@ import subprocess
 import sys
 from difflib import unified_diff
 from importlib.metadata import version
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
@@ -407,10 +407,26 @@ def test_a_step_that_moves_to_another_job_is_not_lost_unless_its_settings_stay_b
     assert _workflow_rules(moved + '        shell: bash\n        env:\n          TARGETS: "all"\n') == []
 
 
-def test_a_guard_renamed_out_of_its_folder_is_gone() -> None:
-    for old, new, line in ((".github/workflows/ci.yml", "archive/ci.yml", 3),
-                           ("infrastructure/cloudwatch/alarms/a.json", "old/a.json", 3)):
-        assert lines(rl.Change(new, "renamed", "", old)) == [line]
+@pytest.mark.parametrize("to", ["old/{}", "docs/readme.md", "generated/{}", "tests/test_x.py", "uv.lock"])
+@pytest.mark.parametrize(("path", "line"), [
+    (".github/workflows/ci.yml", 3), ("infrastructure/cloudwatch/alarms/a.json", 3), ("infrastructure/a.tf", 3),
+    ("ci/gate.py", 3), ("executor/risk.yaml", 2), ("app/order_router.py", 2), ("infrastructure/iam/r/p.json", 1)])
+def test_a_file_that_counts_is_deleted_or_renamed_away_unseen(path: str, line: int, to: str) -> None:
+    text = json.dumps(IAM) if path.endswith("p.json") else "threshold = 1"
+    texts = {"old": text, "new": text}
+    for c in (rl.Change(path, "removed", f"@@ -1 +0,0 @@\n-{text}\n", read=lambda side: text if side == "old" else None),
+              rl.Change(to.format(PurePosixPath(path).name.replace("order_router", "x")), "renamed", "", path,
+                        read=texts.get)):
+        assert line in lines(c, repo="trading-repo"), c.path
+
+
+def test_a_lost_template_that_cannot_be_read_counts() -> None:
+    assert lines(rl.Change("infrastructure/a.sh", "removed", None)) == [3]
+    assert lines(rl.Change("old/a.sh", "renamed", "", "infrastructure/a.sh", read=lambda _side: None)) == [1]
+
+
+def test_a_trading_setting_renamed_in_its_own_folder_is_gone_for_its_reader() -> None:
+    assert lines(rl.Change("executor/risk2.yaml", "renamed", "", "executor/risk.yaml"), repo="trading-repo") == [2]
     assert lines(rl.Change(".github/workflows/tests.yml", "renamed", "", ".github/workflows/ci.yml")) == []
 
 
@@ -612,6 +628,7 @@ def test_git_reads_a_commit_as_github_does(clone: Path) -> None:
     assert [c.status for c in rl.git_changes(clone, root)] == ["added", "added"]
     (renamed,) = rl.git_changes(clone, "HEAD")
     assert (renamed.status, renamed.old_path, renamed.path) == ("renamed", "logo.png", "icon.png")
+    assert renamed.text("old") is None, "bytes that are no text are unreadable, not a crash"
 
 
 def _commit(root: Path, message: str, files: dict[str, str]) -> str:

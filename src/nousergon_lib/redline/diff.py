@@ -830,7 +830,8 @@ _TRADES = re.compile(r"hard_risk|risk_limits?|position_(?:limits?|sizing)|order_
 
 
 def _trading(c: Change, scope: Scope) -> list[Finding]:
-    changed = c.status == "removed" or code_lines(c.path, c.added) or code_lines(c.path, c.removed)
+    # A reader opens a setting by its name, so a file that goes or changes its name is gone for it.
+    changed = c.status in ("removed", "renamed") or code_lines(c.path, c.added) or code_lines(c.path, c.removed)
     return [Finding(2, c.path, "trading-config", "changes trading configuration")] if changed else []
 
 
@@ -878,9 +879,10 @@ PATH_RULES: tuple[PathRule, ...] = (
 
 def _matches(rule: PathRule, path: str, paths: list[str], scope: Scope) -> str | None:
     """The path ``rule`` matches (``paths`` with a rename's old path when the rule reads it), or None."""
-    if not rule.tests and is_test(path):
+    read = paths if rule.renames else [path]
+    if not rule.tests and all(map(is_test, read)):
         return None
-    return next((p for p in (paths if rule.renames else [path]) if rule.match(p, scope)), None)
+    return next((p for p in read if rule.match(p, scope)), None)
 
 
 def _detail(rule: PathRule, hit: str) -> str:
@@ -906,33 +908,57 @@ def classify_paths(repo: str, paths: Iterable[str], policy: RedLinePolicy, *,
     return dedupe(out)
 
 
+def _moved_out(c: Change, scope: Scope) -> list[Finding]:
+    """What a rename takes out of the class its old path was in: a guard or trading setting is gone from
+    where it had an effect, and an IAM document or template is graded as deleted. A new name that is prose,
+    generated or a test hides none of it."""
+    if not c.old_path:
+        return []
+    kept = [rule for rule in PATH_RULES if _matches(rule, c.path, [c.path], scope)]
+    if any(rule.kind == "skip" for rule in kept):
+        kept = []
+    out: list[Finding] = []
+    for rule in PATH_RULES:
+        if rule.kind != "graded" or rule in kept or not rule.match(c.old_path, scope):
+            continue
+        found = set(rule.lines) & {2, 3}
+        if not found and rule.grade and c.old_path.endswith(TEMPLATE_SUFFIXES):
+            old = c.text("old")
+            gone = Change(c.old_path, "removed", "".join(f"-{line}\n" for line in (old or "").splitlines()),
+                          read=lambda side, old=old: old if side == "old" else None)
+            found = {1} if old is None else {f.line for f in [*rule.grade(gone, scope), *_kv_findings(gone)]}
+        out += [Finding(line, c.path, f"{rule.name}-moved-out", f"was {c.old_path}") for line in sorted(found)]
+    return out
+
+
 def _actual(c: Change, scope: Scope) -> tuple[list[Finding], set[str], bool]:
     """The ``actual`` evaluator of :data:`PATH_RULES` on one changed file: its findings, the classes it
     is in, and whether the general content rules run on it."""
     paths = [p for p in (c.path, c.old_path) if p]
     matched = [(rule, hit) for rule in PATH_RULES if (hit := _matches(rule, c.path, paths, scope)) is not None]
+    out = _moved_out(c, scope)
     for rule, hit in matched:
         if rule.kind == "skip":
-            return [], {rule.name}, False
+            return out, {rule.name}, False
         if rule.kind == "whole" and not (rule.spares_removal and c.status == "removed"):
-            return [Finding(line, c.path, rule.name, _detail(rule, hit)) for line in rule.lines], {rule.name}, False
+            return [*out, *(Finding(line, c.path, rule.name, _detail(rule, hit)) for line in rule.lines)], {rule.name}, False
         if rule.kind == "whole" and rule.spares_removal:
-            return [], {rule.name}, False
+            return out, {rule.name}, False
+    unreadable = Finding(3, c.path, "unreadable", "no readable diff (binary or too large): fail closed")
     if c.patch is None and c.status != "removed":
-        return [Finding(3, c.path, "unreadable", "no readable diff (binary or too large): fail closed")], set(), False
-    out: list[Finding] = []
+        return [*out, unreadable], set(), False
     names: set[str] = set()
-    for rule in PATH_RULES if c.old_path else ():
-        # A guard or trading setting that a rename takes out of its class is gone from where it had an effect.
-        if rule.kind == "graded" and rule.lines[-1] in (2, 3) and rule.match(c.old_path, scope) and not rule.match(c.path, scope):
-            out.append(Finding(rule.lines[-1], c.path, f"{rule.name}-moved-out", f"was {c.old_path}"))
     for rule, _ in matched:
         found = rule.grade(c, scope) if rule.grade else []
         out += found
         names.add(rule.name)
         if rule.after == "stop" or (rule.after == "stop-if-found" and found):
             return out, names, False
-    return out, names, c.status != "removed"
+    if c.status != "removed":
+        return out, names, True
+    # A template's alarms and limits go with it, so the content rules read what a deleted one held.
+    held = "template" in names and c.path.endswith(TEMPLATE_SUFFIXES)
+    return [*out, unreadable] if held and c.patch is None else out, names, held
 
 
 def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authority: Authority | None = None,

@@ -20,8 +20,11 @@ def _run(cwd: Path, *args: str) -> str:
 
 
 def _show(cwd: Path, spec: str) -> str | None:
-    proc = subprocess.run([*git_command(cwd), "show", spec], capture_output=True, text=True, check=False, timeout=300)
-    return proc.stdout if proc.returncode == 0 else None
+    proc = subprocess.run([*git_command(cwd), "show", spec], capture_output=True, check=False, timeout=300)
+    try:
+        return proc.stdout.decode() if proc.returncode == 0 else None
+    except UnicodeDecodeError:
+        return None  # unreadable, in the words of diff.Reader
 
 
 def git_changes(cwd: Path, sha: str, *, base: str | None = None) -> list[Change]:
