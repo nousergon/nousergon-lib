@@ -42,6 +42,9 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    # This repository's own scanners. Their pin decides which rules check a pull request, so it moves on purpose, by hand.
+    ignore:
+      - dependency-name: "nousergon/nousergon-lib/.github/actions/*"
     groups:
       minor-and-patch:
         update-types:
