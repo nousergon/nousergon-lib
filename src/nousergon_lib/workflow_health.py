@@ -50,8 +50,11 @@ new         the file had no schedule yet at that time: reported, not a fault
 The repository is ``unknown`` if any workflow is or if none could be graded, else
 ``attention`` if any is at fault, else ok. Only ``event=schedule`` runs count toward schedule
 health; ``event=push`` runs on the default branch decide red or green independently. A manual
-run clears neither fault. A workflow whose scheduled job usually skips itself
-has too few successes to be ok. ``GH_TOKEN`` needs read access to Actions and contents.
+run clears neither fault. An old push failure or cancellation is dropped only when the file on
+the default branch no longer declares a ``push`` trigger and a newer run of that workflow, of
+any event, succeeded there, since no later push can repeat it. A workflow whose scheduled job
+usually skips itself has too few successes to be ok. ``GH_TOKEN`` needs read access to Actions
+and contents.
 """
 
 from __future__ import annotations
@@ -179,6 +182,19 @@ class _PushPage(BaseModel):
     workflow_runs: list[_PushRun]
 
 
+class _AnyRun(BaseModel):
+    status: str
+    conclusion: Conclusion | None
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
+class _AnyPage(BaseModel):
+    """A run of any event: the query does not name an event, so neither does the answer."""
+    total_count: Count
+    workflow_runs: list[_AnyRun]
+
+
 class _Repository(BaseModel):
     default_branch: str
 
@@ -219,10 +235,10 @@ def _entry(value: object) -> Schedule:
     raise ValueError("a schedule entry has no readable cron or timezone")
 
 
-def read_schedule(text: str) -> list[Schedule]:
-    """Every schedule a workflow file declares; ``[]`` when it has none.
+def _trigger(text: str) -> object:
+    """A workflow file's ``on:`` value, or None when it has none.
 
-    Raises ``ValueError``, and nothing else, when the file or a schedule in it cannot be read.
+    Raises ``ValueError``, and nothing else, when the file cannot be read as a YAML mapping.
     """
     try:
         loaded = safe_load_unique(text)
@@ -231,7 +247,28 @@ def read_schedule(text: str) -> list[Schedule]:
     if not isinstance(loaded, dict):
         raise ValueError("the workflow file is not a YAML mapping")
     doc = cast("dict[object, object]", loaded)
-    trigger = doc.get("on", doc.get(True))  # YAML 1.1 reads a bare `on` key as True
+    return doc.get("on", doc.get(True))  # YAML 1.1 reads a bare `on` key as True
+
+
+def declares_push(text: str) -> bool:
+    """Whether a workflow file runs on pushes: ``on: push``, a list with ``push``, or a mapping key.
+
+    Raises ``ValueError`` for text :func:`read_schedule` cannot read as a YAML mapping.
+    """
+    trigger = _trigger(text)
+    if isinstance(trigger, str):
+        return trigger == "push"
+    if isinstance(trigger, list):
+        return "push" in cast("list[object]", trigger)
+    return isinstance(trigger, dict) and "push" in cast("dict[object, object]", trigger)
+
+
+def read_schedule(text: str) -> list[Schedule]:
+    """Every schedule a workflow file declares; ``[]`` when it has none.
+
+    Raises ``ValueError``, and nothing else, when the file or a schedule in it cannot be read.
+    """
+    trigger = _trigger(text)
     if trigger == "schedule" or (isinstance(trigger, list) and "schedule" in trigger):
         raise ValueError("the file declares a schedule without a cron")
     if not isinstance(trigger, dict) or "schedule" not in trigger:
@@ -324,12 +361,17 @@ def _list_files(repo: str, get: Get) -> list[str]:
     return [entry.path for entry in tree if entry.type == "blob" and entry.path.endswith((".yml", ".yaml"))]
 
 
-def _schedules(repo: str, path: str, get: Get, ref: str = "HEAD") -> list[Schedule]:
+def _text(repo: str, path: str, get: Get, ref: str = "HEAD") -> str:
+    """A workflow file's text on the default branch, refused unless it is the size GitHub says."""
     blob = _File.model_validate(get(f"/repos/{repo}/contents/{urllib.parse.quote(path)}?ref={ref}"))
     content = base64.b64decode(blob.content)
     if len(content) != blob.size:
         raise ValueError("the file is not the size GitHub says it is")
-    return read_schedule(content.decode())
+    return content.decode()
+
+
+def _schedules(repo: str, path: str, get: Get, ref: str = "HEAD") -> list[Schedule]:
+    return read_schedule(_text(repo, path, get, ref))
 
 
 def _schedules_at(repo: str, path: str, workflow: _Workflow, moment: datetime, get: Get) -> list[Schedule]:
@@ -382,8 +424,40 @@ def _check_file(repo: str, path: str, workflow: _Workflow | None, get: Get, now:
     return "no_result", f"its newest {since.total()} scheduled runs ended without a success or a failure; {due}"
 
 
-def _check_pushes(repo: str, workflow: _Workflow, branch: str, get: Get, now: datetime) -> tuple[State, str] | None:
-    """The newest decisive push run on the default branch, or None when none decides."""
+def _succeeded_since(repo: str, workflow: _Workflow, branch: str, moment: datetime, get: Get,
+                     now: datetime) -> bool:
+    """Whether a run of ``workflow`` on ``branch``, of any event, succeeded after ``moment``.
+
+    Raises ``ValueError`` when GitHub's answer is not a single, complete, past success.
+    """
+    query = urllib.parse.urlencode({"branch": branch, "status": "success", "per_page": 1,
+                                    "exclude_pull_requests": "true"})
+    page = _AnyPage.model_validate(get(f"/repos/{repo}/actions/workflows/{workflow.id}/runs?{query}"))
+    if len(page.workflow_runs) != min(1, page.total_count):
+        raise ValueError("GitHub's run list does not match its own count")
+    runs = page.workflow_runs
+    if any(run.conclusion != "success" for run in runs):
+        raise ValueError("GitHub sent a run that did not succeed as a success")
+    for run in runs:
+        _ = _past(run.created_at, now)
+        _ = _past(run.updated_at, now)
+    return bool(runs) and runs[0].created_at > moment
+
+
+def _cannot_repeat(repo: str, workflow: _Workflow, path: str, branch: str, moment: datetime, get: Get,
+                   now: datetime) -> bool:
+    """Whether an old push failure at ``moment`` can never be cleared by a later push.
+
+    True only when the file on the default branch declares no ``push`` trigger, and a run of
+    the workflow there, of any event, succeeded after ``moment``. A failed or cancelled answer on
+    the way raises ``ValueError``, so the file is ``unknown`` and never green.
+    """
+    if declares_push(_text(repo, path, get)):
+        return False
+    return _succeeded_since(repo, workflow, branch, moment, get, now)
+
+
+def _runs_on_push(repo: str, workflow: _Workflow, branch: str, get: Get, now: datetime) -> _PushPage:
     query = urllib.parse.urlencode({"event": "push", "branch": branch, "per_page": RUNS_READ,
                                     "exclude_pull_requests": "true"})
     page = _PushPage.model_validate(get(f"/repos/{repo}/actions/workflows/{workflow.id}/runs?{query}"))
@@ -392,6 +466,13 @@ def _check_pushes(repo: str, workflow: _Workflow, branch: str, get: Get, now: da
     for run in page.workflow_runs:
         _ = _past(run.created_at, now)
         _ = _past(run.updated_at, now)
+    return page
+
+
+def _check_pushes(repo: str, workflow: _Workflow, path: str, branch: str, get: Get,
+                  now: datetime) -> tuple[State, str] | None:
+    """The newest decisive push run on the default branch, or None when none decides."""
+    page = _runs_on_push(repo, workflow, branch, get, now)
     for index, run in enumerate(page.workflow_runs):
         if run.status != "completed" or run.conclusion in ("skipped", "neutral", "stale"):
             continue
@@ -401,11 +482,17 @@ def _check_pushes(repo: str, workflow: _Workflow, branch: str, get: Get, now: da
             ended = run.updated_at
             if any(newer.created_at <= ended + timedelta(minutes=2) for newer in page.workflow_runs[:index]):
                 continue
-            return "red", "the push run was cancelled; a time limit ends a run that way too"
-        if run.conclusion == "success":
+            failure = "the push run was cancelled; a time limit ends a run that way too"
+        elif run.conclusion == "success":
             return "green", f"push succeeded {_span(now - run.created_at)} ago"
-        if run.conclusion in FAILED:
-            return "red", f"push {run.conclusion} {_span(now - run.created_at)} ago"
+        elif run.conclusion in FAILED:
+            failure = f"push {run.conclusion} {_span(now - run.created_at)} ago"
+        else:
+            continue
+        # Read the file only for a would-be red, so a healthy repository costs no extra request.
+        if _cannot_repeat(repo, workflow, path, branch, run.created_at, get, now):
+            return None  # an old failure no later push can clear, and a newer run of another event succeeded
+        return "red", failure
     return None
 
 
@@ -427,7 +514,7 @@ def _grade_files(repo: str, get: Get, now: datetime) -> Iterator[tuple[str, Stat
         workflow = registered.get(path)
         if workflow is not None and workflow.state == "active":
             try:
-                pushed = _check_pushes(repo, workflow, branch, get, now)
+                pushed = _check_pushes(repo, workflow, path, branch, get, now)
             except GitHubRateLimitFault:
                 raise
             except Exception as exc:  # noqa: BLE001 - a bad answer is unknown for this file

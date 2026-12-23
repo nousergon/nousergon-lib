@@ -31,6 +31,8 @@ LIST, TREE, TEXT, RUNS, COMMITS, OLD = (
     "/actions/workflows", "/git/trees/HEAD:.github/workflows", f"/contents/{FILE}?ref=HEAD", "/actions/workflows/7/runs",
     "/commits", f"/contents/{FILE}?ref={'a' * 40}")
 PUSHES = f"{RUNS}?event=push&branch=main&per_page=10&exclude_pull_requests=true"
+#: The query for a run of any event that succeeded on the default branch, used to drop an old red.
+NEWEST = f"{RUNS}?branch=main&status=success&per_page=1&exclude_pull_requests=true"
 
 
 def _at(days: float) -> str:
@@ -68,7 +70,9 @@ def _run_page(runs: list[tuple[float, str]], path: str) -> dict[str, object]:
     if "created" in query:
         limit = datetime.fromisoformat(query["created"][0].removeprefix("<").replace("Z", "+00:00"))
         runs = [run for run in runs if NOW - timedelta(days=run[0]) < limit]
-    found = [{"id": i, "event": query["event"][0], "status": "completed", "conclusion": conclusion, "created_at": _at(age)}
+    # A query without `event` asks for any event, as the newer-success check does.
+    found = [{"id": i, "event": (query["event"] if "event" in query else ["push"])[0],
+              "status": "completed", "conclusion": conclusion, "created_at": _at(age), "updated_at": _at(age)}
              for i, (age, conclusion) in enumerate(sorted(runs)) if status in ("completed", conclusion)]
     return {"total_count": len(found), "workflow_runs": found[:int(query["per_page"][0])]}
 
@@ -86,6 +90,8 @@ def _github(cron: str = DAILY, runs: list[tuple[float, str]] | None = None,
             {"path": "nightly.yml", "type": "blob"}, {"path": "README.md", "type": "blob"}]},
         TEXT: _scheduled(cron),
         RUNS: _runs("SSS") if runs is None else runs,
+        # Any-event success on the default branch. It is only asked for a would-be red.
+        NEWEST: _run_page(_runs("S") if runs is None else runs, NEWEST),
         PUSHES: [_push()] if pushes is None else pushes,
         COMMITS: [{"sha": "a" * 40}],
         OLD: _scheduled(cron),
@@ -105,7 +111,6 @@ def _get(replies: Replies) -> Callable[[str], object]:
         if address.startswith(RUNS) and isinstance(reply, list):
             query = parse_qs(urlsplit(path).query)
             if query.get("event") == ["push"]:
-                assert "status" not in query
                 return {"total_count": len(reply),
                         "workflow_runs": copy.deepcopy(reply[:int(query["per_page"][0])])}
             return _run_page(cast("list[tuple[float, str]]", reply), path)
@@ -163,7 +168,9 @@ def test_state_from_runs(cron: str, runs: list[tuple[float, str]], state: str, r
 def test_state_of_the_default_branch(
     pushes: list[dict[str, object]], accepted: bool, state: str, reported: str) -> None:
     known = {"nightly": NOW.date()} if accepted else {}
-    measured = _measure(_github(pushes=pushes), **known)
+    # A file that declares `push`, so a newer success of another event cannot drop its red.
+    replies = {**_github(pushes=pushes), TEXT: _file(f"on:\n  push:\n  schedule:\n    - cron: '{DAILY}'\n")}
+    measured = _measure(replies, **known)
     assert (measured.state, reported in measured.detail) == (state, True), measured.detail
     assert "nightly.yml green" not in measured.detail
     if any(push["conclusion"] == "cancelled" for push in pushes) and state == "attention":
@@ -182,6 +189,60 @@ def test_a_repository_without_schedules_is_graded_by_its_default_branch(
     settings = Repository() if scheduled else Repository(scheduled=False)
     measured = measure_repository(REPO, settings, _get(replies), NOW, timedelta(days=1))
     assert measured.state == state, measured.detail
+
+
+def test_an_old_push_failure_a_later_success_replaced_is_not_red() -> None:
+    # No push trigger any more, so nothing can clear it: a daily workflow red for months.
+    measured = _measure(_github(pushes=[_push("failure", 200)], runs=_runs("S", newest=0.2)))
+    assert measured.state == "ok", measured.detail
+    assert "red" not in measured.detail
+
+
+def test_an_old_cancelled_push_run_a_later_success_replaced_is_not_red() -> None:
+    measured = _measure(_github(pushes=[_push("cancelled", 200)], runs=_runs("S", newest=0.2)))
+    assert measured.state == "ok", measured.detail
+    assert "red" not in measured.detail
+
+
+def test_a_push_failure_younger_than_the_only_success_stays_red() -> None:
+    # The success came first, so it says nothing about the later failure.
+    measured = _measure(_github(pushes=[_push("failure", 0.1)], runs=_runs("S", newest=0.2)))
+    assert measured.state == "attention", measured.detail
+    assert "nightly.yml red" in measured.detail
+
+
+def test_a_file_that_still_declares_push_stays_red_whatever_its_other_runs_did() -> None:
+    replies = {**_github(pushes=[_push("failure", 1)], runs=_runs("S", newest=0.2)),
+               TEXT: _file(f"on:\n  push:\n  schedule:\n    - cron: '{DAILY}'\n")}
+    measured = _measure(replies)
+    assert measured.state == "attention", measured.detail
+    assert "nightly.yml red" in measured.detail
+
+
+def test_a_newer_success_page_cut_short_is_unknown_not_a_dropped_failure() -> None:
+    replies = _github(pushes=[_push("failure", 200)], runs=_runs("S", newest=0.2))
+    replies[NEWEST] = {"total_count": 1, "workflow_runs": []}
+    measured = _measure(replies)
+    assert measured.state == "unknown", measured.detail
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    pytest.param("on: push\n", True, id="a-string"),
+    pytest.param("on: [push, pull_request]\n", True, id="a-list-with-push"),
+    pytest.param("on: [pull_request]\n", False, id="a-list-without-push"),
+    pytest.param("on:\n  push:\n    branches: [main]\n", True, id="a-mapping-with-push"),
+    pytest.param("on:\n  pull_request:\n", False, id="a-mapping-without-push"),
+    pytest.param("on:\n  schedule:\n    - cron: '0 7 * * *'\n", False, id="a-schedule-only-file"),
+    pytest.param("name: x\njobs: {}\n", False, id="no-trigger-at-all"),
+])
+def test_declares_push_reads_every_spelling(text: str, expected: bool) -> None:
+    assert workflow_health.declares_push(text) is expected
+
+
+@pytest.mark.parametrize("text", ["", "- a\n", "a: !!timestamp zz\n", "on: [push\n"])
+def test_declares_push_refuses_text_read_schedule_cannot_read(text: str) -> None:
+    with pytest.raises(ValueError):
+        workflow_health.declares_push(text)
 
 
 #: The longest time between two fires of each, in days.
