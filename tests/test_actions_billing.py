@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import urllib.error
 from datetime import date, datetime, timedelta, timezone
 from email.message import Message
@@ -189,9 +190,11 @@ def test_the_database_time_is_noted_before_github_is_read(monkeypatch, measured)
     monkeypatch.setattr(actions_billing, "store_snapshot", lambda *_: order.append("snapshot"))
     monkeypatch.setattr(actions_billing, "load_snapshots", lambda *_: AROUND)
     monkeypatch.setattr(actions_billing, "store", lambda *a: order.append("store") or {})
+    monkeypatch.setattr(actions_billing, "load_rows", lambda *_: order.append("rows") or [])
+    monkeypatch.setattr(actions_billing, "publish_rows", lambda *_: order.append("publish"))
     monkeypatch.setenv("DATABASE_URL", "unused")
     actions_billing.main(ARGS)
-    assert order == ["clock", "github", "snapshot", "github", "github", "store"]  # the repositories, then two months
+    assert order == ["clock", "github", "snapshot", "github", "github", "store", "rows", "publish"]
 
 
 def test_a_direct_run_writes_neither_the_database_nor_the_record(database_url, monkeypatch, capsys):
@@ -202,11 +205,43 @@ def test_a_direct_run_writes_neither_the_database_nor_the_record(database_url, m
     monkeypatch.setenv("DATABASE_URL", database_url)
     actions_billing.store_snapshot(database_url, actions_billing.snapshot(now - timedelta(days=9), REPOS), "before")
     actions_billing.store(database_url, {}, "", now)
+    rows_key = []
+    monkeypatch.setattr(actions_billing, "load_rows", lambda *_: rows_key.extend(["stored"]) or [])
+    monkeypatch.setattr(actions_billing, "publish_rows", lambda *_: rows_key.extend(["published"]))
     monkeypatch.setattr("boto3.client", lambda *_: pytest.fail("opened S3"))
     assert actions_billing.main([arg for arg in ARGS if arg != "--publish"]) == 1
+    assert rows_key == []  # without --publish, nothing is read back or put to S3
     assert '"status": "ok"' in capsys.readouterr().out
     assert rows(database_url) == {}
     assert len(actions_billing.load_snapshots(database_url, now.date())) == 1
+
+
+def test_a_published_run_writes_each_stored_day_as_a_row(database_url, measured, monkeypatch):
+    fake_github(monkeypatch, [item("2030-02-28", 60), item("2030-03-01", 70), item("2030-03-01", 80)])
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    for taken in AROUND:
+        actions_billing.store_snapshot(database_url, taken, "around")
+
+    import boto3
+    from moto import mock_aws
+
+    with mock_aws():
+        s3 = boto3.client("s3")
+        _ = s3.create_bucket(Bucket="example-bucket")
+        assert actions_billing.main(ARGS) == 0
+        key = actions_billing.rehearsal.namespaced_key(
+            "checks/actions-billing/rows.json", actions_billing.rehearsal.rehearsal_token())
+        body = s3.get_object(Bucket="example-bucket", Key=key)["Body"].read()
+
+    document = json.loads(body)
+    assert document["generated_utc"] == NOW.isoformat()
+    assert document["rows"] == [
+        {"day": "2030-02-28", "total_minutes": 60, "billed_minutes": 60, "daily_cap": 100},
+        {"day": "2030-03-01", "total_minutes": 150, "billed_minutes": 150, "daily_cap": 100},
+    ]
 
 
 SETTLED = [item("2030-02-28", 60), item("2030-03-01", 70)]
@@ -220,6 +255,8 @@ def run(monkeypatch, measured, rows, *args):
     monkeypatch.setattr(actions_billing, "store_snapshot", lambda *_: None)
     monkeypatch.setattr(actions_billing, "load_snapshots", lambda *_: AROUND)
     monkeypatch.setattr(actions_billing, "store", lambda _url, reports, *_: stored.extend(reports) or {})
+    monkeypatch.setattr(actions_billing, "load_rows", lambda *_: [])
+    monkeypatch.setattr(actions_billing, "publish_rows", lambda *_: None)
     monkeypatch.setenv("DATABASE_URL", "unused")
     actions_billing.main([*ARGS, *args])
     return measured[-1], stored
@@ -474,6 +511,7 @@ def test_a_database_failure_reaches_the_check_without_its_host(monkeypatch, caps
     published = {}
     monkeypatch.setattr("nousergon_lib.run_check.emit", lambda record, **_: published.update(record))
     fake_github(monkeypatch, [])
+    monkeypatch.setattr(actions_billing, "publish_rows", lambda *_: pytest.fail("published rows"))
     monkeypatch.setenv("GITHUB_BILLING_TOKEN", "t")
     monkeypatch.setenv("DATABASE_URL", "host=/example.invalid user=u")
     assert actions_billing.main(ARGS) == 1

@@ -64,6 +64,9 @@ multiplier is applied.
 GitHub budgets and included-usage alerts are the standard for spend, but they are monthly, in
 dollars, and keep no history. They cannot answer "was that day over the daily cap".
 
+The published rows feed the console's day figures; the registry row declares which columns it shows
+under ``metrics``.
+
 ``python -m nousergon_lib.actions_billing --help`` lists the arguments. It reads
 ``GITHUB_BILLING_TOKEN`` (allowed to read the organization's billing and to list all its
 repositories) and ``DATABASE_URL``. Without ``--publish`` it only prints: it reads the stored
@@ -73,6 +76,7 @@ snapshots, and stores and publishes nothing. Needs the ``[postgres]`` extra.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import re
@@ -84,11 +88,13 @@ from collections.abc import Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Annotated, Literal, NoReturn, cast
+from typing import TYPE_CHECKING, Annotated, Literal, NoReturn, Protocol, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
+from nousergon_lib import rehearsal
+from nousergon_lib.fleet_check_result import CHECKS_PREFIX
 from nousergon_lib.github_http import api_json
 from nousergon_lib.github_repos import org_repos
 from nousergon_lib.required_env import required_env
@@ -133,6 +139,13 @@ UPSERT = """INSERT INTO actions_usage_daily (day, observed_at, run_id, total_min
 
 #: Whether the row that refused a run is older than that run, and its total.
 REFUSED_BY = "SELECT observed_at < %s, total_minutes FROM actions_usage_daily WHERE day = %s"
+
+#: The stored days that the console's day figures show.
+STORED_ROWS = """SELECT day, total_minutes, report->>'billed_minutes', report->>'daily_cap'
+    FROM actions_usage_daily WHERE day > %s ORDER BY day"""
+
+#: Days in the published document.
+HISTORY_DAYS = 90
 
 #: GitHub's two ways to name a repository, ``name`` and ``owner/name``.
 REPOSITORY = re.compile(r"(?:([A-Za-z0-9_-]+)/)?(?!\.{1,2}\Z)([A-Za-z0-9._-]+)")
@@ -199,6 +212,10 @@ class Repository(_Strict):
     name: str
     visibility: Literal["public", "private", "internal"] | None = None
     created_at: Annotated[datetime | None, BeforeValidator(_moment)] = None
+
+
+class _S3(Protocol):
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803
 
 
 @dataclass(frozen=True)
@@ -389,6 +406,24 @@ def store(
     return refused
 
 
+def load_rows(database_url: str, start: date) -> list[dict[str, object]]:
+    """The stored days from ``start`` on, oldest first, as the console's day figures."""
+    with _transaction(database_url) as cursor:
+        cursor.execute(STORED_ROWS, (start,))
+        found = cast("list[tuple[date, int, str, str]]", cursor.fetchall())
+    return [{"day": day.isoformat(), "total_minutes": total_minutes,
+             "billed_minutes": int(billed), "daily_cap": int(cap)}
+            for day, total_minutes, billed, cap in found]
+
+
+def publish_rows(bucket: str, check_id: str, rows: Sequence[Mapping[str, object]], now: datetime) -> None:
+    """Put the day figures beside the check's ``latest.json``, at the key repo-lines uses."""
+    body = json.dumps({"generated_utc": now.isoformat(), "rows": list(rows)}).encode()
+    key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/rows.json", rehearsal.rehearsal_token())
+    _ = cast("_S3", importlib.import_module("boto3").client("s3")).put_object(
+        Bucket=bucket, Key=key, Body=body, ContentType="application/json")
+
+
 def _log(step: str, run_id: str, **fields: object) -> None:
     print(json.dumps({"component": "actions-billing", "step": step, "run_id": run_id, **fields}), flush=True)
 
@@ -438,6 +473,9 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
             _log("store", run_id, stored=len(reports) - len(refused), refused=[str(day) for day in refused])
             for day, why in refused.items():
                 grades[day] = "unknown", f"not stored, {why}; {grades[day][1]}"
+            published = load_rows(database_url, window[0] - timedelta(days=HISTORY_DAYS))
+            publish_rows(args.bucket, args.check_id, published, now)
+            _log("publish_rows", run_id, days=len(published))
     return [
         Measurement(key=f"day:{day}", state=value, detail=detail, observed_at=now, max_age=MAX_AGE,
                     final_at=_final_at(day, args.settle_hours))
