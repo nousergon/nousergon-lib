@@ -275,11 +275,6 @@ class ReliabilityWindow:
         return streak
 
     @property
-    def repeat_cause_cycles(self) -> list[CycleReliability]:
-        """Cycles that re-encountered a cause seen in an earlier cycle."""
-        return [c for c in self.cycles if c.repeat_causes]
-
-    @property
     def looping(self) -> bool | None:
         """Whether the most-recent settled cycle repeated an earlier cause.
 
