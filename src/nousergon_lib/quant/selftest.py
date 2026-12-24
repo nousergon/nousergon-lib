@@ -69,8 +69,12 @@ import platform
 import signal
 import threading
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
+
+if TYPE_CHECKING:
+    from types import FrameType
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +88,31 @@ CASE_TIMEOUT_SECONDS = 30.0
 
 class SelfTestTimeout(Exception):
     """Raised when a case exceeds its wall-clock budget."""
+
+
+class CaseRecord(TypedDict):
+    """One row of the artifact's ``cases`` list.
+
+    Only the first eight keys are always present; the rest are added by the
+    branch that applies to the row.
+    """
+
+    case: str
+    description: str
+    inputs: Mapping[str, object]
+    expected: float | None
+    actual: float | None
+    abs_error: float | None
+    tolerance: float | None
+    verdict: str
+    wall_clock_seconds: NotRequired[float]
+    known_gap: NotRequired[bool]
+    gap_issue: NotRequired[str | None]
+    known_gap_note: NotRequired[str]
+    timed_out: NotRequired[bool]
+    errored: NotRequired[bool]
+    error_class: NotRequired[str]
+    error_msg: NotRequired[str]
 
 
 class Case(NamedTuple):
@@ -110,7 +139,7 @@ class Case(NamedTuple):
 
     name: str
     description: str
-    inputs: dict
+    inputs: Mapping[str, object]
     expected: float
     compute: Callable[[], float]
     tolerance: float = 1e-9
@@ -215,7 +244,7 @@ def _call_with_timeout(fn: Callable[[], float], seconds: float) -> float:
             )
         return value
 
-    def _fire(_signum, _frame):
+    def _fire(_signum: int, _frame: FrameType | None) -> None:
         raise SelfTestTimeout(f"case exceeded its {seconds:g}s budget")
 
     previous = signal.signal(signal.SIGALRM, _fire)
@@ -227,19 +256,35 @@ def _call_with_timeout(fn: Callable[[], float], seconds: float) -> float:
         signal.signal(signal.SIGALRM, previous)
 
 
+def _library_items(libraries: object) -> dict[str, str]:
+    """Return a ``name -> version`` dict from a header ``libraries`` value.
+
+    Accepts any object; silently drops entries whose key or value is not a
+    string so that callers can log without knowing the concrete type.
+    """
+    if not isinstance(libraries, Mapping):
+        return {}
+    m = cast("Mapping[object, object]", libraries)  # isinstance proved it; object claims nothing about content
+    result: dict[str, str] = {}
+    for key, value in m.items():
+        if isinstance(key, str) and isinstance(value, str):
+            result[key] = value
+    return result
+
+
 def run_self_test(
     run_date: str | None = None,
     *,
     case_provider: Callable[[], list[Case]],
     component: str,
     schema: str,
-    resolved_libraries: dict[str, str],
+    resolved_libraries: Mapping[str, object],
     code_sha_value: str,
     case_timeout_seconds: float = CASE_TIMEOUT_SECONDS,
-    extra_case_providers: dict[str, Callable[[], list[Case]]] | None = None,
+    extra_case_providers: Mapping[str, Callable[[], list[Case]]] | None = None,
     primary_scope: str | None = None,
-    extra_header: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    extra_header: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     """Run a known-answer battery on the DEPLOYED instrument and return the artifact body.
 
     Never raises — see the module docstring's CONTRACT section. ``component`` and
@@ -263,8 +308,12 @@ def run_self_test(
     (e.g. a ``scope_note``) without this module needing to know about them.
     """
     started = time.monotonic()
-    scopes = [primary_scope] + sorted(extra_case_providers or {}) if primary_scope else None
-    header: dict[str, Any] = {
+    scopes: list[str] | None = (
+        [primary_scope] + sorted(extra_case_providers or {})
+        if primary_scope is not None
+        else None
+    )
+    header: dict[str, object] = {
         "schema": schema,
         "component": component,
         "run_date": run_date,
@@ -301,10 +350,10 @@ def run_self_test(
                 "error_class": type(exc).__name__, "error_msg": str(exc)[:500],
                 "wall_clock_seconds": round(time.monotonic() - started, 3)}
 
-    records: list[dict] = []
+    records: list[CaseRecord] = []
     for index, case in enumerate(cases):
         try:
-            record: dict[str, Any] = {
+            record: CaseRecord = {
                 "case": case.name,
                 "description": case.description,
                 "inputs": case.inputs,
@@ -390,17 +439,22 @@ def run_self_test(
     else:
         verdict = PASS
 
-    body = {**header, "status": "ok", "verdict": verdict, "cases": records,
-            "n_cases": len(records), "n_failed": n_failed, "n_errored": n_errored,
-            "n_known_gaps": n_known_gaps,
-            "wall_clock_seconds": round(time.monotonic() - started, 3)}
+    body: dict[str, object] = {
+        **header, "status": "ok", "verdict": verdict, "cases": records,
+        "n_cases": len(records), "n_failed": n_failed, "n_errored": n_errored,
+        "n_known_gaps": n_known_gaps,
+        "wall_clock_seconds": round(time.monotonic() - started, 3),
+    }
 
+    library_items = ", ".join(
+        f"{k} {v}" for k, v in _library_items(header["libraries"]).items()
+    )
     if verdict == PASS:
         logger.info(
             "self-test PASS — %d/%d known-answer cases agreed on %s (%s); "
             "%d of them PIN a known gap rather than endorse it",
             len(records), len(records), header["python"],
-            ", ".join(f"{k} {v}" for k, v in header["libraries"].items()),
+            library_items,
             n_known_gaps,
         )
     elif verdict == UNKNOWN:
@@ -415,7 +469,7 @@ def run_self_test(
             "hand-derived expectation on the DEPLOYED libraries (%s). THIS "
             "CYCLE'S NUMBERS ARE NOT TRUSTWORTHY.",
             n_failed, len(records),
-            ", ".join(f"{k} {v}" for k, v in header["libraries"].items()),
+            library_items,
         )
     return body
 
