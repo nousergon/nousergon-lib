@@ -24,9 +24,9 @@ over a bucket it was denied. `absent` feeds a clause's UNMET; `problem` with
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, cast, runtime_checkable
 
 __all__ = [
     "DocumentRead",
@@ -61,7 +61,32 @@ class GateStore(Protocol):
 #: access failure, which is the safe direction — a new error type we have not
 #: classified renders UNMEASURABLE (loud) rather than UNMET (a finding filed
 #: against an innocent producer).
-_ABSENCE_ERRORS: tuple[type, ...] = (FileNotFoundError, KeyError)
+_ABSENCE_ERRORS: tuple[type[BaseException], ...] = (FileNotFoundError, KeyError)
+
+#: The error codes botocore's ``ClientError.response["Error"]["Code"]`` uses
+#: for "that key is not there". See :func:`_is_absence`.
+_ABSENCE_CODES = frozenset({"NoSuchKey", "404", "NotFound"})
+
+
+def _error_code(exc: BaseException) -> str:
+    """``exc.response["Error"]["Code"]``, as a string, or ``""``.
+
+    Read defensively and one key at a time: ``response`` is whatever the
+    exception's producer attached (botocore attaches a dict, a hand-built test
+    double may attach anything), so each step is narrowed before it is used
+    rather than the whole chain being promised at once.
+    """
+    response: object = getattr(exc, "response", None)
+    if not isinstance(response, Mapping):
+        return ""
+    # `[str, object]` is the mapping's own key/value shape as JSON produces
+    # it; the annotation is what keeps `get` from returning `Unknown`.
+    lookup = cast(Mapping[str, object], response)
+    error = lookup.get("Error")
+    if not isinstance(error, Mapping):
+        return ""
+    code = cast(Mapping[str, object], error).get("Code")
+    return "" if code is None else str(code)
 
 
 def _is_absence(exc: BaseException) -> bool:
@@ -69,8 +94,7 @@ def _is_absence(exc: BaseException) -> bool:
         return True
     # botocore raises ClientError for everything; the code is the only
     # discriminator, and it is reachable without importing botocore here.
-    code = getattr(getattr(exc, "response", None), "get", lambda *_: None)("Error") or {}
-    return str(code.get("Code") or "") in {"NoSuchKey", "404", "NotFound"}
+    return _error_code(exc) in _ABSENCE_CODES
 
 
 @dataclass(frozen=True)
@@ -83,7 +107,10 @@ class DocumentRead:
     """
 
     source: str
-    document: dict[str, Any] | None = None
+    #: The parsed JSON object's fields. ``object`` rather than ``Any``: a
+    #: caller reading a field must narrow it, so a field of an unexpected type
+    #: is a `problem` it handles rather than a value that passes unseen.
+    document: dict[str, object] | None = None
     absent: bool = False
     problem: str | None = None
     #: True when ``problem`` is an ACCESS failure (denial, throttle, transport)
@@ -110,7 +137,7 @@ def read_store_document(store: GateStore, key: str) -> DocumentRead:
             access_problem=True,
         )
     try:
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed: object = json.loads(raw.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001 - a malformed payload is a reading, not a crash
         return DocumentRead(
             source=key,

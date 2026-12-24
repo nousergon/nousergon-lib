@@ -22,6 +22,8 @@ with zero exclusions it never confirmed.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from nousergon_lib.gates.store import GateStore, list_store_keys, read_store_document
 
 __all__ = [
@@ -50,14 +52,14 @@ def fault_excused_run_ids(store: GateStore, prefix: str) -> tuple[frozenset[str]
     listed = list_store_keys(store, prefix)
     if listed.problem is not None:
         return None, listed.problem
-    run_ids = set()
+    run_ids: set[str] = set()
     for key in listed.keys or []:
         if not key.endswith(".json"):
             continue
         read = read_store_document(store, key)
         if read.problem is not None or read.absent:
             continue
-        document = read.document or {}
+        document: Mapping[str, object] = read.document or {}
         if document.get(FAULT_RECORD_OUTCOME_FIELD) != FAULT_OUTCOME_INDUCED:
             continue
         run_id = str(document.get(FAULT_RECORD_RUN_ID_FIELD) or "").strip()

@@ -35,9 +35,9 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import cast
 
 __all__ = [
     "API_ROOT",
@@ -243,7 +243,7 @@ class Tracker:
         *,
         token: str,
         method: str = "GET",
-        payload: dict[str, Any] | None = None,
+        payload: Mapping[str, object] | None = None,
     ) -> tuple[int, bytes]:
         """The one request builder every call goes through.
 
@@ -267,7 +267,7 @@ class Tracker:
         *,
         token: str,
         method: str = "GET",
-        payload: dict[str, Any] | None = None,
+        payload: Mapping[str, object] | None = None,
     ) -> tuple[int, bytes]:
         return self._send(
             f"{API_ROOT}/repos/{self.config.repo}{path}",
@@ -277,7 +277,7 @@ class Tracker:
         )
 
     @staticmethod
-    def _decode(body: bytes, *, doing: str) -> Any:
+    def _decode(body: bytes, *, doing: str) -> object:
         try:
             return json.loads(body.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -426,7 +426,14 @@ class Tracker:
             document = self._decode(body, doing=doing)
             if not isinstance(document, list):
                 raise TrackerError(f"{doing} answered with a {type(document).__name__}, not a list")
-            bodies.extend(str(item.get("body") or "") for item in document if isinstance(item, dict))
+            # `list[object]`, not the already-narrowed `list[Unknown]`: the
+            # `cast` is the one the previous reading had here, so a non-object
+            # element still falls through the `isinstance` below exactly as
+            # it always did.
+            for item in cast(list[object], document):
+                if not isinstance(item, dict):
+                    continue
+                bodies.append(str(cast(dict[str, object], item).get("body") or ""))
             if len(document) < COMMENT_PAGE_SIZE:
                 return bodies
         raise TrackerError(
