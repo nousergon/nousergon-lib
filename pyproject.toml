@@ -134,6 +134,8 @@ postgres = ["psycopg2-binary>=2.9"]
 # The cost ledger (nousergon_lib.costs.ledger): its Postgres tables and the CUR 2.0 export's parquet files.
 costs-ledger = ["psycopg2-binary>=2.9", "pyarrow>=14.0"]
 repo-lines = ["psycopg2-binary>=2.9", "pygount>=3.2,<4"]
+# The console tables (nousergon_lib.console_metrics).
+console-metrics = ["psycopg2-binary>=2.9"]
 rag = [
     "psycopg2-binary>=2.9",
     "pgvector>=0.2",

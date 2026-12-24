@@ -1,0 +1,638 @@
+"""Copy the fleet's check results and component rows into three Postgres tables, once an hour, for the console.
+
+Each run reads three things from S3 and writes them to Postgres, where the console's dashboards read them:
+
+- ``component``: one row per component of the published registry, the YAML files under ``--registry-prefix``.
+  The registry is read whole or not at all: a file that can't be read makes the run an error and nothing is
+  written, because a table with part of the registry shows the missing components as gone. Rows that left the
+  registry leave the table.
+- ``check_result``: the newest ``latest.json`` that :func:`nousergon_lib.run_check.run_check` published for each
+  check a component reports through. A component reports through its own id unless its row names another check
+  under ``state_from``, as an event-driven component does when a scheduled check tests it. A check with no file
+  has no row, which the console shows as unknown, never as healthy. An older file never replaces a newer row.
+- ``metric_day``: one number per check, metric, subject and day, for the metrics a row declares under ``metrics``
+  (``name``, ``block``, ``unit`` and, when the check measures several things, ``subject``: the row field that
+  names each one, such as a repository). A number comes from a row with a ``day`` in the check's ``rows`` list,
+  in ``latest.json`` or its ``rows.json``, or from a finding with a numeric ``value``, which counts for the day
+  the check ran. The newest read of a day wins, so a check states a day figure, never a count per run.
+
+The view ``component_now`` joins each component to its check's result and says its state: ``unknown`` with no
+result, ``stale`` when a scheduled component's result is older than its cadence times 1.5 plus two hours, and
+otherwise the result's own status. An event-driven component is never stale. A cadence given as a calendar
+symbol counts as the longest ordinary gap it allows: a week for Saturday, three days, a weekend, for a trading day.
+
+The console's dashboards read the views ``component_now``, ``metric_day_product``, ``metric_latest`` and
+``run_success_7d`` by name and column, so renaming one breaks them. ``metric_latest`` has a row for every declared
+metric, with no figures when there is no data, so a metric that is declared but never reported reads as unknown.
+
+Why once an hour, in one connection: the database is billed by the time it is awake, so every write of the hour
+goes in one transaction and the database wakes at most 24 times a day. ``run_check`` itself never connects to
+it, and the console can lag a result by up to an hour; the age on each row shows by how much.
+
+The verdict comes from :func:`nousergon_lib.run_check.run_check` with three declared keys: ``registry``,
+``results`` and ``store``. Each is ``ok``, or ``unknown`` when that step could not be done in full.
+
+``python -m nousergon_lib.console_metrics --help`` lists the arguments. With ``--publish`` it reads
+``DATABASE_URL`` and writes; without it nothing is written and the rows are printed. Needs the
+``[console-metrics]`` extra.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import math
+import os
+import re
+import tempfile
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Literal, NamedTuple, Protocol, cast
+from uuid import uuid4
+
+from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs; botocore-stubs is not a dependency
+    ClientError,
+)
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+
+from nousergon_lib import component_registry
+from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
+from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.yaml_strict import safe_load_unique
+
+#: A read that takes longer than this grades old figures.
+MAX_AGE = timedelta(minutes=30)
+#: A scheduled component's result is stale when it is older than its cadence times this, plus the slack.
+STALE_FACTOR = 1.5
+STALE_SLACK_MINUTES = 120
+#: Minutes a calendar cadence allows between two runs. A trading day allows a weekend, so Monday is not late.
+CALENDAR_MINUTES = {"saturday_sf": 7 * 1440, "weekday_sf": 3 * 1440, "eod_sf": 3 * 1440}
+EXPECTED = ("registry", "results", "store")
+_NOT_FOUND = frozenset({"NoSuchKey", "404", "NotFound"})
+_SEGMENT = r"^[A-Za-z0-9._-]+$"
+
+DDL = """CREATE TABLE IF NOT EXISTS component (
+    component_id text PRIMARY KEY,
+    product text NOT NULL,
+    owning_repo text NOT NULL,
+    lifecycle text NOT NULL,
+    cadence_minutes integer,
+    state_from text NOT NULL,
+    declared_metrics jsonb NOT NULL,
+    loaded_at timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS check_result (
+    check_id text PRIMARY KEY,
+    status text NOT NULL,
+    summary text NOT NULL,
+    ran_at timestamptz NOT NULL,
+    cadence_minutes integer,
+    run_id text,
+    loaded_at timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS metric_day (
+    check_id text NOT NULL,
+    metric text NOT NULL,
+    subject text NOT NULL,
+    day date NOT NULL,
+    value double precision NOT NULL,
+    unit text NOT NULL,
+    block text NOT NULL,
+    run_id text,
+    loaded_at timestamptz NOT NULL,
+    PRIMARY KEY (check_id, metric, subject, day)
+)"""
+VIEW = """CREATE OR REPLACE VIEW component_now AS
+SELECT c.component_id, c.product, c.owning_repo, c.lifecycle, c.cadence_minutes, c.state_from,
+    CASE
+        WHEN r.check_id IS NULL THEN 'unknown'
+        WHEN c.cadence_minutes IS NOT NULL
+            AND r.ran_at < now() - (c.cadence_minutes * %s + %s) * interval '1 minute' THEN 'stale'
+        ELSE r.status
+    END AS state,
+    now() - r.ran_at AS age, r.status AS result_status, r.summary, r.ran_at, r.run_id
+FROM component c LEFT JOIN check_result r ON r.check_id = c.state_from"""
+#: The numbers of the metrics each component declares, with the declaration's unit and block.
+METRIC_VIEWS = """CREATE OR REPLACE VIEW metric_day_product AS
+SELECT c.product, c.component_id, m.check_id, m.metric, m.subject, m.day, m.value,
+    d.declared->>'unit' AS unit, d.declared->>'block' AS block
+FROM metric_day m
+JOIN component c ON c.state_from = m.check_id
+JOIN LATERAL jsonb_array_elements(c.declared_metrics) AS d(declared) ON d.declared->>'name' = m.metric;
+CREATE OR REPLACE VIEW metric_latest AS
+SELECT c.product, c.component_id, d.declared->>'name' AS metric, d.declared->>'unit' AS unit,
+    d.declared->>'block' AS block,
+    max(p.value) FILTER (WHERE p.day = current_date - 1) AS yesterday,
+    avg(p.value) FILTER (WHERE p.day BETWEEN current_date - 7 AND current_date - 1) AS avg_7d
+FROM component c
+CROSS JOIN LATERAL jsonb_array_elements(c.declared_metrics) AS d(declared)
+LEFT JOIN metric_day_product p ON p.component_id = c.component_id AND p.metric = d.declared->>'name'
+    AND p.subject = '' AND p.day BETWEEN current_date - 7 AND current_date - 1
+GROUP BY c.product, c.component_id, d.declared->>'name', d.declared->>'unit', d.declared->>'block'"""
+#: Runs and good runs of the last seven whole days, from the table success_share writes and owns.
+RUN_VIEW = """CREATE OR REPLACE VIEW run_success_7d AS
+SELECT c.product, c.component_id, sum(r.due) AS runs, sum(r.good) AS ok_runs
+FROM component_run_day r JOIN component c ON c.component_id = r.component
+WHERE r.day BETWEEN current_date - 7 AND current_date - 1
+GROUP BY c.product, c.component_id"""
+UPSERT_COMPONENT = """INSERT INTO component (component_id, product, owning_repo, lifecycle, cadence_minutes, state_from,
+        declared_metrics, loaded_at)
+    VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+    ON CONFLICT (component_id) DO UPDATE SET product = excluded.product, owning_repo = excluded.owning_repo,
+        lifecycle = excluded.lifecycle, cadence_minutes = excluded.cadence_minutes, state_from = excluded.state_from,
+        declared_metrics = excluded.declared_metrics, loaded_at = excluded.loaded_at"""
+DELETE_GONE = "DELETE FROM component WHERE component_id <> ALL(%s)"
+UPSERT_RESULT = """INSERT INTO check_result (check_id, status, summary, ran_at, cadence_minutes, run_id, loaded_at)
+    VALUES (%s, %s, %s, %s, %s, %s, %s)
+    ON CONFLICT (check_id) DO UPDATE SET status = excluded.status, summary = excluded.summary,
+        ran_at = excluded.ran_at, cadence_minutes = excluded.cadence_minutes, run_id = excluded.run_id,
+        loaded_at = excluded.loaded_at
+    WHERE excluded.ran_at >= check_result.ran_at"""
+UPSERT_METRIC = """INSERT INTO metric_day (check_id, metric, subject, day, value, unit, block, run_id, loaded_at)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+    ON CONFLICT (check_id, metric, subject, day) DO UPDATE SET value = excluded.value, unit = excluded.unit,
+        block = excluded.block, run_id = excluded.run_id, loaded_at = excluded.loaded_at
+    WHERE excluded.loaded_at >= metric_day.loaded_at"""
+
+
+class Metric(BaseModel):
+    """One metric a registry row declares."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    name: str = Field(min_length=1)
+    block: Literal["did", "quality", "cost"]
+    unit: str = Field(min_length=1)
+    subject: str | None = Field(default=None, min_length=1)
+
+
+class _Row(BaseModel):
+    """The fields of a registry row this reads; the registry's own checks hold the rest."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    owning_repo: str | None = Field(default=None, min_length=1)
+    lifecycle: str = Field(min_length=1)
+    cadence_minutes: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    cadence: Literal["saturday_sf", "weekday_sf", "eod_sf", "continuous", "event_driven"] | None = None
+    interval_minutes: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    state_from: str | None = Field(default=None, pattern=_SEGMENT)
+    metrics: list[object] = []
+
+
+class _Envelope(BaseModel):
+    """The fields of ``latest.json`` this reads. ``run_id`` and ``rows`` are optional."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    check_id: str
+    status: Literal["ok", "attention", "error"]
+    summary: str
+    ran_at: AwareDatetime
+    cadence_minutes: int | None = None
+    run_id: str | None = None
+    rows: list[object] = []
+    findings: list[object] = []
+
+
+class _RowsDocument(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    rows: list[object]
+
+
+class _Item(BaseModel):
+    Key: str
+
+
+class _Page(BaseModel):
+    Contents: list[_Item] = []
+
+
+@dataclass(frozen=True)
+class Component:
+    component_id: str
+    product: str
+    owning_repo: str
+    lifecycle: str
+    cadence_minutes: int | None
+    state_from: str
+    metrics: tuple[Metric, ...]
+
+
+@dataclass(frozen=True)
+class Result:
+    check_id: str
+    status: str
+    summary: str
+    ran_at: datetime
+    cadence_minutes: int | None
+    run_id: str | None
+
+
+@dataclass(frozen=True)
+class MetricDay:
+    check_id: str
+    metric: str
+    subject: str
+    day: date
+    value: float
+    unit: str
+    block: str
+    run_id: str | None
+
+
+class Tables(NamedTuple):
+    """The parameter tuples of each write, in the order of its statement."""
+
+    component: list[tuple[object, ...]]
+    check_result: list[tuple[object, ...]]
+    metric_day: list[tuple[object, ...]]
+
+
+class _Body(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _Paginator(Protocol):
+    def paginate(self, *, Bucket: str, Prefix: str) -> Iterable[object]: ...  # noqa: N803 - boto3's names
+
+
+class _S3(Protocol):
+    def get_paginator(self, name: str) -> _Paginator: ...
+    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, _Body]: ...  # noqa: N803 - boto3's names
+
+
+class Unreadable(Exception):  # noqa: N818 - an outcome of one input, not a fault of the run
+    """Why an input could not be read. Its text is published, so it holds only names from configuration."""
+
+
+def fetch_registry(s3: _S3, bucket: str, prefix: str, into: Path) -> dict[Path, str]:
+    """Download every ``.yaml`` under ``prefix`` into one folder per S3 folder. Returns each folder's S3 folder.
+
+    The S3 folder is relative to ``prefix``, and empty for the files directly under it.
+    """
+    groups: dict[str, Path] = {}
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+        for item in _Page.model_validate(page).Contents:
+            if not item.Key.endswith(".yaml"):
+                continue
+            parts = item.Key[len(prefix):].split("/")
+            if any(part in ("", ".", "..") for part in parts):
+                raise Unreadable("a registry key has an empty, . or .. part")
+            group = "/".join(parts[:-1])
+            if group not in groups:
+                groups[group] = into / str(len(groups))
+                groups[group].mkdir()
+            _ = (groups[group] / parts[-1]).write_bytes(s3.get_object(Bucket=bucket, Key=item.Key)["Body"].read())
+    return {folder: group for group, folder in groups.items()}
+
+
+def read_product_map(path: Path | None) -> dict[str, str]:
+    """Folder name to product name. A folder it does not name keeps its own name."""
+    if path is None:
+        return {}
+    try:
+        return TypeAdapter(dict[str, str]).validate_python(safe_load_unique(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        raise Unreadable(f"the product map is not a mapping of names to names: {type(exc).__name__}") from None
+
+
+def _cadence(row: _Row) -> int | None:
+    if row.cadence_minutes is not None:
+        return math.ceil(row.cadence_minutes)
+    if row.cadence == "continuous":
+        return math.ceil(row.interval_minutes) if row.interval_minutes is not None else None
+    return CALENDAR_MINUTES.get(row.cadence or "")
+
+
+def components(
+    loaded: Mapping[str, tuple[component_registry.Row, Path]], folders: Mapping[Path, str], products: Mapping[str, str]
+) -> list[Component]:
+    """One :class:`Component` per row, or :class:`component_registry.RegistryError` with every fault.
+
+    ``folders`` gives each file's S3 folder under the prefix. Its first part names the product through
+    ``products``; a file directly under the prefix is named by its owning repository.
+
+    A ``metrics`` entry with a ``driver`` belongs to another reader and is left out. Two components that report
+    through one check may not declare one metric two ways, because the table would keep only one of them.
+    """
+    problems: list[str] = []
+    found: list[Component] = []
+    declared: dict[tuple[str, str], Metric] = {}
+    for component_id, (raw, path) in sorted(loaded.items()):
+        folder = folders.get(path.parent, "").partition("/")[0]
+        try:
+            row = _Row.model_validate(raw)
+            metrics = tuple(
+                Metric.model_validate(entry) for entry in row.metrics
+                if not (isinstance(entry, dict) and "driver" in entry)
+            )
+        except ValidationError as error:
+            for item in error.errors(include_url=False, include_input=False, include_context=False):
+                problems.append(f"{component_id}: {'.'.join(map(str, item['loc'])) or 'row'}: {item['msg']}")
+            continue
+        state_from = row.state_from or component_id
+        for metric in metrics:
+            if declared.setdefault((state_from, metric.name), metric) != metric:
+                problems.append(f"{component_id}: metric {metric.name} of {state_from} is declared two ways")
+        if row.cadence_minutes is None and row.cadence not in (None, "event_driven") and _cadence(row) is None:
+            problems.append(f"{component_id}: its cadence has no number of minutes")
+        repo = row.owning_repo or folder
+        key = folder or repo
+        found.append(Component(component_id=component_id, product=products.get(key, key), owning_repo=repo,
+                               lifecycle=row.lifecycle, cadence_minutes=_cadence(row), state_from=state_from,
+                               metrics=metrics))
+    if problems:
+        raise component_registry.RegistryError(problems)
+    return found
+
+
+def read_registry(s3: _S3, bucket: str, prefix: str, product_map: Path | None) -> list[Component]:
+    products = read_product_map(product_map)
+    with tempfile.TemporaryDirectory(prefix="console-metrics-") as temporary:
+        folders = fetch_registry(s3, bucket, prefix, Path(temporary))
+        try:
+            return components(component_registry.load(*folders), folders, products)
+        except component_registry.RegistryError as exc:
+            # Name each file by its S3 key, not by the temporary folder it was read from.
+            named = {f"{folder}/": f"{prefix}{group}/" if group else prefix for folder, group in folders.items()}
+            problems = [re.sub("|".join(map(re.escape, named)), lambda match: named[match[0]], problem)
+                        for problem in exc.problems] if named else exc.problems
+            raise component_registry.RegistryError(problems) from None
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _day(value: object) -> date | None:
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def day_rows(check_id: str, rows: Sequence[object], metrics: Sequence[Metric], run_id: str | None) -> list[MetricDay]:
+    """A :class:`MetricDay` for each declared metric with a number in each row that has a ``day``.
+
+    A row without a day, a value that is not a number (a boolean is not one) and a declared subject field
+    without a name leave that value out. Undeclared fields are not read.
+    """
+    found: list[MetricDay] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        fields = cast("dict[str, object]", row)
+        day = _day(fields.get("day"))
+        if day is None:
+            continue
+        for metric in metrics:
+            value = _number(fields.get(metric.name))
+            subject = fields.get(metric.subject) if metric.subject else ""
+            if value is None or not isinstance(subject, str) or (metric.subject and not subject):
+                continue
+            found.append(MetricDay(check_id, metric.name, subject, day, value, metric.unit, metric.block, run_id))
+    return found
+
+
+def finding_rows(envelope: _Envelope, metrics: Sequence[Metric]) -> list[MetricDay]:
+    """A :class:`MetricDay` for each finding whose key is a declared metric and whose ``value`` is a number."""
+    by_name = {metric.name: metric for metric in metrics}
+    found: list[MetricDay] = []
+    for finding in envelope.findings:
+        if not isinstance(finding, dict):
+            continue
+        fields = cast("dict[str, object]", finding)
+        metric, value = by_name.get(str(fields.get("key"))), _number(fields.get("value"))
+        if metric is not None and value is not None:
+            day = envelope.ran_at.astimezone(timezone.utc).date()
+            found.append(MetricDay(envelope.check_id, metric.name, "", day, value, metric.unit, metric.block,
+                                   envelope.run_id))
+    return found
+
+
+def _get_json(s3: _S3, bucket: str, key: str) -> object | None:
+    """The object's JSON, or ``None`` when there is no such object."""
+    try:
+        body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+    except ClientError as exc:
+        response = cast("Mapping[str, Mapping[str, object]]", exc.response)
+        if response.get("Error", {}).get("Code") in _NOT_FOUND:
+            return None
+        raise
+    return cast(object, json.loads(body))
+
+
+def read_results(
+    s3: _S3, bucket: str, found: Sequence[Component]
+) -> tuple[dict[str, Result], list[MetricDay], list[str]]:
+    """Each check's newest result and its metric rows, and the checks whose files could not be read."""
+    metrics: dict[str, dict[str, Metric]] = {}
+    for component in found:
+        metrics.setdefault(component.state_from, {}).update({metric.name: metric for metric in component.metrics})
+    results: dict[str, Result] = {}
+    rows: dict[tuple[str, str, str, date], MetricDay] = {}
+    unreadable: list[str] = []
+    for check_id, declared in sorted(metrics.items()):
+        wanted = list(declared.values())
+        try:
+            raw = _get_json(s3, bucket, f"{CHECKS_PREFIX}{check_id}/latest.json")
+            if raw is None:
+                continue
+            envelope = _Envelope.model_validate(raw)
+            if envelope.check_id != check_id:
+                raise ValueError("the file names another check")
+            # The history first, so that the newest run's own figures win a day both state.
+            history = _get_json(s3, bucket, f"{CHECKS_PREFIX}{check_id}/rows.json") if wanted else None
+            history_rows = _RowsDocument.model_validate(history).rows if history is not None else []
+        except (ClientError, ValueError) as exc:
+            unreadable.append(f"{check_id} ({type(exc).__name__})")
+            continue
+        results[check_id] = Result(check_id, envelope.status, envelope.summary, envelope.ran_at,
+                                   envelope.cadence_minutes, envelope.run_id)
+        for item in [*day_rows(check_id, history_rows, wanted, envelope.run_id),
+                     *day_rows(check_id, envelope.rows, wanted, envelope.run_id), *finding_rows(envelope, wanted)]:
+            rows[(item.check_id, item.metric, item.subject, item.day)] = item
+    return results, list(rows.values()), unreadable
+
+
+def state(component: Component, result: Result | None, now: datetime) -> str:
+    """The state ``component_now`` shows, by the same rule as its SQL: unknown, stale or the result's status."""
+    if result is None:
+        return "unknown"
+    if component.cadence_minutes is not None and now - result.ran_at > timedelta(
+        minutes=component.cadence_minutes * STALE_FACTOR + STALE_SLACK_MINUTES
+    ):
+        return "stale"
+    return result.status
+
+
+def tables(found: Sequence[Component], results: Mapping[str, Result], metric_rows: Sequence[MetricDay],
+           loaded_at: datetime) -> Tables:
+    """The parameter tuples of the three writes. Pure."""
+    return Tables(
+        component=[
+            (item.component_id, item.product, item.owning_repo, item.lifecycle, item.cadence_minutes, item.state_from,
+             json.dumps([metric.model_dump(exclude_none=True) for metric in item.metrics]), loaded_at)
+            for item in found
+        ],
+        check_result=[
+            (item.check_id, item.status, item.summary, item.ran_at, item.cadence_minutes, item.run_id, loaded_at)
+            for _, item in sorted(results.items())
+        ],
+        metric_day=[
+            (item.check_id, item.metric, item.subject, item.day, item.value, item.unit, item.block, item.run_id,
+             loaded_at)
+            for item in metric_rows
+        ],
+    )
+
+
+def store(database_url: str, schema: str, rows: Tables) -> bool:
+    """Write the three tables and the views in one connection and one transaction.
+
+    ``run_success_7d`` reads ``component_run_day``, which success_share creates. Until it exists that view is not
+    made and this returns ``False``; everything else is still written.
+    """
+    import psycopg2
+    from psycopg2 import sql
+
+    with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
+        cursor.execute("SET LOCAL statement_timeout = '60s'")
+        cursor.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
+        # New tables go to the schema; component_run_day is found in public, where success_share keeps it.
+        cursor.execute(sql.SQL("SET LOCAL search_path TO {}, public").format(sql.Identifier(schema)))
+        cursor.execute(DDL)
+        cursor.execute(VIEW, (STALE_FACTOR, STALE_SLACK_MINUTES))
+        cursor.execute(METRIC_VIEWS)
+        cursor.execute("SELECT to_regclass('component_run_day') IS NOT NULL")
+        runs = cast("tuple[bool]", cursor.fetchone())[0]
+        if runs:
+            cursor.execute(RUN_VIEW)
+        cursor.executemany(UPSERT_COMPONENT, rows.component)
+        cursor.execute(DELETE_GONE, ([row[0] for row in rows.component],))
+        cursor.executemany(UPSERT_RESULT, rows.check_result)
+        cursor.executemany(UPSERT_METRIC, rows.metric_day)
+    return runs
+
+
+def _log(check_id: str, step: str, run_id: str, **fields: object) -> None:
+    print(json.dumps({"component": check_id, "step": step, "run_id": run_id, **fields}), flush=True)
+
+
+@dataclass(frozen=True)
+class Options:
+    bucket: str
+    registry_prefix: str
+    product_map: Path | None
+    schema: str
+    check_id: str
+    publish: bool
+
+
+def measure(options: Options, now: datetime) -> list[Measurement]:
+    """Read the registry and the results, write them, and state each expected key."""
+    run_id = uuid4().hex
+    database_url = os.environ.get("DATABASE_URL", "") if options.publish else ""
+    if options.publish and not database_url:
+        raise RuntimeError("DATABASE_URL is not set")
+    s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
+
+    def stated(key: str, ok: bool, detail: str) -> Measurement:
+        _log(options.check_id, key, run_id, state="ok" if ok else "unknown", detail=detail)
+        return Measurement(key=key, state="ok" if ok else "unknown", detail=detail, observed_at=now, max_age=MAX_AGE,
+                           final_at=now)
+
+    found: list[Component] | None = None
+    try:
+        found = read_registry(s3, options.bucket, options.registry_prefix, options.product_map)
+        detail = ""
+    except component_registry.RegistryError as exc:
+        detail = f"{len(exc.problems)} faults, the first: {exc.problems[0]}"
+    except Unreadable as exc:
+        detail = str(exc)
+    except Exception as exc:  # noqa: BLE001 - any failure to read leaves the registry unread, never partial
+        detail = f"could not be read: {failure_location(exc)}"
+    if found is None:
+        skipped = "not read, because the registry could not be read"
+        return [stated("registry", False, detail), stated("results", False, skipped),
+                stated("store", False, "nothing written, because the registry could not be read")]
+    checks = {item.state_from for item in found}
+    with_metrics = sum(bool(item.metrics) for item in found)
+    registry = stated("registry", True,
+                      f"{len(found)} components, {with_metrics} with metrics, {len(checks)} checks to read")
+    try:
+        results, metric_rows, unreadable = read_results(s3, options.bucket, found)
+    except Exception as exc:  # noqa: BLE001 - listing or credentials failed for every check
+        return [registry, stated("results", False, f"could not be read: {failure_location(exc)}"),
+                stated("store", False, "nothing written, because no result could be read")]
+    states = [state(item, results.get(item.state_from), now) for item in found]
+    counts = ", ".join(f"{states.count(name)} {name}" for name in sorted(set(states)))
+    detail = f"{len(results)} of {len(checks)} checks have a result; components: {counts}"
+    if unreadable:
+        detail = f"{len(unreadable)} checks could not be read: {', '.join(unreadable)}. {detail}"
+    measured = [registry, stated("results", not unreadable, detail)]
+    rows = tables(found, results, metric_rows, now)
+    if not options.publish:
+        print(json.dumps({"component_now": [
+            {"component_id": item.component_id, "product": item.product, "state_from": item.state_from, "state": shown}
+            for item, shown in zip(found, states)
+        ], "metric_rows": len(rows.metric_day)}, indent=1), flush=True)
+        return [*measured, stated("store", True, "nothing written: a dry run")]
+    try:
+        runs = store(database_url, options.schema, rows)
+    except Exception as exc:  # noqa: BLE001 - the transaction rolled back, so nothing was written
+        return [*measured, stated("store", False, f"nothing written: {failure_location(exc)}")]
+    written = (f"wrote {len(rows.component)} components, {len(rows.check_result)} results and "
+               f"{len(rows.metric_day)} metric rows")
+    if not runs:
+        return [*measured, stated("store", False, f"{written}; run_success_7d not made: component_run_day is missing")]
+    return [*measured, stated("store", True, written)]
+
+
+def _pattern(pattern: str, what: str) -> Callable[[str], str]:
+    def checked(text: str) -> str:
+        if not re.fullmatch(pattern, text):
+            raise argparse.ArgumentTypeError(f"not {what}")
+        return text
+
+    return checked
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m nousergon_lib.console_metrics", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    _ = parser.add_argument("--bucket", required=True, help="S3 bucket of the registry copy and the check results")
+    _ = parser.add_argument("--registry-prefix", required=True, type=_pattern(r"(?:[^/]+/)+", "a prefix ending in /"),
+                            help="S3 prefix of the published registry, ending in /")
+    _ = parser.add_argument("--product-map", type=Path, help="YAML file of registry folder name to product name")
+    _ = parser.add_argument("--schema", default="console", type=_pattern(r"[a-z_][a-z0-9_]*", "a schema name"),
+                            help="Postgres schema of the tables; default %(default)s")
+    _ = parser.add_argument("--check-id", default="console-metrics", type=_pattern(_SEGMENT, "a check id"),
+                            help="default %(default)s")
+    _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
+    _ = parser.add_argument("--grace-minutes", type=int, required=True, help="minutes a run may be late")
+    _ = parser.add_argument("--publish", action="store_true", help="write and publish; only the scheduled unit does")
+    args = parser.parse_args(argv)
+    options = Options(bucket=cast(str, args.bucket), registry_prefix=cast(str, args.registry_prefix),
+                      product_map=cast("Path | None", args.product_map), schema=cast(str, args.schema),
+                      check_id=cast(str, args.check_id), publish=cast(bool, args.publish))
+    now = datetime.now(timezone.utc)
+    return run_check(
+        options.check_id, lambda: measure(options, now), label="Console tables", expected=EXPECTED,
+        bucket=options.bucket, cadence_minutes=cast(int, args.cadence_minutes),
+        grace_minutes=cast(int, args.grace_minutes), publish=options.publish,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
