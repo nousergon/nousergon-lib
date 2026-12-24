@@ -1,6 +1,5 @@
 """
-artifact_resolution.py — the CONSUMER half of the artifact-resilience principle
-(alpha-engine-config#1190): resolve a dated S3 artifact to the FRESHEST instance
+artifact_resolution.py — resolve a dated S3 artifact to the FRESHEST instance
 within a trailing window, never to one exact run-date key.
 
 **Why this exists (the "clean Saturday run" redefinition).** The Saturday /
@@ -9,25 +8,12 @@ multiple times across days; a single continuous green execution is NOT a
 precondition any consumer may assume. "Clean Saturday run" is therefore
 redefined: not "one uninterrupted green execution," but "the freshest required
 artifacts each exist within their freshness window," however many partial /
-retried / off-cycle runs produced them (Brian, 2026-06-23: "there should be NO
-PART OF THIS SYSTEM that gets crippled simply because the saturday sf didn't run
-continuously in a single push"). A consumer that reads ``backtest/{run_date}/x``
+retried / off-cycle runs produced them. A consumer that reads ``backtest/{run_date}/x``
 at the EXACT run_date reads N/A the moment the producer ran a day off-cycle —
 even though the artifact it needs HAS been produced.
 
-**Single source of truth.** Before this module, the windowed-resolution pattern
-had been re-implemented independently at least four times:
-
-  - ``crucible-evaluator`` ``grading.artifacts.get_json_windowed`` — the keystone
-    (freshest JSON within 10d, skips corrupt mid-writes).
-  - ``crucible-executor`` ``executor.signal_reader.read_signals_with_fallback``
-    — latest-pointer-then-date-scan (14d) for ``signals/{date}/signals.json``.
-  - ``crucible-executor`` ``executor.eod_reconcile._load_signals_from_s3`` — an
-    ad-hoc copy of the same backward scan.
-  - ``crucible-predictor`` / ``crucible-backtester`` ``load_universe`` /
-    ``backtest`` — further mirrors of "most recent signals within N days".
-
-Each copy drifts (different windows, some skip corrupt mid-writes and some
+**Single source of truth.** Independent windowed-resolution copies drift
+(different windows, some skip corrupt mid-writes and some
 don't, some try a ``latest.json`` pointer and some don't). This module is the
 ONE place the rule lives so every consumer resolves artifacts identically; the
 sibling freshness MONITOR (``nousergon_lib.artifact_freshness``) already obeys
@@ -46,7 +32,7 @@ side.
 - :data:`DEFAULT_ARTIFACT_MAX_AGE_DAYS` — 10 (a weekly artifact + slack for
   multi-day recovery).
 
-**Fail-loud posture** (``[[feedback_no_silent_fails]]``): a *missing* key
+**Fail-loud posture**: a *missing* key
 (``NoSuchKey`` / 404) is a legitimate "keep walking back" signal; a *corrupt /
 half-written* JSON candidate (a crashed mid-write from a failed pipeline attempt)
 is SKIPPED and the scan continues to the last good instance; any *other* S3 error
@@ -70,8 +56,7 @@ from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # 
 logger = logging.getLogger(__name__)
 
 
-# Resilience keystone window (config#1190 — the "clean Saturday run"
-# redefinition): the consumer must reflect whatever artifacts EXIST, accumulated
+# Resilience window: the consumer must reflect whatever artifacts EXIST, accumulated
 # across PARTIAL / RETRIED / OFF-CYCLE pipeline runs — never require every
 # artifact at a single continuous run_date. A weekly artifact + slack for
 # multi-day recovery → 10 days. (The executor signals reader uses 14 to also
@@ -251,8 +236,7 @@ def get_json_windowed(
     scan keeps walking back to the last GOOD one. A real S3 ``ClientError`` (auth
     / throttle / wrong-bucket / network) still propagates.
 
-    This is the single source of truth lifted from
-    ``crucible-evaluator.grading.artifacts.get_json_windowed`` (config#1190).
+    This is the shared JSON windowed-resolution implementation.
     """
     try:
         candidates = list(_walk_back_dates(run_date, max_age_days))
