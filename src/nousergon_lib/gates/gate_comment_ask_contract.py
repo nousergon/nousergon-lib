@@ -26,8 +26,8 @@ _OPTIONS_BLOCK_RE = re.compile(r"\*\*Options:\*\*\s*(.+?)(?=\n\*\*|\Z)", re.DOTA
 class AskStatus(str, Enum):
     """How a gating comment measures against the legacy Ask contract.
 
-    ``str``-valued like ``enum.StrEnum`` (Python 3.11+), spelled so it also
-    runs on 3.10: ``str()`` and formatting give the bare value."""
+    ``str``-valued like ``enum.StrEnum`` (Python 3.11+), spelled as a
+    plain ``str`` enum: ``str()`` and formatting give the bare value."""
 
     COMPLETE = "complete"
     NO_ASK = "no_ask"

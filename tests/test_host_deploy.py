@@ -536,8 +536,6 @@ class Repository:
         self.put("waiting/config.yaml", {"deploy": waiting})
         self.put("waiting/check.yaml", {"first_release": True})
         self.put("example/deploy-alarm.json", json.dumps(ALARM))
-        signals = {name: {"status": "emitted"} for name in ("execution", "cost", "resource", "data", "outcome")}
-        text = ("authority_tier", "log_location", "alert_channel", "severity_source", "console_surface", "retention")
         self.put(
             "example/observability.d/example.yaml",
             {
@@ -545,10 +543,7 @@ class Repository:
                 "owning_repo": "example",
                 "substrate": "shared-box",
                 "origin": "systemd:example",
-                "owner": "example",
                 "lifecycle": "in-service",
-                "signals": signals,
-                **dict.fromkeys(text, "stated"),
             },
         )
         monkeypatch.setattr(host_deploy, "run_command", self.run)
@@ -584,6 +579,42 @@ class Repository:
 @pytest.fixture
 def repository(host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repository:
     return Repository(host, tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("case", ["missing", "misspelled-key", "valid"])
+def test_a_missing_or_bad_artifact_registry_fails_check_repository(
+    repository: Repository, capsys: pytest.CaptureFixture[str], case: str,
+) -> None:
+    repository.put(
+        "repository.yaml",
+        {
+            "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
+            "refusal": "configuration only",
+            "warn_file_lines": 40,
+            "artifact_registry": "registry.yaml",
+            "artifact_registry_extra_keys": [],
+        },
+    )
+    row: dict[str, object] = {
+        "artifact_id": "a",
+        "s3_bucket": "example-bucket",
+        "s3_key_template": "x/{date}.json",
+        "cadence": "weekday_sf",
+        "sla_minutes_after_cron": 30,
+        "severity": "warning",
+        "owner_repo": "example",
+        "created_at": "2026-01-01",
+    }
+    if case == "misspelled-key":
+        row["sla_minutes_after_crom"] = 30
+    if case != "missing":
+        repository.put("registry.yaml", {"artifacts": [row]})
+    assert repository.check() == (0 if case == "valid" else 1)
+    err = capsys.readouterr().err
+    if case == "missing":
+        assert "registry.yaml: the artifact registry is missing" in err
+    elif case == "misspelled-key":
+        assert "registry.yaml:" in err and "sla_minutes_after_crom" in err
 
 
 def _write_deploy_service(repository: Repository, home: str, protect: str) -> None:
@@ -764,23 +795,8 @@ def test_a_broken_site_or_first_boot_file_fails_before_it_can_merge(
                     "owning_repo": "example",
                     "substrate": "shared-box",
                     "origin": "systemd:example",
-                    "owner": "example",
                     "lifecycle": "in-service",
-                    "signals": {
-                        name: {"status": "emitted"} for name in ("execution", "cost", "resource", "data", "outcome")
-                    },
-                    **dict.fromkeys(
-                        (
-                            "authority_tier",
-                            "log_location",
-                            "alert_channel",
-                            "severity_source",
-                            "console_surface",
-                            "retention",
-                        ),
-                        "stated",
-                    ),
-                    "log_location": "/srv/old-home/x",
+                    "produces": ["/srv/old-home/x"],
                 }
             },
             {},

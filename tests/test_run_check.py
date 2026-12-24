@@ -239,10 +239,9 @@ calls = iter([interrupted, restore])
 module.failure_location = lambda exc: next(calls)(exc)
 fail()""", "failed: KeyboardInterrupt at"),
     "second run": ("run()", "measure: RuntimeError at"),
+    "exception group": ("raise BaseExceptionGroup(SECRET, [KeyboardInterrupt(SECRET)])",
+                        "measure: BaseExceptionGroup at"),
 }
-if sys.version_info >= (3, 11):
-    ROUTES["exception group"] = ("raise BaseExceptionGroup(SECRET, [KeyboardInterrupt(SECRET)])",
-                                 "measure: BaseExceptionGroup at")
 
 SCRIPT = """
 import logging, sys, threading, warnings
