@@ -24,8 +24,8 @@ impossible by construction: both consumers go through one code path.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Set
-from typing import Callable, TypeVar
+from collections.abc import Callable, Iterable, Set
+from typing import TypeVar, cast
 
 T = TypeVar("T")
 
@@ -40,7 +40,9 @@ def _default_key(item: object) -> str | None:
     if isinstance(item, str):
         return item
     if isinstance(item, dict):
-        ticker = item.get("ticker")
+        # The isinstance test proved a dict; cast only names that, claiming
+        # nothing about the keys or the values the dict holds.
+        ticker = cast("dict[object, object]", item).get("ticker")
         return ticker if isinstance(ticker, str) else None
     return None
 

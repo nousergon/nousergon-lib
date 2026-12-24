@@ -31,11 +31,27 @@ Why Pydantic shapes (not raw dicts):
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Protocol, runtime_checkable
+from typing import Protocol, TypedDict, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
 # ── Normalized shapes ──────────────────────────────────────────────────
+
+
+class AnalystRatingChange(TypedDict):
+    """One upgrade/downgrade in :attr:`AnalystSnapshot.rating_changes_30d`.
+
+    All values are strings as the vendor states them; ``date`` is the
+    vendor's own date, normalized to an ISO ``YYYY-MM-DD`` string at the
+    adapter boundary. A field the vendor omits is absent, not guessed.
+    """
+
+    analyst: str
+    firm: str
+    action: str
+    prior_rating: str
+    new_rating: str
+    date: str
 
 
 class NewsArticle(BaseModel):
@@ -129,7 +145,7 @@ class AnalystSnapshot(BaseModel):
     num_analysts: int | None = Field(
         default=None, description="Number of contributing analysts."
     )
-    rating_changes_30d: tuple[dict, ...] = Field(
+    rating_changes_30d: tuple[AnalystRatingChange, ...] = Field(
         default_factory=tuple,
         description="Recent upgrades/downgrades. Each entry: "
                     "{analyst, firm, action, prior_rating, new_rating, "
