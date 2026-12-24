@@ -50,8 +50,19 @@ new         the file had no schedule yet at that time: reported, not a fault
 The repository is ``unknown`` if any workflow is or if none could be graded, else
 ``attention`` if any is at fault, else ok. Only ``event=schedule`` runs count toward schedule
 health; ``event=push`` runs on the default branch decide red or green independently. A manual
-run clears neither fault. A workflow whose scheduled job usually skips itself
-has too few successes to be ok. ``GH_TOKEN`` needs read access to Actions and contents.
+run clears neither fault. One old push failure is dropped: that of a file which no longer runs on
+pushes, once a later run of any kind succeeded, because no push could ever clear it. A workflow
+whose scheduled job usually skips itself has too few successes to be ok. ``GH_TOKEN`` needs read
+access to Actions and contents.
+
+Each run that could read a repository also replaces ``ops/checks/<check id>/rows.json``, one row for each graded file::
+
+    {"generated_utc": "...", "rows": [{"origin": "widgets/.github/workflows/nightly.yml",
+     "state": "attention", "detail": "failing: ...; green: ..."}]}
+
+``state`` is ``error`` for ``unknown``, ``attention`` for a fault, else ``ok``: the worst of the file's
+results, all of which ``detail`` names. A file that was not graded, or whose repository could not be
+read, has no row: its state is not known.
 """
 
 from __future__ import annotations
@@ -68,7 +79,7 @@ from collections.abc import Callable, Iterator, Sequence
 from datetime import date, datetime, timedelta, timezone
 from itertools import groupby, islice
 from pathlib import Path
-from typing import Annotated, Literal, NamedTuple, cast
+from typing import Annotated, Literal, NamedTuple, TypedDict, cast
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -86,7 +97,7 @@ from pydantic import (
 
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import GitHubRateLimitFault, api_json
-from nousergon_lib.run_check import CLOCK_SKEW, Measurement, run_check
+from nousergon_lib.run_check import CLOCK_SKEW, Measurement, run_check, store_rows
 from nousergon_lib.yaml_strict import safe_load_unique
 
 State = Literal["ok", "failing", "stopped", "never_ran", "no_result", "unknown", "known", "disabled", "new", "red", "green"]
@@ -179,6 +190,18 @@ class _PushPage(BaseModel):
     workflow_runs: list[_PushRun]
 
 
+class _AnyRun(BaseModel):
+    """A run of any event, from a query that names none."""
+
+    conclusion: Literal["success"]  # what the query asked for
+    created_at: AwareDatetime
+
+
+class _SuccessPage(BaseModel):
+    total_count: Count
+    workflow_runs: list[_AnyRun]
+
+
 class _Repository(BaseModel):
     default_branch: str
 
@@ -203,6 +226,14 @@ class _File(BaseModel):
     size: Count
 
 
+class Row(TypedDict):
+    """One workflow file's state, for a reader that looks up a single workflow."""
+
+    origin: str
+    state: Literal["ok", "attention", "error"]
+    detail: str
+
+
 class Schedule(NamedTuple):
     """One entry of a workflow's ``schedule`` trigger."""
 
@@ -219,11 +250,8 @@ def _entry(value: object) -> Schedule:
     raise ValueError("a schedule entry has no readable cron or timezone")
 
 
-def read_schedule(text: str) -> list[Schedule]:
-    """Every schedule a workflow file declares; ``[]`` when it has none.
-
-    Raises ``ValueError``, and nothing else, when the file or a schedule in it cannot be read.
-    """
+def _triggers(text: str) -> object:
+    """The value of a workflow file's ``on``. Raises ``ValueError``, and nothing else, when it cannot be read."""
     try:
         loaded = safe_load_unique(text)
     except Exception:  # noqa: BLE001 - PyYAML lets KeyError, RecursionError and others out for bad input
@@ -231,7 +259,21 @@ def read_schedule(text: str) -> list[Schedule]:
     if not isinstance(loaded, dict):
         raise ValueError("the workflow file is not a YAML mapping")
     doc = cast("dict[object, object]", loaded)
-    trigger = doc.get("on", doc.get(True))  # YAML 1.1 reads a bare `on` key as True
+    return doc.get("on", doc.get(True))  # YAML 1.1 reads a bare `on` key as True
+
+
+def declares_push(text: str) -> bool:
+    """Whether a workflow file runs on pushes. Raises ``ValueError`` when the file cannot be read."""
+    trigger = _triggers(text)
+    return trigger == "push" or (isinstance(trigger, (list, dict)) and "push" in trigger)
+
+
+def read_schedule(text: str) -> list[Schedule]:
+    """Every schedule a workflow file declares; ``[]`` when it has none.
+
+    Raises ``ValueError``, and nothing else, when the file or a schedule in it cannot be read.
+    """
+    trigger = _triggers(text)
     if trigger == "schedule" or (isinstance(trigger, list) and "schedule" in trigger):
         raise ValueError("the file declares a schedule without a cron")
     if not isinstance(trigger, dict) or "schedule" not in trigger:
@@ -324,12 +366,12 @@ def _list_files(repo: str, get: Get) -> list[str]:
     return [entry.path for entry in tree if entry.type == "blob" and entry.path.endswith((".yml", ".yaml"))]
 
 
-def _schedules(repo: str, path: str, get: Get, ref: str = "HEAD") -> list[Schedule]:
+def _text(repo: str, path: str, get: Get, ref: str = "HEAD") -> str:
     blob = _File.model_validate(get(f"/repos/{repo}/contents/{urllib.parse.quote(path)}?ref={ref}"))
     content = base64.b64decode(blob.content)
     if len(content) != blob.size:
         raise ValueError("the file is not the size GitHub says it is")
-    return read_schedule(content.decode())
+    return content.decode()
 
 
 def _schedules_at(repo: str, path: str, workflow: _Workflow, moment: datetime, get: Get) -> list[Schedule]:
@@ -337,7 +379,7 @@ def _schedules_at(repo: str, path: str, workflow: _Workflow, moment: datetime, g
     query = urllib.parse.urlencode({"path": path, "until": _utc(moment), "per_page": 1})
     commits = TypeAdapter(list[_Commit]).validate_python(get(f"/repos/{repo}/commits?{query}"))
     if commits:
-        return _schedules(repo, path, get, commits[0].sha)
+        return read_schedule(_text(repo, path, get, commits[0].sha))
     if _runs(repo, workflow, "completed", 1, get, before=moment):
         raise ValueError("GitHub lists scheduled runs from before the file's first commit")
     return []
@@ -345,7 +387,7 @@ def _schedules_at(repo: str, path: str, workflow: _Workflow, moment: datetime, g
 
 def _check_file(repo: str, path: str, workflow: _Workflow | None, get: Get, now: datetime) -> tuple[State, str] | None:
     """One workflow file's state and reason, or None when it declares no schedule."""
-    schedules = _schedules(repo, path, get)
+    schedules = read_schedule(_text(repo, path, get))
     if not schedules:
         return None
     if workflow is None:
@@ -382,8 +424,30 @@ def _check_file(repo: str, path: str, workflow: _Workflow | None, get: Get, now:
     return "no_result", f"its newest {since.total()} scheduled runs ended without a success or a failure; {due}"
 
 
+def _succeeded_since(repo: str, workflow: _Workflow, branch: str, start: datetime, get: Get, now: datetime) -> bool:
+    """Whether a run on the default branch, of any event, that started after ``start`` succeeded."""
+    query = urllib.parse.urlencode({"branch": branch, "status": "success", "per_page": 1, "exclude_pull_requests": "true"})
+    page = _SuccessPage.model_validate(get(f"/repos/{repo}/actions/workflows/{workflow.id}/runs?{query}"))
+    if len(page.workflow_runs) != min(1, page.total_count):
+        raise ValueError("GitHub's run list does not match its own count")
+    return any(_past(run.created_at, now) > start for run in page.workflow_runs)
+
+
 def _check_pushes(repo: str, workflow: _Workflow, branch: str, get: Get, now: datetime) -> tuple[State, str] | None:
-    """The newest decisive push run on the default branch, or None when none decides."""
+    """The state that pushes to the default branch give the workflow, or None when no push decides."""
+    found = _newest_push(repo, workflow, branch, get, now)
+    if found is None:
+        return None
+    state, reason, start = found
+    # No push can clear the failure of a file that no longer runs on pushes, so a later success of any kind does.
+    if (state == "red" and not declares_push(_text(repo, workflow.path, get))
+            and _succeeded_since(repo, workflow, branch, start, get, now)):
+        return None
+    return state, reason
+
+
+def _newest_push(repo: str, workflow: _Workflow, branch: str, get: Get, now: datetime) -> tuple[State, str, datetime] | None:
+    """State, reason and start of the newest decisive push run on the default branch, or None when none decides."""
     query = urllib.parse.urlencode({"event": "push", "branch": branch, "per_page": RUNS_READ,
                                     "exclude_pull_requests": "true"})
     page = _PushPage.model_validate(get(f"/repos/{repo}/actions/workflows/{workflow.id}/runs?{query}"))
@@ -401,11 +465,11 @@ def _check_pushes(repo: str, workflow: _Workflow, branch: str, get: Get, now: da
             ended = run.updated_at
             if any(newer.created_at <= ended + timedelta(minutes=2) for newer in page.workflow_runs[:index]):
                 continue
-            return "red", "the push run was cancelled; a time limit ends a run that way too"
+            return "red", "the push run was cancelled; a time limit ends a run that way too", run.created_at
         if run.conclusion == "success":
-            return "green", f"push succeeded {_span(now - run.created_at)} ago"
+            return "green", f"push succeeded {_span(now - run.created_at)} ago", run.created_at
         if run.conclusion in FAILED:
-            return "red", f"push {run.conclusion} {_span(now - run.created_at)} ago"
+            return "red", f"push {run.conclusion} {_span(now - run.created_at)} ago", run.created_at
     return None
 
 
@@ -437,8 +501,21 @@ def _grade_files(repo: str, get: Get, now: datetime) -> Iterator[tuple[str, Stat
                 yield name, state, reason
 
 
-def measure_repository(repo: str, settings: Repository, get: Get, now: datetime, max_age: timedelta) -> Measurement:
-    """One repository's measurement: the worst of its workflows, naming each that is not ok."""
+def _row(repo: str, name: str, results: Sequence[tuple[State, str]]) -> Row:
+    """One file's row from all its results: the worst decides."""
+    states = {state for state, _ in results}
+    return Row(origin=f"{repo.partition('/')[2]}/{WORKFLOW_DIR}/{name}",
+               state="error" if "unknown" in states else "attention" if states.intersection(FAULTS) else "ok",
+               detail="; ".join(f"{state}: {reason}" for state, reason in results))
+
+
+def measure_repository(
+    repo: str, settings: Repository, get: Get, now: datetime, max_age: timedelta) -> tuple[Measurement, list[Row]]:
+    """One repository's measurement, the worst of its workflows, and a row for each graded file.
+
+    A repository that could not be read to the end has no rows.
+    """
+    results: dict[str, list[tuple[State, str]]] = {}
     counts: Counter[State] = Counter()
     faults: list[str] = []
     notes: list[str] = []
@@ -453,6 +530,7 @@ def measure_repository(repo: str, settings: Repository, get: Get, now: datetime,
             if state in ("failing", "red") and until is not None and now.astimezone(timezone.utc).date() <= until:
                 state, reason = "known", f"{reason}; accepted until {until}"
             counts[state] += 1
+            results.setdefault(name, []).append((state, reason))
             if state not in ("ok", "green"):
                 (faults if state in (*FAULTS, "unknown") else notes).append(f"{name} {state}: {reason}")
         for position in unmatched.values():
@@ -460,23 +538,28 @@ def measure_repository(repo: str, settings: Repository, get: Get, now: datetime,
             faults.append(f"known_failing entry {position} does not name a graded workflow here")
     except Exception as exc:  # noqa: BLE001 - reported as unknown, so one bad answer stays in its own repository
         counts["unknown"] += 1
+        results.clear()
         faults.insert(0, f"the repository could not be read: {failure_location(exc)}")
     if not graded:
         faults.append("no schedule could be graded" if settings.scheduled
                       else "no default-branch push could be graded")
     unknown = counts["unknown"] or not graded
     total = ", ".join(f"{count} {state}" for state, count in counts.most_common()) or "none"
-    return Measurement(
+    measurement = Measurement(
         key=repo, state="unknown" if unknown else "attention" if faults else "ok",
         detail="; ".join([*faults, *notes, f"workflow results: {total}"]),
         observed_at=now, max_age=max_age, final_at=now)
+    return measurement, [_row(repo, name, found) for name, found in results.items()]
 
 
-def measure(config: Config, now: datetime) -> Iterator[Measurement]:
+def measure(config: Config, now: datetime, rows: list[Row]) -> Iterator[Measurement]:
+    """One measurement for each repository. The rows of those that could be read are added to ``rows``."""
     token = os.environ["GH_TOKEN"]
     for repo, settings in config.repositories.items():
-        yield measure_repository(repo, settings, lambda path: api_json("GET", path, token)[0],
-                                 now, timedelta(minutes=config.cadence_minutes))
+        measurement, found = measure_repository(
+            repo, settings, lambda path: api_json("GET", path, token)[0], now, timedelta(minutes=config.cadence_minutes))
+        rows += found
+        yield measurement
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -495,10 +578,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                           "reason": failure_location(exc)}), flush=True)
         return 1
     now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
-    return run_check(
-        config.check_id, lambda: measure(config, now), label="Scheduled workflow health",
+    rows: list[Row] = []
+    code = run_check(
+        config.check_id, lambda: measure(config, now, rows), label="Scheduled workflow health",
         expected=frozenset(config.repositories), bucket=config.bucket, cadence_minutes=config.cadence_minutes,
         grace_minutes=config.grace_minutes, publish=args.publish)
+    if rows:  # without any, the old rows stay, and their time shows their age
+        try:
+            store_rows(config.check_id, sorted(rows, key=lambda row: row["origin"]), bucket=config.bucket, now=now,
+                       publish=args.publish)
+        except Exception as exc:  # noqa: BLE001 - the verdicts are published; the exit status says the run failed
+            print(json.dumps({"component": config.check_id, "step": "rows", "status": "error",
+                              "reason": failure_location(exc)}), flush=True)
+            return 1
+    return code
 
 
 if __name__ == "__main__":

@@ -9,20 +9,23 @@ pydantic, and callers of ``emit`` install that one without dependencies.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import logging
 import re
 import sys
 import threading
 import warnings
-from collections.abc import Callable, Collection, Generator, Iterable
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Literal, Protocol, cast
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
+from nousergon_lib import rehearsal
 from nousergon_lib.fleet_check_result import (
+    CHECKS_PREFIX,
     STATUS_ATTENTION,
     STATUS_ERROR,
     STATUS_OK,
@@ -198,6 +201,30 @@ def _text_withheld() -> Generator[None, None, None]:
         logging.raiseExceptions = raise_exceptions
         logging.setLogRecordFactory(make_record)
         _RUNNING.release()
+
+
+class _S3(Protocol):
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803
+
+
+class _Boto3(Protocol):
+    def client(self, name: str) -> object: ...
+
+
+def store_rows(check_id: str, rows: Sequence[Mapping[str, object]], *, bucket: str, now: datetime, publish: bool) -> None:
+    """Replace ``ops/checks/<check id>/rows.json``, the table behind a check's verdict, for readers that look up one row.
+
+    The document is ``{"generated_utc": "...", "rows": [...]}``. A failed write raises: the caller's run must fail, so
+    that nobody takes the old rows for new ones. Without ``publish`` the document is printed.
+    """
+    body = json.dumps({"generated_utc": now.isoformat(), "rows": rows}, indent=2)
+    if not publish:
+        print(body, flush=True)
+        return
+    s3 = cast("_S3", cast("_Boto3", importlib.import_module("boto3")).client("s3"))
+    key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/rows.json", rehearsal.rehearsal_token())
+    _ = s3.put_object(Bucket=bucket, Key=key, Body=body.encode(), ContentType="application/json")
+    print(json.dumps({"component": check_id, "step": "rows", "rows": len(rows)}), flush=True)
 
 
 def _exit_status(exc: BaseException) -> int:

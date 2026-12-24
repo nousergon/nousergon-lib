@@ -40,12 +40,11 @@ from urllib.parse import quote
 
 from pydantic import BaseModel
 
-from nousergon_lib import rehearsal
-from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
+from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.gates import closes_when
 from nousergon_lib.gates.clause import CLAUSE_MEMBER_RANK, ClauseMisconfiguredError, clause_member_status
 from nousergon_lib.github_http import api_json
-from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.run_check import Measurement, run_check, store_rows
 
 #: A reading is of the run that took it.
 MAX_AGE = timedelta(hours=2)
@@ -61,10 +60,6 @@ class _Issue(BaseModel):
 
 class _Boto3(Protocol):
     def client(self, name: str) -> object: ...
-
-
-class _S3(Protocol):
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803
 
 
 class Row(TypedDict):
@@ -128,14 +123,8 @@ def measure(repos: Sequence[str], labels: Sequence[str], bucket: str, check_id: 
             complete, state, detail = False, "unknown", f"its asks could not be read: {failure_location(exc)}"
         print(json.dumps({"component": check_id, "step": "read", "repo": repo, "state": state, "detail": detail}), flush=True)
         measured.append(Measurement(key=repo, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now))
-    body = json.dumps({"generated_utc": now.isoformat(), "rows": rows}, indent=2)
-    if not publish:
-        print(body, flush=True)
-    elif complete:
-        key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/rows.json", rehearsal.rehearsal_token())
-        _ = cast("_S3", aws.client("s3")).put_object(
-            Bucket=bucket, Key=key, Body=body.encode(), ContentType="application/json")
-        print(json.dumps({"component": check_id, "step": "store", "rows": len(rows)}), flush=True)
+    if complete or not publish:
+        store_rows(check_id, rows, bucket=bucket, now=now, publish=publish)
     return measured
 
 
