@@ -468,6 +468,16 @@ def test_one_red_workflow_does_not_color_the_others_and_is_not_hidden_by_its_sch
     assert _states("widgets") == {"nightly.yml": "ok", "other.yml": expected}
 
 
+def test_a_failed_write_of_the_rows_fails_the_run_and_keeps_the_verdict(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]]) -> None:
+    def refuse(*_: object, **__: object) -> None:
+        raise PermissionError("secret-host")
+
+    monkeypatch.setattr(Bucket, "put_object", refuse)
+    assert _run(monkeypatch, tmp_path, _github(), "--publish") == 1
+    assert [envelope["status"] for envelope, _ in stored] == ["ok"]
+
+
 @pytest.mark.usefixtures("stored")
 def test_an_unreadable_repository_has_no_rows_and_costs_the_others_none(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

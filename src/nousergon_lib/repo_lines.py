@@ -34,7 +34,6 @@ import argparse
 import codecs
 import gzip
 import http.client
-import importlib
 import json
 import re
 import shutil
@@ -49,17 +48,15 @@ from collections.abc import Generator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Protocol, cast
+from typing import cast
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from nousergon_lib import rehearsal
-from nousergon_lib.fleet_check_result import CHECKS_PREFIX
 from nousergon_lib.github_http import GITHUB_API, api_json, safe_urlopen
 from nousergon_lib.github_repos import list_org_repos_archived_flags
 from nousergon_lib.required_env import required_env
-from nousergon_lib.run_check import Measurement, add_arguments, run_check
+from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
 
 #: Days in the published document.
 HISTORY_DAYS = 90
@@ -151,10 +148,6 @@ class Lines(BaseModel):
     unknown_files: int
     generated_files: int
     languages: dict[str, dict[str, int]]
-
-
-class _S3(Protocol):
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803
 
 
 class NotCounted(Exception):  # noqa: N818 - an outcome of one repository, not a fault of the run
@@ -386,10 +379,7 @@ def measure(org: str, repos: Sequence[str], bucket: str, check_id: str, publish:
         rows = store(database_url, now.date(), repos, found, now, run_id)
         earlier = missing_days(org, token, now, heads, rows, run_id, cached)
         rows = store(database_url, now.date(), repos, earlier, now, run_id)
-        body = json.dumps({"generated_utc": now.isoformat(), "rows": rows}).encode()
-        key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/rows.json", rehearsal.rehearsal_token())
-        _ = cast("_S3", importlib.import_module("boto3").client("s3")).put_object(
-            Bucket=bucket, Key=key, Body=body, ContentType="application/json")
+        store_rows(check_id, rows, bucket=bucket, now=now, publish=True)
         _log("store", run_id, stored=len(found), earlier=len(earlier), published=len(rows),
              reused=len(found) + len(earlier) - (len(cached) - previously_known))
     return measured

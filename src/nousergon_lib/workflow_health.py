@@ -55,7 +55,7 @@ pushes, once a later run of any kind succeeded, because no push could ever clear
 whose scheduled job usually skips itself has too few successes to be ok. ``GH_TOKEN`` needs read
 access to Actions and contents.
 
-Each run also replaces ``ops/checks/<check id>/rows.json``, one row for each graded file::
+Each run that could read a repository also replaces ``ops/checks/<check id>/rows.json``, one row for each graded file::
 
     {"generated_utc": "...", "rows": [{"origin": "widgets/.github/workflows/nightly.yml",
      "state": "attention", "detail": "failing: ...; green: ..."}]}
@@ -552,17 +552,14 @@ def measure_repository(
     return measurement, [_row(repo, name, found) for name, found in results.items()]
 
 
-def measure(config: Config, now: datetime, publish: bool) -> list[Measurement]:
+def measure(config: Config, now: datetime, rows: list[Row]) -> Iterator[Measurement]:
+    """One measurement for each repository. The rows of those that could be read are added to ``rows``."""
     token = os.environ["GH_TOKEN"]
-    measured: list[Measurement] = []
-    rows: list[Row] = []
     for repo, settings in config.repositories.items():
         measurement, found = measure_repository(
             repo, settings, lambda path: api_json("GET", path, token)[0], now, timedelta(minutes=config.cadence_minutes))
-        measured.append(measurement)
         rows += found
-    store_rows(config.check_id, sorted(rows, key=lambda row: row["origin"]), bucket=config.bucket, now=now, publish=publish)
-    return measured
+        yield measurement
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -581,10 +578,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                           "reason": failure_location(exc)}), flush=True)
         return 1
     now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
-    return run_check(
-        config.check_id, lambda: measure(config, now, args.publish), label="Scheduled workflow health",
+    rows: list[Row] = []
+    code = run_check(
+        config.check_id, lambda: measure(config, now, rows), label="Scheduled workflow health",
         expected=frozenset(config.repositories), bucket=config.bucket, cadence_minutes=config.cadence_minutes,
         grace_minutes=config.grace_minutes, publish=args.publish)
+    if rows:  # without any, the old rows stay, and their time shows their age
+        try:
+            store_rows(config.check_id, sorted(rows, key=lambda row: row["origin"]), bucket=config.bucket, now=now,
+                       publish=args.publish)
+        except Exception as exc:  # noqa: BLE001 - the verdicts are published; the exit status says the run failed
+            print(json.dumps({"component": config.check_id, "step": "store", "status": "error",
+                              "reason": failure_location(exc)}), flush=True)
+            return 1
+    return code
 
 
 if __name__ == "__main__":

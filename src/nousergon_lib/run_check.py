@@ -214,8 +214,8 @@ class _Boto3(Protocol):
 def store_rows(check_id: str, rows: Sequence[Mapping[str, object]], *, bucket: str, now: datetime, publish: bool) -> None:
     """Replace ``ops/checks/<check id>/rows.json``, the table behind a check's verdict, for readers that look up one row.
 
-    The document is ``{"generated_utc": "...", "rows": [...]}``. Call it while measuring: a failed write raises, so
-    that the check fails and nobody takes the old rows for new ones. Without ``publish`` the document is printed.
+    The document is ``{"generated_utc": "...", "rows": [...]}``. A failed write raises: the caller's run must fail, so
+    that nobody takes the old rows for new ones. Without ``publish`` the document is printed.
     """
     body = json.dumps({"generated_utc": now.isoformat(), "rows": rows}, indent=2)
     if not publish:
