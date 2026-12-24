@@ -203,6 +203,7 @@ def test_the_home_page_rows_are_written_when_the_database_write_fails(
     monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.setenv("DATABASE_URL", "postgresql://example")
     monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    client.put_object(Bucket=BUCKET, Key="ops/checks/health/rows.json", Body=b"not JSON")  # leaves only workflows unread
     found = rows(tmp_path, {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
                                       "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n",
                             "b.yaml": "component_id: b\nowning_repo: example\nlifecycle: in-service\n"
@@ -218,7 +219,7 @@ def test_the_home_page_rows_are_written_when_the_database_write_fails(
     monkeypatch.setattr(console_metrics, "read_results", lambda *_args: ({"a": result}, [], {}))
     monkeypatch.setattr(console_metrics, "store", refused)
     _ = console_metrics.main(["--bucket", BUCKET, "--registry-repo", "example/registry", "--cadence-minutes", "60",
-                              "--grace-minutes", "30", "--publish"])
+                              "--grace-minutes", "30", "--workflow-check", "health", "--publish"])
     keys = [item["Key"] for item in client.list_objects_v2(Bucket=BUCKET)["Contents"]]
     key = next(name for name in keys if name.endswith("console-metrics/rows.json"))
     written = json.loads(client.get_object(Bucket=BUCKET, Key=key)["Body"].read())["rows"]
@@ -227,3 +228,56 @@ def test_the_home_page_rows_are_written_when_the_database_write_fails(
     assert by_id["b"]["state"] == "unknown" and by_id["b"]["ran_at"] is None
     assert by_id["a"]["summary"] == "fine"
     assert (by_id["c"]["state"], by_id["c"]["summary"]) == ("unknown", "loud: not read")
+
+
+@mock_aws
+def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(server: str, tmp_path: Path) -> None:
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket=BUCKET)
+    now = datetime.now(timezone.utc)
+
+    def put(key: str, body: object) -> None:
+        client.put_object(Bucket=BUCKET, Key=f"ops/checks/{key}.json", Body=json.dumps(body).encode())
+
+    def record(check_id: str, hours: int) -> dict[str, object]:
+        return {"check_id": check_id, "status": "ok", "summary": "its own", "cadence_minutes": 1440,
+                "ran_at": (now - timedelta(hours=hours)).isoformat()}
+
+    def graded(hours: int, *names: str) -> dict[str, object]:
+        return {"generated_utc": (now - timedelta(hours=hours)).isoformat(), "rows": [
+            {"origin": f"example/.github/workflows/{name}.yml", "state": "attention", "detail": "red"} for name in names]}
+
+    found = rows(tmp_path, {f"{name}.yaml": f"component_id: {name}\nowning_repo: example\nlifecycle: in-service\n{more}"
+                            for name, more in {
+        **{name: f"substrate: github-actions\norigin: example/.github/workflows/{name}.yml\ncadence_minutes: 60\n"
+           for name in ("release", "own", "ungraded")},
+        "bound": "substrate: github-actions\norigin: example/.github/workflows/bound.yml\ncadence_minutes: 60\n"
+                 "state_from: health\n",
+        "health": "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 1440\n"}.items()})
+
+    def shown() -> dict[str, str]:
+        results, _, unreadable = console_metrics.read_results(client, BUCKET, found)
+        pointed, made = console_metrics.read_workflows(client, BUCKET, "health", found, results, unreadable)
+        together = {**results, **made}
+        _ = console_metrics.store(server, "console", console_metrics.tables(pointed, together, [], now))
+        import psycopg2
+
+        with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT component_id, state FROM console.component_now")
+            states = dict(cursor.fetchall())
+        assert states == {one.component_id: console_metrics.state(one, together.get(one.state_from), now) for one in pointed}
+        return states
+
+    put("health/latest", record("health", 10))
+    assert shown()["release"] == "unknown"
+    put("health/rows", graded(48, "release"))
+    assert shown()["release"] == "stale"
+    # Hourly itself, but graded once a day: ten hours is not late.
+    put("health/rows", graded(10, "release", "own", "bound"))
+    assert shown() == {"release": "attention", "own": "attention", "ungraded": "unknown", "bound": "ok", "health": "ok"}
+    # Its own record wins, though it is older than what the check says.
+    put("own/latest", record("own", 20))
+    assert shown()["own"] == "ok"
+    put("health/rows", {"rows": []})
+    with pytest.raises(ValueError, match="generated_utc"):
+        _ = shown()

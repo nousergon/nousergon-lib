@@ -17,6 +17,10 @@ where the console's dashboards read them:
   be read, or does not exist, shows as unknown and the run's verdict names it.
   A check whose file cannot be read keeps its last row, which ages to stale, and the run's verdict names it; the
   other checks are still written.
+  With ``--workflow-check``, a GitHub Actions workflow that publishes no check of its own, and whose row names none,
+  gets its result from the ``rows.json`` of that check (:mod:`nousergon_lib.workflow_health`). It is stored under
+  that check's id, a slash and the workflow's origin, which ``component`` then names in ``state_from``. A workflow
+  that the check did not grade stays unknown.
 - ``metric_day``: one number per check, metric, subject and day, for the metrics a row declares under ``metrics``
   (``name``, ``block``, ``unit`` and, when the check measures several things, ``subject``: the row field that
   names each one, such as a repository). A number comes from a row with a ``day`` in the check's ``rows`` list,
@@ -24,8 +28,8 @@ where the console's dashboards read them:
   the check ran. The newest read of a day wins, so a check states a day figure, never a count per run.
 
 The view ``component_now`` joins each component to its check's result and says its state: ``unknown`` with no
-result, ``stale`` when a scheduled component's result is older than its cadence times 1.5 plus two hours, and
-otherwise the result's own status. An event-driven component is never stale. A cadence given as a calendar
+result, ``stale`` when a scheduled component's result is older than its cadence, or the check's if that is longer,
+times 1.5 plus two hours, and otherwise the result's own status. An event-driven component is never stale. A cadence given as a calendar
 symbol counts as the longest ordinary gap it allows: a week for Saturday, three days, a weekend, for a trading day.
 
 The console's dashboards read the views ``component_now``, ``metric_day_product``, ``metric_latest`` and
@@ -59,9 +63,9 @@ import json
 import math
 import re
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, NamedTuple, Protocol, cast
@@ -128,7 +132,7 @@ SELECT c.component_id, c.product, c.owning_repo, c.lifecycle, c.cadence_minutes,
     CASE
         WHEN r.check_id IS NULL THEN 'unknown'
         WHEN c.cadence_minutes IS NOT NULL
-            AND r.ran_at < now() - (c.cadence_minutes * %s + %s) * interval '1 minute' THEN 'stale'
+            AND r.ran_at < now() - (greatest(c.cadence_minutes, r.cadence_minutes) * %s + %s) * interval '1 minute' THEN 'stale'
         ELSE r.status
     END AS state,
     now() - r.ran_at AS age, r.status AS result_status, r.summary, r.ran_at, r.run_id
@@ -208,6 +212,23 @@ class _RowsDocument(BaseModel):
     rows: list[object]
 
 
+class _WorkflowRow(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    origin: str
+    state: Literal["ok", "attention", "error"]
+    detail: str
+
+
+class _WorkflowDocument(BaseModel):
+    """What workflow_health stores: the state of each workflow file that it graded."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    generated_utc: AwareDatetime
+    rows: list[_WorkflowRow]
+
+
 @dataclass(frozen=True)
 class Component:
     component_id: str
@@ -218,6 +239,8 @@ class Component:
     state_from: str
     metrics: tuple[Metric, ...]
     alarms: tuple[str, ...] = ()
+    #: The path of its file with the repository's name, for a GitHub Actions workflow that names no check.
+    workflow: str | None = None
 
 
 @dataclass(frozen=True)
@@ -329,7 +352,8 @@ def components(
         key = folder or repo
         found.append(Component(component_id=component_id, product=products.get(key, key), owning_repo=repo,
                                lifecycle=row.lifecycle, cadence_minutes=_cadence(row), state_from=state_from,
-                               metrics=metrics, alarms=tuple(row.alarms or ())))
+                               metrics=metrics, alarms=tuple(row.alarms or ()),
+                               workflow=row.origin if row.substrate == "github-actions" and not row.state_from else None))
     if problems:
         raise component_registry.RegistryError(problems)
     return found
@@ -488,12 +512,38 @@ def read_alarms(
     return results, unread
 
 
+def read_workflows(
+    s3: _S3, bucket: str, check_id: str, found: Sequence[Component], results: Mapping[str, Result], unreadable: Collection[str]
+) -> tuple[list[Component], dict[str, Result]]:
+    """``found``, with each workflow that has no result of its own pointed to its row of ``check_id``, and those results.
+
+    A key of its own per workflow keeps the two sources apart: a component's own result, once there is one, wins
+    whatever its age. Raises what an unreadable document raises; a missing one gives nothing.
+    """
+    raw = _get_json(s3, bucket, f"{CHECKS_PREFIX}{check_id}/rows.json")
+    if raw is None:
+        return list(found), {}
+    document = _WorkflowDocument.model_validate(raw)
+    graded = {row.origin: row for row in document.rows}
+    cadence = results[check_id].cadence_minutes if check_id in results else None
+    pointed: list[Component] = []
+    made: dict[str, Result] = {}
+    for component in found:
+        row = graded.get(component.workflow or "")
+        if row is not None and component.component_id not in results and component.component_id not in unreadable:
+            key = f"{check_id}/{row.origin}"
+            made[key] = Result(key, row.state, row.detail, document.generated_utc, cadence, None)
+            component = replace(component, state_from=key)
+        pointed.append(component)
+    return pointed, made
+
+
 def state(component: Component, result: Result | None, now: datetime) -> str:
     """The state ``component_now`` shows, by the same rule as its SQL: unknown, stale or the result's status."""
     if result is None:
         return "unknown"
     if component.cadence_minutes is not None and now - result.ran_at > timedelta(
-        minutes=component.cadence_minutes * STALE_FACTOR + STALE_SLACK_MINUTES
+        minutes=max(component.cadence_minutes, result.cadence_minutes or 0) * STALE_FACTOR + STALE_SLACK_MINUTES
     ):
         return "stale"
     return result.status
@@ -573,6 +623,7 @@ class Options:
     product_map: Path | None
     schema: str
     check_id: str
+    workflow_check: str | None
     publish: bool
 
 
@@ -614,12 +665,22 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
         if any(item.alarms for item in found):
             alarmed, unread = read_alarms(lambda: cast("_CloudWatch", boto3.client("cloudwatch")), found, now)
             results, unreadable = {**results, **alarmed}, {**unreadable, **unread}
+        workflows: dict[str, Result] = {}
+        if options.workflow_check:
+            try:
+                found, workflows = read_workflows(s3, options.bucket, options.workflow_check, found, results, unreadable)
+            except (ClientError, ValueError) as exc:
+                unreadable = {f"{options.workflow_check}/rows.json": type(exc).__name__, **unreadable}
+            results = {**results, **workflows}
     except Exception as exc:  # noqa: BLE001 - listing or credentials failed for every check
         return [registry, stated("results", False, f"could not be read: {failure_location(exc)}"),
                 stated("store", False, "nothing written, because no result could be read")]
     states = [state(item, results.get(item.state_from), now) for item in found]
     counts = ", ".join(f"{states.count(name)} {name}" for name in sorted(set(states)))
-    detail = f"{len(results)} of {len(checks)} checks have a result; components: {counts}"
+    detail = f"{len(results) - len(workflows)} of {len(checks)} checks have a result"
+    if options.workflow_check:
+        detail += f", {len(workflows)} workflows have theirs from {options.workflow_check}"
+    detail += f"; components: {counts}"
     if unreadable:
         named = ", ".join(f"{check_id} ({why})" for check_id, why in sorted(unreadable.items()))
         detail = f"{len(unreadable)} checks could not be read: {named}. {detail}"
@@ -670,13 +731,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                             help="Postgres schema of the tables; default %(default)s")
     _ = parser.add_argument("--check-id", default="console-metrics", type=_pattern(_SEGMENT, "a check id"),
                             help="default %(default)s")
+    _ = parser.add_argument("--workflow-check", type=_pattern(_SEGMENT, "a check id"), metavar="CHECK_ID",
+                            help="the check whose rows give the state of workflows that publish none")
     _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
     _ = parser.add_argument("--grace-minutes", type=int, required=True, help="minutes a run may be late")
     _ = parser.add_argument("--publish", action="store_true", help="write and publish; only the scheduled unit does")
     args = parser.parse_args(argv)
     options = Options(bucket=cast(str, args.bucket), registry_repo=cast(str, args.registry_repo),
                       product_map=cast("Path | None", args.product_map), schema=cast(str, args.schema),
-                      check_id=cast(str, args.check_id), publish=cast(bool, args.publish))
+                      check_id=cast(str, args.check_id), workflow_check=cast("str | None", args.workflow_check),
+                      publish=cast(bool, args.publish))
     now = datetime.now(timezone.utc)
     return run_check(
         options.check_id, lambda: measure(options, now), label="Console tables", expected=EXPECTED,
