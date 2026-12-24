@@ -19,9 +19,10 @@ When the pin is behind, the release line (``version`` and ``lock_sha256``; every
 data API, and the operator's agent-pr workflow is asked to open the pull request (:mod:`nousergon_lib.agent_pr`).
 Each product has that one branch and at most one open pull request. One whose checks are green stands until it is
 merged: by a person or, for a file the settings list under ``merge``, by the next run, which asks the same workflow
-to merge that exact commit. One that can't merge gives way to a new pull request when a newer release is out, the
-base moved under it, or its checks never started; it is never updated in place, because GitHub holds back the checks
-of a push made with a workflow's own token until a person approves them. A version whose pull request a person closed unmerged is not offered again.
+to merge that exact commit. One that isn't green an hour after it was opened gives way to a new pull request,
+whatever the reason: a failure that passes the next time, a base that moved, checks that never started. It is never
+updated in place, because GitHub holds back the checks of a push made with a workflow's own token until a person
+approves them. One that holds somebody else's commit is left to that person. A version whose pull request a person closed unmerged is not offered again.
 
 Fail closed: an unreadable file, a release without its lock, a lock that does not match GitHub's digest or the pin,
 or a pin still behind ``max_behind_hours`` after the first newer release was published is ``failed`` with a fixed
@@ -44,7 +45,7 @@ import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Final, Protocol, cast
 
@@ -71,6 +72,8 @@ REPLACED: Final = "replaced by: "
 #: How often, and how far apart, a pull request is read until GitHub says whether it can merge.
 MERGEABLE_READS: Final = 6
 MERGEABLE_SECONDS: Final = 5
+#: A pull request opened more recently than this may still be under test.
+TESTING: Final = timedelta(hours=1)
 LOW: Final = f"{COMPLEXITY_LABEL_PREFIX}low"
 
 Json = dict[str, object]
@@ -324,12 +327,12 @@ class Follower:
         now = self.now or datetime.now(timezone.utc)
         hours = round((now - newest.behind_since).total_seconds() / 3600, 1)
         result |= {"behind_hours": hours, "branch": (branch := f"{BRANCH_PREFIX}{deploy.product}")}
-        result["outcome"] = self.offer(config, deploy, newest, branch)
+        result["outcome"] = self.offer(config, deploy, newest, branch, now)
         if result["outcome"] != "merged" and hours > self.settings.max_behind_hours:
             return {**result, "outcome": "failed", "reason": "behind_too_long", "pull": result["outcome"]}
         return result
 
-    def offer(self, config: str, deploy: host_deploy.Deploy, newest: Newest, branch: str) -> str:
+    def offer(self, config: str, deploy: host_deploy.Deploy, newest: Newest, branch: str, now: datetime) -> str:
         """``declined``, ``pull_open``, ``merged``, ``opened`` or ``replaced``; in a dry run ``would_`` and the act.
 
         One branch and at most one open pull request per product, like Renovate's branch per dependency, so two
@@ -350,13 +353,12 @@ class Follower:
         if number is not None:
             pull = self.read_pull(f"{api}/pulls/{number}")
             head = _obj(pull.get("head")).get("sha")
-            if self.checks_started(head):
-                if pull.get("mergeable_state") == "clean":
-                    if config in self.settings.merge and self.own(pull, head):
-                        return self.merge(pull, str(head))
-                    return "pull_open"
-                if pull.get("mergeable") is None or (pull.get("mergeable") and self.proposes(head) == title):
-                    return "pull_open"  # GitHub did not say, or this version's checks are not green
+            if not self.own(pull, head):
+                return "pull_open"
+            if pull.get("mergeable_state") == "clean":
+                return self.merge(pull, str(head)) if config in self.settings.merge else "pull_open"
+            if pull.get("mergeable") is None or now - _when(pull.get("created_at")) < TESTING:
+                return "pull_open"  # GitHub did not say, or not yet
         files = {config: moved_release_line((self.root / config).read_text(encoding="utf-8"), newest.version,
                                             sha256(newest.lock))}
         moved = _load(self.root / config, files[config])
@@ -391,15 +393,9 @@ class Follower:
             pull = _obj(self.github.get(path))
         return pull
 
-    def checks_started(self, head: object) -> bool:
-        """Whether any workflow run of the commit started. One that GitHub holds back ends as ``action_required``."""
-        runs = _rows(_obj(self.github.get(
-            f"/repos/{self.repository}/actions/runs?head_sha={head}&per_page=100")).get("workflow_runs"))
-        return any(run.get("conclusion") != "action_required" for run in runs)
-
     def own(self, pull: Json, head: object) -> bool:
         """Whether the pull request holds one commit and GitHub signed it for this workflow's token, as
-        :meth:`commit` leaves it. An amended or pushed commit has another committer, and is never merged here."""
+        :meth:`commit` leaves it. An amended or pushed commit has another committer: it is neither merged nor replaced."""
         commit = _obj(self.github.get(f"/repos/{self.repository}/commits/{head}"))
         verification = _obj(_obj(commit.get("commit")).get("verification"))
         signed_by = [_obj(commit.get(role) or {}).get("login") for role in ("author", "committer")]

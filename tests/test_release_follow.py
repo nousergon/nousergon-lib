@@ -20,9 +20,9 @@ class FakeGitHub:
 
     def __init__(self, *, assets: tuple[str, ...] = ("host.lock",), pulls: tuple[Json, ...] = (),
                  pull: Json | None = None, commits: dict[str, str] | None = None, committer: str = "web-flow",
-                 computing: int = 0, runs: tuple[str | None, ...] = ("success", None)) -> None:
+                 computing: int = 0) -> None:
         self.assets, self.pulls, self.pull, self.commits = assets, pulls, pull or {}, commits or {}
-        self.committer, self.computing, self.runs = committer, computing, runs
+        self.committer, self.computing = committer, computing
         self.written: list[tuple[str, Json]] = []
 
     def get(self, path: str) -> object:
@@ -40,8 +40,6 @@ class FakeGitHub:
         if name.startswith("pulls/"):
             self.computing -= 1
             return self.pull if self.computing < 0 else {**self.pull, "mergeable": None, "mergeable_state": "unknown"}
-        if name == f"actions/runs?head_sha={HEAD}&per_page=100":
-            return {"workflow_runs": [{"conclusion": conclusion} for conclusion in self.runs]}
         if name.startswith("git/matching-refs/"):
             return [{"ref": "refs/heads/release-follow/example"}] if self.pulls else []
         if name.startswith("git/commits/"):
@@ -89,11 +87,12 @@ THIS, OLDER = "chore(example): follow release 1.0.1", "chore(example): follow re
 HEAD = "h" * 40
 
 
-def proposal(state: str, message: str, *, mergeable: bool | None = True, **more: Any) -> FakeGitHub:
+def proposal(state: str, message: str, *, mergeable: bool | None = True, opened: str = "05:01",
+             **more: Any) -> FakeGitHub:
     """GitHub with one open proposal whose commit offers what ``message`` says."""
     pull: Json = {"number": 5, "state": "open", "merged_at": None, "head": {"sha": HEAD}}
     return FakeGitHub(pulls=(pull,), commits={HEAD: message}, **{
-        "pull": {**pull, "commits": 1, "mergeable": mergeable, "mergeable_state": state}, **more})
+        "pull": {**pull, "commits": 1, "created_at": f"2026-12-23T{opened}:00Z", "mergeable": mergeable, "mergeable_state": state}, **more})
 
 
 def outcome(tmp_path: Path, github: FakeGitHub, capsys: pytest.CaptureFixture[str],
@@ -122,7 +121,7 @@ def test_a_newer_release_is_offered_once_and_the_checkout_is_never_edited(tmp_pa
 
 @pytest.mark.parametrize(("state", "message", "mergeable"), [
     ("clean", OLDER, True),  # green: a newer release does not take away what a person is about to merge
-    ("blocked", THIS, True),  # red or running: offering the same version again would change nothing
+    ("blocked", THIS, True),  # opened less than an hour ago: its checks may still run
     ("unknown", OLDER, None),  # GitHub never says
 ])
 def test_a_standing_proposal_is_neither_doubled_nor_merged_without_the_setting(
@@ -132,14 +131,13 @@ def test_a_standing_proposal_is_neither_doubled_nor_merged_without_the_setting(
     assert line["outcome"] == "pull_open" and not asked and not github.written
 
 
-@pytest.mark.parametrize(("state", "message", "mergeable", "runs"), [
-    ("blocked", OLDER, True, ("failure",)), ("dirty", THIS, False, ("success",)),
-    ("blocked", THIS, True, ("action_required", "action_required")),  # GitHub holds them back, so none ever starts
-    ("clean", THIS, True, ()),  # nothing was checked, so nothing is green
+@pytest.mark.parametrize(("state", "message", "mergeable"), [
+    ("blocked", OLDER, True), ("dirty", THIS, False),
+    ("blocked", THIS, True),  # red, or its checks never started: nothing but a new pull request can start them
 ])
-def test_a_proposal_that_cannot_merge_gives_way_to_a_new_pull_request_whose_checks_run(
-        tmp_path: Path, capsys, state: str, message: str, mergeable: bool, runs: tuple[str | None, ...]) -> None:
-    github = proposal(state, message, mergeable=mergeable, runs=runs)
+def test_a_proposal_that_is_not_green_after_an_hour_gives_way_to_a_new_pull_request_whose_checks_run(
+        tmp_path: Path, capsys, state: str, message: str, mergeable: bool) -> None:
+    github = proposal(state, message, mergeable=mergeable, opened="04:59")
     line, asked = outcome(tmp_path, github, capsys, merge=CONFIG)
     assert (line["outcome"], asked) == ("replaced", [THIS])
     assert github.written[-2:] == [("pulls/5", {"state": "closed", "title": f"replaced by: {THIS}"}),
@@ -156,8 +154,10 @@ def test_a_green_proposal_is_merged_at_its_exact_commit_only_where_the_settings_
 
 
 @pytest.mark.parametrize("change", ["second commit", "amended"])
-def test_what_somebody_else_put_on_the_branch_is_never_merged(tmp_path: Path, capsys, change: str) -> None:
-    github = proposal("clean", THIS, committer="someone" if change == "amended" else "web-flow")
+@pytest.mark.parametrize("state", ["clean", "blocked"])
+def test_what_somebody_else_put_on_the_branch_is_neither_merged_nor_replaced(
+        tmp_path: Path, capsys, state: str, change: str) -> None:
+    github = proposal(state, THIS, opened="01:00", committer="someone" if change == "amended" else "web-flow")
     if change == "second commit":
         github.pull["commits"] = 2
     line, asked = outcome(tmp_path, github, capsys, merge=CONFIG)
