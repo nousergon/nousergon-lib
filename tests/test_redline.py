@@ -674,6 +674,19 @@ def test_a_pull_request_is_read_as_one_change_since_it_left_its_base(clone: Path
     assert [f.rule for f in rl.classify_change(clone, REPO, main, named, policy)] == ["declared"]
 
 
+def test_a_change_that_loosens_the_rules_it_is_judged_by_is_held(
+        clone: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    base = _commit(clone, "policy", {rl.POLICY_FILE: "schema_version: 1\nguard_code: [gate/]\n"})
+    harmless = _commit(clone, "text", {"a.py": "x = 1\n"})
+    head = _commit(clone, "loosen", {rl.POLICY_FILE: "schema_version: 1\n", "gate/a.py": "x = 1\n"})
+    argv = ["change", "--repo", REPO, "--root", str(clone)]
+    assert (cli.main([*argv, base, harmless]), capsys.readouterr().out) == (0, "")
+    assert cli.main([*argv, base, head]) == 1
+    held = capsys.readouterr().out.splitlines()
+    assert len(held) == 2 and all(line.startswith("red line 3 [") for line in held)
+    assert cli.main([*argv, "f" * 40, head]) == 2
+
+
 def test_cli_prints_one_row_per_commit_and_exits_by_the_contract(
         clone: Path, capsys: pytest.CaptureFixture[str]) -> None:
     base = _git(clone, "rev-list", "--max-parents=0", "HEAD")
