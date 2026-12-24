@@ -17,8 +17,9 @@ The check states, for each project the config declares (``<id>`` is the Neon pro
   ``awake_days`` daily shares is above the percent. Across a billing-period start the counters restart,
   so that day's share is read from the period start. ``unknown`` when a missing day could change the
   answer, and always when today's reading is frozen: ``active_time_seconds``, ``compute_time_seconds`` and
-  ``data_transfer_bytes`` all equal to the day before's, in the same period. A frozen counter would read
-  as 0% awake. The snapshot marks that project ``reading_freshness.level: STALE_READING``, and the
+  ``data_transfer_bytes`` all equal to the day before's, in the same period, although an endpoint was
+  ``active`` at the day before's check. A frozen counter would read as 0% awake. Flat counters with no
+  endpoint active then are an idle day, and its share is 0%. The snapshot marks that project ``reading_freshness.level: STALE_READING``, and the
   ``snapshot`` key is ``attention`` when every declared project is frozen.
 * ``<id>:quota``: the live ``settings.quota.compute_time_seconds`` against the declared one. A project
   declared ``limits: alert_only`` must have no quota; 0 and absent both mean none.
@@ -248,9 +249,14 @@ class _PreviousFreshness(_Answer):
     level: str | None = None
 
 
+class _PreviousEndpoint(_Answer):
+    current_state: str | None = None
+
+
 class _PreviousEntry(_Answer):
     consumption_period_start: str | None = None
     raw: _PreviousRaw | None = None
+    endpoints: dict[str, _PreviousEndpoint] = {}
     reading_freshness: _PreviousFreshness | None = None
 
 
@@ -486,12 +492,17 @@ def awake_from(previous: _Previous | None, pid: str, day: date) -> AwakeReading 
 
 def frozen_since(previous: _Previous | None, pid: str, day: date, reading: Reading, now: datetime) -> str | None:
     """When ``day``'s snapshot has this project in the same billing period with every one of
-    :data:`FROZEN_COUNTERS` equal to now, that snapshot's time; else ``None``. A frozen reading would
-    make the awake share 0% and pass, so it is never graded."""
+    :data:`FROZEN_COUNTERS` equal to now, and an endpoint of it was ``active`` at that check, that
+    snapshot's time; else ``None``. A frozen reading would make the awake share 0% and pass, so it is
+    never graded. Without an active endpoint at that check, flat counters are a real idle day: the
+    compute that ran then is metered by now, so an endpoint awake then proves the counters should have
+    moved, while one awake only now may not have reached the meter yet."""
     if previous is None or previous.checked_at.astimezone(timezone.utc).date() != day:
         return None
     entry = previous.projects.get(pid)
     if entry is None or entry.raw is None or entry.consumption_period_start != reading.period_start(now):
+        return None
+    if not any(endpoint.current_state == "active" for endpoint in entry.endpoints.values()):
         return None
     before, after = entry.raw.model_dump(), reading.project.model_dump()
     if all(before[name] is not None and before[name] == after[name] for name in FROZEN_COUNTERS):

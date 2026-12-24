@@ -530,8 +530,8 @@ def test_main_runs_the_check_and_refuses_a_bad_config(tmp_path: Path, monkeypatc
     assert neon.main(["--config", str(good)]) == 1  # a dry run exits 1 by run_check's rule
 
 
-def store_frozen(s3: FakeS3, fake: FakeNeon, pids: list[str], *, period: str = PERIOD) -> None:
-    """Yesterday's snapshot holds today's counters for ``pids``: Neon's reading did not move in a day."""
+def store_frozen(s3: FakeS3, fake: FakeNeon, pids: list[str], *, period: str = PERIOD, state: str = "active") -> None:
+    """Yesterday's snapshot holds today's counters for ``pids``, and one endpoint in ``state`` at that check."""
     s3.store(NOW - 2 * DAY, {A: 0})
     body = {
         "checked_at": (NOW - DAY).isoformat(),
@@ -539,6 +539,7 @@ def store_frozen(s3: FakeS3, fake: FakeNeon, pids: list[str], *, period: str = P
             pid: {
                 "consumption_period_start": period,
                 "raw": {name: fake.projects[pid][name] for name in neon.FROZEN_COUNTERS},
+                "endpoints": {"ep-idle-1": {"current_state": "idle"}, "ep-x-1": {"current_state": state}},
             }
             for pid in pids
         },
@@ -619,3 +620,23 @@ def test_a_malformed_period_start_makes_that_project_unknown(world, start):
     assert {measured[f"{A}:{key}"].state for key in ("compute", "awake", "quota", "max_cu")} == {"unknown"}
     assert "consumption_period_start" in measured[f"{A}:compute"].detail
     assert measured[f"{B}:compute"].state == "ok"
+
+
+def test_flat_counters_after_an_active_endpoint_are_frozen(world):
+    fake, s3 = world
+    store_frozen(s3, fake, [A], state="active")
+    measured = run(world)
+    assert measured[f"{A}:awake"].state == "unknown"
+    assert s3.snapshot("latest")["projects"][A]["reading_freshness"]["level"] == "STALE_READING"
+
+
+def test_flat_counters_after_every_endpoint_was_idle_are_an_idle_day(world):
+    fake, s3 = world
+    store_frozen(s3, fake, [A, B], state="idle")
+    measured = run(world)
+    assert measured[f"{A}:awake"].state == "ok"
+    assert measured[f"{A}:awake"].value == 0.0
+    alpha = s3.snapshot("latest")["projects"][A]
+    assert alpha["reading_freshness"] == {"level": "OK"}
+    assert alpha["awake_share"] == 0.0
+    assert measured["snapshot"].state == "ok"  # every project idle is not a frozen snapshot
