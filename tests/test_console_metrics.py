@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -99,3 +100,21 @@ def test_an_event_driven_component_reads_stale_or_unknown_instead_of_its_binding
     assert console_metrics.state(guard, old, NOW) == "attention"
     assert console_metrics.state(health, old, NOW) == "stale"
     assert [row[5] for row in console_metrics.tables(found, {}, [], NOW).component] == ["health", "health"]
+
+
+def test_a_check_that_could_not_be_read_keeps_no_result_from_an_earlier_run(server: str, tmp_path: Path) -> None:
+    found = rows(tmp_path, {
+        "a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\nsubstrate: shared-box\n"
+                  "origin: systemd:x\ncadence_minutes: 60\n",
+        "b.yaml": "component_id: b\nowning_repo: example\nlifecycle: in-service\nsubstrate: shared-box\n"
+                  "origin: systemd:y\ncadence_minutes: 60\n",
+    })
+    now = datetime.now(timezone.utc)
+    both = {name: Result(name, "ok", "fine", now, 60, None) for name in ("a", "b")}
+    _ = console_metrics.store(server, "console", console_metrics.tables(found, both, [], now))
+    _ = console_metrics.store(server, "console", console_metrics.tables(found, {"a": both["a"]}, [], now))
+    import psycopg2
+
+    with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT component_id, state FROM console.component_now ORDER BY 1")
+        assert cursor.fetchall() == [("a", "ok"), ("b", "unknown")]

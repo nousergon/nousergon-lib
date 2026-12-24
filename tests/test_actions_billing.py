@@ -3,14 +3,9 @@
 from __future__ import annotations
 
 import io
-import os
-import shutil
-import subprocess
 import urllib.error
-from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
 from email.message import Message
-from pathlib import Path
 
 import pytest
 from hypothesis import given, settings
@@ -29,21 +24,6 @@ ARGS = ["--org", "example", "--daily-cap", "100", "--days", "2", "--bucket", "ex
 def item(day: str, quantity: float, repo: str | None = "private-a", **changes: object) -> dict[str, object]:
     return {"date": f"{day}T00:00:00Z", "product": "actions", "sku": "Actions Linux", "quantity": quantity,
             "unitType": "Minutes", "organizationName": "example", "repositoryName": repo, **changes}
-
-
-@pytest.fixture(scope="module")
-def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """A throwaway local Postgres: the write rule is SQL, so only a real server can test it."""
-    found = sorted(Path("/usr/lib/postgresql").glob("*/bin/pg_ctl")) or [Path(shutil.which("pg_ctl") or "")]
-    if not found[-1].is_file():
-        assert not os.environ.get("CI"), "CI must run the Postgres tests"
-        pytest.skip("no local Postgres")
-    root = tmp_path_factory.mktemp("pg")
-    ctl = [str(found[-1]), "-D", str(root / "data"), "-w", "-s"]
-    subprocess.run([*ctl, "initdb", "-o", "-A trust -U test"], check=True)
-    subprocess.run([*ctl, "-l", str(root / "log"), "-o", f"-k {root} -c listen_addresses=''", "start"], check=True)
-    yield f"host={root} user=test dbname=postgres"
-    subprocess.run([*ctl, "-m", "immediate", "stop"], check=True)
 
 
 @pytest.fixture

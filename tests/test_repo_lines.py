@@ -5,15 +5,10 @@ from __future__ import annotations
 import gzip
 import io
 import json
-import os
-import shutil
-import subprocess
 import tarfile
 import urllib.error
-from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from email.message import Message
-from pathlib import Path
 
 import boto3
 import pytest
@@ -73,21 +68,6 @@ def github(monkeypatch: pytest.MonkeyPatch) -> dict[str, bytes | int]:
     monkeypatch.setattr(repo_lines, "safe_urlopen", lambda request: io.BytesIO(answers[request.full_url.split("/")[5]]))
     monkeypatch.setenv("GITHUB_TOKEN", "t")
     return answers
-
-
-@pytest.fixture(scope="module")
-def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """A throwaway local Postgres: the write rule is SQL, so only a real server can test it."""
-    found = sorted(Path("/usr/lib/postgresql").glob("*/bin/pg_ctl")) or [Path(shutil.which("pg_ctl") or "")]
-    if not found[-1].is_file():
-        assert not os.environ.get("CI"), "CI must run the Postgres tests"
-        pytest.skip("no local Postgres")
-    root = tmp_path_factory.mktemp("pg")
-    ctl = [str(found[-1]), "-D", str(root / "data"), "-w", "-s"]
-    subprocess.run([*ctl, "initdb", "-o", "-A trust -U test"], check=True)
-    subprocess.run([*ctl, "-l", str(root / "log"), "-o", f"-k {root} -c listen_addresses=''", "start"], check=True)
-    yield f"host={root} user=test dbname=postgres"
-    subprocess.run([*ctl, "-m", "immediate", "stop"], check=True)
 
 
 def test_locks_copies_or_workflows_are_counted_wrongly(github: dict[str, bytes | int]) -> None:

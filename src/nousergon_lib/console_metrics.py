@@ -160,6 +160,9 @@ UPSERT_COMPONENT = """INSERT INTO component (component_id, product, owning_repo,
         lifecycle = excluded.lifecycle, cadence_minutes = excluded.cadence_minutes, state_from = excluded.state_from,
         declared_metrics = excluded.declared_metrics, loaded_at = excluded.loaded_at"""
 DELETE_GONE = "DELETE FROM component WHERE component_id <> ALL(%s)"
+#: A check this run did not read, because its file is missing, unreadable or no longer declared, keeps no result:
+#: an old one would show its last state as current until it aged to stale.
+DELETE_UNREAD = "DELETE FROM check_result WHERE check_id <> ALL(%s)"
 UPSERT_RESULT = """INSERT INTO check_result (check_id, status, summary, ran_at, cadence_minutes, run_id, loaded_at)
     VALUES (%s, %s, %s, %s, %s, %s, %s)
     ON CONFLICT (check_id) DO UPDATE SET status = excluded.status, summary = excluded.summary,
@@ -483,6 +486,7 @@ def store(database_url: str, schema: str, rows: Tables) -> bool:
         cursor.executemany(UPSERT_COMPONENT, rows.component)
         cursor.execute(DELETE_GONE, ([row[0] for row in rows.component],))
         cursor.executemany(UPSERT_RESULT, rows.check_result)
+        cursor.execute(DELETE_UNREAD, ([row[0] for row in rows.check_result],))
         cursor.executemany(UPSERT_METRIC, rows.metric_day)
     return runs
 
