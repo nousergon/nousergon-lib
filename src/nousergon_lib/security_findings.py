@@ -10,7 +10,7 @@ cannot be read is ``unknown``, never ``ok``.
 ``code_scanning``    open code scanning alerts, one family per repository and rule
 ``secret_scanning``  open secret scanning alerts, one family per repository and secret type
 ``images``           the newest image of each container registry repository, from its newest finished scan
-``patch``            hosts whose patch compliance is not compliant
+``patch``            the configured hosts' missing or failed patches, from each host's newest patch scan
 
 Basic image scanning runs only when an image is pushed, so an image that stays in the registry is never
 checked against a newer advisory. After reading the scans, each run starts a new scan of every newest image,
@@ -24,10 +24,14 @@ The config file is YAML (:class:`Config`)::
     grace_minutes: 360
     organization: example-org
     region: us-east-1
+    hosts: [i-0123456789abcdef0]
+
+``hosts`` is configuration, so a host that no longer exists, or has no patch scan, makes ``patch`` unknown: a
+replaced host must not silently drop out of the count.
 
 ``GH_TOKEN`` must read the organization's Dependabot, code scanning and secret scanning alerts. The host's role
 needs ``ecr:DescribeRepositories``, ``ecr:DescribeImages``, ``ecr:DescribeImageScanFindings``,
-``ecr:StartImageScan`` and ``ssm:ListResourceComplianceSummaries``. A detail names a family and how many findings
+``ecr:StartImageScan`` and ``ssm:DescribeInstancePatchStates``. A detail names a family and how many findings
 it holds, never a secret's value or a finding's text.
 """
 
@@ -71,6 +75,7 @@ class Config(BaseModel):
     grace_minutes: Annotated[int, Field(gt=0)]
     organization: Text
     region: Text
+    hosts: Annotated[list[Text], Field(min_length=1)]
 
 
 Get = Callable[[str], tuple[object, str]]
@@ -198,18 +203,20 @@ def image_families(ecr: Ecr) -> tuple[dict[str, dict[str, int]], list[str]]:
     return families, problems
 
 
-def patch_families(ssm: Ssm) -> dict[str, dict[str, int]]:
-    """Hosts that are not patch compliant, with the count of missing or failed patches."""
-    pages = ssm.get_paginator("list_resource_compliance_summaries").paginate(
-        Filters=[{"Key": "ComplianceType", "Values": ["Patch"], "Type": "EQUAL"},
-                 {"Key": "Status", "Values": ["NON_COMPLIANT"], "Type": "EQUAL"}])
+def patch_families(ssm: Ssm, hosts: Sequence[str]) -> tuple[dict[str, dict[str, int]], list[str]]:
+    """Each configured host's missing and failed patches, and each host that has no patch scan."""
+    states = {_field(item, "InstanceId"): item
+              for page in ssm.get_paginator("describe_instance_patch_states").paginate(InstanceIds=list(hosts))
+              for item in _list(page.get("InstancePatchStates"))}
     out: dict[str, dict[str, int]] = {}
-    for page in pages:
-        for item in _list(page.get("ResourceComplianceSummaryItems")):
-            count = _obj(item.get("NonCompliantSummary")).get("NonCompliantCount")
-            out[_field(item, "ResourceId")] = {
-                _field(item, "OverallSeverity").lower(): count if isinstance(count, int) and count > 0 else 1}
-    return out
+    for host in hosts:
+        if host not in states:
+            continue
+        counts = {name: n for name, key in (("missing", "MissingCount"), ("failed", "FailedCount"))
+                  if isinstance(n := states[host].get(key), int) and n > 0}
+        if counts:
+            out[host] = counts
+    return out, [f"{host}: no patch scan" for host in hosts if host not in states]
 
 
 def measure(config: Config, now: datetime, get: Get, ecr: Ecr, ssm: Ssm) -> list[Measurement]:
@@ -237,7 +244,8 @@ def measure(config: Config, now: datetime, get: Get, ecr: Ecr, ssm: Ssm) -> list
     except Exception as exc:  # noqa: BLE001
         out.append(measurement("images", None, [f"image scans not read: {failure_location(exc)}"]))
     try:
-        out.append(measurement("patch", patch_families(ssm), what="missing or failed patches"))
+        patches, missing = patch_families(ssm, config.hosts)
+        out.append(measurement("patch", patches, missing, "missing or failed patches"))
     except Exception as exc:  # noqa: BLE001
         out.append(measurement("patch", None, [f"patch compliance not read: {failure_location(exc)}"]))
     print(json.dumps({"component": config.check_id, "step": "read",

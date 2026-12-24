@@ -10,7 +10,7 @@ from nousergon_lib.run_check import derive
 
 NOW = datetime(2027, 1, 4, 12, tzinfo=timezone.utc)
 CONFIG = sf.Config(check_id="security-findings", bucket="example-bucket", cadence_minutes=10080,
-                   grace_minutes=360, organization="example-org", region="us-east-1")
+                   grace_minutes=360, organization="example-org", region="us-east-1", hosts=["i-0"])
 
 
 def github(pages: dict[str, list[list[dict[str, Any]]]]) -> sf.Get:
@@ -75,9 +75,10 @@ class Ssm:
     def get_paginator(self, _: str) -> Paginator:
         if isinstance(self.items, Exception):
             raise self.items
-        return Paginator([{"ResourceComplianceSummaryItems": self.items}])
+        return Paginator([{"InstancePatchStates": self.items}])
 
 
+PATCHED = [{"InstanceId": "i-0", "MissingCount": 0, "FailedCount": 0}]
 CLEAN_GITHUB = github({"dependabot": [[]], "code-scanning": [[]], "secret-scanning": [[]]})
 
 
@@ -96,7 +97,7 @@ def test_every_page_of_alerts_counts_and_one_family_is_one_finding_line() -> Non
     get = github({"dependabot": [[dep("django", "high")], [dep("django", "medium")]],
                   "code-scanning": [[{"repository": {"full_name": "org/app"}, "rule": {"id": "py/x", "severity": "error"}}]],
                   "secret-scanning": [[{"repository": {"full_name": "org/app"}, "secret_type": "example_key"}]]})
-    measured = by_key(sf.measure(CONFIG, NOW, get, Ecr({"app": complete()}), Ssm([])))
+    measured = by_key(sf.measure(CONFIG, NOW, get, Ecr({"app": complete()}), Ssm(PATCHED)))
     assert measured["dependabot"].state == "attention" and measured["dependabot"].value == 2
     assert "org/app pip/django (1 high, 1 medium)" in measured["dependabot"].detail
     assert "org/app example_key (1 critical)" in measured["secret_scanning"].detail
@@ -117,7 +118,7 @@ def test_an_image_without_a_finished_scan_is_reported_and_a_refused_rescan_withi
     ecr = Ecr({"app": complete(HIGH=2), "worker": {"imageScanStatus": {"status": "FAILED"}},
                "fresh": named("ScanNotFoundException"), "busy": {"imageScanStatus": {"status": "IN_PROGRESS"}}},
               start=named("LimitExceededException"))
-    images = by_key(sf.measure(CONFIG, NOW, CLEAN_GITHUB, ecr, Ssm([])))["images"]
+    images = by_key(sf.measure(CONFIG, NOW, CLEAN_GITHUB, ecr, Ssm(PATCHED)))["images"]
     assert images.state == "attention"
     assert "app (2 high)" in images.detail and "worker (1 not scanned)" in images.detail
     assert "fresh (1 not scanned)" in images.detail and "busy" not in images.detail
@@ -126,14 +127,20 @@ def test_an_image_without_a_finished_scan_is_reported_and_a_refused_rescan_withi
 
 def test_a_rescan_that_fails_for_another_reason_makes_images_unknown() -> None:
     ecr = Ecr({"app": complete()}, start=named("AccessDeniedException"))
-    images = by_key(sf.measure(CONFIG, NOW, CLEAN_GITHUB, ecr, Ssm([])))["images"]
+    images = by_key(sf.measure(CONFIG, NOW, CLEAN_GITHUB, ecr, Ssm(PATCHED)))["images"]
     assert images.state == "unknown" and "scan not started" in images.detail
 
 
 def test_each_source_is_routed_apart_through_its_condition() -> None:
-    patch = Ssm([{"ResourceId": "i-0", "OverallSeverity": "CRITICAL", "NonCompliantSummary": {"NonCompliantCount": 3}}])
+    patch = Ssm([{"InstanceId": "i-0", "MissingCount": 3, "FailedCount": 1}])
     measured = sf.measure(CONFIG, NOW, CLEAN_GITHUB, Ecr({"app": complete()}), patch)
     status, _, findings = derive(measured, sf.KEYS, NOW, NOW)
     assert status == "attention"
-    assert findings == [{"key": "patch", "detail": "1 with open missing or failed patches: i-0 (3 critical)",
+    assert findings == [{"key": "patch", "detail": "1 with open missing or failed patches: i-0 (1 failed, 3 missing)",
                          "condition": "security_patch"}]
+
+
+def test_a_configured_host_without_a_patch_scan_makes_patch_unknown_not_clean() -> None:
+    config = CONFIG.model_copy(update={"hosts": ["i-0", "i-gone"]})
+    patch = by_key(sf.measure(config, NOW, CLEAN_GITHUB, Ecr({"app": complete()}), Ssm(PATCHED)))["patch"]
+    assert patch.state == "unknown" and "i-gone: no patch scan" in patch.detail
