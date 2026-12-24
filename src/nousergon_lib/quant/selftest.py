@@ -69,8 +69,10 @@ import platform
 import signal
 import threading
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from types import FrameType
+from typing import Any, NamedTuple, Required, TypedDict
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +88,34 @@ class SelfTestTimeout(Exception):
     """Raised when a case exceeds its wall-clock budget."""
 
 
+class _CaseRecord(TypedDict, total=False):
+    """One case's row in the artifact body.
+
+    ``expected`` and the measured numbers are ``None`` only on a row that never
+    ran (a malformed case, or one harvested before it could execute). A row
+    carries only the facts that apply to how it ended, so beyond ``case``,
+    ``description``, ``inputs``, ``expected`` and ``verdict`` every key is
+    optional rather than a key some rows omit by accident.
+    """
+
+    case: Required[str]
+    description: Required[str]
+    inputs: Required[object]
+    expected: Required[float | None]
+    verdict: Required[str]
+    actual: float | None
+    abs_error: float | None
+    tolerance: float | None
+    wall_clock_seconds: float
+    known_gap: bool
+    gap_issue: str | None
+    known_gap_note: str
+    timed_out: bool
+    errored: bool
+    error_class: str
+    error_msg: str
+
+
 class Case(NamedTuple):
     """One known-answer, metamorphic, degenerate or convention check.
 
@@ -97,7 +127,9 @@ class Case(NamedTuple):
     alone.
 
     ``inputs`` is published verbatim in the artifact: a reader must be able to
-    re-derive ``expected`` on paper without opening the battery's source.
+    re-derive ``expected`` on paper without opening the battery's source. The
+    runner copies it into the row untouched, so it is typed as the mapping a
+    caller supplies; a caller's own keys and values stay its own.
 
     ``known_gap`` marks a case that pins behaviour believed WRONG, so a reader
     never mistakes its PASS for an endorsement — see the ``run_self_test``
@@ -110,7 +142,7 @@ class Case(NamedTuple):
 
     name: str
     description: str
-    inputs: dict
+    inputs: Mapping[str, object]
     expected: float
     compute: Callable[[], float]
     tolerance: float = 1e-9
@@ -178,9 +210,9 @@ def code_sha(package_root: str | os.PathLike[str] | None = None) -> str:
         ref_path = git_dir / ref
         if ref_path.is_file():
             return ref_path.read_text().strip()
-        for line in (git_dir / "packed-refs").read_text().splitlines():
-            if line.endswith(" " + ref):
-                return line.split(" ", 1)[0].strip()
+        for packed_line in (git_dir / "packed-refs").read_text().splitlines():
+            if packed_line.endswith(" " + ref):
+                return packed_line.split(" ", 1)[0].strip()
         return "unknown"
     except Exception:  # noqa: BLE001 — provenance never blocks the battery
         return "unknown"
@@ -215,7 +247,7 @@ def _call_with_timeout(fn: Callable[[], float], seconds: float) -> float:
             )
         return value
 
-    def _fire(_signum, _frame):
+    def _fire(_signum: int, _frame: FrameType | None) -> None:
         raise SelfTestTimeout(f"case exceeded its {seconds:g}s budget")
 
     previous = signal.signal(signal.SIGALRM, _fire)
@@ -296,29 +328,38 @@ def run_self_test(
             "UNKNOWN. No correctness guarantee is granted this cycle.",
             type(exc).__name__, exc, exc_info=True,
         )
-        return {**header, "status": "error", "verdict": UNKNOWN, "cases": [],
-                "n_cases": 0, "n_failed": 0, "n_errored": 0, "n_known_gaps": 0,
-                "error_class": type(exc).__name__, "error_msg": str(exc)[:500],
-                "wall_clock_seconds": round(time.monotonic() - started, 3)}
+        # The whole header goes back out, exactly as built: a caller's own
+        # ``extra_header`` fields are part of the artifact on every path.
+        failed: dict[str, object] = {
+            **header, "status": "error", "verdict": UNKNOWN, "cases": [],
+            "n_cases": 0, "n_failed": 0, "n_errored": 0, "n_known_gaps": 0,
+            "error_class": type(exc).__name__, "error_msg": str(exc)[:500],
+            "wall_clock_seconds": round(time.monotonic() - started, 3),
+        }
+        return failed
 
-    records: list[dict] = []
+    records: list[_CaseRecord] = []
     for index, case in enumerate(cases):
         try:
-            record: dict[str, Any] = {
+            # A provider that returned a well-formed LIST of malformed items
+            # gets past the materialisation guard above and raises here,
+            # outside every handler — taking down the stage this module must
+            # never be able to fail. Recorded as UNKNOWN, never as a pass.
+            # ``case`` is whatever the provider put in the list, so every read
+            # of it is checked at runtime rather than assumed.
+            inputs: object = case.inputs
+            record: _CaseRecord = {
                 "case": case.name,
                 "description": case.description,
-                "inputs": case.inputs,
+                "inputs": inputs,
                 "expected": case.expected,
                 "actual": None,
                 "abs_error": None,
                 "tolerance": case.tolerance,
                 "verdict": UNKNOWN,
+                "wall_clock_seconds": 0.0,
             }
         except Exception as exc:  # noqa: BLE001 — see CONTRACT: never raises
-            # A provider that returned a well-formed LIST of malformed items gets
-            # past the materialisation guard above and would otherwise raise
-            # here, outside every handler — taking down the stage this module
-            # must never be able to fail. Recorded as UNKNOWN, never as a pass.
             logger.error(
                 "self-test: case %d is not a Case (%s: %s) => UNKNOWN",
                 index, type(exc).__name__, exc,
@@ -350,8 +391,9 @@ def run_self_test(
             error = abs(actual - case.expected)
             record["actual"] = actual
             record["abs_error"] = error
-            record["verdict"] = PASS if error <= case.tolerance else FAIL
-            if record["verdict"] == FAIL:
+            verdict = PASS if error <= case.tolerance else FAIL
+            record["verdict"] = verdict
+            if verdict == FAIL:
                 logger.error(
                     "self-test case FAILED: %s expected=%r actual=%r abs_error=%r "
                     "tolerance=%r", case.name, case.expected, actual, error,
@@ -390,17 +432,20 @@ def run_self_test(
     else:
         verdict = PASS
 
-    body = {**header, "status": "ok", "verdict": verdict, "cases": records,
-            "n_cases": len(records), "n_failed": n_failed, "n_errored": n_errored,
-            "n_known_gaps": n_known_gaps,
-            "wall_clock_seconds": round(time.monotonic() - started, 3)}
+    body: dict[str, object] = {
+        **header, "status": "ok", "verdict": verdict, "cases": records,
+        "n_cases": len(records), "n_failed": n_failed, "n_errored": n_errored,
+        "n_known_gaps": n_known_gaps,
+        "wall_clock_seconds": round(time.monotonic() - started, 3),
+    }
 
+    libraries = resolved_libraries
     if verdict == PASS:
         logger.info(
             "self-test PASS — %d/%d known-answer cases agreed on %s (%s); "
             "%d of them PIN a known gap rather than endorse it",
-            len(records), len(records), header["python"],
-            ", ".join(f"{k} {v}" for k, v in header["libraries"].items()),
+            len(records), len(records), platform.python_version(),
+            ", ".join(f"{k} {v}" for k, v in libraries.items()),
             n_known_gaps,
         )
     elif verdict == UNKNOWN:
@@ -415,7 +460,7 @@ def run_self_test(
             "hand-derived expectation on the DEPLOYED libraries (%s). THIS "
             "CYCLE'S NUMBERS ARE NOT TRUSTWORTHY.",
             n_failed, len(records),
-            ", ".join(f"{k} {v}" for k, v in header["libraries"].items()),
+            ", ".join(f"{k} {v}" for k, v in libraries.items()),
         )
     return body
 
