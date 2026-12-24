@@ -1,63 +1,15 @@
 #!/usr/bin/env python3
 """llm_endpoint_probe — one `max_tokens=1` completion, one bounded verdict.
 
-WHY THIS EXISTS (alpha-engine-config-I10230, second adoption of I10037)
--------------------------------------------------------------------------
-The same shape — POST one `max_tokens=1` completion at an LLM endpoint, then
-classify the response into a bounded verdict vocabulary — existed in THREE
-places with three drifting copies of the marker lists and vocabularies:
+Probe endpoint liveness with a single completion and a shared verdict vocabulary
+so callers do not maintain drifting marker lists. This does not test declared
+capabilities such as structured outputs, tool choice, web search or streaming.
 
-  1. `nous-ergon-ops/alpha-engine-dashboard/live/infrastructure/bin/
-     router_funded_depth_probe.py` (`_request`, `classify`, `probe_entry`) —
-     an AUTHENTICATED call against the router's TLS edge, one `(provider,
-     model, route, credential)` tuple at a time, to prove an entry actually
-     serves rather than merely being funded.
-  2. `nous-ergon-ops/alpha-engine-dashboard/live/infrastructure/bin/
-     router_degraded_mode_drill.py` (`_serve_probe_request`, `classify_serve`)
-     — added by `nous-ergon-ops-PR1130`'s D5 assertion, an UNAUTHENTICATED
-     call at a resolved LOOPBACK endpoint while the router is down, to prove
-     the wire the drill just resolved to actually carries a byte.
-     `shared-code-policy.md`'s second-adoption trigger fired here and was
-     deliberately NOT taken, with the rationale recorded inline in that
-     file: lifting would have gated PR1130 on a `nousergon-lib` release, and
-     `router_funded_depth_probe.py` was (and remains) a sibling script on the
-     box with no importable package.
-
-The third adoption is this module. `alpha-engine-config/scripts/
-probe_llm_capabilities.py` was named as a candidate third copy in
-I10230's filing but, on inspection at lift time, answers a DIFFERENT
-question — whether a DECLARED capability (structured outputs, tool_choice,
-web_search, streaming) is honoured, with its own {ok, fail, advisory,
-skipped} vocabulary over a full completion — not "does this endpoint serve
-at all" over a `max_tokens=1` probe. It has no `UNFUNDED_MARKERS`-shaped
-constant, no `classify(status, body)` function, and nothing in this fleet's
-tree does. It is out of scope for this lift; see the migration PR for the
-measured finding.
-
-THE VOCABULARY THAT WON, AND WHAT WAS LOSSY
----------------------------------------------
-`classify()` below keeps copy 1's (`router_funded_depth_probe.classify`)
-verdict set and documented ORDERING CONTRACT verbatim — money before
-credentials, the proxy's own refusal before the generic 400 bucket — and
-inserts copy 2's `dlp_blocked` verdict ahead of the whole 4xx family, exactly
-where copy 2 already placed it. The two marker lists (`UNFUNDED_MARKERS`,
-copy 2's DLP markers) are unioned rather than picked: nothing a either copy's
-list already caught stops being caught.
-
-Nothing is lost migrating copy 1 (`router_funded_depth_probe.py`): its
-verdict set was already the superset minus `dlp_blocked`, which it cannot
-reach in practice (it calls the router's TLS edge directly with its own
-credential, never the box's DLP-scanning loopback proxy) but which costs it
-nothing to carry.
-
-Migrating copy 2 (`router_degraded_mode_drill.py`) is a **measured, benign
-behaviour change**: `classify_serve` never carried the HTML-body
-(`wrong_path`) test, so a body opening `<!doctype ...>` fell through to
-`error` there. After this lift the same body classifies `wrong_path`. Copy
-2's own `SERVE_OK_VERDICTS = {"servable", "cooled_down"}` treats both
-`error` and `wrong_path` as failures, so the drill's D5 PASS/FAIL outcome is
-UNCHANGED — only the label attached to an HTML-body failure becomes more
-specific (a route-prefix defect rather than an unclassified one).
+Calls may target an authenticated TLS edge or a loopback proxy. Classification
+keeps funding, credentials, proxy refusals and route defects distinct because
+they require different fixes. HTML bodies classify as `wrong_path`, not a
+generic `error`; both are failures for callers accepting only `servable` and
+`cooled_down`.
 
 CONTRACT PRESERVED VERBATIM (do not weaken any of these in this module)
 ---------------------------------------------------------------------
@@ -71,7 +23,7 @@ CONTRACT PRESERVED VERBATIM (do not weaken any of these in this module)
 * `unfunded` and `unauthorized` are never folded into each other or into
   `error` — different fix, different owner.
 * The verdict vocabulary is CLOSED (`VERDICTS`) — a bounded CloudWatch
-  metric dimension per `observability-policy` §4. `classify()` cannot
+  metric dimension. `classify()` cannot
   return anything outside it.
 """
 
@@ -114,14 +66,9 @@ def _validate_url(url: str) -> str:
 #: and a probe that joins differently exercises a URL no consumer requests.
 #: The Anthropic SDK's base excludes the version and appends
 #: ``/v1/messages``; the OpenAI SDK's base INCLUDES it and appends
-#: ``/chat/completions``. This was ``/v1/chat/completions`` until 2026-09-15:
-#: the egress proxy prepends each upstream's declared ``path_prefix``, so
-#: ``api.z.ai`` (prefix ``/api/paas/v4``) received
-#: ``/api/paas/v4/v1/chat/completions`` and 404'd, and the router degraded-mode
-#: drill failed ``glm-5.3-direct`` — an endpoint every real consumer reaches
-#: fine. Hosts whose prefix is ``/v1`` (moonshot, x.ai) were exposed the same
-#: way; ``api.deepseek.com`` (no prefix) serves both spellings, which is why
-#: the defect stayed hidden.
+#: ``/chat/completions``; adding another version prefix can cause a 404
+#: behind a proxy that prepends the upstream prefix, even when real SDK
+#: requests succeed.
 WIRE_PATHS: dict[str, str] = {
     "anthropic": "/v1/messages",
     "openai": "/chat/completions",
@@ -195,7 +142,7 @@ def request(
 # ── verdict vocabulary ───────────────────────────────────────────────────────
 
 #: The closed set `classify()` may return. A bounded CloudWatch metric
-#: dimension (`observability-policy` §4) — adding a verdict is a deliberate
+#: dimension — adding a verdict is a deliberate
 #: edit here, never an implicit new string at a call site.
 VERDICTS: tuple[str, ...] = (
     "servable",
@@ -212,9 +159,8 @@ VERDICTS: tuple[str, ...] = (
 )
 
 #: Substrings that turn a refusal into an UNFUNDED verdict, matched
-#: case-insensitively against the response body. Union of both prior
-#: copies' lists — every phrase either fleet component actually received
-#: from a provider. Extending this list is how a new provider's exhaustion
+#: case-insensitively against the response body. These are provider
+#: refusal phrases. Extending this list is how a new provider's exhaustion
 #: language is taught. An unmatched refusal falls through to
 #: `unauthorized`/`error` rather than being guessed at: calling a credential
 #: problem "unfunded" sends someone to a billing page over a rotated key.
@@ -239,9 +185,8 @@ ROUTE_UNCONFIGURED_MARKER = "unknown upstream host"
 
 #: The proxy's DLP refusal. A BLOCK is not a broken leg — it is the control
 #: working on a body the caller sent, and it must never be graded as a
-#: provider/endpoint failure. Copy 2's addition; copy 1 cannot reach this
-#: verdict in practice (it calls the router's TLS edge directly, never the
-#: box's DLP-scanning loopback proxy) but carries it at zero cost.
+#: provider/endpoint failure. Direct TLS-edge calls bypass the loopback
+#: proxy and its DLP checks.
 DLP_BLOCK_MARKERS: tuple[str, ...] = ("dlp", "secret detected", "blocked by", "gitleaks")
 
 #: A body that is an HTML DOCUMENT rather than an API error. Provider APIs
@@ -266,10 +211,7 @@ def _is_html(body: str) -> bool:
 def classify(status: int, body: str) -> str:
     """One verdict per response, always a member of :data:`VERDICTS`.
 
-    ORDER IS THE CONTRACT — carried verbatim from `router_funded_depth_
-    probe.classify`, with `dlp_blocked` inserted ahead of the whole 4xx
-    family exactly where `router_degraded_mode_drill.classify_serve` already
-    placed it:
+    Classification order distinguishes failures needing different fixes:
 
     * `dlp_blocked` first among refusals, because it is the only 4xx
       produced by THIS fleet's own control rather than by the provider, and
@@ -328,13 +270,8 @@ def probe(
 ) -> ProbeResult:
     """Convenience wrapper: one `request()` + `classify()`, as a result dict.
 
-    Neither prior copy called anything named `probe` — each built its own
-    result envelope with fields the other did not carry (`model` vs.
-    `registry_id`, `duration_s`, `skip_reason`, ...), so this module does
-    not impose one. It provides `request`/`classify` as the two functions
-    every call site actually shares, and this wrapper for a caller that
-    wants the common case (status, body, verdict) with no envelope of its
-    own opinion.
+    Callers needing their own envelope can use `request` and `classify`
+    separately; this wrapper supplies only status, body and verdict.
     """
     status, body = request(
         base_url, wire=wire, model=model, path=path, headers=headers, timeout=timeout
