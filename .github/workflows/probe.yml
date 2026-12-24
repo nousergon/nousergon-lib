@@ -12,4 +12,5 @@ jobs:
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: curl -sS -i -X POST -H "Authorization: Bearer $GH_TOKEN" -d '{}' "https://api.github.com/repos/$GITHUB_REPOSITORY/issues" | grep -iE '^HTTP|message'
+        run: |
+          curl -sS -i -X POST -H "Authorization: Bearer $GH_TOKEN" -d '{}' "https://api.github.com/repos/$GITHUB_REPOSITORY/issues" | grep -iE '^HTTP|message'
