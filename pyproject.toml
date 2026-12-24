@@ -190,7 +190,7 @@ type-check = [
 ]
 
 [tool.setuptools_scm]
-# A copy without Git history, such as the one GitHub unpacks for an action, has no tag to read.
+# An archive from GitHub carries its version in .git_archival.txt. Any other copy without Git history has none.
 fallback_version = "0.0.0"
 
 [tool.setuptools]
