@@ -122,9 +122,10 @@ class Project:
         body: dict[str, JsonValue] = {**settings, "unique": ["slug"]}
         return Held.model_validate_json(self._call("POST", f"{API_URL}checks/", self.key, body))
 
-    def ping(self, check: Held) -> None:
+    def ping(self, check: Held, pinged: set[str]) -> None:
         if not check.ping_url.startswith(PING_URL):
             raise ValueError("the ping address is not the vendor's")
+        pinged.add(check.slug)
         # The vendor answers 200 also for a ping that it dropped, with the reason after the OK.
         if self._call("POST", check.ping_url, {}).strip() != b"OK":
             raise ValueError("the first ping was not taken")
@@ -135,10 +136,13 @@ def _differs(want: dict[str, JsonValue], held: Held) -> list[str]:
     return [field for field, value in want.items() if type(has.get(field)) is not type(value) or has[field] != value]
 
 
-def settle(project: Project, want: dict[str, JsonValue], held: list[Held], *, write: bool) -> tuple[State, str]:
+def settle(project: Project, want: dict[str, JsonValue], held: list[Held], *, write: bool,
+           pinged: set[str]) -> tuple[State, str]:
     """Bring one check to its settings if ``write``, and say how it is now."""
     if len(held) > 1:
         return "attention", f"{len(held)} checks have this slug: delete all but one on the project's page"
+    if held and held[0].model_extra and held[0].model_extra.get("schedule") and held[0].model_extra.get("timeout") is None:
+        return "attention", "the check has a cron schedule and no timeout: change it on the project's page"
     did, waited, missed = "", bool(held) and held[0].status == "new", False
     if write and (not held or _differs(want, held[0])):
         did = "updated; " if held else "created; "
@@ -150,7 +154,7 @@ def settle(project: Project, want: dict[str, JsonValue], held: list[Held], *, wr
     if differs := _differs(want, now):
         return "attention", f"{did}the vendor holds another {', '.join(differs)}"
     if write and now.status == "new":
-        project.ping(now)
+        project.ping(now, pinged)
         if waited:  # the ping of the run that created it was not sent, or the check filters it out
             return "attention", f"{did}it was never pinged until now: if the next run says so too, it refuses pings"
         return "ok", f"{did}as declared, and armed with a first ping"
@@ -177,12 +181,25 @@ def sync(project: Project, declared: Sequence[Declared], *, kind: str, most: int
         problems.append(f"{undeclared} checks are not in the list: delete them on the project's page, or declare them")
     found: dict[str, tuple[State, str]] = {
         PROJECT: ("attention", "; ".join(problems)) if problems else ("ok", f"one channel, {len(declared)} of {most} checks")}
+    pinged: set[str] = set()
     for check in declared:
         want: dict[str, JsonValue] = {**cast(dict[str, JsonValue], check.model_dump()), "channels": channels[0] if len(channels) == 1 else ""}
         try:
-            found[check.slug] = settle(project, want, [one for one in held if one.slug == check.slug], write=write)
+            found[check.slug] = settle(project, want, [one for one in held if one.slug == check.slug], write=write, pinged=pinged)
         except Exception as failure:  # noqa: BLE001 -- one check that can't be written stops no other
             found[check.slug] = "unknown", _why(failure)
+    if pinged:
+        # Read after write: a plain OK can still mean a body filter discarded the ping.
+        refreshed = project.checks()
+        for slug in pinged:
+            if found[slug][0] == "unknown":
+                continue
+            matches = [one for one in refreshed if one.slug == slug]
+            if len(matches) != 1:
+                found[slug] = "unknown", "the first ping could not be verified: expected exactly one check"
+            elif matches[0].status == "new":
+                found[slug] = "attention", "the first ping did not arm it, so its silence alarms nobody"
+    for check in declared:
         print(json.dumps({"component": "healthchecks", "step": "settle", "check": check.slug,
                           "state": found[check.slug][0], "detail": found[check.slug][1]}), flush=True)
     return found
