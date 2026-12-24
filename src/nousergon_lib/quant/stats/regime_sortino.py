@@ -9,12 +9,12 @@ Canonical-alpha conventions:
   where ``return`` is a DECIMAL FRACTION. The canonical ``log_alpha_{h}d`` column
   is preferred over recomputing it: a re-derivation from the wide arithmetic
   columns is both lossy (they are 2dp-rounded percent) and a standing units
-  hazard. See :class:`ReturnUnits` and ``alpha-engine-config-I7661``.
+  hazard. See :class:`ReturnUnits`.
 - Headline metric: **Sortino** (downside-deviation denominator), NOT raw
   Sharpe. Only realizations below the threshold (zero alpha) contribute a
   shortfall; the sum of squared shortfalls is divided by the **full sample n**
   (above-target picks contribute an explicit zero), which is the Sortino (1991)
-  definition and the fleet convention pinned by alpha-engine-config-I7271.
+  definition and the fleet convention.
 - Sharpe surfaced as a SECONDARY diagnostic per stratum.
 
 Pick-level (cross-sectional), not portfolio-level (time-series): each pick is an
@@ -58,19 +58,13 @@ DEFAULT_MIN_PICKS_PER_STRATUM: int = 20
 
 # Horizons reported — RESOLVED FROM THE FLEET HorizonPolicy, never hardcoded.
 #
-# This was ``(10, 30)`` until alpha-engine-config-I7661. Both were retired by
-# config#1456 and orphaned by the config#1528 cutover: the long-format outcome
-# store carries no horizon-30 rows at all, and the legacy wide ``return_10d`` /
-# ``return_30d`` columns have had no producer since March. The metric was
-# therefore computing off 34 frozen rows dated 2026-03-04..03-13 — 30 of them
-# in the ``caution`` stratum, itself a regime label retired by the 3-class
-# taxonomy — and republishing them weekly. Four consecutive weekly artifacts
-# were identical net of run metadata, which no write-time freshness check can
-# see.
-#
-# An incomplete migration is the root cause, and the chokepoint is the fix:
-# config#1528 moved seven backtester readers onto ``HorizonPolicy`` and missed
-# this one.
+# Hardcoding two fixed horizons here starves the metric silently once those
+# horizons stop being produced: the metric keeps computing off the frozen rows
+# that still carry them and republishes them weekly, and no write-time freshness
+# check can see it, because four consecutive weekly artifacts come out identical
+# net of run metadata. Resolving the horizons from the one HorizonPolicy the
+# producers and readers already share is the fix: a horizon the fleet no longer
+# produces is no longer asked for.
 SUPPORTED_HORIZONS: tuple[int, ...] = DEFAULT_POLICY.all_horizons
 
 
@@ -173,8 +167,8 @@ class ReturnUnits(str, Enum):
     ``return_{h}d`` / ``spy_{h}d_return`` columns hold ``round(decimal*100, 2)``
     percent points — so a caller that does not state which it is holding is
     guessing, and a wrong guess produces plausible numbers rather than an
-    error. ``alpha-engine-config-I7661``: ``log(1 + 5.55)`` is a perfectly good
-    float, and that is exactly the problem.
+    error: ``log(1 + 5.55)`` is a perfectly good float, and that is exactly
+    the problem.
     """
 
     FRACTION = "fraction"
@@ -222,10 +216,10 @@ def _to_fraction(
     Fails LOUD rather than clipping. Two conditions raise:
 
     * a value at or below ``-1.0`` — the position went to zero or worse, so
-      ``log(1 + r)`` is genuinely undefined. The pre-I7661 code clipped
-      ``1 + r`` to ``1e-9``, which turned every such row into ``log_alpha ≈
-      -20.7``: an undefined quantity rendered as a finite number, and the
-      direct cause of the published ``mean_log_alpha`` of -6.44 (#7237's class).
+      ``log(1 + r)`` is genuinely undefined. Clipping ``1 + r`` to ``1e-9``
+      would turn every such row into ``log_alpha ≈ -20.7``: an undefined
+      quantity rendered as a finite number, and the direct cause of a badly
+      negative published ``mean_log_alpha``.
     * a value beyond ``_MAX_PLAUSIBLE_FRACTION`` after conversion — the column
       is almost certainly not in the units it was declared to be in. Raising
       here is the whole point: a future source swap must break the run, not
@@ -325,22 +319,20 @@ def _annualized_sortino_from_log_alphas(
     Sortino = mean(log_alpha) / downside_std(log_alpha) × sqrt(periods/year)
 
     Only picks below zero (the threshold) contribute a shortfall; the sum of
-    squared shortfalls is divided by the **full sample** — the fleet convention
-    (alpha-engine-config-I7271), identical to what every other Sortino in the
-    fleet computes. Returns ``None`` on insufficient sample, and on a downside
-    deviation of zero — which covers both a pure-upside sample (no pick below
-    threshold) and a downside dispersion under the IEEE-754 tolerance. In both
-    cases the RATIO is undefined; the denominator itself is reported separately
-    by :func:`_downside_std`.
+    squared shortfalls is divided by the **full sample** — identical to what
+    every other Sortino in the fleet computes. Returns ``None`` on insufficient
+    sample, and on a downside deviation of zero — which covers both a
+    pure-upside sample (no pick below threshold) and a downside dispersion under
+    the IEEE-754 tolerance. In both cases the RATIO is undefined; the
+    denominator itself is reported separately by :func:`_downside_std`.
 
     A regime-conditional Sortino has no claim on a different denominator than a
     portfolio-level one: stratifying by regime changes WHICH observations are in
     the sample, not how a shortfall is normalised. Dividing by the below-target
-    count instead (the pre-config-I7638 behaviour) makes the statistic a
-    function of how many losing picks a stratum happens to contain — it inflates
-    the denominator by sqrt(n / n_down) and so UNDERSTATES Sortino by that
-    factor, differently in each stratum, which is precisely the comparison a
-    bull-minus-bear spread makes.
+    count instead makes the statistic a function of how many losing picks a
+    stratum happens to contain — it inflates the denominator by sqrt(n / n_down)
+    and so UNDERSTATES Sortino by that factor, differently in each stratum,
+    which is precisely the comparison a bull-minus-bear spread makes.
     """
     if log_alphas.size < 2:
         return None
@@ -422,7 +414,7 @@ def _resolve_log_alphas(
     primary horizon, already computed by the producer that owns the definition.
     Reading it beats re-deriving it from the wide arithmetic columns, which are
     a 2dp-rounded PERCENT projection of the same numbers — lossy on top of the
-    units hazard that made this metric wrong (alpha-engine-config-I7661).
+    units hazard that made this metric wrong.
 
     Horizons with no published log-alpha fall back to the arithmetic path,
     which now demands a stated unit convention.
@@ -454,7 +446,7 @@ def _stratum_metrics(
     the caller filters those out of the headline spread metric.
     """
     # Column names resolve from the HorizonPolicy chokepoint — never
-    # f-string-assembled here (config#1456's root cause, EPIC config#1483).
+    # f-string-assembled here, so a rename never silently starves a reader.
     cols = policy.outcome_columns(horizon_days)
     return_col = cols.stock_return
     spy_col = cols.spy_return
@@ -533,9 +525,9 @@ def stratified_sortino_by_regime(
 
     ``units`` is REQUIRED and declares the convention of those arithmetic
     columns; there is no default because the fleet stores the same quantity
-    both ways and a wrong guess yields plausible numbers rather than an error
-    (alpha-engine-config-I7661). It is ignored for any horizon resolved from
-    the canonical log-alpha column, which is log-domain by definition.
+    both ways and a wrong guess yields plausible numbers rather than an error.
+    It is ignored for any horizon resolved from the canonical log-alpha column,
+    which is log-domain by definition.
 
     Returns one StratumMetrics per (regime, horizon) discovered. Strata
     below ``min_picks_per_stratum`` have None risk-adjusted metrics; n_picks
@@ -661,11 +653,10 @@ class InputWindow:
 
     A stage that publishes a fresh artifact containing five-month-old inputs is
     indistinguishable, to every WRITE-TIME freshness check the fleet has, from
-    one that is working — which is how four consecutive weekly
+    one that is working — which is how consecutive weekly
     ``regime/stratified_sortino`` artifacts came to be identical net of run
-    metadata without anything noticing (alpha-engine-config-I7661). Freshness
-    is a property of the INPUTS; recording them on the artifact is what makes it
-    checkable.
+    metadata without anything noticing. Freshness is a property of the INPUTS;
+    recording them on the artifact is what makes it checkable.
     """
 
     min_score_date: str | None
@@ -776,12 +767,10 @@ def assemble_t2_eval_payload(
     The consumer persists this via ``nousergon_lib.eval_artifacts`` writers.
 
     Spread keys are named from the HorizonPolicy — ``spread_21d`` /
-    ``spread_5d`` today. They were ``spread_10d`` / ``spread_30d`` until
-    alpha-engine-config-I7661; the dashboard's Regime page had ALREADY been
-    migrated to the policy-derived names (``views/15_Regime.py``, config#1456),
-    so every T2 tile on that page had been rendering an em-dash against an
-    artifact that never carried the keys it was reading. This rename repairs a
-    broken consumer rather than breaking a working one.
+    ``spread_5d`` today. The names were once fixed, and a consumer already
+    reading the policy-derived names rendered an em-dash against an artifact
+    that never carried them; deriving the keys from the policy keeps writer and
+    reader on one name.
 
     ``status`` / ``status_reason`` carry an explicit ``unmeasurable`` verdict
     rather than letting a run with no usable inputs render as an empty success,
