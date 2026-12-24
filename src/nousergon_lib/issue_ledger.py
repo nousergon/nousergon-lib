@@ -205,7 +205,7 @@ _ANY = re.compile(_REFERENCE)
 _CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?):?\s+" + _REFERENCE, re.IGNORECASE)
 _TRACKER = re.compile(r"^[^\w\n]*Tracker[^\w\n:]*:(.*)$", re.IGNORECASE | re.MULTILINE)
 _PULL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b")
-_WAITS = re.compile(r"^[ \t]*Waiting for:[ \t]*(?P<what>.+?)(?:[ \t]+until[ \t]+(?P<until>\d{4}-\d\d-\d\d))?[ \t\r.]*$",
+_WAITS = re.compile(r"^[ \t]*Waiting for:[ \t]*(?P<what>.*?\S)(?:[ \t]+until[ \t]+(?P<until>\d{4}-\d\d-\d\d)\.?)?[ \t\r]*$",
                     re.IGNORECASE | re.MULTILINE)
 
 
@@ -567,6 +567,10 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
     taken = {one.key for one in items.values() if one}
 
 
+    def ours(key: Key) -> bool:
+        """Also in a repository that is no longer read, such as one archived since: its pull requests stay proof."""
+        return key.repo.startswith(f"{settings.org.lower()}/")
+
     def recent(one: Thing) -> bool:
         return one.is_open or (one.closed is not None and one.closed > opened)
 
@@ -581,8 +585,10 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         return not any(one.is_open for one in named) if pull.is_open else not named
 
     for one in reading.things.values():
-        # An issue that an earlier run saw without a start has one now only if it changed, or something names it.
-        news = since is None or one.updated >= since or one.key in reading.naming or one.key in claimed
+        # An issue that an earlier run saw without a start has one now only if it changed, or something names it, or
+        # the settings changed.
+        news = (since is None or one.updated >= since or one.key in reading.naming or one.key in claimed
+                or one.assignees or one.labels & set(settings.start_labels))
         if one.key not in taken and recent(one) and (alone(one) if one.is_pull else news):
             items[one.id] = one
 
@@ -601,10 +607,10 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         if row:
             others |= {Key(f"{settings.org.lower()}/{name}", int(number)) for name, number in (one.split("#") for one in row.pulls)}
         for key in others - set(naming):
-            if key.repo in covered and (found := reading.things.get(key) or github.one(key)) and item.key in found.names:
+            if ours(key) and (found := reading.things.get(key) or github.one(key)) and item.key in found.names:
                 naming[key] = found
         named = sorted((pull for pull in naming.values() if pull.author not in settings.ignored_authors
-                        and pull.key.repo in covered), key=lambda pull: pull.created)
+                        and ours(pull.key)), key=lambda pull: pull.created)
         claim = claimed.get(item.key)
         begun = starts(item, past, named, claim, settings, row.started if row else None)
         if not begun:
