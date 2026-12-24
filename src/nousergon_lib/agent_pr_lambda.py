@@ -102,19 +102,21 @@ class _Lambda(Protocol):
     def invoke(self, *, FunctionName: str, Payload: bytes) -> dict[str, object]: ...
 
 
-def ask(function: str, region: str, role: str, request: Json) -> Json:
-    """Call the function once, as ``role`` of the caller's own account, and return its answer. A lost answer is
-    never asked for again by itself."""
+def ask(function: str, region: str, role: str | None, request: Json) -> Json:
+    """Call the function once and return its answer: as ``role`` of the caller's own account, or without one as the
+    caller. A lost answer is never asked for again by itself."""
     import boto3  # pyright: ignore[reportMissingTypeStubs]
     from botocore.config import Config  # pyright: ignore[reportMissingTypeStubs]
 
-    sts = cast(_Sts, boto3.client("sts", region_name=region))  # pyright: ignore[reportUnknownMemberType]
-    arn = f"arn:aws:iam::{sts.get_caller_identity()['Account']}:role/{role}"
-    lent = sts.assume_role(RoleArn=arn, RoleSessionName="agent-pr")["Credentials"]
+    lent: dict[str, str] = {}
+    if role is not None:
+        sts = cast(_Sts, boto3.client("sts", region_name=region))  # pyright: ignore[reportUnknownMemberType]
+        arn = f"arn:aws:iam::{sts.get_caller_identity()['Account']}:role/{role}"
+        lent = sts.assume_role(RoleArn=arn, RoleSessionName="agent-pr")["Credentials"]
     client = cast(_Lambda, boto3.client(  # pyright: ignore[reportUnknownMemberType]
         "lambda", region_name=region, config=Config(read_timeout=ANSWER_SECONDS, retries={"total_max_attempts": 1}),
-        aws_access_key_id=lent["AccessKeyId"], aws_secret_access_key=lent["SecretAccessKey"],
-        aws_session_token=lent["SessionToken"]))
+        aws_access_key_id=lent.get("AccessKeyId"), aws_secret_access_key=lent.get("SecretAccessKey"),
+        aws_session_token=lent.get("SessionToken")))
     answer = client.invoke(FunctionName=function, Payload=json.dumps(request).encode())
     said = cast(Json, json.loads(cast(_Body, answer["Payload"]).read()))
     if "FunctionError" in answer:
@@ -126,7 +128,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="nousergon-agent-pr-call", description=(__doc__ or "").splitlines()[0])
     _ = parser.add_argument("--function", required=True)
     _ = parser.add_argument("--region", required=True)
-    _ = parser.add_argument("--role", required=True, help="the role in this account that may invoke the function")
+    _ = parser.add_argument("--role", help="the role in this account that may invoke the function; without it, the caller's own")
     actions = parser.add_subparsers(dest="action", required=True)
     opening = actions.add_parser("open", help="open a pull request from a pushed branch into main")
     _ = opening.add_argument("--title", required=True)
@@ -138,7 +140,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         _ = command.add_argument("--repo", required=True, help="repository name, without its owner")
         _ = command.add_argument("--head", required=True, help="open: the branch; merge: the full commit SHA")
     given = cast(Json, vars(parser.parse_args(argv)))
-    function, region, role = (str(given.pop(name)) for name in ("function", "region", "role"))
+    function, region = (str(given.pop(name)) for name in ("function", "region"))
+    role = cast("str | None", given.pop("role"))
     if file := cast("Path | None", given.pop("body_file", None)):
         given["body"] = file.read_text(encoding="utf-8")
     last = ask(function, region, role, given)

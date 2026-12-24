@@ -80,7 +80,8 @@ def test_only_a_fault_of_the_function_itself_fails_the_call(asked, last, alarms)
         ({"Payload": {"errorMessage": "mint"}, "FunctionError": "Unhandled"}, 1, {"outcome": "failed", "reason": "mint"}),
     ],
 )
-def test_a_session_hears_how_it_ended(monkeypatch, capsys, tmp_path, answer, code, printed):
+@pytest.mark.parametrize("role", ["asker", None])
+def test_a_caller_hears_how_it_ended(monkeypatch, capsys, tmp_path, answer, code, printed, role):
     calls = []
 
     def invoke(**request):
@@ -100,9 +101,9 @@ def test_a_session_hears_how_it_ended(monkeypatch, capsys, tmp_path, answer, cod
 
     monkeypatch.setattr(boto3, "client", client)
     (tmp_path / "body.md").write_text("Why.\n")
-    where = ["--function=ask", "--region=here", "--role=asker"]
+    where = ["--function=ask", "--region=here", *([f"--role={role}"] if role else [])]
     opening = ["open", "--repo=app", "--head=fix", "--title=Fix it", f"--body-file={tmp_path}/body.md", "--draft"]
     assert agent_pr_lambda.main([*where, *opening]) == code
     assert json.loads(capsys.readouterr().out) == printed
     assert [(call["FunctionName"], json.loads(call["Payload"])) for call in calls] == [("ask", OPEN)]
-    assert as_role == ["arn:aws:iam::123:role/asker"]
+    assert as_role == ["arn:aws:iam::123:role/asker" if role else None]
