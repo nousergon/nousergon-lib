@@ -257,8 +257,6 @@ class RepositorySettings(_Section):
     #: `fnmatch` patterns of every file the repository may track, and what to say of another; `*` crosses folders.
     allowed_files: Annotated[tuple[str, ...], Field(min_length=1)]
     refusal: str
-    #: A longer file, unless it is a lock file, is named in a warning.
-    warn_file_lines: Annotated[int, Field(gt=0)]
     #: Tracked YAML path relative to the repository root.
     artifact_registry: Path | None = None
     #: Operator-owned keys such as recovery or remediation.
@@ -651,10 +649,6 @@ def check_repository(settings_file: Path) -> int:
         for name in tracked:
             (tree / name).parent.mkdir(parents=True, exist_ok=True)
             _ = shutil.copy2(repository / name, tree / name, follow_symlinks=False)
-        for name in tracked:
-            lines = (tree / name).read_bytes().count(b"\n")
-            if lines > settings.warn_file_lines and not _is_lock(name):
-                print(f"::warning::{name} has {lines} lines, over {settings.warn_file_lines}")
         fetch = cache(host_release.download)
         paths = [Path(name) for name in tracked]
         folders = sorted({p.parent for p in paths if p.name in ("config.yaml", "check.yaml", "deploy-alarm.json")})
