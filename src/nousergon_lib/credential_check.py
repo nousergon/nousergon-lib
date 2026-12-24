@@ -15,23 +15,27 @@ failure of a job that uses it. This asks each provider with a cheap GET request.
         parameter: /example/billing-token
         url: https://api.github.com/user
         headers: {Authorization: "Bearer {secret}"}
-        needs: [https://api.github.com/orgs/acme/settings/billing/usage]
+        reads: [/orgs/acme/settings/billing/usage]
+        creates: [/repos/acme/widgets/issues]
         expiry_header: github-authentication-token-expiration
 
-``parameter`` names an SSM parameter. ``{secret}`` in ``url``, or in a header, stands for its value. ``needs`` are
-addresses that the job behind the token has to read: a provider also accepts a token that lacks the access for them.
+``parameter`` names an SSM parameter. ``{secret}`` in ``url``, or in a header, stands for its value. A provider also
+accepts a token that lacks the access its job needs, so name that too, as paths on the host of ``url``: the secret goes
+to no other host. ``reads`` are read. ``creates`` are where the job creates something: each gets a POST with an empty
+object, which a provider refuses as incomplete (422) only after it has checked the access. List there only an address
+that has a required field, as a GitHub issue has its title; an empty request to another would create something.
 ``expiry_header`` names the answer's header that holds the last day. A provider that sends none has none for this token.
 
 ============= =====================================================================================================
-ok            accepted, every address of ``needs`` can be read, and it is good for more than ``warn_days``
-attention     refused (401), or it can't read an address of ``needs`` (401, 403, 404), or it ends within ``warn_days``,
-              or no value is stored
+ok            accepted, with the access for all of ``reads`` and ``creates``, and good for more than ``warn_days``
+attention     refused (401), or without the access for one of those (401, 403, 404), or it ends within ``warn_days``, or
+              no value is stored
 unknown       everything else: an outage, a time limit, a 403 from ``url``, which GitHub also sends to a caller that
-              asks too often, a redirect, a value that can't be read
+              asks too often, a redirect, an empty POST that was accepted, a value that can't be read
 ============= =====================================================================================================
 
 :func:`nousergon_lib.run_check.run_check` publishes the verdict. A finding names the credential, the HTTP status and
-an address as the config writes it. No secret, answer or exception text is printed or published.
+a path as the config writes it. No secret, answer or exception text is printed or published.
 """
 
 from __future__ import annotations
@@ -44,6 +48,7 @@ from email.utils import parsedate_to_datetime
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Final, Literal, cast
+from urllib.parse import urlsplit
 
 import requests
 import yaml
@@ -61,10 +66,12 @@ from nousergon_lib.yaml_strict import safe_load_unique
 SECRET: Final = "{secret}"  # noqa: S105 - the placeholder, not a secret
 TIMEOUT_SECONDS: Final = 15
 LACKS_ACCESS: Final = (401, 403, 404)  # GitHub answers 404 for a private repository that the token can't see
+INCOMPLETE: Final = 422  # the answer to an empty POST from a caller who may create there
 
 State = Literal["ok", "attention", "unknown"]
 Text = Annotated[str, StringConstraints(min_length=1)]
 Address = Annotated[str, StringConstraints(pattern=r"^https://[^/\s{]+(/\S*)?$")]
+OnHost = Annotated[str, StringConstraints(pattern=r"^/\S*$")]
 
 
 class Credential(BaseModel):
@@ -74,7 +81,8 @@ class Credential(BaseModel):
     parameter: Text
     url: Address
     headers: dict[Text, Text] = {}
-    needs: list[Address] = []
+    reads: list[OnHost] = []
+    creates: list[OnHost] = []
     expiry_header: Text | None = None
 
     @model_validator(mode="after")
@@ -124,26 +132,29 @@ def _last_day(text: str) -> datetime:
 def ask(item: Credential, secret: str, now: datetime, warn_days: int) -> tuple[State, str]:
     """One credential's state, from its provider's answers."""
 
-    def get(session: requests.Session, address: str) -> requests.Response:
+    host = "https://" + urlsplit(item.url).netloc
+
+    def send(session: requests.Session, method: Literal["GET", "POST"], address: str) -> requests.Response:
         headers = {name: value.replace(SECRET, secret) for name, value in item.headers.items()}
         # A redirect is not followed: the secret would go to the other host. The body is never read.
-        with session.get(address.replace(SECRET, secret), headers=headers, timeout=TIMEOUT_SECONDS,
-                         allow_redirects=False, stream=True) as reply:
+        with session.request(method, address.replace(SECRET, secret), headers=headers, timeout=TIMEOUT_SECONDS,
+                             json={} if method == "POST" else None, allow_redirects=False, stream=True) as reply:
             return reply
 
     with _session() as session:
-        reply = get(session, item.url)
+        reply = send(session, "GET", item.url)
         if reply.status_code == 401:
             return "attention", "the provider refuses it (HTTP 401)"
         if not 200 <= reply.status_code < 300:
             return "unknown", f"HTTP {reply.status_code} says nothing about the credential"
-        reads = {address: get(session, address).status_code for address in item.needs}
-    lacking = [f"{address} (HTTP {status})" for address, status in reads.items() if status in LACKS_ACCESS]
-    if lacking:
-        return "attention", f"accepted, but it can't read {', '.join(lacking)}"
-    unread = [f"{address} (HTTP {status})" for address, status in reads.items() if not 200 <= status < 300]
-    if unread:
-        return "unknown", f"accepted, but no answer about {', '.join(unread)}"
+        reads = [(f"GET {path}", send(session, "GET", host + path).status_code) for path in item.reads]
+        creates = [(f"POST {path}", send(session, "POST", host + path).status_code) for path in item.creates]
+    if lacking := [f"{what} (HTTP {status})" for what, status in reads + creates if status in LACKS_ACCESS]:
+        return "attention", f"accepted, but without the access for {', '.join(lacking)}"
+    unclear = [f"{what} (HTTP {status})" for what, status in reads if not 200 <= status < 300]
+    unclear += [f"{what} (HTTP {status})" for what, status in creates if status != INCOMPLETE]
+    if unclear:
+        return "unknown", f"accepted, but no clear answer about {', '.join(unclear)}"
     written = reply.headers.get(item.expiry_header) if item.expiry_header else None
     if written is None:
         return "ok", "accepted, and no last day is given" if item.expiry_header else "accepted"

@@ -33,6 +33,10 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Iterator[Provider]:
     state = Provider()
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers["Content-Length"]))
+            self.do_GET()
+
         def do_GET(self) -> None:
             state.seen.append((self.path, self.headers.get("Authorization")))
             status, headers = state.answers.get(self.path, (200, {}))
@@ -46,13 +50,13 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Iterator[Provider]:
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    real = requests.Session.get
+    real = requests.Session.request
 
-    def local(self: requests.Session, url: str, **kwargs: object) -> requests.Response:
+    def local(self: requests.Session, method: str, url: str, **kwargs: object) -> requests.Response:
         assert url.startswith("https://api.example.com/")
-        return real(self, url.replace("https://api.example.com", f"http://127.0.0.1:{server.server_port}"), **kwargs)  # pyright: ignore[reportArgumentType]
+        return real(self, method, url.replace("https://api.example.com", f"http://127.0.0.1:{server.server_port}"), **kwargs)  # pyright: ignore[reportArgumentType]
 
-    monkeypatch.setattr(requests.Session, "get", local)
+    monkeypatch.setattr(requests.Session, "request", local)
     yield state
     server.shutdown()
     server.server_close()
@@ -100,9 +104,17 @@ def test_an_answer_that_says_nothing_is_neither_ok_nor_a_refusal(provider: Provi
 @pytest.mark.parametrize(("status", "state"), [(200, "ok"), (404, "attention"), (403, "attention"), (500, "unknown")])
 def test_an_accepted_secret_that_lacks_the_access_of_its_job_is_not_ok(provider: Provider, status: int, state: str) -> None:
     provider.answers["/billing"] = (status, {})
-    found = state_of(credential(needs=["https://api.example.com/billing"]))
+    found = state_of(credential(reads=["/billing"]))
     assert found[0] == state
-    assert state == "ok" or "https://api.example.com/billing" in found[1]
+    assert state == "ok" or "GET /billing" in found[1]
+
+
+@pytest.mark.parametrize(("status", "state"), [(422, "ok"), (404, "attention"), (403, "attention"), (201, "unknown"), (500, "unknown")])
+def test_a_secret_that_can_read_but_not_create_is_not_ok(provider: Provider, status: int, state: str) -> None:
+    provider.answers["/issues"] = (status, {})
+    found = state_of(credential(creates=["/issues"]))
+    assert found[0] == state
+    assert state == "ok" or "POST /issues" in found[1]
 
 
 @pytest.mark.parametrize("form", ["%Y-%m-%d %H:%M:%S UTC", "%Y-%m-%d %H:%M:%S +0000", "%Y-%m-%dT%H:%M:%SZ",
@@ -133,15 +145,15 @@ def test_a_missing_value_and_an_unreadable_one_differ() -> None:
 def test_a_failure_neither_shows_the_secret_nor_hides_the_next_credential(
     provider: Provider, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    local = requests.Session.get
+    local = requests.Session.request
 
-    def down(self: requests.Session, url: str, **kwargs: object) -> requests.Response:
+    def down(self: requests.Session, method: str, url: str, **kwargs: object) -> requests.Response:
         if "/bot" in url:
             assert SECRET in url
             raise requests.ConnectionError(f"no route to {url}")
-        return local(self, url, **kwargs)  # pyright: ignore[reportArgumentType]
+        return local(self, method, url, **kwargs)  # pyright: ignore[reportArgumentType]
 
-    monkeypatch.setattr(requests.Session, "get", down)
+    monkeypatch.setattr(requests.Session, "request", down)
     first, second = measure(
         config(credential("chat-token", url="https://api.example.com/bot{secret}/me", headers={}), credential()),
         NOW, lambda _: SECRET)
@@ -154,7 +166,8 @@ def test_a_failure_neither_shows_the_secret_nor_hides_the_next_credential(
     {"headers": {"Authorization": "Bearer"}},  # the provider would answer a caller without a secret
     {"url": "http://api.example.com/me"},
     {"url": "https://{secret}.example.com/me"},
-    {"needs": ["http://api.example.com/billing"]},
+    {"reads": ["https://api.example.org/billing"]},  # another host would receive the secret
+    {"creates": [".example.org/issues"]},  # so would https://api.example.com.example.org
     {"expiry_haeder": "x-last-day"},
 ])
 def test_a_config_that_would_test_nothing_or_send_the_secret_in_the_clear_is_refused(change: dict[str, object]) -> None:
