@@ -551,6 +551,33 @@ def deploy_missing(listed: Path, repository: Path, *, rehearsal: bool) -> int:
     return 1 if failed else 0
 
 
+class _UvDeployer(Deployer):
+    """Here, where the checker was installed with uv, environments are built with it too: a product's
+    installs are nearly all of `check-repository`'s run time. A host keeps `Deployer`: uv is not
+    installed there. The flags that make the lock the whole truth stay, and a missing uv fails the
+    product as any failed command does: there is no fallback."""
+
+    def install(self, python: str, target: Path, lock: bytes) -> None:
+        _ = self.run(["uv", "--no-config", "venv", "-q", "--allow-existing", "--python", python, str(target)])
+        file = target / "host.lock"
+        _ = file.write_bytes(lock)
+        _ = self.run(
+            [
+                "uv",
+                "--no-config",
+                "pip",
+                "install",
+                "-q",
+                "--python",
+                str(target / "bin/python"),
+                "--no-deps",
+                "--require-hashes",
+                "-r",
+                str(file),
+            ]
+        )
+
+
 def check(config: Path, block: Deploy) -> None:
     if units := static_units(config.parent, block.render):
         Units(block.workers, block.enable).check(units, staged=block.release.staged)
@@ -725,7 +752,7 @@ def _check_product(
         return replace(pin, python=sys.executable if same or own else python, prepare=())
 
     run = partial(run_command, show_failure=True)
-    deployer = Deployer(replace(wanted, root=root, load_pin=load_pin), run=run, fetch_url=fetch)
+    deployer = _UvDeployer(replace(wanted, root=root, load_pin=load_pin), run=run, fetch_url=fetch)
     pin = load_pin(config)
     _ = deployer.lock(pin)  # `build` skips it when another product installed the same lock
     with installing.setdefault(pin.lock_sha256, Lock()):  # products that share a lock share its environment
