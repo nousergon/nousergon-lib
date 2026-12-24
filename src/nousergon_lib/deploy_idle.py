@@ -17,7 +17,8 @@ link that someone added, or a unit that systemd holds in another version than it
 
 What :func:`remember` keeps, ``<root>/idle.json``, holds the read token that asks GitHub: minting one costs more
 than the question. The file is root's alone, and the token ends within the hour. :func:`forget` removes
-it before each full run, so a run that fails or is stopped leaves none.
+it before each result is published. Both happen under the deploy lock, so no run that failed leaves one, nor does
+another run that ended before it. To force a full run, delete the file.
 
 This module imports only the standard library, and little of it: its imports are most of what a run costs.
 """

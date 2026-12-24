@@ -493,12 +493,16 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
         return check_repository(config)
     block = load(config)
     if name == "deploy":
-        deploy_idle.forget(block.root)
-        started = time.time()
-        code = host_release.main(spec(block, candidate=candidate), publish=_print_result if candidate else None)
-        if code == 0 and block.credentials:
-            _let_the_next_runs_be_short(block, started)
-        return code
+        release, started = spec(block, candidate=candidate), time.time()
+        store = _print_result if candidate else host_release.publisher(release)
+
+        def publish(status: str, summary: str) -> None:  # called under the deploy lock, whatever the result
+            deploy_idle.forget(block.root)
+            store(status, summary)
+            if status == "ok" and block.credentials:
+                _let_the_next_runs_be_short(block, started)
+
+        return host_release.main(release, publish=publish)
     if name == "contract":
         return host_release.describe(block.product, block.metric.namespace, alarm)
     check(config, block)
