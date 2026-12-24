@@ -20,7 +20,7 @@ outputs:
     value: ${{ steps.next.outputs.previous }}
   tag:
     description: The tag to create and publish, or empty when PyPI has everything
-    value: ${{ steps.next.outputs.tag }}
+    value: ${{ steps.build.outputs.tag }}
   sha:
     description: The commit that the tag names
     value: ${{ steps.next.outputs.sha }}
@@ -42,13 +42,12 @@ runs:
         mapfile -t tags < <(git tag --merged HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname)
         tag=${tags[0]} previous=${tags[1]:-}
         builds=()
-        # PyPI is asked, not the tag: a release that lacks one of its two files there is sent again, and so is each one
-        # before it, back to the newest whole one. After five newer releases a version that PyPI refuses is given up.
+        # PyPI is asked, not the tag: each of the newest five releases that lacks one of its two files there is sent again.
+        # A whole one says nothing of those before it, because a stopped upload can leave any of its files out.
         for sent in "${tags[@]:0:5}"; do
           files="$(curl -sS --retry 3 "https://pypi.org/pypi/$PACKAGE/${sent#v}/json" |
             jq 'if .urls then (.urls | length) elif .message == "Not Found" then 0 else error("unknown answer") end')"
-          if [ "$files" -ge 2 ]; then break; fi
-          builds+=("$sent")
+          if [ "$files" -lt 2 ]; then builds+=("$sent"); fi
         done
         if ! git diff --quiet "$tag" HEAD -- "${paths[@]}"; then
           previous=$tag
@@ -59,6 +58,7 @@ runs:
         printf 'version=%s\nprevious=%s\nbuilds=%s\ntag=%s\nsha=%s\n' "${tag#v}" "${previous#v}" "${builds[*]}" \
           "${builds[*]:+$tag}" "$(git rev-parse "$tag^{commit}")" | tee -a "$GITHUB_OUTPUT"
     - name: Build and check
+      id: build
       if: steps.next.outputs.tag
       shell: bash
       env:
@@ -80,9 +80,12 @@ runs:
             echo "::warning::$tag is not on PyPI and can't be built again."
           fi
         done
-        twine check --strict "$RUNNER_TEMP"/dist/*
+        if [ -n "$(ls "$RUNNER_TEMP/dist")" ]; then
+          twine check --strict "$RUNNER_TEMP"/dist/*
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+        fi
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      if: steps.next.outputs.tag
+      if: steps.build.outputs.tag
       with:
         name: dist
         path: ${{ runner.temp }}/dist/

@@ -99,8 +99,9 @@ jobs:
         with:
           package: nousergon-lib
           version: ${{ needs.build.outputs.version }}
-      # The newest comes first, so that an older one that can't be locked does not hold it back.
+      # Neither holds the other back: this is the last run that tries the older one.
       - uses: ./.github/actions/host-locks
+        if: ${{ !cancelled() }}
         with:
           package: nousergon-lib
           version: ${{ needs.build.outputs.previous }}
