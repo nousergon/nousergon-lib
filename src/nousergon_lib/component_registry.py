@@ -168,7 +168,8 @@ class Component(_Model):
     #: component reported by its product's check.
     state_from: RepositoryName | None = None
     #: The CloudWatch alarms whose state shows this component's, when no check reports on it. The worst one counts.
-    alarms: Annotated[list[Text], Field(min_length=1, max_length=100)] | None = None
+    #: At most 50, one page of the answer.
+    alarms: Annotated[list[Text], Field(min_length=1, max_length=50)] | None = None
     metrics: list[Metric] = []
 
     @model_validator(mode="after")
