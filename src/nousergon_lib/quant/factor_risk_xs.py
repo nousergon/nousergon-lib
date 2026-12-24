@@ -82,7 +82,7 @@ def cross_sectional_factor_returns(
         raise ValueError(
             f"loadings_prev must be 2-D (N × K); got shape {loadings_prev.shape}"
         )
-    N, K = loadings_prev.shape
+    N, K = int(loadings_prev.shape[0]), int(loadings_prev.shape[1])
     if returns_t.shape != (N,):
         raise ValueError(
             f"returns_t shape {returns_t.shape} != ({N},) matching loadings rows"
