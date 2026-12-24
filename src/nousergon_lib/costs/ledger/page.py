@@ -126,14 +126,9 @@ def note(
 
 
 def daily_spend(trend: Mapping[str, float | None]) -> dict[str, float | None]:
-    """Spend per stored day: its month to date less the previous stored day's. Unknown is unknown."""
-    out: dict[str, float | None] = {}
-    before: float | None = 0.0
-    for day in sorted(trend):
-        mtd = trend[day]
-        out[day] = None if mtd is None or before is None else round(mtd - before, 2)
-        before = mtd
-    return out
+    """Spend per stored day, as :func:`.lines.trend_daily` gives it: a falling month to date is unknown."""
+    daily = trend_daily({date.fromisoformat(day): mtd for day, mtd in trend.items()})
+    return {day.isoformat(): spend for day, spend in daily.items()}
 
 
 def _paid(mtd: float | None, credit: float | None, credited: bool) -> float | None:

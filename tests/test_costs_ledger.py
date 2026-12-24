@@ -22,8 +22,8 @@ from pydantic import ValidationError
 from nousergon_lib.costs.ledger import config as cfg
 from nousergon_lib.costs.ledger.config import AwsSpec, UsageSpec
 from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period, read_current
-from nousergon_lib.costs.ledger.lines import Line, credit_split, line_forecast, trend_line
-from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, GROUP, TOTAL_ID, page_rows
+from nousergon_lib.costs.ledger.lines import Line, credit_split, line_forecast, trend_daily, trend_line
+from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, GROUP, TOTAL_ID, daily_spend, page_rows
 from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run, usage_readings
 from nousergon_lib.costs.ledger.store import (
     COLUMNS,
@@ -778,6 +778,25 @@ def test_trend_line_keeps_an_earlier_lump_out_of_the_pace() -> None:
     out = trend_line(line, trend, date(2026, 3, 10), cfg.LineSpec())
     # The 5th holds every earlier day: one-off. The pace is 1.0 a day over the 6th to the 9th.
     assert out.forecast_usd == pytest.approx(24.0 + 22 * 1.0)
+
+
+def test_a_falling_month_to_date_is_an_unknown_day_not_a_negative_one() -> None:
+    d1, d2, d3, d4 = (date(2026, 3, n) for n in range(1, 5))
+    # The 3rd reads 0.00 after 11.97: a bad read. The 4th is compared with 11.97, not with 0.00.
+    assert trend_daily({d1: 5.0, d2: 11.97, d3: 0.0, d4: 12.5}) == {d1: 5.0, d2: 6.97, d3: None, d4: 0.53}
+
+
+def test_a_falling_month_to_date_gives_no_forecast_rather_than_going_over() -> None:
+    line = Line("vendor_a", "vendor_a", "Vendor A", 40.0, 0.0, None, 3)
+    trend = {date(2026, 3, 1): 5.0, date(2026, 3, 2): 11.97, date(2026, 3, 3): 0.0}
+    assert trend_line(line, trend, date(2026, 3, 4), cfg.LineSpec()).forecast_usd is None
+
+
+def test_the_page_counts_daily_spend_as_the_ledger_does() -> None:
+    trend: dict[str, float | None] = {"2026-03-01": 5.0, "2026-03-02": 11.97, "2026-03-03": 0.0, "2026-03-04": 12.5}
+    expected = trend_daily({date.fromisoformat(d): v for d, v in trend.items()})
+    assert daily_spend(trend) == {d.isoformat(): v for d, v in expected.items()}
+    assert daily_spend(trend)["2026-03-03"] is None
 
 
 def test_fixed_needs_exactly_one_amount() -> None:
