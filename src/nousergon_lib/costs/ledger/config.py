@@ -178,6 +178,8 @@ class LedgerConfig(_Model):
     schema_name: Ident
     cost_table: Ident = "cost_line_day"
     usage_table: Ident = "usage_meter_hour"
+    #: The console's schema, which its read-only role reads: the ledger keeps its views there.
+    console_schema: Ident = "console"
     #: The unfiltered monthly AWS Budget whose actual spend reconciles the AWS lines.
     account_budget: Annotated[str, Field(min_length=1)] | None = None
     region: Annotated[str, Field(min_length=1)]

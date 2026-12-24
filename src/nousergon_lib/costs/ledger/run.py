@@ -14,7 +14,10 @@ nothing anywhere. The steps, in order, and what is true if the run dies after ea
    only a later reading win, so a replay is harmless.
 4. Publish ``table.json`` and ``health.json`` from the local view, changes waiting for the next
    window included. Dying between the two leaves a newer table beside an older health line.
-5. Page (never while ``shadow``), and publish a closed month once per export revision. With a
+5. Queue the health line; inside the window's first run, write the page's rows, the queued health
+   lines and any changed console view in one transaction, on the flush's connection
+   (:func:`.store.write_console`). A failure keeps the health lines queued for the next window.
+6. Page (never while ``shadow``), and publish a closed month once per export revision. With a
    ``review``, review each closed month after its record (:mod:`.review`).
 
 While ``shadow`` is true every S3 key is under ``<prefix>shadow/`` and both tables carry the
@@ -30,7 +33,7 @@ import json
 import os
 import sys
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -75,6 +78,7 @@ from nousergon_lib.costs.ledger.store import (
     buffer,
     flush,
     month_end_lines,
+    write_console,
 )
 from nousergon_lib.costs.ledger.trust import (
     AlertsModule,
@@ -142,7 +146,9 @@ class Ledger:
     @property
     def statements(self) -> Statements:
         c = self.config
-        return Statements(c.schema_name, c.cost_relation, c.usage_relation)
+        return Statements(
+            c.schema_name, c.cost_relation, c.usage_relation, c.console_schema, "shadow" if c.shadow else "live"
+        )
 
 
 def collect_month(
@@ -296,20 +302,52 @@ def run(ledger: Ledger) -> dict[str, object]:
     ledger.step = "save state"
     state.save(path)
     errors: list[str] = []
-    postgres = "buffered" if state.costs or state.usage else "unchanged"
-    if first and (state.costs or state.usage) and write_window(ledger.clock()) == window:
-        ledger.step = "flush"
-        try:
-            conn = ledger.connect()
+    with ExitStack() as held:
+        conn: Connection | None = None
+        postgres = "buffered" if state.costs or state.usage else "unchanged"
+        # The window's first run connects even with an empty outbox: it still writes the console's rows.
+        if first and write_window(ledger.clock()) == window:
+            ledger.step = "flush"
             try:
-                flush(conn, ledger.statements, state)
-            finally:
-                conn.close()
-            state.save(path)
-            postgres = "written"
-        except Exception as exc:  # noqa: BLE001 - publish and alert from the local view; the run fails
-            errors.append(f"flush: {type(exc).__name__}")
-            postgres = "failed"
+                conn = ledger.connect()
+                _ = held.callback(conn.close)
+                if state.costs or state.usage:
+                    flush(conn, ledger.statements, state)
+                    state.save(path)
+                    postgres = "written"
+            except Exception as exc:  # noqa: BLE001 - publish and alert from the local view; the run fails
+                errors.append(f"flush: {type(exc).__name__}")
+                postgres = "failed"
+        summary, rows = _publish(ledger, state, doc, checks, provider_note, ref, previous, export, now, errors)
+        console = "buffered"
+        # Still inside the window: the steps before can take minutes, and rows are written only in it.
+        if conn is not None and write_window(ledger.clock()) == window:
+            ledger.step = "console"
+            try:
+                _ = write_console(conn, ledger.statements, rows, state, tables_ready=postgres == "written")
+                console = "written"
+            except Exception as exc:  # noqa: BLE001 - the health lines stay queued; the run fails
+                errors.append(f"console: {type(exc).__name__}")
+                console = "failed"
+        state.save(path)
+    return {**summary, "postgres": postgres, "console": console}
+
+
+def _publish(
+    ledger: Ledger,
+    state: LedgerState,
+    doc: Mapping[str, object],
+    checks: list[Check],
+    provider_note: str,
+    ref: Reference,
+    previous: Mapping[str, object] | None,
+    export: CurExport,
+    now: datetime,
+    errors: list[str],
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Steps 4 to 6 but the console write: the page, the health line, alerts and closed months.
+    Returns the run's summary, whose ``errors`` is ``errors``, and the page's rows."""
+    config = ledger.config
     ledger.step = "publish table"
     windows_file = config.uncapped_windows_file
     uncapped = uncapped_windows(read_local_json(Path(windows_file)) if windows_file else None, now)
@@ -341,6 +379,7 @@ def run(ledger: Ledger) -> dict[str, object]:
         errors.extend(f"alerts: {e}" for e in delivery.errors)
     ledger.step = "publish health"
     ledger.put(config.health_key, h)
+    state.note_health(h)
     closed: list[str] = []
     reviewed: list[str] = []
     ledger.step = "closed months"
@@ -360,7 +399,6 @@ def run(ledger: Ledger) -> dict[str, object]:
                 errors.append(f"review {month:%Y-%m}: {type(exc).__name__}")
     return {
         "shadow": config.shadow,
-        "postgres": postgres,
         "rows": len(rows),
         "over": [str(r["service"]) for r in rows if r["status"] in ("over now", "going over")],
         "usage": len(usage),
@@ -371,7 +409,7 @@ def run(ledger: Ledger) -> dict[str, object]:
         "reviewed": reviewed,
         "errors": errors,
         "published": [f"s3://{config.bucket}/{config.table_key}", f"s3://{config.bucket}/{config.health_key}"],
-    }
+    }, rows
 
 
 def missing_sources(doc: Mapping[str, object], period: str) -> list[tuple[str, str]]:
