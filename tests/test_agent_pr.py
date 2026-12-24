@@ -5,6 +5,7 @@ GitHub is a table of answers; the commits are in a real Git repository, read by 
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import subprocess
@@ -211,6 +212,16 @@ def test_a_label_failure_still_refuses_the_red_line_merge(case):
     assert (result["outcome"], result["reason"]) == ("refused", "red_line_needs_a_person")
     steps = [json.loads(line) for line in case.output.splitlines()]
     assert [(s["outcome"], s.get("reason")) for s in steps if s["step"] == "ask-label"] == [("failed", "github_http_403")]
+
+
+def test_a_truncated_label_answer_does_not_replace_the_red_line_refusal(case):
+    case.change("limits.yaml", "max_position: 50\n")
+    case.github.posted = http.client.IncompleteRead(b"secret-token")
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("refused", "red_line_needs_a_person")
+    steps = [json.loads(line) for line in case.output.splitlines()]
+    assert [(s["outcome"], s.get("reason")) for s in steps if s["step"] == "ask-label"] == [("failed", "github_IncompleteRead")]
+    assert "unexpected_" not in case.output and "secret-token" not in case.output
 
 
 def test_change_is_not_judged_by_the_rules_it_brings_along(case):

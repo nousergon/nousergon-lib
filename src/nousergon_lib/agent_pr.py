@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import os
 import re
@@ -90,7 +91,7 @@ class Repository:
             return api_json(method, path, self.token, body)
         except urllib.error.HTTPError as exc:
             raise Stopped("failed", f"github_http_{exc.code}") from None
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             raise Stopped("failed", f"github_{type(exc).__name__}") from None
 
     def get(self, path: str) -> object:
