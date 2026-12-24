@@ -191,7 +191,7 @@ def image_families(ecr: Ecr) -> tuple[dict[str, dict[str, int]], list[str]]:
             found_counts = {severity.lower(): n for severity, n in counts.items() if isinstance(n, int) and n}
             if found_counts:
                 families[name] = found_counts
-        elif status != "IN_PROGRESS":
+        else:  # in progress, failed or never scanned: no finished scan, so no proof the image is clean
             families[name] = {"not scanned": 1}
         try:
             ecr.start_image_scan(repositoryName=name, imageId=image)

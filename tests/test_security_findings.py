@@ -114,14 +114,14 @@ def test_an_unreadable_source_is_unknown_never_a_clean_ok() -> None:
     assert status == "error" and all("condition" not in f for f in findings)
 
 
-def test_an_image_without_a_finished_scan_is_reported_and_a_refused_rescan_within_a_day_is_not() -> None:
+def test_an_image_without_a_finished_scan_even_one_in_progress_is_reported_and_a_refused_rescan_within_a_day_is_not() -> None:
     ecr = Ecr({"app": complete(HIGH=2), "worker": {"imageScanStatus": {"status": "FAILED"}},
                "fresh": named("ScanNotFoundException"), "busy": {"imageScanStatus": {"status": "IN_PROGRESS"}}},
               start=named("LimitExceededException"))
     images = by_key(sf.measure(CONFIG, NOW, CLEAN_GITHUB, ecr, Ssm(PATCHED)))["images"]
     assert images.state == "attention"
     assert "app (2 high)" in images.detail and "worker (1 not scanned)" in images.detail
-    assert "fresh (1 not scanned)" in images.detail and "busy" not in images.detail
+    assert "fresh (1 not scanned)" in images.detail and "busy (1 not scanned)" in images.detail
     assert ecr.started == ["app", "worker", "fresh", "busy"]
 
 
