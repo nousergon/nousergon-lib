@@ -68,11 +68,13 @@ dollars, and keep no history. They cannot answer "was that day over the daily ca
 ``GITHUB_BILLING_TOKEN`` (allowed to read the organization's billing and to list all its
 repositories) and ``DATABASE_URL``. Without ``--publish`` it only prints: it reads the stored
 snapshots, and stores and publishes nothing. Needs the ``[postgres]`` extra.
+The rows feed the console's day figures; the registry row declares which columns it shows under ``metrics``.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import re
@@ -84,11 +86,13 @@ from collections.abc import Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Annotated, Literal, NoReturn, cast
+from typing import TYPE_CHECKING, Annotated, Literal, NoReturn, Protocol, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
+from nousergon_lib import rehearsal
+from nousergon_lib.fleet_check_result import CHECKS_PREFIX
 from nousergon_lib.github_http import api_json
 from nousergon_lib.github_repos import org_repos
 from nousergon_lib.required_env import required_env
@@ -372,6 +376,26 @@ def load_snapshots(database_url: str, start: date) -> list[Snapshot]:
         return [snapshot(taken_at, rows) for taken_at, rows in cursor.fetchall()]
 
 
+class _S3(Protocol):
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803
+
+
+def publish_rows(database_url: str, bucket: str, check_id: str, now: datetime, run_id: str) -> None:
+    """Publish the stored last 90 days, including rows retained after a refused write."""
+    with _transaction(database_url) as cursor:
+        cursor.execute("""SELECT day, total_minutes, (report->>'billed_minutes')::bigint,
+            (report->>'daily_cap')::bigint FROM actions_usage_daily WHERE day > %s ORDER BY day""",
+                       (now.date() - timedelta(days=90),))
+        stored = cast("list[tuple[date, int, int, int]]", cursor.fetchall())
+    rows = [{"day": day.isoformat(), "total_minutes": total, "billed_minutes": billed, "daily_cap": cap}
+            for day, total, billed, cap in stored]
+    body = json.dumps({"generated_utc": now.isoformat(), "rows": rows}).encode()
+    key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/rows.json", rehearsal.rehearsal_token())
+    _ = cast("_S3", importlib.import_module("boto3").client("s3")).put_object(
+        Bucket=bucket, Key=key, Body=body, ContentType="application/json")
+    _log("publish_rows", run_id, days=len(rows))
+
+
 def store(
     database_url: str, rows: Mapping[date, tuple[int, Mapping[str, object]]], run_id: str, observed_at: datetime
 ) -> dict[date, str]:
@@ -435,6 +459,7 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
             reports = {day: (sum(days[day].minutes.values()), day_report(day, days[day], cap))
                        for day in window if grades[day][0] != "unknown"}
             refused = store(database_url, reports, run_id, observed_at)
+            publish_rows(database_url, args.bucket, args.check_id, now, run_id)
             _log("store", run_id, stored=len(reports) - len(refused), refused=[str(day) for day in refused])
             for day, why in refused.items():
                 grades[day] = "unknown", f"not stored, {why}; {grades[day][1]}"
