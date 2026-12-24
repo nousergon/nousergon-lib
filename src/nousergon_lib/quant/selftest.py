@@ -2,14 +2,12 @@
 
 WHY THIS EXISTS
 ----------------
-``crucible-backtester/analysis/self_test.py`` (v1, config-I7236/I7237) and
-``crucible-evaluator/grading/self_test.py`` were built from the same design in
-one arc; a second and third adoption (``crucible-predictor/inference/self_test.py``,
-``crucible-research/scoring/self_test.py``) copied the same scaffolding rather
-than importing it, growing four independent copies of the outcome taxonomy, the
-``Case`` shape, the SIGALRM budget, and the provenance helpers
-(alpha-engine-config-I7238 — SECOND ADOPTION is ``shared-code-policy``'s lift
-trigger, and the count had already reached four).
+The backtester's, evaluator's, predictor's and researcher's self-test modules
+were built from the same design in one arc; a second and third adoption copied
+the same scaffolding rather than importing it, growing four independent copies
+of the outcome taxonomy, the ``Case`` shape, the SIGALRM budget, and the
+provenance helpers (a second adoption is what the shared-code policy says lifts
+a helper into this library, and the count had already reached four).
 
 This module is that lift. It carries ONLY the scaffolding that must not be
 reimplemented per stage — the part where "could not measure" silently collapses
@@ -18,11 +16,11 @@ into "found a defect" if anyone gets it wrong twice: the ``PASS``/``FAIL``/
 provenance header. It deliberately does NOT carry ``build_cases()`` — the case
 batteries are domain-specific and stay in each consuming repo — nor
 ``write_self_test`` / the console-envelope publishing helpers, which remain
-repo-local for now (see ``crucible-predictor/inference/self_test.py``'s own
-module docstring on why a lib-import there is staged rather than immediate: a
-pin bump into a production image can itself move the very numbers a self-test
-measures, so migrating those call sites is deliberately a separate, later step,
-tracked in alpha-engine-config-I7274 for the console-envelope piece specifically).
+repo-local for now (see the predictor's own module docstring on why a lib-import
+there is staged rather than immediate: a pin bump into a production image can
+itself move the very numbers a self-test measures, so migrating those call sites
+is deliberately a separate, later step, tracked for the console-envelope piece
+specifically).
 
 CONTRACT
 --------
@@ -39,8 +37,8 @@ This module never introduces a hard-fail path. The caller writes the artifact
 and, on a non-PASS verdict, raises the run's existing degraded flag. Withholding
 a guarantee beats failing the run (``sf-pipeline-policy.md`` §2.3a).
 
-SUPERSET NOTE (alpha-engine-config-I7238)
-------------------------------------------
+SUPERSET NOTE
+-------------
 Diffing the four copies found two capabilities present in only SOME of them.
 Both are carried here unconditionally rather than dropped, so no adopter loses
 ground by switching to the shared runner:
@@ -70,7 +68,11 @@ import signal
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from types import FrameType
+from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -110,12 +112,70 @@ class Case(NamedTuple):
 
     name: str
     description: str
-    inputs: dict
+    inputs: dict[str, object]
     expected: float
     compute: Callable[[], float]
     tolerance: float = 1e-9
     known_gap: bool = False
     gap_issue: str | None = None
+
+
+class Header(TypedDict):
+    """The provenance fields every artifact body starts with."""
+
+    schema: str
+    component: str
+    run_date: str | None
+    python: str
+    platform: str
+    code_sha: str
+    libraries: dict[str, str]
+    case_timeout_seconds: float
+
+
+class CaseRecord(TypedDict):
+    """One row of the artifact's ``cases`` array.
+
+    ``verdict`` is set when the row is created and overwritten once the case has
+    run; the non-required fields are added only on the path that sets them.
+    """
+
+    case: str
+    description: str
+    inputs: dict[str, object]
+    expected: float | None
+    actual: float | None
+    abs_error: float | None
+    tolerance: float | None
+    verdict: str
+    wall_clock_seconds: float
+    known_gap: NotRequired[bool]
+    gap_issue: NotRequired[str | None]
+    known_gap_note: NotRequired[str]
+    timed_out: NotRequired[bool]
+    errored: NotRequired[bool]
+    error_class: NotRequired[str]
+    error_msg: NotRequired[str]
+
+
+class Body(Header, total=False):
+    """The artifact body ``run_self_test`` returns.
+
+    The provenance fields are required; the verdict fields are added once the
+    battery has run, and a caller's ``extra_header`` may add more.
+    """
+
+    status: str
+    verdict: str
+    cases: list[CaseRecord]
+    n_cases: int
+    n_failed: int
+    n_errored: int
+    n_known_gaps: int
+    wall_clock_seconds: float
+    error_class: str
+    error_msg: str
+    scope: list[str]
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -215,7 +275,7 @@ def _call_with_timeout(fn: Callable[[], float], seconds: float) -> float:
             )
         return value
 
-    def _fire(_signum, _frame):
+    def _fire(_signum: int, _frame: FrameType | None) -> None:
         raise SelfTestTimeout(f"case exceeded its {seconds:g}s budget")
 
     previous = signal.signal(signal.SIGALRM, _fire)
@@ -238,8 +298,8 @@ def run_self_test(
     case_timeout_seconds: float = CASE_TIMEOUT_SECONDS,
     extra_case_providers: dict[str, Callable[[], list[Case]]] | None = None,
     primary_scope: str | None = None,
-    extra_header: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    extra_header: dict[str, object] | None = None,
+) -> Body:
     """Run a known-answer battery on the DEPLOYED instrument and return the artifact body.
 
     Never raises — see the module docstring's CONTRACT section. ``component`` and
@@ -264,7 +324,7 @@ def run_self_test(
     """
     started = time.monotonic()
     scopes = [primary_scope] + sorted(extra_case_providers or {}) if primary_scope else None
-    header: dict[str, Any] = {
+    header: Body = {
         "schema": schema,
         "component": component,
         "run_date": run_date,
@@ -277,7 +337,9 @@ def run_self_test(
     if scopes is not None:
         header["scope"] = scopes
     if extra_header:
-        header.update(extra_header)
+        # The caller's own header fields, merged verbatim; the caller is the
+        # only place that knows which keys it adds.
+        header.update(cast("Body", extra_header))
 
     def _provider() -> list[Case]:
         collected = list(case_provider())
@@ -301,10 +363,10 @@ def run_self_test(
                 "error_class": type(exc).__name__, "error_msg": str(exc)[:500],
                 "wall_clock_seconds": round(time.monotonic() - started, 3)}
 
-    records: list[dict] = []
+    records: list[CaseRecord] = []
     for index, case in enumerate(cases):
         try:
-            record: dict[str, Any] = {
+            record: CaseRecord = {
                 "case": case.name,
                 "description": case.description,
                 "inputs": case.inputs,
@@ -313,6 +375,7 @@ def run_self_test(
                 "abs_error": None,
                 "tolerance": case.tolerance,
                 "verdict": UNKNOWN,
+                "wall_clock_seconds": 0.0,
             }
         except Exception as exc:  # noqa: BLE001 — see CONTRACT: never raises
             # A provider that returned a well-formed LIST of malformed items gets
@@ -390,10 +453,11 @@ def run_self_test(
     else:
         verdict = PASS
 
-    body = {**header, "status": "ok", "verdict": verdict, "cases": records,
-            "n_cases": len(records), "n_failed": n_failed, "n_errored": n_errored,
-            "n_known_gaps": n_known_gaps,
-            "wall_clock_seconds": round(time.monotonic() - started, 3)}
+    body: Body = {**header, "status": "ok", "verdict": verdict,
+                  "cases": records,
+                  "n_cases": len(records), "n_failed": n_failed,
+                  "n_errored": n_errored, "n_known_gaps": n_known_gaps,
+                  "wall_clock_seconds": round(time.monotonic() - started, 3)}
 
     if verdict == PASS:
         logger.info(
