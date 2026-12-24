@@ -21,7 +21,7 @@ from nousergon_lib.run_check import Measurement
 T0 = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 SETTINGS = issue_ledger.Settings.model_validate({
     "org": "example", "start_labels": ["started", "asked"], "holding_labels": ["started"], "track_repository": "plans",
-    "run_records": [r"https://runs\.example/\d+"], "quiet_hours": 24, "left_out": {"old": "archived soon"}})
+    "claims": ["SELECT repo, number, 'queue', since FROM public.claimed"], "run_records": [r"https://runs\.example/\d+"], "quiet_hours": 24, "left_out": {"old": "archived soon"}})
 
 
 def iso(at: datetime) -> str:
@@ -49,7 +49,7 @@ class World:
             **({"pull_request": {"merged_at": None}} if pull else {})}
         self.items[repo, number] = item
         self.events[item["node_id"]] = []
-        for name in re.findall(r"#(\d+)", body) if pull else []:
+        for name in re.findall(r"(?<!\w)#(\d+)", body) if pull else []:
             self.events[self.items[repo, int(name)]["node_id"]].append(
                 {"event": "cross-referenced", "created_at": iso(self.now), "source": {"type": "issue", "issue": item}})
         return item
@@ -131,6 +131,7 @@ def ledger(world: World, server: str, monkeypatch: pytest.MonkeyPatch) -> Iterat
     monkeypatch.setenv("DATABASE_URL", server)
     with closing(psycopg2.connect(server)) as conn, conn, conn.cursor() as cursor:
         cursor.execute("DROP SCHEMA IF EXISTS nousergon CASCADE; DROP SCHEMA IF EXISTS console CASCADE")
+        cursor.execute("DROP TABLE IF EXISTS public.claimed; CREATE TABLE public.claimed (repo text, number int, since timestamptz)")
     yield Ledger(world, server)
 
 
@@ -193,6 +194,35 @@ def test_a_failed_page_leaves_a_hole_in_the_ledger(world: World, ledger: Ledger)
     # Its start is over and GitHub lists it as an ordinary open issue, so only reading that hour again finds it.
     assert ledger.run()["books"].state == "ok"
     assert ledger.items() == {"b#1": ("waiting", "a new owner", None)}
+
+
+def test_an_item_freezes_when_github_no_longer_shows_its_start(world: World, ledger: Ledger) -> None:
+    finished, claimed, other = world.add("a", 1), world.add("a", 2), world.add("b", 1)
+    world.now += timedelta(hours=1)
+    # The names that GitHub does not turn into links: its timeline never shows these two pull requests.
+    pull, second = world.add("b", 2, body="Closes a-I1", pull=True), world.add("a", 4, body="**Tracker:** b#1", pull=True)
+    ledger.ask("INSERT INTO public.claimed VALUES ('example/a', 2, '2026-12-01T13:00:00Z') RETURNING 1")
+    ledger.run()
+    assert {name: row[0] for name, row in ledger.items().items()} == dict.fromkeys(["a#1", "a#2", "b#1"], "in progress")
+    world.close(pull, merged=True)
+    world.close(second, merged=True)
+    ledger.ask("DELETE FROM public.claimed RETURNING 1")
+    ledger.run()
+    assert {row[:2] for row in ledger.items().values()} == {("waiting", "a new owner")}
+    # Days later, long after both pull requests left the list of changes, a person closes the issue.
+    world.now += timedelta(days=3)
+    world.close(finished)
+    world.say(claimed, "Waiting for: the vendor until 2027-02-29")
+    world.say(other, "Waiting for: the vendor until 2027-02-28")
+    ledger.run()
+    world.say(finished, "Thanks!")
+    for _ in range(2):
+        assert ledger.run()["books"].state == "ok"
+        assert ledger.items() == {"a#1": ("done", None, pull["html_url"]),
+                                  "a#2": ("waiting", "the vendor", f"{claimed['html_url']}#said"),
+                                  "b#1": ("waiting", "the vendor", f"{other['html_url']}#said")}
+    assert ledger.ask("SELECT until::text FROM console.issue_item WHERE waits_for = 'the vendor' ORDER BY repo") == [(None,), ("2027-02-28",)]
+    assert ledger.ask("SELECT max(seq) FROM nousergon.issue_move") == [(3,)]
 
 
 def test_a_moved_or_deleted_issue_vanishes(world: World, ledger: Ledger) -> None:

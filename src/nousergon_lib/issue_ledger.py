@@ -57,13 +57,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, cast
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from nousergon_lib.github_http import api_json, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check
-from nousergon_lib.yaml_strict import safe_load_unique
+from nousergon_lib.yaml_strict import load_private
 
 if TYPE_CHECKING:
     from psycopg2.extensions import connection as Connection  # noqa: N812
@@ -101,6 +101,8 @@ CREATE TABLE IF NOT EXISTS nousergon.issue_move (
   owner      text,
   until      date,
   evidence   text,
+  -- The pull requests that name it, as repo#number: GitHub's timeline shows only those that name it GitHub's way.
+  pulls      text[]      NOT NULL,
   at         timestamptz NOT NULL,
   event_id   text        NOT NULL,
   run_id     text        NOT NULL,
@@ -133,17 +135,18 @@ SELECT (at AT TIME ZONE 'UTC')::date AS day, repo, coalesce(track, '') AS track,
   count(*) FILTER (WHERE to_state = 'dropped' AND from_state <> 'dropped') AS dropped
 FROM nousergon.issue_move GROUP BY 1, 2, 3;
 CREATE OR REPLACE VIEW {schema}.issue_pass AS SELECT run_id, read_to, finished_at FROM nousergon.issue_pass"""
-CURRENT = """SELECT DISTINCT ON (item) item, seq, repo, number, track, to_state, waits_for, owner, until, evidence, at
+CURRENT = """SELECT DISTINCT ON (item) item, seq, repo, number, track, to_state, waits_for, owner, until, evidence, pulls,
+  at, min(at) FILTER (WHERE seq = 1) OVER (PARTITION BY item) AS started
 FROM nousergon.issue_move ORDER BY item, seq DESC"""
 INSERT = """INSERT INTO nousergon.issue_move
-  (item, seq, repo, number, track, from_state, to_state, waits_for, owner, until, evidence, at, event_id, run_id)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
+  (item, seq, repo, number, track, from_state, to_state, waits_for, owner, until, evidence, pulls, at, event_id,
+   run_id)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
 #: Items whose rows do not form one chain from the pool.
 BROKEN = """SELECT DISTINCT item FROM (
   SELECT item, seq, from_state, lag(seq, 1, 0) OVER w AS before, lag(to_state, 1, 'pool') OVER w AS ended
   FROM nousergon.issue_move WINDOW w AS (PARTITION BY item ORDER BY seq)) m
 WHERE seq <> before + 1 OR from_state <> ended"""
-STARTED = "SELECT item, at FROM nousergon.issue_move WHERE seq = 1"
 
 
 class Settings(BaseModel):
@@ -185,25 +188,34 @@ def _time(value: object) -> datetime | None:
     return datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else None
 
 
+def _date(text: str | None) -> date | None:
+    try:
+        return date.fromisoformat(text or "")
+    except ValueError:  # none given, or one that a person mistyped
+        return None
+
+
 def _login(value: object) -> str | None:
     return cast("str | None", _json(value).get("login"))
 
 
 _REFERENCE = (r"(?:https://github\.com/(?P<url>[\w.-]+/[\w.-]+)/(?:issues|pull)/(?P<url_n>\d+)"
-              r"|(?P<full>[\w.-]+/[\w.-]+)?#(?P<full_n>\d+)|(?P<short>[\w.-]+)-I(?P<short_n>\d+))\b")
+              r"|(?P<full>(?:[\w.-]+/)?[\w.-]+)?#(?P<full_n>\d+)|(?P<short>[\w.-]+)-I(?P<short_n>\d+))\b")
 _ANY = re.compile(_REFERENCE)
 _CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?):?\s+" + _REFERENCE, re.IGNORECASE)
-_TRACKER = re.compile(r"^\W*Tracker\W*:(.*)$", re.IGNORECASE | re.MULTILINE)
+_TRACKER = re.compile(r"^[^\w\n]*Tracker[^\w\n:]*:(.*)$", re.IGNORECASE | re.MULTILINE)
 _PULL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b")
-_WAITS = re.compile(r"^\s*Waiting for:\s*(?P<what>.+?)(?:\s+until\s+(?P<until>\d{4}-\d\d-\d\d))?[\s.]*$",
+_WAITS = re.compile(r"^[ \t]*Waiting for:[ \t]*(?P<what>.+?)(?:[ \t]+until[ \t]+(?P<until>\d{4}-\d\d-\d\d))?[ \t\r.]*$",
                     re.IGNORECASE | re.MULTILINE)
 
 
 def _keys(matches: Iterable[re.Match[str]], repo: str) -> frozenset[Key]:
-    """The issues that the matches name; ``#1`` and ``name-I1`` belong to ``repo`` and its owner."""
+    """The issues that the matches name: ``#1`` is one of ``repo``, ``name#1`` and ``name-I1`` are of its owner."""
     found: set[Key] = set()
     for match in matches:
-        name = match["url"] or match["full"] or (f"{repo.partition('/')[0]}/{match['short']}" if match["short"] else repo)
+        name = match["url"] or match["full"] or match["short"] or repo
+        if "/" not in name:
+            name = f"{repo.partition('/')[0]}/{name}"
         found.add(Key(name.lower(), int(match["url_n"] or match["full_n"] or match["short_n"])))
     return frozenset(found)
 
@@ -337,11 +349,14 @@ class Stand:
     evidence: str | None = None
 
 
-def starts(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | None, settings: Settings) -> list[Event]:
-    """Every start in the item's history, oldest first."""
+def starts(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | None, settings: Settings,
+           started: datetime | None) -> list[Event]:
+    """Every start in the item's history, oldest first, with the one that put it on the ledger: a claim leaves no trace."""
     found = [*past.starts, *(Event(f"{pull.id}:opened", pull.created, pull.author, pull.url) for pull in pulls)]
     if item.is_pull:
         found.append(Event(f"{item.id}:opened", item.created, item.author, item.url))
+    if started:
+        found.append(Event("ledger", started, None))
     if claim:
         found.append(Event(f"claim:{claim.owner}@{claim.since.isoformat()}", claim.since, claim.owner))
     if not found and (item.assignees or item.labels & set(settings.start_labels)):
@@ -371,21 +386,20 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], settings: Settin
     return Stand(WAITING, at, event_id, PROOF, item.closed_by)
 
 
-def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | None, settings: Settings,
-          now: datetime) -> Stand:
-    """Where a started item is now. ``pulls`` are the pull requests that name it."""
+def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | None, begun: Sequence[Event],
+          settings: Settings, now: datetime) -> Stand:
+    """Where an item is now. ``pulls`` are the pull requests that name it, ``begun`` its starts: at least one."""
     if not item.is_open:
         return _closed(item, past, pulls, settings)
     live = [pull for pull in pulls if pull.is_open]
-    begun = starts(item, past, pulls, claim, settings)
     holder = (claim.owner if claim else None) or next(iter(item.assignees), None) or (live[-1].author if live else None)
     held = item.is_pull or holder is not None or bool(item.labels & set(settings.holding_labels))
-    holder = holder or (begun[-1].who if held else None)
+    holder = holder or (next((start.who for start in reversed(begun) if start.who), None) if held else None)
     for comment in reversed(past.comments):
         if waits := _WAITS.search(comment.body):
             if comment.at > begun[-1].at:
                 return Stand(WAITING, comment.at, comment.id, waits["what"], holder,
-                             date.fromisoformat(waits["until"]) if waits["until"] else None, comment.url)
+                             _date(waits["until"]), comment.url)
             break
     if not held:
         ends = [*begun, *past.others, *(Event(f"{pull.id}:closed", pull.closed, None) for pull in pulls if pull.closed)]
@@ -412,10 +426,13 @@ class Row:
     owner: str | None
     until: date | None
     evidence: str | None
+    pulls: tuple[str, ...]
     at: datetime
+    #: When its first row says that it started.
+    started: datetime
 
     def place(self) -> tuple[object, ...]:
-        return self.key, self.track, self.state, self.waits_for, self.owner, self.until, self.evidence
+        return self.key, self.track, self.state, self.waits_for, self.owner, self.until, self.evidence, self.pulls
 
 
 @dataclass(frozen=True)
@@ -425,16 +442,17 @@ class Move:
     event_id: str
 
 
-def moves(before: Row | None, item_id: str, key: Key, track: str | None, first: Event, to: Stand) -> list[Move]:
+def moves(before: Row | None, item_id: str, key: Key, track: str | None, pulls: tuple[str, ...], first: Event,
+          to: Stand) -> list[Move]:
     """The rows that take an item from its last one to where it stands: none, one, or two for a new item that moved on."""
     made: list[Move] = []
     if before is None:
-        before = Row(item_id, 1, key, track, IN_PROGRESS, None, first.who, None, first.evidence, first.at)
+        before = Row(item_id, 1, key, track, IN_PROGRESS, None, first.who, None, first.evidence, pulls, first.at, first.at)
         made.append(Move(before, "pool", first.id))
         if to.state == IN_PROGRESS:
             return [Move(replace(before, owner=to.owner, evidence=to.evidence), "pool", first.id)]
     after = Row(item_id, before.seq + 1, key, track, to.state, to.waits_for, to.owner, to.until, to.evidence,
-                max(before.at, to.at))
+                pulls, max(before.at, to.at), before.started)
     if after.place() != before.place():
         made.append(Move(after, before.state, to.event_id))
     return made
@@ -531,7 +549,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         wanted = sorted(set(keys))
         found = dict(zip(wanted, pool.map(github.one, wanted), strict=True))
         for one in found.values():
-            if one:
+            if one and one.author not in settings.ignored_authors:
                 reading.add(one)
         return found
 
@@ -563,7 +581,9 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         return not any(one.is_open for one in named) if pull.is_open else not named
 
     for one in reading.things.values():
-        if one.key not in taken and recent(one) and (not one.is_pull or alone(one)):
+        # An issue that an earlier run saw without a start has one now only if it changed, or something names it.
+        news = since is None or one.updated >= since or one.key in reading.naming or one.key in claimed
+        if one.key not in taken and recent(one) and (alone(one) if one.is_pull else news):
             items[one.id] = one
 
     def look(item_id: str) -> list[Move]:
@@ -571,29 +591,31 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         if item is None:
             row = rows[item_id]
             gone = Stand(WAITING, now, f"missing@{now.isoformat()}", MISSING)
-            return moves(row, item_id, row.key, row.track, Event("", row.at, None), gone)
+            return moves(row, item_id, row.key, row.track, row.pulls, Event("", row.at, None), gone)
         past = history(github.pages(f"/repos/{item.key.repo}/issues/{item.key.number}/timeline?per_page=100"), settings)
-        naming = {pull.id: pull for pull in past.pulls if item.key in pull.names}
-        naming.update(reading.naming.get(item.key, {}))
-        if not item.is_open and not item.is_pull:
-            # A worker that closes an issue by hand links its pull request, which GitHub's timeline may not show.
-            for link in {Key(m[1].lower(), int(m[2])) for comment in past.comments for m in _PULL.finditer(comment.body)}:
-                if link.repo in covered and link not in {pull.key for pull in naming.values()}:
-                    found = reading.things.get(link) or github.one(link)
-                    if found and item.key in found.names:
-                        naming[found.id] = found
+        naming = {pull.key: pull for pull in past.pulls if item.key in pull.names}
+        naming.update({pull.key: pull for pull in reading.naming.get(item.key, {}).values()})
+        # The timeline misses a pull request that names the issue another way: one that an earlier run saw, and one
+        # that a worker links when it closes the issue by hand.
+        others = {Key(m[1].lower(), int(m[2])) for comment in past.comments for m in _PULL.finditer(comment.body)}
+        if row:
+            others |= {Key(f"{settings.org.lower()}/{name}", int(number)) for name, number in (one.split("#") for one in row.pulls)}
+        for key in others - set(naming):
+            if key.repo in covered and (found := reading.things.get(key) or github.one(key)) and item.key in found.names:
+                naming[key] = found
         named = sorted((pull for pull in naming.values() if pull.author not in settings.ignored_authors
                         and pull.key.repo in covered), key=lambda pull: pull.created)
         claim = claimed.get(item.key)
-        begun = [] if item.is_pull and row is None and not alone(item) else starts(item, past, named, claim, settings)
+        begun = starts(item, past, named, claim, settings, row.started if row else None)
         if not begun:
             return []
         if item.is_pull and item.is_open and not alone(item):
             issue = next(reading.things[key] for key in sorted(item.names) if key in reading.things)
             to = Stand(DROPPED, now, f"{issue.id}:named", owner=item.author, evidence=issue.url)
         else:
-            to = stand(item, past, named, claim, settings, now)
-        return moves(row, item_id, item.key, _track(item, settings), begun[0], to)
+            to = stand(item, past, named, claim, begun, settings, now)
+        return moves(row, item_id, item.key, _track(item, settings), tuple(sorted(str(pull.key) for pull in named)),
+                     begun[0], to)
 
     return reading, [move for made in pool.map(look, items) for move in made]
 
@@ -618,17 +640,21 @@ def disagreements(reading: Reading, rows: Mapping[str, Row], settings: Settings)
     return sorted(wrong)
 
 
+_Current = tuple[str, int, str, int, "str | None", str, "str | None", "str | None", "date | None", "str | None", "list[str]",
+                 datetime, datetime]
+
+
 def current(cursor: Cursor) -> dict[str, Row]:
     cursor.execute(CURRENT)
-    return {row[0]: Row(row[0], row[1], Key(row[2], row[3]), *row[4:])
-            for row in cast("list[tuple[str, int, str, int, str | None, str, str | None, str | None, date | None, str | None, datetime]]",
-                            cursor.fetchall())}
+    return {item: Row(item, seq, Key(repo, number), track, state, waits_for, owner, until, evidence, tuple(pulls), at, started)
+            for item, seq, repo, number, track, state, waits_for, owner, until, evidence, pulls, at, started
+            in cast("list[_Current]", cursor.fetchall())}
 
 
 def write(cursor: Cursor, made: Sequence[Move], run_id: str, read_to: datetime) -> None:
     cursor.executemany(INSERT, [
         (row.item, row.seq, row.key.repo, row.key.number, row.track, move.from_state, row.state, row.waits_for, row.owner,
-         row.until, row.evidence, row.at, move.event_id, run_id) for move in made for row in (move.row,)])
+         row.until, row.evidence, list(row.pulls), row.at, move.event_id, run_id) for move in made for row in (move.row,)])
     cursor.execute("INSERT INTO nousergon.issue_pass (run_id, read_to) VALUES (%s, %s)", (run_id, read_to))
 
 
@@ -651,12 +677,12 @@ def read_claims(cursor: Cursor, settings: Settings) -> list[Claim]:
     return found
 
 
-def figures(rows: Mapping[str, Row], begun: Mapping[str, datetime], now: datetime) -> dict[str, float]:
+def figures(rows: Mapping[str, Row], now: datetime) -> dict[str, float]:
     states = Counter(row.state for row in rows.values())
     unproven = sum(row.waits_for == PROOF for row in rows.values())
-    ages = [(now - begun[item]).total_seconds() / 86400 for item, row in rows.items() if row.state not in ENDED]
+    ages = [(now - row.started).total_seconds() / 86400 for row in rows.values() if row.state not in ENDED]
     ended = states[DONE] + unproven
-    return {"started": len(begun), "in_progress": states[IN_PROGRESS], "waiting": states[WAITING], "done": states[DONE],
+    return {"started": len(rows), "in_progress": states[IN_PROGRESS], "waiting": states[WAITING], "done": states[DONE],
             "dropped": states[DROPPED], "oldest_open_days": round(max(ages, default=0), 1),
             "proven_percent": round(100 * states[DONE] / ended, 1) if ended else 100}
 
@@ -691,15 +717,10 @@ def measure(settings: Settings, check_id: str, console_schema: str, publish: boo
             rows = current(cursor)
             cursor.execute(BROKEN)
             broken = [f"{rows[item].key} has a break in its rows" for (item,) in cast("list[tuple[str]]", cursor.fetchall())]
-            cursor.execute(STARTED)
-            begun = dict(cast("list[tuple[str, datetime]]", cursor.fetchall()))
     else:
         rows = {move.row.item: move.row for move in made}
-        begun = {move.row.item: move.row.at for move in made if move.row.seq == 1}
     wrong = broken + disagreements(reading, rows, settings)
-    counts = figures(rows, begun, now)
-    if counts["started"] != sum(counts[state] for state in ("in_progress", "waiting", "done", "dropped")):
-        wrong.insert(0, "the four states do not add up to the items started")
+    counts = figures(rows, now)
     print(json.dumps({"component": check_id, "step": "pass", "run_id": run_id, "first": since is None,
                       "repositories": len(covered), "reads": github.reads, "moves": len(made), **counts,
                       "wrong": wrong}), flush=True)
@@ -721,7 +742,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--console-schema", default="console", help="schema of the console's views; default %(default)s")
     args = parser.parse_args(argv)
     check_id, publish = cast("str", args.check_id), cast("bool", args.publish)
-    settings = Settings.model_validate(safe_load_unique(cast("Path", args.config).read_text(encoding="utf-8")))
+    try:
+        settings = Settings.model_validate(load_private(cast("Path", args.config)))
+    except ValidationError as exc:
+        # The file is private: say where it is wrong, not what it holds.
+        places = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['type']}" for error in exc.errors())
+        parser.error(f"the settings are not valid: {places}")
     now = datetime.now(timezone.utc)
     return run_check(
         check_id, lambda: measure(settings, check_id, cast("str", args.console_schema), publish, now),
