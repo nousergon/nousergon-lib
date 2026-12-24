@@ -35,9 +35,11 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import cast
+
+from nousergon_lib.gates.store import JsonObject, as_json_object
 
 __all__ = [
     "API_ROOT",
@@ -91,6 +93,17 @@ COMMENT_PAGE_CEILING = 10
 #: Injected so every test exercises the real request construction — headers,
 #: method, URL and payload — without a socket.
 Opener = Callable[[urllib.request.Request], "tuple[int, bytes]"]
+
+
+def _field(document: object, name: str) -> object:
+    """``name`` out of a decoded JSON answer, or ``None`` when it has none.
+
+    An answer that is not a JSON object carries no field at all, so every
+    reader below narrows through this one place rather than testing the shape
+    of the document at each call.
+    """
+    fields: JsonObject | None = as_json_object(document)
+    return None if fields is None else fields.get(name)
 
 
 class TrackerError(RuntimeError):
@@ -243,7 +256,7 @@ class Tracker:
         *,
         token: str,
         method: str = "GET",
-        payload: dict[str, Any] | None = None,
+        payload: Mapping[str, object] | None = None,
     ) -> tuple[int, bytes]:
         """The one request builder every call goes through.
 
@@ -267,7 +280,7 @@ class Tracker:
         *,
         token: str,
         method: str = "GET",
-        payload: dict[str, Any] | None = None,
+        payload: Mapping[str, object] | None = None,
     ) -> tuple[int, bytes]:
         return self._send(
             f"{API_ROOT}/repos/{self.config.repo}{path}",
@@ -277,7 +290,7 @@ class Tracker:
         )
 
     @staticmethod
-    def _decode(body: bytes, *, doing: str) -> Any:
+    def _decode(body: bytes, *, doing: str) -> object:
         try:
             return json.loads(body.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -320,14 +333,14 @@ class Tracker:
         if status != 200:
             raise TrackerError(f"GitHub answered {status} {doing}: {body.decode('utf-8', 'replace')[:200]}")
         document = self._decode(body, doing=doing)
-        items = document.get("items") if isinstance(document, dict) else None
+        items = _field(document, "items")
         if not isinstance(items, list):
             raise TrackerError(f"{doing} answered with no `items` list: {document!r}")
         exact: list[tuple[int, str]] = []
-        for item in cast(list[object], items):
-            if not isinstance(item, dict):
+        for item in cast("list[object]", items):
+            fields = as_json_object(item)
+            if fields is None:
                 continue
-            fields = cast(dict[str, object], item)
             number = fields.get("number")
             if fields.get("title") == title and isinstance(number, int):
                 exact.append((number, str(fields.get("state"))))
@@ -388,7 +401,7 @@ class Tracker:
             document = self._decode(body, doing=f"reading {repo}#{issue}")
         except TrackerError as exc:
             return IssueRead(None, str(exc), access_problem=True)
-        state = document.get("state") if isinstance(document, dict) else None
+        state = _field(document, "state")
         if state not in ISSUE_STATES:
             return IssueRead(
                 None,
@@ -426,8 +439,12 @@ class Tracker:
             document = self._decode(body, doing=doing)
             if not isinstance(document, list):
                 raise TrackerError(f"{doing} answered with a {type(document).__name__}, not a list")
-            bodies.extend(str(item.get("body") or "") for item in document if isinstance(item, dict))
-            if len(document) < COMMENT_PAGE_SIZE:
+            comments = cast("list[object]", document)
+            for comment in comments:
+                fields = as_json_object(comment)
+                if fields is not None:
+                    bodies.append(str(fields.get("body") or ""))
+            if len(comments) < COMMENT_PAGE_SIZE:
                 return bodies
         raise TrackerError(
             f"{repo}#{issue} carries more than {COMMENT_PAGE_CEILING * COMMENT_PAGE_SIZE} comments; "
@@ -464,7 +481,7 @@ class Tracker:
         if status != 201:
             raise TrackerError(f"GitHub answered {status} {doing}: {raw.decode('utf-8', 'replace')[:200]}")
         document = self._decode(raw, doing=doing)
-        number = document.get("number") if isinstance(document, dict) else None
+        number = _field(document, "number")
         if not isinstance(number, int):
             raise TrackerError(
                 f"the issue {title!r} was created in {repo} but the answer carries no usable `number`: {document!r}"
@@ -510,7 +527,7 @@ class Tracker:
         if status != 201:
             raise TrackerError(f"GitHub answered {status} {doing}: {raw.decode('utf-8', 'replace')[:200]}")
         document = self._decode(raw, doing=doing)
-        url = document.get("html_url") if isinstance(document, dict) else None
+        url = _field(document, "html_url")
         if not isinstance(url, str) or not url:
             raise TrackerError(
                 f"the comment on {repo}#{issue} was accepted but carries no html_url, so the "
