@@ -210,6 +210,17 @@ class CapabilityConfig(_Model):
             raise ValueError("breaker_services names a service with no line")
         return self
 
+    @model_validator(mode="after")
+    def _no_prefix_claims_two_lines(self) -> Self:
+        seen: set[str] = set()
+        for line in self.services.values():
+            for prefix in line.iam_prefixes:
+                key = prefix.lower()
+                if key in seen:
+                    raise ValueError("iam_prefixes names a prefix on two service lines")
+                seen.add(key)
+        return self
+
 
 def load_config(path: Path) -> CapabilityConfig:
     """Validate the config file. Duplicate keys are refused."""
