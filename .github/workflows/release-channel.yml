@@ -1,0 +1,84 @@
+name: Release channel
+
+# Publishes the wheel that a repository's CI built and tested on main as that version's GitHub release
+# (nousergon_lib.release_channel), for nousergon_lib.host_deploy to install. This is all that the repository keeps:
+#
+#   on:
+#     workflow_run: {workflows: [CI], types: [completed], branches: [main]}
+#     schedule: [{cron: "41 6 * * *"}]
+#   permissions: {}
+#   jobs:
+#     release:
+#       permissions: {actions: read, contents: write}
+#       uses: nousergon/nousergon-lib/.github/workflows/release-channel.yml@COMMIT
+#
+# It needs a .python-version file, a dependency group `release` with nousergon-lib, and a CI run that uploads the
+# artifact <ci_artifact>-<run attempt>, whose name `nousergon-release-channel metadata` prints.
+# `publish` never builds: a rerun verifies the published release or finishes its draft. `reconcile` checks the newest
+# commit on main that is older than two hours, so a publish that never started turns the caller red too.
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_run'
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+    # A second run for the same commit waits for the first. Other commits have other versions, so other releases.
+    concurrency:
+      group: release-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Publish the tested wheel, or verify its release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          CI_RUN: ${{ github.event.workflow_run.id }}
+          CI_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SHA"
+          python -m venv --upgrade-deps "$RUNNER_TEMP/channel"
+          "$RUNNER_TEMP/channel/bin/pip" install --quiet --group release
+          channel="$RUNNER_TEMP/channel/bin/nousergon-release-channel"
+          artifact="$("$channel" metadata | jq -er .ci_artifact)"
+          gh run download "$CI_RUN" --repo "$GITHUB_REPOSITORY" --name "$artifact-$CI_ATTEMPT" --dir candidate
+          "$channel" publish "$GITHUB_REPOSITORY" "$SHA" candidate
+
+  reconcile:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Verify the release of the newest commit on main that is older than two hours
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -m venv --upgrade-deps "$RUNNER_TEMP/channel"
+          "$RUNNER_TEMP/channel/bin/pip" install --quiet --group release
+          "$RUNNER_TEMP/channel/bin/nousergon-release-channel" reconcile "$GITHUB_REPOSITORY"
