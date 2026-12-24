@@ -36,15 +36,48 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Final, Literal, Protocol, TypeAlias, cast
+from typing import Final, Literal, Protocol, Required, TypedDict, cast
 
 from nousergon_lib import rehearsal
 
 logger = logging.getLogger(__name__)
 
-#: A health JSON object (payload, deliverable row, or one read back from S3).
-#: Values are whatever the JSON holds; callers index them freely.
-_JsonDict: TypeAlias = "dict[str, Any]"  # pyright: ignore[reportExplicitAny]  # raw JSON payload
+
+class _DeliverableRow(TypedDict):
+    """One deliverable, as serialised into the health payload."""
+
+    name: str
+    required: bool
+    produced: bool
+    detail: str
+    artifact_key: str | None
+
+
+class _JsonDict(TypedDict, total=False):
+    """The canonical health payload :func:`write_health` builds and returns.
+
+    ``status`` is not optional: :func:`build_health_payload` derives it on
+    every path, and :func:`write_health` logs it.
+    """
+
+    status: Required[str]
+    module: str
+    last_success: str | None
+    run_date: str
+    duration_seconds: float
+    summary: Mapping[object, object]
+    warnings: list[str]
+    error: str | None
+    deliverables: list[_DeliverableRow]
+
+
+class _UpstreamHealth(TypedDict):
+    """One ``check_upstream_health`` row."""
+
+    status: object
+    age_hours: float
+    stale: bool
+
 
 #: Grace window subtracted from the verification cutoff (``now -
 #: duration_seconds``) to absorb clock skew between the writer and S3, and
@@ -162,7 +195,7 @@ class Deliverable:
     detail: str = ""
     artifact_key: str | None = None
 
-    def to_dict(self) -> _JsonDict:
+    def to_dict(self) -> _DeliverableRow:
         """Serialise for the ``deliverables`` array in the health payload."""
         return {
             "name": self.name,
@@ -173,25 +206,66 @@ class Deliverable:
         }
 
 
+class _Readable(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _HeadObjectResponse(TypedDict, total=False):
+    """Only the ``head_object`` keys this module reads."""
+
+    LastModified: datetime | None
+
+
+class _GetObjectResponse(TypedDict):
+    """Only the ``get_object`` key this module reads."""
+
+    Body: _Readable
+
+
 class _S3HealthClient(Protocol):
     """The S3 calls this module makes (a boto3 S3 client satisfies it)."""
 
-    def head_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]: ...
+    def head_object(self, *, Bucket: str, Key: str) -> _HeadObjectResponse: ...
 
-    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]: ...
+    def get_object(self, *, Bucket: str, Key: str) -> _GetObjectResponse: ...
 
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...
 
 
-class _Readable(Protocol):
-    def read(self) -> bytes: ...
+def _default_s3_client() -> _S3HealthClient:
+    """A real S3 client for callers that pass none (constructed lazily)."""
+    import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+
+    # `boto3.client` is untyped (no stubs ship with boto3), so its call is
+    # Unknown at this one import-time-optional boundary. The cast names the
+    # three calls this module makes, all of which a boto3 S3 client answers.
+    return cast(_S3HealthClient, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no type stubs
+
+
+def _error_code(exc: BaseException) -> str:
+    """Botocore's ``Error.Code`` from a raised S3 error, or ``""`` if it has none.
+
+    The parsed payload is a nested mapping filled from the service's XML; a
+    level that is absent or not a string leaves the code empty, and the
+    caller then treats the error as transient.
+    """
+    response: object = getattr(exc, "response", None)
+    if not isinstance(response, dict):
+        return ""
+    payload = cast("dict[object, object]", response)
+    error = payload.get("Error")
+    if not isinstance(error, dict):
+        return ""
+    nested = cast("dict[object, object]", error)
+    code = nested.get("Code")
+    return code if isinstance(code, str) else ""
 
 
 def verify_fresh_s3(
     deliverable: Deliverable,
     *,
     bucket: str = DEFAULT_HEALTH_BUCKET,
-    s3_client: Any = None,  # pyright: ignore[reportExplicitAny]  # boto3 client (no stubs); Any keeps callers' untyped clients unflagged
+    s3_client: _S3HealthClient | None = None,
     since: datetime | None = None,
 ) -> Deliverable:
     """Re-derive ``produced`` by checking ``artifact_key`` against live S3.
@@ -221,21 +295,12 @@ def verify_fresh_s3(
     if deliverable.artifact_key is None or not deliverable.produced:
         return deliverable
 
-    if s3_client is None:
-        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-
-        s3_client = boto3.client("s3")
-    client = cast(_S3HealthClient, s3_client)
+    client = s3_client if s3_client is not None else _default_s3_client()
 
     try:
         head = client.head_object(Bucket=bucket, Key=deliverable.artifact_key)
     except Exception as exc:
-        code = ""
-        response: object = getattr(exc, "response", None)
-        if isinstance(response, dict):
-            # botocore's parsed error payload; shape not checked, as before.
-            error_payload = cast("dict[str, dict[str, str]]", response)
-            code = error_payload.get("Error", {}).get("Code", "")
+        code = _error_code(exc)
         if code in ("404", "NoSuchKey", "NoSuchBucket", "NotFound"):
             logger.warning(
                 "verify_fresh_s3: deliverable %r claims produced=True but "
@@ -260,7 +325,7 @@ def verify_fresh_s3(
         return deliverable
 
     if since is not None:
-        last_modified = cast("datetime | None", head.get("LastModified"))
+        last_modified = head.get("LastModified")
         cutoff = since - timedelta(seconds=_ARTIFACT_FRESHNESS_BUFFER_SECONDS)
         if last_modified is not None and last_modified < cutoff:
             logger.warning(
@@ -356,7 +421,7 @@ def build_health_payload(
     deliverables: list[Deliverable],
     run_date: str,
     duration_seconds: float,
-    summary: dict | None = None,
+    summary: Mapping[object, object] | None = None,
     warnings: list[str] | None = None,
     error: str | None = None,
 ) -> _JsonDict:
@@ -393,11 +458,11 @@ def write_health(
     run_date: str,
     duration_seconds: float,
     *,
-    summary: dict | None = None,
+    summary: Mapping[object, object] | None = None,
     warnings: list[str] | None = None,
     error: str | None = None,
     bucket: str = DEFAULT_HEALTH_BUCKET,
-    s3_client: Any = None,  # pyright: ignore[reportExplicitAny]  # boto3 client (no stubs); Any keeps callers' untyped clients unflagged
+    s3_client: _S3HealthClient | None = None,
 ) -> _JsonDict:
     """Derive status, build the payload, and PUT it to ``health/{module}.json``.
 
@@ -427,19 +492,14 @@ def write_health(
     verified_deliverables = deliverables
     if any(d.artifact_key is not None and d.produced for d in deliverables):
         try:
-            verify_client = s3_client
-            if verify_client is None:
-                import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-
-                verify_client = boto3.client("s3")
+            verify_client = s3_client if s3_client is not None else _default_s3_client()
             verified_deliverables = [
                 verify_fresh_s3(
-                    d, bucket=bucket, s3_client=cast(object, verify_client), since=run_started_at,
+                    d, bucket=bucket, s3_client=verify_client, since=run_started_at,
                 )
                 for d in deliverables
             ]
-            if s3_client is None:
-                s3_client = cast(object, verify_client)  # reuse for the put_object below
+            s3_client = verify_client  # reuse for the put_object below
         except Exception as exc:  # pragma: no cover - defensive; enrichment only
             logger.warning(
                 "Failed to verify deliverable artifacts for %s: %s", module_name, exc,
@@ -458,11 +518,8 @@ def write_health(
     # `health/<module>.json` stamps read by the freshness monitor and console.
     key = rehearsal.namespaced_key(health_key(module_name), rehearsal.rehearsal_token())
     try:
-        if s3_client is None:
-            import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-
-            s3_client = boto3.client("s3")
-        cast(_S3HealthClient, s3_client).put_object(
+        writer = s3_client if s3_client is not None else _default_s3_client()
+        writer.put_object(
             Bucket=bucket,
             Key=key,
             Body=json.dumps(payload, indent=2).encode("utf-8"),
@@ -481,8 +538,8 @@ def read_health(
     module_name: str,
     *,
     bucket: str = DEFAULT_HEALTH_BUCKET,
-    s3_client: Any = None,  # pyright: ignore[reportExplicitAny]  # boto3 client (no stubs); Any keeps callers' untyped clients unflagged
-) -> _JsonDict | None:
+    s3_client: _S3HealthClient | None = None,
+) -> dict[str, object] | None:
     """Read the health JSON for ``module_name``. Returns ``None`` if absent.
 
     Ported from the copies' ``read_health``: any read failure (missing key,
@@ -492,14 +549,17 @@ def read_health(
     """
     try:
         if s3_client is None:
-            import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-
-            s3_client = boto3.client("s3")
-        obj = cast(_S3HealthClient, s3_client).get_object(Bucket=bucket, Key=health_key(module_name))
-        body = cast(_Readable, obj["Body"])
-        return json.loads(body.read())  # raw JSON; shape not checked, as before
+            s3_client = _default_s3_client()
+        obj = s3_client.get_object(Bucket=bucket, Key=health_key(module_name))
+        parsed: object = json.loads(obj["Body"].read())
     except Exception:
         return None
+    # Raw JSON read back from S3: shape not checked, as before. A stamp that
+    # is not a JSON object has no keys to read, and the caller treats it the
+    # same way it treats a missing stamp.
+    if not isinstance(parsed, dict):
+        return None
+    return cast("dict[str, object]", parsed)
 
 
 def check_upstream_health(
@@ -507,8 +567,8 @@ def check_upstream_health(
     *,
     bucket: str = DEFAULT_HEALTH_BUCKET,
     max_age_hours: float = 48,
-    s3_client: Any = None,  # pyright: ignore[reportExplicitAny]  # boto3 client (no stubs); Any keeps callers' untyped clients unflagged
-) -> dict[str, _JsonDict]:
+    s3_client: _S3HealthClient | None = None,
+) -> dict[str, _UpstreamHealth]:
     """Check the health of multiple upstream modules.
 
     Returns ``{module: {"status": str, "age_hours": float, "stale": bool}}``.
@@ -517,7 +577,7 @@ def check_upstream_health(
     on failed runs → treated as ``-1`` / stale). Ported from the copies'
     ``check_upstream_health`` with the S3 client made injectable.
     """
-    results: dict[str, _JsonDict] = {}
+    results: dict[str, _UpstreamHealth] = {}
     now = datetime.now(timezone.utc)
     for mod in modules:
         health = read_health(mod, bucket=bucket, s3_client=s3_client)
@@ -525,9 +585,10 @@ def check_upstream_health(
             results[mod] = {"status": "unknown", "age_hours": -1, "stale": True}
             continue
         age_hours = -1.0
-        if health.get("last_success"):
+        last_success = health.get("last_success")
+        if isinstance(last_success, str) and last_success:
             try:
-                last = datetime.fromisoformat(health["last_success"])
+                last = datetime.fromisoformat(last_success)
                 age_hours = (now - last).total_seconds() / 3600
             except (ValueError, TypeError):
                 pass
