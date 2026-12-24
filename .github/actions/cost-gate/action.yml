@@ -1,0 +1,25 @@
+name: Cost gate
+description: Grade what a change can start to cost, before it merges
+# For pull_request, merge_group and push. Check out with fetch-depth 0 first.
+inputs:
+  repo-visibility:
+    description: public or private. A schedule in a public repository uses free minutes.
+    default: public
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      with:
+        enable-cache: 'false'
+    # The gate is this action's own commit, so the caller's SHA pin is the only version.
+    - shell: bash
+      env:
+        BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
+        VISIBILITY: ${{ inputs.repo-visibility }}
+        UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/cost-gate-venv
+      run: |
+        set -euo pipefail
+        [ -n "$BASE" ] || { echo "::error::a $GITHUB_EVENT_NAME event names no base commit"; exit 1; }
+        [[ "$BASE" != 0000000* ]] || BASE="$(git rev-parse HEAD~1)"  # the first push of a branch
+        uv sync --quiet --no-config --project "$(realpath "$GITHUB_ACTION_PATH/../../..")" --frozen --no-dev --python 3.12
+        "$UV_PROJECT_ENVIRONMENT/bin/nousergon-cost-gate" --base "$BASE" --head HEAD --root . --repo-visibility "$VISIBILITY"
