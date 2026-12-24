@@ -19,13 +19,8 @@ without it the report lists nothing, wrongly. Needs ``pytest-cov``. Run it from 
 
 Mark a test with ``@pytest.mark.regression("what broke")`` to have it counted and not listed.
 
-In GitHub Actions, check out with ``fetch-depth: 2``, so that ``HEAD^1``, the base of the pull request, is there::
-
-    - run: python -m pytest --cov --cov-context=test
-      env: {COVERAGE_CORE: ctrace}
-    - run: python -m nousergon_lib.testing.new_tests --data .coverage --base HEAD^1 | tee -a "$GITHUB_STEP_SUMMARY"
-      if: github.event_name == 'pull_request'
-      continue-on-error: true
+In GitHub Actions, check out with ``fetch-depth: 2``, so that ``HEAD^1``, the base of the pull request, is there.
+``.github/workflows/test.yml`` of this repository has the steps.
 """
 
 from __future__ import annotations
