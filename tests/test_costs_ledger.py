@@ -20,7 +20,8 @@ from botocore.exceptions import ClientError
 from pydantic import ValidationError
 
 from nousergon_lib.costs.ledger import config as cfg
-from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period
+from nousergon_lib.costs.ledger.config import AwsSpec
+from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period, read_current
 from nousergon_lib.costs.ledger.lines import Line, credit_split, line_forecast, trend_line
 from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, GROUP, TOTAL_ID, page_rows
 from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run, usage_readings
@@ -1372,6 +1373,25 @@ def test_a_failed_clear_is_sent_again_on_the_next_run(world: tuple[FakeS3, FakeD
     assert "cleared:stale" in summary["alerts"] and summary["errors"] == []
     assert delivered.sent == ["Costs page: stale cleared."]
     assert s3.json("ops/checks/ledger/health.json")["pending_clears"] == []
+
+
+def test_a_monitor_checked_in_another_month_is_graded_in_utc(tmp_path: Path) -> None:
+    """The string test copied last month's 00:30+05:00 snapshot and dropped this month's -05:00 one."""
+    now = datetime(2026, 12, 1, 3, tzinfo=UTC)
+    aws = AwsSpec(cur_bucket="b", cur_prefix="cur/")
+    providers = [{"key": "vendor_a", "mtd_usd": 1.0}]
+
+    def current(checked_at: object) -> dict[str, object]:
+        monitor = {"checked_at": checked_at, "providers": providers}
+        return read_current(FakeS3(), CurExport(CUR_BUCKET, CUR_PREFIX), aws, now, monitor, None)
+
+    # 00:30+05:00 is 2026-11-30 19:30 UTC: last month's snapshot, so not copied.
+    assert "providers" not in current("2026-12-01T00:30:00+05:00")
+    # 20:30-05:00 is 2026-12-01 01:30 UTC: this month's snapshot, so copied.
+    assert "providers" in current("2026-11-30T20:30:00-05:00")
+    # An unreadable or naive value names no month: no providers, so the run reports a missing source.
+    for unreadable in ("unknown", "2026-12-01T01:00:00"):
+        assert "providers" not in current(unreadable), unreadable
 
 
 def test_a_closed_month_carries_its_month_end_budgets_not_the_next_months(world: tuple[FakeS3, FakeDb, Path]) -> None:
