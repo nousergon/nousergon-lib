@@ -1,7 +1,9 @@
 """Each model's weekly usage reading, one row per model per hour, charted against its backstop.
 
-The readings come from one backstop record (refreshed hourly); a live meter's newer reading of one
-model replaces that model's copy. A new week's earlier nights are filled once from the nightly copies.
+The readings come from the plan meters' own records; an optional backstop record (refreshed hourly)
+carries the backstop line, and a meter's newer reading of a model replaces that model's copy. With no
+backstop, each model's reading comes from its meter record alone, and a missing or stale record gives
+no row rather than a zero. A new week's earlier nights are filled once from the nightly copies.
 """
 
 from __future__ import annotations
@@ -62,18 +64,41 @@ def readings_from(record: Mapping[str, object], models: Mapping[str, str]) -> li
     return out
 
 
-def with_live(readings: Sequence[Reading], plan: Mapping[str, object] | None, model: str) -> list[Reading]:
+def live_pct(plan: Mapping[str, object] | None, now: datetime) -> tuple[float, datetime, datetime] | None:
+    """The meter record's newest reading: (``used_percent``, read at, week resets at).
+
+    The first row carrying a reading wins, so an empty row never shadows the one after it. A record
+    missing any of them, measured as unmeasured, marked stale, or outside the last two hours of the
+    week it states gives ``None``, so stale data never reaches the page as a reading."""
+    if plan is None:
+        return None
+    at = ts(plan.get("generated_at"))
+    if at is None or plan.get("stale"):
+        return None
+    for row in cast(list[object], plan.get("rows") or []):
+        if not isinstance(row, Mapping):
+            continue
+        r = cast(Mapping[str, object], row)
+        pct, resets = num(r.get("weekly_pct")), ts(r.get("weekly_resets_at"))
+        if pct is None or not 0 <= pct <= 100 or resets is None:
+            continue
+        if r.get("state") == "unmeasured" or r.get("stale"):
+            continue
+        if not timedelta(0) <= now - at <= timedelta(hours=2) or not resets - WEEK <= now < resets:
+            continue
+        return pct, at, resets
+    return None
+
+
+def with_live(
+    readings: Sequence[Reading], plan: Mapping[str, object] | None, model: str, now: datetime
+) -> list[Reading]:
     """Where the live meter's reading is newer and of the same week, it is that model's reading. The
     backstop and the week stay the record's, so the reading lands on the same week's chart."""
-    rows = plan.get("rows") if plan is not None else None
-    first: object = cast(list[object], rows)[0] if isinstance(rows, list) and rows else None
-    if plan is None or not isinstance(first, Mapping):
+    live = live_pct(plan, now)
+    if live is None:
         return list(readings)
-    row = cast(Mapping[str, object], first)
-    pct, at = num(row.get("weekly_pct")), ts(plan.get("generated_at"))
-    resets = ts(row.get("weekly_resets_at"))
-    if pct is None or at is None or resets is None or row.get("state") == "unmeasured":
-        return list(readings)
+    pct, at, resets = live
     out: list[Reading] = []
     for rd in readings:
         if rd.model == model and at > rd.read_at and abs(resets - rd.week_resets_at) <= SAME_WEEK:
@@ -82,6 +107,24 @@ def with_live(readings: Sequence[Reading], plan: Mapping[str, object] | None, mo
             )
         out.append(rd)
     return out
+
+
+def meter_reading(plan: Mapping[str, object] | None, model: str, spec: UsageSpec, now: datetime) -> Reading | None:
+    """The model's reading from its own meter record alone, or ``None``: no backstop copy, so the week's
+    window and ``used_percent`` come from the record and ``backstop_pct`` is the configured cap."""
+    live = live_pct(plan, now)
+    if live is None:
+        return None
+    pct, at, resets = live
+    return Reading(
+        model,
+        at.astimezone(UTC).replace(minute=0, second=0, microsecond=0),
+        resets.astimezone(UTC),
+        pct,
+        spec.cap_pct,
+        "",
+        at,
+    )
 
 
 def usage_values(rd: Reading, source: str, now: datetime) -> Values:
@@ -125,7 +168,7 @@ def collect_usage(
             keys,
         )
         history: list[Values] = []
-        if not stored:
+        if not stored and spec.backstop_night_key is not None:
             d = (resets - WEEK).astimezone(tz).date()
             while d < now.astimezone(tz).date():
                 if d not in nights:
