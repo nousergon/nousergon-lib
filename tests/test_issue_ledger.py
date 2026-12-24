@@ -270,7 +270,7 @@ def test_a_remark_or_an_outsider_ends_an_issue(world: World, ledger: Ledger) -> 
     for item in (thanked, late):
         world.close(item, reason="not_planned")
     world.close(outside)
-    world.now += timedelta(minutes=2)
+    # In the same second: only GitHub's order of the two says that it came after the close.
     world.say(thanked, "Thanks!")
     world.say(late, "Dropped: the vendor does it now.")
     ledger.run()

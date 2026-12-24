@@ -16,15 +16,16 @@ open                ``in progress`` while someone holds it and its issue or pull
                     (the date may be left out) makes it wait for that, until a newer start.
 closed, with proof  ``done``: a merged pull request names it with a closing keyword; or a closing comment links a
                     merged pull request that names it, or a run record (``run_records``)
-closed as not       ``dropped``: the comment with which it was closed is the reason; or a comment line
-planned             ``Dropped: <why>`` gives it, then or later
+closed as not       ``dropped``: the reason is what whoever closed it wrote just before, as GitHub's "Close with
+planned             comment" does; or a comment line ``Dropped: <why>``, then or later
 closed, neither     ``waiting`` for proof
 not found           ``waiting``: cannot be found, unless it was done or dropped
 ==================  ============================================================================================
 
 An issue of ``track_repository`` can't be done while a sub-issue of it is open. Closing comments are those from an hour
 before the close onwards. Only comments by a member of the organization or an app count. A reopened issue needs new
-proof: nothing from before it was last reopened ends it again. Several changes between two runs become one row,
+proof: nothing from before it was last reopened ends it again. What came first is read from GitHub's order of the
+events, because its times are whole seconds. Several changes between two runs become one row,
 so an item that left a state and came back to it within the hour shows no move.
 
 **Tables.** ``nousergon.issue_move`` only grows: the database refuses updates and deletes. An item's current state is
@@ -81,8 +82,8 @@ MAX_AGE = timedelta(hours=1)
 OVERLAP = timedelta(minutes=10)
 #: A closing comment may come just before the close.
 BEFORE_CLOSE = timedelta(hours=1)
-#: Whoever closes an item with a comment writes it at most this long before the close. GitHub's two times can differ.
-WITH_CLOSE, CLOCKS = timedelta(minutes=5), timedelta(seconds=5)
+#: The comment with which someone closes an item comes at most this long before the close.
+WITH_CLOSE = timedelta(minutes=5)
 #: GitHub allows 900 reads a minute; four at a time stay below it.
 READERS = 4
 #: Items named in the verdict; the log has all of them.
@@ -313,6 +314,9 @@ class History:
     comments: tuple[Comment, ...]
     pulls: tuple[Thing, ...]
     reopened: datetime | None
+    #: How many of the comments came before it was last reopened, and before it was last closed.
+    before_reopened: int
+    before_closed: int
 
 
 def history(events: Iterable[Json], settings: Settings) -> History:
@@ -321,6 +325,7 @@ def history(events: Iterable[Json], settings: Settings) -> History:
     comments: list[Comment] = []
     pulls: list[Thing] = []
     reopened: datetime | None = None
+    before_reopened = before_closed = 0
     for event in events:
         kind, at = event.get("event"), _time(event.get("created_at"))
         if kind == "cross-referenced":
@@ -338,8 +343,11 @@ def history(events: Iterable[Json], settings: Settings) -> History:
             starts.append(Event(str(event["id"]), at, who))
         elif kind in ("unassigned", "unlabeled", "closed", "reopened"):
             others.append(Event(str(event["id"]), at, _login(event.get("actor"))))
-            reopened = at if kind == "reopened" else reopened
-    return History(tuple(starts), tuple(others), tuple(comments), tuple(pulls), reopened)
+            if kind == "reopened":
+                reopened, before_reopened = at, len(comments)
+            elif kind == "closed":
+                before_closed = len(comments)
+    return History(tuple(starts), tuple(others), tuple(comments), tuple(pulls), reopened, before_reopened, before_closed)
 
 
 @dataclass(frozen=True)
@@ -382,13 +390,12 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], settings: Settin
     event_id = past.others[-1].id if past.others else f"{item.id}:closed"
     if item.repo_name == settings.track_repository and item.open_sub_issues:
         return Stand(WAITING, at, event_id, SUB_ISSUES, item.closed_by)
-    opened = past.reopened or item.created
-    words = [comment for comment in past.comments if comment.at >= max(opened, at - BEFORE_CLOSE)]
+    words = [comment for comment in past.comments[past.before_reopened:] if comment.at >= at - BEFORE_CLOSE]
     linked = {Key(m[1].lower(), int(m[2])) for comment in words for m in _PULL.finditer(comment.body)}
     if item.is_pull and item.merged:
         return Stand(DONE, at, event_id, owner=item.author, evidence=item.url)
     for pull in pulls:
-        news = pull.closed is not None and pull.closed >= opened
+        news = past.reopened is None or (pull.closed is not None and pull.closed > past.reopened)
         if pull.merged and ((news and item.key in pull.closes) or pull.key in linked):
             return Stand(DONE, at, event_id, owner=pull.author, evidence=pull.url)
     for comment in words:
@@ -397,7 +404,8 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], settings: Settin
                 return Stand(DONE, at, event_id, owner=item.closed_by, evidence=record[0])
     if item.not_planned or item.is_pull:
         given = [comment for comment in words if _DROPPED.search(comment.body)] or [
-            comment for comment in words if comment.who == item.closed_by and at - WITH_CLOSE <= comment.at <= at + CLOCKS]
+            comment for comment in past.comments[past.before_reopened:past.before_closed]
+            if comment.who == item.closed_by and comment.at >= at - WITH_CLOSE]
         if given:
             return Stand(DROPPED, at, event_id, owner=item.closed_by, evidence=given[-1].url)
     return Stand(WAITING, at, event_id, PROOF, item.closed_by)
