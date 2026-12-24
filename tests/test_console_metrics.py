@@ -66,7 +66,7 @@ def test_an_unreadable_registry_file_writes_a_partial_component_table(
 
 
 @mock_aws
-def test_a_check_that_could_not_be_read_leaves_the_database_untouched(
+def test_one_unreadable_check_does_not_stop_the_others_being_written(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     client = boto3.client("s3", region_name="us-east-1")
@@ -77,19 +77,19 @@ def test_a_check_that_could_not_be_read_leaves_the_database_untouched(
     monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
     found = rows(tmp_path, {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
                                       "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n"})
+    written: list[list[str]] = []
 
-    def refused(*_args: object) -> None:
-        raise AssertionError("a run with an unreadable check wrote to the database")
+    def stored(_url: str, _schema: str, _rows: object, kept: list[str]) -> bool:
+        written.append(kept)
+        return True
 
     monkeypatch.setattr(console_metrics, "read_registry", lambda *_args: (found, "0" * 40))
-    monkeypatch.setattr(console_metrics, "read_results", lambda *_args: ({}, [], ["a (ClientError)"]))
-    monkeypatch.setattr(console_metrics, "store", refused)
+    monkeypatch.setattr(console_metrics, "read_results", lambda *_args: ({}, [], {"a": "ValidationError"}))
+    monkeypatch.setattr(console_metrics, "store", stored)
     code = console_metrics.main(["--bucket", BUCKET, "--registry-repo", "example/registry", "--cadence-minutes", "60",
                                  "--grace-minutes", "30", "--publish"])
     assert code == 1
-    record = json.loads(client.get_object(Bucket=BUCKET, Key="ops/checks/console-metrics/latest.json")["Body"].read())
-    store = next(item["detail"] for item in record["findings"] if item["key"] == "store")
-    assert store == "nothing written, because a check could not be read"
+    assert written == [["a"]]
 
 
 def test_a_component_without_a_result_reads_as_healthy(tmp_path: Path) -> None:
@@ -146,3 +146,21 @@ def test_a_check_that_could_not_be_read_keeps_no_result_from_an_earlier_run(serv
     with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
         cursor.execute("SELECT component_id, state FROM console.component_now ORDER BY 1")
         assert cursor.fetchall() == [("a", "ok"), ("b", "unknown")]
+
+
+def test_an_unreadable_check_keeps_its_last_result(server: str, tmp_path: Path) -> None:
+    found = rows(tmp_path, {
+        "a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\nsubstrate: shared-box\n"
+                  "origin: systemd:x\ncadence_minutes: 60\n",
+        "b.yaml": "component_id: b\nowning_repo: example\nlifecycle: in-service\nsubstrate: shared-box\n"
+                  "origin: systemd:y\ncadence_minutes: 60\n",
+    })
+    now = datetime.now(timezone.utc)
+    both = {name: Result(name, "ok", "fine", now, 60, None) for name in ("a", "b")}
+    _ = console_metrics.store(server, "console", console_metrics.tables(found, both, [], now))
+    _ = console_metrics.store(server, "console", console_metrics.tables(found, {"a": both["a"]}, [], now), ["b"])
+    import psycopg2
+
+    with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT component_id, state FROM console.component_now ORDER BY 1")
+        assert cursor.fetchall() == [("a", "ok"), ("b", "ok")]

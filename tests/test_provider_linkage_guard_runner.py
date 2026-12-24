@@ -1,21 +1,15 @@
-"""`provider-linkage-guard.yml` must follow the fleet runner switch, for private callers only.
+"""`provider-linkage-guard.yml` must follow the runner switch for private callers only.
 
-alpha-engine-config-I12850: the reusable guard hardcoded `ubuntu-latest`, so a
-`CI_RUNNER_MODE=codebuild` flip moved every private caller's own jobs and left
-this one on the hosted allowance. Measured 2026-11-02 it was one of the last
-two jobs in nous-ergon-ops that `ci_runner_mode_guard` counted as unreachable
-by a flip. The fix is the rule `notify-ci-failure.yml` adopted in
-nousergon-lib-PR517 (alpha-engine-config-I11697), and the same two ways to get
-it wrong are pinned here:
-  * route PUBLIC callers (crucible-*, nousergon-data, this repo's own runs) to
-    CodeBuild: they have no runner there, and `vars` resolves in the caller's
-    context, so the org-level flip reaches them too. Their guard would queue
-    forever and block their merges;
-  * land on CodeBuild with `actions/setup-python`, which has no amzn2023/arm64
-    build (alpha-engine-config-I7846), so the guard dies before it scans.
+Hardcoding `ubuntu-latest` leaves the guard on the hosted allowance when
+`CI_RUNNER_MODE=codebuild` moves the caller's jobs. Two failure modes matter:
+  * PUBLIC callers have no CodeBuild runner; `vars` resolves in the caller's
+    context, so an org-level flip can leave their guard queued forever,
+    blocking merges;
+  * `actions/setup-python` has no amzn2023/arm64 build, so using it on
+    CodeBuild prevents the guard from scanning.
 
-The `runs-on` expression is evaluated with the same translator PR517's test
-uses, so the cases exercise the expression as written.
+The `runs-on` expression is evaluated with the shared translator so the
+cases exercise the expression as written.
 """
 
 from __future__ import annotations

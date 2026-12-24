@@ -1,17 +1,15 @@
 """Decision-sheet grader: the default pick is SOTA, and a non-SOTA pick carries
 its delta inline.
 
-``engagement-protocol-policy.md`` § Ruling requests — the default pick. A
-decision sheet is any written set of ruling requests: a docket, a Decision
-Queue item body, or a PR body asking for a ruling. On every item the
-recommended option is the SOTA option unless a delta is recorded, and a
-recorded delta is ``principles.md`` §2.4's four fields, marked ``(a)`` to
-``(d)``, inline in the item's Delta field.
+The default pick is the state-of-the-art option. A decision sheet is any
+written set of ruling requests: a docket, a Decision Queue item body, or a PR
+body asking for a ruling. On every item the recommended option is the SOTA
+option unless a delta is recorded, and a recorded delta is the four fields
+below, marked ``(a)`` to ``(d)``, inline in the item's Delta field.
 
 ONE HOME. This module is the single definition of the grade. Consumers
 import it (or run ``python -m nousergon_lib.decision_sheet``) instead of
-carrying a copy; a vendored copy held equal by a pinned hash is the failure
-this replaces.
+carrying a copy.
 
 WHAT THIS CHECKS (the decidable half). An item is one ``**Recommendation:**``
 field (or a ``## Recommendation`` heading) together with the fields around it,
@@ -220,7 +218,7 @@ def grade_delta(delta: str) -> str | None:
     missing = [k for k in "abcd" if k not in firsts]
     if missing:
         return (
-            "a non-SOTA pick must carry principles.md §2.4's four delta fields inline, "
+            "a non-SOTA pick must carry the four delta fields inline, "
             f"marked (a)-(d); missing {', '.join(f'({k})' for k in missing)}"
         )
     seq = [firsts[k] for k in "abcd"]

@@ -146,6 +146,8 @@ def test_a_rerun_repeats_a_day_or_one_bad_repository_hides_the_others(
     assert [row["repo"] for row in published("rows.json")["rows"]] == ["a"]
     assert published("latest.json")["findings"] == [{"key": "repo:b", "detail": "GitHub answered HTTP 500"}]
     github["a"], github["b"] = packed({"app.py": b"x = 1\n"}), packed(TREE)
+    new = commit("1" * 40, datetime.now(timezone.utc))
+    monkeypatch.setattr(repo_lines, "api_json", lambda _m, path, _t: (new if path.endswith("/HEAD") else [new], ""))
     old = datetime.now(timezone.utc) - timedelta(days=repo_lines.HISTORY_DAYS)
     with psycopg2.connect(server) as conn, conn.cursor() as cursor:
         cursor.execute(repo_lines.UPSERT, (old.date(), "a", "0" * 40, 1, 1, 1, 0, 0, "{}", old, "r"))
@@ -221,3 +223,71 @@ def test_no_list_of_repositories_reads_as_nothing_to_count(monkeypatch: pytest.M
 
     monkeypatch.setattr(repo_lines, "list_org_repos_archived_flags", refused)
     assert repo_lines.main(ARGS) == 1
+
+
+@mock_aws
+def test_an_unchanged_repository_is_downloaded_again_every_day(
+    github: dict[str, bytes | int], server: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    boto3.client("s3", region_name="us-east-1").create_bucket(Bucket=BUCKET)
+    monkeypatch.setenv("DATABASE_URL", server)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    head = commit(HEAD, NOW - timedelta(days=40))
+    monkeypatch.setattr(repo_lines, "api_json", lambda _m, path, _t: (head if path.endswith("/HEAD") else [head], ""))
+    downloads = []
+
+    def download(request: object) -> io.BytesIO:
+        downloads.append(request)
+        return io.BytesIO(packed(TREE))
+
+    monkeypatch.setattr(repo_lines, "safe_urlopen", download)
+    for day in (NOW, NOW + timedelta(days=1)):
+        measured = repo_lines.measure("example", ["unchanged"], BUCKET, "repo-lines", True, day)
+        assert measured[0].state == "ok"
+        assert len(downloads) == 1
+    with psycopg2.connect(server) as conn, conn.cursor() as cursor:
+        cursor.execute("""SELECT code, config, docs, unknown_files, generated_files, languages
+            FROM repo_lines_daily WHERE repo = 'unchanged' AND day = ANY(%s) ORDER BY day""",
+                       ([NOW.date(), (NOW + timedelta(days=1)).date()],))
+        rows = cursor.fetchall()
+    conn.close()
+    assert len(rows) == 2
+    assert rows[0] == rows[1]
+    assert rows[1][:5] == (5, 6, 5, 2, 2)
+    assert rows[1][5]["Python"] == {"files": 2, "source": 4, "comments": 2}
+    logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [line["counted"] for line in logs if line["step"] == "count"] == [True, False]
+    assert [line["reused"] for line in logs if line["step"] == "store"] == [3, 3]
+
+
+def test_a_past_day_at_a_stored_commit_is_counted_again(server: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    lines = repo_lines.Lines(commit=HEAD, code=5, config=6, docs=5, unknown_files=2, generated_files=2,
+                            languages={"Python": {"files": 2, "source": 4, "comments": 2}})
+    old = lines.model_copy(update={"code": 1, "languages": {}})
+    _ = repo_lines.store(server, NOW.date(), ["cached"],
+                         {(NOW.date(), "cached"): lines, ((NOW - timedelta(days=2)).date(), "cached"): old}, NOW, "cache")
+    cached = repo_lines.known(server, ["cached"])
+    assert cached == {("cached", HEAD): lines}
+    head = repo_lines._Commit.model_validate(commit(HEAD, NOW - timedelta(days=40)))
+    monkeypatch.setattr(repo_lines, "commits_at", lambda _o, _r, _t, _h, moments: dict.fromkeys(moments, HEAD))
+
+    def unexpected_download(*_: object) -> None:
+        pytest.fail("a stored commit must not request a tarball")
+
+    monkeypatch.setattr(repo_lines, "safe_urlopen", unexpected_download)
+    found = repo_lines.missing_days("example", "t", NOW, {"cached": head}, [], "cache", cached)
+    assert found == {(day, "cached"): lines for day in MOMENTS}
+
+
+def test_an_unreadable_cache_counts_everything_before_the_write_fails(
+    github: dict[str, bytes | int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "unused")
+
+    def failed_read(*_: object) -> dict[tuple[str, str], repo_lines.Lines]:
+        raise psycopg2.OperationalError("read failed")
+
+    monkeypatch.setattr(repo_lines, "known", failed_read)
+    with pytest.raises(psycopg2.OperationalError, match="read failed"):
+        _ = repo_lines.measure("example", ["a"], BUCKET, "repo-lines", True, NOW)

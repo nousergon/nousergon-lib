@@ -11,11 +11,10 @@ Target: PBO < 0.2 before any public DSR/selection claim.
 
 Consolidation
 -------------
-Lifted into the shared lib (config#1318) as the second adopter of one PBO
-engine. It was forked verbatim in two places — the predictor
-(``training.deflated_sharpe.cscv_pbo``, ROADMAP L4582, the fleet's first
-adopter) and the backtester (``analysis.pbo``) — mirroring the earlier ``dsr``
-consolidation. Both consumers now re-export from here.
+Lifted into the shared lib as the second adopter of one PBO engine, mirroring
+the earlier ``dsr`` consolidation. It was forked verbatim in two places — the
+predictor's and the backtester's own copies of ``cscv_pbo`` — and both
+consumers now re-export from here.
 
 Pure-compute. Operates on an aligned ``(n_splits, n_trials)`` performance
 matrix; no I/O. Needs numpy + scipy (the scipy import is deferred to call time

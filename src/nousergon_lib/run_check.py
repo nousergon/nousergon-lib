@@ -8,6 +8,7 @@ pydantic, and callers of ``emit`` install that one without dependencies.
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import re
@@ -39,6 +40,28 @@ ATTENTION_EXIT = 3
 
 #: Longest summary :func:`run_check` publishes. Problems come first, and findings are never cut.
 SUMMARY_LIMIT = 1000
+
+
+def _positive_minutes(text: str) -> int:
+    try:
+        minutes = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive whole number") from None
+    if minutes <= 0:
+        raise argparse.ArgumentTypeError("must be a positive whole number")
+    return minutes
+
+
+def add_arguments(parser: argparse.ArgumentParser, *, check_id: str) -> None:
+    """A module calls this instead of declaring the five scheduled-check arguments itself."""
+    _ = parser.add_argument("--bucket", required=True, help="S3 bucket the check is published to")
+    _ = parser.add_argument("--check-id", default=check_id, help="fleet check to publish (default %(default)s)")
+    _ = parser.add_argument("--cadence-minutes", type=_positive_minutes, required=True,
+                            help="minutes between scheduled runs")
+    _ = parser.add_argument("--grace-minutes", type=_positive_minutes, required=True,
+                            help="minutes a run may be late before the record is stale")
+    _ = parser.add_argument("--publish", action="store_true",
+                            help="store and publish; only the scheduled unit passes this")
 
 
 class Measurement(BaseModel):
