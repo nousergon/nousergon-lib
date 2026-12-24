@@ -596,7 +596,7 @@ unreadable file, or a pin still behind after `max_behind_hours` fails the run wi
 
 ### `component_registry` — one declaration per component, from several folders
 
-One YAML file per component says who owns it, where it runs and where its signals are. `load(*folders)` reads
+One YAML file per component says what runs it, how often, which repository repairs it and which of its alerts are special. It holds only what a program reads. `load(*folders)` reads
 folders from several homes as one registry, gives each row with the file it came from, and raises if an id or alias
 is declared in two of them or any file can't be read. `python -m nousergon_lib.component_registry FOLDER... [--beside FOLDER]` checks every field too.
 

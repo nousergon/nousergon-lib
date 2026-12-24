@@ -11,7 +11,8 @@ import pytest
 from moto import mock_aws
 
 from nousergon_lib import component_registry, console_metrics
-from nousergon_lib.console_metrics import Metric, Result
+from nousergon_lib.component_registry import Metric
+from nousergon_lib.console_metrics import Result
 from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV
 
 BUCKET = "example-bucket"
@@ -64,7 +65,7 @@ def test_an_unreadable_registry_file_writes_a_partial_component_table(
 
 def test_a_component_without_a_result_reads_as_healthy(tmp_path: Path) -> None:
     found = rows(tmp_path, {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
-                                      "cadence_minutes: 60\ncadence_source: a timer\n"})
+                                      "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n"})
     assert console_metrics.state(found[0], None, NOW) == "unknown"
     assert found[0].product == "Gen"
     assert console_metrics.tables(found, {}, [], NOW).check_result == []
@@ -88,9 +89,9 @@ def test_day_rows_take_a_flag_a_text_or_an_undeclared_field_for_a_figure() -> No
 def test_an_event_driven_component_reads_stale_or_unknown_instead_of_its_binding_check(tmp_path: Path) -> None:
     found = rows(tmp_path, {
         "guard.yaml": "component_id: guard\nowning_repo: example\nlifecycle: in-service\ncadence: event_driven\n"
-                      "cadence_source: a hook\nstate_from: health\nmetrics:\n  - driver: document-fields\n",
+                      "substrate: shared-box\norigin: systemd:x\nstate_from: health\n",
         "health.yaml": "component_id: health\nowning_repo: example\nlifecycle: in-service\ncadence_minutes: 5\n"
-                       "cadence_source: a timer\n",
+                       "substrate: shared-box\norigin: systemd:x\n",
     })
     guard, health = found
     assert (guard.state_from, guard.cadence_minutes, guard.metrics) == ("health", None, ())

@@ -27,7 +27,7 @@ Refs alpha-engine-config-I11228.
 from __future__ import annotations
 
 import re
-import sys
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -46,10 +46,6 @@ UNSHIPPED = {ROOT / "src/nousergon_lib/cost_gate/data/README.md"}
 
 def _shipped() -> set[Path]:
     """The data files the wheel ships: pyproject.toml's closed list."""
-    if sys.version_info >= (3, 11):
-        import tomllib
-    else:
-        import tomli as tomllib
     listed = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["setuptools"]["package-data"]
     return {ROOT / "src" / package.replace(".", "/") / name for package, names in listed.items() for name in names}
 

@@ -61,9 +61,11 @@ from uuid import uuid4
 from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs; botocore-stubs is not a dependency
     ClientError,
 )
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from nousergon_lib import component_registry
+from nousergon_lib.component_registry import Component as Component_
+from nousergon_lib.component_registry import Metric
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.repo_lines import fetch
 from nousergon_lib.run_check import Measurement, run_check
@@ -171,31 +173,6 @@ UPSERT_METRIC = """INSERT INTO metric_day (check_id, metric, subject, day, value
     WHERE excluded.loaded_at >= metric_day.loaded_at"""
 
 
-class Metric(BaseModel):
-    """One metric a registry row declares."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
-
-    name: str = Field(min_length=1)
-    block: Literal["did", "quality", "cost"]
-    unit: str = Field(min_length=1)
-    subject: str | None = Field(default=None, min_length=1)
-
-
-class _Row(BaseModel):
-    """The fields of a registry row this reads; the registry's own checks hold the rest."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    owning_repo: str | None = Field(default=None, min_length=1)
-    lifecycle: str = Field(min_length=1)
-    cadence_minutes: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    cadence: Literal["saturday_sf", "weekday_sf", "eod_sf", "continuous", "event_driven"] | None = None
-    interval_minutes: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    state_from: str | None = Field(default=None, pattern=_SEGMENT)
-    metrics: list[object] = []
-
-
 class _Envelope(BaseModel):
     """The fields of ``latest.json`` this reads. ``run_id`` and ``rows`` are optional."""
 
@@ -286,7 +263,7 @@ def read_product_map(path: Path | None) -> dict[str, str]:
         raise Unreadable(f"the product map is not a mapping of names to names: {type(exc).__name__}") from None
 
 
-def _cadence(row: _Row) -> int | None:
+def _cadence(row: Component_) -> int | None:
     if row.cadence_minutes is not None:
         return math.ceil(row.cadence_minutes)
     if row.cadence == "continuous":
@@ -302,7 +279,7 @@ def components(
     ``folders`` gives the path of the folder that holds each file's ``observability.d``. Its first part names the
     product through ``products``; a folder at the top of the repository is named by each row's owning repository.
 
-    A ``metrics`` entry with a ``driver`` belongs to another reader and is left out. Two components that report
+    Two components that report
     through one check may not declare one metric two ways, because the table would keep only one of them.
     """
     problems: list[str] = []
@@ -311,16 +288,13 @@ def components(
     for component_id, (raw, path) in sorted(loaded.items()):
         folder = folders.get(path.parent, "").partition("/")[0]
         try:
-            row = _Row.model_validate(raw)
-            metrics = tuple(
-                Metric.model_validate(entry) for entry in row.metrics
-                if not (isinstance(entry, dict) and "driver" in entry)
-            )
+            row = Component_.model_validate(raw)
         except ValidationError as error:
             for item in error.errors(include_url=False, include_input=False, include_context=False):
                 problems.append(f"{component_id}: {'.'.join(map(str, item['loc'])) or 'row'}: {item['msg']}")
             continue
         state_from = row.state_from or component_id
+        metrics = tuple(row.metrics)
         for metric in metrics:
             if declared.setdefault((state_from, metric.name), metric) != metric:
                 problems.append(f"{component_id}: metric {metric.name} of {state_from} is declared two ways")

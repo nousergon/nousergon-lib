@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -349,10 +350,6 @@ def _distributions(reference: Path) -> set[str]:
 
 def _project(tree: Path, required: set[str]) -> Optional[str]:
     """The distribution this source tree builds (PEP 621), or None if it declares no readable project table."""
-    if sys.version_info >= (3, 11):
-        import tomllib
-    else:
-        import tomli as tomllib
     pyproject = tree / "pyproject.toml"
     if not pyproject.is_file():
         return None
