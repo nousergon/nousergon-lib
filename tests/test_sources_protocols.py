@@ -203,19 +203,6 @@ def test_class_missing_name_attr_is_not_subtype():
     assert not isinstance(NoName(), NewsSource)
 
 
-# ── Lib version pin ───────────────────────────────────────────────────
-
-
-def test_lib_version_bumped_to_0_15_0():
-    """Pin that the sources-Protocols feature has shipped (was 0.15.0).
-    Asserts >= so future version bumps don't break this gate while
-    still catching accidental version regressions below 0.15.0."""
-    from packaging.version import Version
-
-    import nousergon_lib
-    assert Version(nousergon_lib.__version__) >= Version("0.15.0")
-
-
 # ── Re-exports from package init ──────────────────────────────────────
 
 

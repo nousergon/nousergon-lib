@@ -10,7 +10,6 @@ out-of-scope finding (name the system-ops-I<N> it was filed as) or a cross-repo 
 Before opening, confirm (do not paste into the body):
   - tests added/updated; `pytest` passes; the fail_under floor is a ratchet; `pyright` and `ruff check src/ tests/` clean
   - public API additive-only (pinned by ~10 repos); no secrets or proprietary content
-  - the `version` field and auto-version-bump.yml are NOT touched (bumps are automated on merge)
 -->
 
 

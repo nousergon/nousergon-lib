@@ -1,85 +1,115 @@
 name: Publish to PyPI
 
-# Publishes the current pyproject.toml version to PyPI via OIDC trusted
-# publishing on every push to main. Idempotent — `skip-existing: true`
-# makes re-runs against an already-uploaded version a no-op, so
-# docs-only / no-version-bump PRs harmlessly trigger this workflow.
+# The one release step. A push to main that changed the package since the last release builds it as the next
+# patch version, tags that commit and publishes it. The Git tag is the version's only home (setuptools-scm in
+# pyproject.toml), so no pull request edits a version and nothing pushes a commit to main.
 #
-# Trigger choice: `push: branches: [main]` rather than `push: tags`.
-# auto-tag.yml uses the GITHUB_TOKEN to push the version tag, which by
-# default does NOT trigger downstream workflows — so a `tags:` trigger
-# would never fire from a normal merge. Triggering on the merge itself
-# closes that gap and removes the "did anyone push the tag?" coordination
-# step that bit morning-signal's publish path.
-#
-# workflow_dispatch is kept for manual recovery (failed first attempt,
-# pending-trusted-publisher bootstrap, etc.).
-
-permissions: {}
+# For a minor or major release, push its tag (v1.2.0) on the newest main commit and start this workflow by hand.
+# PyPI's trusted publisher names this file and the environment "pypi": renaming either stops publishing.
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
+# One release at a time. A waiting run may be replaced by a newer one, whose commit holds its changes too.
+concurrency:
+  group: publish
+
+permissions: {}
+
 jobs:
   build:
     name: Build sdist + wheel
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.next.outputs.sha }}
+      tag: ${{ steps.next.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
-
-      - name: Install build deps
+          ref: main # the tip: runs can start out of order
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Find the next version
+        id: next
         run: |
-          python -m pip install --upgrade pip
-          pip install build twine
-
-      - name: Build sdist + wheel
-        run: python -m build
-
-      - name: Verify artifacts with twine check
-        run: twine check dist/*
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          set -euo pipefail
+          releases=(--tags --match 'v[0-9]*.[0-9]*.[0-9]*')
+          if ! tag="$(git describe --exact-match "${releases[@]}" 2>/dev/null)"; then
+            last="$(git describe --abbrev=0 "${releases[@]}")"
+            if git diff --quiet "$last" HEAD -- src pyproject.toml; then
+              echo "Nothing in the package changed since $last."
+              exit 0
+            fi
+            tag="${last%.*}.$((${last##*.} + 1))"
+            git tag "$tag" # here only, so that the build reads it; the next job creates it on GitHub
+          fi
+          printf 'tag=%s\nsha=%s\n' "$tag" "$(git rev-parse HEAD)" | tee -a "$GITHUB_OUTPUT"
+      - name: Build and check
+        if: steps.next.outputs.tag
+        env:
+          TAG: ${{ steps.next.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python -m pip install build twine
+          python -m build
+          twine check --strict dist/*
+          test -f "dist/nousergon_lib-${TAG#v}-py3-none-any.whl"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.next.outputs.tag
         with:
           name: dist
           path: dist/
+          if-no-files-found: error
+
+  tag:
+    name: Tag the release
+    needs: build
+    if: needs.build.outputs.tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.build.outputs.sha }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # A second attempt, or a tag pushed by hand, finds the tag on the same commit.
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2>/dev/null)" != "$SHA" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SHA" --silent
+          fi
 
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: tag
     runs-on: ubuntu-latest
-    # OIDC trusted-publishing requires id-token: write at the job level.
-    # No PYPI_API_TOKEN secret is used — PyPI verifies the workflow
-    # identity (project + repo + workflow filename + environment).
+    timeout-minutes: 15
     permissions:
-      id-token: write
+      id-token: write # PyPI trusted publishing: no token is stored
     environment:
       name: pypi
-      url: https://pypi.org/project/alpha-engine-lib/
+      url: https://pypi.org/project/nousergon-lib/
     steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1 @ v1.14.3
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1 @ v1.14.3
         with:
-          # No-op when the version is already on PyPI. Lets every main
-          # merge attempt a publish without failing on no-version-bump
-          # PRs (docs, CI, internal refactors).
-          skip-existing: true
+          skip-existing: true # a second attempt after an upload that did succeed
 
   notify-main-failure:
-    needs: [build, publish]
+    needs: [build, tag, publish]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
     uses: ./.github/workflows/notify-ci-failure.yml
     secrets: inherit
