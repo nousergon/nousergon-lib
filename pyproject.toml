@@ -313,6 +313,8 @@ ignore = ["E501", "S603"]
 # an intentional module-level ordering, not an accidental one; the skip
 # must run before the guarded import is attempted.
 "tests/**" = ["S101", "S105", "S106", "S311", "E402"]
+# The run with nothing to do ends before this module's imports, which cost more than all of its work.
+"src/nousergon_lib/host_deploy.py" = ["E402"]
 # selftest_perturbation.py is a TEST-SUPPORT module that ships in the main
 # package (mirroring nousergon_lib.pytest_time_shift) so every consumer test
 # suite can import one proven-correct perturbation-assertion helper rather

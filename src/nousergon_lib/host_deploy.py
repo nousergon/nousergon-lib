@@ -31,6 +31,9 @@ Both commands take `--candidate FILE`, which holds the id of such a machine (`is
 rehearses every product: it builds and qualifies it, without the `qualify_changes` commands, and
 installs no unit. Once the disk belongs to another machine, both do their work.
 
+A `deploy` with nothing to do ends at once, before this module's imports: `deploy_idle` says when. The first
+run that starts 55 minutes after the last full one is a full one again.
+
 A failure is reported by section, position in it (counted from 0) and exit status, never by a
 value or a command's output. Qualification command 0 is the release's own `check`; the section's
 `qualify` list follows it. Run `check` on a file to see why it was refused.
@@ -53,6 +56,11 @@ no tracked file or a unit it renders may name, outside comments and issue or pul
 
 from __future__ import annotations
 
+from nousergon_lib import deploy_idle
+
+if __name__ == "__main__":  # before the imports below, which cost more than the whole question
+    deploy_idle.exit_if_unchanged()
+
 import argparse
 import fnmatch
 import json
@@ -62,6 +70,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -168,7 +177,7 @@ class Health(_Section):
     """What proves a release live, beyond what `host_release.Deployer.observe` proves of its units."""
 
     seconds: float = Field(default=120, gt=0, le=900)
-    #: Each must exit 0.
+    #: Each must exit 0. A run with nothing else to do starts them without the deploy lock (`deploy_idle`).
     commands: tuple[Argv, ...] = ()
     #: Prints JSON with the `pid` that is ready and the configuration path (`release`) it started
     #: from. Required with `workers`: nothing else says which release a process runs.
@@ -482,7 +491,16 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
         return check_repository(config)
     block = load(config)
     if name == "deploy":
-        return host_release.main(spec(block, candidate=candidate), publish=_print_result if candidate else None)
+        release, started = spec(block, candidate=candidate), time.time()
+        store = _print_result if candidate else host_release.publisher(release)
+
+        def publish(status: str, summary: str) -> None:  # called under the deploy lock, whatever the result
+            deploy_idle.forget(block.root)
+            store(status, summary)
+            if status == "ok" and block.credentials:
+                _let_the_next_runs_be_short(block, started)
+
+        return host_release.main(release, publish=publish)
     if name == "contract":
         return host_release.describe(block.product, block.metric.namespace, alarm)
     check(config, block)
@@ -490,6 +508,36 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
         app_signing_works()
     print(json.dumps({"ok": True}))
     return 0
+
+
+def _let_the_next_runs_be_short(block: Deploy, started: float) -> None:
+    """Without it the next run is a full one again, so a failure here is logged and fails nothing. What to
+    look at comes from the release that is live now, not from the running section."""
+    component, outcome = f"{block.product}_deploy", {"outcome": "remembered"}
+    try:
+        files = deploy_idle.files(block.root)  # before they are read below, so a later change shows
+        release = (block.root / "current").resolve()
+        config = release / "config" / block.source.config.name
+        live, values = load(config, other_release=True), {"release": release, "config": config}
+        runs = not live.release.staged
+        repository = live.source.repository
+        helper = str(Path(sys.executable).with_name("git-credential-github-app"))
+        token = run_command([helper, "--config", str(block.root / "github-app.yaml"), "--mode", "deploy", "token",
+                             repository.split("/")[1]])
+        deploy_idle.remember(block.root, {
+            "component": component,
+            "started": started,
+            "folder": deploy_idle.folder_of(repository, live.source.branch, live.source.config.parent),
+            "token": token,
+            "files": files,
+            "units": [*live.workers, *live.enable] if runs else [],
+            "health": [_filled(argv, values) for argv in live.health.commands] if runs else [],
+            "report": _filled(live.health.report, values) if runs and live.health.report else None,
+            "config": str(config),
+        })
+    except Exception as failure:  # noqa: BLE001
+        outcome = {"outcome": "failed", "reason": reason(failure)}
+    print(json.dumps({"component": component, "step": "compare", **outcome}), flush=True)
 
 
 #: Where cloud-init keeps the id of the machine it last ran on. Until it has run on another machine, a
