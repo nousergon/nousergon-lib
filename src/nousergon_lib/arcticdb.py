@@ -29,14 +29,46 @@ import logging
 import os
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from datetime import date, datetime
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:  # pragma: no cover
-    from datetime import date
-
     import pandas as pd
-    from arcticdb.version_store.library import Library, ReadRequest, VersionedItem
+    from arcticdb.version_store.library import LazyDataFrame, Library, ReadRequest, VersionedItem
+    from pandas._libs.tslibs.nattype import NaTType
+
+
+class _ReadRequestFactory(Protocol):
+    """The request constructor call used here, including pandas' NaT endpoints."""
+
+    def __call__(
+        self,
+        *,
+        symbol: str,
+        date_range: tuple[pd.Timestamp | NaTType, pd.Timestamp | NaTType],
+        columns: list[str] | None,
+    ) -> ReadRequest: ...
+
+
+class _ReadForwarder(Protocol):
+    """Opaque keyword forwarding; ArcticDB owns keyword/value validation."""
+
+    def __call__(
+        self,
+        symbol: str,
+        *,
+        as_of: int | str | pd.Timestamp | None,
+        **kwargs: object,
+    ) -> VersionedItem | LazyDataFrame: ...
+
+
+class _ConstituentsDocument(TypedDict):
+    """Producer's v1 JSON contract, not a claim of consumer validation."""
+
+    schema_version: Literal[1]
+    membership: dict[str, list[str]]
+    n_snapshots: int  # len(membership)
 
 
 class _OpenedArctic(Protocol):
@@ -49,7 +81,7 @@ class _ArcticModule(Protocol):
     """Attributes touched on a lazily imported ``arcticdb`` module."""
 
     Arctic: Callable[[str], _OpenedArctic]
-    ReadRequest: Callable[..., ReadRequest]
+    ReadRequest: _ReadRequestFactory
     DataError: type[object]
 
 
@@ -252,6 +284,7 @@ def _apply_loaded_io_threads(chosen: str) -> None:
         )
         return
     try:
+        # ArcticDB's extension config setter has no published type stubs.
         from arcticdb.config import (  # pyright: ignore[reportMissingTypeStubs]
             set_config_int,  # pyright: ignore[reportUnknownVariableType]
         )
@@ -368,7 +401,7 @@ def read_settled_only(
     *,
     region: str | None = None,
     as_of: int | str | pd.Timestamp | None = None,
-    **read_kwargs: Any,  # pyright: ignore[reportExplicitAny]  # forwarded unchanged to Library.read
+    **read_kwargs: object,
 ) -> pd.DataFrame | None:
     """THE read-path chokepoint for a published/final-report price read.
 
@@ -416,16 +449,19 @@ def read_settled_only(
     module's read helpers.
     """
     lib = open_universe_lib(bucket, region=region)
-    result = lib.read(symbol, as_of=as_of, **read_kwargs)
-    # arcticdb's Library.read() return type is a union that includes
-    # LazyDataFrame/ExpressionNode (only reachable when the caller passes
-    # lazy=True, which read_kwargs never does here) — cast to the arm this
-    # call can actually return rather than splitting the read.
+    # The wrapper deliberately does not enumerate or validate ArcticDB's
+    # keywords. Preserve its return union, including lazy=True; this helper's
+    # DataFrame contract still requires eager frame data, as before.
+    read = cast("_ReadForwarder", lib.read)
+    result = read(symbol, as_of=as_of, **read_kwargs)
     df = cast("pd.DataFrame | None", result.data)
     if df is not None and not df.empty and SETTLED_COL in df.columns:
-        mask = df[SETTLED_COL].fillna(False).astype(bool)
-        if not bool(mask.all()):
-            _n_dropped = int((~mask).sum())
+        # pandas' source annotations leave selection/fillna/astype partially
+        # unknown. A duplicate column label can select a DataFrame, so do not
+        # narrow this to Series or claim its reductions must be scalars.
+        mask = df[SETTLED_COL].fillna(False).astype(bool)  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+        if not bool(mask.all()):  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # pandas leaves reduction kwargs/results untyped.
+            _n_dropped = int((~mask).sum())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # Preserve pandas' reduction and int conversion, including their errors.
             try:
                 from nousergon_lib.gate_alerts import alert_gate_failure
 
@@ -509,7 +545,8 @@ def write_correction(
         "source": source,
         "correction_time": ts.isoformat(),
     }
-    return lib.write(symbol, df, metadata=metadata, prune_previous_versions=False)
+    # ArcticDB leaves its normalizable data parameter incompletely typed.
+    return lib.write(symbol, df, metadata=metadata, prune_previous_versions=False)  # pyright: ignore[reportUnknownMemberType]
 
 
 def _load_constituent_membership(
@@ -536,6 +573,7 @@ def _load_constituent_membership(
             raise RuntimeError(
                 f"boto3 is required to read {HISTORICAL_CONSTITUENTS_KEY}: {exc}"
             ) from exc
+        # boto3's generated client factory is untyped; retain the local S3 surface.
         s3_client = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
 
     import json
@@ -544,7 +582,9 @@ def _load_constituent_membership(
         resp = s3_client.get_object(
             Bucket=bucket, Key=HISTORICAL_CONSTITUENTS_KEY
         )
-        doc = json.loads(resp["Body"].read())
+        # Describe the producer boundary only: the existing membership check
+        # below does not validate the version, count, or individual elements.
+        doc = cast("_ConstituentsDocument", json.loads(resp["Body"].read()))
     except Exception as exc:
         raise RuntimeError(
             f"Failed to read PIT constituent map "
@@ -554,7 +594,8 @@ def _load_constituent_membership(
         ) from exc
 
     membership = doc.get("membership")
-    if not isinstance(membership, dict) or not membership:
+    # The producer annotation is not validation of this untrusted JSON value.
+    if not isinstance(cast("object", membership), dict) or not membership:
         raise RuntimeError(
             f"PIT constituent map s3://{bucket}/{HISTORICAL_CONSTITUENTS_KEY} "
             f"has no usable 'membership' object (got {type(membership).__name__})."
@@ -583,19 +624,16 @@ def pit_membership_as_of(
     Pure (no IO) so it is cheaply unit-testable and can be called per-date in
     a tight backtest loop.
     """
-    from datetime import date as _date
-    from datetime import datetime as _datetime
-
-    if isinstance(as_of, _datetime):
+    if isinstance(as_of, datetime):
         as_of = as_of.date()
 
-    def _parse(key: str) -> _date:
-        return _datetime.strptime(key, "%Y-%m-%d").date()
+    def _parse(key: str) -> date:
+        return datetime.strptime(key, "%Y-%m-%d").date()
 
     # Smallest change date strictly greater than as_of -> that snapshot is
     # "membership before this change" == membership as of as_of.
     best_key: str | None = None
-    best_dt: _date | None = None
+    best_dt: date | None = None
     for key in membership:
         try:
             dt = _parse(key)
@@ -751,10 +789,9 @@ def _load_arctic_frames(
 
     adb = _import_arcticdb()
 
-    # pd.Timestamp(...)'s constructor stub includes a NaT-producing branch
-    # (its generic fallback for unparseable input); `end` is documented as
-    # pd.Timestamp/str/None and this is a controlled internal call, so NaT
-    # can't actually occur here.
+    # normalize requires a Timestamp (e.g. end="NaT" still fails here).
+    # Subsequent arithmetic/localization can be inferred as Timestamp | NaT;
+    # the request factory preserves that union instead of narrowing the pair.
     end_ts = cast(
         "pd.Timestamp",
         pd.Timestamp(end) if end is not None else pd.Timestamp.now(tz="UTC"),
@@ -767,9 +804,12 @@ def _load_arctic_frames(
         if df is None or df.empty:
             return None
         if not isinstance(df.index, pd.DatetimeIndex):
-            df.index = pd.to_datetime(df.index)
+            # pandas' overloads include unparameterized list/tuple arguments.
+            df.index = pd.to_datetime(df.index)  # pyright: ignore[reportUnknownMemberType]
         if df.index.tz is not None:
-            df.index = df.index.tz_convert("UTC").tz_localize(None)
+            # pandas leaves the timezone parameters unannotated.
+            df.index = df.index.tz_convert("UTC").tz_localize(None)  # pyright: ignore[reportUnknownMemberType]
+        # pandas leaves sort_index's key callable incompletely annotated.
         return cast(
             "pd.DataFrame",
             df[~df.index.duplicated(keep="last")].sort_index(),  # pyright: ignore[reportUnknownMemberType]
