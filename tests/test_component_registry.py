@@ -126,6 +126,7 @@ def test_an_empty_or_missing_folder_reads_as_no_components(tmp_path: Path, capsy
         ({"parent_component": "nobody"}, "names no other declared component"),
         ({**EVENT, "event_trigger_anchor": "example_deploy"}, "names no other declared component"),
         ({"event_trigger_anchor": "example_deploy"}, "read only when cadence is event_driven"),
+        ({"alarms": ["x"], "state_from": "y"}, "alarms replace"),
         ({"alias_ids": [" secret"]}, "alias_ids.0: "),
         ({"lifecycle_reexam": "never"}, "are given when"),
     ],

@@ -12,6 +12,9 @@ where the console's dashboards read them:
   check a component reports through. A component reports through its own id unless its row names another check
   under ``state_from``, as an event-driven component does when a scheduled check tests it. A check with no file
   has no row, which the console shows as unknown, never as healthy. An older file never replaces a newer row.
+  A row that names CloudWatch ``alarms`` instead of a check gets its result from them, under its own id and as of
+  this read: the worst state counts, ``ALARM`` before not enough data before ``OK``. An alarm that could not
+  be read, or does not exist, shows as unknown and the run's verdict names it.
   A check whose file cannot be read keeps its last row, which ages to stale, and the run's verdict names it; the
   other checks are still written.
 - ``metric_day``: one number per check, metric, subject and day, for the metrics a row declares under ``metrics``
@@ -60,6 +63,7 @@ from typing import Literal, NamedTuple, Protocol, cast
 from uuid import uuid4
 
 from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs; botocore-stubs is not a dependency
+    BotoCoreError,
     ClientError,
 )
 from pydantic import AwareDatetime, BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -209,6 +213,7 @@ class Component:
     cadence_minutes: int | None
     state_from: str
     metrics: tuple[Metric, ...]
+    alarms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -247,6 +252,12 @@ class _Body(Protocol):
 
 class _S3(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, _Body]: ...  # noqa: N803 - boto3's names
+
+
+class _CloudWatch(Protocol):
+    def describe_alarms(
+        self, *, AlarmNames: list[str], AlarmTypes: list[str]  # noqa: N803 - boto3's names
+    ) -> Mapping[str, object]: ...
 
 
 class Unreadable(Exception):  # noqa: N818 - an outcome of one input, not a fault of the run
@@ -310,7 +321,7 @@ def components(
         key = folder or repo
         found.append(Component(component_id=component_id, product=products.get(key, key), owning_repo=repo,
                                lifecycle=row.lifecycle, cadence_minutes=_cadence(row), state_from=state_from,
-                               metrics=metrics))
+                               metrics=metrics, alarms=tuple(row.alarms or ())))
     if problems:
         raise component_registry.RegistryError(problems)
     return found
@@ -407,6 +418,8 @@ def read_results(
     """Each check's newest result and its metric rows, and each check whose files could not be read, with why."""
     metrics: dict[str, dict[str, Metric]] = {}
     for component in found:
+        if component.alarms:
+            continue
         metrics.setdefault(component.state_from, {}).update({metric.name: metric for metric in component.metrics})
     results: dict[str, Result] = {}
     rows: dict[tuple[str, str, str, date], MetricDay] = {}
@@ -432,6 +445,38 @@ def read_results(
                      *day_rows(check_id, envelope.rows, wanted, envelope.run_id), *finding_rows(envelope, wanted)]:
             rows[(item.check_id, item.metric, item.subject, item.day)] = item
     return results, list(rows.values()), unreadable
+
+
+def read_alarms(
+    cloudwatch: _CloudWatch, found: Sequence[Component], now: datetime
+) -> tuple[dict[str, Result], dict[str, str]]:
+    """The result of each component that names alarms, and why each unread one is unknown.
+
+    An unread one keeps no earlier result: an event-driven component is never stale, so it would read as ok for good.
+    """
+    results: dict[str, Result] = {}
+    unread: dict[str, str] = {}
+    for component in found:
+        if not component.alarms:
+            continue
+        states: dict[str, str] = {}
+        try:
+            answer = cloudwatch.describe_alarms(AlarmNames=list(component.alarms),
+                                                AlarmTypes=["MetricAlarm", "CompositeAlarm"])
+        except (BotoCoreError, ClientError) as exc:
+            unread[component.component_id] = type(exc).__name__
+        else:
+            for kind in ("MetricAlarms", "CompositeAlarms"):
+                for alarm in cast("list[Mapping[str, str]]", answer.get(kind, [])):
+                    states[alarm["AlarmName"]] = alarm["StateValue"]
+            missing = [name for name in component.alarms if name not in states]
+            if missing:
+                unread[component.component_id] = f"no alarm {', '.join(missing)}"
+        shown = [states.get(name, "not read") for name in component.alarms]
+        status = "attention" if "ALARM" in shown else "ok" if set(shown) == {"OK"} else "unknown"
+        summary = "; ".join(f"{name}: {value}" for name, value in zip(component.alarms, shown))
+        results[component.component_id] = Result(component.component_id, status, summary, now, None, None)
+    return results, unread
 
 
 def state(component: Component, result: Result | None, now: datetime) -> str:
@@ -516,7 +561,8 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     run_id = uuid4().hex
     token = required_env("GITHUB_TOKEN")
     database_url = required_env("DATABASE_URL") if options.publish else ""
-    s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
+    boto3 = importlib.import_module("boto3")
+    s3 = cast("_S3", boto3.client("s3"))
 
     def stated(key: str, ok: bool, detail: str) -> Measurement:
         _log(options.check_id, key, run_id, state="ok" if ok else "unknown", detail=detail)
@@ -545,6 +591,9 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
                       f"{len(found)} components at {commit[:12]}, {with_metrics} with metrics, {len(checks)} checks to read")
     try:
         results, metric_rows, unreadable = read_results(s3, options.bucket, found)
+        if any(item.alarms for item in found):
+            alarmed, unread = read_alarms(cast("_CloudWatch", boto3.client("cloudwatch")), found, now)
+            results, unreadable = {**results, **alarmed}, {**unreadable, **unread}
     except Exception as exc:  # noqa: BLE001 - listing or credentials failed for every check
         return [registry, stated("results", False, f"could not be read: {failure_location(exc)}"),
                 stated("store", False, "nothing written, because no result could be read")]
@@ -568,9 +617,10 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
         return [*measured, stated("store", False, f"nothing written: {failure_location(exc)}")]
     written = (f"wrote {len(rows.component)} components, {len(rows.check_result)} results and "
                f"{len(rows.metric_day)} metric rows")
-    if unreadable:
+    kept = [check_id for check_id in unreadable if check_id not in results]
+    if kept:
         # One producer's bad file must not freeze every other check's page; it keeps its last result.
-        written += f", and kept the last result of {len(unreadable)} checks that could not be read"
+        written += f", and kept the last result of {len(kept)} checks that could not be read"
     if not runs:
         return [*measured, stated("store", False, f"{written}; run_success_7d not made: component_run_day is missing")]
     return [*measured, stated("store", True, written)]

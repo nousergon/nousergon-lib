@@ -164,3 +164,21 @@ def test_an_unreadable_check_keeps_its_last_result(server: str, tmp_path: Path) 
     with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
         cursor.execute("SELECT component_id, state FROM console.component_now ORDER BY 1")
         assert cursor.fetchall() == [("a", "ok"), ("b", "ok")]
+
+
+@mock_aws
+def test_a_component_known_only_by_its_alarms_reads_unknown_or_healthier_than_the_worst(tmp_path: Path) -> None:
+    cloudwatch = boto3.client("cloudwatch", region_name="us-east-1")
+    for name, value in (("fine", "OK"), ("loud", "ALARM"), ("new", "INSUFFICIENT_DATA")):
+        cloudwatch.put_metric_alarm(AlarmName=name, MetricName="m", Namespace="n", Period=60, EvaluationPeriods=1,
+                                    Threshold=1, ComparisonOperator="GreaterThanThreshold", Statistic="Sum")
+        cloudwatch.set_alarm_state(AlarmName=name, StateValue=value, StateReason="test")
+    found = rows(tmp_path, {
+        f"{name}.yaml": f"component_id: {name}\nowning_repo: example\nlifecycle: in-service\nsubstrate: lambda\n"
+                        f"origin: lambda:x\ncadence: event_driven\nalarms: [{alarms}]\n"
+        for name, alarms in {"a": "fine", "b": "new, fine, loud", "c": "fine, new", "d": "fine, gone"}.items()
+    })
+    results, unreadable = console_metrics.read_alarms(cloudwatch, found, NOW)
+    assert {name: result.status for name, result in results.items()} == {
+        "a": "ok", "b": "attention", "c": "unknown", "d": "unknown"}
+    assert unreadable == {"d": "no alarm gone"}
