@@ -588,7 +588,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             store_rows(config.check_id, sorted(rows, key=lambda row: row["origin"]), bucket=config.bucket, now=now,
                        publish=args.publish)
         except Exception as exc:  # noqa: BLE001 - the verdicts are published; the exit status says the run failed
-            print(json.dumps({"component": config.check_id, "step": "store", "status": "error",
+            print(json.dumps({"component": config.check_id, "step": "rows", "status": "error",
                               "reason": failure_location(exc)}), flush=True)
             return 1
     return code

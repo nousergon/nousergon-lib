@@ -130,7 +130,7 @@ def test_a_published_run_writes_each_stored_day_as_a_row(database_url, measured,
             ],
         }
     logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert [entry["rows"] for entry in logs if entry["step"] == "store" and "rows" in entry] == [2]
+    assert [entry["rows"] for entry in logs if entry["step"] == "rows"] == [2]
 
 
 def test_a_corrected_total_replaces_the_stored_one_and_a_rerun_changes_nothing(database_url, measured, monkeypatch, capsys):

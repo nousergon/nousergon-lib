@@ -224,7 +224,7 @@ def store_rows(check_id: str, rows: Sequence[Mapping[str, object]], *, bucket: s
     s3 = cast("_S3", cast("_Boto3", importlib.import_module("boto3")).client("s3"))
     key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/rows.json", rehearsal.rehearsal_token())
     _ = s3.put_object(Bucket=bucket, Key=key, Body=body.encode(), ContentType="application/json")
-    print(json.dumps({"component": check_id, "step": "store", "rows": len(rows)}), flush=True)
+    print(json.dumps({"component": check_id, "step": "rows", "rows": len(rows)}), flush=True)
 
 
 def _exit_status(exc: BaseException) -> int:
