@@ -43,10 +43,8 @@ def _get_client() -> _EmbeddingClient:
         import voyageai  # pyright: ignore[reportMissingImports]
         from krepis.secrets import get_secret
 
-        # VOYAGE_API_KEY is a pinned secret (alpha-engine-config-I7925) —
-        # resolve through the sanctioned SSM-with-env-fallback path rather
-        # than a literal os.environ.get, which consumer repos' CI forbids
-        # in-repo but could not see inside this installed library.
+        # Resolve VOYAGE_API_KEY through SSM with environment fallback;
+        # a direct environment read would bypass the shared secret lookup.
         # The ignored optional import has no usable type information at this boundary.
         _client = cast(
             _EmbeddingClient,

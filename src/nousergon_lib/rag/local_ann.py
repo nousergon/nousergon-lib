@@ -1,11 +1,11 @@
-"""Local (in-process) ANN index over the S3 parquet batch tier (config#2958).
+"""Local (in-process) ANN index over the S3 parquet batch tier.
 
 Pairs with :mod:`nousergon_lib.rag.parquet_mirror`: that module writes the
 corpus to S3 as partitioned parquet at ingest time; this module reads it
 back and builds an ephemeral HNSW index (hnswlib) on whatever box runs the
-batch job (the canary/predictor spot box, an eval run, a backtest). No
+batch job (an eval run or a backtest). No
 Neon connection is opened by either half — this is the "zero Neon egress
-for batch workloads" path the RAG storage-tiering design calls for.
+for batch workloads" path.
 
 Batch jobs whose access pattern is a groupby/aggregate (e.g.
 ``filing_change_detection``'s per-ticker centroid) don't need the ANN

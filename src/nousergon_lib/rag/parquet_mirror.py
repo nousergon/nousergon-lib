@@ -1,11 +1,7 @@
-"""S3 parquet mirror of the RAG corpus — batch-read tier (config#2958).
+"""S3 parquet mirror of the RAG corpus — batch-read tier.
 
-``rag.documents`` + ``rag.chunks`` live only in Neon today; every batch
-consumer (``filing_change_detection``, evals, future backtests) that needs
-to scan the corpus does so by querying Neon directly, which is the exact
-shape of the 2026-07-16 egress lockout (config-I2780/I2938 audit) — Neon's
-free-tier 5GB/month transfer quota is a binding constraint, not a
-theoretical one.
+Batch scans of ``rag.documents`` + ``rag.chunks`` can exhaust Neon's
+free-tier 5GB/month transfer quota, so batch consumers read the S3 mirror.
 
 This module gives ingestion a second, append-only write target: one
 parquet file per ingested document, partitioned Hive-style by
