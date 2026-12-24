@@ -2,7 +2,8 @@
 
 - *Reconciliation.* (a) The AWS export's month to date against AWS's own figure: CloudWatch
   ``AWS/Billing EstimatedCharges`` at the reading, else the account Budget's ``ActualSpend``. (b) Each
-  other provider's line against the spend monitor's own snapshot, when that snapshot is not newer
+  other provider's line against the provider document it was read from (the spend monitor's snapshot
+  or the expense document; see :func:`reconcile`), when that document is not newer
   than the reading. A gap over ``max($1, 2%)`` fails; a reference that cannot be read is
   ``unavailable``, never a pass.
 - *Matched cutoffs.* (a) is graded only when the two figures were taken within ``MATCH_WITHIN`` of
@@ -238,7 +239,19 @@ def reconcile(
     ref: Reference,
     now: datetime,
     budgets: Mapping[str, LineSpec],
+    source: str = "the spend monitor",
 ) -> tuple[list[Check], str]:
+    """Grade the AWS lines against AWS's own figure, and each other provider's line against ``source``.
+
+    ``monitor`` is the provider document in the spend monitor's shape: the monitor's snapshot, or the
+    expense document through :func:`.expenses.provider_snapshot`, named by ``source``. The provider
+    lines are read from that same document in the same run (:func:`.cur.read_current` copies its rows),
+    so this is a consistency check, not an independent one, with either source: it fails a line the
+    document dropped or the copy lost, and grades a line with no figure ``unavailable``, so an unknown
+    reading is never a pass. With the expense document it means the same as with the monitor, whose
+    provider rows were themselves copied from the expense document; neither has a second reading of a
+    provider's spend to compare with.
+    """
     read = ts(doc.get("checked_at"))
     lines = lines_from(doc, (read or now).astimezone(UTC).date(), budgets)
     totals = doc.get("totals")
@@ -246,10 +259,10 @@ def reconcile(
     checks = [grade_aws(compare("aws", "AWS billing export", aws_mtd, ref.usd, ref.name, ref.why), read, ref.at, now)]
     snap_at = ts(monitor.get("checked_at")) if monitor is not None else None
     if monitor is None or snap_at is None:
-        return checks, "provider lines not compared: the spend monitor's snapshot is unreadable"
+        return checks, f"provider lines not compared: {source}'s snapshot is unreadable"
     if read is not None and snap_at > read + timedelta(minutes=5):
         return checks, (
-            "provider lines not compared this run: the spend monitor ran after the reading copied it; "
+            f"provider lines not compared this run: {source} ran after the reading copied it; "
             "compared after the next run"
         )
     theirs: dict[str, float | None] = {}
@@ -267,18 +280,16 @@ def reconcile(
                     ln.label,
                     ln.mtd_usd,
                     None,
-                    "the spend monitor",
+                    source,
                     "fail",
-                    "the spend monitor's snapshot has no such provider",
+                    f"{source}'s snapshot has no such provider",
                 )
             )
             continue
-        checks.append(compare(ln.line_id, ln.label, ln.mtd_usd, theirs[ln.line_id], "the spend monitor"))
+        checks.append(compare(ln.line_id, ln.label, ln.mtd_usd, theirs[ln.line_id], source))
     n = len(checks) - 1
     bad = sum(1 for c in checks[1:] if c.result != "pass")
-    return checks, f"{n - bad} of {n} provider lines match the spend monitor's snapshot" + (
-        f"; {bad} do not" if bad else ""
-    )
+    return checks, f"{n - bad} of {n} provider lines match {source}'s snapshot" + (f"; {bad} do not" if bad else "")
 
 
 @dataclass(frozen=True)
@@ -458,7 +469,8 @@ ALERT_TEXT: dict[str, tuple[str, str, str]] = {
         "can fire for them.",
         "none; the ledger re-reads its sources every run and this clears when they update.",
         "open the Costs page, find the stale source and check its producer: AWS lines come from the CUR "
-        "export, other providers from the spend monitor's snapshot, metered lines from their spend document.",
+        "export, other providers from the spend monitor's snapshot or the expense document (the ledger's "
+        "provider_source), metered lines from their spend document.",
     ),
     "reconciliation-failed": (
         "Those lines may over- or under-state spend, so their budget verdicts can be wrong.",

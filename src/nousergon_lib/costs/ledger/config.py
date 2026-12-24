@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -20,6 +20,8 @@ Usd = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 Key = Annotated[str, Field(min_length=1, pattern=r"^[^/\s][^\s]*$")]
 Prefix = Annotated[str, Field(pattern=r"^(?:[^/\s]+/)+$")]
 Ident = Annotated[str, Field(pattern=r"^[a-z_][a-z0-9_]{0,47}$")]
+#: A key template naming one day's copy: ``{day}`` is replaced by ``YYYY-MM-DD``.
+DayKey = Annotated[str, Field(pattern=r"^[^/\s].*\{day\}.*$")]
 #: A YAML date, or its ISO text.
 Day = Annotated[date, Field(strict=False)]
 
@@ -170,9 +172,18 @@ class LedgerConfig(_Model):
     bucket: Key
     #: The ledger's own S3 prefix: ``table.json``, ``health.json`` and ``monthly/YYYY-MM.json`` below it.
     prefix: Prefix
+    #: Where the other providers' month to date comes from. ``monitor``: the spend monitor's snapshot
+    #: (``monitor_key``, dated copies at ``snapshot_key``). ``expenses``: the expense collector's document
+    #: (``expenses_key``), turned into the same shape by :mod:`.expenses`. The other pair's keys may stay
+    #: in the file, unread, so switching back is one line.
+    provider_source: Literal["monitor", "expenses"] = "monitor"
     #: The spend monitor's newest snapshot (other providers' month to date) and its dated copies.
-    monitor_key: Key
-    snapshot_key: Annotated[str, Field(pattern=r"^[^/\s].*\{day\}.*$")]
+    monitor_key: Key | None = None
+    snapshot_key: DayKey | None = None
+    #: The expense collector's newest document, and its dated copies of the same shape if it keeps any.
+    #: With no dated copies the ledger's own stored days are the providers' only history.
+    expenses_key: Key | None = None
+    expenses_snapshot_key: DayKey | None = None
     #: ``nousergon_lib.spend`` documents, ``<prefix>YYYY-MM.json``: each row is a metered line.
     spend_document_prefix: Prefix | None = None
     schema_name: Ident
@@ -202,6 +213,14 @@ class LedgerConfig(_Model):
     def _shadow_is_quiet(self) -> Self:
         if self.shadow and self.alerts:
             raise ValueError("a shadow ledger does not page: set alerts to false")
+        return self
+
+    @model_validator(mode="after")
+    def _source_keys(self) -> Self:
+        if self.provider_source == "monitor" and (self.monitor_key is None or self.snapshot_key is None):
+            raise ValueError("provider_source monitor needs monitor_key and snapshot_key")
+        if self.provider_source == "expenses" and self.expenses_key is None:
+            raise ValueError("provider_source expenses needs expenses_key")
         return self
 
     @model_validator(mode="after")
@@ -250,6 +269,26 @@ class LedgerConfig(_Model):
         """The CUR aggregate cache. Versioned names: the ops ledger's table-copy.json and cur-copy.json
         may sit in the same state directory and are never read or written here."""
         return "cur-state-v2.shadow.json" if self.shadow else "cur-state-v2.json"
+
+    # ------------------------------------------------------------------ where it reads providers
+
+    @property
+    def provider_key(self) -> str:
+        """The newest provider document of the configured source."""
+        key = self.expenses_key if self.provider_source == "expenses" else self.monitor_key
+        if key is None:  # _source_keys refuses this at load
+            raise ValueError(f"provider_source {self.provider_source} has no key")
+        return key
+
+    def provider_day_key(self, day: date) -> str | None:
+        """The source's copy of ``day``, or ``None`` when the source keeps no dated copies."""
+        template = self.expenses_snapshot_key if self.provider_source == "expenses" else self.snapshot_key
+        return None if template is None else template.format(day=day.isoformat())
+
+    @property
+    def provider_source_name(self) -> str:
+        """The source as the health line and the page name it."""
+        return "the expense document" if self.provider_source == "expenses" else "the spend monitor"
 
     # ------------------------------------------------------------------ lines
 
