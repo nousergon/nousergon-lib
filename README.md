@@ -41,7 +41,7 @@ pip install "nousergon-lib[arcticdb] @ git+https://github.com/nousergon/nousergo
 
 `nousergon_lib.merge_policy` says who writes a change, who reviews it and what it waits for before it merges, from its complexity label and whether it is a red line. A low change that is no red line merges on green checks. Mid, high, missing, unknown and ambiguous complexity need a pass on that exact head from another model family. A red line needs that pass and the owner's approval.
 
-`nousergon_lib.redline` says what a red line is. Its rules read the change; a repository adds its own paths in `redline-policy.yaml`. `python -m nousergon_lib.redline.approval --approver LOGIN` checks the owner's approval in GitHub Actions.
+`nousergon_lib.redline` says what a red line is. Its rules read the change; a repository adds its own paths in `redline-policy.yaml` at its root, read from the base of a change by both the pull request check and `agent_pr`. `python -m nousergon_lib.redline.approval --approver LOGIN` checks the owner's approval in GitHub Actions.
 
 ## OpenTofu modules
 
@@ -186,6 +186,7 @@ Captures every agent decision as a structured artifact: prompt metadata (id + ve
 
 Token-aware cost computation following Anthropic's prompt-caching semantics (cache-write vs cache-read pricing). Used by every LLM call site to attach a `cost_usd` to its output.
 
+
 ### `cost_gate` — pre-merge cost gate (console entry: `nousergon-cost-gate`)
 
 Prices the **diff**: refuses a change that adds spend with no budget line. Grades four
@@ -244,6 +245,14 @@ is in the module's help. Without `--publish` nothing is stored.
 ```bash
 python -m nousergon_lib.workflow_health --config workflow-health.yaml
 ```
+
+### `workflow_dispatch` — start workflows at a fixed time from a host timer
+
+GitHub starts scheduled workflows hours late under load. `python -m nousergon_lib.workflow_dispatch --config FILE [--publish]`
+mints a GitHub App token with `actions: write` for each configured repository (`github_app`) and sends one
+`workflow_dispatch` event per target through `github_http`. A target is `ok` only on HTTP 204, `attention` on any other
+answer and `unknown` when no token or no answer came; `run_check` derives the verdict. Without `--publish` it mints the
+tokens and starts nothing. No output holds a token or a response body. Needs the `[github-app]` extra.
 
 ### `workflow_filters` — GitHub Actions filter grammar and trigger-scope audit
 
@@ -374,6 +383,10 @@ BOOTSTRAP
 ```
 
 Exit 0 on `Success`; exit 1 on any terminal non-Success status, send-command failure, or unrecoverable poll failure; exit 2 on bad CLI input. `InvocationDoesNotExist` during the first 60s after SendCommand counts as a registration race and keeps polling — closes the 2026-05-23 Saturday SF substrate weakness at the chokepoint rather than per-SF-JSON Retry block.
+
+### `sf_recovery` — restart a failed fleet Step Functions run after a fix
+
+An AWS Lambda handler (`nousergon_lib.sf_recovery.handler`), packaged as this wheel with its declared dependencies; boto3 comes from the Lambda runtime. An agent that holds no Step Functions verb invokes it with `{"state_machine", "failed_execution_arn", "fix_ref", "input", "requested_by"}`; it starts the deployed definition only if the run failed or is degraded, is the latest for its run_date, the fix is merged to `main`, the market-hours gate says closed and outside [08:00, 09:30) ET, and the input carries no `market_hours_override`. Every decision is written to S3 before anything starts and published to SNS; `{"drill": true}` checks the live dependencies and starts nothing. Every account value (prefixes, bucket, topic, gate function, token parameter) comes from the environment the deployment sets; see `Settings.from_env`.
 
 ### `ssm_log_capture` — SSM-step log capture + S3 ship-on-exit chokepoint
 
@@ -569,9 +582,21 @@ nousergon-agent-pr request open --repo <name> --head <pushed-branch> --title "<t
 nousergon-agent-pr request merge --repo <name> --pull <number> --head <full-commit-sha>
 ```
 
+### `release_follow` — a pull request for each followed pin that a newer release has passed
+
+`python -m nousergon_lib.release_follow --config FILE [--dry-run]` runs in a configuration repository's own
+scheduled workflow. The file lists the product configurations whose `deploy.release` pin may move. For each, it finds
+the newest release where the deploy section says the lock comes from (a GitHub release asset through
+`release_url_template`, or PyPI for a `lock_path` compiled by `uv pip compile`), hashes the lock, and, when the pin
+is behind, commits the moved line (and lock) to `release-follow/<product>` and asks `agent_pr` to open one
+pull request. Each product has one branch and at most one open proposal: a newer release, or a proposal that no
+longer merges, rebuilds that branch on the current base and retitles the open pull request. A version whose proposal a
+person closed without merging is not offered again. A release without its lock, an
+unreadable file, or a pin still behind after `max_behind_hours` fails the run with a fixed reason.
+
 ### `component_registry` — one declaration per component, from several folders
 
-One YAML file per component says who owns it, where it runs and where its signals are. `load(*folders)` reads
+One YAML file per component says what runs it, how often, which repository repairs it and which of its alerts are special. It holds only what a program reads. `load(*folders)` reads
 folders from several homes as one registry, gives each row with the file it came from, and raises if an id or alias
 is declared in two of them or any file can't be read. `python -m nousergon_lib.component_registry FOLDER... [--beside FOLDER]` checks every field too.
 
@@ -631,6 +656,20 @@ The exit status is 0 only for a published `ok`, 3 only for a published `attentio
 
 `python -m nousergon_lib.spend.monitor --config FILE --publish` reads each configured line's month-to-date dollars (DeepInfra so far), writes `<document>YYYY-MM.json` and runs as one `run_check`. A row's `status` is `ok` only when this run read the line; a failed read is `error` with no figure, never zero. A line is `attention` while it is past a threshold in `alert_at_percent` that no published record has reported this month. The document marks it as reported only after a record that is not `error` is stored, so a failed or killed run repeats a report and never loses it. After that the line is `ok`, which means "nothing new to act on", and its detail gives the share of the budget spent. While the check is already failing, a service that messages only on a change sends nothing for any new threshold, on the same line or another: read the record. A reading below one from earlier in the month counts as unread; if the provider corrected its bill, the operator may delete the month's document, and then every line reports the thresholds it is past again. A threshold passed after the month's last run is not reported. An unreadable line keeps its last good reading for `max_unread_hours`, then the check is an error. The config is `spend.models.SpendConfig`. The document is replaced only if it is still the version the run read; a conflict fails the run and is not retried. The caller needs read, write and list permission on the prefix. Without `--publish` nothing is written.
 
+### `alert_delivery` — does an alert sent from here reach the alert log
+
+`python -m nousergon_lib.alert_delivery --bus BUS --log s3://BUCKET/PREFIX/ --identity NAME --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]` sends one alert marked as a synthetic probe to the EventBridge bus and looks for its nonce in the log that readers of alerts use. It is `attention` when the bus answers that it did not take it or it does not arrive in time, and `unknown` when the call itself fails or the log can't be read. The probe is also the log's coverage marker: readers close nothing while the last one is too old, so run it well within the longest gap they allow. Without `--publish` nothing is sent. The caller needs `events:PutEvents` on the bus and read and list on the log.
+
+### `costs.ledger` — every cost line's month, in Postgres and as the cost page's one table
+
+`python -m nousergon_lib.costs.ledger --config FILE --publish` (extra `[costs-ledger]`) reads the CUR 2.0 export's parquet files, the spend monitor's provider snapshot and `spend` documents, folds one row per line per day into two Postgres tables, and publishes `table.json` and `health.json` under its prefix. Forecasts use `costs.forecast_line` (recent pace; fixed fees and configured one-off days stay out of the pace; stopped lanes hold their month to date), credits `costs.split_credit`, and the total row and the AWS subtotal row count paid spend only: credit is never cash, and an unknown split is unknown. Rows are written only in the first five minutes of each UTC hour, from an outbox kept in `$STATE_DIRECTORY`; a failed or ambiguous commit is replayed and only a later reading of a day replaces it. `shadow: true` (required, no default) writes under `<prefix>shadow/` and to `_shadow` tables and never pages. The bucket, keys, schema and every budget come from the operator's file (`costs.ledger.config.LedgerConfig`); this package holds none. Without `--publish` it prints the lines and the reconciliation and writes nothing.
+
+With a `review:` block (`costs.ledger.config.ReviewSpec`), each run also closes the month before (`costs.ledger.review`), from `not_before_day` of the month (default 3) and from the required `first_month` on: each line's final figure against the budget the ledger held at month end, AWS per service from the closed record and other providers from the expense collector's month-close bill (`<reconciliation_prefix>YYYY-MM.json`), else the ledger's month-end month to date marked not final. A month is FINAL only when every row of its export carries `bill_invoice_id`, otherwise PRELIMINARY; no invoicing or Cost Explorer call. A stored FINAL without that evidence is left exactly as stored (`kept`), and rebuilt only as a restatement when the export total differs from its stored `export_total_usd`. It writes `YYYY-MM.json`, `YYYY-MM.md` and `latest.json` under its own `output_prefix` (its own `shadow` adds `shadow/`), only when the report changed apart from its time, so a report another writer put there is restored by the next run. A prefix that overlaps the ledger's is refused when the file loads, and a write outside its own before any request. A source it cannot read fails the run and keeps the stored report.
+
+### `costs.capability` — every IAM grant that can spend names a budgeted service
+
+`python -m nousergon_lib.costs.capability --config FILE [--publish | --report] [--verify-breakers]` reads every role, user, group and attached managed policy document with one IAM call (`iam:GetAccountAuthorizationDetails`, through an injected boto3-style client) and maps each grant to a service line in the operator's file (`costs.capability.CapabilityConfig`). A wildcard, an unknown prefix, a bare $0 line, a free prefix used outside its `free_actions`, a spend-bearing user or group without an in-date declaration, a per-request biller with no control, an unbounded creation grant, and a stale or expired declaration are findings; a launch-capable principal with no permissions boundary is a non-failing notice. A `deny` line's breaker is declared in `breaker_services`. With `--verify-breakers` (or a `BudgetsReader` passed in), only declared breakers whose budget carries an action not in `EXECUTION_FAILURE` count, and a failed Budgets read counts none and words each affected finding "breaker live state unknown (Budgets read failed: <code>)"; without it the report and the record say the breakers are declared, not verified live. Zero graded actions on the gated roles, or an unreadable account, is UNGRADED. The check runs as one `run_check` with the keys `iam`, `coverage` and `boundary`; `--report` prints the text report instead and exits 0 (pass), 1 (findings) or 2 (UNGRADED), publishing nothing.
+
 ### `actions_billing` — daily GitHub Actions minutes against a daily cap
 
 `python -m nousergon_lib.actions_billing --org ORG --daily-cap N --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]` (`--help` lists the rest) reads the organization's billing usage report, writes one `actions_usage_daily` row for each of the newest settled UTC days and grades those days through `run_check`. It counts every Actions minute billed to the organization except standard runners in public repositories, which are free. GitHub says what is public now, not what was, so each run first stores the list of repositories in `github_repository_snapshots`, and a day is judged only by the lists from the last one before it to the first one after it. If they do not all agree about a repository that used minutes, the day is `unknown`. So the first days after the first run are `unknown`. A day with no usage line, or with any line that cannot be used, is `unknown` too; a day with only free minutes is `ok`. An `unknown` day is not stored, and a row is never replaced by one with a lower total of all lines. A day over the cap is `attention`. Days that have not settled are not graded, stored or mentioned, so a breach is reported only once its day has settled. A row is replaced only by a run that started later by the database's clock. Without `--publish` nothing is stored or published, and the stored lists are only read. The token (billing, and the list of all repositories) and database come from `GITHUB_BILLING_TOKEN` and `DATABASE_URL`. Needs the `[postgres]` extra.
@@ -646,6 +685,10 @@ The exit status is 0 only for a published `ok`, 3 only for a published `attentio
 ### `repo_lines` — lines per repository, once a day
 
 `python -m nousergon_lib.repo_lines --org ORG --repo NAME [--repo NAME] --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]` counts each repository's default branch with pygount and writes one `repo_lines_daily` row per repository and day: `code`, `config`, `docs`, `unknown_files`, `generated_files` and the figures per language. The last 90 days are published as `ops/checks/repo-lines/rows.json`. A repository that can't be counted is `unknown` in the `run_check` record and gets no row. There is no limit to pass or fail. The token and database come from `GITHUB_TOKEN` and `DATABASE_URL`. Needs the `[repo-lines]` extra.
+
+### `retired_uses` — units of a host that still use a retired repository
+
+`python -m nousergon_lib.retired_uses --config FILE [--publish]` reads every loaded systemd unit: its file, its drop-ins and the command lines of its processes. A unit that a release installed and that still names a retired repository is `attention`; the other units that do are named and counted, so an operator sees how many are left to move. It is the host's side of `host_deploy check-repository`, which refuses the same names before a merge, and it uses the same rule for them. It runs without privileges, and so opens no environment file. The config format is in the module's docstring.
 
 ### `repo_roster` — a validated YAML roster that classifies an organisation's repositories by role
 

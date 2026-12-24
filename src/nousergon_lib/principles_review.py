@@ -9,9 +9,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Optional, cast
@@ -98,7 +100,7 @@ def _semgrep(tree: Path, rules: Path, scratch: Path, required: set[str]) -> Iter
         )
 
 
-def _vulture(
+def _unused(
     tree: Path,
     changed: set[str],
     confidence: int,
@@ -107,19 +109,54 @@ def _vulture(
     report: Optional[Sequence[str]],
     required: set[str],
 ) -> Iterator[Observation]:
-    python = [str(tree / name) for name in _python_files(tree) if name in changed]
-    if not python:
+    """Unused code in the changed Python files, read from copies."""
+    names = [
+        name
+        for name in _python_files(tree)
+        if name in changed and not any(fnmatch(f"/{name}", pattern) for pattern in exclude)
+    ]
+    if not names:
         return
-    scope = ["--exclude", ",".join(exclude)] if exclude else []
-    argv = ["vulture", "--min-confidence", str(confidence), *scope, *python]
-    result = _run(argv, scratch, (0, 1, 3))
+    with TemporaryDirectory(dir=scratch) as folder:
+        copies = Path(folder)
+        for name in names:
+            copy = copies / name
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            # Vulture refuses a file when words after "# type:" are no type. Python runs it: they are a comment.
+            copy.write_bytes(re.sub(rb"#([ \t]*)type:", rb"#\1type_", (tree / name).read_bytes()))
+        yield from _vulture(copies, names, confidence, report, required)
+        # A package's __init__.py imports names for others to use.
+        yield from _unused_imports(copies, [name for name in names if Path(name).name != "__init__.py"], required)
+
+
+def _unused_imports(tree: Path, names: Sequence[str], required: set[str]) -> Iterator[Observation]:
+    """Ruff's F401, which knows that a quoted annotation and `cast("Name", ...)` use an import."""
+    if not names:
+        return
+    options = "check --isolated --no-cache --exit-zero --select F401 --target-version py314 --output-format json"
+    for row in json.loads(_run(["ruff", *options.split(), *(f"./{name}" for name in names)], tree).stdout):
+        path = Path(row["filename"]).relative_to(tree).as_posix()
+        line = int(row["location"]["row"])
+        if row["code"] == "F401":
+            if "importlib.util.find_spec" in row["message"]:
+                continue  # In a try that catches ImportError, the import asks whether the package is installed.
+            yield Observation(Finding("delete_unused", path, line, "Unused code: import"), (path, row["message"]))
+        elif path in required:
+            raise RuntimeError(f"ruff could not read {path}: syntax error on line {line}")
+
+
+def _vulture(
+    tree: Path, names: Sequence[str], confidence: int, report: Optional[Sequence[str]], required: set[str]
+) -> Iterator[Observation]:
+    argv = ["vulture", "--min-confidence", str(confidence), *(str(tree / name) for name in names)]
+    result = _run(argv, tree, (0, 1, 3))
     # Vulture names each file it could not read on stderr, and still exits 3 for findings in the other files.
     unread: dict[str, str] = {}
     unknown = result.stderr.replace("Try to change the encoding to UTF-8.\n", "")
-    for path in python:
-        pattern = rf"^(?:Error: Could not read file )?{re.escape(path)}(?::(\d+|None))?(?:: | - ).*\n"
+    for name in names:
+        # A syntax error names the path from the folder it runs in; text it can't decode, the whole path.
+        pattern = rf"^(?:Error: Could not read file {re.escape(str(tree))}/)?{re.escape(name)}(?::(\d+|None))?(?:: | - ).*\n"
         if match := re.search(pattern, unknown, re.MULTILINE):
-            name = Path(path).relative_to(tree).as_posix()
             line = match[1] or ""
             unread[name] = f"syntax error on line {line}" if line.isdigit() else "not valid Python text"
             unknown = re.sub(pattern, "", unknown, flags=re.MULTILINE)
@@ -135,7 +172,7 @@ def _vulture(
         kind = reason.split(" ")[1] if reason.startswith("unused ") else "unreachable_code"
         if report is not None and kind not in report:
             continue
-        path = (scratch / name).resolve().relative_to(tree).as_posix()
+        path = (tree / name).relative_to(tree).as_posix()
         yield Observation(Finding("delete_unused", path, int(line), f"Unused code: {kind}"), (path, reason))
 
 
@@ -313,10 +350,6 @@ def _distributions(reference: Path) -> set[str]:
 
 def _project(tree: Path, required: set[str]) -> Optional[str]:
     """The distribution this source tree builds (PEP 621), or None if it declares no readable project table."""
-    if sys.version_info >= (3, 11):
-        import tomllib
-    else:
-        import tomli as tomllib
     pyproject = tree / "pyproject.toml"
     if not pyproject.is_file():
         return None
@@ -401,7 +434,7 @@ def compare(
         findings.extend(
             _new(
                 *(
-                    _vulture(tree, changed_set, vulture_confidence, scratch, vulture_exclude, vulture_report, required)
+                    _unused(tree, changed_set, vulture_confidence, scratch, vulture_exclude, vulture_report, required)
                     for tree, required in trees
                 )
             )

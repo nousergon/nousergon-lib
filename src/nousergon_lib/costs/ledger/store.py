@@ -1,0 +1,457 @@
+"""The ledger's two Postgres tables, its local readback and the outbox that waits for the write window.
+
+Every run folds its readings into the local readback and keeps the changed rows as the outbox, in
+one state file written by replace. Only the first run inside an hourly write window flushes the
+outbox, in one transaction, and replaces the readback with what the database then holds. A day's
+row is replaced only by a later reading of that same day; a filled (``backfill``) day never
+replaces anything, so a replayed outbox changes nothing that a newer run wrote.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+from typing import Protocol, cast
+
+Values = tuple[object, ...]
+RowKey = tuple[object, object]
+
+COLUMNS = (
+    "billing_period",
+    "day",
+    "line_id",
+    "provider",
+    "label",
+    "budget_usd",
+    "mtd_usd",
+    "forecast_usd",
+    "data_days",
+    "source",
+    "read_at",
+    "written_at",
+    "data_through",
+    "credit_usd",
+    "paid_forecast_usd",
+)
+MONTH_FIELDS = (
+    "line_id",
+    "provider",
+    "label",
+    "day",
+    "budget_usd",
+    "mtd_usd",
+    "forecast_usd",
+    "data_days",
+    "source",
+    "read_at",
+    "data_through",
+    "credit_usd",
+    "paid_forecast_usd",
+)
+USAGE_COLUMNS = (
+    "model",
+    "hour",
+    "week_resets_at",
+    "meter_pct",
+    "backstop_pct",
+    "night",
+    "source",
+    "read_at",
+    "written_at",
+)
+WEEK_FIELDS = ("model", "hour", "week_resets_at", "meter_pct", "backstop_pct", "read_at", "source", "night")
+
+#: Nullable columns the cost table gained after its first shape (name, type).
+ADDED_COLUMNS = (("data_through", "date"), ("credit_usd", "numeric(12,2)"), ("paid_forecast_usd", "numeric(12,2)"))
+#: The state file's format. A file of another format, such as the ops ledger's, is refused, never read.
+STATE_VERSION = 2
+
+#: Positions in a MONTH_FIELDS row.
+LINE, PROVIDER, LABEL, DAY, BUDGET, MTD, FORECAST, DAYS, SOURCE, READ_AT, THROUGH, CREDIT, PAID_FORECAST = range(13)
+
+
+class Cursor(Protocol):
+    def execute(self, query: str, values: Sequence[object] | None = None) -> object: ...
+    def fetchall(self) -> Sequence[Sequence[object]]: ...
+    def close(self) -> None: ...
+
+
+class Connection(Protocol):
+    def cursor(self) -> Cursor: ...
+    def commit(self) -> None: ...
+    def rollback(self) -> None: ...
+    def close(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class Statements:
+    """Every statement the ledger runs, for one pair of tables."""
+
+    schema: str
+    cost: str
+    usage: str
+
+    @property
+    def create_schema(self) -> str:
+        return f"CREATE SCHEMA IF NOT EXISTS {self.schema}"
+
+    @property
+    def create_cost(self) -> str:
+        return (
+            f"CREATE TABLE IF NOT EXISTS {self.cost} ("
+            "billing_period text NOT NULL, day date NOT NULL, line_id text NOT NULL, "
+            "provider text NOT NULL, label text NOT NULL, budget_usd numeric(12,2), "
+            "mtd_usd numeric(12,2), forecast_usd numeric(12,2), data_days integer, "
+            "source text NOT NULL CHECK (source IN ('reading', 'backfill')), "
+            "read_at timestamptz NOT NULL, written_at timestamptz NOT NULL, data_through date, "
+            "PRIMARY KEY (line_id, day))"
+        )
+
+    @property
+    def added(self) -> dict[str, str]:
+        """Nullable columns added after the table's first shape, by name: nothing is dropped or rewritten."""
+        return {name: f"ALTER TABLE {self.cost} ADD COLUMN IF NOT EXISTS {name} {kind}" for name, kind in ADDED_COLUMNS}
+
+    @property
+    def added_columns(self) -> tuple[str, ...]:
+        return tuple(self.added.values())
+
+    @property
+    def present_columns(self) -> str:
+        """The cost table's columns, so a schema change runs only when one is missing."""
+        return "SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND table_name = %s"
+
+    @property
+    def cost_table_parts(self) -> tuple[str, str]:
+        schema, _, table = self.cost.partition(".")
+        return schema, table
+
+    @property
+    def create_usage(self) -> str:
+        return (
+            f"CREATE TABLE IF NOT EXISTS {self.usage} ("
+            "model text NOT NULL, hour timestamptz NOT NULL, week_resets_at timestamptz NOT NULL, "
+            "meter_pct numeric(6,2), backstop_pct numeric(6,2), night text, "
+            "source text NOT NULL CHECK (source IN ('reading', 'backfill')), "
+            "read_at timestamptz NOT NULL, written_at timestamptz NOT NULL, PRIMARY KEY (model, hour))"
+        )
+
+    def _insert(self, table: str, columns: tuple[str, ...], keys: str) -> str:
+        # S608: names are this module's constants and config.Ident identifiers; values are bound parameters.
+        return (
+            f"INSERT INTO {table} ({', '.join(columns)}) "  # noqa: S608
+            f"VALUES ({', '.join('%s' for _ in columns)}) ON CONFLICT ({keys}) "
+        )
+
+    def _upsert(self, table: str, columns: tuple[str, ...], keys: tuple[str, str]) -> str:
+        """A reading replaces a filled row, or an earlier reading of the same key; never a later one."""
+        return (
+            self._insert(table, columns, ", ".join(keys))
+            + "DO UPDATE SET "
+            + ", ".join(f"{c}=EXCLUDED.{c}" for c in columns if c not in keys)
+            + f" WHERE {table}.source = 'backfill' OR {table}.read_at <= EXCLUDED.read_at"
+        )
+
+    @property
+    def upsert_reading(self) -> str:
+        return self._upsert(self.cost, COLUMNS, ("line_id", "day"))
+
+    @property
+    def insert_backfill(self) -> str:
+        return self._insert(self.cost, COLUMNS, "line_id, day") + "DO NOTHING"
+
+    @property
+    def upsert_usage(self) -> str:
+        return self._upsert(self.usage, USAGE_COLUMNS, ("model", "hour"))
+
+    @property
+    def insert_usage_backfill(self) -> str:
+        return self._insert(self.usage, USAGE_COLUMNS, "model, hour") + "DO NOTHING"
+
+    @property
+    def month(self) -> str:
+        return f"SELECT {', '.join(MONTH_FIELDS)} FROM {self.cost} WHERE billing_period = %s ORDER BY line_id, day"  # noqa: S608
+
+    @property
+    def week(self) -> str:
+        return (
+            f"SELECT {', '.join(WEEK_FIELDS)} FROM {self.usage} "  # noqa: S608
+            "WHERE model = %s AND week_resets_at = %s ORDER BY hour"
+        )
+
+    def all(self) -> tuple[str, ...]:
+        return (
+            self.create_schema,
+            self.create_cost,
+            *self.added_columns,
+            self.present_columns,
+            self.create_usage,
+            self.upsert_reading,
+            self.insert_backfill,
+            self.upsert_usage,
+            self.insert_usage_backfill,
+            self.month,
+            self.week,
+        )
+
+    def check(self, query: str) -> None:
+        """Every statement stays inside the ledger's two tables: refuse anything else before it runs."""
+        sql = re.sub(r"'[a-z_]*'", "''", query.lower()).strip()
+        if sql in (q.lower() for q in (*self.added_columns, self.present_columns)):
+            return  # by exact text: the schema changes (nullable columns, nothing dropped) and their lookup
+        if re.search(r"[;\"$]|--|/\*|\b(drop|truncate|grant|revoke|alter|copy|call|execute|delete|returning)\b", sql):
+            raise ValueError("statement outside the cost ledger fence")
+        if sql == self.create_schema.lower():
+            return
+        if not re.match(r"^(create table if not exists|insert into|select)\s", sql):
+            raise ValueError("unsupported cost ledger operation")
+        refs = re.findall(r"\b(?:table if not exists|into|from|join)\s+([^\s(,]+)", sql)
+        if not refs or any(ref not in (self.cost, self.usage) for ref in refs):
+            raise ValueError("relation outside the cost ledger")
+
+
+# ----------------------------------------------------------------------------- local state
+
+
+class StateFormatError(ValueError):
+    """The state file is not this ledger's format (another writer's, or an older one): refused, not read."""
+
+
+def atomic_write(path: Path, text: str) -> None:
+    """Write a sibling file, flush it to disk, rename it over ``path`` and flush the directory, so a
+    crash or power loss leaves the old file or the new one, whole."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        _ = handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    _ = tmp.replace(path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+Week = tuple[str, datetime, list[Values]]
+
+
+def _f(v: object) -> object:
+    """Numeric columns arrive as Decimal from psycopg2."""
+    return float(str(v)) if v is not None and not isinstance(v, (int, float, str, date)) else v
+
+
+def numeric(value: object) -> float | None:
+    """Two decimal places, as the tables store them, before comparing or publishing a buffered value."""
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)) if value is not None else None
+
+
+def _tag(v: object) -> object:
+    if isinstance(v, datetime):
+        return {"t": v.isoformat()}
+    if isinstance(v, date):
+        return {"d": v.isoformat()}
+    return _f(v)
+
+
+def _untag(v: object) -> object:
+    if isinstance(v, dict):
+        tagged = cast(dict[str, str], v)
+        return datetime.fromisoformat(tagged["t"]) if "t" in tagged else date.fromisoformat(tagged["d"])
+    return v
+
+
+def _encode(rows: Sequence[Sequence[object]]) -> list[list[object]]:
+    return [[_tag(c) for c in row] for row in rows]
+
+
+def _decode(rows: object) -> list[Values]:
+    return [tuple(_untag(c) for c in row) for row in cast(list[list[object]], rows)]
+
+
+@dataclass
+class LedgerState:
+    """The readback (``month``, ``weeks``), the outbox (``costs``, ``usage``) and the last window claimed."""
+
+    period: str = ""
+    month: list[Values] = field(default_factory=lambda: [])
+    weeks: list[Week] = field(default_factory=lambda: [])
+    costs: list[Values] = field(default_factory=lambda: [])
+    usage: list[Values] = field(default_factory=lambda: [])
+    window: datetime | None = None
+    #: When the outbox last went from empty to holding rows; cleared by a flush.
+    pending_since: datetime | None = None
+    #: Each recently closed month's lines as the ledger held them at month end (see month_end_lines),
+    #: kept until the month's closed record carries them: the config by then holds the next month's budgets.
+    closed: dict[str, dict[str, dict[str, object]]] = field(default_factory=lambda: {})
+
+    def note_pending(self, now: datetime) -> None:
+        if not (self.costs or self.usage):
+            self.pending_since = None
+        elif self.pending_since is None:
+            self.pending_since = now
+
+    @classmethod
+    def load(cls, path: Path) -> LedgerState:
+        """A missing file is a first run. An unreadable one raises: the outbox in it is not thrown away."""
+        if not path.exists():
+            return cls()
+        parsed: object = json.loads(path.read_text())
+        body = cast(dict[str, object], parsed) if isinstance(parsed, dict) else {}
+        if body.get("version") != STATE_VERSION:
+            raise StateFormatError(f"{path.name} is not a version {STATE_VERSION} cost ledger state file")
+        widths = {"month": len(MONTH_FIELDS), "costs": len(COLUMNS), "usage": len(USAGE_COLUMNS)}
+        for name, width in widths.items():
+            rows = cast(list[list[object]], body[name])
+            if any(len(row) != width for row in rows):
+                raise StateFormatError(f"{path.name}: a {name} row is not {width} wide")
+        for _, _, rows in cast(list[tuple[str, str, list[list[object]]]], body["weeks"]):
+            if any(len(row) != len(WEEK_FIELDS) for row in rows):
+                raise StateFormatError(f"{path.name}: a weeks row is not {len(WEEK_FIELDS)} wide")
+        weeks: list[Week] = [
+            (m, datetime.fromisoformat(resets), _decode(rows))
+            for m, resets, rows in cast(list[tuple[str, str, object]], body["weeks"])
+        ]
+        window, since = body.get("window"), body.get("pending_since")
+        closed = body.get("closed")
+        return cls(
+            str(body["period"]),
+            _decode(body["month"]),
+            weeks,
+            _decode(body["costs"]),
+            _decode(body["usage"]),
+            datetime.fromisoformat(window) if isinstance(window, str) else None,
+            datetime.fromisoformat(since) if isinstance(since, str) else None,
+            cast(dict[str, dict[str, dict[str, object]]], closed) if isinstance(closed, dict) else {},
+        )
+
+    def save(self, path: Path) -> None:
+        """Write a sibling file and rename it over the old one: a kill leaves one whole file or the other."""
+        body = {
+            "version": STATE_VERSION,
+            "period": self.period,
+            "month": _encode(self.month),
+            "weeks": [[m, resets.isoformat(), _encode(rows)] for m, resets, rows in self.weeks],
+            "costs": _encode(self.costs),
+            "usage": _encode(self.usage),
+            "window": self.window.isoformat() if self.window is not None else None,
+            "pending_since": self.pending_since.isoformat() if self.pending_since is not None else None,
+            "closed": self.closed,
+        }
+        atomic_write(path, json.dumps(body))
+
+
+def _usd(value: object) -> float | None:
+    return None if value is None else round(float(cast(float, value)), 2)
+
+
+def month_end_lines(month: Sequence[Values], credited: Collection[str]) -> dict[str, dict[str, object]]:
+    """Each line's month-end budget and figures from its last day in the readback. A credited line also
+    carries its credit and paid split, unknown (None) when the split was unknown."""
+    last: dict[str, Values] = {}
+    for r in sorted(month, key=lambda r: cast(date, r[DAY])):
+        last[str(r[LINE])] = r
+    out: dict[str, dict[str, object]] = {}
+    for line_id, r in sorted(last.items()):
+        mtd = _usd(r[MTD])
+        entry: dict[str, object] = {
+            "provider": r[PROVIDER],
+            "label": r[LABEL],
+            "day": cast(date, r[DAY]).isoformat(),
+            "budget_usd": _usd(r[BUDGET]),
+            "mtd_usd": mtd,
+        }
+        if line_id in credited:
+            credit = _usd(r[CREDIT])
+            entry["credit_usd"] = credit
+            entry["paid_usd"] = None if credit is None or mtd is None else round(mtd - credit, 2)
+        out[line_id] = entry
+    return out
+
+
+def buffer(
+    stored: dict[RowKey, Values],
+    pending: dict[RowKey, Values],
+    candidates: Sequence[Values],
+    columns: tuple[str, ...],
+    fields: tuple[str, ...],
+    keys: tuple[str, str],
+    *,
+    synthetic_read_at: bool = False,
+) -> bool:
+    """Fold insert values into the readback with the tables' own precedence, and queue each change.
+
+    ``synthetic_read_at``: the reading's time is this run's, so a row equal in everything else is
+    not a change.
+    """
+    changed = False
+    source, read_at = fields.index("source"), fields.index("read_at")
+    for values in candidates:
+        row = dict(zip(columns, values))
+        key = (row[keys[0]], row[keys[1]])
+        projected = tuple(row[name] for name in fields)
+        old = stored.get(key)
+        if old is not None:
+            comparable = tuple(old)
+            if synthetic_read_at:
+                comparable = (*old[:read_at], row["read_at"], *old[read_at + 1 :])
+            if (
+                row["source"] == "backfill"
+                or projected == comparable
+                or (old[source] != "backfill" and cast(datetime, old[read_at]) > cast(datetime, row["read_at"]))
+            ):
+                continue
+        stored[key] = projected
+        pending[key] = values
+        changed = True
+    return changed
+
+
+def flush(conn: Connection, sql: Statements, state: LedgerState) -> None:
+    """Write the outbox in one transaction and replace the readback with what the tables hold.
+
+    On any error the transaction is rolled back and the outbox is kept for the next window. A commit
+    whose answer was lost is safe to replay: the upserts only ever let a later reading win.
+    """
+    for query in sql.all():
+        sql.check(query)
+    cur = conn.cursor()
+    try:
+        for query in (sql.create_schema, sql.create_cost, sql.create_usage):
+            cur.execute(query)
+        cur.execute(sql.present_columns, sql.cost_table_parts)
+        present = {str(row[0]) for row in cur.fetchall()}
+        for name, query in sql.added.items():
+            if name not in present:
+                cur.execute(query)
+        for cost in state.costs:
+            cur.execute(
+                sql.insert_backfill if cost[COLUMNS.index("source")] == "backfill" else sql.upsert_reading, cost
+            )
+        for usage in state.usage:
+            cur.execute(
+                sql.insert_usage_backfill if usage[USAGE_COLUMNS.index("source")] == "backfill" else sql.upsert_usage,
+                usage,
+            )
+        cur.execute(sql.month, (state.period,))
+        month: list[Values] = [tuple(_f(c) for c in row) for row in cur.fetchall()]
+        weeks: list[Week] = []
+        for model, resets, _ in state.weeks:
+            cur.execute(sql.week, (model, resets))
+            weeks.append((model, resets, [tuple(_f(c) for c in row) for row in cur.fetchall()]))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+    state.month, state.weeks = month, weeks
+    state.costs.clear()
+    state.usage.clear()
+    state.pending_since = None

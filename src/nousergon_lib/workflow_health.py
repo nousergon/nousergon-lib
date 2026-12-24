@@ -1,4 +1,4 @@
-"""Which scheduled GitHub Actions workflows have stopped, never ran, or keep failing?
+"""Which GitHub Actions workflows fail on the default branch or have unhealthy schedules?
 
     python -m nousergon_lib.workflow_health --config FILE [--publish]
 
@@ -22,11 +22,12 @@ The config file is YAML (:class:`Config`)::
 Repositories are written ``owner/name``.
 ``known_failing`` maps a workflow's file name to the last UTC day on which its failure is
 accepted, written as a plain YAML date without quotes. After it the workflow is a fault
-again, and until then only ``failing`` is accepted: a workflow that stops still needs
-attention. An entry for a file that is not a scheduled workflow there makes the repository
-``unknown``, and one that lies too far ahead stops the run. List only repositories that have a
-schedule running: one where no schedule could be graded, because it has none or all are
-new or disabled, is ``unknown``, not ok.
+again, and until then only ``failing`` and ``red`` are accepted: a workflow that stops still
+needs attention. An entry for a file that is not graded there makes the repository
+``unknown``, and one that lies too far ahead stops the run. By default, a repository where
+no schedule could be graded, because it has none or all are new or disabled, is ``unknown``.
+Set ``scheduled: false`` for a repository without schedules to grade its default branch
+alone; without a decisive push run it is still ``unknown``, not ok.
 
 A workflow is ok only while its newest successful scheduled run is young enough: it must have
 started at or after the last fire but one, not counting a fire so recent that its run may still
@@ -35,18 +36,21 @@ makes a workflow ok. The other states say why there is no such success:
 
 =========== =====================================================================
 failing     a run since then failed
+red         the newest decisive default-branch push run failed or was cancelled
+green       the newest decisive default-branch push run succeeded
 stopped     no run since then, or GitHub switched the schedule off
 never_ran   no scheduled run has ever completed
 no_result   runs since then only ended cancelled or skipped
 unknown     it could not be read
-known       failing as declared in ``known_failing``: reported, not a fault
+known       failing or red as declared in ``known_failing``: reported, not a fault
 disabled    a person switched it off: reported, not a fault
 new         the file had no schedule yet at that time: reported, not a fault
 =========== =====================================================================
 
 The repository is ``unknown`` if any workflow is or if none could be graded, else
-``attention`` if any is at fault, else ok. Only ``event=schedule`` runs count, so a manual run
-does not clear a fault; the next scheduled one does. A workflow whose job usually skips itself
+``attention`` if any is at fault, else ok. Only ``event=schedule`` runs count toward schedule
+health; ``event=push`` runs on the default branch decide red or green independently. A manual
+run clears neither fault. A workflow whose scheduled job usually skips itself
 has too few successes to be ok. ``GH_TOKEN`` needs read access to Actions and contents.
 """
 
@@ -85,10 +89,10 @@ from nousergon_lib.github_http import GitHubRateLimitFault, api_json
 from nousergon_lib.run_check import CLOCK_SKEW, Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
 
-State = Literal["ok", "failing", "stopped", "never_ran", "no_result", "unknown", "known", "disabled", "new"]
-FAULTS: tuple[State, ...] = ("failing", "stopped", "never_ran", "no_result")
-#: At least one of these must hold in a repository, or nothing was graded there.
-GRADED: tuple[State, ...] = ("ok", "known", *FAULTS)
+State = Literal["ok", "failing", "stopped", "never_ran", "no_result", "unknown", "known", "disabled", "new", "red", "green"]
+FAULTS: tuple[State, ...] = ("failing", "stopped", "never_ran", "no_result", "red")
+#: These states mean a schedule was graded, independently of default-branch pushes.
+GRADED: tuple[State, ...] = ("ok", "known", "failing", "stopped", "never_ran", "no_result")
 
 WORKFLOW_DIR = ".github/workflows"
 RUNS_READ = 10
@@ -106,6 +110,8 @@ Count = Annotated[StrictInt, Field(ge=0)]
 class Repository(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
+    #: False for repositories without schedules, graded by their default branch alone.
+    scheduled: bool = True
     #: Workflow file name to the last UTC day on which its failure is accepted.
     known_failing: dict[str, date] = Field(default_factory=dict)
 
@@ -144,17 +150,37 @@ class _WorkflowPage(BaseModel):
     workflows: list[_Workflow]
 
 
+Conclusion = Literal["success", "failure", "timed_out", "startup_failure", "action_required",
+                     "cancelled", "skipped", "neutral", "stale"]
+
+
 class _Run(BaseModel):
     event: Literal["schedule"]  # what the query asked for; anything else is a wrong answer
     status: Literal["completed"]
-    conclusion: Literal["success", "failure", "timed_out", "startup_failure", "action_required",
-                        "cancelled", "skipped", "neutral", "stale"]
+    conclusion: Conclusion
     created_at: AwareDatetime
 
 
 class _RunPage(BaseModel):
     total_count: Count
     workflow_runs: list[_Run]
+
+
+class _PushRun(BaseModel):
+    event: Literal["push"]  # what the query asked for; anything else is a wrong answer
+    status: str
+    conclusion: Conclusion | None
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
+class _PushPage(BaseModel):
+    total_count: Count
+    workflow_runs: list[_PushRun]
+
+
+class _Repository(BaseModel):
+    default_branch: str
 
 
 class _Commit(BaseModel):
@@ -356,8 +382,36 @@ def _check_file(repo: str, path: str, workflow: _Workflow | None, get: Get, now:
     return "no_result", f"its newest {since.total()} scheduled runs ended without a success or a failure; {due}"
 
 
+def _check_pushes(repo: str, workflow: _Workflow, branch: str, get: Get, now: datetime) -> tuple[State, str] | None:
+    """The newest decisive push run on the default branch, or None when none decides."""
+    query = urllib.parse.urlencode({"event": "push", "branch": branch, "per_page": RUNS_READ,
+                                    "exclude_pull_requests": "true"})
+    page = _PushPage.model_validate(get(f"/repos/{repo}/actions/workflows/{workflow.id}/runs?{query}"))
+    if len(page.workflow_runs) != min(RUNS_READ, page.total_count):
+        raise ValueError("GitHub's run list does not match its own count")
+    for run in page.workflow_runs:
+        _ = _past(run.created_at, now)
+        _ = _past(run.updated_at, now)
+    for index, run in enumerate(page.workflow_runs):
+        if run.status != "completed" or run.conclusion in ("skipped", "neutral", "stale"):
+            continue
+        if run.conclusion == "cancelled":
+            # A run started shortly after a cancelled one replaced it, as a rerun does;
+            # a job killed at its time limit has no such successor.
+            ended = run.updated_at
+            if any(newer.created_at <= ended + timedelta(minutes=2) for newer in page.workflow_runs[:index]):
+                continue
+            return "red", "the push run was cancelled; a time limit ends a run that way too"
+        if run.conclusion == "success":
+            return "green", f"push succeeded {_span(now - run.created_at)} ago"
+        if run.conclusion in FAILED:
+            return "red", f"push {run.conclusion} {_span(now - run.created_at)} ago"
+    return None
+
+
 def _grade_files(repo: str, get: Get, now: datetime) -> Iterator[tuple[str, State, str]]:
-    """``(file name, state, reason)`` for each scheduled workflow."""
+    """``(file name, state, reason)`` for schedules and active default-branch workflows."""
+    branch = _Repository.model_validate(get(f"/repos/{repo}")).default_branch
     registered = _list_workflows(repo, get)
     for name in _list_files(repo, get):
         path = f"{WORKFLOW_DIR}/{name}"
@@ -370,6 +424,17 @@ def _grade_files(repo: str, get: Get, now: datetime) -> Iterator[tuple[str, Stat
         if graded is not None:
             state, reason = graded
             yield name, state, reason
+        workflow = registered.get(path)
+        if workflow is not None and workflow.state == "active":
+            try:
+                pushed = _check_pushes(repo, workflow, branch, get, now)
+            except GitHubRateLimitFault:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a bad answer is unknown for this file
+                pushed = ("unknown", f"could not be read: {failure_location(exc)}")
+            if pushed is not None:
+                state, reason = pushed
+                yield name, state, reason
 
 
 def measure_repository(repo: str, settings: Repository, get: Get, now: datetime, max_age: timedelta) -> Measurement:
@@ -377,29 +442,33 @@ def measure_repository(repo: str, settings: Repository, get: Get, now: datetime,
     counts: Counter[State] = Counter()
     faults: list[str] = []
     notes: list[str] = []
+    graded = False
     unmatched = {name: position for position, name in enumerate(settings.known_failing, start=1)}
     try:
         for name, state, reason in _grade_files(repo, get, now):
+            # Count evidence before accepting a failure, so a known red is not a graded schedule.
+            graded |= state in (GRADED if settings.scheduled else ("red", "green"))
             unmatched.pop(name, None)
             until = settings.known_failing.get(name)
-            if state == "failing" and until is not None and now.astimezone(timezone.utc).date() <= until:
+            if state in ("failing", "red") and until is not None and now.astimezone(timezone.utc).date() <= until:
                 state, reason = "known", f"{reason}; accepted until {until}"
             counts[state] += 1
-            if state != "ok":
+            if state not in ("ok", "green"):
                 (faults if state in (*FAULTS, "unknown") else notes).append(f"{name} {state}: {reason}")
         for position in unmatched.values():
             counts["unknown"] += 1
-            faults.append(f"known_failing entry {position} does not name a scheduled workflow here")
+            faults.append(f"known_failing entry {position} does not name a graded workflow here")
     except Exception as exc:  # noqa: BLE001 - reported as unknown, so one bad answer stays in its own repository
         counts["unknown"] += 1
         faults.insert(0, f"the repository could not be read: {failure_location(exc)}")
-    if not any(counts[state] for state in GRADED):
-        faults.append("no schedule could be graded")
-    unknown = counts["unknown"] or not any(counts[state] for state in GRADED)
+    if not graded:
+        faults.append("no schedule could be graded" if settings.scheduled
+                      else "no default-branch push could be graded")
+    unknown = counts["unknown"] or not graded
     total = ", ".join(f"{count} {state}" for state, count in counts.most_common()) or "none"
     return Measurement(
         key=repo, state="unknown" if unknown else "attention" if faults else "ok",
-        detail="; ".join([*faults, *notes, f"scheduled workflows: {total}"]),
+        detail="; ".join([*faults, *notes, f"workflow results: {total}"]),
         observed_at=now, max_age=max_age, final_at=now)
 
 

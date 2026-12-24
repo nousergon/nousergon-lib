@@ -1,4 +1,5 @@
 # Pin the tools so a new release cannot change a scan.
+ruff==0.14.14
 semgrep==1.190.0
 setuptools==84.2.1
 vulture==2.16

@@ -11,7 +11,7 @@ import subprocess
 import sys
 from difflib import unified_diff
 from importlib.metadata import version
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
@@ -50,7 +50,9 @@ def lines(*changes: rl.Change, repo: str = REPO, **kw: Any) -> list[int]:
 
 def hunk(*rows: tuple[str, str]) -> rl.Change:
     path = ".github/workflows/x.yml"
-    patch = "@@ -1,9 +1,9 @@\n" + "".join(f"{mark}{text}\n" for mark, text in rows)
+    context = _STEPS.splitlines() if rows[0][1].startswith("      -") else ["jobs:"]
+    patch = "@@ -1,9 +1,9 @@\n" + "".join(f" {line}\n" for line in context) + \
+        "".join(f"{mark}{text}\n" for mark, text in rows)
     return rl.Change(path, "modified", patch, read=lambda side: new_text(path, patch) if side == "new" else None)
 
 
@@ -124,6 +126,7 @@ def test_iam_widening_lists_new_allows_and_dropped_denies() -> None:
     (".github/workflows/x.yml", "      TOKEN: ${{ secrets.DEPLOY_KEY }}", [1]),
     (".github/workflows/x.yml", "      TOKEN: ${{ secrets.GITHUB_TOKEN }}", []),
     ("infrastructure/stack.yaml", "              - s3:PutObject", [1]),
+    ("infrastructure/grant.py", "aws iam put-role-policy --role-name r", [1]),
     ("scripts/grant.sh", "aws iam put-role-policy --role-name r", [1]),
 ])
 def test_new_token_scope_secret_or_grant_is_red_line_1(path: str, added: str, expected: list[int]) -> None:
@@ -134,9 +137,14 @@ def test_new_token_scope_secret_or_grant_is_red_line_1(path: str, added: str, ex
 
 
 def test_trading_value_anywhere_and_any_change_in_a_repos_trading_paths_is_red_line_2() -> None:
+    assert lines(change("scripts/x.py", "position_size = min(raw, cap)", "position_size = raw")) == [2]
+    assert lines(change("scripts/x.py", "", "position_size = broker.nav * weight")) == [2]
     assert lines(change("scripts/x.py", "MAX_POSITION_PCT = 0.05", "MAX_POSITION_PCT = 0.04")) == [2]
     assert lines(change("executor/risk.yaml", "  stop: 3", "  stop: 4"), repo="trading-repo") == [2]
     assert lines(change("executor/risk.yaml", "  stop: 3", "  stop: 4")) == [], "trading paths are per repo"
+    assert lines(change("app/hard_risk.py", "FLOOR = 3", "FLOOR = 4"), repo="nobody-listed-me") == [2]
+    assert lines(change("tests/test_hard_risk.py", "FLOOR = 3", "FLOOR = 4"), repo="nobody-listed-me") == []
+    assert lines(rl.Change("app/kill_switch.py", "removed", None), repo="nobody-listed-me") == [2]
 
 
 # ── red line 3: removing or loosening a check, alarm, limit, hold or approval step ──
@@ -147,6 +155,9 @@ def test_trading_value_anywhere_and_any_change_in_a_repos_trading_paths_is_red_l
     (".github/workflows/x.yml", "", "        continue-on-error: true"),
     (".github/workflows/x.yml", "", "    if: github.event_name == 'push'"),
     ("tests/test_x.py", "", "@pytest.mark.skip(reason='flaky')"),
+    (".github/workflows/x.yml", "    needs: [test]", ""),
+    (".github/workflows/x.yml", "  merge_group:", ""),
+    ("ci/checks.yaml", "", "secret_scan_disabled: true"),
     ("scripts/check_x.py", "        raise SystemExit(1)", ""),
     ("config/x.json", '  "max_open": 3,', '  "max_open": 9,'),
     ("config/x.json", '  "min_reviews": 2,', '  "min_reviews": 1,'),
@@ -169,6 +180,9 @@ def test_a_loosening_is_red_line_3(path: str, removed: str, added: str) -> None:
     (".github/workflows/x.yml", "      - uses: actions/checkout@3d3c42e5aac5", "      - uses: actions/checkout@9a8b7c6d5e4f"),
     (".github/workflows/x.yml", "    name: Tests", "    name: Unit tests"),
     (".github/workflows/x.yml", "", "#\n# justification: OIDC signing"),
+    ("package-lock.json", "", '      "optional": true,'),
+    ("src/x.py", "", "    target_notional_usd: float"),  # a type sets nothing
+    ("config/view.yaml", "", "  notional_usd: {path: notional, unit: USD}"),  # a column of a page
     ("config/x.json", '  "max_open": 9,', '  "max_open": 3,'),  # tightens
     ("config/x.yaml", "lifecycle: pending", "lifecycle: in-service"),
     ("scripts/x.py", "CACHE_MAX_AGE_SECONDS = 60", "CACHE_MAX_AGE_SECONDS = 300"),  # a duration, not a limit
@@ -194,8 +208,229 @@ def test_skip_marker_moved_unchanged_is_ordinary_and_a_new_one_is_not() -> None:
     assert (finding.line, finding.rule) == (3, "check-skipped")
 
 
+def test_a_skip_on_a_test_that_was_there_before_is_red_line_3_and_on_a_new_test_is_not() -> None:
+    skip = '@pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")\n'
+    old = "def test_a() -> None:\n    assert True\n"
+    new = 'def test_b() -> None:\n    pytest.skip("no database")\n'
+
+    def edited(before: str, after: str) -> list[int]:
+        patch = "".join(list(unified_diff(before.splitlines(True), after.splitlines(True)))[2:])
+        return lines(rl.Change("tests/test_x.py", "modified", patch, read=lambda side: after))
+    assert edited(old, old + "\n\n" + skip + new) == []
+    assert edited(old, skip + old) == [3]
+    assert edited(old, old.replace("assert True", 'pytest.skip("later")')) == [3]
+    assert edited(old, skip + old.replace("None:", '"None":')) == [3], "an edited signature is the same test"
+    assert edited(old, "pytestmark = " + skip[1:] + old) == [3]
+    assert edited(old, skip + old.replace("test_a", "test_c")) == [3], "a renamed test was there before"
+    wrapped = skip + "class TestAll:\n" + "".join(f"    {ln}\n" for ln in old.splitlines())
+    assert edited(old, wrapped) == [3]
+    fixture = '@pytest.fixture(autouse=True)\ndef test_tool() -> None:\n    pytest.skip("no tool")\n'
+    assert edited(old, fixture + old) == [3]
+    assert lines(change("tests/conftest.py", added=fixture, status="added")) == [3]
+    assert lines(change("tests/test_y.py", added="pytestmark = " + skip[1:] + new, status="added")) == []
+
+
+_WORKFLOW = """\
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize]
+  merge_group:
+permissions:
+  contents: read
+  actions: read
+concurrency: deploy
+jobs:
+  test:
+    strategy:
+      matrix:
+        python: ["3.10", "3.13"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGETS: "all"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache
+      - run: npm ci
+      - run: pip install build==1.2.0
+      - name: Dependencies
+        run: |
+          pip-audit --strict
+          for i in $(seq 40); do
+            sleep 1
+          done
+          echo "url=$review" >> "$GITHUB_STEP_SUMMARY"
+          test -s out || exit 1
+          test -s log || exit 1
+          test -s two || missing=1
+          review=$(python -m release verify)
+          cd web && export LEVEL=high
+          for name in core web; do
+            echo "ran=$name" >> "$GITHUB_OUTPUT"
+          done
+          echo "::add-mask::$TOKEN"
+          printf '%s' "$total" > total.txt
+          echo "tested $total" >&2
+          python -c 'import sys; sys.exit(1 if grown else 0)'
+          exit "$missing"
+      - run: cd web && npm run build
+      - run: npx stryker run --mutate src
+        id: stryker
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: python
+  rubric:
+    uses: org/repo/.github/workflows/rubric.yml@main
+  deploy:
+    needs: [test, rubric]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - run: ./deploy.sh
+      - run: ./smoke.sh
+        continue-on-error: true
+"""
+
+
+def _workflow_rules(new: str) -> list[str]:
+    texts = {"old": _WORKFLOW, "new": new}
+    patch = "".join(list(unified_diff(texts["old"].splitlines(True), texts["new"].splitlines(True)))[2:])
+    c = rl.Change(".github/workflows/x.yml", "modified", patch, read=lambda side: texts[side])
+    return [f.rule for f in rl.classify(REPO, [c], POLICY)]
+
+
+def _workflow_edit(old: str, new: str) -> list[str]:
+    assert _WORKFLOW.count(old) == 1
+    return _workflow_rules(_WORKFLOW.replace(old, new))
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("  push:\n    branches: [main]\n", ""),
+    ("[opened, synchronize]", "[opened]"),
+    ("  merge_group:\n", ""),
+    ('["3.10", "3.13"]', '["3.13"]'),
+    ("          pip-audit --strict\n", ""),
+    ("test -s out || exit 1", "echo ignored"),
+    ("test -s out || exit 1", "exit 0"),
+    ("          test -s out || exit 1\n", ""),
+    ("          test -s two || missing=1\n", ""),
+    ("          review=$(python -m release verify)\n", "          review=ok\n"),
+    ("      - run: npx stryker run --mutate src\n        id: stryker\n", "      - uses: org/repo/act@v1\n"),
+    ('          exit "$missing"\n', ""),
+    ('exit "$missing"', "exit 0"),
+    ("sys.exit(1 if grown else 0)", "sys.exit(0)"),
+    ("      - run: cd web && npm run build\n", ""),
+    ("      - run: npx stryker run --mutate src\n        id: stryker\n", ""),
+    ("run --mutate src", "run --mutate src/a.ts"),
+    ("      - uses: github/codeql-action/analyze@v3\n        with:\n          category: python\n", ""),
+    ("          category: python", "          category: other"),
+    ("  rubric:\n    uses: org/repo/.github/workflows/rubric.yml@main\n", ""),
+    ("workflows/rubric.yml", "workflows/none.yml"),
+    ("rubric.yml@main", "rubric.yml@topic"),
+    ("        with:\n          fetch-depth: 0\n", ""),
+    ("cd web && export", "export"),
+    ("in core web;", "in web;"),
+    ("ran=$name", "ran="),
+    ("npm ci\n", "npm install\n"),
+    ("permissions:\n  contents: read\n  actions: read\n", ""),
+    ("concurrency: deploy\n", ""),
+    ("        id: stryker\n", ""),
+    ('          echo "::add-mask::$TOKEN"\n', ""),
+    ("          printf '%s' \"$total\" > total.txt\n", ""),
+    ("      - uses: actions/setup-python@v5\n        with:\n          python-version: ${{ matrix.python }}\n", ""),
+    ("        with:\n          python-version: ${{ matrix.python }}\n", ""),
+    ("python-version: ${{ matrix.python }}", 'python-version: "3.13"'),
+    ("      - run: pip install build==1.2.0\n", ""),
+    ("      - run: npm ci\n", "      - run: |\n          corepack enable\n          yarn install\n"),
+    ("[test, rubric]", "[test]"),
+    (" &&\n      github.event_name == 'push'", ""),
+    ("    defaults:\n      run:\n        shell: bash\n", ""),
+    ("        shell: bash\n", "        shell: sh\n"),
+    ("      - run: npx stryker run --mutate src\n        id: stryker\n", "      - run: npx stryker run --mutate src\n        id: stryker\n        shell: bash {0}\n"),
+    ("      - run: npx stryker run --mutate src\n        id: stryker\n",
+     "      - run: npx stryker run --mutate src\n        id: stryker\n        working-directory: empty\n        env:\n          TARGETS: 'one'\n"),
+    ("      - run: ./deploy.sh\n", "      - run: ./deploy.sh\n        shell: sh {0}\n"),
+    ("      - run: ./deploy.sh\n", "      - run: ./deploy.sh\n        continue-on-error: ${{ github.actor != 'x' }}\n"),
+    ("    env:\n      TARGETS: \"all\"\n", ""),
+    ("    timeout-minutes: 20\n", ""),
+])
+def test_a_workflow_that_starts_waits_or_checks_less_is_red_line_3(old: str, new: str) -> None:
+    assert _workflow_edit(old, new) == ["workflow-check-removed"]
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("      - uses: actions/cache@v4\n        with:\n          path: ~/.cache\n", ""),
+    ("  actions: read\n", ""),
+    ('          echo "tested $total" >&2\n', ""),
+    ("path: ~/.cache", "path: ~/.npm"),
+    ("$review", "$page"),
+    ("          for i in $(seq 40); do\n", "          for i in $(seq 90); do\n"),
+    ("pip-audit --strict", "pip-audit   --strict  # all extras"),
+    ("codeql-action/analyze@v3", "codeql-action/analyze@v4"),
+    ("rubric.yml@main", "rubric.yml@" + "a" * 40),
+    ("build==1.2.0", "build==1.3.1"),
+    ("      - name: Dependencies\n", "      - name: Audit\n"),
+    ("  rubric:\n    uses", "  extra:\n    runs-on: x\n    steps:\n      - run: make\n  rubric:\n    uses"),
+    ("      - run: ./deploy.sh\n", "      - run: ./deploy.sh\n        shell: bash\n"),
+    ("        continue-on-error: true\n", ""),
+    ("    timeout-minutes: 20\n", "    timeout-minutes: 30\n"),
+    ("      - run: npm ci\n", "      - run: npm ci\n      - run: pytest\n        if: matrix.python == '3.13'\n"),
+])
+def test_a_workflow_edit_that_loses_no_check_is_ordinary(old: str, new: str) -> None:
+    assert _workflow_edit(old, new) == []
+
+
+def test_settings_that_move_to_the_whole_workflow_are_not_lost() -> None:
+    settings = '    defaults:\n      run:\n        shell: bash\n    env:\n      TARGETS: "all"\n'
+    top = 'defaults:\n  run:\n    shell: bash\nenv:\n  TARGETS: "all"\njobs:\n'
+    assert _workflow_rules(_WORKFLOW.replace(settings, "").replace("jobs:\n", top)) == []
+
+
+def test_a_step_that_moves_to_another_job_is_not_lost_unless_its_settings_stay_behind() -> None:
+    step = "      - run: npx stryker run --mutate src\n        id: stryker\n"
+    moved = _WORKFLOW.replace(step, "") + step
+    assert _workflow_rules(moved) == ["workflow-check-removed"]
+    assert _workflow_rules(moved + '        shell: bash\n        env:\n          TARGETS: "all"\n') == []
+
+
+@pytest.mark.parametrize("to", ["old/{}", "docs/readme.md", "generated/{}", "tests/test_x.py", "uv.lock"])
+@pytest.mark.parametrize(("path", "line"), [
+    (".github/workflows/ci.yml", 3), ("infrastructure/cloudwatch/alarms/a.json", 3), ("infrastructure/a.tf", 3),
+    ("ci/gate.py", 3), ("executor/risk.yaml", 2), ("app/order_router.py", 2), ("infrastructure/iam/r/p.json", 1)])
+def test_a_file_that_counts_is_deleted_or_renamed_away_unseen(path: str, line: int, to: str) -> None:
+    text = json.dumps(IAM) if path.endswith("p.json") else "threshold = 1"
+    texts = {"old": text, "new": text}
+    for c in (rl.Change(path, "removed", f"@@ -1 +0,0 @@\n-{text}\n", read=lambda side: text if side == "old" else None),
+              rl.Change(to.format(PurePosixPath(path).name.replace("order_router", "x")), "renamed", "", path,
+                        read=texts.get)):
+        assert line in lines(c, repo="trading-repo"), c.path
+
+
+def test_a_lost_template_that_cannot_be_read_counts() -> None:
+    assert lines(rl.Change("infrastructure/a.sh", "removed", None)) == [3]
+    assert lines(rl.Change("old/a.sh", "renamed", "", "infrastructure/a.sh", read=lambda _side: None)) == [1]
+
+
+def test_a_trading_setting_renamed_in_its_own_folder_is_gone_for_its_reader() -> None:
+    assert lines(rl.Change("executor/risk2.yaml", "renamed", "", "executor/risk.yaml"), repo="trading-repo") == [2]
+    assert lines(rl.Change(".github/workflows/tests.yml", "renamed", "", ".github/workflows/ci.yml")) == []
+
+
 _STEPS = "name: x\non: push\njobs:\n  fast:\n    runs-on: ubuntu-latest\n    steps:\n"
-_STEPS_LINE = _STEPS.splitlines()[-1]
 
 
 @pytest.mark.parametrize("added", [
@@ -220,10 +455,16 @@ def test_a_condition_that_is_a_no_op_or_skips_no_guard_is_ordinary(added: str) -
       ("+", "    if: ${{ success() }}"), (" ", "    runs-on: ubuntu-latest")], []),
     ([(" ", "      - name: Gitleaks"), ("+", "        if: github.ref == 'refs/heads/main'"),
       (" ", "        run: gitleaks detect")], [3]),
-    ([(" ", _STEPS_LINE), (" ", "      - name: Run the migration"),
+    ([(" ", "      - name: Run the migration"),
       ("+", "        if: github.ref == 'refs/heads/main'"), (" ", "        run: python3 scripts/migrate.py")], []),
-    ([(" ", _STEPS_LINE), (" ", "      - uses: actions/checkout@v4"),
+    ([(" ", "      - uses: actions/checkout@v4"),
       ("+", "        if: github.ref == 'refs/heads/main'")], []),
+    ([(" ", "      - run: pytest"), (" ", "      - name: Note"),
+      ("+", "        if: github.ref == 'refs/heads/main'"), (" ", "        run: echo done")], []),  # not its neighbour's
+    ([("-", "      - run: pytest"), ("+", "      - if: github.ref == 'refs/heads/main'"), ("+", "        run: |"),
+      ("+", "          pytest")], [3]),
+    ([(" ", "      - run: echo"), ("+", "      - run: pytest"),
+      ("+", "        if: matrix.python-version == '3.12'")], []),  # a new check, on one version
 ])
 def test_a_condition_is_read_against_its_step_and_the_required_contexts(
         rows: list[tuple[str, str]], expected: list[int]) -> None:
@@ -235,12 +476,16 @@ def test_a_condition_finds_its_guard_beyond_the_hunk_or_fails_closed_when_unread
               "    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n"
     ordinary = guarded.replace("    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n",
                                "    name: release-notes\n    runs-on: ubuntu-latest\n")
-    assert lines(whole(guarded, from_line="    if: ")) == [3]
+    assert lines(whole(guarded, from_line="    if: ")) == [], "a new check with a condition never ran without it"
+    conditioned = guarded.replace("    if: github.ref == 'refs/heads/main'\n", "")
+    patch = "".join(list(unified_diff(conditioned.splitlines(True), guarded.splitlines(True), n=1))[2:])
+    c = rl.Change(".github/workflows/x.yml", "modified", patch, read=lambda side: guarded)
+    assert [f.rule for f in rl.classify(REPO, [c], POLICY)] == ["workflow-condition-added"]
     assert lines(whole(ordinary, from_line="    if: ")) == []
     in_script = _STEPS + "      - name: Gitleaks\n        run: |\n          if: X\n          gitleaks detect\n"
     moved = _STEPS + "      - name: Gitleaks\n        run: gitleaks detect\n        if: github.ref == 'refs/heads/main'\n"
     assert lines(whole(in_script, from_line="      - name:")) == []
-    assert lines(whole(moved, from_line="      - name:")) == [3]
+    assert lines(whole(moved, from_line="        if:")) == [3]
     old = _STEPS + "      - name: Execute suite\n        run: pytest tests/\n"
     new = old.replace("      - name: Execute suite\n", "      - name: Execute suite\n        if: github.ref == 'x'\n")
     patch = "".join(list(unified_diff(old.splitlines(True), new.splitlines(True), n=1))[2:])
@@ -383,6 +628,7 @@ def test_git_reads_a_commit_as_github_does(clone: Path) -> None:
     assert [c.status for c in rl.git_changes(clone, root)] == ["added", "added"]
     (renamed,) = rl.git_changes(clone, "HEAD")
     assert (renamed.status, renamed.old_path, renamed.path) == ("renamed", "logo.png", "icon.png")
+    assert renamed.text("old") is None, "bytes that are no text are unreadable, not a crash"
 
 
 def _commit(root: Path, message: str, files: dict[str, str]) -> str:
@@ -396,11 +642,13 @@ def _commit(root: Path, message: str, files: dict[str, str]) -> str:
 
 def test_a_repository_policy_is_read_at_the_base_and_no_answer_is_never_an_empty_policy(clone: Path) -> None:
     without = _git(clone, "rev-parse", "HEAD")
-    assert rl.policy_at(clone, without).guard_code == [rl.POLICY_FILE]
+    shared = rl.policy_at(clone, without)
+    assert {rl.POLICY_FILE, ".github/CODEOWNERS", ".gitleaks"} <= set(shared.guard_code)
+    assert "iam/" in shared.template_roots
     held = _commit(clone, "policy", {rl.POLICY_FILE: "schema_version: 1\nguard_code: [gate/]\n"})
     loosened = _commit(clone, "loosen", {rl.POLICY_FILE: "schema_version: 1\n", "gate/a.py": "x = 1\n"})
     policy = rl.policy_at(clone, held)
-    assert policy.guard_code == ["gate/", rl.POLICY_FILE]
+    assert policy.guard_code == ["gate/", *shared.guard_code]
     assert {f.path for f in rl.classify_change(clone, REPO, held, loosened, policy)} == {"gate/a.py", rl.POLICY_FILE}
     for text in ("schema_version: 2\n", "[", "schema_version: 1\nruleset_globs: [r/*.json]\n"):
         with pytest.raises(rl.PolicyError):

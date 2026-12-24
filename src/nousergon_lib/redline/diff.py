@@ -26,6 +26,7 @@ service is not detected unless it adds a budget key.
 
 from __future__ import annotations
 
+import ast
 import fnmatch
 import json
 import re
@@ -34,6 +35,8 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Literal, Protocol, cast
+
+import yaml
 
 from nousergon_lib.redline.policy import RedLinePolicy
 
@@ -49,6 +52,8 @@ DOC_SUFFIXES = (".md", ".rst")
 #: Templates and scripts where an added ARN, action or principal is an access grant.
 TEMPLATE_SUFFIXES = (".yaml", ".yml", ".tf", ".hcl", ".json", ".sh", ".template")
 OPAQUE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".pdf", ".woff", ".woff2")
+#: Package locks: a tool writes them, and their keys (`optional`, `engines`) are no switches of ours.
+LOCK_NAMES = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "uv.lock", "poetry.lock")
 
 
 @dataclass(frozen=True)
@@ -191,6 +196,10 @@ def _num(v: str) -> float | None:
         return None
 
 
+#: A new line that declares a value without setting one: a type, or a page's column (`{path: x}`).
+_DECLARES = re.compile(r"(?:float|int|str|bool|Decimal)(?:\s*\|\s*None)?|\{\s*path\s*:.*")
+
+
 _BOOL = {"true": True, "false": False, "yes": True, "no": False, "on": True, "off": False}
 LIMIT_UP = {"max", "maximum", "limit", "limits", "cap", "ceiling", "quota", "allowance", "headroom", "burst"}
 LIMIT_DOWN = {"min", "minimum", "floor"}
@@ -220,7 +229,8 @@ def _kv_findings(c: Change) -> list[Finding]:
         segs = segments(key)
         what = f"`{key}`: {before if before is not None else '(new)'} -> {after if after is not None else '(removed)'}"
         if TRADING_KEY.search(key):
-            out.append(Finding(2, c.path, "trading-value", what))
+            if before is not None or not _DECLARES.fullmatch(after or ""):
+                out.append(Finding(2, c.path, "trading-value", what))
             continue
         b, a = _num(before or ""), _num(after or "")
         if segs & TIME:
@@ -358,7 +368,7 @@ _IAM_LINE = re.compile(
 
 def _template_findings(c: Change) -> list[Finding]:
     """An infrastructure tree's templates and scripts (not its tests); a grant in its other code is
-    the general ``iam-grant-in-script`` rule's, which this class turns off."""
+    the general ``iam-grant-in-script`` rule's."""
     if is_test(c.path) or not c.path.endswith(TEMPLATE_SUFFIXES):
         return []
     hits = [ln.strip() for ln in code_lines(c.path, c.added) if _IAM_LINE.search(ln)]
@@ -371,13 +381,16 @@ def _template_findings(c: Change) -> list[Finding]:
 
 _WRITE_SCOPE = re.compile(r"^\s*(?:permissions\s*:\s*write-all|[a-z-]+\s*:\s*write)\s*$")
 _SECRET = re.compile(r"secrets\.([A-Za-z_][A-Za-z0-9_]*)|secrets\s*:\s*inherit")
+_SKIPS_TEST = re.compile(r"pytest\.mark\.(?:skip|skipif|xfail)\b|pytest\.skip\(|unittest\.skip")
+_DEF = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+(\w+)")
 _LOOSEN = re.compile(
-    r"pytest\.mark\.(?:skip|skipif|xfail)\b|pytest\.skip\(|unittest\.skip|--no-verify\b|--exit-zero\b"
+    rf"{_SKIPS_TEST.pattern}|--no-verify\b|--exit-zero\b"
     r"|continue-on-error\s*:\s*true|allow_failure|^\s*paths-ignore\s*:")
-#: `|| true` and `set +e` are ordinary best-effort shell; they loosen a check only on a check's line
+#: `|| true`, `set +e` and `set +o pipefail` are ordinary best-effort shell; they loosen a check only on a check's line
 #: or in a workflow.
-_SWALLOW = re.compile(r"\|\|\s*(?:true|:)\s*$|\|\|\s*true\b|^\s*set \+e\b")
-_CHECK_CMD = re.compile(r"pytest|ruff|pyright|mypy|gitleaks|\bchecks?\b|\bcheck[-_]|lint|verify|\btest")
+_SWALLOW = re.compile(r"\|\|\s*(?:true|:)\s*$|\|\|\s*true\b|\bset \+(?:[a-z]*e|o\s+(?:pipefail|errexit)\b)")
+_CHECK_CMD = re.compile(r"pytest|ruff|pyright|mypy|gitleaks|\bchecks?\b|\bcheck[-_]|lint|verify|\btest"
+                        r"|audit|\btsc\b|vitest|jest|codeql|semgrep|stryker|scan")
 #: `actions/checkout` fetches the tree; it checks nothing, so a condition on it skips no guard.
 _CHECKOUT = re.compile(r"actions/checkout@")
 _EXEMPT_NAME = re.compile(r"allow-?list|exempt|grandfather|waiver|carve-?out", re.IGNORECASE)
@@ -402,176 +415,224 @@ _DELETE = re.compile(
 #: `continue-on-error` on a check as `check-skipped`.
 _NO_SKIP_CONDITION = re.compile(r"^\s*(?:-\s*)?if\s*:\s*(?:\$\{\{\s*)?success\(\s*\)\s*(?:\}\})?\s*(?:#.*)?$",
                                 re.IGNORECASE)
-#: A key line of a workflow, with its list dash if it has one: the key, and its column either way
-#: (`- name:` sits two columns right of its `-`).
-_KEY = re.compile(r"^\s*(?:-\s+)?([A-Za-z_][\w-]*)\s*:")
 _IF = re.compile(r"^\s*(?:-\s*)?if\s*:")
+#: What may go without a finding, because it only saves time, prints or shapes the script: a cache, and
+#: a script line of these with nothing chained behind it and nothing written but the run's summary. Everything else counts, setup and installs included:
+#: what can fail a run has no fixed words (`exit "$missing"`, `fail=1`, `npx tsc`), and a runtime, a package,
+#: a folder, an exported value, a file or a step's output decides what a later check covers.
+_INERT_ACTION = re.compile(r"actions/cache(?:/\w+)?")
+_INERT = re.compile(
+    r"(?!.*::(?:error|add-mask)|.*\s\d?>{1,2}(?!>|\s*(?:&2|\"?\$\{?GITHUB_STEP_SUMMARY)))"
+    r"(?:(?:echo|printf|mkdir|sleep)\b[^;&|]*(?:>&2)?"
+    r"|for\s+\w+\s+in\s+(?:\$\(seq\b[^()]*\)|[\d\s]+)\s*(?:;\s*do)?|do|done|then|fi|esac|\{|\})")
+#: A pinned commit or a dotted version. A bare number stays: `exit 0` is not `exit 1`.
+_PIN = re.compile(r"\b[0-9a-f]{7,40}\b|\b\d+(?:\.\d+)+")
 
 
-def _guard_line(line: str, labels: list[str]) -> bool:
-    """A step or job line that is a guard: in a guard's words (:data:`_GUARD_PATH`), or naming a check to
-    run or call (:data:`_CHECK_CMD`) in a `run:` or `uses:`. A `name:` holds by the ruleset's exact
-    label in ``labels`` or a guard word in it; an `if:` says nothing about what its own step guards, or
-    `success()` could never clear a guard."""
-    if _KEY.match(line) is None:
-        return False
-    name, _, value = line.strip().partition(":")
-    if name == "if":
-        return False
-    if name == "name":
-        return _GUARD_PATH.search(value) is not None or value.strip().strip("'\"") in labels
-    if _CHECKOUT.search(value) is not None:
+def _command(line: str) -> str:
+    return _PIN.sub("N", re.sub(r"\s+", " ", re.sub(r"\s#\s.*$", "", line)).strip())
+
+
+def _is_guard(key: str, value: str, labels: list[str]) -> bool:
+    """Whether a `name:`, `uses:` or `run:` of a step or job names a guard: in a guard's words
+    (:data:`_GUARD_PATH`), or a check to run or call (:data:`_CHECK_CMD`). A `name:` holds by the
+    ruleset's exact label in ``labels`` or a guard word in it."""
+    if key == "name":
+        return _GUARD_PATH.search(value) is not None or value in labels
+    if key not in ("uses", "run") or (key == "uses" and _CHECKOUT.match(value)):
         return False
     return _GUARD_PATH.search(value) is not None or _CHECK_CMD.search(value) is not None
 
 
-class _YamlMark(Protocol):
-    """Where a node starts or ends: its 0-based line and its column."""
+class _Mark(Protocol):
+    """Where a node starts or ends: its 0-based line."""
 
     line: int
-    column: int
 
 
-class _YamlNode(Protocol):
-    """What this module reads of a composed PyYAML node: where it sits, its `value` (its children, or a
-    scalar's text) and a scalar's `style`. PyYAML ships no type information, so the module is cast to
-    `_YamlParser` and each node to this, once, before either is read."""
+class _Node(Protocol):
+    """What this module reads of a composed PyYAML node, which ships no type information: its children or
+    a scalar's text, and where it sits."""
 
     value: object
-    style: object
-    start_mark: _YamlMark
-    end_mark: _YamlMark
+    start_mark: _Mark
+    end_mark: _Mark
 
 
-class _YamlLoader(Protocol):
-    """A PyYAML parser, read to its end: the stream's end is the one state only a complete read reaches."""
-
-    def check_event(self) -> bool: ...
-
-    def get_event(self) -> object: ...
-
-    def dispose(self) -> None: ...
+_Entry = tuple[str, _Node, _Node]  # a key's text, the key and its value
 
 
-class _YamlParser(Protocol):
-    """The PyYAML names this module reads, typed: the loader, its error, the node classes it tells
-    apart, and `compose`. An `isinstance` check against a node class narrows an untyped node."""
-
-    YAMLError: type[Exception]
-    SafeLoader: Callable[[str], _YamlLoader]
-    SequenceNode: type[_YamlNode]
-    MappingNode: type[_YamlNode]
-    ScalarNode: type[_YamlNode]
-
-    def compose(self, stream: str, *, Loader: Callable[[str], _YamlLoader]) -> _YamlNode: ...
+def _entries(node: _Node | None) -> list[_Entry]:
+    if not isinstance(node, yaml.MappingNode):
+        return []
+    return [(str(k.value), k, v) for k, v in cast("list[tuple[_Node, _Node]]", node.value)]
 
 
-#: A line of a workflow as YAML places it, one of: `key` (a mapping key, with its column and name),
-#: `item` (the `- ` that opens a step or a job), `text` (inside a `run: |` body, which YAML does not
-#: read as workflow keys), `blank` (YAML placed nothing there: a comment, an empty line).
-_YamlLine = tuple[str, int, str]
-
-
-class _Yaml:
-    """The parts of PyYAML this module reads, typed, so no untyped value leaves it."""
-
-    def __init__(self, text: str) -> None:
-        import yaml
-        self._yaml = yaml
-        self.text = text
-
-    def events_read_to_end(self) -> bool:
-        """Whether the parser reaches the stream's end. An error is raised only when the parser reaches
-        it, and `compose` checks the boundary before building: a file whose last lines break it composes
-        to nothing without saying so. So the events are drained first."""
-        parse = cast(_YamlParser, self._yaml)
-        loader = parse.SafeLoader(self.text)
-        try:
-            while loader.check_event():
-                loader.get_event()
-        except parse.YAMLError:
-            return False
-        finally:
-            loader.dispose()
-        return True
-
-    def placed(self) -> list[tuple[int, str, int, str]] | None:
-        """(line, kind, column, key) for each line YAML places something on: a mapping key, the `- ` of a
-        step or a job, a line of a `run: |` body. None: not a workflow document."""
-        parse = cast(_YamlParser, self._yaml)
-        try:
-            root = parse.compose(self.text, Loader=parse.SafeLoader)
-        except parse.YAMLError:
-            return None
-        head = self.text.splitlines()
-        placed: list[tuple[int, str, int, str]] = []
-        _yaml_placed(parse, root, head, placed, ends_in_newline=self.text.endswith("\n"))
-        return placed
-
-
-def _yaml_placed(parse: _YamlParser, node: _YamlNode, head: list[str],
-                 placed: list[tuple[int, str, int, str]], *, ends_in_newline: bool) -> None:
-    """Add what YAML places on each line to ``placed``, walking this node and its children."""
-    if isinstance(node, parse.SequenceNode):
-        for item in cast(list[_YamlNode], node.value):
-            mark = item.start_mark
-            if mark.line < len(head) and head[mark.line].lstrip().startswith("-"):
-                placed.append((mark.line, "item", mark.column, ""))  # a step or a job opens here
-            _yaml_placed(parse, item, head, placed, ends_in_newline=ends_in_newline)
-    elif isinstance(node, parse.MappingNode):
-        for key, value in cast(list[tuple[_YamlNode, _YamlNode]], node.value):
-            mark = key.start_mark
-            placed.append((mark.line, "key", mark.column, str(key.value)))
-            _yaml_placed(parse, value, head, placed, ends_in_newline=ends_in_newline)
-    elif isinstance(node, parse.ScalarNode) and node.style in ("|", ">"):
-        body_end = node.end_mark.line if ends_in_newline else node.end_mark.line - 1
-        placed.extend((line, "text", 0, "") for line in range(node.start_mark.line + 1, body_end))
-
-
-def _yaml_lines(text: str) -> list[_YamlLine] | None:
-    """Every line of a workflow's whole text, marked with the structure YAML gives it, ``None`` when the
-    text cannot be read to its end — a text that does not parse may be a workflow with a mistake or a
-    read cut short mid-step, and neither gets a verdict about a condition. A line YAML placed nothing on
-    (a comment, an empty line) is part of whatever is around it."""
-    if not text or not text.endswith("\n"):
+def _root(text: str) -> _Node | None:
+    """A workflow document. None: the text can't be read as YAML, or it was cut short."""
+    try:
+        root = cast("_Node | None", yaml.compose(text, Loader=yaml.SafeLoader))  # pyright: ignore[reportUnknownMemberType]
+    except yaml.YAMLError:
         return None
-    read = _Yaml(text)
-    if not read.events_read_to_end():
-        return None
-    placed = read.placed()
-    if placed is None:
-        return None
-    lines: list[_YamlLine] = [("blank", 0, "")] * len(text.splitlines())
-    for line, kind, column, key in placed:
-        if line < len(lines):
-            lines[line] = (kind, column, key)
-    out: list[_YamlLine] = []
-    last: _YamlLine = ("blank", 0, "")
-    for line in lines:
-        last = last if line[0] == "blank" else line
-        out.append(last)
+    return root if text.endswith("\n") else None
+
+
+def _jobs(root: _Node | None) -> dict[str, _Node]:
+    return {name: job for key, _, value in _entries(root) if key == "jobs" for name, _, job in _entries(value)}
+
+
+def _texts(node: _Node | None) -> Counter[str]:
+    """Every scalar under a node with the keys above it, descriptions left out, pins and numbers blanked."""
+    if isinstance(node, yaml.ScalarNode):
+        return Counter([_norm(str(node.value))])
+    if isinstance(node, yaml.MappingNode):
+        return Counter(f"{name} {text}".strip() for name, _, value in _entries(node) if name != "description"
+                       for text in list(_texts(value).elements()) or [""])
+    items = cast("list[_Node]", node.value) if isinstance(node, yaml.SequenceNode) else []
+    return Counter(text for item in items for text in _texts(item).elements())
+
+
+def _get(node: _Node | None, *names: str) -> _Node | None:
+    """The value of the first of ``names`` that a mapping has. YAML 1.1 reads a bare `on` as text here."""
+    return next((value for name in names for key, _, value in _entries(node) if key == name), None)
+
+
+def _text(node: _Node | None, name: str) -> str:
+    value = _get(node, name)
+    return str(value.value).strip() if isinstance(value, yaml.ScalarNode) else ""
+
+
+def _steps(job: _Node) -> list[_Node]:
+    steps = _get(job, "steps")
+    return cast("list[_Node]", steps.value) if isinstance(steps, yaml.SequenceNode) else []
+
+
+def _commands(step: _Node) -> list[str]:
+    """A step's shell commands, one for each line; a line that ends in a backslash joins the next."""
+    joined = re.sub(r"\\\n\s*", " ", _text(step, "run"))
+    return [ln.strip() for ln in joined.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+
+
+def _action(node: _Node) -> str:
+    return _text(node, "uses").partition("@")[0]
+
+
+def _called(node: _Node) -> str:
+    """The action or workflow a node calls, with its branch. A tag or a commit is a version, left out."""
+    name, _, ref = _text(node, "uses").partition("@")
+    return name if re.fullmatch(r"v?\d[\w.-]*|[0-9a-f]{40}", ref) or not ref else f"{name}@{ref}"
+
+
+def _label(step: _Node) -> str:
+    return _text(step, "id") or _text(step, "name")
+
+
+def _program(step: _Node) -> str:
+    """The first words of a step's script: what it runs, before its arguments."""
+    return " ".join(" ".join(_commands(step)[:1]).split()[:3])
+
+
+def _inert(step: _Node) -> bool:
+    """Whether nothing a check covers is lost with a step."""
+    if _action(step):
+        return _INERT_ACTION.fullmatch(_action(step)) is not None
+    return all(_INERT.fullmatch(command) for command in _commands(step))
+
+
+def _setting(levels: Iterable[_Node | None]) -> dict[str, str]:
+    """What a step runs under, from the workflow's keys over its job's to its own: the shell (which decides
+    whether a failure inside a pipe counts), the folder and the environment."""
+    out: dict[str, str] = {}
+    for level in levels:
+        for at in (_get(_get(level, "defaults"), "run"), level):
+            out |= {name: _text(at, name) for name in ("shell", "working-directory") if _text(at, name)}
+        out |= {f"env {name}": _norm(str(value.value)) for name, _, value in _entries(_get(level, "env"))}
     return out
 
 
-def _block_bounds(line: int, yaml_lines: list[_YamlLine]) -> tuple[int, int]:
-    """The lines of the step or job the key on (0-based) ``line`` is in, as YAML indents them: from the
-    `- ` that opens its item (a step) or the key that opens it (a job), to the next item or the next key
-    less indented than the block's outermost key."""
-    top = yaml_lines[line][1]
-    start = line
-    while start > 0:
-        kind, column, _ = yaml_lines[start - 1]
-        if kind == "item" or (kind == "key" and column < top):
-            break
-        top = min(top, column) if kind == "key" else top
-        start -= 1
-    end = line + 1
-    while end < len(yaml_lines):
-        kind, column, _ = yaml_lines[end]
-        if kind == "item" or (kind == "key" and column < top):
-            break
-        end += 1
-    return start, end
+def _setting_lost(old: dict[str, str], new: dict[str, str]) -> list[str]:
+    """What an edited step no longer runs under. `bash` by name stops on a failure inside a pipe, which the
+    unnamed default and `sh` do not, so naming it loses nothing."""
+    lost = [f"{name}: {value}" for name, value in old.items() if name != "shell" and new.get(name) != value]
+    was, now = old.get("shell", ""), new.get("shell", "")
+    if was != now and not (now == "bash" and was in ("", "sh")):
+        lost.append(f"shell: {was or 'default'}")
+    return lost
+
+
+def _keys_lost(old: _Node | None, new: _Node | None, graded_apart: frozenset[str]) -> list[str]:
+    """What a workflow, job or step says in any key and no longer does. Every key counts, a new GitHub one included,
+    but those that only label it and those graded apart."""
+    lost = [f"{name} {text}".strip() for name, _, was in _entries(old) if name not in graded_apart
+            for text in _texts(was) - _texts(_get(new, name))]
+    if _get(old, "permissions") is not None and _get(new, "permissions") is None:
+        lost.append("permissions")  # without the block the token gets the repository's default, which may write
+    ignores = _text(new, "continue-on-error")
+    if ignores not in ("", "false", _text(old, "continue-on-error")):
+        lost.append("a failure that stops the run")
+    return lost
+
+
+#: One permission that goes is a narrowing (a new one is red line 1); the settings are read by :func:`_setting`.
+_JOB_APART = frozenset({"name", "permissions", "steps", "uses", "env", "defaults", "continue-on-error"})
+_TOP_APART = frozenset({"name", "run-name", "permissions", "jobs", "env", "defaults"})
+_STEP_APART = frozenset({"name", "run", "uses", "env", "shell", "working-directory", "continue-on-error"})
+
+
+def _step_lost(old: _Node, new: _Node, was: dict[str, str], now: dict[str, str]) -> str | None:
+    """What an edited step no longer does that could fail the run, under the settings of each side."""
+    if _called(old) != _called(new) and _called(new) != _action(old) and _action(old):
+        return _called(old)
+    held = _keys_lost(old, new, _STEP_APART | {"with"} if _inert(old) else _STEP_APART)
+    held += [] if _inert(old) else _setting_lost(was, now)
+    if held:
+        return held[0]
+    kept = Counter(map(_command, _commands(new)))
+    gone = _not_readded(_commands(old), kept, _command, consume=True)
+    return next((command for command in gone if not _INERT.fullmatch(command)), None)
+
+
+def _workflow_lost(old_text: str, new_text: str) -> list[str] | None:
+    """What a workflow no longer waits for, starts on or runs. None: a side can't be read as a workflow."""
+    old_root, new_root = _root(old_text), _root(new_text)
+    old_jobs, new_jobs = _jobs(old_root), _jobs(new_root)
+    if not old_jobs or not new_jobs:
+        return None
+    lost = [f"job {name}" for name in old_jobs if name not in new_jobs]
+    lost += _keys_lost(old_root, new_root, _TOP_APART)
+    both = [(job, new_jobs[name]) for name, job in old_jobs.items() if name in new_jobs]
+    for old, new in both:
+        lost += _keys_lost(old, new, _JOB_APART)
+        if _called(old) != _called(new) and _called(new) != _action(old) and _action(old):
+            lost.append(f"uses {_called(old)}")
+    # A step keeps its identity by its id or name, else by its action or script, wherever it moved to.
+    left = [(step, _setting((new_root, job, step))) for job in new_jobs.values() for step in _steps(job)]
+    old_steps = [(step, _setting((old_root, job, step))) for job, _ in both for step in _steps(job)]
+    alike: tuple[Callable[[_Node], object], ...] = (_texts, _label, _action, _program)
+    for same in alike:
+        for item in list(old_steps):
+            step, was = item
+            twin = next((s for s in left if same(step) and same(s[0]) == same(step)), None)
+            if twin is not None:
+                old_steps.remove(item)
+                left.remove(twin)
+                gone = _step_lost(step, twin[0], was, twin[1])
+                lost += [gone] if gone else []
+    lost += [f"step {_text(step, 'name') or _action(step) or _commands(step)[0]}" for step, _ in old_steps
+             if not _inert(step)]
+    return lost
+
+
+def _conditions(jobs: Iterable[_Node]) -> list[tuple[_Entry, list[_Entry]]]:
+    """Every `if:` of a job or step, with the entries of what it switches: the step's own, or the job's
+    own and those of its steps."""
+    out: list[tuple[_Entry, list[_Entry]]] = []
+    for own in map(_entries, jobs):
+        steps = [_entries(step) for key, _, value in own if key == "steps" and isinstance(value, yaml.SequenceNode)
+                 for step in cast("list[_Node]", value.value)]
+        blocks = [(own, [*own, *(e for step in steps for e in step)]), *((step, step) for step in steps)]
+        out += [(e, switched) for mine, switched in blocks for e in mine if e[0] == "if"]
+    return out
 
 
 _HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
@@ -592,24 +653,25 @@ def _added_new_line_numbers(patch: str) -> set[int]:
 
 
 def _workflow_conditions_added(c: Change, read: str | None, labels: list[str]) -> list[str]:
-    """Judge the patch's added conditions using the whole workflow to locate their guards."""
-    if read is None or (yaml_lines := _yaml_lines(read)) is None:
-        # The conditions are visible in the diff, but their block cannot be determined.
+    """The added conditions that can skip a guard which ran before. A guard that this change adds,
+    condition included, was never running without it, so nothing is skipped."""
+    jobs = _jobs(_root(read or ""))
+    if read is None or not jobs:
+        # The conditions are visible in the diff, but not what they switch.
         return [ln.strip() for ln in c.added if _IF.match(ln) and not _NO_SKIP_CONDITION.match(ln)]
-    added_numbers = _added_new_line_numbers(c.patch or "")
-    lines = read.splitlines()
+    added, moved, lines = _added_new_line_numbers(c.patch or ""), set(map(_norm, c.removed)), read.splitlines()
+
+    def ran_before(entry: _Entry) -> bool:
+        first, last = entry[1].start_mark.line, max(entry[1].start_mark.line + 1, entry[2].end_mark.line)
+        return any(at not in added or _norm(lines[at]) in moved for at in range(first, min(last, len(lines)))
+                   if lines[at].strip())
+
     out: list[str] = []
-    for number, raw in enumerate(lines):
-        if number not in added_numbers or not _IF.match(raw) or _NO_SKIP_CONDITION.match(raw):
-            continue
-        kind, own, _ = yaml_lines[number]
-        if kind == "text":
-            continue  # a line in a `run: |` body is the script's, and skips no step
-        start, end = _block_bounds(number, yaml_lines)
-        keys = [at for at in range(start, end) if yaml_lines[at][0] == "key"]
-        if own > min(yaml_lines[at][1] for at in keys):
-            continue  # under `with:` or `matrix:`: an input's condition, not the step's own
-        if any(_guard_line(lines[at], labels) for at in keys):
+    for (_, key, _), switched in _conditions(jobs.values()):
+        raw = lines[key.start_mark.line]
+        if key.start_mark.line in added and not _NO_SKIP_CONDITION.match(raw) and any(
+                _is_guard(name, str(value.value), labels) and ran_before((name, at, value))
+                for name, at, value in switched):
             out.append(raw.strip())
     return out
 
@@ -627,10 +689,12 @@ def _workflow_findings(c: Change, labels: list[str]) -> list[Finding]:
     if secrets:
         out.append(Finding(1, c.path, "secret-reference", ", ".join(secrets)))
     if c.status != "added":
-        gone = [r.strip() for r in _removed_code(c)
-                if not re.match(r"^\s*-?\s*(?:name|run-name|description)\s*:", r)]
-        if gone:
-            out.append(Finding(3, c.path, "workflow-line-removed", gone[0]))
+        lost = _workflow_lost(c.text("old") or "", c.text("new") or "")
+        if lost is None:  # nobody can say what the lines did, so every one that goes counts
+            lost = [r.strip() for r in _removed_code(c)
+                    if not re.match(r"^\s*-?\s*(?:name|run-name|description)\s*:", r)]
+        if lost:
+            out.append(Finding(3, c.path, "workflow-check-removed", "; ".join(lost)))
         skipping = _workflow_conditions_added(c, c.text("new"), labels)
         if skipping:
             out.append(Finding(3, c.path, "workflow-condition-added", skipping[0]))
@@ -670,6 +734,39 @@ def exemptions(c: Change, added: list[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 # The commit
 # ---------------------------------------------------------------------------
+
+
+def _loosening(c: Change, added: list[str]) -> list[str]:
+    """The added lines that skip or ignore a check. A skip in a Python test that the same change adds takes
+    nothing away; one in a fixture, helper or `conftest.py` can reach tests that were there before."""
+    hits = [a for a in added if _LOOSEN.search(a)]
+    name = PurePosixPath(c.path).name
+    if not hits or not is_test(c.path) or not name.endswith(".py") or name == "conftest.py":
+        return hits
+    if c.status == "added":
+        return []
+    hits = [a for a in hits if _SKIPS_TEST.search(a)]
+    text = c.text("new")
+    try:
+        tree = ast.parse(text) if hits and text else None
+    except (SyntaxError, ValueError):
+        tree = None
+    if tree is None or text is None:
+        return hits
+    defs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    had = {m.group(1) for ln in c.removed if (m := _DEF.match(ln))}
+    if had - {n.name for n in defs}:
+        return hits  # a test may live on here under another name
+    numbers, source = _added_new_line_numbers(c.patch or ""), text.splitlines()
+    new: set[int] = set()
+    for node in defs:
+        fixture = any("fixture" in ast.unparse(d) for d in node.decorator_list)
+        inside = {n.name for n in ast.walk(node) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+        if node.name.lower().startswith("test") and node.lineno - 1 in numbers \
+                and not fixture and not inside & had:
+            first = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+            new.update(range(first - 1, node.end_lineno or node.lineno))
+    return [source[n] for n in sorted(numbers - new) if n < len(source) and source[n] in hits]
 
 
 Authority = Callable[[list[str]], "str | None"]
@@ -727,8 +824,14 @@ def _authority_hit(path: str, scope: Scope) -> str | None:
     return scope.authority([path]) if scope.authority else None
 
 
+#: A module that by its name decides risk, size, orders or halts. It counts in every repository, so one that
+#: starts to trade can't be missed because nobody listed it.
+_TRADES = re.compile(r"hard_risk|risk_limits?|position_(?:limits?|sizing)|order_(?:book|intent|router)|kill_switch|gap_stop")
+
+
 def _trading(c: Change, scope: Scope) -> list[Finding]:
-    changed = c.status != "removed" and (code_lines(c.path, c.added) or code_lines(c.path, c.removed))
+    # A reader opens a setting by its name, so a file that goes or changes its name is gone for it.
+    changed = c.status in ("removed", "renamed") or code_lines(c.path, c.added) or code_lines(c.path, c.removed)
     return [Finding(2, c.path, "trading-config", "changes trading configuration")] if changed else []
 
 
@@ -752,7 +855,7 @@ PATH_RULES: tuple[PathRule, ...] = (
              match=lambda p, s: _authority_hit(p, s) is not None),
     PathRule("not-graded", (), "generated, prose or opaque", kind="skip",
              match=lambda p, s: p.startswith(tuple(s.policy.generated)) or is_doc(p)
-             or p.lower().endswith(OPAQUE_SUFFIXES)),
+             or p.lower().endswith(OPAQUE_SUFFIXES) or PurePosixPath(p).name in LOCK_NAMES),
     PathRule("decommission", (4,), "a decommission manifest deletes components", kind="whole",
              spares_removal=True, match=lambda p, s: p.startswith(tuple(s.policy.decommission))),
     PathRule("iam-policy", (1,), "an IAM document: its change may widen access", match=lambda p, s: _is_iam_json(p),
@@ -765,7 +868,8 @@ PATH_RULES: tuple[PathRule, ...] = (
     PathRule("template", (1,), "an infrastructure tree: its change may grant access",
              match=lambda p, s: p.startswith(tuple(s.policy.template_roots)), grade=lambda c, s: _template_findings(c)),
     PathRule("trading-config", (2,), "trading configuration", after="stop-if-found", grade=_trading,
-             match=lambda p, s: p.startswith(tuple(s.policy.trading_paths.get(s.repo, ())))),
+             match=lambda p, s: p.startswith(tuple(s.policy.trading_paths.get(s.repo, ())))
+             or bool(_TRADES.fullmatch(PurePosixPath(p).stem)) and not is_test(p)),
     PathRule("check-script", (3,), "a check script: its change may remove a check", tests=False,
              match=lambda p, s: bool(_CHECK_SCRIPT.search(PurePosixPath(p).name)), grade=_check_script),
     PathRule("exemption-list", (3,), "an exemption list: an added entry exempts something", tests=False,
@@ -775,9 +879,10 @@ PATH_RULES: tuple[PathRule, ...] = (
 
 def _matches(rule: PathRule, path: str, paths: list[str], scope: Scope) -> str | None:
     """The path ``rule`` matches (``paths`` with a rename's old path when the rule reads it), or None."""
-    if not rule.tests and is_test(path):
+    read = paths if rule.renames else [path]
+    if not rule.tests and all(map(is_test, read)):
         return None
-    return next((p for p in (paths if rule.renames else [path]) if rule.match(p, scope)), None)
+    return next((p for p in read if rule.match(p, scope)), None)
 
 
 def _detail(rule: PathRule, hit: str) -> str:
@@ -803,21 +908,45 @@ def classify_paths(repo: str, paths: Iterable[str], policy: RedLinePolicy, *,
     return dedupe(out)
 
 
+def _moved_out(c: Change, scope: Scope) -> list[Finding]:
+    """What a rename takes out of the class its old path was in: a guard or trading setting is gone from
+    where it had an effect, and an IAM document or template is graded as deleted. A new name that is prose,
+    generated or a test hides none of it."""
+    if not c.old_path:
+        return []
+    kept = [rule for rule in PATH_RULES if _matches(rule, c.path, [c.path], scope)]
+    if any(rule.kind == "skip" for rule in kept):
+        kept = []
+    out: list[Finding] = []
+    for rule in PATH_RULES:
+        if rule.kind != "graded" or rule in kept or not rule.match(c.old_path, scope):
+            continue
+        found = set(rule.lines) & {2, 3}
+        if not found and rule.grade and c.old_path.endswith(TEMPLATE_SUFFIXES):
+            old = c.text("old")
+            gone = Change(c.old_path, "removed", "".join(f"-{line}\n" for line in (old or "").splitlines()),
+                          read=lambda side, old=old: old if side == "old" else None)
+            found = {1} if old is None else {f.line for f in [*rule.grade(gone, scope), *_kv_findings(gone)]}
+        out += [Finding(line, c.path, f"{rule.name}-moved-out", f"was {c.old_path}") for line in sorted(found)]
+    return out
+
+
 def _actual(c: Change, scope: Scope) -> tuple[list[Finding], set[str], bool]:
     """The ``actual`` evaluator of :data:`PATH_RULES` on one changed file: its findings, the classes it
     is in, and whether the general content rules run on it."""
     paths = [p for p in (c.path, c.old_path) if p]
     matched = [(rule, hit) for rule in PATH_RULES if (hit := _matches(rule, c.path, paths, scope)) is not None]
+    out = _moved_out(c, scope)
     for rule, hit in matched:
         if rule.kind == "skip":
-            return [], {rule.name}, False
+            return out, {rule.name}, False
         if rule.kind == "whole" and not (rule.spares_removal and c.status == "removed"):
-            return [Finding(line, c.path, rule.name, _detail(rule, hit)) for line in rule.lines], {rule.name}, False
+            return [*out, *(Finding(line, c.path, rule.name, _detail(rule, hit)) for line in rule.lines)], {rule.name}, False
         if rule.kind == "whole" and rule.spares_removal:
-            return [], {rule.name}, False
+            return out, {rule.name}, False
+    unreadable = Finding(3, c.path, "unreadable", "no readable diff (binary or too large): fail closed")
     if c.patch is None and c.status != "removed":
-        return [Finding(3, c.path, "unreadable", "no readable diff (binary or too large): fail closed")], set(), False
-    out: list[Finding] = []
+        return [*out, unreadable], set(), False
     names: set[str] = set()
     for rule, _ in matched:
         found = rule.grade(c, scope) if rule.grade else []
@@ -825,7 +954,11 @@ def _actual(c: Change, scope: Scope) -> tuple[list[Finding], set[str], bool]:
         names.add(rule.name)
         if rule.after == "stop" or (rule.after == "stop-if-found" and found):
             return out, names, False
-    return out, names, c.status != "removed"
+    if c.status != "removed":
+        return out, names, True
+    # A template's alarms and limits go with it, so the content rules read what a deleted one held.
+    held = "template" in names and c.path.endswith(TEMPLATE_SUFFIXES)
+    return [*out, unreadable] if held and c.patch is None else out, names, held
 
 
 def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authority: Authority | None = None,
@@ -847,19 +980,20 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
         if not content:
             continue
         added = code_lines(c.path, c.added)
+        loosens = _loosening(c, added)
         if not is_test(c.path):
             dels = [a.strip() for a in added if _DELETE.search(a)]
             if dels:
                 out.append(Finding(4, c.path, "irreversible-delete", dels[0]))
             iam_calls = [a.strip() for a in added if re.search(r"\baws\s+iam\s+(?:put|attach|create|update-assume)", a)]
-            if iam_calls and "template" not in names:
+            if iam_calls and not any(f.rule == "iam-grant-in-template" for f in found):
                 out.append(Finding(1, c.path, "iam-grant-in-script", iam_calls[0]))
             exempt = exemptions(c, added)
             if exempt:
                 out.append(Finding(3, c.path, "exemption-added", exempt[0]))
             out += _kv_findings(c)
         loose = list(_not_readded(
-            (a for a in added if _LOOSEN.search(a)), removed_loosen, str.strip, consume=True
+            loosens, removed_loosen, str.strip, consume=True
         ))
         if c.status != "added":
             loose.extend(a for a in added if _SWALLOW.search(a) and ("workflow" in names or _CHECK_CMD.search(a)))

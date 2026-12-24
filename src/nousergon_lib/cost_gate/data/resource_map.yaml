@@ -1,21 +1,24 @@
-# GENERATED — DO NOT EDIT BY HAND.
+# PUBLIC — edited here, by pull request. Not generated; there is no derive command.
 #
-# Derived by allowlist from a PRIVATE cost single-source-of-truth held in
-# `nousergon/alpha-engine-config`, by that repo's
-# `scripts/derive_public_cost_ssot.py`, and published here by pull request.
-# Built by ALLOWLIST, never by redaction: a field added to the private source
-# is simply absent here until it is named in that script's `_PUBLISHABLE`
-# list, in a reviewed PR on the private repo. A redaction pass would fail
-# OPEN the moment someone added a field, silently and publicly.
+# Keyed by `AWS::Service::Type`, this file says which billing prefix a new
+# always-on CloudFormation resource bills to, and the two schedule bounds the
+# gate grades against. Edit it in a reviewed pull request against this
+# repository; there is no second registry and no upstream to re-derive from.
 #
-# It therefore carries no budget amounts, no ceilings, no sizing rationale and
-# no infrastructure identifiers BY CONSTRUCTION —
-# `tests/test_cost_gate_no_leak.py` asserts that over the serialised bytes.
+# It is public, so it must hold no amounts, no ceilings, no account ids and no
+# private names — only the vendor's own type names, billing prefixes, and two
+# grading bounds. `tests/test_cost_gate_no_leak.py` asserts
+# that over the serialised bytes (comments included) and over a closed key set,
+# so a leak fails the build rather than the review.
 #
-# Hand-editing this file silently forks the gate from the SSoT it claims to
-# enforce. `alpha-engine-config`'s `scripts/check_public_cost_map_in_sync.py`
-# re-derives from the live source and fails when this copy has drifted; it
-# names the regeneration command.
+# The two `schedule_rules` numbers are grading bounds, not spend: a retry
+# ceiling and a cron-interval floor, shipped so a bound changed here reaches
+# every caller instead of silently diverging from the library defaults.
+#
+# The maps ship inside this package rather than behind a fetch: the gate runs
+# in every repo where spend is created, a private reusable workflow cannot be
+# called by a public repo, and a cross-repo fetch would need a credential in
+# every caller. See `README.md` beside this file.
 #
 resource_types:
   AWS::CloudFront::CachePolicy: cloudfront
@@ -54,4 +57,4 @@ schedule_rules:
   min_gha_cron_interval_minutes: 15
 schema_version: 1
 updated: 2026-09-20
-updated_by: alpha-engine-config-I11219
+updated_by: I11219
