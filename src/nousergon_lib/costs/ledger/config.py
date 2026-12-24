@@ -130,9 +130,9 @@ class UsageSpec(_Model):
             raise ValueError("backstop_key and backstop_night_key go together")
         if (self.live_meter_key is None) != (self.live_meter_model is None):
             raise ValueError("live_meter_key and live_meter_model go together")
-        for meter in self.live_meters:
+        for meter in self.meters:
             if meter.model not in self.labels:
-                raise ValueError(f"live_meters names a model that labels does not: {meter.model}")
+                raise ValueError(f"a live meter names a model that labels does not: {meter.model}")
         return self
 
     @property

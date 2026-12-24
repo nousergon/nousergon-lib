@@ -487,9 +487,21 @@ def test_usage_refuses_half_a_legacy_meter_pair(pair: dict[str, str]) -> None:
 
 
 def test_usage_refuses_a_meter_whose_model_has_no_label() -> None:
-    with pytest.raises(ValidationError, match="live_meters names a model that labels does not: beta"):
+    with pytest.raises(ValidationError, match="a live meter names a model that labels does not: beta"):
         cfg.UsageSpec(
             labels={"alpha": "Alpha"}, pace_hours=150.0, cap_pct=95.0, live_meters=[{"key": "b.json", "model": "beta"}]
+        )
+
+
+def test_usage_refuses_a_legacy_meter_whose_model_has_no_label() -> None:
+    """The one-entry legacy pair got no check: a typo's reading was stored and then dropped from the rows."""
+    with pytest.raises(ValidationError, match="a live meter names a model that labels does not: beta"):
+        cfg.UsageSpec(
+            labels={"alpha": "Alpha"},
+            pace_hours=150.0,
+            cap_pct=95.0,
+            live_meter_key="b.json",
+            live_meter_model="beta",
         )
 
 
