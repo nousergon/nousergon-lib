@@ -24,9 +24,9 @@ over a bucket it was denied. `absent` feeds a clause's UNMET; `problem` with
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, cast, runtime_checkable
 
 __all__ = [
     "DocumentRead",
@@ -61,16 +61,23 @@ class GateStore(Protocol):
 #: access failure, which is the safe direction — a new error type we have not
 #: classified renders UNMEASURABLE (loud) rather than UNMET (a finding filed
 #: against an innocent producer).
-_ABSENCE_ERRORS: tuple[type, ...] = (FileNotFoundError, KeyError)
+_ABSENCE_ERRORS: tuple[type[BaseException], ...] = (FileNotFoundError, KeyError)
 
 
 def _is_absence(exc: BaseException) -> bool:
     if isinstance(exc, _ABSENCE_ERRORS):
         return True
+
     # botocore raises ClientError for everything; the code is the only
     # discriminator, and it is reachable without importing botocore here.
-    code = getattr(getattr(exc, "response", None), "get", lambda *_: None)("Error") or {}
-    return str(code.get("Code") or "") in {"NoSuchKey", "404", "NotFound"}
+    def missing_error(*_: object) -> None:
+        return None
+
+    get_error: Callable[[str], object] = getattr(getattr(exc, "response", None), "get", missing_error)
+    empty: dict[str, object] = {}
+    code = get_error("Error") or empty
+    get_code: Callable[[str], object] = getattr(code, "get")  # noqa: B009 - preserve duck-typed error responses
+    return str(get_code("Code") or "") in {"NoSuchKey", "404", "NotFound"}
 
 
 @dataclass(frozen=True)
@@ -83,7 +90,7 @@ class DocumentRead:
     """
 
     source: str
-    document: dict[str, Any] | None = None
+    document: dict[str, object] | None = None
     absent: bool = False
     problem: str | None = None
     #: True when ``problem`` is an ACCESS failure (denial, throttle, transport)
@@ -110,7 +117,7 @@ def read_store_document(store: GateStore, key: str) -> DocumentRead:
             access_problem=True,
         )
     try:
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed: object = json.loads(raw.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001 - a malformed payload is a reading, not a crash
         return DocumentRead(
             source=key,
@@ -121,7 +128,8 @@ def read_store_document(store: GateStore, key: str) -> DocumentRead:
             source=key,
             problem=f"expected a JSON object, got {type(parsed).__name__}",
         )
-    return DocumentRead(source=key, document=parsed)
+    # The default JSON decoder produces only string keys for JSON objects.
+    return DocumentRead(source=key, document=cast(dict[str, object], parsed))
 
 
 @dataclass(frozen=True)

@@ -50,7 +50,7 @@ def fault_excused_run_ids(store: GateStore, prefix: str) -> tuple[frozenset[str]
     listed = list_store_keys(store, prefix)
     if listed.problem is not None:
         return None, listed.problem
-    run_ids = set()
+    run_ids: set[str] = set()
     for key in listed.keys or []:
         if not key.endswith(".json"):
             continue

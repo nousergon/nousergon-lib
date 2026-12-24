@@ -35,9 +35,9 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import cast
 
 __all__ = [
     "API_ROOT",
@@ -243,7 +243,7 @@ class Tracker:
         *,
         token: str,
         method: str = "GET",
-        payload: dict[str, Any] | None = None,
+        payload: Mapping[str, object] | None = None,
     ) -> tuple[int, bytes]:
         """The one request builder every call goes through.
 
@@ -267,7 +267,7 @@ class Tracker:
         *,
         token: str,
         method: str = "GET",
-        payload: dict[str, Any] | None = None,
+        payload: Mapping[str, object] | None = None,
     ) -> tuple[int, bytes]:
         return self._send(
             f"{API_ROOT}/repos/{self.config.repo}{path}",
@@ -277,7 +277,7 @@ class Tracker:
         )
 
     @staticmethod
-    def _decode(body: bytes, *, doing: str) -> Any:
+    def _decode(body: bytes, *, doing: str) -> object:
         try:
             return json.loads(body.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -320,14 +320,14 @@ class Tracker:
         if status != 200:
             raise TrackerError(f"GitHub answered {status} {doing}: {body.decode('utf-8', 'replace')[:200]}")
         document = self._decode(body, doing=doing)
-        items = document.get("items") if isinstance(document, dict) else None
+        items = cast(dict[object, object], document).get("items") if isinstance(document, dict) else None
         if not isinstance(items, list):
             raise TrackerError(f"{doing} answered with no `items` list: {document!r}")
         exact: list[tuple[int, str]] = []
         for item in cast(list[object], items):
             if not isinstance(item, dict):
                 continue
-            fields = cast(dict[str, object], item)
+            fields = cast(dict[object, object], item)
             number = fields.get("number")
             if fields.get("title") == title and isinstance(number, int):
                 exact.append((number, str(fields.get("state"))))
@@ -388,7 +388,7 @@ class Tracker:
             document = self._decode(body, doing=f"reading {repo}#{issue}")
         except TrackerError as exc:
             return IssueRead(None, str(exc), access_problem=True)
-        state = document.get("state") if isinstance(document, dict) else None
+        state = cast(dict[object, object], document).get("state") if isinstance(document, dict) else None
         if state not in ISSUE_STATES:
             return IssueRead(
                 None,
@@ -426,8 +426,11 @@ class Tracker:
             document = self._decode(body, doing=doing)
             if not isinstance(document, list):
                 raise TrackerError(f"{doing} answered with a {type(document).__name__}, not a list")
-            bodies.extend(str(item.get("body") or "") for item in document if isinstance(item, dict))
-            if len(document) < COMMENT_PAGE_SIZE:
+            comments = cast(list[object], document)
+            bodies.extend(
+                str(cast(dict[object, object], item).get("body") or "") for item in comments if isinstance(item, dict)
+            )
+            if len(comments) < COMMENT_PAGE_SIZE:
                 return bodies
         raise TrackerError(
             f"{repo}#{issue} carries more than {COMMENT_PAGE_CEILING * COMMENT_PAGE_SIZE} comments; "
@@ -464,7 +467,7 @@ class Tracker:
         if status != 201:
             raise TrackerError(f"GitHub answered {status} {doing}: {raw.decode('utf-8', 'replace')[:200]}")
         document = self._decode(raw, doing=doing)
-        number = document.get("number") if isinstance(document, dict) else None
+        number = cast(dict[object, object], document).get("number") if isinstance(document, dict) else None
         if not isinstance(number, int):
             raise TrackerError(
                 f"the issue {title!r} was created in {repo} but the answer carries no usable `number`: {document!r}"
@@ -510,7 +513,7 @@ class Tracker:
         if status != 201:
             raise TrackerError(f"GitHub answered {status} {doing}: {raw.decode('utf-8', 'replace')[:200]}")
         document = self._decode(raw, doing=doing)
-        url = document.get("html_url") if isinstance(document, dict) else None
+        url = cast(dict[object, object], document).get("html_url") if isinstance(document, dict) else None
         if not isinstance(url, str) or not url:
             raise TrackerError(
                 f"the comment on {repo}#{issue} was accepted but carries no html_url, so the "
