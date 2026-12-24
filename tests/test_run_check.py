@@ -345,3 +345,19 @@ def test_an_event_is_marked_as_reported_only_after_its_record_is_stored(s3, monk
     assert _run(lambda: _fresh("attention"), on_published=lambda: marked.append("lost")) == 1
     assert _run(lambda: _fresh("attention"), publish=False, on_published=lambda: marked.append("dry")) == 1
     assert marked == ["attention"]
+
+
+def test_a_measured_value_is_published_as_a_day_row(capsys, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(run_check, "datetime", Clock)
+    a = run_check.Measurement(key="a", state="ok", detail="d", observed_at=NOW,
+                              max_age=timedelta(hours=1), final_at=NOW, value=3.5)
+    b = run_check.Measurement(key="b", state="attention", detail="d", observed_at=NOW,
+                              max_age=timedelta(hours=1), final_at=NOW, value=2)
+    assert _run(lambda: [a, b], expected=("a", "b"), publish=False) == 1
+    envelope, _ = json.JSONDecoder().raw_decode(capsys.readouterr().out)
+    assert envelope["rows"] == [{"day": NOW.strftime("%Y-%m-%d"), "a": 3.5, "b": 2.0}]
