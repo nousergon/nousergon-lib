@@ -14,12 +14,11 @@ import importlib
 
 import pytest
 
-# The 15 modules relocated to krepis in v0.66.0.
+# The modules relocated to krepis in v0.66.0.
 RELOCATED = [
     "secrets",
     "trading_calendar",
     "http_retry",
-    "anthropic_payload",
     "ec2_spot",
     "ssm_dispatcher",
     "ssm_log_capture",

@@ -1553,8 +1553,6 @@ quant-stats = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pandas" },
-    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
 quant-xs = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -1641,7 +1639,6 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "requests", specifier = ">=2.31" },
     { name = "scikit-learn", marker = "extra == 'quant-xs'", specifier = ">=1.0" },
-    { name = "scipy", marker = "extra == 'quant-stats'", specifier = ">=1.7" },
     { name = "semgrep", marker = "extra == 'dev'", specifier = "==1.190.0" },
     { name = "sentence-transformers", marker = "extra == 'rerank'", specifier = ">=5.6.0" },
     { name = "typing-extensions", specifier = ">=4.4" },
