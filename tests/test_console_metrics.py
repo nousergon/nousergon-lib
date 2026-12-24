@@ -231,7 +231,9 @@ def test_the_home_page_rows_are_written_when_the_database_write_fails(
 
 
 @mock_aws
-def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(server: str, tmp_path: Path) -> None:
+def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(
+    server: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     client = boto3.client("s3", region_name="us-east-1")
     client.create_bucket(Bucket=BUCKET)
     now = datetime.now(timezone.utc)
@@ -255,21 +257,23 @@ def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(s
                  "state_from: health\n",
         "health": "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 1440\n"}.items()})
 
-    def shown() -> dict[str, str]:
-        results, _, unreadable = console_metrics.read_results(client, BUCKET, found)
-        pointed, made = console_metrics.read_workflows(client, BUCKET, "health", found, results, unreadable)
-        together = {**results, **made}
-        _ = console_metrics.store(server, "console", console_metrics.tables(pointed, together, [], now))
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    monkeypatch.setenv("DATABASE_URL", server)
+    monkeypatch.setattr(console_metrics, "read_registry", lambda *_args: (found, "c" * 40))
+    monkeypatch.setattr(console_metrics, "store_rows", lambda *_args, **_kwargs: None)
+    options = console_metrics.Options(BUCKET, "example/registry", None, "console", "console-metrics", "health", True)
+
+    def shown(read: str = "ok") -> dict[str, str]:
+        verdict = {item.key: item for item in console_metrics.measure(options, now)}
+        assert verdict["results"].state == read and "wrote 5 components" in verdict["store"].detail, verdict
         import psycopg2
 
         with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
             cursor.execute("SELECT component_id, state FROM console.component_now")
-            states = dict(cursor.fetchall())
-        assert states == {one.component_id: console_metrics.state(one, together.get(one.state_from), now) for one in pointed}
-        return states
+            return dict(cursor.fetchall())
 
     put("health/latest", record("health", 10))
-    assert shown()["release"] == "unknown"
+    assert shown("unknown")["release"] == "unknown", "a file that isn't there was not read"
     put("health/rows", graded(48, "release"))
     assert shown()["release"] == "stale"
     # Hourly itself, but graded once a day: ten hours is not late.
@@ -279,5 +283,4 @@ def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(s
     put("own/latest", record("own", 20))
     assert shown()["own"] == "ok"
     put("health/rows", {"rows": []})
-    with pytest.raises(ValueError, match="generated_utc"):
-        _ = shown()
+    assert shown("unknown")["release"] == "attention", "the last result stays while the file can't be read"

@@ -20,7 +20,7 @@ where the console's dashboards read them:
   With ``--workflow-check``, a GitHub Actions workflow that publishes no check of its own, and whose row names none,
   gets its result from the ``rows.json`` of that check (:mod:`nousergon_lib.workflow_health`). It is stored under
   that check's id, a slash and the workflow's origin, which ``component`` then names in ``state_from``. A workflow
-  that the check did not grade stays unknown.
+  that the check did not grade stays unknown. While that file is missing or can't be read, the last results stay and age.
 - ``metric_day``: one number per check, metric, subject and day, for the metrics a row declares under ``metrics``
   (``name``, ``block``, ``unit`` and, when the check measures several things, ``subject``: the row field that
   names each one, such as a repository). A number comes from a row with a ``day`` in the check's ``rows`` list,
@@ -512,30 +512,24 @@ def read_alarms(
     return results, unread
 
 
-def read_workflows(
-    s3: _S3, bucket: str, check_id: str, found: Sequence[Component], results: Mapping[str, Result], unreadable: Collection[str]
-) -> tuple[list[Component], dict[str, Result]]:
-    """``found``, with each workflow that has no result of its own pointed to its row of ``check_id``, and those results.
+def pointed_to(check_id: str, found: Sequence[Component], held: Collection[str]) -> list[Component]:
+    """``found``, with each workflow that has no result of its own pointed to its row of ``check_id``. Pure.
 
-    A key of its own per workflow keeps the two sources apart: a component's own result, once there is one, wins
-    whatever its age. Raises what an unreadable document raises; a missing one gives nothing.
+    ``held`` names the checks that have a result, or have one that could not be read. A key of its own per workflow
+    keeps the two sources apart: a component's own result, once there is one, wins whatever its age.
     """
+    return [replace(item, state_from=f"{check_id}/{item.workflow}") if item.workflow and item.component_id not in held else item
+            for item in found]
+
+
+def read_workflows(s3: _S3, bucket: str, check_id: str, cadence_minutes: int | None) -> dict[str, Result]:
+    """The result of each workflow that ``check_id`` graded. Raises when its document is missing or can't be read."""
     raw = _get_json(s3, bucket, f"{CHECKS_PREFIX}{check_id}/rows.json")
     if raw is None:
-        return list(found), {}
+        raise FileNotFoundError(check_id)
     document = _WorkflowDocument.model_validate(raw)
-    graded = {row.origin: row for row in document.rows}
-    cadence = results[check_id].cadence_minutes if check_id in results else None
-    pointed: list[Component] = []
-    made: dict[str, Result] = {}
-    for component in found:
-        row = graded.get(component.workflow or "")
-        if row is not None and component.component_id not in results and component.component_id not in unreadable:
-            key = f"{check_id}/{row.origin}"
-            made[key] = Result(key, row.state, row.detail, document.generated_utc, cadence, None)
-            component = replace(component, state_from=key)
-        pointed.append(component)
-    return pointed, made
+    return {key: Result(key, row.state, row.detail, document.generated_utc, cadence_minutes, None)
+            for row in document.rows for key in [f"{check_id}/{row.origin}"]}
 
 
 def state(component: Component, result: Result | None, now: datetime) -> str:
@@ -666,11 +660,16 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
             alarmed, unread = read_alarms(lambda: cast("_CloudWatch", boto3.client("cloudwatch")), found, now)
             results, unreadable = {**results, **alarmed}, {**unreadable, **unread}
         workflows: dict[str, Result] = {}
-        if options.workflow_check:
+        kept = list(unreadable)
+        if check := options.workflow_check:
+            found = pointed_to(check, found, {*results, *unreadable})
+            keys = {item.state_from for item in found if item.state_from.startswith(f"{check}/")}
             try:
-                found, workflows = read_workflows(s3, options.bucket, options.workflow_check, found, results, unreadable)
-            except (ClientError, ValueError) as exc:
-                unreadable = {f"{options.workflow_check}/rows.json": type(exc).__name__, **unreadable}
+                graded = read_workflows(s3, options.bucket, check, results[check].cadence_minutes if check in results else None)
+                workflows = {key: graded[key] for key in keys & graded.keys()}
+            except (ClientError, FileNotFoundError, ValueError) as exc:
+                unreadable = {f"{check}/rows.json": type(exc).__name__, **unreadable}
+                kept += sorted(keys)
             results = {**results, **workflows}
     except Exception as exc:  # noqa: BLE001 - listing or credentials failed for every check
         return [registry, stated("results", False, f"could not be read: {failure_location(exc)}"),
@@ -696,7 +695,7 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
         print(json.dumps({"metric_rows": len(rows.metric_day)}), flush=True)
         return [*measured, stated("store", True, "nothing written: a dry run")]
     try:
-        runs = store(database_url, options.schema, rows, list(unreadable))
+        runs = store(database_url, options.schema, rows, kept)
     except Exception as exc:  # noqa: BLE001 - the transaction rolled back, so nothing was written
         return [*measured, stated("store", False, f"nothing written: {failure_location(exc)}")]
     written = (f"wrote {len(rows.component)} components, {len(rows.check_result)} results and "
