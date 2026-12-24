@@ -47,7 +47,9 @@ class GitHub:
 def settled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A product's root after a full run that ended ok, with its worker still in the proven invocation."""
     root, units = tmp_path / "example", tmp_path / "units"
-    (root / "releases" / RELEASE).mkdir(parents=True)
+    (root / "releases" / RELEASE / "config").mkdir(parents=True)
+    _ = (root / "releases" / RELEASE / "config/config.yaml").write_text("deploy: {}")
+    _ = (root / "github-app.yaml").write_text("app: 1")
     (root / "current").symlink_to(root / "releases" / RELEASE)
     units.mkdir()
     (units / WORKER).symlink_to(root / "current/systemd" / WORKER)
@@ -57,7 +59,7 @@ def settled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     _ = (tmp_path / "report").write_text('{"pid": 100, "release": "the-config"}')
     deploy_idle.remember(root, {
         "component": "example_deploy", "started": time.time(), "folder": FOLDER, "token": "read-token",
-        "units": [WORKER, TIMER], "health": [["test", "!", "-e", str(tmp_path / "hung")]],
+        "files": deploy_idle.files(root), "units": [WORKER, TIMER], "health": [["test", "!", "-e", str(tmp_path / "hung")]],
         "report": ["cat", str(tmp_path / "report")], "config": "the-config"})
     _ = (tmp_path / "boot").write_text(f"{BOOT}\n")
     monkeypatch.setattr(deploy_idle, "BOOT_ID", tmp_path / "boot")
@@ -96,6 +98,8 @@ def test_an_unchanged_host_still_pays_for_a_full_run(settled: Path, capsys: pyte
     ("another release proven", "unproven"), ("resync due", "resync"), ("clock set back", "resync"),
     ("worker down", "units"), ("worker restarted", "units"), ("timer stopped", "units"), ("worker process lost", "units"),
     ("unit link replaced", "links"), ("unit link removed", "FileNotFoundError"),
+    ("configuration removed", "files"), ("configuration edited in place", "files"), ("file added", "files"),
+    ("credential settings removed", "FileNotFoundError"),
     ("open activation", "unfinished"), ("unpublished problem", "unfinished"),
     ("worker hangs", "CalledProcessError"), ("another process answers", "health"),
     ("another release answers", "health")])
@@ -127,6 +131,15 @@ def test_a_run_with_work_to_do_is_skipped(settled: Path, tmp_path: Path, monkeyp
         link.unlink()
         if change.endswith("replaced"):
             link.symlink_to("/dev/null")
+    elif change == "configuration removed":
+        (settled / "current/config/config.yaml").unlink()
+    elif change == "configuration edited in place":
+        with (settled / "current/config/config.yaml").open("r+") as file:
+            _ = file.write("deplox")
+    elif change == "file added":
+        (settled / "current/config/more.yaml").touch()
+    elif change == "credential settings removed":
+        (settled / "github-app.yaml").unlink()
     elif change == "open activation":
         _ = (settled / "activation.json").write_text("{}")
     elif change == "unpublished problem":

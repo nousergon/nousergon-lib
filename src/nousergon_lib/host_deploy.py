@@ -31,8 +31,8 @@ Both commands take `--candidate FILE`, which holds the id of such a machine (`is
 rehearses every product: it builds and qualifies it, without the `qualify_changes` commands, and
 installs no unit. Once the disk belongs to another machine, both do their work.
 
-A `deploy` with nothing to do ends at once, before this module's imports: `deploy_idle` says when, and why
-a full run still happens within the hour.
+A `deploy` with nothing to do ends at once, before this module's imports: `deploy_idle` says when. The first
+run that starts 55 minutes after the last full one is a full one again.
 
 A failure is reported by section, position in it (counted from 0) and exit status, never by a
 value or a command's output. Qualification command 0 is the release's own `check`; the section's
@@ -517,6 +517,7 @@ def _let_the_next_runs_be_short(block: Deploy, started: float) -> None:
     look at comes from the release that is live now, not from the running section."""
     component, outcome = f"{block.product}_deploy", {"outcome": "remembered"}
     try:
+        files = deploy_idle.files(block.root)  # before they are read below, so a later change shows
         release = (block.root / "current").resolve()
         config = release / "config" / block.source.config.name
         live, values = load(config, other_release=True), {"release": release, "config": config}
@@ -530,6 +531,7 @@ def _let_the_next_runs_be_short(block: Deploy, started: float) -> None:
             "started": started,
             "folder": deploy_idle.folder_of(repository, live.source.branch, live.source.config.parent),
             "token": token,
+            "files": files,
             "units": [*live.workers, *live.enable] if runs else [],
             "health": [_filled(argv, values) for argv in live.health.commands] if runs else [],
             "report": _filled(live.health.report, values) if runs and live.health.report else None,

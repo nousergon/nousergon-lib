@@ -6,14 +6,17 @@ slower resync, as Flux (`interval`) and Argo CD (`timeout.reconciliation`) do. `
 
 * the last full run ended ok less than :data:`RESYNC_SECONDS` ago, in this boot;
 * the current release is the proven one, no activation is open and no problem waits to be published;
+* every file of the release, and what else :func:`files` names, is the very file that run left: one that was
+  removed, replaced, written or added since, or whose owner or mode changed, has another inode or change time;
 * every link that was proven is in the unit directory, every declared unit is active, and every worker is in the
   invocation that was proven;
 * the product's folder on the source branch has the id that names the current release;
 * every health command of the release passes, and its report names a worker's main process and this release.
 
 Anything else, an unreadable file or answer included, means the full run at once, which finds and reports the
-cause. Only what a `daemon-reload` or a scan of the whole unit directory would show waits for the resync: a
-link that someone added, or a unit that systemd holds in another version than its file.
+cause. What still waits for the resync: a link that someone added to the unit directory, a unit that systemd
+holds in another version than its file, and damage to what only a new release needs, the source checkout and the
+packages in the virtualenv (which this run and the health commands use).
 
 What :func:`remember` keeps, ``<root>/idle.json``, holds the read token that asks GitHub: minting one costs more
 than the question. The file is root's alone, and the token ends within the hour. :func:`forget` removes
@@ -61,6 +64,7 @@ class Idle(TypedDict):
     #: The product's, as ``OWNER/NAME/git/trees/BRANCH:FOLDER`` of GitHub's API.
     folder: str
     token: str
+    files: dict[str, list[int]]
     #: Every unit that the release declares.
     units: list[str]
     #: The release's health commands and report, and the configuration file that the report must name.
@@ -75,6 +79,16 @@ def remember(root: Path, idle: Idle) -> None:
     with open(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
         json.dump(idle, file)
     _ = staged.replace(_record(root))
+
+
+def files(root: Path) -> dict[str, list[int]]:
+    """The inode and change time of all that a full run reads below `root`: the link to the current release,
+    everything in that release but the packages its `venv` links to, and the credential helper's settings."""
+    release = Path(os.readlink(root / "current"))
+    paths = [str(root / "current"), str(root / "github-app.yaml"), str(release)]
+    for at, folders, names in os.walk(release):
+        paths += [os.path.join(at, name) for name in (*folders, *names)]
+    return {path: [found.st_ino, found.st_ctime_ns] for path, found in ((path, os.lstat(path)) for path in paths)}
 
 
 def folder_of(repository: str, branch: str, folder: Path) -> str:
@@ -107,6 +121,8 @@ def _work(root: Path, idle: Idle) -> str:
         return "unproven"
     if any((root / name).exists() for name in ("activation.json", "problem.txt")):
         return "unfinished"
+    if files(root) != idle["files"]:
+        return "files"
     if any(os.readlink(UNITS / link) != target for link, target in proven["links"].items()):
         return "links"
     pids: set[str] = set()
