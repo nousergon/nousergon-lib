@@ -8,7 +8,8 @@ and whether a target such as "repository X at or under N minutes a day" held.
 Each run lists the organization's repositories and measures every one that is not public (private
 and internal ones are billed; public ones run free and are skipped) over two windows:
 
-* the previous UTC day, the **settled day**, and
+* the **settled day**: the newest UTC day that ended at least ``--settle-hours`` ago (default 6), so
+  yesterday from 06:00 UTC and the day before until then, and
 * **today** so far, up to the moment the run noted before it started reading.
 
 For each window it lists the workflow runs created in it (``created=START..END``), then every job of
@@ -18,47 +19,67 @@ ran on a GitHub-hosted runner. A job is self-hosted, and skipped, when one of it
 ``self-hosted`` or its ``runner_name`` or ``runner_group_name`` says ``self-hosted``. A self-hosted
 runner chosen only by a custom label, in a group not named so, is counted as hosted: that errs high,
 never low. Minutes are counted at face value: GitHub's included monthly allowance is not taken off,
-and larger, Windows and macOS runners are not weighted.
+and larger, Windows and macOS runners are not weighted. A completed job whose end is before its start
+counts 0 minutes, and the detail says how many there were.
 
-A job that has not finished counts its minutes so far for today, so the pace is current, and is
-**skipped for the settled day**, whose figure would otherwise change after it is graded; the day's
-detail names how many such jobs there were. A job that has not started counts nothing. Minutes belong
-to the day the run was created: a run started just before midnight counts entirely on that day, and a
-re-run counts on the day its run was first created, so a re-run of a run older than yesterday is not
-seen.
+A job that has not finished counts its minutes so far for today, so the pace is current. In the
+settled day it is not counted, and the day is ``unknown`` while any is left. A job that has not
+started counts nothing. Minutes belong to the day the run was created: a run started just before
+midnight counts entirely on that day. A re-run keeps its run's creation time, so a re-run of a run of
+the settled day made before the settle time is counted there; a re-run made later, or of an older run,
+is not seen.
 
 GitHub answers at most 1,000 runs for one query, so a window whose query reports ``total_count`` at
 or over 1,000 is split in half, again and again, down to one second. A sequence of pages is trusted
-only when every page reports the same ``total_count`` and the distinct runs, or jobs, found are
-exactly that many. Anything else, an HTTP or network failure, or an answer of the wrong shape makes
-that repository's figures **unknown**, never zero, and with it the window's total. Unknown never
-grades ``ok``.
+only when every page reports the same ``total_count`` and the items received are exactly that many;
+the items are then counted once each by id, as a re-run can list a job again. Anything else, an HTTP
+or network failure, or an answer of the wrong shape makes that repository's figures **unknown**,
+never zero, and with it the window's total. Unknown never grades ``ok``.
+
+**Completeness.** The count of private and internal repositories listed is compared with the
+organization's own count of private repositories (``total_private_repos``, else
+``owned_private_repos``, from ``GET /orgs/{org}``). Fewer listed means some are hidden from the token:
+the totals are ``unknown`` and the finding names the gap. When GitHub gives neither count, the details
+say that completeness was not checked.
+
+**Requests.** The token is shared with other checks, so each run spends as little as it can:
+
+* the minutes of each completed run are kept in the state directory, by repository, run id,
+  attempt and ``updated_at``, and such a run's jobs are not read again; a re-run changes the key;
+* once the settled day is graded, its figures are stored, and later runs reuse them without reading;
+* before each request the ``x-ratelimit-remaining`` of the last answer is checked. Below
+  :data:`RATE_MARGIN`, reading stops, and every repository not read is ``unknown``, never zero.
+
+Cached runs and stored days older than :data:`CACHE_DAYS` days are dropped.
 
 This module declares what must be measured and measures it; the verdict, the record and the exit
 status come from :func:`nousergon_lib.run_check.run_check`. The keys:
 
 * ``day:DATE``, the settled day: its total minutes against ``--daily-cap``. ``attention`` over it,
-  else ``ok``; ``unknown`` if any repository is.
+  else ``ok``; ``unknown`` if any repository is, if repositories are hidden, or while a job is unfinished.
 * ``today``: today's minutes so far times ``1440 / minutes elapsed in the UTC day``, against the cap,
   ``attention`` when that projection is over it. In the first hour nothing is projected: ``ok`` with
   the minutes so far, saying so, unless they are already over the cap.
 * ``repo:NAME`` for each ``--repo-cap NAME=N``: that repository's settled-day minutes against ``N``.
-  ``unknown`` when it is not a non-public repository of the organization that the token can see.
+  ``unknown`` when it is not a non-public repository of the organization that the token can see, was
+  not measured that day, or has a job unfinished.
 
-The record's day row holds ``today``: the minutes so far today. The full figures are in two detail
-documents, ``ops/checks/<check id>/days/DATE.json`` for the settled day and
-``ops/checks/<check id>/today.json``, with the minutes and run counts per repository and per workflow
-(keyed by its file path, named by its run name), largest first. With ``--usd-per-minute`` (GitHub's
-Linux per-minute rate, which the configuration supplies; nothing is assumed) the documents and the
-findings carry dollars beside minutes, at that one rate.
+The record's day row holds ``today``: the minutes so far today. It is left out when the run started
+on a later UTC day than the one measured. The full figures are in two detail documents,
+``ops/checks/<check id>/days/DATE.json`` for the settled day and ``ops/checks/<check id>/today.json``,
+with the minutes and run counts per repository and per workflow (keyed by its file path, named by its
+run name), largest first. With ``--usd-per-minute`` (GitHub's Linux per-minute rate, which the
+configuration supplies; nothing is assumed) the documents and the findings carry dollars beside
+minutes, at that one rate.
 
 With ``--alerts``, a ``today`` in ``attention`` pages once per UTC day through :mod:`krepis.alerts`
 (``dedup_key`` and ``identity_key`` ``actions-workflows:over:DATE``, a day's window). The days paged
-are kept in ``--state-dir``, or ``$STATE_DIRECTORY`` which systemd sets, so a day is paged once across
-runs; a failed publish is not recorded, and the next run tries again.
+are kept in the state directory, so a day is paged once across runs; a failed publish is not
+recorded, and the next run tries again.
 
-Without ``--publish`` it is a dry run: the documents and the record are printed, nothing is written,
-no state is changed and nothing is paged.
+``--publish`` needs a state directory: ``--state-dir``, or ``$STATE_DIRECTORY``, which systemd sets.
+Without ``--publish`` it is a dry run: it may read the state directory, but the documents and the
+record are printed, nothing is written, no state is changed and nothing is paged.
 
 ``python -m nousergon_lib.actions_workflows --help`` lists the arguments. It reads
 ``GITHUB_BILLING_TOKEN``: a token that can list all the organization's repositories and read their
@@ -77,16 +98,16 @@ import sys
 import urllib.error
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal, NoReturn, Protocol, TypeVar, cast
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 
 from nousergon_lib import rehearsal
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX
-from nousergon_lib.github_http import api_json
+from nousergon_lib.github_http import GitHubRateLimitFault, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check
@@ -112,9 +133,15 @@ ALERT_WINDOW_MIN = DAY_MINUTES
 #: Days kept in the state file's list of days paged.
 PAGED_KEPT = 14
 
+#: Requests left to the token for the checks that share it: below this, reading stops.
+RATE_MARGIN = 500
+
+#: Cached runs and stored days older than this many days are dropped.
+CACHE_DAYS = 3
+
 State = Literal["ok", "attention", "unknown"]
 
-#: A GET of an API path, returning decoded JSON: the one door to GitHub, so tests can replace it.
+#: A GET of an API path, returning decoded JSON.
 Get = Callable[[str], object]
 
 
@@ -132,6 +159,38 @@ class _Boto3(Protocol):
 
 class ShortRead(ValueError):
     """GitHub's pages do not add up to the count it reported."""
+
+
+class RateLimitStop(Exception):
+    """The token is down to the margin kept for other checks: nothing more is read."""
+
+
+def _fetch(path: str, token: str) -> tuple[object, Mapping[str, str]]:
+    """One GET through :func:`nousergon_lib.github_http.safe_urlopen`: the decoded body and the headers,
+    their names in lower case. The one door to GitHub, so tests can replace it."""
+    with safe_urlopen(api_request("GET", path, token)) as response:
+        raw = response.read()
+        headers = {name.lower(): value for name, value in response.headers.items()}
+    return (json.loads(raw.decode()) if raw else None), headers
+
+
+class GitHub:
+    """GET with the rate limit watched: once an answer leaves fewer than ``margin`` requests, it stops."""
+
+    def __init__(self, token: str, margin: int = RATE_MARGIN) -> None:
+        self.token = token
+        self.margin = margin
+        self.remaining: int | None = None
+        self.calls = 0
+
+    def __call__(self, path: str) -> object:
+        if self.remaining is not None and self.remaining < self.margin:
+            raise RateLimitStop
+        body, headers = _fetch(path, self.token)
+        self.calls += 1
+        left = headers.get("x-ratelimit-remaining", "")
+        self.remaining = int(left) if left.isdigit() else self.remaining
+        return body
 
 
 def _moment(value: object) -> datetime | None:
@@ -164,13 +223,23 @@ class Repository(_Strict):
         return self.visibility != "public" if self.visibility is not None else self.private
 
 
+class Organization(_Strict):
+    """The organization's own counts of private repositories, which GitHub gives only to some tokens."""
+
+    total_private_repos: int | None = None
+    owned_private_repos: int | None = None
+
+
 class Run(_Strict):
     """The fields used from one workflow run."""
 
     id: int
     name: str | None = None
     path: str
+    status: str | None = None
+    run_attempt: int
     created_at: Moment
+    updated_at: Moment = None
 
 
 class RunsPage(_Strict):
@@ -209,29 +278,30 @@ class Window:
     settled: bool
 
 
-@dataclass
-class Workflow:
+class Workflow(BaseModel):
     name: str
     minutes: int = 0
     runs: int = 0
 
 
-@dataclass
-class RepoFigures:
+class RepoFigures(BaseModel):
     """One repository's minutes and runs in one window, by workflow path."""
 
     minutes: int = 0
     runs: int = 0
     unfinished_jobs: int = 0
-    workflows: dict[str, Workflow] = field(default_factory=lambda: dict[str, Workflow]())
+    negative_jobs: int = 0
+    workflows: dict[str, Workflow] = Field(default_factory=lambda: dict[str, Workflow]())
 
 
-@dataclass
-class WindowFigures:
-    """Every non-public repository's figures, and the reason for each one that could not be measured."""
+class WindowFigures(BaseModel):
+    """Every non-public repository's figures, the reason for each one that could not be measured, the
+    repositories hidden from the token if any, and what the completeness check found."""
 
-    repos: dict[str, RepoFigures] = field(default_factory=lambda: dict[str, RepoFigures]())
-    unknown: dict[str, str] = field(default_factory=lambda: dict[str, str]())
+    repos: dict[str, RepoFigures] = Field(default_factory=lambda: dict[str, RepoFigures]())
+    unknown: dict[str, str] = Field(default_factory=lambda: dict[str, str]())
+    gap: str | None = None
+    completeness: str = ""
 
     @property
     def minutes(self) -> int:
@@ -241,6 +311,30 @@ class WindowFigures:
     @property
     def runs(self) -> int:
         return sum(one.runs for one in self.repos.values())
+
+    @property
+    def unfinished(self) -> int:
+        return sum(one.unfinished_jobs for one in self.repos.values())
+
+    @property
+    def negative(self) -> int:
+        return sum(one.negative_jobs for one in self.repos.values())
+
+    @property
+    def complete(self) -> bool:
+        return not self.unknown and self.gap is None
+
+
+class CachedRun(BaseModel):
+    """The minutes of one completed run, and the day it was created, which decides when it is dropped."""
+
+    minutes: int
+    negative_jobs: int = 0
+    created: date
+
+
+class RunCache(BaseModel):
+    runs: dict[str, CachedRun] = Field(default_factory=lambda: dict[str, CachedRun]())
 
 
 def _stamp(moment: datetime) -> str:
@@ -253,11 +347,21 @@ def is_self_hosted(job: Job) -> bool:
     return any("self-hosted" in text.casefold() for text in names)
 
 
+def ends_before_start(job: Job) -> bool:
+    """A completed GitHub-hosted job whose end is before its start. Pure."""
+    return (
+        not is_self_hosted(job)
+        and job.started_at is not None
+        and job.completed_at is not None
+        and job.completed_at < job.started_at
+    )
+
+
 def job_minutes(job: Job, window: Window) -> int | None:
     """The job's billed minutes in ``window``, or ``None`` for a job left out as not finished. Pure.
 
-    Self-hosted and never started jobs count nothing. A job not finished counts its minutes until
-    ``window.now`` unless the window is settled. Raises ``ValueError`` on times that cannot be.
+    Self-hosted and never started jobs count nothing, and so does a job whose end is before its start.
+    A job not finished counts its minutes until ``window.now`` unless the window is settled.
     """
     if is_self_hosted(job) or job.started_at is None:
         return 0
@@ -268,11 +372,7 @@ def job_minutes(job: Job, window: Window) -> int | None:
     else:
         ended = job.completed_at
     seconds = (ended - job.started_at).total_seconds()
-    if seconds < 0:
-        if job.completed_at is None:
-            return 0  # a job started after the run noted the time
-        raise ValueError("a job completed before it started")
-    return -int(-seconds // 60)
+    return -int(-seconds // 60) if seconds > 0 else 0
 
 
 def _runs_page(body: object) -> tuple[int, list[Run]]:
@@ -291,7 +391,7 @@ def _all_pages(
     """Every item of ``base`` (a path with its own query, no ``page``), trusted only if the pages add up.
 
     Paging stops at a short page or once the reported count is reached. Every page must report the same
-    ``total_count``, and the distinct items found must be exactly that many.
+    ``total_count``, and the items received must be exactly that many. They are then counted once by id.
     """
     counts: list[int] = []
     items: list[_Item] = []
@@ -303,7 +403,7 @@ def _all_pages(
         if len(found) < PER_PAGE or len(items) >= count:
             break
         body = get(f"{base}&per_page={PER_PAGE}&page={len(counts) + 1}")
-    if len(set(counts)) != 1 or len({item.id for item in items}) != counts[0]:
+    if len(set(counts)) != 1 or len(items) != counts[0]:
         raise ShortRead("the pages do not add up to the count GitHub reported")
     return list({item.id: item for item in items}.values())
 
@@ -330,26 +430,52 @@ def list_jobs(get: Get, owner: str, repo: str, run_id: int) -> list[Job]:
     return _all_pages(get, f"/repos/{owner}/{repo}/actions/runs/{run_id}/jobs?filter=all", _jobs_page)
 
 
-def measure_repo(get: Get, org: str, repo: str, window: Window) -> RepoFigures:
-    """One repository's figures in one window. Raises on anything that cannot be counted."""
+def cache_key(repo: str, run: Run) -> str | None:
+    """The key of a completed run's minutes: a re-run changes its attempt and ``updated_at``. Pure."""
+    if run.status != "completed" or run.updated_at is None:
+        return None
+    return f"{repo}/{run.id}/{run.run_attempt}/{_stamp(run.updated_at)}"
+
+
+def measure_repo(get: Get, org: str, repo: str, window: Window, cache: RunCache) -> RepoFigures:
+    """One repository's figures in one window. Raises on anything that cannot be counted.
+
+    A completed run found in ``cache`` is not read again; one read now whose jobs all finished is added.
+    """
     owner, name = urllib.parse.quote(org, safe=""), urllib.parse.quote(repo, safe="")
     figures = RepoFigures()
     for run in list_runs(get, owner, name, window.start, window.end):
-        flow = figures.workflows.setdefault(run.path, Workflow(run.name or run.path))
+        flow = figures.workflows.setdefault(run.path, Workflow(name=run.name or run.path))
         flow.runs += 1
         figures.runs += 1
-        for job in list_jobs(get, owner, name, run.id):
-            minutes = job_minutes(job, window)
-            if minutes is None:
-                figures.unfinished_jobs += 1
-                continue
-            flow.minutes += minutes
-            figures.minutes += minutes
+        key = cache_key(repo, run)
+        hit = cache.runs.get(key) if key else None
+        if hit is None:
+            minutes = negative = unfinished = 0
+            for job in list_jobs(get, owner, name, run.id):
+                used = job_minutes(job, window)
+                negative += ends_before_start(job)
+                if used is None:
+                    unfinished += 1
+                else:
+                    minutes += used
+            figures.unfinished_jobs += unfinished
+            if key and not unfinished and run.created_at is not None:
+                cache.runs[key] = CachedRun(minutes=minutes, negative_jobs=negative, created=run.created_at.date())
+        else:
+            minutes, negative = hit.minutes, hit.negative_jobs
+        flow.minutes += minutes
+        figures.minutes += minutes
+        figures.negative_jobs += negative
     return figures
 
 
 def _reason(exc: BaseException) -> str:
     """What failed, never the exception's text: it can hold a URL or a value."""
+    if isinstance(exc, RateLimitStop):
+        return "not read: the token is down to the requests kept for other checks"
+    if isinstance(exc, GitHubRateLimitFault):
+        return "GitHub's rate limit was reached"
     if isinstance(exc, urllib.error.HTTPError):
         return f"GitHub answered HTTP {exc.code}"
     if isinstance(exc, ShortRead):
@@ -359,13 +485,17 @@ def _reason(exc: BaseException) -> str:
     return f"GitHub could not be reached ({type(exc).__name__})"
 
 
-def measure_window(get: Get, org: str, repos: Sequence[str], window: Window) -> WindowFigures:
+#: What a read of GitHub can raise: none of it is ever taken for zero.
+READ_FAILURES = (OSError, ValueError, http.client.HTTPException, RateLimitStop)
+
+
+def measure_window(get: Get, org: str, repos: Sequence[str], window: Window, cache: RunCache) -> WindowFigures:
     """Every repository's figures; one that fails is unknown and the others are still measured."""
     figures = WindowFigures()
     for repo in repos:
         try:
-            figures.repos[repo] = measure_repo(get, org, repo, window)
-        except (OSError, ValueError, http.client.HTTPException) as exc:
+            figures.repos[repo] = measure_repo(get, org, repo, window, cache)
+        except READ_FAILURES as exc:
             figures.unknown[repo] = _reason(exc)
     return figures
 
@@ -383,24 +513,50 @@ def billed_repositories(get: Get, org: str) -> dict[str, bool]:
     }
 
 
+def completeness(get: Get, org: str, listed: int) -> tuple[str | None, str]:
+    """``(gap, note)``: whether fewer non-public repositories were listed than GitHub counts as private.
+
+    Internal repositories are listed too, so a count that leaves them out can hide no gap, only show none.
+    """
+    found = Organization.model_validate(get(f"/orgs/{urllib.parse.quote(org, safe='')}"))
+    count = found.total_private_repos if found.total_private_repos is not None else found.owned_private_repos
+    if count is None:
+        return None, "completeness not checked: GitHub gave the token no count of private repositories"
+    if listed < count:
+        return f"{count - listed} of {count} private repositories are hidden from the token", ""
+    return None, f"{listed} non-public repositories listed, GitHub counts {count} private"
+
+
 def _money(minutes: float, usd_per_minute: float | None) -> str:
     return f"{minutes:,.0f} minutes" + (f" (${minutes * usd_per_minute:,.2f})" if usd_per_minute is not None else "")
 
 
 def _unknown_text(figures: WindowFigures) -> str:
+    if figures.gap is not None:
+        return f"{figures.gap}; at least {figures.minutes:,} minutes counted"
     repo, why = sorted(figures.unknown.items())[0]
     more = f" and {len(figures.unknown) - 1} more" if len(figures.unknown) > 1 else ""
     return f"{repo}{more} unknown: {why}; at least {figures.minutes:,} minutes counted"
 
 
+def _notes(figures: WindowFigures) -> str:
+    notes = [f"{figures.negative} jobs ended before they started, counted 0"] if figures.negative else []
+    if figures.completeness.startswith("completeness not checked"):
+        notes.append(figures.completeness)
+    return "".join(f"; {note}" for note in notes)
+
+
 def grade_day(figures: WindowFigures, cap: int, usd_per_minute: float | None) -> tuple[State, str]:
     """The settled day against the cap. Pure."""
-    if figures.unknown:
+    if not figures.complete:
         return "unknown", f"{_unknown_text(figures)}, cap {cap:,}"
-    unfinished = sum(one.unfinished_jobs for one in figures.repos.values())
-    note = f"; {unfinished} jobs not finished, not counted" if unfinished else ""
+    if figures.unfinished:
+        return "unknown", (
+            f"{figures.unfinished} jobs not finished after the settle time; "
+            f"at least {figures.minutes:,} minutes counted, cap {cap:,}"
+        )
     state: State = "attention" if figures.minutes > cap else "ok"
-    return state, f"{_money(figures.minutes, usd_per_minute)}, cap {cap:,}{note}"
+    return state, f"{_money(figures.minutes, usd_per_minute)}, cap {cap:,}{_notes(figures)}"
 
 
 def projection(minutes: int, window: Window) -> float | None:
@@ -413,15 +569,17 @@ def projection(minutes: int, window: Window) -> float | None:
 
 def grade_today(figures: WindowFigures, window: Window, cap: int, usd_per_minute: float | None) -> tuple[State, str]:
     """Today's pace against the cap. Pure."""
-    if figures.unknown:
+    if not figures.complete:
         return "unknown", f"{_unknown_text(figures)} so far, cap {cap:,}"
     so_far = figures.minutes
     projected = projection(so_far, window)
     if projected is None:
         state: State = "attention" if so_far > cap else "ok"
-        return state, f"{_money(so_far, usd_per_minute)} so far in the first hour, not projected; cap {cap:,}"
-    state = "attention" if projected > cap else "ok"
-    return state, f"projected {_money(projected, usd_per_minute)} from {so_far:,} so far, cap {cap:,}"
+        text = f"{_money(so_far, usd_per_minute)} so far in the first hour, not projected; cap {cap:,}"
+    else:
+        state = "attention" if projected > cap else "ok"
+        text = f"projected {_money(projected, usd_per_minute)} from {so_far:,} so far, cap {cap:,}"
+    return state, f"{text}{_notes(figures)}"
 
 
 def grade_repo(
@@ -435,8 +593,12 @@ def grade_repo(
         return "unknown", "public: its minutes are free and not measured"
     if found in figures.unknown:
         return "unknown", f"{figures.unknown[found]}, cap {cap:,}"
-    used = figures.repos[found].minutes
-    return ("attention" if used > cap else "ok"), f"{_money(used, usd_per_minute)}, cap {cap:,}"
+    if found not in figures.repos:
+        return "unknown", "not measured that day: it was not then a private repository the token could see"
+    one = figures.repos[found]
+    if one.unfinished_jobs:
+        return "unknown", f"{one.unfinished_jobs} jobs not finished after the settle time, cap {cap:,}"
+    return ("attention" if one.minutes > cap else "ok"), f"{_money(one.minutes, usd_per_minute)}, cap {cap:,}"
 
 
 def detail(
@@ -447,7 +609,7 @@ def detail(
     def usd(minutes: float | None) -> float | None:
         return None if minutes is None or usd_per_minute is None else round(minutes * usd_per_minute, 2)
 
-    complete = not figures.unknown
+    complete = figures.complete
     total = figures.minutes if complete else None
     workflows = [
         {
@@ -475,7 +637,10 @@ def detail(
         "counted_minutes": figures.minutes,
         "usd_per_minute": usd_per_minute,
         "total_usd": usd(total),
-        "unfinished_jobs": sum(one.unfinished_jobs for one in figures.repos.values()),
+        "unfinished_jobs": figures.unfinished,
+        "jobs_ending_before_start": figures.negative,
+        "hidden_repositories": figures.gap,
+        "completeness": figures.completeness,
         **more,
         "unknown": [{"repo": repo, "reason": why} for repo, why in sorted(figures.unknown.items())],
         "repositories": sorted(
@@ -506,6 +671,52 @@ def write_detail(bucket: str, check_id: str, name: str, document: Mapping[str, o
     s3 = cast("_S3", cast("_Boto3", importlib.import_module("boto3")).client("s3"))
     key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/{name}", rehearsal.rehearsal_token())
     _ = s3.put_object(Bucket=bucket, Key=key, Body=body.encode(), ContentType="application/json")
+
+
+def _write(path: Path, text: str) -> None:
+    """Replace ``path`` whole: a reader sees the old file or the new one."""
+    temporary = path.with_suffix(".tmp")
+    _ = temporary.write_text(text)
+    _ = temporary.replace(path)
+
+
+def load_cache(state_dir: Path | None, check_id: str) -> RunCache:
+    """The cached runs; a missing or unreadable file is an empty cache, which costs only requests."""
+    if state_dir is None:
+        return RunCache()
+    try:
+        return RunCache.model_validate_json((state_dir / f"{check_id}-runs.json").read_bytes())
+    except (OSError, ValidationError):
+        return RunCache()
+
+
+def _stored_day_path(state_dir: Path, check_id: str, day: date) -> Path:
+    return state_dir / f"{check_id}-day-{day.isoformat()}.json"
+
+
+def load_day(state_dir: Path | None, check_id: str, day: date) -> WindowFigures | None:
+    """A settled day's stored figures, or ``None``: then the day is read from GitHub."""
+    if state_dir is None:
+        return None
+    try:
+        return WindowFigures.model_validate_json(_stored_day_path(state_dir, check_id, day).read_bytes())
+    except (OSError, ValidationError):
+        return None
+
+
+def save_state(
+    state_dir: Path, check_id: str, cache: RunCache, day: date, settled: WindowFigures | None, today: date
+) -> None:
+    """Write the cache and, when given, the settled day's figures; drop what is older than CACHE_DAYS."""
+    oldest = today - timedelta(days=CACHE_DAYS)
+    cache.runs = {key: run for key, run in cache.runs.items() if run.created >= oldest}
+    _write(state_dir / f"{check_id}-runs.json", cache.model_dump_json())
+    if settled is not None:
+        _write(_stored_day_path(state_dir, check_id, day), settled.model_dump_json())
+    for stored in state_dir.glob(f"{check_id}-day-*.json"):
+        found = re.fullmatch(rf"{re.escape(check_id)}-day-([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})\.json", stored.name)
+        if found and date.fromisoformat(found[1]) < oldest:
+            stored.unlink()
 
 
 def _paged(path: Path) -> list[str]:
@@ -544,11 +755,8 @@ def page_once(alerts: AlertsModule, state_file: Path, day: date, text: str, chec
         )
     except Exception as exc:  # noqa: BLE001 - not recorded, so the next run pages again
         return f"page failed ({type(exc).__name__}), tried again next run"
-    kept = sorted({*days, day.isoformat()})[-PAGED_KEPT:]
-    temporary = state_file.with_suffix(".tmp")
     try:
-        _ = temporary.write_text(json.dumps({"paged": kept}))
-        _ = temporary.replace(state_file)
+        _write(state_file, json.dumps({"paged": sorted({*days, day.isoformat()})[-PAGED_KEPT:]}))
     except OSError as exc:
         return f"paged, but the state file was not written ({type(exc).__name__})"
     return "paged"
@@ -558,13 +766,14 @@ def _log(step: str, check_id: str, **fields: object) -> None:
     print(json.dumps({"component": check_id, "step": step, **fields}), flush=True)
 
 
-def windows(now: datetime) -> tuple[Window, Window]:
-    """The settled previous UTC day and today up to ``now``, in whole seconds."""
+def windows(now: datetime, settle_hours: int) -> tuple[Window, Window]:
+    """The newest day that ended ``settle_hours`` ago or more, and today up to ``now``, in whole seconds."""
     now = now.astimezone(timezone.utc).replace(microsecond=0)
     midnight = datetime.combine(now.date(), time(), timezone.utc)
-    second = timedelta(seconds=1)
+    settled = (now - timedelta(hours=settle_hours)).date() - timedelta(days=1)
+    start = datetime.combine(settled, time(), timezone.utc)
     return (
-        Window("day", midnight - timedelta(days=1), midnight - second, now, settled=True),
+        Window("day", start, start + timedelta(days=1, seconds=-1), now, settled=True),
         Window("today", midnight, now, now, settled=False),
     )
 
@@ -572,44 +781,60 @@ def windows(now: datetime) -> tuple[Window, Window]:
 def expected_keys(args: argparse.Namespace, now: datetime) -> tuple[str, ...]:
     """What must be measured, from the command line and the date alone."""
     caps = cast(dict[str, int], args.repo_cap)
-    return (f"day:{windows(now)[0].start.date()}", "today", *(f"repo:{repo}" for repo in caps))
-
-
-def _github(token: str) -> Get:
-    def get(path: str) -> object:
-        return api_json("GET", path, token)[0]
-
-    return get
+    day = windows(now, cast(int, args.settle_hours))[0].start.date()
+    return (f"day:{day}", "today", *(f"repo:{repo}" for repo in caps))
 
 
 def measure(args: argparse.Namespace, now: datetime, alerts: AlertsModule | None) -> list[Measurement]:
-    """Read every non-public repository over both windows, write the details, page, and state each key."""
-    day, today = windows(now)
+    """Read every non-public repository over both windows, write the details and the state, page, and state
+    each key."""
+    # run_check dates the row by its own start, which is after ``now`` and before this line.
+    same_day = datetime.now(timezone.utc).date() == now.astimezone(timezone.utc).date()
+    settle_hours = cast(int, args.settle_hours)
+    day, today = windows(now, settle_hours)
     check_id = cast(str, args.check_id)
     cap = cast(int, args.daily_cap)
     caps = cast(dict[str, int], args.repo_cap)
     rate = cast("float | None", args.usd_per_minute)
-    get = _github(required_env(TOKEN_ENV))
+    state_dir = cast("Path | None", args.state_dir)
+    get = GitHub(required_env(TOKEN_ENV))
     keys = expected_keys(args, now)
+    asked = "the list of repositories"
     try:
         billed = billed_repositories(get, args.org)
-    except (OSError, ValueError, http.client.HTTPException) as exc:
-        why = f"{_reason(exc)} for the list of repositories"
+        paid = sorted(name for name, is_billed in billed.items() if is_billed)
+        asked = "the organization's count of private repositories"
+        gap, note = completeness(get, args.org, len(paid))
+    except READ_FAILURES as exc:
+        why = f"{_reason(exc)} for {asked}"
         return [
             Measurement(key=key, state="unknown", detail=why, observed_at=now, max_age=MAX_AGE, final_at=now)
             for key in keys
         ]
-    paid = sorted(name for name, is_billed in billed.items() if is_billed)
-    settled, current = measure_window(get, args.org, paid, day), measure_window(get, args.org, paid, today)
-    _log("read", check_id, repositories=len(paid), unknown=len(settled.unknown | current.unknown))
+    cache = load_cache(state_dir, check_id)
+    stored = load_day(state_dir, check_id, day.start.date())
+    settled = stored if stored is not None else measure_window(get, args.org, paid, day, cache)
+    current = measure_window(get, args.org, paid, today, cache)
+    if stored is None:
+        settled.gap, settled.completeness = gap, note
+    current.gap, current.completeness = gap, note
+    _log(
+        "read",
+        check_id,
+        repositories=len(paid),
+        unknown=len(settled.unknown | current.unknown),
+        requests=get.calls,
+        rate_remaining=get.remaining,
+        stored_day=stored is not None,
+    )
     day_state, day_text = grade_day(settled, cap, rate)
     today_state, today_text = grade_today(current, today, cap, rate)
-    projected = projection(current.minutes, today) if not current.unknown else None
+    projected = projection(current.minutes, today) if current.complete else None
     write_detail(
         args.bucket,
         check_id,
         f"days/{day.start.date()}.json",
-        detail(day, settled, rate, now, daily_cap=cap, state=day_state),
+        detail(day, settled, rate, now, daily_cap=cap, state=day_state, stored=stored is not None),
         publish=args.publish,
     )
     write_detail(
@@ -627,15 +852,17 @@ def measure(args: argparse.Namespace, now: datetime, alerts: AlertsModule | None
         ),
         publish=args.publish,
     )
-    if today_state == "attention" and alerts is not None and args.publish:
-        state_file = cast(Path, args.state_dir) / f"{check_id}-pages.json"
-        outcome = page_once(alerts, state_file, today.start.date(), today_text, check_id)
+    if args.publish and state_dir is not None:
+        keep = settled if stored is None and day_state != "unknown" else None
+        save_state(state_dir, check_id, cache, day.start.date(), keep, today.start.date())
+    if today_state == "attention" and alerts is not None and args.publish and state_dir is not None:
+        outcome = page_once(alerts, state_dir / f"{check_id}-pages.json", today.start.date(), today_text, check_id)
         _log("page", check_id, outcome=outcome)
         today_text = f"{today_text}; {outcome}"
-    end_of_day = today.start
+    day_final = day.start + timedelta(days=1, hours=settle_hours)
     facts = [
         Measurement(
-            key=keys[0], state=day_state, detail=day_text, observed_at=now, max_age=MAX_AGE, final_at=end_of_day
+            key=keys[0], state=day_state, detail=day_text, observed_at=now, max_age=MAX_AGE, final_at=day_final
         ),
         Measurement(
             key="today",
@@ -644,14 +871,14 @@ def measure(args: argparse.Namespace, now: datetime, alerts: AlertsModule | None
             observed_at=now,
             max_age=MAX_AGE,
             final_at=now,
-            value=None if current.unknown else float(current.minutes),
+            value=float(current.minutes) if current.complete and same_day else None,
         ),
     ]
     for repo, repo_cap in caps.items():
         state, text = grade_repo(repo, settled, billed, repo_cap, rate)
         facts.append(
             Measurement(
-                key=f"repo:{repo}", state=state, detail=text, observed_at=now, max_age=MAX_AGE, final_at=end_of_day
+                key=f"repo:{repo}", state=state, detail=text, observed_at=now, max_age=MAX_AGE, final_at=day_final
             )
         )
     return facts
@@ -707,13 +934,19 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="GitHub's Linux per-minute rate, from the configuration; adds dollars",
     )
     _ = parser.add_argument(
+        "--settle-hours",
+        type=int,
+        default=6,
+        help="hours after its end when a UTC day is graded, 1 to 23 (default %(default)s)",
+    )
+    _ = parser.add_argument(
         "--alerts", action="store_true", help="page once a UTC day when today is heading over the cap (with --publish)"
     )
     _ = parser.add_argument(
         "--state-dir",
         type=Path,
         default=None,
-        help="where the days paged are kept; default $STATE_DIRECTORY, which systemd sets",
+        help="the run cache, the stored days and the days paged; default $STATE_DIRECTORY, which systemd sets",
     )
     add_arguments(parser, check_id="actions-workflows")
     args = parser.parse_args(argv)
@@ -723,11 +956,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     args.repo_cap = dict(pairs)
     if cast(int, args.daily_cap) <= 0:
         parser.exit(2, "--daily-cap must be positive\n")
-    if args.alerts and args.publish:
-        named = cast("Path | None", args.state_dir) or os.environ.get("STATE_DIRECTORY")
-        if not named or not Path(named).is_dir():
-            parser.exit(2, "--alerts needs a state directory: give --state-dir or run under StateDirectory=\n")
-        args.state_dir = Path(named)
+    if not 1 <= cast(int, args.settle_hours) <= 23:
+        parser.exit(2, "--settle-hours must be between 1 and 23\n")
+    named = cast("Path | None", args.state_dir) or os.environ.get("STATE_DIRECTORY")
+    args.state_dir = Path(named) if named and Path(named).is_dir() else None
+    if args.publish and args.state_dir is None:
+        parser.exit(2, "--publish needs a state directory: give --state-dir or run under StateDirectory=\n")
     return args
 
 

@@ -15,8 +15,11 @@ import pytest
 from moto import mock_aws
 
 from nousergon_lib import actions_workflows as aw
+from nousergon_lib.github_http import GitHubRateLimitFault
 
 NOW = datetime(2030, 3, 4, 12, tzinfo=timezone.utc)
+#: What the module's clock says: measure() compares it with the time it was given.
+CLOCK = [NOW]
 YESTERDAY = datetime(2030, 3, 3, tzinfo=timezone.utc)
 BASE = [
     "--org",
@@ -73,6 +76,10 @@ class FakeGitHub:
         self.fail: dict[str, int] = {}
         self.asked: list[str] = []
         self.next_id = 1
+        #: The organization's own count of private repositories; ``None`` leaves the field out.
+        self.private_count: int | None = 2
+        #: Requests left to the token, as ``x-ratelimit-remaining`` reports them after each answer.
+        self.remaining = 5000
 
     def run(
         self,
@@ -82,27 +89,43 @@ class FakeGitHub:
         *,
         path: str = ".github/workflows/ci.yml",
         name: str = "CI",
-    ) -> int:
+        status: str = "completed",
+    ) -> dict:
         key, self.next_id = self.next_id, self.next_id + 1
-        self.runs.setdefault(repo, []).append({"id": key, "name": name, "path": path, "created_at": stamp(created)})
+        run = {
+            "id": key,
+            "name": name,
+            "path": path,
+            "status": status,
+            "run_attempt": 1,
+            "created_at": stamp(created),
+            "updated_at": stamp(created),
+        }
+        self.runs.setdefault(repo, []).append(run)
         self.jobs[key] = jobs
-        return key
+        return run
 
-    def __call__(self, _method: str, path: str, _token: str) -> tuple[object, str]:
+    def __call__(self, path: str, _token: str) -> tuple[object, dict[str, str]]:
         self.asked.append(path)
+        self.remaining -= 1
         for fragment, code in self.fail.items():
             if fragment in path:
                 raise urllib.error.HTTPError(path, code, "refused", Message(), None)
+        return self.answer(path), {"x-ratelimit-remaining": str(self.remaining)}
+
+    def answer(self, path: str) -> object:
         url = urllib.parse.urlsplit(path)
         query = dict(urllib.parse.parse_qsl(url.query))
         page, per_page = int(query.get("page", "1")), int(query.get("per_page", "30"))
+        if url.path == "/orgs/example":
+            return {} if self.private_count is None else {"total_private_repos": self.private_count}
         if url.path.startswith("/orgs/"):
-            return self.repos[(page - 1) * per_page : page * per_page], ""
+            return self.repos[(page - 1) * per_page : page * per_page]
         parts = url.path.split("/")
         if parts[-1] == "jobs":
             assert query["filter"] == "all"
             found = self.jobs[int(parts[-2])]
-            return {"total_count": len(found), "jobs": found[(page - 1) * per_page : page * per_page]}, ""
+            return {"total_count": len(found), "jobs": found[(page - 1) * per_page : page * per_page]}
         start, end = query["created"].split("..")
         found = sorted(
             (run for run in self.runs.get(parts[3], []) if start <= run["created_at"] <= end),
@@ -110,18 +133,31 @@ class FakeGitHub:
             reverse=True,
         )
         shown = found[:1000]  # GitHub serves at most 1,000 results, but reports the whole count
-        return {"total_count": len(found), "workflow_runs": shown[(page - 1) * per_page : page * per_page]}, ""
+        return {"total_count": len(found), "workflow_runs": shown[(page - 1) * per_page : page * per_page]}
+
+    def jobs_asked(self) -> list[str]:
+        return [path for path in self.asked if "/jobs?" in path]
+
+
+class Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return CLOCK[0]
 
 
 @pytest.fixture
 def github(monkeypatch: pytest.MonkeyPatch) -> FakeGitHub:
     fake = FakeGitHub()
-    monkeypatch.setattr(aw, "api_json", fake)
+    monkeypatch.setattr(aw, "_fetch", fake)
+    monkeypatch.setattr(aw, "datetime", Clock)
     monkeypatch.setenv("GITHUB_BILLING_TOKEN", "t")
+    monkeypatch.delenv("STATE_DIRECTORY", raising=False)
+    CLOCK[0] = NOW
     return fake
 
 
 def measure(*extra: str, now: datetime = NOW, alerts=None, publish: bool = False) -> dict[str, aw.Measurement]:
+    CLOCK[0] = now
     args = aw._parse_args([*BASE, *extra, *(["--publish"] if publish else [])])
     facts = aw.measure(args, now, alerts)
     assert tuple(fact.key for fact in facts) == aw.expected_keys(args, now)
@@ -165,13 +201,13 @@ def test_pages_that_come_back_short_are_not_trusted(github, monkeypatch):
         github.run("private-a", YESTERDAY + timedelta(minutes=key), [job(key, YESTERDAY, 60)])
     real = github.__call__
 
-    def short(method, path, token):
-        body, link = real(method, path, token)
+    def short(path, token):
+        body, headers = real(path, token)
         if "/actions/runs?" in path and "page=2" in path:
             body = {**body, "workflow_runs": body["workflow_runs"][:-1]}
-        return body, link
+        return body, headers
 
-    monkeypatch.setattr(aw, "api_json", short)
+    monkeypatch.setattr(aw, "_fetch", short)
     assert measure()["day:2030-03-03"].state == "unknown"
 
 
@@ -206,7 +242,8 @@ def test_a_running_job_paces_today_and_is_left_out_of_the_settled_day(github, ca
     github.run("private-a", YESTERDAY + timedelta(hours=23), [job(1, YESTERDAY + timedelta(hours=23), None)])
     github.run("private-a", NOW - timedelta(minutes=30), [job(2, NOW - timedelta(minutes=10, seconds=30), None)])
     facts = measure()
-    assert facts["day:2030-03-03"].detail == "0 minutes, cap 100; 1 jobs not finished, not counted"
+    assert facts["day:2030-03-03"].state == "unknown"
+    assert facts["day:2030-03-03"].detail.startswith("1 jobs not finished after the settle time")
     assert facts["today"].value == 11.0  # 10.5 minutes so far, rounded up
     found = details(capsys)
     assert found["days/2030-03-03.json"]["unfinished_jobs"] == 1
@@ -233,7 +270,6 @@ def test_any_failed_read_makes_the_figures_unknown_never_zero_or_ok(github, fail
         {"labels": "ubuntu-latest"},
         {"id": "7"},
         {"started_at": "2030-03-03 00:00:00"},
-        {"completed_at": "2030-03-02T00:00:00Z", "status": "completed"},
     ],
 )
 def test_an_answer_of_the_wrong_shape_is_unknown(github, bad):
@@ -382,10 +418,11 @@ def test_an_ok_day_pages_nothing(github, tmp_path, monkeypatch):
     assert not alerts.sent
 
 
-def test_alerts_without_a_state_directory_are_refused(monkeypatch):
+@pytest.mark.parametrize("extra", [[], ["--alerts"]])
+def test_publishing_without_a_state_directory_is_refused(monkeypatch, extra):
     monkeypatch.delenv("STATE_DIRECTORY", raising=False)
     with pytest.raises(SystemExit) as refused:
-        aw._parse_args([*BASE, "--alerts", "--publish"])
+        aw._parse_args([*BASE, *extra, "--publish"])
     assert refused.value.code == 2
 
 
@@ -395,18 +432,12 @@ def test_a_dry_run_publishes_and_pages_nothing(github, monkeypatch, tmp_path, ca
     monkeypatch.setitem(sys.modules, "krepis.alerts", types.SimpleNamespace(publish=alerts.publish))
     seen: list[tuple[str, bool]] = []
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return NOW
-
     def run_check(check_id, measure, *, publish, **_):
         facts = {fact.key: fact for fact in measure()}
         assert facts["today"].state == "attention"
         seen.append((check_id, publish))
         return 1
 
-    monkeypatch.setattr(aw, "datetime", Clock)
     monkeypatch.setattr(aw, "run_check", run_check)
     with mock_aws():
         s3 = boto3.client("s3", region_name="us-east-1")
@@ -419,16 +450,17 @@ def test_a_dry_run_publishes_and_pages_nothing(github, monkeypatch, tmp_path, ca
     assert set(details(capsys)) == {"days/2030-03-03.json", "today.json"}
 
 
-def test_a_published_run_writes_both_details_and_the_record(github, monkeypatch):
+def test_a_published_run_writes_both_details_and_the_record(github, monkeypatch, tmp_path):
     monkeypatch.setenv("FLEET_CHECK_RESULT_ALLOW_TEST_WRITES", "1")
     now = datetime.now(timezone.utc).replace(microsecond=0)
+    CLOCK[0] = now
     github.run("private-a", now, [job(1, now, 1)])
     with mock_aws():
         s3 = boto3.client("s3", region_name="us-east-1")
         s3.create_bucket(Bucket="example-bucket")
-        assert aw.main([*BASE, "--daily-cap", "100000", "--publish"]) == 0
+        assert aw.main([*BASE, "--daily-cap", "100000", "--state-dir", str(tmp_path), "--publish"]) == 0
         keys = {item["Key"] for item in s3.list_objects_v2(Bucket="example-bucket")["Contents"]}
-        day = (now - timedelta(days=1)).date().isoformat()
+        day = ((now - timedelta(hours=6)).date() - timedelta(days=1)).isoformat()
         assert {f"ops/checks/actions-workflows/days/{day}.json", "ops/checks/actions-workflows/today.json"} <= keys
         today = json.loads(
             s3.get_object(Bucket="example-bucket", Key="ops/checks/actions-workflows/today.json")["Body"].read()
@@ -451,3 +483,161 @@ def test_a_published_run_writes_both_details_and_the_record(github, monkeypatch)
     assert [{key: row[key] for key in ("day", "today")} for row in record["rows"]] == [
         {"day": now.date().isoformat(), "today": 1.0}
     ]
+
+
+@pytest.fixture
+def state(github, monkeypatch, tmp_path) -> list[str]:
+    """Published runs with a state directory; the details are not what these tests check."""
+    monkeypatch.setattr(aw, "write_detail", lambda *_, **__: None)
+    return ["--state-dir", str(tmp_path)]
+
+
+def test_a_completed_run_is_not_read_again_until_it_is_re_run(github, state):
+    """Reading every run's jobs on every run would spend the token that other checks share."""
+    first = github.run("private-a", NOW - timedelta(hours=3), [job(1, NOW - timedelta(hours=3), 600)])
+    github.run("internal-c", NOW - timedelta(hours=2), [job(2, NOW - timedelta(hours=2), 300)])
+    assert measure(*state, publish=True)["today"].detail.startswith("projected 30 minutes from 15 so far")
+    assert len(github.jobs_asked()) == 2
+    github.asked.clear()
+    assert measure(*state, publish=True, now=NOW + timedelta(minutes=1))["today"].state == "ok"
+    assert github.jobs_asked() == []
+    first.update(run_attempt=2, updated_at=stamp(NOW))
+    github.jobs[first["id"]].append(job(3, NOW, 120))
+    facts = measure(*state, publish=True, now=NOW + timedelta(minutes=2))
+    assert github.jobs_asked() == [
+        f"/repos/example/private-a/actions/runs/{first['id']}/jobs?filter=all&per_page=100&page=1"
+    ]
+    assert "from 17 so far" in facts["today"].detail
+
+
+def test_a_run_still_going_is_read_again(github, state):
+    github.run(
+        "private-a", NOW - timedelta(minutes=30), [job(1, NOW - timedelta(minutes=20), None)], status="in_progress"
+    )
+    measure(*state, publish=True)
+    github.asked.clear()
+    measure(*state, publish=True)
+    assert len(github.jobs_asked()) == 1
+
+
+def test_a_settled_day_is_stored_and_not_read_again(github, state):
+    github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 600)])
+    assert measure(*state, publish=True)["day:2030-03-03"].detail == "10 minutes, cap 100"
+    github.asked.clear()
+    github.run("private-a", YESTERDAY + timedelta(hours=1), [job(2, YESTERDAY, 6000)])  # unseen once stored
+    facts = measure(*state, "--repo-cap", "private-a=5", publish=True, now=NOW + timedelta(hours=2))
+    assert facts["day:2030-03-03"].detail == "10 minutes, cap 100"
+    assert facts["repo:private-a"].state == "attention"
+    assert not [path for path in github.asked if "created=2030-03-03" in path]
+
+
+def test_a_day_that_is_not_graded_is_not_stored(github, state):
+    github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 600)])
+    github.fail["internal-c"] = 500
+    assert measure(*state, publish=True)["day:2030-03-03"].state == "unknown"
+    del github.fail["internal-c"]
+    github.asked.clear()
+    assert measure(*state, publish=True)["day:2030-03-03"].state == "ok"
+    assert [path for path in github.asked if "created=2030-03-03" in path]
+
+
+def test_old_cache_entries_and_stored_days_are_dropped(github, state, tmp_path):
+    github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 600)])
+    measure(*state, publish=True)
+    assert (tmp_path / "actions-workflows-day-2030-03-03.json").exists()
+    later = NOW + timedelta(days=aw.CACHE_DAYS + 2)
+    measure(*state, publish=True, now=later)
+    assert not (tmp_path / "actions-workflows-day-2030-03-03.json").exists()
+    cache = json.loads((tmp_path / "actions-workflows-runs.json").read_text())
+    assert cache == {"runs": {}}
+
+
+def test_reading_stops_at_the_rate_margin_and_what_is_unread_is_unknown(github, capsys):
+    github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 60)])
+    github.run("internal-c", NOW - timedelta(hours=1), [job(2, NOW - timedelta(hours=1), 60)])
+    # The list, the count and internal-c's runs of the day are read; that answer leaves fewer than the margin.
+    github.remaining = aw.RATE_MARGIN + 2
+    facts = measure("--repo-cap", "private-a=10")
+    assert {fact.state for fact in facts.values()} == {"unknown"}
+    assert "token is down to the requests kept for other checks" in facts["today"].detail
+    assert facts["today"].value is None
+    assert github.remaining == aw.RATE_MARGIN - 1  # nothing was asked after the answer that crossed it
+    found = details(capsys)
+    assert found["days/2030-03-03.json"]["total_minutes"] is None
+    assert found["today.json"]["total_minutes"] is None
+
+
+def test_a_rate_limited_answer_is_unknown(github, monkeypatch):
+    real = github.__call__
+
+    def limited(path, token):
+        if "/jobs?" in path:
+            raise GitHubRateLimitFault(path, 403, "limited", Message(), None)
+        return real(path, token)
+
+    github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 60)])
+    monkeypatch.setattr(aw, "_fetch", limited)
+    fact = measure()["day:2030-03-03"]
+    assert fact.state == "unknown"
+    assert "rate limit was reached" in fact.detail
+
+
+def test_the_day_is_the_newest_one_that_has_settled(github):
+    early = datetime(2030, 3, 4, 3, tzinfo=timezone.utc)
+    github.run("private-a", YESTERDAY - timedelta(days=1), [job(1, YESTERDAY - timedelta(days=1), 60)])
+    facts = measure(now=early)
+    assert set(facts) == {"day:2030-03-02", "today"}
+    assert facts["day:2030-03-02"].final_at == datetime(2030, 3, 3, 6, tzinfo=timezone.utc)
+    assert set(measure("--settle-hours", "2", now=early)) == {"day:2030-03-03", "today"}
+
+
+@pytest.mark.parametrize("hours", ["0", "24"])
+def test_a_settle_time_outside_the_day_is_refused(github, hours):
+    with pytest.raises(SystemExit):
+        aw._parse_args([*BASE, "--settle-hours", hours])
+
+
+def test_a_job_that_ends_before_it_starts_counts_zero_and_does_not_blank_its_repository(github, capsys):
+    github.run(
+        "private-a",
+        YESTERDAY,
+        [{**job(1, YESTERDAY, 60), "completed_at": "2030-03-02T00:00:00Z"}, job(2, YESTERDAY, 120)],
+    )
+    fact = measure()["day:2030-03-03"]
+    assert (fact.state, fact.detail) == ("ok", "2 minutes, cap 100; 1 jobs ended before they started, counted 0")
+    assert details(capsys)["days/2030-03-03.json"]["jobs_ending_before_start"] == 1
+
+
+def test_repositories_hidden_from_the_token_make_the_totals_unknown(github, capsys):
+    github.private_count = 5
+    facts = measure("--repo-cap", "private-a=10")
+    assert facts["day:2030-03-03"].state == facts["today"].state == "unknown"
+    assert "3 of 5 private repositories are hidden from the token" in facts["day:2030-03-03"].detail
+    assert facts["repo:private-a"].state == "ok"
+    assert (
+        details(capsys)["today.json"]["hidden_repositories"] == "3 of 5 private repositories are hidden from the token"
+    )
+
+
+def test_a_count_github_does_not_give_is_said_not_checked(github, capsys):
+    github.private_count = None
+    facts = measure()
+    assert facts["day:2030-03-03"].state == "ok"
+    assert "completeness not checked" in facts["day:2030-03-03"].detail
+    assert "completeness not checked" in details(capsys)["today.json"]["completeness"]
+
+
+def test_a_job_listed_under_two_attempts_is_counted_once_and_not_taken_for_a_short_read(github):
+    github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 600), job(1, YESTERDAY, 600)])
+    fact = measure()["day:2030-03-03"]
+    assert (fact.state, fact.detail) == ("ok", "10 minutes, cap 100")
+
+
+def test_the_row_is_not_dated_by_a_day_other_than_the_one_measured(github):
+    github.run("private-a", NOW - timedelta(hours=1), [job(1, NOW - timedelta(hours=1), 60)])
+    args = aw._parse_args(BASE)
+    CLOCK[0] = NOW.replace(hour=23, minute=59, second=59)
+    assert {fact.key: fact for fact in aw.measure(args, CLOCK[0], None)}["today"].value == 1.0
+    late = CLOCK[0]
+    CLOCK[0] = late + timedelta(seconds=2)  # run_check started after midnight
+    assert {fact.key: fact for fact in aw.measure(args, late, None)}["today"].value is None
