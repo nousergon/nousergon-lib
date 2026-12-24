@@ -83,6 +83,8 @@ class Measurement(BaseModel):
     #: ``observed_at`` and the start of the run. For a statement about now, use a time the caller
     #: noted before it called ``run_check``.
     final_at: AwareDatetime
+    #: The measured figure for the day of the run.
+    value: float | None = Field(default=None, allow_inf_nan=False)
 
 
 def _checked(item: object) -> Measurement | None:
@@ -115,6 +117,14 @@ def derive(
     configuration. Any other refused item is given by its position. An undeclared key and a refused
     item's detail are never repeated. The detail of every other measurement is published as the check wrote it.
     """
+    status, summary, findings, _values = _derive(measured, expected, started, ended)
+    return status, summary, findings
+
+
+def _derive(
+    measured: Collection[object], expected: Collection[str], started: datetime, ended: datetime
+) -> tuple[str, str, list[dict[str, str]], dict[str, float]]:
+    """Derive the verdict and numeric values using the same acceptance rules."""
     declared = frozenset(expected)
     refused = [] if declared else [("declaration", "no expected key is declared")]
     accepted: dict[str, list[Measurement]] = {key: [] for key in declared}
@@ -129,6 +139,7 @@ def derive(
     unknown: list[tuple[str, str]] = []
     attention: list[tuple[str, str]] = []
     healthy: list[tuple[str, str]] = []
+    values: dict[str, float] = {}
     for key, items in sorted(accepted.items()):
         if len(items) != 1:
             refused.append((key, f"measured {len(items)} times" if items else "expected but not measured"))
@@ -140,13 +151,15 @@ def derive(
             refused.append((key, "not final yet when it was read"))
         else:
             {"ok": healthy, "attention": attention, "unknown": unknown}[item.state].append((key, item.detail))
+            if item.state != "unknown" and item.value is not None:
+                values[key] = item.value
     problems = refused + unknown + attention
     status = STATUS_ERROR if refused or unknown else STATUS_ATTENTION if attention else STATUS_OK
     details = "; ".join(f"{key}: {detail}" for key, detail in problems + healthy)
     summary = f"{len(healthy)} of {len(declared)} ok. {details}"
     if len(summary) > SUMMARY_LIMIT:
         summary = summary[: SUMMARY_LIMIT - 1] + "\u2026"
-    return status, summary, [{"key": key, "detail": detail} for key, detail in problems]
+    return status, summary, [{"key": key, "detail": detail} for key, detail in problems], values
 
 
 #: Held while a check runs: what :func:`_text_withheld` changes belongs to the whole process.
@@ -225,6 +238,7 @@ def run_check(
 
     ``expected`` comes from the caller's declared configuration and is fixed before measuring. The
     record is stale after ``valid_until``: the start plus ``cadence_minutes`` plus ``grace_minutes``.
+    The row is what the console loader reads; a component declares which keys it shows under ``metrics`` in its registry row.
 
     Without ``publish`` this is a dry run: the record is printed and nothing is written. Only the
     scheduled unit should publish. Run each check id from one systemd unit, so that a second start
@@ -256,8 +270,9 @@ def run_check(
         code, status, count = 1, STATUS_ERROR, 0
         try:
             started = datetime.now(timezone.utc)
+            values: dict[str, float] = {}
             try:
-                status, summary, findings = derive(list(measure()), expected, started, datetime.now(timezone.utc))
+                status, summary, findings, values = _derive(list(measure()), expected, started, datetime.now(timezone.utc))
                 code = {STATUS_OK: 0, STATUS_ATTENTION: ATTENTION_EXIT}.get(status, 1)
             except BaseException as exc:  # noqa: BLE001 - a check that breaks must say so
                 code = _exit_status(exc)
@@ -268,6 +283,8 @@ def run_check(
                 check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
                 grace_minutes=grace_minutes, findings=findings, now=started,
             )
+            if values:
+                envelope["rows"] = [{"day": started.date().isoformat(), **values}]
             if publish:
                 outcome = "failed" if emit(envelope, bucket=bucket) is None else "published"
                 if outcome == "published" and status != STATUS_ERROR and on_published is not None:

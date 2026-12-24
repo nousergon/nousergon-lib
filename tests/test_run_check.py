@@ -306,6 +306,22 @@ def test_a_direct_run_writes_nothing_and_a_unit_without_the_flag_cannot_look_hea
     assert "Contents" not in s3.list_objects_v2(Bucket="example-bucket")
 
 
+def test_a_measured_value_is_published_as_a_day_row(monkeypatch, capsys):
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return NOW.astimezone(tz)
+
+    monkeypatch.setattr(run_check, "datetime", Clock)
+    measured = [
+        run_check.Measurement(**(dict(_m("a")) | {"value": 3.5})),
+        run_check.Measurement(**(dict(_m("b", "attention")) | {"value": 2})),
+    ]
+    assert _run(lambda: measured, expected=("a", "b"), publish=False) == 1
+    envelope, _end = json.JSONDecoder().raw_decode(capsys.readouterr().out)
+    assert envelope["rows"] == [{"day": NOW.date().isoformat(), "a": 3.5, "b": 2.0}]
+
+
 @pytest.mark.parametrize("bad", [
     {"cadence_minutes": None}, {"cadence_minutes": 0}, {"cadence_minutes": True}, {"grace_minutes": None},
     {"grace_minutes": -1}, {"expected": ["a"]}, {"expected": "a"}, {"bucket": ""},
