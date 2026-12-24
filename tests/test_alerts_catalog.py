@@ -1,6 +1,6 @@
 """Each test names the production failure it prevents. All names and figures are invented.
 
-The catalog tests came from alert-sorter's tests of its sql/catalog.sql, with their titles; the rows the sorter wrote
+The catalog tests came from alert-sorter's tests of its sql/catalog.sql (alert-sorter#18 included), with their titles; the rows the sorter wrote
 for them are written out here, at the same times.
 """
 
@@ -229,6 +229,34 @@ def test_an_acknowledged_finding_clears_its_stored_episode(db: Connection) -> No
              [*check_clears(at[3], []), {"component": "job", "condition": "check_failed", "cleared_at": at[3]}])
     assert query(db, "SELECT string_agg(condition || '|' || close_reason, ',' ORDER BY condition) FROM alerts.fault") == [
         ("check_failed|cleared,disk_full|cleared",)]
+
+
+def test_a_retired_component_gives_no_open_fault_and_its_stored_episode_closes_as_retired(db: Connection) -> None:
+    now = datetime.now(timezone.utc)
+    at = {h: iso(now - 20 * HOUR + h * HOUR) for h in (0, 1)}
+
+    def overdue(when: str, fault_of: str | None) -> Row:
+        return {"source": "checks", "source_id": f"check_overdue:one@{when}", "seen_at": when,
+                "component": "component_id=old_run", "condition": "check_overdue", "severity": "error",
+                "text": "it failed", "run_id": None, "link": None, "sent_to": None, "fault": fault_of}
+
+    # Stored while it had no row: under the name its sender gave.
+    _ = load(db, "r1", now - 21 * HOUR, [overdue(at[0], "check_overdue")],
+             [episode("component_id=old_run", "check_overdue", at[0], treatment="fix-alert")])
+    assert query(db, "SELECT component FROM alerts.fault WHERE state = 'open'") == [("component_id=old_run",)]
+    # Its row is now retired, and the same check is overdue again inside the window: no fault, one retired clear.
+    _ = load(db, "r2", now - 19.5 * HOUR, [overdue(at[1], None)], [],
+             [{"component": "component_id=old_run", "condition": None, "cleared_at": at[1], "reason": "retired"}])
+    assert query(db, "SELECT state, close_reason FROM alerts.fault") == [("closed", "retired")]
+
+
+def test_a_fault_table_made_before_the_unrouted_outcome_takes_an_unrouted_fault(db: Connection) -> None:
+    at = datetime.now(timezone.utc) - 2 * HOUR
+    _ = load(db, "r1", at - HOUR, [], [])
+    _ = query(db, "ALTER TABLE alerts.fault DROP CONSTRAINT fault_treatment_check, ADD CONSTRAINT fault_treatment_check "
+                  "CHECK (treatment IN ('fix', 'fix-alert', 'person', 'incident', 'waiting')); SELECT 1")
+    _ = load(db, "r2", at - HOUR, [event("e1", "job_failed", at)], [fault("job_failed", at, at, treatment="unrouted")])
+    assert query(db, "SELECT treatment FROM alerts.fault") == [("unrouted",)]
 
 
 def test_the_console_views_show_each_open_fault_and_only_what_a_channel_delivered_per_day(db: Connection) -> None:

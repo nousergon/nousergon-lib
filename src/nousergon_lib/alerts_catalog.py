@@ -21,7 +21,8 @@ the schema console_metrics writes): ``fault_open``, one row per open fault with 
 such as ``{"telegram": true, "sns": null}``; only ``true`` counts).
 
 An open episode last seen before the run's window closes as ``quiet``; a clear the run saw closes the stored
-episode it comes after as ``cleared``; each episode the run saw joins the stored one it overlaps or opens a new one.
+episode it comes after as ``cleared``, and a ``retired`` clear closes every open episode of its component as
+``retired``; each episode the run saw joins the stored one it overlaps or opens a new one.
 A run that fails does not stop the next one; it is tried again at the next hour.
 
 The verdict comes from :func:`nousergon_lib.run_check.run_check` with two declared keys. ``runs`` is ``ok`` when every
@@ -82,7 +83,7 @@ CREATE TABLE IF NOT EXISTS alerts.fault (
   -- The open fault this one is an effect of. For the dependency rule, which is not built: nothing writes it yet.
   cause_id     bigint      REFERENCES alerts.fault (fault_id),
   state        text        NOT NULL CHECK (state IN ('open', 'closed')),
-  treatment    text        NOT NULL CHECK (treatment IN ('fix', 'fix-alert', 'person', 'incident', 'waiting')),
+  treatment    text        NOT NULL,
   -- The rule that gave the treatment, and when it was first marked noisy: for the rules not built yet.
   rule         text,
   noisy_since  timestamptz,
@@ -97,6 +98,10 @@ CREATE TABLE IF NOT EXISTS alerts.fault (
   closed_at    timestamptz,
   close_reason text
 );
+-- The sorter's outcomes. Set on every load, so a new outcome reaches a table made before it.
+ALTER TABLE alerts.fault DROP CONSTRAINT IF EXISTS fault_treatment_check;
+ALTER TABLE alerts.fault ADD CONSTRAINT fault_treatment_check
+  CHECK (treatment IN ('fix', 'fix-alert', 'person', 'unrouted', 'incident', 'waiting'));
 CREATE UNIQUE INDEX IF NOT EXISTS fault_one_open ON alerts.fault (component, condition) WHERE state = 'open';
 CREATE INDEX IF NOT EXISTS fault_key ON alerts.fault (component, condition, opened_at);
 -- fault_id is empty for information. sent_to is the sender's delivery outcome per channel, such as {"telegram": true}.
@@ -163,20 +168,23 @@ FROM staged_fault, jsonb_populate_record(NULL::alerts.fault, doc) r"""
 # comes after, unless this run saw the fault fire again before the clear (then the clear ended only one of its alerts).
 # A clear with no condition is a check's result in time: it ends each finding condition of that check it no longer
 # raises, found by its events' identity `<condition>:<check>:<condition>@` (the sorter's tagged()).
+# A clear with reason `retired` is a component whose registry row is retired: each of its open episodes closes.
 CLEARED = """WITH clear AS (
-  SELECT f.fault_id, max(c.cleared_at) AS cleared_at
+  SELECT f.fault_id, max(c.cleared_at) AS cleared_at, max(c.reason) AS reason
   FROM staged_run,
     jsonb_to_recordset(coalesce(doc -> 'clears', '[]'))
-      AS c (component text, condition text, cleared_at timestamptz, "check" text, raised text[]),
+      AS c (component text, condition text, cleared_at timestamptz, "check" text, raised text[], reason text),
     alerts.fault f
-  WHERE f.state = 'open' AND f.component = c.component AND c.cleared_at > f.last_seen_at
-    AND (f.condition = c.condition OR (c.condition IS NULL AND NOT f.condition = ANY (c.raised) AND EXISTS (
-      SELECT 1 FROM alerts.event e WHERE e.fault_id = f.fault_id AND e.source = 'checks'
-        AND starts_with(e.source_id, f.condition || ':' || c."check" || ':' || f.condition || '@'))))
-    AND NOT EXISTS (SELECT 1 FROM seen s WHERE s.component = f.component AND s.condition = f.condition AND s.opened_at < c.cleared_at)
+  WHERE f.state = 'open' AND f.component = c.component
+    AND (c.reason = 'retired' OR c.cleared_at > f.last_seen_at
+      AND (f.condition = c.condition OR (c.condition IS NULL AND NOT f.condition = ANY (c.raised) AND EXISTS (
+        SELECT 1 FROM alerts.event e WHERE e.fault_id = f.fault_id AND e.source = 'checks'
+          AND starts_with(e.source_id, f.condition || ':' || c."check" || ':' || f.condition || '@'))))
+      AND NOT EXISTS (SELECT 1 FROM seen s WHERE s.component = f.component AND s.condition = f.condition AND s.opened_at < c.cleared_at))
   GROUP BY f.fault_id
 ), cleared AS (
-  UPDATE alerts.fault f SET state = 'closed', closed_at = c.cleared_at, close_reason = 'cleared'
+  UPDATE alerts.fault f SET state = 'closed', closed_at = greatest(c.cleared_at, f.last_seen_at),
+    close_reason = coalesce(c.reason, 'cleared')
   FROM clear c WHERE f.fault_id = c.fault_id
   RETURNING 1
 )
