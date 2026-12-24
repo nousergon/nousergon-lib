@@ -61,7 +61,7 @@ def new_run_id(now: dt.datetime | None = None) -> str:
     """
     moment = now or dt.datetime.now(dt.timezone.utc)
     value = (int(moment.timestamp() * 1000) << 80) | random.getrandbits(80)  # noqa: S311 -- an id, not a secret
-    out = []
+    out: list[str] = []
     for _ in range(26):
         out.append(_ULID_ALPHABET[value & 0x1F])
         value >>= 5
