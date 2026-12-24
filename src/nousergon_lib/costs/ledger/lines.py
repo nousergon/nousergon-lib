@@ -184,6 +184,15 @@ def paid_series(daily: Mapping[date, float | None], spec: LineSpec) -> dict[date
 
 #: How far a month to date may fall below the last one before that day reads as unknown, not a refund.
 FALL_TOLERANCE_USD = 0.01
+#: The reconciliation's tolerance, ``max($1, 2%)`` (:mod:`.trust`). A month to date that falls further
+#: than this below the last good one is a bad source read, shown stale; a smaller fall (a refund, a
+#: balance-difference source revising down) is shown as read.
+RECON_MIN_USD = 1.0
+RECON_PCT = 0.02
+
+
+def tolerance_usd(reference: float) -> float:
+    return max(RECON_MIN_USD, RECON_PCT * abs(reference))
 
 
 def trend_daily(trend: Mapping[date, float | None]) -> dict[date, float | None]:
@@ -207,10 +216,12 @@ def trend_daily(trend: Mapping[date, float | None]) -> dict[date, float | None]:
 
 def fell_from(trend: Mapping[date, float | None], day: date) -> tuple[date, float] | None:
     """The last good month to date before ``day``, as (day, value), when ``day``'s fell more than
-    ``FALL_TOLERANCE_USD`` below it: a bad source read, such as a provider meter dropping to 0 mid-month.
+    :func:`tolerance_usd` of it below it: a bad source read, such as a provider meter dropping to 0
+    mid-month.
 
-    "Good" is as :func:`trend_daily` counts it: a day that itself fell is skipped, and an unknown day
-    leaves nothing to compare with. ``None`` when ``day``'s month to date did not fall, or is unknown.
+    "Good" is as :func:`trend_daily` counts it: a day that itself fell more than a cent is skipped, and
+    an unknown day leaves nothing to compare with. ``None`` when ``day``'s month to date did not fall
+    that far, or is unknown.
     """
     before: tuple[date, float] | None = None
     for d in sorted(trend):
@@ -222,7 +233,7 @@ def fell_from(trend: Mapping[date, float | None], day: date) -> tuple[date, floa
         elif before is None or mtd >= before[1] - FALL_TOLERANCE_USD:
             before = (d, mtd)
     now = trend.get(day)
-    if now is None or before is None or now >= before[1] - FALL_TOLERANCE_USD:
+    if now is None or before is None or now >= before[1] - tolerance_usd(before[1]) - 1e-9:
         return None
     return before
 

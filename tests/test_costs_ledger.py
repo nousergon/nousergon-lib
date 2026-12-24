@@ -246,6 +246,13 @@ class FakeConn:
         pass
 
 
+class Published:
+    """What ``krepis.alerts.publish`` returns: ``any_ok`` true when a channel delivered."""
+
+    def __init__(self, any_ok: bool) -> None:
+        self.any_ok = any_ok
+
+
 class FakeAlerts:
     def __init__(self) -> None:
         self.sent: list[str] = []
@@ -254,7 +261,7 @@ class FakeAlerts:
     def publish(self, message: str, **kwargs: object) -> object:
         self.sent.append(message)
         self.calls.append({"message": message, **kwargs})
-        return None
+        return Published(True)
 
     def budget_pages(self) -> list[dict[str, object]]:
         return [c for c in self.calls if str(c.get("dedup_key", "")).startswith("cost-ledger:budget:")]
@@ -1611,11 +1618,25 @@ def test_a_month_to_date_that_falls_to_zero_shows_the_last_good_one_as_stale() -
     assert rows[TOTAL_ID]["mtd_usd"] == 9.0  # the total carries the good figure, not the fallen one
 
 
-def test_a_small_fall_within_tolerance_is_shown_as_read() -> None:
-    stored = provider_days("vendor_a", {8: 8.0, 9: 9.0, 10: 8.995})
+@pytest.mark.parametrize(
+    ("good", "now"),
+    [(9.0, 8.995), (9.0, 8.01), (100.0, 98.01)],  # within max(1, 2% of the good figure)
+)
+def test_a_fall_within_the_reconciliation_tolerance_is_shown_as_read(good: float, now: float) -> None:
+    stored = provider_days("vendor_a", {8: good - 1.0, 9: good, 10: now}, budget=200.0)
     row = next(r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10)) if r["line_id"] == "vendor_a")
-    assert row["mtd_usd"] == pytest.approx(8.995, abs=0.01) and row["data_through"] == "2026-03-10"
+    assert row["mtd_usd"] == pytest.approx(now, abs=0.01) and row["data_through"] == "2026-03-10"
     assert row["status"] != "stale"
+
+
+@pytest.mark.parametrize(
+    ("good", "now"),
+    [(9.0, 7.99), (100.0, 97.99)],  # just past max(1, 2% of the good figure)
+)
+def test_a_fall_past_the_reconciliation_tolerance_is_stale(good: float, now: float) -> None:
+    stored = provider_days("vendor_a", {8: good - 1.0, 9: good, 10: now}, budget=200.0)
+    row = next(r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10)) if r["line_id"] == "vendor_a")
+    assert row["mtd_usd"] == good and row["data_through"] == "2026-03-09" and row["status"] == "stale"
 
 
 def test_fell_from_finds_the_last_good_day_and_skips_an_earlier_fall() -> None:
@@ -1623,6 +1644,8 @@ def test_fell_from_finds_the_last_good_day_and_skips_an_earlier_fall() -> None:
     assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 0.0}, d[3]) == (d[2], 9.0)
     assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 0.0, d[4]: 0.0}, d[4]) == (d[2], 9.0)
     assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 8.995}, d[3]) is None
+    assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 8.5}, d[3]) is None  # a refund: under $1 and 2%
+    assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 8.5, d[4]: 0.0}, d[4]) == (d[2], 9.0)  # 8.5 fell a cent+
     assert fell_from({d[1]: 5.0, d[2]: None, d[3]: 0.0}, d[3]) is None  # nothing known to compare with
     assert fell_from({d[1]: 5.0, d[2]: 9.0}, d[2]) is None
 
@@ -1968,3 +1991,21 @@ def test_no_expense_document_names_it_as_the_missing_source(world: tuple[FakeS3,
     rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
     assert rows[TOTAL_ID]["mtd_usd"] is None
     assert "the expense document's provider snapshot for 2026-03" in rows[TOTAL_ID]["note"]
+
+
+def test_a_budget_page_that_reached_no_channel_is_sent_again_next_run(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    over_budget(s3)
+
+    class NoChannel(FakeAlerts):
+        def publish(self, message: str, **kwargs: object) -> object:
+            _ = super().publish(message, **kwargs)
+            return Published(False)
+
+    summary = run(live(tmp, s3, db, IN_WINDOW, NoChannel()))
+    assert summary["budget_alerts"] == []
+    assert "budget alerts: vendor_a: reached no channel" in cast(list[str], summary["errors"])
+    assert LedgerState.load(tmp / settings(shadow=False).state_file).budget_paged == []
+    alerts = FakeAlerts()
+    assert run(live(tmp, s3, db, OUT_OF_WINDOW, alerts))["budget_alerts"] == ["vendor_a"]
+    assert len(alerts.budget_pages()) == 1

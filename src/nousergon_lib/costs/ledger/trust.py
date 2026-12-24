@@ -20,13 +20,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Protocol, cast
 
 from nousergon_lib.costs.ledger.config import LineSpec
-from nousergon_lib.costs.ledger.lines import lines_from, num, ts
+from nousergon_lib.costs.ledger.lines import RECON_MIN_USD, RECON_PCT, lines_from, num, tolerance_usd, ts
 from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, STALE_AFTER_DAYS, TOTAL_ID
 
 UTC = timezone.utc
 Row = dict[str, object]
-RECON_MIN_USD = 1.0
-RECON_PCT = 0.02
 MATCH_WITHIN = timedelta(hours=6)
 UNGRADED_AFTER = timedelta(hours=48)
 STAND_DOWN_DAYS = 2
@@ -86,10 +84,6 @@ class Reference:
 
 def whole(v: float | None) -> int | None:
     return None if v is None else round(v)
-
-
-def tolerance_usd(reference: float) -> float:
-    return max(RECON_MIN_USD, RECON_PCT * abs(reference))
 
 
 def compare(
@@ -548,6 +542,15 @@ def send_alerts(
     return Delivery(sent, pending, errors)
 
 
+def delivered(result: object) -> bool:
+    """Whether :func:`krepis.alerts.publish` says a channel delivered the page, as
+    :func:`nousergon_lib.actions_workflows.delivered` reads it (not imported: that module is a CLI with
+    GitHub clients the ledger does not need). ``publish`` returns normally when the intake event was
+    recorded but no channel delivered it; only ``any_ok`` true is a delivery.
+    """
+    return getattr(result, "any_ok", False) is True
+
+
 def send_budget_alerts(
     rows: Sequence[Row],
     period: str,
@@ -559,7 +562,8 @@ def send_budget_alerts(
 
     ``paged`` holds the (line_id, month) pairs already paged; a pair in it is never paged again, so a
     line that drops back under and goes over again that month stays quiet. ``sent`` names the lines
-    paged now; the caller records them. A failed page is not sent, so the next run tries again. A
+    paged now; the caller records them. A page that raised or reached no channel (:func:`delivered`) is
+    not sent, so the next run tries again. A
     forecast over budget (``going over``) never pages, and neither do the total and the AWS subtotal.
     """
     sent: list[str] = []
@@ -570,7 +574,7 @@ def send_budget_alerts(
             continue
         key = f"cost-ledger:budget:{line_id}:{period}"
         try:
-            _ = alerts.publish(
+            result = alerts.publish(
                 f"{r.get('service')} is over its budget: ${num(r.get('mtd_usd')) or 0:,.0f} month to date "
                 f"against a ${num(r.get('budget_usd')) or 0:,.0f} budget for {period}.",
                 severity="warning",
@@ -583,7 +587,13 @@ def send_budget_alerts(
                 action="open the Costs page, check what drove the line's spend, and cut it or raise its budget.",
                 details_url=page_url,
             )
-            sent.append(line_id)
         except Exception as exc:  # noqa: BLE001 - not recorded as paged, so the next run pages again
             errors.append(f"{line_id}: {type(exc).__name__}")
+            continue
+        # With KREPIS_ALERT_DRY_RUN set krepis reports delivery, so the pair is recorded: accepted, as a
+        # dry-run host is not live.
+        if delivered(result):
+            sent.append(line_id)
+        else:
+            errors.append(f"{line_id}: reached no channel")
     return Delivery(sent, [], errors)
