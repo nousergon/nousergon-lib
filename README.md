@@ -178,7 +178,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `floor_guard`: Stop when installed packages are older than the project requires.
 - `registry_validation`: Commands that check pinned actions and registries.
 - `principles`: The rules that `principles_review` reads.
-- `scan_exclusions`, `yaml_cache`, `yaml_strict`: Folders to skip in a scan; YAML parsed once; YAML that refuses repeated keys.
+- `scan_exclusions`, `yaml_cache`, `yaml_strict`, `config_refusal`: Folders to skip in a scan; YAML parsed once; YAML that refuses repeated keys; say why a config was refused, without quoting it.
 
 ### Made for Nous Ergon's own systems
 

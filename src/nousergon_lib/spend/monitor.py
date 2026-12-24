@@ -37,11 +37,10 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-import yaml
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.aws_region import resolve_region
-from pydantic import ValidationError
 
+from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.spend.meters import Secret, deepinfra
@@ -149,27 +148,6 @@ def measure(
                                 max_age=MAX_AGE, final_at=now)], reported
 
 
-def _declared(loc: tuple[int | str, ...]) -> str:
-    """The start of ``loc`` that cannot come from the input: declared field names, each with a list position."""
-    names = SpendConfig.model_fields.keys() | DeepInfraSource.model_fields.keys()
-    kept: list[str] = []
-    for part in loc:
-        if part not in names and not (isinstance(part, int) and kept and kept[-1] in names):
-            break
-        kept.append(str(part))
-    return ".".join(kept) or "top level"
-
-
-def _refusal(exc: Exception) -> str:
-    """Where a config is wrong: names this package declares, and positions. Never a value or an unknown key."""
-    if isinstance(exc, ValidationError):
-        return "; ".join(f"{_declared(error['loc'])}: {error['type']}" for error in exc.errors(
-            include_url=False, include_context=False, include_input=False))
-    if isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark is not None:
-        return f"{type(exc).__name__} at line {exc.problem_mark.line + 1}"
-    return failure_location(exc)
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.spend.monitor", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -180,7 +158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = SpendConfig.model_validate(safe_load_unique(args.config.read_text(encoding="utf-8")))
     except Exception as exc:  # noqa: BLE001 - a library's own message can quote the rejected value
-        print(json.dumps({"step": "config", "error": _refusal(exc)}), flush=True)
+        print(json.dumps({"step": "config", "error": config_refusal(exc, SpendConfig, DeepInfraSource)}), flush=True)
         return 1
     now = datetime.now(timezone.utc)
     run_id = os.environ.get("INVOCATION_ID") or str(uuid4())

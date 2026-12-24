@@ -69,18 +69,17 @@ from pathlib import Path
 from typing import Annotated, Literal, Protocol, cast
 from uuid import uuid4
 
-import yaml
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs] - untyped SDK
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import Self
 
+from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.cost_gate.grade import (  # the glob semantics the pre-merge cost gate already uses
     action_matches,
     globs_overlap,
     is_wildcard_pattern,
     pattern_within,
 )
-from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -1452,18 +1451,6 @@ def _iam_client() -> IamClient:
     return cast(IamClient, boto3.client("iam"))  # pyright: ignore[reportUnknownMemberType] - SDK boundary
 
 
-def _refusal(exc: Exception) -> str:
-    """Declared field paths and error categories, never config values."""
-    if isinstance(exc, ValidationError):
-        return "; ".join(
-            f"{'.'.join(str(part) for part in error['loc'][:1]) or 'top level'}: {error['type']}"
-            for error in exc.errors(include_url=False, include_context=False, include_input=False)
-        )
-    if isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark is not None:
-        return f"{type(exc).__name__} at line {exc.problem_mark.line + 1}"
-    return failure_location(exc)
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.costs.capability", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1481,7 +1468,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = load_config(args.config)
     except Exception as exc:  # noqa: BLE001 - parser messages can expose config values
-        print(json.dumps({"step": "config", "run_id": run_id, "error": _refusal(exc)}), flush=True)
+        reason = config_refusal(
+            exc, CapabilityConfig, CapabilityGate, Enforcement, ServiceLine,
+            TemporaryAllocation, Declaration, ScopeGrants,
+        )
+        print(json.dumps({"step": "config", "run_id": run_id, "error": reason}), flush=True)
         return 1
     fixture: Path | None = args.auth_details_fixture
 
