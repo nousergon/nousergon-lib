@@ -20,7 +20,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable, Protocol, runtime_checkable
 
 from nousergon_lib.gates.keys import gate_prefix
 from nousergon_lib.gates.result import GateResult, gate_state_for
@@ -168,7 +168,7 @@ class PhaseRow:
     read_on: str | None
     blocked_by: str | None
 
-    def to_dict(self, generated_utc: str) -> dict[str, Any]:
+    def to_dict(self, generated_utc: str) -> dict[str, object]:
         return {
             "decision_id": self.phase.tracker,
             "phase": self.phase.id,
@@ -224,8 +224,8 @@ class Ladder:
     def unmeasured(self) -> int:
         return sum(1 for r in self.rows if r.gate_state == "UNMEASURED")
 
-    def to_dict(self) -> dict[str, Any]:
-        document: dict[str, Any] = {
+    def to_dict(self) -> dict[str, object]:
+        document: dict[str, object] = {
             "schema_version": LADDER_SCHEMA_VERSION,
             "trading_day": self.trading_day.isoformat(),
             "generated_utc": self.generated_utc,
@@ -385,7 +385,7 @@ LADDER_SCHEMA_PATH = Path(__file__).parent / "schemas" / "phase_ladder.v1.json"
 
 
 @lru_cache(maxsize=1)
-def ladder_schema() -> dict[str, Any]:
+def ladder_schema() -> dict[str, object]:
     """The ``phase_ladder.v1`` JSON Schema, loaded once.
 
     A missing schema is a broken build, not a degraded read: it ships inside the
@@ -399,8 +399,35 @@ def ladder_schema() -> dict[str, Any]:
     return json.loads(LADDER_SCHEMA_PATH.read_text(encoding="utf-8"))
 
 
+class _ValidationError(Protocol):
+    @property
+    def path(self) -> Iterable[str | int]: ...
+
+    @property
+    def message(self) -> str: ...
+
+
+class _LadderValidator(Protocol):
+    def iter_errors(self, instance: object) -> Iterable[_ValidationError]: ...
+
+
+@runtime_checkable
+class _ValidatorFactory(Protocol):
+    def check_schema(self, schema: dict[str, object]) -> None: ...
+
+    def __call__(self, schema: dict[str, object]) -> _LadderValidator: ...
+
+
+def _validator_factory(value: object) -> _ValidatorFactory:
+    # jsonschema's stubs leave these methods incomplete. Check the boundary
+    # against just the API used here, without asserting a concrete class.
+    if not isinstance(value, _ValidatorFactory):
+        raise TypeError("JSON Schema validator must be callable and provide check_schema")
+    return value
+
+
 @lru_cache(maxsize=1)
-def _ladder_validator() -> Any:
+def _ladder_validator() -> _LadderValidator:
     try:
         from jsonschema import Draft202012Validator
     except ImportError as exc:  # pragma: no cover - exercised by the extras matrix
@@ -411,11 +438,12 @@ def _ladder_validator() -> Any:
             "reaches a console that renders it as state."
         ) from exc
     schema = ladder_schema()
-    Draft202012Validator.check_schema(schema)
-    return Draft202012Validator(schema)
+    factory = _validator_factory(Draft202012Validator)
+    factory.check_schema(schema)
+    return factory(schema)
 
 
-def validate_ladder_document(document: dict[str, Any]) -> None:
+def validate_ladder_document(document: dict[str, object]) -> None:
     """Refuse a ladder document that does not conform to ``phase_ladder.v1``.
 
     Producer-side validation: a malformed ladder is refused before it reaches

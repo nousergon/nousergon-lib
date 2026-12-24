@@ -21,7 +21,7 @@ import datetime as dt
 from collections.abc import Iterable, MutableMapping
 from dataclasses import dataclass
 from functools import wraps
-from typing import Any, Callable, cast
+from typing import Callable, ParamSpec, TypeVar
 
 __all__ = [
     "CLAUSE_FUNCTION_PREFIX",
@@ -62,7 +62,7 @@ class Clause:
     #: the moment of the read. `console-policy` §5.1's third field.
     as_of: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "name": self.name,
             "requirement": self.requirement,
@@ -147,7 +147,11 @@ class ClauseMisconfiguredError(ValueError):
     """
 
 
-def contained(fn: Callable[..., Clause]) -> Callable[..., Clause]:
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def contained(fn: Callable[_P, _R]) -> Callable[_P, _R | Clause]:
     """``fn``, with any escaped exception turned into an UNMEASURABLE clause.
 
     **No gate clause may raise into its caller.** A clause is one reading among
@@ -172,7 +176,7 @@ def contained(fn: Callable[..., Clause]) -> Callable[..., Clause]:
     """
 
     @wraps(fn)
-    def _guarded(*args: Any, **kwargs: Any) -> Clause:
+    def _guarded(*args: _P.args, **kwargs: _P.kwargs) -> _R | Clause:
         try:
             return fn(*args, **kwargs)
         except ClauseMisconfiguredError:
@@ -190,11 +194,11 @@ def contained(fn: Callable[..., Clause]) -> Callable[..., Clause]:
                 "the system, and it does not darken the other clauses",
             )
 
-    _guarded._contained = True  # type: ignore[attr-defined]
+    _guarded.__dict__["_contained"] = True
     return _guarded
 
 
-def contain_clause_exceptions(namespace: MutableMapping[str, Any], *, prefix: str = CLAUSE_FUNCTION_PREFIX) -> int:
+def contain_clause_exceptions(namespace: MutableMapping[str, object], *, prefix: str = CLAUSE_FUNCTION_PREFIX) -> int:
     """Wrap every ``prefix``-named callable in ``namespace`` with :func:`contained`.
 
     Called once at import time from the bottom of a clause module, with
@@ -211,13 +215,9 @@ def contain_clause_exceptions(namespace: MutableMapping[str, Any], *, prefix: st
             continue
         if getattr(value, "_contained", False):
             continue
-        # `cast`, not a looser signature on `contained`: the wrapper's contract
-        # IS "a callable returning a Clause", and widening it to `object` to
-        # satisfy a walk over `globals()` would let a non-clause function be
-        # wrapped and rendered as a clause row. The narrowing is unprovable here
-        # — a namespace walk has no types — and the prefix convention is what
-        # carries it, which the module docstring states.
-        namespace[name] = contained(cast("Callable[..., Clause]", value))
+        # The prefix convention identifies clauses; the namespace cannot prove
+        # their return type. Preserve successful returns without asserting one.
+        namespace[name] = contained(value)
         wrapped += 1
     if wrapped == 0:
         raise ClauseMisconfiguredError(
