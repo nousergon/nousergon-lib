@@ -4,23 +4,29 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from nousergon_lib.release_follow import Follower, Json, Settings, run
 
 OLD, NEW = b"old-lock", b"new-lock"
+CONFIG = ("product/config.yaml",)
 TEMPLATE = "https://github.com/example/product/releases/download/v{version}/{asset}"
 
 
 class FakeGitHub:
-    def __init__(self, *, assets: list[str], pulls: list[Json], head: str | None = None,
-                 head_message: str = "", mergeable: bool | None = True, pull: Json | None = None,
-                 commits: dict[str, str] | None = None) -> None:
-        self.assets, self.pulls, self.head = assets, pulls, head
-        self.head_message, self.mergeable, self.pull = head_message, mergeable, pull or {}
-        self.commits = commits or {}
-        self.posted: list[str] = []
+    """``pull`` is the open proposal as GitHub states it alone; ``commits`` maps a commit to its first line."""
+
+    def __init__(self, *, assets: tuple[str, ...] = ("host.lock",), pulls: tuple[Json, ...] = (),
+                 pull: Json | None = None, commits: dict[str, str] | None = None, closer: str = "User",
+                 author: str = "github-actions[bot]") -> None:
+        self.assets, self.pulls, self.pull, self.commits = assets, pulls, pull or {}, commits or {}
+        self.closer, self.author = closer, author
+        self.written: list[tuple[str, Json]] = []
 
     def get(self, path: str) -> object:
+        name = path.removeprefix("/repos/example/config/")
         if path.startswith("/repos/example/product/releases"):
             return [] if "page=1" not in path else [
                 {"tag_name": "v1.0.1", "draft": False, "prerelease": False, "published_at": "2026-12-23T00:00:00Z",
@@ -29,34 +35,28 @@ class FakeGitHub:
                 {"tag_name": "v1.0.0", "draft": False, "prerelease": False, "published_at": "2026-12-01T00:00:00Z",
                  "assets": [{"name": "host.lock"}]},
             ]
-        if "/pulls?" in path:
-            return self.pulls
-        if "/git/matching-refs/" in path:
-            return [] if self.head is None else [{"ref": "refs/heads/release-follow/example",
-                                                  "object": {"sha": self.head}}]
-        if self.head is not None and path.endswith(f"/git/commits/{self.head}"):
-            return {"message": self.head_message, "tree": {"sha": "h" * 40}}
-        if (sha := path.rsplit("/", 1)[-1]) in self.commits:
-            return {"message": self.commits[sha]}
-        if "/git/commits/" in path:
-            return {"tree": {"sha": "t" * 40}}
-        if "/pulls/" in path:
-            return {"mergeable": self.mergeable, **self.pull}
+        if name.startswith("pulls?"):
+            return list(self.pulls)
+        if name.startswith("pulls/"):
+            return self.pull
+        if name.startswith("issues/"):
+            return {"closed_by": {"type": self.closer}}
+        if name.startswith("git/matching-refs/"):
+            return [{"ref": "refs/heads/release-follow/example"}] if self.pulls else []
+        if name.startswith("git/commits/"):
+            return {"message": self.commits.get(name[-40:], "base"), "tree": {"sha": "t" * 40}}
+        if name.startswith("commits/"):
+            return {"author": {"login": self.author}, "commit": {"verification": {"verified": True}}}
         raise AssertionError(path)
 
     def post(self, path: str, body: Json) -> object:
-        self.posted.append(path)
+        self.written.append((path.removeprefix("/repos/example/config/"), body))
         return {"sha": "c" * 40}
 
-    def patch(self, path: str, body: Json) -> object:
-        self.posted.append(f"PATCH {path} {json.dumps(body, sort_keys=True)}")
-        return {}
+    patch = post
 
 
-BODIES: list[str] = []
-
-
-def follower(tmp_path: Path, github: FakeGitHub, opened: list[str]) -> Follower:
+def follower(tmp_path: Path, github: FakeGitHub, asked: list[object], *, merge: tuple[str, ...] = ()) -> Follower:
     config = tmp_path / "product" / "config.yaml"
     config.parent.mkdir()
     release = json.dumps({"version": "1.0.0", "lock_sha256": hashlib.sha256(OLD).hexdigest(), "staged": False},
@@ -75,66 +75,99 @@ def follower(tmp_path: Path, github: FakeGitHub, opened: list[str]) -> Follower:
   release_url_template: "{TEMPLATE}"
   metric: {{namespace: Example, region: example-region}}
 """)
-    settings = Settings(agent_pr_workflow="example/config/agent-pr.yml", follow=("product/config.yaml",))
+    settings = Settings(agent_pr_workflow="example/config/agent-pr.yml", follow=CONFIG,
+                        merge=merge)
     return Follower(settings, tmp_path, "example/config", "b" * 40, github, fetch=lambda url: NEW,
-                    open_pull=lambda branch, title, body: opened.append(branch) or BODIES.append(body) or True,
+                    open_pull=lambda branch, title, body: asked.append(title) or True,
+                    merge_pull=lambda pull, head: asked.append((pull, head)) or True,
                     now=datetime(2026, 12, 23, 6, tzinfo=timezone.utc))
 
 
-def test_a_release_without_its_lock_is_a_failure_not_up_to_date(tmp_path: Path, capsys) -> None:
-    opened: list[str] = []
-    github = FakeGitHub(assets=["other.lock"], pulls=[])
-    assert run(follower(tmp_path, github, opened), "test") == 1
+THIS, OLDER = "chore(example): follow release 1.0.1", "chore(example): follow release 1.0.0.9"
+HEAD = "h" * 40
+
+
+def proposal(state: str, message: str, *, mergeable: bool | None = True, **more: Any) -> FakeGitHub:
+    """GitHub with one open proposal whose commit offers what ``message`` says."""
+    pull: Json = {"number": 5, "state": "open", "merged_at": None, "head": {"sha": HEAD}}
+    return FakeGitHub(pulls=(pull,), commits={HEAD: message}, **{
+        "pull": {**pull, "commits": 1, "mergeable": mergeable, "mergeable_state": state}, **more})
+
+
+def outcome(tmp_path: Path, github: FakeGitHub, capsys: pytest.CaptureFixture[str],
+            merge: tuple[str, ...] = ()) -> tuple[Json, list[object]]:
+    asked: list[object] = []
+    status = run(follower(tmp_path, github, asked, merge=merge), "test")
     line = json.loads(capsys.readouterr().out)
+    assert status == (line["outcome"] == "failed")
+    return line, asked
+
+
+def test_a_release_without_its_lock_is_a_failure_not_up_to_date(tmp_path: Path, capsys) -> None:
+    github = FakeGitHub(assets=("other.lock",))
+    line, asked = outcome(tmp_path, github, capsys)
     assert (line["outcome"], line["reason"]) == ("failed", "release_without_lock")
-    assert not opened and not github.posted
+    assert not asked and not github.written
 
 
-def test_a_pin_pull_request_already_open_is_not_opened_twice(tmp_path: Path, capsys) -> None:
-    opened: list[str] = []
-    github = FakeGitHub(assets=["host.lock"], pulls=[])
-    assert run(follower(tmp_path, github, opened), "test") == 0
-    assert opened == ["release-follow/example"]
-    assert github.posted == ["/repos/example/config/git/trees", "/repos/example/config/git/commits",
-                             "/repos/example/config/git/refs"]
-    tree = (tmp_path / "product" / "config.yaml").read_text()
-    assert '"version": "1.0.0"' in tree  # the checkout is never edited; the commit carries the change
-
-    title = "chore(example): follow release 1.0.1"
-    github.pulls, github.posted = [{"number": 5, "state": "open", "merged_at": None, "title": title}], []
-    github.head, github.head_message, github.pull = "h" * 40, title, {"title": title, "body": BODIES[-1]}
-    (again := tmp_path / "again").mkdir()
-    assert run(follower(again, github, opened), "test") == 0
-    assert opened == ["release-follow/example"] and not github.posted
-    assert json.loads(capsys.readouterr().out.splitlines()[-1])["outcome"] == "pull_open"
+def test_a_newer_release_is_offered_once_and_the_checkout_is_never_edited(tmp_path: Path, capsys) -> None:
+    github = FakeGitHub()
+    line, asked = outcome(tmp_path, github, capsys)
+    assert (line["outcome"], asked) == ("opened", [THIS])
+    assert [path for path, _ in github.written] == ["git/trees", "git/commits", "git/refs"]
+    assert '"version": "1.0.0"' in (tmp_path / "product" / "config.yaml").read_text()
 
 
-def test_a_newer_release_moves_the_open_proposal_its_words_are_repaired_and_a_decline_holds(
-        tmp_path: Path, capsys) -> None:
-    opened: list[str] = []
-    stale = "chore(example): follow release 1.0.0.9"
-    old: Json = {"number": 5, "state": "open", "merged_at": None, "title": stale}
-    github = FakeGitHub(assets=["host.lock"], pulls=[old], head="h" * 40, head_message=stale)
-    assert run(follower(tmp_path, github, opened), "test") == 0
-    assert not opened  # no second proposal for the same pin
-    assert github.posted[:2] == ["/repos/example/config/git/trees", "/repos/example/config/git/commits"]
-    assert github.posted[2] == 'PATCH /repos/example/config/git/refs/heads/release-follow/example {"force": true, "sha": "' + "c" * 40 + '"}'
-    assert github.posted[3].startswith('PATCH /repos/example/config/pulls/5 {"body": ')
-    assert '"title": "chore(example): follow release 1.0.1"' in github.posted[3]
-    assert json.loads(capsys.readouterr().out)["outcome"] == "updated"
+@pytest.mark.parametrize(("state", "message", "mergeable"), [
+    ("clean", OLDER, True),  # green: a newer release does not take away what a person is about to merge
+    ("blocked", THIS, True),  # red or running: offering the same version again would change nothing
+    ("unknown", OLDER, None),  # GitHub is still computing
+])
+def test_a_standing_proposal_is_neither_doubled_nor_merged_without_the_setting(
+        tmp_path: Path, capsys, state: str, message: str, mergeable: bool | None) -> None:
+    github = proposal(state, message, mergeable=mergeable)
+    line, asked = outcome(tmp_path, github, capsys)
+    assert line["outcome"] == "pull_open" and not asked and not github.written
 
-    # The branch moved but the retitle failed: the next run repairs the words and touches nothing else.
-    github.posted, github.head_message, github.pull = [], "chore(example): follow release 1.0.1", {"title": stale}
-    (repair := tmp_path / "repair").mkdir()
-    assert run(follower(repair, github, opened), "test") == 0
-    assert len(github.posted) == 1 and github.posted[0].startswith("PATCH /repos/example/config/pulls/5 ")
-    assert json.loads(capsys.readouterr().out)["outcome"] == "updated"
 
-    # Closed unmerged under a stale title: the decline is read from its head commit, so 1.0.1 stays declined.
-    declined: Json = {"number": 6, "state": "closed", "merged_at": None, "title": stale, "head": {"sha": "d" * 40}}
-    github.pulls, github.posted, github.head = [declined], [], None
-    github.commits = {"d" * 40: "chore(example): follow release 1.0.1"}
-    (again := tmp_path / "again").mkdir()
-    assert run(follower(again, github, opened), "test") == 0
-    assert not opened and not github.posted
-    assert json.loads(capsys.readouterr().out)["outcome"] == "declined"
+@pytest.mark.parametrize(("state", "message", "mergeable"), [("blocked", OLDER, True), ("dirty", THIS, False)])
+def test_a_proposal_that_cannot_merge_gives_way_to_a_new_pull_request_whose_checks_run(
+        tmp_path: Path, capsys, state: str, message: str, mergeable: bool) -> None:
+    github = proposal(state, message, mergeable=mergeable)
+    line, asked = outcome(tmp_path, github, capsys, merge=CONFIG)
+    assert (line["outcome"], asked) == ("replaced", [THIS])
+    assert github.written[-2:] == [("pulls/5", {"state": "closed"}),
+                                   ("git/refs/heads/release-follow/example", {"sha": "c" * 40, "force": True})]
+
+
+def test_a_green_proposal_is_merged_at_its_exact_commit_only_where_the_settings_say_so(tmp_path: Path, capsys) -> None:
+    github = proposal("clean", OLDER)
+    line, asked = outcome(tmp_path, github, capsys, merge=CONFIG)
+    assert (line["outcome"], asked) == ("merged", [(5, HEAD)])
+    assert github.written == [("issues/5/labels", {"labels": ["complexity:low"]})]
+    with pytest.raises(ValueError, match="follow does not"):
+        _ = Settings(agent_pr_workflow="a/b/c.yml", follow=("one.yaml",), merge=("two.yaml",))
+
+
+@pytest.mark.parametrize("change", ["second commit", "pushed by a person"])
+def test_what_somebody_else_put_on_the_branch_is_never_merged(tmp_path: Path, capsys, change: str) -> None:
+    github = proposal("clean", THIS, author="someone" if change == "pushed by a person" else "github-actions[bot]")
+    if change == "second commit":
+        github.pull["commits"] = 2
+    line, asked = outcome(tmp_path, github, capsys, merge=CONFIG)
+    assert line["outcome"] == "pull_open" and not asked and not github.written
+
+
+def test_a_refused_merge_fails_the_run(tmp_path: Path, capsys) -> None:
+    refusing = follower(tmp_path, proposal("clean", THIS), [], merge=CONFIG)
+    refusing.merge_pull = lambda pull, head: False
+    assert run(refusing, "test") == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == "pull_not_merged"
+
+
+@pytest.mark.parametrize(("closer", "expected"), [("User", "declined"), ("Bot", "opened")])
+def test_only_a_version_that_a_person_closed_is_declined(tmp_path: Path, capsys, closer: str, expected: str) -> None:
+    closed: Json = {"number": 6, "state": "closed", "merged_at": None, "head": {"sha": "d" * 40}}
+    github = FakeGitHub(pulls=(closed,), commits={"d" * 40: THIS}, closer=closer)
+    line, _ = outcome(tmp_path, github, capsys)
+    assert line["outcome"] == expected
