@@ -28,7 +28,52 @@ from __future__ import annotations
 import json
 from datetime import date as _date
 from datetime import timedelta as _td
-from typing import Any
+from typing import Protocol, cast
+
+
+class S3BodyLike(Protocol):
+    """The only part of an S3 ``StreamingBody`` this module reads."""
+
+    def read(self) -> bytes: ...
+
+
+class S3ObjectLike(Protocol):
+    """The only part of an S3 GetObject response this module reads.
+
+    Response payloads are ``Mapping[str, Mapping[str, Any]]`` in botocore's
+    own annotations, which strict mode cannot expand into an indexed,
+    typed ``StreamingBody``.  This module therefore names the single lookup it
+    performs, so the ``{"Body": ...}`` key boto3 documents is spelled once here
+    rather than being read off an untyped mapping at each call site.
+    """
+
+    def __getitem__(self, key: str) -> S3BodyLike: ...
+
+
+class S3GetObjectClientLike(Protocol):
+    """The only part of a ``boto3.client("s3")`` this module calls."""
+
+    def get_object(self, Bucket: str, Key: str) -> S3ObjectLike: ...
+
+
+def _client_error_code(error: object) -> str:
+    """Return ``Error.Code`` from a botocore ``ClientError``, or ``""``.
+
+    botocore ships no type stubs, so its ``ClientError`` reaches this module as
+    an unknown type; the parameter is therefore ``object`` and the two
+    attributes read here are narrowed at the boundary instead of trusting an
+    annotation.  A payload that carries no ``response`` mapping, no ``Error``
+    mapping, or no string ``Code`` reads as the empty string, which the caller
+    treats as "not one of the expected miss codes" and re-raises.
+    """
+    response = cast("object", getattr(error, "response", None))
+    if not isinstance(response, dict):
+        return ""
+    section = cast("dict[object, object]", response).get("Error")
+    if not isinstance(section, dict):
+        return ""
+    code = cast("dict[object, object]", section).get("Code")
+    return code if isinstance(code, str) else ""
 
 
 def fallback_research_date_keys(
@@ -78,10 +123,10 @@ def fallback_research_date_keys(
 
 
 def try_read_s3_json(
-    s3_client: Any,
+    s3_client: S3GetObjectClientLike,
     bucket: str,
     key: str,
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     """Read a single S3 JSON object, returning ``None`` on a resolvable miss.
 
     This is deliberately forgiving on transient errors (permission,
@@ -111,12 +156,17 @@ def try_read_s3_json(
 
     try:
         obj = s3_client.get_object(Bucket=bucket, Key=key)
-        body = obj["Body"].read()
+        body: bytes = obj["Body"].read()
         if not body:
             return None
-        return json.loads(body.decode("utf-8"))
+        # The document is not checked here: json.loads cannot prove the shape
+        # of what it returns, and this helper's contract is "the parsed
+        # document, or None" — no runtime schema validation, no conversion of
+        # arrays or scalars.  The cast only tells the type checker what the
+        # annotation promises callers.
+        return cast("dict[str, object]", json.loads(body.decode("utf-8")))
     except ClientError as e:
-        code = e.response.get("Error", {}).get("Code", "")
+        code = _client_error_code(e)
         # "NoSuchKey", "AccessDenied", 403, 404 — these are expected for
         # a key that simply doesn't exist or isn't readable.
         if code in ("NoSuchKey", "AccessDenied", "403", "404"):
@@ -127,10 +177,10 @@ def try_read_s3_json(
 
 
 def load_json_with_fallback(
-    s3_client: Any,
+    s3_client: S3GetObjectClientLike,
     bucket: str,
     keys: list[str],
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     """Walk a priority-ordered list of S3 keys, returning the first payload found.
 
     Parameters
