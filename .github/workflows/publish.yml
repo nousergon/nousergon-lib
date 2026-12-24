@@ -5,7 +5,7 @@ name: Publish to PyPI
 # (setuptools-scm in pyproject.toml), so no pull request edits a version and nothing pushes a commit to main.
 #
 # For a minor or major release, push an annotated tag (git tag -a v1.2.0) on the newest main commit and start this
-# workflow by hand. After a failed run, the next run on main (or one started by hand) first finishes that release.
+# workflow by hand. After a failed run, the next run on main (or one started by hand) finishes that release too.
 # PyPI's trusted publisher names this file and the environment "pypi": renaming either stops publishing.
 
 on:
@@ -27,7 +27,8 @@ jobs:
     permissions:
       contents: read
     outputs:
-      versions: ${{ steps.next.outputs.versions }}
+      version: ${{ steps.next.outputs.version }}
+      previous: ${{ steps.next.outputs.previous }}
       sha: ${{ steps.next.outputs.sha }}
       tag: ${{ steps.next.outputs.tag }}
     steps:
@@ -84,16 +85,10 @@ jobs:
   locks:
     name: Attach the host locks to the release
     needs: [build, tag, publish]
-    # The two newest, oldest first, also when this run had nothing to publish: an earlier run may have stopped before the
-    # locks. A version that has them ends at once.
+    # Also when this run had nothing to publish: an earlier run may have stopped before the locks.
     if: ${{ !cancelled() && !failure() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        version: ${{ fromJSON(needs.build.outputs.versions) }}
     permissions:
       contents: write
     steps:
@@ -103,7 +98,12 @@ jobs:
       - uses: ./.github/actions/host-locks
         with:
           package: nousergon-lib
-          version: ${{ matrix.version }}
+          version: ${{ needs.build.outputs.version }}
+      # The newest comes first, so that an older one that can't be locked does not hold it back.
+      - uses: ./.github/actions/host-locks
+        with:
+          package: nousergon-lib
+          version: ${{ needs.build.outputs.previous }}
 
   notify-main-failure:
     needs: [build, tag, publish, locks]

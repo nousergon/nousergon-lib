@@ -3,7 +3,7 @@ description: Attach hash locks for Python 3.12 hosts to the GitHub release of a 
 # Each locks/<name>.in names the package with its extras, and whatever else the host needs. It becomes the asset
 # <name>-host.lock, which nousergon_lib.host_deploy installs (`lock_asset`). The job needs `contents: write`.
 # A lock that is published is never replaced, because a host pins its digest. A run that stops publishes nothing, and the
-# next one tries again while the version is still the newest.
+# next one tries again. The caller asks for the newest version and the one before it.
 #
 # With `wheel`, a pull request proves its locks: they are compiled and installed with that file, and nothing is published.
 inputs:
@@ -57,12 +57,13 @@ runs:
         PIN: ${{ inputs.wheel && format(' @ file://{0}', inputs.wheel) || format('=={0}', inputs.version) }}
         SOURCES: ${{ inputs.wheel && 'locks' || 'host-locks-release/locks' }}
         VERIFY: ${{ inputs.verify }}
+        VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
         python -m pip install --quiet uv==0.11.32
-        "$GITHUB_ACTION_PATH/host_locks.sh" "$PACKAGE" "$PIN" "$SOURCES" "$RUNNER_TEMP/host-locks" "$RUNNER_TEMP/host-environments"
-        (cd "$RUNNER_TEMP/host-environments" && bash -euo pipefail -c "$VERIFY")
-        (cd "$RUNNER_TEMP/host-locks" && sha256sum -- *-host.lock) | tee -a "$GITHUB_STEP_SUMMARY"
+        "$GITHUB_ACTION_PATH/host_locks.sh" "$PACKAGE" "$PIN" "$SOURCES" "$RUNNER_TEMP/host-locks$VERSION" "$RUNNER_TEMP/host-environments$VERSION"
+        (cd "$RUNNER_TEMP/host-environments$VERSION" && bash -euo pipefail -c "$VERIFY")
+        (cd "$RUNNER_TEMP/host-locks$VERSION" && sha256sum -- *-host.lock) | tee -a "$GITHUB_STEP_SUMMARY"
     - name: Release the locks
       if: steps.release.outputs.missing && !inputs.wheel
       shell: bash
@@ -71,4 +72,4 @@ runs:
         GH_REPO: ${{ github.repository }}
         VERSION: ${{ inputs.version }}
       # With its assets, a release is created as a draft and shown only once they are all uploaded.
-      run: gh release create "v$VERSION" "$RUNNER_TEMP"/host-locks/*-host.lock --verify-tag --title "v$VERSION" --generate-notes
+      run: gh release create "v$VERSION" "$RUNNER_TEMP/host-locks$VERSION"/*-host.lock --verify-tag --title "v$VERSION" --generate-notes
