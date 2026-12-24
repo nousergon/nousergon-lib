@@ -45,11 +45,29 @@ class _OpenedArctic(Protocol):
     def get_library(self, name: str, *, create_if_missing: bool = False) -> Library: ...
 
 
+class _ReadRequestCtor(Protocol):
+    """The ``arcticdb.ReadRequest`` constructor as this module calls it.
+
+    ``date_range`` is spelled here because this module builds one from a
+    ``pd.Timestamp`` window, and the constructor's own stub is untyped. The
+    window's start is ``Timestamp - Timedelta``, whose stub admits ``NaT`` for
+    unparseable input, so it is declared as ``pd.Timestamp`` and the single
+    call site passes a real date.
+    """
+
+    def __call__(
+        self,
+        symbol: str,
+        date_range: tuple[pd.Timestamp, pd.Timestamp] | None = None,
+        columns: list[str] | None = None,
+    ) -> ReadRequest: ...
+
+
 class _ArcticModule(Protocol):
     """Attributes touched on a lazily imported ``arcticdb`` module."""
 
     Arctic: Callable[[str], _OpenedArctic]
-    ReadRequest: Callable[..., ReadRequest]
+    ReadRequest: _ReadRequestCtor
     DataError: type[object]
 
 
@@ -781,7 +799,11 @@ def _load_arctic_frames(
         requests.append(
             adb.ReadRequest(
                 symbol=sym,
-                date_range=(start_ts, end_ts),
+                # Timestamp - Timedelta is statically Timestamp | NaT; the
+                # window is built from a real timestamp so it is a Timestamp.
+                date_range=cast(
+                    "tuple[pd.Timestamp, pd.Timestamp]", (start_ts, end_ts)
+                ),
                 columns=list(columns) if columns is not None else None,
             )
         )

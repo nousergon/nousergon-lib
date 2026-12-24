@@ -28,7 +28,49 @@ from __future__ import annotations
 import json
 from datetime import date as _date
 from datetime import timedelta as _td
-from typing import Any
+from typing import Protocol, TypeAlias
+
+
+class _S3Body(Protocol):
+    """The ``StreamingBody`` boto3 returns in ``obj["Body"]``.
+
+    ``botocore`` leaves the body untyped, so only the one method this module
+    calls is declared.
+    """
+
+    def read(self) -> bytes: ...
+
+
+class _S3ObjectResponse(Protocol):
+    def __getitem__(self, key: str) -> _S3Body: ...
+
+
+class _S3Client(Protocol):
+    """The ``boto3.client("s3")`` surface :func:`try_read_s3_json` uses."""
+
+    def get_object(self, *, Bucket: str, Key: str) -> _S3ObjectResponse: ...
+
+
+# A decoded JSON object. The values are whatever ``json.loads`` produced, so
+# they are ``object``: a caller narrows a value (``isinstance``) before using
+# it as a typed one.
+JsonObject: TypeAlias = "dict[str, object]"
+
+
+def _as_json_object(value: object) -> JsonObject | None:
+    """Return ``value`` as a JSON object, or ``None`` if it is not one.
+
+    A document that is not a JSON object (a bare list or scalar) has no keys
+    to read, so it is a miss like an unparseable body: the contract is "an
+    object or ``None``", and returning the raw value would hand a caller a
+    non-dict it would then index.
+    """
+    if not isinstance(value, dict):
+        return None
+    values: JsonObject = {}
+    for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
+        values[str(key)] = item  # pyright: ignore[reportUnknownArgumentType]
+    return values
 
 
 def fallback_research_date_keys(
@@ -78,10 +120,10 @@ def fallback_research_date_keys(
 
 
 def try_read_s3_json(
-    s3_client: Any,
+    s3_client: _S3Client,
     bucket: str,
     key: str,
-) -> dict[str, Any] | None:
+) -> JsonObject | None:
     """Read a single S3 JSON object, returning ``None`` on a resolvable miss.
 
     This is deliberately forgiving on transient errors (permission,
@@ -114,7 +156,7 @@ def try_read_s3_json(
         body = obj["Body"].read()
         if not body:
             return None
-        return json.loads(body.decode("utf-8"))
+        return _as_json_object(json.loads(body.decode("utf-8")))
     except ClientError as e:
         code = e.response.get("Error", {}).get("Code", "")
         # "NoSuchKey", "AccessDenied", 403, 404 — these are expected for
@@ -127,10 +169,10 @@ def try_read_s3_json(
 
 
 def load_json_with_fallback(
-    s3_client: Any,
+    s3_client: _S3Client,
     bucket: str,
     keys: list[str],
-) -> dict[str, Any] | None:
+) -> JsonObject | None:
     """Walk a priority-ordered list of S3 keys, returning the first payload found.
 
     Parameters
