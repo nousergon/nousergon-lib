@@ -166,7 +166,6 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 ### Checks and tests
 
 - `testing`: Find new tests that run no new code, swallowed exceptions, and secrets read from the environment. Command: `testing.new_tests` †.
-- `pytest_time_shift`: Run a test suite as if it were some days later.
 - `principles`: The rules that `principles_review` reads.
 - `yaml_strict`, `config_refusal`: YAML that refuses repeated keys; say why a config was refused, without quoting it.
 
