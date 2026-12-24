@@ -664,6 +664,19 @@ def test_since_builds_every_product_that_the_change_reaches_and_no_other(
     assert rows[-1]["unreached"] == [name for name in ("example", "own", "waiting") if name not in built]
 
 
+def test_a_file_longer_than_the_first_limit_that_matches_it_is_refused(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    limits = 'allowed_files: ["*"]\nrefusal: configuration only\nmax_words: {"old/*.md": 4, "*.md": 2}\n'
+    repository.put("repository.yaml", limits)
+    for name, text in (("old/README.md", "one two three"), ("own/README.md", "one\ntwo"), ("own/three.txt", "one two three")):
+        repository.put(name, text)
+    assert repository.check() == 0
+    repository.put("own/README.md", "one two\nthree")
+    assert repository.check() == 1
+    assert "own/README.md: 3 words, at most 2 here" in capsys.readouterr().err
+
+
 def test_since_an_unknown_commit_fails(repository: Repository) -> None:
     assert repository.check("--since", "0" * 40) == 1
 
