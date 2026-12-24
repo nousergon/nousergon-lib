@@ -12,7 +12,7 @@ from the ``GROOM_GH_APP_*`` environment or SSM) and sends one ``workflow_dispatc
 target is ``ok`` only when GitHub answers 204, ``attention`` for any other answer, and
 ``unknown`` when no token could be minted or no answer came. :func:`nousergon_lib.run_check.run_check`
 derives the verdict and sets the exit status. Without ``--publish`` it mints the tokens, sends no
-event and stores nothing.
+event and stores nothing. Needs the ``[github_app]`` extra.
 
 The config file is YAML (:class:`Config`)::
 
