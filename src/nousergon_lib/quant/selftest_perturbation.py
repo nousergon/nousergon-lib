@@ -1,24 +1,20 @@
-"""Perturbation-verification helper for self-test batteries (alpha-engine-config-I7262).
+"""Perturbation-verification helper for self-test batteries.
 
 WHY THIS EXISTS
 ----------------
-`alpha-engine-config-I7262`'s ``Closes-when`` requires each numeric self-test
-battery to be **verified to fail against a deliberately perturbed
-implementation** — a self-test that has never been shown to fail is not
-evidence, and this fleet has shipped several detectors that could not fail
-(``bugclass_a_guard_that_only_works_when_the_model_cooperates``,
-``bugclass_a_check_written_over_already_clamped_values``, among others in the
-2026-08-17 detector-integrity arc). This module is the standing guard against
-adding another one to the self-test batteries specifically.
+Each numeric self-test battery must be **verified to fail against a
+deliberately perturbed implementation**. A self-test that has never been shown
+to fail is not evidence, and detectors that cannot fail ship easily — a guard
+that only works when the model cooperates, a check written over already-clamped
+values, and similar bugs. This module is the standing guard against adding
+another one to the self-test batteries specifically.
 
-``crucible-predictor/tests/test_self_test.py`` and
-``crucible-research/tests/test_self_test.py`` each independently grew the same
-four-line pattern — monkeypatch one production attribute, rerun the battery,
-assert it goes ``FAIL`` — which is exactly the shape ``shared-code-policy``'s
-second-adoption trigger covers. This module is that lift, sitting alongside
-``nousergon_lib.quant.selftest`` (the runner itself) so every current and
-future battery inherits ONE proven-correct perturbation-assertion helper
-rather than re-deriving the pattern per repo.
+Each battery's test suite had independently grown the same four-line pattern —
+monkeypatch one production attribute, rerun the battery, assert it goes
+``FAIL`` — which is exactly the case for lifting it to shared code. This module
+is that lift, sitting alongside ``nousergon_lib.quant.selftest`` (the runner
+itself) so every current and future battery inherits ONE proven-correct
+perturbation-assertion helper rather than re-deriving the pattern per repo.
 
 WHY THIS IS A SEPARATE MODULE FROM ``selftest.py``
 ----------------------------------------------------

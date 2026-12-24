@@ -1,4 +1,4 @@
-"""trial_accumulator — cumulative multiple-testing trial count (config#2454).
+"""trial_accumulator — cumulative multiple-testing trial count.
 
 DSR (Deflated Sharpe Ratio, Bailey & Lopez de Prado 2014) needs ``n_trials``:
 the total number of strategy configurations trialed, since inception, before
@@ -11,12 +11,12 @@ each generate candidate configurations:
   3. ``run_cov_estimator_sweep_stage``     (covariance-estimator cells)
   4. ``run_predictor_param_sweep``         (vectorized/random predictor combos)
 
-Operator-confirmed design (config#1153 audit, resolved 2026-07-13): the
-multiple-testing count is the CUMULATIVE SUM, since inception, across ALL
-4 producers — not any single producer's per-cycle count. This module is the
-shared chokepoint (lift-to-chokepoint rule — >=2 producers, in this case 4,
-already need it) both the writer (crucible-backtester, all 4 call sites) and
-the reader (crucible-evaluator's DSR metric) depend on.
+The count is the CUMULATIVE SUM, since inception, across ALL 4 producers — not
+any single producer's per-cycle count. A single producer's count would
+understate the number of configurations tried and so overstate the deflated
+significance. This module is the shared chokepoint (>=2 producers, in this
+case 4, already need it) both the writer (the backtester, all 4 call sites)
+and the reader (the evaluator's DSR metric) depend on.
 
 Persisted artifact (single shared JSON, NOT per-date):
 
@@ -229,12 +229,12 @@ def increment_trial_count(
 
     token = rehearsal.rehearsal_token()
     if token is not None:
-        # alpha-engine-config-I12351: a rehearsal's trials are not production
-        # trials. The counter is the deployed config's multiple-testing
-        # denominator, and `rehearsal-2026-10-16-1`/`-2` moved it by 258
-        # (1859 -> 2117) before the 10-17 weekly ran. The rehearsal still READS
-        # the live count, so its DSR is computed exactly as production's would
-        # be; it never writes it. Logged, never silent.
+        # A rehearsal's trials are not production trials. The counter is the
+        # deployed config's multiple-testing denominator, so if a rehearsal
+        # wrote it, it would move the live total (and with it the deflation)
+        # for trials nobody deployed. The rehearsal still READS the live count,
+        # so its DSR is computed exactly as production's would be; it never
+        # writes it. Logged, never silent.
         state = read_cumulative_trial_count(bucket, key=key, s3_client=s3_client)
         would_be = dict(state["by_producer"])
         would_be[producer] = int(would_be.get(producer, 0)) + int(n_trials)
@@ -312,8 +312,7 @@ def backfill_cumulative_trial_count(
     ``per_producer_totals`` is the ALREADY-SUMMED historical trial count per
     producer (e.g. ``{"optimizer_param_sweep": 4230, ...}``), typically
     computed by scanning every dated ``backtest/{run_date}/{producer}.json``
-    archive in S3 and summing each cycle's ``n_trials`` field (see
-    ``crucible-backtester``'s ``scripts/backfill_trial_count.py``).
+    archive in S3 and summing each cycle's ``n_trials`` field.
 
     Refuses to clobber an existing non-empty artifact unless
     ``overwrite=True`` — the backfill is meant to run exactly once, before
