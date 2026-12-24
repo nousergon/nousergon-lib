@@ -111,6 +111,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `phase_registry`: Run a long job in phases with checkpoints and time limits.
 - `guard_mode`: Let a new guard observe before it can stop a job.
 - `gates`: Judge project phases from stored evidence, and report on them.
+- `healthchecks` †: Keep the checks at Healthchecks, the outside watcher of silent jobs, as one list declares.
 - `open_asks` †: Which open GitHub issues have met their own closing condition.
 - `decision_sheet` †: Check that a written request for a decision has its required parts.
 
