@@ -55,6 +55,8 @@ GREEN = frozenset({"success", "neutral", "skipped"})
 POLL_SECONDS = 5
 MERGE_WAIT_SECONDS = 180
 REQUEST_WAIT_SECONDS = 900
+#: Put on a pull request the merge refuses as a red line, so it shows on the operator's list of asks.
+ASK_LABEL = "gate:operator"
 
 Json = dict[str, object]
 
@@ -268,6 +270,16 @@ def _open(args: argparse.Namespace, log: Log) -> None:
     log.step("open", **open_pull(repo, head=args.head, title=args.title, body=body, draft=args.draft))
 
 
+def _ask_operator(repo: Repository, pull: int, log: Log) -> None:
+    """Label the pull request as the operator's ask. A failure is logged and never changes the refusal."""
+    try:
+        repo.call("POST", f"/repos/{repo.full_name}/issues/{pull}/labels", {"labels": [ASK_LABEL]})
+    except Stopped as exc:
+        log.step("ask-label", outcome="failed", reason=exc.reason)
+    else:
+        log.step("ask-label", outcome="added")
+
+
 def _merge(args: argparse.Namespace, log: Log) -> None:
     head: str = args.head
     if not re.fullmatch(r"[0-9a-f]{40}", head):
@@ -291,6 +303,7 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     except Exception as exc:  # noqa: BLE001 -- whatever stops the classifier, an unclassified change is held
         raise Stopped("refused", "red_line_unclassifiable", error=type(exc).__name__) from None
     if lines:
+        _ask_operator(repo, args.pull, log)
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
     log.step("red-line")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))

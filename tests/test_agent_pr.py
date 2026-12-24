@@ -191,7 +191,26 @@ def test_red_line_change_waits_for_a_person(case):
     assert case.run("merge")["outcome"] == "ok"
     case.change("code.py", "a = 3\n", "fix\n\nRed-line: 5")
     assert case.run("merge")["red_lines"] == [5]
-    assert case.github.writes == []
+    assert case.github.writes == [ASK]
+
+
+ASK = ("POST", "/repos/acme/app/issues/7/labels", {"labels": ["gate:operator"]})
+
+
+def test_a_red_line_refusal_puts_the_pull_request_on_the_operators_list(case):
+    case.change("limits.yaml", "max_position: 50\n")
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"], result["red_lines"]) == ("refused", "red_line_needs_a_person", [2])
+    assert case.github.writes == [ASK]
+
+
+def test_a_label_failure_still_refuses_the_red_line_merge(case):
+    case.change("limits.yaml", "max_position: 50\n")
+    case.github.posted = _refusal(403)
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("refused", "red_line_needs_a_person")
+    steps = [json.loads(line) for line in case.output.splitlines()]
+    assert [(s["outcome"], s.get("reason")) for s in steps if s["step"] == "ask-label"] == [("failed", "github_http_403")]
 
 
 def test_change_is_not_judged_by_the_rules_it_brings_along(case):
@@ -208,7 +227,7 @@ def test_repository_without_its_own_list_is_still_held_by_the_central_one(case, 
     central.write_text("schema_version: 1\n")
     assert case.run("merge", policy=str(central))["red_lines"] == [2]
     assert case.run("merge", policy=str(tmp_path / "gone.yaml"))["reason"] == "red_line_unclassifiable"
-    assert case.github.writes == []
+    assert case.github.writes == [ASK]
 
 
 def test_change_that_cannot_be_classified_is_not_merged(case, monkeypatch):
