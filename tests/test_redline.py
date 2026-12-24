@@ -409,7 +409,7 @@ def test_a_step_that_moves_to_another_job_is_not_lost_unless_its_settings_stay_b
 
 @pytest.mark.parametrize("to", ["old/{}", "docs/readme.md", "generated/{}", "tests/test_x.py", "uv.lock"])
 @pytest.mark.parametrize(("path", "line"), [
-    (".github/workflows/ci.yml", 3), ("infrastructure/cloudwatch/alarms/a.json", 3), ("infrastructure/a.tf", 3),
+    (".github/workflows/ci.yml", 3), ("healthchecks/checks.json", 3), ("infrastructure/cloudwatch/alarms/a.json", 3), ("infrastructure/a.tf", 3),
     ("ci/gate.py", 3), ("executor/risk.yaml", 2), ("app/order_router.py", 2), ("infrastructure/iam/r/p.json", 1)])
 def test_a_file_that_counts_is_deleted_or_renamed_away_unseen(path: str, line: int, to: str) -> None:
     text = json.dumps(IAM) if path.endswith("p.json") else "threshold = 1"
@@ -508,6 +508,23 @@ def test_a_removed_alarm_or_a_changed_threshold_is_red_line_3_and_a_reworded_des
     assert lines(alarm("not json")) == [3]
     assert lines(alarm("[]")) == [3]
     assert lines(change(path, "", '{"AlarmName": "new"}', status="added")) == [], "a new alarm adds a guard"
+
+
+_CHECK: dict[str, object] = {"slug": "job", "name": "job", "timeout": 300, "grace": 60, "manual_resume": False}
+
+
+@pytest.mark.parametrize(("new", "rule"), [
+    ([], "alarm-removed"), (None, "alarm-removed"), ([{**_CHECK, "slug": "other"}], "alarm-removed"),
+    ([{**_CHECK, "timeout": 301}], "alarm-changed"), ([{**_CHECK, "grace": 61}], "alarm-changed"),
+    ([{**_CHECK, "timeout": True}], "alarm-changed"), ([{**_CHECK, "manual_resume": True}], "alarm-changed"),
+    ([{**_CHECK, "filter_subject": True}], "alarm-changed"),
+    ([{k: v for k, v in _CHECK.items() if k != "grace"}], "alarm-changed"),
+    ([_CHECK, _CHECK], "alarm-unreadable"), ([{"name": "job"}], "alarm-unreadable"), ({"slug": "job"}, "alarm-unreadable"),
+    ([{**_CHECK, "timeout": 299, "grace": 1, "name": "the job"}, {**_CHECK, "slug": "new", "timeout": 9999}], None)])
+def test_a_job_is_watched_less_and_a_check_that_is_added_or_pages_earlier_is_held(new: object, rule: str | None) -> None:
+    texts = {"old": json.dumps([_CHECK]), "new": None if new is None else json.dumps(new)}
+    c = rl.Change("healthchecks/checks.json", "removed" if new is None else "modified", "@@ -1 +1 @@\n+x\n", read=texts.get)
+    assert [(f.line, f.rule) for f in rl.classify(REPO, [c], POLICY)] == ([(3, rule)] if rule else [])
 
 
 def test_guard_code_the_core_and_authority_paths_hold_because_a_diff_cannot_grade_them() -> None:
@@ -803,6 +820,7 @@ def test_an_issue_declaring_a_red_line_path_is_marked_before_a_weaker_drafter_ta
     (change(".github/workflows/ci.yml", removed="      - run: pytest", added="    permissions:\n      contents: write"),
      {"workflow"}, {1, 3}),
     (change("ops/cloudwatch/alarms/a.json", status="removed"), {"alarm"}, {3}),
+    (change("healthchecks/checks.json", status="removed"), {"silence-checks"}, {3}),
     (iam(IAM, _edited(Action=["s3:*"])), {"iam-policy"}, {1}),
 ], ids=lambda v: v.path if isinstance(v, rl.Change) else "")
 def test_both_evaluators_read_every_path_class_and_red_line_of_a_multi_class_path(

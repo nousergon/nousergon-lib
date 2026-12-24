@@ -718,6 +718,42 @@ def _alarm_findings(c: Change) -> list[Finding]:
     return [Finding(3, c.path, "alarm-changed", f"changes {', '.join(changed)}")] if changed else []
 
 
+def _silence_checks(text: str | None) -> dict[str, dict[str, object]] | None:
+    """The list's checks by slug; None when it is not a list of objects with one slug each."""
+    try:
+        listed = cast(object, json.loads(text or ""))
+        entries = cast(list[dict[str, object]], listed) if isinstance(listed, list) else None
+        checks = {str(check["slug"]): check for check in entries or ()}
+    except (LookupError, TypeError, ValueError):
+        return None
+    return checks if entries is not None and len(checks) == len(entries) else None
+
+
+def _silence_check_findings(c: Change) -> list[Finding]:
+    """A check pages when a job was silent for its ``timeout`` plus ``grace``. A new check and a shorter time
+    page more; each other change can page less."""
+    if c.status == "added":
+        return []
+    old = _silence_checks(c.text("old"))
+    new = {} if c.status == "removed" else _silence_checks(c.text("new"))
+    if old is None or new is None:
+        return [Finding(3, c.path, "alarm-unreadable", "the list of checks could not be read on both sides")]
+
+    def kept(field: str, was: object, now: object) -> bool:
+        shorter = field in ("timeout", "grace") and type(was) is int and type(now) is int and now < was
+        return was == now or field == "name" or shorter
+
+    out: list[Finding] = []
+    if gone := sorted(old.keys() - new.keys()):
+        out.append(Finding(3, c.path, "alarm-removed", f"no longer watches {', '.join(gone)}"))
+    loose = [f"{slug}.{field}: {json.dumps(was.get(field))} -> {json.dumps(now.get(field))}"
+             for slug, was in old.items() if (now := new.get(slug)) is not None
+             for field in sorted(was.keys() | now.keys()) if not kept(field, was.get(field), now.get(field))]
+    if loose:
+        out.append(Finding(3, c.path, "alarm-changed", "; ".join(loose)))
+    return out
+
+
 def exemptions(c: Change, added: list[str]) -> list[str]:
     """Entries an exemption gains in a file not named for one (that file is the ``exemption-list`` path
     class): an added line naming an exemption in an existing config file, or an assignment to an
@@ -865,6 +901,9 @@ PATH_RULES: tuple[PathRule, ...] = (
     PathRule("alarm", (3,), "an alarm: its change may loosen it", after="stop",
              match=lambda p, s: "/cloudwatch/alarms/" in f"/{p}" and p.endswith(".json"),
              grade=lambda c, s: _alarm_findings(c)),
+    PathRule("silence-checks", (3,), "the list of checks that page when a job goes silent", after="stop",
+             match=lambda p, s: f"/{p}".endswith("/healthchecks/checks.json"),
+             grade=lambda c, s: _silence_check_findings(c)),
     PathRule("template", (1,), "an infrastructure tree: its change may grant access",
              match=lambda p, s: p.startswith(tuple(s.policy.template_roots)), grade=lambda c, s: _template_findings(c)),
     PathRule("trading-config", (2,), "trading configuration", after="stop-if-found", grade=_trading,
