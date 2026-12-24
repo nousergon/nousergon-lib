@@ -395,6 +395,61 @@ def world(tmp_path: Path) -> tuple[FakeS3, FakeDb, Path]:
     return s3, FakeDb(), tmp_path
 
 
+# ----------------------------------------------------------------------------- budgets role
+
+
+def test_the_budgets_role_is_optional_and_must_be_a_role_arn() -> None:
+    assert settings().budgets_role_arn is None
+    arn = "arn:aws:iam::123456789012:role/example-budgets-read"
+    assert settings(budgets_role_arn=arn).budgets_role_arn == arn
+    with pytest.raises(ValidationError):
+        settings(budgets_role_arn="arn:aws:iam::123456789012:user/someone")
+
+
+def test_budgets_are_read_through_the_role_when_one_is_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nousergon_lib.costs.ledger import run as run_mod
+
+    made: list[tuple[str, dict[str, object]]] = []
+
+    class FakeSts:
+        def assume_role(self, **kwargs: object) -> dict[str, object]:
+            made.append(("assume", dict(kwargs)))
+            return {"Credentials": {"AccessKeyId": "AK", "SecretAccessKey": "SK", "SessionToken": "ST"}}
+
+    class FakeBoto3:
+        def client(self, name: str, **kwargs: object) -> object:
+            made.append((name, dict(kwargs)))
+            return FakeSts() if name == "sts" else object()
+
+    monkeypatch.setattr(run_mod.importlib, "import_module", lambda _name: FakeBoto3())
+    arn = "arn:aws:iam::123456789012:role/example-budgets-read"
+    assert run_mod._budgets_client(arn) is not None  # pyright: ignore[reportPrivateUsage]
+    assert made[1] == ("assume", {"RoleArn": arn, "RoleSessionName": "cost-ledger"})
+    assert made[2] == (
+        "budgets",
+        {
+            "region_name": "us-east-1",
+            "aws_access_key_id": "AK",
+            "aws_secret_access_key": "SK",
+            "aws_session_token": "ST",
+        },
+    )
+
+
+def test_a_failed_assume_is_a_missing_budgets_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nousergon_lib.costs.ledger import run as run_mod
+
+    def refuse(_name: str) -> object:
+        raise RuntimeError("AccessDenied")
+
+    monkeypatch.setattr(run_mod.importlib, "import_module", refuse)
+    assert run_mod._budgets_client("arn:aws:iam::123456789012:role/example-budgets-read") is None  # pyright: ignore[reportPrivateUsage]
+    seen: list[str] = []
+    monkeypatch.setattr(run_mod, "_client", lambda name, _region: seen.append(name))
+    run_mod._budgets_client(None)  # pyright: ignore[reportPrivateUsage]
+    assert seen == ["budgets"]
+
+
 # ----------------------------------------------------------------------------- shadow switch
 
 

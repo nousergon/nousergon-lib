@@ -443,6 +443,30 @@ def _client(name: str, region: str) -> object | None:
         return None
 
 
+def _budgets_client(role_arn: str | None) -> object | None:
+    """The Budgets client, through ``role_arn`` when one is set. A failed assume is a stated gap, as a missing client is."""
+    if role_arn is None:
+        return _client("budgets", "us-east-1")
+    try:
+        boto3 = importlib.import_module("boto3")
+        creds = cast(
+            "dict[str, dict[str, str]]",
+            boto3.client("sts").assume_role(RoleArn=role_arn, RoleSessionName="cost-ledger"),
+        )["Credentials"]
+        return cast(
+            object,
+            boto3.client(
+                "budgets",
+                region_name="us-east-1",
+                aws_access_key_id=creds["AccessKeyId"],
+                aws_secret_access_key=creds["SecretAccessKey"],
+                aws_session_token=creds["SessionToken"],
+            ),
+        )
+    except Exception:  # noqa: BLE001 - a missing client is a stated gap in the reconciliation
+        return None
+
+
 def database_connection(config: cfg.LedgerConfig) -> Connection:
     """The database named by ``DATABASE_URL``, with short statement and lock timeouts."""
     url = os.environ.get("DATABASE_URL")
@@ -503,7 +527,7 @@ def _main(args: argparse.Namespace, where: list[str]) -> int:
         Path("."),
         lambda: database_connection(config),
         cast("MetricsClient | None", _client("cloudwatch", config.region)),
-        cast("BudgetsClient | None", _client("budgets", "us-east-1")),
+        cast("BudgetsClient | None", _budgets_client(config.budgets_role_arn)),
         _account(config.region),
     )
     if not cast(bool, args.publish):
