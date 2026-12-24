@@ -1,4 +1,4 @@
-"""Tests for scripts/openrouter_guard.py (alpha-engine-config-I6564).
+"""Tests for scripts/openrouter_guard.py.
 
 Uses a real throwaway git repo per test (the script shells out to
 `git ls-files` to enumerate the scan surface, same convention as
@@ -240,16 +240,10 @@ def test_main_end_to_end_with_valid_allowlist(tmp_path, capsys):
 
 
 # --------------------------------------------------------------------------- #
-# Widened patterns (alpha-engine-config-I9092): a lowercase attribute name and
-# a runtime equality comparison — the exact shape that shipped undetected in
-# vires/api/services/coach/agent.py (pre-fix, reproduced verbatim below) and
-# that the ORIGINAL three patterns could not see.
+# Lowercase credential attributes and runtime comparisons evade the original patterns.
 # --------------------------------------------------------------------------- #
 
-# Verbatim excerpt of vires/api/services/coach/agent.py BEFORE
-# alpha-engine-config-I9092's fix (vires-PR, 2026-08-28). Kept as a literal
-# fixture rather than a paraphrase so this test is pinned to the actual
-# incident, not to a shape someone reconstructed from memory.
+# This fixture preserves a request-spec mutation and lowercase credential access.
 _VIRES_PRE_FIX_AGENT_PY = '''\
 def _resolve_spec():
     from dataclasses import replace
@@ -279,15 +273,9 @@ def _api_key_for(spec):
 
 
 def test_widened_patterns_are_red_against_the_pre_fix_vires_agent_py(tmp_path):
-    """The guard this session widens must catch the actual incident.
-
-    Before I9092: three patterns (base_url / env_key / provider_literal) all
-    miss this file — `openrouter.ai` never appears, `OPENROUTER_API_KEY`
-    never appears (only the lowercase attribute `openrouter_api_key` does),
-    and `provider ==` is a runtime comparison, not the assignment shape
-    `provider_literal` matches. That is the exact blind spot
-    alpha-engine-config-I9092 found live on `main`, reachable via a config
-    flip with zero code review.
+    """Catch linkage enabled by config alone: base_url, env_key and
+    provider_literal miss lowercase `openrouter_api_key` and `provider ==`
+    when neither `openrouter.ai` nor `OPENROUTER_API_KEY` appears.
     """
     repo = _git_repo(tmp_path)
     _add(repo, "api/services/coach/agent.py", _VIRES_PRE_FIX_AGENT_PY)
@@ -360,9 +348,8 @@ def test_attr_key_does_not_double_count_the_all_caps_env_var(tmp_path):
 
 
 def test_provider_comparison_matches_equality_and_inequality(tmp_path):
-    """Both `==` and `!=` are in scope — but only where they GUARD a
-    construction (alpha-engine-config-I9111). The `!=` form is the early-out
-    guard shape, whose provider-specific work sits in the `else`."""
+    """Both `==` and `!=` are in scope when they guard construction;
+    the `!=` early-out form puts provider-specific work in the `else`."""
     repo = _git_repo(tmp_path)
     _add(
         repo, "src/router_check.py",
@@ -392,23 +379,13 @@ def test_provider_comparison_does_not_match_the_assignment_shape(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# alpha-engine-config-I9111 — provider_comparison test-path exemption.
-#
-# PATTERN_PROVIDER_COMPARISON (widened by I9092) matched ~39 sites fleet-wide,
-# ~38 of them test assertions comparing a fixture value to the literal
-# "openrouter" — not an outbound linkage. This is a regression test built
-# from the real line that broke crucible-dashboard-PR798:
-#   crucible-dashboard/tests/test_expenses_page.py:176
-#     openrouter = next(r for r in rows if r["Provider"] == "openrouter")
-# It must be RED without the test-path exemption (i.e. it reproduces
-# I9092's own commit 812837e verbatim) and GREEN with it.
+# Display-data comparisons in tests are not outbound linkage.
 # --------------------------------------------------------------------------- #
 
 
 def test_i9111_a_test_file_table_row_assertion_is_not_flagged(tmp_path):
-    """The exact line shape that reds crucible-dashboard-PR798 must not fire
-    provider_comparison when it lives in a test file — it inspects display
-    data, it does not construct a call."""
+    """A display-row filter in a test must not fire provider_comparison;
+    it inspects data without constructing a call."""
     repo = _git_repo(tmp_path)
     _add(
         repo,
@@ -422,9 +399,8 @@ def test_i9111_a_test_file_table_row_assertion_is_not_flagged(tmp_path):
 
 
 def test_i9111_the_same_comparison_still_fires_outside_a_test_path(tmp_path):
-    """The exemption is test-path-scoped, not pattern-wide — the same token
-    shape in production code (the vires/api/services/coach/agent.py:373
-    shape this pattern exists to catch) must still be flagged."""
+    """The test-path exemption must still flag a production branch that
+    mutates the provider request spec."""
     repo = _git_repo(tmp_path)
     _add(
         repo,
@@ -470,13 +446,7 @@ def test_i9111_is_test_path_does_not_flag_production_code():
 
 
 # --------------------------------------------------------------------------- #
-# alpha-engine-config-I9111 — the construction discriminator.
-#
-# The regex alone (I9092, commit 812837e) matched ANY equality against the
-# literal: 38 instances across 7 repos, of which exactly one is a linkage. The
-# fixtures below are the real classified shapes from that measured population.
-# Each `_pop_` test names the site it was taken from, so a future change to the
-# discriminator is graded against the field, not against a reconstruction.
+# The construction discriminator separates provider linkage from data comparisons.
 # --------------------------------------------------------------------------- #
 
 
@@ -495,9 +465,8 @@ def _fires(tmp_path, rel, source):
 
 
 def test_i9111_pop_vires_coach_agent_is_still_a_finding(tmp_path):
-    """vires/api/services/coach/agent.py:373 — the linkage I9092 was filed
-    about. The comparison guards a branch that MUTATES THE REQUEST SPEC for
-    OpenRouter specifically. Narrowing the pattern must not disarm it."""
+    """A comparison guarding an OpenRouter request-spec mutation must
+    remain a finding when the pattern is narrowed."""
     assert _fires(
         tmp_path, "api/services/coach/agent.py",
         'if spec.provider == "openrouter" and spec.reasoning is None:\n'
@@ -540,10 +509,8 @@ def test_i9111_a_credential_lookup_in_the_branch_is_a_finding(tmp_path):
 
 
 def test_i9111_pop_dashboard_expense_row_outside_a_test_path(tmp_path):
-    """crucible-dashboard/tests/test_expenses_page.py:176. Held here WITHOUT
-    the tests/ prefix on purpose: a comprehension filter over display rows is
-    data handling wherever it lives, so this must pass on the discriminator
-    alone and not merely because of the test-path exemption."""
+    """A display-row filter outside tests/ must pass on the discriminator
+    alone: data handling does not construct a provider call."""
     assert not _fires(
         tmp_path, "pages/expenses.py",
         'openrouter = next(r for r in rows if r["Provider"] == "openrouter")\n',
@@ -551,10 +518,9 @@ def test_i9111_pop_dashboard_expense_row_outside_a_test_path(tmp_path):
 
 
 def test_i9111_pop_alpha_engine_config_defensive_guard_source(tmp_path):
-    """alpha-engine-config/scripts/validate_llm_callsite_registry.py:294 — the
-    fleet's OWN registry validator, whose branch reports a violation. Its
-    failure message necessarily names the thing it rejects; prose is not
-    construction, which is why the discriminator reads identifiers only."""
+    """A registry validator reporting a violation must pass: its message
+    names the rejected provider, so the discriminator reads identifiers
+    rather than prose to detect construction."""
     assert not _fires(
         tmp_path, "scripts/validate_llm_callsite_registry.py",
         'if provider == "openrouter" and repo != OPENROUTER_LINKAGE_EXEMPT_REPO:\n'
@@ -566,9 +532,8 @@ def test_i9111_pop_alpha_engine_config_defensive_guard_source(tmp_path):
 
 
 def test_i9111_pop_alpha_engine_config_price_catalogue_lookup(tmp_path):
-    """alpha-engine-config/scripts/reconcile_llm_model_registry.py:270 — a
-    route name compared against a price-catalogue key. Reads data, builds
-    nothing."""
+    """A route name compared with a price-catalogue key reads data and
+    constructs nothing."""
     assert not _fires(
         tmp_path, "scripts/reconcile_llm_model_registry.py",
         'if route == "openrouter":\n'
@@ -626,8 +591,7 @@ def test_i9111_pop_krepis_test_assertion(tmp_path):
 
 
 def test_i9111_pop_evaluator_route_name_fixture_ternary(tmp_path):
-    """crucible-evaluator/tests/test_director.py:1876 — a conditional
-    expression choosing a fixture value inside a dict literal."""
+    """A conditional expression choosing a fixture value is not linkage."""
     assert not _fires(
         tmp_path, "tests/test_director.py",
         "row = {\n"
@@ -637,9 +601,8 @@ def test_i9111_pop_evaluator_route_name_fixture_ternary(tmp_path):
 
 
 def test_i9111_a_comment_naming_the_comparison_is_not_a_finding(tmp_path):
-    """crucible-research/tests/test_eval_judge.py:540 — a COMMENT describing
-    the shape. A scan that reads a file's own rationale as an execution path
-    creates pressure to delete the explanation."""
+    """A comment describing linkage must not be treated as execution;
+    false positives create pressure to delete useful explanations."""
     assert not _fires(
         tmp_path, "research/judge.py",
         '# _openai_extra_body() was added only for provider=="openrouter" - the\n'

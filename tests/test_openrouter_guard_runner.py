@@ -1,15 +1,11 @@
-"""`openrouter-guard.yml` must follow the fleet runner switch, for private callers only.
+"""`openrouter-guard.yml` must follow the runner switch for private callers only.
 
-alpha-engine-config-I12850: the reusable guard hardcoded `ubuntu-latest`, so a
-`CI_RUNNER_MODE=codebuild` flip moved every private caller's own jobs and left
-this one on the hosted allowance (metron-ops `openrouter-guard.yml` was one of
-its last three unreachable jobs, measured 2026-11-02). Same rule and same two
-failure modes as `provider-linkage-guard.yml` (nousergon-lib-PR518) and
-`notify-ci-failure.yml` (PR517):
-  * route PUBLIC callers to CodeBuild: they have no runner there, and `vars`
-    resolves in the caller's context, so their guard would queue forever;
-  * land on CodeBuild with `actions/setup-python`, which has no amzn2023/arm64
-    build (alpha-engine-config-I7846), so the guard dies before it scans.
+Hardcoding `ubuntu-latest` leaves the guard on the hosted allowance when
+`CI_RUNNER_MODE=codebuild` moves the caller's jobs. Two failure modes matter:
+  * PUBLIC callers have no CodeBuild runner; `vars` resolves in the caller's
+    context, so routing them there would queue their guard forever;
+  * `actions/setup-python` has no amzn2023/arm64 build, so using it on
+    CodeBuild prevents the guard from scanning.
 """
 
 from __future__ import annotations
