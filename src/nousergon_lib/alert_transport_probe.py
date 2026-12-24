@@ -45,13 +45,106 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Literal, Protocol, TypedDict, overload
+
+
+class _Finding(TypedDict):
+    """The finding dict every caller already expects: key / ok / detail."""
+
+    key: str
+    ok: bool
+    detail: str
+
+
+class _PutEventsEntry(TypedDict, total=False):
+    ErrorCode: str
+    ErrorMessage: str
+    EventId: str
+
+
+class _PutEventsResponse(TypedDict):
+    FailedEntryCount: int
+    Entries: list[_PutEventsEntry]
+
+
+class _EventsClient(Protocol):
+    def put_events(self, *, Entries: list[dict[str, str]]) -> _PutEventsResponse: ...
+
+
+class _Readable(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _GetObjectResponse(TypedDict):
+    Body: _Readable
+
+
+class _S3Client(Protocol):
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...
+
+    def get_object(self, *, Bucket: str, Key: str) -> _GetObjectResponse: ...
+
+
+class _MetricDataResult(TypedDict):
+    Values: list[float]
+
+
+class _MetricDataResponse(TypedDict):
+    MetricDataResults: list[_MetricDataResult]
+
+
+class _CloudWatchClient(Protocol):
+    def get_metric_data(
+        self, *, MetricDataQueries: list[dict[str, object]], StartTime: datetime, EndTime: datetime
+    ) -> _MetricDataResponse: ...
+
+
+class _LogsExceptions(Protocol):
+    @property
+    def ResourceNotFoundException(self) -> type[Exception]: ...
+
+
+class _LogsResponse(TypedDict, total=False):
+    events: list[object]
+
+
+class _LogsClient(Protocol):
+    @property
+    def exceptions(self) -> _LogsExceptions: ...
+
+    def filter_log_events(
+        self, *, logGroupName: str, startTime: int, filterPattern: str
+    ) -> _LogsResponse: ...
+
+
+class _Session(Protocol):
+    """Only the SDK clients used by the transport probes.
+
+    A real ``boto3.Session`` satisfies this; each overload narrows the
+    client to the methods this module calls, so an answer from AWS is read
+    through a declared shape rather than ``Any``.
+    """
+
+    @overload
+    def client(self, service_name: Literal["events"], /) -> _EventsClient: ...
+
+    @overload
+    def client(self, service_name: Literal["s3"], /) -> _S3Client: ...
+
+    @overload
+    def client(self, service_name: Literal["cloudwatch"], /) -> _CloudWatchClient: ...
+
+    @overload
+    def client(self, service_name: Literal["logs"], /) -> _LogsClient: ...
+
+    def client(self, service_name: str, /) -> object: ...
 
 
 def synthetic_detail(
     *, origin: str, source_suffix: str, nonce: str, extra_body: str = ""
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """A schema-valid `nousergon.alert.v1` detail, marked synthetic.
 
     Deliberately hand-built rather than imported from `krepis.fleet_events`:
@@ -87,8 +180,8 @@ def new_nonce() -> str:
 
 
 def probe_primary(
-    session: Any, *, bus_name: str, profile_label: str, detail: dict[str, Any]
-) -> dict[str, Any]:
+    session: _Session, *, bus_name: str, profile_label: str, detail: Mapping[str, object]
+) -> _Finding:
     """PutEvents onto the real bus. Returns a finding dict."""
     try:
         resp = session.client("events").put_events(
@@ -126,14 +219,14 @@ def probe_primary(
 
 
 def probe_fallback(
-    session: Any,
+    session: _Session,
     *,
     bucket: str,
     prefix: str,
     profile_label: str,
     nonce: str,
-    detail: dict[str, Any],
-) -> dict[str, Any]:
+    detail: Mapping[str, object],
+) -> _Finding:
     """Write the real fallback shape, then read it back by exact key.
 
     No attribution ambiguity: the object is addressed by a key only this run
@@ -175,7 +268,7 @@ def probe_fallback(
 
 
 def probe_arrival_by_counter(
-    session: Any,
+    session: _Session,
     *,
     bus_name: str,
     rule_name: str,
@@ -183,7 +276,7 @@ def probe_arrival_by_counter(
     window_start: datetime,
     timeout_s: int = 300,
     poll_s: int = 20,
-) -> dict[str, Any]:
+) -> _Finding:
     """DEGRADED arrival proof — a counter, not a nonce (alpha-engine-config-I9334).
 
     Keep only as an explicit fallback when the nonce-exact route
@@ -266,14 +359,14 @@ def probe_arrival_by_counter(
 
 
 def probe_arrival_by_nonce(
-    session: Any,
+    session: _Session,
     *,
     log_group: str,
     nonce: str,
     window_start: datetime,
     timeout_s: int = 180,
     poll_s: int = 10,
-) -> dict[str, Any]:
+) -> _Finding:
     """EXACT arrival proof (alpha-engine-config-I9334): find OUR nonce.
 
     Requires an EventBridge rule on the bus routing this probe's synthetic
