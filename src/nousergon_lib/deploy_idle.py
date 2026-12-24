@@ -118,6 +118,8 @@ def _work(root: Path, idle: Idle) -> str:
         if set(active) != set(idle["units"]) or any(active[unit]["InvocationID"] != workers[unit] for unit in workers):
             return "units"
         pids = {active[unit]["MainPID"] for unit in workers}
+        if "0" in pids:  # a process that systemd lost
+            return "units"
     if _remote_id(idle["folder"], idle["token"]) != release:
         return "configuration"
     for argv in idle["health"]:

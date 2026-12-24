@@ -68,9 +68,10 @@ def settled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-def show(tmp_path: Path, worker: str = "active", timer: str = "active", invocation: str = "i-1") -> None:
+def show(tmp_path: Path, worker: str = "active", timer: str = "active", invocation: str = "i-1",
+         pid: int = 100) -> None:
     """`systemctl show` as systemd 255 answers: a blank line between units, and no MainPID for a timer."""
-    shown = (f"MainPID=100\nId={WORKER}\nActiveState={worker}\nInvocationID={invocation}\n\n"
+    shown = (f"MainPID={pid}\nId={WORKER}\nActiveState={worker}\nInvocationID={invocation}\n\n"
              f"Id={TIMER}\nActiveState={timer}\nInvocationID=i-2\n")
     _ = (tmp_path / "shown").write_text(shown)
     program = tmp_path / "bin/systemctl"
@@ -93,7 +94,7 @@ def test_an_unchanged_host_still_pays_for_a_full_run(settled: Path, capsys: pyte
 @pytest.mark.parametrize(("change", "found"), [
     ("new configuration", "configuration"), ("refused token", "configuration"), ("rebooted", "unproven"),
     ("another release proven", "unproven"), ("resync due", "resync"), ("clock set back", "resync"),
-    ("worker down", "units"), ("worker restarted", "units"), ("timer stopped", "units"),
+    ("worker down", "units"), ("worker restarted", "units"), ("timer stopped", "units"), ("worker process lost", "units"),
     ("unit link replaced", "links"), ("unit link removed", "FileNotFoundError"),
     ("open activation", "unfinished"), ("unpublished problem", "unfinished"),
     ("worker hangs", "CalledProcessError"), ("another process answers", "health"),
@@ -119,6 +120,9 @@ def test_a_run_with_work_to_do_is_skipped(settled: Path, tmp_path: Path, monkeyp
         show(tmp_path, invocation="i-3")
     elif change == "timer stopped":
         show(tmp_path, timer="inactive")
+    elif change == "worker process lost":
+        show(tmp_path, pid=0)
+        _ = (tmp_path / "report").write_text('{"pid": 0, "release": "the-config"}')
     elif change.startswith("unit link"):
         link.unlink()
         if change.endswith("replaced"):

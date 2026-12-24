@@ -177,7 +177,7 @@ class Health(_Section):
     """What proves a release live, beyond what `host_release.Deployer.observe` proves of its units."""
 
     seconds: float = Field(default=120, gt=0, le=900)
-    #: Each must exit 0.
+    #: Each must exit 0. A run with nothing else to do starts them without the deploy lock (`deploy_idle`).
     commands: tuple[Argv, ...] = ()
     #: Prints JSON with the `pid` that is ready and the configuration path (`release`) it started
     #: from. Required with `workers`: nothing else says which release a process runs.
