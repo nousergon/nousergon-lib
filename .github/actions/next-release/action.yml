@@ -15,9 +15,9 @@ outputs:
   version:
     description: The newest version, without the v, whether or not this run releases it
     value: ${{ steps.next.outputs.version }}
-  previous:
-    description: The version before it, for a step that a stopped run may have left undone
-    value: ${{ steps.next.outputs.previous }}
+  recent:
+    description: The newest five versions as a JSON list, for what follows the upload. A stopped run may have left any of them undone.
+    value: ${{ steps.next.outputs.recent }}
   tag:
     description: The tag to create and publish, or empty when PyPI has everything
     value: ${{ steps.build.outputs.tag }}
@@ -40,7 +40,7 @@ runs:
         set -euo pipefail
         read -ra paths <<< "$PATHS"
         mapfile -t tags < <(git tag --merged HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname)
-        tag=${tags[0]} previous=${tags[1]:-}
+        tag=${tags[0]}
         builds=()
         # PyPI is asked, not the tag: each of the newest five releases that lacks one of its two files there is sent again.
         # A whole one says nothing of those before it, because a stopped upload can leave any of its files out.
@@ -50,12 +50,12 @@ runs:
           if [ "$files" -lt 2 ]; then builds+=("$sent"); fi
         done
         if ! git diff --quiet "$tag" HEAD -- "${paths[@]}"; then
-          previous=$tag
           tag="${tag%.*}.$((${tag##*.} + 1))"
           git tag "$tag" # here only, so that the build reads it; the caller's next job creates it on GitHub
-          builds+=("$tag")
+          builds+=("$tag") tags=("$tag" "${tags[@]}")
         fi
-        printf 'version=%s\nprevious=%s\nbuilds=%s\ntag=%s\nsha=%s\n' "${tag#v}" "${previous#v}" "${builds[*]}" \
+        recent=$(printf '%s\n' "${tags[@]:0:5}" | jq -cnR '[inputs | ltrimstr("v")]')
+        printf 'version=%s\nrecent=%s\nbuilds=%s\ntag=%s\nsha=%s\n' "${tag#v}" "$recent" "${builds[*]}" \
           "${builds[*]:+$tag}" "$(git rev-parse "$tag^{commit}")" | tee -a "$GITHUB_OUTPUT"
     - name: Build and check
       id: build
