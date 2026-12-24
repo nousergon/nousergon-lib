@@ -50,7 +50,7 @@ class RetrievalResult:
     combined_score: float | None = None  # blended score in hybrid mode; None for non-hybrid
     rerank_score: float | None = None    # cross-encoder score; None if rerank wasn't run
     rerank_method: str | None = None     # "cross_encoder" / None — disambiguates which reranker stamped this
-    document_id: str | None = None       # rag.documents.id of the parent document (alpha-engine-config-I12312)
+    document_id: str | None = None       # rag.documents.id of the parent document
     url: str | None = None               # rag.documents.url — where a human can read the source
 
     def as_source(
@@ -69,8 +69,7 @@ class RetrievalResult:
         ``text``, ``document_id``, ``uri``, ``version``, ``retrieval``,
         ``meta``), so a caller can pass it straight to an LLM call's
         ``sources=`` or to ``krepis.llm_trace.render_sources`` without this
-        module importing anything from krepis (alpha-engine-config-I12312,
-        audit §6.3 PR 2a).
+        module importing anything from krepis.
 
         The point is identity: the chunk id, the parent document id and the
         URL survive into the trace instead of being reduced to a
@@ -92,13 +91,11 @@ class RetrievalResult:
 
         Raises:
             ValueError: :attr:`chunk_id` or :attr:`document_id` is ``None``.
-                A source with no stable id is exactly the uncitable shape
-                this exists to end, and knowledge-integrity § Retrieval
-                provenance requires both ids or a loud failure
-                (alpha-engine-config-I12680). A caller that may hold
-                results without ids filters them first and logs what it
-                withheld, as crucible-research's ``rag_retrieval_tools``
-                does (``RAG_UNIDENTIFIED``).
+                A source with no stable id cannot be cited, so a missing
+                id fails loudly rather than yielding an uncitable source.
+                A caller that may hold results without ids filters them
+                first and logs what it withheld, as crucible-research
+                does.
         """
         if not self.chunk_id:
             raise ValueError(
@@ -184,8 +181,8 @@ def retrieve(
             ``"cross_encoder"`` (local BAAI bge-reranker-v2-m3 — no
             API cost). ``None`` (default) preserves the pre-rerank
             behavior — back-compat path for callers not yet wired to
-            reranking. ``"llm_judge"`` was removed v0.34.0 (see
-            ``rerank`` module docstring for the no-lift finding).
+            reranking. ``"llm_judge"`` was removed (see the ``rerank``
+            module docstring for why it was dropped).
         rerank_input_n: When ``rerank`` is set, retrieve this many
             candidates from the underlying method before passing the
             pool to the reranker. Larger pools give the reranker more
@@ -412,9 +409,9 @@ def _blend(
     Missing-side handling: a chunk that appears only in the vector list
     has ``keyword_score=None`` pre-blend → 0.0 after normalization. The
     weighted blend then leans entirely on the vector side for that chunk
-    (and vice versa). This is the standard convention; the eval harness
-    in PR 4 will expose whether it's the right choice or whether RRF
-    (Reciprocal Rank Fusion) better fits the corpus.
+    (and vice versa). This is the standard convention; an eval harness
+    must show whether it fits the corpus better than RRF (Reciprocal
+    Rank Fusion).
 
     Pure function: no DB / network. Easy to test.
     """
@@ -532,9 +529,9 @@ def document_exists(
     """Check if a document has already been ingested (dedup).
 
     ``external_id`` is the per-article identity news ingestion must pass
-    (config#2957) — without it, distinct same-day articles for one
-    (ticker, source) collapse onto a single existing row. Every other
-    doc_type omits it; the query keys on the original 4-column shape.
+    — without it, distinct same-day articles for one (ticker, source)
+    collapse onto a single existing row. Every other doc_type omits it;
+    the query keys on the original 4-column shape.
     """
     from .db import execute_query
 
@@ -576,15 +573,14 @@ def ingest_document(
         url: Source URL (optional).
         chunks: List of dicts with keys: content, section_label, embedding.
         external_id: Stable per-article identity, REQUIRED for reliable
-            dedup when doc_type='news' (config#2957) — omit for every
-            other doc_type.
+            dedup when doc_type='news' — omit for every other doc_type.
         mirror_to_parquet: also write the document + chunks to the S3
-            parquet batch tier (config#2958) after the Neon insert
-            commits. Best-effort — a mirror failure is logged, not
-            raised (Neon already has the durable copy by that point);
-            see ``parquet_mirror.py``'s module docstring. Set False for
-            callers that intentionally don't want the [rag-parquet]
-            extra's pandas/pyarrow dependency pulled at import time
+            parquet batch tier after the Neon insert commits. Best-effort
+            — a mirror failure is logged, not raised (Neon already has
+            the durable copy by that point); see ``parquet_mirror.py``'s
+            module docstring. Set False for callers that intentionally
+            don't want the [rag-parquet] extra's pandas/pyarrow
+            dependency pulled at import time
             (mirroring is a plain top-level ``import pandas`` inside the
             helper, so this only matters if that import would fail).
 

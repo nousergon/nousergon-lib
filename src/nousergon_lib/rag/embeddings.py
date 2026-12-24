@@ -37,16 +37,15 @@ def _get_client() -> _EmbeddingClient:
         # voyageai is not declared under any pyproject.toml extra (a
         # pre-existing gap — the [rag] extra covers psycopg2/pgvector/numpy
         # only) and isn't installed in the pyright CI environment
-        # (test.yml only installs
-        # [dev,rag,arcticdb,quant,quant-xs,quant-stats,contracts]), so this
+        # (test.yml installs a fixed extra list that excludes it), so this
         # import is unresolved there regardless of local venv state.
         import voyageai  # pyright: ignore[reportMissingImports]
         from krepis.secrets import get_secret
 
-        # VOYAGE_API_KEY is a pinned secret (alpha-engine-config-I7925) —
-        # resolve through the sanctioned SSM-with-env-fallback path rather
-        # than a literal os.environ.get, which consumer repos' CI forbids
-        # in-repo but could not see inside this installed library.
+        # VOYAGE_API_KEY is a pinned secret — resolve through the
+        # sanctioned SSM-with-env-fallback path rather than a literal
+        # os.environ.get, which consumer repos' CI forbids in-repo but
+        # could not see inside this installed library.
         # The ignored optional import has no usable type information at this boundary.
         _client = cast(
             _EmbeddingClient,

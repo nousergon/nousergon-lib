@@ -1,4 +1,4 @@
-"""Local (in-process) ANN index over the S3 parquet batch tier (config#2958).
+"""Local (in-process) ANN index over the S3 parquet batch tier.
 
 Pairs with :mod:`nousergon_lib.rag.parquet_mirror`: that module writes the
 corpus to S3 as partitioned parquet at ingest time; this module reads it
