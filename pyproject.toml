@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=80", "setuptools-scm==10.3.4"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "nousergon-lib"
-version = "0.124.375"
-description = "Shared utilities for the Nous Ergon (Crucible) modules: preflight, logging, ArcticDB, dates, decision capture, cost telemetry, Claude API payload chokepoint, artifact freshness, windowed artifact resolution, RAG, agent schemas, SSM secrets, Telegram + SNS alerts, EC2 spot resilience, SSM log-capture, SSM dispatcher, Step-Functions execution-state projection, S3-conditional-PUT writer locks, and bounded-backoff HTTP retry. Full surface documented in README."
+dynamic = ["version"]  # from the Git tag, see .github/workflows/publish.yml
+description = "Shared Python utilities for scheduled jobs, AWS and GitHub automation, cost control, retrieval and quantitative finance. The README lists every module."
 readme = "README.md"
 # The fleet runs 3.12. The trading host is the one that still runs 3.11; when it moves, this becomes >=3.12.
 requires-python = ">=3.11"
@@ -188,6 +188,13 @@ dev = [
 type-check = [
     "mypy-boto3-stepfunctions>=1.43",
 ]
+
+[tool.setuptools_scm]
+# An archive from GitHub carries its version in .git_archival.txt. Any other copy without Git history has none.
+fallback_version = "0.0.0"
+
+[tool.setuptools]
+include-package-data = false  # setuptools-scm would ship every tracked file; package-data below is the list
 
 [tool.setuptools.packages.find]
 where = ["src"]

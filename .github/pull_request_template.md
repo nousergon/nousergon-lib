@@ -11,7 +11,6 @@ Before you open it (do not paste this into the body):
   - tests are added or updated; `pytest` and `ruff check .` pass
   - the public API only grows: other projects pin this package
   - no secrets or private data
-  - the `version` field is not changed: it is raised on merge
 -->
 
 
