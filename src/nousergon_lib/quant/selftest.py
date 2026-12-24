@@ -69,8 +69,12 @@ import platform
 import signal
 import threading
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from types import FrameType
+from typing import NamedTuple
+
+from typing_extensions import NotRequired, TypedDict
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +88,56 @@ CASE_TIMEOUT_SECONDS = 30.0
 
 class SelfTestTimeout(Exception):
     """Raised when a case exceeds its wall-clock budget."""
+
+
+class CaseRecord(TypedDict):
+    """One row of the artifact's ``cases`` list.
+
+    Only ``case``, ``description``, ``inputs``, ``expected``, ``actual``,
+    ``abs_error``, ``tolerance`` and ``verdict`` are always present; the rest are
+    added by the branch that applies to the row.
+    """
+
+    case: str
+    description: str
+    inputs: Mapping[str, object]
+    expected: float | None
+    actual: float | None
+    abs_error: float | None
+    tolerance: float | None
+    verdict: str
+    wall_clock_seconds: NotRequired[float]
+    known_gap: NotRequired[bool]
+    gap_issue: NotRequired[str | None]
+    known_gap_note: NotRequired[str]
+    timed_out: NotRequired[bool]
+    errored: NotRequired[bool]
+    error_class: NotRequired[str]
+    error_msg: NotRequired[str]
+
+
+class SelfTestBody(TypedDict):
+    """The artifact body returned by :func:`run_self_test`."""
+
+    status: str
+    verdict: str
+    cases: list[CaseRecord]
+    n_cases: int
+    n_failed: int
+    n_errored: int
+    n_known_gaps: int
+    wall_clock_seconds: float
+    schema: str
+    component: str
+    run_date: str | None
+    python: str
+    platform: str
+    code_sha: str
+    libraries: Mapping[str, object]
+    case_timeout_seconds: float
+    scope: NotRequired[list[str]]
+    error_class: NotRequired[str]
+    error_msg: NotRequired[str]
 
 
 class Case(NamedTuple):
@@ -110,7 +164,7 @@ class Case(NamedTuple):
 
     name: str
     description: str
-    inputs: dict
+    inputs: Mapping[str, object]
     expected: float
     compute: Callable[[], float]
     tolerance: float = 1e-9
@@ -215,7 +269,7 @@ def _call_with_timeout(fn: Callable[[], float], seconds: float) -> float:
             )
         return value
 
-    def _fire(_signum, _frame):
+    def _fire(_signum: int, _frame: FrameType | None) -> None:
         raise SelfTestTimeout(f"case exceeded its {seconds:g}s budget")
 
     previous = signal.signal(signal.SIGALRM, _fire)
@@ -227,19 +281,30 @@ def _call_with_timeout(fn: Callable[[], float], seconds: float) -> float:
         signal.signal(signal.SIGALRM, previous)
 
 
+def _library_items(libraries: object) -> dict[str, str]:
+    """The ``name -> version`` mapping of a header ``libraries`` value, for logging."""
+    entries: dict[str, str] = {}
+    if isinstance(libraries, Mapping):
+        typed_libraries: Mapping[object, object] = libraries  # pyright: ignore[reportUnknownVariableType] — keys and values are re-checked below
+        for key, value in typed_libraries.items():
+            if isinstance(key, str) and isinstance(value, str):
+                entries[key] = value
+    return entries
+
+
 def run_self_test(
     run_date: str | None = None,
     *,
     case_provider: Callable[[], list[Case]],
     component: str,
     schema: str,
-    resolved_libraries: dict[str, str],
+    resolved_libraries: Mapping[str, object],
     code_sha_value: str,
     case_timeout_seconds: float = CASE_TIMEOUT_SECONDS,
-    extra_case_providers: dict[str, Callable[[], list[Case]]] | None = None,
+    extra_case_providers: Mapping[str, Callable[[], list[Case]]] | None = None,
     primary_scope: str | None = None,
-    extra_header: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    extra_header: Mapping[str, object] | None = None,
+) -> SelfTestBody:
     """Run a known-answer battery on the DEPLOYED instrument and return the artifact body.
 
     Never raises — see the module docstring's CONTRACT section. ``component`` and
@@ -263,8 +328,12 @@ def run_self_test(
     (e.g. a ``scope_note``) without this module needing to know about them.
     """
     started = time.monotonic()
-    scopes = [primary_scope] + sorted(extra_case_providers or {}) if primary_scope else None
-    header: dict[str, Any] = {
+    scopes: list[str] | None = (
+        [primary_scope] + sorted(extra_case_providers or {})
+        if primary_scope is not None
+        else None
+    )
+    header: dict[str, object] = {
         "schema": schema,
         "component": component,
         "run_date": run_date,
@@ -296,15 +365,18 @@ def run_self_test(
             "UNKNOWN. No correctness guarantee is granted this cycle.",
             type(exc).__name__, exc, exc_info=True,
         )
-        return {**header, "status": "error", "verdict": UNKNOWN, "cases": [],
-                "n_cases": 0, "n_failed": 0, "n_errored": 0, "n_known_gaps": 0,
-                "error_class": type(exc).__name__, "error_msg": str(exc)[:500],
-                "wall_clock_seconds": round(time.monotonic() - started, 3)}
+        return {
+            **_body_header(header),
+            "status": "error", "verdict": UNKNOWN, "cases": [],
+            "n_cases": 0, "n_failed": 0, "n_errored": 0, "n_known_gaps": 0,
+            "error_class": type(exc).__name__, "error_msg": str(exc)[:500],
+            "wall_clock_seconds": round(time.monotonic() - started, 3),
+        }
 
-    records: list[dict] = []
+    records: list[CaseRecord] = []
     for index, case in enumerate(cases):
         try:
-            record: dict[str, Any] = {
+            record: CaseRecord = {
                 "case": case.name,
                 "description": case.description,
                 "inputs": case.inputs,
@@ -390,17 +462,21 @@ def run_self_test(
     else:
         verdict = PASS
 
-    body = {**header, "status": "ok", "verdict": verdict, "cases": records,
-            "n_cases": len(records), "n_failed": n_failed, "n_errored": n_errored,
-            "n_known_gaps": n_known_gaps,
-            "wall_clock_seconds": round(time.monotonic() - started, 3)}
+    body: SelfTestBody = {
+        **_body_header(header),
+        "status": "ok", "verdict": verdict, "cases": records,
+        "n_cases": len(records), "n_failed": n_failed, "n_errored": n_errored,
+        "n_known_gaps": n_known_gaps,
+        "wall_clock_seconds": round(time.monotonic() - started, 3),
+    }
 
+    library_items = ", ".join(f"{k} {v}" for k, v in _library_items(header["libraries"]))
     if verdict == PASS:
         logger.info(
             "self-test PASS — %d/%d known-answer cases agreed on %s (%s); "
             "%d of them PIN a known gap rather than endorse it",
             len(records), len(records), header["python"],
-            ", ".join(f"{k} {v}" for k, v in header["libraries"].items()),
+            library_items,
             n_known_gaps,
         )
     elif verdict == UNKNOWN:
@@ -415,9 +491,54 @@ def run_self_test(
             "hand-derived expectation on the DEPLOYED libraries (%s). THIS "
             "CYCLE'S NUMBERS ARE NOT TRUSTWORTHY.",
             n_failed, len(records),
-            ", ".join(f"{k} {v}" for k, v in header["libraries"].items()),
+            library_items,
         )
     return body
+
+
+def _body_header(header: Mapping[str, object]) -> SelfTestBody:
+    """The provenance header fields every returned body carries, typed for ``SelfTestBody``.
+
+    ``header`` is built here from typed values, plus whatever ``extra_header``
+    supplied; this reads back the known fields so the body keeps the typed shape.
+    """
+    python_value = header.get("python")
+    platform_value = header.get("platform")
+    run_date_value = header.get("run_date")
+    timeout_value = header.get("case_timeout_seconds")
+    libraries = header.get("libraries")
+    code_sha_value = header.get("code_sha")
+    schema_value = header.get("schema")
+    component_value = header.get("component")
+    scope_value = header.get("scope")
+    built: SelfTestBody = {
+        "schema": str(schema_value),
+        "component": str(component_value),
+        "run_date": str(run_date_value) if run_date_value is not None else None,
+        "python": str(python_value),
+        "platform": str(platform_value),
+        "code_sha": str(code_sha_value),
+        "libraries": libraries if isinstance(libraries, Mapping) else {},
+        "case_timeout_seconds": (
+            float(timeout_value) if isinstance(timeout_value, (int, float)) else CASE_TIMEOUT_SECONDS
+        ),
+        "status": "ok",
+        "verdict": UNKNOWN,
+        "cases": [],
+        "n_cases": 0,
+        "n_failed": 0,
+        "n_errored": 0,
+        "n_known_gaps": 0,
+        "wall_clock_seconds": 0.0,
+    }
+    if isinstance(scope_value, list):
+        typed_scopes: list[object] = scope_value  # pyright: ignore[reportUnknownVariableType] — items are re-checked below
+        scopes: list[str] = []
+        for scope_item in typed_scopes:
+            if isinstance(scope_item, str):
+                scopes.append(scope_item)
+        built["scope"] = scopes
+    return built
 
 
 def verdict_is_pass(verdict: str | None) -> bool:
