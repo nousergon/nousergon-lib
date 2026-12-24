@@ -195,6 +195,10 @@ class Host:
         self.unhealthy = False
         #: The worker ignores `systemctl reload`: its health report keeps naming the release it started on.
         self.deaf = False
+        #: Releases whose health report exits 1 printing nothing, so it names no release.
+        self.silent: set[str] = set()
+        #: The deployer's monotonic clock, advanced by its sleeps and by each probe's `probe_seconds`.
+        self.now, self.probe_seconds = 0.0, 0.0
         #: What the product's `in_use` command prints: release directories a reloaded worker still reads.
         self.using: list[str] = []
         #: One-shot raw reports of the readiness probe, by the release it is asked about.
@@ -291,6 +295,8 @@ class Host:
         if any(word in line for word in self.fail):
             raise CommandFailed(1)
         answer = ""
+        if argv[:2] == ["timeout", "--kill-after=10"] and (argv[3] == "systemctl" or "health" in argv):
+            return self.run(argv[3:])  # a reload's command, bounded by its deadline
         if argv[0] == "systemctl":
             answer = self.systemd(*argv[1:])
         if argv[0] == "systemd-analyze":
@@ -332,7 +338,10 @@ class Host:
                 "InvocationID=", f"InvocationID={main}-"
             )
         elif "health" in argv:
+            self.now += self.probe_seconds
             asked = Path(os.path.realpath(argv[argv.index("--config") + 1])).parent.parent.name
+            if asked in self.silent:
+                raise CommandFailed(1)
             if (report := self.report_once.pop(asked, None)) is not None:
                 return report
             state = self.health(ready="--ready" in argv)
@@ -361,9 +370,13 @@ class Host:
             self.config,
             run=self.run,
             units_dir=self.units_dir,
-            sleep=lambda _: None,
+            sleep=self.advance,
             fetch_url=self.fetch_url,
+            clock=lambda: self.now,
         )
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
     def deploy(self) -> tuple[str, str, str | None]:
         """The envelope status, worker restart count, and release current names."""
@@ -741,16 +754,33 @@ def test_a_release_the_workers_can_take_in_place_is_reloaded_and_confirmed_not_r
     assert host.record() is None and host.running == host.deployer().config(host.root / "current")
 
 
-def test_a_reload_the_workers_never_confirm_restores_the_running_release_and_holds_the_new_one(
+def test_a_reload_a_worker_took_but_never_confirmed_is_rolled_back_by_restarting_that_worker(
     tmp_path: Path,
 ) -> None:
+    """The worker takes the candidate, but its report names no release until the deadline: the
+    rollback must restart it onto the origin, not leave it running the held candidate."""
     host = Host(tmp_path)
     host.pin_extra = RELOAD
     _ = host.deploy()
-    host.commit, host.deaf = "b" * 40, True
-    status, _, current = host.deploy()
+    origin = host.deployer().config(host.root / "current")
+    host.commit, host.silent = "b" * 40, {"b" * 40}
+    status, restarts, current = host.deploy()
     assert (status, current, host.held("b" * 40), reloads(host)) == ("error", "a" * 40, True, 1)
-    assert host.record() is None
+    assert restarts == "1" and host.running == origin and host.record() is None
+
+
+def test_a_reload_gives_up_at_its_deadline_in_elapsed_time_and_bounds_each_command_by_it(tmp_path: Path) -> None:
+    """The bound counted five-second sleeps, so a probe that took 20 s each stretched a 30 s
+    reload to minutes, and a hung reload or report command had no bound at all."""
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()
+    host.commit, host.deaf, host.probe_seconds = "b" * 40, True, 20.0
+    status, _, current = host.deploy()
+    assert (status, current) == ("error", "a" * 40)
+    asked = [line for line in host.calls if line.startswith("timeout --kill-after=10 ")]
+    assert asked[0] == f"timeout --kill-after=10 30 systemctl reload {host.worker}"
+    assert len([line for line in asked if "health" in line]) == 2  # at 0 s and at 25 s; the deadline is 30 s
 
 
 def test_a_release_whose_reload_check_refuses_the_running_configuration_is_restarted(tmp_path: Path) -> None:

@@ -691,6 +691,8 @@ class Deployer:
     run: Run = run_command
     units_dir: Path = Path("/etc/systemd/system")
     sleep: Callable[[float], None] = time.sleep
+    #: Elapsed time for deadlines (`reload`); with `sleep`, what a test replaces.
+    clock: Callable[[], float] = time.monotonic
     fetch_url: Callable[[str], bytes] = download
     boot_id: Path = Path("/proc/sys/kernel/random/boot_id")
     #: Where the workers' processes are read from (`in_use`).
@@ -932,23 +934,35 @@ class Deployer:
 
     def reload(self, release: Path) -> list[str]:
         """Reload `release`'s workers, then wait until the health report names `release`'s
-        configuration, polling every `RELOAD_POLL_SECONDS` for at most `Reload.seconds`; where the
-        configuration declares each one that was reloaded."""
+        configuration, looking every `RELOAD_POLL_SECONDS`. One monotonic deadline, `Reload.seconds`
+        from the first reload, bounds the whole wait, and each reload and probe command is killed at
+        it (`timeout`), so a hung `ExecReload` or report cannot outlast it. Where the configuration
+        declares each one that was reloaded."""
         units, pin = self.units(release), self.pin(release)
         workers, limit = (units.workers if units else ()), (pin.reload.seconds if pin.reload else 0)
+        deadline = self.clock() + limit
+
+        def bounded(argv: Sequence[str]) -> str:
+            left = math.ceil(deadline - self.clock())
+            if left <= 0:
+                raise Unproven(f"the reload was not confirmed in {limit}s")
+            return self.run(["timeout", "--kill-after=10", str(left), *argv])
+
         for worker in workers:
-            _ = self.run(["systemctl", "reload", worker])
-        for poll in range(math.ceil(limit / RELOAD_POLL_SECONDS) + 1):
-            if poll:
-                self.sleep(RELOAD_POLL_SECONDS)
+            _ = bounded(["systemctl", "reload", worker])
+        while True:
             try:
-                seen = self.spec.health_probe(self.spec.root / "current", self.run).config
+                seen = self.spec.health_probe(self.spec.root / "current", bounded).config
+            except Unproven:
+                raise
             except BaseException as failure:  # A product CLI can exit from inside its probe.
                 seen = failure.config if isinstance(failure, ProbeFailed) else None
             if seen == self.config(release):
-                self.log("reload", "confirmed", release=release.name, polls=poll)
+                self.log("reload", "confirmed", release=release.name, seconds=round(limit - deadline + self.clock(), 1))
                 return [f"workers[{number}]" for number in range(len(workers))]
-        raise Unproven(f"the reload was not confirmed in {limit}s")
+            if self.clock() + RELOAD_POLL_SECONDS >= deadline:
+                raise Unproven(f"the reload was not confirmed in {limit}s")
+            self.sleep(RELOAD_POLL_SECONDS)
 
     def restart(self, release: Path | None, restart: Restart) -> list[str]:
         """Restart `release`'s workers as `restart` says; where the configuration declares each one

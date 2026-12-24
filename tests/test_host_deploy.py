@@ -1077,3 +1077,33 @@ def test_a_declared_reload_reaches_the_deployer_with_the_release_filled_and_the_
     assert pin.reload == host_release.Reload(
         (f"{release}/venv/bin/example", "may-reload", "{origin}"), 300, (f"{release}/venv/bin/example", "in-use")
     )
+
+
+@pytest.mark.parametrize("phase", ["mid-rollback", "mid-activation-failing"])
+def test_an_interrupted_cutover_restores_the_replaced_deployers_release_it_cannot_read(
+    host: Host, tmp_path: Path, phase: str
+) -> None:
+    """A reboot in the cutover leaves the replaced deployer's record naming its own release, whose
+    section this loader refuses, as the one to restore. Reading that release's pin failed, so the
+    rollback pointed `current` back at it and could never restore its units or prove it: the record
+    stayed open for good."""
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert host.deploy(running) == "ok"
+    new = host.root / "releases" / host.tree
+    old = host.root / "releases" / ("d" * 64)
+    (old / "config").mkdir(parents=True)
+    _ = (old / "config/config.yaml").write_text(yaml.safe_dump({"deploy": {"source": {"checkout": "/srv/x"}}}))
+    _ = shutil.copytree(new / "systemd", old / "systemd")
+    (old / "venv").symlink_to((new / "venv").resolve())
+    (host.root / "previous").symlink_to(old)
+    record = {"from": str(old), "to": str(new), "previous": None, "started_at": "2026-12-31T00:00:00Z"}
+    _ = (host.root / "activation.json").write_text(json.dumps(record))
+    if phase == "mid-rollback":
+        (new / ".held").touch()  # the replaced deployer held its candidate, then the host stopped
+    else:
+        host.failing = f"{new}/config/probe"  # the candidate fails its health window, so it is rolled back
+    assert host.deploy(running) == "error"
+    assert host_release.Activation.read(host.root) is None
+    assert (host.root / "current").resolve() == old
+    assert (host.units / WORKER).resolve() == old / "systemd" / WORKER
+    assert f"systemctl restart {WORKER}" in host.calls or phase == "mid-rollback"
