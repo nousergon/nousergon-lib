@@ -23,71 +23,15 @@ jobs:
     permissions:
       contents: write
     env:
-      # Set on a pull request: which test ran which line, for the report below.
-      CONTEXTS: ${{ github.event_name == 'pull_request' && '--cov-context=test' || '' }}
-      # Python's own line events measure the same coverage in half the time, but cannot record contexts.
-      COVERAGE_CORE: ${{ github.event_name == 'pull_request' && 'ctrace' || 'sysmon' }}
+      # Python's own line events measure the same coverage in a third of the time.
+      COVERAGE_CORE: sysmon
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-        with:
-          fetch-depth: 2  # HEAD^1 of a pull request's test merge is the base the report compares with
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-
-      - name: Install package + dev + transitive extras
-        # [dev] alone is insufficient — several test modules import
-        # optional-extra deps at module load time:
-        #   - tests/test_rag_rerank.py + test_rag_retrieval_hybrid.py
-        #     transit `alpha_engine_lib.rag.__init__` → `db.py` → psycopg2
-        #     ([rag] extra)
-        #   - tests/test_arcticdb.py imports pandas ([arcticdb] extra)
-        #   - tests/test_quant_factor_risk.py imports numpy ([quant] extra)
-        #   - tests/test_quant_factor_risk_xs.py imports pandas + sklearn
-        #     ([quant-xs] extra)
-        #   - tests/test_quant_stats_*.py import pandas + scipy ([quant-stats] extra)
-        #   - tests/test_contracts.py importorskips jsonschema ([contracts]
-        #     extra) — WITHOUT it the entire contract-conformance suite
-        #     (signals / predictions / outcome_record) silently SKIPS in CI
-        #     (moto only pulls jsonschema under its own all/quicksight extras,
-        #     not the base install) — added 2026-07-01 with the config#1483
-        #     outcome_record contract so these tests actually gate.
-        #   - tests/test_rag_parquet_mirror.py imports pandas + pyarrow
-        #     ([rag-parquet] extra); tests/test_rag_local_ann.py additionally
-        #     imports hnswlib ([rag-local-ann] extra) — config#2958.
-        # sentence-transformers ([rerank] extra) and flow-doctor
-        # ([flow_doctor] extra) are NOT needed — both deferred until first
-        # call inside the relevant module / tests mock the model load.
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-xs,quant-stats,contracts,github-app]" pytest-cov
-
-      # tests/test_principles_review.py runs the real clone detector, at the version the action pins.
-      - name: Install jscpd
-        run: npm install --global --ignore-scripts "$(grep -o 'jscpd@[0-9.]*' .github/actions/principles/action.yml)"
-
-      # The same tests run the real vulture and ruff.
-      - name: Install vulture and ruff
-        run: grep -E '^(ruff|vulture)==' .github/actions/principles/requirements.txt | xargs pip install
-
-      # The same tests run the real actionlint.
-      - name: Install actionlint
-        run: bash .github/actions/principles/install-actionlint.sh "$(dirname "$(command -v python)")"
+      - uses: ./.github/actions/test-setup
 
       - name: Run pytest
-        run: python -m pytest -q -n auto --cov --cov-report=term-missing ${CONTEXTS}
-
-      # A question for the author, never a gate: it cannot fail this job.
-      - name: New-test coverage
-        if: env.CONTEXTS != ''
-        continue-on-error: true
-        timeout-minutes: 2
-        shell: bash  # with pipefail, so a crash shows on this step
-        run: python -m nousergon_lib.testing.new_tests --data .coverage --base HEAD^1 | tee -a "${GITHUB_STEP_SUMMARY}"
+        run: python -m pytest -q -n auto --cov --cov-report=term-missing
 
       # The scanner's own Semgrep, in a venv away from the package's dependencies. The second run is the same
       # code behind a byte-order mark and with a match statement, which Semgrep reads with another parser.
