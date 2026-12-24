@@ -12,6 +12,7 @@ import argparse
 import importlib
 import json
 import logging
+import math
 import re
 import sys
 import threading
@@ -21,7 +22,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Protocol, cast
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from nousergon_lib import rehearsal
 from nousergon_lib.fleet_check_result import (
@@ -86,6 +87,15 @@ class Measurement(BaseModel):
     #: ``observed_at`` and the start of the run. For a statement about now, use a time the caller
     #: noted before it called ``run_check``.
     final_at: AwareDatetime
+    #: The measured figure for the day of the run. Must be finite if given.
+    value: float | None = None
+
+    @field_validator("value")
+    @classmethod
+    def _value_must_be_finite(cls, v: float | None) -> float | None:
+        if v is not None and not math.isfinite(v):
+            raise ValueError("value must be finite")
+        return v
 
 
 def _checked(item: object) -> Measurement | None:
@@ -96,6 +106,35 @@ def _checked(item: object) -> Measurement | None:
         return Measurement.model_validate(dict(vars(item)))
     except ValidationError:
         return None
+
+
+def _accepted_measurements(
+    measured: Collection[object], expected: Collection[str], started: datetime, ended: datetime
+) -> dict[str, Measurement]:
+    """Pure helper: return the measurements that :func:`derive` would accept, keyed by their key.
+
+    A measurement is accepted when it is declared, measured exactly once, inside its age, and final
+    if ``ok``. Mirrors the acceptance rules of :func:`derive` without changing its result.
+    """
+    declared = frozenset(expected)
+    if not declared:
+        return {}
+    grouped: dict[str, list[Measurement]] = {key: [] for key in declared}
+    for item in measured:
+        checked = _checked(item)
+        if checked is not None and checked.key in declared:
+            grouped[checked.key].append(checked)
+    result: dict[str, Measurement] = {}
+    for key, items in grouped.items():
+        if len(items) != 1:
+            continue
+        item = items[0]
+        if not -CLOCK_SKEW <= ended - item.observed_at <= item.max_age:
+            continue
+        if item.state == "ok" and min(started, item.observed_at) < item.final_at:
+            continue
+        result[key] = item
+    return result
 
 
 def derive(
@@ -258,6 +297,11 @@ def run_check(
     joins the run in progress. The record is written with one plain put, so two processes that
     publish the same check id at once are not supported: the last one to finish wins.
 
+    When accepted measurements carry a ``value``, the envelope includes ``rows``: a list with one
+    dict whose ``day`` is the UTC date of the run's start and whose other keys are the measurement
+    keys with their values. The row is what the console loader reads; a component declares which
+    keys it shows under ``metrics`` in its registry row.
+
     ``on_published`` runs once, after an ``ok`` or ``attention`` record is stored: a check that reports
     an event once marks it as reported there. An ``error`` record may lack a measurement, so the event
     stays unmarked and the next run repeats it. A failure or a kill never loses it. If
@@ -284,17 +328,24 @@ def run_check(
         try:
             started = datetime.now(timezone.utc)
             try:
-                status, summary, findings = derive(list(measure()), expected, started, datetime.now(timezone.utc))
+                measured_list = list(measure())
+                ended = datetime.now(timezone.utc)
+                status, summary, findings = derive(measured_list, expected, started, ended)
                 code = {STATUS_OK: 0, STATUS_ATTENTION: ATTENTION_EXIT}.get(status, 1)
+                accepted = _accepted_measurements(measured_list, expected, started, ended)
             except BaseException as exc:  # noqa: BLE001 - a check that breaks must say so
                 code = _exit_status(exc)
                 status, summary = STATUS_ERROR, f"The check failed before it could measure: {failure_location(exc)}"
                 findings = [{"key": "check-failed", "detail": summary}]
+                accepted = {}
             count = len(findings)
             envelope: dict[str, object] = build(  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict
                 check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
                 grace_minutes=grace_minutes, findings=findings, now=started,
             )
+            values = {key: float(m.value) for key, m in accepted.items() if m.value is not None}
+            if values:
+                envelope["rows"] = [{"day": started.strftime("%Y-%m-%d"), **values}]
             if publish:
                 outcome = "failed" if emit(envelope, bucket=bucket) is None else "published"
                 if outcome == "published" and status != STATUS_ERROR and on_published is not None:
