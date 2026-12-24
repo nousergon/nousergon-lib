@@ -83,6 +83,9 @@ class GitHub:
             "/branches/main/protection": {},
             "head=acme:fix": self.open_pulls,
             "/issues/7/comments?per_page=100": self.comments,
+            "/collaborators/owner/permission": {"permission": "admin"},
+            "/collaborators/outsider/permission": {"permission": "read"},
+            "/collaborators/robot[bot]/permission": {"permission": "write"},
         }.items():
             if path.endswith(suffix):
                 return answer, ""
@@ -235,21 +238,26 @@ def test_change_is_not_judged_by_the_rules_it_brings_along(case):
 @pytest.mark.parametrize(("labels", "said"), [
     (["complexity:mid"], []),
     ([], []),
-    (["complexity:mid"], [("MEMBER", "PASS at head {old}")]),
-    (["complexity:mid"], [("MEMBER", "PASS at head {head}"), ("MEMBER", "FAIL at head {head}")]),
-    (["complexity:mid"], [("NONE", "PASS at head {head}")]),
-    (["complexity:mid"], [("MEMBER", "Waits for PASS at head {head}")]),
+    (["complexity:mid"], [("owner", "PASS at head {old}")]),
+    (["complexity:mid"], [("owner", "PASS at head {head}"), ("owner", "FAIL at head {head}")]),
+    (["complexity:mid"], [("outsider", "PASS at head {head}")]),
+    (["complexity:mid"], [("robot[bot]", "PASS at head {head}")]),
+    (["complexity:mid"], [("owner", "Waits for PASS at head {head}")]),
 ])
 def test_a_change_merges_without_the_review_it_needs(case, labels, said):
     case.github.pull["labels"] = [{"name": label} for label in labels]
-    case.github.comments = [{"author_association": who, "body": text.format(head=case.head, old="0" * 40)} for who, text in said]
+    case.github.comments = [{"user": _user(who), "body": text.format(head=case.head, old="0" * 40)} for who, text in said]
     assert case.run("merge")["reason"] == "review_missing"
     assert case.github.writes == []
 
 
+def _user(login: str) -> dict[str, str]:
+    return {"login": login, "type": "Bot" if login.endswith("[bot]") else "User"}
+
+
 def test_a_reviewed_change_is_refused(case):
     case.github.pull["labels"] = [{"name": "complexity:mid"}]
-    case.github.comments = [{"author_association": "MEMBER", "body": f"{word} at head {case.head}\n\nNotes"} for word in ("FAIL", "PASS")]
+    case.github.comments = [{"user": _user("owner"), "body": f"{word} at head {case.head}\n\nNotes"} for word in ("FAIL", "PASS")]
     assert case.run("merge")["state"] == "merged"
 
 

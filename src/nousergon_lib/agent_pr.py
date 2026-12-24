@@ -40,6 +40,7 @@ import tempfile
 import time
 import urllib.error
 from collections.abc import Iterable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 
@@ -152,14 +153,24 @@ def _pages(repo: Repository, path: str, field: str) -> Iterable[Json]:
 
 
 def _comments(repo: Repository, pull: int) -> list[tuple[str, str]]:
-    """Every comment on the pull request, oldest first, with what its author is to the repository."""
+    """Every comment a person wrote on the pull request, oldest first: login and text. An App's is left out, so the
+    App that opened a change can't pass it."""
     out: list[tuple[str, str]] = []
     path = f"/repos/{repo.full_name}/issues/{pull}/comments?per_page=100"
     while path:
         page, link = repo.call("GET", path)
-        out += [(str(row.get("author_association")), str(row.get("body"))) for row in _rows(page)]
+        for row in _rows(page):
+            user = _obj(row.get("user") or {})
+            if user.get("type") == "User":
+                out.append((str(user.get("login")), str(row.get("body"))))
         path = _next(link)
     return out
+
+
+def _may_judge(repo: Repository, login: str) -> bool:
+    """Whether this person can write to the repository. A comment's ``author_association`` can't say it: GitHub
+    shows a member whose membership is private as an outsider to a token that may not list members."""
+    return _obj(repo.repo(f"collaborators/{login}/permission")).get("permission") in ("admin", "write")
 
 
 def _check_runs(repo: Repository, sha: str) -> Iterable[Json]:
@@ -324,7 +335,7 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
     log.step("red-line")
     if review_required(complexity, red_line=False):
-        if not reviewed_at(head, _comments(repo, args.pull)):
+        if not reviewed_at(head, _comments(repo, args.pull), partial(_may_judge, repo)):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))

@@ -574,7 +574,7 @@ session, asks that workflow to do it and waits for the result. Which repositorie
 `merge` modes of the `github_app` config above. `merge` lands one exact commit, by the merge queue or by squash, and
 refuses a moved head, a draft, a check that is not green, a change that is on a red line or can't be classified,
 and one that needs a review (`merge_policy`: every change without the one label `complexity:low`) but has no comment
-whose first line is `PASS at head <full-commit-sha>` from a member of the organization. A later `FAIL` on that commit withdraws it. It never approves. Every step prints one JSON line; a refusal carries a fixed `reason`.
+whose first line is `PASS at head <full-commit-sha>` from a person who can write to the repository. A later `FAIL` on that commit withdraws it. It never approves. Every step prints one JSON line; a refusal carries a fixed `reason`.
 
 ```bash
 export AGENT_PR_WORKFLOW=<owner>/<repo>/agent-pr.yml

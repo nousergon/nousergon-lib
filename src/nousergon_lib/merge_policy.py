@@ -11,7 +11,7 @@ classified: what nobody could read is held as a red line.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Literal, cast, get_args
 
 Complexity = Literal["low", "mid", "high"]
@@ -65,10 +65,8 @@ def complexity_of(labels: Iterable[str]) -> Complexity | None:
     return None
 
 
-def reviewed_at(head: str, comments: Iterable[tuple[str, str]]) -> bool:
-    """Whether the newest verdict on exactly this commit is a pass. ``comments`` are (GitHub's ``author_association``,
-    text), oldest first. Only the word of someone who belongs to the organization counts, so neither an outsider
-    nor the App that opened the change can pass it."""
-    said = [found[1] for association, text in comments if association in ("OWNER", "MEMBER", "COLLABORATOR")
-            and (found := VERDICT.match(text)) and found[2] == head]
+def reviewed_at(head: str, comments: Iterable[tuple[str, str]], may_judge: Callable[[str], bool]) -> bool:
+    """Whether the newest verdict on exactly this commit is a pass. ``comments`` are (login, text), oldest first;
+    ``may_judge`` says whose word counts."""
+    said = [found[1] for login, text in comments if (found := VERDICT.match(text)) and found[2] == head and may_judge(login)]
     return said[-1:] == ["PASS"]
