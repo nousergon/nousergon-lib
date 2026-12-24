@@ -25,7 +25,9 @@ symbol counts as the longest ordinary gap it allows: a week for Saturday, three 
 
 The console's dashboards read the views ``component_now``, ``metric_day_product``, ``metric_latest`` and
 ``run_success_7d`` by name and column, so renaming one breaks them. ``metric_latest`` has a row for every declared
-metric, with no figures when there is no data, so a metric that is declared but never reported reads as unknown.
+metric: its newest day with a figure in the last seven days (a day's row may appear only once the day has ended),
+that figure, and the mean of the seven days ending then. With no data the figures are empty, so a metric that is
+declared but never reported reads as unknown.
 
 Why once an hour, in one connection: the database is billed by the time it is awake, so every write of the hour
 goes in one transaction and the database wakes at most 24 times a day. ``run_check`` itself never connects to
@@ -35,8 +37,8 @@ The verdict comes from :func:`nousergon_lib.run_check.run_check` with three decl
 ``results`` and ``store``. Each is ``ok``, or ``unknown`` when that step could not be done in full.
 
 ``python -m nousergon_lib.console_metrics --help`` lists the arguments. It reads ``GITHUB_TOKEN`` (read access to
-the registry repository's contents) and, with ``--publish``, ``DATABASE_URL``, and then writes; without it nothing is written and the rows are printed. Needs the
-``[console-metrics]`` extra.
+the registry repository's contents) and, with ``--publish``, ``DATABASE_URL``, and then writes; without it
+nothing is written and the rows are printed. Needs the ``[console-metrics]`` extra.
 """
 
 from __future__ import annotations
@@ -127,15 +129,22 @@ FROM metric_day m
 JOIN component c ON c.state_from = m.check_id
 JOIN LATERAL jsonb_array_elements(c.declared_metrics) AS d(declared) ON d.declared->>'name' = m.metric;
 CREATE OR REPLACE VIEW metric_latest AS
-SELECT c.product, c.component_id, d.declared->>'name' AS metric, d.declared->>'unit' AS unit,
-    d.declared->>'block' AS block,
-    max(p.value) FILTER (WHERE p.day = current_date - 1) AS yesterday,
-    avg(p.value) FILTER (WHERE p.day BETWEEN current_date - 7 AND current_date - 1) AS avg_7d
-FROM component c
-CROSS JOIN LATERAL jsonb_array_elements(c.declared_metrics) AS d(declared)
-LEFT JOIN metric_day_product p ON p.component_id = c.component_id AND p.metric = d.declared->>'name'
-    AND p.subject = '' AND p.day BETWEEN current_date - 7 AND current_date - 1
-GROUP BY c.product, c.component_id, d.declared->>'name', d.declared->>'unit', d.declared->>'block'"""
+WITH declared AS (
+    SELECT c.product, c.component_id, d.declared->>'name' AS metric, d.declared->>'unit' AS unit,
+        d.declared->>'block' AS block
+    FROM component c CROSS JOIN LATERAL jsonb_array_elements(c.declared_metrics) AS d(declared)
+)
+SELECT m.product, m.component_id, m.metric, m.unit, m.block, l.value AS latest, l.day AS latest_day,
+    (SELECT avg(p.value) FROM metric_day_product p
+     WHERE p.component_id = m.component_id AND p.metric = m.metric AND p.subject = ''
+        AND p.day BETWEEN l.day - 6 AND l.day) AS avg_7d
+FROM declared m
+LEFT JOIN LATERAL (
+    SELECT p.day, p.value FROM metric_day_product p
+    WHERE p.component_id = m.component_id AND p.metric = m.metric AND p.subject = ''
+        AND p.day BETWEEN current_date - 7 AND current_date
+    ORDER BY p.day DESC LIMIT 1
+) l ON true"""
 #: Runs and good runs of the last seven whole days, from the table success_share writes and owns.
 RUN_VIEW = """CREATE OR REPLACE VIEW run_success_7d AS
 SELECT c.product, c.component_id, sum(r.due) AS runs, sum(r.good) AS ok_runs
