@@ -1,19 +1,8 @@
 #!/usr/bin/env python3
-"""Reusable end-to-end alert-transport liveness probe (alpha-engine-config-I9335).
+"""Probe end-to-end alert-transport liveness across substrates.
 
-WHY THIS IS LIFTED HERE, AND WHY NOW
--------------------------------------
-`claude-code-config/laptop-checks/alert_transport_liveness.py`
-(claude-code-config-PR218, alpha-engine-config-I9209) proved that a laptop
-alert emitted through `krepis.fleet_events.emit_alert_event` actually ARRIVES,
-not merely that the call returned. alpha-engine-config-I9335 measured that the
-laptop is the ONLY origin with that proof — every other substrate (a Lambda, an
-EC2 spot box, a scheduled GHA workflow, a Step Functions execution) is
-IAM-configured but never probed end-to-end. Generalising the check to a second
-substrate is this module's second adoption, which is exactly
-`shared-code-policy.md` §2's lift trigger: copy once, lift on the second
-consumer. `laptop-checks/alert_transport_liveness.py` keeps running unchanged;
-it now imports its three probe functions from here instead of defining them.
+An accepted alert write does not prove arrival; each substrate needs its
+own end-to-end probe, even when its IAM permissions are configured.
 
 WHAT THIS MODULE DOES AND DOES NOT KNOW
 ----------------------------------------
@@ -24,19 +13,18 @@ finding dicts in the exact shape every caller already expects:
 the `fleet_check_result` envelope stay in each substrate's own thin wrapper —
 those differ per substrate by construction and do not belong in a shared lib.
 
-THE NONCE-EXACT ARRIVAL GAP (alpha-engine-config-I9334)
---------------------------------------------------------
+COUNTER AND NONCE ARRIVAL PROOFS
+------------------------------
 `probe_arrival_by_counter` is the ORIGINAL, weaker arrival proof: it watches the
 `AWS/Events` `SuccessfulInvocationAttempts` counter on the intake rule move by
 at least the number of accepted `PutEvents`. A counter cannot distinguish "our
 synthetic event arrived" from "somebody else's real alert arrived in the same
-window" — measured 2026-08-29 at 8-72 events/day on the production rule. It is
+window". It is
 kept ONLY as an explicit degraded fallback for a caller that has not yet
 provisioned the nonce-exact log-group route (`probe_arrival_by_nonce`), and it
 must never be silently preferred when the exact route is configured.
 `probe_arrival_by_nonce` reads the event back by its exact nonce from a
-CloudWatch Logs group an EventBridge rule delivers into
-(`/alpha-engine/alert-transport-liveness` for the production bus), which is an
+CloudWatch Logs group an EventBridge rule delivers into, which is an
 exact, unambiguous, per-run proof with no collision window at all.
 """
 
@@ -45,13 +33,117 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Literal, Protocol, TypedDict, cast, overload
+
+
+class _Finding(TypedDict):
+    """One probe's finding; the shape every caller already expects."""
+
+    key: str
+    ok: bool
+    detail: str
+
+
+class _Readable(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _PutEventsResponse(TypedDict, total=False):
+    """Only the ``put_events`` keys this module reads."""
+
+    FailedEntryCount: int
+    Entries: list[_EventEntry]
+
+
+class _EventEntry(TypedDict, total=False):
+    """Only the ``Entries`` keys this module reads."""
+
+    EventId: str
+    ErrorCode: str
+    ErrorMessage: str
+
+
+class _EventsClient(Protocol):
+    def put_events(self, *, Entries: list[dict[str, str]]) -> _PutEventsResponse: ...
+
+
+class _GetObjectResponse(TypedDict):
+    """Only the ``get_object`` key this module reads."""
+
+    Body: _Readable
+
+
+class _S3Client(Protocol):
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...
+
+    def get_object(self, *, Bucket: str, Key: str) -> _GetObjectResponse: ...
+
+
+class _MetricDataResult(TypedDict, total=False):
+    """Only the per-query key this module reads."""
+
+    Values: list[float]
+
+
+class _MetricDataResponse(TypedDict, total=False):
+    """Only the ``get_metric_data`` key this module reads."""
+
+    MetricDataResults: list[_MetricDataResult]
+
+
+class _CloudWatchClient(Protocol):
+    def get_metric_data(
+        self,
+        *,
+        MetricDataQueries: list[dict[str, object]],
+        StartTime: datetime,
+        EndTime: datetime,
+    ) -> _MetricDataResponse: ...
+
+
+class _FilterLogEventsResponse(TypedDict, total=False):
+    """Only the ``filter_log_events`` key this module reads."""
+
+    events: list[dict[str, object]]
+
+
+class _LogsExceptions(Protocol):
+    @property
+    def ResourceNotFoundException(self) -> type[Exception]: ...
+
+
+class _LogsClient(Protocol):
+    @property
+    def exceptions(self) -> _LogsExceptions: ...
+
+    def filter_log_events(
+        self, *, logGroupName: str, startTime: int, filterPattern: str
+    ) -> _FilterLogEventsResponse: ...
+
+
+class _Session(Protocol):
+    """Only the SDK clients these probes use (a boto3 Session satisfies it)."""
+
+    @overload
+    def client(self, service_name: Literal["events"], /) -> _EventsClient: ...
+
+    @overload
+    def client(self, service_name: Literal["s3"], /) -> _S3Client: ...
+
+    @overload
+    def client(self, service_name: Literal["cloudwatch"], /) -> _CloudWatchClient: ...
+
+    @overload
+    def client(self, service_name: Literal["logs"], /) -> _LogsClient: ...
+
+    def client(self, service_name: str, /) -> object: ...
 
 
 def synthetic_detail(
     *, origin: str, source_suffix: str, nonce: str, extra_body: str = ""
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """A schema-valid `nousergon.alert.v1` detail, marked synthetic.
 
     Deliberately hand-built rather than imported from `krepis.fleet_events`:
@@ -86,9 +178,21 @@ def new_nonce() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def _entries(answer: _PutEventsResponse) -> list[_EventEntry]:
+    """The ``Entries`` of a PutEvents answer, if it returned any."""
+    entries = answer.get("Entries")
+    return entries if entries is not None else []
+
+
+def _entry_count(answer: _PutEventsResponse) -> int:
+    """The ``FailedEntryCount`` of a PutEvents answer, as the original read it."""
+    failed = answer.get("FailedEntryCount")
+    return failed if failed is not None else 0
+
+
 def probe_primary(
-    session: Any, *, bus_name: str, profile_label: str, detail: dict[str, Any]
-) -> dict[str, Any]:
+    session: _Session, *, bus_name: str, profile_label: str, detail: Mapping[str, object]
+) -> _Finding:
     """PutEvents onto the real bus. Returns a finding dict."""
     try:
         resp = session.client("events").put_events(
@@ -107,9 +211,9 @@ def probe_primary(
             "ok": False,
             "detail": f"events:PutEvents raised: {exc!r}",
         }
-    failed = resp.get("FailedEntryCount") or 0
+    failed = _entry_count(resp)
     if failed:
-        entry = resp["Entries"][0]
+        entry = _entries(resp)[0]
         return {
             "key": f"primary/{profile_label}",
             "ok": False,
@@ -121,19 +225,51 @@ def probe_primary(
     return {
         "key": f"primary/{profile_label}",
         "ok": True,
-        "detail": f"PutEvents accepted (event id {resp['Entries'][0].get('EventId')})",
+        "detail": f"PutEvents accepted (event id {_entries(resp)[0].get('EventId')})",
     }
 
 
+def _object_body(response: _GetObjectResponse) -> bytes:
+    """The bytes read from a ``GetObject`` answer's ``Body``."""
+    return response["Body"].read()
+
+
+def _parse_document(raw: bytes) -> object:
+    """Parse raw JSON into an untyped-by-design ``object``.
+
+    ``json``'s return annotation is ``Any``-like; this narrows it at the one
+    boundary where it enters, so every reader below tests the shape it needs.
+    """
+    parsed: object = json.loads(raw)
+    return parsed
+
+
+def _read_back_body(document: object) -> object:
+    """The ``detail.body`` of a fallback object read back from S3.
+
+    The read-back is raw JSON this module wrote itself. A document missing a
+    level answers ``None``, which fails the comparison below — the same
+    outcome the indexed lookup gave.
+    """
+    if not isinstance(document, dict):
+        return None
+    outer = cast("dict[object, object]", document)
+    inner = outer.get("detail")
+    if not isinstance(inner, dict):
+        return None
+    level = cast("dict[object, object]", inner)
+    return level.get("body")
+
+
 def probe_fallback(
-    session: Any,
+    session: _Session,
     *,
     bucket: str,
     prefix: str,
     profile_label: str,
     nonce: str,
-    detail: dict[str, Any],
-) -> dict[str, Any]:
+    detail: Mapping[str, object],
+) -> _Finding:
     """Write the real fallback shape, then read it back by exact key.
 
     No attribution ambiguity: the object is addressed by a key only this run
@@ -155,7 +291,7 @@ def probe_fallback(
             "detail": f"s3:PutObject to {key} raised: {exc!r}",
         }
     try:
-        back = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+        back = _parse_document(_object_body(s3.get_object(Bucket=bucket, Key=key)))
     except Exception as exc:  # noqa: BLE001
         return {
             "key": f"fallback/{profile_label}",
@@ -165,7 +301,7 @@ def probe_fallback(
                 f"this identity cannot verify is not a proven transport"
             ),
         }
-    if json.loads(back)["detail"]["body"] != detail["body"]:
+    if _read_back_body(back) != detail["body"]:
         return {
             "key": f"fallback/{profile_label}",
             "ok": False,
@@ -174,8 +310,22 @@ def probe_fallback(
     return {"key": f"fallback/{profile_label}", "ok": True, "detail": f"wrote and read back {key}"}
 
 
+def _metric_values(response: _MetricDataResponse) -> list[float]:
+    """The ``Values`` of the first metric query's answer.
+
+    A query that answered nothing yields ``[]``; a result carrying no
+    ``Values`` raises, which the caller reports as UNMEASURED — the same
+    outcome the indexed lookup gave for such an answer.
+    """
+    results = response.get("MetricDataResults")
+    values = results[0].get("Values") if results else None
+    if values is None:
+        raise TypeError("get_metric_data answered with no Values for the first query")
+    return values
+
+
 def probe_arrival_by_counter(
-    session: Any,
+    session: _Session,
     *,
     bus_name: str,
     rule_name: str,
@@ -183,8 +333,8 @@ def probe_arrival_by_counter(
     window_start: datetime,
     timeout_s: int = 300,
     poll_s: int = 20,
-) -> dict[str, Any]:
-    """DEGRADED arrival proof — a counter, not a nonce (alpha-engine-config-I9334).
+) -> _Finding:
+    """DEGRADED arrival proof — a counter, not a nonce.
 
     Keep only as an explicit fallback when the nonce-exact route
     (`probe_arrival_by_nonce`) is not yet provisioned for this bus. A lost
@@ -231,7 +381,7 @@ def probe_arrival_by_counter(
                 StartTime=window_start,
                 EndTime=datetime.now(timezone.utc) + timedelta(minutes=1),
             )
-            seen = float(sum(resp["MetricDataResults"][0]["Values"]))
+            seen = float(sum(_metric_values(resp)))
         except Exception as exc:  # noqa: BLE001
             return {
                 "key": "arrival/intake-rule",
@@ -266,15 +416,15 @@ def probe_arrival_by_counter(
 
 
 def probe_arrival_by_nonce(
-    session: Any,
+    session: _Session,
     *,
     log_group: str,
     nonce: str,
     window_start: datetime,
     timeout_s: int = 180,
     poll_s: int = 10,
-) -> dict[str, Any]:
-    """EXACT arrival proof (alpha-engine-config-I9334): find OUR nonce.
+) -> _Finding:
+    """EXACT arrival proof: find OUR nonce.
 
     Requires an EventBridge rule on the bus routing this probe's synthetic
     events (pattern `detail.origin == <origin>`) into `log_group`, and a

@@ -14,7 +14,7 @@ from calendar import monthrange
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from math import fsum
+from math import fsum, isfinite
 from typing import cast
 
 from nousergon_lib.costs import Credit, forecast_line, month_to_date, split_credit
@@ -25,7 +25,11 @@ UTC = timezone.utc
 
 
 def num(v: object) -> float | None:
-    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    """A finite figure, or ``None``: a string, a bool, ``NaN`` and the infinities are not readings."""
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return None
+    f = float(v)
+    return f if isfinite(f) else None
 
 
 def ts(v: object) -> datetime | None:

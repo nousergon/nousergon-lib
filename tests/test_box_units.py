@@ -133,11 +133,12 @@ def test_a_unit_that_gave_no_answer_makes_the_record_unknown(
     assert len(calls) == (3 if loaded else 2)
 
 
-def test_a_finished_unit_that_systemd_unloaded_is_still_listed(
+def test_a_finished_unit_that_systemd_unloaded_is_still_listed_and_no_template_is_shown(
     host: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = recorded(monkeypatch, "other-worker.service loaded active running\nexample-worker@.service loaded inactive dead",
-                     "example-job.service static\nexample-worker@.service disabled\nother-job.service enabled", FINISHED)
+                     "example-job.service static\nexample-worker@.service disabled\nexample-worker@.timer disabled\n"
+                     "other-job.service enabled", FINISHED)
     document, measured = box_units.read_units(CONFIG, NOW)
     assert [row.unit for row in document.rows] == ["example-job.service"]
     assert measured.state == "ok"
