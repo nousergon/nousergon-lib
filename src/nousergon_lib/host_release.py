@@ -50,7 +50,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Final, Literal, Protocol, TypedDict, cast
+from typing import Final, Literal, Protocol, TypedDict, cast, get_args
 
 from pydantic import TypeAdapter
 from typing_extensions import Required
@@ -869,39 +869,45 @@ class Deployer:
             restarted=restarted,
         )
 
-    def restart(self, release: Path | None, restart: Restart) -> bool:
-        """Restart `release`'s workers as `restart` says; whether they were restarted."""
+    def restart(self, release: Path | None, restart: Restart) -> list[str]:
+        """Restart `release`'s workers as `restart` says; where the configuration declares each one
+        that was restarted. `if_down` chooses them one by one, so a healthy worker keeps its work."""
         units = self.units(release) if release else None
-        workers = units.workers if units and release else ()
-        restarted = bool(workers) and (restart == "always" or (restart == "if_down" and self.down(release, workers)))
-        for worker in workers if restarted else ():
+        workers = units.workers if units else ()
+        chosen = list(workers) if restart == "always" else []
+        if restart == "if_down" and workers:
+            chosen = self.down(release, workers)
+        for worker in chosen:
             # A crash loop of the release being left would have used up the start limit of this one.
             with suppress(CommandFailed):  # fails for a unit systemd has not loaded, which has no count
                 _ = self.run(["systemctl", "reset-failed", worker])
             _ = self.run(["systemctl", "restart", worker])
-        return restarted
+        return [units.place(worker) for worker in chosen] if units else []
 
     def config(self, release: Path) -> str:
         """The configuration path a process started from `release` reports."""
         return str(release.resolve() / "config" / self.spec.config_path.name)
 
-    def down(self, release: Path | None, workers: Sequence[str]) -> bool:
-        """Whether `if_down` restarts the workers: one is not active, or the release they run is not
-        proven to be the one `current` names. Unknown counts as another release: a probe that could
-        not run, reported no configuration, or reported one without observing a process (no pid),
-        which may be the path `current` names rather than what runs, restarts them. A readiness
-        report that fails while they run this release is never a reason."""
-        if release is None or any(self.show(unit, "ActiveState")[0] != "active" for unit in workers):
-            return True
+    def down(self, release: Path | None, workers: Sequence[str]) -> list[str]:
+        """The workers `if_down` restarts: each one that is not active, and every one when the release
+        they run is not proven to be the one `current` names. Unknown counts as another release: a
+        probe that could not run, reported no configuration, or reported one without observing a
+        process (no pid), which may be the path `current` names rather than what runs, restarts them
+        all. A readiness report that fails while they run this release is never a reason."""
+        if release is None:
+            return list(workers)
+        inactive = [unit for unit in workers if self.show(unit, "ActiveState")[0] != "active"]
+        if len(inactive) == len(workers):
+            return inactive
         try:
             observation = self.spec.health_probe(self.spec.root / "current", self.run)
         except ProbeFailed as failure:
             config = failure.config
         except BaseException:  # A product CLI can exit from inside its probe: which release runs is unknown.
-            return True
+            return list(workers)
         else:
             config = observation.config if observation.pid is not None else None
-        return config != self.config(release)
+        return inactive if config == self.config(release) else list(workers)
 
     def refuse_foreign(self, *releases: Path | None) -> None:
         """Refuse when a file name that one of `releases` brings to systemd is somebody else's: of a
@@ -1032,7 +1038,8 @@ class Deployer:
         return self.spec.root / "deferred" / release.name
 
     def undefer(self) -> None:
-        """Remove every deferred marker, clearing its alert first: a clear is idempotent, a lost one is not."""
+        """Remove every deferred marker once its alert's clear is queued: the queue, not the marker,
+        keeps the alert's identity until the clear is delivered."""
         folder = self.spec.root / "deferred"
         for marker in sorted(folder.glob("*")):
             self.notify("deferred_after_host_fault", marker.name, "resolved", clear=True)
@@ -1068,11 +1075,28 @@ class Deployer:
         self.findings.append({"code": "preflight_refused", "key": key, "detail": refusal, "target": release.name})
         return False
 
+    @property
+    def clears(self) -> Path:
+        """`<root>/clears/<code>/<release>`: an alert's clear that is not yet delivered. It is written
+        before the clear is sent and removed only once the hook took it, so the record the alert
+        belonged to can close at once and a clear that failed is sent again by every later run."""
+        return self.spec.root / "clears"
+
     def notify(self, code: FindingCode, target: str, action: str, *, clear: bool = False) -> None:
         """Send, or clear, the alert of one failure class for one release. The transport dedupes on
-        the identity key. Any failure of the hook is logged by type and becomes a finding."""
+        the identity key. A clear is queued first and dequeued once delivered; a raise drops a
+        queued clear of the same identity, which would resolve the new page. Any failure of the
+        hook is logged by type and becomes a finding."""
         if self.alert is None:
             return
+        pending = self.clears / code / target
+        if clear:
+            pending.parent.mkdir(parents=True, exist_ok=True)
+            pending.touch()
+            sync(pending.parent)
+        elif pending.exists():
+            pending.unlink()
+            sync(pending.parent)
         identity = f"{self.spec.product}-deploy:{code}:{target}"
         try:
             self.alert(code, identity, action, clear)
@@ -1082,6 +1106,18 @@ class Deployer:
             self.findings.append(
                 {"code": "alert_failed", "key": f"alert_failed:{code}", "detail": f"{kind} sending {code}"}
             )
+            return
+        if clear:
+            pending.unlink()
+            sync(pending.parent)
+
+    def deliver_clears(self) -> None:
+        """Send again every clear that an earlier run queued and could not deliver."""
+        codes = get_args(FindingCode)
+        for pending in sorted(self.clears.glob("*/*")) if self.alert else ():
+            if (code := pending.parent.name) in codes:
+                self.log("alert", "clear_retried", code=code, release=pending.name)
+                self.notify(cast(FindingCode, code), pending.name, "resolved", clear=True)
 
     def report(self, record: Activation) -> None:
         """A record still open at the end of a run: its typed finding and, once spent, its alert."""
@@ -1155,7 +1191,7 @@ class Deployer:
                 sync(marker.parent)
             elif not reinstall:
                 self.hold(record.target)
-            self.cleared(record)  # before the close: a clear is idempotent, a lost one is not
+            self.cleared(record)  # queued before the close, and sent until it is delivered
             Activation.close(root)
             self.log("rollback", "ok", release=record.target.name, restored=restored, attempts=record.attempts)
             return []
@@ -1198,6 +1234,7 @@ class Deployer:
         left a problem to report. A record still open at the end is reported."""
         self.findings.clear()
         try:
+            self.deliver_clears()
             return self.reconcile()
         finally:
             try:
@@ -1320,7 +1357,7 @@ class Deployer:
 
     def begin(self, record: Activation, replaces: Activation | None = None) -> str | None:
         if replaces is not None:
-            self.cleared(replaces)  # before the write: a clear is idempotent, a lost one is not
+            self.cleared(replaces)  # queued before the write, and sent until it is delivered
         record.write(self.spec.root)
         self.log(
             "activation", "begin", release=record.target.name, origin=record.origin.name if record.origin else None
@@ -1430,7 +1467,7 @@ def set_aside(
         except Refused:  # set aside unread: that is the action named for it
             record = None
         if record is not None:
-            deployer.cleared(record)  # before the rename: a clear is idempotent, a lost one is not
+            deployer.cleared(record)  # queued before the rename, and sent until it is delivered
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         _ = path.rename(root / f"{path.name}.aside-{stamp}")
         sync(root)

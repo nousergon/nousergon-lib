@@ -2292,3 +2292,83 @@ def test_a_deferred_head_does_not_supersede_an_open_reinstall(tmp_path: Path) ->
         status, _, current = host.deploy()
         assert (status, current) == ("error", A)
         assert (record := host.record()) is not None and record.target.name == A  # never superseded by B
+
+
+def test_a_clear_that_fails_after_the_page_is_retried_on_the_next_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spent record paged, then its origin recovered while the alert transport was down: the clear
+    failed, the record closed anyway, and no later run knew the alert's identity to clear it."""
+    host = Host(tmp_path)
+    spent(host, "host_fault")
+    del host.run  # the host is fixed: the origin closes the record
+    host.unhealthy = False
+    key = f"{PRODUCT}-deploy:host_fault:{B}"
+
+    def clears_down(*sent: Any) -> None:
+        if sent[3]:
+            raise ConnectionError("alert transport down")
+
+    envelope = published(host, monkeypatch, clears_down)
+    assert host.record() is None  # the deployment is not kept open for the alert
+    assert "alert_failed" in [finding["code"] for finding in envelope["findings"]]
+    assert (host.root / "clears" / "host_fault" / B).exists()
+    alerts: list[tuple[str, str, str, bool]] = []
+    _ = published(host, monkeypatch, lambda *sent: alerts.append(sent))
+    assert alerts[0] == ("host_fault", key, "resolved", True)
+    assert not (host.root / "clears" / "host_fault" / B).exists()
+    alerts.clear()
+    _ = published(host, monkeypatch, lambda *sent: alerts.append(sent))
+    assert not [sent for sent in alerts if sent[3]]  # delivered once, never sent again
+
+
+def test_a_deferred_marker_whose_clear_fails_is_removed_and_its_clear_retried(tmp_path: Path) -> None:
+    """The marker was deleted after a clear that failed: the alert it named could never be resolved."""
+    host = Host(tmp_path)
+    spent(host, "host_fault")
+    host.unhealthy = False
+    _ = host.deploy()
+    assert (host.root / "deferred" / B).exists()
+
+    def clears_down(*sent: Any) -> None:
+        if sent[3]:
+            raise ConnectionError("alert transport down")
+
+    assert deploy.set_aside(host.config, deployer=host.deployer(), alert=clears_down) == 0
+    assert not (host.root / "deferred" / B).exists()  # the head is not kept deferred for the alert
+    assert (host.root / "clears" / "deferred_after_host_fault" / B).exists()
+    del host.run  # the host is fixed
+    alerts: list[tuple[str, str, str, bool]] = []
+    deployer = host.deployer()
+    deployer.alert = lambda *sent: alerts.append(sent)
+    host.calls.clear()
+    assert deployer.deploy()[0] == "ok"
+    key = f"{PRODUCT}-deploy:deferred_after_host_fault:{B}"
+    assert alerts == [("deferred_after_host_fault", key, "resolved", True)]
+    assert not (host.root / "clears" / "deferred_after_host_fault" / B).exists()
+
+
+SECOND = f"{PRODUCT}-second.service"
+
+
+class TwoWorkerHost(Host):
+    """A product with two workers."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        super().__init__(tmp_path)
+        self.unit_content[SECOND] = "[Service]\nUser=worker\n[Install]\nWantedBy=multi-user.target\n"
+
+    def load_pin(self, path: Path) -> deploy.ReleasePin:
+        pin = super().load_pin(path)
+        return replace(pin, units=replace(pin.units, workers=(self.worker, SECOND)))
+
+
+def test_a_rollback_restarts_only_the_worker_that_is_down(tmp_path: Path) -> None:
+    """One inactive worker made `if_down` restart every worker, dropping the healthy one's work."""
+    host = TwoWorkerHost(tmp_path)
+    assert host.deploy() == ("ok", "1", A)
+    del host.systemd.invocations[SECOND]  # the second worker stopped; the first runs the current release
+    host.calls.clear()
+    deployer = host.deployer()
+    assert deployer.restart(host.root / "current", "if_down") == ["workers[1]"]
+    assert [line for line in host.calls if line.startswith("systemctl restart")] == [f"systemctl restart {SECOND}"]
