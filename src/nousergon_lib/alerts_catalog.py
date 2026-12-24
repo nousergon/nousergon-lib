@@ -15,7 +15,8 @@ Each run loads in one transaction, so it lands whole or not at all:
 - ``load``: one row per run loaded, with its counts. A run already there is skipped, so loading a run twice
   changes nothing.
 
-The console reads two views by name and column: ``fault_open``, one row per open fault with its ``age_hours``, and
+The console reads two views by name and column, in its own schema (``--console-schema``, default ``console``,
+the schema console_metrics writes): ``fault_open``, one row per open fault with its ``age_hours``, and
 ``sent_per_day``, the events each channel delivered per UTC day (``sent_to`` holds the sender's outcome per channel,
 such as ``{"telegram": true, "sns": null}``; only ``true`` counts).
 
@@ -122,15 +123,17 @@ CREATE TABLE IF NOT EXISTS alerts.load (
   events_new  integer     NOT NULL,
   faults_read integer     NOT NULL,
   closed      integer     NOT NULL
-);
--- The console reads these two views by name and column, so renaming one breaks it.
-CREATE OR REPLACE VIEW alerts.fault_open AS
+)"""
+#: The console reads these two views by name and column, so renaming one breaks it. They live in the console's schema,
+#: which its read-only role can read; a view runs with its owner's rights, so that role needs no grant on alerts.
+#: Nothing else in that schema is touched.
+VIEWS = """CREATE OR REPLACE VIEW {schema}.fault_open AS
 SELECT component, condition, treatment, opened_at, last_seen_at,
   round((extract(epoch FROM now() - opened_at) / 3600)::numeric, 1) AS age_hours, event_count, wait_until, work_link
 FROM alerts.fault WHERE state = 'open';
 -- What each sender delivered, per UTC day and channel: a channel whose value in sent_to is true. Events are kept
 -- 90 days, so this covers 90 days.
-CREATE OR REPLACE VIEW alerts.sent_per_day AS
+CREATE OR REPLACE VIEW {schema}.sent_per_day AS
 SELECT (e.seen_at AT TIME ZONE 'UTC')::date AS day, c.channel, count(*) AS delivered
 FROM alerts.event e
   CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(e.sent_to) = 'object' THEN e.sent_to END) AS c (channel, outcome)
@@ -272,15 +275,20 @@ class _S3(Protocol):
     def list_objects_v2(self, **kwargs: str) -> Mapping[str, object]: ...
 
 
-def load_run(conn: Connection, run: str, files: Mapping[str, bytes]) -> Loaded:
+def load_run(conn: Connection, run: str, files: Mapping[str, bytes], console_schema: str = "console") -> Loaded:
     """Load one run's files in one transaction, or skip a run already in ``alerts.load``.
 
-    ``files`` holds the bytes of each name in :data:`FILES`. Raises the driver's error, after the transaction rolled
+    ``files`` holds the bytes of each name in :data:`FILES`. The console's views go to ``console_schema``. Raises the driver's error, after the transaction rolled
     back, when the run could not be loaded.
     """
+    from psycopg2 import sql
+
     with conn, conn.cursor() as cursor:
         cursor.execute("SET LOCAL statement_timeout = '300s'")
         cursor.execute(DDL)
+        schema = sql.Identifier(console_schema)
+        cursor.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
+        cursor.execute(sql.SQL(VIEWS).format(schema=schema))
         cursor.execute(LOADED, (run,))
         if cast("tuple[bool]", cursor.fetchone())[0]:
             return Loaded("skipped", "already loaded")
@@ -397,6 +405,7 @@ class Options:
     prefix: str
     check_id: str
     stale_after_minutes: int
+    console_schema: str
     publish: bool
 
 
@@ -450,7 +459,7 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
                     continue
                 files = {name: s3.get_object(Bucket=options.bucket, Key=f"{folder}{name}")["Body"].read()
                          for name in FILES}
-                done = load_run(conn, run, files)
+                done = load_run(conn, run, files, options.console_schema)
             except Exception as exc:  # noqa: BLE001 - one run that fails does not stop the next
                 failed.append(f"{run} ({reason(exc)})")
                 _log(options.check_id, "load", run_id, run=run, outcome="failed", reason=reason(exc))
@@ -494,6 +503,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             help="key prefix that holds the dt=<day>/ folders, ending in /")
     _ = parser.add_argument("--check-id", default="alerts-catalog-load", type=_pattern(_SEGMENT, "a check id"),
                             help="default %(default)s")
+    _ = parser.add_argument("--console-schema", default="console", type=_pattern(r"[a-z_][a-z0-9_]*", "a schema name"),
+                            help="Postgres schema of the console's two views; default %(default)s")
     _ = parser.add_argument("--stale-after-minutes", type=int, default=180,
                             help="the newest loaded run may be this old; default %(default)s")
     _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
@@ -501,7 +512,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--publish", action="store_true", help="load and publish; only the scheduled unit does")
     args = parser.parse_args(argv)
     options = Options(bucket=cast(str, args.bucket), prefix=cast(str, args.prefix), check_id=cast(str, args.check_id),
-                      stale_after_minutes=cast(int, args.stale_after_minutes), publish=cast(bool, args.publish))
+                      stale_after_minutes=cast(int, args.stale_after_minutes),
+                      console_schema=cast(str, args.console_schema), publish=cast(bool, args.publish))
     now = datetime.now(timezone.utc)
     return run_check(
         options.check_id, lambda: measure(options, now), label="Alert catalog load", expected=EXPECTED,

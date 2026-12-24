@@ -44,7 +44,7 @@ def files(start: datetime, events: Sequence[Row], faults: Sequence[Row], clears:
 def db(server: str) -> Iterator[Connection]:
     with closing(psycopg2.connect(server)) as conn:
         with conn, conn.cursor() as cursor:
-            cursor.execute("DROP SCHEMA IF EXISTS alerts CASCADE")
+            cursor.execute("DROP SCHEMA IF EXISTS alerts CASCADE; DROP SCHEMA IF EXISTS console CASCADE")
         yield conn
 
 
@@ -238,6 +238,9 @@ def test_the_console_views_show_each_open_fault_and_only_what_a_channel_delivere
     day = (now - 24 * HOUR).replace(hour=12, minute=0, second=0, microsecond=0)
     yesterday = day - 24 * HOUR
 
+    # The console's schema may already hold console_metrics' objects; the loader adds its views and leaves those.
+    _ = query(db, "CREATE SCHEMA console; CREATE TABLE console.component (component_id text); SELECT 1")
+
     def sent(source_id: str, at: datetime, sent_to: object) -> Row:
         return {**event(source_id, None, at), "sent_to": sent_to}
 
@@ -248,11 +251,15 @@ def test_the_console_views_show_each_open_fault_and_only_what_a_channel_delivere
                                                 fault("disk", now - 3 * HOUR, state="closed", closed_at=iso(now),
                                                       close_reason="cleared")])
     # f, the fault's own event, went to Telegram as event() says.
-    assert query(db, "SELECT day, channel, delivered FROM alerts.sent_per_day ORDER BY 1, 2") == [
+    assert query(db, "SELECT day, channel, delivered FROM console.sent_per_day ORDER BY 1, 2") == [
         (yesterday.date(), "telegram", 2), (day.date(), "sns", 1), ((now - 2 * HOUR).date(), "telegram", 1)]
     rows = query(db, "SELECT component, condition, treatment, event_count, wait_until::text, work_link, "
-                     "age_hours >= 2 FROM alerts.fault_open")
+                     "age_hours >= 2 FROM console.fault_open")
     assert rows == [("job", "job_failed", "person", 1, "2030-01-01", None, True)]
+    assert query(db, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'console' ORDER BY 1") == [
+        ("component",), ("fault_open",), ("sent_per_day",)]
+    assert query(db, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'alerts' "
+                     "AND table_type = 'VIEW'") == [(0,)]
 
 
 def _upload(client: object, run: datetime, content: Mapping[str, bytes], complete: bool = True) -> str:
