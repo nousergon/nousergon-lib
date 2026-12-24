@@ -172,7 +172,7 @@ def portfolio_risk(model: FactorRiskModel, weights: dict[str, float]) -> dict:
     total_var = factor_var + idio_var
 
     contrib = x * fx  # per-factor variance contribution; Σ = factor_var
-    # NB: zip() without strict= (added 3.10) — the lib targets 3.9; the iterables
+    # NB: zip() without strict=: the iterables
     # are equal-length by construction (factors, contrib, x, active are all length K).
     pct = {f: (float(c) / total_var if total_var > 0 else 0.0) for f, c in zip(model.factors, contrib)}
     return {

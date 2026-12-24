@@ -63,9 +63,11 @@ import shutil
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import cache, partial
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, TypeVar, cast
 
 import yaml
@@ -628,21 +630,30 @@ def check_repository(settings_file: Path) -> int:
                 print(f"::warning::{name} has {lines} lines, over {settings.warn_file_lines}")
         fetch = cache(host_release.download)
         paths = [Path(name) for name in tracked]
-        for folder in sorted({p.parent for p in paths if p.name in ("config.yaml", "check.yaml", "deploy-alarm.json")}):
+        folders = sorted({p.parent for p in paths if p.name in ("config.yaml", "check.yaml", "deploy-alarm.json")})
+        installing: dict[str, Lock] = {}
+
+        def product(folder: Path) -> list[str] | None | Exception:
             try:
-                key = _covering_key(str(folder), settings.retired_uses)
-                units = _check_product(
+                return _check_product(
                     root,
                     folder / "config.yaml",
                     fetch,
+                    installing,
                     retired=settings.retired_repositories,
-                    allowed=key is not None,
+                    allowed=_covering_key(str(folder), settings.retired_uses) is not None,
                     found=product_uses,
                 )
+            except Exception as failure:  # the other products are still checked
+                return failure
+
+        with ThreadPoolExecutor() as pool:  # nearly all the time is each product's own pip and commands
+            for folder, units in zip(folders, pool.map(product, folders)):
+                if isinstance(units, Exception):
+                    problems.append(f"{folder}: {reason(units)}")
+                    continue
                 checked += units is not None
                 print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
-            except Exception as failure:  # the other products are still checked
-                problems.append(f"{folder}: {reason(failure)}")
         if settings.retired_repositories:
             for product_folder in product_uses:
                 key = _covering_key(product_folder, settings.retired_uses)
@@ -676,6 +687,7 @@ def _check_product(
     root: Path,
     file: Path,
     fetch: Callable[[str], bytes],
+    installing: dict[str, Lock],
     *,
     retired: Sequence[str] = (),
     allowed: bool = False,
@@ -714,7 +726,10 @@ def _check_product(
 
     run = partial(run_command, show_failure=True)
     deployer = Deployer(replace(wanted, root=root, load_pin=load_pin), run=run, fetch_url=fetch)
-    _ = deployer.lock(load_pin(config))  # `build` skips it when another product installed the same lock
+    pin = load_pin(config)
+    _ = deployer.lock(pin)  # `build` skips it when another product installed the same lock
+    with installing.setdefault(pin.lock_sha256, Lock()):  # products that share a lock share its environment
+        _ = deployer.venv(pin)
     built = root / "releases" / "+".join(file.parent.parts)
     built.parent.mkdir(exist_ok=True)
     deployer.build(built)

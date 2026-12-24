@@ -49,10 +49,6 @@ _hnswlib_available = (
 # it can crash the entire pytest process with SIGILL (exit code 132), not just raise
 # a Python ImportError. We test import via subprocess so a SIGILL kills only the
 # probe, not the test runner.
-#
-# The existing per-version skip (py3.9) was the first-known cohort; now py3.11,
-# py3.13, and others have shown the same symptom depending on the specific runner
-# instance assigned.
 
 skip_no_hnswlib = pytest.mark.skipif(
     not _hnswlib_available,
