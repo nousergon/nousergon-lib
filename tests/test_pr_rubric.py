@@ -106,9 +106,9 @@ BOMB = "\n".join(f"  a{n}: &a{n} {{x: *a{n - 1}, y: *a{n - 1}}}" for n in range(
     ],
 )
 def test_small_hostile_block_ties_up_the_runner(body: str, problem: str):
-    start = time.monotonic()
+    start = time.thread_time()  # its own work, not its wait for a core that the other tests hold
     assert check_rubric(body) == [problem]
-    assert time.monotonic() - start < 5
+    assert time.thread_time() - start < 20  # 1 s bare and up to 5 s traced for coverage; a bomb never ends
 
 
 def test_blank_block_needs_an_extra_the_author_lacks(monkeypatch, capsys):

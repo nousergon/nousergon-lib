@@ -88,13 +88,24 @@ class AwsSpec(_Model):
     services: dict[str, LineSpec] = {}
 
 
-class UsageSpec(_Model):
-    """Weekly model-usage readings, charted against the backstop on the same page."""
+class LiveMeterSpec(_Model):
+    """One model's plan-meter record: its S3 key and the model it reads."""
 
-    backstop_key: Key
+    key: Key
+    model: Annotated[str, Field(min_length=1)]
+
+
+class UsageSpec(_Model):
+    """Weekly model-usage readings, from the plan meters' records and an optional backstop on the same page."""
+
+    #: The backstop record and the nightly copies' key template. Both are set, or neither: with neither,
+    #: each model's reading comes from its meter record alone.
+    backstop_key: Key | None = None
     #: ``{night}`` is replaced by the night's date, ``YYYY-MM-DD``.
-    backstop_night_key: Annotated[str, Field(pattern=r"^[^/\s].*\{night\}.*$")]
-    #: The plan meter's newer reading of one model, which replaces that model's backstop copy.
+    backstop_night_key: Annotated[str, Field(pattern=r"^[^/\s].*\{night\}.*$")] | None = None
+    #: Each meter's newer reading replaces that model's backstop copy, or is the model's only reading.
+    live_meters: list[LiveMeterSpec] = []
+    #: The plan meter's newer reading of one model; a one-entry form of ``live_meters``.
     live_meter_key: Key | None = None
     #: The model the live meter reads; required with ``live_meter_key``.
     live_meter_model: str | None = None
@@ -115,9 +126,24 @@ class UsageSpec(_Model):
 
     @model_validator(mode="after")
     def _live_names_its_model(self) -> Self:
+        if (self.backstop_key is None) != (self.backstop_night_key is None):
+            raise ValueError("backstop_key and backstop_night_key go together")
         if (self.live_meter_key is None) != (self.live_meter_model is None):
             raise ValueError("live_meter_key and live_meter_model go together")
+        for meter in self.live_meters:
+            if meter.model not in self.labels:
+                raise ValueError(f"live_meters names a model that labels does not: {meter.model}")
         return self
+
+    @property
+    def meters(self) -> list[LiveMeterSpec]:
+        """Every meter to read: the legacy pair first, then the list."""
+        legacy = (
+            [LiveMeterSpec(key=self.live_meter_key, model=self.live_meter_model)]
+            if self.live_meter_key is not None and self.live_meter_model is not None
+            else []
+        )
+        return [*legacy, *self.live_meters]
 
 
 class ReviewSpec(_Model):
