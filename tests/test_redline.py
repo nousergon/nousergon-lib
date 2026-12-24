@@ -516,7 +516,8 @@ _CHECK: dict[str, object] = {"slug": "job", "name": "job", "timeout": 300, "grac
 @pytest.mark.parametrize(("new", "rule"), [
     ([], "alarm-removed"), (None, "alarm-removed"), ([{**_CHECK, "slug": "other"}], "alarm-removed"),
     ([{**_CHECK, "timeout": 301}], "alarm-changed"), ([{**_CHECK, "grace": 61}], "alarm-changed"),
-    ([{**_CHECK, "timeout": True}], "alarm-changed"), ([{**_CHECK, "manual_resume": True}], "alarm-changed"),
+    ([{**_CHECK, "timeout": True}], "alarm-changed"), ([{**_CHECK, "timeout": 0}], "alarm-changed"),
+    ([{**_CHECK, "manual_resume": True}], "alarm-changed"),
     ([{**_CHECK, "filter_subject": True}], "alarm-changed"),
     ([{k: v for k, v in _CHECK.items() if k != "grace"}], "alarm-changed"),
     ([_CHECK, _CHECK], "alarm-unreadable"), ([{"name": "job"}], "alarm-unreadable"), ({"slug": "job"}, "alarm-unreadable"),

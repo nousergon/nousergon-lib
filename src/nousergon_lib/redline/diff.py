@@ -740,7 +740,7 @@ def _silence_check_findings(c: Change) -> list[Finding]:
         return [Finding(3, c.path, "alarm-unreadable", "the list of checks could not be read on both sides")]
 
     def kept(field: str, was: object, now: object) -> bool:
-        shorter = field in ("timeout", "grace") and type(was) is int and type(now) is int and now < was
+        shorter = field in ("timeout", "grace") and type(was) is int and type(now) is int and 0 < now < was
         return was == now or field == "name" or shorter
 
     out: list[Finding] = []
