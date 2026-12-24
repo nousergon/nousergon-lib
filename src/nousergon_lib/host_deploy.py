@@ -31,6 +31,9 @@ Both commands take `--candidate FILE`, which holds the id of such a machine (`is
 rehearses every product: it builds and qualifies it, without the `qualify_changes` commands, and
 installs no unit. Once the disk belongs to another machine, both do their work.
 
+A `deploy` with nothing to do ends at once, before this module's imports: `deploy_idle` says when, and why
+a full run still happens within the hour.
+
 A failure is reported by section, position in it (counted from 0) and exit status, never by a
 value or a command's output. Qualification command 0 is the release's own `check`; the section's
 `qualify` list follows it. Run `check` on a file to see why it was refused.
@@ -53,6 +56,11 @@ no tracked file or a unit it renders may name, outside comments and issue or pul
 
 from __future__ import annotations
 
+from nousergon_lib import deploy_idle
+
+if __name__ == "__main__":  # before the imports below, which cost more than the whole question
+    deploy_idle.exit_if_unchanged()
+
 import argparse
 import fnmatch
 import json
@@ -62,6 +70,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -484,7 +493,12 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
         return check_repository(config)
     block = load(config)
     if name == "deploy":
-        return host_release.main(spec(block, candidate=candidate), publish=_print_result if candidate else None)
+        deploy_idle.forget(block.root)
+        started = time.time()
+        code = host_release.main(spec(block, candidate=candidate), publish=_print_result if candidate else None)
+        if code == 0 and block.credentials:
+            _let_the_next_runs_be_short(block, started)
+        return code
     if name == "contract":
         return host_release.describe(block.product, block.metric.namespace, alarm)
     check(config, block)
@@ -492,6 +506,21 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
         app_signing_works()
     print(json.dumps({"ok": True}))
     return 0
+
+
+def _let_the_next_runs_be_short(block: Deploy, started: float) -> None:
+    """Without it the next run is a full one again, so a failure here is logged and fails nothing."""
+    component, outcome = f"{block.product}_deploy", {"outcome": "remembered"}
+    try:
+        helper = str(Path(sys.executable).with_name("git-credential-github-app"))
+        repository = block.source.repository
+        token = run_command([helper, "--config", str(block.root / "github-app.yaml"), "--mode", "deploy", "token",
+                             repository.split("/")[1]])
+        folder = deploy_idle.folder_of(repository, block.source.branch, block.source.config.parent)
+        deploy_idle.remember(block.root, component=component, folder=folder, token=token, started=started)
+    except Exception as failure:  # noqa: BLE001
+        outcome = {"outcome": "failed", "reason": reason(failure)}
+    print(json.dumps({"component": component, "step": "compare", **outcome}), flush=True)
 
 
 #: Where cloud-init keeps the id of the machine it last ran on. Until it has run on another machine, a
