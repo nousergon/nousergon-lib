@@ -1,27 +1,13 @@
 """
-Consolidated module-health *enrichment* writer/reader for the Alpha Engine
-fleet.
+Shared module-health *enrichment* writer/reader.
 
-**Why this exists.** Five copy-pasted health-writer implementations drifted
-across the fleet — ``crucible-executor`` (``executor/health_status.py``),
-``crucible-backtester`` (``health_status.py``), ``crucible-predictor``
-(``health_status.py``), ``crucible-research`` (``health_status.py``), and
-``nousergon-data`` (an inline ``_write_module_health`` in
-``weekly_collector.py``). All five PUT the *same* JSON schema to
-``s3://<research-bucket>/health/{module}.json`` after every run, and
-three of them additionally re-implement identical ``read_health`` /
-``check_upstream_health`` readers. This module is the single consolidation
-target (config#1727, Phase C of epic config#1724) the five call sites will
-later import from.
+**Why this exists.** Shared writers and readers prevent schema drift in
+``s3://<research-bucket>/health/{module}.json`` stamps written after each run.
 
 **Framing: enrichment, not gating.** These stamps answer the honest *"why"*
 on a freshness alert and back the dashboard's System Health page — they are
-NOT a gating authority. The executor's safety gate migrates to *independent*
-freshness in Phase A (config#1725); until that lands, the self-reported
-stamp is still safety-critical, which is exactly why the five call-site
-migrations are deferred to a follow-up sequenced *after* Phase A. This
-module is therefore purely additive: it creates the target, it does not
-move any caller.
+NOT a gating authority. Callers that gate safety on self-reported stamps must
+migrate to independent freshness checks before adopting enrichment-only writes.
 
 **Public surface:**
 
@@ -85,11 +71,11 @@ STATUSES: Final[tuple[str, ...]] = ("failed", "degraded", "ok")
 #: dashboard / upstream-health readers share one source of truth for *which*
 #: stamps exist.
 #:
-#: ``data`` is the ``nousergon-data`` weekly collector's module name (its
+#: ``data`` is the weekly collector's module name (its
 #: inline ``_write_module_health`` is called with ``module_name="daily_data"``
 #: on the daily path and per-phase names elsewhere; ``data`` is the umbrella
 #: entry the dashboard groups under). Values match the live
-#: ``ARTIFACT_REGISTRY.yaml`` ``health_*`` rows (config#1728) — NOT the stale
+#: ``ARTIFACT_REGISTRY.yaml`` ``health_*`` rows — NOT the stale
 #: ``health/{module}.json`` shorthand that was never written for data/predictor.
 HEALTH_KEYS: Final[dict[str, str]] = {
     "data": "health/daily_data.json",
@@ -105,7 +91,7 @@ HEALTH_KEYS: Final[dict[str, str]] = {
 }
 
 #: ``health_*`` rows in ``ARTIFACT_REGISTRY.yaml`` — artifact_id → S3 key.
-#: Single source for registry validator + dashboard alignment tests (config#1728).
+#: Single source for registry validator + dashboard alignment tests.
 REGISTRY_HEALTH_ARTIFACTS: Final[dict[str, str]] = {
     "health_alpha_engine_data": "health/daily_data.json",
     "health_alpha_engine_research": "health/research.json",
@@ -114,7 +100,7 @@ REGISTRY_HEALTH_ARTIFACTS: Final[dict[str, str]] = {
 }
 
 #: Candidate ``health/`` filenames per logical module for staleness checks.
-#: Used by ``alpha-engine-dashboard/health_checker.py`` (config#1728).
+#: Used by the dashboard health checker.
 HEALTH_CHECK_CANDIDATES: Final[dict[str, tuple[str, ...]]] = {
     "data": ("daily_data.json", "data_phase1.json", "data_phase2.json"),
     "executor": ("executor.json",),
@@ -163,9 +149,8 @@ class Deliverable:
     ``artifact_key`` is an OPTIONAL S3 key backing a ``produced=True`` claim.
     When set, :func:`write_health` re-derives ``produced`` via
     :func:`verify_fresh_s3` before deriving status — turning "trust the
-    boolean" into "verify the S3 object" (config#3153: every instance of a
-    stage self-reporting ``produced=True`` while its artifact silently went
-    stale was caught by a human, never by CI). Leave unset (the default) to
+    boolean" into "verify the S3 object" so a stale artifact cannot silently
+    support a successful production claim. Leave unset (the default) to
     keep the pre-existing self-reported behavior — verification is opt-in
     per deliverable, since not every deliverable has a single natural S3
     artifact to check (e.g. "sent notification email").
@@ -224,16 +209,13 @@ def verify_fresh_s3(
       there.
     - Present but ``LastModified`` predates ``since`` (minus a small clock-
       skew/timing buffer) → same downgrade, with a stale-artifact note. This
-      is what catches the config-I3053 failure mode: an artifact that
-      exists but wasn't actually touched by *this* run, so ``produced=True``
+      catches an artifact that exists but wasn't touched by *this* run, so ``produced=True``
       would otherwise be believed on a stale file.
     - Present and fresh (or ``since`` not given) → returns a copy with
       ``produced=True`` confirmed.
     - Any other S3 error (permission, network, throttling) → the claim is
-      left AS DECLARED and a warning is logged. Mirrors
-      ``crucible-backtester``'s ``PhaseRegistry._first_missing_artifact``
-      (L4524): don't silently flip a trust decision on incomplete
-      information — only a *confirmed* absence or staleness downgrades the
+      left AS DECLARED and a warning is logged. Don't flip a trust decision on
+      incomplete information — only a *confirmed* absence or staleness downgrades the
       claim.
     """
     if deliverable.artifact_key is None or not deliverable.produced:
@@ -336,10 +318,9 @@ def derive_status(
     4. otherwise                                → ``"ok"``
 
     An empty ``deliverables`` list is ``"degraded"``, never ``"ok"``
-    (alpha-engine-config-I9708): a run that declared nothing asserted no work,
+    because a run that declared nothing asserted no work,
     and an empty population makes every "all of them were produced" clause
-    vacuously true. That is a run nothing observed, not a clean run
-    (``principles.md`` §2.7).
+    vacuously true. That is a run nothing observed, not a clean run.
 
     **Structural invariant.** It is impossible for this function to return
     ``"ok"`` while a required deliverable is absent. The ``"ok"`` value is
@@ -360,7 +341,7 @@ def derive_status(
         return "failed"
     # Reaching here guarantees: no error AND no missing required deliverable.
     if not deliverables:
-        # alpha-engine-config-I9708: nothing declared, so nothing was asserted.
+        # Nothing declared, so nothing was asserted.
         return "degraded"
     if warnings or any(not d.produced for d in deliverables):
         return "degraded"
@@ -438,7 +419,7 @@ def write_health(
     Any deliverable declaring ``artifact_key`` is re-verified against S3 via
     :func:`verify_fresh_s3` before status is derived — a ``produced=True``
     claim only survives if the artifact actually exists and was touched
-    within this run's window (``now - duration_seconds``, config#3153).
+    within this run's window (``now - duration_seconds``).
     Deliverables without ``artifact_key`` are untouched, so callers that
     don't opt in see no behavior change and pay no extra S3 round-trip.
     """
@@ -473,10 +454,8 @@ def write_health(
         warnings=warnings,
         error=error,
     )
-    # alpha-engine-config-I12351: a rehearsal's heartbeat goes to its own
-    # namespace. `health/<module>.json` is the live surface the freshness
-    # monitor and the console read; `rehearsal-2026-10-16-2` overwrote
-    # health/backtester.json and health/evaluator.json with its own runs.
+    # Namespace rehearsal heartbeats so they cannot overwrite the live
+    # `health/<module>.json` stamps read by the freshness monitor and console.
     key = rehearsal.namespaced_key(health_key(module_name), rehearsal.rehearsal_token())
     try:
         if s3_client is None:
