@@ -8,7 +8,8 @@ from typing import Any
 
 import pytest
 
-from nousergon_lib.release_follow import Follower, Json, Settings, run
+from nousergon_lib import agent_pr, agent_pr_lambda
+from nousergon_lib.release_follow import Follower, Json, Settings, request_merge, request_open, run
 
 OLD, NEW = b"old-lock", b"new-lock"
 CONFIG = ("product/config.yaml",)
@@ -177,3 +178,24 @@ def test_only_a_version_that_a_person_closed_is_declined(tmp_path: Path, capsys,
     github = FakeGitHub(pulls=(closed,), commits={"d" * 40: THIS})
     line, _ = outcome(tmp_path, github, capsys)
     assert line["outcome"] == expected
+
+
+@pytest.mark.parametrize(("opener", "asked"), [
+    ({"agent_pr_function": {"name": "opener", "region": "here"}}, ["--function", "opener", "--region", "here"]),
+    ({"agent_pr_workflow": "example/config/agent-pr.yml"}, ["request", "--workflow", "example/config/agent-pr.yml"]),
+])
+def test_a_proposal_is_opened_and_merged_by_the_opener_that_the_settings_name(monkeypatch, opener, asked) -> None:
+    calls: list[list[str]] = []
+    module = agent_pr_lambda if "agent_pr_function" in opener else agent_pr
+    monkeypatch.setattr(module, "main", lambda argv: calls.append(argv) or 0)
+    settings = Settings(follow=CONFIG, **opener)
+    assert request_open(settings, "example/config")("branch", "Title", "Body") and request_merge(settings, "example/config")(5, HEAD)
+    assert calls[0][:-1] == [*asked, "open", "--repo", "config", "--head", "branch", "--title", "Title", "--body-file"]
+    assert calls[1] == [*asked, "merge", "--repo", "config", "--pull", "5", "--head", HEAD]
+
+
+def test_settings_that_name_no_opener_or_two_are_refused() -> None:
+    both = {"agent_pr_function": {"name": "opener", "region": "here"}, "agent_pr_workflow": "a/b/c.yml"}
+    for opener in ({}, both):
+        with pytest.raises(ValueError, match="either"):
+            _ = Settings(follow=CONFIG, **opener)
