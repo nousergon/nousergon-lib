@@ -18,10 +18,24 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from moto import mock_aws
 
+from nousergon_lib import actions_billing, repo_lines, run_check
 from nousergon_lib import fleet_check_result as fcr
-from nousergon_lib import run_check
 
 NOW = datetime(2026, 7, 29, 20, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("module, extra", [
+    (actions_billing, ["--daily-cap", "100"]), (repo_lines, []),
+])
+@pytest.mark.parametrize("bad", [["--cadence-minutes", "0"], ["--grace-minutes", "-1"]])
+def test_a_schedule_argument_that_cannot_be_right_is_refused_by_every_check(module, extra, bad, monkeypatch):
+    monkeypatch.setattr(module, "run_check", lambda *a, **kw: pytest.fail("started the check"))
+    monkeypatch.setattr(module, "measure", lambda *a, **kw: pytest.fail("measured"))
+    monkeypatch.setattr(repo_lines, "active_repos", lambda *a: pytest.fail("listed repositories"))
+    with pytest.raises(SystemExit) as refused:
+        module.main(["--org", "example", "--bucket", "example-bucket", "--cadence-minutes", "1440",
+                     "--grace-minutes", "120", *extra, *bad])
+    assert refused.value.code == 2
 
 
 def _m(key="a", state="ok", detail="d", age=timedelta(0), final_in=timedelta(0)):
