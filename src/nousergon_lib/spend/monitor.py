@@ -13,6 +13,15 @@ publishes the record and sets the exit status. This module states:
   its last good reading, with that reading's own time, so ``run_check`` makes it unknown once that is
   older than ``max_unread_hours``.
 * ``document``. ``unknown`` when it could not be read or written. The figures are in the lines anyway.
+
+The YAML config is :class:`nousergon_lib.spend.models.SpendConfig`. The caller needs read, write and list permission
+on the prefix of the document. A threshold passed after the month's last run is not reported.
+
+A figure below one read earlier in the month counts as unread. If the provider really corrected its bill, delete the
+month's document: every line then reports again each threshold that it is past.
+
+While the check already fails, a service that sends a message only when the status changes says nothing about a new
+threshold. Read the record.
 """
 
 from __future__ import annotations

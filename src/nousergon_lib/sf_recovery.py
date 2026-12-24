@@ -1,5 +1,7 @@
 """Restart a failed or degraded fleet Step Functions run after a fix: an AWS Lambda handler.
 
+The event is ``{"state_machine", "failed_execution_arn", "fix_ref", "input", "requested_by"}``.
+
 An agent that holds no Step Functions verb asks this function to start a run again. The function holds
 ``states:StartExecution`` and starts one only when every check passes. Checks, all run, each failing reason recorded:
 

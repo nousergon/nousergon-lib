@@ -31,6 +31,10 @@ CLI (what the private repo's CI runs)::
 
     python -m nousergon_lib.env check [--registry PATH]  # schema and isolation
     python -m nousergon_lib.env show [NAME]  # print the resolved environment
+
+``check`` exits 1 when an environment is not isolated from the default one: a shared account or
+bucket, order routes, unmuted pages, fixed instances, the same start times, or a role that only one
+of the two declares. Its options name each allowed exception.
 """
 
 from __future__ import annotations

@@ -34,7 +34,6 @@ import gzip
 import http.client
 import importlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -57,6 +56,7 @@ from nousergon_lib import rehearsal
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX
 from nousergon_lib.github_http import GITHUB_API, api_json, safe_urlopen
 from nousergon_lib.github_repos import list_org_repos_archived_flags
+from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check
 
 #: Days in the published document.
@@ -311,13 +311,6 @@ def _log(step: str, run_id: str, **fields: object) -> None:
     print(json.dumps({"component": "repo-lines", "step": step, "run_id": run_id, **fields}), flush=True)
 
 
-def _env(name: str) -> str:
-    value = os.environ.get(name, "")
-    if not value:
-        raise RuntimeError(f"{name} is not set")
-    return value
-
-
 def missing_days(org: str, token: str, now: datetime, heads: Mapping[str, _Commit], rows: Sequence[Mapping[str, object]],
                  run_id: str) -> dict[tuple[date, str], Lines]:
     """Count each repository as it was on the days a change needs and the table lacks."""
@@ -343,8 +336,8 @@ def measure(org: str, repos: Sequence[str], bucket: str, check_id: str, publish:
     """Count every repository, store and publish the figures, then state each expected key."""
     if not repos:
         raise RuntimeError("GitHub listed no repository")
-    run_id, token = uuid4().hex, _env("GITHUB_TOKEN")
-    database_url = _env("DATABASE_URL") if publish else ""
+    run_id, token = uuid4().hex, required_env("GITHUB_TOKEN")
+    database_url = required_env("DATABASE_URL") if publish else ""
     heads: dict[str, _Commit] = {}
     found: dict[tuple[date, str], Lines] = {}
     measured: list[Measurement] = []
@@ -374,7 +367,7 @@ def measure(org: str, repos: Sequence[str], bucket: str, check_id: str, publish:
 def active_repos(org: str) -> tuple[str, ...]:
     """The organization's repositories that are not archived, or none when GitHub can't list them."""
     try:
-        flags = list_org_repos_archived_flags(org, _env("GITHUB_TOKEN"))
+        flags = list_org_repos_archived_flags(org, required_env("GITHUB_TOKEN"))
     except (OSError, http.client.HTTPException, RuntimeError, ValueError) as exc:
         _log("list", "", state="unknown", detail=type(exc).__name__)
         return ()

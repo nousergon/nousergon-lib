@@ -47,7 +47,6 @@ import argparse
 import importlib
 import json
 import math
-import os
 import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -68,6 +67,7 @@ from nousergon_lib.component_registry import Component as Component_
 from nousergon_lib.component_registry import Metric
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.repo_lines import fetch, newest
+from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -492,13 +492,6 @@ def store(database_url: str, schema: str, rows: Tables) -> bool:
     return runs
 
 
-def _env(name: str) -> str:
-    value = os.environ.get(name, "")
-    if not value:
-        raise RuntimeError(f"{name} is not set")
-    return value
-
-
 def _log(check_id: str, step: str, run_id: str, **fields: object) -> None:
     print(json.dumps({"component": check_id, "step": step, "run_id": run_id, **fields}), flush=True)
 
@@ -516,8 +509,8 @@ class Options:
 def measure(options: Options, now: datetime) -> list[Measurement]:
     """Read the registry and the results, write them, and state each expected key."""
     run_id = uuid4().hex
-    token = _env("GITHUB_TOKEN")
-    database_url = _env("DATABASE_URL") if options.publish else ""
+    token = required_env("GITHUB_TOKEN")
+    database_url = required_env("DATABASE_URL") if options.publish else ""
     s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
 
     def stated(key: str, ok: bool, detail: str) -> Measurement:

@@ -2,7 +2,8 @@
 
 ``python -m nousergon_lib.costs.ledger --config FILE --publish`` runs once; a timer repeats it.
 Without ``--publish`` it reads its sources and prints the lines and the trust checks, and writes
-nothing anywhere. The steps, in order, and what is true if the run dies after each:
+nothing anywhere. The config is :class:`.config.LedgerConfig`; the ``[costs-ledger]`` extra is needed.
+The write window is the first five minutes of each UTC hour. The steps, in order, and what is true if the run dies after each:
 
 1. Read the sources (CUR export, the spend monitor's snapshot, spend documents, usage records).
    Nothing has changed anywhere.

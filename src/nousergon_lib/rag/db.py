@@ -141,13 +141,6 @@ def execute_query(sql: str, params: Sequence[object] = ()) -> list[dict[str, obj
             return [dict(row) for row in cur.fetchall()]
 
 
-def execute_insert(sql: str, params: Sequence[object] = ()) -> None:
-    """Execute an INSERT/UPDATE statement."""
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(sql, params)
-
-
 def execute_batch(sql: str, params_list: Sequence[Sequence[object]]) -> None:
     """Execute a batch of INSERT statements efficiently."""
     with get_connection() as conn:
