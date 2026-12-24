@@ -35,6 +35,6 @@ def test_the_gate_grades_from_the_events_base(tmp_path: Path, base: str, gate_ex
         "UV_PROJECT_ENVIRONMENT": str(tmp_path),
     }
     script = yaml.safe_load((ACTION / "action.yml").read_text())["runs"]["steps"][-1]["run"]
-    run = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=False)
+    run = subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True, text=True, check=False)
     assert run.returncode == status
     assert said in run.stdout
