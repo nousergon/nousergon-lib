@@ -260,7 +260,9 @@ def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(
     monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.setenv("DATABASE_URL", server)
     monkeypatch.setattr(console_metrics, "read_registry", lambda *_args: (found, "c" * 40))
-    monkeypatch.setattr(console_metrics, "store_rows", lambda *_args, **_kwargs: None)
+    home: dict[object, object] = {}
+    monkeypatch.setattr(console_metrics, "store_rows",
+                        lambda _check, written, **_kwargs: home.update({row["component_id"]: row["state"] for row in written}))
     options = console_metrics.Options(BUCKET, "example/registry", None, "console", "console-metrics", "health", True)
 
     def shown(read: str = "ok") -> dict[str, str]:
@@ -270,7 +272,9 @@ def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(
 
         with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
             cursor.execute("SELECT component_id, state FROM console.component_now")
-            return dict(cursor.fetchall())
+            states = dict(cursor.fetchall())
+        assert read != "ok" or states == home, "the home page and the database judge alike"
+        return states
 
     put("health/latest", record("health", 10))
     assert shown("unknown")["release"] == "unknown", "a file that isn't there was not read"
