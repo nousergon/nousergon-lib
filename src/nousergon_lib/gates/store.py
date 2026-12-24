@@ -24,14 +24,16 @@ over a bucket it was denied. `absent` feeds a clause's UNMET; `problem` with
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, cast, runtime_checkable
 
 __all__ = [
     "DocumentRead",
     "GateStore",
+    "JsonObject",
     "KeysRead",
+    "as_json_object",
     "list_store_keys",
     "read_store_document",
 ]
@@ -61,16 +63,48 @@ class GateStore(Protocol):
 #: access failure, which is the safe direction — a new error type we have not
 #: classified renders UNMEASURABLE (loud) rather than UNMET (a finding filed
 #: against an innocent producer).
-_ABSENCE_ERRORS: tuple[type, ...] = (FileNotFoundError, KeyError)
+_ABSENCE_ERRORS: tuple[type[BaseException], ...] = (FileNotFoundError, KeyError)
+
+#: A decoded JSON object: a value proven to carry keys, so a field read is one
+#: narrowing and never an attribute guess. The values stay ``object`` because a
+#: document's shape is decided by what was written, not by this module. Every
+#: reader of an outside answer — the store here, the tracker — narrows through
+#: :func:`as_json_object` so there is one definition of "this is an object".
+JsonObject = Mapping[object, object]
+
+
+def as_json_object(value: object) -> JsonObject | None:
+    """``value`` as a JSON object, or ``None`` when it is another JSON shape.
+
+    The ``cast`` claims nothing the ``isinstance`` has not already proved: it
+    only names the key and value types of the ``Mapping`` that test
+    established.
+    """
+    if not isinstance(value, Mapping):
+        return None
+    return cast(JsonObject, value)
 
 
 def _is_absence(exc: BaseException) -> bool:
     if isinstance(exc, _ABSENCE_ERRORS):
         return True
     # botocore raises ClientError for everything; the code is the only
-    # discriminator, and it is reachable without importing botocore here.
-    code = getattr(getattr(exc, "response", None), "get", lambda *_: None)("Error") or {}
-    return str(code.get("Code") or "") in {"NoSuchKey", "404", "NotFound"}
+    # discriminator, and it is reachable without importing botocore here. The
+    # response is duck-typed, so both reads are probed rather than assumed: an
+    # exception carrying no response, or a response whose `Error` is not an
+    # object, is NOT an absence — it falls through to the access failure, the
+    # safe direction this module is built around.
+    response: object = getattr(exc, "response", None)
+    get_error = getattr(response, "get", None)
+    if not callable(get_error):
+        return False
+    error = as_json_object(get_error("Error"))
+    if error is None:
+        return False
+    get_code = getattr(error, "get", None)
+    if not callable(get_code):
+        return False
+    return str(get_code("Code") or "") in {"NoSuchKey", "404", "NotFound"}
 
 
 @dataclass(frozen=True)
@@ -83,13 +117,23 @@ class DocumentRead:
     """
 
     source: str
-    document: dict[str, Any] | None = None
+    document: dict[str, object] | None = None
     absent: bool = False
     problem: str | None = None
     #: True when ``problem`` is an ACCESS failure (denial, throttle, transport)
     #: rather than a malformed payload. Both are UNMEASURABLE; the flag is what
     #: lets a clause detail say which side of the boundary the fault is on.
     access_problem: bool = False
+
+
+def _string_keyed(document: JsonObject) -> dict[str, object]:
+    """``document`` as a string-keyed mapping.
+
+    A JSON object's keys are JSON strings, so this drops nothing a default
+    decoder produced; a mapping built some other way keeps only the keys that
+    could name a field.
+    """
+    return {str(key): value for key, value in document.items()}
 
 
 def read_store_document(store: GateStore, key: str) -> DocumentRead:
@@ -110,18 +154,19 @@ def read_store_document(store: GateStore, key: str) -> DocumentRead:
             access_problem=True,
         )
     try:
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed: object = json.loads(raw.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001 - a malformed payload is a reading, not a crash
         return DocumentRead(
             source=key,
             problem=f"not valid JSON ({type(exc).__name__}: {exc})",
         )
-    if not isinstance(parsed, dict):
+    document = as_json_object(parsed)
+    if document is None:
         return DocumentRead(
             source=key,
             problem=f"expected a JSON object, got {type(parsed).__name__}",
         )
-    return DocumentRead(source=key, document=parsed)
+    return DocumentRead(source=key, document=_string_keyed(document))
 
 
 @dataclass(frozen=True)
