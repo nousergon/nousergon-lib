@@ -581,10 +581,13 @@ class Repository:
             raise host_release.CommandFailed(3)
         return ""
 
-    def check(self) -> int:
+    def git(self, *argv: str) -> str:
+        return host_release.run_command(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@t", *argv])
+
+    def check(self, *arguments: str) -> int:
         for argv in (["init", "--quiet"], ["add", "--all"]):
-            _ = host_release.run_command(["git", "-C", str(self.root), *argv])
-        return host_deploy.main(["--config", str(self.root / "repository.yaml"), "check-repository"])
+            _ = self.git(*argv)
+        return host_deploy.main(["--config", str(self.root / "repository.yaml"), "check-repository", *arguments])
 
 
 @pytest.fixture
@@ -627,6 +630,42 @@ def test_a_missing_or_bad_artifact_registry_fails_check_repository(
         assert "registry.yaml: the artifact registry is missing" in err
     elif case == "misspelled-key":
         assert "registry.yaml:" in err and "sla_minutes_after_crom" in err
+
+
+@pytest.mark.parametrize(
+    ("changed", "built"),
+    [
+        ("notes/a.yaml", []),
+        ("own/extra.yaml", ["own"]),
+        ("own-sibling/a.yaml", []),
+        ("example/config.yaml", ["example", "own"]),  # own's check.yaml names {repository}/example/config.yaml
+        ("example/new.yaml", ["example"]),
+        ("root.yaml", ["example", "own", "waiting"]),
+        ("shared/pin.yaml", ["example", "own", "waiting"]),
+    ],
+)
+def test_since_builds_every_product_that_the_change_reaches_and_no_other(
+    repository: Repository, capsys: pytest.CaptureFixture[str], changed: str, built: list[str]
+) -> None:
+    settings = {"allowed_files": ["*"], "refusal": "configuration only", "reaches_every_product": ["shared/*"],
+                "retired_repositories": ["old-home"], "retired_uses": {"example": "its unit names it"}}
+    repository.put("repository.yaml", settings)
+    command = ["{release}/venv/bin/own", "check", "{repository}/example/config.yaml"]
+    repository.put("own/check.yaml", {**OWN_CHECK, "commands": [command]})
+    repository.put("example/config.yaml", (repository.root / "example/config.yaml").read_text() + "x: old-home\n")
+    assert repository.check() == 0
+    _ = repository.git("commit", "--quiet", "-m", "base")
+    before = (repository.root / changed).read_text() if (repository.root / changed).exists() else ""
+    repository.put(changed, before + "y: 1\n")
+    _ = capsys.readouterr()
+    assert repository.check("--since", "HEAD") == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [row["product"] for row in rows if "product" in row] == built
+    assert rows[-1]["unreached"] == [name for name in ("example", "own", "waiting") if name not in built]
+
+
+def test_since_an_unknown_commit_fails(repository: Repository) -> None:
+    assert repository.check("--since", "0" * 40) == 1
 
 
 def _write_deploy_service(repository: Repository, home: str, protect: str) -> None:
