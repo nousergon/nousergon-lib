@@ -54,6 +54,8 @@ no tracked file or a unit it renders may name, outside comments and issue or pul
 `artifact_registry`, when configured, validates the repository's artifact registry and its lineage.
 `--since COMMIT` builds only the products that the change since that commit can reach (`reached`); everything
 that is not about one product is still checked whole. A run without it, on a schedule, covers the rest.
+Two products that bring the same unit fail the check, because the host has one folder for all. Of a product that
+`--since` leaves out, only the names in its `units/` folder are known.
 """
 
 from __future__ import annotations
@@ -784,13 +786,20 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             except Exception as failure:  # the other products are still checked
                 return failure
 
+        brings = {folder: [path.name for path in (tree / folder / "units").glob("*")] for folder in skipped}
         with ThreadPoolExecutor() as pool:  # nearly all the time is each product's own pip and commands
             for folder, units in zip(folders, pool.map(product, folders)):
                 if isinstance(units, Exception):
                     problems.append(f"{folder}: {reason(units)}")
                     continue
                 checked += units is not None
+                brings[folder] = units or []
                 print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
+        owners: dict[str, Path] = {}
+        for folder, brought in sorted(brings.items()):
+            for unit in brought:
+                if (other := owners.setdefault(unit, folder)) != folder:
+                    problems.append(f"{folder}: {unit} is also a unit of {other}")
         if settings.retired_repositories:
             for product_folder in product_uses | {str(folder) for folder in skipped}:  # a skipped one keeps its entry
                 key = _covering_key(product_folder, settings.retired_uses)
