@@ -19,9 +19,9 @@ When the pin is behind, the release line (``version`` and ``lock_sha256``; every
 data API, and the operator's agent-pr workflow is asked to open the pull request (:mod:`nousergon_lib.agent_pr`).
 Each product has that one branch and at most one open pull request. One whose checks are green stands until it is
 merged: by a person or, for a file the settings list under ``merge``, by the next run, which asks the same workflow
-to merge that exact commit. One that can't merge gives way to a new pull request when a newer release is out or the
-base moved under it; it is never updated in place, because GitHub starts no checks for a push made with a workflow's
-own token. A version whose pull request a person closed unmerged is not offered again.
+to merge that exact commit. One that can't merge gives way to a new pull request when a newer release is out, the
+base moved under it, or its checks never started; it is never updated in place, because GitHub holds back the checks
+of a push made with a workflow's own token until a person approves them. A version whose pull request a person closed unmerged is not offered again.
 
 Fail closed: an unreadable file, a release without its lock, a lock that does not match GitHub's digest or the pin,
 or a pin still behind ``max_behind_hours`` after the first newer release was published is ``failed`` with a fixed
@@ -350,12 +350,13 @@ class Follower:
         if number is not None:
             pull = self.read_pull(f"{api}/pulls/{number}")
             head = _obj(pull.get("head")).get("sha")
-            if pull.get("mergeable_state") == "clean":
-                if config in self.settings.merge and self.own(pull, head):
-                    return self.merge(pull, str(head))
-                return "pull_open"
-            if pull.get("mergeable") is None or (pull.get("mergeable") and self.proposes(head) == title):
-                return "pull_open"  # GitHub did not say, or this version's checks are not green
+            if self.checks_started(head):
+                if pull.get("mergeable_state") == "clean":
+                    if config in self.settings.merge and self.own(pull, head):
+                        return self.merge(pull, str(head))
+                    return "pull_open"
+                if pull.get("mergeable") is None or (pull.get("mergeable") and self.proposes(head) == title):
+                    return "pull_open"  # GitHub did not say, or this version's checks are not green
         files = {config: moved_release_line((self.root / config).read_text(encoding="utf-8"), newest.version,
                                             sha256(newest.lock))}
         moved = _load(self.root / config, files[config])
@@ -389,6 +390,12 @@ class Follower:
             self.sleep(MERGEABLE_SECONDS)
             pull = _obj(self.github.get(path))
         return pull
+
+    def checks_started(self, head: object) -> bool:
+        """Whether any workflow run of the commit started. One that GitHub holds back ends as ``action_required``."""
+        runs = _rows(_obj(self.github.get(
+            f"/repos/{self.repository}/actions/runs?head_sha={head}&per_page=100")).get("workflow_runs"))
+        return any(run.get("conclusion") != "action_required" for run in runs)
 
     def own(self, pull: Json, head: object) -> bool:
         """Whether the pull request holds one commit and GitHub signed it for this workflow's token, as

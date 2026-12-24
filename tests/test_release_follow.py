@@ -20,9 +20,9 @@ class FakeGitHub:
 
     def __init__(self, *, assets: tuple[str, ...] = ("host.lock",), pulls: tuple[Json, ...] = (),
                  pull: Json | None = None, commits: dict[str, str] | None = None, committer: str = "web-flow",
-                 computing: int = 0) -> None:
+                 computing: int = 0, runs: tuple[str | None, ...] = ("success", None)) -> None:
         self.assets, self.pulls, self.pull, self.commits = assets, pulls, pull or {}, commits or {}
-        self.committer, self.computing = committer, computing
+        self.committer, self.computing, self.runs = committer, computing, runs
         self.written: list[tuple[str, Json]] = []
 
     def get(self, path: str) -> object:
@@ -40,6 +40,8 @@ class FakeGitHub:
         if name.startswith("pulls/"):
             self.computing -= 1
             return self.pull if self.computing < 0 else {**self.pull, "mergeable": None, "mergeable_state": "unknown"}
+        if name == f"actions/runs?head_sha={HEAD}&per_page=100":
+            return {"workflow_runs": [{"conclusion": conclusion} for conclusion in self.runs]}
         if name.startswith("git/matching-refs/"):
             return [{"ref": "refs/heads/release-follow/example"}] if self.pulls else []
         if name.startswith("git/commits/"):
@@ -130,10 +132,14 @@ def test_a_standing_proposal_is_neither_doubled_nor_merged_without_the_setting(
     assert line["outcome"] == "pull_open" and not asked and not github.written
 
 
-@pytest.mark.parametrize(("state", "message", "mergeable"), [("blocked", OLDER, True), ("dirty", THIS, False)])
+@pytest.mark.parametrize(("state", "message", "mergeable", "runs"), [
+    ("blocked", OLDER, True, ("failure",)), ("dirty", THIS, False, ("success",)),
+    ("blocked", THIS, True, ("action_required", "action_required")),  # GitHub holds them back, so none ever starts
+    ("clean", THIS, True, ()),  # nothing was checked, so nothing is green
+])
 def test_a_proposal_that_cannot_merge_gives_way_to_a_new_pull_request_whose_checks_run(
-        tmp_path: Path, capsys, state: str, message: str, mergeable: bool) -> None:
-    github = proposal(state, message, mergeable=mergeable)
+        tmp_path: Path, capsys, state: str, message: str, mergeable: bool, runs: tuple[str | None, ...]) -> None:
+    github = proposal(state, message, mergeable=mergeable, runs=runs)
     line, asked = outcome(tmp_path, github, capsys, merge=CONFIG)
     assert (line["outcome"], asked) == ("replaced", [THIS])
     assert github.written[-2:] == [("pulls/5", {"state": "closed", "title": f"replaced by: {THIS}"}),
