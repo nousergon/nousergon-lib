@@ -106,6 +106,7 @@ class Config(BaseModel):
 
 def _session() -> requests.Session:
     session = requests.Session()
+    session.auth = lambda request: request  # without it, an entry of ~/.netrc would replace the header under test
     again = Retry(3, backoff_factor=1, status_forcelist=(429, 500, 502, 503, 504), redirect=0, raise_on_status=False)
     session.mount("https://", HTTPAdapter(max_retries=again))
     return session
@@ -145,7 +146,7 @@ def ask(item: Credential, secret: str, now: datetime, warn_days: int) -> tuple[S
         return "unknown", f"accepted, but no answer about {', '.join(unread)}"
     written = reply.headers.get(item.expiry_header) if item.expiry_header else None
     if written is None:
-        return "ok", "accepted"
+        return "ok", "accepted, and no last day is given" if item.expiry_header else "accepted"
     ends = _last_day(written)
     soon = ends - now <= timedelta(days=warn_days)
     return "attention" if soon else "ok", f"accepted, good until {ends:%Y-%m-%d}{': make a new one' if soon else ''}"

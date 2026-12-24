@@ -80,6 +80,16 @@ def test_a_refused_secret_is_not_taken_for_an_outage(provider: Provider) -> None
     assert provider.seen == [("/me", f"Bearer {SECRET}")]
 
 
+def test_a_netrc_entry_is_not_tested_in_place_of_the_secret(
+    provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    netrc = tmp_path / "netrc"
+    _ = netrc.write_text("machine 127.0.0.1 login someone password else\n")
+    monkeypatch.setenv("NETRC", str(netrc))
+    assert state_of(credential()) == ("ok", "accepted, and no last day is given")
+    assert provider.seen == [("/me", f"Bearer {SECRET}")]
+
+
 @pytest.mark.parametrize("status", [302, 403, 500])
 def test_an_answer_that_says_nothing_is_neither_ok_nor_a_refusal(provider: Provider, status: int) -> None:
     provider.answers["/me"] = (status, {"Location": "https://elsewhere.example.com/"})
