@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import traceback
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -80,7 +81,15 @@ def test_issues_mode_token_with_exact_scope_and_never_logs_it(config_path, mints
     code, out, err = _get(config_path, f"o{OWNER}/r{REPO}.git//", capsys)
     assert code == 0
     assert out == f"username=x-access-token\npassword={TOKEN}\n"
-    assert mints == [{"ssm_prefix": f"/{PREFIX}/", "region": None, "permissions": PUSH, "repositories": [f"r{REPO}"]}]
+    assert mints == [
+        {
+            "ssm_prefix": f"/{PREFIX}/",
+            "region": None,
+            "permissions": PUSH,
+            "repositories": [f"r{REPO}"],
+            "owner": f"o{OWNER}",
+        }
+    ]
     assert "outcome=issued" in err and TOKEN not in err and TOKEN not in caplog.text
 
 
@@ -96,6 +105,43 @@ def test_mint_failure_logs_status_not_provider_body(config_path, monkeypatch, ca
 
 
 SECRET = "ghs_" + secrets.token_hex(8)
+
+
+def test_repository_lookup_failure_logs_one_sanitized_event_without_a_credential(
+    config_path,
+    monkeypatch,
+    capsys,
+    caplog,
+) -> None:
+    github_app.clear_cache()
+    for name in ("GROOM_GH_APP_ID", "GROOM_GH_APP_INSTALLATION_ID", "GROOM_GH_APP_PRIVATE_KEY"):
+        monkeypatch.setenv(name, "1")
+    monkeypatch.setattr(github_app, "build_app_jwt", lambda *_: "jwt")
+    calls = []
+
+    def open_url(req, *, timeout):
+        assert timeout == 30
+        calls.append(req)
+        if req.get_method() == "POST":
+            assert req.full_url == f"{github_app.GITHUB_API}/app/installations/1/access_tokens"
+            assert json.loads(req.data) == {"permissions": {"metadata": "read"}}
+            return io.BytesIO(json.dumps({"token": TOKEN}).encode())
+        assert req.get_method() == "GET"
+        assert req.full_url == f"{github_app.GITHUB_API}/repos/o{OWNER}/r{REPO}"
+        assert req.get_header("Authorization") == f"Bearer {TOKEN}"
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", None, io.BytesIO(SECRET.encode()))
+
+    monkeypatch.setattr(github_app.urllib.request, "urlopen", open_url)
+    try:
+        code, out, err = _get(config_path, f"o{OWNER}/r{REPO}.git", capsys)
+        assert (code, out) == (1, "")
+        assert err.count("\n") == 1
+        assert "outcome=mint_failed reason=repository_unresolved status=404" in err
+        assert [req.get_method() for req in calls] == ["POST", "GET"]
+        assert TOKEN not in out + err + caplog.text
+        assert SECRET not in out + err + caplog.text
+    finally:
+        github_app.clear_cache()
 
 
 def _ssm(error: Exception) -> object:
@@ -120,8 +166,11 @@ def _raise(error: Exception) -> Any:
 # Each failure is injected at the real provider call it stands for: the SSM read (boto3), or the
 # HTTP mint (``_safe_urlopen``) after the key read and JWT signing. Every one carries the secret.
 PROVIDER_FAILURES = [
-    ("boto3.client", _ssm(ClientError({"Error": {"Code": "AccessDenied", "Message": SECRET}}, "GetParameter")),
-     "secret_unavailable"),
+    (
+        "boto3.client",
+        _ssm(ClientError({"Error": {"Code": "AccessDenied", "Message": SECRET}}, "GetParameter")),
+        "secret_unavailable",
+    ),
     ("boto3.client", _ssm(EndpointConnectionError(endpoint_url=f"https://{SECRET}.invalid")), "secret_unavailable"),
     ("_safe_urlopen", _raise(TimeoutError(f"timed out after {SECRET}")), "mint"),
     ("_safe_urlopen", _answer(f"not json {SECRET}".encode()), "malformed"),
@@ -135,7 +184,16 @@ PROVIDER_FAILURES = [
 @pytest.mark.parametrize(
     ("target", "failure", "reason"),
     PROVIDER_FAILURES,
-    ids=["ssm-client-error", "botocore-error", "timeout", "bad-json", "json-array", "no-token", "bad-expiry", "runtime-error"],
+    ids=[
+        "ssm-client-error",
+        "botocore-error",
+        "timeout",
+        "bad-json",
+        "json-array",
+        "no-token",
+        "bad-expiry",
+        "runtime-error",
+    ],
 )
 @pytest.mark.parametrize("entry", ["helper", "mode_token"])
 def test_provider_failure_is_one_typed_pair_at_both_entry_points_without_provider_text(
@@ -212,13 +270,21 @@ def test_failed_request_fails_git_with_event_and_no_key_material(tmp_path: Path,
         "GROOM_GH_APP_INSTALLATION_ID": "1",
         "GROOM_GH_APP_PRIVATE_KEY": key,  # not a PEM: signing fails before any network call
     }
+    # These commands need no repository. Do not inherit the runner's worktree
+    # location, which may refer to metadata outside the test environment.
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+        env.pop(name, None)
     for name, value in (("helper", helper), ("useHttpPath", "true")):
         subprocess.run(
-            [str(GIT), "config", "--global", f"credential.https://github.com.{name}", value], env=env, check=True
+            [str(GIT), "config", "--global", f"credential.https://github.com.{name}", value],
+            cwd=tmp_path,
+            env=env,
+            check=True,
         )
     result = subprocess.run(
         [str(GIT), "credential", "fill"],
         input=f"url=https://github.com/o{OWNER}/{repo}.git\n\n",
+        cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
