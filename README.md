@@ -144,7 +144,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `issue_sync`: Keep one open issue per failing subject.
 - `workflow_health` †, `workflow_health_semantics` †: Find workflows that stopped or keep failing; declare a failure that is a finding.
 - `workflow_dispatch` †: Start workflows on time from a host timer.
-- `workflow_filters`, `workflow_oidc_permissions` †, `pr_path_guard` †, `action_pins`: Static checks on workflow files.
+- `workflow_oidc_permissions` †, `pr_path_guard` †, `action_pins`: Static checks on workflow files.
 - `cron`: Read GitHub Actions schedules and work out how often they run.
 - `pr_body_shape`, `pr_rubric` †, `review_rubric`: Check a pull request body and its review answers.
 - `principles_review` †: Run review tools on a change and report only new findings.
@@ -166,7 +166,6 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `quant`: Risk, returns, attribution, factor models, transaction cost; `quant.stats` judges signals.
 - `arena`: Compare a champion with challengers without inflating false wins.
 - `series_contract`: Check a price series for gaps, stale rows and outliers.
-- `reconcile`: Compare two price stores number by number.
 - `sources`: Shapes and interfaces for news, analyst and filing sources.
 - `arcticdb`: Open and read ArcticDB libraries on S3.
 
@@ -175,7 +174,6 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `testing`: Find new tests that run no new code, swallowed exceptions, and secrets read from the environment. Command: `testing.new_tests` †.
 - `pytest_time_shift`: Run a test suite as if it were some days later.
 - `dependency_index`: Which files a test module can read.
-- `floor_guard`: Stop when installed packages are older than the project requires.
 - `registry_validation`: Commands that check pinned actions and registries.
 - `principles`: The rules that `principles_review` reads.
 - `scan_exclusions`, `yaml_cache`, `yaml_strict`, `config_refusal`: Folders to skip in a scan; YAML parsed once; YAML that refuses repeated keys; say why a config was refused, without quoting it.
