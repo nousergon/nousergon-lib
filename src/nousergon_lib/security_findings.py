@@ -27,7 +27,8 @@ The config file is YAML (:class:`Config`)::
     hosts: [i-0123456789abcdef0]
 
 ``hosts`` is configuration, so a host that no longer exists, or has no patch scan, makes ``patch`` unknown: a
-replaced host must not silently drop out of the count.
+replaced host must not silently drop out of the count. So does a host whose newest patch scan ended more than
+``cadence_minutes`` ago: a stale clean result is not a current one.
 
 ``GH_TOKEN`` must read the organization's Dependabot, code scanning and secret scanning alerts. The host's role
 needs ``ecr:DescribeRepositories``, ``ecr:DescribeImages``, ``ecr:DescribeImageScanFindings``,
@@ -203,20 +204,24 @@ def image_families(ecr: Ecr) -> tuple[dict[str, dict[str, int]], list[str]]:
     return families, problems
 
 
-def patch_families(ssm: Ssm, hosts: Sequence[str]) -> tuple[dict[str, dict[str, int]], list[str]]:
-    """Each configured host's missing and failed patches, and each host that has no patch scan."""
+def patch_families(ssm: Ssm, hosts: Sequence[str], since: datetime) -> tuple[dict[str, dict[str, int]], list[str]]:
+    """Each configured host's missing and failed patches, and each host without a patch scan ended after `since`."""
     states = {_field(item, "InstanceId"): item
               for page in ssm.get_paginator("describe_instance_patch_states").paginate(InstanceIds=list(hosts))
               for item in _list(page.get("InstancePatchStates"))}
     out: dict[str, dict[str, int]] = {}
+    def ended(host: str) -> datetime | None:
+        at = states[host].get("OperationEndTime") if host in states else None
+        return at if isinstance(at, datetime) and at >= since else None
+
     for host in hosts:
-        if host not in states:
+        if ended(host) is None:
             continue
         counts = {name: n for name, key in (("missing", "MissingCount"), ("failed", "FailedCount"))
                   if isinstance(n := states[host].get(key), int) and n > 0}
         if counts:
             out[host] = counts
-    return out, [f"{host}: no patch scan" for host in hosts if host not in states]
+    return out, [f"{host}: no patch scan since {since:%Y-%m-%d}" for host in hosts if ended(host) is None]
 
 
 def measure(config: Config, now: datetime, get: Get, ecr: Ecr, ssm: Ssm) -> list[Measurement]:
@@ -244,7 +249,7 @@ def measure(config: Config, now: datetime, get: Get, ecr: Ecr, ssm: Ssm) -> list
     except Exception as exc:  # noqa: BLE001
         out.append(measurement("images", None, [f"image scans not read: {failure_location(exc)}"]))
     try:
-        patches, missing = patch_families(ssm, config.hosts)
+        patches, missing = patch_families(ssm, config.hosts, now - max_age)
         out.append(measurement("patch", patches, missing, "missing or failed patches"))
     except Exception as exc:  # noqa: BLE001
         out.append(measurement("patch", None, [f"patch compliance not read: {failure_location(exc)}"]))

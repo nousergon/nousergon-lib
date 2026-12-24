@@ -78,7 +78,7 @@ class Ssm:
         return Paginator([{"InstancePatchStates": self.items}])
 
 
-PATCHED = [{"InstanceId": "i-0", "MissingCount": 0, "FailedCount": 0}]
+PATCHED = [{"InstanceId": "i-0", "MissingCount": 0, "FailedCount": 0, "OperationEndTime": NOW - timedelta(days=1)}]
 CLEAN_GITHUB = github({"dependabot": [[]], "code-scanning": [[]], "secret-scanning": [[]]})
 
 
@@ -132,7 +132,7 @@ def test_a_rescan_that_fails_for_another_reason_makes_images_unknown() -> None:
 
 
 def test_each_source_is_routed_apart_through_its_condition() -> None:
-    patch = Ssm([{"InstanceId": "i-0", "MissingCount": 3, "FailedCount": 1}])
+    patch = Ssm([{**PATCHED[0], "MissingCount": 3, "FailedCount": 1}])
     measured = sf.measure(CONFIG, NOW, CLEAN_GITHUB, Ecr({"app": complete()}), patch)
     status, _, findings = derive(measured, sf.KEYS, NOW, NOW)
     assert status == "attention"
@@ -143,4 +143,10 @@ def test_each_source_is_routed_apart_through_its_condition() -> None:
 def test_a_configured_host_without_a_patch_scan_makes_patch_unknown_not_clean() -> None:
     config = CONFIG.model_copy(update={"hosts": ["i-0", "i-gone"]})
     patch = by_key(sf.measure(config, NOW, CLEAN_GITHUB, Ecr({"app": complete()}), Ssm(PATCHED)))["patch"]
-    assert patch.state == "unknown" and "i-gone: no patch scan" in patch.detail
+    assert patch.state == "unknown" and "i-gone: no patch scan since" in patch.detail
+
+
+def test_a_patch_scan_older_than_the_cadence_is_unknown_not_a_current_clean_result() -> None:
+    stale = Ssm([{**PATCHED[0], "OperationEndTime": NOW - timedelta(days=8)}])
+    patch = by_key(sf.measure(CONFIG, NOW, CLEAN_GITHUB, Ecr({"app": complete()}), stale))["patch"]
+    assert patch.state == "unknown" and "i-0: no patch scan since" in patch.detail
