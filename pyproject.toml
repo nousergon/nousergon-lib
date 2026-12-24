@@ -31,7 +31,7 @@ dependencies = [
     # Scanner rules for egress.proxy and private_repo_check are krepis package
     # data (`dlp_config/gitleaks-custom.toml` and `gitleaks-egress.toml`).
     # 0.59.172 already ships both files.
-    "krepis>=0.59.172",
+    "krepis>=0.59.240",
 ]
 
 [project.scripts]
