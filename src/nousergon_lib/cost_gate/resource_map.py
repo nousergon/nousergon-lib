@@ -1,18 +1,14 @@
 """Resource-type -> billing-prefix map, and the CloudFormation reader the
 pre-merge cost gate grades schedules with.
 
-Lifted from ``alpha-engine-config/scripts/cost_resource_map.py`` on its second
-adoption (``policy-shared-code``: the second consumer is the trigger, not the
-third). The private repo keeps the single source of truth; this package ships
-the DERIVED, prefix-only half of it as package data so any repo in the fleet —
-public or private — runs the same grader from the library it already pins,
-with no cross-repo fetch and no credential.
+This package ships the DERIVED, prefix-only half of the resource map as
+package data, so any repo in the fleet — public or private — runs the same
+grader from the library it already pins, with no cross-repo fetch and no
+credential.
 
 **Fail loud.** Every function here raises on malformed input. A cost gate that
 degrades to "nothing to grade" when its map fails to parse is worse than no
 gate: it reports a green zero for a class it did not look at.
-
-Refs alpha-engine-config-I11228.
 """
 
 from __future__ import annotations
@@ -23,8 +19,8 @@ from typing import TypedDict, cast
 
 import yaml
 
-#: Where the packaged, derived documents live. Regenerated in the private
-#: repo and published here by PR; never hand-edited (see the header each file
+#: Where the packaged, derived documents live. Regenerated upstream and
+#: published here by pull request; never hand-edited (see the header each file
 #: carries).
 DATA_DIR = Path(__file__).resolve().parent / "data"
 RESOURCE_MAP_PATH = DATA_DIR / "resource_map.yaml"
@@ -269,7 +265,7 @@ _ACTION_KEYS = frozenset({"Action", "NotAction"})
 
 class PolicyStatement:
     """The IAM statement an :class:`ActionValue` sits in — what the gate needs
-    to grade the value as a GRANT rather than as a string (I11674).
+    to grade the value as a GRANT rather than as a string.
 
     ``effect`` is ``"Allow"``, ``"Deny"``, or ``None`` when it is absent or not a
     literal (an intrinsic); the grader treats ``None`` as ``Allow``, the
@@ -309,9 +305,7 @@ class PolicyStatement:
     @property
     def is_standing_deny(self) -> bool:
         """A Deny that applies to every request: no Condition, no NotResource,
-        and a literal ``Resource: "*"``. Mirrors the private resolver's
-        ``is_standing_deny`` (alpha-engine-config
-        ``check_capability_budget_coverage.py``). Anything narrower does not
+        and a literal ``Resource: "*"``. Anything narrower does not
         subtract."""
         return (self.is_deny and not self.has_condition
                 and not self.has_not_resource and "*" in self.resources)
