@@ -12,15 +12,18 @@ A run creates each check that is missing and updates one that differs, on the pr
 ``--channel``. It then sends a new check its first ping: the vendor never reports the silence of a check that was
 never pinged, so without it a job that never runs would alarm nobody. With it, that job alarms after its
 ``timeout`` plus ``grace``. The vendor also takes a ping that the check then filters out, so the run reads the checks
-once more: one that is still new is ``attention``. Sending the same body twice changes nothing.
+once more: one that isn't armed then is ``attention``. An update names only the settings that differ, and sending it
+twice changes nothing.
 
 It never deletes, pauses or resumes a check. One that the list lacks, one that exists twice and one that is
 paused are ``attention``, for a person to settle on the project's page. So is a list longer than
 ``--max-checks``, of which nothing is written. A check that is ``down`` is fine here, unless this run had to
 change its channel: the vendor alarms once, on the channel of that moment.
 
-Only checks with a ``timeout`` are supported. One that a person gave a cron ``schedule`` is ``attention`` and is not
-written, because the vendor would drop its schedule.
+Only checks with a ``timeout`` are supported. One that has a cron ``schedule`` when the run reads the checks is
+``attention`` and is not written, because the vendor drops the schedule when it gets a ``timeout``. The vendor has no
+conditional write. So a schedule that a person sets in the seconds between that read and the update is lost, but only
+if the check's timeout was wrong too: otherwise the update names no timeout.
 
 :func:`nousergon_lib.run_check.run_check` publishes the verdict. Without ``--publish`` only GET requests are sent.
 It needs the read-write key also for that: a read-only key is refused the channel list. The API does not say
@@ -145,10 +148,11 @@ def settle(project: Project, want: dict[str, JsonValue], held: list[Held], *, wr
     if held and (held[0].model_extra or {}).get("schedule"):
         return "attention", "it has a cron schedule, which the list can't hold: give it a timeout on the project's page"
     did, missed = "", False
-    if write and (not held or _differs(want, held[0])):
-        did = "updated; " if held else "created; "
-        missed = bool(held) and held[0].status == "down" and "channels" in _differs(want, held[0])
-        held = [project.write(want)]
+    if write and not held:
+        did, held = "created; ", [project.write(want)]
+    elif write and (wrong := _differs(want, held[0])):
+        did, missed = "updated; ", held[0].status == "down" and "channels" in wrong
+        held = [project.write({field: want[field] for field in ("slug", *wrong)})]
     if not held:
         return "attention", "the check does not exist, so nobody is told when the job stops"
     [now] = held
@@ -189,9 +193,10 @@ def sync(project: Project, declared: Sequence[Declared], *, kind: str, most: int
         print(json.dumps({"component": "healthchecks", "step": "settle", "check": check.slug,
                           "state": found[check.slug][0], "detail": found[check.slug][1]}), flush=True)
     if project.pinged:
-        for check in project.checks():
-            if check.slug in project.pinged and check.status == "new":
-                found[check.slug] = "attention", "its first ping did not arm it: look on the project's page for a filter that drops it"
+        armed = {check.slug for check in project.checks() if check.status in ARMED}
+        for slug in project.pinged:
+            if slug not in armed:
+                found[slug] = "attention", "its first ping did not arm it: look on the project's page for a filter that drops it"
     return found
 
 
