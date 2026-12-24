@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import base64
 import http.client
+import io
 import json
 import os
 import re
@@ -39,6 +40,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import zipfile
 from collections.abc import Iterable, Sequence
 from functools import partial
 from pathlib import Path
@@ -344,13 +346,13 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
 # ── from a session ───────────────────────────────────────────────────────────
 
 
-def _gh(path: str, body: Json | None = None) -> str:
+def _gh(path: str, body: Json | None = None) -> bytes:
     gh = shutil.which("gh")
     if gh is None:
         raise Stopped("failed", "gh_not_installed")
     sent = [] if body is None else ["--method", "POST", "--input", "-"]
-    done = subprocess.run([gh, "api", path, *sent], input=None if body is None else json.dumps(body),
-                          stdout=subprocess.PIPE, text=True, check=False)  # gh's own error stays on this terminal
+    done = subprocess.run([gh, "api", path, *sent], input=None if body is None else json.dumps(body).encode(),
+                          stdout=subprocess.PIPE, check=False)  # gh's own error stays on this terminal
     if done.returncode:
         raise Stopped("failed", "gh_api_failed")
     return done.stdout
@@ -377,14 +379,16 @@ def _request(args: argparse.Namespace) -> Json:
             raise Stopped("failed", "run_not_finished", **where)
         time.sleep(POLL_SECONDS)
         state = _obj(json.loads(_gh(f"{api}/runs/{run['workflow_run_id']}")))
-    for job in _rows(_obj(json.loads(_gh(f"{api}/runs/{run['workflow_run_id']}/jobs"))).get("jobs")):
-        for line in reversed(_gh(f"{api}/jobs/{job['id']}/logs").splitlines()):
-            _, brace, rest = line.partition("{")
-            if brace and rest.startswith(f'"component": "{COMPONENT}"'):
-                last = _obj(json.loads(brace + rest))
-                if last.get("outcome") == "ok" and state.get("conclusion") != "success":
-                    raise Stopped("failed", "run_stopped_early", after=last.get("step"), **where)
-                return {**last, **where}
+    # The archive of all logs, not one job's text: gh 2.100 refuses to print text with color codes.
+    with zipfile.ZipFile(io.BytesIO(_gh(f"{api}/runs/{run['workflow_run_id']}/logs"))) as logs:
+        texts = [logs.read(name).decode(errors="replace") for name in logs.namelist() if name.endswith(".txt")]
+    for line in (line for text in texts for line in reversed(text.splitlines())):
+        _, brace, rest = line.partition("{")
+        if brace and rest.startswith(f'"component": "{COMPONENT}"'):
+            last = _obj(json.loads(brace + rest))
+            if last.get("outcome") == "ok" and state.get("conclusion") != "success":
+                raise Stopped("failed", "run_stopped_early", after=last.get("step"), **where)
+            return {**last, **where}
     raise Stopped("failed", "run_left_no_result", **where)
 
 
