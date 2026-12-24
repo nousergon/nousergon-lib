@@ -164,3 +164,60 @@ def test_an_unreadable_check_keeps_its_last_result(server: str, tmp_path: Path) 
     with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
         cursor.execute("SELECT component_id, state FROM console.component_now ORDER BY 1")
         assert cursor.fetchall() == [("a", "ok"), ("b", "ok")]
+
+
+@mock_aws
+def test_a_record_check_rows_replace_its_last_rows_and_an_unread_check_keeps_them(
+    server: str, tmp_path: Path
+) -> None:
+    """List pages replace snapshots, preserve unreadable checks, retire declarations and keep the caller's time."""
+    import psycopg2
+
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket=BUCKET)
+    _ = client.put_object(Bucket=BUCKET, Key="ops/checks/a/latest.json", Body=json.dumps(
+        {"check_id": "a", "status": "ok", "summary": "fine", "ran_at": NOW.isoformat()}).encode())
+    found = rows(tmp_path, {
+        "page.yaml": "component_id: page\nowning_repo: example\nlifecycle: in-service\n"
+                     "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n"
+                     "state_from: a\nrecords: true\n",
+    })
+    assert found[0].records
+
+    def snapshot() -> list[tuple[str, int, dict[str, object], datetime]]:
+        with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT check_id, position, row, loaded_at FROM console.check_row ORDER BY 1, 2")
+            return cursor.fetchall()
+
+    def load() -> dict[str, str]:
+        results, metrics, unreadable, records = console_metrics.read_results(client, BUCKET, found)
+        assert metrics == []
+        _ = console_metrics.store(server, "console", console_metrics.tables(found, results, metrics, NOW, records),
+                                  list(unreadable))
+        return unreadable
+
+    _ = client.put_object(Bucket=BUCKET, Key="ops/checks/a/rows.json",
+                          Body=json.dumps({"rows": [{"issue": 1}, "skip", {"issue": 2}]}).encode())
+    assert load() == {}
+    assert snapshot() == [("a", 0, {"issue": 1}, NOW), ("a", 1, {"issue": 2}, NOW)]
+    _ = client.put_object(Bucket=BUCKET, Key="ops/checks/a/rows.json",
+                          Body=json.dumps({"rows": [{"issue": 2}]}).encode())
+    assert load() == {}
+    assert snapshot() == [("a", 0, {"issue": 2}, NOW)]
+    _ = client.put_object(Bucket=BUCKET, Key="ops/checks/a/rows.json", Body=b"invalid json")
+    assert load() == {"a": "JSONDecodeError"}
+    assert snapshot() == [("a", 0, {"issue": 2}, NOW)]
+
+    # Even an unreadable check loses its rows once records is no longer declared.
+    plain = [console_metrics.Component("page", "Gen", "example", "in-service", 60, "a", ())]
+    _ = console_metrics.store(server, "console", console_metrics.tables(plain, {}, [], NOW), ["a"])
+    assert snapshot() == []
+
+    # A records-only write must use the supplied time with all three original tables empty.
+    _ = console_metrics.store(server, "console", console_metrics.tables([], {}, [], NOW, {"a": [{"issue": 3}]}))
+    assert snapshot() == [("a", 0, {"issue": 3}, NOW)]
+    _ = client.delete_object(Bucket=BUCKET, Key="ops/checks/a/rows.json")
+    results, metrics, unreadable, records = console_metrics.read_results(client, BUCKET, found)
+    assert (metrics, unreadable, records) == ([], {}, {"a": []})
+    _ = console_metrics.store(server, "console", console_metrics.tables(found, results, metrics, NOW, records))
+    assert snapshot() == []
