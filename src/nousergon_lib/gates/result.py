@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass, field
-from typing import Any
 
 from nousergon_lib.gates.clause import Clause, clause_member_status
 
@@ -61,7 +60,7 @@ class GateResult:
         return sum(1 for c in self.clauses if c.unmeasurable)
 
     @property
-    def members(self) -> list[dict[str, Any]]:
+    def members(self) -> list[dict[str, object]]:
         """This gate's clauses as member rows — a VIEW over ``self.clauses``.
 
         ``met`` and ``met_ratio`` are already pure functions of the same list,
@@ -81,12 +80,18 @@ class GateResult:
 
     @property
     def earliest_satisfiable_clause(self) -> str | None:
-        dated = [c for c in self.clauses if c.earliest_satisfiable is not None]
+        """The NAME of the clause that sets :attr:`earliest_satisfiable`.
+
+        Widened in a way ``max`` can prove non-optional: each candidate is
+        paired with the date the comprehension already checked is not ``None``,
+        so no ``type: ignore`` (and no unproven cast) carries the narrowing.
+        """
+        dated = [(c.earliest_satisfiable, c) for c in self.clauses if c.earliest_satisfiable is not None]
         if not dated:
             return None
-        return max(dated, key=lambda c: c.earliest_satisfiable).name  # type: ignore[arg-type,return-value]
+        return max(dated, key=lambda pair: pair[0])[1].name
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         ratio = self.met_ratio
         earliest = self.earliest_satisfiable
         return {

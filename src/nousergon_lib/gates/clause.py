@@ -21,7 +21,7 @@ import datetime as dt
 from collections.abc import Iterable, MutableMapping
 from dataclasses import dataclass
 from functools import wraps
-from typing import Any, Callable, cast
+from typing import Callable, ParamSpec, cast
 
 __all__ = [
     "CLAUSE_FUNCTION_PREFIX",
@@ -62,7 +62,7 @@ class Clause:
     #: the moment of the read. `console-policy` §5.1's third field.
     as_of: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "name": self.name,
             "requirement": self.requirement,
@@ -147,7 +147,21 @@ class ClauseMisconfiguredError(ValueError):
     """
 
 
-def contained(fn: Callable[..., Clause]) -> Callable[..., Clause]:
+_P = ParamSpec("_P")
+
+
+def _mark_contained(guarded: Callable[_P, Clause]) -> Callable[_P, Clause]:
+    """Stamp ``guarded`` as already contained, and hand it back.
+
+    A module-level helper rather than an attribute set inside
+    :func:`contained`, so the stamp is a typed operation on a namespace the
+    function itself owns — no untyped attribute write on a function object.
+    """
+    guarded.__dict__["_contained"] = True
+    return guarded
+
+
+def contained(fn: Callable[_P, Clause]) -> Callable[_P, Clause]:
     """``fn``, with any escaped exception turned into an UNMEASURABLE clause.
 
     **No gate clause may raise into its caller.** A clause is one reading among
@@ -172,7 +186,7 @@ def contained(fn: Callable[..., Clause]) -> Callable[..., Clause]:
     """
 
     @wraps(fn)
-    def _guarded(*args: Any, **kwargs: Any) -> Clause:
+    def _guarded(*args: _P.args, **kwargs: _P.kwargs) -> Clause:
         try:
             return fn(*args, **kwargs)
         except ClauseMisconfiguredError:
@@ -190,11 +204,10 @@ def contained(fn: Callable[..., Clause]) -> Callable[..., Clause]:
                 "the system, and it does not darken the other clauses",
             )
 
-    _guarded._contained = True  # type: ignore[attr-defined]
-    return _guarded
+    return _mark_contained(_guarded)
 
 
-def contain_clause_exceptions(namespace: MutableMapping[str, Any], *, prefix: str = CLAUSE_FUNCTION_PREFIX) -> int:
+def contain_clause_exceptions(namespace: MutableMapping[str, object], *, prefix: str = CLAUSE_FUNCTION_PREFIX) -> int:
     """Wrap every ``prefix``-named callable in ``namespace`` with :func:`contained`.
 
     Called once at import time from the bottom of a clause module, with
