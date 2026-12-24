@@ -14,6 +14,12 @@ once the release is proven; an open record always runs the whole path again. Wha
 read from the links on the host, never from another release's configuration, and what
 `[Install]` means is left to `systemctl enable`.
 
+Every open record is bounded, as a Kubernetes rollout is by `progressDeadlineSeconds` and a
+systemd unit by `StartLimitBurst`: a rollback or reinstall relinks on every run, but restarts a
+worker only when it is down, and only for `ROLLBACK_LIMIT` counted attempts. The record then
+waits as `stuck` or, when a release proven live minutes earlier now fails the same check,
+`host_fault`, and alarms on its own until it is resolved, superseded by a newer head or set aside.
+
 The deployer never replaces a unit that it did not make, wherever systemd loads it from: it changes
 nothing, and the run says which unit to move away (it is in one of the directories that
 `systemd-analyze unit-paths` prints). So a product whose units another deployer
@@ -42,11 +48,12 @@ import time
 import urllib.request
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Final, Protocol, TypedDict, cast
+from typing import Final, Literal, Protocol, TypedDict, cast, get_args
 
 from pydantic import TypeAdapter
+from typing_extensions import Required
 
 from nousergon_lib.fleet_check_result import (
     RESEARCH_BUCKET,
@@ -59,6 +66,24 @@ INTERVAL_MINUTES: Final = 90
 LOCK_WAIT_SECONDS: Final = 3600.0
 #: A backstop for one `prepare` command that hangs; timeout(1) then exits 124.
 PREPARE_SECONDS: Final = 600
+#: Counted attempts an open record gets to restore its origin before it waits as stuck or
+#: host_fault. A backstop: a normal rollback finishes on its first.
+ROLLBACK_LIMIT: Final = 3
+#: The longest an operator may let an admission check run before activation; timeout(1) then exits 124.
+PREFLIGHT_SECONDS_MAX: Final = 600
+#: A failed command's stdout is kept up to this size, unlogged, for a product probe to read.
+STDOUT_KEPT_CHARS: Final = 65536
+Phase = Literal["activating", "rolling_back", "stuck", "host_fault"]
+#: The phases of a record that has used every counted attempt: no run restarts anything for it.
+SPENT: Final[frozenset[Phase]] = frozenset({"stuck", "host_fault"})
+#: How `Deployer.converge` treats the workers: a forward activation restarts them, a restore or
+#: reinstall only when they are down, and a spent record never.
+Restart = Literal["always", "if_down", "never"]
+FindingCode = Literal[
+    "rollback_open", "rollback_stuck", "host_fault", "preflight_refused", "deferred_after_host_fault", "alert_failed"
+]
+#: `(code, identity_key, action, clear)`: raise, or with `clear` resolve, the alert of one failure class.
+Alert = Callable[[FindingCode, str, str, bool], None]
 BUSY: Final = 75
 Run = Callable[[Sequence[str]], str]
 Publish = Callable[[str, str], None]
@@ -149,6 +174,22 @@ def template(unit: str) -> str:
     return re.sub(r"@.+(?=\.)", "@", unit)
 
 
+@dataclass(frozen=True)
+class Preflight:
+    """An operator's admission check for a candidate release, run after it is qualified and before
+    its activation record is written, as Kubernetes admission refuses a pod before it is scheduled.
+    Its exit status alone decides: 0 admits; any other, a timeout or a failure to start refuses."""
+
+    argv: tuple[str, ...]
+    timeout_seconds: int
+
+    def __post_init__(self) -> None:
+        if not self.argv:
+            raise Refused("a preflight needs a command")
+        if not 1 <= self.timeout_seconds <= PREFLIGHT_SECONDS_MAX:
+            raise Refused(f"preflight_timeout_seconds must be between 1 and {PREFLIGHT_SECONDS_MAX}")
+
+
 #: The GitHub release tag a version is published under.
 GITHUB_RELEASE_TAG_TEMPLATE: Final = "v{version}"
 #: GitHub release downloads for a `nousergon/<package>` repository at that tag.
@@ -190,6 +231,8 @@ class ReleasePin:
     #: Commands, run as root, that finish the virtualenv; `{venv}` in them is its final path.
     prepare: tuple[tuple[str, ...], ...] = ()
     staged: bool = False
+    #: Read from the candidate release's own configuration, never the running one's.
+    preflight: Preflight | None = None
 
 
 def release_asset_url(template: str, package: str, version: str, asset: str) -> str:
@@ -330,10 +373,11 @@ class Refused(ValueError):
 
 
 class CommandFailed(RuntimeError):
-    """A host command that exited with `returncode`. Its output is dropped: it can hold anything."""
+    """A host command that exited with `returncode`. Its output is never logged or published: it can
+    hold anything. `stdout` is kept only for a product probe to read the report it printed."""
 
-    def __init__(self, returncode: int) -> None:
-        self.returncode = returncode
+    def __init__(self, returncode: int, *, stdout: str = "") -> None:
+        self.returncode, self.stdout = returncode, stdout
         super().__init__(f"exited {returncode}")
 
 
@@ -343,6 +387,19 @@ class Unproven(Refused):
 
 class Drift(Unproven):
     """A unit is not installed as the release installs it: converging again repairs it."""
+
+
+class ProbeFailed(Refused):
+    """A readiness probe that ran and reported not ready, raised by a product's `health_probe` in
+    the product's own words (which of its probe's places failed, never what it printed).
+
+    `config` is the configuration path the running process reports, None when it reported none: it
+    tells a worker that runs the current release but is not ready from one still running another.
+    It is compared, never logged."""
+
+    def __init__(self, message: str, config: str | None = None) -> None:
+        super().__init__(message)
+        self.config = config
 
 
 def reason(failure: BaseException) -> str:
@@ -360,7 +417,7 @@ def run_command(argv: Sequence[str], *, show_failure: bool = False) -> str:
     if done.returncode:
         if show_failure:
             print(done.stdout + done.stderr, file=sys.stderr)
-        raise CommandFailed(done.returncode)
+        raise CommandFailed(done.returncode, stdout=done.stdout[:STDOUT_KEPT_CHARS])
     return done.stdout.strip()
 
 
@@ -372,9 +429,22 @@ class _Boto3(Protocol):
     def client(self, service_name: str, *, region_name: str) -> _CloudWatch: ...
 
 
-def publisher(spec: ReleaseSpec) -> Publish:
-    """Publish the envelope and a binary deploy-ok metric for each deploy result. Both are tried;
-    it raises unless both were stored."""
+class Finding(TypedDict, total=False):
+    """One typed envelope finding, in this package's own words. `key` and `detail` are what the
+    console shows; `code` is the class an alert and a console row branch on."""
+
+    code: Required[FindingCode]
+    key: Required[str]
+    detail: Required[str]
+    target: str
+    origin: str | None
+    attempts: int
+    since: str
+
+
+def publisher(spec: ReleaseSpec, findings: Sequence[Finding] = ()) -> Publish:
+    """Publish the envelope, with the run's typed findings as they stand when it is sent, and a
+    binary deploy-ok metric for each deploy result. Both are tried; it raises unless both were stored."""
     declared = contract(spec.product, spec.metric_namespace)
 
     def publish(status: str, summary: str) -> None:
@@ -384,6 +454,7 @@ def publisher(spec: ReleaseSpec) -> Publish:
             status=status,
             summary=summary,
             cadence_minutes=declared["interval_minutes"],
+            findings=[dict(finding) for finding in findings],
         )
         boto3 = cast(_Boto3, importlib.import_module("boto3"))
         _ = boto3.client("cloudwatch", region_name=spec.metric_region).put_metric_data(
@@ -471,12 +542,22 @@ class Activation:
     None for a first install), the `previous` link it replaces (`prior`) and the release it starts
     (`target`). It is the undo and redo image together: a run that finds it open finishes the
     activation forward or restores both links from it, never from what the links say now. A
-    record whose origin is its target reinstalls the current release: there is nothing to undo."""
+    record whose origin is its target reinstalls the current release: there is nothing to undo.
+
+    `phase` is the one home of "this activation has failed": `rolling_back` restores the origin,
+    and `stuck` or `host_fault` waits once `attempts` reached `ROLLBACK_LIMIT`. `origin_live_before`
+    is whether the origin was observed live before the activation began, the evidence that tells a
+    host fault from a release fault; None when unknown. `superseded` is the target of the record
+    this one replaced."""
 
     target: Path
     origin: Path | None
     prior: Path | None
     started_at: str
+    phase: Phase = "activating"
+    attempts: int = 0
+    origin_live_before: bool | None = None
+    superseded: Path | None = None
 
     @staticmethod
     def path(root: Path) -> Path:
@@ -486,15 +567,27 @@ class Activation:
     def read(cls, root: Path) -> Activation | None:
         """The open record, or None. No run guesses what an unreadable one said."""
         try:
-            text = cls.path(root).read_bytes()
-            record = TypeAdapter(cls).validate_json(text)
-            if json.loads(text) != json.loads(record.text()):  # a field missing, filled in from a default
+            data = cast(object, json.loads(cls.path(root).read_bytes()))
+            if not isinstance(data, dict):
+                raise ValueError
+            data = cast(dict[str, object], data)
+            if not BOUNDED.intersection(data) and isinstance(target := data.get("target"), str):
+                # Written before the record was bounded. The legacy `<release>/.held` marked a failed
+                # activation; deleted with that marker's migration.
+                held = (Path(target) / ".held").exists()
+                data |= {"phase": "rolling_back" if held else "activating", "attempts": 0}
+                data |= {"origin_live_before": None, "superseded": None}
+            attempts, live = data.get("attempts"), data.get("origin_live_before")
+            if type(attempts) is not int or attempts < 0 or not (live is None or type(live) is bool):
+                raise ValueError  # pydantic would read "1" as a count and 1 as true
+            record = TypeAdapter(cls).validate_python(data)
+            if data != json.loads(record.text()):  # a field missing, filled in from a default
                 raise ValueError
             return record
         except FileNotFoundError:
             return None
         except ValueError:
-            raise Refused("activation.json is unreadable; set it aside and run the deploy again") from None
+            raise Refused("activation.json is unreadable; run deploy --set-aside, then deploy again") from None
 
     def write(self, root: Path) -> None:
         write_record(self.path(root), self.text())
@@ -506,6 +599,18 @@ class Activation:
     def close(cls, root: Path) -> None:
         cls.path(root).unlink()
         sync(root)
+
+
+#: The record's fields that bound it; a record with none of them was written before they existed.
+BOUNDED: Final = frozenset({"phase", "attempts", "origin_live_before", "superseded"})
+
+
+def unsettled(record: Activation | None, problem: str | None) -> str:
+    """What a run's summary says of a record still open at its end, and why its last step failed."""
+    if record is None:
+        return ""
+    state = {"stuck": "rollback stuck", "host_fault": "host fault"}.get(record.phase, "rollback incomplete")
+    return f"; {state}: {problem}" if problem else f"; {state}"
 
 
 def linked(link: Path) -> Path | None:
@@ -549,7 +654,11 @@ class Deployer:
     boot_id: Path = Path("/proc/sys/kernel/random/boot_id")
     #: The running release's credential helper lives next to the interpreter.
     bin: Path = field(default_factory=lambda: Path(sys.executable).parent)
+    #: Raises and clears the alert of one failure class; None sends none. It never stops a run.
+    alert: Alert | None = None
     run_id: str = field(init=False)
+    #: This run's typed envelope findings.
+    findings: list[Finding] = field(init=False, default_factory=list)
 
     def __post_init__(self) -> None:
         self.run_id = f"{self.spec.product}-deploy:" + time.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -703,10 +812,11 @@ class Deployer:
             raise Unproven(f"systemd reports no {', '.join(missing)}")
         return [found[name] for name in properties]
 
-    def converge(self, release: Path | None) -> None:
+    def converge(self, release: Path | None, restart: Restart = "always") -> None:
         """Bring the unit directory and systemd to exactly what `release` declares; None or a staged
         release installs nothing. `current` already names it. The new timers are enabled and started
-        before any old unit goes, so a renamed deploy timer never leaves the host without one."""
+        before any old unit goes, so a renamed deploy timer never leaves the host without one. The
+        workers are restarted as `restart` says; linking, reloading and enabling happen in every mode."""
         units = self.units(release) if release else None
         files = {path.name for path in (release / "systemd").iterdir()} if release and units else set[str]()
         enabled = units.enabled if units else ()
@@ -747,14 +857,57 @@ class Deployer:
         if retired:
             _ = self.run(["systemctl", "daemon-reload"])
 
-        for worker in units.workers if units else ():
+        restarted = self.restart(release, restart)
+        if late := [unit for unit in starts if unit not in timers]:  # may need the address of a retired one
+            _ = self.run(["systemctl", "start", "--no-block", *late])
+        self.log(
+            "units",
+            "converged",
+            release=release and release.name,
+            retired=len(retired),
+            restart=restart,
+            restarted=restarted,
+        )
+
+    def restart(self, release: Path | None, restart: Restart) -> list[str]:
+        """Restart `release`'s workers as `restart` says; where the configuration declares each one
+        that was restarted. `if_down` chooses them one by one, so a healthy worker keeps its work."""
+        units = self.units(release) if release else None
+        workers = units.workers if units else ()
+        chosen = list(workers) if restart == "always" else []
+        if restart == "if_down" and workers:
+            chosen = self.down(release, workers)
+        for worker in chosen:
             # A crash loop of the release being left would have used up the start limit of this one.
             with suppress(CommandFailed):  # fails for a unit systemd has not loaded, which has no count
                 _ = self.run(["systemctl", "reset-failed", worker])
             _ = self.run(["systemctl", "restart", worker])
-        if late := [unit for unit in starts if unit not in timers]:  # may need the address of a retired one
-            _ = self.run(["systemctl", "start", "--no-block", *late])
-        self.log("units", "converged", release=release and release.name, retired=len(retired))
+        return [units.place(worker) for worker in chosen] if units else []
+
+    def config(self, release: Path) -> str:
+        """The configuration path a process started from `release` reports."""
+        return str(release.resolve() / "config" / self.spec.config_path.name)
+
+    def down(self, release: Path | None, workers: Sequence[str]) -> list[str]:
+        """The workers `if_down` restarts: each one that is not active, and every one when the release
+        they run is not proven to be the one `current` names. Unknown counts as another release: a
+        probe that could not run, reported no configuration, or reported one without observing a
+        process (no pid), which may be the path `current` names rather than what runs, restarts them
+        all. A readiness report that fails while they run this release is never a reason."""
+        if release is None:
+            return list(workers)
+        inactive = [unit for unit in workers if self.show(unit, "ActiveState")[0] != "active"]
+        if len(inactive) == len(workers):
+            return inactive
+        try:
+            observation = self.spec.health_probe(self.spec.root / "current", self.run)
+        except ProbeFailed as failure:
+            config = failure.config
+        except BaseException:  # A product CLI can exit from inside its probe: which release runs is unknown.
+            return list(workers)
+        else:
+            config = observation.config if observation.pid is not None else None
+        return inactive if config == self.config(release) else list(workers)
 
     def refuse_foreign(self, *releases: Path | None) -> None:
         """Refuse when a file name that one of `releases` brings to systemd is somebody else's: of a
@@ -840,11 +993,15 @@ class Deployer:
                 pids.add(pid)
         try:
             observation = self.spec.health_probe(current, self.run)
+        except ProbeFailed as failure:  # which release runs is compared before what is not ready
+            if failure.config not in (None, self.config(release)):
+                raise Unproven("health.report names another release than the current one") from failure
+            raise Unproven(f"health: {reason(failure)}") from failure
         except BaseException as failure:  # A product CLI can exit from inside its probe.
             raise Unproven(f"health: {reason(failure)}") from failure
         if pids and observation.pid not in pids:
             raise Unproven("health.report names a process that is no worker's main process")
-        if observation.config != str(resolved / "config" / self.spec.config_path.name):
+        if observation.config != self.config(release):
             raise Unproven("health.report names another release than the current one")
         return Proof(release.name, links, self.boot_id.read_text().strip(), invocations)
 
@@ -860,25 +1017,199 @@ class Deployer:
             raise Unproven("a worker restarted or a link changed during the health window")
         last.write(self.spec.root)
 
+    def held(self, release: Path) -> bool:
+        """Whether `release` must never be started again: `<root>/held/<release>`, which pruning never
+        removes, so a held head pruned from `releases/` is still refused rather than rebuilt."""
+        marker = self.spec.root / "held" / release.name
+        if (release / ".held").exists() and not marker.exists():  # the legacy marker; its migration goes next
+            self.hold(release)
+        return marker.exists()
+
+    def hold(self, release: Path) -> None:
+        folder = self.spec.root / "held"
+        folder.mkdir(exist_ok=True)
+        (folder / release.name).touch()
+        sync(folder)
+
+    def deferred(self, release: Path) -> Path:
+        """`<root>/deferred/<release>`: a target whose record closed as a host fault. It was not shown
+        at fault, so it is not held, but activating it again at once would cycle on a flapping host:
+        it waits for a newer head or a person's set-aside. Pruning never removes it."""
+        return self.spec.root / "deferred" / release.name
+
+    def undefer(self) -> None:
+        """Remove every deferred marker once its alert's clear is queued: the queue, not the marker,
+        keeps the alert's identity until the clear is delivered."""
+        folder = self.spec.root / "deferred"
+        for marker in sorted(folder.glob("*")):
+            self.notify("deferred_after_host_fault", marker.name, "resolved", clear=True)
+            marker.unlink()
+            self.log("release", "undeferred", release=marker.name)
+        shutil.rmtree(folder, ignore_errors=True)
+
+    def live(self, release: Path | None) -> bool:
+        """Whether `release` is observed live now: the evidence a host fault is judged by."""
+        if release is None:
+            return False
+        try:
+            _ = self.observe(release)
+        except Exception:  # unproven for any reason: not live
+            return False
+        return True
+
+    def admitted(self, release: Path) -> bool:
+        """Run the candidate release's own preflight, if it declares one, bounded as `prepare` is. A
+        refusal is a finding; it writes no record and changes nothing on the host."""
+        preflight = self.pin(release).preflight
+        if preflight is None:
+            return True
+        try:
+            _ = self.run(["timeout", "--kill-after=10", str(preflight.timeout_seconds), *preflight.argv])
+        except CommandFailed as failure:  # 124 timed out, 126 and 127 could not start
+            refusal = f"preflight exited {failure.returncode}"
+        else:
+            self.log("preflight", "admitted", release=release.name)
+            return True
+        self.log("preflight", "refused", release=release.name, reason=refusal)
+        key = f"preflight_refused:{release.name}"
+        self.findings.append({"code": "preflight_refused", "key": key, "detail": refusal, "target": release.name})
+        return False
+
+    @property
+    def clears(self) -> Path:
+        """`<root>/clears/<code>/<release>`: an alert's clear that is not yet delivered. It is written
+        before the clear is sent and removed only once the hook took it, so the record the alert
+        belonged to can close at once and a clear that failed is sent again by every later run."""
+        return self.spec.root / "clears"
+
+    def notify(self, code: FindingCode, target: str, action: str, *, clear: bool = False) -> None:
+        """Send, or clear, the alert of one failure class for one release. The transport dedupes on
+        the identity key. A clear is queued first and dequeued once delivered; a raise drops a
+        queued clear of the same identity, which would resolve the new page. Any failure of the
+        hook is logged by type and becomes a finding."""
+        if self.alert is None:
+            return
+        pending = self.clears / code / target
+        if clear:
+            pending.parent.mkdir(parents=True, exist_ok=True)
+            pending.touch()
+            sync(pending.parent)
+        elif pending.exists():
+            pending.unlink()
+            sync(pending.parent)
+        identity = f"{self.spec.product}-deploy:{code}:{target}"
+        try:
+            self.alert(code, identity, action, clear)
+        except Exception as failure:  # an alert never stops the reconcile or the envelope
+            kind = type(failure).__name__
+            self.log("alert", "failed", code=code, clear=clear, error=kind)
+            self.findings.append(
+                {"code": "alert_failed", "key": f"alert_failed:{code}", "detail": f"{kind} sending {code}"}
+            )
+            return
+        if clear:
+            pending.unlink()
+            sync(pending.parent)
+
+    def deliver_clears(self) -> None:
+        """Send again every clear that an earlier run queued and could not deliver."""
+        codes = get_args(FindingCode)
+        for pending in sorted(self.clears.glob("*/*")) if self.alert else ():
+            if (code := pending.parent.name) in codes:
+                self.log("alert", "clear_retried", code=code, release=pending.name)
+                self.notify(cast(FindingCode, code), pending.name, "resolved", clear=True)
+
+    def report(self, record: Activation) -> None:
+        """A record still open at the end of a run: its typed finding and, once spent, its alert."""
+        target, origin = record.target.name, record.origin.name if record.origin else None
+        codes: dict[Phase, FindingCode] = {"stuck": "rollback_stuck", "host_fault": "host_fault"}
+        code = codes.get(record.phase, "rollback_open")
+        detail = {
+            "rollback_open": f"rollback of {target[:12]} incomplete after {record.attempts} attempts",
+            "rollback_stuck": f"release {target[:12]} and its rollback to {(origin or 'nothing')[:12]} both failed",
+            "host_fault": f"the host fails health on {(origin or '')[:12]}, a release live before this activation",
+        }[code]
+        finding: Finding = {"code": code, "key": f"{code}:{target}", "detail": detail, "target": target}
+        finding["origin"], finding["attempts"], finding["since"] = origin, record.attempts, record.started_at
+        self.findings.append(finding)
+        actions = {
+            "rollback_stuck": f"{detail}; push a fix, or run deploy --set-aside",
+            "host_fault": f"{detail}; check memory or slice, proxy and disk, not the release",
+        }
+        if code in actions:
+            self.notify(code, target, actions[code])
+
+    def cleared(self, record: Activation) -> None:
+        """Clear the alert a spent record raised: it closed, was superseded or was set aside."""
+        if record.phase in SPENT:
+            code: FindingCode = "host_fault" if record.phase == "host_fault" else "rollback_stuck"
+            self.notify(code, record.target.name, "resolved", clear=True)
+
+    def step(self, name: str, action: Callable[[], object]) -> str | None:
+        """Run one restore step, logged on a line of its own; why it failed, None when it passed."""
+        try:
+            _ = action()
+        except Exception as failure:  # whatever failed, the rest is still attempted.
+            error = reason(failure)
+        else:
+            error = None
+        self.log("restore", "failed" if error else "ok", part=name, error=error)
+        return error
+
     def restore(self, record: Activation) -> list[str]:
-        """Hold `record.target`, put both links back as the record found them and converge on the
-        restored release, proven as an activation is, or on nothing after a first install. Every
-        step is attempted even when an earlier one fails; why each that failed did."""
-        root, origin = self.spec.root, record.origin
-        errors: list[str] = []
-        steps: list[Callable[[], object]] = [
-            (record.target / ".held").touch,
-            lambda: point(root / "previous", record.prior),
-            *([lambda: point(root / "current", origin)] if origin else []),
-            lambda: self.converge(origin),
-            (lambda: self.prove(origin)) if origin else (lambda: point(root / "current", None)),
-        ]
-        for step in steps:
-            try:
-                _ = step()
-            except Exception as failure:  # whatever failed, the rest is still attempted.
-                errors.append(reason(failure))
-        self.log("rollback", "incomplete" if errors else "ok", restored=origin.name if origin else None, errors=errors)
+        """Put both links back as the record found them and converge on the restored release, proven as
+        an activation is, or on nothing after a first install; why each step that failed did, empty
+        when the record closed. Every step is attempted even when an earlier one fails, and the links
+        are put back on every run.
+
+        A run is a counted attempt, written before it acts, until `ROLLBACK_LIMIT`; only a counted
+        attempt may restart a worker, and only one that is down. At the limit the record waits as
+        `host_fault` when its origin was live before, every link step passed and only its health
+        failed, else as `stuck`, which holds the target. A spent record is still relinked and
+        observed on every run, and closes when its origin is proven again."""
+        root, origin, reinstall = self.spec.root, record.origin, record.origin == record.target
+        counted = record.phase not in SPENT and record.attempts < ROLLBACK_LIMIT
+        if counted:
+            record = replace(record, attempts=record.attempts + 1)
+            record.write(root)  # before acting: a stop after this write cannot reset the bound
+        results = {"previous": self.step("previous", lambda: point(root / "previous", record.prior))}
+        if origin:
+            results["current"] = self.step("current", lambda: point(root / "current", origin))
+        results["units"] = self.step("units", lambda: self.converge(origin, "never"))
+        if counted and results.get("current") is None:  # never under a stale link
+            results["restart"] = self.step("restart", lambda: self.restart(origin, "if_down"))
+        if origin:
+            results["health"] = self.step("health", lambda: self.prove(origin))
+        else:
+            results["current"] = self.step("current", lambda: point(root / "current", None))
+        restored, errors = origin.name if origin else None, [error for error in results.values() if error]
+        if not errors:
+            if not reinstall and record.phase == "host_fault":
+                marker = self.deferred(record.target)
+                marker.parent.mkdir(exist_ok=True)
+                marker.touch()
+                sync(marker.parent)
+            elif not reinstall:
+                self.hold(record.target)
+            self.cleared(record)  # queued before the close, and sent until it is delivered
+            Activation.close(root)
+            self.log("rollback", "ok", release=record.target.name, restored=restored, attempts=record.attempts)
+            return []
+        if record.phase not in SPENT and record.attempts >= ROLLBACK_LIMIT:
+            links = not any(error for step, error in results.items() if step not in ("restart", "health"))
+            fault = origin is not None and record.origin_live_before is True and links
+            record = replace(record, phase="host_fault" if fault else "stuck")
+            record.write(root)
+            if record.phase == "stuck" and not reinstall:
+                self.hold(record.target)
+        self.log(
+            "rollback",
+            record.phase if record.phase in SPENT else "incomplete",
+            release=record.target.name,
+            restored=restored,
+            attempts=record.attempts,
+            errors=errors,
+        )
         return errors
 
     def prune(self) -> None:
@@ -900,7 +1231,20 @@ class Deployer:
         activation record is settled first; it never ends the run, and one that cannot be settled is
         superseded by a newer head. The one `ok` is returned only for the head's release observed
         live, installed as it was when it was proven; `main` publishes it as an error when `tend`
-        left a problem to report."""
+        left a problem to report. A record still open at the end is reported."""
+        self.findings.clear()
+        try:
+            self.deliver_clears()
+            return self.reconcile()
+        finally:
+            try:
+                left = Activation.read(self.spec.root)
+            except Refused:  # unreadable: `main` publishes the action for it
+                left = None
+            if left is not None:
+                self.report(left)
+
+    def reconcile(self) -> tuple[str, str]:
         head = self.fetch()
         root = self.spec.root
         problem, unfinished = None, Activation.read(root)
@@ -911,35 +1255,56 @@ class Deployer:
                 "recover",
                 release=unfinished.target.name,
                 origin=unfinished.origin.name if unfinished.origin else None,
+                phase=unfinished.phase,
+                attempts=unfinished.attempts,
             )
-            problem = self.settle(unfinished)
+            problem = self.settle(unfinished, resumed=True)
             unfinished = Activation.read(root)
         release = root / "releases" / head
         current = linked(root / "current")
-        incomplete = f"; the last activation: {problem}" if unfinished else ""
-        if (release / ".held").exists():
-            self.log("release", "held", release=head)
+        incomplete = unsettled(unfinished, problem)
+        held, deferred = self.held(release), self.deferred(release).exists()
+        if held or deferred:
+            self.log("release", "deferred" if deferred else "held", release=head)
             if current and not unfinished and (problem := self.tend(current)):
                 incomplete = f"; {current.name[:12]} could not be reinstalled: {problem}"
-            return "error", f"{head[:12]} held after a failed activation{incomplete}"
+            if held:
+                return "error", f"{head[:12]} held after a failed activation{incomplete}"
+            detail = f"{head[:12]} deferred after a host fault"
+            key = f"deferred_after_host_fault:{head}"
+            self.findings.append({"code": "deferred_after_host_fault", "key": key, "detail": detail})
+            self.notify("deferred_after_host_fault", head, f"{detail}; push a newer commit or set the record aside")
+            return "error", f"{detail}{incomplete}"
         if unfinished and unfinished.target == release:
-            return "error", f"{head[:12]} could not be reinstalled: {problem}"
+            failed = "could not be reinstalled" if unfinished.origin == release else "failed activation"
+            return "error", f"{head[:12]} {failed}{incomplete}"
         if current != release or unfinished:
             if not release.exists():
                 self.build(release)
             self.refuse_foreign(release)
             self.qualify(release)
+            if not self.admitted(release):
+                return "error", f"{head[:12]} refused by its preflight{incomplete}"
+            # A superseding record keeps the replaced record's origin, prior and evidence: the
+            # predecessor survives a second failure, and a host known faulty is not observed again.
             record = Activation(
                 release,
                 unfinished.origin if unfinished else current,
                 unfinished.prior if unfinished else linked(root / "previous"),
                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                origin_live_before=unfinished.origin_live_before if unfinished else self.live(current),
+                superseded=unfinished.target if unfinished else None,
             )
-            if problem := self.begin(record):
-                return "error", f"{head[:12]} failed activation and is held: {problem}"
+            if problem := self.begin(record, replaces=unfinished):
+                left = Activation.read(root)
+                return "error", f"{head[:12]} failed activation" + (
+                    unsettled(left, problem) if left else f" and is held: {problem}"
+                )
         if problem := self.tend(release):
-            return "error", f"{head[:12]} could not be reinstalled: {problem}"
+            left = unsettled(Activation.read(root), problem) or f": {problem}"
+            return "error", f"{head[:12]} could not be reinstalled{left}"
         self.prune()
+        self.undefer()  # a newer head runs: a deferred one may be retried
         outcome = "running" if self.units(release) else "staged: built and qualified, no unit installed"
         self.log("release", outcome, release=head)
         return "ok", f"{head[:12]} {outcome}"
@@ -967,9 +1332,10 @@ class Deployer:
         """Prove the current release live and still installed as it was when it was proven. One that
         is not converges again; that, or a worker that restarted since the last run in the same
         boot, is a `problem` to publish even though the host is now well. Why a repair failed, if one did."""
-        root, proven = self.spec.root, Proof.read(self.spec.root)
+        root, proven, live = self.spec.root, Proof.read(self.spec.root), False
         try:
             seen = self.observe(release)
+            live = True
             if proven is None or (proven.release, proven.links) != (release.name, seen.links):
                 raise Drift("the units are not installed as last proven")
         except Drift as drift:
@@ -977,7 +1343,7 @@ class Deployer:
             self.log("units", "drifted", release=release.name, reason=found)
             write_record(self.problem, f"{release.name[:12]} reinstalled after {found}")
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            return self.begin(Activation(release, release, linked(root / "previous"), now))
+            return self.begin(Activation(release, release, linked(root / "previous"), now, origin_live_before=live))
         if seen.boot == proven.boot and seen.invocations != proven.invocations:
             workers = self.pin(release).units.workers
             units = [
@@ -989,42 +1355,55 @@ class Deployer:
             seen.write(root)
         return None
 
-    def begin(self, record: Activation) -> str | None:
+    def begin(self, record: Activation, replaces: Activation | None = None) -> str | None:
+        if replaces is not None:
+            self.cleared(replaces)  # queued before the write, and sent until it is delivered
         record.write(self.spec.root)
         self.log(
             "activation", "begin", release=record.target.name, origin=record.origin.name if record.origin else None
         )
+        if replaces is not None:
+            self.log("activation", "superseded", **{"from": replaces.target.name, "by": record.target.name})
         return self.settle(record)
 
-    def settle(self, record: Activation) -> str | None:
+    def settle(self, record: Activation, *, resumed: bool = False) -> str | None:
         """Carry an open record to a consistent host; None when its target is active, else why not: link
         `previous` to its origin and `current` to its target, converge on it, prove it, then close
-        the record. Any failure, or a target already held, is one rollback; a reinstallation of the
-        current release has none and is retried by the next run, as is an incomplete rollback. Never
-        the run's result: that is `deploy`'s, against the head it fetched."""
+        the record. Any failure moves the record to `rolling_back`, which `restore` carries on this
+        and later runs; a reinstallation of the current release is restored to itself. An activation
+        found open by a later run is redone as a counted attempt, at most `ROLLBACK_LIMIT - 1` times, so
+        its rollback always keeps one counted attempt that may restart the worker onto the origin.
+        Never the run's result: that is `deploy`'s, against the head it fetched."""
         root, release = self.spec.root, record.target
         reinstall = record.origin == release
-        problem = "held"
-        if reinstall or not (release / ".held").exists():
+        problem: str | None = None
+        if record.phase == "activating" and not reinstall:
+            forward = not resumed or record.attempts < ROLLBACK_LIMIT - 1
+            if forward and resumed:
+                record = replace(record, attempts=record.attempts + 1)
+                record.write(root)
             try:
-                if not reinstall:
-                    point(root / "previous", record.origin)
+                if not forward:
+                    raise Unproven(f"activation interrupted {record.attempts} times")
+                point(root / "previous", record.origin)
                 point(root / "current", release)
                 self.log("swap", "ok", release=release.name, previous=record.origin.name if record.origin else None)
                 self.converge(release)
                 self.prove(release)
-            except Exception as failure:  # the one boundary: any failure is rolled back or retried.
+            except Exception as failure:  # the one boundary: any failure is rolled back.
                 problem = reason(failure)
                 self.log("activate", "failed", release=release.name, reason=problem)
+                record = replace(record, phase="rolling_back")  # one budget per record
+                record.write(root)
+                self.log("activation", "rolling_back", release=release.name)
             else:
                 Activation.close(root)
                 self.log("activate", "ok", release=release.name)
                 return None
-        if not reinstall:
-            if errors := self.restore(record):
-                return f"{problem}; rollback incomplete: {'; '.join(errors)}"
-            Activation.close(root)
-        return problem
+        errors = self.restore(record)
+        if reinstall and not errors:
+            return None
+        return "; ".join(filter(None, (problem, *errors))) or "rolled back"
 
 
 def main(
@@ -1033,10 +1412,12 @@ def main(
     publish: Publish | None = None,
     deployer: Deployer | None = None,
     lock_wait: float = LOCK_WAIT_SECONDS,
+    alert: Alert | None = None,
 ) -> int:
     """Reconcile once under the host deploy lock and publish the result."""
     _ = os.umask(0o022)  # the service user reads what this installs
     deployer = deployer or Deployer(spec)
+    deployer.alert = alert or deployer.alert
     try:
         with deployer.locked(lock_wait) as held:
             if not held:
@@ -1052,12 +1433,52 @@ def main(
             if status != "ok":
                 with suppress(OSError):  # a full disk must not keep the failure from being published
                     write_record(deployer.problem, summary)
-            (publish or publisher(spec))(status, summary)
+            (publish or publisher(spec, deployer.findings))(status, summary)
             deployer.problem.unlink(missing_ok=True)
     except Exception as failure:  # its text never leaves: an AWS refusal names the account
         deployer.log("run", "failed", reason=reason(failure))
         return 1
     return 0 if status == "ok" else 1
+
+
+def set_aside(
+    spec: ReleaseSpec,
+    *,
+    deployer: Deployer | None = None,
+    lock_wait: float = LOCK_WAIT_SECONDS,
+    alert: Alert | None = None,
+) -> int:
+    """`deploy --set-aside`: under the deploy lock, move the activation record aside, so the next run
+    reconciles to the head from the current link, and clear any release deferred after a host fault."""
+    deployer = deployer or Deployer(spec)
+    deployer.alert = alert or deployer.alert
+    with deployer.locked(lock_wait) as held:
+        if not held:
+            deployer.log("lock", "busy", waited_seconds=lock_wait, exit=BUSY)
+            return BUSY
+        root = deployer.spec.root
+        path = Activation.path(root)
+        deployer.undefer()  # a person retries what a host fault deferred
+        if not path.exists():
+            deployer.log("set-aside", "nothing", reason="no activation record")
+            return 0
+        try:
+            record = Activation.read(root)
+        except Refused:  # set aside unread: that is the action named for it
+            record = None
+        if record is not None:
+            deployer.cleared(record)  # queued before the rename, and sent until it is delivered
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        _ = path.rename(root / f"{path.name}.aside-{stamp}")
+        sync(root)
+        deployer.log(
+            "set-aside",
+            "ok",
+            release=record.target.name if record else None,
+            phase=record.phase if record else None,
+            aside=stamp,
+        )
+        return 0
 
 
 def rehearse(spec: ReleaseSpec, *, deployer: Deployer | None = None, lock_wait: float = LOCK_WAIT_SECONDS) -> int:
