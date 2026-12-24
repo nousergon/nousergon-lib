@@ -14,6 +14,12 @@ once the release is proven; an open record always runs the whole path again. Wha
 read from the links on the host, never from another release's configuration, and what
 `[Install]` means is left to `systemctl enable`.
 
+A release is proven in two steps, as Kubernetes separates a progress deadline from a minimum ready
+time. It may take `health_seconds` to become ready: the observation is retried until one succeeds,
+and only a failure after that deadline rolls it back. Then it must stay ready for `soak_seconds`,
+which defaults to `health_seconds`: after that window the same workers and links must still be
+observed, or the activation is rolled back.
+
 The deployer never replaces a unit that it did not make, wherever systemd loads it from: it changes
 nothing, and the run says which unit to move away (it is in one of the directories that
 `systemd-analyze unit-paths` prints). So a product whose units another deployer
@@ -183,6 +189,8 @@ class ReleasePin:
     group: str
     home: Path
     health_seconds: float
+    #: How long the release must stay ready after it was first observed ready; `health_seconds` when None.
+    soak_seconds: float | None = None
     package: str = ""
     lock_asset: str = ""
     release_url_template: str = GITHUB_RELEASE_URL_TEMPLATE
