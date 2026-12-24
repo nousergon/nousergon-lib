@@ -2,14 +2,9 @@
 
 WHY THIS EXISTS
 ----------------
-``crucible-backtester/analysis/self_test.py`` (v1, config-I7236/I7237) and
-``crucible-evaluator/grading/self_test.py`` were built from the same design in
-one arc; a second and third adoption (``crucible-predictor/inference/self_test.py``,
-``crucible-research/scoring/self_test.py``) copied the same scaffolding rather
-than importing it, growing four independent copies of the outcome taxonomy, the
-``Case`` shape, the SIGALRM budget, and the provenance helpers
-(alpha-engine-config-I7238 — SECOND ADOPTION is ``shared-code-policy``'s lift
-trigger, and the count had already reached four).
+Four stage-specific batteries originally copied the same outcome taxonomy,
+``Case`` shape, SIGALRM budget, and provenance helpers. This module gives
+those shared contracts one implementation.
 
 This module is that lift. It carries ONLY the scaffolding that must not be
 reimplemented per stage — the part where "could not measure" silently collapses
@@ -18,11 +13,9 @@ into "found a defect" if anyone gets it wrong twice: the ``PASS``/``FAIL``/
 provenance header. It deliberately does NOT carry ``build_cases()`` — the case
 batteries are domain-specific and stay in each consuming repo — nor
 ``write_self_test`` / the console-envelope publishing helpers, which remain
-repo-local for now (see ``crucible-predictor/inference/self_test.py``'s own
-module docstring on why a lib-import there is staged rather than immediate: a
-pin bump into a production image can itself move the very numbers a self-test
-measures, so migrating those call sites is deliberately a separate, later step,
-tracked in alpha-engine-config-I7274 for the console-envelope piece specifically).
+repo-local for now. A library pin bump into a production image can itself move
+the numbers a self-test measures, so migrating those call sites is a separate
+step.
 
 CONTRACT
 --------
@@ -30,16 +23,16 @@ CONTRACT
 unconditionally. A case that DISAGREED with its expectation is ``FAIL``
 (evidence the numbers are wrong); a case that could not RUN is ``UNKNOWN``
 (absence of evidence). Collapsing the two would make a broken venv/image read as
-a correctness regression. Per Brian's ruling 2026-08-13, **a case that exceeds
+a correctness regression. **A case that exceeds
 its time budget is FAIL, never UNKNOWN** — a self-test that cannot finish in
 seconds is itself a defect, and "the check timed out" must not buy the same
 benefit of the doubt as "the check could not be constructed".
 
 This module never introduces a hard-fail path. The caller writes the artifact
 and, on a non-PASS verdict, raises the run's existing degraded flag. Withholding
-a guarantee beats failing the run (``sf-pipeline-policy.md`` §2.3a).
+a guarantee beats failing the run.
 
-SUPERSET NOTE (alpha-engine-config-I7238)
+SUPERSET NOTE
 ------------------------------------------
 Diffing the four copies found two capabilities present in only SOME of them.
 Both are carried here unconditionally rather than dropped, so no adopter loses
@@ -69,8 +62,12 @@ import platform
 import signal
 import threading
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
+
+if TYPE_CHECKING:
+    from types import FrameType
 
 logger = logging.getLogger(__name__)
 
@@ -110,12 +107,31 @@ class Case(NamedTuple):
 
     name: str
     description: str
-    inputs: dict
+    inputs: Mapping[str, object]
     expected: float
     compute: Callable[[], float]
     tolerance: float = 1e-9
     known_gap: bool = False
     gap_issue: str | None = None
+
+
+class _CaseRecord(TypedDict):
+    case: str
+    description: str
+    inputs: Mapping[str, object]
+    expected: float | None
+    actual: float | None
+    abs_error: float | None
+    tolerance: float | None
+    verdict: str
+    known_gap: NotRequired[bool]
+    gap_issue: NotRequired[str | None]
+    known_gap_note: NotRequired[str]
+    timed_out: NotRequired[bool]
+    errored: NotRequired[bool]
+    error_class: NotRequired[str]
+    error_msg: NotRequired[str]
+    wall_clock_seconds: NotRequired[float]
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -215,7 +231,7 @@ def _call_with_timeout(fn: Callable[[], float], seconds: float) -> float:
             )
         return value
 
-    def _fire(_signum, _frame):
+    def _fire(_signum: int, _frame: FrameType | None) -> None:
         raise SelfTestTimeout(f"case exceeded its {seconds:g}s budget")
 
     previous = signal.signal(signal.SIGALRM, _fire)
@@ -225,6 +241,13 @@ def _call_with_timeout(fn: Callable[[], float], seconds: float) -> float:
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0.0)
         signal.signal(signal.SIGALRM, previous)
+
+
+def _library_items(value: object) -> dict[object, object]:
+    """Expose dictionary entries for logging without assuming their contents."""
+    if isinstance(value, dict):
+        return cast(dict[object, object], value)
+    return {}
 
 
 def run_self_test(
@@ -238,8 +261,8 @@ def run_self_test(
     case_timeout_seconds: float = CASE_TIMEOUT_SECONDS,
     extra_case_providers: dict[str, Callable[[], list[Case]]] | None = None,
     primary_scope: str | None = None,
-    extra_header: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    extra_header: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     """Run a known-answer battery on the DEPLOYED instrument and return the artifact body.
 
     Never raises — see the module docstring's CONTRACT section. ``component`` and
@@ -264,7 +287,7 @@ def run_self_test(
     """
     started = time.monotonic()
     scopes = [primary_scope] + sorted(extra_case_providers or {}) if primary_scope else None
-    header: dict[str, Any] = {
+    header: dict[str, object] = {
         "schema": schema,
         "component": component,
         "run_date": run_date,
@@ -301,10 +324,10 @@ def run_self_test(
                 "error_class": type(exc).__name__, "error_msg": str(exc)[:500],
                 "wall_clock_seconds": round(time.monotonic() - started, 3)}
 
-    records: list[dict] = []
+    records: list[_CaseRecord] = []
     for index, case in enumerate(cases):
         try:
-            record: dict[str, Any] = {
+            record: _CaseRecord = {
                 "case": case.name,
                 "description": case.description,
                 "inputs": case.inputs,
@@ -358,7 +381,7 @@ def run_self_test(
                     case.tolerance,
                 )
         except SelfTestTimeout as exc:
-            # Brian ruling 2026-08-13: a timeout is FAIL, never UNKNOWN. A
+            # A timeout is FAIL, never UNKNOWN. A
             # known-answer case that cannot finish in its budget is itself
             # evidence something is wrong with the instrument — it must not buy
             # the benefit of the doubt that "the battery could not be
@@ -400,7 +423,7 @@ def run_self_test(
             "self-test PASS — %d/%d known-answer cases agreed on %s (%s); "
             "%d of them PIN a known gap rather than endorse it",
             len(records), len(records), header["python"],
-            ", ".join(f"{k} {v}" for k, v in header["libraries"].items()),
+            ", ".join(f"{k} {v}" for k, v in _library_items(header["libraries"]).items()),
             n_known_gaps,
         )
     elif verdict == UNKNOWN:
@@ -415,7 +438,7 @@ def run_self_test(
             "hand-derived expectation on the DEPLOYED libraries (%s). THIS "
             "CYCLE'S NUMBERS ARE NOT TRUSTWORTHY.",
             n_failed, len(records),
-            ", ".join(f"{k} {v}" for k, v in header["libraries"].items()),
+            ", ".join(f"{k} {v}" for k, v in _library_items(header["libraries"]).items()),
         )
     return body
 
