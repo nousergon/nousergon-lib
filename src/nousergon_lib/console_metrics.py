@@ -19,6 +19,8 @@ where the console's dashboards read them:
   names each one, such as a repository). A number comes from a row with a ``day`` in the check's ``rows`` list,
   in ``latest.json`` or its ``rows.json``, or from a finding with a numeric ``value``, which counts for the day
   the check ran. The newest read of a day wins, so a check states a day figure, never a count per run.
+- ``check_row``: the newest ``rows.json`` rows of each check whose rows a component marks ``records: true``, one
+  row per entry, replaced whole on every read, so a console list page has something to read.
 
 The view ``component_now`` joins each component to its check's result and says its state: ``unknown`` with no
 result, ``stale`` when a scheduled component's result is older than its cadence times 1.5 plus two hours, and
@@ -114,6 +116,13 @@ CREATE TABLE IF NOT EXISTS metric_day (
     run_id text,
     loaded_at timestamptz NOT NULL,
     PRIMARY KEY (check_id, metric, subject, day)
+);
+CREATE TABLE IF NOT EXISTS check_row (
+    check_id text NOT NULL,
+    position integer NOT NULL,
+    row jsonb NOT NULL,
+    loaded_at timestamptz NOT NULL,
+    PRIMARY KEY (check_id, position)
 )"""
 VIEW = """CREATE OR REPLACE VIEW component_now AS
 SELECT c.component_id, c.product, c.owning_repo, c.lifecycle, c.cadence_minutes, c.state_from,
@@ -177,6 +186,10 @@ UPSERT_METRIC = """INSERT INTO metric_day (check_id, metric, subject, day, value
     ON CONFLICT (check_id, metric, subject, day) DO UPDATE SET value = excluded.value, unit = excluded.unit,
         block = excluded.block, run_id = excluded.run_id, loaded_at = excluded.loaded_at
     WHERE excluded.loaded_at >= metric_day.loaded_at"""
+#: A check no longer declared with ``records: true`` loses its rows, as does every row an overwritten check had.
+DELETE_RECORDS = "DELETE FROM check_row WHERE check_id <> ALL(%s)"
+DELETE_CHECK_ROWS = "DELETE FROM check_row WHERE check_id = %s"
+INSERT_CHECK_ROW = "INSERT INTO check_row (check_id, position, row, loaded_at) VALUES (%s, %s, %s::jsonb, %s)"
 
 
 class _Envelope(BaseModel):
@@ -209,6 +222,7 @@ class Component:
     cadence_minutes: int | None
     state_from: str
     metrics: tuple[Metric, ...]
+    records: bool = False
 
 
 @dataclass(frozen=True)
@@ -239,6 +253,7 @@ class Tables(NamedTuple):
     component: list[tuple[object, ...]]
     check_result: list[tuple[object, ...]]
     metric_day: list[tuple[object, ...]]
+    check_row: dict[str, list[tuple[int, str]]]
 
 
 class _Body(Protocol):
@@ -310,7 +325,7 @@ def components(
         key = folder or repo
         found.append(Component(component_id=component_id, product=products.get(key, key), owning_repo=repo,
                                lifecycle=row.lifecycle, cadence_minutes=_cadence(row), state_from=state_from,
-                               metrics=metrics))
+                               metrics=metrics, records=row.records))
     if problems:
         raise component_registry.RegistryError(problems)
     return found
@@ -403,16 +418,23 @@ def _get_json(s3: _S3, bucket: str, key: str) -> object | None:
 
 def read_results(
     s3: _S3, bucket: str, found: Sequence[Component]
-) -> tuple[dict[str, Result], list[MetricDay], dict[str, str]]:
-    """Each check's newest result and its metric rows, and each check whose files could not be read, with why."""
+) -> tuple[dict[str, Result], list[MetricDay], dict[str, str], dict[str, list[dict[str, object]]]]:
+    """Each check's newest result and its metric rows, each check whose files could not be read with why, and the
+    rows of each check whose rows a component records."""
     metrics: dict[str, dict[str, Metric]] = {}
+    recorded: set[str] = set()
     for component in found:
         metrics.setdefault(component.state_from, {}).update({metric.name: metric for metric in component.metrics})
+        if component.records:
+            recorded.add(component.state_from)
     results: dict[str, Result] = {}
     rows: dict[tuple[str, str, str, date], MetricDay] = {}
     unreadable: dict[str, str] = {}
-    for check_id, declared in sorted(metrics.items()):
+    records: dict[str, list[dict[str, object]]] = {}
+    for check_id in sorted(set(metrics) | recorded):
+        declared = metrics.get(check_id, {})
         wanted = list(declared.values())
+        keep = check_id in recorded
         try:
             raw = _get_json(s3, bucket, f"{CHECKS_PREFIX}{check_id}/latest.json")
             if raw is None:
@@ -421,17 +443,19 @@ def read_results(
             if envelope.check_id != check_id:
                 raise ValueError("the file names another check")
             # The history first, so that the newest run's own figures win a day both state.
-            history = _get_json(s3, bucket, f"{CHECKS_PREFIX}{check_id}/rows.json") if wanted else None
+            history = _get_json(s3, bucket, f"{CHECKS_PREFIX}{check_id}/rows.json") if wanted or keep else None
             history_rows = _RowsDocument.model_validate(history).rows if history is not None else []
         except (ClientError, ValueError) as exc:
             unreadable[check_id] = type(exc).__name__
             continue
         results[check_id] = Result(check_id, envelope.status, envelope.summary, envelope.ran_at,
                                    envelope.cadence_minutes, envelope.run_id)
+        if keep:
+            records[check_id] = [cast("dict[str, object]", item) for item in history_rows if isinstance(item, dict)]
         for item in [*day_rows(check_id, history_rows, wanted, envelope.run_id),
                      *day_rows(check_id, envelope.rows, wanted, envelope.run_id), *finding_rows(envelope, wanted)]:
             rows[(item.check_id, item.metric, item.subject, item.day)] = item
-    return results, list(rows.values()), unreadable
+    return results, list(rows.values()), unreadable, records
 
 
 def state(component: Component, result: Result | None, now: datetime) -> str:
@@ -446,8 +470,8 @@ def state(component: Component, result: Result | None, now: datetime) -> str:
 
 
 def tables(found: Sequence[Component], results: Mapping[str, Result], metric_rows: Sequence[MetricDay],
-           loaded_at: datetime) -> Tables:
-    """The parameter tuples of the three writes. Pure."""
+           loaded_at: datetime, records: Mapping[str, Sequence[dict[str, object]]] | None = None) -> Tables:
+    """The parameter tuples of the four writes. Pure."""
     return Tables(
         component=[
             (item.component_id, item.product, item.owning_repo, item.lifecycle, item.cadence_minutes, item.state_from,
@@ -463,11 +487,15 @@ def tables(found: Sequence[Component], results: Mapping[str, Result], metric_row
              loaded_at)
             for item in metric_rows
         ],
+        check_row={
+            check_id: [(position, json.dumps(row)) for position, row in enumerate(rows)]
+            for check_id, rows in sorted((records or {}).items())
+        },
     )
 
 
 def store(database_url: str, schema: str, rows: Tables, kept: Sequence[str] = ()) -> bool:
-    """Write the three tables and the views in one connection and one transaction.
+    """Write the four tables and the views in one connection and one transaction.
 
     ``kept`` names checks whose files could not be read this run: their last result stays.
 
@@ -494,6 +522,17 @@ def store(database_url: str, schema: str, rows: Tables, kept: Sequence[str] = ()
         cursor.executemany(UPSERT_RESULT, rows.check_result)
         cursor.execute(DELETE_UNREAD, ([row[0] for row in rows.check_result] + list(kept),))
         cursor.executemany(UPSERT_METRIC, rows.metric_day)
+        # A check whose files could not be read is not in check_row, so its last rows stay.
+        loaded = (
+            cast("datetime", rows.metric_day[0][-1]) if rows.metric_day
+            else cast("datetime", rows.component[0][-1]) if rows.component
+            else cast("datetime", rows.check_result[0][-1]) if rows.check_result
+            else datetime.now(timezone.utc)
+        )
+        cursor.execute(DELETE_RECORDS, (list(rows.check_row),))  # a check no longer declared with records loses its rows
+        for check_id, check_rows in rows.check_row.items():
+            cursor.execute(DELETE_CHECK_ROWS, (check_id,))
+            cursor.executemany(INSERT_CHECK_ROW, [(check_id, position, text, loaded) for position, text in check_rows])
     return runs
 
 
@@ -544,7 +583,11 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     registry = stated("registry", True,
                       f"{len(found)} components at {commit[:12]}, {with_metrics} with metrics, {len(checks)} checks to read")
     try:
-        results, metric_rows, unreadable = read_results(s3, options.bucket, found)
+        read = cast("tuple[object, ...]", read_results(s3, options.bucket, found))
+        results = cast("dict[str, Result]", read[0])
+        metric_rows = cast("list[MetricDay]", read[1])
+        unreadable = cast("dict[str, str]", read[2])
+        records = cast("dict[str, list[dict[str, object]]]", read[3]) if len(read) > 3 else {}
     except Exception as exc:  # noqa: BLE001 - listing or credentials failed for every check
         return [registry, stated("results", False, f"could not be read: {failure_location(exc)}"),
                 stated("store", False, "nothing written, because no result could be read")]
@@ -555,12 +598,13 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
         named = ", ".join(f"{check_id} ({why})" for check_id, why in sorted(unreadable.items()))
         detail = f"{len(unreadable)} checks could not be read: {named}. {detail}"
     measured = [registry, stated("results", not unreadable, detail)]
-    rows = tables(found, results, metric_rows, now)
+    rows = tables(found, results, metric_rows, now, records)
     if not options.publish:
         print(json.dumps({"component_now": [
             {"component_id": item.component_id, "product": item.product, "state_from": item.state_from, "state": shown}
             for item, shown in zip(found, states)
-        ], "metric_rows": len(rows.metric_day)}, indent=1), flush=True)
+        ], "metric_rows": len(rows.metric_day), "record_rows": sum(len(items) for items in rows.check_row.values())},
+            indent=1), flush=True)
         return [*measured, stated("store", True, "nothing written: a dry run")]
     try:
         runs = store(database_url, options.schema, rows, list(unreadable))

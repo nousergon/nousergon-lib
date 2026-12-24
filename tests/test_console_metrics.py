@@ -164,3 +164,50 @@ def test_an_unreadable_check_keeps_its_last_result(server: str, tmp_path: Path) 
     with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
         cursor.execute("SELECT component_id, state FROM console.component_now ORDER BY 1")
         assert cursor.fetchall() == [("a", "ok"), ("b", "ok")]
+
+
+@mock_aws
+def test_a_record_check_rows_replace_its_last_rows_and_an_unread_check_keeps_them(
+    server: str, tmp_path: Path
+) -> None:
+    """A page reads the newest rows each run, an unread check keeps its last ones, and one no longer recorded loses them."""
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket=BUCKET)
+    _ = client.put_object(Bucket=BUCKET, Key="ops/checks/a/latest.json", Body=json.dumps(
+        {"check_id": "a", "status": "ok", "summary": "fine", "ran_at": "2026-01-10T12:00:00Z"}).encode())
+    recorded = rows(tmp_path, {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
+                                        "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n"
+                                        "records: true\n"})
+    assert [item.records for item in recorded] == [True]
+    plain = rows(tmp_path / "2", {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
+                                           "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n"})
+    now = datetime.now(timezone.utc)
+
+    def written(
+        found: list[console_metrics.Component], history: list[object]
+    ) -> tuple[dict[str, Result], list[console_metrics.MetricDay], dict[str, str], dict[str, list[dict[str, object]]]]:
+        if history:
+            _ = client.put_object(Bucket=BUCKET, Key="ops/checks/a/rows.json",
+                                  Body=json.dumps({"rows": history}).encode())
+        return console_metrics.read_results(client, BUCKET, found)
+
+    results, metrics, unreadable, records = written(recorded, [{"issue": 1}, "not an object", {"issue": 2}])
+    assert (list(results), metrics, unreadable, records) == (["a"], [], {}, {"a": [{"issue": 1}, {"issue": 2}]})
+    _ = console_metrics.store(server, "console", console_metrics.tables(recorded, results, metrics, now, records))
+    results, metrics, unreadable, records = written(recorded, [{"issue": 2}])
+    _ = console_metrics.store(server, "console", console_metrics.tables(recorded, results, metrics, now, records))
+    # An unread check is not in records, so its last rows stay.
+    _ = console_metrics.store(server, "console", console_metrics.tables(recorded, {}, [], now, {}), ["a"])
+    kept = _rows_in(server)
+    assert kept == [("a", 0, {"issue": 2})]
+    # A check no longer declared with records loses its rows.
+    _ = console_metrics.store(server, "console", console_metrics.tables(plain, {}, [], now, {}))
+    assert _rows_in(server) == []
+
+
+def _rows_in(server: str) -> list[tuple[str, int, dict[str, object]]]:
+    import psycopg2
+
+    with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT check_id, position, row FROM console.check_row ORDER BY 1, 2")
+        return cursor.fetchall()

@@ -168,6 +168,9 @@ class Component(_Model):
     #: component reported by its product's check.
     state_from: RepositoryName | None = None
     metrics: list[Metric] = []
+    #: The console loader keeps the newest rows of this row's ``state_from`` check (its ``rows.json``) in table
+    #: ``check_row``, for a console list page.
+    records: bool = False
 
     @model_validator(mode="after")
     def _one_exception_for_each_alert(self) -> Component:
