@@ -13,7 +13,7 @@ import io
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from math import fsum
 from pathlib import Path
 from typing import NoReturn, Protocol, cast
@@ -23,7 +23,7 @@ from botocore.exceptions import ClientError  # pyright: ignore[reportMissingType
 from nousergon_lib.costs import BillingPeriod, CostLine, aggregate_billing_period, forecast_tax, line_verdict
 from nousergon_lib.costs import normalize_cur_row as _normalize
 from nousergon_lib.costs.ledger.config import AwsSpec, LineSpec
-from nousergon_lib.costs.ledger.lines import credit_split, line_forecast, num, recent_pace
+from nousergon_lib.costs.ledger.lines import credit_split, line_forecast, num, recent_pace, ts
 from nousergon_lib.costs.ledger.store import atomic_write
 
 Row = dict[str, object]
@@ -266,7 +266,10 @@ def read_current(
         if cache is not None:
             atomic_write(cache, json.dumps({"revision": revision, "document": doc}))
     doc["checked_at"] = now.isoformat()
-    if monitor is not None and str(monitor.get("checked_at") or "") >= month.isoformat():
+    # The monitor's rows belong to this month only when its check falls in it: compared as an aware
+    # time in UTC, so an offset either way and an unreadable value are graded as they are.
+    at = ts(monitor.get("checked_at")) if monitor is not None else None
+    if monitor is not None and at is not None and at.astimezone(timezone.utc).date() >= month:
         doc["providers"] = monitor.get("providers", [])
     return doc
 
