@@ -1,14 +1,15 @@
-"""Ask for an agent's pull request to be opened or merged as the GitHub App, through an AWS Lambda.
+r"""Ask for an agent's pull request to be opened or merged as the GitHub App, through an AWS Lambda.
 
 :mod:`nousergon_lib.agent_pr` holds the App's key and every rule about what may be opened or merged. This module only
 carries a request to it: a call takes the seconds that it works, where a workflow in a private repository is billed a
-whole minute. Who may ask is the function's own policy in AWS.
+whole minute. Who may ask is the operator's AWS setup: a role that may invoke the function and nothing else.
 
 :func:`handler` is the function. Its package holds the App file beside the code (``AGENT_PR_CONFIG``) and a ``git`` on
 ``PATH``. A session asks with::
 
-    nousergon-agent-pr-call --function NAME --region REGION open  --repo NAME --head BRANCH --title TITLE --body-file FILE
-    nousergon-agent-pr-call --function NAME --region REGION merge --repo NAME --pull N --head SHA
+    nousergon-agent-pr-call --function NAME --region REGION --role ROLE \
+        open --repo NAME --head BRANCH --title TITLE --body-file FILE
+    nousergon-agent-pr-call --function NAME --region REGION --role ROLE merge --repo NAME --pull N --head SHA
 
 It prints the last step's JSON line as :mod:`~nousergon_lib.agent_pr` wrote it, and exits 0 when its ``outcome`` is ``ok``.
 A refusal is an answer, not an error. A key that can't be read and a fault nobody foresaw fail the call, so that
@@ -91,17 +92,29 @@ class _Body(Protocol):
     def read(self) -> bytes: ...
 
 
+class _Sts(Protocol):
+    def get_caller_identity(self) -> dict[str, str]: ...
+
+    def assume_role(self, *, RoleArn: str, RoleSessionName: str) -> dict[str, dict[str, str]]: ...
+
+
 class _Lambda(Protocol):
     def invoke(self, *, FunctionName: str, Payload: bytes) -> dict[str, object]: ...
 
 
-def ask(function: str, region: str, request: Json) -> Json:
-    """Call the function once and return its answer. A lost answer is never asked for again by itself."""
+def ask(function: str, region: str, role: str, request: Json) -> Json:
+    """Call the function once, as ``role`` of the caller's own account, and return its answer. A lost answer is
+    never asked for again by itself."""
     import boto3  # pyright: ignore[reportMissingTypeStubs]
     from botocore.config import Config  # pyright: ignore[reportMissingTypeStubs]
 
-    settings = Config(read_timeout=ANSWER_SECONDS, retries={"total_max_attempts": 1})
-    client = cast(_Lambda, boto3.client("lambda", region_name=region, config=settings))  # pyright: ignore[reportUnknownMemberType]
+    sts = cast(_Sts, boto3.client("sts", region_name=region))  # pyright: ignore[reportUnknownMemberType]
+    arn = f"arn:aws:iam::{sts.get_caller_identity()['Account']}:role/{role}"
+    lent = sts.assume_role(RoleArn=arn, RoleSessionName="agent-pr")["Credentials"]
+    client = cast(_Lambda, boto3.client(  # pyright: ignore[reportUnknownMemberType]
+        "lambda", region_name=region, config=Config(read_timeout=ANSWER_SECONDS, retries={"total_max_attempts": 1}),
+        aws_access_key_id=lent["AccessKeyId"], aws_secret_access_key=lent["SecretAccessKey"],
+        aws_session_token=lent["SessionToken"]))
     answer = client.invoke(FunctionName=function, Payload=json.dumps(request).encode())
     said = cast(Json, json.loads(cast(_Body, answer["Payload"]).read()))
     if "FunctionError" in answer:
@@ -113,6 +126,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="nousergon-agent-pr-call", description=(__doc__ or "").splitlines()[0])
     _ = parser.add_argument("--function", required=True)
     _ = parser.add_argument("--region", required=True)
+    _ = parser.add_argument("--role", required=True, help="the role in this account that may invoke the function")
     actions = parser.add_subparsers(dest="action", required=True)
     opening = actions.add_parser("open", help="open a pull request from a pushed branch into main")
     _ = opening.add_argument("--title", required=True)
@@ -124,10 +138,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         _ = command.add_argument("--repo", required=True, help="repository name, without its owner")
         _ = command.add_argument("--head", required=True, help="open: the branch; merge: the full commit SHA")
     given = cast(Json, vars(parser.parse_args(argv)))
-    function, region = str(given.pop("function")), str(given.pop("region"))
+    function, region, role = (str(given.pop(name)) for name in ("function", "region", "role"))
     if file := cast("Path | None", given.pop("body_file", None)):
         given["body"] = file.read_text(encoding="utf-8")
-    last = ask(function, region, given)
+    last = ask(function, region, role, given)
     print(json.dumps(last))
     return 0 if last.get("outcome") == "ok" else 1
 

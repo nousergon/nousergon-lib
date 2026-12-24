@@ -87,10 +87,22 @@ def test_a_session_hears_how_it_ended(monkeypatch, capsys, tmp_path, answer, cod
         calls.append(request)
         return {**answer, "Payload": io.BytesIO(json.dumps(answer["Payload"]).encode())}
 
-    monkeypatch.setattr(boto3, "client", lambda *args, **kwargs: SimpleNamespace(invoke=invoke))
+    lent = {"AccessKeyId": "id", "SecretAccessKey": "secret", "SessionToken": "token"}
+    sts = SimpleNamespace(get_caller_identity=lambda: {"Account": "123"},
+                          assume_role=lambda **request: {"Credentials": {**lent, "SessionToken": request["RoleArn"]}})
+    as_role = []
+
+    def client(service, **settings):
+        if service == "sts":
+            return sts
+        as_role.append(settings["aws_session_token"])
+        return SimpleNamespace(invoke=invoke)
+
+    monkeypatch.setattr(boto3, "client", client)
     (tmp_path / "body.md").write_text("Why.\n")
-    where = ["--function=ask", "--region=here"]
+    where = ["--function=ask", "--region=here", "--role=asker"]
     opening = ["open", "--repo=app", "--head=fix", "--title=Fix it", f"--body-file={tmp_path}/body.md", "--draft"]
     assert agent_pr_lambda.main([*where, *opening]) == code
     assert json.loads(capsys.readouterr().out) == printed
     assert [(call["FunctionName"], json.loads(call["Payload"])) for call in calls] == [("ask", OPEN)]
+    assert as_role == ["arn:aws:iam::123:role/asker"]
