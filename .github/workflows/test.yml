@@ -104,19 +104,16 @@ jobs:
               --config src/nousergon_lib/principles/rules.semgrep.yaml "$file"
           done
 
-      # repository-baseline-policy.md §5.1 — a badge whose value is written by
-      # a human is forbidden: it renders identically to a real one and becomes
-      # false the moment reality moves without anyone editing a file. The
-      # README badge now renders whatever this step last published, derived
-      # from the same `.coverage` file the pyproject.toml gate reads.
-      #
-      # Pushes to main only: a pull-request run measures a tree that is not
-      # yet what a reader of the README is looking at.
+      # The figure that the coverage gate read. A pull request measures a tree that the README's reader does not see.
+      - name: Read the coverage percentage
+        id: coverage
+        if: github.event_name == 'push'
+        run: echo "percent=$(python -m coverage report --format=total --precision=2)" >> "$GITHUB_OUTPUT"
       - name: Publish coverage badge
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash scripts/publish_coverage_badge.sh
+        if: github.event_name == 'push'
+        uses: ./.github/actions/coverage-badge
+        with:
+          percent: ${{ steps.coverage.outputs.percent }}
 
   # STRICT basedpyright. nousergon-lib is the contract that every other repo imports, so a new type error blocks.
   types:

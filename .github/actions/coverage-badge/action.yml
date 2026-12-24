@@ -1,0 +1,15 @@
+name: Coverage badge
+description: Publish a measured coverage percentage for the README badge, on the caller's badges branch
+# Call it on a push to the default branch, in a job with contents: write. The badges branch must hold a coverage.json.
+inputs:
+  percent:
+    description: The percentage that the coverage gate measured, such as 93.51
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PERCENT: ${{ inputs.percent }}
+      run: bash "$GITHUB_ACTION_PATH/publish.sh"
