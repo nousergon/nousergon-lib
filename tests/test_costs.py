@@ -173,7 +173,19 @@ def test_young_line_holds_month_to_date_until_it_has_enough_days() -> None:
     young = {day(20): 2.0, day(21): 4.0}
     assert forecast_line(young, MONTH, day(21)) == 6.0
     assert forecast_line(young, MONTH, day(21), min_days=2) == 33.0
-    assert forecast_line({day(23): 5.0}, MONTH, THROUGH) is None
+
+
+def test_line_that_started_after_through_holds_what_it_has_charged() -> None:
+    later = {day(23): 1.5, day(24): 0.5}
+    assert forecast_line(later, MONTH, THROUGH) == 2.0
+    assert forecast_line(later, MONTH, THROUGH, stopped=True) == 2.0
+    assert forecast_line(later, MONTH, THROUGH, min_days=2) == 2.0
+    assert forecast_line({day(23): 1.5, day(24): None}, MONTH, THROUGH) is None
+    assert forecast_line({day(23): 0.005}, MONTH, THROUGH) == 0.01
+    assert forecast_line({}, MONTH, THROUGH) is None
+    next_month = {NEXT_MONTH: 5.0}
+    assert forecast_line(next_month, MONTH, THROUGH) is None
+    assert forecast_line({**later, day(23): 1.0}, MONTH, day(22)) == 1.5
 
 
 def test_gap_or_unknown_day_gives_no_forecast_rather_than_a_low_one() -> None:

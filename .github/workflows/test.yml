@@ -25,6 +25,8 @@ jobs:
     env:
       # Set on a pull request: which test ran which line, for the report below.
       CONTEXTS: ${{ github.event_name == 'pull_request' && '--cov-context=test' || '' }}
+      # Python's own line events measure the same coverage in half the time, but cannot record contexts.
+      COVERAGE_CORE: ${{ github.event_name == 'pull_request' && 'ctrace' || 'sysmon' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:

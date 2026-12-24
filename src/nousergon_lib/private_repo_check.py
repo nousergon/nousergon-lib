@@ -12,7 +12,9 @@ classifies tracked Python files and top-level GitHub Actions workflows as
 Python module the change ADDS that classifies as generic is refused: it belongs in a public home.
 A generic file the change only edits, renames, or that is a test or package marker, is a warning.
 A reviewed exemption file at the head lets a module the rules cannot read as private (strategy
-logic, for example) stay, with a written reason and a re-examination date.
+logic, for example) stay, with a written reason and a re-examination date:
+``{"path/to/module.py": {"reason": "...", "reexam": "YYYY-MM-DD"}}``. An entry that is malformed, or
+that names a file that is gone, is a file this cannot grade (exit 2).
 
 Every deployment-specific fact is an INPUT, never a constant here:
 
@@ -25,7 +27,8 @@ Every deployment-specific fact is an INPUT, never a constant here:
 * credential-shaped values are found by ``gitleaks`` with krepis's packaged scanner rules.
 
 Exit codes are the contract: 0 nothing refused, 1 at least one new generic module, 2 could not
-grade (missing scanner, bad input file, unreachable merge base). Stdlib + ``pyyaml``.
+grade (missing scanner, bad input file, unreachable merge base). Needs ``git`` and ``gitleaks`` on
+``PATH``.
 
 Deterministic matching can miss implicit strategy, prose or an undocumented weakness, which is
 what the exemption file is for; it can never prove a file private, only find named facts.

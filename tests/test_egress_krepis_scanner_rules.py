@@ -44,3 +44,21 @@ def test_missing_krepis_rules_stop_the_proxy_instead_of_scanning_with_none(
         proxy._resolve_dirs()
     with pytest.raises(FileNotFoundError, match="krepis scanner rules missing"):
         check.credential_hits({"secret.py": "token = 'hello'"})
+
+
+def test_a_text_passed_under_old_rules_is_not_scanned_again_after_the_extended_rules_change(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    main, extended = tmp_path / "gitleaks-egress.toml", tmp_path / "gitleaks-custom.toml"
+    main.write_text('[extend]\npath = "./gitleaks-custom.toml"\n')
+    extended.write_text("")
+    monkeypatch.setattr(proxy, "CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(proxy, "GITLEAKS_CONFIG", str(main))
+    cache = proxy.LeafScanCache()
+    cache.refresh_config()
+    cache.mark_clean([cache.digest("text")])
+    cache.refresh_config()
+    assert cache.is_clean(cache.digest("text"))
+    extended.write_text("# a new rule")
+    cache.refresh_config()
+    assert not cache.is_clean(cache.digest("text"))

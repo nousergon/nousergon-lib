@@ -1,4 +1,4 @@
-"""Shared harness-neutral repository-context loader (nous-ergon-ops-I47).
+"""Shared harness-neutral repository-context loader.
 
 Walks up from *cwd* collecting every ``AGENTS.md`` (or ``CLAUDE.md``) on the
 way to the filesystem root, and returns them concatenated root-first — the
@@ -24,9 +24,9 @@ adding a small repo file silently shrank an agent's context from the full
 fleet conventions down to whatever that file happened to say.
 
 Claude Code does the opposite — it concatenates every level, root-first — so
-the same repo produced materially different context depending on which
-consumer read it, while ``context-delivery-policy.md`` §6 asserted the two
-implementations behaved identically. They now do.
+without this the same repo produced materially different context depending on
+which consumer read it, while the policy said the two implementations behaved
+identically. They now do.
 
 Ordering matches Claude Code's: broadest scope first, most specific last, so
 a repo-level instruction appears after (and therefore overrides) a
