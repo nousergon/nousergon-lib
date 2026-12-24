@@ -290,5 +290,12 @@ def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(
     assert shown("unknown")["release"] == "attention", "the last result stays while the file can't be read"
     client.put_object(Bucket=BUCKET, Key="ops/checks/own/latest.json", Body=b"not JSON")
     assert shown("unknown") == {"release": "attention", "own": "ok", "ungraded": "unknown", "bound": "ok", "health": "ok"}
+    # The home page got a result that the database missed, and then the source can't be read.
+    put("own/latest", {**record("own", 1), "status": "error", "run_id": "r9"})
+    monkeypatch.setenv("DATABASE_URL", "postgresql://127.0.0.1:1/none")
+    assert {item.key: item.state for item in console_metrics.measure(options, now)}["store"] == "unknown"
+    monkeypatch.setenv("DATABASE_URL", server)
+    client.put_object(Bucket=BUCKET, Key="ops/checks/own/latest.json", Body=b"not JSON")
+    assert shown("unknown")["own"] == "error"
     client.put_object(Bucket=BUCKET, Key="ops/checks/console-metrics/rows.json", Body=b"not JSON")
     assert {item.key: item.state for item in console_metrics.measure(options, now)}["store"] == "unknown"

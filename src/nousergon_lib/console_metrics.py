@@ -237,6 +237,7 @@ class _ShownRow(BaseModel):
     summary: str | None = None
     ran_at: AwareDatetime | None = None
     cadence_minutes: int | None = None
+    run_id: str | None = None
 
 
 class _ShownDocument(BaseModel):
@@ -569,19 +570,23 @@ def component_rows(found: Sequence[Component], results: Mapping[str, Result], st
         rows.append({"component_id": item.component_id, "product": item.product, "owning_repo": item.owning_repo,
                      "lifecycle": item.lifecycle, "state": shown, "summary": result.summary if result else None,
                      "ran_at": result.ran_at.isoformat() if result else None, "check_id": item.state_from,
-                     "status": result.status if result else None, "cadence_minutes": result.cadence_minutes if result else None})
+                     "status": result.status if result else None, "cadence_minutes": result.cadence_minutes if result else None,
+                     "run_id": result.run_id if result else None})
     return rows
 
 
 def last_results(s3: _S3, bucket: str, check_id: str, wanted: Collection[str]) -> dict[str, Result]:
-    """The results named in ``wanted`` that the last ``rows.json`` of this job shows, as the database holds them.
+    """The results named in ``wanted`` that the last ``rows.json`` of this job shows.
+
+    It is written before the database, so it is never the older of the two. The run writes these results to both again,
+    which also repairs a database that missed a write.
 
     A missing file has none. One that can't be read raises, so that the run doesn't replace it with less.
     """
     raw = _get_json(s3, bucket, f"{CHECKS_PREFIX}{check_id}/rows.json") if wanted else None
     if raw is None:
         return {}
-    return {row.check_id: Result(row.check_id, row.status, row.summary, row.ran_at, row.cadence_minutes, None)
+    return {row.check_id: Result(row.check_id, row.status, row.summary, row.ran_at, row.cadence_minutes, row.run_id)
             for row in _ShownDocument.model_validate(raw).rows
             if row.check_id in wanted and row.status is not None and row.summary is not None and row.ran_at is not None}
 
@@ -703,7 +708,6 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
                 unreadable = {f"{check}/rows.json": type(exc).__name__, **unreadable}
                 kept += sorted(keys)
             results = {**results, **workflows}
-        # What the database keeps, the home page keeps too.
         shown = {**last_results(s3, options.bucket, options.check_id, set(kept) - results.keys()), **results}
     except Exception as exc:  # noqa: BLE001 - listing or credentials failed for every check
         return [registry, stated("results", False, f"could not be read: {failure_location(exc)}"),
@@ -718,7 +722,7 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
         named = ", ".join(f"{check_id} ({why})" for check_id, why in sorted(unreadable.items()))
         detail = f"{len(unreadable)} checks could not be read: {named}. {detail}"
     measured = [registry, stated("results", not unreadable, detail)]
-    rows = tables(found, results, metric_rows, now)
+    rows = tables(found, shown, metric_rows, now)
     try:
         # Before the database: the home page reads this file, and must not wait on, or wake, the database.
         store_rows(options.check_id, component_rows(found, shown, states), bucket=options.bucket, now=now,
