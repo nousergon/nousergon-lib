@@ -129,7 +129,7 @@ class AnalystSnapshot(BaseModel):
     num_analysts: int | None = Field(
         default=None, description="Number of contributing analysts."
     )
-    rating_changes_30d: tuple[dict, ...] = Field(
+    rating_changes_30d: tuple[dict[str, object], ...] = Field(
         default_factory=tuple,
         description="Recent upgrades/downgrades. Each entry: "
                     "{analyst, firm, action, prior_rating, new_rating, "
