@@ -35,12 +35,23 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from typing import Any
+from typing import Protocol
+
+
+class CollectorErrorLogger(Protocol):
+    """The one method :func:`report_collector_errors` emits through.
+
+    ``logging.Logger`` satisfies it; so does a test double that records
+    ``error`` calls, which is why this is a ``Protocol`` rather than the
+    concrete logger class.
+    """
+
+    def error(self, msg: str, *args: object) -> None: ...
 
 
 def report_collector_errors(
-    collectors: Mapping[str, Mapping[str, Any]],
-    logger: logging.Logger | None = None,
+    collectors: Mapping[str, Mapping[str, object]],
+    logger: logging.Logger | CollectorErrorLogger | None = None,
 ) -> int:
     """Log one ERROR per collector with ``status == "error"``.
 

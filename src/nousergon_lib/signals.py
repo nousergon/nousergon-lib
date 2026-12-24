@@ -28,7 +28,53 @@ from __future__ import annotations
 import json
 from datetime import date as _date
 from datetime import timedelta as _td
-from typing import Any
+from typing import Protocol, TypeAlias, TypedDict, cast
+
+
+class _ErrorDetail(TypedDict, total=False):
+    """The ``Code`` field of a botocore ``ClientError``'s response body."""
+
+    Code: str
+
+
+class _ErrorResponse(TypedDict, total=False):
+    """A botocore ``ClientError`` response body, as this module reads it.
+
+    botocore's own stub leaves ``ClientError.response`` untyped, so only the
+    two fields read here are declared.
+    """
+
+    Error: _ErrorDetail
+
+
+# A decoded JSON object: the keys are strings and the values are whatever
+# ``json.loads`` produced, so they are ``object`` and a caller narrows one
+# (``isinstance``) before using it as a typed one.
+JsonObject: TypeAlias = "dict[str, object]"
+
+
+class S3Body(Protocol):
+    """The ``StreamingBody`` boto3 puts in ``obj["Body"]``.
+
+    ``botocore`` ships no types for it, so only the single method this module
+    calls is declared.
+    """
+
+    def read(self) -> bytes: ...
+
+
+class S3ObjectResponse(Protocol):
+    def __getitem__(self, key: str) -> S3Body: ...
+
+
+class S3Client(Protocol):
+    """The ``boto3.client("s3")`` surface this module uses.
+
+    Declared structurally so a test double that only implements
+    ``get_object`` is still a valid argument.
+    """
+
+    def get_object(self, *, Bucket: str, Key: str) -> S3ObjectResponse: ...
 
 
 def fallback_research_date_keys(
@@ -78,10 +124,10 @@ def fallback_research_date_keys(
 
 
 def try_read_s3_json(
-    s3_client: Any,
+    s3_client: S3Client,
     bucket: str,
     key: str,
-) -> dict[str, Any] | None:
+) -> JsonObject | None:
     """Read a single S3 JSON object, returning ``None`` on a resolvable miss.
 
     This is deliberately forgiving on transient errors (permission,
@@ -103,20 +149,28 @@ def try_read_s3_json(
     Returns
     -------
     dict or None
-        Parsed JSON dict, or ``None`` if the key does not exist, access
+        Parsed JSON object, or ``None`` if the key does not exist, access
         is denied, the body is not valid JSON, or any non-terminal
-        ``ClientError`` is hit.
+        ``ClientError`` is hit. The document's shape is not checked here:
+        whatever ``json.loads`` parsed is returned, and a caller narrows a
+        value before using it as a typed one.
     """
-    from botocore.exceptions import ClientError
+    from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]
+        ClientError,
+    )
 
     try:
         obj = s3_client.get_object(Bucket=bucket, Key=key)
         body = obj["Body"].read()
         if not body:
             return None
-        return json.loads(body.decode("utf-8"))
+        # The document is not checked here: the caller narrows the values.
+        return cast("dict[str, object]", json.loads(body.decode("utf-8")))
     except ClientError as e:
-        code = e.response.get("Error", {}).get("Code", "")
+        # ClientError stores the service's Error/Code response; botocore's
+        # stub leaves that dict untyped, so it is read through _ErrorResponse.
+        response: _ErrorResponse = e.response
+        code = response.get("Error", {}).get("Code", "")
         # "NoSuchKey", "AccessDenied", 403, 404 — these are expected for
         # a key that simply doesn't exist or isn't readable.
         if code in ("NoSuchKey", "AccessDenied", "403", "404"):
@@ -127,10 +181,10 @@ def try_read_s3_json(
 
 
 def load_json_with_fallback(
-    s3_client: Any,
+    s3_client: S3Client,
     bucket: str,
     keys: list[str],
-) -> dict[str, Any] | None:
+) -> JsonObject | None:
     """Walk a priority-ordered list of S3 keys, returning the first payload found.
 
     Parameters

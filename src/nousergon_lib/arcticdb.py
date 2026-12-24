@@ -29,7 +29,7 @@ import logging
 import os
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -45,11 +45,27 @@ class _OpenedArctic(Protocol):
     def get_library(self, name: str, *, create_if_missing: bool = False) -> Library: ...
 
 
+class _ReadRequestCtor(Protocol):
+    """The ``arcticdb.ReadRequest`` constructor as :func:`_load_arctic_frames` calls it.
+
+    ArcticDB's own stub for it is untyped, so only the keywords this module
+    passes are spelled out.
+    """
+
+    def __call__(
+        self,
+        *,
+        symbol: str,
+        date_range: tuple[pd.Timestamp, pd.Timestamp],
+        columns: list[str] | None = None,
+    ) -> ReadRequest: ...
+
+
 class _ArcticModule(Protocol):
     """Attributes touched on a lazily imported ``arcticdb`` module."""
 
     Arctic: Callable[[str], _OpenedArctic]
-    ReadRequest: Callable[..., ReadRequest]
+    ReadRequest: _ReadRequestCtor
     DataError: type[object]
 
 
@@ -63,6 +79,91 @@ class _S3ObjectResponse(Protocol):
 
 class _S3Client(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> _S3ObjectResponse: ...
+
+
+class _ConstituentDocument(TypedDict, total=False):
+    """The ``membership`` field of the constituent producer's JSON document."""
+
+    membership: dict[str, list[str]]
+
+
+class _ReadResult(Protocol):
+    """The one attribute :func:`read_settled_only` reads off a read result."""
+
+    @property
+    def data(self) -> object: ...
+
+
+class _Reader(Protocol):
+    """``Library.read`` as :func:`read_settled_only` calls it.
+
+    The forwarded keywords (``columns``, ``date_range``, ``lazy``, ...) reach
+    ArcticDB's own validation unchanged, so they are typed as ``object``.
+    """
+
+    def read(
+        self,
+        symbol: str,
+        *,
+        as_of: int | str | pd.Timestamp | None = None,
+        **kwargs: object,
+    ) -> _ReadResult: ...
+
+
+class _CorrectionWriter(Protocol):
+    """``Library.write`` as :func:`write_correction` calls it."""
+
+    def write(
+        self,
+        symbol: str,
+        data: pd.DataFrame,
+        *,
+        metadata: dict[str, object],
+        prune_previous_versions: bool,
+    ) -> VersionedItem: ...
+
+
+class _Mask(Protocol):
+    """The mask operations :func:`read_settled_only` uses after ``astype(bool)``."""
+
+    def all(self) -> object: ...
+
+    def __invert__(self) -> _Mask: ...
+
+    def sum(self) -> object: ...
+
+
+class _IntegerConstructor(Protocol):
+    """``int()`` as :func:`read_settled_only` calls it on a mask's row count."""
+
+    def __call__(self, value: _Mask | object) -> int: ...
+
+
+class _SettledColumn(Protocol):
+    """``df[SETTLED_COL]`` — a Series, or a DataFrame with the column repeated."""
+
+    def fillna(self, value: bool) -> _SettledColumn: ...
+
+    def astype(self, dtype: type[bool]) -> _Mask: ...
+
+
+class _PandasModule(Protocol):
+    """The pandas calls :func:`_load_arctic_frames` makes on a frame's index.
+
+    ``pandas`` resolves from the optional ``[arcticdb]`` extra, so only the
+    two entry points this module calls are declared here.
+    """
+
+    def to_datetime(self, arg: pd.Index) -> pd.DatetimeIndex: ...
+
+
+class _TzAwareIndex(Protocol):
+    """The tz operations :func:`_load_arctic_frames` makes on a ``DatetimeIndex``."""
+
+    def tz_convert(self, tz: str) -> _TzAwareIndex: ...
+
+    def tz_localize(self, tz: None) -> pd.DatetimeIndex: ...
+
 
 log = logging.getLogger(__name__)
 
@@ -368,7 +469,7 @@ def read_settled_only(
     *,
     region: str | None = None,
     as_of: int | str | pd.Timestamp | None = None,
-    **read_kwargs: Any,  # pyright: ignore[reportExplicitAny]  # forwarded unchanged to Library.read
+    **read_kwargs: object,
 ) -> pd.DataFrame | None:
     """THE read-path chokepoint for a published/final-report price read.
 
@@ -416,16 +517,20 @@ def read_settled_only(
     module's read helpers.
     """
     lib = open_universe_lib(bucket, region=region)
-    result = lib.read(symbol, as_of=as_of, **read_kwargs)
+    # ``read_kwargs`` forward to ArcticDB unchanged; these protocols describe
+    # only the call this module makes, which the package's own stub leaves
+    # partially unknown.
+    result = cast("_Reader", lib).read(symbol, as_of=as_of, **read_kwargs)
     # arcticdb's Library.read() return type is a union that includes
     # LazyDataFrame/ExpressionNode (only reachable when the caller passes
     # lazy=True, which read_kwargs never does here) — cast to the arm this
     # call can actually return rather than splitting the read.
     df = cast("pd.DataFrame | None", result.data)
     if df is not None and not df.empty and SETTLED_COL in df.columns:
-        mask = df[SETTLED_COL].fillna(False).astype(bool)
+        # A Series, or a DataFrame when the stored column name repeats.
+        mask = cast("_SettledColumn", df[SETTLED_COL]).fillna(False).astype(bool)
         if not bool(mask.all()):
-            _n_dropped = int((~mask).sum())
+            _n_dropped = cast("_IntegerConstructor", int)((~mask).sum())
             try:
                 from nousergon_lib.gate_alerts import alert_gate_failure
 
@@ -503,13 +608,15 @@ def write_correction(
     import pandas as pd
 
     ts = correction_time if correction_time is not None else pd.Timestamp.now(tz="UTC")
-    metadata = {
+    metadata: dict[str, object] = {
         "correction": True,
         "reason": reason,
         "source": source,
         "correction_time": ts.isoformat(),
     }
-    return lib.write(symbol, df, metadata=metadata, prune_previous_versions=False)
+    return cast("_CorrectionWriter", lib).write(
+        symbol, df, metadata=metadata, prune_previous_versions=False
+    )
 
 
 def _load_constituent_membership(
@@ -544,7 +651,7 @@ def _load_constituent_membership(
         resp = s3_client.get_object(
             Bucket=bucket, Key=HISTORICAL_CONSTITUENTS_KEY
         )
-        doc = json.loads(resp["Body"].read())
+        doc: _ConstituentDocument = json.loads(resp["Body"].read())
     except Exception as exc:
         raise RuntimeError(
             f"Failed to read PIT constituent map "
@@ -761,15 +868,19 @@ def _load_arctic_frames(
     ).normalize()
     if end_ts.tz is not None:
         end_ts = end_ts.tz_localize(None)
-    start_ts = end_ts - pd.Timedelta(days=lookback_days)
+    start_ts = cast("pd.Timestamp", end_ts - pd.Timedelta(days=lookback_days))
 
     def _normalize(df: pd.DataFrame | None) -> pd.DataFrame | None:
         if df is None or df.empty:
             return None
         if not isinstance(df.index, pd.DatetimeIndex):
-            df.index = pd.to_datetime(df.index)
+            # pd.to_datetime(Index) returns a DatetimeIndex with default options.
+            df.index = cast("_PandasModule", pd).to_datetime(df.index)
         if df.index.tz is not None:
-            df.index = df.index.tz_convert("UTC").tz_localize(None)
+            # DatetimeIndex.tz_convert/tz_localize return a DatetimeIndex.
+            df.index = cast("_TzAwareIndex", df.index).tz_convert("UTC").tz_localize(
+                None
+            )
         return cast(
             "pd.DataFrame",
             df[~df.index.duplicated(keep="last")].sort_index(),  # pyright: ignore[reportUnknownMemberType]
