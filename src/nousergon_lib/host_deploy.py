@@ -11,6 +11,9 @@ The first run on an empty host is the same `deploy`, from any Python with this p
 copy of the file: it creates `<root>`, the checkout and the release, and the deploy timer the
 release enables takes over. Rerun it if it stops.
 
+A release has health.seconds to become ready, followed by a health.soak_seconds window in
+which its workers and links must stay unchanged and ready. The soak defaults to health.seconds.
+
 Commands are argv lists, run without a shell. `{release}` in them is the release directory
 (`{release}/config` is the product's folder, `{release}/venv` its virtualenv), `{config}` is the
 release's own copy of this file and, in `render`, `{units}` is the directory to write. `prepare`
@@ -167,7 +170,10 @@ class Metric(_Section):
 class Health(_Section):
     """What proves a release live, beyond what `host_release.Deployer.observe` proves of its units."""
 
+    #: How long a release may take to become ready.
     seconds: float = Field(default=120, gt=0, le=900)
+    #: How long the release must stay ready; defaults to seconds.
+    soak_seconds: float | None = Field(default=None, gt=0, le=900)
     #: Each must exit 0.
     commands: tuple[Argv, ...] = ()
     #: Prints JSON with the `pid` that is ready and the configuration path (`release`) it started
@@ -362,6 +368,7 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
             group=stated.group,
             home=stated.home,
             health_seconds=stated.health.seconds,
+            soak_seconds=stated.health.soak_seconds,
             package=stated.package,
             lock_asset=stated.lock_asset,
             release_url_template=stated.release_url_template,

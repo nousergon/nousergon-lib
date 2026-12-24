@@ -199,6 +199,7 @@ class Host:
         self.running: str | None = None
         self.generation: str | None = None
         self.calls: list[str] = []
+        self.slept: list[float] = []
         self.installs = deploy.ReleasePin(
             version="",
             lock_sha256="",
@@ -327,7 +328,12 @@ class Host:
 
     def deployer(self) -> deploy.Deployer:
         return deploy.Deployer(
-            self.config, run=self.run, units_dir=self.units_dir, sleep=lambda _: None, fetch_url=self.fetch_url
+            self.config,
+            run=self.run,
+            units_dir=self.units_dir,
+            sleep=self.slept.append,
+            clock=lambda: sum(self.slept),
+            fetch_url=self.fetch_url,
         )
 
     def deploy(self) -> tuple[str, str, str | None]:
@@ -407,6 +413,99 @@ def test_a_fresh_host_with_no_completed_pass_deploys_while_progress_health_still
     assert fresh.health(ready=True)["healthy"]
     progress = fresh.health()
     assert (progress["healthy"], progress["passed"]) == (False, False)
+
+
+@pytest.mark.parametrize("limit", [15, 20])
+def test_a_slow_start_within_its_limit_is_not_rolled_back(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], limit: int
+) -> None:
+    host = Host(tmp_path)
+    host.installs = replace(host.installs, health_seconds=limit, soak_seconds=2)
+    deployer = host.deployer()
+    attempts = 0
+
+    def probe(current: Path, run: deploy.Run) -> deploy.HealthObservation:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 3:
+            raise deploy.Refused("report exited 1")
+        return host.probe(current, run)
+
+    deployer.spec = replace(deployer.spec, health_probe=probe)
+    assert deployer.deploy()[0] == "ok"
+    assert (host.root / "current").resolve().name == host.commit
+    assert host.slept == [5, 5, 5, 2]
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    activated = [record for record in records if record["step"] == "activate" and record["outcome"] == "ok"]
+    assert len(activated) == 1
+    assert activated[0]["ready_after_seconds"] == 15.0
+    assert activated[0]["ready_limit_seconds"] == limit
+
+
+def test_a_release_that_is_never_ready_is_rolled_back_at_its_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host = Host(tmp_path)
+    host.installs = replace(host.installs, health_seconds=12, soak_seconds=2)
+    assert host.deploy()[0] == "ok"
+    origin = (host.root / "current").resolve()
+    assert host.slept == [2]
+    host.slept.clear()
+    host.commit = "b" * 40
+    candidate = host.root / "releases" / host.commit
+    observations: list[float] = []
+    deployer = host.deployer()
+
+    def probe(current: Path, run: deploy.Run) -> deploy.HealthObservation:
+        if current.resolve() == candidate:
+            observations.append(sum(host.slept))
+            raise deploy.Refused(f"report exited {len(observations)}")
+        return host.probe(current, run)
+
+    deployer.spec = replace(deployer.spec, health_probe=probe)
+    assert deployer.deploy()[0] == "error"
+    assert observations == [0, 5, 10, 12]
+    assert host.slept[:-1] == [5, 5, 2]
+    assert host.slept[-1] == host.installs.soak_seconds  # the restored origin's soak
+    assert (host.root / "current").resolve() == origin
+    assert (candidate / ".held").exists()
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    failed = [record for record in records if record["step"] == "activate" and record["outcome"] == "failed"]
+    assert len(failed) == 1
+    assert failed[0]["reason"] == "health: report exited 4"
+
+
+def test_a_worker_that_restarts_while_soaking_is_rolled_back(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.installs = replace(host.installs, health_seconds=15, soak_seconds=2)
+    assert host.deploy()[0] == "ok"
+    origin = (host.root / "current").resolve()
+    host.commit = "b" * 40
+    candidate = host.root / "releases" / host.commit
+    deployer = host.deployer()
+
+    def sleep(seconds: float) -> None:
+        host.slept.append(seconds)
+        if (host.root / "current").resolve() == candidate:
+            host.systemd.start(WORKER)
+
+    deployer.sleep = sleep
+    status, summary = deployer.deploy()
+    assert status == "error"
+    assert "a worker restarted or a link changed during the health window" in summary
+    assert (host.root / "current").resolve() == origin
+    assert (candidate / ".held").exists()
+
+
+def test_an_uninstalled_unit_fails_at_once_and_is_not_waited_for(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.installs = replace(host.installs, health_seconds=15, soak_seconds=2)
+    assert host.deploy()[0] == "ok"
+    host.slept.clear()
+    (host.units_dir / WORKER).unlink()
+    with pytest.raises(deploy.Drift):
+        _ = host.deployer().prove((host.root / "current").resolve())
+    assert host.slept == []
 
 
 def test_of_two_concurrent_deploys_exactly_one_activates_and_the_other_exits_busy(
