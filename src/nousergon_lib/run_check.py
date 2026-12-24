@@ -86,6 +86,8 @@ class Measurement(BaseModel):
     #: ``observed_at`` and the start of the run. For a statement about now, use a time the caller
     #: noted before it called ``run_check``.
     final_at: AwareDatetime
+    #: The measured figure for the day of the run. Must be finite if given.
+    value: float | None = Field(default=None, allow_inf_nan=False)
 
 
 def _checked(item: object) -> Measurement | None:
@@ -118,6 +120,14 @@ def derive(
     configuration. Any other refused item is given by its position. An undeclared key and a refused
     item's detail are never repeated. The detail of every other measurement is published as the check wrote it.
     """
+    status, summary, findings, _accepted = _derive(measured, expected, started, ended)
+    return status, summary, findings
+
+
+def _derive(
+    measured: Collection[object], expected: Collection[str], started: datetime, ended: datetime
+) -> tuple[str, str, list[dict[str, str]], list[Measurement]]:
+    """Derive the verdict and the known measurements accepted by the same rules. Pure."""
     declared = frozenset(expected)
     refused = [] if declared else [("declaration", "no expected key is declared")]
     accepted: dict[str, list[Measurement]] = {key: [] for key in declared}
@@ -132,6 +142,7 @@ def derive(
     unknown: list[tuple[str, str]] = []
     attention: list[tuple[str, str]] = []
     healthy: list[tuple[str, str]] = []
+    known: list[Measurement] = []
     for key, items in sorted(accepted.items()):
         if len(items) != 1:
             refused.append((key, f"measured {len(items)} times" if items else "expected but not measured"))
@@ -143,13 +154,15 @@ def derive(
             refused.append((key, "not final yet when it was read"))
         else:
             {"ok": healthy, "attention": attention, "unknown": unknown}[item.state].append((key, item.detail))
+            if item.state != "unknown":
+                known.append(item)
     problems = refused + unknown + attention
     status = STATUS_ERROR if refused or unknown else STATUS_ATTENTION if attention else STATUS_OK
     details = "; ".join(f"{key}: {detail}" for key, detail in problems + healthy)
     summary = f"{len(healthy)} of {len(declared)} ok. {details}"
     if len(summary) > SUMMARY_LIMIT:
         summary = summary[: SUMMARY_LIMIT - 1] + "\u2026"
-    return status, summary, [{"key": key, "detail": detail} for key, detail in problems]
+    return status, summary, [{"key": key, "detail": detail} for key, detail in problems], known
 
 
 #: Held while a check runs: what :func:`_text_withheld` changes belongs to the whole process.
@@ -258,6 +271,10 @@ def run_check(
     joins the run in progress. The record is written with one plain put, so two processes that
     publish the same check id at once are not supported: the last one to finish wins.
 
+    Accepted measurements with values add a ``rows`` day row dated at the run's UTC start.
+    The row is what the console loader reads; a component declares which keys it shows under
+    ``metrics`` in its registry row.
+
     ``on_published`` runs once, after an ``ok`` or ``attention`` record is stored: a check that reports
     an event once marks it as reported there. An ``error`` record may lack a measurement, so the event
     stays unmarked and the next run repeats it. A failure or a kill never loses it. If
@@ -284,17 +301,23 @@ def run_check(
         try:
             started = datetime.now(timezone.utc)
             try:
-                status, summary, findings = derive(list(measure()), expected, started, datetime.now(timezone.utc))
+                status, summary, findings, accepted = _derive(
+                    list(measure()), expected, started, datetime.now(timezone.utc),
+                )
                 code = {STATUS_OK: 0, STATUS_ATTENTION: ATTENTION_EXIT}.get(status, 1)
             except BaseException as exc:  # noqa: BLE001 - a check that breaks must say so
                 code = _exit_status(exc)
                 status, summary = STATUS_ERROR, f"The check failed before it could measure: {failure_location(exc)}"
                 findings = [{"key": "check-failed", "detail": summary}]
+                accepted = []
             count = len(findings)
             envelope: dict[str, object] = build(  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict
                 check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
                 grace_minutes=grace_minutes, findings=findings, now=started,
             )
+            values = {item.key: item.value for item in accepted if item.value is not None}
+            if values:
+                envelope["rows"] = [{"day": started.strftime("%Y-%m-%d"), **values}]
             if publish:
                 outcome = "failed" if emit(envelope, bucket=bucket) is None else "published"
                 if outcome == "published" and status != STATUS_ERROR and on_published is not None:

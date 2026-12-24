@@ -345,3 +345,18 @@ def test_an_event_is_marked_as_reported_only_after_its_record_is_stored(s3, monk
     assert _run(lambda: _fresh("attention"), on_published=lambda: marked.append("lost")) == 1
     assert _run(lambda: _fresh("attention"), publish=False, on_published=lambda: marked.append("dry")) == 1
     assert marked == ["attention"]
+
+
+def test_a_measured_value_is_published_as_a_day_row(capsys):
+    start = datetime.now(timezone.utc)
+    a = run_check.Measurement(key="a", state="ok", detail="d", observed_at=start,
+                              max_age=timedelta(hours=1), final_at=start, value=3.5)
+    b = run_check.Measurement(key="b", state="attention", detail="d", observed_at=start,
+                              max_age=timedelta(hours=1), final_at=start, value=2)
+    assert run_check.run_check(
+        "c", lambda: [a, b], label="C", expected=("a", "b"), bucket="example-bucket",
+        cadence_minutes=60, grace_minutes=30, publish=False,
+    ) == 1
+    envelope, _end = json.JSONDecoder().raw_decode(capsys.readouterr().out)
+    day = datetime.fromisoformat(envelope["ran_at"]).astimezone(timezone.utc).strftime("%Y-%m-%d")
+    assert envelope["rows"] == [{"day": day, "a": 3.5, "b": 2.0}]
