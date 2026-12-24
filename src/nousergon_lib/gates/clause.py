@@ -21,18 +21,41 @@ import datetime as dt
 from collections.abc import Iterable, MutableMapping
 from dataclasses import dataclass
 from functools import wraps
-from typing import Any, Callable, cast
+from typing import Callable, Protocol, TypedDict, cast
 
 __all__ = [
     "CLAUSE_FUNCTION_PREFIX",
     "CLAUSE_MEMBER_RANK",
     "Clause",
+    "ClauseDict",
     "ClauseMisconfiguredError",
+    "ContainedClause",
     "clause_member_status",
     "contain_clause_exceptions",
     "contained",
+    "is_contained",
     "unmeasurable",
 ]
+
+
+class ClauseDict(TypedDict):
+    """One clause row on the wire: a fixed set of keys, each a string, a bool,
+    a list of strings, or ``null``.
+
+    A ``TypedDict``, not ``dict[str, object]``: the row's shape is known, so it
+    is stated rather than erased, and a reader of ``to_dict()`` gets the keys.
+    """
+
+    name: str
+    requirement: str
+    met: bool
+    unmeasurable: bool
+    detail: str
+    evidence: list[str]
+    earliest_satisfiable: str | None
+    phase: str | None
+    source: str | None
+    as_of: str | None
 
 
 @dataclass(frozen=True)
@@ -62,7 +85,7 @@ class Clause:
     #: the moment of the read. `console-policy` §5.1's third field.
     as_of: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> ClauseDict:
         return {
             "name": self.name,
             "requirement": self.requirement,
@@ -147,7 +170,48 @@ class ClauseMisconfiguredError(ValueError):
     """
 
 
-def contained(fn: Callable[..., Clause]) -> Callable[..., Clause]:
+class ContainedClause(Protocol):
+    """A clause callable, as :func:`contained` returns it.
+
+    ``__call__`` takes ``object``, not ``Any``: the wrapper forwards the
+    caller's arguments untouched and never reads them, so declaring what they
+    are would be a claim nobody made — while ``object`` states exactly the
+    truth, that the wrapper itself imposes no parameter type.
+
+    The RESULT is ``Clause``, unchanged from the original signature. A
+    successful call yields the clause ``fn`` returned and a raise is replaced by
+    an UNMEASURABLE ``Clause``: in BOTH cases the caller receives a ``Clause``,
+    so a caller written against the original signature still type checks, which
+    is why returning ``_R | Clause`` would have been the wrong change.
+
+    The marker attribute is ``contained`` rather than a private name, so the
+    idempotency check in :func:`contain_clause_exceptions` reads a declared
+    part of this protocol instead of reaching into another object's private
+    state.
+    """
+
+    __name__: str
+
+    #: ``True`` on every wrapper :func:`contained` returns. A declared member of
+    #: the protocol, not an undeclared attribute: the walk in
+    #: :func:`contain_clause_exceptions` reads it to stay idempotent, and a
+    #: declared member is what makes that read legitimate.
+    contained: bool
+
+    def __call__(self, *args: object, **kwargs: object) -> Clause: ...
+
+
+def is_contained(value: object) -> bool:
+    """Whether ``value`` has already been through :func:`contained`.
+
+    A ``getattr`` with a default on an arbitrary namespace entry: the marker is
+    absent on every plain clause function, which is exactly what tells the walk
+    to wrap it.
+    """
+    return bool(getattr(value, "contained", False))
+
+
+def contained(fn: Callable[..., Clause]) -> ContainedClause:
     """``fn``, with any escaped exception turned into an UNMEASURABLE clause.
 
     **No gate clause may raise into its caller.** A clause is one reading among
@@ -172,7 +236,7 @@ def contained(fn: Callable[..., Clause]) -> Callable[..., Clause]:
     """
 
     @wraps(fn)
-    def _guarded(*args: Any, **kwargs: Any) -> Clause:
+    def _guarded(*args: object, **kwargs: object) -> Clause:
         try:
             return fn(*args, **kwargs)
         except ClauseMisconfiguredError:
@@ -190,11 +254,43 @@ def contained(fn: Callable[..., Clause]) -> Callable[..., Clause]:
                 "the system, and it does not darken the other clauses",
             )
 
-    _guarded._contained = True  # type: ignore[attr-defined]
-    return _guarded
+    # The marker is declared on the wrapper's TYPE (``_Guarded``), so every call
+    # to ``contained`` produces a callable that reports it and no instance
+    # attribute is written from outside.
+    guard = _Guarded(fn, _guarded)
+    guard.__name__ = _guarded.__name__
+    return guard
 
 
-def contain_clause_exceptions(namespace: MutableMapping[str, Any], *, prefix: str = CLAUSE_FUNCTION_PREFIX) -> int:
+class _Guarded:
+    """The wrapper :func:`contained` returns: forwards to the guarded function,
+    and declares the ``contained`` marker the idempotency check reads.
+    """
+
+    contained: bool = True
+
+    def __init__(self, fn: Callable[..., Clause], guarded: Callable[[], Clause]) -> None:
+        self._fn = fn
+        self._guarded = guarded
+        self.__name__ = fn.__name__
+
+    def __call__(self, *args: object, **kwargs: object) -> Clause:
+        return self._guarded(*args, **kwargs)
+
+
+def _as_clause_callable(value: object) -> Callable[..., Clause]:
+    """``value`` as a clause callable, for the namespace walk.
+
+    The walk over ``globals()`` sees ``object``; what says the value is a clause
+    is the prefix convention, which no type can carry. ``cast`` narrows to
+    exactly the shape :func:`contained` accepts — ``Callable[..., Clause]``, the
+    same narrowing the original made here — so the wrapper's contract is
+    unchanged and nothing upstream has to be ``Any``.
+    """
+    return cast("Callable[..., Clause]", value)
+
+
+def contain_clause_exceptions(namespace: MutableMapping[str, object], *, prefix: str = CLAUSE_FUNCTION_PREFIX) -> int:
     """Wrap every ``prefix``-named callable in ``namespace`` with :func:`contained`.
 
     Called once at import time from the bottom of a clause module, with
@@ -209,15 +305,9 @@ def contain_clause_exceptions(namespace: MutableMapping[str, Any], *, prefix: st
     for name, value in list(namespace.items()):
         if not name.startswith(prefix) or not callable(value):
             continue
-        if getattr(value, "_contained", False):
+        if is_contained(value):
             continue
-        # `cast`, not a looser signature on `contained`: the wrapper's contract
-        # IS "a callable returning a Clause", and widening it to `object` to
-        # satisfy a walk over `globals()` would let a non-clause function be
-        # wrapped and rendered as a clause row. The narrowing is unprovable here
-        # — a namespace walk has no types — and the prefix convention is what
-        # carries it, which the module docstring states.
-        namespace[name] = contained(cast("Callable[..., Clause]", value))
+        namespace[name] = contained(_as_clause_callable(value))
         wrapped += 1
     if wrapped == 0:
         raise ClauseMisconfiguredError(

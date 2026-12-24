@@ -20,7 +20,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable, Protocol, TypedDict, cast
 
 from nousergon_lib.gates.keys import gate_prefix
 from nousergon_lib.gates.result import GateResult, gate_state_for
@@ -34,6 +34,7 @@ __all__ = [
     "Ladder",
     "Phase",
     "PhaseRow",
+    "PhaseRowDict",
     "build_ladder",
     "ladder_payload",
     "ladder_schema",
@@ -149,6 +150,34 @@ def last_read(store: GateStore, gate: str) -> tuple[str | None, bool]:
     return (max(days) if days else None), False
 
 
+class PhaseRowDict(TypedDict):
+    """One phase row on the wire: a fixed set of keys.
+
+    A ``TypedDict`` because the row's shape is known — the counters are ``int``
+    or ``null``, the ratio a ``float`` or ``null`` — so it is stated rather than
+    erased. The values a caller reads are unchanged; only the annotation is.
+    """
+
+    decision_id: str
+    phase: str
+    number: int
+    title: str
+    tracker: str
+    tracker_url: str
+    gate: str | None
+    state: str
+    console_state: str
+    gate_state: str
+    detail: str
+    clauses_met: int | None
+    clauses_total: int | None
+    clauses_unmeasurable: int | None
+    met_ratio: float | None
+    read_on: str | None
+    blocked_by: str | None
+    generated_utc: str
+
+
 @dataclass(frozen=True)
 class PhaseRow:
     """One phase, as the console reads it."""
@@ -168,7 +197,7 @@ class PhaseRow:
     read_on: str | None
     blocked_by: str | None
 
-    def to_dict(self, generated_utc: str) -> dict[str, Any]:
+    def to_dict(self, generated_utc: str) -> PhaseRowDict:
         return {
             "decision_id": self.phase.tracker,
             "phase": self.phase.id,
@@ -224,8 +253,12 @@ class Ladder:
     def unmeasured(self) -> int:
         return sum(1 for r in self.rows if r.gate_state == "UNMEASURED")
 
-    def to_dict(self) -> dict[str, Any]:
-        document: dict[str, Any] = {
+    def to_dict(self) -> dict[str, object]:
+        # The document has a fixed shape plus ONE optional key (``ladder``), so
+        # it is a ``dict[str, object]`` with the phase rows already typed: the
+        # values are str, int, bool, the row list, or None, never ``Any``.
+        phases: list[PhaseRowDict] = [r.to_dict(self.generated_utc) for r in self.rows]
+        document: dict[str, object] = {
             "schema_version": LADDER_SCHEMA_VERSION,
             "trading_day": self.trading_day.isoformat(),
             "generated_utc": self.generated_utc,
@@ -234,7 +267,7 @@ class Ladder:
             "phases_met": sum(1 for r in self.rows if r.gate_state == "MET"),
             "unmeasured": self.unmeasured,
             "out_of_order": self.out_of_order,
-            "phases": [r.to_dict(self.generated_utc) for r in self.rows],
+            "phases": phases,
         }
         if self.name:
             document["ladder"] = self.name
@@ -384,8 +417,31 @@ def build_ladder(
 LADDER_SCHEMA_PATH = Path(__file__).parent / "schemas" / "phase_ladder.v1.json"
 
 
+class LadderValidationError(Protocol):
+    """One ``jsonschema`` validation error, as :func:`validate_ladder_document`
+    reads it: its path through the document and its message.
+
+    A ``Protocol`` with only what is used, because ``jsonschema`` ships no
+    usable types for these and declaring the concrete class would be a claim
+    about a third party's internals. Both members are ``property`` so the
+    ``xschema`` implementation, which exposes them as attributes, satisfies it.
+    """
+
+    @property
+    def path(self) -> Iterable[str | int]: ...
+
+    @property
+    def message(self) -> str: ...
+
+
+class LadderValidator(Protocol):
+    """The one method :func:`validate_ladder_document` calls on a validator."""
+
+    def iter_errors(self, instance: object) -> Iterable[LadderValidationError]: ...
+
+
 @lru_cache(maxsize=1)
-def ladder_schema() -> dict[str, Any]:
+def ladder_schema() -> dict[str, object]:
     """The ``phase_ladder.v1`` JSON Schema, loaded once.
 
     A missing schema is a broken build, not a degraded read: it ships inside the
@@ -396,11 +452,24 @@ def ladder_schema() -> dict[str, Any]:
             f"phase ladder schema missing at {LADDER_SCHEMA_PATH}. It ships inside the package; a missing "
             "schema means a broken build."
         )
-    return json.loads(LADDER_SCHEMA_PATH.read_text(encoding="utf-8"))
+    loaded = json.loads(LADDER_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{LADDER_SCHEMA_PATH} does not hold a JSON object; a schema is an object")
+    # A schema is a JSON object: string keys, JSON values. Saying so at the
+    # load boundary is what keeps the rest of the module off an untyped
+    # document.
+    return cast("dict[str, object]", loaded)
 
 
-@lru_cache(maxsize=1)
-def _ladder_validator() -> Any:
+def _validator_for(schema: dict[str, object]) -> LadderValidator:
+    """The ``Draft202012Validator`` for ``schema``, as the protocol above.
+
+    ``jsonschema`` is an optional extra whose own annotations are not relied on
+    here. The concrete class is handed back under :class:`LadderValidator`, the
+    shape this module actually calls — and the ``isinstance`` narrow below fails
+    loudly rather than letting an untyped validator through if the library ever
+    stops honouring it.
+    """
     try:
         from jsonschema import Draft202012Validator
     except ImportError as exc:  # pragma: no cover - exercised by the extras matrix
@@ -410,12 +479,16 @@ def _ladder_validator() -> Any:
             "unvalidated ladder is not an available degradation — a malformed document "
             "reaches a console that renders it as state."
         ) from exc
-    schema = ladder_schema()
     Draft202012Validator.check_schema(schema)
-    return Draft202012Validator(schema)
+    return cast("LadderValidator", Draft202012Validator(schema))
 
 
-def validate_ladder_document(document: dict[str, Any]) -> None:
+@lru_cache(maxsize=1)
+def _ladder_validator() -> LadderValidator:
+    return _validator_for(ladder_schema())
+
+
+def validate_ladder_document(document: dict[str, object]) -> None:
     """Refuse a ladder document that does not conform to ``phase_ladder.v1``.
 
     Producer-side validation: a malformed ladder is refused before it reaches

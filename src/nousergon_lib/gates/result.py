@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass, field
-from typing import Any
 
-from nousergon_lib.gates.clause import Clause, clause_member_status
+from nousergon_lib.gates.clause import Clause, ClauseDict, clause_member_status
 
 __all__ = ["GATE_SCHEMA_VERSION", "GateResult", "gate_state_for"]
 
@@ -61,7 +60,7 @@ class GateResult:
         return sum(1 for c in self.clauses if c.unmeasurable)
 
     @property
-    def members(self) -> list[dict[str, Any]]:
+    def members(self) -> list[dict[str, object]]:
         """This gate's clauses as member rows — a VIEW over ``self.clauses``.
 
         ``met`` and ``met_ratio`` are already pure functions of the same list,
@@ -81,15 +80,19 @@ class GateResult:
 
     @property
     def earliest_satisfiable_clause(self) -> str | None:
-        dated = [c for c in self.clauses if c.earliest_satisfiable is not None]
+        # Pairs each clause with its own derived date inside the comprehension,
+        # so the key is a plain date rather than an Optional narrowed only by a
+        # type: ignore. ``max`` still compares the dates alone.
+        dated = [(c.earliest_satisfiable, c) for c in self.clauses if c.earliest_satisfiable is not None]
         if not dated:
             return None
-        return max(dated, key=lambda c: c.earliest_satisfiable).name  # type: ignore[arg-type,return-value]
+        return max(dated, key=lambda pair: pair[0])[1].name
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         ratio = self.met_ratio
         earliest = self.earliest_satisfiable
-        return {
+        clauses: list[ClauseDict] = [c.to_dict() for c in self.clauses]
+        document: dict[str, object] = {
             "schema_version": GATE_SCHEMA_VERSION,
             "gate": self.gate,
             "trading_day": self.trading_day.isoformat(),
@@ -102,11 +105,12 @@ class GateResult:
             "coverage": self.coverage,
             "store": self.store,
             "code_sha": self.code_sha,
-            "clauses": [c.to_dict() for c in self.clauses],
+            "clauses": clauses,
             "members": list(self.members),
             "earliest_satisfiable": None if earliest is None else earliest.isoformat(),
             "earliest_satisfiable_clause": self.earliest_satisfiable_clause,
         }
+        return document
 
     def render(self) -> str:
         lines = [
