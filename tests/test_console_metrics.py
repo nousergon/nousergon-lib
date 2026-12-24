@@ -6,6 +6,7 @@ import json
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import boto3
 import pytest
@@ -40,18 +41,18 @@ def test_an_unreadable_registry_file_writes_a_partial_component_table(
     monkeypatch.setenv("DATABASE_URL", "postgresql://example")
     monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
 
-    def fetch(org: str, repo: str, _token: str, folder: Path) -> str:
+    def fetch(org: str, repo: str, commit: str, _token: str, folder: Path) -> None:
         """The repository as GitHub's archive unpacks it: one folder, holding a registry folder per product."""
-        assert (org, repo) == ("example", "registry")
+        assert (org, repo, commit) == ("example", "registry", "0" * 40)
         registry = folder / "example-registry-1" / "gen" / "observability.d"
         registry.mkdir(parents=True)
         _ = (registry / "a.yaml").write_text("component_id: a\nlifecycle: in-service\n", encoding="utf-8")
         _ = (registry / "b.yaml").write_text("component_id: [unclosed\n", encoding="utf-8")
-        return "0" * 40
 
     def refused(*_args: object) -> None:
         raise AssertionError("a run with an unreadable registry wrote to the database")
 
+    monkeypatch.setattr(console_metrics, "newest", lambda *_args: SimpleNamespace(sha="0" * 40))
     monkeypatch.setattr(console_metrics, "fetch", fetch)
     monkeypatch.setattr(console_metrics, "store", refused)
     code = console_metrics.main(["--bucket", BUCKET, "--registry-repo", "example/registry", "--cadence-minutes", "60",

@@ -67,7 +67,7 @@ from nousergon_lib import component_registry
 from nousergon_lib.component_registry import Component as Component_
 from nousergon_lib.component_registry import Metric
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
-from nousergon_lib.repo_lines import fetch
+from nousergon_lib.repo_lines import fetch, newest
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -318,7 +318,8 @@ def read_registry(registry_repo: str, token: str, product_map: Path | None) -> t
     products = read_product_map(product_map)
     owner, _, name = registry_repo.partition("/")
     with tempfile.TemporaryDirectory(prefix="console-metrics-") as temporary:
-        commit = fetch(owner, name, token, Path(temporary))
+        commit = newest(owner, name, token).sha
+        fetch(owner, name, commit, token, Path(temporary))
         trees = list(Path(temporary).iterdir())
         if len(trees) != 1:
             raise Unreadable("the repository's archive does not hold one folder")
