@@ -1406,6 +1406,9 @@ arcticdb = [
 artifact-completeness-parquet = [
     { name = "pyarrow" },
 ]
+console-metrics = [
+    { name = "psycopg2-binary" },
+]
 contracts = [
     { name = "jsonschema" },
 ]
@@ -1515,6 +1518,7 @@ requires-dist = [
     { name = "pandas", marker = "extra == 'rag-parquet'", specifier = ">=2.0" },
     { name = "pandas", marker = "extra == 'series-contract'", specifier = ">=2.0" },
     { name = "pgvector", marker = "extra == 'rag'", specifier = ">=0.2" },
+    { name = "psycopg2-binary", marker = "extra == 'console-metrics'", specifier = ">=2.9" },
     { name = "psycopg2-binary", marker = "extra == 'costs-ledger'", specifier = ">=2.9" },
     { name = "psycopg2-binary", marker = "extra == 'postgres'", specifier = ">=2.9" },
     { name = "psycopg2-binary", marker = "extra == 'rag'", specifier = ">=2.9" },
@@ -1540,7 +1544,7 @@ requires-dist = [
     { name = "sentence-transformers", marker = "extra == 'rerank'", specifier = ">=5.6.0" },
     { name = "typing-extensions", specifier = ">=4.4" },
 ]
-provides-extras = ["arcticdb", "quant", "quant-xs", "series-contract", "quant-stats", "flow-doctor", "github-app", "contracts", "gates", "postgres", "costs-ledger", "repo-lines", "rag", "rag-parquet", "rag-local-ann", "rerank", "artifact-completeness-parquet", "pr-body", "dev", "type-check"]
+provides-extras = ["arcticdb", "quant", "quant-xs", "series-contract", "quant-stats", "flow-doctor", "github-app", "contracts", "gates", "postgres", "costs-ledger", "repo-lines", "console-metrics", "rag", "rag-parquet", "rag-local-ann", "rerank", "artifact-completeness-parquet", "pr-body", "dev", "type-check"]
 
 [[package]]
 name = "numpy"

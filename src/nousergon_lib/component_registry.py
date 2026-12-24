@@ -108,6 +108,20 @@ class AlertException(_Model):
         return self
 
 
+class Metric(_Model):
+    """One figure a component reports each day, read by the console loader from the rows of its check."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    #: The column of the check's day rows that holds the figure.
+    name: Text
+    #: The part of the product page it belongs to: what it did, how well and fast, what it cost.
+    block: Literal["did", "quality", "cost"]
+    unit: Text
+    #: The column that names what each row is about, when a day has one row per subject.
+    subject: Text | None = None
+
+
 class Component(_Model):
     """The fields of one file."""
 
@@ -150,6 +164,11 @@ class Component(_Model):
     check: Text | None = None
     alerts: Annotated[list[AlertException], Field(min_length=1)] | None = None
 
+    #: The check whose result shows this component's state, when it has none of its own, such as an event-driven
+    #: component reported by its product's check.
+    state_from: RepositoryName | None = None
+    metrics: list[Metric] = []
+
     @model_validator(mode="after")
     def _one_exception_for_each_alert(self) -> Component:
         names = [alert.name for alert in self.alerts or []]
@@ -167,6 +186,13 @@ class Component(_Model):
                 f"{alert.name or ''} {self.component_id}"
             ):
                 raise ValueError("an alert that must always reach a person can't have send: stored")
+        return self
+
+    @model_validator(mode="after")
+    def _one_entry_for_each_metric(self) -> Component:
+        names = [metric.name for metric in self.metrics]
+        if len(set(names)) != len(names):
+            raise ValueError("two entries of metrics have the same name: the table keeps one figure per name")
         return self
 
     @model_validator(mode="after")
