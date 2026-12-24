@@ -433,7 +433,7 @@ def provider_lines(
                 f"({_no_final(recon.get(key), bool(recon))})"
             )
             lines.append(_line(key, label, round(actual, 2), budget, prior, basis=basis, final=False, source="ledger"))
-        elif budget:
+        elif budget is not None:
             missing.append(
                 {"key": key, "label": label, "budget_usd": budget, "reason": _no_final(recon.get(key), bool(recon))}
             )
