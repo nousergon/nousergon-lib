@@ -83,6 +83,8 @@ arcticdb = ["arcticdb>=6.11,<7", "pandas>=2.0,<3"]
 # factor-risk module needs numpy; the VaR/CVaR, riskstats, returns, and
 # attribution modules are pure stdlib and import without this extra.
 quant = ["numpy>=1.24"]
+# No module needs this extra any more. It goes with the test workflow's line that installs it.
+quant-xs = ["numpy>=1.24", "pandas>=2.0,<3", "scikit-learn>=1.0"]
 # Per-series L2 data-contract validation gates (nousergon_lib.series_contract
 # — alpha-engine-config#2456): schema/sanity/staleness/continuity/outlier/
 # calendar-monotonic checks over an OHLCV DataFrame. pandas-only (no numpy
@@ -237,7 +239,7 @@ patch = ["subprocess"]
 
 [tool.coverage.report]
 # Ratchet floor (config#2530): measured 92.78% with the same [dev,rag,
-# arcticdb,quant,quant-stats,contracts] extras that .github/actions/
+# arcticdb,quant,quant-xs,quant-stats,contracts] extras that .github/actions/
 # test-setup installs, rounded down to integer. Prevents regression; raise
 # opportunistically as coverage grows.
 fail_under = 92
@@ -269,7 +271,7 @@ reportIgnoreCommentWithoutRule = "error"
 reportUnnecessaryTypeIgnoreComment = "error"
 # Optional-extra imports (pandas/numpy/psycopg2/jsonschema/etc) resolve from
 # the active interpreter, into which the CI job installs
-# ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-stats,contracts,github-app,type-check]".
+# ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-xs,quant-stats,contracts,github-app,type-check]".
 
 [tool.ruff]
 line-length = 120
