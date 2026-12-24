@@ -28,7 +28,7 @@ A new version is released on almost every merge, so pin the one you tested. A mo
 | `flow_doctor` | Error reports through flow-doctor in `krepis.logging` |
 | `gates` | Validating a ladder document in `gates` |
 | `github_app` | `github_app`, `agent_pr`, `workflow_dispatch` |
-| `postgres` | `actions_billing`, `alerts_catalog`, `success_share` |
+| `postgres` | `actions_billing`, `alerts_catalog`, `issue_ledger`, `success_share` |
 | `pr-body` | Checking a body with `pr_rubric` |
 | `quant` | `quant.factor_risk` |
 | `quant-stats` | `quant.stats` |
@@ -101,6 +101,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `component_registry` †: Read and check one YAML declaration per running component.
 - `console_metrics` †: Copy check results and component rows into Postgres for dashboards.
 - `alerts_catalog` †: Load the alert sorter's runs into Postgres as fault episodes and events, with console views.
+- `issue_ledger` †: Keep every started issue on one ledger in Postgres until it is done with proof or dropped with a reason.
 - `success_share` †: The share of each job's runs that finished correctly, reruns included.
 - `alert_delivery` †, `alert_transport_probe`: Prove that an alert sent from here arrives.
 - `agent_heartbeat`: Heartbeats and structured log lines for agents.
