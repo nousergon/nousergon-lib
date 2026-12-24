@@ -219,9 +219,11 @@ def fell_from(trend: Mapping[date, float | None], day: date) -> tuple[date, floa
     :func:`tolerance_usd` of it below it: a bad source read, such as a provider meter dropping to 0
     mid-month.
 
-    "Good" is as :func:`trend_daily` counts it: a day that itself fell more than a cent is skipped, and
-    an unknown day leaves nothing to compare with. ``None`` when ``day``'s month to date did not fall
-    that far, or is unknown.
+    A day is good unless it fell more than that same tolerance below the good day before it, so a run
+    of downward revisions each within it (a refund, a balance-difference source) is a chain of good
+    days, each compared with the one before; an unknown day leaves nothing to compare with. ``None``
+    when ``day``'s month to date did not fall that far, or is unknown. :func:`trend_daily` keeps its
+    one-cent rule, for daily spend only.
     """
     before: tuple[date, float] | None = None
     for d in sorted(trend):
@@ -230,12 +232,17 @@ def fell_from(trend: Mapping[date, float | None], day: date) -> tuple[date, floa
         mtd = trend[d]
         if mtd is None:
             before = None
-        elif before is None or mtd >= before[1] - FALL_TOLERANCE_USD:
+        elif before is None or not _fell(mtd, before[1]):
             before = (d, mtd)
     now = trend.get(day)
-    if now is None or before is None or now >= before[1] - tolerance_usd(before[1]) - 1e-9:
+    if now is None or before is None or not _fell(now, before[1]):
         return None
     return before
+
+
+def _fell(mtd: float, good: float) -> bool:
+    """A month to date more than :func:`tolerance_usd` below the good one before it: a bad read."""
+    return mtd < good - tolerance_usd(good) - 1e-9
 
 
 def trend_line(line: Line, trend: Mapping[date, float | None], day: date, spec: LineSpec) -> Line:

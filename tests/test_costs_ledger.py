@@ -1629,6 +1629,18 @@ def test_a_fall_within_the_reconciliation_tolerance_is_shown_as_read(good: float
     assert row["status"] != "stale"
 
 
+def test_successive_downward_revisions_are_shown_as_read() -> None:
+    stored = provider_days("vendor_a", {8: 9.0, 9: 8.5, 10: 7.75}, budget=200.0)
+    row = next(r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10)) if r["line_id"] == "vendor_a")
+    assert row["mtd_usd"] == 7.75 and row["data_through"] == "2026-03-10" and row["status"] != "stale"
+
+
+def test_a_drop_to_zero_after_revisions_shows_the_last_revision_as_stale() -> None:
+    stored = provider_days("vendor_a", {7: 9.0, 8: 8.5, 9: 7.75, 10: 0.0}, budget=200.0)
+    row = next(r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10)) if r["line_id"] == "vendor_a")
+    assert row["mtd_usd"] == 7.75 and row["data_through"] == "2026-03-09" and row["status"] == "stale"
+
+
 @pytest.mark.parametrize(
     ("good", "now"),
     [(9.0, 7.99), (100.0, 97.99)],  # just past max(1, 2% of the good figure)
@@ -1645,7 +1657,11 @@ def test_fell_from_finds_the_last_good_day_and_skips_an_earlier_fall() -> None:
     assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 0.0, d[4]: 0.0}, d[4]) == (d[2], 9.0)
     assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 8.995}, d[3]) is None
     assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 8.5}, d[3]) is None  # a refund: under $1 and 2%
-    assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 8.5, d[4]: 0.0}, d[4]) == (d[2], 9.0)  # 8.5 fell a cent+
+    assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 8.5, d[4]: 0.0}, d[4]) == (d[3], 8.5)  # 8.5 is a good revision
+    # Two revisions, each within tolerance of the one before: 7.75 is compared with 8.50, not 9.00.
+    assert fell_from({d[1]: 9.0, d[2]: 8.5, d[3]: 7.75}, d[3]) is None
+    # A real drop to 0 after them is flagged against the last good revision, 7.75.
+    assert fell_from({d[1]: 9.0, d[2]: 8.5, d[3]: 7.75, d[4]: 0.0}, d[4]) == (d[3], 7.75)
     assert fell_from({d[1]: 5.0, d[2]: None, d[3]: 0.0}, d[3]) is None  # nothing known to compare with
     assert fell_from({d[1]: 5.0, d[2]: 9.0}, d[2]) is None
 
