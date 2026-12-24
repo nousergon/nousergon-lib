@@ -1,19 +1,20 @@
 """The FILLING arms' selection rule — one implementation, two consumers.
 
-Normative sources: ``champion-challenger-policy.md`` §3–4 (an arm is measured
-on the same basis it is served) and ``shared-code-policy.md`` (the
-second-adoption trigger). Tracked as ``alpha-engine-config-I9338``.
+An arm is measured on the same basis it is served: the rule that ranks a
+pool, and the rule that maps a within-pool rank onto the shared score band,
+must be the one rendered in the shadow artifact and the one the executor
+serves. Two copies would drift.
 
 WHY THIS MODULE EXISTS
 ----------------------
-``alpha-engine-config-I9307`` required the champion arm to write its picks to a
-comparable artifact so it could be scored on the same basis as its challengers.
-The shadow is written in **crucible-research** (``producers/filling_arms.py``),
-because the executor synthesizes picks only for the arm that is *currently*
-champion — an executor-side capture would go dark on the incumbent the moment
-the pointer moved (§3).
+The champion arm must write its picks to a comparable artifact, so it can be
+scored on the same basis as its challengers. The shadow is written in
+**crucible-research** (``producers/filling_arms.py``), because the executor
+synthesizes picks only for the arm that is *currently* champion — an
+executor-side capture would go dark on the incumbent the moment the pointer
+moved.
 
-The consequence was that the selection rule existed in two repos:
+The consequence was that the selection rule existed in two repositories:
 
 * ``crucible-research/producers/filling_arms.py`` — ``rank_by_alpha``,
   ``rank_to_score``;
@@ -23,11 +24,11 @@ The consequence was that the selection rule existed in two repos:
 
 WHY IT MATTERS EVEN THOUGH THE RULE IS THREE LINES
 --------------------------------------------------
-Small is what makes the drift risk insidious. A divergence between the two
-copies would not crash anything — it would produce a shadow that scores a rule
-the executor does not serve, i.e. **a track record that means something other
-than what it claims**. That is worse than the defect ``-I9307`` closed, because
-the artifact would still look healthy.
+Its smallness is what makes the drift risk insidious. A divergence between
+the two copies would not crash anything — it would produce a shadow that
+scores a rule the executor does not serve, i.e. **a track record that means
+something other than what it claims**. That is worse than the missing shadow
+it replaced, because the artifact would still look healthy.
 
 WHAT IS AND IS NOT HERE
 -----------------------
@@ -54,7 +55,7 @@ __all__ = [
 #: The score band the selection-producer slot maps rank onto. Declared here
 #: because both consumers must agree on it for their scores to be comparable,
 #: but every call site takes them as arguments — the executor reads them from
-#: its private ``risk.yaml`` (``champion_score_floor`` /
+#: its own ``risk.yaml`` (``champion_score_floor`` /
 #: ``champion_score_ceiling``), and a library constant must never be the thing
 #: that silently overrides an operator's configured value.
 DEFAULT_SCORE_FLOOR = 60.0
@@ -72,7 +73,7 @@ def rank_to_score(rank_fraction: float, floor: float, ceiling: float) -> float:
     (a 0-100 technical composite, a subjective analyst rating, a rank band) are
     put on one scale here rather than being gated at different effective
     thresholds — which would make the slot a comparison of score scales rather
-    than of selection rules (``champion-challenger-policy.md`` §4).
+    than of selection rules.
 
     ``rank_fraction`` is clamped rather than rejected: a caller computing
     ``rank / (pool_size - 1)`` on a one-name pool legitimately produces 0.0,
@@ -97,10 +98,9 @@ def rank_by_alpha(rows: Sequence[tuple[str, float]]) -> list[tuple[str, float]]:
     the same alpha must land in the same order on every machine and in every
     process, or the shadow the leaderboard scores and the set the executor
     serves can differ on a tie — and the recorded track record becomes
-    unverifiable, which is the only asset this loop has
-    (``champion-challenger-policy.md`` §3.1). Python's sort is stable, so
-    relying on input order would make the result a property of whatever
-    produced the rows (a DataFrame's row order, a dict's insertion order)
-    rather than of the rule.
+    unverifiable, which is the only asset this loop has. Python's sort is
+    stable, so relying on input order would make the result a property of
+    whatever produced the rows (a DataFrame's row order, a dict's insertion
+    order) rather than of the rule.
     """
     return sorted(rows, key=lambda row: (-row[1], row[0]))

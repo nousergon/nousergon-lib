@@ -161,7 +161,9 @@ def test_a_record_cut_short_stops_every_later_deploy(settled: Path) -> None:
     assert not unchanged(settled)
 
 
-@pytest.mark.parametrize("argv", [["check"], ["deploy-missing", "--repository", "x"], ["check-repository"]])
+@pytest.mark.parametrize(
+    "argv", [["check"], ["deploy-missing", "--repository", "x"], ["check-repository"], ["deploy", "--set-aside"]]
+)
 def test_another_command_of_the_deployer_ends_without_doing_its_work(settled: Path, argv: list[str]) -> None:
     assert not deploy_idle.unchanged(["--config", f"{settled}/current/config/config.yaml", *argv])
 

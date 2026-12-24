@@ -1,17 +1,12 @@
 """The per-arm score ladder — 1, 2, 3, … N-week scores, recomputed every cycle.
 
-**Brian's ruling, 2026-08-29, verbatim:**
-
-    "we should have a new score each week. an arm should win if the longest
-    running score possible outperforms the champion. so each arm should have
-    1, 2, 3, 4, 52, 53, 54 etc week scores, and the longest running score for
-    each arm is the score that is compared."
-
 The ladder IS the track record: rung ``h`` is the arm's mean score over the
 trailing ``h`` calendar weeks ending at ``as_of``, for every ``h`` from 1 up
 to the rung that covers the arm's whole history. Every rung is emitted every
 cycle, so the shape of an arm's performance across horizons is a durable
-artifact rather than a number somebody recomputed on demand.
+artifact rather than a number somebody recomputed on demand. Every arm
+therefore carries 1, 2, 3, 4, … week scores, and the longest running score an
+arm has is the one compared against the champion.
 
 **The ladder is a REPORT; it is not where the decision is taken.** The
 decision uses the longest window two arms actually share
@@ -25,7 +20,7 @@ pre-registered statistic into a search over 52 horizons, which IS mining and
 which the DSR/PBO battery of §5.1 is not measuring — those deflate for
 strategy trials, not for a horizon search taken inside a single trial.
 :func:`best_rung` deliberately does not exist. If you are here to add it,
-the answer is no; take it to Brian as a policy amendment.
+the answer is no; it needs a policy amendment first.
 """
 
 from __future__ import annotations
@@ -88,10 +83,9 @@ class ScoreLadder:
 
     ``lineage`` is carried through from :attr:`ArmSeries.lineage` unread. It
     is the ONLY reason a verdict artifact can say whether a champion's score
-    series rests on one upstream version or several
-    (`alpha-engine-config-I9903`): the pointer decision and the ladder are
-    emitted per cycle, while the produce-time provenance lived only in each
-    constituent day's run manifest.
+    series rests on one upstream version or several: the pointer decision and
+    the ladder are emitted per cycle, while the produce-time provenance lived
+    only in each constituent day's run manifest.
     """
 
     arm_id: str
@@ -109,7 +103,8 @@ class ScoreLadder:
 
     @property
     def longest(self) -> LadderRung | None:
-        """The full-history rung — the one Brian's ruling calls "the score"."""
+        """The full-history rung — the arm's longest running score, which is
+        the one compared against the champion."""
         return self.rungs[-1] if self.rungs else None
 
     def to_dict(self) -> dict[str, object]:

@@ -149,7 +149,7 @@ def _work(root: Path, idle: Idle) -> str:
 
 def unchanged(argv: Sequence[str]) -> bool:
     """Whether the run that `host_deploy` was started for with `argv` has nothing to do. It logs the answer."""
-    if "deploy" not in argv or "--config" not in argv:
+    if "deploy" not in argv or "--config" not in argv or "--set-aside" in argv:  # a person's step always runs
         return False
     config = Path(argv[argv.index("--config") + 1])
     if config.parts[-3:-1] != ("current", "config"):

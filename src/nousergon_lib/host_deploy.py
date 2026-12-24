@@ -1,6 +1,6 @@
 """Deploy a product from the `deploy:` section of its configuration file, with no product code.
 
-`python -m nousergon_lib.host_deploy --config FILE deploy|check|contract` maps the section
+`python -m nousergon_lib.host_deploy --config FILE deploy [--set-aside]|check|contract` maps the section
 to a `host_release.ReleaseSpec`. The product's folder holds that file and either static
 systemd units in `units/` or a `render` command that writes them; its hash lock must include
 this package, because each release is validated and later deployed by its own copy. A unit file
@@ -100,6 +100,8 @@ from nousergon_lib.host_release import (
     CommandFailed,
     Deployer,
     HealthObservation,
+    Preflight,
+    ProbeFailed,
     Refused,
     ReleasePin,
     ReleaseSpec,
@@ -180,7 +182,8 @@ class Health(_Section):
     #: Each must exit 0. A run with nothing else to do starts them without the deploy lock (`deploy_idle`).
     commands: tuple[Argv, ...] = ()
     #: Prints JSON with the `pid` that is ready and the configuration path (`release`) it started
-    #: from. Required with `workers`: nothing else says which release a process runs.
+    #: from. Required with `workers`: nothing else says which release a process runs. A report that
+    #: exits non-zero but prints a JSON object says which release runs in the same `release` field.
     report: Argv | None = None
 
 
@@ -224,6 +227,10 @@ class Deploy(LockSource):
     #: leaves them out. A count, not a second list: a running deployer too old to know this key
     #: still runs them all.
     qualify_changes: int = Field(default=0, ge=0)
+    #: The operator's admission check, run as the deploy runs, after qualification and before
+    #: activation (`host_release.Preflight`); its timeout is required with it.
+    preflight: Argv | None = Field(default=None, min_length=1)
+    preflight_timeout_seconds: int | None = Field(default=None, ge=1, le=host_release.PREFLIGHT_SECONDS_MAX)
 
     @model_validator(mode="after")
     def _complete(self) -> Self:
@@ -231,6 +238,8 @@ class Deploy(LockSource):
             raise ValueError("workers require health.report")
         if self.qualify_changes > len(self.qualify):
             raise ValueError("qualify_changes counts more commands than qualify has")
+        if (self.preflight is None) != (self.preflight_timeout_seconds is None):
+            raise ValueError("preflight and preflight_timeout_seconds are set together")
         return self
 
 
@@ -360,6 +369,9 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
 
     def load_pin(config: Path) -> ReleasePin:
         stated = load(config, other_release=True)
+        argv, timeout = stated.preflight, stated.preflight_timeout_seconds
+        # Only a release's own copy is ever admitted, and `{release}` is the folder above its config.
+        values = {"release": config.parent.parent, "config": config}
         return ReleasePin(
             version=stated.release.version,
             lock_sha256=stated.release.lock_sha256,
@@ -375,6 +387,7 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
             lock_path=stated.lock_path,
             prepare=stated.prepare,
             staged=stated.release.staged,
+            preflight=Preflight(tuple(_filled(argv, values)), timeout) if argv and timeout else None,
         )
 
     def filled(argv: Sequence[str], release: Path) -> list[str]:
@@ -418,7 +431,10 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
         for number, argv in enumerate(stated.health.commands):
             _ = passes(f"commands[{number}]", argv)
         if stated.health.report:
-            state = cast(dict[str, object], json.loads(passes("report", stated.health.report)))
+            try:
+                state = cast(dict[str, object], json.loads(run(filled(stated.health.report, release))))
+            except CommandFailed as failure:  # which release runs is read from what it printed, never shown
+                raise ProbeFailed(f"report exited {failure.returncode}", reported_release(failure.stdout)) from None
             return HealthObservation(str(state["pid"]), str(state["release"]))
         return HealthObservation(None, config)
 
@@ -453,6 +469,16 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
     )
 
 
+def reported_release(stdout: str) -> str | None:
+    """The configuration path (`release`) a failed readiness report printed, None when it printed none."""
+    try:
+        state = cast(object, json.loads(stdout))
+    except ValueError:
+        return None
+    release = cast(dict[str, object], state).get("release") if isinstance(state, dict) else None
+    return release if isinstance(release, str) else None
+
+
 def static_units(folder: Path, render: Argv | None) -> Path | None:
     """The folder's `units/`, or None when `render` writes the units; having both or neither is refused."""
     units = folder / "units"
@@ -466,6 +492,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--config", type=Path, required=True)
     steps = parser.add_subparsers(dest="step", required=True)
     deploy = steps.add_parser("deploy", help="reconcile this host once with the configuration repository")
+    _ = deploy.add_argument(
+        "--set-aside", action="store_true", help="move an open activation record aside, under the deploy lock"
+    )
     missing = steps.add_parser("deploy-missing", help="install the listed products that are not live yet")
     _ = missing.add_argument("--repository", type=Path, required=True)
     for command in (deploy, missing):
@@ -480,19 +509,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         rehearsal = candidate is not None and is_candidate(candidate)
         if args.step == "deploy-missing":
             return deploy_missing(args.config, args.repository, rehearsal=rehearsal)
-        return step(args.step, args.config, getattr(args, "alarm", None), candidate=rehearsal)
+        set_aside = cast(bool, getattr(args, "set_aside", False))
+        return step(args.step, args.config, getattr(args, "alarm", None), candidate=rehearsal, set_aside=set_aside)
     except Exception as failure:
         print(json.dumps({"ok": False, "reason": reason(failure)}, sort_keys=True), file=sys.stderr)
         return 1
 
 
-def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False) -> int:
+def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False, set_aside: bool = False) -> int:
     if name == "check-repository":
         return check_repository(config)
     block = load(config)
+    if name == "deploy" and set_aside:
+        deploy_idle.forget(block.root)
+        return host_release.set_aside(spec(block, candidate=candidate))
     if name == "deploy":
         release, started = spec(block, candidate=candidate), time.time()
-        store = _print_result if candidate else host_release.publisher(release)
+        deployer = host_release.Deployer(release)
+        store = _print_result if candidate else host_release.publisher(release, deployer.findings)
 
         def publish(status: str, summary: str) -> None:  # called under the deploy lock, whatever the result
             deploy_idle.forget(block.root)
@@ -500,7 +534,7 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
             if status == "ok" and block.credentials:
                 _let_the_next_runs_be_short(block, started)
 
-        return host_release.main(release, publish=publish)
+        return host_release.main(release, publish=publish, deployer=deployer)
     if name == "contract":
         return host_release.describe(block.product, block.metric.namespace, alarm)
     check(config, block)
@@ -584,7 +618,7 @@ def deploy_missing(listed: Path, repository: Path, *, rehearsal: bool) -> int:
                 if not (wanted.root / "current").is_symlink():
                     # A first install that failed is tried again: nothing runs that holding it protects, and on
                     # a new host the cause is often what another product or the network did not bring yet.
-                    for held in (wanted.root / "releases").glob("*/.held"):
+                    for held in (*wanted.root.glob("held/*"), *wanted.root.glob("releases/*/.held")):
                         held.unlink()
                 run = host_release.rehearse if rehearsal else host_release.main
                 outcome = ("rehearsed" if rehearsal else "installed") if run(wanted) == 0 else "failed"
