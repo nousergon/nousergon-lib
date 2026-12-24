@@ -212,6 +212,56 @@ def test_a_day_that_was_missed_leaves_a_gap_for_good(
 
 
 @mock_aws
+def test_an_unchanged_repository_is_downloaded_again_every_day(
+    github: dict[str, bytes | int], server: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket=BUCKET)
+    monkeypatch.setenv("DATABASE_URL", server)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    monkeypatch.setattr(repo_lines, "list_org_repos_archived_flags", lambda *_: {"example/a": False})
+    github["a"] = packed(TREE)
+    downloads: list[str] = []
+    whole = packed(TREE)
+
+    def counted(request: urllib.request.Request) -> io.BytesIO:
+        downloads.append(request.full_url)
+        return io.BytesIO(whole)
+
+    monkeypatch.setattr(repo_lines, "safe_urlopen", counted)
+    for day in (NOW, NOW + timedelta(days=1)):
+        assert [item.state for item in repo_lines.measure("example", ("a",), BUCKET, "repo-lines", True, day)] == ["ok"]
+    assert len(downloads) == 1  # the second day found the commit's figures already stored, so asked for no tarball
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert [line["counted"] for line in logged if line["step"] == "count"] == [True, False]
+    assert [line["reused"] for line in logged if line["step"] == "store"] == [1]
+    with psycopg2.connect(server) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT commit_sha, code, config, docs, languages FROM repo_lines_daily"
+                       " WHERE repo = 'a' ORDER BY day")
+        stored = cursor.fetchall()
+    conn.close()
+    assert [(row[0], row[1], row[2], row[3]) for row in stored] == [(HEAD, 5, 6, 5)] * 2
+    assert stored[0][4] == stored[1][4]
+
+
+@mock_aws
+def test_a_past_day_at_a_stored_commit_is_counted_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    lines = repo_lines.Lines(commit=HEAD, code=7, config=1, docs=2, unknown_files=0, generated_files=0,
+                             languages={"Python": {"files": 1, "source": 7, "comments": 0}})
+    head = repo_lines._Commit.model_validate(commit(HEAD, NOW - timedelta(days=2)))
+    monkeypatch.setattr(repo_lines, "commits_at", lambda _o, _r, _t, _h, moments: dict.fromkeys(moments, HEAD))
+
+    def refuse(*_: object) -> repo_lines.Lines:
+        raise AssertionError("a stored commit is downloaded again")
+
+    monkeypatch.setattr(repo_lines, "measure_repo", refuse)
+    found = repo_lines.missing_days("example", "t", NOW, {"a": head}, [], "r", {("a", HEAD): lines})
+    # The branch was at HEAD on all three days, so each takes its figures from what is stored, and none is downloaded.
+    assert found == {((NOW - timedelta(days=days)).date(), "a"): lines for days in repo_lines.CHANGE_DAYS}
+
+
+@mock_aws
 def test_no_list_of_repositories_reads_as_nothing_to_count(monkeypatch: pytest.MonkeyPatch) -> None:
     boto3.client("s3", region_name="us-east-1").create_bucket(Bucket=BUCKET)
     monkeypatch.setenv("GITHUB_TOKEN", "t")

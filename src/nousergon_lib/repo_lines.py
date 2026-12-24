@@ -11,6 +11,9 @@ A change needs a row for that earlier day. When there is none, because the day w
 run, the run counts the commit the default branch was at then. A repository that did not exist yet, or that can't
 be counted at that commit, has no figure for that change.
 
+A commit that is already stored is not counted again, so a new version of pygount changes a repository's figures at
+its next commit.
+
 ``config`` is code lines in data and configuration languages, ``code`` those in every other language, and
 ``docs`` comments, Markdown and plain text. Pygount leaves out blank lines and lines of brackets only, binary
 files, which include UTF-16 without a byte-order mark, generated files and lock files. Copies of a file all
@@ -109,6 +112,9 @@ VIEW = """CREATE OR REPLACE VIEW repo_lines_page AS
     LEFT JOIN sizes d30 ON d30.repo = newest.repo AND d30.day = newest.day - 30"""
 HISTORY = """SELECT day, repo, commit_sha, code, config, docs, unknown_files, generated_files, observed_at
     FROM repo_lines_daily WHERE day > %s ORDER BY day, repo"""
+#: The figures already stored per repository and commit, newest row first, or nothing when the table was never made.
+KNOWN = """SELECT repo, commit_sha, code, config, docs, unknown_files, generated_files, languages
+    FROM repo_lines_daily WHERE to_regclass('repo_lines_daily') IS NOT NULL ORDER BY day DESC"""
 
 
 class _Parent(BaseModel):
@@ -311,22 +317,49 @@ def _log(step: str, run_id: str, **fields: object) -> None:
     print(json.dumps({"component": "repo-lines", "step": step, "run_id": run_id, **fields}), flush=True)
 
 
+def known(database_url: str, repos: Sequence[str]) -> dict[tuple[str, str], Lines]:
+    """The figures stored in ``repo_lines_daily``, by repository and commit, newest row first.
+
+    A table that was never made holds nothing. Reads under the timeouts :func:`store` writes under.
+    """
+    import psycopg2
+
+    with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn.cursor() as cursor:
+        cursor.execute("SET LOCAL statement_timeout = '30s'")
+        cursor.execute(KNOWN)
+        rows = cast("list[tuple[str, str, int, int, int, int, int, dict[str, dict[str, int]]]]", cursor.fetchall())
+    figures: dict[tuple[str, str], Lines] = {}
+    for repo, commit, code, config, docs, unknown, generated, languages in rows:
+        if repo in repos and (repo, commit) not in figures:
+            figures[repo, commit] = Lines(commit=commit, code=code, config=config, docs=docs,
+                                          unknown_files=unknown, generated_files=generated, languages=languages)
+    return figures
+
+
+def at_commit(org: str, repo: str, commit: str, token: str, known: dict[tuple[str, str], Lines]) -> Lines:
+    """The figures of ``repo`` at ``commit``: from ``known`` when it holds them, or else counted and added to it."""
+    if (repo, commit) not in known:
+        known[repo, commit] = measure_repo(org, repo, commit, token)
+    return known[repo, commit]
+
+
 def missing_days(org: str, token: str, now: datetime, heads: Mapping[str, _Commit], rows: Sequence[Mapping[str, object]],
-                 run_id: str) -> dict[tuple[date, str], Lines]:
-    """Count each repository as it was on the days a change needs and the table lacks."""
+                 run_id: str, known: Mapping[tuple[str, str], Lines]) -> dict[tuple[date, str], Lines]:
+    """Count each repository as it was on the days a change needs and the table lacks.
+
+    A commit that ``known`` holds gives its figures without a download.
+    """
     stored = {(row["day"], row["repo"]) for row in rows}
     found: dict[tuple[date, str], Lines] = {}
+    reusable = known if isinstance(known, dict) else dict(known)
     for repo, head in heads.items():
         moments = {moment.date(): moment for moment in (now - timedelta(days=days) for days in CHANGE_DAYS)
                    if (moment.date().isoformat(), repo) not in stored}
         if not moments:
             continue
         try:
-            counted: dict[str, Lines] = {}
             for day, commit in commits_at(org, repo, token, head, moments).items():
-                if commit not in counted:
-                    counted[commit] = measure_repo(org, repo, commit, token)
-                found[day, repo] = counted[commit]
+                found[day, repo] = at_commit(org, repo, commit, token, reusable)
         except NotCounted as exc:
             _log("earlier-days", run_id, repo=repo, state="unknown", detail=str(exc))
     return found
@@ -338,29 +371,34 @@ def measure(org: str, repos: Sequence[str], bucket: str, check_id: str, publish:
         raise RuntimeError("GitHub listed no repository")
     run_id, token = uuid4().hex, required_env("GITHUB_TOKEN")
     database_url = required_env("DATABASE_URL") if publish else ""
+    # A dry run has no database, so it reuses nothing. A failed read ends the run, as a failed write does.
+    reused_figures: dict[tuple[str, str], Lines] = known(database_url, repos) if publish else {}
     heads: dict[str, _Commit] = {}
     found: dict[tuple[date, str], Lines] = {}
+    reused = 0
     measured: list[Measurement] = []
     for repo in repos:
         try:
             head = newest(org, repo, token)
-            lines = found[now.date(), repo] = measure_repo(org, repo, head.sha, token)
+            counted = (repo, head.sha) not in reused_figures
+            lines = found[now.date(), repo] = at_commit(org, repo, head.sha, token, reused_figures)
             heads[repo] = head
+            reused += not counted
             state, detail = "ok", f"{lines.code:,} code, {lines.config:,} config, {lines.docs:,} docs"
         except NotCounted as exc:
-            state, detail = "unknown", str(exc)
-        _log("count", run_id, repo=repo, state=state, detail=detail)
+            counted, state, detail = False, "unknown", str(exc)
+        _log("count", run_id, repo=repo, state=state, detail=detail, counted=counted)
         measured.append(Measurement(key=f"repo:{repo}", state=state, detail=detail, observed_at=now,
                                     max_age=MAX_AGE, final_at=now))
     if publish:
         rows = store(database_url, now.date(), repos, found, now, run_id)
-        earlier = missing_days(org, token, now, heads, rows, run_id)
+        earlier = missing_days(org, token, now, heads, rows, run_id, reused_figures)
         rows = store(database_url, now.date(), repos, earlier, now, run_id)
         body = json.dumps({"generated_utc": now.isoformat(), "rows": rows}).encode()
         key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/rows.json", rehearsal.rehearsal_token())
         _ = cast("_S3", importlib.import_module("boto3").client("s3")).put_object(
             Bucket=bucket, Key=key, Body=body, ContentType="application/json")
-        _log("store", run_id, stored=len(found), earlier=len(earlier), published=len(rows))
+        _log("store", run_id, stored=len(found), earlier=len(earlier), reused=reused, published=len(rows))
     return measured
 
 
