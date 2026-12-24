@@ -13,7 +13,11 @@ where the console's dashboards read them:
   under ``state_from``, as an event-driven component does when a scheduled check tests it. A check with no file
   has no row, which the console shows as unknown, never as healthy. An older file never replaces a newer row.
   A check whose file cannot be read keeps its last row, which ages to stale, and the run's verdict names it; the
-  other checks are still written.
+  other checks are still written. A ``github-actions`` component publishes no check of its own, so with
+  ``--workflow-check CHECK_ID`` it takes its result from that check's ``rows.json``, from the row whose ``origin``
+  is its own, when it names no ``state_from`` and has no ``latest.json`` under its own id. Its own file always
+  wins, however old; a component without a matching row stays unknown. A ``rows.json`` of another shape counts as
+  a check that could not be read; a missing one is no fault.
 - ``metric_day``: one number per check, metric, subject and day, for the metrics a row declares under ``metrics``
   (``name``, ``block``, ``unit`` and, when the check measures several things, ``subject``: the row field that
   names each one, such as a repository). A number comes from a row with a ``day`` in the check's ``rows`` list,
@@ -21,8 +25,9 @@ where the console's dashboards read them:
   the check ran. The newest read of a day wins, so a check states a day figure, never a count per run.
 
 The view ``component_now`` joins each component to its check's result and says its state: ``unknown`` with no
-result, ``stale`` when a scheduled component's result is older than its cadence times 1.5 plus two hours, and
-otherwise the result's own status. An event-driven component is never stale. A cadence given as a calendar
+result, ``stale`` when a scheduled component's result is older than the longer of the component's cadence and the
+result's own, times 1.5 plus two hours, and otherwise the result's own status. A component without a cadence is
+never stale. An event-driven component is never stale. A cadence given as a calendar
 symbol counts as the longest ordinary gap it allows: a week for Saturday, three days, a weekend, for a trading day.
 
 The console's dashboards read the views ``component_now``, ``metric_day_product``, ``metric_latest`` and
@@ -120,7 +125,9 @@ SELECT c.component_id, c.product, c.owning_repo, c.lifecycle, c.cadence_minutes,
     CASE
         WHEN r.check_id IS NULL THEN 'unknown'
         WHEN c.cadence_minutes IS NOT NULL
-            AND r.ran_at < now() - (c.cadence_minutes * %s + %s) * interval '1 minute' THEN 'stale'
+            AND r.ran_at < now() - (greatest(c.cadence_minutes, coalesce(r.cadence_minutes, 0)) * %s + %s)
+                * interval '1 minute'
+            THEN 'stale'
         ELSE r.status
     END AS state,
     now() - r.ran_at AS age, r.status AS result_status, r.summary, r.ran_at, r.run_id
@@ -200,6 +207,25 @@ class _RowsDocument(BaseModel):
     rows: list[object]
 
 
+class _WorkflowRow(BaseModel):
+    """One workflow's state, as the workflow check's ``rows.json`` records it."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    origin: str
+    state: str
+    detail: str
+
+
+class _WorkflowRowsDocument(BaseModel):
+    """The workflow check's ``rows.json``. Any other shape is refused, and the file counts as unreadable."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    generated_utc: AwareDatetime
+    rows: list[_WorkflowRow]
+
+
 @dataclass(frozen=True)
 class Component:
     component_id: str
@@ -209,6 +235,10 @@ class Component:
     cadence_minutes: int | None
     state_from: str
     metrics: tuple[Metric, ...]
+    #: What runs the component and how, from the registry row. Read, never stored: the workflow check's rows
+    #: name a workflow by its origin, and only a ``github-actions`` one can take its state from there.
+    origin: str = ""
+    substrate: str = ""
 
 
 @dataclass(frozen=True)
@@ -310,7 +340,7 @@ def components(
         key = folder or repo
         found.append(Component(component_id=component_id, product=products.get(key, key), owning_repo=repo,
                                lifecycle=row.lifecycle, cadence_minutes=_cadence(row), state_from=state_from,
-                               metrics=metrics))
+                               metrics=metrics, origin=row.origin, substrate=row.substrate))
     if problems:
         raise component_registry.RegistryError(problems)
     return found
@@ -401,10 +431,20 @@ def _get_json(s3: _S3, bucket: str, key: str) -> object | None:
     return cast(object, json.loads(body))
 
 
+def _workflow_cadence(s3: _S3, bucket: str, workflow_check: str) -> int | None:
+    """The cadence of the workflow check itself, from its ``latest.json``; ``None`` when it has none."""
+    raw = _get_json(s3, bucket, f"{CHECKS_PREFIX}{workflow_check}/latest.json")
+    return None if raw is None else _Envelope.model_validate(raw).cadence_minutes
+
+
 def read_results(
-    s3: _S3, bucket: str, found: Sequence[Component]
-) -> tuple[dict[str, Result], list[MetricDay], dict[str, str]]:
-    """Each check's newest result and its metric rows, and each check whose files could not be read, with why."""
+    s3: _S3, bucket: str, found: Sequence[Component], workflow_check: str | None = None
+) -> tuple[dict[str, Result], list[MetricDay], dict[str, str], list[str]]:
+    """Each check's newest result and its metric rows, and each check whose files could not be read, with why.
+
+    ``workflow_check`` names a check publishing ``rows.json``: a ``github-actions`` component whose own file is
+    missing takes its result from that check's row for its origin. The components that did are returned too.
+    """
     metrics: dict[str, dict[str, Metric]] = {}
     for component in found:
         metrics.setdefault(component.state_from, {}).update({metric.name: metric for metric in component.metrics})
@@ -431,16 +471,50 @@ def read_results(
         for item in [*day_rows(check_id, history_rows, wanted, envelope.run_id),
                      *day_rows(check_id, envelope.rows, wanted, envelope.run_id), *finding_rows(envelope, wanted)]:
             rows[(item.check_id, item.metric, item.subject, item.day)] = item
-    return results, list(rows.values()), unreadable
+    from_workflow: list[str] = []
+    if workflow_check is not None:
+        # A component's own file is already in ``results``, and its own record always wins, however old it is.
+        owned = {
+            item for item in found
+            if item.substrate == "github-actions" and item.state_from == item.component_id
+            and item.component_id not in results
+        }
+        try:
+            raw = _get_json(s3, bucket, f"{CHECKS_PREFIX}{workflow_check}/rows.json")
+            if raw is not None:
+                document = _WorkflowRowsDocument.model_validate(raw)
+                by_origin = {row.origin: row for row in document.rows}
+                cadence = _workflow_cadence(s3, bucket, workflow_check)
+                for component in sorted(owned, key=lambda item: item.component_id):
+                    row = by_origin.get(component.origin)
+                    if row is not None:
+                        results[component.component_id] = Result(component.component_id, row.state, row.detail,
+                                                                 document.generated_utc, cadence, None)
+                        from_workflow.append(component.component_id)
+        except (ClientError, ValueError) as exc:
+            unreadable[workflow_check] = type(exc).__name__
+    return results, list(rows.values()), unreadable, sorted(from_workflow)
+
+
+def _stale_after(component: Component, result: Result) -> timedelta | None:
+    """How old the result may be before it reads as stale, or ``None`` when nothing states a cadence.
+
+    The longer of the component's cadence and the result's own, times the factor plus the slack: a workflow that
+    runs hourly but is graded daily is not stale all day. A component that states no cadence of its own, as an
+    event-driven one does not, is never stale, as before.
+    """
+    if component.cadence_minutes is None:
+        return None
+    longer = max(component.cadence_minutes, result.cadence_minutes or 0)
+    return timedelta(minutes=longer * STALE_FACTOR + STALE_SLACK_MINUTES)
 
 
 def state(component: Component, result: Result | None, now: datetime) -> str:
     """The state ``component_now`` shows, by the same rule as its SQL: unknown, stale or the result's status."""
     if result is None:
         return "unknown"
-    if component.cadence_minutes is not None and now - result.ran_at > timedelta(
-        minutes=component.cadence_minutes * STALE_FACTOR + STALE_SLACK_MINUTES
-    ):
+    allowed = _stale_after(component, result)
+    if allowed is not None and now - result.ran_at > allowed:
         return "stale"
     return result.status
 
@@ -509,6 +583,8 @@ class Options:
     schema: str
     check_id: str
     publish: bool
+    #: The check whose ``rows.json`` holds the state of each GitHub Actions workflow, when one does.
+    workflow_check: str | None = None
 
 
 def measure(options: Options, now: datetime) -> list[Measurement]:
@@ -544,13 +620,16 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     registry = stated("registry", True,
                       f"{len(found)} components at {commit[:12]}, {with_metrics} with metrics, {len(checks)} checks to read")
     try:
-        results, metric_rows, unreadable = read_results(s3, options.bucket, found)
+        results, metric_rows, unreadable, from_workflow = read_results(s3, options.bucket, found,
+                                                                            options.workflow_check)
     except Exception as exc:  # noqa: BLE001 - listing or credentials failed for every check
         return [registry, stated("results", False, f"could not be read: {failure_location(exc)}"),
                 stated("store", False, "nothing written, because no result could be read")]
     states = [state(item, results.get(item.state_from), now) for item in found]
     counts = ", ".join(f"{states.count(name)} {name}" for name in sorted(set(states)))
     detail = f"{len(results)} of {len(checks)} checks have a result; components: {counts}"
+    if from_workflow:
+        detail += f"; {len(from_workflow)} took their state from {options.workflow_check}"
     if unreadable:
         named = ", ".join(f"{check_id} ({why})" for check_id, why in sorted(unreadable.items()))
         detail = f"{len(unreadable)} checks could not be read: {named}. {detail}"
@@ -597,13 +676,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                             help="Postgres schema of the tables; default %(default)s")
     _ = parser.add_argument("--check-id", default="console-metrics", type=_pattern(_SEGMENT, "a check id"),
                             help="default %(default)s")
+    _ = parser.add_argument("--workflow-check", type=_pattern(_SEGMENT, "a check id"), metavar="CHECK_ID",
+                            help="the check whose rows.json holds each GitHub Actions workflow's state; without it "
+                                 "nothing changes")
     _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
     _ = parser.add_argument("--grace-minutes", type=int, required=True, help="minutes a run may be late")
     _ = parser.add_argument("--publish", action="store_true", help="write and publish; only the scheduled unit does")
     args = parser.parse_args(argv)
     options = Options(bucket=cast(str, args.bucket), registry_repo=cast(str, args.registry_repo),
                       product_map=cast("Path | None", args.product_map), schema=cast(str, args.schema),
-                      check_id=cast(str, args.check_id), publish=cast(bool, args.publish))
+                      check_id=cast(str, args.check_id), publish=cast(bool, args.publish),
+                      workflow_check=cast("str | None", args.workflow_check))
     now = datetime.now(timezone.utc)
     return run_check(
         options.check_id, lambda: measure(options, now), label="Console tables", expected=EXPECTED,
