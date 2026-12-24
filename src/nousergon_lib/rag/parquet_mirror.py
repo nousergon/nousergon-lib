@@ -1,11 +1,10 @@
-"""S3 parquet mirror of the RAG corpus — batch-read tier (config#2958).
+"""S3 parquet mirror of the RAG corpus — batch-read tier.
 
 ``rag.documents`` + ``rag.chunks`` live only in Neon today; every batch
 consumer (``filing_change_detection``, evals, future backtests) that needs
-to scan the corpus does so by querying Neon directly, which is the exact
-shape of the 2026-07-16 egress lockout (config-I2780/I2938 audit) — Neon's
-free-tier 5GB/month transfer quota is a binding constraint, not a
-theoretical one.
+to scan the corpus does so by querying Neon directly. Neon's free-tier
+5GB/month transfer quota is a binding constraint, so batch consumers must
+not hit Neon for full corpus scans.
 
 This module gives ingestion a second, append-only write target: one
 parquet file per ingested document, partitioned Hive-style by
@@ -19,11 +18,9 @@ The mirror is intentionally best-effort relative to the Neon write: Neon is
 the system of record (:func:`nousergon_lib.rag.retrieval.ingest_document`
 already committed the document there by the time this is called), so a
 mirror failure must never roll back or fail an otherwise-successful
-ingest — it's logged loudly and left for the next backfill pass
-(``rebuild_parquet_mirror`` — not yet needed since nothing has been
-written any other way yet) to reconcile. Silent failure is not
-acceptable either, hence the ``logger.error`` with full context on any
-write exception.
+ingest — it's logged loudly and left for the next backfill pass to
+reconcile. Silent failure is not acceptable either, hence the
+``logger.error`` with full context on any write exception.
 """
 
 from __future__ import annotations
