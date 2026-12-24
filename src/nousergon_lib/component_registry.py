@@ -167,6 +167,9 @@ class Component(_Model):
     #: The check whose result shows this component's state, when it has none of its own, such as an event-driven
     #: component reported by its product's check.
     state_from: RepositoryName | None = None
+    #: The CloudWatch alarms whose state shows this component's, when no check reports on it. The worst one counts.
+    #: At most 50, one page of the answer.
+    alarms: Annotated[list[Text], Field(min_length=1, max_length=50)] | None = None
     metrics: list[Metric] = []
 
     @model_validator(mode="after")
@@ -186,6 +189,12 @@ class Component(_Model):
                 f"{alert.name or ''} {self.component_id}"
             ):
                 raise ValueError("an alert that must always reach a person can't have send: stored")
+        return self
+
+    @model_validator(mode="after")
+    def _one_source_of_state(self) -> Component:
+        if self.alarms is not None and (self.state_from is not None or self.metrics):
+            raise ValueError("alarms replace the component's check: without state_from, and without metrics")
         return self
 
     @model_validator(mode="after")
