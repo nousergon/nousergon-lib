@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import closing
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -164,3 +165,146 @@ def test_an_unreadable_check_keeps_its_last_result(server: str, tmp_path: Path) 
     with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
         cursor.execute("SELECT component_id, state FROM console.component_now ORDER BY 1")
         assert cursor.fetchall() == [("a", "ok"), ("b", "ok")]
+
+
+def workflow_components(tmp_path: Path) -> list[console_metrics.Component]:
+    return rows(tmp_path, {"release.yaml": (
+        "component_id: release\nowning_repo: example\nlifecycle: in-service\nsubstrate: github-actions\n"
+        "origin: example/.github/workflows/release.yml\ncadence_minutes: 60\n")})
+
+
+def workflow_client(now: datetime = NOW):
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket=BUCKET)
+    client.put_object(Bucket=BUCKET, Key="ops/checks/workflow-health/latest.json", Body=json.dumps({
+        "check_id": "workflow-health", "status": "attention", "summary": "one failed",
+        "ran_at": now.isoformat(), "cadence_minutes": 1440}))
+    client.put_object(Bucket=BUCKET, Key="ops/checks/workflow-health/rows.json", Body=json.dumps({
+        "generated_utc": now.isoformat(), "rows": [{"origin": "example/.github/workflows/release.yml",
+        "state": "attention", "detail": "failing: release failed"}]}))
+    return client
+
+
+@mock_aws
+def test_a_workflow_whose_release_failed_is_shown_as_attention_not_unknown(tmp_path: Path) -> None:
+    client = workflow_client()
+    found = workflow_components(tmp_path)
+    results, metrics, unreadable = console_metrics.read_results(client, BUCKET, found, "workflow-health")
+    assert not metrics and not unreadable
+    result = results["release"]
+    assert (result.status, result.summary, result.ran_at, result.cadence_minutes, result.run_id) == (
+        "attention", "failing: release failed", NOW, 1440, None)
+    assert console_metrics.state(found[0], result, NOW) == "attention"
+    assert console_metrics.tables(found, results, [], NOW).check_result == [
+        ("release", "attention", "failing: release failed", NOW, 1440, None, NOW)]
+    assert console_metrics.read_results(client, BUCKET, found)[0] == {}
+
+
+@mock_aws
+@pytest.mark.parametrize("excluded", ["origin", "substrate", "binding", "self_binding", "missing_rows"])
+def test_a_workflow_without_a_matching_eligible_row_stays_unknown(tmp_path: Path, excluded: str) -> None:
+    client = workflow_client()
+    component = workflow_components(tmp_path)[0]
+    if excluded == "origin":
+        component = replace(component, origin="example/.github/workflows/other.yml")
+    elif excluded == "substrate":
+        component = replace(component, substrate="shared-box")
+    elif excluded in ("binding", "self_binding"):
+        component = replace(component, explicit_state_from=True,
+                            state_from="other" if excluded == "binding" else "release")
+    else:
+        client.delete_object(Bucket=BUCKET, Key="ops/checks/workflow-health/rows.json")
+    results, _, unreadable = console_metrics.read_results(client, BUCKET, [component], "workflow-health")
+    assert results == {} and unreadable == {}
+    assert console_metrics.state(component, None, NOW) == "unknown"
+
+
+@mock_aws
+def test_an_older_own_record_replaces_a_stored_workflow_result(server: str, tmp_path: Path) -> None:
+    import psycopg2
+
+    now = datetime.now(timezone.utc)
+    client = workflow_client(now)
+    found = workflow_components(tmp_path)
+    results, _, _ = console_metrics.read_results(client, BUCKET, found, "workflow-health")
+    previous = console_metrics.tables(found, results, [], now - timedelta(seconds=1))
+    console_metrics.store(server, "console", previous)
+    own_time = now - timedelta(hours=1)
+    client.put_object(Bucket=BUCKET, Key="ops/checks/release/latest.json", Body=json.dumps({
+        "check_id": "release", "status": "ok", "summary": "own record", "ran_at": own_time.isoformat(),
+        "cadence_minutes": 60}))
+    results, _, unreadable = console_metrics.read_results(client, BUCKET, found, "workflow-health")
+    assert not unreadable and not results["release"].from_workflow
+    for _ in range(2):
+        console_metrics.store(server, "console", console_metrics.tables(found, results, [], now))
+    console_metrics.store(server, "console", previous)
+    with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT state, summary, ran_at FROM console.component_now WHERE component_id = 'release'")
+        assert cursor.fetchone() == ("ok", "own record", own_time)
+
+
+@mock_aws
+@pytest.mark.parametrize("body", ['{"rows": []}', '{"generated_utc": "bad", "rows": []}', '{broken'])
+def test_an_unreadable_workflow_file_writes_no_result_and_preserves_stored_components(
+    server: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str
+) -> None:
+    import psycopg2
+
+    now = datetime.now(timezone.utc)
+    client = workflow_client(now - timedelta(days=2))
+    found = workflow_components(tmp_path)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    monkeypatch.setenv("DATABASE_URL", server)
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    monkeypatch.setattr(console_metrics, "read_registry", lambda *_args: (found, "0" * 40))
+    options = console_metrics.Options(BUCKET, "example/registry", None, "console", "console-metrics", True,
+                                      "workflow-health")
+    measured = console_metrics.measure(options, now)
+    assert "1 took their state from workflow-health" in measured[1].detail
+    client.put_object(Bucket=BUCKET, Key="ops/checks/workflow-health/rows.json", Body=body)
+    results, metrics, unreadable = console_metrics.read_results(client, BUCKET, found, "workflow-health")
+    assert not results and not metrics and list(unreadable) == ["workflow-health"]
+    code = console_metrics.main(["--bucket", BUCKET, "--registry-repo", "example/registry", "--workflow-check",
+                                 "workflow-health", "--cadence-minutes", "60", "--grace-minutes", "30", "--publish"])
+    assert code == 1
+    record = json.loads(client.get_object(Bucket=BUCKET, Key="ops/checks/console-metrics/latest.json")["Body"].read())
+    detail = next(item["detail"] for item in record["findings"] if item["key"] == "results")
+    assert "1 checks could not be read: workflow-health" in detail
+    with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT state, result_status FROM console.component_now WHERE component_id = 'release'")
+        assert cursor.fetchone() == ("stale", "attention")
+    client.delete_object(Bucket=BUCKET, Key="ops/checks/workflow-health/rows.json")
+    console_metrics.measure(options, now + timedelta(seconds=1))
+    with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT state FROM console.component_now WHERE component_id = 'release'")
+        assert cursor.fetchone() == ("unknown",)
+
+
+@mock_aws
+def test_an_unreadable_own_file_does_not_fall_back_to_workflow_health(tmp_path: Path) -> None:
+    client = workflow_client()
+    client.put_object(Bucket=BUCKET, Key="ops/checks/release/latest.json", Body="{broken")
+    results, _, unreadable = console_metrics.read_results(
+        client, BUCKET, workflow_components(tmp_path), "workflow-health")
+    assert results == {} and list(unreadable) == ["release"]
+
+
+@pytest.mark.parametrize(("age", "cadence", "expected"), [
+    (timedelta(hours=10), 1440, "ok"), (timedelta(days=2), 1440, "stale"),
+    (timedelta(hours=10), None, "stale"), (timedelta(hours=2), None, "ok"),
+])
+def test_hourly_workflow_staleness_agrees_with_sql_for_a_daily_check(
+    server: str, tmp_path: Path, age: timedelta, cadence: int | None, expected: str
+) -> None:
+    import psycopg2
+
+    now = datetime.now(timezone.utc)
+    found = workflow_components(tmp_path)
+    result = Result("release", "ok", "fine", now - age, cadence, None, snapshot=True)
+    console_metrics.store(server, "console", console_metrics.tables(found, {"release": result}, [], now))
+    assert console_metrics.state(found[0], result, now) == expected
+    with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT state FROM console.component_now WHERE component_id = 'release'")
+        assert cursor.fetchone() == (expected,)
+    assert console_metrics.state(replace(found[0], cadence_minutes=None), result, now) == "ok"
