@@ -632,6 +632,20 @@ def test_a_missing_or_bad_artifact_registry_fails_check_repository(
         assert "registry.yaml:" in err and "sla_minutes_after_crom" in err
 
 
+def test_two_products_that_bring_the_same_unit_are_refused(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert repository.check() == 0
+    _ = repository.git("commit", "--quiet", "-m", "base")
+    repository.put("example/units/own.service", "[Service]\nExecStart=/usr/bin/true\n")
+    assert repository.check() == 1
+    assert "own: own.service is also a unit of example" in capsys.readouterr().err
+    _ = repository.git("commit", "--quiet", "-m", "the change that a pull request without own's build would miss")
+    repository.put("own/extra.yaml", "x: 1\n")
+    assert repository.check("--since", "HEAD") == 1
+    assert "own: own.service is also a unit of example" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     ("changed", "built"),
     [

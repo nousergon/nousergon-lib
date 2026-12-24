@@ -2,7 +2,8 @@
 
 - *Reconciliation.* (a) The AWS export's month to date against AWS's own figure: CloudWatch
   ``AWS/Billing EstimatedCharges`` at the reading, else the account Budget's ``ActualSpend``. (b) Each
-  other provider's line against the spend monitor's own snapshot, when that snapshot is not newer
+  other provider's line against the provider document it was read from (the spend monitor's snapshot
+  or the expense document; see :func:`reconcile`), when that document is not newer
   than the reading. A gap over ``max($1, 2%)`` fails; a reference that cannot be read is
   ``unavailable``, never a pass.
 - *Matched cutoffs.* (a) is graded only when the two figures were taken within ``MATCH_WITHIN`` of
@@ -13,19 +14,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Protocol, cast
 
 from nousergon_lib.costs.ledger.config import LineSpec
-from nousergon_lib.costs.ledger.lines import lines_from, num, ts
+from nousergon_lib.costs.ledger.lines import RECON_MIN_USD, RECON_PCT, lines_from, num, tolerance_usd, ts
 from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, STALE_AFTER_DAYS, TOTAL_ID
 
 UTC = timezone.utc
 Row = dict[str, object]
-RECON_MIN_USD = 1.0
-RECON_PCT = 0.02
 MATCH_WITHIN = timedelta(hours=6)
 UNGRADED_AFTER = timedelta(hours=48)
 STAND_DOWN_DAYS = 2
@@ -34,6 +33,8 @@ FAILS_TO_PAGE = 2
 OUTBOX_ATTENTION_AFTER = timedelta(hours=2)
 #: Per condition: how long a repeat page is held.
 ALERT_WINDOW_MIN = {"stale": 1440, "reconciliation-failed": 1440, "reconciliation-ungraded": 1440}
+#: How long the transport holds a repeat budget page: the longest month, so one line pages once a month.
+BUDGET_WINDOW_MIN = 31 * 24 * 60
 
 
 @dataclass(frozen=True)
@@ -83,10 +84,6 @@ class Reference:
 
 def whole(v: float | None) -> int | None:
     return None if v is None else round(v)
-
-
-def tolerance_usd(reference: float) -> float:
-    return max(RECON_MIN_USD, RECON_PCT * abs(reference))
 
 
 def compare(
@@ -236,7 +233,19 @@ def reconcile(
     ref: Reference,
     now: datetime,
     budgets: Mapping[str, LineSpec],
+    source: str = "the spend monitor",
 ) -> tuple[list[Check], str]:
+    """Grade the AWS lines against AWS's own figure, and each other provider's line against ``source``.
+
+    ``monitor`` is the provider document in the spend monitor's shape: the monitor's snapshot, or the
+    expense document through :func:`.expenses.provider_snapshot`, named by ``source``. The provider
+    lines are read from that same document in the same run (:func:`.cur.read_current` copies its rows),
+    so this is a consistency check, not an independent one, with either source: it fails a line the
+    document dropped or the copy lost, and grades a line with no figure ``unavailable``, so an unknown
+    reading is never a pass. With the expense document it means the same as with the monitor, whose
+    provider rows were themselves copied from the expense document; neither has a second reading of a
+    provider's spend to compare with.
+    """
     read = ts(doc.get("checked_at"))
     lines = lines_from(doc, (read or now).astimezone(UTC).date(), budgets)
     totals = doc.get("totals")
@@ -244,10 +253,10 @@ def reconcile(
     checks = [grade_aws(compare("aws", "AWS billing export", aws_mtd, ref.usd, ref.name, ref.why), read, ref.at, now)]
     snap_at = ts(monitor.get("checked_at")) if monitor is not None else None
     if monitor is None or snap_at is None:
-        return checks, "provider lines not compared: the spend monitor's snapshot is unreadable"
+        return checks, f"provider lines not compared: {source}'s snapshot is unreadable"
     if read is not None and snap_at > read + timedelta(minutes=5):
         return checks, (
-            "provider lines not compared this run: the spend monitor ran after the reading copied it; "
+            f"provider lines not compared this run: {source} ran after the reading copied it; "
             "compared after the next run"
         )
     theirs: dict[str, float | None] = {}
@@ -265,18 +274,16 @@ def reconcile(
                     ln.label,
                     ln.mtd_usd,
                     None,
-                    "the spend monitor",
+                    source,
                     "fail",
-                    "the spend monitor's snapshot has no such provider",
+                    f"{source}'s snapshot has no such provider",
                 )
             )
             continue
-        checks.append(compare(ln.line_id, ln.label, ln.mtd_usd, theirs[ln.line_id], "the spend monitor"))
+        checks.append(compare(ln.line_id, ln.label, ln.mtd_usd, theirs[ln.line_id], source))
     n = len(checks) - 1
     bad = sum(1 for c in checks[1:] if c.result != "pass")
-    return checks, f"{n - bad} of {n} provider lines match the spend monitor's snapshot" + (
-        f"; {bad} do not" if bad else ""
-    )
+    return checks, f"{n - bad} of {n} provider lines match {source}'s snapshot" + (f"; {bad} do not" if bad else "")
 
 
 @dataclass(frozen=True)
@@ -372,7 +379,8 @@ def health(
     parts: list[str] = []
     if stale:
         parts.append(
-            f"{len(stale)} line{'s' if len(stale) != 1 else ''} on data over {STALE_AFTER_DAYS} days old: {stale_text}"
+            f"{len(stale)} line{'s' if len(stale) != 1 else ''} on stale data (over {STALE_AFTER_DAYS} days old, "
+            f"or a month to date that fell below its last good figure): {stale_text}"
         )
     if aws is not None and aws.result == "fail":
         parts.append(
@@ -455,7 +463,8 @@ ALERT_TEXT: dict[str, tuple[str, str, str]] = {
         "can fire for them.",
         "none; the ledger re-reads its sources every run and this clears when they update.",
         "open the Costs page, find the stale source and check its producer: AWS lines come from the CUR "
-        "export, other providers from the spend monitor's snapshot, metered lines from their spend document.",
+        "export, other providers from the spend monitor's snapshot or the expense document (the ledger's "
+        "provider_source), metered lines from their spend document.",
     ),
     "reconciliation-failed": (
         "Those lines may over- or under-state spend, so their budget verdicts can be wrong.",
@@ -531,3 +540,60 @@ def send_alerts(
             pending.append(cond)
             errors.append(f"cleared:{cond}: {type(exc).__name__}")
     return Delivery(sent, pending, errors)
+
+
+def delivered(result: object) -> bool:
+    """Whether :func:`krepis.alerts.publish` says a channel delivered the page, as
+    :func:`nousergon_lib.actions_workflows.delivered` reads it (not imported: that module is a CLI with
+    GitHub clients the ledger does not need). ``publish`` returns normally when the intake event was
+    recorded but no channel delivered it; only ``any_ok`` true is a delivery.
+    """
+    return getattr(result, "any_ok", False) is True
+
+
+def send_budget_alerts(
+    rows: Sequence[Row],
+    period: str,
+    paged: Collection[tuple[str, str]],
+    alerts: AlertsModule,
+    page_url: str | None,
+) -> Delivery:
+    """Page once per line per month when its month to date is over its budget (status ``over now``).
+
+    ``paged`` holds the (line_id, month) pairs already paged; a pair in it is never paged again, so a
+    line that drops back under and goes over again that month stays quiet. ``sent`` names the lines
+    paged now; the caller records them. A page that raised or reached no channel (:func:`delivered`) is
+    not sent, so the next run tries again. A
+    forecast over budget (``going over``) never pages, and neither do the total and the AWS subtotal.
+    """
+    sent: list[str] = []
+    errors: list[str] = []
+    for r in rows:
+        line_id = str(r.get("line_id"))
+        if r.get("status") != "over now" or line_id in (TOTAL_ID, AWS_SUBTOTAL_ID) or (line_id, period) in paged:
+            continue
+        key = f"cost-ledger:budget:{line_id}:{period}"
+        try:
+            result = alerts.publish(
+                f"{r.get('service')} is over its budget: ${num(r.get('mtd_usd')) or 0:,.0f} month to date "
+                f"against a ${num(r.get('budget_usd')) or 0:,.0f} budget for {period}.",
+                severity="warning",
+                source="cost-ledger",
+                dedup_key=key,
+                identity_key=key,
+                dedup_window_min=BUDGET_WINDOW_MIN,
+                impact="Spend on this line this month is already above its budget.",
+                auto_fix="none; this pages once a month for the line.",
+                action="open the Costs page, check what drove the line's spend, and cut it or raise its budget.",
+                details_url=page_url,
+            )
+        except Exception as exc:  # noqa: BLE001 - not recorded as paged, so the next run pages again
+            errors.append(f"{line_id}: {type(exc).__name__}")
+            continue
+        # With KREPIS_ALERT_DRY_RUN set krepis reports delivery, so the pair is recorded: accepted, as a
+        # dry-run host is not live.
+        if delivered(result):
+            sent.append(line_id)
+        else:
+            errors.append(f"{line_id}: reached no channel")
+    return Delivery(sent, [], errors)
