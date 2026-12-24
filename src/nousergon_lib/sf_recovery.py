@@ -70,7 +70,7 @@ DRILL_OK, DRILL_FAILED = "DRILL_OK", "DRILL_FAILED"
 FAILED_STATUSES = frozenset({"FAILED", "TIMED_OUT", "ABORTED"})
 GITHUB_OWNER = "nousergon"
 GITHUB_MAIN = "main"
-#: nousergon-data#2129's pre-session window start. The gate owns [09:30, close); this owns [08:00, 09:30).
+#: Pre-session window start. The gate owns [09:30, close); this owns [08:00, 09:30).
 PRE_SESSION_START_ET = time(8, 0)
 MARKER_KEY = "_sf_completion/{sm}/{run_date}.json"
 #: Past these the "latest execution" read refuses rather than decide on a partial view.
@@ -199,7 +199,7 @@ def _iso(ts: datetime) -> str:
 
 
 def run_date_of(execution_input: Mapping[str, object], start: datetime | None) -> str:
-    """nousergon-data ``sf_rerun_common.effective_run_date_of``: the input's run_date, else the start's UTC date."""
+    """The input's ``run_date`` when it is a non-empty string, else the start's UTC date."""
     rd = execution_input.get("run_date")
     if isinstance(rd, str) and rd:
         return rd
