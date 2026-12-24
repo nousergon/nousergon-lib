@@ -52,6 +52,8 @@ output is shown, because the reader has the repository. `retired_repositories` n
 no tracked file or a unit it renders may name, outside comments and issue or pull request references, and
 `retired_uses` lists the files or folders still allowed to name them, each with a reason.
 `artifact_registry`, when configured, validates the repository's artifact registry and its lineage.
+`--since COMMIT` builds only the products that the change since that commit can reach (`reached`); everything
+that is not about one product is still checked whole. A run without it, on a schedule, covers the rest.
 """
 
 from __future__ import annotations
@@ -287,6 +289,24 @@ class RepositorySettings(_Section):
     retired_repositories: tuple[str, ...] = ()
     #: Tracked files or folders, relative to the root, allowed to name retired repositories, with reasons.
     retired_uses: dict[str, Annotated[str, StringConstraints(min_length=1)]] = {}
+    #: `fnmatch` patterns of the files below the root whose change reaches every product, such as the one that pins
+    #: the checker itself. A file at the root always does.
+    reaches_every_product: tuple[str, ...] = ()
+
+
+def reached(changed: Sequence[str], folders: Sequence[Path], repository: Path, every: Sequence[str]) -> set[Path]:
+    """The product folders whose check can read a changed file: their own, one that their `check.yaml` names
+    after `{repository}/`, and all of them for a file at the root or one that `every` matches."""
+    if any("/" not in name or any(fnmatch.fnmatchcase(name, kind) for kind in every) for name in changed):
+        return set(folders)
+    found: set[Path] = set()
+    for folder in folders:
+        beside = repository / folder / "check.yaml"
+        named = re.findall(r"\{repository\}/?([^\s\"',\]}]*)", beside.read_text() if beside.exists() else "")
+        reads = [folder.as_posix(), *(name.rstrip("/") for name in named)]
+        if any(not path or name == path or name.startswith(path + "/") for path in reads for name in changed):
+            found.add(folder)
+    return found
 
 
 def retired_names_in(text: str, names: Sequence[str]) -> list[tuple[int, str]]:
@@ -500,7 +520,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     for command in (deploy, missing):
         _ = command.add_argument("--candidate", type=Path)
     _ = steps.add_parser("check", help="validate the section and the static units beside it")
-    _ = steps.add_parser("check-repository", help="check every product of a configuration repository")
+    whole = steps.add_parser("check-repository", help="check every product of a configuration repository")
+    _ = whole.add_argument("--since", metavar="COMMIT", help="build only the products that the change since COMMIT reaches")
     contract = steps.add_parser("contract", help="print the published signals, or check an alarm against them")
     _ = contract.add_argument("--alarm", type=Path)
     args = parser.parse_args(argv)
@@ -509,6 +530,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         rehearsal = candidate is not None and is_candidate(candidate)
         if args.step == "deploy-missing":
             return deploy_missing(args.config, args.repository, rehearsal=rehearsal)
+        if args.step == "check-repository":
+            return check_repository(args.config, since=args.since)
         set_aside = cast(bool, getattr(args, "set_aside", False))
         return step(args.step, args.config, getattr(args, "alarm", None), candidate=rehearsal, set_aside=set_aside)
     except Exception as failure:
@@ -517,8 +540,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False, set_aside: bool = False) -> int:
-    if name == "check-repository":
-        return check_repository(config)
     block = load(config)
     if name == "deploy" and set_aside:
         deploy_idle.forget(block.root)
@@ -684,7 +705,7 @@ def app_signing_works() -> None:
         ) from None
 
 
-def check_repository(settings_file: Path) -> int:
+def check_repository(settings_file: Path, *, since: str | None = None) -> int:
     settings = _validated(RepositorySettings, _document(settings_file))
     repository = settings_file.resolve().parent
     tracked = [name for name in run_command(["git", "-C", str(repository), "ls-files", "-z"]).split("\0") if name]
@@ -735,6 +756,13 @@ def check_repository(settings_file: Path) -> int:
         paths = [Path(name) for name in tracked]
         folders = sorted({p.parent for p in paths if p.name in ("config.yaml", "check.yaml", "deploy-alarm.json")})
         installing: dict[str, Lock] = {}
+        skipped: list[Path] = []
+        if since is not None:
+            diff = run_command(["git", "-C", str(repository), "diff", "--name-only", "--no-renames", "-z", since, "--"])
+            changed = [name for name in diff.split("\0") if name]
+            due = reached(changed, folders, repository, settings.reaches_every_product)
+            skipped = [folder for folder in folders if folder not in due]
+            folders = [folder for folder in folders if folder in due]
 
         def product(folder: Path) -> list[str] | None | Exception:
             try:
@@ -758,7 +786,7 @@ def check_repository(settings_file: Path) -> int:
                 checked += units is not None
                 print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
         if settings.retired_repositories:
-            for product_folder in product_uses:
+            for product_folder in product_uses | {str(folder) for folder in skipped}:  # a skipped one keeps its entry
                 key = _covering_key(product_folder, settings.retired_uses)
                 if key is not None:
                     used.add(key)
@@ -778,11 +806,12 @@ def check_repository(settings_file: Path) -> int:
                 problems.append(f"{name}: {reason(failure)}")
         registries = sorted({tree / p.parent for p in paths if p.parent.name == "observability.d"})
         problems += [problem.replace(f"{tree}/", "") for problem in component_registry.check(registries)]
-    if not checked and not problems:
+    if not checked and not skipped and not problems:
         problems.append("no product was checked")
     for problem in problems:
         print(problem, file=sys.stderr)
-    print(json.dumps({"ok": not problems, "products": checked, "registries": len(registries)}))
+    unreached = {"unreached": [str(folder) for folder in skipped]} if since is not None else {}
+    print(json.dumps({"ok": not problems, "products": checked, "registries": len(registries), **unreached}))
     return 1 if problems else 0
 
 

@@ -1,27 +1,13 @@
 """
-Consolidated module-health *enrichment* writer/reader for the Alpha Engine
-fleet.
+Shared module-health *enrichment* writer/reader.
 
-**Why this exists.** Five copy-pasted health-writer implementations drifted
-across the fleet — ``crucible-executor`` (``executor/health_status.py``),
-``crucible-backtester`` (``health_status.py``), ``crucible-predictor``
-(``health_status.py``), ``crucible-research`` (``health_status.py``), and
-``nousergon-data`` (an inline ``_write_module_health`` in
-``weekly_collector.py``). All five PUT the *same* JSON schema to
-``s3://<research-bucket>/health/{module}.json`` after every run, and
-three of them additionally re-implement identical ``read_health`` /
-``check_upstream_health`` readers. This module is the single consolidation
-target (config#1727, Phase C of epic config#1724) the five call sites will
-later import from.
+**Why this exists.** Shared writers and readers prevent schema drift in
+``s3://<research-bucket>/health/{module}.json`` stamps written after each run.
 
 **Framing: enrichment, not gating.** These stamps answer the honest *"why"*
 on a freshness alert and back the dashboard's System Health page — they are
-NOT a gating authority. The executor's safety gate migrates to *independent*
-freshness in Phase A (config#1725); until that lands, the self-reported
-stamp is still safety-critical, which is exactly why the five call-site
-migrations are deferred to a follow-up sequenced *after* Phase A. This
-module is therefore purely additive: it creates the target, it does not
-move any caller.
+NOT a gating authority. Callers that gate safety on self-reported stamps must
+migrate to independent freshness checks before adopting enrichment-only writes.
 
 **Public surface:**
 
@@ -50,15 +36,48 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Final, Literal, Protocol, TypeAlias, cast
+from typing import Final, Literal, Protocol, Required, TypedDict, cast
 
 from nousergon_lib import rehearsal
 
 logger = logging.getLogger(__name__)
 
-#: A health JSON object (payload, deliverable row, or one read back from S3).
-#: Values are whatever the JSON holds; callers index them freely.
-_JsonDict: TypeAlias = "dict[str, Any]"  # pyright: ignore[reportExplicitAny]  # raw JSON payload
+
+class _DeliverableRow(TypedDict):
+    """One deliverable, as serialised into the health payload."""
+
+    name: str
+    required: bool
+    produced: bool
+    detail: str
+    artifact_key: str | None
+
+
+class _JsonDict(TypedDict, total=False):
+    """The canonical health payload :func:`write_health` builds and returns.
+
+    ``status`` is not optional: :func:`build_health_payload` derives it on
+    every path, and :func:`write_health` logs it.
+    """
+
+    status: Required[str]
+    module: str
+    last_success: str | None
+    run_date: str
+    duration_seconds: float
+    summary: Mapping[object, object]
+    warnings: list[str]
+    error: str | None
+    deliverables: list[_DeliverableRow]
+
+
+class _UpstreamHealth(TypedDict):
+    """One ``check_upstream_health`` row."""
+
+    status: object
+    age_hours: float
+    stale: bool
+
 
 #: Grace window subtracted from the verification cutoff (``now -
 #: duration_seconds``) to absorb clock skew between the writer and S3, and
@@ -85,11 +104,11 @@ STATUSES: Final[tuple[str, ...]] = ("failed", "degraded", "ok")
 #: dashboard / upstream-health readers share one source of truth for *which*
 #: stamps exist.
 #:
-#: ``data`` is the ``nousergon-data`` weekly collector's module name (its
+#: ``data`` is the weekly collector's module name (its
 #: inline ``_write_module_health`` is called with ``module_name="daily_data"``
 #: on the daily path and per-phase names elsewhere; ``data`` is the umbrella
 #: entry the dashboard groups under). Values match the live
-#: ``ARTIFACT_REGISTRY.yaml`` ``health_*`` rows (config#1728) — NOT the stale
+#: ``ARTIFACT_REGISTRY.yaml`` ``health_*`` rows — NOT the stale
 #: ``health/{module}.json`` shorthand that was never written for data/predictor.
 HEALTH_KEYS: Final[dict[str, str]] = {
     "data": "health/daily_data.json",
@@ -105,7 +124,7 @@ HEALTH_KEYS: Final[dict[str, str]] = {
 }
 
 #: ``health_*`` rows in ``ARTIFACT_REGISTRY.yaml`` — artifact_id → S3 key.
-#: Single source for registry validator + dashboard alignment tests (config#1728).
+#: Single source for registry validator + dashboard alignment tests.
 REGISTRY_HEALTH_ARTIFACTS: Final[dict[str, str]] = {
     "health_alpha_engine_data": "health/daily_data.json",
     "health_alpha_engine_research": "health/research.json",
@@ -114,7 +133,7 @@ REGISTRY_HEALTH_ARTIFACTS: Final[dict[str, str]] = {
 }
 
 #: Candidate ``health/`` filenames per logical module for staleness checks.
-#: Used by ``alpha-engine-dashboard/health_checker.py`` (config#1728).
+#: Used by the dashboard health checker.
 HEALTH_CHECK_CANDIDATES: Final[dict[str, tuple[str, ...]]] = {
     "data": ("daily_data.json", "data_phase1.json", "data_phase2.json"),
     "executor": ("executor.json",),
@@ -163,9 +182,8 @@ class Deliverable:
     ``artifact_key`` is an OPTIONAL S3 key backing a ``produced=True`` claim.
     When set, :func:`write_health` re-derives ``produced`` via
     :func:`verify_fresh_s3` before deriving status — turning "trust the
-    boolean" into "verify the S3 object" (config#3153: every instance of a
-    stage self-reporting ``produced=True`` while its artifact silently went
-    stale was caught by a human, never by CI). Leave unset (the default) to
+    boolean" into "verify the S3 object" so a stale artifact cannot silently
+    support a successful production claim. Leave unset (the default) to
     keep the pre-existing self-reported behavior — verification is opt-in
     per deliverable, since not every deliverable has a single natural S3
     artifact to check (e.g. "sent notification email").
@@ -177,7 +195,7 @@ class Deliverable:
     detail: str = ""
     artifact_key: str | None = None
 
-    def to_dict(self) -> _JsonDict:
+    def to_dict(self) -> _DeliverableRow:
         """Serialise for the ``deliverables`` array in the health payload."""
         return {
             "name": self.name,
@@ -188,25 +206,66 @@ class Deliverable:
         }
 
 
+class _Readable(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _HeadObjectResponse(TypedDict, total=False):
+    """Only the ``head_object`` keys this module reads."""
+
+    LastModified: datetime | None
+
+
+class _GetObjectResponse(TypedDict):
+    """Only the ``get_object`` key this module reads."""
+
+    Body: _Readable
+
+
 class _S3HealthClient(Protocol):
     """The S3 calls this module makes (a boto3 S3 client satisfies it)."""
 
-    def head_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]: ...
+    def head_object(self, *, Bucket: str, Key: str) -> _HeadObjectResponse: ...
 
-    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]: ...
+    def get_object(self, *, Bucket: str, Key: str) -> _GetObjectResponse: ...
 
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...
 
 
-class _Readable(Protocol):
-    def read(self) -> bytes: ...
+def _default_s3_client() -> _S3HealthClient:
+    """A real S3 client for callers that pass none (constructed lazily)."""
+    import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+
+    # `boto3.client` is untyped (no stubs ship with boto3), so its call is
+    # Unknown at this one import-time-optional boundary. The cast names the
+    # three calls this module makes, all of which a boto3 S3 client answers.
+    return cast(_S3HealthClient, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no type stubs
+
+
+def _error_code(exc: BaseException) -> str:
+    """Botocore's ``Error.Code`` from a raised S3 error, or ``""`` if it has none.
+
+    The parsed payload is a nested mapping filled from the service's XML; a
+    level that is absent or not a string leaves the code empty, and the
+    caller then treats the error as transient.
+    """
+    response: object = getattr(exc, "response", None)
+    if not isinstance(response, dict):
+        return ""
+    payload = cast("dict[object, object]", response)
+    error = payload.get("Error")
+    if not isinstance(error, dict):
+        return ""
+    nested = cast("dict[object, object]", error)
+    code = nested.get("Code")
+    return code if isinstance(code, str) else ""
 
 
 def verify_fresh_s3(
     deliverable: Deliverable,
     *,
     bucket: str = DEFAULT_HEALTH_BUCKET,
-    s3_client: Any = None,  # pyright: ignore[reportExplicitAny]  # boto3 client (no stubs); Any keeps callers' untyped clients unflagged
+    s3_client: _S3HealthClient | None = None,
     since: datetime | None = None,
 ) -> Deliverable:
     """Re-derive ``produced`` by checking ``artifact_key`` against live S3.
@@ -224,36 +283,24 @@ def verify_fresh_s3(
       there.
     - Present but ``LastModified`` predates ``since`` (minus a small clock-
       skew/timing buffer) → same downgrade, with a stale-artifact note. This
-      is what catches the config-I3053 failure mode: an artifact that
-      exists but wasn't actually touched by *this* run, so ``produced=True``
+      catches an artifact that exists but wasn't touched by *this* run, so ``produced=True``
       would otherwise be believed on a stale file.
     - Present and fresh (or ``since`` not given) → returns a copy with
       ``produced=True`` confirmed.
     - Any other S3 error (permission, network, throttling) → the claim is
-      left AS DECLARED and a warning is logged. Mirrors
-      ``crucible-backtester``'s ``PhaseRegistry._first_missing_artifact``
-      (L4524): don't silently flip a trust decision on incomplete
-      information — only a *confirmed* absence or staleness downgrades the
+      left AS DECLARED and a warning is logged. Don't flip a trust decision on
+      incomplete information — only a *confirmed* absence or staleness downgrades the
       claim.
     """
     if deliverable.artifact_key is None or not deliverable.produced:
         return deliverable
 
-    if s3_client is None:
-        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-
-        s3_client = boto3.client("s3")
-    client = cast(_S3HealthClient, s3_client)
+    client = s3_client if s3_client is not None else _default_s3_client()
 
     try:
         head = client.head_object(Bucket=bucket, Key=deliverable.artifact_key)
     except Exception as exc:
-        code = ""
-        response: object = getattr(exc, "response", None)
-        if isinstance(response, dict):
-            # botocore's parsed error payload; shape not checked, as before.
-            error_payload = cast("dict[str, dict[str, str]]", response)
-            code = error_payload.get("Error", {}).get("Code", "")
+        code = _error_code(exc)
         if code in ("404", "NoSuchKey", "NoSuchBucket", "NotFound"):
             logger.warning(
                 "verify_fresh_s3: deliverable %r claims produced=True but "
@@ -278,7 +325,7 @@ def verify_fresh_s3(
         return deliverable
 
     if since is not None:
-        last_modified = cast("datetime | None", head.get("LastModified"))
+        last_modified = head.get("LastModified")
         cutoff = since - timedelta(seconds=_ARTIFACT_FRESHNESS_BUFFER_SECONDS)
         if last_modified is not None and last_modified < cutoff:
             logger.warning(
@@ -336,10 +383,9 @@ def derive_status(
     4. otherwise                                → ``"ok"``
 
     An empty ``deliverables`` list is ``"degraded"``, never ``"ok"``
-    (alpha-engine-config-I9708): a run that declared nothing asserted no work,
+    because a run that declared nothing asserted no work,
     and an empty population makes every "all of them were produced" clause
-    vacuously true. That is a run nothing observed, not a clean run
-    (``principles.md`` §2.7).
+    vacuously true. That is a run nothing observed, not a clean run.
 
     **Structural invariant.** It is impossible for this function to return
     ``"ok"`` while a required deliverable is absent. The ``"ok"`` value is
@@ -360,7 +406,7 @@ def derive_status(
         return "failed"
     # Reaching here guarantees: no error AND no missing required deliverable.
     if not deliverables:
-        # alpha-engine-config-I9708: nothing declared, so nothing was asserted.
+        # Nothing declared, so nothing was asserted.
         return "degraded"
     if warnings or any(not d.produced for d in deliverables):
         return "degraded"
@@ -375,7 +421,7 @@ def build_health_payload(
     deliverables: list[Deliverable],
     run_date: str,
     duration_seconds: float,
-    summary: dict | None = None,
+    summary: Mapping[object, object] | None = None,
     warnings: list[str] | None = None,
     error: str | None = None,
 ) -> _JsonDict:
@@ -412,11 +458,11 @@ def write_health(
     run_date: str,
     duration_seconds: float,
     *,
-    summary: dict | None = None,
+    summary: Mapping[object, object] | None = None,
     warnings: list[str] | None = None,
     error: str | None = None,
     bucket: str = DEFAULT_HEALTH_BUCKET,
-    s3_client: Any = None,  # pyright: ignore[reportExplicitAny]  # boto3 client (no stubs); Any keeps callers' untyped clients unflagged
+    s3_client: _S3HealthClient | None = None,
 ) -> _JsonDict:
     """Derive status, build the payload, and PUT it to ``health/{module}.json``.
 
@@ -438,7 +484,7 @@ def write_health(
     Any deliverable declaring ``artifact_key`` is re-verified against S3 via
     :func:`verify_fresh_s3` before status is derived — a ``produced=True``
     claim only survives if the artifact actually exists and was touched
-    within this run's window (``now - duration_seconds``, config#3153).
+    within this run's window (``now - duration_seconds``).
     Deliverables without ``artifact_key`` are untouched, so callers that
     don't opt in see no behavior change and pay no extra S3 round-trip.
     """
@@ -446,19 +492,14 @@ def write_health(
     verified_deliverables = deliverables
     if any(d.artifact_key is not None and d.produced for d in deliverables):
         try:
-            verify_client = s3_client
-            if verify_client is None:
-                import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-
-                verify_client = boto3.client("s3")
+            verify_client = s3_client if s3_client is not None else _default_s3_client()
             verified_deliverables = [
                 verify_fresh_s3(
-                    d, bucket=bucket, s3_client=cast(object, verify_client), since=run_started_at,
+                    d, bucket=bucket, s3_client=verify_client, since=run_started_at,
                 )
                 for d in deliverables
             ]
-            if s3_client is None:
-                s3_client = cast(object, verify_client)  # reuse for the put_object below
+            s3_client = verify_client  # reuse for the put_object below
         except Exception as exc:  # pragma: no cover - defensive; enrichment only
             logger.warning(
                 "Failed to verify deliverable artifacts for %s: %s", module_name, exc,
@@ -473,17 +514,12 @@ def write_health(
         warnings=warnings,
         error=error,
     )
-    # alpha-engine-config-I12351: a rehearsal's heartbeat goes to its own
-    # namespace. `health/<module>.json` is the live surface the freshness
-    # monitor and the console read; `rehearsal-2026-10-16-2` overwrote
-    # health/backtester.json and health/evaluator.json with its own runs.
+    # Namespace rehearsal heartbeats so they cannot overwrite the live
+    # `health/<module>.json` stamps read by the freshness monitor and console.
     key = rehearsal.namespaced_key(health_key(module_name), rehearsal.rehearsal_token())
     try:
-        if s3_client is None:
-            import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-
-            s3_client = boto3.client("s3")
-        cast(_S3HealthClient, s3_client).put_object(
+        writer = s3_client if s3_client is not None else _default_s3_client()
+        writer.put_object(
             Bucket=bucket,
             Key=key,
             Body=json.dumps(payload, indent=2).encode("utf-8"),
@@ -502,8 +538,8 @@ def read_health(
     module_name: str,
     *,
     bucket: str = DEFAULT_HEALTH_BUCKET,
-    s3_client: Any = None,  # pyright: ignore[reportExplicitAny]  # boto3 client (no stubs); Any keeps callers' untyped clients unflagged
-) -> _JsonDict | None:
+    s3_client: _S3HealthClient | None = None,
+) -> dict[str, object] | None:
     """Read the health JSON for ``module_name``. Returns ``None`` if absent.
 
     Ported from the copies' ``read_health``: any read failure (missing key,
@@ -513,14 +549,17 @@ def read_health(
     """
     try:
         if s3_client is None:
-            import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-
-            s3_client = boto3.client("s3")
-        obj = cast(_S3HealthClient, s3_client).get_object(Bucket=bucket, Key=health_key(module_name))
-        body = cast(_Readable, obj["Body"])
-        return json.loads(body.read())  # raw JSON; shape not checked, as before
+            s3_client = _default_s3_client()
+        obj = s3_client.get_object(Bucket=bucket, Key=health_key(module_name))
+        parsed: object = json.loads(obj["Body"].read())
     except Exception:
         return None
+    # Raw JSON read back from S3: shape not checked, as before. A stamp that
+    # is not a JSON object has no keys to read, and the caller treats it the
+    # same way it treats a missing stamp.
+    if not isinstance(parsed, dict):
+        return None
+    return cast("dict[str, object]", parsed)
 
 
 def check_upstream_health(
@@ -528,8 +567,8 @@ def check_upstream_health(
     *,
     bucket: str = DEFAULT_HEALTH_BUCKET,
     max_age_hours: float = 48,
-    s3_client: Any = None,  # pyright: ignore[reportExplicitAny]  # boto3 client (no stubs); Any keeps callers' untyped clients unflagged
-) -> dict[str, _JsonDict]:
+    s3_client: _S3HealthClient | None = None,
+) -> dict[str, _UpstreamHealth]:
     """Check the health of multiple upstream modules.
 
     Returns ``{module: {"status": str, "age_hours": float, "stale": bool}}``.
@@ -538,7 +577,7 @@ def check_upstream_health(
     on failed runs → treated as ``-1`` / stale). Ported from the copies'
     ``check_upstream_health`` with the S3 client made injectable.
     """
-    results: dict[str, _JsonDict] = {}
+    results: dict[str, _UpstreamHealth] = {}
     now = datetime.now(timezone.utc)
     for mod in modules:
         health = read_health(mod, bucket=bucket, s3_client=s3_client)
@@ -546,9 +585,10 @@ def check_upstream_health(
             results[mod] = {"status": "unknown", "age_hours": -1, "stale": True}
             continue
         age_hours = -1.0
-        if health.get("last_success"):
+        last_success = health.get("last_success")
+        if isinstance(last_success, str) and last_success:
             try:
-                last = datetime.fromisoformat(health["last_success"])
+                last = datetime.fromisoformat(last_success)
                 age_hours = (now - last).total_seconds() / 3600
             except (ValueError, TypeError):
                 pass

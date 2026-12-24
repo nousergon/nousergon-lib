@@ -7,12 +7,8 @@ sequence. The base raises ``RuntimeError`` on any failure — consumers
 catch nothing, so the raise propagates up through ``main()`` → non-zero
 exit → the orchestration layer's failure handler.
 
-Design context (2026-04-14): the alpha-engine-data DailyData step
-silently ran against a stale ArcticDB universe library for two
-weekdays because an ``ImportError`` on ``arcticdb`` was caught at debug
-level. A freshness check on SPY would have flagged the outage in ~1s.
-Preflight exists to catch that class of failure *before* spending 30
-minutes on real work.
+Preflight catches stale inputs and unavailable dependencies before expensive
+work begins, since swallowing an ``ImportError`` can hide a data outage.
 
 Scope is deliberately narrow: **external-world handshakes only** (env
 vars, S3 reachability, ArcticDB symbol freshness). Data-correctness
@@ -206,14 +202,12 @@ class BasePreflight:
         *,
         max_workers: int = 20,
     ) -> None:
-        """[DEPRECATED 2026-05-05] Per-symbol freshness scan over an
+        """[DEPRECATED] Per-symbol freshness scan over an
         ArcticDB library.
 
         Deprecated because data-freshness now lives upstream in
-        ``alpha-engine-data``'s preflight, which runs before any
-        consumer in every Step Function. Consumers (executor,
-        backtester, predictor) dropped their calls in 2026-05-05's
-        consolidation arc. Scheduled for removal after 6-month soak;
+        the data producer's preflight, which runs before any
+        consumer in every Step Function. Scheduled for removal after 6-month soak;
         current callers should migrate to trusting SF ordering.
 
         Original docstring follows.
@@ -229,12 +223,8 @@ class BasePreflight:
         check reports healthy but downstream consumers fail two hours
         deep on stale per-ticker reads.
 
-        Motivation (2026-04-21 backtester incident): macro.SPY was fresh,
-        ASGN + MOH had stalled at 2026-04-01 because daily_append silently
-        skipped them, executor's load_atr_14_pct guard aborted the
-        backtester ~2 hours into its predictor-backtest mode. This scan
-        catches the same class at preflight in ~5-10 seconds (20 threads
-        × ~900 tickers × tail(1) read each).
+        A per-symbol scan catches skipped writes before downstream work;
+        scanning ~900 tickers with 20 threads and ``tail(1)`` takes ~5-10 seconds.
 
         Implementation notes:
         - Reads ``tail(1)`` rather than the full series — ~20ms/symbol.
@@ -389,8 +379,7 @@ class BasePreflight:
         A mismatch means a merge landed on main but the CI deploy
         workflow either failed, was skipped by a paths filter, or
         hasn't run yet — i.e. the deployed code is a prior commit,
-        which is exactly the deploy-drift mode that motivated this
-        check (2026-04-20 coverage-gap session).
+        which this check detects.
 
         A mismatch is not automatically drift: rapid-fire back-to-back
         merges mean the image can finish building from an older `main`
@@ -414,7 +403,7 @@ class BasePreflight:
         mismatch defaults to hard-fail, never to a silent pass).
 
         Args:
-            repo: ``"owner/name"`` — e.g. ``"nousergon/crucible-predictor"``.
+            repo: ``"owner/name"`` — e.g. ``"nousergon/nousergon-lib"``.
             branch: Branch HEAD to compare against. Default ``"main"``.
             sha_file: Path to the GIT_SHA stamp. Defaults to
                 ``/var/task/GIT_SHA.txt`` (Lambda image convention).
@@ -448,10 +437,8 @@ class BasePreflight:
             return
 
         if ancestry is None:
-            # Fail closed, but say what actually happened. Asserting "is not an
-            # ancestor" here would be a claim GitHub never made — on 2026-08-20
-            # a single unretried HTTP 500 produced exactly that sentence about
-            # a SHA that WAS an ancestor, and it failed a deploy canary.
+            # Fail closed without claiming an ancestry verdict: an unresolved
+            # GitHub request says nothing about whether the SHA is an ancestor.
             raise RuntimeError(
                 f"Deploy drift UNRESOLVED: image was built from {baked[:12]} and "
                 f"{repo}@{branch} is now at {upstream[:12]}, but the GitHub compare "
@@ -516,7 +503,7 @@ def _fetch_origin_main_sha(
     Returns ``None`` on any network/parse error — the drift check treats a
     GitHub outage as "unknown, proceed with warning" rather than blocking
     the consumer. ``repo`` is ``"owner/name"`` (e.g.
-    ``"nousergon/crucible-predictor"``).
+    ``"nousergon/nousergon-lib"``).
     """
     payload, definitive = github_get_json(
         f"https://api.github.com/repos/{repo}/branches/{branch}",
@@ -539,8 +526,7 @@ def _fetch_origin_main_sha(
 
 #: HTTP statuses that mean "GitHub could not answer *right now*" as opposed to
 #: "GitHub answered, and the answer is no". A 5xx or a 429 says nothing about
-#: ancestry; collapsing it into a definitive verdict is what turned a transient
-#: 500 into a false "not an ancestor" deploy-drift halt on 2026-08-20.
+#: ancestry; treating it as a verdict can falsely halt deployment.
 _TRANSIENT_HTTP_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
 
 #: HTTP statuses that are a verdict about the CALLER'S CREDENTIAL, never about
@@ -550,15 +536,8 @@ _TRANSIENT_HTTP_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
 #: ever be returned as ``definitive`` — the whole point of the definitive flag
 #: is "GitHub answered, and the answer is no about the THING YOU ASKED FOR".
 #:
-#: Measured 2026-08-21 (alpha-engine-config-I7924): predictor Lambda v516,
-#: deployed 01:50 UTC, was the first production execution of the auth header
-#: added the previous day. It picked up the long-expired ``GITHUB_TOKEN`` that
-#: the SSM-to-env builder injects, GitHub answered 401, this helper classified
-#: it ``definitive``, ``check_deploy_drift`` omitted ``sf_drift`` as unmeasured,
-#: and the preopen ``DeployDriftGate`` fail-closed branch halted the 12:15 UTC
-#: trading pipeline three hours later. An expired credential must never be able
-#: to halt trading: every repo this probe reads is PUBLIC and answers the same
-#: question with no credential at all.
+#: An expired credential must not block public-repository reads that can
+#: answer the same question without authentication.
 _GITHUB_CREDENTIAL_HTTP_STATUSES = frozenset({401, 403})
 
 #: Retry schedule (seconds to sleep *before* attempts 2 and 3) for transient
@@ -582,12 +561,7 @@ def _github_auth_headers(*, allow_ambient: bool = False) -> dict[str, str]:
     must be present, and do not "fix" a credential rejection by making the
     caller fail closed.
 
-    The pre-2026-08-21 docstring asserted "Lambda images carry no token". That
-    was false: the alpha-engine SSM-to-env builder injects ``GITHUB_TOKEN``
-    into the predictor Lambda, whose own CI test forbids reading it in-repo —
-    the invariant was enforced in the repo and bypassed through this library.
-
-    ``GITHUB_TOKEN`` is a pinned secret (alpha-engine-config-I7925, #345):
+    ``GITHUB_TOKEN`` is a pinned secret:
     resolved through :func:`krepis.secrets.get_secret` — the same
     SSM-with-env-fallback path every other pinned secret in the fleet uses —
     rather than a direct environ read of that name, which is exactly the
@@ -596,24 +570,17 @@ def _github_auth_headers(*, allow_ambient: bool = False) -> dict[str, str]:
     not a pinned secret) is read directly — a convenience alias for local dev,
     never provisioned by the fleet.
 
-    **And the pickup itself is OPT-IN, off by default (I7925, #346).**
+    **The pickup itself is OPT-IN, off by default.**
     These two are complements, not alternatives, and both are needed:
 
     - Routing through ``get_secret`` fixes *how* the credential is looked up,
       so the read is visible to the fleet's secret-scan and can come from SSM.
-    - ``allow_ambient`` fixes *whether* it is looked up at all — and that is
-      the half that answers the 2026-08-21 halt. ``get_secret(required=False)``
-      still falls back to the environment, so on its own it would still have
-      **found** the dead value frozen in the predictor Lambda's environment.
-      The token was not passed to anything; it was found, by code that had no
-      idea it was there, in an environment nothing writes and therefore nothing
-      can rotate. Eleven Lambdas are in that state.
+    - ``allow_ambient`` fixes *whether* it is looked up at all:
+      ``get_secret(required=False)`` still falls back to the environment,
+      where an unrequested stale credential may be present.
 
-    A credential must be *offered* to be used. Measured 2026-08-21, **no caller
-    of this module needs one** — every consumer (``deploy_drift``,
-    ``lib_pin_drift``, ``crucible-executor``'s preflight, ``BasePreflight``)
-    runs in a Lambda or on an EC2 box against PUBLIC repos, where the anonymous
-    ceiling is ample and cannot expire. Pass ``allow_ambient=True`` only from a
+    A credential must be *offered* to be used; public repos can be read
+    anonymously without an expiring token. Pass ``allow_ambient=True`` only from a
     CI job or laptop script that genuinely needs the 5000 req/hr ceiling, and
     only where a stale ambient value could not be silently present.
 
@@ -660,14 +627,11 @@ def github_get_json(
     A 401/403 is neither of those: it is a verdict about the CALLER, and it is
     never returned as ``definitive``. When a token was sent, the whole attempt
     budget is retried once WITHOUT it, because every repo read through this
-    helper is public and answers identically unauthenticated. See
-    ``_GITHUB_CREDENTIAL_HTTP_STATUSES`` for the incident that made this
-    mandatory rather than merely nice.
+    helper is public and answers identically unauthenticated.
 
     ``allow_ambient_auth`` (default ``False``) governs whether a
     ``GITHUB_TOKEN``/``GH_TOKEN`` found in the surrounding environment is used.
-    Off by default because a credential that is *found* rather than *offered* is
-    what halted trading on 2026-08-21 — see ``_github_auth_headers``. Every repo
+    Off by default to avoid picking up stale, unrequested credentials. Every repo
     read through this helper is public, so the default costs nothing but the
     5000 req/hr ceiling.
 
@@ -705,8 +669,7 @@ def github_get_json(
                     # and start over anonymously — every repo read here is
                     # public. Loud at ERROR because a rejected token is a real
                     # operational defect that must be fixed, even though it no
-                    # longer breaks this call (sf-pipeline-policy 2.3: the
-                    # degradation is visible, it is just not fatal).
+                    # longer breaks this call.
                     log.error(
                         "GitHub API %s -> HTTP %s with GITHUB_TOKEN/GH_TOKEN "
                         "present: the credential was REJECTED. Retrying "
@@ -735,7 +698,7 @@ def github_get_json(
                 return None, True
         except (OSError, json.JSONDecodeError) as exc:
             # OSError covers URLError plus the bare TimeoutError urlopen raises
-            # on a read-phase timeout (2026-05-07 weekday SF DeployDriftCheck).
+            # on a read-phase timeout.
             last_exc = exc
         if attempt < len(_GITHUB_RETRY_BACKOFF):
             sleep(_GITHUB_RETRY_BACKOFF[attempt])

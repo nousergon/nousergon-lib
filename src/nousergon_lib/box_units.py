@@ -18,7 +18,7 @@ The config file is YAML (:class:`Config`)::
     unit_prefixes: [example-worker, example-timer]
 
 Names come from both ``list-units`` and ``list-unit-files`` because systemd unloads a
-finished unit that nothing refers to. A template itself (``name@.service``) is left out;
+finished unit that nothing refers to. A template itself (``name@.service``, ``name@.timer``) is left out;
 its instances are kept. ``LastTriggerUSec`` is systemd's microseconds field, written
 ``@<microseconds>``; the other timestamps are ``@<seconds>``.
 
@@ -237,8 +237,8 @@ def _names(prefixes: Sequence[str]) -> list[str]:
             if not line.strip():
                 continue
             name = line.split()[0]
-            if (name.startswith(wanted) and name.endswith((".service", ".timer", ".slice"))
-                    and not name.endswith("@.service")):
+            # A template of any kind (``name@.timer`` too) is no unit, and ``systemctl show`` refuses it.
+            if name.startswith(wanted) and name.endswith((".service", ".timer", ".slice")) and "@." not in name:
                 found.add(name)
     return sorted(found)
 
