@@ -182,6 +182,9 @@ class LedgerConfig(_Model):
     console_schema: Ident = "console"
     #: The unfiltered monthly AWS Budget whose actual spend reconciles the AWS lines.
     account_budget: Annotated[str, Field(min_length=1)] | None = None
+    #: A role the ledger assumes to read AWS Budgets, when the identity it runs as has no Budgets read.
+    #: ``None``: it reads Budgets with its own identity.
+    budgets_role_arn: Annotated[str, Field(pattern=r"^arn:aws:iam::\d{12}:role/[\w+=,.@/-]+$")] | None = None
     region: Annotated[str, Field(min_length=1)]
     #: A local JSON file whose ``models`` rows carry ``provider`` and a dated ``uncapped_until``.
     uncapped_windows_file: Annotated[str, Field(pattern=r"^/")] | None = None
