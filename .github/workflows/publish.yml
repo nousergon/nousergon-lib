@@ -5,7 +5,7 @@ name: Publish to PyPI
 # pyproject.toml), so no pull request edits a version and nothing pushes a commit to main.
 #
 # For a minor or major release, push an annotated tag (git tag -a v1.2.0) on the newest main commit and start this
-# workflow by hand. A failed run is repeated with "Re-run failed jobs".
+# workflow by hand. After a failed run, the next run on main (or one started by hand) publishes what is missing.
 # PyPI's trusted publisher names this file and the environment "pypi": renaming either stops publishing.
 
 on:
@@ -42,15 +42,19 @@ jobs:
         id: next
         run: |
           set -euo pipefail
-          newest() { git tag "$@" --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname | sed -n 1p; }
-          tag="$(newest --points-at HEAD)"
-          if [ -z "$tag" ]; then
-            last="$(newest --merged HEAD)"
-            if git diff --quiet "$last" HEAD -- src pyproject.toml; then
-              echo "Nothing in the package changed since $last."
+          tag="$(git tag --merged HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname | sed -n 1p)"
+          if git diff --quiet "$tag" HEAD -- src pyproject.toml; then
+            # PyPI is asked, not the tag: a release whose upload failed, wholly or for one of its two files, is
+            # built and sent again by the next run.
+            files="$(curl -sS --retry 3 "https://pypi.org/pypi/nousergon-lib/${tag#v}/json" |
+              jq 'if .urls then (.urls | length) elif .message == "Not Found" then 0 else error("unknown answer") end')"
+            if [ "$files" -ge 2 ]; then
+              echo "Nothing in the package changed since $tag."
               exit 0
             fi
-            tag="${last%.*}.$((${last##*.} + 1))"
+            git checkout --quiet "$tag"
+          else
+            tag="${tag%.*}.$((${tag##*.} + 1))"
             git tag "$tag" # here only, so that the build reads it; the next job creates it on GitHub
           fi
           printf 'tag=%s\nsha=%s\n' "$tag" "$(git rev-parse HEAD)" | tee -a "$GITHUB_OUTPUT"
