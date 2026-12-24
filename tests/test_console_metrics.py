@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import boto3
 import pytest
+from botocore.stub import Stubber
 from moto import mock_aws
 
 from nousergon_lib import component_registry, console_metrics
@@ -167,19 +168,47 @@ def test_an_unreadable_check_keeps_its_last_result(server: str, tmp_path: Path) 
 
 
 @mock_aws
+def test_a_component_known_only_by_its_alarms_reads_unknown_or_healthier_than_the_worst(tmp_path: Path) -> None:
+    cloudwatch = boto3.client("cloudwatch", region_name="us-east-1")
+    for name, value in (("fine", "OK"), ("loud", "ALARM"), ("new", "INSUFFICIENT_DATA")):
+        cloudwatch.put_metric_alarm(AlarmName=name, MetricName="m", Namespace="n", Period=60, EvaluationPeriods=1,
+                                    Threshold=1, ComparisonOperator="GreaterThanThreshold", Statistic="Sum")
+        cloudwatch.set_alarm_state(AlarmName=name, StateValue=value, StateReason="test")
+    found = rows(tmp_path, {
+        f"{name}.yaml": f"component_id: {name}\nowning_repo: example\nlifecycle: in-service\nsubstrate: lambda\n"
+                        f"origin: lambda:x\ncadence: event_driven\nalarms: [{alarms}]\n"
+        for name, alarms in {"a": "fine", "b": "new, fine, loud", "c": "fine, new", "d": "fine, gone"}.items()
+    })
+    results, unreadable = console_metrics.read_alarms(lambda: cloudwatch, found, NOW)
+    assert {name: result.status for name, result in results.items()} == {
+        "a": "ok", "b": "attention", "c": "unknown", "d": "unknown"}
+    assert unreadable == {"d": "no alarm gone"}
+    # An alarm on a log query comes in a list of its own, and only when it is asked for.
+    with Stubber(cloudwatch) as stub:
+        stub.add_response("describe_alarms", {"LogAlarms": [{"AlarmName": "fine", "StateValue": "ALARM"}]}, {
+            "AlarmNames": ["fine"], "AlarmTypes": ["MetricAlarm", "CompositeAlarm", "LogAlarm"]})
+        results, unreadable = console_metrics.read_alarms(lambda: cloudwatch, found[:1], NOW)
+    assert (results["a"].status, unreadable) == ("attention", {})
+
+
+@mock_aws
 def test_the_home_page_rows_are_written_when_the_database_write_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     client = boto3.client("s3", region_name="us-east-1")
     client.create_bucket(Bucket=BUCKET)
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    # S3 answers without a region and CloudWatch does not, so the row with an alarm can't be read either.
+    for name in ("AWS_REGION", "AWS_DEFAULT_REGION"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.setenv("DATABASE_URL", "postgresql://example")
     monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
     found = rows(tmp_path, {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
                                       "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n",
                             "b.yaml": "component_id: b\nowning_repo: example\nlifecycle: in-service\n"
-                                      "substrate: shared-box\norigin: systemd:y\ncadence_minutes: 60\n"})
+                                      "substrate: shared-box\norigin: systemd:y\ncadence_minutes: 60\n",
+                            "c.yaml": "component_id: c\nowning_repo: example\nlifecycle: in-service\n"
+                                      "substrate: lambda\norigin: lambda:z\ncadence: event_driven\nalarms: [loud]\n"})
     result = Result("a", "ok", "fine", NOW, 60, None)
 
     def refused(*_args: object) -> bool:
@@ -197,3 +226,4 @@ def test_the_home_page_rows_are_written_when_the_database_write_fails(
     assert by_id["a"]["product"] == "Gen"
     assert by_id["b"]["state"] == "unknown" and by_id["b"]["ran_at"] is None
     assert by_id["a"]["summary"] == "fine"
+    assert (by_id["c"]["state"], by_id["c"]["summary"]) == ("unknown", "loud: not read")
