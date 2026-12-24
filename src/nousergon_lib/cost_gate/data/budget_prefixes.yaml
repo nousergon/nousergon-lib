@@ -1,25 +1,24 @@
-# GENERATED — DO NOT EDIT BY HAND.
+# PUBLIC — edited here, by pull request. Not generated; there is no derive command.
 #
-# Derived by allowlist from a PRIVATE cost single-source-of-truth held in
-# `nousergon/alpha-engine-config`, by that repo's
-# `scripts/derive_public_cost_ssot.py`, and published here by pull request.
-# Built by ALLOWLIST, never by redaction: a field added to the private source
-# is simply absent here until it is named in that script's `_PUBLISHABLE`
-# list, in a reviewed PR on the private repo. A redaction pass would fail
-# OPEN the moment someone added a field, silently and publicly.
+# This file is the home of the billing prefixes the cost gate approves. Widen
+# the gate by editing it in a reviewed pull request against this repository;
+# there is no second registry and no upstream to re-derive from.
 #
-# It therefore carries no budget amounts, no ceilings, no sizing rationale and
-# no infrastructure identifiers BY CONSTRUCTION —
-# `tests/test_cost_gate_no_leak.py` asserts that over the serialised bytes.
+# It is public, so it must hold no budget amounts, no ceilings, no account ids
+# and no private names — only what the cloud vendor itself publishes as a
+# service name and an IAM prefix. `tests/test_cost_gate_no_leak.py` asserts
+# that over the serialised bytes (comments included) and over a closed key set,
+# so a leak fails the build rather than the review.
 #
-# Hand-editing this file silently forks the gate from the SSoT it claims to
-# enforce. `alpha-engine-config`'s `scripts/check_public_cost_map_in_sync.py`
-# re-derives from the live source and fails when this copy has drifted; it
-# names the regeneration command.
+# The maps ship inside this package rather than behind a fetch: the gate runs
+# in every repo where spend is created, a private reusable workflow cannot be
+# called by a public repo, and a cross-repo fetch would need a credential in
+# every caller. See `README.md` beside this file.
 #
-_doc: "GENERATED from alpha-engine-config/private-docs/EXPENSE_BUDGETS.yaml by scripts/derive_public_cost_ssot.py.\
-  \ PREFIXES ONLY \u2014 this artifact carries no budget amounts by construction (allowlist,\
-  \ not redaction). Do not edit; it is overwritten on every publish."
+_doc: "PUBLIC. Edited here by pull request — not generated, no derive command.\
+  \ Holds service names and billing prefixes only: no amounts, no account ids,\
+  \ no private names. `tests/test_cost_gate_no_leak.py` asserts that over the\
+  \ serialised bytes and over a closed key set."
 capability_gate:
   free_actions:
     codebuild:
@@ -31,17 +30,17 @@ capability_gate:
     invoicing:
     - invoicing:ListInvoiceSummaries
   free_prefixes:
-    account: declared free in the private SSoT
-    cloudformation: declared free in the private SSoT
-    codebuild: declared free in the private SSoT
-    codeconnections: declared free in the private SSoT
-    codestar-connections: declared free in the private SSoT
-    iam: declared free in the private SSoT
-    inspector2: declared free in the private SSoT
-    invoicing: declared free in the private SSoT
-    organizations: declared free in the private SSoT
-    rolesanywhere: declared free in the private SSoT
-    sts: declared free in the private SSoT
+    account: declared free
+    cloudformation: declared free
+    codebuild: declared free
+    codeconnections: declared free
+    codestar-connections: declared free
+    iam: declared free
+    inspector2: declared free
+    invoicing: declared free
+    organizations: declared free
+    rolesanywhere: declared free
+    sts: declared free
 providers:
   aws:
     services:

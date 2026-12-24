@@ -536,8 +536,6 @@ class Repository:
         self.put("waiting/config.yaml", {"deploy": waiting})
         self.put("waiting/check.yaml", {"first_release": True})
         self.put("example/deploy-alarm.json", json.dumps(ALARM))
-        signals = {name: {"status": "emitted"} for name in ("execution", "cost", "resource", "data", "outcome")}
-        text = ("authority_tier", "log_location", "alert_channel", "severity_source", "console_surface", "retention")
         self.put(
             "example/observability.d/example.yaml",
             {
@@ -545,10 +543,7 @@ class Repository:
                 "owning_repo": "example",
                 "substrate": "shared-box",
                 "origin": "systemd:example",
-                "owner": "example",
                 "lifecycle": "in-service",
-                "signals": signals,
-                **dict.fromkeys(text, "stated"),
             },
         )
         monkeypatch.setattr(host_deploy, "run_command", self.run)
@@ -800,23 +795,8 @@ def test_a_broken_site_or_first_boot_file_fails_before_it_can_merge(
                     "owning_repo": "example",
                     "substrate": "shared-box",
                     "origin": "systemd:example",
-                    "owner": "example",
                     "lifecycle": "in-service",
-                    "signals": {
-                        name: {"status": "emitted"} for name in ("execution", "cost", "resource", "data", "outcome")
-                    },
-                    **dict.fromkeys(
-                        (
-                            "authority_tier",
-                            "log_location",
-                            "alert_channel",
-                            "severity_source",
-                            "console_surface",
-                            "retention",
-                        ),
-                        "stated",
-                    ),
-                    "log_location": "/srv/old-home/x",
+                    "produces": ["/srv/old-home/x"],
                 }
             },
             {},
