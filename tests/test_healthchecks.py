@@ -30,7 +30,7 @@ class Vendor:
         self.pings: list[str] = []
         self.refuse: dict[str, int] = {}
         self.ignores: str | None = None
-        self.drops_pings = False
+        self.drops_pings = self.filters_pings = False
 
     def add(self, settings: dict[str, Any], **more: Any) -> dict[str, Any]:
         ping_url = f"https://hc-ping.com/{settings['slug']}"
@@ -44,6 +44,9 @@ class Vendor:
         if url.startswith("https://hc-ping.com/"):
             assert not headers, "the API key went to the ping host"
             self.pings.append(url.rpartition("/")[2])
+            for check in self.checks:
+                if check["ping_url"] == url and not (self.drops_pings or self.filters_pings):
+                    check["status"] = "up"
         else:
             assert headers == {"X-Api-Key": KEY}
             what = url.removeprefix("https://healthchecks.io/api/v3/")
@@ -99,7 +102,6 @@ def test_a_merged_check_waits_for_a_person_to_create_it_and_a_job_that_never_ran
     assert run(tmp_path, capsys) == {"exit": 0, "status": "ok"}
     assert (vendor.writes, vendor.pings) == (["daily"], ["daily"])
     assert vendor.checks[1].items() >= {**DAILY, "channels": "c-1"}.items()
-    vendor.checks[1]["status"] = "up"
     assert run(tmp_path, capsys) == {"exit": 0, "status": "ok"}
     assert (vendor.writes, vendor.pings) == (["daily"], ["daily"]), "a second run changes nothing"
 
@@ -122,9 +124,18 @@ def test_a_first_ping_that_the_vendor_dropped_counts_as_armed(
         vendor: Vendor, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     vendor.drops_pings = True
     assert run(tmp_path, capsys, HOURLY)["status"] == "error"
-    vendor.drops_pings = False  # and a check that takes the ping but stays new, because it filters it out
-    assert "never pinged until now" in run(tmp_path, capsys, HOURLY)["hourly"]
-    assert vendor.pings == ["hourly", "hourly"]
+    vendor.drops_pings, vendor.filters_pings = False, True
+    assert "did not arm it" in run(tmp_path, capsys, HOURLY)["hourly"]
+    vendor.filters_pings = False
+    assert run(tmp_path, capsys, HOURLY)["status"] == "ok", "the next run arms it"
+    assert vendor.pings == ["hourly"] * 3
+
+
+def test_a_cron_schedule_that_a_person_set_is_lost(
+        vendor: Vendor, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    check = vendor.add({**HOURLY, "schedule": "0 4 * * 6", "tz": "UTC"})
+    del check["timeout"]
+    assert "cron schedule" in run(tmp_path, capsys, HOURLY)["hourly"] and vendor.writes == vendor.pings == []
 
 
 def test_a_job_that_went_silent_without_a_channel_is_told_to_nobody(
