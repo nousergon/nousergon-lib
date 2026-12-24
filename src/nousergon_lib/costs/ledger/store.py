@@ -1,20 +1,27 @@
-"""The ledger's two Postgres tables, its local readback and the outbox that waits for the write window.
+"""The ledger's Postgres tables, its local readback and the outbox that waits for the write window.
 
 Every run folds its readings into the local readback and keeps the changed rows as the outbox, in
 one state file written by replace. Only the first run inside an hourly write window flushes the
 outbox, in one transaction, and replaces the readback with what the database then holds. A day's
 row is replaced only by a later reading of that same day; a filled (``backfill``) day never
 replaces anything, so a replayed outbox changes nothing that a newer run wrote.
+
+The same window's run then writes what the console reads (:func:`write_console`): the page's
+current rows into ``<cost table>_lines``, rewritten whole, and each run's health line into
+``<cost table>_health``, kept 90 days, both in one transaction. The console's read-only role may
+read only its own schema, so the ledger also keeps four views there over its tables (:data:`VIEW_COLUMNS`).
+A view runs with its owner's rights: the console's role needs no grant on the ledger's schema.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Protocol, cast
@@ -67,6 +74,55 @@ USAGE_COLUMNS = (
 )
 WEEK_FIELDS = ("model", "hour", "week_resets_at", "meter_pct", "backstop_pct", "read_at", "source", "night")
 
+#: The current page rows the console reads, one per line, ``total`` and ``aws-subtotal`` included.
+LINE_COLUMNS = (
+    "line_id",
+    "provider",
+    "label",
+    "budget_usd",
+    "mtd_usd",
+    "forecast_usd",
+    "paid_forecast_usd",
+    "credit_usd",
+    "verdict",
+    "verdict_label",
+    "note",
+    "as_of",
+)
+HEALTH_COLUMNS = ("checked_at", "status", "conditions")
+#: Health rows older than this are deleted in the transaction that writes the newest.
+HEALTH_DAYS = 90
+#: Most health lines the state file queues while console writes fail: a week of 5-minute runs.
+HEALTH_QUEUE_MAX = 2016
+
+#: The console reads these views by name and column, so renaming one or a column breaks it. Each
+#: selects a list of columns: CREATE OR REPLACE VIEW can add a column at the end but cannot drop,
+#: rename or reorder one, so such a change needs a DROP VIEW first, which this module never runs.
+VIEW_COLUMNS = {
+    "cost_day": (
+        "billing_period",
+        "day",
+        "line_id",
+        "provider",
+        "label",
+        "budget_usd",
+        "mtd_usd",
+        "forecast_usd",
+        "data_days",
+        "data_through",
+        "credit_usd",
+        "paid_forecast_usd",
+        "source",
+        "read_at",
+    ),
+    "usage_hour": ("model", "hour", "week_resets_at", "meter_pct", "backstop_pct", "night"),
+    "cost_lines": LINE_COLUMNS,
+    "cost_health": HEALTH_COLUMNS,
+}
+#: The comment each view carries: who made it, and a digest of the exact statement that did. A view
+#: is made again only when its comment differs, so an unchanged view is never locked to be replaced.
+VIEW_MARK = "cost ledger {mode} {digest}"
+
 #: Nullable columns the cost table gained after its first shape (name, type).
 ADDED_COLUMNS = (("data_through", "date"), ("credit_usd", "numeric(12,2)"), ("paid_forecast_usd", "numeric(12,2)"))
 #: The state file's format. A file of another format, such as the ops ledger's, is refused, never read.
@@ -96,6 +152,20 @@ class Statements:
     schema: str
     cost: str
     usage: str
+    #: The console's schema, which its read-only role reads. Views only: no table of the ledger's is there.
+    console: str = "console"
+    #: ``live`` or ``shadow``. A shadow ledger never replaces a view the live ledger made.
+    mode: str = "shadow"
+
+    @property
+    def lines(self) -> str:
+        """The page's current rows, beside the cost table, so a shadow ledger has its own."""
+        return f"{self.cost}_lines"
+
+    @property
+    def health(self) -> str:
+        """One health line per run, beside the cost table, so a shadow ledger has its own."""
+        return f"{self.cost}_health"
 
     @property
     def create_schema(self) -> str:
@@ -185,6 +255,88 @@ class Statements:
             "WHERE model = %s AND week_resets_at = %s ORDER BY hour"
         )
 
+    # ------------------------------------------------------------------ what the console reads
+
+    @property
+    def create_lines(self) -> str:
+        # verdict holds the page's code: over now, going over, no budget, on track, too early,
+        # uncapped trial, stale or unknown (page.GROUP); verdict_label the text the page shows.
+        return (
+            f"CREATE TABLE IF NOT EXISTS {self.lines} ("
+            "line_id text PRIMARY KEY, provider text NOT NULL, label text NOT NULL, "
+            "budget_usd numeric(12,2), mtd_usd numeric(12,2), forecast_usd numeric(12,2), "
+            "paid_forecast_usd numeric(12,2), credit_usd numeric(12,2), verdict text NOT NULL, "
+            "verdict_label text NOT NULL, note text NOT NULL, as_of date NOT NULL)"
+        )
+
+    @property
+    def create_health(self) -> str:
+        return (
+            f"CREATE TABLE IF NOT EXISTS {self.health} ("
+            "checked_at timestamptz PRIMARY KEY, status text NOT NULL, conditions jsonb NOT NULL)"
+        )
+
+    @property
+    def clear_lines(self) -> str:
+        """The page's rows are replaced whole: a line gone from the page leaves the table too."""
+        return f"DELETE FROM {self.lines}"  # noqa: S608
+
+    @property
+    def insert_line(self) -> str:
+        return (
+            f"INSERT INTO {self.lines} ({', '.join(LINE_COLUMNS)}) "  # noqa: S608
+            f"VALUES ({', '.join('%s' for _ in LINE_COLUMNS)})"
+        )
+
+    @property
+    def insert_health(self) -> str:
+        """A replayed health line, after a commit whose answer was lost, changes nothing."""
+        return (
+            f"INSERT INTO {self.health} ({', '.join(HEALTH_COLUMNS)}) "  # noqa: S608
+            "VALUES (%s, %s, %s::jsonb) ON CONFLICT (checked_at) DO NOTHING"
+        )
+
+    @property
+    def retain_health(self) -> str:
+        return f"DELETE FROM {self.health} WHERE checked_at < now() - interval '{HEALTH_DAYS} days'"  # noqa: S608
+
+    @property
+    def create_console(self) -> str:
+        return f"CREATE SCHEMA IF NOT EXISTS {self.console}"
+
+    @property
+    def view_marks(self) -> str:
+        """Each view in the console's schema with its comment, so a view is made only when it differs."""
+        return (
+            "SELECT c.relname, obj_description(c.oid, 'pg_class') FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = %s AND c.relkind = 'v'"
+        )
+
+    def _view(self, name: str, table: str) -> str:
+        return (
+            f"CREATE OR REPLACE VIEW {self.console}.{name} AS "  # noqa: S608
+            f"SELECT {', '.join(VIEW_COLUMNS[name])} FROM {table}"
+        )
+
+    @property
+    def views(self) -> dict[str, str]:
+        """Each view's statement, by name, over the tables this ledger writes: at cutover the live
+        ledger points the same names at its own tables."""
+        return {
+            "cost_day": self._view("cost_day", self.cost),
+            "usage_hour": self._view("usage_hour", self.usage),
+            "cost_lines": self._view("cost_lines", self.lines),
+            "cost_health": self._view("cost_health", self.health),
+        }
+
+    def mark(self, name: str) -> str:
+        """The comment a view made by this ledger carries."""
+        digest = hashlib.sha256(self.views[name].encode()).hexdigest()[:16]
+        return VIEW_MARK.format(mode=self.mode, digest=digest)
+
+    def comment(self, name: str) -> str:
+        return f"COMMENT ON VIEW {self.console}.{name} IS '{self.mark(name)}'"
+
     def all(self) -> tuple[str, ...]:
         return (
             self.create_schema,
@@ -198,13 +350,43 @@ class Statements:
             self.insert_usage_backfill,
             self.month,
             self.week,
+            *self.console_statements,
+        )
+
+    @property
+    def console_statements(self) -> tuple[str, ...]:
+        return (
+            self.create_lines,
+            self.create_health,
+            self.clear_lines,
+            self.insert_line,
+            self.insert_health,
+            self.retain_health,
+            self.create_console,
+            self.view_marks,
+            *self.views.values(),
+            *(self.comment(name) for name in self.views),
+        )
+
+    def _exact(self) -> tuple[str, ...]:
+        """Statements allowed by their exact text only: the schema changes (nullable columns, nothing
+        dropped), the console's views and their lookups, and the two deletes of the console's tables."""
+        return (
+            *self.added_columns,
+            self.present_columns,
+            self.clear_lines,
+            self.retain_health,
+            self.create_console,
+            self.view_marks,
+            *self.views.values(),
+            *(self.comment(name) for name in self.views),
         )
 
     def check(self, query: str) -> None:
-        """Every statement stays inside the ledger's two tables: refuse anything else before it runs."""
+        """Every statement stays inside the ledger's tables: refuse anything else before it runs."""
+        if query.lower().strip() in (q.lower() for q in self._exact()):
+            return
         sql = re.sub(r"'[a-z_]*'", "''", query.lower()).strip()
-        if sql in (q.lower() for q in (*self.added_columns, self.present_columns)):
-            return  # by exact text: the schema changes (nullable columns, nothing dropped) and their lookup
         if re.search(r"[;\"$]|--|/\*|\b(drop|truncate|grant|revoke|alter|copy|call|execute|delete|returning)\b", sql):
             raise ValueError("statement outside the cost ledger fence")
         if sql == self.create_schema.lower():
@@ -212,7 +394,7 @@ class Statements:
         if not re.match(r"^(create table if not exists|insert into|select)\s", sql):
             raise ValueError("unsupported cost ledger operation")
         refs = re.findall(r"\b(?:table if not exists|into|from|join)\s+([^\s(,]+)", sql)
-        if not refs or any(ref not in (self.cost, self.usage) for ref in refs):
+        if not refs or any(ref not in (self.cost, self.usage, self.lines, self.health) for ref in refs):
             raise ValueError("relation outside the cost ledger")
 
 
@@ -290,6 +472,17 @@ class LedgerState:
     #: Each recently closed month's lines as the ledger held them at month end (see month_end_lines),
     #: kept until the month's closed record carries them: the config by then holds the next month's budgets.
     closed: dict[str, dict[str, dict[str, object]]] = field(default_factory=lambda: {})
+    #: Each run's health line (checked_at, status, conditions as JSON) not yet in the health table.
+    health: list[tuple[str, str, str]] = field(default_factory=lambda: [])
+
+    def note_health(self, doc: Mapping[str, object]) -> None:
+        """Queue the run's health line for the next write, dropping any past the table's retention and
+        the oldest past ``HEALTH_QUEUE_MAX``, so a long console outage cannot bloat the state file."""
+        checked_at = datetime.fromisoformat(str(doc["generated_utc"]))
+        oldest = checked_at - timedelta(days=HEALTH_DAYS)
+        kept = [h for h in self.health if datetime.fromisoformat(h[0]) >= oldest]
+        line = (checked_at.isoformat(), str(doc["status"]), json.dumps(doc["conditions"]))
+        self.health = [*kept[-(HEALTH_QUEUE_MAX - 1) :], line]
 
     def note_pending(self, now: datetime) -> None:
         if not (self.costs or self.usage):
@@ -320,6 +513,7 @@ class LedgerState:
         ]
         window, since = body.get("window"), body.get("pending_since")
         closed = body.get("closed")
+        health = body.get("health")
         return cls(
             str(body["period"]),
             _decode(body["month"]),
@@ -329,6 +523,9 @@ class LedgerState:
             datetime.fromisoformat(window) if isinstance(window, str) else None,
             datetime.fromisoformat(since) if isinstance(since, str) else None,
             cast(dict[str, dict[str, dict[str, object]]], closed) if isinstance(closed, dict) else {},
+            [(str(a), str(b), str(c)) for a, b, c in cast(list[list[object]], health)]
+            if isinstance(health, list)
+            else [],
         )
 
     def save(self, path: Path) -> None:
@@ -343,6 +540,7 @@ class LedgerState:
             "window": self.window.isoformat() if self.window is not None else None,
             "pending_since": self.pending_since.isoformat() if self.pending_since is not None else None,
             "closed": self.closed,
+            "health": [list(h) for h in self.health],
         }
         atomic_write(path, json.dumps(body))
 
@@ -413,6 +611,17 @@ def buffer(
     return changed
 
 
+def ensure_tables(cur: Cursor, sql: Statements) -> None:
+    """The schema and both tables, and each column added since the cost table's first shape that it lacks."""
+    for query in (sql.create_schema, sql.create_cost, sql.create_usage):
+        cur.execute(query)
+    cur.execute(sql.present_columns, sql.cost_table_parts)
+    present = {str(row[0]) for row in cur.fetchall()}
+    for name, query in sql.added.items():
+        if name not in present:
+            cur.execute(query)
+
+
 def flush(conn: Connection, sql: Statements, state: LedgerState) -> None:
     """Write the outbox in one transaction and replace the readback with what the tables hold.
 
@@ -423,13 +632,7 @@ def flush(conn: Connection, sql: Statements, state: LedgerState) -> None:
         sql.check(query)
     cur = conn.cursor()
     try:
-        for query in (sql.create_schema, sql.create_cost, sql.create_usage):
-            cur.execute(query)
-        cur.execute(sql.present_columns, sql.cost_table_parts)
-        present = {str(row[0]) for row in cur.fetchall()}
-        for name, query in sql.added.items():
-            if name not in present:
-                cur.execute(query)
+        ensure_tables(cur, sql)
         for cost in state.costs:
             cur.execute(
                 sql.insert_backfill if cost[COLUMNS.index("source")] == "backfill" else sql.upsert_reading, cost
@@ -455,3 +658,78 @@ def flush(conn: Connection, sql: Statements, state: LedgerState) -> None:
     state.costs.clear()
     state.usage.clear()
     state.pending_since = None
+
+
+def line_values(row: Mapping[str, object]) -> Values:
+    """A page row (:func:`.page.page_rows`) as a row of the lines table, in LINE_COLUMNS order.
+
+    The figures mean what they mean in the cost table: ``mtd_usd`` and ``forecast_usd`` are gross,
+    ``paid_forecast_usd`` is the page's paid forecast and ``credit_usd`` what a credit paid, so paid
+    month to date is ``mtd_usd - credit_usd``. ``verdict`` is the page's code, ``verdict_label`` its text.
+    """
+    return (
+        row["line_id"],
+        row["provider"],
+        row["service"],
+        numeric(row.get("budget_usd")),
+        numeric(row.get("gross_mtd_usd")),
+        numeric(row.get("gross_forecast_usd")),
+        numeric(row.get("forecast_usd")),
+        numeric(row.get("credit_usd")),
+        row["status"],
+        row["verdict"],
+        row["note"],
+        date.fromisoformat(str(row["as_of"])),
+    )
+
+
+def write_console(
+    conn: Connection,
+    sql: Statements,
+    rows: Sequence[Mapping[str, object]],
+    state: LedgerState,
+    *,
+    tables_ready: bool = False,
+) -> list[str]:
+    """In one transaction: replace the lines table with ``rows``, add the queued health lines, delete
+    those past retention, and make each console view whose comment differs. Returns the views made.
+
+    ``tables_ready``: the flush in this connection already made the cost and usage tables. On any
+    error the transaction is rolled back and the health lines stay queued for the next window.
+    """
+    for query in sql.console_statements:
+        sql.check(query)
+    cur = conn.cursor()
+    try:
+        for query in (sql.create_lines, sql.create_health):
+            cur.execute(query)
+        cur.execute(sql.clear_lines)
+        for row in rows:
+            cur.execute(sql.insert_line, line_values(row))
+        for line in state.health:
+            cur.execute(sql.insert_health, line)
+        cur.execute(sql.retain_health)
+        cur.execute(sql.view_marks, (sql.console,))
+        marks = {str(name): (str(mark) if mark is not None else None) for name, mark in cur.fetchall()}
+        live = VIEW_MARK.format(mode="live", digest="")
+        changed = [
+            name
+            for name in sql.views
+            if marks.get(name) != sql.mark(name)
+            and not (sql.mode != "live" and (marks.get(name) or "").startswith(live))
+        ]
+        if changed:
+            if not tables_ready:
+                ensure_tables(cur, sql)
+            cur.execute(sql.create_console)
+            for name in changed:
+                cur.execute(sql.views[name])
+                cur.execute(sql.comment(name))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+    state.health = []
+    return changed

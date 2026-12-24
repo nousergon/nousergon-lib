@@ -22,10 +22,12 @@ from pydantic import ValidationError
 from nousergon_lib.costs.ledger import config as cfg
 from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period
 from nousergon_lib.costs.ledger.lines import Line, credit_split, line_forecast, trend_line
-from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, TOTAL_ID, page_rows
+from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, GROUP, TOTAL_ID, page_rows
 from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run, usage_readings
 from nousergon_lib.costs.ledger.store import (
     COLUMNS,
+    HEALTH_COLUMNS,
+    LINE_COLUMNS,
     MONTH_FIELDS,
     USAGE_COLUMNS,
     WEEK_FIELDS,
@@ -116,17 +118,26 @@ class FakeS3:
 
 
 class FakeDb:
-    """The two tables, with the ledger's own upsert precedence, shared by every connection."""
+    """The ledger's tables, with its own upsert precedence, and the console's views with their comments,
+    shared by every connection."""
 
     def __init__(self) -> None:
         self.cost: dict[tuple[object, object], dict[str, object]] = {}
         self.usage: dict[tuple[object, object], dict[str, object]] = {}
+        self.lines: dict[object, dict[str, object]] = {}
+        self.health: dict[object, dict[str, object]] = {}
+        #: Each console view by name: its statement and its comment.
+        self.views: dict[str, dict[str, str | None]] = {}
+        #: now() for the health table's retention; None keeps every row.
+        self.now: datetime | None = None
         self.sql: list[str] = []
         self.commits = 0
         self.fail_commit = False
         self.lose_commit_answer = False
         self.connects = 0
         self.columns: set[str] = set()
+        #: A statement containing this text raises, to fail one transaction and not the other.
+        self.fail_on: str | None = None
         self.column_lookups: list[tuple[object, ...]] = []
 
     def connect(self) -> FakeConn:
@@ -142,7 +153,31 @@ class FakeCursor:
     def execute(self, query: str, values: Any = None) -> object:
         db, staged = self.conn.db, self.conn.staged
         db.sql.append(query)
-        if query.startswith("ALTER"):
+        if db.fail_on is not None and db.fail_on in query:
+            raise RuntimeError("injected statement failure")
+        if query.startswith("CREATE OR REPLACE VIEW"):
+            name = query.split()[4].split(".")[1]
+            staged["views"][name] = {"sql": query, "mark": staged["views"].get(name, {}).get("mark")}
+        elif query.startswith("COMMENT ON VIEW"):
+            staged["views"][query.split()[3].split(".")[1]]["mark"] = query.split(" IS '")[1].rstrip("'")
+        elif "pg_class" in query:
+            self.rows = [(name, view["mark"]) for name, view in sorted(staged["views"].items())]
+        elif query.startswith("DELETE FROM") and query.split()[2].endswith("_lines"):
+            staged["lines"] = {}
+        elif query.startswith("DELETE FROM") and query.split()[2].endswith("_health"):
+            if db.now is not None:
+                staged["health"] = {
+                    k: v
+                    for k, v in staged["health"].items()
+                    if datetime.fromisoformat(str(k)) >= db.now - timedelta(days=90)
+                }
+        elif query.startswith("INSERT") and query.split()[2].endswith("_lines"):
+            row = dict(zip(LINE_COLUMNS, values))
+            staged["lines"][row["line_id"]] = row
+        elif query.startswith("INSERT") and query.split()[2].endswith("_health"):
+            row = dict(zip(HEALTH_COLUMNS, values))
+            _ = staged["health"].setdefault(row["checked_at"], row)
+        elif query.startswith("ALTER"):
             db.columns.add(query.split("ADD COLUMN IF NOT EXISTS ")[1].split()[0])
         elif "information_schema" in query:
             db.column_lookups.append(tuple(values))
@@ -182,7 +217,13 @@ class FakeCursor:
 class FakeConn:
     def __init__(self, db: FakeDb) -> None:
         self.db = db
-        self.staged = {"cost": dict(db.cost), "usage": dict(db.usage)}
+        self.staged: dict[str, dict[Any, Any]] = {
+            "cost": dict(db.cost),
+            "usage": dict(db.usage),
+            "lines": dict(db.lines),
+            "health": dict(db.health),
+            "views": {k: dict(v) for k, v in db.views.items()},
+        }
         self.rolled_back = False
 
     def cursor(self) -> FakeCursor:
@@ -192,6 +233,7 @@ class FakeConn:
         if self.db.fail_commit:
             raise RuntimeError("injected commit failure")
         self.db.cost, self.db.usage = self.staged["cost"], self.staged["usage"]
+        self.db.lines, self.db.health, self.db.views = self.staged["lines"], self.staged["health"], self.staged["views"]
         self.db.commits += 1
         if self.db.lose_commit_answer:
             raise ConnectionError("the commit's answer was lost")
@@ -527,7 +569,9 @@ def test_shadow_run_writes_only_shadow_keys_and_tables(world: tuple[FakeS3, Fake
     touched = [
         q
         for q in db.sql
-        if q.startswith(("INSERT", "SELECT", "CREATE TABLE", "ALTER")) and "information_schema" not in q
+        if q.startswith(("INSERT", "SELECT", "CREATE TABLE", "ALTER", "DELETE", "CREATE OR REPLACE VIEW"))
+        and "information_schema" not in q
+        and "pg_class" not in q
     ]
     assert touched and all("_shadow" in q for q in touched)
     assert db.column_lookups == [("example", "cost_line_day_shadow")]
@@ -736,7 +780,8 @@ def test_a_failed_commit_keeps_the_outbox_and_the_next_window_replays_it(world: 
     s3, db, tmp = world
     db.fail_commit = True
     summary = run(ledger(tmp, s3, db))
-    assert summary["postgres"] == "failed" and summary["errors"] == ["flush: RuntimeError"]
+    assert summary["postgres"] == "failed" and summary["console"] == "failed"
+    assert summary["errors"] == ["flush: RuntimeError", "console: RuntimeError"]
     assert db.cost == {}
     assert "ops/checks/ledger/shadow/table.json" in s3.puts  # the page publishes from the local view
     kept = LedgerState.load(tmp / settings().state_file)
@@ -935,6 +980,156 @@ def test_the_fence_refuses_any_statement_outside_the_two_tables() -> None:
         "INSERT INTO example.other (a) VALUES (%s)",
         "DELETE FROM example.cost_line_day_shadow",
         "SELECT 1; DROP TABLE x",
+    ):
+        with pytest.raises(ValueError):
+            sql.check(bad)
+
+
+# ----------------------------------------------------------------------------- the console's views
+
+#: The console reads these by name and column: a change here is a change to the console.
+CONSOLE_VIEWS = {
+    "cost_day": "billing_period, day, line_id, provider, label, budget_usd, mtd_usd, forecast_usd, data_days, "
+    "data_through, credit_usd, paid_forecast_usd, source, read_at",
+    "usage_hour": "model, hour, week_resets_at, meter_pct, backstop_pct, night",
+    "cost_lines": "line_id, provider, label, budget_usd, mtd_usd, forecast_usd, paid_forecast_usd, credit_usd, "
+    "verdict, verdict_label, note, as_of",
+    "cost_health": "checked_at, status, conditions",
+}
+
+
+def view_sources(db: FakeDb) -> dict[str, str]:
+    """Each view's columns and the table it reads."""
+    out: dict[str, str] = {}
+    for name, view in db.views.items():
+        assert view["mark"] is not None and str(view["mark"]).startswith("cost ledger ")
+        out[name] = str(view["sql"]).split(" AS SELECT ")[1]
+    return out
+
+
+def test_the_window_writes_the_page_rows_the_health_line_and_the_console_views(
+    world: tuple[FakeS3, FakeDb, Path],
+) -> None:
+    s3, db, tmp = world
+    summary = run(ledger(tmp, s3, db))
+    assert summary["errors"] == [] and summary["console"] == "written"
+    assert view_sources(db) == {
+        "cost_day": f"{CONSOLE_VIEWS['cost_day']} FROM example.cost_line_day_shadow",
+        "usage_hour": f"{CONSOLE_VIEWS['usage_hour']} FROM example.usage_meter_hour_shadow",
+        "cost_lines": f"{CONSOLE_VIEWS['cost_lines']} FROM example.cost_line_day_shadow_lines",
+        "cost_health": f"{CONSOLE_VIEWS['cost_health']} FROM example.cost_line_day_shadow_health",
+    }
+    assert all(q.split()[4].startswith("console.") for q in db.sql if q.startswith("CREATE OR REPLACE VIEW"))
+    page = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
+    assert set(db.lines) == set(page) and {TOTAL_ID, AWS_SUBTOTAL_ID} <= set(db.lines)
+    for line_id, row in db.lines.items():
+        shown = page[line_id]
+        assert row["verdict"] == shown["status"] and row["verdict"] in GROUP
+        assert (row["label"], row["verdict_label"], row["note"]) == (shown["service"], shown["verdict"], shown["note"])
+        assert row["as_of"] == date.fromisoformat(shown["as_of"])
+        # Gross figures as in the cost table, and the page's paid forecast beside them.
+        assert (row["mtd_usd"], row["paid_forecast_usd"]) == (shown["gross_mtd_usd"], shown["forecast_usd"])
+    credited = db.lines["vendor_b"]
+    gross, credit = cast(float, credited["mtd_usd"]), cast(float, credited["credit_usd"])
+    assert credit > 0 and gross - credit == pytest.approx(page["vendor_b"]["mtd_usd"])
+    health = s3.json("ops/checks/ledger/shadow/health.json")
+    assert list(db.health.values()) == [
+        {
+            "checked_at": health["generated_utc"],
+            "status": health["status"],
+            "conditions": json.dumps(health["conditions"]),
+        }
+    ]
+    assert LedgerState.load(tmp / settings().state_file).health == []
+
+
+def test_unchanged_views_are_not_made_again_and_every_run_keeps_a_health_line(
+    world: tuple[FakeS3, FakeDb, Path],
+) -> None:
+    s3, db, tmp = world
+    assert run(ledger(tmp, s3, db))["console"] == "written"
+    db.sql.clear()
+    # Outside the window nothing connects: the run's health line waits for the next window.
+    assert run(ledger(tmp, s3, db, OUT_OF_WINDOW))["console"] == "buffered" and db.connects == 1
+    assert len(LedgerState.load(tmp / settings().state_file).health) == 1
+    # The next window connects with nothing in the outbox, rewrites the page rows and adds both health lines.
+    later = run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))
+    assert (later["postgres"], later["console"]) == ("unchanged", "written")
+    assert len(db.health) == 3
+    assert not any(q.startswith(("CREATE OR REPLACE VIEW", "COMMENT", "CREATE SCHEMA")) for q in db.sql)
+    assert not any(q.startswith("ALTER") or "information_schema" in q for q in db.sql)
+
+
+def test_the_live_ledger_takes_the_views_at_cutover_and_a_shadow_never_takes_them_back(
+    world: tuple[FakeS3, FakeDb, Path],
+) -> None:
+    s3, db, tmp = world
+    assert run(ledger(tmp, s3, db))["console"] == "written"
+    assert run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1), shadow=False))["console"] == "written"
+    live = view_sources(db)
+    assert live["cost_day"].endswith("FROM example.cost_line_day")
+    assert live["cost_lines"].endswith("FROM example.cost_line_day_lines")
+    assert all(str(v["mark"]).startswith("cost ledger live ") for v in db.views.values())
+    db.sql.clear()
+    assert run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=2)))["console"] == "written"
+    assert view_sources(db) == live
+    assert not any(q.startswith("CREATE OR REPLACE VIEW") for q in db.sql)
+
+
+def test_a_failed_console_write_keeps_the_health_lines_for_the_next_window(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    db.fail_on = "_health"
+    summary = run(ledger(tmp, s3, db))
+    assert (summary["postgres"], summary["console"]) == ("written", "failed")
+    assert summary["errors"] == ["console: RuntimeError"]
+    assert db.cost and db.lines == {} and db.views == {}
+    assert len(LedgerState.load(tmp / settings().state_file).health) == 1
+    db.fail_on = None
+    assert run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))["console"] == "written"
+    assert len(db.health) == 2 and db.lines and len(db.views) == 4
+
+
+def test_health_lines_are_kept_ninety_days(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    old = (IN_WINDOW - timedelta(days=91)).isoformat()
+    db.health = {old: {"checked_at": old, "status": "ok", "conditions": "[]"}}
+    db.now = IN_WINDOW
+    assert run(ledger(tmp, s3, db))["console"] == "written"
+    assert list(db.health) == [IN_WINDOW.isoformat()]
+    assert any(q.endswith("_health WHERE checked_at < now() - interval '90 days'") for q in db.sql)
+    state = LedgerState()
+    state.health = [(old, "ok", "[]")]
+    state.note_health({"generated_utc": IN_WINDOW.isoformat(), "status": "error", "conditions": ["stale"]})
+    assert state.health == [(IN_WINDOW.isoformat(), "error", '["stale"]')]
+    path = tmp / "health-state.json"
+    state.save(path)
+    assert LedgerState.load(path).health == state.health
+
+
+def test_queued_health_lines_stop_at_a_week_of_runs() -> None:
+    from nousergon_lib.costs.ledger.store import HEALTH_QUEUE_MAX
+
+    state = LedgerState()
+    start = IN_WINDOW - timedelta(minutes=5 * (HEALTH_QUEUE_MAX + 10))
+    state.health = [((start + timedelta(minutes=5 * i)).isoformat(), "ok", "[]") for i in range(HEALTH_QUEUE_MAX + 10)]
+    state.note_health({"generated_utc": IN_WINDOW.isoformat(), "status": "ok", "conditions": []})
+    assert len(state.health) == HEALTH_QUEUE_MAX
+    assert state.health[-1][0] == IN_WINDOW.isoformat()
+    assert state.health[0][0] == (start + timedelta(minutes=5 * 11)).isoformat()
+
+
+def test_the_fence_admits_the_console_statements_by_exact_text_only() -> None:
+    sql = Statements("example", "example.cost_line_day_shadow", "example.usage_meter_hour_shadow")
+    for query in sql.console_statements:
+        sql.check(query)
+    for bad in (
+        "DELETE FROM example.cost_line_day_shadow_lines WHERE line_id = %s",
+        "DELETE FROM example.cost_line_day_shadow_health",
+        "CREATE OR REPLACE VIEW console.cost_day AS SELECT * FROM example.secrets",
+        "CREATE OR REPLACE VIEW console.other AS SELECT line_id FROM example.cost_line_day_shadow",
+        "COMMENT ON VIEW console.cost_day IS 'x'",
+        "CREATE SCHEMA IF NOT EXISTS other",
+        "DROP VIEW console.cost_day",
     ):
         with pytest.raises(ValueError):
             sql.check(bad)
