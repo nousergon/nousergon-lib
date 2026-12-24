@@ -8,12 +8,13 @@ Two commands run where the App's credentials are, inside the operator's own work
 ``--config`` is the ``github_app`` file :class:`~nousergon_lib.github_app.CredentialConfig` reads. Its ``open``
 and ``merge`` modes say which repositories each command may act on and with which permissions; the token is
 minted for that one repository. What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
-shared rules and the repository's own file on ``main``, as the pull request check reads them. A central file
-given with ``--policy`` can only hold more; it goes once each repository keeps its own.
+shared rules and the repository's own file on ``main``, as the pull request check reads them. Whether it needs
+a review is :func:`~nousergon_lib.merge_policy.review_required`; the verdict is a comment on the pull request whose
+first line is ``PASS at head SHA``.
 
 ``merge`` lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
-head moved, a check is not green, the pull request is a draft, or the change is on a red line or cannot be
-classified. It never approves, and never asks GitHub to bypass a rule.
+head moved, a check is not green, the pull request is a draft, the change is on a red line or cannot be
+classified, or the review it needs has not passed this commit. It never approves, and never asks GitHub to bypass a rule.
 
 A session that has no App credentials asks the workflow, through ``gh api``, and waits for its result::
 
@@ -44,10 +45,10 @@ from typing import Literal, cast
 
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
+from nousergon_lib.merge_policy import complexity_of, review_required, reviewed_at
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
-from nousergon_lib.redline import classify_change, declared, lines_of, load_policy, policy_at
-from nousergon_lib.review_policy import complexity_of
+from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
 
 COMPONENT = "agent-pr"
 BASE = "main"
@@ -137,13 +138,28 @@ def open_pull(repo: Repository, *, head: str, title: str, body: str, draft: bool
 # ── merge ────────────────────────────────────────────────────────────────────
 
 
+def _next(link: str) -> str:
+    following = re.search(r'<([^>]+)>; rel="next"', link)
+    return following[1] if following else ""
+
+
 def _pages(repo: Repository, path: str, field: str) -> Iterable[Json]:
     path = f"/repos/{repo.full_name}/{path}"
     while path:
         page, link = repo.call("GET", path)
         yield from _rows(_obj(page).get(field))
-        following = re.search(r'<([^>]+)>; rel="next"', link)
-        path = following[1] if following else ""
+        path = _next(link)
+
+
+def _comments(repo: Repository, pull: int) -> list[tuple[str, str]]:
+    """Every comment on the pull request, oldest first, with what its author is to the repository."""
+    out: list[tuple[str, str]] = []
+    path = f"/repos/{repo.full_name}/issues/{pull}/comments?per_page=100"
+    while path:
+        page, link = repo.call("GET", path)
+        out += [(str(row.get("author_association")), str(row.get("body"))) for row in _rows(page)]
+        path = _next(link)
+    return out
 
 
 def _check_runs(repo: Repository, sha: str) -> Iterable[Json]:
@@ -175,7 +191,7 @@ def not_green(runs: Iterable[Json], statuses: Iterable[Json], required: Iterable
     return sorted({name for name, green in results if not green} | (set(required) - {name for name, _ in results}))
 
 
-def red_lines(repo: Repository, *, head: str, body: str, central: str | None = None) -> list[int]:
+def red_lines(repo: Repository, *, head: str, body: str) -> list[int]:
     """The red lines of what the merge would change on ``main``, with every one its author declared."""
     basic = base64.b64encode(f"x-access-token:{repo.token}".encode()).decode()
     auth = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{GITHUB}/.extraHeader",
@@ -190,8 +206,7 @@ def red_lines(repo: Repository, *, head: str, body: str, central: str | None = N
         git("init", "--quiet")
         git("fetch", "--quiet", "--no-tags", f"{GITHUB}/{repo.full_name}.git",
             f"{head}:refs/heads/head", f"refs/heads/{BASE}:refs/heads/base", env=auth)
-        policies = [policy_at(root, "base"), *([load_policy(Path(central))] if central else [])]
-        found = [f for policy in policies for f in classify_change(root, repo.name, "base", head, policy)]
+        found = classify_change(root, repo.name, "base", head, policy_at(root, "base"))
         return sorted({*lines_of(found), *declared(body)})
 
 
@@ -291,7 +306,8 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     pull = _obj(repo.repo(f"pulls/{args.pull}"))
     if reason := merge_refusal(pull, repo=repo, head=head):
         raise Stopped("refused", reason)
-    log.step("pull", complexity=complexity_of(str(row.get("name")) for row in _rows(pull.get("labels"))))
+    complexity = complexity_of(str(row.get("name")) for row in _rows(pull.get("labels")))
+    log.step("pull", complexity=complexity)
     combined = _obj(repo.repo(f"commits/{head}/status?per_page=100"))
     statuses = _rows(combined.get("statuses"))
     if combined.get("total_count") != len(statuses):
@@ -300,13 +316,17 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "checks_not_green", checks=waiting)
     log.step("checks")
     try:
-        lines = red_lines(repo, head=head, body=str(pull.get("body") or ""), central=args.policy)
+        lines = red_lines(repo, head=head, body=str(pull.get("body") or ""))
     except Exception as exc:  # noqa: BLE001 -- whatever stops the classifier, an unclassified change is held
         raise Stopped("refused", "red_line_unclassifiable", error=type(exc).__name__) from None
     if lines:
         _ask_operator(repo, args.pull, log)
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
     log.step("red-line")
+    if review_required(complexity, red_line=False):
+        if not reviewed_at(head, _comments(repo, args.pull)):
+            raise Stopped("refused", "review_missing", complexity=complexity)
+        log.step("review")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))
 
 
@@ -379,8 +399,6 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
             command.add_argument("--head", required=True, help="open: the branch; merge: the full commit SHA")
             if group is commands:
                 command.add_argument("--config", required=True)
-        if group is commands:
-            merging.add_argument("--policy")
     return parser.parse_args(argv)
 
 

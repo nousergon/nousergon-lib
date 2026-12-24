@@ -10,6 +10,7 @@ classified: what nobody could read is held as a red line.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from typing import Literal, cast, get_args
 
@@ -20,6 +21,8 @@ Family = Literal["deepseek", "openai", "anthropic"]
 Landing = Literal["review", "approval", "merge"]
 
 COMPLEXITY_LABEL_PREFIX = "complexity:"
+#: The first line of the comment that a review leaves on its pull request.
+VERDICT = re.compile(r"(PASS|FAIL) at head ([0-9a-f]{40})\b")
 
 _WRITERS: tuple[Family, ...] = ("deepseek", "openai", "anthropic")
 _REVIEWERS: dict[Family, tuple[Family, ...]] = {
@@ -60,3 +63,12 @@ def complexity_of(labels: Iterable[str]) -> Complexity | None:
     if len(values) == 1 and values[0] in get_args(Complexity):
         return cast(Complexity, values[0])
     return None
+
+
+def reviewed_at(head: str, comments: Iterable[tuple[str, str]]) -> bool:
+    """Whether the newest verdict on exactly this commit is a pass. ``comments`` are (GitHub's ``author_association``,
+    text), oldest first. Only the word of someone who belongs to the organization counts, so neither an outsider
+    nor the App that opened the change can pass it."""
+    said = [found[1] for association, text in comments if association in ("OWNER", "MEMBER", "COLLABORATOR")
+            and (found := VERDICT.match(text)) and found[2] == head]
+    return said[-1:] == ["PASS"]
