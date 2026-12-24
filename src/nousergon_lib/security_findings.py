@@ -4,7 +4,8 @@
 
 Each run reads five sources and publishes one measurement per source. A source with an open finding is
 ``attention`` with a ``condition`` of its own, so that the alert sorter routes each source apart; one that
-cannot be read is ``unknown``, never ``ok``.
+cannot be read is ``unknown``, never ``ok``. Only current evidence can make a source ``ok``: the GitHub lists
+are read live, and an image scan or a host's patch scan counts as clean only if it ended within ``cadence_minutes``.
 
 ``dependabot``       open Dependabot alerts of the organization, one family per repository and package
 ``code_scanning``    open code scanning alerts, one family per repository and rule
@@ -163,10 +164,11 @@ def github_families(get: Get, organization: str) -> dict[str, dict[str, dict[str
     return {"dependabot": dependabot, "code_scanning": code, "secret_scanning": secret}
 
 
-def image_families(ecr: Ecr) -> tuple[dict[str, dict[str, int]], list[str]]:
+def image_families(ecr: Ecr, since: datetime) -> tuple[dict[str, dict[str, int]], list[str]]:
     """``(families, problems)`` from the newest finished scan of each repository's newest image, then a new scan.
 
-    A newest image without a finished scan is a family of its own (``not scanned``): it is no proof the image is clean.
+    A newest image without a scan finished after `since` is a family of its own (``not scanned``): an older clean
+    scan never saw the newer advisories, so it is no proof the image is clean. An older scan's findings still count.
     """
     families: dict[str, dict[str, int]] = {}
     problems: list[str] = []
@@ -182,17 +184,18 @@ def image_families(ecr: Ecr) -> tuple[dict[str, dict[str, int]], list[str]]:
         try:
             found = ecr.describe_image_scan_findings(repositoryName=name, imageId=image)
             status = _field(found, "imageScanStatus", "status")
+            completed = _obj(found.get("imageScanFindings")).get("imageScanCompletedAt")
             counts = _obj(_obj(found.get("imageScanFindings")).get("findingSeverityCounts"))
         except Exception as exc:  # noqa: BLE001 - an image that was never scanned has no findings to read
             if type(exc).__name__ != "ScanNotFoundException":
                 problems.append(f"{name}: {failure_location(exc)}")
                 continue
-            status, counts = "unknown", {}
-        if status == "COMPLETE":
-            found_counts = {severity.lower(): n for severity, n in counts.items() if isinstance(n, int) and n}
-            if found_counts:
-                families[name] = found_counts
-        else:  # in progress, failed or never scanned: no finished scan, so no proof the image is clean
+            status, counts, completed = "unknown", {}, None
+        found_counts = {severity.lower(): n for severity, n in counts.items() if isinstance(n, int) and n}
+        current = isinstance(completed, datetime) and completed >= since
+        if status == "COMPLETE" and found_counts:
+            families[name] = found_counts
+        elif not (status == "COMPLETE" and current):  # in progress, failed, never or not lately scanned
             families[name] = {"not scanned": 1}
         try:
             ecr.start_image_scan(repositoryName=name, imageId=image)
@@ -244,7 +247,7 @@ def measure(config: Config, now: datetime, get: Get, ecr: Ecr, ssm: Ssm) -> list
         out += [measurement(key, None, [f"GitHub alerts not read: {failure_location(exc)}"])
                 for key in ("dependabot", "code_scanning", "secret_scanning")]
     try:
-        images, problems = image_families(ecr)
+        images, problems = image_families(ecr, now - max_age)
         out.append(measurement("images", images, problems, "image findings"))
     except Exception as exc:  # noqa: BLE001
         out.append(measurement("images", None, [f"image scans not read: {failure_location(exc)}"]))

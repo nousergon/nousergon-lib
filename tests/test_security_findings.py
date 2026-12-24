@@ -83,7 +83,8 @@ CLEAN_GITHUB = github({"dependabot": [[]], "code-scanning": [[]], "secret-scanni
 
 
 def complete(**counts: int) -> dict[str, Any]:
-    return {"imageScanStatus": {"status": "COMPLETE"}, "imageScanFindings": {"findingSeverityCounts": counts}}
+    return {"imageScanStatus": {"status": "COMPLETE"},
+            "imageScanFindings": {"findingSeverityCounts": counts, "imageScanCompletedAt": NOW - timedelta(days=1)}}
 
 
 def by_key(measured: list[Any]) -> dict[str, Any]:
@@ -150,3 +151,12 @@ def test_a_patch_scan_older_than_the_cadence_is_unknown_not_a_current_clean_resu
     stale = Ssm([{**PATCHED[0], "OperationEndTime": NOW - timedelta(days=8)}])
     patch = by_key(sf.measure(CONFIG, NOW, CLEAN_GITHUB, Ecr({"app": complete()}), stale))["patch"]
     assert patch.state == "unknown" and "i-0: no patch scan since" in patch.detail
+
+
+def test_a_clean_image_scan_older_than_the_cadence_is_not_scanned_but_its_findings_still_count() -> None:
+    old = NOW - timedelta(days=30)
+    stale = lambda **c: {**complete(**c), "imageScanFindings": {"findingSeverityCounts": c, "imageScanCompletedAt": old}}  # noqa: E731
+    ecr = Ecr({"clean": stale(), "known": stale(HIGH=1)})
+    images = by_key(sf.measure(CONFIG, NOW, CLEAN_GITHUB, ecr, Ssm(PATCHED)))["images"]
+    assert "clean (1 not scanned)" in images.detail and "known (1 high)" in images.detail
+    assert ecr.started == ["clean", "known"]
