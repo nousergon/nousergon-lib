@@ -29,7 +29,7 @@ jobs:
       - name: Run pytest with contexts
         env:
           COVERAGE_CORE: ctrace  # the default core cannot record contexts
-        run: python -m pytest -q -n auto --cov --cov-context=test --cov-report= --cov-fail-under=0
+        run: python -m pytest -q -n auto --cov --cov-context=test --cov-report=
       - name: Report
         shell: bash  # with pipefail, so a crash shows
         run: python -m nousergon_lib.testing.new_tests --data .coverage --base HEAD^1 | tee -a "${GITHUB_STEP_SUMMARY}"
