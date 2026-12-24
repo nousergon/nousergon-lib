@@ -1377,7 +1377,7 @@ wheels = [
 
 [[package]]
 name = "nousergon-lib"
-version = "0.124.339"
+version = "0.124.340"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },
