@@ -12,9 +12,7 @@ than the other, silently.
 
 Eligibility is structural, not a time window: an issue is eligible unless
 it is closed, ``in-progress``, gated or covered by a PR, all enforced by
-``BASE_EXCLUDE_LABELS`` and ``is_gate_excluded`` below. Repeated
-comment-only engagement with no progress is handled by its own rule,
-``comment_only_strikes_exceeded``.
+``BASE_EXCLUDE_LABELS`` and ``is_gate_excluded`` below.
 
 Everything here is PURE — no I/O, no GitHub calls. Consumers fetch issues
 their own way (gh CLI on-box, urllib in the Lambda) and pass plain label
@@ -318,81 +316,6 @@ def decide_slot(
 # All daily triggers are IDENTICAL: each evaluates the full backlog and
 # launches a run per tier that clears the floor. decide_slot() above remains
 # for single-tier manual dispatches; scheduled triggers use decide_trigger().
-
-# Eligibility is disposition-structural, not a time window: there is no
-# fresh-skip cooldown. A cooldown is a compensating patch for incomplete
-# dispositions, not an eligibility rule: every legitimate "don't re-touch"
-# state is already structurally excluded elsewhere in this module
-# (``BASE_EXCLUDE_LABELS`` —
-# closed issues don't enumerate at all; ``in-progress`` — PR-covered;
-# ``is_gate_excluded`` — gated). A cooldown was the wrong layer for the two
-# dispositions it suppressed: ``commented`` (a comment-only engagement is a
-# DEFECT under the complete-or-gate contract — rate-limiting churn instead of
-# fixing it) and ``labeled`` (a tier change SHOULD make an issue immediately
-# eligible in its new tier — that handoff is the point of the change). See
-# ``COMMENT_ONLY_STRIKE_LIMIT`` below for the disposition-structural
-# replacement: no-progress comment-only engagements route the issue to the
-# human Decision Queue instead of a machine cooldown.
-# Used to compute each run artifact's "horizon" epoch for the
-# comment-only-strike scan below (a groom's own comment bumping
-# ``updated_at`` must not itself look like new activity that resets the
-# strike count).
-FRESH_SKIP_SLACK_SEC = 1800.0
-
-# Every disposition that counts as an ENGAGEMENT for the
-# comment-only-strike scan — SSoT for the driver script's
-# ENGAGED_DISPOSITIONS (contract-tested, the box doesn't import this module at
-# runtime) and the scheduled groom dispatcher Lambda's engagement scan (which
-# DOES import this module and must use this constant directly, never a local
-# hardcoded tuple — a hardcode is how the copies drift).
-ENGAGED_DISPOSITIONS = ("closed", "pr_opened", "commented", "labeled")
-
-# How many trailing daily run prefixes (``groom/{date}/``) to scan when
-# building the engagement map the comment-only-strike scan reads. 4 is a safe
-# cover for the strike scan's own short lookback
-# (``COMMENT_ONLY_STRIKE_LOOKBACK_DAYS`` below) against calendar-day bucket
-# boundaries.
-ENGAGEMENT_LOOKBACK_DAYS = 4
-
-# The anti-thrash rule: after this many CONSECUTIVE comment-only
-# (``commented``) engagements on an issue with NO intervening state change
-# (closed / pr_opened / labeled reset the count), the issue is a groom DEFECT
-# that machine grooming cannot resolve — route it to the human Decision Queue
-# (``GROOM_STALLED_LABEL`` + ``TRIAGE_SESSION_LABEL``) instead of a third bare
-# comment. 2, not 3: a single comment-only pass is normal (e.g. an exempt
-# priority-drift/tier-reservation/metadata note, or the first defect-flag); a
-# SECOND comment-only pass with nothing having changed is the thrash pattern —
-# never let it reach a third.
-COMMENT_ONLY_STRIKE_LIMIT = 2
-
-# Trailing days of run artifacts scanned for the strike count. Wider than
-# ENGAGEMENT_LOOKBACK_DAYS (4) because 2 strikes can legitimately span more
-# than 3 tier-run cycles for a P2/P3 issue that isn't re-groomed every day —
-# this must cover the realistic gap between two comment-only passes on a
-# lower-priority issue, not just a 3-day window.
-COMMENT_ONLY_STRIKE_LOOKBACK_DAYS = 21
-
-
-def comment_only_strikes_exceeded(dispositions_desc: Iterable[str], *,
-                                  limit: int = COMMENT_ONLY_STRIKE_LIMIT) -> bool:
-    """Given an issue's disposition history in REVERSE chronological order
-    (most recent run first, restricted to runs that actually engaged it — i.e.
-    already filtered to ``ENGAGED_DISPOSITIONS``), does it have >= ``limit``
-    CONSECUTIVE ``"commented"`` entries counting back from the most recent?
-
-    Any ``"closed"``/``"pr_opened"``/``"labeled"`` entry is a real state
-    change and stops the count (it resets the thrash streak — a downgrade,
-    a PR, or a close means the machine made progress, even if a later pass
-    goes comment-only again). An empty history is 0 strikes."""
-    streak = 0
-    for disposition in dispositions_desc:
-        if disposition != "commented":
-            break
-        streak += 1
-        if streak >= limit:
-            return True
-    return False
-
 
 def decide_trigger(
     counts: Mapping[str, int],

@@ -38,7 +38,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
@@ -52,7 +52,6 @@ __all__ = [
     "UsesKind",
     "classify_object",
     "get_github_object",
-    "iter_uses_lines",
     "parse_uses",
     "ref_shape",
 ]
@@ -67,18 +66,6 @@ _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 # owner/repo, optionally followed by a path inside that repo (reusable
 # workflows and repo-hosted composite actions both use the longer form).
 _USES_RE = re.compile(r"^(?P<owner>[A-Za-z0-9._-]+)/(?P<repo>[A-Za-z0-9._-]+)(?P<path>/[^@]*)?@(?P<ref>.+)$")
-
-
-# Locate plain workflow values and their source lines without matching comments.
-_USES_LINE_RE = re.compile(r"""^[ 	]*(?:-[ 	]+)?uses:[ 	]*(?P<value>[^\s#'"]+)""")
-
-
-def iter_uses_lines(text: str) -> Iterator[tuple[int, str]]:
-    """Yield the 1-based line and plain value of each workflow ``uses:`` key."""
-    for line_number, line in enumerate(text.splitlines(), 1):
-        match = _USES_LINE_RE.match(line)
-        if match:
-            yield line_number, match.group("value")
 
 
 class ResolutionError(RuntimeError):

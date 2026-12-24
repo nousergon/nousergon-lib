@@ -244,42 +244,6 @@ def month_to_date(daily: Mapping[date, float]) -> dict[date, float]:
     return {day: round(fsum(daily[d] for d in daily if d <= day), 2) for day in sorted(daily)}
 
 
-@dataclass(frozen=True)
-class Forecast:
-    projected: float | None
-    recent_daily: float | None
-    complete_days: int
-    through: date | None
-
-
-def forecast(
-    month: date,
-    daily: Mapping[date, float],
-    usage_days: Iterable[date],
-    *,
-    billed_mtd: float | None,
-    burst: bool = False,
-    recent_days: int = 3,
-) -> Forecast:
-    """Forecast using complete days, excluding the newest observed usage day."""
-    if recent_days < 1:
-        raise ValueError("Recent window must contain at least one day")
-    complete = sorted({day for day in usage_days if day.replace(day=1) == month})[:-1]
-    count = len(complete)
-    through = complete[-1] if complete else None
-    if billed_mtd is None:
-        return Forecast(None, None, count, through)
-    recent = (
-        fsum(daily.get(day, 0.0) for day in complete[-recent_days:]) / recent_days if (count >= recent_days) else None
-    )
-    if burst or not complete:
-        return Forecast(round(billed_mtd, 2) if burst else None, recent, count, through)
-    actual = fsum(daily.get(day, 0.0) for day in complete)
-    remaining = monthrange(month.year, month.month)[1] - count
-    rate = actual / count if recent is None else recent
-    return Forecast(round(actual + remaining * rate, 2), recent, count, through)
-
-
 def forecast_tax(tax_mtd: float, subtotal_mtd: float, subtotal_forecast: float) -> float | None:
     """Apply the observed effective tax rate to the pre-tax projection."""
     return round(tax_mtd * subtotal_forecast / subtotal_mtd, 2) if subtotal_mtd > 0 else None
@@ -310,52 +274,6 @@ def line_verdict(
     if projected > budget + CENT:
         return "going over"
     return "on track"
-
-
-def spike_verdict(
-    spend: float,
-    trailing_month_total: float | None,
-    *,
-    minimum: float,
-    share: float,
-) -> str:
-    """Classify one day's service spend against the account's trailing month."""
-    if spend <= 0:
-        return "OK"
-    if trailing_month_total is None or trailing_month_total <= 0:
-        return "UNCONFIGURED"
-    if spend >= minimum and spend / trailing_month_total >= share:
-        return "CRITICAL"
-    return "OK"
-
-
-@dataclass(frozen=True)
-class MonthClose:
-    status: str
-    reason: str
-    unattributed: float | None = None
-
-
-def close_month(
-    billed_total: float,
-    *,
-    invoice_net: float | None,
-    invoice_issued: datetime | None,
-    export_updated: datetime | None = None,
-    matching_currency: bool = True,
-    frozen_gap_limit: float,
-) -> MonthClose:
-    """A valid invoice confirms closure at cent parity or a small frozen-export gap."""
-    if not matching_currency:
-        return MonthClose("PRELIMINARY", "currency_mismatch")
-    if invoice_net is None or invoice_issued is None:
-        return MonthClose("PRELIMINARY", "invoice_unavailable")
-    gap = round(round(invoice_net, 2) - round(billed_total, 2), 2)
-    if abs(gap) < 0.01:
-        return MonthClose("FINAL", "matched")
-    if export_updated is not None and export_updated < invoice_issued and abs(gap) < frozen_gap_limit:
-        return MonthClose("FINAL", "export_frozen", gap)
-    return MonthClose("PRELIMINARY", "export_invoice_mismatch")
 
 
 def forecast_line(

@@ -8,15 +8,12 @@ from nousergon_lib.costs import (
     LineSpend,
     aggregate_billing_period,
     aws_subtotal,
-    close_month,
     fleet_paid_total,
-    forecast,
     forecast_line,
     forecast_tax,
     line_verdict,
     month_to_date,
     normalize_cur_row,
-    spike_verdict,
     split_credit,
 )
 
@@ -93,19 +90,11 @@ def test_closed_period_includes_prior_period_credit_without_adding_a_usage_day()
     assert closed.charge_types["SavingsPlanNegation"] == -10
 
 
-def test_partial_day_is_posted_in_mtd_but_excluded_from_forecast() -> None:
+def test_a_partial_day_is_posted_in_the_month_to_date_and_tax_follows_the_forecast() -> None:
     days = tuple(MONTH + timedelta(days=i) for i in range(8))
     daily = {days[0]: 12, days[-3]: 3, days[-2]: 6, days[-1]: 50}
     assert month_to_date(daily)[days[-1]] == 71
-    result = forecast(MONTH, daily, days, billed_mtd=71)
-    assert result.complete_days == 7
-    assert result.through == days[-2]
-    assert result.recent_daily == 3
-    assert result.projected == 21 + 23 * 3
-    assert forecast_tax(7.1, 71, result.projected) == 9
-    assert forecast(MONTH, daily, days[:1], billed_mtd=12).projected is None
-    assert forecast(MONTH, daily, days[:2], billed_mtd=12).projected == 360
-    assert forecast(MONTH, daily, days, billed_mtd=71, burst=True).projected == 71
+    assert forecast_tax(7.1, 71, 90) == 9
 
 
 def test_budget_holds_forecast_until_seven_complete_days() -> None:
@@ -116,36 +105,6 @@ def test_budget_holds_forecast_until_seven_complete_days() -> None:
     assert line_verdict(None, 100, 200, 30) == "no budget"
     assert line_verdict(20, None, None, 30) == "unknown"
     assert line_verdict(20, 20, 30, 30, final=True) == "on track"
-
-
-def test_spike_requires_both_thresholds_and_a_baseline_for_positive_spend() -> None:
-    assert spike_verdict(12, 24, minimum=12, share=0.5) == "CRITICAL"
-    assert spike_verdict(12, 25, minimum=12, share=0.5) == "OK"
-    assert spike_verdict(11, 22, minimum=12, share=0.5) == "OK"
-    assert spike_verdict(1, None, minimum=12, share=0.5) == "UNCONFIGURED"
-    assert spike_verdict(0, None, minimum=12, share=0.5) == "OK"
-
-
-def test_finality_requires_issued_invoice_and_limits_frozen_export_exception() -> None:
-    issued = datetime(2026, 5, 1, tzinfo=timezone.utc)
-    older = issued - timedelta(days=1)
-    assert close_month(50, invoice_net=50, frozen_gap_limit=2.0, invoice_issued=None).status == "PRELIMINARY"
-    assert (
-        close_month(50, invoice_net=50, frozen_gap_limit=2.0, invoice_issued=issued, matching_currency=False).status
-        == "PRELIMINARY"
-    )
-    assert close_month(50, invoice_net=50, frozen_gap_limit=2.0, invoice_issued=issued).status == "FINAL"
-    frozen = close_month(50, invoice_net=51.99, frozen_gap_limit=2.0, invoice_issued=issued, export_updated=older)
-    assert frozen.status == "FINAL"
-    assert frozen.unattributed == 1.99
-    assert (
-        close_month(50, invoice_net=52, frozen_gap_limit=2.0, invoice_issued=issued, export_updated=older).status
-        == "PRELIMINARY"
-    )
-    assert (
-        close_month(50, invoice_net=51.99, frozen_gap_limit=2.0, invoice_issued=issued, export_updated=issued).status
-        == "PRELIMINARY"
-    )
 
 
 # A synthetic line: a promotional credit covers its first eight days, then it slows down.
