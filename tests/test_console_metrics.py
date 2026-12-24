@@ -15,7 +15,6 @@ from nousergon_lib.console_metrics import Metric, Result
 from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV
 
 BUCKET = "example-bucket"
-PREFIX = "ops/registry/observability.d/"
 NOW = datetime(2026, 1, 10, 12, tzinfo=timezone.utc)
 
 
@@ -25,7 +24,7 @@ def rows(tmp_path: Path, files: dict[str, str]) -> list[console_metrics.Componen
     folder.mkdir()
     for name, text in files.items():
         _ = (folder / name).write_text(text, encoding="utf-8")
-    return console_metrics.components(component_registry.load(folder), {folder: "gen/observability.d"}, {"gen": "Gen"})
+    return console_metrics.components(component_registry.load(folder), {folder: "gen"}, {"gen": "Gen"})
 
 
 @mock_aws
@@ -34,23 +33,32 @@ def test_an_unreadable_registry_file_writes_a_partial_component_table(
 ) -> None:
     client = boto3.client("s3", region_name="us-east-1")
     client.create_bucket(Bucket=BUCKET)
-    client.put_object(Bucket=BUCKET, Key=f"{PREFIX}gen/a.yaml", Body=b"component_id: a\nlifecycle: in-service\n")
-    client.put_object(Bucket=BUCKET, Key=f"{PREFIX}gen/b.yaml", Body=b"component_id: [unclosed\n")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.setenv("DATABASE_URL", "postgresql://example")
     monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+
+    def fetch(org: str, repo: str, _token: str, folder: Path) -> str:
+        """The repository as GitHub's archive unpacks it: one folder, holding a registry folder per product."""
+        assert (org, repo) == ("example", "registry")
+        registry = folder / "example-registry-1" / "gen" / "observability.d"
+        registry.mkdir(parents=True)
+        _ = (registry / "a.yaml").write_text("component_id: a\nlifecycle: in-service\n", encoding="utf-8")
+        _ = (registry / "b.yaml").write_text("component_id: [unclosed\n", encoding="utf-8")
+        return "0" * 40
 
     def refused(*_args: object) -> None:
         raise AssertionError("a run with an unreadable registry wrote to the database")
 
+    monkeypatch.setattr(console_metrics, "fetch", fetch)
     monkeypatch.setattr(console_metrics, "store", refused)
-    code = console_metrics.main(["--bucket", BUCKET, "--registry-prefix", PREFIX, "--cadence-minutes", "60",
+    code = console_metrics.main(["--bucket", BUCKET, "--registry-repo", "example/registry", "--cadence-minutes", "60",
                                  "--grace-minutes", "30", "--publish"])
     assert code == 1
     record = json.loads(client.get_object(Bucket=BUCKET, Key="ops/checks/console-metrics/latest.json")["Body"].read())
     assert record["status"] == "error"
     registry = next(item["detail"] for item in record["findings"] if item["key"] == "registry")
-    assert f"{PREFIX}gen/b.yaml" in registry and "console-metrics-" not in registry
+    assert registry.startswith("1 faults, the first: gen/observability.d/b.yaml: unreadable")
     assert "unclosed" not in capsys.readouterr().out
 
 

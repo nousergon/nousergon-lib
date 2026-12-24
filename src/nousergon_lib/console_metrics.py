@@ -1,11 +1,13 @@
 """Copy the fleet's check results and component rows into three Postgres tables, once an hour, for the console.
 
-Each run reads three things from S3 and writes them to Postgres, where the console's dashboards read them:
+Each run reads the component registry from a repository and the check results from S3, and writes them to Postgres,
+where the console's dashboards read them:
 
-- ``component``: one row per component of the published registry, the YAML files under ``--registry-prefix``.
-  The registry is read whole or not at all: a file that can't be read makes the run an error and nothing is
-  written, because a table with part of the registry shows the missing components as gone. Rows that left the
-  registry leave the table.
+- ``component``: one row per component of the registry, every file of each ``observability.d`` folder in
+  ``--registry-repo`` at its default branch's newest commit, which the log names. A row's product is the first
+  folder of its path. The registry is read whole or not at all: a file that can't be read makes the run an error
+  and nothing is written, because a table with part of the registry shows the missing components as gone. Rows
+  that left the registry leave the table.
 - ``check_result``: the newest ``latest.json`` that :func:`nousergon_lib.run_check.run_check` published for each
   check a component reports through. A component reports through its own id unless its row names another check
   under ``state_from``, as an event-driven component does when a scheduled check tests it. A check with no file
@@ -32,8 +34,8 @@ it, and the console can lag a result by up to an hour; the age on each row shows
 The verdict comes from :func:`nousergon_lib.run_check.run_check` with three declared keys: ``registry``,
 ``results`` and ``store``. Each is ``ok``, or ``unknown`` when that step could not be done in full.
 
-``python -m nousergon_lib.console_metrics --help`` lists the arguments. With ``--publish`` it reads
-``DATABASE_URL`` and writes; without it nothing is written and the rows are printed. Needs the
+``python -m nousergon_lib.console_metrics --help`` lists the arguments. It reads ``GITHUB_TOKEN`` (read access to
+the registry repository's contents) and, with ``--publish``, ``DATABASE_URL``, and then writes; without it nothing is written and the rows are printed. Needs the
 ``[console-metrics]`` extra.
 """
 
@@ -46,7 +48,7 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -61,6 +63,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, V
 
 from nousergon_lib import component_registry
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
+from nousergon_lib.repo_lines import fetch
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -205,14 +208,6 @@ class _RowsDocument(BaseModel):
     rows: list[object]
 
 
-class _Item(BaseModel):
-    Key: str
-
-
-class _Page(BaseModel):
-    Contents: list[_Item] = []
-
-
 @dataclass(frozen=True)
 class Component:
     component_id: str
@@ -258,12 +253,7 @@ class _Body(Protocol):
     def read(self) -> bytes: ...
 
 
-class _Paginator(Protocol):
-    def paginate(self, *, Bucket: str, Prefix: str) -> Iterable[object]: ...  # noqa: N803 - boto3's names
-
-
 class _S3(Protocol):
-    def get_paginator(self, name: str) -> _Paginator: ...
     def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, _Body]: ...  # noqa: N803 - boto3's names
 
 
@@ -271,25 +261,10 @@ class Unreadable(Exception):  # noqa: N818 - an outcome of one input, not a faul
     """Why an input could not be read. Its text is published, so it holds only names from configuration."""
 
 
-def fetch_registry(s3: _S3, bucket: str, prefix: str, into: Path) -> dict[Path, str]:
-    """Download every ``.yaml`` under ``prefix`` into one folder per S3 folder. Returns each folder's S3 folder.
-
-    The S3 folder is relative to ``prefix``, and empty for the files directly under it.
-    """
-    groups: dict[str, Path] = {}
-    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-        for item in _Page.model_validate(page).Contents:
-            if not item.Key.endswith(".yaml"):
-                continue
-            parts = item.Key[len(prefix):].split("/")
-            if any(part in ("", ".", "..") for part in parts):
-                raise Unreadable("a registry key has an empty, . or .. part")
-            group = "/".join(parts[:-1])
-            if group not in groups:
-                groups[group] = into / str(len(groups))
-                groups[group].mkdir()
-            _ = (groups[group] / parts[-1]).write_bytes(s3.get_object(Bucket=bucket, Key=item.Key)["Body"].read())
-    return {folder: group for group, folder in groups.items()}
+def registry_folders(tree: Path) -> dict[Path, str]:
+    """Every ``observability.d`` folder of the repository at ``tree``, with the path of the folder that holds it."""
+    folders = sorted(folder for folder in tree.rglob("observability.d") if folder.is_dir())
+    return {folder: "" if folder.parent == tree else folder.parent.relative_to(tree).as_posix() for folder in folders}
 
 
 def read_product_map(path: Path | None) -> dict[str, str]:
@@ -315,8 +290,8 @@ def components(
 ) -> list[Component]:
     """One :class:`Component` per row, or :class:`component_registry.RegistryError` with every fault.
 
-    ``folders`` gives each file's S3 folder under the prefix. Its first part names the product through
-    ``products``; a file directly under the prefix is named by its owning repository.
+    ``folders`` gives the path of the folder that holds each file's ``observability.d``. Its first part names the
+    product through ``products``; a folder at the top of the repository is named by each row's owning repository.
 
     A ``metrics`` entry with a ``driver`` belongs to another reader and is left out. Two components that report
     through one check may not declare one metric two ways, because the table would keep only one of them.
@@ -352,18 +327,22 @@ def components(
     return found
 
 
-def read_registry(s3: _S3, bucket: str, prefix: str, product_map: Path | None) -> list[Component]:
+def read_registry(registry_repo: str, token: str, product_map: Path | None) -> tuple[list[Component], str]:
+    """The registry at the repository's newest commit, and that commit."""
     products = read_product_map(product_map)
+    owner, _, name = registry_repo.partition("/")
     with tempfile.TemporaryDirectory(prefix="console-metrics-") as temporary:
-        folders = fetch_registry(s3, bucket, prefix, Path(temporary))
+        commit = fetch(owner, name, token, Path(temporary))
+        trees = list(Path(temporary).iterdir())
+        if len(trees) != 1:
+            raise Unreadable("the repository's archive does not hold one folder")
+        folders = registry_folders(trees[0])
         try:
-            return components(component_registry.load(*folders), folders, products)
+            return components(component_registry.load(*folders), folders, products), commit
         except component_registry.RegistryError as exc:
-            # Name each file by its S3 key, not by the temporary folder it was read from.
-            named = {f"{folder}/": f"{prefix}{group}/" if group else prefix for folder, group in folders.items()}
-            problems = [re.sub("|".join(map(re.escape, named)), lambda match: named[match[0]], problem)
-                        for problem in exc.problems] if named else exc.problems
-            raise component_registry.RegistryError(problems) from None
+            # Name each file by its path in the repository, not by the temporary folder it was read from.
+            raise component_registry.RegistryError([problem.replace(f"{trees[0]}/", "") for problem in exc.problems]
+                                                   ) from None
 
 
 def _number(value: object) -> float | None:
@@ -525,6 +504,13 @@ def store(database_url: str, schema: str, rows: Tables) -> bool:
     return runs
 
 
+def _env(name: str) -> str:
+    value = os.environ.get(name, "")
+    if not value:
+        raise RuntimeError(f"{name} is not set")
+    return value
+
+
 def _log(check_id: str, step: str, run_id: str, **fields: object) -> None:
     print(json.dumps({"component": check_id, "step": step, "run_id": run_id, **fields}), flush=True)
 
@@ -532,7 +518,7 @@ def _log(check_id: str, step: str, run_id: str, **fields: object) -> None:
 @dataclass(frozen=True)
 class Options:
     bucket: str
-    registry_prefix: str
+    registry_repo: str
     product_map: Path | None
     schema: str
     check_id: str
@@ -542,9 +528,8 @@ class Options:
 def measure(options: Options, now: datetime) -> list[Measurement]:
     """Read the registry and the results, write them, and state each expected key."""
     run_id = uuid4().hex
-    database_url = os.environ.get("DATABASE_URL", "") if options.publish else ""
-    if options.publish and not database_url:
-        raise RuntimeError("DATABASE_URL is not set")
+    token = _env("GITHUB_TOKEN")
+    database_url = _env("DATABASE_URL") if options.publish else ""
     s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
 
     def stated(key: str, ok: bool, detail: str) -> Measurement:
@@ -553,9 +538,11 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
                            final_at=now)
 
     found: list[Component] | None = None
+    commit = ""
     try:
-        found = read_registry(s3, options.bucket, options.registry_prefix, options.product_map)
+        found, commit = read_registry(options.registry_repo, token, options.product_map)
         detail = ""
+        _log(options.check_id, "fetch", run_id, repo=options.registry_repo, commit=commit)
     except component_registry.RegistryError as exc:
         detail = f"{len(exc.problems)} faults, the first: {exc.problems[0]}"
     except Unreadable as exc:
@@ -569,7 +556,7 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     checks = {item.state_from for item in found}
     with_metrics = sum(bool(item.metrics) for item in found)
     registry = stated("registry", True,
-                      f"{len(found)} components, {with_metrics} with metrics, {len(checks)} checks to read")
+                      f"{len(found)} components at {commit[:12]}, {with_metrics} with metrics, {len(checks)} checks to read")
     try:
         results, metric_rows, unreadable = read_results(s3, options.bucket, found)
     except Exception as exc:  # noqa: BLE001 - listing or credentials failed for every check
@@ -611,9 +598,10 @@ def _pattern(pattern: str, what: str) -> Callable[[str], str]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.console_metrics", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    _ = parser.add_argument("--bucket", required=True, help="S3 bucket of the registry copy and the check results")
-    _ = parser.add_argument("--registry-prefix", required=True, type=_pattern(r"(?:[^/]+/)+", "a prefix ending in /"),
-                            help="S3 prefix of the published registry, ending in /")
+    _ = parser.add_argument("--bucket", required=True, help="S3 bucket of the check results")
+    _ = parser.add_argument("--registry-repo", required=True, metavar="OWNER/NAME",
+                            type=_pattern(r"[A-Za-z0-9_.-]+/(?!\.{1,2}\Z)[A-Za-z0-9_.-]+", "OWNER/NAME"),
+                            help="GitHub repository whose observability.d folders hold the registry")
     _ = parser.add_argument("--product-map", type=Path, help="YAML file of registry folder name to product name")
     _ = parser.add_argument("--schema", default="console", type=_pattern(r"[a-z_][a-z0-9_]*", "a schema name"),
                             help="Postgres schema of the tables; default %(default)s")
@@ -623,7 +611,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--grace-minutes", type=int, required=True, help="minutes a run may be late")
     _ = parser.add_argument("--publish", action="store_true", help="write and publish; only the scheduled unit does")
     args = parser.parse_args(argv)
-    options = Options(bucket=cast(str, args.bucket), registry_prefix=cast(str, args.registry_prefix),
+    options = Options(bucket=cast(str, args.bucket), registry_repo=cast(str, args.registry_repo),
                       product_map=cast("Path | None", args.product_map), schema=cast(str, args.schema),
                       check_id=cast(str, args.check_id), publish=cast(bool, args.publish))
     now = datetime.now(timezone.utc)
