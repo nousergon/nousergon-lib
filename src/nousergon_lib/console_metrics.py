@@ -15,8 +15,8 @@ where the console's dashboards read them:
   A row that names CloudWatch ``alarms`` instead of a check gets its result from them, under its own id and as of
   this read: the worst state counts, ``ALARM`` before not enough data before ``OK``. An alarm that could not
   be read, or does not exist, shows as unknown and the run's verdict names it.
-  A check whose file cannot be read keeps its last row, which ages to stale, and the run's verdict names it; the
-  other checks are still written.
+  A check whose file cannot be read keeps its last result, here and in this job's own ``rows.json``, which ages to
+  stale, and the run's verdict names it; the other checks are still written.
   With ``--workflow-check``, a GitHub Actions workflow that publishes no check of its own, and whose row names none,
   gets its result from the ``rows.json`` of that check (:mod:`nousergon_lib.workflow_health`). It is stored under
   that check's id, a slash and the workflow's origin, which ``component`` then names in ``state_from``. A workflow
@@ -227,6 +227,24 @@ class _WorkflowDocument(BaseModel):
 
     generated_utc: AwareDatetime
     rows: list[_WorkflowRow]
+
+
+class _ShownRow(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    check_id: str | None = None
+    status: str | None = None
+    summary: str | None = None
+    ran_at: AwareDatetime | None = None
+    cadence_minutes: int | None = None
+
+
+class _ShownDocument(BaseModel):
+    """What :func:`component_rows` stored on an earlier run."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    rows: list[_ShownRow]
 
 
 @dataclass(frozen=True)
@@ -550,8 +568,22 @@ def component_rows(found: Sequence[Component], results: Mapping[str, Result], st
         result = results.get(item.state_from)
         rows.append({"component_id": item.component_id, "product": item.product, "owning_repo": item.owning_repo,
                      "lifecycle": item.lifecycle, "state": shown, "summary": result.summary if result else None,
-                     "ran_at": result.ran_at.isoformat() if result else None})
+                     "ran_at": result.ran_at.isoformat() if result else None, "check_id": item.state_from,
+                     "status": result.status if result else None, "cadence_minutes": result.cadence_minutes if result else None})
     return rows
+
+
+def last_results(s3: _S3, bucket: str, check_id: str, wanted: Collection[str]) -> dict[str, Result]:
+    """The results named in ``wanted`` that the last ``rows.json`` of this job shows, as the database holds them.
+
+    A missing file has none. One that can't be read raises, so that the run doesn't replace it with less.
+    """
+    raw = _get_json(s3, bucket, f"{CHECKS_PREFIX}{check_id}/rows.json") if wanted else None
+    if raw is None:
+        return {}
+    return {row.check_id: Result(row.check_id, row.status, row.summary, row.ran_at, row.cadence_minutes, None)
+            for row in _ShownDocument.model_validate(raw).rows
+            if row.check_id in wanted and row.status is not None and row.summary is not None and row.ran_at is not None}
 
 
 def tables(found: Sequence[Component], results: Mapping[str, Result], metric_rows: Sequence[MetricDay],
@@ -671,10 +703,12 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
                 unreadable = {f"{check}/rows.json": type(exc).__name__, **unreadable}
                 kept += sorted(keys)
             results = {**results, **workflows}
+        # What the database keeps, the home page keeps too.
+        shown = {**last_results(s3, options.bucket, options.check_id, set(kept) - results.keys()), **results}
     except Exception as exc:  # noqa: BLE001 - listing or credentials failed for every check
         return [registry, stated("results", False, f"could not be read: {failure_location(exc)}"),
                 stated("store", False, "nothing written, because no result could be read")]
-    states = [state(item, results.get(item.state_from), now) for item in found]
+    states = [state(item, shown.get(item.state_from), now) for item in found]
     counts = ", ".join(f"{states.count(name)} {name}" for name in sorted(set(states)))
     detail = f"{len(results) - len(workflows)} of {len(checks)} checks have a result"
     if options.workflow_check:
@@ -687,7 +721,7 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     rows = tables(found, results, metric_rows, now)
     try:
         # Before the database: the home page reads this file, and must not wait on, or wake, the database.
-        store_rows(options.check_id, component_rows(found, results, states), bucket=options.bucket, now=now,
+        store_rows(options.check_id, component_rows(found, shown, states), bucket=options.bucket, now=now,
                    publish=options.publish)
     except Exception as exc:  # noqa: BLE001 - the page keeps the old file, which ages; the verdict says why
         return [*measured, stated("store", False, f"nothing written: rows.json could not be written: {failure_location(exc)}")]

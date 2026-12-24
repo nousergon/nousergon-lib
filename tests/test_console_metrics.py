@@ -260,9 +260,7 @@ def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(
     monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.setenv("DATABASE_URL", server)
     monkeypatch.setattr(console_metrics, "read_registry", lambda *_args: (found, "c" * 40))
-    home: dict[object, object] = {}
-    monkeypatch.setattr(console_metrics, "store_rows",
-                        lambda _check, written, **_kwargs: home.update({row["component_id"]: row["state"] for row in written}))
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
     options = console_metrics.Options(BUCKET, "example/registry", None, "console", "console-metrics", "health", True)
 
     def shown(read: str = "ok") -> dict[str, str]:
@@ -271,10 +269,12 @@ def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(
         import psycopg2
 
         with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
-            cursor.execute("SELECT component_id, state FROM console.component_now")
-            states = dict(cursor.fetchall())
-        assert read != "ok" or states == home, "the home page and the database judge alike"
-        return states
+            cursor.execute("SELECT component_id, state, summary, ran_at FROM console.component_now")
+            table = {name: more for name, *more in cursor.fetchall()}
+        page = json.loads(client.get_object(Bucket=BUCKET, Key="ops/checks/console-metrics/rows.json")["Body"].read())["rows"]
+        assert table == {row["component_id"]: [row["state"], row["summary"], row["ran_at"] and datetime.fromisoformat(row["ran_at"])]
+                         for row in page}, "the home page and the database say the same"
+        return {name: more[0] for name, more in table.items()}
 
     put("health/latest", record("health", 10))
     assert shown("unknown")["release"] == "unknown", "a file that isn't there was not read"
@@ -288,3 +288,7 @@ def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(
     assert shown()["own"] == "ok"
     put("health/rows", {"rows": []})
     assert shown("unknown")["release"] == "attention", "the last result stays while the file can't be read"
+    client.put_object(Bucket=BUCKET, Key="ops/checks/own/latest.json", Body=b"not JSON")
+    assert shown("unknown") == {"release": "attention", "own": "ok", "ungraded": "unknown", "bound": "ok", "health": "ok"}
+    client.put_object(Bucket=BUCKET, Key="ops/checks/console-metrics/rows.json", Body=b"not JSON")
+    assert {item.key: item.state for item in console_metrics.measure(options, now)}["store"] == "unknown"
