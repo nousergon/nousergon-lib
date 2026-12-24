@@ -4,7 +4,8 @@
 
 GitHub mails a failed scheduled run to one person and turns schedules off after 60 days
 without activity in a public repository. It tells nobody about a schedule that is not
-running. This reads each configured repository and states one ``Measurement`` for it;
+running. This reads each configured repository and states one ``Measurement`` for it, and one
+more for each owner its config names when ``unwatched`` is set;
 :func:`nousergon_lib.run_check.run_check` derives the verdict, publishes it and sets the
 exit status. Without ``--publish`` it prints the record and stores nothing.
 
@@ -18,6 +19,8 @@ The config file is YAML (:class:`Config`)::
       acme/widgets: {}
       acme/gadgets:
         known_failing: {nightly.yml: 2026-01-31}
+    unwatched:
+      acme/playground: experiment, no schedules worth grading
 
 Repositories are written ``owner/name``.
 ``known_failing`` maps a workflow's file name to the last UTC day on which its failure is
@@ -28,6 +31,19 @@ needs attention. An entry for a file that is not graded there makes the reposito
 no schedule could be graded, because it has none or all are new or disabled, is ``unknown``.
 Set ``scheduled: false`` for a repository without schedules to grade its default branch
 alone; without a decisive push run it is still ``unknown``, not ok.
+
+``unwatched`` is optional: it maps an ``owner/name`` this check deliberately does not grade
+to the reason, a text that is not empty once its spaces are removed. With it set, and with it
+set to an empty mapping, each owner named in ``repositories`` gets one more measurement, keyed
+``<owner>/*``: ``ok`` while every repository GitHub lists for that owner and does not mark
+archived is in ``repositories`` or in ``unwatched``, ``attention`` naming the ones in neither
+and the ``unwatched`` entries GitHub does not list or lists as archived, and ``unknown`` when
+the list could not be read or is empty. Its detail gives how many repositories there are.
+Without it, the organisation is never asked for its list. A repository in both lists, or an
+``unwatched`` entry whose owner is not named in ``repositories``, is refused when the config is
+read; names are compared without regard to case, because GitHub treats them so. GitHub lists
+only what the token can see, so a private repository ``GH_TOKEN`` cannot read is not in its
+list and is not reported. These owner measurements have no rows in ``rows.json``.
 
 A workflow is ok only while its newest successful scheduled run is young enough: it must have
 started at or after the last fire but one, not counting a fire so recent that its run may still
@@ -75,7 +91,7 @@ import os
 import sys
 import urllib.parse
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from itertools import groupby, islice
 from pathlib import Path
@@ -92,11 +108,13 @@ from pydantic import (
     StrictInt,
     StringConstraints,
     TypeAdapter,
+    ValidationInfo,
     field_validator,
 )
 
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import GitHubRateLimitFault, api_json
+from nousergon_lib.github_repos import list_org_repos_archived_flags
 from nousergon_lib.run_check import CLOCK_SKEW, Measurement, run_check, store_rows
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -134,6 +152,10 @@ class Repository(BaseModel):
         return value
 
 
+#: A reason is kept only if a person wrote something: spaces do not make it non-empty.
+REASON = r"^[\s\S]*[^ \t\r\n][\s\S]*$"  # the pattern engine has no look-ahead
+
+
 class Config(BaseModel):
     """The operator's config file."""
 
@@ -147,6 +169,27 @@ class Config(BaseModel):
     repositories: dict[
         Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")], Repository
     ] = Field(min_length=1)
+    #: ``owner/name`` this check deliberately does not grade, to the reason. See the module docstring.
+    unwatched: Mapping[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")],
+                       Annotated[str, StringConstraints(pattern=REASON)]] | None = None
+
+    @field_validator("unwatched")
+    @classmethod
+    def _covers_declared_owners_only(
+        cls, value: Mapping[str, str] | None, info: ValidationInfo
+    ) -> Mapping[str, str] | None:
+        if value is None:
+            return None
+        repositories = cast("Mapping[str, Repository]", info.data.get("repositories", {}))
+        watched = {repo.casefold() for repo in repositories}
+        owned = {repo.partition("/")[0].casefold() for repo in repositories}
+        both = sorted(name for name in value if name.casefold() in watched)
+        if both:
+            raise ValueError(f"named in both repositories and unwatched: {', '.join(both)}")
+        orphans = sorted(name for name in value if name.partition("/")[0].casefold() not in owned)
+        if orphans:
+            raise ValueError(f"unwatched names an owner that repositories does not: {', '.join(orphans)}")
+        return value
 
 
 class _Workflow(BaseModel):
@@ -552,14 +595,67 @@ def measure_repository(
     return measurement, [_row(repo, name, found) for name, found in results.items()]
 
 
+def measure_owner(
+    owner: str, watched: Sequence[str], unwatched: Mapping[str, str], read_list: Callable[[str], Mapping[str, bool]],
+    now: datetime, max_age: timedelta,
+) -> Measurement:
+    """One owner's measurement: whether every repository GitHub lists for it is watched or excused.
+
+    ``watched`` are the ``owner/name`` in ``repositories`` and ``unwatched`` the excused ones with
+    their reason. Names are compared without regard to case, as GitHub does. Raises nothing: a list
+    that cannot be read or is empty is ``unknown``.
+    """
+    excused = {name.casefold(): reason for name, reason in unwatched.items()}
+    known = {name.casefold() for name in watched}
+    try:
+        listed = read_list(owner)
+        if not listed:
+            raise ValueError("GitHub lists no repository for the owner")
+    except Exception as exc:  # noqa: BLE001 - reported as unknown, and the other repositories are still measured
+        return Measurement(
+            key=f"{owner}/*", state="unknown",
+            detail=f"the owner's repository list could not be read: {failure_location(exc)}",
+            observed_at=now, max_age=max_age, final_at=now)
+    live = {name.casefold(): archived for name, archived in listed.items()}
+    uncovered = sorted(name for name, archived in listed.items() if not archived
+                       and name.casefold() not in known and name.casefold() not in excused)
+    stale = sorted(name for name in unwatched if name.casefold() not in live or live[name.casefold()])
+    faults = [f"not covered by the config: {', '.join(uncovered)}"] if uncovered else []
+    faults += [f"unwatched names a repository GitHub does not list as live: {', '.join(stale)}"] if stale else []
+    return Measurement(
+        key=f"{owner}/*", state="attention" if faults else "ok",
+        detail="; ".join([*faults, f"{len(listed)} repositories listed"]),
+        observed_at=now, max_age=max_age, final_at=now)
+
+
 def measure(config: Config, now: datetime, rows: list[Row]) -> Iterator[Measurement]:
-    """One measurement for each repository. The rows of those that could be read are added to ``rows``."""
+    """One measurement for each repository and each owner named there. The rows of those read are added to ``rows``."""
     token = os.environ["GH_TOKEN"]
+
+    def get(path: str) -> object:
+        return api_json("GET", path, token)[0]
+
+    def rest_get(path: str, *, token: str) -> object:  # noqa: ARG001 - the signature wants the token it already holds
+        return api_json("GET", path, token)[0]
+
+    max_age = timedelta(minutes=config.cadence_minutes)
     for repo, settings in config.repositories.items():
-        measurement, found = measure_repository(
-            repo, settings, lambda path: api_json("GET", path, token)[0], now, timedelta(minutes=config.cadence_minutes))
+        measurement, found = measure_repository(repo, settings, get, now, max_age)
         rows += found
         yield measurement
+    if config.unwatched is None:
+        return
+    for owner in owners(config.repositories):
+        yield measure_owner(
+            owner, list(config.repositories), {name: reason for name, reason in config.unwatched.items()
+                                               if name.partition("/")[0].casefold() == owner.casefold()},
+            lambda org: list_org_repos_archived_flags(org, token, rest_fn=rest_get),
+            now, max_age)
+
+
+def owners(repositories: Mapping[str, object]) -> list[str]:
+    """The distinct owners of ``repositories``, in the order they first appear."""
+    return list(dict.fromkeys(repo.partition("/")[0] for repo in repositories))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -579,10 +675,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
     rows: list[Row] = []
+    owner_keys = (() if config.unwatched is None else
+                  tuple(f"{owner}/*" for owner in owners(config.repositories)))
     code = run_check(
         config.check_id, lambda: measure(config, now, rows), label="Scheduled workflow health",
-        expected=frozenset(config.repositories), bucket=config.bucket, cadence_minutes=config.cadence_minutes,
-        grace_minutes=config.grace_minutes, publish=args.publish)
+        expected=frozenset(config.repositories) | frozenset(owner_keys), bucket=config.bucket,
+        cadence_minutes=config.cadence_minutes, grace_minutes=config.grace_minutes, publish=args.publish)
     if rows:  # without any, the old rows stay, and their time shows their age
         try:
             store_rows(config.check_id, sorted(rows, key=lambda row: row["origin"]), bucket=config.bucket, now=now,

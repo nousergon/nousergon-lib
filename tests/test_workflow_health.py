@@ -7,7 +7,7 @@ import copy
 import itertools
 import json
 import urllib.error
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
@@ -23,11 +23,13 @@ from nousergon_lib import run_check, workflow_health
 from nousergon_lib.github_http import GitHubRateLimitFault
 from nousergon_lib.run_check import ATTENTION_EXIT
 from nousergon_lib.workflow_health import (
+    Config,
     Repository,
     Schedule,
     declares_push,
     last_fires,
     main,
+    measure_owner,
     measure_repository,
     read_schedule,
 )
@@ -106,6 +108,8 @@ def _github(cron: str = DAILY, runs: list[tuple[float, str]] | None = None,
 def _get(replies: Replies) -> Callable[[str], object]:
     def get(path: str) -> object:
         address = path.removeprefix(f"/repos/{REPO}").removeprefix("/repos/acme/gadgets")
+        if address.startswith("/orgs/"):
+            address = f"/orgs/{address.removeprefix('/orgs/').split('/')[0]}"
         if not address:
             return {"default_branch": "main"}
         reply = replies.get(address, replies.get(address.split("?")[0]))
@@ -564,3 +568,127 @@ def test_fires_follow_the_declared_timezone_across_daylight_saving() -> None:
 def test_a_schedule_that_cannot_be_followed_raises(schedule: Schedule) -> None:
     with pytest.raises(ValueError):
         last_fires([schedule], datetime(2026, 3, 9, tzinfo=timezone.utc), 1)
+
+
+def _owner(listed: object) -> Callable[[str], dict[str, bool]]:
+    """A reader of the organisation's repository list, answering as ``list_org_repos_archived_flags`` does."""
+    def read(_org: str) -> dict[str, bool]:
+        if isinstance(listed, Exception):
+            raise listed
+        return {cast("str", item["full_name"]): bool(item["archived"])
+                for item in copy.deepcopy(cast("list[dict[str, object]]", listed))}
+    return read
+
+
+def _org(*names: str, archived: Sequence[str] = ()) -> list[dict[str, object]]:
+    return [{"full_name": name, "archived": name in archived} for name in names]
+
+
+def test_an_owner_with_a_repository_in_neither_list_is_attention_and_names_it() -> None:
+    measured = measure_owner("acme", [REPO], {}, _owner(_org(REPO, "acme/new-thing")), NOW, timedelta(days=1))
+    assert measured.state == "attention"
+    assert "acme/new-thing" in measured.detail
+
+
+def test_an_archived_repository_in_neither_list_is_not_reported() -> None:
+    listed = _org(REPO, "acme/retired", archived=["acme/retired"])
+    measured = measure_owner("acme", [REPO], {}, _owner(listed), NOW, timedelta(days=1))
+    assert (measured.state, "retired" in measured.detail) == ("ok", False), measured.detail
+
+
+def test_an_unwatched_entry_for_a_deleted_repository_is_reported() -> None:
+    measured = measure_owner("acme", [REPO], {"acme/gone": "deleted"}, _owner(_org(REPO)), NOW, timedelta(days=1))
+    assert measured.state == "attention"
+    assert "acme/gone" in measured.detail
+
+
+def test_an_unwatched_entry_github_archived_is_reported() -> None:
+    listed = _org(REPO, "acme/retired", archived=["acme/retired"])
+    measured = measure_owner("acme", [REPO], {"acme/retired": "kept for history"}, _owner(listed), NOW,
+                             timedelta(days=1))
+    assert measured.state == "attention"
+    assert "acme/retired" in measured.detail
+
+
+@pytest.mark.parametrize("read", [
+    urllib.error.HTTPError("u", 502, "Not Found secret-host", Message(), None),
+    RuntimeError("secret-host"),
+    [],
+])
+def test_an_unreadable_or_empty_repository_list_is_unknown_and_does_not_hide_a_fault(
+    read: object, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    stored: list[tuple[dict[str, object], str]]) -> None:
+    def api(_method: str, path: str, _token: str) -> tuple[object, str]:
+        if path.startswith("/orgs/"):
+            if isinstance(read, Exception):
+                raise read
+            return read, ""
+        return _get(_github(runs=_runs("FFF")))(path), ""
+
+    config = f"{CONFIG}unwatched: {{}}\n"
+    assert _run(monkeypatch, tmp_path, _github(), "--publish", config=config, api=api) == 1
+    [(envelope, _)] = stored
+    assert (envelope["status"], str(envelope["summary"]).startswith("0 of 2 ok")) == ("error", True)
+    findings = cast("list[dict[str, str]]", envelope["findings"])
+    assert {finding["key"] for finding in findings} == {"acme/*", "acme/widgets"}
+    # The repository's own fault is still measured and published beside the unknown owner.
+    assert "acme/widgets: nightly.yml failing" in str(envelope["summary"])
+    assert "secret-host" not in str(envelope)
+
+
+def test_without_the_key_the_organisation_is_not_asked_for_its_list(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]]) -> None:
+    asked: list[str] = []
+
+    def api(method: str, path: str, token: str) -> tuple[object, str]:
+        asked.append(path)
+        return _get(_github())(path), ""
+
+    assert _run(monkeypatch, tmp_path, _github(), "--publish", api=api) == 0
+    assert not [path for path in asked if path.startswith("/orgs/")]
+    [(envelope, _)] = stored
+    assert str(envelope["summary"]).startswith("1 of 1 ok")
+
+
+def test_an_empty_unwatched_mapping_adds_one_measurement_for_the_owner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]]) -> None:
+    replies = {**_github(), "/orgs/acme": _org(REPO, "acme/new-thing")}
+    assert _run(monkeypatch, tmp_path, replies, "--publish", config=f"{CONFIG}unwatched: {{}}\n") == ATTENTION_EXIT
+    [(envelope, _)] = stored
+    assert str(envelope["summary"]).startswith("1 of 2 ok")
+    assert "acme/new-thing" in str(envelope["summary"])
+    assert set(_states("widgets")) == {"nightly.yml"}  # no row for the owner
+
+
+def test_an_owner_with_everything_watched_is_ok_beside_a_watched_unwatched_entry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]]) -> None:
+    replies = {**_github(), "/orgs/acme": _org(REPO, "acme/experiments")}
+    config = CONFIG + "unwatched:\n  Acme/Experiments: no schedules worth grading\n"
+    assert _run(monkeypatch, tmp_path, replies, "--publish", config=config) == 0
+    [(envelope, _)] = stored
+    assert str(envelope["summary"]).startswith("2 of 2 ok")
+
+
+@pytest.mark.parametrize("line", [
+    "unwatched: {acme/widgets: a test fixture}",  # named in both lists
+    "unwatched: {acme/widgets: '  '}",  # a reason with nothing in it
+    "unwatched: {acme/widgets: 1}",  # not a text
+    "unwatched: {other/thing: superseded}",  # an owner repositories does not name
+    "unwatched: [acme/other]",  # not a mapping
+    "unwatched: {top: reason}",  # not owner/name
+])
+def test_a_bad_unwatched_entry_stops_the_run_and_is_not_repeated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    stored: list[tuple[dict[str, object], str]], line: str) -> None:
+    assert _run(monkeypatch, tmp_path, _github(), "--publish", config=f"{CONFIG}{line}\n") == 1
+    printed = capsys.readouterr()
+    assert json.loads(printed.out)["step"] == "config"
+    assert "acme/widgets" not in printed.out + printed.err
+    assert stored == []
+
+
+def test_the_config_reads_an_unwatched_entry_by_owner_case_insensitively() -> None:
+    config = Config.model_validate({
+        "check_id": "workflow-health", "bucket": "example-bucket", "cadence_minutes": 60, "grace_minutes": 30,
+        "repositories": {"ACME/Widgets": {}}, "unwatched": {"acme/playground": "experiment"}})
+    assert config.unwatched == {"acme/playground": "experiment"}
