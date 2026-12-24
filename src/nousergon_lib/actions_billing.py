@@ -91,7 +91,8 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from nousergon_lib.github_http import api_json
 from nousergon_lib.github_repos import org_repos
-from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.required_env import required_env
+from nousergon_lib.run_check import Measurement, add_arguments, run_check
 
 if TYPE_CHECKING:
     from psycopg2.extensions import cursor as Cursor
@@ -392,13 +393,6 @@ def _log(step: str, run_id: str, **fields: object) -> None:
     print(json.dumps({"component": "actions-billing", "step": step, "run_id": run_id, **fields}), flush=True)
 
 
-def _env(name: str) -> str:
-    value = os.environ.get(name, "")
-    if not value:
-        raise RuntimeError(f"{name} is not set")
-    return value
-
-
 def _final_at(day: date, settle_hours: int) -> datetime:
     return datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(days=1, hours=settle_hours)
 
@@ -418,7 +412,7 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
     """Take a snapshot, read the usage, store the usable days, then state each graded day."""
     window = _window(args, now)
     cap: int = args.daily_cap
-    token, database_url = _env(TOKEN_ENV), _env(DATABASE_URL_ENV)
+    token, database_url = required_env(TOKEN_ENV), required_env(DATABASE_URL_ENV)
     observed_at = database_time(database_url)
     grades: dict[date, tuple[Literal["ok", "attention", "unknown"], str]]
     asked = "the list of repositories"
@@ -465,17 +459,11 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
                         help="newest settled UTC days to store and grade, 1 to 31 (default %(default)s)")
     parser.add_argument("--settle-hours", type=int, default=48,
                         help="hours after its end when a day's figures are taken as final, 1 to 240 (default %(default)s)")
-    parser.add_argument("--bucket", required=True, help="S3 bucket the check is published to")
-    parser.add_argument("--check-id", default="actions-billing", help="fleet check to publish (default %(default)s)")
-    parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
-    parser.add_argument("--grace-minutes", type=int, required=True,
-                        help="minutes a run may be late before the record is stale")
-    parser.add_argument("--publish", action="store_true",
-                        help="store the days and publish the record; only the scheduled unit passes this")
+    add_arguments(parser, check_id="actions-billing")
     args = parser.parse_args(argv)
     if not 1 <= args.days <= 31 or not 1 <= args.settle_hours <= 240:
         parser.exit(2, "--days must be between 1 and 31, and --settle-hours between 1 and 240\n")
-    if min(args.daily_cap, args.cadence_minutes, args.grace_minutes) <= 0:
+    if args.daily_cap <= 0:
         parser.exit(2, "--daily-cap, --cadence-minutes and --grace-minutes must be positive\n")
     return args
 

@@ -8,12 +8,15 @@ for it in the log that the readers of alerts use (``PREFIX/dt=YYYY-MM-DD/``, one
 event carries a fresh nonce, so another alert that arrives at the same time proves nothing.
 
 The probe is also the log's coverage marker: a reader that finds no probe for longer than the interval knows
-that the log is incomplete, and that a quiet log is no proof of health. So the origin is fixed.
+that the log is incomplete, and that a quiet log is no proof of health. So the origin is fixed. Run it well within
+the longest gap that the readers allow.
 
 It is ``attention`` when the bus answers that it did not take the event or the event does not arrive within
 ``--wait-seconds``, and ``unknown`` when the call itself fails or the log can't be read. Neither passes.
 :func:`nousergon_lib.run_check.run_check` publishes the verdict. Without ``--publish`` nothing is sent, because a
 sent probe is a write: the run only shows that the log can be listed.
+
+The caller needs ``events:PutEvents`` on the bus, and read and list permission on the log.
 """
 
 from __future__ import annotations

@@ -15,10 +15,11 @@ home, the same one the deployer reads:
   compile`` command its own header records, with only the package's version changed, and hashed.
 
 When the pin is behind, the release line (``version`` and ``lock_sha256``; every other key kept) and, for a
-``lock_path``, the lock are committed to ``release-follow/<product>-<version>`` from ``GITHUB_SHA`` through the
-REST git data API, and the operator's agent-pr workflow is asked to open the pull request
-(:mod:`nousergon_lib.agent_pr`). A product with an open pull request from that branch is skipped, and one whose
-pull request a person closed unmerged is not offered again.
+``lock_path``, the lock are committed to ``release-follow/<product>`` from ``GITHUB_SHA`` through the REST git
+data API, and the operator's agent-pr workflow is asked to open the pull request (:mod:`nousergon_lib.agent_pr`).
+Each product has that one branch and at most one open pull request: a newer release, or a pull request that no
+longer merges, moves the branch to the newest version on the current base and updates the pull request. A version
+whose pull request a person closed unmerged is not offered again.
 
 Fail closed: an unreadable file, a release without its lock, a lock that does not match GitHub's digest or the pin,
 or a pin still behind ``max_behind_hours`` after the first newer release was published is ``failed`` with a fixed

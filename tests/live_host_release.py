@@ -26,7 +26,7 @@ import pytest
 import yaml
 from moto import mock_aws
 
-from nousergon_lib import fleet_check_result, host_deploy, host_release, retired_uses
+from nousergon_lib import deploy_idle, fleet_check_result, host_deploy, host_release, retired_uses
 
 PRODUCT = "livefixture"
 ROOT, UNITS, STATE = Path("/opt") / PRODUCT, Path("/etc/systemd/system"), Path("/run") / PRODUCT / "state.json"
@@ -253,6 +253,29 @@ def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(h
         assert show(WORKER, "InvocationID") == since
         host.assert_runs(release)
         _ = sh("systemctl", "enable", "--no-reload", f"other-{PRODUCT}.timer")
+
+
+def test_no_run_is_ever_short_because_systemctl_answers_in_another_form(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """deploy_idle reads `systemctl show` for several units at once; its other tests write that answer themselves."""
+    release = host.commit()
+    assert host.deploy() == "ok"
+    monkeypatch.setattr(deploy_idle, "_remote_id", lambda *_: release.name)  # no GitHub here
+    _ = (ROOT / "github-app.yaml").write_text("")  # host_deploy writes it before it fetches
+    deploy_idle.remember(ROOT, {
+        "component": PRODUCT, "started": time.time(), "folder": "", "token": "", "files": deploy_idle.files(ROOT),
+        "units": [WORKER, SLOT, TICK], "health": [], "report": ["cat", str(STATE)],
+        "config": str(release / "config/config.yaml")})
+    run = ["--config", f"{ROOT}/current/config/config.yaml", "deploy"]
+    assert deploy_idle.unchanged(run), capfd.readouterr().out
+    _ = sh("systemctl", "stop", SLOT)
+    assert not deploy_idle.unchanged(run)
+    _ = sh("systemctl", "start", SLOT)
+    assert deploy_idle.unchanged(run), capfd.readouterr().out
+    _ = sh("systemctl", "restart", WORKER)
+    assert not deploy_idle.unchanged(run)
+    assert '"reason": "units"' in capfd.readouterr().out
 
 
 def test_a_drop_in_that_still_uses_the_old_home_is_found_among_the_units_of_a_real_host(host: Host) -> None:
