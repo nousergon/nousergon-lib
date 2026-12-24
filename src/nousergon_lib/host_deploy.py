@@ -277,6 +277,8 @@ class RepositorySettings(_Section):
     #: `fnmatch` patterns of every file the repository may track, and what to say of another; `*` crosses folders.
     allowed_files: Annotated[tuple[str, ...], Field(min_length=1)]
     refusal: str
+    #: The most words a file may hold, by `fnmatch` pattern; the first that matches it counts. It keeps a README one page.
+    max_words: dict[str, Annotated[int, Field(gt=0)]] = {}
     #: Tracked YAML path relative to the repository root.
     artifact_registry: Path | None = None
     #: Operator-owned keys such as recovery or remediation.
@@ -714,6 +716,10 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         for name in tracked
         if not any(fnmatch.fnmatchcase(name, pattern) for pattern in settings.allowed_files)
     ]
+    for name in tracked:
+        most = next((most for pattern, most in settings.max_words.items() if fnmatch.fnmatchcase(name, pattern)), None)
+        if most is not None and (words := len((repository / name).read_text(encoding="utf-8").split())) > most:
+            problems.append(f"{name}: {words} words, at most {most} here")
     if settings.artifact_registry is not None:
         try:
             document = safe_load_unique((repository / settings.artifact_registry).read_text(encoding="utf-8"))
