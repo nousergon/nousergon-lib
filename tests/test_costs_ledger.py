@@ -1106,6 +1106,18 @@ def test_health_lines_are_kept_ninety_days(world: tuple[FakeS3, FakeDb, Path]) -
     assert LedgerState.load(path).health == state.health
 
 
+def test_queued_health_lines_stop_at_a_week_of_runs() -> None:
+    from nousergon_lib.costs.ledger.store import HEALTH_QUEUE_MAX
+
+    state = LedgerState()
+    start = IN_WINDOW - timedelta(minutes=5 * (HEALTH_QUEUE_MAX + 10))
+    state.health = [((start + timedelta(minutes=5 * i)).isoformat(), "ok", "[]") for i in range(HEALTH_QUEUE_MAX + 10)]
+    state.note_health({"generated_utc": IN_WINDOW.isoformat(), "status": "ok", "conditions": []})
+    assert len(state.health) == HEALTH_QUEUE_MAX
+    assert state.health[-1][0] == IN_WINDOW.isoformat()
+    assert state.health[0][0] == (start + timedelta(minutes=5 * 11)).isoformat()
+
+
 def test_the_fence_admits_the_console_statements_by_exact_text_only() -> None:
     sql = Statements("example", "example.cost_line_day_shadow", "example.usage_meter_hour_shadow")
     for query in sql.console_statements:

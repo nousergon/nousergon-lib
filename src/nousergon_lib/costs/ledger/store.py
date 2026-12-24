@@ -92,6 +92,8 @@ LINE_COLUMNS = (
 HEALTH_COLUMNS = ("checked_at", "status", "conditions")
 #: Health rows older than this are deleted in the transaction that writes the newest.
 HEALTH_DAYS = 90
+#: Most health lines the state file queues while console writes fail: a week of 5-minute runs.
+HEALTH_QUEUE_MAX = 2016
 
 #: The console reads these views by name and column, so renaming one or a column breaks it. Each
 #: selects a list of columns: CREATE OR REPLACE VIEW can add a column at the end but cannot drop,
@@ -474,12 +476,13 @@ class LedgerState:
     health: list[tuple[str, str, str]] = field(default_factory=lambda: [])
 
     def note_health(self, doc: Mapping[str, object]) -> None:
-        """Queue the run's health line for the next write, dropping any past the table's retention."""
+        """Queue the run's health line for the next write, dropping any past the table's retention and
+        the oldest past ``HEALTH_QUEUE_MAX``, so a long console outage cannot bloat the state file."""
         checked_at = datetime.fromisoformat(str(doc["generated_utc"]))
         oldest = checked_at - timedelta(days=HEALTH_DAYS)
         kept = [h for h in self.health if datetime.fromisoformat(h[0]) >= oldest]
         line = (checked_at.isoformat(), str(doc["status"]), json.dumps(doc["conditions"]))
-        self.health = [*kept, line]
+        self.health = [*kept[-(HEALTH_QUEUE_MAX - 1) :], line]
 
     def note_pending(self, now: datetime) -> None:
         if not (self.costs or self.usage):
