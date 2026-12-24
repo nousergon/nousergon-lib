@@ -132,7 +132,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 ### Cost
 
 - `cost_gate`: Refuse a change that adds spend with no budget line (`nousergon-cost-gate`).
-- `costs`: Forecasts, a daily cost ledger, a check of which IAM grants can spend, and a check of Neon usage and compute limits. Commands: `costs.ledger` †, `costs.capability` †, `costs.neon` †.
+- `costs`: Forecasts, a daily cost ledger, and a check of which IAM grants can spend. Commands: `costs.ledger` †, `costs.capability` †.
 - `spend`: Month-to-date spend per provider against a budget. Command: `spend.monitor` †.
 - `actions_billing` †: Daily GitHub Actions minutes against a cap.
 
@@ -208,6 +208,8 @@ git-credential-github-app --config /path/app.yaml --mode push token widgets   # 
 
 A repository outside the mode gets no token and exit status 1. Each request logs one line to stderr with its `outcome` and `reason`, never the token.
 `nousergon-agent-pr request` takes its workflow from `--workflow` or `AGENT_PR_WORKFLOW`.
+
+`nousergon_lib.agent_pr_lambda` runs the same two commands as an AWS Lambda, and `nousergon-agent-pr-call` asks it. Use it where a workflow run is billed.
 
 ## OpenTofu module
 
