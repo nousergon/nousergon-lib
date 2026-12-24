@@ -26,9 +26,27 @@ Usage::
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import date as _date
 from datetime import timedelta as _td
-from typing import Any
+from typing import Literal, Protocol, cast
+
+
+class _Body(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _S3Response(Protocol):
+    def __getitem__(self, key: Literal["Body"], /) -> _Body: ...
+
+
+class _S3Client(Protocol):
+    def get_object(self, *, Bucket: str, Key: str) -> _S3Response: ...
+
+
+class _ClientError(Protocol):
+    @property
+    def response(self) -> Mapping[str, Mapping[str, object]]: ...
 
 
 def fallback_research_date_keys(
@@ -78,10 +96,10 @@ def fallback_research_date_keys(
 
 
 def try_read_s3_json(
-    s3_client: Any,
+    s3_client: _S3Client,
     bucket: str,
     key: str,
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     """Read a single S3 JSON object, returning ``None`` on a resolvable miss.
 
     This is deliberately forgiving on transient errors (permission,
@@ -114,9 +132,11 @@ def try_read_s3_json(
         body = obj["Body"].read()
         if not body:
             return None
-        return json.loads(body.decode("utf-8"))
+        # The document is not checked here; arrays and scalars pass through unchanged.
+        return cast("dict[str, object]", json.loads(body.decode("utf-8")))
     except ClientError as e:
-        code = e.response.get("Error", {}).get("Code", "")
+        # Botocore's untyped response exposes Error/Code; only that lookup is used here.
+        code = cast("_ClientError", e).response.get("Error", {}).get("Code", "")
         # "NoSuchKey", "AccessDenied", 403, 404 — these are expected for
         # a key that simply doesn't exist or isn't readable.
         if code in ("NoSuchKey", "AccessDenied", "403", "404"):
@@ -127,10 +147,10 @@ def try_read_s3_json(
 
 
 def load_json_with_fallback(
-    s3_client: Any,
+    s3_client: _S3Client,
     bucket: str,
     keys: list[str],
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     """Walk a priority-ordered list of S3 keys, returning the first payload found.
 
     Parameters
