@@ -107,6 +107,7 @@ from nousergon_lib.host_release import (
     Refused,
     ReleasePin,
     ReleaseSpec,
+    Reload,
     Run,
     Units,
     reason,
@@ -189,6 +190,16 @@ class Health(_Section):
     report: Argv | None = None
 
 
+class ReloadSection(_Section):
+    """A release the running workers can take in place (`host_release.Reload`)."""
+
+    #: Exits 0 when the running release may be reloaded to this one; `{origin}` is the running
+    #: release's configuration file.
+    check: Annotated[Argv, Field(min_length=1)]
+    #: How long the health report may take to name this release after `systemctl reload`.
+    seconds: int = Field(default=300, ge=1, le=3600)
+
+
 class LockSource(_Section):
     """Where a release's hash lock is: an asset it publishes, or a file of the configuration repository."""
 
@@ -233,11 +244,15 @@ class Deploy(LockSource):
     #: activation (`host_release.Preflight`); its timeout is required with it.
     preflight: Argv | None = Field(default=None, min_length=1)
     preflight_timeout_seconds: int | None = Field(default=None, ge=1, le=host_release.PREFLIGHT_SECONDS_MAX)
+    #: Activate a release the running workers can take in place by `systemctl reload` (`ReloadSection`).
+    reload: ReloadSection | None = None
 
     @model_validator(mode="after")
     def _complete(self) -> Self:
         if self.workers and self.health.report is None:
             raise ValueError("workers require health.report")
+        if self.reload and self.health.report is None:
+            raise ValueError("reload requires health.report: it names the release a worker took")
         if self.qualify_changes > len(self.qualify):
             raise ValueError("qualify_changes counts more commands than qualify has")
         if (self.preflight is None) != (self.preflight_timeout_seconds is None):
@@ -402,6 +417,9 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
             prepare=stated.prepare,
             staged=stated.release.staged,
             preflight=Preflight(tuple(_filled(argv, values)), timeout) if argv and timeout else None,
+            reload=Reload(tuple(_filled(stated.reload.check, values)), stated.reload.seconds)
+            if stated.reload
+            else None,
         )
 
     def filled(argv: Sequence[str], release: Path) -> list[str]:

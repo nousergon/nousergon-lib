@@ -38,6 +38,7 @@ import fcntl
 import hashlib
 import importlib
 import json
+import math
 import operator
 import os
 import re
@@ -76,9 +77,12 @@ STDOUT_KEPT_CHARS: Final = 65536
 Phase = Literal["activating", "rolling_back", "stuck", "host_fault"]
 #: The phases of a record that has used every counted attempt: no run restarts anything for it.
 SPENT: Final[frozenset[Phase]] = frozenset({"stuck", "host_fault"})
-#: How `Deployer.converge` treats the workers: a forward activation restarts them, a restore or
-#: reinstall only when they are down, and a spent record never.
-Restart = Literal["always", "if_down", "never"]
+#: How `Deployer.converge` treats the workers: a forward activation restarts them, or reloads them
+#: when the release says they can take it in place (`ReleasePin.reload`), a restore or reinstall
+#: restarts them only when they are down, and a spent record never.
+Restart = Literal["always", "reload", "if_down", "never"]
+#: How often a reload's confirmation is looked for.
+RELOAD_POLL_SECONDS: Final = 5.0
 FindingCode = Literal[
     "rollback_open", "rollback_stuck", "host_fault", "preflight_refused", "deferred_after_host_fault", "alert_failed"
 ]
@@ -175,6 +179,19 @@ def template(unit: str) -> str:
 
 
 @dataclass(frozen=True)
+class Reload:
+    """How a release that the running workers can take in place is activated: `systemctl reload`
+    (their units' `ExecReload`, as nginx and PostgreSQL reload) instead of a restart, so no worker
+    drains. `check` exits 0 when the running release, whose configuration file replaces `{origin}` in
+    it, may be reloaded to this one; the deployer asks only when both share the virtualenv and the
+    rendered units. A reload is confirmed when the health report names this release's configuration,
+    within `seconds`, before the health window starts; a refusal or no confirmation rolls it back."""
+
+    check: tuple[str, ...]
+    seconds: int
+
+
+@dataclass(frozen=True)
 class Preflight:
     """An operator's admission check for a candidate release, run after it is qualified and before
     its activation record is written, as Kubernetes admission refuses a pod before it is scheduled.
@@ -233,6 +250,7 @@ class ReleasePin:
     staged: bool = False
     #: Read from the candidate release's own configuration, never the running one's.
     preflight: Preflight | None = None
+    reload: Reload | None = None
 
 
 def release_asset_url(template: str, package: str, version: str, asset: str) -> str:
@@ -387,6 +405,12 @@ class Unproven(Refused):
 
 class Drift(Unproven):
     """A unit is not installed as the release installs it: converging again repairs it."""
+
+
+class Stopped(Unproven):
+    """A worker of the current release is stopped (`inactive` or `failed`). `Restart=` never undoes a
+    stop job, such as the one a `Requires=` dependency's stop or restart sends, so the deploy starts it
+    as it repairs drift: a reinstall whose counted attempts restart only a worker that is down."""
 
 
 class ProbeFailed(Refused):
@@ -571,6 +595,17 @@ class Activation:
             if not isinstance(data, dict):
                 raise ValueError
             data = cast(dict[str, object], data)
+            if frozenset(data) == PRAXIS_RECORD:
+                # Written by Praxis's own deployer, which this one replaced (praxis/src/praxis/deploy.py
+                # before host_deploy); a host stopped mid-activation in the cutover holds one. The same
+                # fields under its names, and the same `.held` marker: read as a record written before
+                # the bound. Deleted with that marker's migration, once no Praxis host predates the cutover.
+                data = {
+                    "target": data["to"],
+                    "origin": data["from"],
+                    "prior": data["previous"],
+                    "started_at": data["started_at"],
+                }
             if not BOUNDED.intersection(data) and isinstance(target := data.get("target"), str):
                 # Written before the record was bounded. The legacy `<release>/.held` marked a failed
                 # activation; deleted with that marker's migration.
@@ -603,6 +638,8 @@ class Activation:
 
 #: The record's fields that bound it; a record with none of them was written before they existed.
 BOUNDED: Final = frozenset({"phase", "attempts", "origin_live_before", "superseded"})
+#: The fields of the activation record of Praxis's own deployer, which this one replaced.
+PRAXIS_RECORD: Final = frozenset({"from", "to", "previous", "started_at"})
 
 
 def unsettled(record: Activation | None, problem: str | None) -> str:
@@ -652,6 +689,9 @@ class Deployer:
     sleep: Callable[[float], None] = time.sleep
     fetch_url: Callable[[str], bytes] = download
     boot_id: Path = Path("/proc/sys/kernel/random/boot_id")
+    #: Where the workers' processes are read from (`in_use`).
+    cgroups: Path = Path("/sys/fs/cgroup")
+    proc: Path = Path("/proc")
     #: The running release's credential helper lives next to the interpreter.
     bin: Path = field(default_factory=lambda: Path(sys.executable).parent)
     #: Raises and clears the alert of one failure class; None sends none. It never stops a run.
@@ -857,7 +897,7 @@ class Deployer:
         if retired:
             _ = self.run(["systemctl", "daemon-reload"])
 
-        restarted = self.restart(release, restart)
+        restarted = self.reload(release) if restart == "reload" and release else self.restart(release, restart)
         if late := [unit for unit in starts if unit not in timers]:  # may need the address of a retired one
             _ = self.run(["systemctl", "start", "--no-block", *late])
         self.log(
@@ -868,6 +908,45 @@ class Deployer:
             restart=restart,
             restarted=restarted,
         )
+
+    def reloadable(self, origin: Path | None, release: Path) -> bool:
+        """Whether the running workers can take `release` in place: it declares a reload, `origin` is
+        another release with the same virtualenv and the same rendered units, every worker is active,
+        and the release's own check, run here, says the running configuration may be reloaded to it."""
+        pin, units = self.pin(release), self.units(release)
+        if pin.reload is None or units is None or not units.workers or origin is None:
+            return False
+        if origin.resolve() == release.resolve() or (origin / "venv").resolve() != (release / "venv").resolve():
+            return False
+        rendered = [{f.name: f.read_bytes() for f in (side / "systemd").iterdir()} for side in (origin, release)]
+        if rendered[0] != rendered[1] or any(self.show(w, "ActiveState")[0] != "active" for w in units.workers):
+            return False
+        try:
+            _ = self.run([part.replace("{origin}", self.config(origin)) for part in pin.reload.check])
+        except CommandFailed as failure:
+            self.log("reload", "restart", release=release.name, check_exit=failure.returncode)
+            return False
+        return True
+
+    def reload(self, release: Path) -> list[str]:
+        """Reload `release`'s workers, then wait until the health report names `release`'s
+        configuration, polling every `RELOAD_POLL_SECONDS` for at most `Reload.seconds`; where the
+        configuration declares each one that was reloaded."""
+        units, pin = self.units(release), self.pin(release)
+        workers, limit = (units.workers if units else ()), (pin.reload.seconds if pin.reload else 0)
+        for worker in workers:
+            _ = self.run(["systemctl", "reload", worker])
+        for poll in range(math.ceil(limit / RELOAD_POLL_SECONDS) + 1):
+            if poll:
+                self.sleep(RELOAD_POLL_SECONDS)
+            try:
+                seen = self.spec.health_probe(self.spec.root / "current", self.run).config
+            except BaseException as failure:  # A product CLI can exit from inside its probe.
+                seen = failure.config if isinstance(failure, ProbeFailed) else None
+            if seen == self.config(release):
+                self.log("reload", "confirmed", release=release.name, polls=poll)
+                return [f"workers[{number}]" for number in range(len(workers))]
+        raise Unproven(f"the reload was not confirmed in {limit}s")
 
     def restart(self, release: Path | None, restart: Restart) -> list[str]:
         """Restart `release`'s workers as `restart` says; where the configuration declares each one
@@ -983,6 +1062,8 @@ class Deployer:
             state, file = self.show(unit, "ActiveState", "FragmentPath")
             worker = units is not None and unit in units.workers
             if state != "active":
+                if worker and state in ("inactive", "failed"):
+                    raise Stopped(f"{place} is {state}")
                 raise (Unproven if worker else Drift)(f"{place} is not active")
             if Path(file).resolve() != resolved / "systemd" / template(unit):
                 raise Drift(f"{place}: systemd has not loaded this release's unit file")
@@ -1212,11 +1293,34 @@ class Deployer:
         )
         return errors
 
+    def in_use(self) -> set[Path]:
+        """The releases a process of a current worker names in its command line: after a reload a worker's
+        child may still run its item in hand from the release it started on."""
+        current = linked(self.spec.root / "current")
+        units = self.units(current) if current else None
+        prefix, found = f"{self.spec.root}/releases/", set[Path]()
+        for worker in units.workers if units else ():
+            group = self.run(["systemctl", "show", worker, "--property=ControlGroup", "--value"]).strip()
+            if not group.strip("/"):  # never the whole host's
+                continue
+            for procs in (self.cgroups / group.lstrip("/")).rglob("cgroup.procs"):
+                for pid in procs.read_text().split():
+                    with suppress(OSError):  # it exited meanwhile
+                        argv = (self.proc / pid / "cmdline").read_bytes().decode(errors="replace").split("\0")
+                        found |= {
+                            self.spec.root / "releases" / a[len(prefix) :].split("/")[0]
+                            for a in argv
+                            if a.startswith(prefix) and a[len(prefix) :]
+                        }
+        return found
+
     def prune(self) -> None:
-        """Remove every release and virtualenv the links no longer name; called only with no
-        activation record open, so neither side of an activation is ever removed."""
+        """Remove every release and virtualenv the links no longer name and no worker process still
+        names (`in_use`); called only with no activation record open, so neither side of an
+        activation is ever removed."""
         root = self.spec.root
         keep = {release for release in (linked(root / "current"), linked(root / "previous")) if release}
+        keep |= self.in_use()
         for old in (root / "releases").iterdir():
             if old not in keep:
                 shutil.rmtree(old)
@@ -1295,7 +1399,9 @@ class Deployer:
                 origin_live_before=unfinished.origin_live_before if unfinished else self.live(current),
                 superseded=unfinished.target if unfinished else None,
             )
-            if problem := self.begin(record, replaces=unfinished):
+            reload = not unfinished and self.reloadable(current, release)
+            self.log("activation", "mode", release=head, mode="reload" if reload else "restart")
+            if problem := self.begin(record, replaces=unfinished, reload=reload):
                 left = Activation.read(root)
                 return "error", f"{head[:12]} failed activation" + (
                     unsettled(left, problem) if left else f" and is held: {problem}"
@@ -1338,9 +1444,12 @@ class Deployer:
             live = True
             if proven is None or (proven.release, proven.links) != (release.name, seen.links):
                 raise Drift("the units are not installed as last proven")
-        except Drift as drift:
+        except (Drift, Stopped) as drift:
             found = reason(drift)
-            self.log("units", "drifted", release=release.name, reason=found)
+            if isinstance(drift, Stopped):
+                self.log("worker", "stopped", release=release.name, reason=found, action="starting it")
+            else:
+                self.log("units", "drifted", release=release.name, reason=found)
             write_record(self.problem, f"{release.name[:12]} reinstalled after {found}")
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             return self.begin(Activation(release, release, linked(root / "previous"), now, origin_live_before=live))
@@ -1355,7 +1464,7 @@ class Deployer:
             seen.write(root)
         return None
 
-    def begin(self, record: Activation, replaces: Activation | None = None) -> str | None:
+    def begin(self, record: Activation, replaces: Activation | None = None, *, reload: bool = False) -> str | None:
         if replaces is not None:
             self.cleared(replaces)  # queued before the write, and sent until it is delivered
         record.write(self.spec.root)
@@ -1364,9 +1473,9 @@ class Deployer:
         )
         if replaces is not None:
             self.log("activation", "superseded", **{"from": replaces.target.name, "by": record.target.name})
-        return self.settle(record)
+        return self.settle(record, reload=reload)
 
-    def settle(self, record: Activation, *, resumed: bool = False) -> str | None:
+    def settle(self, record: Activation, *, resumed: bool = False, reload: bool = False) -> str | None:
         """Carry an open record to a consistent host; None when its target is active, else why not: link
         `previous` to its origin and `current` to its target, converge on it, prove it, then close
         the record. Any failure moves the record to `rolling_back`, which `restore` carries on this
@@ -1388,7 +1497,7 @@ class Deployer:
                 point(root / "previous", record.origin)
                 point(root / "current", release)
                 self.log("swap", "ok", release=release.name, previous=record.origin.name if record.origin else None)
-                self.converge(release)
+                self.converge(release, "reload" if reload and not resumed else "always")
                 self.prove(release)
             except Exception as failure:  # the one boundary: any failure is rolled back.
                 problem = reason(failure)

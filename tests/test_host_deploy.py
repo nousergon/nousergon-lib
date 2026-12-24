@@ -294,6 +294,12 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         ({"preflight": [], "preflight_timeout_seconds": 30}, "deploy.preflight: "),
         ({"preflight": ["admit"], "preflight_timeout_seconds": 0}, "deploy.preflight_timeout_seconds: "),
         ({"preflight": ["admit"], "preflight_timeout_seconds": 601}, "deploy.preflight_timeout_seconds: "),
+        ({"reload": {"check": [], "seconds": 30}}, "deploy.reload.check: "),
+        ({"reload": {"check": ["may"], "seconds": 3601}}, "deploy.reload.seconds: "),
+        (
+            {"reload": {"check": ["may"]}, "workers": [], "enable": [TIMER], "health": {"seconds": 1}},
+            "reload requires health.report",
+        ),
     ],
 )
 def test_a_section_that_would_fail_during_activation_is_refused_by_check(
@@ -1055,3 +1061,14 @@ def test_deploy_set_aside_moves_an_unreadable_record_aside_under_the_lock(host: 
     _ = record.write_text("{")
     assert host_deploy.main(["--config", str(config), "deploy", "--set-aside"]) == 0
     assert not record.exists() and [path.read_text() for path in host.root.glob("activation.json.aside-*")] == ["{"]
+
+
+def test_a_declared_reload_reaches_the_deployer_with_the_release_filled_and_the_origin_left_for_it(
+    host: Host, tmp_path: Path
+) -> None:
+    host.block["reload"] = {"check": ["{release}/venv/bin/example", "may-reload", "{origin}"]}
+    pin = host_deploy.spec(host_deploy.load(host.write(tmp_path / "bootstrap"))).load_pin(
+        host.write(tmp_path / "release" / "config")
+    )
+    release = tmp_path / "release"
+    assert pin.reload == host_release.Reload((f"{release}/venv/bin/example", "may-reload", "{origin}"), 300)

@@ -118,7 +118,10 @@ class Systemd:
                 "FragmentPath": str(self.file(units[0]) or ""),
                 **({"MainPID": "0" if units[0] in self.exited else MAIN} if units[0].endswith(".service") else {}),
             }
+            known["ControlGroup"] = f"/system.slice/{units[0]}" if units[0] in self.invocations else ""
             asked = [word.removeprefix("--property=") for word in argv if word.startswith("--property=")]
+            if "--value" in argv:
+                return "\n".join(known[name] for name in asked if name in known)
             return "\n".join(f"{name}={known[name]}" for name in asked if name in known)
         if verb == "reset-failed" and units[0] not in self.invocations:
             raise CommandFailed(1)  # not loaded
@@ -193,6 +196,10 @@ class Host:
         self.fail_once: set[str] = set()
         self.stopped = False
         self.unhealthy = False
+        #: The worker ignores `systemctl reload`: its health report keeps naming the release it started on.
+        self.deaf = False
+        #: Where a worker's processes are listed, as `/sys/fs/cgroup` and `/proc` are.
+        self.cgroups, self.proc = tmp_path / "cgroup", tmp_path / "proc"
         #: One-shot raw reports of the readiness probe, by the release it is asked about.
         self.report_once: dict[str, str] = {}
         #: Releases whose readiness probe reports not ready, as a product's probe does.
@@ -228,6 +235,8 @@ class Host:
 
     def load_pin(self, path: Path) -> deploy.ReleasePin:
         pin = json.loads(path.read_text())
+        if reload := pin.pop("reload", None):
+            pin["reload"] = deploy.Reload(tuple(reload["check"]), reload["seconds"])
         if preflight := pin.pop("preflight", None):
             pin["preflight"] = deploy.Preflight(tuple(preflight["argv"]), preflight["timeout_seconds"])
         units = deploy.Units((self.worker,), (self.timer, self.beat_timer))
@@ -309,6 +318,8 @@ class Host:
             deploy.write_record(prepared, "done")
         elif "--render" in argv:
             deploy.write_units(Path(argv[-1]), self.shipped())
+        elif line == f"systemctl reload {self.worker}" and not self.deaf:
+            self.running = os.path.realpath(self.root / "current/config/config.yaml")
         elif line == f"systemctl restart {self.worker}":
             self.running = os.path.realpath(self.root / "current/config/config.yaml")
         elif self.stopped and "--property=ActiveState" in argv and argv[2] == self.worker:
@@ -347,7 +358,13 @@ class Host:
 
     def deployer(self) -> deploy.Deployer:
         return deploy.Deployer(
-            self.config, run=self.run, units_dir=self.units_dir, sleep=lambda _: None, fetch_url=self.fetch_url
+            self.config,
+            run=self.run,
+            units_dir=self.units_dir,
+            sleep=lambda _: None,
+            fetch_url=self.fetch_url,
+            cgroups=self.cgroups,
+            proc=self.proc,
         )
 
     def deploy(self) -> tuple[str, str, str | None]:
@@ -427,6 +444,37 @@ def test_an_unchanged_head_with_a_stopped_or_stalled_worker_reports_failure_not_
     assert host.published() == ["error"]
     host.stopped, host.unhealthy = False, True  # active and live, but its slot's worker is gone
     assert host.published() == ["error"]
+
+
+@pytest.mark.parametrize("state", ["inactive", "failed"])
+def test_a_worker_a_dependency_stop_left_down_is_started_on_an_unchanged_release(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], state: str
+) -> None:
+    """A `Requires=` dependency's stop or restart stops the worker, and `Restart=` never undoes a stop
+    job. With nothing to activate, the run that finds it down starts it, says so, and reports the repair;
+    the next run is ok. Before, the stopped worker was only Unproven and every run failed without
+    starting it."""
+    host = Host(tmp_path)
+    assert host.deploy()[0] == "ok"
+    _ = host.systemd("stop", host.worker)
+    if state == "failed":
+        host.systemd.states[host.worker] = "failed"
+        start = host.systemd.start
+
+        def started(unit: str) -> None:  # a start leaves the failed state, as systemd's does
+            host.systemd.states.pop(unit, None)
+            start(unit)
+
+        host.systemd.start = started
+    _ = capsys.readouterr()
+    host.calls.clear()
+    assert host.published() == ["error"]  # the repair is reported once
+    assert f"systemctl restart {host.worker}" in host.calls
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    said = next(line for line in logged if line.get("step") == "worker")
+    assert (said["outcome"], said["action"], said["reason"]) == ("stopped", "starting it", f"workers[0] is {state}")
+    assert host.published() == ["ok"]
+    assert host.record() is None
 
 
 def test_a_fresh_host_with_no_completed_pass_deploys_while_progress_health_still_fails(tmp_path: Path) -> None:
@@ -625,6 +673,28 @@ def test_a_run_that_recovers_an_open_activation_still_deploys_the_newer_desired_
         assert fake.published() == ["error"]
 
 
+@pytest.mark.parametrize("held", [False, True], ids=["mid-activation", "mid-rollback"])
+def test_an_open_record_of_the_replaced_praxis_deployer_is_settled_not_refused(tmp_path: Path, held: bool) -> None:
+    """The cutover: Praxis's own deployer installs the release whose units run this one, and the host
+    stops after it moved `current` and before it closed its record, written under its own names
+    (`from`, `to`, `previous`). This deployer refused that record as unreadable on every run until a
+    person set it aside; it reads it as the same activation, finishes it forward or, once its target is
+    held, rolls back to its origin, and closes it."""
+    fake = Host(tmp_path)
+    for commit in ("a" * 40, "b" * 40):
+        fake.commit = commit
+        _ = fake.deploy()
+    origin, target = (fake.root / "releases" / commit for commit in ("a" * 40, "b" * 40))
+    if held:
+        (target / ".held").touch()  # the old deployer's first rollback step
+    record = {"from": str(origin), "to": str(target), "previous": None, "started_at": "2026-12-31T00:00:00Z"}
+    _ = deploy.Activation.path(fake.root).write_text(json.dumps(record))
+    status, _, current = fake.deploy()
+    assert fake.record() is None
+    assert (status, current) == (("error", "a" * 40) if held else ("ok", "b" * 40))
+    assert fake.held("b" * 40) is held
+
+
 def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -652,6 +722,82 @@ def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
     assert fake.held("c" * 40)
     assert not deploy.Activation.path(fake.root).exists()
     assert fake.deploy() == ("error", "0", "b" * 40)
+
+
+RELOAD = {"reload": {"check": ["reload-check", "--running", "{origin}"], "seconds": 30}}
+
+
+def reloads(host: Host) -> int:
+    """Worker reloads in the last run."""
+    return sum(line == f"systemctl reload {host.worker}" for line in host.calls)
+
+
+def test_a_release_the_workers_can_take_in_place_is_reloaded_and_confirmed_not_restarted(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()  # a first install has nothing running to reload
+    host.commit = "b" * 40
+    assert host.deploy() == ("ok", "0", "b" * 40)
+    assert reloads(host) == 1
+    assert f"reload-check --running {tmp_path}/{host.product}/releases/{'a' * 40}/config/config.yaml" in host.calls
+    assert host.record() is None and host.running == host.deployer().config(host.root / "current")
+
+
+def test_a_reload_the_workers_never_confirm_restores_the_running_release_and_holds_the_new_one(
+    tmp_path: Path,
+) -> None:
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()
+    host.commit, host.deaf = "b" * 40, True
+    status, _, current = host.deploy()
+    assert (status, current, host.held("b" * 40), reloads(host)) == ("error", "a" * 40, True, 1)
+    assert host.record() is None
+
+
+def test_a_release_whose_reload_check_refuses_the_running_configuration_is_restarted(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()
+    host.commit = "b" * 40
+    host.fail_once = {"reload-check"}
+    assert (*host.deploy(), reloads(host)) == ("ok", "1", "b" * 40, 0)
+
+
+@pytest.mark.parametrize("change", ["virtualenv", "units", "no reload declared"])
+def test_a_release_the_workers_cannot_take_in_place_is_restarted_not_reloaded(tmp_path: Path, change: str) -> None:
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()
+    host.commit = "b" * 40
+    if change == "virtualenv":
+        host.lock = b"lock-2"
+    elif change == "units":
+        host.unit_content = {**host.unit_content, host.worker: host.unit_content[host.worker] + "# changed\n"}
+    else:
+        host.pin_extra = {}
+    assert (*host.deploy(), reloads(host)) == ("ok", "1", "b" * 40, 0)
+    assert not any("reload-check" in line for line in host.calls) or change == "units"
+
+
+def test_prune_keeps_a_release_a_reloaded_workers_child_still_runs_from(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()
+    first = host.root / "releases" / ("a" * 40)
+    group = host.cgroups / "system.slice" / host.worker / "child"
+    group.mkdir(parents=True)
+    _ = (group / "cgroup.procs").write_text("4242\n")
+    (host.proc / "4242").mkdir(parents=True)
+    _ = (host.proc / "4242" / "cmdline").write_bytes(f"{first}/venv/bin/python\0-m\0job\0".encode())
+    for commit in ("b", "c"):
+        host.commit = commit * 40
+        assert host.deploy()[0] == "ok"
+    assert first.exists()
+    (host.proc / "4242" / "cmdline").unlink()  # the item in hand finished
+    host.commit = "d" * 40
+    assert host.deploy()[0] == "ok"
+    assert not first.exists()
 
 
 def test_a_new_lock_builds_its_own_venv_and_prunes_to_current_and_previous(tmp_path: Path) -> None:
