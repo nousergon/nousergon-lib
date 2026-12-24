@@ -582,9 +582,21 @@ nousergon-agent-pr request open --repo <name> --head <pushed-branch> --title "<t
 nousergon-agent-pr request merge --repo <name> --pull <number> --head <full-commit-sha>
 ```
 
+### `release_follow` — a pull request for each followed pin that a newer release has passed
+
+`python -m nousergon_lib.release_follow --config FILE [--dry-run]` runs in a configuration repository's own
+scheduled workflow. The file lists the product configurations whose `deploy.release` pin may move. For each, it finds
+the newest release where the deploy section says the lock comes from (a GitHub release asset through
+`release_url_template`, or PyPI for a `lock_path` compiled by `uv pip compile`), hashes the lock, and, when the pin
+is behind, commits the moved line (and lock) to `release-follow/<product>` and asks `agent_pr` to open one
+pull request. Each product has one branch and at most one open proposal: a newer release, or a proposal that no
+longer merges, rebuilds that branch on the current base and retitles the open pull request. A version whose proposal a
+person closed without merging is not offered again. A release without its lock, an
+unreadable file, or a pin still behind after `max_behind_hours` fails the run with a fixed reason.
+
 ### `component_registry` — one declaration per component, from several folders
 
-One YAML file per component says who owns it, where it runs and where its signals are. `load(*folders)` reads
+One YAML file per component says what runs it, how often, which repository repairs it and which of its alerts are special. It holds only what a program reads. `load(*folders)` reads
 folders from several homes as one registry, gives each row with the file it came from, and raises if an id or alias
 is declared in two of them or any file can't be read. `python -m nousergon_lib.component_registry FOLDER... [--beside FOLDER]` checks every field too.
 
@@ -653,6 +665,10 @@ The exit status is 0 only for a published `ok`, 3 only for a published `attentio
 `python -m nousergon_lib.costs.ledger --config FILE --publish` (extra `[costs-ledger]`) reads the CUR 2.0 export's parquet files, the spend monitor's provider snapshot and `spend` documents, folds one row per line per day into two Postgres tables, and publishes `table.json` and `health.json` under its prefix. Forecasts use `costs.forecast_line` (recent pace; fixed fees and configured one-off days stay out of the pace; stopped lanes hold their month to date), credits `costs.split_credit`, and the total row and the AWS subtotal row count paid spend only: credit is never cash, and an unknown split is unknown. Rows are written only in the first five minutes of each UTC hour, from an outbox kept in `$STATE_DIRECTORY`; a failed or ambiguous commit is replayed and only a later reading of a day replaces it. `shadow: true` (required, no default) writes under `<prefix>shadow/` and to `_shadow` tables and never pages. The bucket, keys, schema and every budget come from the operator's file (`costs.ledger.config.LedgerConfig`); this package holds none. Without `--publish` it prints the lines and the reconciliation and writes nothing.
 
 With a `review:` block (`costs.ledger.config.ReviewSpec`), each run also closes the month before (`costs.ledger.review`), from `not_before_day` of the month (default 3) and from the required `first_month` on: each line's final figure against the budget the ledger held at month end, AWS per service from the closed record and other providers from the expense collector's month-close bill (`<reconciliation_prefix>YYYY-MM.json`), else the ledger's month-end month to date marked not final. A month is FINAL only when every row of its export carries `bill_invoice_id`, otherwise PRELIMINARY; no invoicing or Cost Explorer call. A stored FINAL without that evidence is left exactly as stored (`kept`), and rebuilt only as a restatement when the export total differs from its stored `export_total_usd`. It writes `YYYY-MM.json`, `YYYY-MM.md` and `latest.json` under its own `output_prefix` (its own `shadow` adds `shadow/`), only when the report changed apart from its time, so a report another writer put there is restored by the next run. A prefix that overlaps the ledger's is refused when the file loads, and a write outside its own before any request. A source it cannot read fails the run and keeps the stored report.
+
+### `costs.capability` — every IAM grant that can spend names a budgeted service
+
+`python -m nousergon_lib.costs.capability --config FILE [--publish | --report] [--verify-breakers]` reads every role, user, group and attached managed policy document with one IAM call (`iam:GetAccountAuthorizationDetails`, through an injected boto3-style client) and maps each grant to a service line in the operator's file (`costs.capability.CapabilityConfig`). A wildcard, an unknown prefix, a bare $0 line, a free prefix used outside its `free_actions`, a spend-bearing user or group without an in-date declaration, a per-request biller with no control, an unbounded creation grant, and a stale or expired declaration are findings; a launch-capable principal with no permissions boundary is a non-failing notice. A `deny` line's breaker is declared in `breaker_services`. With `--verify-breakers` (or a `BudgetsReader` passed in), only declared breakers whose budget carries an action not in `EXECUTION_FAILURE` count, and a failed Budgets read counts none and words each affected finding "breaker live state unknown (Budgets read failed: <code>)"; without it the report and the record say the breakers are declared, not verified live. Zero graded actions on the gated roles, or an unreadable account, is UNGRADED. The check runs as one `run_check` with the keys `iam`, `coverage` and `boundary`; `--report` prints the text report instead and exits 0 (pass), 1 (findings) or 2 (UNGRADED), publishing nothing.
 
 ### `actions_billing` — daily GitHub Actions minutes against a daily cap
 

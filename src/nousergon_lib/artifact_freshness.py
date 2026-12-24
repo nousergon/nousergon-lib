@@ -91,8 +91,8 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, field, fields
 from dataclasses import replace as dc_replace
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as dt_time
@@ -2691,6 +2691,79 @@ def build_dependency_graph(specs: Iterable[ArtifactSpec]) -> DependencyGraph:
         roots=roots,
         leaves=leaves,
     )
+
+
+def registry_problems(document: object, extra_keys: Collection[str] = ()) -> list[str]:
+    """Validate registry shape, rows and lineage, collecting independent failures."""
+    if not isinstance(document, Mapping):
+        return ["top level: expected a mapping"]
+    document = cast(Mapping[object, object], document)
+    rows = document.get("artifacts")
+    if not isinstance(rows, list) or not rows:
+        return ["artifacts: expected a non-empty list"]
+    rows = cast(list[object], rows)
+    problems = [
+        f"top level: unknown key {key!r}"
+        for key in document
+        if key not in {"schema_version", "defaults", "artifacts", *extra_keys}
+    ]
+    declared = {item.name for item in fields(ArtifactSpec)}
+    allowed = declared | {"producer_trigger", *extra_keys}
+    defaults = document.get("defaults", {})
+    if not isinstance(defaults, Mapping):
+        problems.append("defaults: expected a mapping")
+        defaults = {}
+    defaults = cast(Mapping[object, object], defaults)
+    problems.extend(f"defaults: unknown key {key!r}" for key in defaults if key not in allowed)
+    specs: list[ArtifactSpec] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            problems.append(f"row {index}: expected a mapping")
+            continue
+        row = cast(Mapping[object, object], row)
+        name = row.get("artifact_id", f"row {index}")
+        merged = dict(defaults) | dict(row)
+        problems.extend(f"{name}: unknown key {key!r}" for key in merged if key not in allowed)
+        if "producer_trigger" in merged:
+            trigger = merged["producer_trigger"]
+            triggers = [trigger] if isinstance(trigger, str) else trigger
+            valid = isinstance(triggers, list)
+            if isinstance(triggers, list):
+                for value in cast(list[object], triggers):
+                    if not isinstance(value, str):
+                        valid = False
+                        break
+                    surface, separator, target = value.partition(":")
+                    parts = target.split("/")
+                    if (
+                        not separator
+                        or surface not in {"events", "scheduler", "gha"}
+                        or not target.strip()
+                        or (surface == "gha" and (len(parts) != 3 or not all(parts)))
+                        or (surface == "scheduler" and (len(parts) not in (1, 2) or not all(parts)))
+                    ):
+                        valid = False
+                        break
+            if not valid:
+                problems.append(f"{name}: malformed producer_trigger")
+        try:
+            values = {key: merged[key] for key in declared if key in merged}
+            if isinstance(values.get("created_at"), str):
+                values["created_at"] = date.fromisoformat(cast(str, values["created_at"]))
+            for key in ("active_hours_utc", "produces", "depends_on"):
+                value = values.get(key)
+                if isinstance(value, list):
+                    values[key] = tuple(cast(list[object], value))
+            # The dataclass validates dynamically loaded YAML field values.
+            specs.append(ArtifactSpec(**cast(dict[str, Any], values)))  # pyright: ignore[reportExplicitAny]
+        except (ValueError, TypeError, KeyError) as exc:
+            problems.append(f"{name}: {exc}")
+    if len(specs) == len(rows):
+        try:
+            _ = build_dependency_graph(specs)
+        except ValueError as exc:
+            problems.append(str(exc))
+    return problems
 
 
 def _raise_on_cycle(depends_on: dict[str, tuple[str, ...]]) -> None:
