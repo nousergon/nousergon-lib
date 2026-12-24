@@ -11,10 +11,12 @@ See ``private-docs/fleet_telegram_forum_topics_ops.md`` in alpha-engine-config.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 
 class FleetTelegramTopic(str, Enum):
@@ -122,10 +124,11 @@ def fleet_telegram_notifier_dict(
     # its own runtime, never held here.
     bot_token: str = "${TELEGRAM_BOT_TOKEN}",  # noqa: S107
     chat_id: str = "${TELEGRAM_CHAT_ID}",  # noqa: S107
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Build one flow-doctor yaml-compatible telegram notifier dict."""
     spec = fleet_telegram_topic_spec(topic)
-    out: dict[str, Any] = {
+    # Keep a mutable dict for FlowDoctor.from_config's notifier config contract.
+    out: dict[str, object] = {
         "type": "telegram",
         "bot_token": bot_token,
         "chat_id": chat_id,
@@ -148,7 +151,7 @@ def fleet_telegram_notifier_dicts(
     # its own runtime, never held here.
     bot_token: str = "${TELEGRAM_BOT_TOKEN}",  # noqa: S107
     chat_id: str = "${TELEGRAM_CHAT_ID}",  # noqa: S107
-) -> list[dict[str, Any]]:
+) -> list[dict[str, object]]:
     """Build ordered notifier dicts for ``FlowDoctor.from_config(notify=...)``."""
     return [
         fleet_telegram_notifier_dict(

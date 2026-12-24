@@ -24,8 +24,10 @@ impossible by construction: both consumers go through one code path.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Set
-from typing import Callable, TypeVar
+from typing import TYPE_CHECKING, TypeVar, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Set
 
 T = TypeVar("T")
 
@@ -40,7 +42,8 @@ def _default_key(item: object) -> str | None:
     if isinstance(item, str):
         return item
     if isinstance(item, dict):
-        ticker = item.get("ticker")
+        # The isinstance check proves dict, without constraining its contents.
+        ticker = cast("dict[object, object]", item).get("ticker")
         return ticker if isinstance(ticker, str) else None
     return None
 

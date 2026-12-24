@@ -22,15 +22,48 @@ Both feed the same Σ=BFBᵀ+D core.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, TypedDict, cast
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from numpy.typing import ArrayLike, NDArray
+
+    # Numeric dtypes support the arithmetic below without fixing caller precision.
+    _Numeric = (
+        np.int8 | np.int16 | np.int32 | np.int64
+        | np.uint8 | np.uint16 | np.uint32 | np.uint64
+        | np.float16 | np.float32 | np.float64 | np.longdouble
+        | np.complex64 | np.complex128 | np.clongdouble | np.bool_
+    )
 
 _TRADING_DAYS = 252
 
 
-def ledoit_wolf_cov(observations: np.ndarray, *, shrinkage: str = "ledoit_wolf") -> np.ndarray:
+class PortfolioRisk(TypedDict):
+    """Annualized portfolio risk and per-factor variance contributions."""
+
+    total_vol: float
+    factor_vol: float
+    idio_vol: float
+    factor_exposures: dict[str, float]
+    factor_pct_contrib: dict[str, float]
+    idio_pct: float
+
+
+class TrackingError(TypedDict):
+    """Annualized active risk and active factor exposures."""
+
+    tracking_error: float
+    active_factor_vol: float
+    active_idio_vol: float
+    active_exposures: dict[str, float]
+
+
+def ledoit_wolf_cov(observations: ArrayLike, *, shrinkage: str = "ledoit_wolf") -> NDArray[np.float64]:
     """Covariance of an ``(n_obs, k)`` matrix, optionally Ledoit-Wolf shrunk.
 
     ``"ledoit_wolf"`` (default) shrinks the MLE sample covariance toward a scaled
@@ -61,14 +94,16 @@ def ledoit_wolf_cov(observations: np.ndarray, *, shrinkage: str = "ledoit_wolf")
     return shrink * target + (1.0 - shrink) * sample
 
 
-def _ols(y: np.ndarray, factors: np.ndarray) -> tuple[np.ndarray, float]:
+def _ols(y: NDArray[np.float64], factors: NDArray[np.float64]) -> tuple[NDArray[np.float64], float]:
     """OLS of ``y`` on ``factors`` (+ intercept). Returns (betas, residual variance)."""
     n = len(y)
     design = np.column_stack([np.ones(n), factors])
     coef, *_ = np.linalg.lstsq(design, y, rcond=None)
     resid = y - design @ coef
     dof = max(n - design.shape[1], 1)
-    return coef[1:], float(resid @ resid / dof)
+    # Both lstsq inputs are float64, so its solution is float64; NumPy's
+    # annotation only promises a floating dtype, losing that input precision.
+    return cast("NDArray[np.float64]", coef[1:]), float(resid @ resid / dof)
 
 
 @dataclass(frozen=True)
@@ -83,13 +118,14 @@ class FactorRiskModel:
 
     factors: list[str]
     tickers: list[str]
-    betas: np.ndarray
-    idio_var: np.ndarray
-    factor_cov: np.ndarray
+    # Caller-supplied models need not use float64 (for example, float32 arrays).
+    betas: NDArray[_Numeric]
+    idio_var: NDArray[_Numeric]
+    factor_cov: NDArray[_Numeric]
     periods_per_year: int = _TRADING_DAYS
 
 
-def _factor_matrix(factor_returns: dict[str, Sequence[float]]) -> tuple[list[str], np.ndarray]:
+def _factor_matrix(factor_returns: dict[str, Sequence[float]]) -> tuple[list[str], NDArray[np.float64]]:
     factors = list(factor_returns)
     mat = np.column_stack([np.asarray(factor_returns[f], dtype=float) for f in factors])
     return factors, mat
@@ -115,7 +151,7 @@ def estimate_factor_model(
         raise ValueError(f"need ≥ {k + 2} observations for {k} factors, got {n}")
 
     tickers: list[str] = []
-    betas: list[np.ndarray] = []
+    betas: list[NDArray[np.float64]] = []
     idio: list[float] = []
     for ticker, series in holding_returns.items():
         y = np.asarray(series, dtype=float)
@@ -136,7 +172,9 @@ def estimate_factor_model(
     )
 
 
-def benchmark_exposure(benchmark_returns: Sequence[float], factor_returns: dict[str, Sequence[float]]) -> np.ndarray:
+def benchmark_exposure(
+    benchmark_returns: Sequence[float], factor_returns: dict[str, Sequence[float]]
+) -> NDArray[np.float64]:
     """Benchmark's factor exposure — OLS betas of its return series on the factors.
 
     A diversified benchmark's idiosyncratic risk is ≈ 0, so only its factor
@@ -147,14 +185,14 @@ def benchmark_exposure(benchmark_returns: Sequence[float], factor_returns: dict[
     return beta
 
 
-def _weight_vector(model: FactorRiskModel, weights: dict[str, float]) -> np.ndarray:
+def _weight_vector(model: FactorRiskModel, weights: dict[str, float]) -> NDArray[np.float64]:
     """Weights aligned to ``model.tickers``, renormalized to sum 1 over the covered set."""
     w = np.array([float(weights.get(t, 0.0)) for t in model.tickers])
     total = w.sum()
     return w / total if total > 0 else w
 
 
-def portfolio_risk(model: FactorRiskModel, weights: dict[str, float]) -> dict:
+def portfolio_risk(model: FactorRiskModel, weights: dict[str, float]) -> PortfolioRisk:
     """Ex-ante annualized risk of the weighted portfolio, decomposed.
 
     Returns total / factor / idiosyncratic volatility (annualized), the
@@ -184,7 +222,7 @@ def portfolio_risk(model: FactorRiskModel, weights: dict[str, float]) -> dict:
     }
 
 
-def tracking_error(model: FactorRiskModel, weights: dict[str, float], benchmark_exposures: np.ndarray) -> dict:
+def tracking_error(model: FactorRiskModel, weights: dict[str, float], benchmark_exposures: ArrayLike) -> TrackingError:
     """Annualized tracking error (active risk) vs a benchmark.
 
     Active factor exposure is ``Bᵀw − x_b``; the portfolio's idiosyncratic risk is
