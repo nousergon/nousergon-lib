@@ -42,7 +42,7 @@ def jscpd():
     """The real tool: which copies it pairs decides every duplicate finding, so no fake stands in for it."""
     if shutil.which("jscpd") is None:
         if os.environ.get("CI"):
-            pytest.fail("jscpd is not installed; see the install step in test.yml")
+            pytest.fail("jscpd is not installed; see .github/actions/test-setup")
         pytest.skip("jscpd is not installed")
     return RUN
 
@@ -308,7 +308,7 @@ def real_scan(package_scan, monkeypatch):
     for name in ("vulture", "ruff"):
         if shutil.which(name) is None:
             if os.environ.get("CI"):
-                pytest.fail(f"{name} is not installed; see the install step in test.yml")
+                pytest.fail(f"{name} is not installed; see .github/actions/test-setup")
             pytest.skip(f"{name} is not installed")
     others = principles_review._run
 
@@ -519,7 +519,7 @@ def workflow_scan(package_scan, monkeypatch):
     """Scan one workflow file with the real actionlint."""
     if shutil.which("actionlint") is None:
         if os.environ.get("CI"):
-            pytest.fail("actionlint is not installed; see the install step in test.yml")
+            pytest.fail("actionlint is not installed; see .github/actions/test-setup")
         pytest.skip("actionlint is not installed")
     others = principles_review._run
     monkeypatch.setattr(

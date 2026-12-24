@@ -1,0 +1,32 @@
+name: New-test coverage
+
+# Lists the new tests that run no new code: a question for the author, never a gate. It records which test ran which
+# line, which takes three times as long as the tests alone, so it has a run of its own.
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['tests/**.py']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: new-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  report:
+    name: new-test coverage (report only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 2  # HEAD^1 of a pull request's test merge is the base the report compares with
+      - uses: ./.github/actions/test-setup
+      - name: Report
+        shell: bash  # with pipefail, so a crash shows
+        env:
+          PYTEST_ADDOPTS: -n auto
+        run: python -m nousergon_lib.testing.new_tests --run --base HEAD^1 | tee -a "${GITHUB_STEP_SUMMARY}"

@@ -128,7 +128,7 @@ rag = [
     "numpy>=1.24",
 ]
 # S3 parquet batch-tier mirror (nousergon_lib.rag.parquet_mirror, config#2958).
-# Referenced by that module's own docstring and by test.yml's install step —
+# Referenced by that module's own docstring and by .github/actions/test-setup —
 # added here to make the reference true (nousergon-lib-I265): it did not
 # previously exist, so `pip install nousergon-lib[rag-parquet]` silently
 # installed nothing extra and mirror writes failed via the module's
@@ -236,8 +236,8 @@ patch = ["subprocess"]
 
 [tool.coverage.report]
 # Ratchet floor (config#2530): measured 92.78% with the same [dev,rag,
-# arcticdb,quant,quant-xs,quant-stats,contracts] extras test.yml's pytest job
-# installs, rounded down to integer. Prevents regression; raise
+# arcticdb,quant,quant-xs,quant-stats,contracts] extras that .github/actions/
+# test-setup installs, rounded down to integer. Prevents regression; raise
 # opportunistically as coverage grows.
 fail_under = 92
 

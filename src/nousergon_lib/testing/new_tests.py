@@ -20,7 +20,7 @@ without it the report lists nothing, wrongly. Needs ``pytest-cov``. Run it from 
 Mark a test with ``@pytest.mark.regression("what broke")`` to have it counted and not listed.
 
 In GitHub Actions, check out with ``fetch-depth: 2``, so that ``HEAD^1``, the base of the pull request, is there.
-``.github/workflows/test.yml`` of this repository has the steps.
+``.github/workflows/new-tests.yml`` of this repository has the steps.
 """
 
 from __future__ import annotations
