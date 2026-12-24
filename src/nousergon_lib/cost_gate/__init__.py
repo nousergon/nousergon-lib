@@ -9,8 +9,6 @@ Console entry: ``nousergon-cost-gate``. See :mod:`nousergon_lib.cost_gate.cli`
 for the flags and the exit-code contract, :mod:`nousergon_lib.cost_gate.grade`
 for what each class grades, and ``data/README.md`` for where the packaged
 documents come from.
-
-Refs alpha-engine-config-I11228.
 """
 
 from __future__ import annotations
