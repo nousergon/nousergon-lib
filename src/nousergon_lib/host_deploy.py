@@ -509,15 +509,28 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
 
 
 def _let_the_next_runs_be_short(block: Deploy, started: float) -> None:
-    """Without it the next run is a full one again, so a failure here is logged and fails nothing."""
+    """Without it the next run is a full one again, so a failure here is logged and fails nothing. What to
+    look at comes from the release that is live now, not from the running section."""
     component, outcome = f"{block.product}_deploy", {"outcome": "remembered"}
     try:
+        release = (block.root / "current").resolve()
+        config = release / "config" / block.source.config.name
+        live, values = load(config, other_release=True), {"release": release, "config": config}
+        runs = not live.release.staged
+        repository = live.source.repository
         helper = str(Path(sys.executable).with_name("git-credential-github-app"))
-        repository = block.source.repository
         token = run_command([helper, "--config", str(block.root / "github-app.yaml"), "--mode", "deploy", "token",
                              repository.split("/")[1]])
-        folder = deploy_idle.folder_of(repository, block.source.branch, block.source.config.parent)
-        deploy_idle.remember(block.root, component=component, folder=folder, token=token, started=started)
+        deploy_idle.remember(block.root, {
+            "component": component,
+            "started": started,
+            "folder": deploy_idle.folder_of(repository, live.source.branch, live.source.config.parent),
+            "token": token,
+            "units": [*live.workers, *live.enable] if runs else [],
+            "health": [_filled(argv, values) for argv in live.health.commands] if runs else [],
+            "report": _filled(live.health.report, values) if runs and live.health.report else None,
+            "config": str(config),
+        })
     except Exception as failure:  # noqa: BLE001
         outcome = {"outcome": "failed", "reason": reason(failure)}
     print(json.dumps({"component": component, "step": "compare", **outcome}), flush=True)

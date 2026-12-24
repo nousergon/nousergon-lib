@@ -15,7 +15,8 @@ from nousergon_lib import deploy_idle, host_deploy, host_release
 from tests.test_host_deploy import Host
 from tests.test_host_release import Aws, aws  # noqa: F401 # pyright: ignore[reportUnusedImport] -- a fixture.
 
-RELEASE, BOOT, WORKER = "a" * 40, "boot-1", "example-apply.service"
+RELEASE, BOOT = "a" * 40, "boot-1"
+WORKER, TIMER = "example-apply.service", "example-deploy.timer"
 FOLDER = "example/host-config/git/trees/main%3Aproducts%2Fexample"
 
 
@@ -45,24 +46,36 @@ class GitHub:
 @pytest.fixture
 def settled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A product's root after a full run that ended ok, with its worker still in the proven invocation."""
-    root = tmp_path / "example"
+    root, units = tmp_path / "example", tmp_path / "units"
     (root / "releases" / RELEASE).mkdir(parents=True)
     (root / "current").symlink_to(root / "releases" / RELEASE)
-    proof = {"release": RELEASE, "links": {}, "boot": BOOT, "invocations": {WORKER: "i-1"}}
+    units.mkdir()
+    (units / WORKER).symlink_to(root / "current/systemd" / WORKER)
+    links = {WORKER: str(root / "current/systemd" / WORKER)}
+    proof = {"release": RELEASE, "links": links, "boot": BOOT, "invocations": {WORKER: "i-1"}}
     _ = (root / "installed.json").write_text(json.dumps(proof))
-    deploy_idle.remember(root, component="example_deploy", folder=FOLDER, token="read-token", started=time.time())
+    _ = (tmp_path / "report").write_text('{"pid": 100, "release": "the-config"}')
+    deploy_idle.remember(root, {
+        "component": "example_deploy", "started": time.time(), "folder": FOLDER, "token": "read-token",
+        "units": [WORKER, TIMER], "health": [["test", "!", "-e", str(tmp_path / "hung")]],
+        "report": ["cat", str(tmp_path / "report")], "config": "the-config"})
     _ = (tmp_path / "boot").write_text(f"{BOOT}\n")
     monkeypatch.setattr(deploy_idle, "BOOT_ID", tmp_path / "boot")
-    show(tmp_path, "active", "i-1")
+    monkeypatch.setattr(deploy_idle, "UNITS", units)
+    show(tmp_path)
     monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=":")
     monkeypatch.setattr("http.client.HTTPSConnection", GitHub)
     return root
 
 
-def show(tmp_path: Path, state: str, invocation: str) -> None:
+def show(tmp_path: Path, worker: str = "active", timer: str = "active", invocation: str = "i-1") -> None:
+    """`systemctl show` as systemd 255 answers: a blank line between units, and no MainPID for a timer."""
+    shown = (f"MainPID=100\nId={WORKER}\nActiveState={worker}\nInvocationID={invocation}\n\n"
+             f"Id={TIMER}\nActiveState={timer}\nInvocationID=i-2\n")
+    _ = (tmp_path / "shown").write_text(shown)
     program = tmp_path / "bin/systemctl"
     program.parent.mkdir(exist_ok=True)
-    _ = program.write_text(f"#!/bin/sh\nprintf 'Id={WORKER}\\nActiveState={state}\\nInvocationID={invocation}\\n'\n")
+    _ = program.write_text(f"#!/bin/sh\ncat {tmp_path}/shown\n")
     program.chmod(0o755)
 
 
@@ -77,34 +90,57 @@ def test_an_unchanged_host_still_pays_for_a_full_run(settled: Path, capsys: pyte
     assert (settled / "idle.json").stat().st_mode & 0o777 == 0o600
 
 
-@pytest.mark.parametrize("change", [
-    "new configuration", "refused token", "rebooted", "resync due", "clock set back", "worker down",
-    "worker restarted", "open activation", "unpublished problem", "another release proven", "unreadable record"])
-def test_a_run_with_work_to_do_is_skipped(
-        settled: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
-    record, now = settled / "idle.json", time.time()
+@pytest.mark.parametrize(("change", "found"), [
+    ("new configuration", "configuration"), ("refused token", "configuration"), ("rebooted", "unproven"),
+    ("another release proven", "unproven"), ("resync due", "resync"), ("clock set back", "resync"),
+    ("worker down", "units"), ("worker restarted", "units"), ("timer stopped", "units"),
+    ("unit link replaced", "links"), ("unit link removed", "FileNotFoundError"),
+    ("open activation", "unfinished"), ("unpublished problem", "unfinished"),
+    ("worker hangs", "CalledProcessError"), ("another process answers", "health"),
+    ("another release answers", "health")])
+def test_a_run_with_work_to_do_is_skipped(settled: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                          capsys: pytest.CaptureFixture[str], change: str, found: str) -> None:
+    now, link = time.time(), tmp_path / "units" / WORKER
     if change == "new configuration":
         monkeypatch.setattr(GitHub, "tree", "b" * 40)
     elif change == "refused token":
         monkeypatch.setattr(GitHub, "status", 401)
     elif change == "rebooted":
         _ = (tmp_path / "boot").write_text("boot-2")
+    elif change == "another release proven":
+        _ = (settled / "installed.json").write_text((settled / "installed.json").read_text().replace(RELEASE, "c" * 40))
     elif change == "resync due":
         monkeypatch.setattr(time, "time", lambda: now + deploy_idle.RESYNC_SECONDS + 1)
     elif change == "clock set back":
         monkeypatch.setattr(time, "time", lambda: now - 60)
     elif change == "worker down":
-        show(tmp_path, "failed", "i-1")
+        show(tmp_path, worker="failed")
     elif change == "worker restarted":
-        show(tmp_path, "active", "i-2")
+        show(tmp_path, invocation="i-3")
+    elif change == "timer stopped":
+        show(tmp_path, timer="inactive")
+    elif change.startswith("unit link"):
+        link.unlink()
+        if change.endswith("replaced"):
+            link.symlink_to("/dev/null")
     elif change == "open activation":
         _ = (settled / "activation.json").write_text("{}")
     elif change == "unpublished problem":
         _ = (settled / "problem.txt").write_text("a worker restarted")
-    elif change == "another release proven":
-        _ = (settled / "installed.json").write_text((settled / "installed.json").read_text().replace(RELEASE, "c" * 40))
+    elif change == "worker hangs":
+        (tmp_path / "hung").touch()
+    elif change == "another process answers":
+        _ = (tmp_path / "report").write_text('{"pid": 101, "release": "the-config"}')
     else:
-        _ = record.write_text(record.read_text()[:20])
+        _ = (tmp_path / "report").write_text('{"pid": 100, "release": "an-older-config"}')
+    assert not unchanged(settled)
+    line = json.loads(capsys.readouterr().out)
+    assert (line["outcome"], line["reason"]) == ("full_run", found)
+
+
+def test_a_record_cut_short_stops_every_later_deploy(settled: Path) -> None:
+    record = settled / "idle.json"
+    _ = record.write_text(record.read_text()[:20])
     assert not unchanged(settled)
 
 
@@ -133,6 +169,9 @@ def test_a_failed_deploy_is_not_tried_again_because_an_earlier_one_was_ok(
     assert host_deploy.main(["--config", config, "deploy"]) == 0
     kept = json.loads((host.root / "idle.json").read_text())
     assert (kept["folder"], kept["token"]) == ("example/host-config/git/trees/main%3Aexample", "read-token")
+    config_file = str((host.root / "current/config/config.yaml").resolve())
+    assert kept["health"] == [[config_file.replace("config.yaml", "probe"), "--ready"]]
+    assert (kept["units"], kept["report"], kept["config"]) == ([WORKER, TIMER], ["report"], config_file)
     assert minted == [["--config", str(host.root / "github-app.yaml"), "--mode", "deploy", "token", "host-config"]]
     assert "read-token" not in capsys.readouterr().out + "".join(aws.bodies)
     host.failing = "fetch"
