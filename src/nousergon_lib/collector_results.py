@@ -35,11 +35,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from typing import Any
+from typing import cast
 
 
 def report_collector_errors(
-    collectors: Mapping[str, Mapping[str, Any]],
+    collectors: Mapping[str, object],
     logger: logging.Logger | None = None,
 ) -> int:
     """Log one ERROR per collector with ``status == "error"``.
@@ -59,9 +59,10 @@ def report_collector_errors(
     """
     log = logger or logging.getLogger(__name__)
     count = 0
-    for name, info in collectors.items():
-        if not isinstance(info, Mapping):
+    for name, value in collectors.items():
+        if not isinstance(value, Mapping):
             continue
+        info = cast("Mapping[object, object]", value)
         if info.get("status") != "error":
             continue
         err = info.get("error", "<no error message>")

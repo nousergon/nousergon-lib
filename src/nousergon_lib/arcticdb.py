@@ -28,15 +28,46 @@ import gc
 import logging
 import os
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:  # pragma: no cover
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from datetime import date
+    from typing import SupportsInt
 
     import pandas as pd
     from arcticdb.version_store.library import Library, ReadRequest, VersionedItem
+
+    from nousergon_lib.signals import S3ReadClient as _S3Client
+
+    class _ReadResult(Protocol):
+        @property
+        def data(self) -> object: ...
+
+    class _Read(Protocol):
+        def __call__(
+            self, symbol: str, *, as_of: int | str | pd.Timestamp | None,
+            **kwargs: object,
+        ) -> _ReadResult: ...
+
+    class _CorrectionWrite(Protocol):
+        def __call__(
+            self, symbol: str, data: pd.DataFrame, *,
+            metadata: Mapping[str, object], prune_previous_versions: bool,
+        ) -> VersionedItem: ...
+
+    class _SettledMask(Protocol):
+        def all(self) -> object: ...
+        def __invert__(self) -> _SettledMask: ...
+        def sum(self) -> SupportsInt: ...
+
+    class _FilledSettledColumn(Protocol):
+        def astype(self, dtype: type[bool]) -> _SettledMask: ...
+
+    class _DatetimeIndexOps(Protocol):
+        def tz_convert(self, tz: str) -> _DatetimeIndexOps: ...
+        def tz_localize(self, tz: None) -> pd.DatetimeIndex: ...
 
 
 class _OpenedArctic(Protocol):
@@ -53,16 +84,8 @@ class _ArcticModule(Protocol):
     DataError: type[object]
 
 
-class _S3Body(Protocol):
-    def read(self) -> bytes: ...
-
-
-class _S3ObjectResponse(Protocol):
-    def __getitem__(self, key: str) -> _S3Body: ...
-
-
-class _S3Client(Protocol):
-    def get_object(self, *, Bucket: str, Key: str) -> _S3ObjectResponse: ...
+class _ConstituentsDocument(TypedDict):
+    membership: dict[str, list[str]] | None
 
 log = logging.getLogger(__name__)
 
@@ -368,7 +391,7 @@ def read_settled_only(
     *,
     region: str | None = None,
     as_of: int | str | pd.Timestamp | None = None,
-    **read_kwargs: Any,  # pyright: ignore[reportExplicitAny]  # forwarded unchanged to Library.read
+    **read_kwargs: object,
 ) -> pd.DataFrame | None:
     """THE read-path chokepoint for a published/final-report price read.
 
@@ -416,14 +439,21 @@ def read_settled_only(
     module's read helpers.
     """
     lib = open_universe_lib(bucket, region=region)
-    result = lib.read(symbol, as_of=as_of, **read_kwargs)
+    # Library.read's optional Arrow arguments are not fully typed. Keep the
+    # forwarding boundary open to the SDK's keywords, with an opaque data value.
+    read: _Read = getattr(lib, "read")  # noqa: B009 - bind the untyped SDK method to its protocol
+    result = read(symbol, as_of=as_of, **read_kwargs)
     # arcticdb's Library.read() return type is a union that includes
     # LazyDataFrame/ExpressionNode (only reachable when the caller passes
     # lazy=True, which read_kwargs never does here) — cast to the arm this
     # call can actually return rather than splitting the read.
     df = cast("pd.DataFrame | None", result.data)
     if df is not None and not df.empty and SETTLED_COL in df.columns:
-        mask = df[SETTLED_COL].fillna(False).astype(bool)
+        # pandas has no bundled stubs for this chain. Describe only the
+        # non-inplace fill and boolean-series operations used below.
+        column = cast("object", df[SETTLED_COL])
+        fillna: Callable[[bool], _FilledSettledColumn] = getattr(column, "fillna")  # noqa: B009 - untyped pandas boundary
+        mask = fillna(False).astype(bool)
         if not bool(mask.all()):
             _n_dropped = int((~mask).sum())
             try:
@@ -509,7 +539,9 @@ def write_correction(
         "source": source,
         "correction_time": ts.isoformat(),
     }
-    return lib.write(symbol, df, metadata=metadata, prune_previous_versions=False)
+    # The SDK leaves its data parameter untyped; this call writes a DataFrame.
+    write: _CorrectionWrite = getattr(lib, "write")  # noqa: B009 - bind the untyped SDK method to its protocol
+    return write(symbol, df, metadata=metadata, prune_previous_versions=False)
 
 
 def _load_constituent_membership(
@@ -544,7 +576,7 @@ def _load_constituent_membership(
         resp = s3_client.get_object(
             Bucket=bucket, Key=HISTORICAL_CONSTITUENTS_KEY
         )
-        doc = json.loads(resp["Body"].read())
+        doc: _ConstituentsDocument = json.loads(resp["Body"].read())
     except Exception as exc:
         raise RuntimeError(
             f"Failed to read PIT constituent map "
@@ -767,13 +799,16 @@ def _load_arctic_frames(
         if df is None or df.empty:
             return None
         if not isinstance(df.index, pd.DatetimeIndex):
-            df.index = pd.to_datetime(df.index)
+            # Select the documented Index -> DatetimeIndex overload without
+            # importing pandas-stubs as a runtime dependency.
+            to_datetime: Callable[[pd.Index], pd.DatetimeIndex] = getattr(pd, "to_datetime")  # noqa: B009 - untyped overload
+            df.index = to_datetime(df.index)
         if df.index.tz is not None:
-            df.index = df.index.tz_convert("UTC").tz_localize(None)
-        return cast(
-            "pd.DataFrame",
-            df[~df.index.duplicated(keep="last")].sort_index(),  # pyright: ignore[reportUnknownMemberType]
-        )
+            index: _DatetimeIndexOps = getattr(df, "index")  # noqa: B009 - untyped pandas timezone methods
+            df.index = index.tz_convert("UTC").tz_localize(None)
+        deduplicated = cast("object", df[~df.index.duplicated(keep="last")])
+        sort_index: Callable[[], pd.DataFrame] = getattr(deduplicated, "sort_index")  # noqa: B009 - untyped pandas boundary
+        return sort_index()
 
     # list is invariant, so a list[ReadRequest] is not a list[str | ReadRequest].
     requests: list[str | ReadRequest] = []
@@ -808,14 +843,10 @@ def _load_arctic_frames(
         chunk_syms = symbols[start : start + READ_BATCH_CHUNK_SIZE]
         # lazy=False (the default) returns a list. The union also includes
         # LazyDataFrameCollection, which this call never requests.
-        # list is invariant, so list[ReadRequest] is not list[str | ReadRequest].
-        # DataError comes from the untyped extension, so the declared return
-        # is partially unknown. The cast drops the lazy-collection arm this
-        # call never requests.
-        results = cast(
-            "list[object]",
-            lib.read_batch(chunk_reqs),  # pyright: ignore[reportUnknownMemberType]
-        )
+        # DataError comes from the untyped extension. Keep each result opaque
+        # until the existing error/data checks below have inspected it.
+        read_batch: Callable[[list[str | ReadRequest]], list[object]] = getattr(lib, "read_batch")  # noqa: B009 - SDK boundary
+        results = read_batch(chunk_reqs)
         res: object | None = None
         for sym, res in zip(chunk_syms, results):
             if isinstance(res, data_error):
