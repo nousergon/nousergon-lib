@@ -64,6 +64,33 @@ def test_an_unreadable_registry_file_writes_a_partial_component_table(
     assert "unclosed" not in capsys.readouterr().out
 
 
+@mock_aws
+def test_a_check_that_could_not_be_read_leaves_the_database_untouched(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket=BUCKET)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example")
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    found = rows(tmp_path, {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
+                                      "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n"})
+
+    def refused(*_args: object) -> None:
+        raise AssertionError("a run with an unreadable check wrote to the database")
+
+    monkeypatch.setattr(console_metrics, "read_registry", lambda *_args: (found, "0" * 40))
+    monkeypatch.setattr(console_metrics, "read_results", lambda *_args: ({}, [], ["a (ClientError)"]))
+    monkeypatch.setattr(console_metrics, "store", refused)
+    code = console_metrics.main(["--bucket", BUCKET, "--registry-repo", "example/registry", "--cadence-minutes", "60",
+                                 "--grace-minutes", "30", "--publish"])
+    assert code == 1
+    record = json.loads(client.get_object(Bucket=BUCKET, Key="ops/checks/console-metrics/latest.json")["Body"].read())
+    store = next(item["detail"] for item in record["findings"] if item["key"] == "store")
+    assert store == "nothing written, because a check could not be read"
+
+
 def test_a_component_without_a_result_reads_as_healthy(tmp_path: Path) -> None:
     found = rows(tmp_path, {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
                                       "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n"})
