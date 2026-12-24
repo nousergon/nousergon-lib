@@ -3,7 +3,7 @@ description: Attach hash locks for Python 3.12 hosts to the GitHub release of a 
 # Each locks/<name>.in names the package with its extras, and whatever else the host needs. It becomes the asset
 # <name>-host.lock, which nousergon_lib.host_deploy installs (`lock_asset`). The job needs `contents: write`.
 # A lock that is published is never replaced, because a host pins its digest. A run that stops publishes nothing, and the
-# next one tries again while the version is still the newest.
+# next one tries again: the caller asks for each of the versions that `next-release` gives as `recent`.
 #
 # With `wheel`, a pull request proves its locks: they are compiled and installed with that file, and nothing is published.
 inputs:
