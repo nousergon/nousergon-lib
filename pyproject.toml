@@ -174,6 +174,7 @@ dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "pytest-xdist>=3.8",
+    "pytest-impacted>=0.47.3",
     "moto>=5.0",
     "hypothesis>=6.0",
     "pygount>=3.2,<4",
@@ -231,6 +232,17 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "--disable-socket --allow-hosts=127.0.0.1,::1 --allow-unix-socket"
 markers = ["regression(what): kept for a failure it caught; nousergon_lib.testing.new_tests only counts it"]
+# For `pytest --impacted`, which runs the test files that import what changed, directly or through other modules. A pull
+# request runs those; the merge queue and main run every test. Locally: `pytest -n auto --impacted --impacted-git-mode=unstaged`.
+impacted_module = "src/nousergon_lib"
+impacted_tests_dir = "tests"
+impacted_git_mode = "branch"
+impacted_base_branch = "origin/main"
+# Read by tests, but by path, so no import shows which tests: a change to one runs them all.
+impacted_invalidate_all = [
+    ".github/**", "scripts/**", "tofu/**", "locks/**", "tests/fixtures/**", "redline-policy.yaml", ".*.yaml",
+    "src/**/*.json", "src/**/*.yaml", "src/**/*.sql", "src/**/*.txt", "src/**/*.md",
+]
 
 [tool.coverage.run]
 source = ["src"]
