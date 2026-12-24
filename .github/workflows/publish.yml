@@ -35,45 +35,10 @@ jobs:
           ref: main # the tip: runs can start out of order
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Find the next version
+      - uses: ./.github/actions/next-release
         id: next
-        run: |
-          set -euo pipefail
-          tag="$(git tag --merged HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname | sed -n 1p)"
-          if git diff --quiet "$tag" HEAD -- src pyproject.toml; then
-            # PyPI is asked, not the tag: a release whose upload failed, wholly or for one of its two files, is
-            # built and sent again by the next run.
-            files="$(curl -sS --retry 3 "https://pypi.org/pypi/nousergon-lib/${tag#v}/json" |
-              jq 'if .urls then (.urls | length) elif .message == "Not Found" then 0 else error("unknown answer") end')"
-            if [ "$files" -ge 2 ]; then
-              echo "Nothing in the package changed since $tag."
-              exit 0
-            fi
-            git checkout --quiet "$tag"
-          else
-            tag="${tag%.*}.$((${tag##*.} + 1))"
-            git tag "$tag" # here only, so that the build reads it; the next job creates it on GitHub
-          fi
-          printf 'tag=%s\nsha=%s\n' "$tag" "$(git rev-parse HEAD)" | tee -a "$GITHUB_OUTPUT"
-      - name: Build and check
-        if: steps.next.outputs.tag
-        env:
-          TAG: ${{ steps.next.outputs.tag }}
-        run: |
-          set -euo pipefail
-          python -m pip install build twine
-          python -m build
-          twine check --strict dist/*
-          test -f "dist/nousergon_lib-${TAG#v}-py3-none-any.whl"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.next.outputs.tag
         with:
-          name: dist
-          path: dist/
-          if-no-files-found: error
+          package: nousergon-lib
 
   tag:
     name: Tag the release
