@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from nousergon_lib import agent_pr, agent_pr_lambda
 
 MERGE = {"action": "merge", "repo": "app", "pull": 7, "head": "a" * 40}
 OPEN = {"action": "open", "repo": "app", "head": "fix", "title": "Fix it", "body": "Why.\n", "draft": True}
-CONTEXT = SimpleNamespace(aws_request_id="request-1")
+CONTEXT = SimpleNamespace(aws_request_id="request-1", client_context=None)
 
 
 @pytest.fixture
@@ -47,6 +48,16 @@ def test_an_event_that_is_no_request_reaches_nothing(asked, event):
     with pytest.raises(ValidationError):
         agent_pr_lambda.handler(event, CONTEXT)
     assert not hasattr(asked, "args")
+
+
+@pytest.mark.parametrize(
+    ("sent", "logged"), [(None, "unnamed"), ({"custom": None}, "unnamed"), ({"custom": {"asked_by": "cse_1"}}, "cse_1")]
+)
+def test_every_log_line_can_name_who_asked(asked, monkeypatch, sent, logged):
+    monkeypatch.setenv("GITHUB_ACTOR", "the asker before")
+    context = SimpleNamespace(aws_request_id="request-2", client_context=sent and SimpleNamespace(**sent))
+    agent_pr_lambda.handler(MERGE, context)
+    assert agent_pr.Log().run == {"component": "agent-pr", "run_id": "request-2", "actor": logged}
 
 
 def test_a_value_cannot_become_another_option(asked):
@@ -100,10 +111,13 @@ def test_a_caller_hears_how_it_ended(monkeypatch, capsys, tmp_path, answer, code
         return SimpleNamespace(invoke=invoke)
 
     monkeypatch.setattr(boto3, "client", client)
+    monkeypatch.delenv("AGENT_PR_ASKED_BY", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_REMOTE_SESSION_ID", "cse_1")
     (tmp_path / "body.md").write_text("Why.\n")
     where = ["--function=ask", "--region=here", *([f"--role={role}"] if role else [])]
     opening = ["open", "--repo=app", "--head=fix", "--title=Fix it", f"--body-file={tmp_path}/body.md", "--draft"]
     assert agent_pr_lambda.main([*where, *opening]) == code
     assert json.loads(capsys.readouterr().out) == printed
     assert [(call["FunctionName"], json.loads(call["Payload"])) for call in calls] == [("ask", OPEN)]
+    assert json.loads(base64.b64decode(calls[0]["ClientContext"])) == {"custom": {"asked_by": "cse_1"}}
     assert as_role == ["arn:aws:iam::123:role/asker" if role else None]

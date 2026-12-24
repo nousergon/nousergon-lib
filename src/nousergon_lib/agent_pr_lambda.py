@@ -12,13 +12,15 @@ whole minute. Who may ask is the operator's AWS setup: a role that may invoke th
     nousergon-agent-pr-call --function NAME --region REGION --role ROLE merge --repo NAME --pull N --head SHA
 
 It prints the last step's JSON line as :mod:`~nousergon_lib.agent_pr` wrote it, and exits 0 when its ``outcome`` is ``ok``.
-A refusal is an answer, not an error. A key that can't be read and a fault nobody foresaw fail the call, so that
+The call names the session that asks (``--asked-by``), and every step's log line repeats it as ``actor``: what the caller
+says of itself, for tracing, never a permission. A refusal is an answer, not an error. A key that can't be read and a fault nobody foresaw fail the call, so that
 the function's error alarm sees them.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import io
 import json
@@ -36,6 +38,8 @@ from nousergon_lib import agent_pr
 Json = dict[str, object]
 #: Longer than the function may run, so that the caller always hears how it ended.
 ANSWER_SECONDS = 330
+#: The variables that name the caller: its own choice, then what a Claude Code session or a GitHub workflow is given.
+ASKERS = ("AGENT_PR_ASKED_BY", "CLAUDE_CODE_REMOTE_SESSION_ID", "GITHUB_WORKFLOW")
 
 
 class Open(BaseModel):
@@ -62,17 +66,25 @@ class _Request(BaseModel):
     request: Annotated[Open | Merge, Field(discriminator="action")]
 
 
+class _ClientContext(Protocol):
+    custom: dict[str, str] | None
+
+
 class _Context(Protocol):
     aws_request_id: str
+    client_context: _ClientContext | None
 
 
 def handler(event: Json, context: _Context) -> Json:
     """Do what the event asks and return the last step's record."""
     asked = _Request.model_validate({"request": event}).request
-    os.environ["GITHUB_RUN_ID"] = context.aws_request_id  # the run that every step's log line names
+    # The run and the asker that every step's log line names.
+    os.environ["GITHUB_RUN_ID"] = context.aws_request_id
+    said = context.client_context.custom if context.client_context else None
+    os.environ["GITHUB_ACTOR"] = (said or {}).get("asked_by", "unnamed")
     argv = [asked.action, f"--config={os.environ['AGENT_PR_CONFIG']}", f"--repo={asked.repo}", f"--head={asked.head}"]
-    said = io.StringIO()
-    with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(said):
+    out = io.StringIO()
+    with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out):
         if isinstance(asked, Open):
             body = Path(folder, "body.md")
             _ = body.write_text(asked.body, encoding="utf-8")
@@ -80,8 +92,8 @@ def handler(event: Json, context: _Context) -> Json:
         else:
             argv += [f"--pull={asked.pull}"]
         _ = agent_pr.main(argv)
-    print(said.getvalue(), end="", flush=True)
-    last = cast(Json, json.loads(said.getvalue().splitlines()[-1]))
+    print(out.getvalue(), end="", flush=True)
+    last = cast(Json, json.loads(out.getvalue().splitlines()[-1]))
     reason = str(last.get("reason"))
     if last["outcome"] == "failed" and ("status" in last or reason.startswith("unexpected_")):
         raise RuntimeError(reason)
@@ -99,10 +111,10 @@ class _Sts(Protocol):
 
 
 class _Lambda(Protocol):
-    def invoke(self, *, FunctionName: str, Payload: bytes) -> dict[str, object]: ...
+    def invoke(self, *, FunctionName: str, Payload: bytes, ClientContext: str) -> dict[str, object]: ...
 
 
-def ask(function: str, region: str, role: str | None, request: Json) -> Json:
+def ask(function: str, region: str, role: str | None, asked_by: str, request: Json) -> Json:
     """Call the function once and return its answer: as ``role`` of the caller's own account, or without one as the
     caller. A lost answer is never asked for again by itself."""
     import boto3  # pyright: ignore[reportMissingTypeStubs]
@@ -117,7 +129,8 @@ def ask(function: str, region: str, role: str | None, request: Json) -> Json:
         "lambda", region_name=region, config=Config(read_timeout=ANSWER_SECONDS, retries={"total_max_attempts": 1}),
         aws_access_key_id=lent.get("AccessKeyId"), aws_secret_access_key=lent.get("SecretAccessKey"),
         aws_session_token=lent.get("SessionToken")))
-    answer = client.invoke(FunctionName=function, Payload=json.dumps(request).encode())
+    said_by = base64.b64encode(json.dumps({"custom": {"asked_by": asked_by}}).encode()).decode()
+    answer = client.invoke(FunctionName=function, Payload=json.dumps(request).encode(), ClientContext=said_by)
     said = cast(Json, json.loads(cast(_Body, answer["Payload"]).read()))
     if "FunctionError" in answer:
         return {"outcome": "failed", "reason": said.get("errorMessage")}
@@ -129,6 +142,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--function", required=True)
     _ = parser.add_argument("--region", required=True)
     _ = parser.add_argument("--role", help="the role in this account that may invoke the function; without it, the caller's own")
+    _ = parser.add_argument("--asked-by", default=next(filter(None, map(os.environ.get, ASKERS)), "unnamed"),
+                            help=f"who asks, for the function's log (default: the first set of {', '.join(ASKERS)})")
     actions = parser.add_subparsers(dest="action", required=True)
     opening = actions.add_parser("open", help="open a pull request from a pushed branch into main")
     _ = opening.add_argument("--title", required=True)
@@ -140,11 +155,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         _ = command.add_argument("--repo", required=True, help="repository name, without its owner")
         _ = command.add_argument("--head", required=True, help="open: the branch; merge: the full commit SHA")
     given = cast(Json, vars(parser.parse_args(argv)))
-    function, region = (str(given.pop(name)) for name in ("function", "region"))
+    function, region, asked_by = (str(given.pop(name)) for name in ("function", "region", "asked_by"))
     role = cast("str | None", given.pop("role"))
     if file := cast("Path | None", given.pop("body_file", None)):
         given["body"] = file.read_text(encoding="utf-8")
-    last = ask(function, region, role, given)
+    last = ask(function, region, role, asked_by, given)
     print(json.dumps(last))
     return 0 if last.get("outcome") == "ok" else 1
 
