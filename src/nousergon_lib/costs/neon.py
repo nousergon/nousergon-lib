@@ -229,11 +229,14 @@ class _V2(_Answer):
 
 
 class Usage(_Answer):
-    """One project's period-to-date figures from consumption history v2."""
+    """One project's figures for its current billing period from consumption history v2. A metric the
+    answer never named is ``None``, never 0. ``whole`` is false when the period began before the queried
+    window, so part of it was not read."""
 
     period_start: str
-    compute_unit_seconds: float = 0
-    public_network_transfer_bytes: float = 0
+    compute_unit_seconds: float | None = None
+    public_network_transfer_bytes: float | None = None
+    whole: bool = True
 
 
 # -- The snapshot. Field names are the earlier monitor's, which other programs read. --
@@ -334,12 +337,14 @@ def billing_month(now: datetime) -> tuple[datetime, datetime]:
 
 
 def consumption(api: Api, org_id: str, now: datetime) -> dict[str, Usage]:
-    """Period-to-date compute and transfer per project: whole days daily, then today's whole hours hourly,
-    because a daily query leaves out the current day. A period other than this month's is refused."""
+    """Compute and transfer of each project's current billing period: whole days daily, then today's whole
+    hours hourly, because a daily query leaves out the current day. The window opens at this month's
+    start. A period may begin mid-month (a plan change, for one), so only the latest period counts; one
+    that began before the window is marked not whole, because its earlier part was not read."""
     start, _ = billing_month(now)
     day = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     hour = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
-    totals: dict[str, dict[str, float]] = {}
+    totals: dict[str, dict[datetime, dict[str, float]]] = {}
     for granularity, frm, to in (("daily", start, day), ("hourly", max(day, start), hour)):
         if to <= frm:
             continue
@@ -359,14 +364,27 @@ def consumption(api: Api, org_id: str, now: datetime) -> dict[str, Usage]:
         if len(page.projects) >= V2_PAGE_LIMIT:
             raise NeonError(f"consumption history returned a full page of {V2_PAGE_LIMIT}; paging is not implemented")
         for project in page.projects:
-            entry = totals.setdefault(project.project_id, dict.fromkeys(V2_METRICS.values(), 0.0))
+            by_period = totals.setdefault(project.project_id, {})
             for period in project.periods:
-                if _parse(period.period_start) != start:
-                    raise NeonError("consumption history returned another billing period")
+                try:
+                    begun = _parse(period.period_start)
+                except ValueError:
+                    raise NeonError("consumption history returned a period_start that is not a date") from None
+                if begun.tzinfo is None:
+                    raise NeonError("consumption history returned a period_start with no time zone")
+                entry = by_period.setdefault(begun, {})
                 for metric in (m for frame in period.consumption for m in frame.metrics):
-                    if metric.metric_name in entry:
-                        entry[metric.metric_name] += metric.value
-    return {pid: Usage(period_start=_iso(start), **values) for pid, values in totals.items()}
+                    if metric.metric_name in V2_METRICS.values():
+                        if not math.isfinite(metric.value):
+                            raise NeonError("consumption history returned a value that is not a number")
+                        entry[metric.metric_name] = entry.get(metric.metric_name, 0.0) + metric.value
+    usage: dict[str, Usage] = {}
+    for pid, by_period in totals.items():
+        if not by_period:
+            continue
+        begun = max(by_period)
+        usage[pid] = Usage(period_start=_iso(begun), whole=begun >= start, **by_period[begun])
+    return usage
 
 
 class Reading(BaseModel):
@@ -382,10 +400,24 @@ class Reading(BaseModel):
         if axis == "storage":
             return _number(self.project.synthetic_storage_size) / BYTES_PER_GB
         if self.usage is not None:
-            value = self.usage.compute_unit_seconds if axis == "compute" else self.usage.public_network_transfer_bytes
+            if not self.usage.whole:
+                raise NeonError(
+                    f"the billing period began {self.usage.period_start}, before this month, so its billed "
+                    "figure was only partly read"
+                )
+            if axis == "compute":
+                metric, found = "compute_unit_seconds", self.usage.compute_unit_seconds
+            else:
+                metric, found = "public_network_transfer_bytes", self.usage.public_network_transfer_bytes
+            if found is None:
+                raise NeonError(f"consumption history did not name {metric}")
+            value = found
+        elif axis == "compute":
+            value = _number(self.project.compute_time_seconds)
         else:
-            value = _number(
-                self.project.compute_time_seconds if axis == "compute" else self.project.data_transfer_bytes
+            raise NeonError(
+                "consumption history has no row, and the project counter counts private transfer as well as "
+                "public, so it cannot grade the public line"
             )
         return value / (SECONDS_PER_HOUR if axis == "compute" else BYTES_PER_GB)
 
@@ -510,8 +542,14 @@ def frozen_since(previous: _Previous | None, pid: str, day: date, reading: Readi
     return None
 
 
-def awake_share(before: AwakeReading | None, after: AwakeReading | None, config: NeonConfig) -> float | None:
-    """Awake seconds per wall-clock second between two readings one cadence apart, or ``None``."""
+Share = tuple[float, float]
+"""A daily awake share as its lowest and highest possible value; equal when it is known exactly."""
+
+
+def awake_share(before: AwakeReading | None, after: AwakeReading | None, config: NeonConfig) -> Share | None:
+    """Awake seconds per wall-clock second between two readings one cadence apart, or ``None``. Across a
+    billing-period reset the counter restarts, so the time before the reset is not read: it counts as
+    anything from idle to awake throughout, and the share is a range over the whole interval."""
     if before is None or after is None:
         return None
     elapsed = after.at - before.at
@@ -521,20 +559,34 @@ def awake_share(before: AwakeReading | None, after: AwakeReading | None, config:
     if before.period == after.period:
         if not 0 <= before.seconds <= after.seconds:
             return None
-        return (after.seconds - before.seconds) / elapsed.total_seconds()
+        share = (after.seconds - before.seconds) / elapsed.total_seconds()
+        return share, share
     start = _parse(after.period)  # the counters restarted at the new period's start
-    if not before.at <= start < after.at:
+    if not before.at <= start < after.at or not 0 <= after.seconds <= (after.at - start).total_seconds():
         return None
-    return after.seconds / (after.at - start).total_seconds()
+    total, unread = elapsed.total_seconds(), (start - before.at).total_seconds()
+    return after.seconds / total, (after.seconds + unread) / total
 
 
-def grade_awake(limit: float, shares: Sequence[float | None]) -> tuple[State, str]:
-    shown = ", ".join("unknown" if share is None else f"{100 * share:.1f}%" for share in shares)
+def _shown(share: Share | None) -> str:
+    if share is None:
+        return "unknown"
+    low, high = share
+    return f"{100 * low:.1f}%" if low == high else f"{100 * low:.1f}% to {100 * high:.1f}%"
+
+
+def exact(share: Share | None) -> float | None:
+    """The share when it is known exactly, else ``None``."""
+    return share[0] if share is not None and share[0] == share[1] else None
+
+
+def grade_awake(limit: float, shares: Sequence[Share | None]) -> tuple[State, str]:
+    shown = ", ".join(_shown(share) for share in shares)
     detail = f"daily awake shares, oldest first: {shown}"
-    if any(share is not None and 100 * share <= limit for share in shares):
+    if any(share is not None and 100 * share[1] <= limit for share in shares):
         return "ok", detail
-    if any(share is None for share in shares):
-        return "unknown", f"{detail}; a missing or incomparable day could decide it"
+    if any(share is None or 100 * share[0] <= limit for share in shares):
+        return "unknown", f"{detail}; a missing, incomparable or partly read day could decide it"
     return "attention", (
         f"{detail}: above {limit:g}% on each of {len(shares)} day(s). "
         "Find the callers that keep it awake and move them into a shared window"
@@ -549,7 +601,7 @@ def _snapshot_entry(
     spec: ProjectSpec | None,
     now: datetime,
     config: NeonConfig,
-    share: float | None,
+    share: Share | None,
     frozen: str | None,
 ) -> dict[str, object]:
     project = reading.project
@@ -578,11 +630,11 @@ def _snapshot_entry(
         ),
         "usage_source": "consumption_history_v2" if usage else "project_counters",
         "usage_period_start": usage.period_start if usage else None,
-        "usage_v2": usage.model_dump(exclude={"period_start"}) if usage else None,
+        "usage_v2": usage.model_dump(exclude={"period_start", "whole"}) if usage else None,
         "quota_compute_time_seconds": (
             project.settings.quota.compute_time_seconds if project.settings and project.settings.quota else None
         ),
-        "awake_share": None if share is None else round(share, 4),
+        "awake_share": None if (known := exact(share)) is None else round(known, 4),
         "reading_freshness": (
             {"level": "STALE_READING", "counters_unchanged_since": frozen} if frozen else {"level": "OK"}
         ),
@@ -664,7 +716,7 @@ def measure(
 
     stored: dict[date, _Previous | None] = {}
     today = now.astimezone(timezone.utc).date()
-    shares: dict[str, float | None] = {}
+    shares: dict[str, Share | None] = {}
     frozen: dict[str, str | None] = {}
     for pid, spec in config.projects.items():
         keys = [f"{pid}:{axis}" for axis in AXES] + [f"{pid}:quota", f"{pid}:max_cu"]
@@ -707,7 +759,8 @@ def measure(
             if frozen[pid] is not None:  # a frozen day must never pass on the strength of an earlier one
                 st = "unknown"
                 detail += f"; the counters are unchanged since {frozen[pid]}: Neon's reading is frozen"
-            state(f"{pid}:awake", st, f"{name}: {detail}", None if daily[-1] is None else round(100 * daily[-1], 2))
+            today_share = exact(daily[-1])
+            state(f"{pid}:awake", st, f"{name}: {detail}", None if today_share is None else round(100 * today_share, 2))
 
     projects = {
         pid: _snapshot_entry(reading, config.projects.get(pid), now, config, shares.get(pid), frozen.get(pid))

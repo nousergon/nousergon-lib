@@ -211,6 +211,8 @@ git-credential-github-app --config /path/app.yaml --mode push token widgets   # 
 A repository outside the mode gets no token and exit status 1. Each request logs one line to stderr with its `outcome` and `reason`, never the token.
 `nousergon-agent-pr request` takes its workflow from `--workflow` or `AGENT_PR_WORKFLOW`.
 
+`nousergon_lib.agent_pr_lambda` runs the same two commands as an AWS Lambda, and `nousergon-agent-pr-call` asks it. Use it where a workflow run is billed.
+
 ## OpenTofu module
 
 `tofu/edge-proxy` is not in the Python package. It is one Cloudflare Worker that proxies a path of each public host to another origin; [main.tf](tofu/edge-proxy/main.tf) describes its variables. Pin it by commit: `source = "git::https://github.com/nousergon/nousergon-lib.git//tofu/edge-proxy?ref=<commit>"`. Run `tofu plan -detailed-exitcode` every night and treat exit status 2 as a failure: a route that was lost or changed shows as a pending change. Pass the maps from `locals`, because OpenTofu prints the call's own line when it refuses a value.

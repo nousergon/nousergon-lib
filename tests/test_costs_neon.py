@@ -127,6 +127,7 @@ class FakeNeon:
         self.plan: Any = "launch"
         #: Per project, v2 compute CU-seconds and transfer bytes for the month.
         self.v2: dict[str, tuple[float, float]] = {A: (36000.0, 1e9), B: (3600.0, 1e9)}
+        self.v2_periods: dict[str, list[dict[str, Any]]] = {}  # replaces a project's periods, per query
         self.status: dict[str, int] = {}
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
 
@@ -169,7 +170,9 @@ class FakeNeon:
                         ],
                     }
                     for pid, (compute, transfer) in self.v2.items()
+                    if pid not in self.v2_periods
                 ]
+                + [{"project_id": pid, "periods": periods} for pid, periods in self.v2_periods.items()]
             }
         pid = path.split("/")[2]
         if path.endswith("/endpoints"):
@@ -294,13 +297,70 @@ def test_without_a_v2_row_the_project_counters_are_graded_and_named(world):
     assert s3.snapshot("latest")["projects"][A]["usage_source"] == "project_counters"
 
 
-def test_an_unreadable_consumption_history_falls_back_to_the_counters(world):
+def test_an_unreadable_consumption_history_falls_back_to_the_counters_for_compute_only(world):
     fake, s3 = world
     healthy_history(s3)
     fake.status["/consumption_history"] = 500
     measured = run(world)
-    assert status(measured) == "ok"
-    assert "project counter" in measured[f"{A}:transfer"].detail
+    assert measured[f"{A}:compute"].state == "ok"
+    assert "project counter" in measured[f"{A}:compute"].detail
+    # the project counter counts private transfer too, so it never grades the public line
+    assert measured[f"{A}:transfer"].state == "unknown"
+    assert "private transfer" in measured[f"{A}:transfer"].detail
+    assert "transfer" not in s3.snapshot("latest")["projects"][A]["axes"]
+
+
+def _period(start: str, compute: float | None, transfer: float | None) -> dict[str, Any]:
+    metrics = [
+        {"metric_name": name, "value": value}
+        for name, value in (("compute_unit_seconds", compute), ("public_network_transfer_bytes", transfer))
+        if value is not None
+    ]
+    return {"period_start": start, "consumption": [{"metrics": metrics}]}
+
+
+def test_a_period_begun_mid_month_counts_only_from_its_start(world):
+    fake, s3 = world
+    healthy_history(s3)
+    mid = (NOW.replace(day=1, hour=0, minute=0, second=0, microsecond=0) + timedelta(days=2)).isoformat()
+    # each query answers both periods; only the latest counts: 2 x 3600 CU-s = 2 CU-h, 2 x 1 GB
+    fake.v2_periods[A] = [_period(PERIOD, 999999.0, 9e12), _period(mid, 3600.0, 1e9)]
+    measured = run(world)
+    assert measured[f"{A}:compute"].state == "ok"
+    assert measured[f"{A}:compute"].detail.startswith(f"alpha ({A}): 2.00 of 100 CU-h")
+    assert measured[f"{A}:transfer"].state == "ok"
+    assert s3.snapshot("latest")["projects"][A]["usage_period_start"] == mid.replace("+00:00", "Z")
+
+
+def test_a_period_begun_before_the_month_is_unknown_not_a_partial_figure(world):
+    fake, s3 = world
+    healthy_history(s3)
+    earlier = (NOW.replace(day=1, hour=0, minute=0, second=0, microsecond=0) - timedelta(days=10)).isoformat()
+    fake.v2_periods[A] = [_period(earlier, 3600.0, 1e9)]
+    measured = run(world)
+    for axis in ("compute", "transfer"):
+        assert measured[f"{A}:{axis}"].state == "unknown"
+        assert "only partly read" in measured[f"{A}:{axis}"].detail
+    assert measured[f"{A}:storage"].state == "ok"
+    assert measured[f"{B}:compute"].state == "ok"  # one project's period never hides another's usage
+
+
+def test_an_omitted_metric_is_unknown_never_zero(world):
+    fake, s3 = world
+    healthy_history(s3)
+    fake.v2_periods[A] = [_period(PERIOD, 3600.0, None)]
+    measured = run(world)
+    assert measured[f"{A}:compute"].state == "ok"
+    assert measured[f"{A}:transfer"].state == "unknown"
+    assert "public_network_transfer_bytes" in measured[f"{A}:transfer"].detail
+
+
+def test_a_reset_day_that_could_be_under_the_limit_is_unknown_never_ok():
+    # awake the 12 hours before midnight, idle the 12 after: really 50%, read as 0% to 50%
+    assert neon.grade_awake(40, [(0.9, 0.9), (0.0, 0.5)])[0] == "unknown"
+    assert neon.grade_awake(40, [(0.9, 0.9), (0.45, 0.95)])[0] == "attention"
+    assert neon.grade_awake(40, [(0.9, 0.9), (0.1, 0.3)])[0] == "ok"
+    assert "0.0% to 50.0%" in neon.grade_awake(40, [(0.9, 0.9), (0.0, 0.5)])[1]
 
 
 @pytest.mark.parametrize(
@@ -363,7 +423,8 @@ def test_a_new_billing_period_reads_the_awake_share_from_its_start():
     after = neon.AwakeReading(
         at=datetime(2031, 4, 1, 12, tzinfo=timezone.utc), period="2031-04-01T00:00:00Z", seconds=0.5 * 12 * 3600
     )
-    assert neon.awake_share(before, after, cfg) == pytest.approx(0.5)
+    # 6 awake hours after the reset are read; the 12 hours before it are not, so they count as 0 to 12
+    assert neon.awake_share(before, after, cfg) == pytest.approx((0.25, 0.75))
     backwards = after.model_copy(update={"period": "2031-03-01T00:00:00Z"})
     assert neon.awake_share(before, backwards, cfg) is None  # a counter that went down is not a reading
 
