@@ -108,7 +108,8 @@ class Project:
                       redirect=0, raise_on_status=False)
         self.session.mount("https://", HTTPAdapter(max_retries=again))
         self.key = {"X-Api-Key": key}
-        self.pinged: list[str] = []
+        #: The slug of each check that got its first ping, by its ping URL, which no other check has.
+        self.pinged: dict[str, str] = {}
 
     def _call(self, method: str, url: str, headers: dict[str, str], body: dict[str, JsonValue] | None = None) -> bytes:
         # A redirect is not followed: requests would send the key on to the other host.
@@ -133,7 +134,7 @@ class Project:
         # The vendor answers 200 also for a ping that it dropped, with the reason after the OK.
         if self._call("POST", check.ping_url, {}).strip() != b"OK":
             raise ValueError("the first ping was not taken")
-        self.pinged.append(check.slug)
+        self.pinged[check.ping_url] = check.slug
 
 
 def _differs(want: dict[str, JsonValue], held: Held) -> list[str]:
@@ -193,9 +194,9 @@ def sync(project: Project, declared: Sequence[Declared], *, kind: str, most: int
         print(json.dumps({"component": "healthchecks", "step": "settle", "check": check.slug,
                           "state": found[check.slug][0], "detail": found[check.slug][1]}), flush=True)
     if project.pinged:
-        armed = {check.slug for check in project.checks() if check.status in ARMED}
-        for slug in project.pinged:
-            if slug not in armed:
+        armed = {check.ping_url for check in project.checks() if check.status in ARMED}
+        for ping_url, slug in project.pinged.items():
+            if ping_url not in armed:
                 found[slug] = "attention", "its first ping did not arm it: look on the project's page for a filter that drops it"
     return found
 

@@ -32,6 +32,7 @@ class Vendor:
         self.ignores: str | None = None
         self.drops_pings = self.filters_pings = False
         self.meanwhile: dict[str, Any] = {}
+        self.adds_twin = False
 
     def add(self, settings: dict[str, Any], **more: Any) -> dict[str, Any]:
         ping_url = f"https://hc-ping.com/{settings['slug']}"
@@ -45,6 +46,9 @@ class Vendor:
         if url.startswith("https://hc-ping.com/"):
             assert not headers, "the API key went to the ping host"
             self.pings.append(url.rpartition("/")[2])
+            if self.adds_twin:
+                _ = self.add(HOURLY, ping_url="https://hc-ping.com/twin")
+                self.adds_twin = False
             for check in self.checks:
                 if check["ping_url"] == url and not (self.drops_pings or self.filters_pings):
                     check["status"] = "up"
@@ -133,7 +137,9 @@ def test_a_first_ping_that_the_vendor_dropped_counts_as_armed(
     vendor.drops_pings, vendor.filters_pings = False, True
     assert "did not arm it" in run(tmp_path, capsys, HOURLY)["hourly"]
     vendor.checks.clear()
+    vendor.adds_twin = True  # a person gives another check the same slug during that run
     assert "did not arm it" in run(tmp_path, capsys, HOURLY)["hourly"], "in the run that creates it"
+    _ = vendor.checks.pop()
     vendor.filters_pings = False
     assert run(tmp_path, capsys, HOURLY)["status"] == "ok", "the next run arms it"
     assert vendor.pings == ["hourly"] * 4
