@@ -106,14 +106,12 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `box_units` †: The state, memory and CPU of a host's systemd units.
 - `preflight`: Check environment variables, S3 and ArcticDB before a job starts.
 - `artifact_freshness`: Find S3 files that are missing or late.
-- `artifact_resolution`: Find the newest dated S3 file within a window.
 - `run_identity`, `run_manifest`: Run ids, and one record of what each run read, wrote and cost.
 - `phase_registry`: Run a long job in phases with checkpoints and time limits.
 - `guard_mode`: Let a new guard observe before it can stop a job.
 - `gates`: Judge project phases from stored evidence, and report on them.
 - `healthchecks` †: Keep the checks at Healthchecks, the outside watcher of silent jobs, as one list declares.
 - `open_asks` †: Which open GitHub issues have met their own closing condition.
-- `decision_sheet` †: Check that a written request for a decision has its required parts.
 
 ### AWS and hosts
 
@@ -142,25 +140,20 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `github_app`, `agent_pr` †: Short-lived App tokens; open and merge pull requests as the App (see below).
 - `redline`, `merge_policy`, `review_policy`: Which changes need the owner's approval (`nousergon-redline`), and who reviews; `review_policy` is an old name.
 - `merge_queue`: Which workflows are ready for a merge queue.
-- `issue_sync`: Keep one open issue per failing subject.
 - `workflow_health` †, `workflow_health_semantics` †: Find workflows that stopped or keep failing; declare a failure that is a finding.
 - `workflow_dispatch` †: Start workflows on time from a host timer.
-- `workflow_oidc_permissions` †, `pr_path_guard` †, `action_pins`: Static checks on workflow files.
+- `pr_path_guard` †, `action_pins`: Static checks on workflow files.
 - `cron`: Read GitHub Actions schedules and work out how often they run.
-- `pr_body_shape`, `pr_rubric` †, `review_rubric`: Check a pull request body and its review answers.
+- `pr_rubric` †, `review_rubric`: Check a pull request body and its review answers.
 - `principles_review` †: Run review tools on a change and report only new findings.
-- `private_repo_check` †: Refuse general code in a private repository.
-- `repo_lines` †, `repo_roster`: Count lines per repository; read a list of repositories by role.
+- `repo_lines` †: Count lines per repository.
 
 ### Language models and retrieval
 
 - `rag`: Store and search filings and transcripts in Postgres with pgvector.
 - `egress`: Proxy that blocks secrets in requests to a model provider (`llm-egress-proxy`).
-- `llm_endpoint_probe`: Test a model endpoint with a one-token request.
-- `prompt_shape` †: Stop prompt changes that break prompt caching.
 - `decision_capture`, `eval_artifacts`: Store an agent's decisions, and judgments about them, in S3.
 - `sft`: Records for fine-tuning data.
-- `context`: Collect the `AGENTS.md` files that apply to a folder.
 
 ### Market data and statistics
 
@@ -174,9 +167,8 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 
 - `testing`: Find new tests that run no new code, swallowed exceptions, and secrets read from the environment. Command: `testing.new_tests` †.
 - `pytest_time_shift`: Run a test suite as if it were some days later.
-- `registry_validation`: Commands that check pinned actions and registries.
 - `principles`: The rules that `principles_review` reads.
-- `scan_exclusions`, `yaml_cache`, `yaml_strict`, `config_refusal`: Folders to skip in a scan; YAML parsed once; YAML that refuses repeated keys; say why a config was refused, without quoting it.
+- `yaml_strict`, `config_refusal`: YAML that refuses repeated keys; say why a config was refused, without quoting it.
 
 ### Made for Nous Ergon's own systems
 

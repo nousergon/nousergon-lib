@@ -126,19 +126,6 @@ def test_a_commit_costs_one_request() -> None:
     assert get.calls == [f"repos/o/r/commits/{SHA_A}"]
 
 
-# Coverage for consumers migrating from a standalone SHA pin validator:
-# - Plain and reusable uses, line numbers, local actions and missing refs:
-#   this file's parse tests and test_check_action_pins.py's directory, line
-#   annotation, reusable-workflow and legacy-verdict tests.
-# - Comments, default offline mode, valid and mutable CLI input, annotated
-#   tag and unresolved-object findings: tests/test_registry_validation.py.
-# - Commit, tag target, 404 and unreadable repository: object tests above.
-# - Usage, clean/invalid exit and unreachable API: test_check_action_pins.py
-#   covers its guard contract. The shared console command's exit 3 and
-#   missing directory are covered in tests/test_registry_validation.py.
-# - Recovery, exhausted timeout and rate limits: transport tests below.
-
-
 def test_transient_github_failure_retries_before_reporting_a_pin_unmeasured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

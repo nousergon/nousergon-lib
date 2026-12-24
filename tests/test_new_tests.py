@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 from coverage import CoverageData
 
-from nousergon_lib.private_repo_check import git
 from nousergon_lib.testing import new_tests
+from nousergon_lib.testing.new_tests import git
 
 SETTINGS = '[tool.pytest.ini_options]\npythonpath = ["."]\nmarkers = ["regression"]\n[tool.coverage.run]\nsource = ["pkg"]\n'
 PACKAGE = "def sign(n):\n    if n < 0:\n        return -1\n    if n == 0:\n        return 0\n    return 1\n"
@@ -129,6 +129,7 @@ def test_no_unmarked_new_tests_starts_no_pytest(
     # Git discovery still uses subprocess; replace only this module's pytest runner.
     class NoPytest:
         CalledProcessError = subprocess.CalledProcessError
+        check_output = staticmethod(subprocess.check_output)
 
         @staticmethod
         def run(*args: object, **kwargs: object) -> None:

@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from nousergon_lib import private_repo_check as check
 from nousergon_lib.egress import krepis_dlp_config_dir, proxy
 
 
@@ -42,8 +41,6 @@ def test_missing_krepis_rules_stop_the_proxy_instead_of_scanning_with_none(
         krepis_dlp_config_dir()
     with pytest.raises(FileNotFoundError, match="krepis scanner rules missing"):
         proxy._resolve_dirs()
-    with pytest.raises(FileNotFoundError, match="krepis scanner rules missing"):
-        check.credential_hits({"secret.py": "token = 'hello'"})
 
 
 def test_a_text_passed_under_old_rules_is_not_scanned_again_after_the_extended_rules_change(

@@ -28,22 +28,14 @@ dependencies = [
     # The reachability validator uses entry_transport, added in 0.59.116.
     # The spend monitor uses agent_slot.secret_files.ssm_secret, added in 0.59.167.
     # env reports a rejected registry through safe_errors, complete in 0.59.172.
-    # Scanner rules for egress.proxy and private_repo_check are krepis package
+    # Scanner rules for egress.proxy are krepis package
     # data (`dlp_config/gitleaks-custom.toml` and `gitleaks-egress.toml`).
     # 0.59.172 already ships both files.
     "krepis>=0.59.240",
 ]
 
 [project.scripts]
-check-port-registry-drift = "nousergon_lib.registry_validation.check_port_registry_drift:main"
-check-exercise-cadence-registry-drift = "nousergon_lib.registry_validation.check_exercise_cadence_registry_drift:main"
-check-registry-active-reachability = "nousergon_lib.registry_validation.check_registry_active_reachability:main"
-validate-sha-pins = "nousergon_lib.registry_validation.validate_sha_pins:main"
-validate-port-registry = "nousergon_lib.registry_validation.validate_port_registry:main"
-validate-pipeline-contract = "nousergon_lib.registry_validation.validate_pipeline_contract:main"
-validate-observation-registry = "nousergon_lib.registry_validation.validate_observation_registry:main"
 llm-egress-proxy = "nousergon_lib.egress.proxy:main"
-universe-scope-lint = "nousergon_lib.contracts.universe_scope_lint:main"
 # Pre-merge cost gate (alpha-engine-config-I11228). Shipped as a console entry
 # so every fleet repo runs the SAME grader from the library it already pins,
 # rather than a reusable workflow a public repo structurally cannot call.
@@ -52,10 +44,6 @@ nousergon-cost-gate = "nousergon_lib.cost_gate.cli:main"
 # that declares WORKFLOW_HEALTH_SEMANTICS in a workflow runs this as a
 # pull-request check, from the library version it already pins.
 workflow-health-semantics = "nousergon_lib.workflow_health_semantics:main"
-# Refuse-new-generic check for private repositories: classifies what a change adds
-# and refuses a new module that holds no private fact. Deployment facts are inputs
-# (--resource-catalog, --environments), so a caller needs no private checkout.
-nousergon-private-repo-check = "nousergon_lib.private_repo_check:main"
 # Red-line classifier (operating core red lines 1-5, read from a diff). One copy for ops CI and Praxis;
 # which paths are guard code or trading config is the caller's --policy file, never code here.
 nousergon-redline = "nousergon_lib.redline.cli:main"
@@ -83,8 +71,6 @@ arcticdb = ["arcticdb>=6.11,<7", "pandas>=2.0,<3"]
 # factor-risk module needs numpy; the VaR/CVaR, riskstats, returns, and
 # attribution modules are pure stdlib and import without this extra.
 quant = ["numpy>=1.24"]
-# No module needs this extra any more. It goes with the test workflow's line that installs it.
-quant-xs = ["numpy>=1.24", "pandas>=2.0,<3", "scikit-learn>=1.0"]
 # Per-series L2 data-contract validation gates (nousergon_lib.series_contract
 # — alpha-engine-config#2456): schema/sanity/staleness/continuity/outlier/
 # calendar-monotonic checks over an OHLCV DataFrame. pandas-only (no numpy
@@ -239,7 +225,7 @@ patch = ["subprocess"]
 
 [tool.coverage.report]
 # Ratchet floor (config#2530): measured 92.78% with the same [dev,rag,
-# arcticdb,quant,quant-xs,quant-stats,contracts] extras that .github/actions/
+# arcticdb,quant,quant-stats,contracts] extras that .github/actions/
 # test-setup installs, rounded down to integer. Prevents regression; raise
 # opportunistically as coverage grows.
 fail_under = 92
@@ -271,7 +257,7 @@ reportIgnoreCommentWithoutRule = "error"
 reportUnnecessaryTypeIgnoreComment = "error"
 # Optional-extra imports (pandas/numpy/psycopg2/jsonschema/etc) resolve from
 # the active interpreter, into which the CI job installs
-# ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-xs,quant-stats,contracts,github-app,type-check]".
+# ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-stats,contracts,github-app,type-check]".
 
 [tool.ruff]
 line-length = 120
