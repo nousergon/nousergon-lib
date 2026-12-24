@@ -53,7 +53,7 @@ def test_badge_publishing(tmp_path: Path, changed: dict[str, str], status: int, 
         "FAKE_FILE": json.dumps({"sha": "s", "content": base64.encodebytes(json.dumps(old, indent=2).encode()).decode()}),
         "BACKOFF_S": "0",
     }
-    run = subprocess.run(["bash", str(SCRIPT)], env=env | changed, capture_output=True, text=True, check=False)
+    run = subprocess.run(["/bin/bash", str(SCRIPT)], env=env | changed, capture_output=True, text=True, check=False)
     assert (run.returncode, log.read_text().count("--method PUT")) == (status, puts), run.stderr
     assert said in run.stdout + run.stderr
     if puts and status == 0:
