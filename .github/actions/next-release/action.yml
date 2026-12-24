@@ -63,14 +63,22 @@ runs:
       shell: bash
       env:
         PACKAGE: ${{ inputs.package }}
+        TAG: ${{ steps.next.outputs.tag }}
         BUILDS: ${{ steps.next.outputs.builds }}
       run: |
         set -euo pipefail
         python -m pip install --quiet build twine
+        mkdir "$RUNNER_TEMP/dist"
         for tag in $BUILDS; do
           git worktree add --quiet --detach "$RUNNER_TEMP/$tag" "$tag"
-          python -m build --outdir "$RUNNER_TEMP/dist" "$RUNNER_TEMP/$tag"
-          test -f "$RUNNER_TEMP/dist/${PACKAGE//-/_}-${tag#v}-py3-none-any.whl"
+          out="$RUNNER_TEMP/$tag-dist"
+          if python -m build --outdir "$out" "$RUNNER_TEMP/$tag" && test -f "$out/${PACKAGE//-/_}-${tag#v}-py3-none-any.whl"; then
+            mv "$out"/* "$RUNNER_TEMP/dist/"
+          elif [ "$tag" = "$TAG" ]; then
+            exit 1
+          else # an older release that can't be built must not hold back this one
+            echo "::warning::$tag is not on PyPI and can't be built again."
+          fi
         done
         twine check --strict "$RUNNER_TEMP"/dist/*
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
