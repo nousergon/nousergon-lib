@@ -35,11 +35,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from typing import Any
 
 
 def report_collector_errors(
-    collectors: Mapping[str, Mapping[str, Any]],
+    collectors: Mapping[str, object],
     logger: logging.Logger | None = None,
 ) -> int:
     """Log one ERROR per collector with ``status == "error"``.
@@ -62,9 +61,12 @@ def report_collector_errors(
     for name, info in collectors.items():
         if not isinstance(info, Mapping):
             continue
-        if info.get("status") != "error":
+        # isinstance establishes Mapping but cannot recover its generic arguments.
+        # Reading its keys and values as objects is safe after that runtime check.
+        entry: Mapping[object, object] = info  # pyright: ignore[reportUnknownVariableType]
+        if entry.get("status") != "error":
             continue
-        err = info.get("error", "<no error message>")
+        err = entry.get("error", "<no error message>")
         log.error("collector %s failed: %s", name, err)
         count += 1
     return count

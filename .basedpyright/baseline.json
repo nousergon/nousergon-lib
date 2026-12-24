@@ -582,24 +582,6 @@
                 }
             }
         ],
-        "./src/nousergon_lib/collector_results.py": [
-            {
-                "code": "reportExplicitAny",
-                "range": {
-                    "startColumn": 42,
-                    "endColumn": 45,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportUnnecessaryIsInstance",
-                "range": {
-                    "startColumn": 15,
-                    "endColumn": 40,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./src/nousergon_lib/cost_gate/resource_map.py": [
             {
                 "code": "reportUnknownMemberType",
