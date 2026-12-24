@@ -32,7 +32,6 @@ A new version is released on almost every merge, so pin the one you tested. A mo
 | `pr-body` | Checking a body with `pr_rubric` |
 | `quant` | `quant.factor_risk` |
 | `quant-stats` | `quant.stats` |
-| `quant-xs` | `quant.factor_risk_xs` |
 | `rag` | `rag`; it also needs `pip install voyageai` |
 | `rag-parquet`, `rag-local-ann` | `rag.parquet_mirror`, `rag.local_ann` |
 | `repo-lines` | `repo_lines` |
@@ -92,7 +91,7 @@ print(add_trading_days(date(2026, 12, 24), 1))   # 2026-12-28
 
 All are under `nousergon_lib`. This list says what each is for. How to use one, its settings and its limits are in its docstring (`python -m pydoc nousergon_lib.run_check`); those marked † are also commands (`python -m nousergon_lib.<name> --help`).
 
-**Moved to krepis.** These names only re-export the public, MIT-licensed `krepis` package. New code imports `krepis.<name>`: `alerts`, `anthropic_payload`, `cost`, `dates`, `ec2_spot`, `email_sender`, `http_retry`, `locks`, `logging`, `metrics`, `secrets`, `ssm_dispatcher`, `ssm_log_capture`, `telegram`, `trading_calendar`, `yfinance_quiet`.
+**Moved to krepis.** These names only re-export the public, MIT-licensed `krepis` package. New code imports `krepis.<name>`: `alerts`, `cost`, `dates`, `ec2_spot`, `email_sender`, `http_retry`, `locks`, `logging`, `metrics`, `secrets`, `ssm_dispatcher`, `ssm_log_capture`, `telegram`, `trading_calendar`, `yfinance_quiet`.
 
 ### Scheduled jobs and monitoring
 
@@ -174,15 +173,13 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 ### Checks and tests
 
 - `testing`: Find new tests that run no new code, swallowed exceptions, and secrets read from the environment. Command: `testing.new_tests` †.
-- `pytest_time_shift`: Run a test suite as if it were some days later.
-- `dependency_index`: Which files a test module can read.
 - `registry_validation`: Commands that check pinned actions and registries.
 - `principles`: The rules that `principles_review` reads.
 - `scan_exclusions`, `yaml_cache`, `yaml_strict`, `config_refusal`: Folders to skip in a scan; YAML parsed once; YAML that refuses repeated keys; say why a config was refused, without quoting it.
 
 ### Made for Nous Ergon's own systems
 
-- `agent_schemas`, `pillars`, `contracts` †: Shapes of model output, stock scores and exchanged files.
+- `agent_schemas`, `contracts` †: Shapes of model output and exchanged files.
 - `signals`, `universe`, `decision_set`: Read the signals file; which tickers are in scope.
 - `config`: Find an experiment's config file.
 - `pipeline_status`, `rehearsal`, `health`: State of the pipelines, test runs, and module health files.

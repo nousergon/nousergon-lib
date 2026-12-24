@@ -19,7 +19,6 @@ RELOCATED = [
     "secrets",
     "trading_calendar",
     "http_retry",
-    "anthropic_payload",
     "ec2_spot",
     "ssm_dispatcher",
     "ssm_log_capture",
