@@ -178,14 +178,29 @@ def paid_series(daily: Mapping[date, float | None], spec: LineSpec) -> dict[date
 # ----------------------------------------------------------------------------- trend lines
 
 
+#: A month to date this much below the one before it is a bad read, not a negative day's spend.
+FALL_TOLERANCE_USD = 0.01
+
+
 def trend_daily(trend: Mapping[date, float | None]) -> dict[date, float | None]:
-    """Spend per day from a month-to-date trend: a day less the day before; unknown on either side is unknown."""
+    """Spend per day from a month-to-date trend: a day less the last month to date that did not fall.
+
+    A known month to date is compared with the last known one before it; a month to date more than
+    ``FALL_TOLERANCE_USD`` below it is unknown (a provider month to date that falls within the month
+    is a bad read, never a negative day), so the next day is compared with the last reading that did
+    not fall and one bad read does not make two bad days. Unknown on either side is unknown.
+    """
     out: dict[date, float | None] = {}
-    before: float | None = 0.0
+    last = 0.0
     for d in sorted(trend):
         mtd = trend[d]
-        out[d] = None if mtd is None or before is None else round(mtd - before, 2)
-        before = mtd
+        if mtd is None:
+            out[d] = None
+            continue
+        fell = mtd < last - FALL_TOLERANCE_USD
+        out[d] = None if fell else round(mtd - last, 2)
+        if not fell:
+            last = mtd
     return out
 
 

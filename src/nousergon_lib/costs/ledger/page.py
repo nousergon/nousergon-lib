@@ -24,7 +24,7 @@ from typing import cast
 
 from nousergon_lib.costs import HOLD_DAYS, LineSpend, aws_subtotal, fleet_paid_total, line_verdict
 from nousergon_lib.costs.ledger.config import LineSpec
-from nousergon_lib.costs.ledger.lines import num, paid_series, trend_daily
+from nousergon_lib.costs.ledger.lines import day_of, num, paid_series, trend_daily
 from nousergon_lib.costs.ledger.store import (
     BUDGET,
     CREDIT,
@@ -126,14 +126,15 @@ def note(
 
 
 def daily_spend(trend: Mapping[str, float | None]) -> dict[str, float | None]:
-    """Spend per stored day: its month to date less the previous stored day's. Unknown is unknown."""
-    out: dict[str, float | None] = {}
-    before: float | None = 0.0
-    for day in sorted(trend):
-        mtd = trend[day]
-        out[day] = None if mtd is None or before is None else round(mtd - before, 2)
-        before = mtd
-    return out
+    """Spend per stored day: its month to date less the last one that did not fall, as
+    :func:`trend_daily` reads it. A month to date that falls within the month is unknown, never a
+    negative day; unknown is unknown."""
+    days: dict[date, float | None] = {}
+    for key, mtd in trend.items():
+        day = day_of(key)
+        if day is not None:
+            days[day] = mtd
+    return {d.isoformat(): v for d, v in trend_daily(days).items()}
 
 
 def _paid(mtd: float | None, credit: float | None, credited: bool) -> float | None:

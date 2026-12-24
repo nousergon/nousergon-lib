@@ -21,8 +21,8 @@ from pydantic import ValidationError
 
 from nousergon_lib.costs.ledger import config as cfg
 from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period
-from nousergon_lib.costs.ledger.lines import Line, credit_split, line_forecast, trend_line
-from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, TOTAL_ID, page_rows
+from nousergon_lib.costs.ledger.lines import Line, credit_split, line_forecast, trend_daily, trend_line
+from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, TOTAL_ID, daily_spend, page_rows
 from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run, usage_readings
 from nousergon_lib.costs.ledger.store import (
     COLUMNS,
@@ -687,6 +687,36 @@ def test_trend_line_keeps_an_earlier_lump_out_of_the_pace() -> None:
     out = trend_line(line, trend, date(2026, 3, 10), cfg.LineSpec())
     # The 5th holds every earlier day: one-off. The pace is 1.0 a day over the 6th to the 9th.
     assert out.forecast_usd == pytest.approx(24.0 + 22 * 1.0)
+
+
+def test_a_falling_month_to_date_is_an_unknown_day_not_a_negative_one() -> None:
+    d1, d2, d3, d4 = (date(2026, 3, n) for n in (1, 2, 3, 4))
+    # A good read one day and 0.00 the next: the bad day is unknown, and the day after it is
+    # measured from the last month to date that did not fall, so one bad read makes one bad day.
+    spend = trend_daily({d1: 5.0, d2: 11.97, d3: 0.0, d4: 12.5})
+    assert spend == {d1: 5.0, d2: 6.97, d3: None, d4: 0.53}
+
+
+def test_a_falling_month_to_date_gives_an_unknown_forecast() -> None:
+    day = date(2026, 3, 4)
+    trend = {date(2026, 3, 1): 5.0, date(2026, 3, 2): 10.0, date(2026, 3, 3): 0.0}
+    out = trend_line(Line("vendor_a", "vendor_a", "Vendor A", 40.0, 10.0, None, 3), trend, day, cfg.LineSpec())
+    assert out.mtd_usd == 10.0 and out.forecast_usd is None
+
+
+def test_the_page_reads_the_same_daily_spend_as_the_forecast() -> None:
+    d1, d2, d3, d4 = (f"2026-03-0{n}" for n in (1, 2, 3, 4))
+    trend = {d1: 5.0, d2: 11.97, d3: 0.0, d4: 12.5}
+    assert daily_spend(trend) == {d1: 5.0, d2: 6.97, d3: None, d4: 0.53}
+    def stored(day: int, mtd: float) -> tuple[object, ...]:
+        d = date(2026, 3, day)
+        at = datetime(2026, 3, day, tzinfo=UTC)
+        return ("vendor_a", "vendor_a", "Vendor A", d, None, mtd, None, day, "reading", at, d, 0.0, None)
+
+    read = [stored(1, 5.0), stored(2, 11.97), stored(3, 0.0)]
+    rows = {r["line_id"]: r for r in page_rows(read, "2026-03", today=date(2026, 3, 3))}
+    assert rows["vendor_a"]["daily_usd"] == {d1: 5.0, d2: 6.97, d3: None}
+    assert rows["vendor_a"]["day_usd"] is None
 
 
 def test_fixed_needs_exactly_one_amount() -> None:
