@@ -4,13 +4,12 @@ Pure stdlib, data-source-agnostic. These *describe* the risk/return character of
 a return stream (no advice). Conventions follow standard institutional practice:
 periodic returns in, annualized risk-adjusted ratios out.
 
-This module is the fleet's ONLY implementation of these statistics (config-I7597).
-A consumer that needs a variant takes it as an argument here — ``periods_per_year``
-for a non-daily or non-annualized space — rather than re-deriving the arithmetic
-locally, because independent
-copies hand-aligned to agree today are copies that drift tomorrow: config-I7271
-was a 1.83x Sortino error that survived in production because two functions
-computed "the same" statistic differently. Consumers that genuinely cannot call
+This module is the fleet's ONLY implementation of these statistics. A consumer
+that needs a variant takes it as an argument here — ``periods_per_year`` for a
+non-daily or non-annualized space — rather than re-deriving the arithmetic
+locally: independent copies hand-aligned to agree today are copies that drift
+tomorrow, and two functions computing "the same" statistic differently is how a
+1.83x Sortino error survives in production. Consumers that genuinely cannot call
 in (a vectorized 2-D kernel) carry a drift test against
 ``tests/test_quant_riskstats_drift_corpus.py``'s CORPUS instead.
 """
@@ -64,9 +63,8 @@ _FULL = "full"
 # ``n_down`` below-target observations rather than over all n. It is larger than
 # the fleet convention by sqrt(n / n_down) and so systematically UNDERSTATES the
 # resulting Sortino, by an amount that varies with how many losing periods the
-# series happens to contain. Every fleet call site was converted to ``"full"``
-# (alpha-engine-config-I7618, -I7638); the arithmetic is gone from this module
-# and passing the name now RAISES, so the convention cannot return by argument.
+# series happens to contain. The arithmetic is gone from this module and passing
+# the name now RAISES, so the convention cannot return by argument.
 _RETIRED_DOWNSIDE = "downside"
 
 
@@ -91,15 +89,14 @@ def downside_deviation(
     ``denominator`` accepts exactly one value, ``"full"`` — the fleet
     convention: the RMS of ``min(0, r - target)`` over **all n** observations,
     above-target observations contributing an explicit zero. This is Sortino
-    (1991) / Satchell's definition and the convention pinned by
-    alpha-engine-config-I7271.
+    (1991) / Satchell's definition.
 
     The parameter survives its own single value on purpose. ``"downside"`` (the
-    ``n_down`` denominator) was a live convention at four fleet call sites as
-    recently as alpha-engine-config-I7597; naming it here and REJECTING it makes
-    a reintroduction a loud failure at every call site in every repo at once,
-    which no per-repo source grep can promise. Removing the parameter outright
-    is tracked separately and waits until no consumer passes it at all.
+    ``n_down`` denominator) was a live convention at four fleet call sites until
+    recently; naming it here and REJECTING it makes a reintroduction a loud
+    failure at every call site in every repo at once, which no per-repo source
+    grep can promise. Removing the parameter outright is tracked separately and
+    waits until no consumer passes it at all.
 
     Returns
     -------
