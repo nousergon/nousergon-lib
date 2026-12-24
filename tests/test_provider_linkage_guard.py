@@ -1,32 +1,29 @@
-"""Tests for scripts/provider_linkage_guard.py (alpha-engine-config-I9263).
+"""Tests for scripts/provider_linkage_guard.py.
 
-Brian's 2026-08-29 ruling: everything funnels through the krepis router, with
-no parallel setups. This guard is the detector for the negative case.
+Provider calls must use the krepis router, without parallel setups.
+This guard detects bypasses.
 
-Every test builds a real throwaway git repo, because the script enumerates its
-scan surface with `git ls-files` -- same convention as test_openrouter_guard.py.
+Every test builds a real throwaway git repo because the script enumerates its
+scan surface with `git ls-files`, as in test_openrouter_guard.py.
 
-**The regression cases that matter** are the ones the predecessor guards could
-not see, each of which shipped to production undetected:
-
-  * ``anthropic.Anthropic(api_key=...)`` in a Lambda handler -- three call
-    sites in crucible-research's eval-judge path. The OpenRouter guard was
-    scoped to a different vendor, so it was structurally blind to this.
-  * ``openai.OpenAI`` / ``ChatOpenAI`` and every other vendor with no guard
-    at all.
-  * A launchd plist or systemd unit exporting a provider credential -- a live
-    call site with no source file. Neither predecessor guard read those
-    extensions.
-  * A TypeScript surface importing the npm SDK.
+Regression cases cover surfaces a vendor-specific source scan cannot see:
+  * ``anthropic.Anthropic(api_key=...)`` in a Lambda handler is invisible
+    to an OpenRouter-only guard.
+  * ``openai.OpenAI`` / ``ChatOpenAI`` and other vendor SDKs need coverage.
+  * A launchd plist or systemd unit exporting a provider credential is a
+    call site without a source file; those extensions must be scanned.
+  * TypeScript can import the npm SDK and bypass the router too.
 """
 
 from __future__ import annotations
 
 import datetime as _dt
 import importlib.util
+import json
 import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -43,6 +40,14 @@ def _load_module():
 
 
 plg = _load_module()
+_INSTALL_SEMGREP = plg._semgrep
+
+
+@pytest.fixture(autouse=True)
+def _installed_semgrep(monkeypatch):
+    """Scan with the Semgrep of the `dev` extra, so no test needs the network. The guard's own
+    workflow, which runs on every pull request here, still installs it from the hash lock."""
+    monkeypatch.setattr(plg, "_semgrep", lambda: types.SimpleNamespace(name=sys.prefix))
 
 _GIT = shutil.which("git")
 
@@ -69,8 +74,8 @@ def _add(repo: Path, rel: str, content: str) -> None:
     subprocess.run([_GIT, "-C", str(repo), "add", rel], check=True)
 
 
-def _scan(repo: Path):
-    return plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS)
+def _scan(repo: Path, patterns=ALL_PATTERNS, *, extensions=plg.DEFAULT_EXTENSIONS, manifests=False, **options):
+    return plg.scan(plg.read_tracked(repo, extensions, manifests=manifests), patterns, **options)
 
 
 def _classes(matches) -> set[str]:
@@ -81,11 +86,8 @@ def _classes(matches) -> set[str]:
 
 
 def test_detects_direct_anthropic_sdk_client(tmp_path):
-    """The exact shape that shipped in crucible-research's eval-judge handlers.
-
-    This is the whole reason the guard is generalized: the fleet had a
-    direct-linkage guard, and it was scoped to OpenRouter, so this was
-    invisible to it.
+    """Detect direct Anthropic SDK construction in a handler;
+    an OpenRouter-only guard cannot see this router bypass.
     """
     repo = _git_repo(tmp_path)
     _add(repo, "lambda/eval_judge_submit_handler.py", (
@@ -148,7 +150,7 @@ def test_detects_credential_in_a_systemd_unit(tmp_path):
 
 
 def test_detects_base_url_repointing(tmp_path):
-    """Addressing a model by base URL is a principle-8 violation on its own."""
+    """Addressing a model by base URL directly bypasses the router."""
     repo = _git_repo(tmp_path)
     _add(repo, "run.sh", 'export ANTHROPIC_BASE_URL="https://openrouter.ai/api"\n')
     classes = _classes(_scan(repo))
@@ -182,6 +184,287 @@ def test_every_vendor_in_the_table_is_detected(tmp_path, rel, content, expected)
     repo = _git_repo(tmp_path)
     _add(repo, rel, content)
     assert expected in _classes(_scan(repo))
+
+
+# -- every name a row declares is detected ------------------------------------
+
+#: One line per declared name outside the import scan, read from the table.
+_LINE_CASES = [
+    (rel, name, f"{row.name}:{klass}")
+    for row in plg.PROVIDERS
+    for rel, klass, names in (
+        ("a.py", "env_key", row.env_names), ("a.py", "base_url", row.hosts),
+        ("requirements.txt", "dist", row.modules + row.extra_dists),
+    )
+    for name in names
+]
+
+
+def _imports(repo: Path, files: dict[str, str]) -> dict[str, set[str]]:
+    for rel, content in files.items():
+        _add(repo, rel, content)
+    found = plg.sdk_imports(plg.read_tracked(repo, plg.DEFAULT_EXTENSIONS, manifests=True), plg.ALL_PROVIDER_NAMES)
+    return {rel: {klass for _, klass in found.get(rel, ())} for rel in files}
+
+
+def test_every_declared_sdk_is_found(tmp_path):
+    files, expected = {}, {}
+    for name, row in plg.PROVIDERS_BY_NAME.items():
+        for i, module in enumerate(row.modules):
+            files[f"{name}{i}.py"] = f"import {module}.x as y\n"
+            expected[f"{name}{i}.py"] = {f"{name}:sdk_client"}
+        for i, package in enumerate(row.npm_packages):
+            files[f"{name}{i}.ts"] = f'import x from "{package}/y"\n'
+            expected[f"{name}{i}.ts"] = {f"{name}:sdk_client"}
+            files[f"{name}{i}/package.json"] = json.dumps({"dependencies": {package: "1"}})
+            expected[f"{name}{i}/package.json"] = {f"{name}:dist"}
+    assert _imports(_git_repo(tmp_path), files) == expected
+
+
+@pytest.mark.parametrize(("rel", "line", "expected"), _LINE_CASES)
+def test_every_declared_line_name_is_found(tmp_path, rel, line, expected):
+    repo = _git_repo(tmp_path)
+    _add(repo, rel, f"K = '{line}'\n" if rel.endswith(".py") else f"{line}\n")
+    assert expected in _classes(_scan(repo, ALL_PATTERNS, manifests=True))
+
+
+def test_a_near_miss_of_a_name_or_host_is_not_linkage(tmp_path):
+    repo = _git_repo(tmp_path)
+    _add(repo, "a.py", 'K = ["PRECURSOR_API_KEY", "DISCO_API_KEY", "BANZAI_API_KEY", "VOYAGE_API_KEY_AGE"]\n'
+                       'H = ["api.voyageai.community", "api.cohere.com.example.test", "api.z.air.test"]\n')
+    assert _scan(repo) == []
+
+
+def test_every_import_form_is_found_and_no_look_alike_is(tmp_path):
+    python = [
+        "import cohere as c", "import os, cohere.client", "from cohere import (\n    A,\n    B as C,\n)",
+        "from cohere.x import *", "def f():\n    import cohere", '__import__("cohere")',
+        'import importlib as il\nil.import_module("cohere.x")', "x = (\ufeff)\nimport cohere",
+        'from importlib import import_module as im\nim(name="cohere")', "\ufeffimport cohere",
+    ]
+    script = [
+        'import a from "cohere-ai"', 'import {\n  b,\n} from "cohere-ai"', 'import {b as c} from "cohere-ai/x"',
+        "import * as d from 'cohere-ai'", 'import "cohere-ai"', 'await import(/* lazy */\n "cohere-ai")',
+        'import type {T} from "cohere-ai"', 'import e = require("cohere-ai")', 'require.resolve("cohere-ai")',
+        'export * from "cohere-ai"', 'export {f} from "cohere-ai"', 'const g = `${require("cohere-ai")}`',
+        'const r = /`/;\nimport "cohere-ai"', 'const r = /[/*]/;\nimport "cohere-ai"; /* */',
+        """const r = /'/; require("cohere-ai")""",
+        'import("cohere-ai", {with: {type: "json"}})', 'module.require("cohere-ai")',
+    ]
+    clean = {
+        "clean0.py": "from .cohere import x\nfrom cohere_x import y\nimport app.cohere\nfrom app import cohere\n",
+        "clean1.py": 'H = "run: import cohere"\nQ = """\nselect a\nfrom cohere\n"""\n# import cohere\n',
+        "clean0.ts": "import cohere from './cohere-ai';\nimport v from '../voyageai';\n",
+        "clean1.ts": "const h = \"add: import x from 'cohere-ai'\";\n// import 'cohere-ai'\n",
+        "clean2.ts": "const q = `\n  select * from 'cohere-ai'\n`;\nconst s = 'cohere-ai';\n",
+        "package.json": '{"name": "cohere-ai", "scripts": {"voyageai": "node x.js"}}\n',
+    }
+    linked = {f"p{i}.py": code + "\n" for i, code in enumerate(python)}
+    linked |= {f"s{i}.ts": code + "\n" for i, code in enumerate(script)}
+    linked |= {f"suffix.{x}": 'import "cohere-ai"\n' for x in ("ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs")}
+    linked["view.jsx"] = 'const v = <p>` http://x</p>;\nrequire("cohere-ai")\n'
+    found = _imports(_git_repo(tmp_path), linked | clean)
+    assert found == {rel: {"cohere:sdk_client"} for rel in linked} | {rel: set() for rel in clean}
+
+
+@pytest.mark.parametrize(("rel", "content"), [
+    ("web/package.json", '{"dependencies": {"c": "npm:@cursor/sdk@1.3.1"}}\n'),
+    ("package-lock.json", '{"lockfileVersion": 3, "packages": {"": {}, "node_modules/a/node_modules/@cursor/sdk": {}}}\n'),
+    ("package-lock.json", '{"lockfileVersion": 1, "dependencies": {"a": {"dependencies": {"@cursor/sdk": {}}}}}\n'),
+])
+def test_an_npm_dependency_is_a_dist_finding_only_with_include_dist(tmp_path, capsys, rel, content):
+    repo = _git_repo(tmp_path)
+    assert _imports(repo, {rel: content}) == {rel: {"cursor:dist"}}
+    assert plg.main(["--repo", str(repo)]) == 0
+    assert "cursor" not in capsys.readouterr().out
+
+
+def test_a_source_file_that_cannot_be_parsed_is_flagged_and_named_not_passed(tmp_path, capsys):
+    files = {"a.py": "from cohere import (a\n", "b.PY": "from cohere import (a\n", "a.ts": 'const x = "cohere-ai"; import {{ from ;\n'}
+    found = _imports(_git_repo(tmp_path), files)
+    out = capsys.readouterr().out
+    for rel in files:
+        assert found[rel] == {"cohere:sdk_client"}, rel
+        assert f"file={rel}::could not be parsed" in out
+
+
+_LOCK = '{"lockfileVersion": %s, "packages": %s}'
+_WHOLE = {
+    "a.py": "x = 1\n", "a.PY": "x = 1\n", "a.ts": "let x;\n", "a.sh": "ls\n", "a.yaml": "a: 1\n", "a.json": "{}\n",
+    "a.md": "text\n", "requirements.txt": "x==1\n", "package.json": '{"dependencies": {"x": "1"}}',
+    "package-lock.json": _LOCK % (3, '{"node_modules/x": {"name": "x"}}'), "npm-shrinkwrap.json": _LOCK % (2, "{}"),
+    "pyproject.toml": '[project]\ndependencies = ["x"]', "uv.lock": '[[package]]\nname = "x"',
+    "poetry.lock": '[[package]]\nname = "x"', "Pipfile.lock": '{"default": {}}',
+}
+_WRONG_TYPES = {
+    "package.json": ("[]", '{"dependencies": ["cohere-ai"]}', '{"dependencies": null}',
+                     '{"devDependencies": {"x": {"version": "1"}}}'),
+    **dict.fromkeys(("package-lock.json", "npm-shrinkwrap.json"), (
+        "{}", *(_LOCK % (v, "{}") for v in ("true", "3.0", '"3"', "4")), '{"lockfileVersion": 3}', _LOCK % (3, "[]"),
+        *(_LOCK % (1, p) for p in ("[]", '{"node_modules/x": []}', '{"node_modules/x": {"name": 1}}',
+                                   '{"": {"dependencies": []}}')),
+        '{"lockfileVersion": 1, "dependencies": {"x": "1"}}',
+        '{"lockfileVersion": 1, "dependencies": {"x": {"version": 1}}}',
+        '{"lockfileVersion": 1, "dependencies": {"x": {"dependencies": []}}}',
+    )),
+    "Pipfile.lock": ("[]",),
+}
+
+
+@pytest.mark.parametrize("rel", _WHOLE)
+def test_no_damage_to_any_kind_of_file_ends_as_a_pass(tmp_path, capsys, rel):
+    repo = _git_repo(tmp_path)
+    _add(repo, rel, _WHOLE[rel])
+    # Nothing clears it: not an exemption marker in the file, not a date.
+    marker = "# provider-linkage-guard: asserts-absence\n"
+
+    def verdict() -> int:
+        return plg.main(["--repo", str(repo), "--include-dist", "--include-docs"])
+
+    assert verdict() == 0
+    whole = _WHOLE[rel].encode()
+    damages = [whole.decode().encode("utf-16"), whole.decode().encode("utf-16-le"), marker.encode() + whole + b"\0",
+               marker.encode() + b"\xff" + whole, *(text.encode() for text in _WRONG_TYPES.get(rel, ()))]
+    if rel in plg._MANIFESTS:  # the other kinds have no overall structure to cut
+        damages.append(whole[:-1])
+    for damage in damages:
+        (repo / rel).write_bytes(damage)
+        assert verdict() == 2, damage
+        assert f"could not read in full: {rel} (" in capsys.readouterr().out
+    (repo / rel).unlink()
+    assert verdict() == 2
+    (repo / rel).symlink_to("nowhere")
+    assert verdict() == 2
+
+
+def test_a_repo_with_no_file_to_scan_is_not_a_pass(tmp_path, capsys):
+    repo = _git_repo(tmp_path)
+    assert plg.main(["--repo", str(repo)]) == 2
+    assert "no tracked file to scan" in capsys.readouterr().out
+
+
+_REPLY = {
+    "results": [{"check_id": "cohere", "path": "0.py", "start": {"line": 1}}],
+    "errors": [{"path": "0.py"}], "paths": {"scanned": ["0.py", "1.py"]}, "skipped_rules": [],
+}
+
+
+def _without(path: tuple[str | int, ...]):
+    reply = json.loads(json.dumps(_REPLY))
+    parent = reply
+    for key in path[:-1]:
+        parent = parent[key]
+    del parent[path[-1]]
+    return reply
+
+
+@pytest.mark.parametrize("stdout", [
+    "exit 2", "not json", "[]", *(json.dumps(_without(p)) for p in (
+        ("results",), ("results", 0, "check_id"), ("results", 0, "path"), ("results", 0, "start"),
+        ("results", 0, "start", "line"), ("errors",), ("errors", 0, "path"), ("paths",),
+        ("paths", "scanned"), ("paths", "scanned", 1), ("skipped_rules",),
+    )),
+    json.dumps({**_REPLY, "skipped_rules": [{"rule_id": "cohere"}]}),
+])
+def test_a_semgrep_reply_missing_any_part_never_passes_a_file(tmp_path, monkeypatch, stdout):
+    (tmp_path / "bin").mkdir()
+    tool = tmp_path / "bin" / "semgrep"
+    tool.write_text("#!/bin/sh\n" + (stdout if stdout == "exit 2" else f"cat <<'END'\n{stdout}\nEND\n"))
+    tool.chmod(0o755)
+    monkeypatch.setattr(plg, "_semgrep", lambda: types.SimpleNamespace(name=str(tmp_path)))
+    repo = _git_repo(tmp_path)
+    for rel in ("a.py", "b.py"):
+        _add(repo, rel, "import os\nimport cohere\n")
+    assert plg.main(["--repo", str(repo)]) == 2
+
+
+def test_semgrep_that_cannot_be_installed_is_an_error_not_a_pass(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    monkeypatch.setattr(plg, "_semgrep", _INSTALL_SEMGREP.__wrapped__)
+    repo = _git_repo(tmp_path)
+    _add(repo, "a.py", "import cohere\n")
+    assert plg.main(["--repo", str(repo)]) == 2
+    assert "could not install Semgrep" in capsys.readouterr().out
+
+
+_START = plg._FLEET_BASELINE_DATE
+_DAY_BEFORE = _START - _dt.timedelta(days=1)
+
+
+@pytest.mark.parametrize("setting", ["on", "off"])
+def test_every_new_detection_warns_until_its_date_and_what_failed_before_still_fails(tmp_path, setting):
+    repo = _git_repo(tmp_path)
+    subprocess.run([_GIT, "-C", str(repo), "config", "core.quotepath", setting], check=True)
+    added = {
+        "a.py": "import anthropic\n", "b.py": "from openai import types\n", "c.py": "K = 'CO_API_KEY'\n",
+        "a.ts": 'import x from "groq-sdk"\n', "a.jsx": "const k = 'OPENAI_API_KEY'\n",
+        'quote".py': "K = 'OPENAI_API_KEY'\n", "new\nline.py": "K = 'OPENAI_API_KEY'\n",
+        "a/requirements.txt": "langchain-anthropic==1\n", "package.json": '{"dependencies": {"openai": "1"}}\n',
+    }
+    before = {
+        "caf\u00e9.py": "K = 'OPENAI_API_KEY'\n", "d.py": "c = anthropic.Anthropic()\n", "e.js": "const k = 'OPENAI_API_KEY'\n",
+        "b/requirements.txt": "anthropic==1\n", "c/requirements-x.txt": "langchain-openai openai\n",
+    }
+    for rel, content in (added | before).items():
+        _add(repo, rel, content)
+    imports = plg.sdk_imports(plg.read_tracked(repo, plg.DEFAULT_EXTENSIONS, manifests=True), plg.ALL_PROVIDER_NAMES)
+    matches = _scan(repo, ALL_PATTERNS, imports=imports, manifests=True)
+    early = plg.evaluate(matches, [], _DAY_BEFORE)
+    assert {m.path for m in early.unallowlisted} == set(before)
+    assert set(added) <= {m.path for m in early.pending}
+    assert {m.path for m in plg.evaluate(matches, [], _START).unallowlisted} == set(added | before)
+
+
+def test_no_output_repeats_text_from_a_scanned_or_configured_file(tmp_path, capsys):
+    secret = "hunter2-supersecret"
+    repo = _git_repo(tmp_path)
+    _add(repo, "a.sh", f"export COHERE_API_KEY={secret}\nexport OPENAI_API_KEY={secret}\n")
+    _add(repo, "b.py", f"import cohere; K = '{secret}'\nfrom cohere import (  # {secret}\n")
+    _add(repo, "package.json", f'{{"dependencies": {{"cohere-ai": "{secret}"}}, }}\n')
+    printed = []
+    for flags in ([], ["--include-dist"], ["--include-docs"], ["--list-providers"], ["--providers", secret]):
+        plg.main(["--repo", str(repo), *flags])
+        printed.append("".join(capsys.readouterr()))
+    _add(repo, "bad\nname.sh", "export OPENAI_API_KEY=x\n")
+    entry = f"entries:\n  - {{path: a.sh, pattern: openai:env_key, reason: {secret}, tracking: {secret}, expires: %s}}\n"
+    lost = entry.replace("a.sh", secret)
+    for text in (entry % PAST, entry % "2099-01-01", entry % secret, entry.replace("openai:", secret) % PAST,
+                 lost % PAST, lost % "2099-01-01", lost.replace("env_key", "dist") % "2099-01-01",
+                 entry.replace("a.sh", f"[{secret}]") % PAST, entry.replace("openai:env_key", f"[{secret}]") % PAST,
+                 f"entries: [{secret}", secret):
+        _allowlist(repo, text)
+        plg.main(["--repo", str(repo)])
+        printed.append("".join(capsys.readouterr()))
+    for start in (_DAY_BEFORE, _START):
+        matches = _scan(repo)
+        plg.render(plg.evaluate(matches, [], start), len(matches))
+        printed.append("".join(capsys.readouterr()))
+    assert all(printed)
+    assert secret not in "".join(printed)
+    assert not any("a.sh" in line or "openai" in line for text in printed for line in text.splitlines()
+                   if "allowlist entries[" in line)
+    assert all(f"{kind} entries[0]" in "".join(printed) for kind in ("::allowlist", "stale allowlist"))
+    assert "file=bad?name.sh" in "".join(printed)
+    assert "file=a.sh,line=2" in printed[0]
+    assert "a.sh:1 (cohere:env_key)" in printed[0]
+
+
+def test_the_semgrep_lock_was_generated_from_the_one_version_pin():
+    root = Path(__file__).parents[1]
+    pin = root / ".github/actions/principles/requirements.txt"
+    version = next(line for line in pin.read_text().splitlines() if line.startswith("semgrep=="))
+    assert f"\n{version} \\\n" in plg._SEMGREP_LOCK.read_text()
+    assert f'"{version}",' in (root / "pyproject.toml").read_text()
+
+
+def test_a_row_must_declare_each_signal_or_say_why_not():
+    full = {"py_modules": ("x",), "npm_packages": ("x",), "env_names": ("X_API_KEY",), "hosts": ("api.x.test",)}
+    assert plg.Provider(name="x", **full)
+    for missing in full:
+        with pytest.raises(ValueError, match="or say in `absent`"):
+            plg.Provider(name="x", **{k: v for k, v in full.items() if k != missing})
+    with pytest.raises(ValueError, match="npm_sdk"):
+        plg.Provider(name="x", **{**full, "npm_packages": ()}, absent={"npm_sdk": " "})
 
 
 # -- a compliant call site is NOT a finding ----------------------------------
@@ -272,12 +555,9 @@ def test_stale_entry_fails(tmp_path):
 
 
 def test_unmatched_entry_for_a_disabled_class_is_not_stale(tmp_path):
-    """alpha-engine-config-I10225: a `dist` allowlist entry added ahead of
-    `nousergon-lib-PR397`'s enforcement flip must not fail the pre-flip
-    reusable workflow run (no `--include-dist`) that never scans `dist` at
-    all -- an entry for a class this invocation did not look at is
-    unknowable, not stale. Unmatched, disabled, no `raw_matches` covering it
-    at all (mirrors the reusable workflow's real pre-flip shape)."""
+    """An unmatched `dist` allowance must not fail a run without
+    `--include-dist`: a class the invocation never scans is unknown,
+    not stale, even when no `raw_matches` cover the entry."""
     repo = _git_repo(tmp_path)
     _add(repo, "clean.py", "x = 1\n")
     p = _allowlist(repo, (
@@ -390,14 +670,16 @@ def test_missing_allowlist_file_is_treated_as_empty(tmp_path):
 def test_markdown_is_not_scanned_by_default(tmp_path):
     """Policy prose discusses every vendor constantly; prose is not linkage."""
     repo = _git_repo(tmp_path)
+    _add(repo, "clean.py", "x = 1\n")
     _add(repo, "POLICY.md", "We must never call anthropic.Anthropic( directly.\n")
     assert _scan(repo) == []
-    with_docs = plg.scan(repo, plg.DEFAULT_EXTENSIONS | plg.DOC_EXTENSIONS, ALL_PATTERNS)
+    with_docs = _scan(repo, ALL_PATTERNS, extensions=plg.DEFAULT_EXTENSIONS | plg.DOC_EXTENSIONS)
     assert "anthropic:sdk_client" in _classes(with_docs)
 
 
 def test_untracked_file_is_not_scanned(tmp_path):
     repo = _git_repo(tmp_path)
+    _add(repo, "clean.py", "x = 1\n")
     (repo / "untracked.py").write_text("c = anthropic.Anthropic()\n")
     assert _scan(repo) == []
 
@@ -413,7 +695,7 @@ def test_scanner_never_scans_itself(tmp_path):
 def test_providers_subset_selects_only_those(tmp_path):
     repo = _git_repo(tmp_path)
     _add(repo, "h.py", "c = anthropic.Anthropic(api_key=OPENAI_API_KEY)\n")
-    only_openai = plg.scan(repo, plg.DEFAULT_EXTENSIONS, plg.compile_patterns(("openai",)))
+    only_openai = _scan(repo, plg.compile_patterns(("openai",)))
     assert _classes(only_openai) == {"openai:env_key"}
 
 
@@ -437,15 +719,17 @@ def test_provider_names_are_unique():
 
 def test_every_provider_declares_at_least_one_shape():
     for p in plg.PROVIDERS:
-        assert any(getattr(p, k) is not None for k in plg.PATTERN_CLASSES), p.name
+        assert any(p.declares(k) for k in plg.PATTERN_CLASSES), p.name
 
 
 def test_every_declared_pattern_compiles():
-    assert len(ALL_PATTERNS) == len(plg.all_pattern_classes())
+    by_line = {k for k, _ in plg.compile_patterns(plg.ALL_PROVIDER_NAMES)}
+    by_import = {f"{p.name}:{k}" for p in plg.PROVIDERS for k in ("sdk_client", "dist")}
+    assert plg.all_pattern_classes() == by_line | by_import
 
 
 def test_the_two_retired_vendors_of_todays_rulings_are_covered():
-    """OpenRouter (2026-08-03 ruling) and Anthropic (2026-08-29 ruling)."""
+    """Both OpenRouter and Anthropic bypasses must be detected."""
     classes = plg.all_pattern_classes()
     assert "openrouter:base_url" in classes
     assert "openrouter:env_key" in classes
@@ -472,8 +756,7 @@ def test_cli_exit_codes(tmp_path, capsys):
 
 
 _SWEEP_ALLOWLIST = (
-    # The shape nous-ergon-ops carries for its sweep lanes (alpha-engine-config-I14953 S6):
-    # one entry per path and class, for the existing literals only.
+    # One entry per path and class covers only existing literals.
     "entries:\n"
     "  - path: bin/deepseek_draft.py\n"
     "    pattern: deepinfra:base_url\n"
@@ -492,10 +775,9 @@ _SWEEP_ALLOWLIST = (
     ("https://generativelanguage.googleapis.com/v1beta/models", "google:base_url"),
 ])
 def test_a_new_direct_provider_url_fails_ci_beside_the_sweep_allowlist(tmp_path, capsys, url, klass):
-    """Negative test for alpha-engine-config-I14953 S6, run with the exact arguments the
-    consumer repos' PR guard passes (`--repo <tree> --include-dist`). The allowlisted
-    literals pass; a NEW file addressing a provider URL directly fails the check, whatever
-    the allowlist already clears elsewhere."""
+    """With the consumer guard arguments (`--repo <tree> --include-dist`),
+    allowlisted literals pass but a new provider URL in another file fails,
+    regardless of allowances elsewhere."""
     repo = _git_repo(tmp_path)
     _add(repo, "bin/deepseek_draft.py",
          'HOSTS = ("api.deepinfra.com", "api.deepseek.com")  # X-Upstream-Host values\n')
@@ -524,13 +806,8 @@ def test_cli_list_providers(capsys):
         assert name in out
 
 
-# -- comments are not linkage (alpha-engine-config-I9295) --------------------
-#
-# Measured 2026-08-29 before this change: alpha-engine-config 469 findings,
-# crucible-research 77, nous-ergon-ops 58. Wiring the guard fleet-wide on that
-# baseline means an allowlist of hundreds of entries, which is the guard being
-# switched off one entry at a time rather than a baseline. A comment is not an
-# execution surface -- the same reason DOC_EXTENSIONS are excluded by default.
+# Comments are not execution surfaces, just as documentation is not;
+# flagging them forces redundant allowances that obscure real linkage.
 
 
 def test_a_python_comment_is_not_linkage(tmp_path):
@@ -627,14 +904,8 @@ def test_an_entry_covering_nothing_at_all_is_still_stale(tmp_path):
     assert plg.main(["--repo", str(repo)]) == 1
 
 
-# -- a declared registry is not a call site (alpha-engine-config-I9295) -----
-#
-# A registry of provider linkage necessarily NAMES providers -- that is its
-# job. The remaining 360 findings measured on alpha-engine-config's main
-# after comment-stripping were ONE class: the declared registry files
-# themselves, plus the validators/tests whose entire subject is one of them.
-# Generalized the same way comment-stripping was: a STRUCTURAL property, not
-# a path list.
+# A declared registry necessarily names providers, as do its validators and
+# tests; recognize this structural property without a hardcoded path list.
 
 
 def test_a_declared_registry_file_is_not_a_call_site(tmp_path):
@@ -648,7 +919,7 @@ def test_a_declared_registry_file_is_not_a_call_site(tmp_path):
         "    env_key: ANTHROPIC_API_KEY\n"
         "    base_url: api.anthropic.com\n",
     )
-    assert plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS) == []
+    assert _scan(repo) == []
 
 
 def test_a_yaml_file_without_the_marker_is_still_scanned(tmp_path):
@@ -659,7 +930,7 @@ def test_a_yaml_file_without_the_marker_is_still_scanned(tmp_path):
     covers a YAML file that is neither marked nor conventionally named."""
     repo = _git_repo(tmp_path)
     _add(repo, "config/settings.yaml", "anthropic_key: ANTHROPIC_API_KEY\n")
-    matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS)
+    matches = _scan(repo)
     assert _classes(matches) == {"anthropic:env_key"}
 
 
@@ -679,7 +950,7 @@ def test_a_validator_naming_the_registry_is_exempt(tmp_path):
         '"""Validate private-docs/LLM_MODEL_REGISTRY.yaml."""\n'
         'KNOWN_HOSTS = ["api.anthropic.com", "openrouter.ai"]\n',
     )
-    matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS)
+    matches = _scan(repo)
     assert matches == []
 
 
@@ -700,7 +971,7 @@ def test_an_unrelated_file_naming_the_registry_stays_exempt_too(tmp_path):
         '# see private-docs/LLM_MODEL_REGISTRY.yaml for context\n'
         'x = "ANTHROPIC_API_KEY"\n',
     )
-    matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS)
+    matches = _scan(repo)
     assert matches == []
 
 
@@ -715,7 +986,7 @@ def test_no_declared_registry_means_no_subject_exemption(tmp_path):
         '# see private-docs/LLM_MODEL_REGISTRY.yaml for context\n'
         'x = "ANTHROPIC_API_KEY"\n',
     )
-    matches = plg.scan(repo, plg.DEFAULT_EXTENSIONS, ALL_PATTERNS)
+    matches = _scan(repo)
     assert _classes(matches) == {"anthropic:env_key"}
 
 
@@ -743,16 +1014,9 @@ def test_declared_registry_exemption_does_not_redden_a_consumer(tmp_path):
     assert plg.main(["--repo", str(repo)]) == 0
 
 
-# -- a docstring is prose, not a call site (alpha-engine-config-I9263) ------
-#
-# Five allowlist entries EXPIRED 2026-09-05 on crucible-research covering the
-# exact same shape comment-stripping already fixed once: a migration's own
-# module docstring narrating the retired `anthropic.Anthropic(api_key=...)`
-# construction it replaced, and a test asserting that pattern's absence. A
-# docstring is a real syntax position (first statement of a module, class or
-# function), identified structurally -- never a text heuristic over what the
-# string says -- exactly the discipline `_blank_python_comments` and
-# `_is_declared_registry` already use.
+# A docstring describing retired linkage is prose, not a call site; identify
+# it structurally as the first statement of a module, class or function,
+# never by guessing from its text, as with comment and registry exemptions.
 
 
 def test_a_module_docstring_naming_a_retired_pattern_is_not_linkage(tmp_path):
@@ -840,17 +1104,9 @@ def test_docstring_exemption_does_not_redden_a_consumer(tmp_path):
     assert plg.main(["--repo", str(repo)]) == 0
 
 
-# -- a declared "asserts-absence" file is not a call site (alpha-engine-
-# config-I9263) --------------------------------------------------------------
-#
-# A test's literal tuple of forbidden strings, compared with `not in` against
-# a module's source to prove a retired pattern is GONE, is ordinary CODE, not
-# a docstring -- `tests/test_eval_judge_batch_transport.py`'s
-# `test_no_anthropic_sdk_construction` is the exact shape. Exempted the same
-# way `_is_declared_registry` exempts a registry: an explicit, opt-in,
-# structural marker the file declares about itself, narrower than "any
-# string in a test file is exempt" so a genuine accidental construction
-# elsewhere in a test is still caught.
+# An explicit asserts-absence marker exempts tests whose forbidden-string
+# tuples prove retired linkage is gone; these tuples are code, not docstrings,
+# and unmarked tests must still be checked for accidental construction.
 
 
 def test_a_file_marked_asserts_absence_is_not_a_call_site(tmp_path):
@@ -876,14 +1132,9 @@ def test_a_test_file_without_the_marker_still_trips_the_guard(tmp_path):
     assert "anthropic:sdk_client" in _classes(matches)
 
 
-# -- dist: dependency/lock files (alpha-engine-config-I10032) ---------------
-#
-# I7723: the `anthropic` SDK sat in the trading box's venv for three months,
-# pulled transitively through krepis's old `flow-doctor[diagnosis]` extra,
-# with zero `import anthropic` anywhere in `crucible-executor`'s tree --
-# undetectable by every call-site-shaped class above. `dist` closes that gap
-# by reading dependency/lock files for a bare PEP 503 distribution name.
-# Off by default (mirrors `--include-docs`) -- see DEPENDENCY_FILENAME_RE.
+# Dependency/lock files expose transitive SDKs even without source imports;
+# `dist` reads bare PEP 503 distribution names and is off by default, like
+# `--include-docs` -- see DEPENDENCY_FILENAME_RE.
 
 
 def _dist_patterns():
@@ -895,6 +1146,7 @@ def test_dist_is_excluded_from_the_default_cli_run(tmp_path):
     fleet's reusable workflow calls the script without `--include-dist`
     until each caller's baseline is measured and allowlisted."""
     repo = _git_repo(tmp_path)
+    _add(repo, "clean.py", "x = 1\n")
     _add(repo, "requirements.txt", "anthropic==0.34.0\n")
     assert plg.main(["--repo", str(repo)]) == 0
 
@@ -910,43 +1162,30 @@ def test_dist_catches_a_pinned_requirements_txt_line(tmp_path):
 def test_dist_catches_requirements_in_and_extras(tmp_path):
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.in", "anthropic[bedrock]>=0.30\n")
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert "anthropic:dist" in _classes(matches)
 
 
 def test_dist_catches_a_pyproject_dependency_string(tmp_path):
     repo = _git_repo(tmp_path)
     _add(repo, "pyproject.toml", '[project]\ndependencies = ["openai>=1.0"]\n')
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert "openai:dist" in _classes(matches)
 
 
 def test_dist_catches_a_uv_lock_package_table(tmp_path):
-    """A TRANSITIVE dependency never named in requirements.in at all -- only
-    the compiled lock names it. Skipping lock files would recreate I7723's
-    exact blind spot."""
+    """A transitive dependency may appear only in the compiled lock;
+    skipping lock files would miss it."""
     repo = _git_repo(tmp_path)
     _add(repo, "uv.lock", '[[package]]\nname = "anthropic"\nversion = "0.34.0"\n')
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert "anthropic:dist" in _classes(matches)
 
 
 def test_dist_catches_a_pipfile_lock_json_key(tmp_path):
     repo = _git_repo(tmp_path)
     _add(repo, "Pipfile.lock", '{"default": {"anthropic": {"version": "==0.34.0"}}}\n')
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert "anthropic:dist" in _classes(matches)
 
 
@@ -955,10 +1194,7 @@ def test_dist_matches_underscore_and_dot_variants_of_a_hyphenated_name(tmp_path)
     spell the google SDK any of the three ways."""
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.txt", "google_generativeai==0.3.0\n")
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert "google:dist" in _classes(matches)
 
 
@@ -968,31 +1204,25 @@ def test_dist_does_not_false_positive_on_an_unrelated_bare_word(tmp_path):
     name is not a match either."""
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.txt", "# anthropic-adjacent tooling notes\nsomeotherpkg==1.0\n")
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert matches == []
 
 
 def test_dependency_filename_matches_a_nested_requirements_file(tmp_path):
     repo = _git_repo(tmp_path)
     _add(repo, "backend/requirements-dev.txt", "anthropic==0.34.0\n")
-    matches = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    matches = _scan(repo, _dist_patterns(), manifests=True)
     assert "anthropic:dist" in _classes(matches)
 
 
 def test_a_bare_requirements_txt_stays_out_of_scope_without_the_filename_pattern(tmp_path):
-    """requirements.txt is `.txt`, a DOC_EXTENSION -- confirms it never enters
-    scope through the ordinary extension path, only through the filename
-    match. Regression guard for "cleaner, preferred" per the issue."""
+    """requirements.txt is a DOC_EXTENSION, so it must enter scope through
+    the filename match rather than the ordinary extension path."""
     repo = _git_repo(tmp_path)
+    _add(repo, "clean.py", "x = 1\n")
     _add(repo, "requirements.txt", "anthropic==0.34.0\n")
-    assert plg.scan(repo, plg.DEFAULT_EXTENSIONS, _dist_patterns()) == []
-    assert plg.scan(repo, plg.DEFAULT_EXTENSIONS | plg.DOC_EXTENSIONS, _dist_patterns()) == []
+    assert _scan(repo, _dist_patterns()) == []
+    assert _scan(repo, _dist_patterns(), extensions=plg.DEFAULT_EXTENSIONS | plg.DOC_EXTENSIONS) == []
 
 
 def test_dist_is_a_known_allowlist_pattern_class():
@@ -1001,7 +1231,7 @@ def test_dist_is_a_known_allowlist_pattern_class():
 
 def test_every_provider_with_a_known_pypi_sdk_declares_dist():
     for name in ("anthropic", "openai", "google", "mistral", "groq", "zhipu", "xai"):
-        assert plg.PROVIDERS_BY_NAME[name].dist is not None, name
+        assert plg.PROVIDERS_BY_NAME[name].declares("dist"), name
 
 
 def test_cli_list_providers_shows_dist_shape(capsys):
@@ -1026,26 +1256,13 @@ def test_asserts_absence_exemption_does_not_redden_a_consumer(tmp_path):
     assert plg.main(["--repo", str(repo)]) == 0
 
 
-# -- the ROUTER's own extras (alpha-engine-config-I11017) -------------------
-#
-# `krepis` IS the router (Brian's 2026-08-29 ruling, -I9294/-I9295). The
-# `[openai]` extra installs the openai SDK for KREPIS's own use, so the router
-# can speak the OpenAI WIRE FORMAT to its endpoint -- transport-plane, inside
-# the one declared adapter. A dist spec whose PACKAGE is the router cannot, by
-# construction, be a bypass of the router. The guard's 0.124.128 bump began
-# matching `krepis[openai]==0.59.62` at nousergon-data's requirements.txt:208
-# and held that repo's `main` red for four consecutive runs with no commit in
-# it. The rule below is keyed on the package being the router -- not on the
-# literal string `krepis[openai]`, and not on a per-consumer allowlist entry.
-# The narrowing must not become a hole: the last tests here prove a genuine
-# direct linkage still fails.
+# The router's own extras install SDKs for its adapter transport, not bypasses;
+# exempt the router package regardless of extra or pin, without per-consumer
+# allowances, while still rejecting direct provider dependencies.
 
 
 def _router_scan(repo: Path):
-    return plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    return _scan(repo, _dist_patterns(), manifests=True)
 
 
 @pytest.mark.parametrize("line", [
@@ -1059,14 +1276,14 @@ def _router_scan(repo: Path):
     "krepis",
 ])
 def test_router_dist_spec_is_never_a_direct_linkage(tmp_path, line):
-    """The literal I11017 case and its general form: any extras, any pin."""
+    """Router requirements pass with any extras and any pin."""
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.txt", f"boto3==1.34.0\n{line}\n")
     assert _router_scan(repo) == []
 
 
 def test_router_extra_in_a_pyproject_dependency_string(tmp_path):
-    """crucible's shape (-I10473): the pin lives in pyproject, quoted."""
+    """A quoted router pin in crucible's pyproject must pass."""
     repo = _git_repo(tmp_path)
     _add(repo, "pyproject.toml", '[project]\ndependencies = ["krepis[openai]>=0.59.62"]\n')
     assert _router_scan(repo) == []
@@ -1139,11 +1356,9 @@ def test_an_unrelated_package_whose_name_contains_the_router_is_not_exempt(tmp_p
 
 
 def test_the_router_exemption_never_stales_an_existing_allowlist_entry(tmp_path):
-    """The guard is checked out UNPINNED by the reusable workflow, so this
-    relaxation re-verdicts every consumer `main` with no commit there. A
-    consumer holding the interim `krepis[openai]` entry (nousergon-data-PR1789)
-    must go GREEN on the finding AND not be reddened by a stale entry -- the
-    entry is deleted on their next PR, not by this script landing."""
+    """The unpinned reusable guard rechecks consumers without local commits;
+    exempting router requirements must also keep their existing allowances
+    from becoming stale before callers can remove them."""
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.txt", "krepis[openai]==0.59.62\n")
     _allowlist(repo, (
@@ -1160,31 +1375,19 @@ def test_router_aware_is_off_in_the_raw_staleness_scan(tmp_path):
     """The mechanism behind the test above, asserted directly."""
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.txt", "krepis[openai]==0.59.62\n")
-    raw = plg.scan(
-        repo, plg.DEFAULT_EXTENSIONS, _dist_patterns(),
-        strip=False, registry_aware=False, absence_aware=False, router_aware=False,
-        extra_filename_re=plg.DEPENDENCY_FILENAME_RE,
-    )
+    raw = _scan(repo, _dist_patterns(),
+        strip=False, registry_aware=False, absence_aware=False, router_aware=False, manifests=True)
     assert _classes(raw) == {"openai:dist"}
 
 
-# -- the other half of the I11017 narrowing: it must not over-apply ----------
-#
-# nousergon-lib-PR422 exempts a `dist` match inside the ROUTER's own
-# requirement spec. The exemption is keyed on the package being the router,
-# and the cases below pin the two consequences of that wording which nothing
-# else asserts: a provider extra belonging to some OTHER distribution is not
-# covered by it, and a repo may DELETE its now-unnecessary allowlist entry
-# without the staleness check reddening it.
+# The router exemption must reject other packages' provider extras and let
+# consumers remove redundant allowances without a stale-entry failure.
 
 
 def test_a_provider_extra_of_a_NON_router_distribution_is_still_a_finding(tmp_path):
-    """The narrowing is not keyed on the SHAPE `name[extra]`. Any other
-    package's provider extra installs that SDK with nothing between it and the
-    call site -- the I7723 failure mode the `dist` class exists for -- so it
-    must still fail. Distinct from the `krepis-shim` case above, which tests
-    the NAME boundary; this tests that an unrelated, plausible, real-world
-    package spelling does not inherit the router's exemption."""
+    """Other packages' provider extras install SDKs outside the router and
+    must fail, even though they share the `name[extra]` shape; this tests an
+    unrelated package, beyond the `krepis-shim` name-boundary case."""
     repo = _git_repo(tmp_path)
     _add(
         repo, "requirements.txt",
@@ -1198,20 +1401,16 @@ def test_a_provider_extra_of_a_NON_router_distribution_is_still_a_finding(tmp_pa
 
 
 def test_a_repo_may_delete_its_now_unnecessary_router_entry(tmp_path):
-    """The second half of the no-lockstep property. The test above this block
-    proves an EXISTING `krepis[openai]` entry is not staled by the narrowing
-    landing; this proves the cleanup that removes it is green too. Neither
-    order of merges can redden anyone, which is why the guard fix and the
-    per-repo allowlist cleanups are independent PRs with no merge order
-    (crucible-evaluator, crucible-backtester, crucible-dashboard,
-    alpha-engine-config-I11017)."""
+    """Removing a redundant router allowance must pass too, so consumers
+    may clean up before or after the guard exemption lands without a
+    coordinated merge order."""
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.txt", "krepis[flow-doctor, openai]==0.59.62\n")
     _allowlist(repo, "schema_version: 1\nentries: []\n")
     assert plg.main(["--repo", str(repo), "--include-dist"]) == 0
 
 
-# -- the scan prefilters are exact (alpha-engine-config-I9938) ---------------
+# -- the scan prefilters are exact ------------------------------------------
 #
 # `scan` skips a pattern for a file when `required_literals` or
 # `body_prefilter_safe` proves it cannot hit any line. These pin that the
@@ -1237,6 +1436,7 @@ _HIT_LINES = (
     "MISTRAL_API_KEY", "api.mistral.ai", "mistralai", "GLM_API_KEY", "ZHIPU_API_KEY",
     "open.bigmodel.cn", "zhipuai", "bedrock-runtime", "@ai-sdk/", "api.Kimi.example",
     "DEEPINFRA_API_KEY", "api.deepinfra.com",
+    *(line for _, line, _ in _LINE_CASES),
 )
 
 
@@ -1319,16 +1519,13 @@ def _reference_scan(repo: Path, patterns, *, strip: bool = True):
     selection and exemptions -- the oracle the prefiltered scan must equal."""
     dist_suffix = f":{plg.CLASS_DIST}"
     out = []
-    for fp in plg._tracked_files(repo, plg.DEFAULT_EXTENSIONS, plg.DEPENDENCY_FILENAME_RE):
-        rel = str(fp.relative_to(repo))
-        text = fp.read_text(errors="replace")
-        is_dep = plg.DEPENDENCY_FILENAME_RE.match(fp.name) is not None
+    for rel, (text, _, is_dep, _) in plg.read_tracked(repo, plg.DEFAULT_EXTENSIONS, manifests=True).items():
         applicable = [(k, r) for k, r in patterns if is_dep or not k.endswith(dist_suffix)]
         body = plg.strip_comments(rel, text) if strip else text
         for lineno, line in enumerate(body.splitlines(), 1):
             for klass, regex in applicable:
                 if regex.search(line):
-                    out.append((rel, lineno, klass, line.strip()))
+                    out.append((rel, lineno, klass))
     return out
 
 
@@ -1343,13 +1540,11 @@ def test_prefiltered_scan_equals_the_plain_per_line_loop(tmp_path):
     _add(repo, "web/a.ts", "// ANTHROPIC_API_KEY in a comment\nconst k = 'OPENAI_API_KEY';\n"
                            "/* from openai import OpenAI */ from /*c*/ openai import OpenAI\n")
     _add(repo, "quiet.py", "print('nothing to see')\n" * 50)
-    got = plg.scan(repo, plg.DEFAULT_EXTENSIONS, patterns, registry_aware=False,
-                   absence_aware=False, router_aware=False,
-                   extra_filename_re=plg.DEPENDENCY_FILENAME_RE)
-    raw = plg.scan(repo, plg.DEFAULT_EXTENSIONS, patterns, strip=False, registry_aware=False,
-                   absence_aware=False, router_aware=False,
-                   extra_filename_re=plg.DEPENDENCY_FILENAME_RE)
-    as_tuples = lambda ms: [(m.path, m.line, m.pattern_class, m.text) for m in ms]  # noqa: E731
+    got = _scan(repo, patterns, registry_aware=False,
+                   absence_aware=False, router_aware=False, manifests=True)
+    raw = _scan(repo, patterns, strip=False, registry_aware=False,
+                   absence_aware=False, router_aware=False, manifests=True)
+    as_tuples = lambda ms: [(m.path, m.line, m.pattern_class) for m in ms]  # noqa: E731
     assert as_tuples(got) == _reference_scan(repo, patterns)
     assert as_tuples(raw) == _reference_scan(repo, patterns, strip=False)
     assert len(got) > 100

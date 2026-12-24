@@ -1,46 +1,30 @@
 """One run record per execution of one data-collection unit.
 
-`data_collection_plan_260914.md` §2 row 7 and §4.4; `alpha-engine-config-I10773`.
-
-**What this is.** :func:`run_unit` runs a callable as one named unit and writes a
+:func:`run_unit` runs a callable as one named unit and writes a
 ``data_run_manifest.v1`` record for it — on the success path, on the failure
 path, and on the path where the unit correctly had nothing to do. The record
 carries what the run read, what it published, how many rows landed, what it
 spent, what compute it burned, and where its full logs are.
 
-**Why it is here rather than in the collector.** It is the second adoption of
-crucible's ``crucible.runner.run_job`` + ``run_manifest.v2``
-(`shared-code-policy` §2: the second adoption is the signal, not the third).
-The data collector is the second consumer, so the pattern is lifted into the
-shared library rather than copied. It is a **sibling** of crucible's schema, not
-a copy: the collector keys its runs by ``unit_id`` (the audit's D01–D46) rather
-than by a crucible ``job``, identifies published objects by S3 ETag rather than
-by content hash, and carries a third status crucible genuinely does not have —
-``not_applicable``, for a cycle in which the unit was correctly asked to do
-nothing. Crucible's re-import onto this module is a tracked follow-up; until it
-lands crucible is unchanged, and for the data component this module is the only
-implementation.
+The record exists so a failure is as observable as a success: a dying run
+persists its work, its spend, its inputs and its cause of death, but never
+advances an artifact a detector reads as proof it finished. So the manifest
+write lives in a ``finally``, and :func:`run_unit` re-raises **after** the
+record is durable.
 
-**The rule the whole record exists for** (`observability-policy` §3.1): *the
-failure path writes the same telemetry as the success path, except the
-completion claim.* A dying run persists its work, its spend, its inputs and its
-cause of death; it never advances an artifact a detector reads as proof it
-finished. So the manifest write lives in a ``finally``, and :func:`run_unit`
-re-raises **after** the record is durable.
-
-**No third success state.** ``status`` is ``ok`` | ``failed`` |
-``not_applicable`` and nothing else. ``not_applicable`` is not a softer ``ok``:
-it means the unit did not run because it correctly had nothing to do, it
-requires a reason from :data:`NOT_APPLICABLE_REASONS`, and it is *counted* — a
-unit that answers ``not_applicable`` every cycle is a unit that has stopped
-working, and the board can see that only because the non-run left a record. A
-run that produced a partial or defective artifact is ``failed``.
+``status`` is ``ok`` | ``failed`` | ``not_applicable`` and nothing else.
+``not_applicable`` is not a softer ``ok``: it means the unit did not run
+because it correctly had nothing to do, it requires a reason from
+:data:`NOT_APPLICABLE_REASONS`, and it is *counted* — a unit that answers
+``not_applicable`` every cycle is a unit that has stopped working, and a
+consumer can see that only because the non-run left a record. A run that
+produced a partial or defective artifact is ``failed``.
 
 Usage::
 
     from nousergon_lib.run_manifest import S3ManifestSink, run_unit
 
-    sink = S3ManifestSink(bucket="alpha-engine-research")
+    sink = S3ManifestSink(bucket="example-research-bucket")
 
     def collect(ctx):
         ctx.record_input("metron/holdings_universe.json", etag=etag)
@@ -68,12 +52,11 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Generic, Protocol, TypedDict, TypeVar, cast
 
-# `resolve_code_sha` / `new_run_id` moved to `run_identity` (I10831 deliverable
-# 2) — neither reads or writes anything schema-shaped, so crucible's
-# `run_manifest.v2` can import them directly without coupling to this module's
-# `data_run_manifest.v1` contract. `REAL_SHA_RE` stays imported (not
-# re-derived) so this module's own sha-shape refusal below cannot drift from
-# `run_identity`'s.
+# `resolve_code_sha` and `new_run_id` are re-exported from `run_identity`:
+# neither reads or writes anything schema-shaped, so other producers can import
+# them without coupling to this module's `data_run_manifest.v1` contract.
+# `REAL_SHA_RE` is imported rather than re-derived so this module's sha-shape
+# refusal cannot drift from `run_identity`'s.
 from nousergon_lib.run_identity import (
     CODE_SHA_ENV,
     REAL_SHA_RE,
@@ -112,23 +95,21 @@ logger = logging.getLogger(__name__)
 #: const, asserted by ``tests/test_run_manifest.py`` so the two cannot drift.
 SCHEMA_VERSION = "data_run_manifest.v1"
 
-#: Where the records live, per plan §2 row 7. The full key is
+#: Where the records live. The full key is
 #: ``{prefix}/{unit_id}/{trading_day}/{run_id}.json``.
 DEFAULT_MANIFEST_PREFIX = "data_collection/runs"
 
 #: The CLOSED reason list a ``not_applicable`` status draws from. It grows only
-#: by PR, with the cycle that needed it named. A free-text reason is how a unit
-#: quietly stops being graded (`observability-policy` §3.5's N/A taxonomy is the
-#: same rule one level up).
+#: by PR. A free-text reason is how a unit quietly stops being graded.
 #:
-#: One line of semantics per member (`alpha-engine-config-I10831`):
+#: One line of semantics per member:
 #:
 #: * ``not_a_trading_day`` — the trading-calendar axis says this cycle has no
 #:   session at all (a weekend, a market holiday).
 #: * ``no_new_data_declared`` — an upstream explicitly declared there is
 #:   nothing new for THIS run to collect (a vendor feed with no fresh rows, a
 #:   target date already published). Prefer the two more specific members
-#:   below when the real cause is one of them; this stays the catch-all for
+#:   below when the real cause is one of them; this is the catch-all for
 #:   every other "declared nothing new" shape.
 #: * ``disabled_by_declaration`` — the unit itself is switched off by a
 #:   standing config declaration (a collector's ``enabled: false`` in
@@ -150,7 +131,7 @@ NOT_APPLICABLE_REASONS: frozenset[str] = frozenset(
 
 #: How an execution was started. Closed: an unknown trigger is a run nobody can
 #: attribute, and ``manual`` exists so a hand-run repair is COUNTED as one
-#: rather than disguised as a schedule (plan §4.4).
+#: rather than disguised as a schedule.
 TRIGGERS: frozenset[str] = frozenset(
     {"scheduled", "on_demand", "manual", "gha", "backfill", "rehearsal"}
 )
@@ -165,21 +146,16 @@ _REGION_ENVS = ("AWS_REGION", "AWS_DEFAULT_REGION")
 _UNIT_ID_RE = re.compile(r"^D[0-9]{2}[A-Z]?$")
 
 #: The final `reason` field's hard cap. Named so the cut site never carries a
-#: bare literal (`alpha-engine-config-I11358`) — the schema's own
-#: `reason.maxLength` (`contracts/data_run_manifest.schema.json`) is asserted
-#: against this constant in `tests/test_run_manifest.py`, so the two cannot
-#: drift.
+#: bare literal, and the schema's own `reason.maxLength`
+#: (`contracts/data_run_manifest.schema.json`) is asserted against this
+#: constant in `tests/test_run_manifest.py`, so the two cannot drift.
 REASON_MAX_LEN = 2000
 
-#: How a truncated reason is split. `nousergon-data/run_units.py::truncate_reason`
-#: (`alpha-engine-config-I11353`) solved this one layer up first: the failing
-#: entry of a window scan is typically the LAST thing a producer's exception
-#: message says, so a head-only cut (the previous behaviour here) drops
-#: precisely the cause and keeps only context nobody needed. 3:5 head:tail
-#: keeps enough of the head to name the exception type and enough of the tail
-#: to carry the failure detail. Lifted into the library on second adoption
-#: (`policy-shared-code`) so every producer through `run_unit` benefits, not
-#: only the one collector that first solved it for itself.
+#: How a truncated reason is split. The failing entry of a window scan is
+#: typically the LAST thing a producer's exception message says, so a head-only
+#: cut drops precisely the cause and keeps only context nobody needed. 3:5
+#: head:tail keeps enough of the head to name the exception type and enough of
+#: the tail to carry the failure detail.
 REASON_HEAD_RATIO = 3
 REASON_TAIL_RATIO = 5
 
@@ -190,9 +166,8 @@ def _truncate_reason(reason: str, *, max_len: int = REASON_MAX_LEN) -> tuple[str
     Returns ``(bounded, dropped_bytes)``. ``dropped_bytes`` is ``0`` when
     ``reason`` already fit — the caller uses that to decide whether
     ``reason_truncated_bytes`` belongs on the manifest at all. The marker
-    names the exact count removed, mirroring
-    ``nousergon-data/run_units.py::truncate_reason``'s marker shape, so a
-    reader can tell "two lines elided" from "this field is 4% of the story".
+    names the exact count removed, so a reader can tell "two lines elided"
+    from "this field is 4% of the story".
     """
     if len(reason) <= max_len:
         return reason, 0
@@ -217,16 +192,15 @@ class NotApplicable(Exception):
     ``reason`` must be a member of :data:`NOT_APPLICABLE_REASONS`. The manifest
     is still written — a non-run that leaves no record is indistinguishable
     from a unit that silently stopped running, which is the failure the whole
-    run-record objective exists to end.
+    run record exists to surface.
     """
 
     def __init__(self, reason: str, detail: str = "") -> None:
         if reason not in NOT_APPLICABLE_REASONS:
             raise ValueError(
                 f"not_applicable reason {reason!r} is not in the closed list "
-                f"{sorted(NOT_APPLICABLE_REASONS)}. The list grows only by PR, with "
-                "the cycle that needed the new reason named — a free-text reason is "
-                "how a unit quietly stops being graded."
+                f"{sorted(NOT_APPLICABLE_REASONS)}. The list grows only by PR — a "
+                "free-text reason is how a unit quietly stops being graded."
             )
         self.reason = reason
         self.detail = detail
@@ -341,8 +315,7 @@ class ManifestSink(Protocol):
     """Where :func:`run_unit` puts the record.
 
     A protocol rather than a hard-wired ``boto3`` call so a test, a local
-    rehearsal and a future non-S3 store are the same code path as production
-    (`principles.md` §2.8).
+    rehearsal and a future non-S3 store are the same code path as production.
     """
 
     def write(self, key: str, payload: bytes) -> str | None:
@@ -355,7 +328,7 @@ class ManifestSink(Protocol):
 #:
 #: * ``caller`` — the write site passed every field itself.
 #: * ``head_object`` — measured by a HeadObject against the sink's store right
-#:   after the write was recorded (alpha-engine-config-I10892).
+#:   after the write was recorded.
 #: * ``object_absent`` — the HeadObject answered 404: the key is not a single
 #:   object in the sink's bucket (an ArcticDB library reference such as
 #:   ``arcticdb/universe``, a prefix, or a key in another bucket).
@@ -396,20 +369,17 @@ class S3ManifestSink:
     It also answers :meth:`head` — an output object's version as it stands
     right after the unit recorded it — so every ``record_output`` carries the
     ``etag`` / ``version_id`` / ``bytes`` a later reader needs to fetch THAT
-    object rather than whatever a later run overwrote it with
-    (alpha-engine-config-I10892). ``head_key`` maps a recorded output key to the
-    physical key to look at, for a caller whose writes are redirected below the
-    S3 client (a shadow run's output root); the default is the key itself.
-    HeadObject needs ``s3:GetObject`` on the output key; a role without it
-    records ``version_capture: unavailable`` rather than failing the unit.
+    object rather than whatever a later run overwrote it with. ``head_key``
+    maps a recorded output key to the physical key to look at, for a caller
+    whose writes are redirected below the S3 client (a shadow run's output
+    root); the default is the key itself. HeadObject needs ``s3:GetObject`` on
+    the output key; a role without it records ``version_capture: unavailable``
+    rather than failing the unit.
 
     Every identity that runs a unit needs ``s3:PutObject`` on
     ``<bucket>/data_collection/runs/*`` — this is NOT implied by a unit's own
-    ``writes[]`` grants. The earlier claim here, that collector identities
-    already held ``alpha-engine-research/*``, was false for the dashboard box's
-    ``alpha-engine-dashboard-role``: D36 daily-news wrote all of its data and
-    then died on AccessDenied at this sink (2026-09-15). The grant is asserted
-    per writer role in ``nous-ergon-ops``.
+    ``writes[]`` grants, and a unit that publishes its data and then hits
+    AccessDenied here has still failed its run.
     """
 
     bucket: str
@@ -488,10 +458,9 @@ class LocalDirManifestSink:
 # ---------------------------------------------------------------------------
 # Identity and environment.
 #
-# `new_run_id` and `resolve_code_sha` live in `run_identity` (I10831
-# deliverable 2) and are imported at the top of this module; re-exported here
-# via `__all__` so existing importers of `nousergon_lib.run_manifest` keep
-# working unchanged.
+# `new_run_id` and `resolve_code_sha` live in `run_identity` and are imported at
+# the top of this module; re-exported here via `__all__` so importers of
+# `nousergon_lib.run_manifest` keep working unchanged.
 # ---------------------------------------------------------------------------
 
 
@@ -515,7 +484,7 @@ def _resolve_compute() -> ComputeRecord:
 
 
 def manifest_key(unit_id: str, trading_day: str, run_id: str, prefix: str = DEFAULT_MANIFEST_PREFIX) -> str:
-    """``{prefix}/{unit_id}/{trading_day}/{run_id}.json`` — plan §2 row 7."""
+    """``{prefix}/{unit_id}/{trading_day}/{run_id}.json``."""
     return f"{prefix.rstrip('/')}/{unit_id}/{trading_day}/{run_id}.json"
 
 
@@ -584,15 +553,14 @@ class UnitRun:
         counted zero" are different facts with opposite consequences, and the
         empty-but-fresh objective is computed from this number.
 
-        **The version is measured here, not passed in** (alpha-engine-config-I10892).
-        Unless the caller supplied ``etag``, ``bytes_`` and ``version_id`` all
-        three, the object is looked up through :attr:`object_head` and the
-        missing fields are filled from what the store says NOW — immediately
-        after the write this call records. That is what lets a later reader
-        fetch the exact object this run published after a subsequent run has
-        overwritten the key. How the fields were obtained is written as
-        ``version_capture`` (:data:`VERSION_CAPTURES`), so a ``null`` is never
-        ambiguous.
+        **The version is measured here, not passed in.** Unless the caller
+        supplied ``etag``, ``bytes_`` and ``version_id`` all three, the object
+        is looked up through :attr:`object_head` and the missing fields are
+        filled from what the store says NOW — immediately after the write this
+        call records. That is what lets a later reader fetch the exact object
+        this run published after a subsequent run has overwritten the key. How
+        the fields were obtained is written as ``version_capture``
+        (:data:`VERSION_CAPTURES`), so a ``null`` is never ambiguous.
         """
         if rows_out < 0:
             raise ValueError(f"rows_out must be >= 0, got {rows_out}")
@@ -661,7 +629,7 @@ class UnitRun:
         """One write-time guard's reading — including the ones that PASSED.
 
         A guard that records only when it fires is indistinguishable from a
-        guard that stopped running (`principles.md` §2.7).
+        guard that stopped running.
         """
         self.guards.append(
             {
@@ -787,7 +755,7 @@ def run_unit(
     if not _UNIT_ID_RE.match(unit_id):
         raise ValueError(
             f"unit_id {unit_id!r} is not an audit unit id (D01..D46, optionally suffixed). "
-            "The manifest's address and the board's denominator both come from this id, so "
+            "The manifest's address and the run denominator both come from this id, so "
             "a run that cannot name its unit is refused rather than filed where nobody looks."
         )
     if trigger not in TRIGGERS:
@@ -795,8 +763,7 @@ def run_unit(
     if not log_location:
         raise ValueError(
             "log_location is required — a manifest that summarises a run without saying "
-            "where to read its full logs turns every diagnosis into a search "
-            "(observability-policy §6.2)."
+            "where to read its full logs turns every diagnosis into a search."
         )
     resolved_sha = code_sha if code_sha is not None else resolve_code_sha()
     if not REAL_SHA_RE.match(resolved_sha):
@@ -840,7 +807,10 @@ def run_unit(
         )
     except BaseException as exc:  # noqa: BLE001 -- recorded and RE-RAISED below
         status = "failed"
-        raw_reason = f"{type(exc).__name__}: {exc}" or type(exc).__name__
+        # An exception with an empty message records its class name alone, not
+        # `"ValueError: "` (class name, colon, trailing space): the f-string
+        # always contains the class name, so an `or` fallback would be dead.
+        raw_reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
         reason, reason_truncated_bytes = _truncate_reason(raw_reason)
         raise
     finally:

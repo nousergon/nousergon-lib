@@ -257,7 +257,7 @@ def _event(tmp_path: Path, repo: _Repo, user_type: str = "User") -> Path:
     ev = {
         "pull_request": {
             "base": {"sha": repo.base},
-            "head": {"sha": repo.head()},
+            "head": {"sha": repo.head(), "ref": "claude/x"},
             "user": {"login": OWNER_LOGIN, "id": OWNER_ID, "type": user_type},
         },
         "repository": {"full_name": "nousergon/example"},
@@ -281,6 +281,22 @@ def test_bot_opened_pr_names_no_owner_unless_passed(tmp_path):
     assert g.main(["--repo", str(repo.path), "--event", str(ev)], get=_getter(repo)) == 0
     assert g.main(["--repo", str(repo.path), "--event", str(ev), "--owner-login", f"x, {OWNER_LOGIN}"],
                   get=_getter(repo)) == 1
+
+
+@pytest.mark.parametrize(("flag", "user_type", "trailer", "code"), [
+    (["--require-bot-opener"], "User", SESSION, 1),
+    (["--require-bot-opener"], "Bot", SESSION, 0),
+    (["--require-bot-opener"], "User", "", 0),
+    ([], "User", SESSION, 0),
+])
+def test_agent_work_does_not_merge_under_a_persons_name(tmp_path, capsys, flag, user_type, trailer, code):
+    """A squash is authored by the opener: correct agent commits still landed on main as the person."""
+    repo = _Repo(tmp_path / "r")
+    repo.commit(f"fix\n\n{trailer}\n", author=AGENT)
+    ev = _event(tmp_path, repo, user_type=user_type)
+    assert g.main(["--repo", str(repo.path), "--event", str(ev), *flag], get=_getter(repo)) == code
+    shown = "nousergon-agent-pr request open --repo example --head claude/x" in capsys.readouterr().out
+    assert shown == bool(code)
 
 
 def test_non_pull_request_event_passes(tmp_path):

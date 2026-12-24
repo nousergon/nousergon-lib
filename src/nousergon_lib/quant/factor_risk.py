@@ -17,8 +17,7 @@ is estimator-agnostic: it consumes any ``FactorRiskModel`` (B, F, D). Two
 estimators are supported as factor *sources*: the time-series factor-ETF
 regression here (``estimate_factor_model``), and — once wired — a universe-wide
 cross-sectional Fama-MacBeth build (the alpha-engine predictor's ``risk_model``).
-Both feed the same Σ=BFBᵀ+D core. See nousergon-lib OVERVIEW for the leverage
-rationale.
+Both feed the same Σ=BFBᵀ+D core.
 """
 
 from __future__ import annotations
@@ -172,7 +171,7 @@ def portfolio_risk(model: FactorRiskModel, weights: dict[str, float]) -> dict:
     total_var = factor_var + idio_var
 
     contrib = x * fx  # per-factor variance contribution; Σ = factor_var
-    # NB: zip() without strict= (added 3.10) — the lib targets 3.9; the iterables
+    # NB: zip() without strict=: the iterables
     # are equal-length by construction (factors, contrib, x, active are all length K).
     pct = {f: (float(c) / total_var if total_var > 0 else 0.0) for f, c in zip(model.factors, contrib)}
     return {

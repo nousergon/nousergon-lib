@@ -1,8 +1,8 @@
 """The environment registry resolver: environment is one setting.
 
 ``nousergon_lib.env`` is the ONLY reader of the fleet environment registry
-(``nous-ergon-ops/governance/environments.yaml``; clause ``ENV-REGISTRY`` of
-the delivery policy, plan S-03, ``alpha-engine-config-I12491``). Code asks it
+(clause ``ENV-REGISTRY`` of the delivery policy, plan S-03,
+``alpha-engine-config-I12491``). Code asks it
 for an account, region, bucket, stack, topic, instance or SSM prefix by ROLE
 and never names one literally (``ENV-NO-LITERALS``)::
 
@@ -16,13 +16,12 @@ and never names one literally (``ENV-NO-LITERALS``)::
 Which environment: ``resolve(name)`` if given, else ``$NE_ENV``, else the
 registry's declared ``default`` (``prod``).
 
-Which registry: ``$NE_ENV_REGISTRY`` (a local path) if set, else the copy
-packaged with this library (``environments.yaml`` beside this module). The
-packaged copy is a verbatim copy of the governance file; the private repo's CI
-validates its file with :func:`validate_registry` and fails when it differs
-from the copy in the pinned library (:func:`diff_against_packaged`). So a
-caller whose pin is behind resolves against an older registry rather than
-against nothing.
+Which registry: the ``registry`` argument if given, else ``$NE_ENV_REGISTRY``
+(a local path). There is no default. The registry's values (account ids,
+bucket names, instance ids, SSM prefixes) are the operator's private
+deployment facts, so this public library ships only the schema and the
+loader; the operator keeps the file in its private configuration and points
+``NE_ENV_REGISTRY`` at it. Neither set raises :class:`RegistryNotConfiguredError`.
 
 Everything fails loudly: an unknown environment, an unknown role, an unknown
 key anywhere in the document, a missing key, or a malformed value raises.
@@ -30,9 +29,12 @@ Nothing is guessed and nothing falls back to a literal.
 
 CLI (what the private repo's CI runs)::
 
-    python -m nousergon_lib.env check PATH   # schema-validate a registry file
-    python -m nousergon_lib.env parity PATH  # PATH vs the packaged copy
+    python -m nousergon_lib.env check [--registry PATH]  # schema and isolation
     python -m nousergon_lib.env show [NAME]  # print the resolved environment
+
+``check`` exits 1 when an environment is not isolated from the default one: a shared account or
+bucket, order routes, unmuted pages, fixed instances, the same start times, or a role that only one
+of the two declares. Its options name each allowed exception.
 """
 
 from __future__ import annotations
@@ -40,24 +42,26 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypeVar, cast
+from typing import Annotated, Literal, TypeVar, cast
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
+from krepis.safe_errors import invalid_fields
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, ValidationError, model_validator
+from pydantic_core import PydanticCustomError
+
+from nousergon_lib.yaml_strict import UnreadableError, load_private
 
 __all__ = [
     "ALERT_ROUTING_DIGEST",
     "ALERT_ROUTING_PAGE",
     "ENV_VAR",
     "REGISTRY_VAR",
-    "PACKAGED_REGISTRY",
     "SCHEMA_VERSION",
     "EnvRegistryError",
+    "RegistryNotConfiguredError",
     "RegistrySchemaError",
     "UnknownEnvironmentError",
     "UnknownRoleError",
@@ -67,16 +71,15 @@ __all__ = [
     "validate_registry",
     "environment_names",
     "current_name",
+    "registry_path",
     "resolve",
-    "diff_against_packaged",
+    "isolation_errors",
 ]
 
 #: Selects the environment. Unset means the registry's ``default``.
 ENV_VAR = "NE_ENV"
-#: Overrides which registry file is read (tests, and the private repo's CI).
+#: The path of the operator's private registry file. Required: there is no default.
 REGISTRY_VAR = "NE_ENV_REGISTRY"
-#: The registry copy shipped with this library.
-PACKAGED_REGISTRY = Path(__file__).parent / "environments.yaml"
 #: The only schema version this resolver reads.
 SCHEMA_VERSION = 1
 
@@ -89,6 +92,10 @@ ALERT_ROUTING_DIGEST = "digest"
 
 class EnvRegistryError(Exception):
     """Base class for every environment-registry failure."""
+
+
+class RegistryNotConfiguredError(EnvRegistryError):
+    """No registry path was given and ``$NE_ENV_REGISTRY`` is unset."""
 
 
 class RegistrySchemaError(EnvRegistryError, ValueError):
@@ -115,23 +122,31 @@ class RoutingNotAllowedError(EnvRegistryError, ValueError):
 
 # --------------------------------------------------------------------- schema
 
-_ROLE = r"^[a-z][a-z0-9_]*$"
-_ENV_NAME = re.compile(r"^[a-z][a-z0-9-]*$")
-_ROLE_RE = re.compile(_ROLE)
+# A rejected registry is reported as fields and error types, never as values. Each
+# pattern is a field type, so its error names the section; each rule that spans
+# fields raises an error type of its own.
+_Role = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*$")]
+_EnvName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*$")]
+_Bucket = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]$")]
+_Stack = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9\-]{0,127}$")]
+_Topic = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_\-]{1,256}$")]
+_Instance = Annotated[str, StringConstraints(pattern=r"^i-[0-9a-f]{8,17}$")]
+_SsmPrefix = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]*/$")]
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    # YAML spells infinity `.inf`: as a spend cap it would be no cap, so no number may be infinite or NaN.
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
 
 
 class _Store(_Strict):
-    bucket: str = Field(pattern=_ROLE)
+    bucket: _Role
     prefix: str = Field(pattern=r"^[A-Za-z0-9_.\-/]*[A-Za-z0-9_.\-]$|^$")
 
 
 class _Universe(_Strict):
     scope: str = Field(pattern=r"^(full|subset)$")
-    bucket: str = Field(pattern=_ROLE)
+    bucket: _Role
     key: str = Field(pattern=r"^[A-Za-z0-9_.\-/]+$")
 
 
@@ -146,15 +161,12 @@ class _Trader(_Strict):
     #: empty list is a statement: this environment never routes (staging,
     #: S-19, ``alpha-engine-config-I12685``). Deny is the only reading of a
     #: route that is not listed.
-    routing_allowed: list[str]
+    routing_allowed: list[_Role]
 
     @model_validator(mode="after")
     def _check(self) -> _Trader:
-        for route in self.routing_allowed:
-            if not _ROLE_RE.match(route):
-                raise ValueError(f"trader.routing_allowed: {route!r} must match {_ROLE}")
         if len(set(self.routing_allowed)) != len(self.routing_allowed):
-            raise ValueError(f"trader.routing_allowed repeats a route: {self.routing_allowed}")
+            raise PydanticCustomError("repeated_route", "routing_allowed repeats a route")
         return self
 
 
@@ -164,75 +176,48 @@ class _StateStore(_Strict):
     neon_branch: str | None = Field(pattern=r"^[a-z0-9][a-z0-9_\-]*$")
 
 
-_BUCKET_NAME = r"^[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]$"
-
-
 class _Environment(_Strict):
     account: str = Field(pattern=r"^[0-9]{12}$")
     region: str = Field(pattern=r"^[a-z]{2}(-gov)?-[a-z]+-[0-9]$")
-    buckets: dict[str, str] = Field(min_length=1)
-    stores: dict[str, _Store]
-    stacks: dict[str, str]
+    buckets: dict[_Role, _Bucket] = Field(min_length=1)
+    stores: dict[_Role, _Store]
+    stacks: dict[_Role, _Stack]
     state_store: _StateStore
-    topics: dict[str, str]
-    instances: dict[str, str]
-    ssm_prefixes: dict[str, str]
+    topics: dict[_Role, _Topic]
+    instances: dict[_Role, _Instance]
+    ssm_prefixes: dict[_Role, _SsmPrefix]
     llm_cap_usd: float = Field(ge=0)
     alert_routing: Literal["page", "digest"]
     trader: _Trader
     universe: _Universe
-    schedules_et: dict[str, _Schedule]
+    schedules_et: dict[_Role, _Schedule]
 
     @model_validator(mode="after")
     def _check(self) -> _Environment:
-        checks: list[tuple[str, Mapping[str, object], str | None]] = [
-            ("buckets", self.buckets, _BUCKET_NAME),
-            ("stores", self.stores, None),
-            ("stacks", self.stacks, r"^[A-Za-z][A-Za-z0-9\-]{0,127}$"),
-            ("topics", self.topics, r"^[A-Za-z0-9_\-]{1,256}$"),
-            ("instances", self.instances, r"^i-[0-9a-f]{8,17}$"),
-            ("ssm_prefixes", self.ssm_prefixes, r"^/[A-Za-z0-9_.\-/]*/$"),
-            ("schedules_et", self.schedules_et, None),
-        ]
-        for section, mapping, value_re in checks:
-            for role, value in mapping.items():
-                if not _ROLE_RE.match(role):
-                    raise ValueError(f"{section}: role {role!r} must match {_ROLE}")
-                if value_re is not None and (not isinstance(value, str) or not re.match(value_re, value)):
-                    raise ValueError(f"{section}.{role}: {value!r} must match {value_re}")
-        for role, store in self.stores.items():
-            if store.bucket not in self.buckets:
-                raise ValueError(f"stores.{role}.bucket: {store.bucket!r} is not a declared bucket role")
+        if any(store.bucket not in self.buckets for store in self.stores.values()):
+            raise PydanticCustomError("unknown_store_bucket", "a store names a bucket role that is not declared")
         if self.universe.bucket not in self.buckets:
-            raise ValueError(f"universe.bucket: {self.universe.bucket!r} is not a declared bucket role")
+            raise PydanticCustomError("unknown_universe_bucket", "the universe names a bucket role that is not declared")
         return self
 
 
 class _Registry(_Strict):
     schema_version: int
     default: str
-    environments: dict[str, _Environment] = Field(min_length=1)
+    environments: dict[_EnvName, _Environment] = Field(min_length=1)
 
     @model_validator(mode="after")
     def _check(self) -> _Registry:
         if self.schema_version != SCHEMA_VERSION:
-            raise ValueError(
-                f"schema_version {self.schema_version} is not supported (this resolver reads {SCHEMA_VERSION})"
-            )
-        for name in self.environments:
-            if not _ENV_NAME.match(name):
-                raise ValueError(f"environment name {name!r} must match {_ENV_NAME.pattern}")
+            raise PydanticCustomError("unsupported_schema_version", "this resolver reads another schema_version")
         if self.default not in self.environments:
-            raise ValueError(f"default {self.default!r} is not a declared environment")
+            raise PydanticCustomError("unknown_default_environment", "default is not a declared environment")
         # A consumer that sets no NE_ENV gets the default, so the default must
         # page: a registry edit can make a declared environment digest-only, but
         # never the one every unconfigured process resolves (fails toward the
         # operator, as krepis.alerts' own defaults do; I12508).
         if self.environments[self.default].alert_routing != ALERT_ROUTING_PAGE:
-            raise ValueError(
-                f"default environment {self.default!r} must have alert_routing: {ALERT_ROUTING_PAGE}, "
-                f"got {self.environments[self.default].alert_routing!r}"
-            )
+            raise PydanticCustomError("default_must_page", "the default environment's alerts must page")
         return self
 
 
@@ -243,33 +228,32 @@ def validate_registry(doc: object) -> _Registry:
     try:
         return _Registry.model_validate(dict(cast(Mapping[object, object], doc)))
     except ValidationError as exc:
-        raise RegistrySchemaError(f"environment registry does not match the schema:\n{exc}") from exc
+        raise RegistrySchemaError(f"environment registry: {invalid_fields(exc, _Registry)}") from None
 
 
 # ------------------------------------------------------------------- loading
 
 
-def _registry_path(path: str | os.PathLike[str] | None) -> Path:
+def registry_path(path: str | os.PathLike[str] | None = None) -> Path:
+    """``path`` if given, else ``$NE_ENV_REGISTRY``; raise when neither is set."""
     if path is not None:
         return Path(path)
-    override = os.environ.get(REGISTRY_VAR, "").strip()
-    return Path(override) if override else PACKAGED_REGISTRY
-
-
-def _read(path: Path) -> object:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise EnvRegistryError(f"cannot read environment registry {path}: {exc}") from exc
-    try:
-        return yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise RegistrySchemaError(f"environment registry {path} is not valid YAML: {exc}") from exc
+    configured = os.environ.get(REGISTRY_VAR, "").strip()
+    if not configured:
+        raise RegistryNotConfiguredError(
+            f"no environment registry: set ${REGISTRY_VAR} to the operator's private registry file "
+            "(or pass registry=). nousergon-lib ships no deployment values."
+        )
+    return Path(configured)
 
 
 def load_registry(path: str | os.PathLike[str] | None = None) -> _Registry:
-    """Read and validate the registry (``path``, ``$NE_ENV_REGISTRY``, or packaged)."""
-    return validate_registry(_read(_registry_path(path)))
+    """Read and validate the registry (``path``, else ``$NE_ENV_REGISTRY``)."""
+    try:
+        document = load_private(registry_path(path))
+    except UnreadableError as exc:
+        raise EnvRegistryError(f"environment registry: {exc}") from None
+    return validate_registry(document)
 
 
 def environment_names(path: str | os.PathLike[str] | None = None) -> list[str]:
@@ -293,8 +277,7 @@ def _lookup(section: str, mapping: Mapping[str, _T], role: str, env: str) -> _T:
     try:
         return mapping[role]
     except KeyError:
-        known = ", ".join(sorted(mapping)) or "(none)"
-        raise UnknownRoleError(f"environment {env!r} declares no {section} role {role!r}; declared: {known}") from None
+        raise UnknownRoleError(f"environment {env!r} declares no {section} role {role!r}") from None
 
 
 @dataclass(frozen=True)
@@ -351,10 +334,7 @@ class Environment:
         environment that lists none (staging) refuses every route.
         """
         if route not in self._spec.trader.routing_allowed:
-            allowed = ", ".join(self._spec.trader.routing_allowed) or "(none: this environment never routes)"
-            raise RoutingNotAllowedError(
-                f"environment {self.name!r} does not allow order route {route!r}; allowed: {allowed}"
-            )
+            raise RoutingNotAllowedError(f"environment {self.name!r} does not allow order route {route!r}")
 
     def schedule_et(self, role: str) -> tuple[str, str]:
         """``(days, "HH:MM")`` in America/New_York for a declared schedule."""
@@ -378,10 +358,9 @@ def resolve(name: str | None = None, *, registry: str | os.PathLike[str] | None 
     chosen = name or os.environ.get(ENV_VAR, "").strip() or reg.default
     spec = reg.environments.get(chosen)
     if spec is None:
-        known = ", ".join(reg.environments)
         source = "argument" if name else (f"${ENV_VAR}" if os.environ.get(ENV_VAR, "").strip() else "default")
         raise UnknownEnvironmentError(
-            f"environment {chosen!r} (from {source}) is not declared in the registry; declared: {known}"
+            f"environment {chosen!r} (from {source}) is not declared in the registry"
         )
     return Environment(
         name=chosen,
@@ -395,34 +374,129 @@ def resolve(name: str | None = None, *, registry: str | os.PathLike[str] | None 
     )
 
 
-# -------------------------------------------------------------------- parity
+# ----------------------------------------------------------------- isolation
 
 
-def diff_against_packaged(path: str | os.PathLike[str]) -> list[str]:
-    """Differences between ``path`` and the packaged copy, as readable lines.
+def isolation_errors(
+    registry: str | os.PathLike[str] | None = None,
+    *,
+    default_routes: Collection[str] = (),
+    default_only: Collection[str] = (),
+    shared_stores: Collection[str] = (),
+    same_time: Collection[str] = (),
+) -> list[str]:
+    """How the non-default environments fail to be isolated from the default one.
 
-    Compared after parsing, so comments and formatting never count; both
-    sides must also pass the schema. Empty list means in sync.
+    The default environment is production: it owns the data, routes orders and
+    pages. Every other environment runs in its own account, writes only its own
+    buckets, reads the default's data of record in place, never routes, never
+    pages, holds no fixed instance, spends less on models, and starts its jobs
+    at other times. The schema cannot say this, because each environment is
+    valid on its own.
+
+    Resources are compared by the name AWS sees, under whatever role either
+    environment gives it: two roles can point at one bucket. An exception is
+    therefore always named by the caller or by a role, never by a value.
+
+    Roles are compared both ways: another environment declares every role the
+    default does, except those named in ``default_only``, and no other. A role
+    gone from every environment at once is not seen. An exception that names
+    nothing, or is not used, is an error too.
+
+    ``default_routes`` is exactly what the default environment may route to.
+    ``default_only`` names the ``section.role`` entries only the default has.
+    ``shared_stores`` names the stores the others read from the default's bucket.
+    ``same_time`` names the schedules that start at the default's own time.
     """
-    theirs = cast(dict[str, JsonValue], load_registry(path).model_dump())
-    ours = cast(dict[str, JsonValue], load_registry(PACKAGED_REGISTRY).model_dump())
-    out: list[str] = []
+    reg = load_registry(registry)
+    default = reg.environments[reg.default]
+    errors: list[str] = []
+    if sorted(default.trader.routing_allowed) != sorted(default_routes):
+        errors.append(f"{reg.default}: trader.routing_allowed is not exactly the expected {sorted(default_routes)}")
+    others = {name: spec for name, spec in reg.environments.items() if name != reg.default}
+    if not others:
+        errors.append(f"no environment besides the default {reg.default!r} is declared")
+    entries = [entry.partition(".")[::2] for entry in default_only]
+    named = [*entries, *(("stores", role) for role in shared_stores), *(("schedules_et", role) for role in same_time)]
+    errors += [
+        f"{reg.default}: {section}.{role} is named as an exception but not declared"
+        for section, role in named
+        if role not in _roles(default, section)
+    ]
 
-    def walk(a: JsonValue, b: JsonValue, where: str) -> None:
-        if isinstance(a, dict) and isinstance(b, dict):
-            for k in sorted(set(a) | set(b)):
-                here = f"{where}.{k}" if where else str(k)
-                if k not in b:
-                    out.append(f"{here}: only in {path}")
-                elif k not in a:
-                    out.append(f"{here}: only in the packaged copy")
-                else:
-                    walk(a[k], b[k], here)
-        elif a != b:
-            out.append(f"{where}: {path} has {a!r}, packaged copy has {b!r}")
+    def uri(spec: _Environment, store: _Store | _Universe) -> tuple[str, str]:
+        return spec.buckets[store.bucket], store.prefix if isinstance(store, _Store) else store.key
 
-    walk(theirs, ours, "")
-    return out
+    for name, spec in others.items():
+        expected = [
+            (spec.account != default.account, "account is the default environment's"),
+            (spec.region == default.region, "region differs from the default environment's"),
+            (not spec.trader.routing_allowed, "trader.routing_allowed must be empty: only the default environment routes"),
+            (spec.alert_routing == ALERT_ROUTING_DIGEST, f"alert_routing must be {ALERT_ROUTING_DIGEST}"),
+            (not spec.instances, "instances must be empty: a fixed instance belongs to the default environment"),
+            (0 < spec.llm_cap_usd < default.llm_cap_usd, "llm_cap_usd must be above 0 and below the default environment's"),
+            (spec.state_store.neon_branch != default.state_store.neon_branch, "state_store is the default environment's"),
+            (
+                (spec.universe.scope, uri(spec, spec.universe)) == (default.universe.scope, uri(default, default.universe)),
+                "universe must be the one the default environment reads",
+            ),
+        ]
+        errors += [f"{name}: {message}" for holds, message in expected if not holds]
+
+        muted = spec.topics.get("pages_muted", "")
+        heard = {topic for role, topic in default.topics.items() if role != "pages_muted"}
+        if not muted.endswith("-muted") or muted in heard:
+            errors.append(f"{name}: topics.pages_muted must end in -muted and be no other topic of {reg.default}")
+        errors += [f"{name}: topics.{role} is not the muted topic" for role, topic in spec.topics.items() if topic != muted]
+
+        # The one shared pair is the bucket role both environments read the universe from.
+        errors += [
+            f"{name}: buckets.{role} is {reg.default}'s buckets.{theirs}"
+            for role, bucket in spec.buckets.items()
+            for theirs, taken in default.buckets.items()
+            if bucket == taken and not (role == theirs == default.universe.bucket)
+        ]
+        for role in shared_stores:
+            ours, theirs = spec.stores.get(role), default.stores.get(role)
+            if ours is None or theirs is None or uri(spec, ours) != uri(default, theirs):
+                errors.append(f"{name}: stores.{role} must be exactly the default environment's data of record")
+        errors += [
+            f"{name}: stores.{role} is in a bucket of {reg.default} and is not a shared store"
+            for role, store in spec.stores.items()
+            if role not in shared_stores and spec.buckets[store.bucket] in default.buckets.values()
+        ]
+
+        for section in ("buckets", "stores", "stacks", "topics", "instances", "ssm_prefixes", "schedules_et"):
+            ours, theirs = _roles(spec, section).keys(), _roles(default, section).keys()
+            only = {role for part, role in entries if part == section}
+            errors += [f"{name}: {section}.{role} has no counterpart in {reg.default}" for role in sorted(ours - theirs)]
+            errors += [f"{name}: {section}.{role} is missing" for role in sorted(theirs - only - ours)]
+        for section, only in entries:
+            value = _roles(default, section).get(only)
+            errors += [
+                f"{name}: {section}.{role} is {section}.{only}, which belongs to {reg.default} only"
+                for role, theirs in _roles(spec, section).items()
+                if role == only or theirs == value
+            ]
+        errors += [
+            f"{name}: stacks.{role} is not the stack {reg.default} runs"
+            for role, stack in spec.stacks.items()
+            if stack != default.stacks.get(role, stack)
+        ]
+        for role, schedule in spec.schedules_et.items():
+            if role in default.schedules_et:
+                same = schedule.time_et == default.schedules_et[role].time_et
+                if same and role not in same_time:
+                    errors.append(f"{name}: schedules_et.{role} starts at the same time as {reg.default}")
+                elif role in same_time and not same:
+                    errors.append(f"{name}: schedules_et.{role} is named as an exception but starts at another time")
+    return errors
+
+
+def _roles(spec: _Environment, section: str) -> dict[str, object]:
+    """One section's role -> value mapping; empty for a name that is not a role section."""
+    mapping = cast(object, getattr(spec, section, None))
+    return cast(dict[str, object], mapping) if isinstance(mapping, dict) else {}
 
 
 # ----------------------------------------------------------------------- CLI
@@ -430,34 +504,38 @@ def diff_against_packaged(path: str | os.PathLike[str]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
-        prog="python -m nousergon_lib.env", description="Fleet environment registry: validate, compare, resolve."
+        prog="python -m nousergon_lib.env", description="Fleet environment registry: validate, resolve."
     )
     sub = p.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("check", help="schema-validate a registry file")
-    c.add_argument("path")
-    q = sub.add_parser("parity", help="compare a registry file with the packaged copy")
-    q.add_argument("path")
+    c = sub.add_parser("check", help="validate a registry file and the isolation of its non-default environments")
+    c.add_argument("--registry", help=f"the registry file (default: ${REGISTRY_VAR})")
+    c.add_argument("--default-route", action="append", default=[], metavar="ROUTE",
+                   help="an order route the default environment allows; it must allow exactly these, none if unset (repeatable)")
+    c.add_argument("--default-only", action="append", default=[], metavar="SECTION.ROLE",
+                   help="a role only the default environment may declare (repeatable)")
+    c.add_argument("--shared-store", action="append", default=[], metavar="ROLE",
+                   help="a store the others read from the default environment's bucket (repeatable)")
+    c.add_argument("--same-time", action="append", default=[], metavar="ROLE",
+                   help="a schedule that may start at the default environment's time (repeatable)")
     s = sub.add_parser("show", help="print one resolved environment as JSON")
     s.add_argument("name", nargs="?")
     args = p.parse_args(argv)
     try:
         if args.cmd == "check":
-            reg = load_registry(args.path)
-            print(f"OK: {args.path} declares {', '.join(reg.environments)} (default {reg.default})")
-            return 0
-        if args.cmd == "parity":
-            diffs = diff_against_packaged(args.path)
-            if diffs:
-                print(f"DRIFT: {args.path} differs from the registry packaged in nousergon-lib:", file=sys.stderr)
-                for d in diffs:
-                    print(f"  {d}", file=sys.stderr)
-                print(
-                    f"Fix: copy {args.path} verbatim to nousergon-lib "
-                    "src/nousergon_lib/environments.yaml in a PR, then move the pin.",
-                    file=sys.stderr,
-                )
+            path = registry_path(args.registry)
+            errors = isolation_errors(
+                path,
+                default_routes=args.default_route,
+                default_only=args.default_only,
+                shared_stores=args.shared_store,
+                same_time=args.same_time,
+            )
+            for error in errors:
+                print(f"ERROR: {error}", file=sys.stderr)
+            if errors:
                 return 1
-            print(f"OK: {args.path} matches the packaged copy")
+            reg = load_registry(path)
+            print(f"OK: {path} declares {', '.join(reg.environments)} (default {reg.default}); isolation holds")
             return 0
         print(json.dumps(resolve(args.name).as_dict(), indent=2, sort_keys=True))
         return 0

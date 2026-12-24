@@ -20,3 +20,7 @@ are accepted under the MIT inbound license (see CONTRIBUTING.md).
 The host release module and its tests adapt portions of nousergon/praxis
 revision 69b9f687ea52ce008ba3c981bfd4aed43287fa27. The upstream source is
 available under the Apache License, Version 2.0, reproduced in LICENSE-praxis.
+
+The release channel module and its tests adapt portions of nousergon/praxis
+revision f30c237165c31e101fafc8c81a6e27991ee5bc3b (src/praxis/release_channel.py,
+tests/test_release_channel.py) under the same Apache License, Version 2.0.

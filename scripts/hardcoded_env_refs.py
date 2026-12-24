@@ -21,8 +21,9 @@ shebang on an extensionless file). Docs, changelogs and history are exempt:
 ``*.md``/``*.txt`` and friends never match the extension list, and the
 ``EXEMPT_DIRS`` / ``EXEMPT_STEMS`` below cover doc trees, changelog
 fragments and audit evidence. Git history is never read -- the scan surface is
-``git ls-files``. The registry the literals belong in
-(``governance/environments.yaml`` and its packaged copy) is exempt by path.
+``git ls-files``. The private registry the literals belong in
+(``governance/environments.yaml``) is exempt by path; a public repository ships
+no copy of it.
 
 SHRINK-ONLY
 -----------
@@ -93,7 +94,7 @@ KINDS: tuple[str, ...] = tuple(PATTERNS)
 FIX_HINT = (
     "resolve it through nousergon_lib.env "
     '(env.resolve().account / .bucket("research") / .s3_uri(...)); '
-    "the values live in nous-ergon-ops governance/environments.yaml (ENV-NO-LITERALS)"
+    "the values live in the operator's private registry, read through NE_ENV_REGISTRY (ENV-NO-LITERALS)"
 )
 
 #: Executable code and infrastructure. Docs (.md, .rst, .txt, .html), data
@@ -159,7 +160,6 @@ EXEMPT_STEMS = frozenset({"CHANGELOG", "HISTORY", "CHANGES"})
 EXEMPT_PATHS = frozenset(
     {
         "governance/environments.yaml",
-        "src/nousergon_lib/environments.yaml",
         "scripts/hardcoded_env_refs.py",
         BASELINE_NAME,
     }

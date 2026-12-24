@@ -85,6 +85,13 @@ entries:
     tracking: alpha-engine-config-I9263
 
   - path: src/nousergon_lib/egress/routes.v1.json
+    pattern: openai:base_url
+    reason: >-
+      Route contract `upstream_host` -- see the anthropic entry above.
+    expires: 2027-02-28
+    tracking: alpha-engine-config-I11792
+
+  - path: src/nousergon_lib/egress/routes.v1.json
     pattern: deepseek:base_url
     reason: >-
       Route contract `upstream_host` -- see the anthropic entry above.
@@ -126,14 +133,14 @@ entries:
     reason: >-
       The predecessor single-vendor guard's own detection patterns and
       rationale. A guard implementation is not a call site.
-    expires: 2026-12-31
+    expires: 2027-01-31
     tracking: alpha-engine-config-I15056
 
   - path: scripts/openrouter_guard.py
     pattern: openrouter:env_key
     reason: >-
       Same as above -- the predecessor guard's own patterns.
-    expires: 2026-12-31
+    expires: 2027-01-31
     tracking: alpha-engine-config-I15056
 
   - path: tests/test_openrouter_guard.py
@@ -141,14 +148,14 @@ entries:
     reason: >-
       Fixture repos the predecessor guard's tests construct to assert it
       detects linkage. No network call is made.
-    expires: 2026-12-31
+    expires: 2027-01-31
     tracking: alpha-engine-config-I15056
 
   - path: tests/test_openrouter_guard.py
     pattern: openrouter:env_key
     reason: >-
       Same as above -- guard test fixtures.
-    expires: 2026-12-31
+    expires: 2027-01-31
     tracking: alpha-engine-config-I15056
 
   - path: .github/workflows/openrouter-guard.yml
@@ -156,14 +163,14 @@ entries:
     reason: >-
       The predecessor guard's reusable-workflow header describing what it
       scans for.
-    expires: 2026-12-31
+    expires: 2027-01-31
     tracking: alpha-engine-config-I15056
 
   - path: .github/workflows/openrouter-guard.yml
     pattern: openrouter:env_key
     reason: >-
       Same as above -- workflow header prose.
-    expires: 2026-12-31
+    expires: 2027-01-31
     tracking: alpha-engine-config-I15056
 
   - path: .openrouter-allowlist.yaml
@@ -171,7 +178,7 @@ entries:
     reason: >-
       The predecessor guard's own baseline file, whose `reason` prose names
       the strings it clears.
-    expires: 2026-12-31
+    expires: 2027-01-31
     tracking: alpha-engine-config-I15056
 
   # -- a secret-scanner's name list --
@@ -198,7 +205,64 @@ entries:
     tracking: alpha-engine-config-I11792
 
   - path: tests/test_egress_routes_contract.py
+    pattern: openai:base_url
+    reason: Contract assertion for a provider endpoint. The test reads the packaged artifact.
+    expires: "2027-02-28"
+    tracking: alpha-engine-config-I11792
+
+  - path: tests/test_egress_routes_contract.py
     pattern: deepinfra:base_url
     reason: Contract assertion for a provider endpoint. The test reads the packaged artifact.
     expires: "2027-02-28"
     tracking: alpha-engine-config-I11792
+
+  # -- embeddings: a real direct linkage, moving behind the router --
+
+  - path: src/nousergon_lib/rag/embeddings.py
+    pattern: voyage:sdk_client
+    reason: >-
+      The embedding call moves behind the krepis router (planned krepis work),
+      after which the direct SDK import goes.
+    expires: 2027-01-31
+
+  - path: src/nousergon_lib/rag/embeddings.py
+    pattern: voyage:env_key
+    reason: >-
+      The embedding call moves behind the krepis router (planned krepis work),
+      after which the direct SDK import goes.
+    expires: 2027-01-31
+
+  - path: tests/test_embeddings.py
+    pattern: voyage:env_key
+    reason: >-
+      Test of the embedding client above; it goes when that client does.
+    expires: 2027-01-31
+
+  - path: tests/test_secret_scan.py
+    pattern: voyage:env_key
+    reason: >-
+      The list of credential names the secret scanner must recognise.
+    expires: 2027-02-28
+
+  - path: src/nousergon_lib/egress/routes.v1.json
+    pattern: moonshot:base_url
+    reason: >-
+      Route contract `upstream_host` -- see the anthropic entry above.
+    expires: 2027-02-28
+
+  - path: src/nousergon_lib/egress/routes.v1.json
+    pattern: zai:base_url
+    reason: >-
+      Route contract `upstream_host` -- see the anthropic entry above.
+    expires: 2027-02-28
+
+  # -- the spend monitor: reads bills, never calls a model --
+
+  - path: src/nousergon_lib/spend/meters.py
+    pattern: deepinfra:base_url
+    reason: >-
+      DeepInfra's billing endpoint (/payment/usage). It returns the account's
+      month-to-date cost; no model is called or selected, and the router does
+      not serve this path.
+    expires: 2027-02-28
+    tracking: alpha-engine-config-I9263

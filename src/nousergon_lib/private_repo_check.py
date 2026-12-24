@@ -12,19 +12,23 @@ classifies tracked Python files and top-level GitHub Actions workflows as
 Python module the change ADDS that classifies as generic is refused: it belongs in a public home.
 A generic file the change only edits, renames, or that is a test or package marker, is a warning.
 A reviewed exemption file at the head lets a module the rules cannot read as private (strategy
-logic, for example) stay, with a written reason and a re-examination date.
+logic, for example) stay, with a written reason and a re-examination date:
+``{"path/to/module.py": {"reason": "...", "reexam": "YYYY-MM-DD"}}``. An entry that is malformed, or
+that names a file that is gone, is a file this cannot grade (exit 2).
 
 Every deployment-specific fact is an INPUT, never a constant here:
 
-* account IDs, bucket names and SSM parameter prefixes come from the environment registry this
-  library already ships (``nousergon_lib/environments.yaml``), or ``--environments``;
+* account IDs, bucket names and SSM parameter prefixes come from the operator's private
+  environment registry, ``--environments``. Without it they are recognised by shape and the run says
+  so: a shape misses a bucket named only in prose and counts some paths that are not parameters;
 * registered resource names, organisation hostname suffixes and ruling authors come from
   ``--resource-catalog`` (a JSON file the private repository owns). Without it those three checks
   are skipped and the run says so;
-* credential-shaped values are found by ``gitleaks`` with the library's packaged config.
+* credential-shaped values are found by ``gitleaks`` with krepis's packaged scanner rules.
 
 Exit codes are the contract: 0 nothing refused, 1 at least one new generic module, 2 could not
-grade (missing scanner, bad input file, unreachable merge base). Stdlib + ``pyyaml``.
+grade (missing scanner, bad input file, unreachable merge base). Needs ``git`` and ``gitleaks`` on
+``PATH``.
 
 Deterministic matching can miss implicit strategy, prose or an undocumented weakness, which is
 what the exemption file is for; it can never prove a file private, only find named facts.
@@ -47,6 +51,7 @@ from pathlib import Path
 from typing import cast
 
 from nousergon_lib.cost_gate.grade import MergeBaseUnreachable, merge_base, resolve_root
+from nousergon_lib.egress import krepis_dlp_config_dir
 
 CLASSES = ("private", "split", "generic")
 WORKFLOW = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$")
@@ -55,9 +60,6 @@ MAX_SPLIT_SETTINGS = 8
 TEST_FILE = re.compile(r"(?:^|/)(?:tests?/|test_[^/]*\.py$|[^/]*_test\.py$|conftest\.py$)")
 DEFAULT_EXEMPTIONS = "governance/private-code-exemptions.json"
 DEFAULT_PUBLIC_HOME = "a public repository"
-_PACKAGE = Path(__file__).resolve().parent
-DEFAULT_REGISTRY = _PACKAGE / "environments.yaml"
-DEFAULT_GITLEAKS_CONFIG = _PACKAGE / "egress" / "gitleaks-custom.toml"
 CATALOG_KEYS = frozenset({"resource_names", "hostname_suffixes", "ruling_authors"})
 _REEXAM = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -68,7 +70,7 @@ RULES = {
     "AWS resource name": re.compile(
         r"\b(?:FunctionName|StateMachineName|LogGroupName|RoleName|QueueName|StackName|TableName|"
         r"Bucket|RoleArn|Cluster|Service|TargetGroupName|RuleName|ScheduleName)['\"]?\s*[:=]\s*"
-        r"""['"](?:[A-Za-z0-9_]+[-./])+[A-Za-z0-9_.-]+['"]"""
+        r"""['"][A-Za-z0-9_]+[-./][A-Za-z0-9_./-]+['"]"""
         r"|--(?:function-name|state-machine-name|log-group-name|role-name|queue-name|stack-name|"
         r"table-name|bucket|cluster|service|rule|group-name)(?:=|\s+)['\"]?[A-Za-z0-9_]+(?:[-./][A-Za-z0-9_]+)+",
         re.IGNORECASE,
@@ -82,7 +84,7 @@ RULES = {
     ),
     "private issue text": re.compile(r"\b(?:private|internal) issue (?:body|text)\s*[:=]\s*\S", re.IGNORECASE),
     "personal email address": re.compile(
-        r"\b(?:[A-Z0-9._%+-]+)@(?:gmail\.com|icloud\.com|outlook\.com|yahoo\.com|proton(?:mail)?\.com)\b",
+        r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]{1,64}@(?:gmail\.com|icloud\.com|outlook\.com|yahoo\.com|proton(?:mail)?\.com)\b",
         re.IGNORECASE,
     ),
     "deployment home path": re.compile(
@@ -121,6 +123,29 @@ SETTING_RULES = {
 EXPERIMENT_MEASUREMENT = re.compile(
     r"(?:W[0-9]+_TARGET_(?:MEAN|T)|COST_PER_SIDE|(?:[A-Z_]+_)?(?:TARGET|BASELINE|OBSERVED)_(?:SHARPE|RETURN|ALPHA))"
 )
+# What an environment registry matches by exact value, recognised by shape when none is given. Shapes
+# miss some values an exact match finds; a registry replaces them.
+_PARAMETER = r"(?<![\w/.}>*-])/(?!aws/)[A-Za-z0-9_-]+/"
+SHAPES = {
+    # Twelve digits where an account goes: quoted, in an ARN or URL, or after the word. Not AWS's
+    # documentation account or a repeated digit; other bare twelve-digit runs are CI job ids.
+    "account ID": re.compile(
+        r"(?:['\"/:=-]|\baccount\s+)(?!123456789012|(\d)\1{11})\d{12}(?=['\"/:.$)-]|$)(?!-\d)", re.IGNORECASE
+    ),
+    # A bucket name looks like any other name, so it counts only as the value of something called a bucket.
+    "deployment bucket name": re.compile(
+        r"bucket\w{0,40}['\"\]]{0,4}\s{0,40}(?:==?|:|,)\s{0,40}(?:default\s?=\s?)?"
+        r"(['\"]?)(?!example-|test-|dummy-|fixture-|my-)[a-z0-9]{1,63}(?:-[a-z0-9]{1,63}){1,31}\1(?=['\"\s,)\\]|$)",
+        re.IGNORECASE,
+    ),
+    # A rooted path with an UPPER_SNAKE_CASE leaf, one with a hyphenated root that ends in a formatted
+    # leaf, or any rooted path on a line about parameters.
+    "SSM parameter path or prefix": re.compile(
+        rf"{_PARAMETER}(?:[\w.-]+/)*[A-Z][A-Z0-9]*_[A-Z0-9_]*(?![\w.])"
+        r"|f['\"]/[a-z0-9]+-[a-z0-9-]+/[^'\"]{0,200}\{"
+        rf"|^(?=.*(?i:\bssm|param(?:eter)?s?\b|_param|param_)).*{_PARAMETER}"
+    ),
+}
 EMBEDDED = frozenset({"private issue text", "personal email address", "unfixed security weakness", "credential value"})
 _NEVER = re.compile(r"(?!)")
 
@@ -135,7 +160,7 @@ def _alternatives(names: Iterable[str]) -> str:
 
 @dataclass(frozen=True)
 class Facts:
-    """The deployment's private values, compiled to matchers. Empty fields match nothing."""
+    """The deployment's private values, compiled to matchers. No registry values at all means SHAPES."""
 
     account_ids: frozenset[str] = frozenset()
     bucket_names: frozenset[str] = frozenset()
@@ -155,14 +180,17 @@ class Facts:
         prefixes = (prefix.strip("/") for prefix in self.ssm_prefixes if prefix.strip("/"))
         # Bare names are matched only when they carry a hyphen: a one-word name is an ordinary word.
         resources = (name for name in self.resource_names if "-" in name)
-        return {
+        registered = {
             "account ID": pattern(self.account_ids, r"(?<!\d)(?:{})(?!\d)"),
             "deployment bucket name": pattern(self.bucket_names, r"(?<![\w-])(?:{})(?![\w-])"),
             "SSM parameter path or prefix": pattern(
                 prefixes, r"(?<![\w/-])/(?:{})(?:/[A-Za-z0-9_.-]+)*(?:/|(?=['\"}}\s]|$))"
             ),
+        }
+        return {
+            **(registered if self.account_ids or self.bucket_names or self.ssm_prefixes else SHAPES),
             "deployment hostname": re.compile(
-                rf"\b[a-z0-9][a-z0-9.-]*\.(?:{_alternatives((*HOSTING_SUFFIXES, *self.hostname_suffixes))}"
+                rf"(?<![a-z0-9.-])[a-z0-9][a-z0-9.-]{{0,253}}\.(?:{_alternatives((*HOSTING_SUFFIXES, *self.hostname_suffixes))}"
                 rf"|{TAILNET_SUFFIX})\b",
                 re.IGNORECASE,
             ),
@@ -182,35 +210,19 @@ def _string_list(doc: dict[str, object], key: str, where: str) -> frozenset[str]
     return frozenset(cast(list[str], value))
 
 
-def environment_facts(registry: Path | None = None) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+def environment_facts(registry: Path) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     """Account IDs, bucket names and SSM prefixes of every environment in the registry."""
-    import yaml
+    from nousergon_lib.env import EnvRegistryError, load_registry  # pydantic and krepis: only with a registry
 
-    path = registry or DEFAULT_REGISTRY
     try:
-        doc = cast(object, yaml.safe_load(path.read_text(encoding="utf-8")))
-    except (OSError, yaml.YAMLError) as exc:
-        raise InputError(f"cannot read the environment registry {path}: {exc}") from None
-    environments = cast(dict[str, object], doc).get("environments") if isinstance(doc, dict) else None
-    if not isinstance(environments, dict) or not environments:
-        raise InputError(f"{path}: expected an `environments` mapping")
-    accounts: set[str] = set()
-    buckets: set[str] = set()
-    prefixes: set[str] = set()
-    for name, entry in cast(dict[str, object], environments).items():
-        if not isinstance(entry, dict):
-            raise InputError(f"{path}: environment {name} must be a mapping")
-        row = cast(dict[str, object], entry)
-        account = row.get("account")
-        if not isinstance(account, str) or not account.isdigit():
-            raise InputError(f"{path}: environment {name} needs a numeric string `account`")
-        accounts.add(account)
-        for key, into in (("buckets", buckets), ("ssm_prefixes", prefixes)):
-            values = row.get(key, {})
-            if not isinstance(values, dict):
-                raise InputError(f"{path}: environment {name}: {key} must be a mapping")
-            into.update(str(value) for value in cast(dict[str, object], values).values())
-    return frozenset(accounts), frozenset(buckets), frozenset(prefixes)
+        environments = load_registry(registry).environments.values()
+    except EnvRegistryError as exc:
+        raise InputError(str(exc)) from None
+    return (
+        frozenset(spec.account for spec in environments),
+        frozenset(name for spec in environments for name in spec.buckets.values()),
+        frozenset(prefix for spec in environments for prefix in spec.ssm_prefixes.values()),
+    )
 
 
 def load_facts(registry: Path | None = None, catalog: Path | None = None) -> Facts:
@@ -220,7 +232,8 @@ def load_facts(registry: Path | None = None, catalog: Path | None = None) -> Fac
     ``ruling_authors``, each a list of strings. An unknown key is an error, so a typo cannot
     silently switch a check off.
     """
-    accounts, buckets, prefixes = environment_facts(registry)
+    empty: frozenset[str] = frozenset()
+    accounts, buckets, prefixes = environment_facts(registry) if registry is not None else (empty, empty, empty)
     if catalog is None:
         return Facts(accounts, buckets, prefixes)
     try:
@@ -291,7 +304,9 @@ def credential_hits(sources: dict[str, str], config: Path | None = None) -> dict
     """Lines gitleaks flags as credential-shaped, per path. Values are redacted and never kept."""
     if not sources:
         return {}
-    config = config or DEFAULT_GITLEAKS_CONFIG
+    config = config or Path(krepis_dlp_config_dir()) / "gitleaks-custom.toml"
+    if not config.is_file():
+        raise RuntimeError(f"gitleaks config missing: {config}")
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         scan = work / "sources"
@@ -476,16 +491,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--resource-catalog", type=Path,
                         help="JSON of resource_names, hostname_suffixes and ruling_authors; omitted, those are skipped")
     parser.add_argument("--environments", type=Path,
-                        help="environment registry for account IDs, buckets and SSM prefixes (default: packaged)")
+                        help="the operator's environment registry, for account IDs, buckets and SSM prefixes; "
+                             "omitted, those are recognised by shape")
     parser.add_argument("--exemptions", default=DEFAULT_EXEMPTIONS,
                         help=f"reviewed exemptions file, read at --head (default: {DEFAULT_EXEMPTIONS})")
-    parser.add_argument("--gitleaks-config", type=Path, help="gitleaks config (default: the packaged fleet config)")
+    parser.add_argument("--gitleaks-config", type=Path, help="gitleaks config (default: krepis packaged scanner rules)")
     parser.add_argument("--public-home", default=DEFAULT_PUBLIC_HOME,
                         help="where generic code belongs, named in each refusal")
     args = parser.parse_args(argv)
     try:
         root = resolve_root(args.root)
         facts = load_facts(args.environments, args.resource_catalog)
+        if args.environments is None:
+            print("::notice::private-repo-check: no --environments given, so account IDs, bucket names "
+                  "and SSM prefixes were recognised by shape, which misses some")
         if not facts.catalog_loaded:
             print("::notice::private-repo-check: no --resource-catalog given, so registered resource names, "
                   "organisation hostnames and ruling authors were not checked")

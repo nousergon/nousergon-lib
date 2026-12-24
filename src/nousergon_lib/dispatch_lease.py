@@ -1,22 +1,22 @@
 """
 Per-lane singleton dispatch lease for scheduled reconciliation loops.
 
-groom-sweep-policy.md §5.9: "The loop holds a singleton lease per lane. A
-dispatch that cannot take the lease exits, recording that it yielded; it
-does not queue behind the holder and it does not run beside it." This module
-is the primitive that closes that gap for dispatchers whose actual unit of
-work outlives the process that launches it — e.g. a Lambda that fires an
-async, detached EC2/SSM launch and returns in seconds while the box it
-launched runs for hours. That shape cannot use a context-manager-held lock
-(``krepis.locks.universe_writer_lock``): there is no live process to hold
-the ``with`` block open for the lane's whole lifetime. This module exposes
-the SAME mechanism — an S3 ``PutObject`` with ``IfNoneMatch="*"`` (atomic
-compare-and-swap) plus a soft TTL for self-recovery when a holder dies
-without releasing — as an explicit ``acquire_lease``/``release_lease`` pair
-instead of a context manager, so the lease can be acquired once and left
-held across process boundaries, then released by TTL expiry (the common
-case: the holder dies without an actor to run the ``finally``) or by an
-explicit call from whatever later observes the work as done.
+A scheduled loop holds a singleton lease per lane. A dispatch that cannot take
+the lease exits, recording that it yielded; it does not queue behind the holder
+and it does not run beside it. This module is the primitive that closes that
+gap for dispatchers whose actual unit of work outlives the process that
+launches it — e.g. a Lambda that fires an async, detached EC2/SSM launch and
+returns in seconds while the box it launched runs for hours. That shape cannot
+use a context-manager-held lock (``krepis.locks.universe_writer_lock``): there
+is no live process to hold the ``with`` block open for the lane's whole
+lifetime. This module exposes the SAME mechanism — an S3 ``PutObject`` with
+``IfNoneMatch="*"`` (atomic compare-and-swap) plus a soft TTL for
+self-recovery when a holder dies without releasing — as an explicit
+``acquire_lease``/``release_lease`` pair instead of a context manager, so the
+lease can be acquired once and left held across process boundaries, then
+released by TTL expiry (the common case: the holder dies without an actor to
+run the ``finally``) or by an explicit call from whatever later observes the
+work as done.
 
 **Relationship to krepis.locks.universe_writer_lock.** Same underlying
 mechanism (conditional PUT, ``PreconditionFailed``/``412`` on conflict,
@@ -27,10 +27,9 @@ is scoped to the lifetime of a ``with`` block; a dispatch lane's lease is
 scoped to the lifetime of work a different process (the launched box) does
 after the acquiring process has already returned. Forcing the async case
 through a context manager would mean either holding the ``with`` block open
-in a still-running Lambda (impossible — Lambdas do not babysit multi-hour
-launches, see ``scheduled-groom-dispatcher``'s module docstring) or
-releasing on ``__exit__`` immediately after acquiring (which defeats the
-lease's purpose entirely).
+in a still-running Lambda (impossible — a Lambda returns long before a
+multi-hour launch ends) or releasing on ``__exit__`` immediately after
+acquiring (which defeats the lease's purpose entirely).
 
 **The ``force`` override.** A per-lane lease must not block a dispatcher's
 OWN legitimate bounded-retry relaunch of a lane whose prior attempt died
@@ -222,10 +221,10 @@ def acquire_lease(
 
     Returns immediately either way — this function NEVER retries against a
     live, unexpired conflicting holder and never blocks waiting for one to
-    release (groom-sweep-policy §5.9: "does not queue behind the holder").
+    release (it does not queue behind the holder).
 
     :param lock_key: S3 key identifying the lane (or shared resource) being
-        leased. Callers sharing a resource (§5.9.3) pass the SAME key.
+        leased. Callers sharing one resource pass the SAME key.
     :param owner_id: Logical identity of this acquirer, carried into the
         lease body for diagnostics. NOT used for acquisition uniqueness.
     :param ttl_seconds: Soft TTL. A stale lease (elapsed ``ttl_epoch``) is

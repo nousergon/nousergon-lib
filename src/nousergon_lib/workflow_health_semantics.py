@@ -11,9 +11,23 @@ repo:
 
 It exits non-zero on any declaration that names a step the workflow does not
 have, omits its tracking issue or reason, or uses a semantics value outside
-the closed vocabulary. The reconciler (``check_scheduled_workflow_health.py``)
+the closed vocabulary, and on a ``continue-on-error`` step of a finding surface
+that is not declared. The reconciler (``check_scheduled_workflow_health.py``)
 imports the same functions, so the guard and the grader can never disagree
 about what a declaration means.
+
+The declaration is in the workflow's top-level ``env:`` block::
+
+    WORKFLOW_HEALTH_SEMANTICS: finding-surface     # a non-zero exit of these steps is a finding, not a break
+    WORKFLOW_HEALTH_FINDING_STEPS: |
+      Compare the live alarms with the files
+    WORKFLOW_HEALTH_FINDING_ISSUE: <tracking issue>
+    WORKFLOW_HEALTH_FINDING_REASON: <why a non-zero exit is the finding>
+    WORKFLOW_HEALTH_NOT_A_FINDING: |               # continue-on-error steps that are not findings
+      Set up credentials
+
+``operator-gated`` is for a workflow that stays red until a person runs a command. It takes
+``WORKFLOW_HEALTH_GATE_STEPS``, ``WORKFLOW_HEALTH_GATE_ISSUE`` and ``WORKFLOW_HEALTH_GATE_REASON``.
 
 Dependencies stay at **yaml and the standard library**: no AWS, no GitHub
 credentials, and nothing else from this package. A guard job that installs

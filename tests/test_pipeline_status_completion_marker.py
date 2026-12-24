@@ -34,7 +34,7 @@ SPINE = ("A", "B", "C")
 LIVE_MARKER = {
     "sf": "ne-weekly-freshness-pipeline",
     "execution_arn": (
-        "arn:aws:states:us-east-1:711398986525:execution:"
+        "arn:aws:states:us-east-1:123456789012:execution:"
         "ne-weekly-freshness-pipeline:watch-rerun-2026-08-22-3"
     ),
     "status": "SUCCEEDED",

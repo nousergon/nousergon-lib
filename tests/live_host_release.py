@@ -6,15 +6,18 @@ it fails instead of skipping where it may not run, so that job cannot pass witho
 It installs and removes units in /etc/systemd/system: never run it on a machine you keep.
 """
 
+import grp
 import json
 import multiprocessing
 import os
+import pwd
 import shutil
 import signal
 import subprocess
 import sys
 import time
 from collections.abc import Iterator, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,12 +26,12 @@ import pytest
 import yaml
 from moto import mock_aws
 
-from nousergon_lib import fleet_check_result, host_deploy, host_release
+from nousergon_lib import deploy_idle, fleet_check_result, host_deploy, host_release, retired_uses
 
 PRODUCT = "livefixture"
 ROOT, UNITS, STATE = Path("/opt") / PRODUCT, Path("/etc/systemd/system"), Path("/run") / PRODUCT / "state.json"
 WORKER, SLOT, TICK = f"{PRODUCT}.service", f"{PRODUCT}-slot@main.timer", f"{PRODUCT}-tick.timer"
-ALIAS = f"{PRODUCT}-alias.timer"
+VENDOR, RUNTIME = Path("/usr/lib/systemd/system"), Path("/run/systemd/system")
 REGION = "us-east-1"
 TIMER = "[Timer]\nOnCalendar=yearly\n[Install]\nWantedBy=timers.target\n"
 ONESHOT = "[Service]\nType=oneshot\nExecStart=/usr/bin/true\n"
@@ -77,9 +80,10 @@ class Host:
             f"ExecStart=/usr/bin/python3 {ROOT}/current/config/worker.py\n[Install]\nWantedBy=multi-user.target\n",
             f"{PRODUCT}-slot@.timer": TIMER,
             f"{PRODUCT}-slot@.service": ONESHOT,
-            TICK: f"{TIMER}Alias={ALIAS}\n",
+            TICK: TIMER,
             f"{PRODUCT}-tick.service": ONESHOT,
         }
+        self.prepare: list[list[str]] = []
         self.version = 0
         _ = sh("git", "init", "--quiet", "--initial-branch=main", str(self.source))
         # The section names a GitHub repository; git reads this one instead.
@@ -107,13 +111,14 @@ class Host:
         section: dict[str, Any] = {
             "product": PRODUCT,
             "user": "nobody",
-            "group": "nogroup",
+            "group": grp.getgrgid(pwd.getpwnam("nobody").pw_gid).gr_name,
             "home": "/tmp",  # noqa: S108 -- HOME of the qualification commands.
             "root": str(ROOT),
             "python": sys.executable,
             "release": {"version": f"1.{self.version}", "lock_sha256": sh("sha256sum", str(folder / "host.lock"))[:64]},
             "source": {"repository": "example/host-config", "config": f"{PRODUCT}/config.yaml"},
             "lock_path": f"{PRODUCT}/host.lock",
+            "prepare": self.prepare,
             "workers": [WORKER],
             "enable": [SLOT, TICK],
             "health": {"seconds": 1, "report": ["cat", str(STATE)]},
@@ -141,11 +146,18 @@ class Host:
         assert code == (0 if status == "ok" else 1)
         return status
 
-    def killed_before(self, command: str) -> None:
-        """One run that SIGKILL ends just before it would run `command`."""
+    def killed_before(self, command: str, *, halfway: str = "") -> None:
+        """One run that SIGKILL ends just before its activation would run `command`, or once `command` has
+        written the file `halfway` into a virtualenv."""
 
         def run(argv: Sequence[str]) -> str:
-            if " ".join(argv).startswith(command):
+            if " ".join(argv).startswith(command) and (halfway or host_release.Activation.path(ROOT).exists()):
+                if halfway:
+                    started = subprocess.Popen(argv)
+                    while not list(ROOT.glob(f"venvs/*/{halfway}")):
+                        time.sleep(0.05)
+                    started.terminate()
+                    _ = started.wait()
                 os.kill(os.getpid(), signal.SIGKILL)
             return host_release.run_command(argv)
 
@@ -154,13 +166,13 @@ class Host:
         child = multiprocessing.get_context("fork").Process(target=host_release.main, args=(spec,), kwargs=arguments)
         child.start()
         child.join()
-        assert child.exitcode == -signal.SIGKILL and host_release.Activation.path(ROOT).exists()
+        assert child.exitcode == -signal.SIGKILL
 
     def assert_runs(self, release: Path) -> None:
         """systemd runs exactly `release`: the process, every unit file it loaded and every link."""
         state = json.loads(STATE.read_text())
         assert state == {"pid": int(show(WORKER, "MainPID")), "release": str(release / "config/config.yaml")}
-        for unit, file in {WORKER: WORKER, SLOT: f"{PRODUCT}-slot@.timer", TICK: TICK, ALIAS: TICK}.items():
+        for unit, file in {WORKER: WORKER, SLOT: f"{PRODUCT}-slot@.timer", TICK: TICK}.items():
             assert (show(unit, "ActiveState"), show(unit, "NeedDaemonReload")) == ("active", "no"), unit
             assert Path(show(unit, "FragmentPath")).resolve() == release / "systemd" / file
         for name in tree():
@@ -174,8 +186,8 @@ def clean() -> None:
     units = {Path(name).name for name in tree() if "@." not in name}
     if units:
         _ = subprocess.run(["systemctl", "stop", *units], check=False, capture_output=True)  # noqa: S607
-    for name in tree():
-        Path(name).unlink()
+    for path in (*map(Path, tree()), *VENDOR.glob(f"{PRODUCT}*"), *RUNTIME.glob(f"{PRODUCT}*")):
+        path.unlink(missing_ok=True)
     shutil.rmtree(UNITS / f"{WORKER}.d", ignore_errors=True)
     _ = sh("systemctl", "daemon-reload")
     for path in ROOT.glob("*"):
@@ -192,9 +204,8 @@ def host(tmp_path: Path, lock: str, monkeypatch: pytest.MonkeyPatch) -> Iterator
     clean()
 
 
-def test_each_release_is_installed_once_with_its_alias_and_instance(host: Host) -> None:
-    """`systemctl enable` links both to the release it resolved. It refuses to move the alias, so the
-    second release was rolled back; it leaves the instance on the file of a release later pruned."""
+def test_each_release_is_installed_once_with_its_instance(host: Host) -> None:
+    """`systemctl enable` leaves the instance on the file of a release later pruned."""
     for _ in range(3):
         release = host.commit()
         assert host.deploy() == "ok"
@@ -225,36 +236,204 @@ def test_a_release_whose_worker_does_not_run_it_is_rolled_back(host: Host, failu
         assert "Start request repeated too quickly" in sh("journalctl", f"--unit={WORKER}", f"--since={since}")
 
 
+def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(host: Host) -> None:
+    """systemd 255 then answers NeedDaemonReload=yes for every unit of the host, so every deploy was
+    rolled back and every later run reinstalled the release."""
+    _ = (UNITS / f"other-{PRODUCT}.timer").write_text(TIMER)
+    _ = (UNITS / f"other-{PRODUCT}.service").write_text(ONESHOT)
+    _ = sh("systemctl", "enable", "--now", f"other-{PRODUCT}.timer")
+    for _ in range(2):
+        release = host.commit()
+        assert host.deploy() == "ok"
+        since = show(WORKER, "InvocationID")
+        _ = sh("systemctl", "disable", "--no-reload", f"other-{PRODUCT}.timer")
+        if sh("systemctl", "--version").startswith("systemd 255 "):  # else this proved nothing there
+            assert show(WORKER, "NeedDaemonReload") == "yes"
+        assert host.deploy() == "ok"
+        assert show(WORKER, "InvocationID") == since
+        host.assert_runs(release)
+        _ = sh("systemctl", "enable", "--no-reload", f"other-{PRODUCT}.timer")
+
+
+def test_no_run_is_ever_short_because_systemctl_answers_in_another_form(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """deploy_idle reads `systemctl show` for several units at once; its other tests write that answer themselves."""
+    release = host.commit()
+    assert host.deploy() == "ok"
+    monkeypatch.setattr(deploy_idle, "_remote_id", lambda *_: release.name)  # no GitHub here
+    _ = (ROOT / "github-app.yaml").write_text("")  # host_deploy writes it before it fetches
+    deploy_idle.remember(ROOT, {
+        "component": PRODUCT, "started": time.time(), "folder": "", "token": "", "files": deploy_idle.files(ROOT),
+        "units": [WORKER, SLOT, TICK], "health": [], "report": ["cat", str(STATE)],
+        "config": str(release / "config/config.yaml")})
+    run = ["--config", f"{ROOT}/current/config/config.yaml", "deploy"]
+    assert deploy_idle.unchanged(run), capfd.readouterr().out
+    _ = sh("systemctl", "stop", SLOT)
+    assert not deploy_idle.unchanged(run)
+    _ = sh("systemctl", "start", SLOT)
+    assert deploy_idle.unchanged(run), capfd.readouterr().out
+    _ = sh("systemctl", "restart", WORKER)
+    assert not deploy_idle.unchanged(run)
+    assert '"reason": "units"' in capfd.readouterr().out
+
+
+def test_a_drop_in_that_still_uses_the_old_home_is_found_among_the_units_of_a_real_host(host: Host) -> None:
+    """retired_uses reads systemctl's own output here; its other tests write that output themselves."""
+    _ = host.commit()
+    assert host.deploy() == "ok"
+    (UNITS / f"{WORKER}.d").mkdir()
+    _ = (UNITS / f"{WORKER}.d" / "old.conf").write_text("[Service]\nEnvironment=DATA=/srv/old-home/x\n")
+    _ = sh("systemctl", "daemon-reload")
+    config = retired_uses.Config(check_id="retired-uses", bucket="example-bucket", cadence_minutes=1440,
+                                 grace_minutes=120, names=["old-home"], releases=["/opt/*/releases/*"])
+    moved, others = retired_uses.measure(config, datetime.now(timezone.utc))
+    assert moved.state == "attention" and f"{WORKER} (drop-in old.conf: old-home)" in moved.detail
+    assert others.state == "ok" and " of 0 units" not in others.detail
+
+
+SLEEP = "[Service]\nExecStart=/usr/bin/sleep infinity\n"
+#: Triggers a service that every systemd ships, once a year.
+THEIR_TIMER = "[Timer]\nOnCalendar=yearly\nUnit=systemd-tmpfiles-clean.service\n"
+
+
+@pytest.mark.parametrize(
+    ("folder", "file", "text", "unit"),
+    [
+        (VENDOR, f"{PRODUCT}-slot@.timer", THEIR_TIMER, f"{PRODUCT}-slot@theirs.timer"),
+        (VENDOR, SLOT, THEIR_TIMER, SLOT),
+        (RUNTIME, WORKER, SLEEP, WORKER),
+        (None, WORKER, "", WORKER),
+    ],
+    ids=["vendor template", "vendor instance that is enabled", "runtime", "transient"],
+)
+def test_a_running_unit_of_another_owner_with_a_name_of_the_release_is_refused(
+    host: Host, folder: Path | None, file: str, text: str, unit: str
+) -> None:
+    """Only /etc/systemd/system was looked at, so it was overridden and restarted as this product's."""
+    if folder:
+        _ = (folder / file).write_text(text)
+        _ = sh("systemctl", "daemon-reload")
+        _ = sh("systemctl", "start", unit)
+    else:
+        _ = sh("systemd-run", f"--unit={unit}", "/usr/bin/sleep", "infinity")
+    before = [show(unit, name) for name in ("ActiveState", "FragmentPath", "InvocationID")]
+    assert before[0] == "active" and not before[1].startswith(f"{UNITS}/")
+    release = host.commit()
+    assert host.deploy() == "error"
+    assert [show(unit, name) for name in ("ActiveState", "FragmentPath", "InvocationID")] == before
+    assert tree() == {} and not (ROOT / "held" / release.name).exists()
+    _ = sh("systemctl", "stop", unit)
+    if folder:
+        (folder / file).unlink()
+    assert host.deploy() == "ok"
+    host.assert_runs(release)
+
+
+def test_a_vendor_instance_that_the_release_does_not_enable_keeps_running(host: Host) -> None:
+    theirs = f"{PRODUCT}-slot@theirs.service"  # of a template that the release ships
+    _ = (VENDOR / theirs).write_text(SLEEP)
+    _ = sh("systemctl", "daemon-reload")
+    _ = sh("systemctl", "start", theirs)
+    before = [show(theirs, name) for name in ("ActiveState", "FragmentPath", "InvocationID", "MainPID")]
+    for _ in range(2):
+        release = host.commit()
+        assert host.deploy() == "ok"
+        host.assert_runs(release)
+    assert before[0] == "active"
+    assert [show(theirs, name) for name in ("ActiveState", "FragmentPath", "InvocationID", "MainPID")] == before
+    _ = sh("systemctl", "stop", theirs)
+
+
 @pytest.mark.parametrize("command", ["systemctl daemon-reload", "systemctl enable", "systemctl restart"])
 @pytest.mark.parametrize("installed", [False, True])
 def test_a_deployer_killed_during_an_activation_is_completed_by_the_next_run(
     host: Host, installed: bool, command: str
 ) -> None:
+    host.units[f"{PRODUCT}-old.service"] = ONESHOT
     release = host.commit()
     if installed:
         assert host.deploy() == "ok"
+        del host.units[f"{PRODUCT}-old.service"]  # its link leads nowhere until the next run
         release = host.commit()
     host.killed_before(command)
+    assert host_release.Activation.path(ROOT).exists()
     assert host.deploy() == "ok"
     host.assert_runs(release)
 
 
-@pytest.mark.parametrize("owner", ["linked", "aliased"])
-def test_a_unit_whose_links_could_not_be_given_back_is_not_taken_over(host: Host, tmp_path: Path, owner: str) -> None:
-    """The unit file and its running state were given back but not the link that enabled it, so the
-    job was gone after the next reboot."""
-    _ = (UNITS / f"{PRODUCT}-tick.service").write_text(ONESHOT)
-    theirs = "[Timer]\nOnCalendar=monthly\n[Install]\nWantedBy=timers.target\n"
-    if owner == "linked":
-        elsewhere = tmp_path / TICK
+def move(units: list[str], source: Path, target: Path) -> None:
+    """The two commands of the module's documentation, for each unit that is still there."""
+    _ = sh("systemctl", "stop", *units)
+    _ = sh("systemctl", "disable", *units)  # with --now it fails: it removes the link, then finds no unit to stop
+    for name in units:
+        if os.path.lexists(source / name):
+            _ = sh("mv", str(source / name), f"{target}/")
+    _ = sh("systemctl", "daemon-reload")
+
+
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize("foreign", ["file", "link", "mask"])
+def test_a_foreign_unit_is_left_running_until_it_is_moved_away(
+    host: Host, tmp_path: Path, foreign: str, installed: bool
+) -> None:
+    """The deployer replaced such units and could not give every one of them back."""
+    release, theirs = host.commit(), TIMER.replace("yearly", "monthly")
+    if installed:
+        assert host.deploy() == "ok"
+        release = host.commit()
+        _ = sh("systemctl", "disable", "--now", TICK)
+        (UNITS / TICK).unlink(missing_ok=True)
+    else:
+        _ = (UNITS / f"{PRODUCT}-tick.service").write_text(ONESHOT)
+    moved, elsewhere = tmp_path / "moved", tmp_path / TICK
+    moved.mkdir()
+    if foreign == "file":
+        _ = (UNITS / TICK).write_text(theirs)
+    elif foreign == "link":
         _ = elsewhere.write_text(theirs)
         _ = sh("systemctl", "link", str(elsewhere))
     else:
-        _ = (UNITS / TICK).write_text(f"{theirs}Alias={ALIAS}\n")
-    _ = sh("systemctl", "enable", "--now", TICK)
-    release, before = host.commit(), tree()
+        _ = sh("systemctl", "mask", TICK)
+    _ = sh("systemctl", "daemon-reload")
+    if foreign != "mask":
+        _ = sh("systemctl", "enable", "--now", TICK)
+    before, state = tree(), show(TICK, "ActiveState")
     assert host.deploy() == "error"
-    assert tree() == before and show(TICK, "ActiveState") == "active"
-    _ = sh("systemctl", "disable", "--now", TICK)
+    assert (tree(), show(TICK, "ActiveState")) == (before, state) and not (ROOT / "held" / release.name).exists()
+    old = [TICK] if installed else [TICK, f"{PRODUCT}-tick.service"]
+    if foreign == "mask":
+        (UNITS / TICK).unlink()
+        old.remove(TICK)
+    if old:
+        move(old, UNITS, moved)
     assert host.deploy() == "ok"
     host.assert_runs(release)
+    if foreign == "file" and not installed:  # and back
+        mine = [name for name in host.units if (UNITS / name).is_symlink() and "@." not in name]
+        ours = tmp_path / "ours"
+        ours.mkdir()
+        move(mine, UNITS, ours)
+        _ = sh("mv", *(str(moved / name) for name in old), f"{UNITS}/")
+        _ = sh("systemctl", "daemon-reload")
+        _ = sh("systemctl", "enable", "--now", TICK)
+        assert show(TICK, "ActiveState") == "active" and "monthly" in (UNITS / TICK).read_text()
+
+
+def test_a_deployer_killed_while_preparing_an_environment_never_runs_a_release_on_it(host: Host) -> None:
+    """The command refuses to run twice in one environment, and the service user reads its output,
+    whatever umask the deployer was started with."""
+    running = host.commit()
+    assert host.deploy() == "ok"
+    script = 'cd "$0" && mkdir client && echo half > client/state && sleep 2 && echo done > client/state'
+    host.prepare = [["sh", "-c", script, "{venv}"]]
+    release, umask = host.commit(), os.umask(0o077)
+    try:
+        host.killed_before("timeout", halfway="client/state")
+        host.assert_runs(running)
+        assert host.deploy() == "ok"
+    finally:
+        _ = os.umask(umask)
+    host.assert_runs(release)
+    state = str(release / "venv/client/state")
+    assert sh("setpriv", "--reuid=nobody", "--clear-groups", "cat", state) == "done"

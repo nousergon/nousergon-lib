@@ -1,20 +1,13 @@
-"""The underscored-extras guard, and proof it fails when the fix is reverted.
+"""Reject underscored requested extras, including when the fix is reverted.
 
-`overseer-policy.md` #13: a guard is not a guard until it has been observed
-failing. The reverted-tree cases below are that observation — they reconstruct
-the exact spelling that took the weekly pipeline down (alpha-engine-config-I6963)
-and assert the checker rejects it.
+Pip <23.3 does not normalize `_` to `-` in requested extras, while setuptools
+normalizes declarations: `krepis[flow_doctor]` misses `Provides-Extra:
+flow-doctor` with only a warning and a successful exit. Pip 23.2.1 resolves
+18 packages without flow-doctor; 23.3.2 / 24.0 / 25.0 resolve 30 with it.
+Amazon Linux 2023 ships pip 23.2.1.
 
-Root cause being guarded: pip <23.3 does not normalise `_` to `-` in a
-*requested* extra, while setuptools always normalises the *declared* one. So
-`krepis[flow_doctor]` matches nothing against `Provides-Extra: flow-doctor`, and
-pip reports that as a WARNING on a SUCCESSFUL exit. Measured 2026-08-12:
-pip 23.2.1 resolves 18 packages with flow-doctor absent; 23.3.2 / 24.0 / 25.0
-resolve 30 with it present. Amazon Linux 2023 ships pip 23.2.1.
-
-Most cases call ``main()`` in-process so the checker's own lines are measured by
-coverage; one case shells out, because the CLI exit-code contract is what CI
-actually depends on and an in-process call would not exercise it.
+Most tests call ``main()`` in-process for coverage; one uses a subprocess
+because CI depends on the CLI exit-code contract.
 """
 
 from __future__ import annotations
@@ -29,22 +22,14 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LINTER = REPO_ROOT / "scripts" / "lint_extras.py"
 
-# Some repos run this suite INSIDE the built Lambda image, where the Dockerfile
-# copies the application package and not `scripts/`. Importing the linter at
-# module scope there raises FileNotFoundError during COLLECTION, which fails the
-# whole suite rather than one test — measured on crucible-evaluator's
-# `docker-image-tests` job, /var/task/scripts/lint_extras.py absent.
-#
-# Skipping is safe here and only here: this file tests a REPO-HYGIENE checker,
-# and the packaged image is not the repo. The check itself is not weakened —
-# `lint-extras` runs it against the real tree in its own CI job, so a genuinely
-# broken linter still fails the build. The skip is loud (a stated reason) and
-# scoped to the one condition where the file cannot exist by design; it never
-# fires in a checkout, where `test_this_repo_is_clean` would catch a deletion.
+# Packaged Lambda images omit scripts/, so importing this repo-hygiene linter
+# there would fail collection; skip only when it is absent, with a reason.
+# The required `pyright` job checks the real tree, where
+# `test_this_repo_is_clean` must catch a deleted or broken linter.
 if not LINTER.exists():  # pragma: no cover - image-context guard
     pytest.skip(
         f"{LINTER} absent — running inside a packaged image, not a checkout. "
-        "The linter is exercised against the real tree by the `lint-extras` CI job.",
+        "The linter is exercised against the real tree by the `pyright` CI job.",
         allow_module_level=True,
     )
 
@@ -79,7 +64,7 @@ def test_cli_contract_holds_out_of_process():
 
 
 def test_rejects_the_reverted_spelling(tmp_path, capsys):
-    """Revert the fix and the guard must fail. This is the #13 observation."""
+    """Reverting to an underscored extra must fail the guard."""
     _write(tmp_path, "requirements.txt", "krepis[flow_doctor]==0.38.0\n")
     assert _rc(tmp_path) == 1, "the guard PASSED on the spelling that caused I6963"
     err = capsys.readouterr().err
@@ -143,12 +128,8 @@ def test_declaration_table_key_is_not_a_requester(tmp_path):
 
 
 def test_scans_dockerfiles_including_nested(tmp_path):
-    """Dockerfiles are requesters too, and they matter more, not less.
-
-    A Docker base image pins its own pip, so a Dockerfile resolving correctly
-    today breaks silently the day that pin moves back. The live defects in
-    crucible-research / crucible-backtester / nousergon-data are all in
-    Dockerfiles, several nested one directory down.
+    """Scan top-level and nested Dockerfiles: their base image pins pip,
+    and moving that pin back can silently break underscored extras.
     """
     _write(tmp_path, "requirements.txt", "krepis[flow-doctor]==0.38.0\n")
     _write(
@@ -168,7 +149,7 @@ def test_scans_dockerfiles_including_nested(tmp_path):
 
 
 def test_dockerfile_variants_are_scanned(tmp_path):
-    """`Dockerfile.alerts` is a real filename in crucible-research."""
+    """Dockerfile suffix variants must also be scanned."""
     _write(tmp_path, "requirements.txt", "krepis[flow-doctor]==0.38.0\n")
     _write(
         tmp_path,
@@ -179,37 +160,17 @@ def test_dockerfile_variants_are_scanned(tmp_path):
 
 
 def test_scanning_nothing_is_an_error_not_a_pass(tmp_path):
-    """A checker that opened no files must not report clean.
-
-    This fleet's failure registry is full of checks that reported success over
-    an empty denominator; the guard must not join them.
-    """
+    """A checker that opened no files must not report clean."""
     assert _rc(tmp_path) == 2, "a check with nothing to check is not a passing check"
 
 
-# ── The denominator (alpha-engine-config-I6963, second pass) ─────────────────
-#
-# The first revision globbed `requirements*.txt` at the repo ROOT and never
-# opened workflow YAML. Both blind spots held a live defect on the day the guard
-# shipped:
-#
-#   .github/workflows/deploy.yml      `pip install "krepis[flow_doctor]>=0.7.0"`
-#   nousergon-data .../scheduled-groom-dispatcher/requirements.txt
-#                                     `nousergon-lib[flow-doctor,github_app]`
-#
-# The checker reported "OK — 4 dependency file(s) scanned" over this repo while
-# the first of those sat in file five. Detection blindness outranks the defects
-# it hides (engagement-protocol-policy.md §5), so these pin the WALK, not the
-# spelling.
+# Recursive coverage must include workflow installs and nested requirements;
+# scanning only root requirements can report success while missing defects.
 
 
 def test_nested_requirements_files_are_scanned(tmp_path):
-    """A lambda's own requirements.txt installs on the same resolver.
-
-    The surviving instance of I6963 was in
-    `infrastructure/lambdas/scheduled-groom-dispatcher/requirements.txt` — and
-    it was a SECOND underscored extra (`github_app`), invisible to a sweep
-    written around the one symbol that had already failed.
+    """A nested Lambda requirements file uses the same resolver and must
+    reject any underscored extra, including `github_app`.
     """
     _write(tmp_path, "requirements.txt", "krepis[flow-doctor]==0.38.0\n")
     _write(

@@ -17,11 +17,12 @@ from nousergon_lib.redline.diff import (
     iam_widening,
     lines_of,
 )
-from nousergon_lib.redline.git import classify_git, commits, git_changes, git_message
+from nousergon_lib.redline.git import classify_change, classify_git, commits, git_changes, git_message
 from nousergon_lib.redline.issue import classify_issue
-from nousergon_lib.redline.policy import PolicyError, RedLinePolicy, Topic, load_policy
+from nousergon_lib.redline.policy import POLICY_FILE, PolicyError, RedLinePolicy, Topic, load_policy, policy_at
 
 __all__ = [
+    "POLICY_FILE",
     "RED_LINES",
     "PolicyError",
     "Change",
@@ -31,6 +32,7 @@ __all__ = [
     "Unclassifiable",
     "authority_globs",
     "classify",
+    "classify_change",
     "classify_issue",
     "classify_paths",
     "classify_git",
@@ -41,4 +43,5 @@ __all__ = [
     "iam_widening",
     "lines_of",
     "load_policy",
+    "policy_at",
 ]

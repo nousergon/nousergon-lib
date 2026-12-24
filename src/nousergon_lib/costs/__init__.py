@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from calendar import monthrange
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from math import fsum, isfinite
@@ -356,3 +356,162 @@ def close_month(
     if export_updated is not None and export_updated < invoice_issued and abs(gap) < frozen_gap_limit:
         return MonthClose("FINAL", "export_frozen", gap)
     return MonthClose("PRELIMINARY", "export_invoice_mismatch")
+
+
+def forecast_line(
+    daily_usd: Mapping[date, float | None],
+    month: date,
+    through: date,
+    *,
+    pace_days: int = 7,
+    min_days: int = 3,
+    one_off: Collection[date] = (),
+    stopped: bool = False,
+) -> float | None:
+    """Project one line's month-end spend from its recent pace, not its month average.
+
+    ``through`` is the last complete day. The series starts at the line's first supplied day in
+    the month; days before it are not spend. A gap or ``None`` after that is unknown, so the
+    forecast is ``None``. A line that started after ``through`` holds what it has charged so far,
+    the same way fewer than ``min_days`` paced days do, and is ``None`` if any of those later days
+    is ``None`` or the series has no day in the month at all. ``one_off`` days (a fixed fee, a
+    subscription, a one-time charge) count in the month to date but never in the pace. The month
+    to date is held when the line is stopped, has fewer than ``min_days`` paced days, or its
+    recent pace is not positive.
+    """
+    if month.day != 1:
+        raise ValueError("Billing month must begin on the first")
+    if through.replace(day=1) != month:
+        raise ValueError("Forecast day must be inside the billing month")
+    if pace_days < 1 or min_days < 1:
+        raise ValueError("Pace window must contain at least one day")
+    started = [day for day in daily_usd if month <= day <= through]
+    if not started:
+        later = [daily_usd[day] for day in sorted(daily_usd) if through < day and day.replace(day=1) == month]
+        if not later:
+            return None
+        return None if any(value is None for value in later) else round(fsum(_cost(value) for value in later), 2)
+    values: list[float] = []
+    paced: list[float] = []
+    day = min(started)
+    while day <= through:
+        value = daily_usd.get(day)
+        if value is None:
+            return None
+        values.append(_cost(value))
+        if day not in one_off:
+            paced.append(values[-1])
+        day += timedelta(days=1)
+    mtd = fsum(values)
+    if stopped or len(paced) < min_days:
+        return round(mtd, 2)
+    window = paced[-pace_days:]
+    pace = fsum(window) / len(window)
+    if pace <= 0:
+        return round(mtd, 2)
+    remaining = monthrange(month.year, month.month)[1] - through.day
+    return round(mtd + remaining * pace, 2)
+
+
+@dataclass(frozen=True)
+class Credit:
+    """A prepaid or promotional credit consumed by a line's spend from ``start`` to ``end``.
+
+    The daily series must cover the credit from its start. For a credit that started before the
+    series' first day, ``remaining_usd`` is its balance on that first day; without it the split
+    is unknown.
+    """
+
+    amount_usd: float
+    start: date
+    end: date | None = None
+    remaining_usd: float | None = None
+
+
+@dataclass(frozen=True)
+class CreditSplit:
+    """Each day's spend split into paid and credit; ``None`` where the split is unknown."""
+
+    paid_daily: Mapping[date, float | None]
+    credit_daily: Mapping[date, float | None]
+    paid_usd: float | None
+    credit_usd: float | None
+
+
+def split_credit(daily_usd: Mapping[date, float | None], credit: Credit) -> CreditSplit:
+    """Consume the credit first, in day order, until it is exhausted or expires.
+
+    Inside the credit window an absent or ``None`` day leaves the balance unknown, so that day,
+    every later day in the window and both totals are unknown. A refund in the window returns
+    credit first, up to what the credit has paid so far, and only the rest reduces paid.
+    """
+    amount = _cost(credit.amount_usd)
+    if amount < 0:
+        raise ValueError("Credit amount must not be negative")
+    if credit.end is not None and credit.end < credit.start:
+        raise ValueError("Credit must end on or after its start")
+    if not daily_usd:
+        return CreditSplit(MappingProxyType({}), MappingProxyType({}), None, None)
+    first, last = min(daily_usd), max(daily_usd)
+    balance: float | None = amount
+    if credit.start < first:
+        opening = credit.remaining_usd
+        balance = None if opening is None else _cost(opening)
+        if balance is not None and not 0 <= balance <= amount:
+            raise ValueError("Credit balance must be between zero and the credit amount")
+    paid: dict[date, float | None] = {}
+    used: dict[date, float | None] = {}
+    day = first
+    while day <= last:
+        active = day >= credit.start and (credit.end is None or day <= credit.end)
+        if day not in daily_usd and not active:
+            day += timedelta(days=1)
+            continue
+        raw = daily_usd.get(day)
+        value = None if raw is None else _cost(raw)
+        if not active:
+            paid[day], used[day] = value, 0.0
+        elif value is None or balance is None:
+            balance = None
+            paid[day] = used[day] = None
+        elif value >= 0:
+            take = min(value, balance)
+            balance = round(balance - take, 10)
+            paid[day], used[day] = round(value - take, 10), round(take, 10)
+        else:
+            back = min(-value, round(amount - balance, 10))
+            balance = round(balance + back, 10)
+            paid[day], used[day] = round(value + back, 10), round(-back, 10)
+        day += timedelta(days=1)
+    return CreditSplit(
+        MappingProxyType(paid),
+        MappingProxyType(used),
+        _known_sum(paid.values()),
+        _known_sum(used.values()),
+    )
+
+
+@dataclass(frozen=True)
+class LineSpend:
+    """One cost line's provider and its paid (cash) spend; ``None`` when unknown."""
+
+    provider: str
+    paid_usd: float | None
+
+
+def _known_sum(values: Iterable[float | None]) -> float | None:
+    items = list(values)
+    if any(value is None for value in items):
+        return None
+    return round(fsum(value for value in items if value is not None), 2)
+
+
+def fleet_paid_total(lines: Iterable[LineSpend]) -> float | None:
+    """Sum paid spend over every line; credit never counts. Unknown or no lines is ``None``."""
+    items = list(lines)
+    return _known_sum(line.paid_usd for line in items) if items else None
+
+
+def aws_subtotal(lines: Iterable[LineSpend]) -> float | None:
+    """Sum paid spend over the AWS lines only. Unknown or no AWS lines is ``None``."""
+    return fleet_paid_total(line for line in lines if line.provider.casefold() == "aws")

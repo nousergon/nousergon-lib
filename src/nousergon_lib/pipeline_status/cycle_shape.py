@@ -6,7 +6,7 @@ the two routinely disagree in the direction nothing detects.
 
 ## The defect this module exists to close (``alpha-engine-config-I8186``)
 
-``s3://alpha-engine-research/_sf_completion/ne-weekly-freshness-pipeline/2026-08-22.json``
+``s3://<research-bucket>/_sf_completion/ne-weekly-freshness-pipeline/2026-08-22.json``
 reads ``status: SUCCEEDED`` and records **one** ``execution_arn``. That
 execution entered 14 states and dispatched ``Director``,
 ``ScannerLeaderboard`` and two health checks; the other ~21 stages of the
@@ -135,6 +135,8 @@ from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, TypedDict, cast
 
+from nousergon_lib.rehearsal import REHEARSAL_EXECUTION_PREFIX as rehearsal_execution_prefix
+
 from .partition import cycle_keys
 from .read import (
     RunStatus,
@@ -181,11 +183,11 @@ CONTRIBUTING_ROLES = CADENCE_ROLES | RECOVERY_ROLES
 
 #: SF execution names that start with this are rehearsals of the weekly run
 #: (nous-ergon-ops ``weekly-sf-rehearsal.yml`` names every one
-#: ``rehearsal-<ET date>-<n>``). The same literal as
-#: ``nousergon_lib.phase_registry.REHEARSAL_EXECUTION_PREFIX``, restated rather
-#: than imported because ``phase_registry`` pulls boto3 and PyYAML in at import
-#: time; a test asserts the two are equal (``alpha-engine-config-I12382``).
-REHEARSAL_EXECUTION_PREFIX = "rehearsal-"
+#: ``rehearsal-<ET date>-<n>``). Defined once, in
+#: :mod:`nousergon_lib.rehearsal` — which imports nothing but the standard
+#: library — and imported here, re-exported through ``__all__``
+#: (``alpha-engine-config-I12382``).
+REHEARSAL_EXECUTION_PREFIX = rehearsal_execution_prefix
 
 #: ``run_mode`` value that marks an execution as a rehearsal.
 _REHEARSAL_RUN_MODE = "rehearsal"

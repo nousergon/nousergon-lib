@@ -173,8 +173,7 @@ class CrossEncoderReranker:
         except ImportError as exc:
             raise ImportError(
                 "CrossEncoderReranker requires sentence-transformers. "
-                "Install with: pip install 'nousergon-lib[rerank]' "
-                "(Python >=3.11 only; no patched dependency set supports 3.10)"
+                "Install with: pip install 'nousergon-lib[rerank]'"
             ) from exc
         logger.info("Loading cross-encoder model: %s", self.model_name)
         # The optional model exposes predict(), but its factory is untyped.

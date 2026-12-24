@@ -2,7 +2,7 @@
 
 Three families, all taking the organisation or repository as an argument:
 
-* **Repository enumeration** — :func:`list_org_repos` and
+* **Repository enumeration** — :func:`org_repos`, :func:`list_org_repos` and
   :func:`list_org_repos_archived_flags` page ``GET /orgs/{org}/repos`` live, so a
   new repository is covered the moment it exists, with no hand-kept list.
 * **Org-wide open-PR search with a per-repository fallback** —
@@ -73,6 +73,11 @@ def _org_repos(org: str, token: str, rest_fn: RestGet | None) -> Iterator[_OrgRe
         if len(batch) < 100:
             return
         page += 1
+
+
+def org_repos(org: str, token: str, *, rest_fn: RestGet | None = None) -> list[Mapping[str, object]]:
+    """Every repository in ``org`` as GitHub describes it, paged live. Raises on API failure."""
+    return [cast(Mapping[str, object], found) for found in _org_repos(org, token, rest_fn)]
 
 
 def list_org_repos(org: str, token: str, *, rest_fn: RestGet | None = None) -> list[str]:

@@ -2,14 +2,14 @@
 config.py — canonical experiment-package-first config resolution.
 
 The experiment-package-first config-resolution pattern is mirrored
-**inline** across five Alpha Engine entrypoints (alpha-engine-config#1157):
+**inline** across several entrypoints:
 
-  - alpha-engine-research   ``config.py::_find_config``
-  - alpha-engine-data       ``weekly_collector.py::load_config`` +
-                            ``features/feature_engineer.py``
-  - crucible-executor       ``executor/config_loader.py``
-  - crucible-backtester     ``pipeline_common.py::load_config``
-  - crucible-predictor      ``config.py`` (reads ``ALPHA_ENGINE_EXPERIMENT_ID``)
+  - research ``config.py::_find_config``
+  - data     ``weekly_collector.py::load_config`` +
+             ``features/feature_engineer.py``
+  - crucible-executor   ``executor/config_loader.py``
+  - crucible-backtester ``pipeline_common.py::load_config``
+  - crucible-predictor  ``config.py`` (reads ``ALPHA_ENGINE_EXPERIMENT_ID``)
 
 Every copy resolves a config file by searching, in order:
 
@@ -24,11 +24,18 @@ The config roots are the sibling clone at ``~/alpha-engine-config`` and the
 repo-parent clone at ``<repo_root>/../alpha-engine-config``. The experiment id
 is read from ``ALPHA_ENGINE_EXPERIMENT_ID`` (default ``reference``).
 
-Origin (HARNESS_EXPERIMENT_CLASSIFICATION §3 / config#1042): experiment
-"beliefs" load from the experiment package ahead of the legacy top-level
-location, which is retained as a fallback through the transition.
+``NOUSERGON_CONFIG_ROOT`` wins: when it is set to a folder, that folder is the
+only config root (the clones above are not searched, and a
+``github_workspace`` argument adds nothing); a value that is not an existing
+directory raises ``FileNotFoundError`` naming the variable, so a typo stops the
+service instead of running it on old settings. When it is unset or empty, the
+roots are the two clones above.
 
-This module is the single source of truth the five inline copies can adopt.
+Origin: experiment "beliefs" load from the experiment package ahead of the
+legacy top-level location, which is retained as a fallback through the
+transition.
+
+This module is the single source of truth those inline copies can adopt.
 It is IO-agnostic: it returns *paths*, not parsed config. Each consumer keeps
 its own parse/validate tail (backtester's ``_validate_config``, executor's
 ``yaml.safe_load``, data's ``Path(path)`` repo-local default, etc.).
@@ -36,10 +43,10 @@ its own parse/validate tail (backtester's ``_validate_config``, executor's
 Per-repo divergences are exposed as OPTIONS with sane defaults so a consumer
 can adopt the helper without losing its specifics:
 
-  - ``github_workspace`` (research): also search
+  - ``github_workspace``: also search
     ``$GITHUB_WORKSPACE/alpha-engine-config`` as a config root (CI checkout).
-  - ``resolve_symlinks`` (executor): resolve each candidate to its real path
-    and test it as a file rather than ``Path.exists()`` — executor uses
+  - ``resolve_symlinks``: resolve each candidate to its real path and test it
+    as a file rather than ``Path.exists()`` — executor uses
     ``os.path.realpath`` + ``os.path.isfile``.
   - ``exclude_suffixes`` (executor's ``.example``-never-searched guard):
     never treat a candidate whose name ends in one of these suffixes as a
@@ -75,11 +82,14 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Union
 
-__all__ = ["resolve_experiment_config", "DEFAULT_EXPERIMENT_ID"]
+__all__ = ["resolve_experiment_config", "DEFAULT_EXPERIMENT_ID", "CONFIG_ROOT_ENV"]
 
 # The experiment slot used when ``ALPHA_ENGINE_EXPERIMENT_ID`` is unset.
-# Baked in identically across all five inline copies (config#1042).
 DEFAULT_EXPERIMENT_ID = "reference"
+
+# The variable a host sets to name the one folder experiment configuration is
+# read from. When it has a value, that folder is the only config root.
+CONFIG_ROOT_ENV = "NOUSERGON_CONFIG_ROOT"
 
 _CONFIG_REPO_DIRNAME = "alpha-engine-config"
 
@@ -89,14 +99,31 @@ PathLike = Union[str, os.PathLike[str]]
 def _config_roots(repo_root: Path, github_workspace: str | None) -> list[Path]:
     """Build the ordered config-repo roots searched for the experiment package.
 
-    Consensus across all five inline copies:
+    ``NOUSERGON_CONFIG_ROOT`` wins: when it has a value, it is expanded and
+    required to be a directory, and it is the *only* root returned — the
+    clones and a ``github_workspace`` argument add nothing. A value that is
+    not an existing directory raises ``FileNotFoundError`` naming the
+    variable, so a typo stops the service rather than silently falling back to
+    another root.
+
+    Otherwise, consensus across the inline copies:
       1. ``~/alpha-engine-config``                    (sibling clone, local dev)
       2. ``<repo_root>/../alpha-engine-config``       (repo-parent clone)
 
-    Research additionally appends ``$GITHUB_WORKSPACE/alpha-engine-config`` for
-    its CI checkout; this is opt-in via ``github_workspace`` so the default
-    matches the four-consumer majority.
+    A ``github_workspace`` argument additionally appends
+    ``$GITHUB_WORKSPACE/alpha-engine-config`` for a CI checkout; this is opt-in
+    so the default matches the majority of consumers.
     """
+    env_root = os.environ.get(CONFIG_ROOT_ENV, "")
+    if env_root.strip():
+        configured = Path(env_root).expanduser()
+        if not configured.is_dir():
+            raise FileNotFoundError(
+                f"{CONFIG_ROOT_ENV} is set to {env_root!r}, which is not a directory. "
+                f"It names the only config root searched, so no other root is used."
+            )
+        return [configured]
+
     roots = [
         Path.home() / _CONFIG_REPO_DIRNAME,
         repo_root.parent / _CONFIG_REPO_DIRNAME,
@@ -169,11 +196,11 @@ def resolve_experiment_config(
     exclude_suffixes: Sequence[str] = (),
     error_message: str | None = None,
 ) -> list[Path] | Path:
-    """Resolve a config file experiment-package-first (config#1042 consensus).
+    """Resolve a config file experiment-package-first.
 
     The canonical lift of the inline ``_find_config`` / ``load_config`` /
-    ``config_loader`` copies mirrored across the five Alpha Engine entrypoints
-    (alpha-engine-config#1157). Search order, per config root, then local:
+    ``config_loader`` copies mirrored across the entrypoints. Search order,
+    per config root, then local:
 
       1. ``<root>/experiments/<experiment_id>/<subdir>/<filename>``
       2. ``<root>/<subdir>/<filename>``                  (legacy top-level)
@@ -184,6 +211,13 @@ def resolve_experiment_config(
     alpha-engine-config`` when ``github_workspace`` is supplied), and
     ``experiment_id`` defaults to ``$ALPHA_ENGINE_EXPERIMENT_ID`` or
     ``reference``.
+
+    ``NOUSERGON_CONFIG_ROOT`` overrides all of that: when it is set to an
+    existing folder, that folder is the only config root — the two clones and
+    a ``github_workspace`` argument add nothing. A value that is not an
+    existing directory raises ``FileNotFoundError`` naming the variable, and
+    never falls back to another root. When the variable is unset or empty the
+    roots are exactly the ones described above.
 
     Args:
         subdir: Config subdirectory inside the config repo (e.g. ``executor``,
@@ -204,10 +238,11 @@ def resolve_experiment_config(
             ``os.environ["ALPHA_ENGINE_EXPERIMENT_ID"]`` or
             :data:`DEFAULT_EXPERIMENT_ID` (``reference``).
         github_workspace: Add ``$GITHUB_WORKSPACE/alpha-engine-config`` as a
-            config root (research's CI behavior). Pass ``True`` to read
+            config root (CI behavior). Pass ``True`` to read
             ``$GITHUB_WORKSPACE`` from the environment, or a path string to set
             it explicitly. Default (``None``/``False``) omits the CI root —
-            matching the four-consumer majority.
+            matching the majority of consumers. Adds nothing when
+            ``NOUSERGON_CONFIG_ROOT`` is set.
         resolve: If ``True``, return the first existing candidate (a ``Path``)
             and raise ``FileNotFoundError`` if none exist. If ``False``
             (default), return the full ordered candidate list without touching
@@ -230,7 +265,9 @@ def resolve_experiment_config(
         ``resolve=True``: the first existing candidate ``Path``.
 
     Raises:
-        FileNotFoundError: When ``resolve=True`` and no candidate exists.
+        FileNotFoundError: When ``resolve=True`` and no candidate exists, or
+            when ``NOUSERGON_CONFIG_ROOT`` is set to something that is not an
+            existing directory.
     """
     repo_root_path = Path(repo_root)
 

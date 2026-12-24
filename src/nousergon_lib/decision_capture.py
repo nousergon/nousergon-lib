@@ -1,13 +1,13 @@
 """
-Decision-artifact persistence schema for Alpha Engine agent capture.
+Decision-artifact persistence schema for agent decision capture.
 
-Every LLM agent invocation across the Alpha Engine stack persists a
-``DecisionArtifact`` to S3 at ``s3://alpha-engine-research/decision_artifacts/
+Every LLM agent invocation across the stack persists a
+``DecisionArtifact`` to S3 at ``s3://<research-bucket>/decision_artifacts/
 {YYYY}/{MM}/{DD}/{agent_id}/{run_id}.json``. The artifact captures the full
 prompt + input data snapshot + agent output + cost so each decision can be:
 
 - replayed against a different model version (capability-delta measurement
-  vs Claude 5 / Sonnet 5 / etc. as frontier models ship);
+  as frontier models ship);
 - analyzed for rationale clustering (does this agent do varied work or
   collapse to deterministic patterns?);
 - judged for output quality (LLM-as-judge eval against held-out decisions);
@@ -19,12 +19,12 @@ prompt + input data snapshot + agent output + cost so each decision can be:
 - :class:`ModelMetadata` / :class:`FullPromptContext` — nested metadata.
 - :func:`truncate_snapshot` — 1MB cap enforcer for input snapshots.
 - :func:`capture_decision` — construct a ``DecisionArtifact`` and write
-  it to S3. Hard-fails on S3 errors per ``feedback_no_silent_fails``.
+  it to S3. Hard-fails on S3 errors: no silent failure.
 - :exc:`DecisionCaptureWriteError` — raised by ``capture_decision`` on
   S3 failure (do not swallow).
 
 **Schema versioning rule:** ``schema_version`` accepts ``1`` (legacy
-LLM-only artifacts, pre-2026-05-11) or ``2`` (current — adds support for
+LLM-only artifacts) or ``2`` (current — adds support for
 deterministic decisions with ``model_metadata = None`` and
 ``full_prompt_context = None``). New writes go out as v2. Reads accept
 either. Fields are additive-only within a version; any rename or removal
@@ -36,9 +36,6 @@ discriminate LLM vs deterministic artifacts at read time.
 and ``agent_output`` dicts use ``extra="allow"`` since their shapes vary by
 agent. ``ModelMetadata`` and ``FullPromptContext`` lock down the cross-cutting
 metadata fields.
-
-Workstream design: ``alpha-engine-docs/private/alpha-engine-research-typed-
-state-capture-260429.md``.
 """
 
 from __future__ import annotations
@@ -83,9 +80,8 @@ class FullPromptContext(BaseModel):
     and any tool definitions registered for the call.
 
     ``prompt_version_hash`` ties the capture to a specific prompt revision
-    via the prompt-versioning pipeline (P2.3 in the workstream design).
-    None until prompt versioning ships, at which point the wrapper begins
-    populating it.
+    via the prompt-versioning pipeline. None until prompt versioning ships,
+    at which point the wrapper begins populating it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -160,14 +156,13 @@ class DecisionArtifact(BaseModel):
     # Reproducibility provenance (optional, additive). Stamp the producing
     # code revision + the data snapshot/version the agent's inputs were
     # built from, so a later faithful replay can re-run against the SAME
-    # code + data by construction (the SOTA reproducibility contract —
-    # MLflow/DVC-style: run = code SHA + data version). ``None`` on artifacts
-    # written before the producer populates them; consumers must tolerate
-    # absence. See ROADMAP L4567 (reproducible-replay arc).
+    # code + data by construction (run = code SHA + data version).
+    # ``None`` on artifacts written before the producer populates them;
+    # consumers must tolerate absence.
     code_sha: str | None = None
     data_snapshot_id: str | None = None
     # The join to the ``llm_trace.v1`` record of the call that produced this
-    # decision (optional, additive; alpha-engine-config-I12312). ``trace_id``
+    # decision (optional, additive). ``trace_id``
     # is the W3C trace id (32 hex), shared by every call in a run;
     # ``span_id`` (16 hex) names the one call. ``None`` for deterministic
     # decisions and for producers not yet tracing.
@@ -301,11 +296,10 @@ _DEFAULT_S3_PREFIX = "decision_artifacts"
 class DecisionCaptureWriteError(RuntimeError):
     """Raised when the S3 write of a captured ``DecisionArtifact`` fails.
 
-    Per ``feedback_no_silent_fails``, the capture path does not swallow
-    S3 errors — every captured artifact must land or the run hard-fails.
-    Callers that wish to make capture best-effort should catch this
-    exception explicitly at the call site (and add a CloudWatch metric
-    so silent capture loss is observable).
+    The capture path does not swallow S3 errors — every captured artifact
+    must land or the run hard-fails. Callers that wish to make capture
+    best-effort should catch this exception explicitly at the call site
+    (and add a CloudWatch metric so silent capture loss is observable).
     """
 
 
@@ -355,7 +349,7 @@ def capture_decision(
 
     Returns the S3 key the artifact was written to. Raises
     :exc:`DecisionCaptureWriteError` on any S3 failure — the caller MUST
-    NOT swallow this silently per ``feedback_no_silent_fails``.
+    NOT swallow this silently.
 
     Parameters
     ----------
@@ -398,8 +392,7 @@ def capture_decision(
         ``LLMResult.span_id``. ``None`` when the call was not traced.
     s3_bucket, s3_prefix
         S3 location overrides. Defaults to
-        ``s3://alpha-engine-research/decision_artifacts/`` per the
-        workstream design.
+        ``s3://<research-bucket>/decision_artifacts/``.
     s3_client
         For testing — pass a moto-mocked or otherwise stubbed boto3 S3
         client. Defaults to ``boto3.client("s3")`` if not provided.

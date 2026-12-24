@@ -11,8 +11,20 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    # A version range is a decision; the default strategy widens it (it lifted the arcticdb cap in #592).
+    versioning-strategy: lockfile-only
+    # Every release edits uv.lock, so a rebase would restart the checks after each merge; the merge queue tests the result.
+    rebase-strategy: disabled
     cooldown:
       semver-major-days: 30
+    # Generated from the semgrep pin alone; its header has the command. An update of one line in it breaks Semgrep.
+    exclude-paths:
+      - scripts/semgrep.lock.txt
+    # The semgrep pin in the dev extra allows no newer ones, and one impossible update stops the whole group.
+    # When the pin moves, compare these with its requirements.
+    ignore:
+      - dependency-name: jsonschema
+        versions: [">=4.26"]
     groups:
       minor-and-patch:
         update-types:
@@ -30,6 +42,9 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    # This repository's own scanners. Their pin decides which rules check a pull request, so it moves on purpose, by hand.
+    ignore:
+      - dependency-name: "nousergon/nousergon-lib/.github/actions/*"
     groups:
       minor-and-patch:
         update-types:

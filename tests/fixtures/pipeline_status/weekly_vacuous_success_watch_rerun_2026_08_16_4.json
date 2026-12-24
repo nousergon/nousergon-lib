@@ -1,6 +1,6 @@
 {
-  "_provenance": "captured live via AWS_PROFILE=ne-admin aws stepfunctions describe-execution + get-execution-history on 2026-08-21; alpha-engine-config-I8045",
-  "execution_arn": "arn:aws:states:us-east-1:711398986525:execution:ne-weekly-freshness-pipeline:watch-rerun-2026-08-16-4",
+  "_provenance": "captured live via aws stepfunctions describe-execution + get-execution-history on 2026-08-21; alpha-engine-config-I8045",
+  "execution_arn": "arn:aws:states:us-east-1:123456789012:execution:ne-weekly-freshness-pipeline:watch-rerun-2026-08-16-4",
   "name": "watch-rerun-2026-08-16-4",
   "status": "SUCCEEDED",
   "start_date": "2026-08-15T20:21:07.436000-07:00",
