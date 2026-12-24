@@ -232,7 +232,7 @@ class _WorkflowDocument(BaseModel):
 class _ShownRow(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    check_id: str | None = None
+    check_id: str = ""
     status: str | None = None
     summary: str | None = None
     ran_at: AwareDatetime | None = None
