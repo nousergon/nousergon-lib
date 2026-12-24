@@ -839,6 +839,26 @@ def test_line_forecast_one_off_fixed_and_stopped() -> None:
     assert line_forecast(daily, MARCH, None, 19.0, plain) is None  # no complete day: no guess
 
 
+def test_a_non_finite_figure_is_an_unknown_reading_never_a_nan_line() -> None:
+    """``json.loads`` accepts NaN and Infinity, and ``decimal`` then raised in ``reading_rows``."""
+    from decimal import Decimal
+
+    from nousergon_lib.costs.ledger.lines import lines_from, num, reading_rows
+
+    for v in (float("nan"), float("inf"), float("-inf"), Decimal("NaN"), Decimal("Infinity")):
+        assert num(v) is None, v
+    assert num(1) == 1.0 and num(2.5) == 2.5 and num(True) is None and num("3.0") is None and num(None) is None
+    now = datetime(2026, 12, 10, 6, tzinfo=UTC)
+    doc = json.loads(
+        '{"checked_at": "2026-12-10T06:00:00+00:00", "providers": [{"key": "llm", "mtd_usd": NaN},'
+        ' {"key": "other", "mtd_usd": Infinity}]}'
+    )
+    lines = lines_from(doc, date(2026, 12, 10), {})
+    assert [ln.mtd_usd for ln in lines] == [None, None]
+    rows = reading_rows(lines, "2026-12", date(2026, 12, 10), now, now)
+    assert [row[COLUMNS.index("mtd_usd")] for row in rows] == [None, None]
+
+
 def test_trend_line_keeps_an_earlier_lump_out_of_the_pace() -> None:
     line = Line("vendor_a", "vendor_a", "Vendor A", 40.0, 30.0, None, 9)
     trend = {date(2026, 3, 5): 20.0, **{date(2026, 3, n): 20.0 + (n - 5) for n in range(6, 10)}}
