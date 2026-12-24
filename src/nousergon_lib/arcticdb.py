@@ -28,15 +28,74 @@ import gc
 import logging
 import os
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:  # pragma: no cover
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from datetime import date
+    from typing import SupportsInt, TypedDict
 
     import pandas as pd
     from arcticdb.version_store.library import Library, ReadRequest, VersionedItem
+    from pandas._libs.tslibs.nattype import NaTType
+
+    from .signals import S3JsonClient as _S3Client
+
+    class _ConstituentDocument(TypedDict, total=False):
+        """Membership field in the constituent producer's JSON document."""
+
+        membership: dict[str, list[str]]
+
+
+class _ReadResult(Protocol):
+    @property
+    def data(self) -> object: ...
+
+
+class _Reader(Protocol):
+    """Library.read forwarding boundary; ArcticDB validates its keyword values."""
+
+    def read(
+        self,
+        symbol: str,
+        *,
+        as_of: int | str | pd.Timestamp | None = None,
+        **kwargs: object,
+    ) -> _ReadResult: ...
+
+
+class _CorrectionWriter(Protocol):
+    def write(
+        self,
+        symbol: str,
+        data: pd.DataFrame,
+        *,
+        metadata: dict[str, object],
+        prune_previous_versions: bool,
+    ) -> VersionedItem: ...
+
+
+class _SettledMask(Protocol):
+    """The mask operations used after astype(bool)."""
+
+    def all(self) -> object: ...
+    def __invert__(self) -> _SettledMask: ...
+    def sum(self) -> SupportsInt: ...
+
+
+class _SettledColumn(Protocol):
+    def fillna(self, value: bool) -> _SettledColumn: ...
+    def astype(self, dtype: type[bool]) -> _SettledMask: ...
+
+
+class _DatetimeConverter(Protocol):
+    def to_datetime(self, arg: pd.Index) -> pd.DatetimeIndex: ...
+
+
+class _TimezoneIndex(Protocol):
+    def tz_convert(self, tz: str) -> _TimezoneIndex: ...
+    def tz_localize(self, tz: None) -> pd.DatetimeIndex: ...
 
 
 class _OpenedArctic(Protocol):
@@ -45,24 +104,25 @@ class _OpenedArctic(Protocol):
     def get_library(self, name: str, *, create_if_missing: bool = False) -> Library: ...
 
 
+class _ReadRequestCtor(Protocol):
+    """Batch request constructor, including pandas' possible NaT endpoint."""
+
+    def __call__(
+        self,
+        symbol: str,
+        *,
+        date_range: tuple[pd.Timestamp | NaTType, pd.Timestamp],
+        columns: list[str] | None = None,
+    ) -> ReadRequest: ...
+
+
 class _ArcticModule(Protocol):
     """Attributes touched on a lazily imported ``arcticdb`` module."""
 
     Arctic: Callable[[str], _OpenedArctic]
-    ReadRequest: Callable[..., ReadRequest]
+    ReadRequest: _ReadRequestCtor
     DataError: type[object]
 
-
-class _S3Body(Protocol):
-    def read(self) -> bytes: ...
-
-
-class _S3ObjectResponse(Protocol):
-    def __getitem__(self, key: str) -> _S3Body: ...
-
-
-class _S3Client(Protocol):
-    def get_object(self, *, Bucket: str, Key: str) -> _S3ObjectResponse: ...
 
 log = logging.getLogger(__name__)
 
@@ -368,7 +428,7 @@ def read_settled_only(
     *,
     region: str | None = None,
     as_of: int | str | pd.Timestamp | None = None,
-    **read_kwargs: Any,  # pyright: ignore[reportExplicitAny]  # forwarded unchanged to Library.read
+    **read_kwargs: object,
 ) -> pd.DataFrame | None:
     """THE read-path chokepoint for a published/final-report price read.
 
@@ -416,14 +476,19 @@ def read_settled_only(
     module's read helpers.
     """
     lib = open_universe_lib(bucket, region=region)
-    result = lib.read(symbol, as_of=as_of, **read_kwargs)
+    # Library.read owns validation of the forwarded keywords. Its optional
+    # Arrow annotations are incomplete; this protocol describes our call only.
+    result = cast("_Reader", lib).read(symbol, as_of=as_of, **read_kwargs)
     # arcticdb's Library.read() return type is a union that includes
     # LazyDataFrame/ExpressionNode (only reachable when the caller passes
     # lazy=True, which read_kwargs never does here) — cast to the arm this
     # call can actually return rather than splitting the read.
     df = cast("pd.DataFrame | None", result.data)
     if df is not None and not df.empty and SETTLED_COL in df.columns:
-        mask = df[SETTLED_COL].fillna(False).astype(bool)
+        # pandas selection, fillna and astype provide these operations on
+        # both Series and DataFrame (duplicate column names) without copying.
+        column = cast("_SettledColumn", df[SETTLED_COL])
+        mask = column.fillna(False).astype(bool)
         if not bool(mask.all()):
             _n_dropped = int((~mask).sum())
             try:
@@ -503,13 +568,17 @@ def write_correction(
     import pandas as pd
 
     ts = correction_time if correction_time is not None else pd.Timestamp.now(tz="UTC")
-    metadata = {
+    metadata: dict[str, object] = {
         "correction": True,
         "reason": reason,
         "source": source,
         "correction_time": ts.isoformat(),
     }
-    return lib.write(symbol, df, metadata=metadata, prune_previous_versions=False)
+    # Library.write accepts a DataFrame and arbitrary metadata; the package's
+    # normalization input annotation is incomplete without its optional extras.
+    return cast("_CorrectionWriter", lib).write(
+        symbol, df, metadata=metadata, prune_previous_versions=False
+    )
 
 
 def _load_constituent_membership(
@@ -544,7 +613,7 @@ def _load_constituent_membership(
         resp = s3_client.get_object(
             Bucket=bucket, Key=HISTORICAL_CONSTITUENTS_KEY
         )
-        doc = json.loads(resp["Body"].read())
+        doc: _ConstituentDocument = json.loads(resp["Body"].read())
     except Exception as exc:
         raise RuntimeError(
             f"Failed to read PIT constituent map "
@@ -767,9 +836,12 @@ def _load_arctic_frames(
         if df is None or df.empty:
             return None
         if not isinstance(df.index, pd.DatetimeIndex):
-            df.index = pd.to_datetime(df.index)
+            # pandas.to_datetime(Index) returns DatetimeIndex with default options.
+            df.index = cast("_DatetimeConverter", pd).to_datetime(df.index)
         if df.index.tz is not None:
-            df.index = df.index.tz_convert("UTC").tz_localize(None)
+            # The isinstance check above (or to_datetime) establishes the index
+            # interface; pandas' inline timezone parameters are unannotated.
+            df.index = cast("_TimezoneIndex", df.index).tz_convert("UTC").tz_localize(None)
         return cast(
             "pd.DataFrame",
             df[~df.index.duplicated(keep="last")].sort_index(),  # pyright: ignore[reportUnknownMemberType]

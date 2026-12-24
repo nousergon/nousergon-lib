@@ -28,7 +28,30 @@ from __future__ import annotations
 import json
 from datetime import date as _date
 from datetime import timedelta as _td
-from typing import Any
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from typing import TypedDict
+
+    class _ErrorDetail(TypedDict, total=False):
+        Code: object
+
+    class _ErrorResponse(TypedDict, total=False):
+        Error: _ErrorDetail
+
+
+class _S3Body(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _S3ObjectResponse(Protocol):
+    def __getitem__(self, key: str) -> _S3Body: ...
+
+
+class S3JsonClient(Protocol):
+    """The S3 operations used by the signals and constituent JSON readers."""
+
+    def get_object(self, *, Bucket: str, Key: str) -> _S3ObjectResponse: ...
 
 
 def fallback_research_date_keys(
@@ -78,10 +101,10 @@ def fallback_research_date_keys(
 
 
 def try_read_s3_json(
-    s3_client: Any,
+    s3_client: S3JsonClient,
     bucket: str,
     key: str,
-) -> dict[str, Any] | None:
+) -> object:
     """Read a single S3 JSON object, returning ``None`` on a resolvable miss.
 
     This is deliberately forgiving on transient errors (permission,
@@ -102,9 +125,9 @@ def try_read_s3_json(
 
     Returns
     -------
-    dict or None
-        Parsed JSON dict, or ``None`` if the key does not exist, access
-        is denied, the body is not valid JSON, or any non-terminal
+    object
+        Parsed JSON value (including arrays and scalars), or ``None`` if the
+        key does not exist, access is denied, the body is not valid JSON, or any non-terminal
         ``ClientError`` is hit.
     """
     from botocore.exceptions import ClientError
@@ -116,7 +139,10 @@ def try_read_s3_json(
             return None
         return json.loads(body.decode("utf-8"))
     except ClientError as e:
-        code = e.response.get("Error", {}).get("Code", "")
+        # ClientError stores the service's Error/Code response; botocore's
+        # inline annotation does not describe these standard response fields.
+        response: _ErrorResponse = e.response
+        code = response.get("Error", {}).get("Code", "")
         # "NoSuchKey", "AccessDenied", 403, 404 — these are expected for
         # a key that simply doesn't exist or isn't readable.
         if code in ("NoSuchKey", "AccessDenied", "403", "404"):
@@ -127,10 +153,10 @@ def try_read_s3_json(
 
 
 def load_json_with_fallback(
-    s3_client: Any,
+    s3_client: S3JsonClient,
     bucket: str,
     keys: list[str],
-) -> dict[str, Any] | None:
+) -> object:
     """Walk a priority-ordered list of S3 keys, returning the first payload found.
 
     Parameters
@@ -141,13 +167,13 @@ def load_json_with_fallback(
         S3 bucket name.
     keys:
         Priority-ordered S3 key list — the first one that resolves to a
-        non-empty JSON dict is returned.  Typically produced by
+        truthy JSON value is returned.  Typically produced by
         :func:`fallback_research_date_keys`.
 
     Returns
     -------
-    dict or None
-        The first non-empty payload in *keys*, or ``None`` if none
+    object
+        The first truthy payload in *keys*, or ``None`` if none
         resolved.
     """
     for key in keys:
