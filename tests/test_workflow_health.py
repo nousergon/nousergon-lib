@@ -599,7 +599,7 @@ def test_deleted_or_archived_unwatched_entries_are_reported(archived: bool | Non
 def test_an_unreadable_or_empty_inventory_does_not_hide_repository_faults(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]], reply: object,
 ) -> None:
-    replies = {**_github(runs=_runs("FFF")), "/orgs/acme/repos": reply}
+    replies = {**_github(runs=_runs("FFF")), "/users/acme": {"type": "Organization"}, "/orgs/acme/repos": reply}
     assert _run(monkeypatch, tmp_path, replies, "--publish", config=CONFIG + "unwatched: {}\n") == 1
     [(envelope, _)] = stored
     assert envelope["status"] == "error"
@@ -624,10 +624,11 @@ def test_omitting_unwatched_makes_no_inventory_request_or_extra_measurement(
     assert str(stored[0][0]["summary"]).startswith("1 of 1 ok")
 
 
+@pytest.mark.parametrize(("account", "path"), [("Organization", "/orgs/acme/repos"), ("User", "/users/acme/repos")])
 def test_empty_unwatched_adds_an_expected_owner_measurement_but_no_workflow_row(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]],
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]], account: str, path: str,
 ) -> None:
-    replies = {**_github(), "/orgs/acme/repos": [
+    replies = {**_github(), "/users/acme": {"type": account}, path: [
         {"full_name": REPO, "archived": False}, {"full_name": "acme/new", "archived": False}]}
     assert _run(monkeypatch, tmp_path, replies, "--publish", config=CONFIG + "unwatched: {}\n") == ATTENTION_EXIT
     assert str(stored[0][0]["summary"]).startswith("1 of 2 ok")
@@ -642,6 +643,8 @@ def test_owner_case_variants_are_measured_once_and_unwatched_entries_stay_with_t
     asked: list[str] = []
 
     def api(_method: str, path: str, _token: str) -> tuple[object, str]:
+        if path.startswith("/users/"):
+            return {"type": "Organization"}, ""
         if path.startswith("/orgs/"):
             asked.append(path)
             owner = path.split("/")[2].lower()

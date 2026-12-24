@@ -36,8 +36,8 @@ names the repositories that are left out on purpose, each with a reason. With it
 each owner in ``repositories`` gets a measurement ``<owner>/*``: ``attention`` names every
 repository that GitHub lists, isn't archived and stands in neither mapping, and every
 ``unwatched`` one that is gone or archived. It is ``unknown`` when the list can't be read.
-Case doesn't count. A private repository that the token can't see isn't in GitHub's list, so
-it isn't reported.
+Case doesn't count. A private repository that the token can't see isn't in GitHub's list, nor is
+any private one of a personal account, so it isn't reported.
 
 A workflow is ok only while its newest successful scheduled run is young enough: it must have
 started at or after the last fire but one, not counting a fire so recent that its run may still
@@ -108,7 +108,7 @@ from pydantic import (
 
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import GitHubRateLimitFault, api_json
-from nousergon_lib.github_repos import list_org_repos_archived_flags
+from nousergon_lib.github_repos import list_owner_repos_archived_flags
 from nousergon_lib.run_check import CLOCK_SKEW, Measurement, run_check, store_rows
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -633,7 +633,7 @@ def measure(config: Config, now: datetime, rows: list[Row]) -> Iterator[Measurem
                      if name.partition("/")[0].casefold() == owner.casefold()}
         yield measure_owner(
             owner, list(config.repositories), unwatched,
-            lambda org: list_org_repos_archived_flags(org, token, rest_fn=rest_get),
+            lambda org: list_owner_repos_archived_flags(org, token, rest_fn=rest_get),
             now, timedelta(minutes=config.cadence_minutes))
 
 
