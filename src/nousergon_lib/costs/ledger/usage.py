@@ -1,7 +1,7 @@
 """Each model's weekly usage reading, one row per model per hour, charted against its backstop.
 
-The readings come from one backstop record (refreshed hourly); a live meter's newer reading of one
-model replaces that model's copy. A new week's earlier nights are filled once from the nightly copies.
+Readings come from optional backstop records and plan meters. A meter's newer reading replaces
+its model's backstop copy. Without a backstop, fresh meters supply the readings themselves.
 """
 
 from __future__ import annotations
@@ -62,24 +62,63 @@ def readings_from(record: Mapping[str, object], models: Mapping[str, str]) -> li
     return out
 
 
-def with_live(readings: Sequence[Reading], plan: Mapping[str, object] | None, model: str) -> list[Reading]:
+def live_reading(
+    plan: Mapping[str, object] | None, model: str, cap_pct: float, now: datetime | None = None
+) -> Reading | None:
+    """Read a plan record or the legacy page snapshot; stale data never becomes zero."""
+    if plan is None:
+        return None
+    weekly = plan.get("weekly")
+    if isinstance(weekly, Mapping):
+        week = cast(Mapping[str, object], weekly)
+        pct, at = num(week.get("used_percent")), ts(plan.get("utc"))
+        resets, start = ts(week.get("resets_at")), ts(week.get("week_start"))
+        meter = plan.get("meter")
+        if isinstance(meter, Mapping) and cast(Mapping[str, object], meter).get("stale"):
+            return None
+        if resets is None or start != resets - WEEK:
+            return None
+    else:
+        rows = plan.get("rows")
+        first: object = cast(list[object], rows)[0] if isinstance(rows, list) and rows else None
+        if not isinstance(first, Mapping):
+            return None
+        row = cast(Mapping[str, object], first)
+        pct, at = num(row.get("weekly_pct")), ts(plan.get("generated_at"))
+        resets = ts(row.get("weekly_resets_at"))
+        if row.get("state") == "unmeasured" or row.get("stale"):
+            return None
+    if pct is None or not 0 <= pct <= 100 or at is None or resets is None or plan.get("stale"):
+        return None
+    if now is not None and (not timedelta(0) <= now - at <= timedelta(hours=2) or not resets - WEEK <= now < resets):
+        return None
+    return Reading(
+        model,
+        at.astimezone(UTC).replace(minute=0, second=0, microsecond=0),
+        resets.astimezone(UTC),
+        pct,
+        cap_pct,
+        "",
+        at,
+    )
+
+
+def with_live(
+    readings: Sequence[Reading], plan: Mapping[str, object] | None, model: str, now: datetime | None = None
+) -> list[Reading]:
     """Where the live meter's reading is newer and of the same week, it is that model's reading. The
     backstop and the week stay the record's, so the reading lands on the same week's chart."""
-    rows = plan.get("rows") if plan is not None else None
-    first: object = cast(list[object], rows)[0] if isinstance(rows, list) and rows else None
-    if plan is None or not isinstance(first, Mapping):
-        return list(readings)
-    row = cast(Mapping[str, object], first)
-    pct, at = num(row.get("weekly_pct")), ts(plan.get("generated_at"))
-    resets = ts(row.get("weekly_resets_at"))
-    if pct is None or at is None or resets is None or row.get("state") == "unmeasured":
+    live = live_reading(plan, model, 0.0, now)
+    if live is None:
         return list(readings)
     out: list[Reading] = []
     for rd in readings:
-        if rd.model == model and at > rd.read_at and abs(resets - rd.week_resets_at) <= SAME_WEEK:
-            rd = replace(
-                rd, meter_pct=pct, read_at=at, hour=at.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
-            )
+        if (
+            rd.model == model
+            and live.read_at > rd.read_at
+            and abs(live.week_resets_at - rd.week_resets_at) <= SAME_WEEK
+        ):
+            rd = replace(rd, meter_pct=live.meter_pct, read_at=live.read_at, hour=live.hour)
         out.append(rd)
     return out
 
@@ -125,7 +164,7 @@ def collect_usage(
             keys,
         )
         history: list[Values] = []
-        if not stored:
+        if not stored and spec.backstop_night_key is not None:
             d = (resets - WEEK).astimezone(tz).date()
             while d < now.astimezone(tz).date():
                 if d not in nights:

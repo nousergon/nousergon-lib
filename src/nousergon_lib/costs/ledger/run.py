@@ -88,7 +88,7 @@ from nousergon_lib.costs.ledger.trust import (
     send_alerts,
     track,
 )
-from nousergon_lib.costs.ledger.usage import Reading, collect_usage, readings_from, usage_rows, with_live
+from nousergon_lib.costs.ledger.usage import Reading, collect_usage, live_reading, readings_from, usage_rows, with_live
 from nousergon_lib.costs.ledger.window import write_window
 
 UTC = timezone.utc
@@ -215,11 +215,19 @@ def usage_readings(ledger: Ledger) -> list[Reading]:
     spec = ledger.config.usage
     if spec is None:
         return []
-    record = ledger.read(spec.backstop_key)
+    record = ledger.read(spec.backstop_key) if spec.backstop_key is not None else None
     readings = readings_from(record, spec.labels) if record is not None else []
-    if spec.live_meter_key is None or spec.live_meter_model is None:
-        return readings
-    return with_live(readings, ledger.read(spec.live_meter_key), spec.live_meter_model)
+    for meter in spec.meters:
+        plan = ledger.read(meter.key)
+        if spec.backstop_key is not None:
+            readings = with_live(readings, plan, meter.model)
+        elif meter.model in spec.labels:
+            live = live_reading(plan, meter.model, spec.cap_pct, ledger.clock())
+            if live is not None:
+                readings = [r for r in readings if r.model != meter.model or r.read_at >= live.read_at]
+                if not any(r.model == meter.model for r in readings):
+                    readings.append(live)
+    return readings
 
 
 @contextmanager
@@ -268,8 +276,9 @@ def run(ledger: Ledger) -> dict[str, object]:
     state = LedgerState.load(path)
     ledger.step = "collect"
     collect_month(state, ledger, doc, now, monitor, spend_document)
+    readings = usage_readings(ledger)
     if config.usage is not None:
-        collect_usage(state, ledger.read, now, usage_readings(ledger), config.usage)
+        collect_usage(state, ledger.read, now, readings, config.usage)
     window = write_window(now)
     first = window is not None and (state.window is None or state.window < window)
     if first:
@@ -300,6 +309,9 @@ def run(ledger: Ledger) -> dict[str, object]:
     missing = missing_sources(doc, state.period)
     rows = page_rows(state.month, state.period, uncapped, now.astimezone(UTC).date(), credited_lines(config), missing)
     usage = usage_rows(state.weeks, now, config.usage) if config.usage is not None else []
+    if config.usage is not None and config.usage.backstop_key is None:
+        measured = {r.model for r in readings}
+        usage = [row for row in usage if row["model"] in measured]
     source = f"local ledger view of {config.cost_relation}, {config.usage_relation}"
     ledger.put(config.table_key, artifact(rows, usage, doc, now, source))
     aws = next((c for c in checks if c.check_id == "aws"), None)

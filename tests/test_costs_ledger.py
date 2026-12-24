@@ -23,7 +23,7 @@ from nousergon_lib.costs.ledger import config as cfg
 from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period
 from nousergon_lib.costs.ledger.lines import Line, credit_split, line_forecast, trend_line
 from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, TOTAL_ID, page_rows
-from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run
+from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run, usage_readings
 from nousergon_lib.costs.ledger.store import (
     COLUMNS,
     MONTH_FIELDS,
@@ -34,6 +34,7 @@ from nousergon_lib.costs.ledger.store import (
     Statements,
     atomic_write,
 )
+from nousergon_lib.costs.ledger.usage import collect_usage, usage_rows
 from nousergon_lib.costs.ledger.window import write_window
 
 UTC = timezone.utc
@@ -361,6 +362,155 @@ def test_shadow_is_required_and_never_pages() -> None:
         cfg.LedgerConfig.model_validate(raw)
     with pytest.raises(ValidationError, match="does not page"):
         settings(alerts=True)
+
+
+@pytest.mark.parametrize("key", ["backstop_key", "backstop_night_key"])
+def test_usage_refuses_half_a_backstop_pair(key: str) -> None:
+    raw = settings().model_dump(mode="python")["usage"]
+    del raw[key]
+    with pytest.raises(ValidationError, match="backstop_key and backstop_night_key go together"):
+        cfg.UsageSpec.model_validate(raw)
+
+
+@pytest.mark.parametrize("pair", [{"live_meter_key": "plan.json"}, {"live_meter_model": "alpha"}])
+def test_usage_refuses_half_a_legacy_meter_pair(pair: dict[str, str]) -> None:
+    with pytest.raises(ValidationError, match="live_meter_key and live_meter_model go together"):
+        cfg.UsageSpec(labels={"alpha": "Alpha"}, pace_hours=150.0, cap_pct=95.0, **pair)
+
+
+def plan_record(pct: float = 42.0, at: datetime = IN_WINDOW) -> dict[str, object]:
+    return {
+        "utc": at.isoformat(),
+        "weekly": {
+            "used_percent": pct,
+            "week_start": "2026-03-14T00:00:00+00:00",
+            "resets_at": "2026-03-21T00:00:00+00:00",
+        },
+        "meter": {"stale": False},
+    }
+
+
+def test_meter_only_records_reach_the_published_page_and_database(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    s3.add(BUCKET, "alpha.json", plan_record())
+    s3.add(BUCKET, "beta.json", plan_record(0.0))
+    spec = {
+        "live_meters": [{"key": "alpha.json", "model": "alpha"}, {"key": "beta.json", "model": "beta"}],
+        "labels": {"alpha": "Alpha", "beta": "Beta"},
+        "pace_hours": 150.0,
+        "cap_pct": 95.0,
+    }
+    lg = ledger(tmp, s3, db, usage=spec)
+    assert run(lg)["usage"] == 2
+    rows = {r["model"]: r for r in s3.json(lg.config.table_key)["usage"]}
+    assert rows["alpha"]["meter_pct"] == 42.0
+    assert rows["beta"]["meter_pct"] == 0.0
+    assert rows["alpha"]["week_started_at"] == "2026-03-14T00:00:00+00:00"
+    assert rows["alpha"]["week_resets_at"] == "2026-03-21T00:00:00+00:00"
+    assert rows["alpha"]["backstop_now_pct"] == 95.0
+    assert rows["alpha"]["pace_now_pct"] == pytest.approx(91.22)
+    assert {r["model"] for r in db.usage.values()} == {"alpha", "beta"}
+    assert {float(str(r["meter_pct"])) for r in db.usage.values()} == {0.0, 42.0}
+    # A later missing or stale record must not present the cached reading as current.
+    del s3.objects[(BUCKET, "alpha.json")]
+    lg.clock = lambda: IN_WINDOW + timedelta(hours=3)
+    assert run(lg)["usage"] == 0
+    assert s3.json(lg.config.table_key)["usage"] == []
+    assert len(db.usage) == 2  # historical readings are retained
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        None,
+        plan_record(at=IN_WINDOW - timedelta(hours=3)),
+        {**plan_record(), "meter": {"stale": True}},
+        {**plan_record(), "weekly": {"used_percent": None}},
+        plan_record(at=IN_WINDOW + timedelta(minutes=1)),
+    ],
+)
+def test_missing_or_stale_meter_never_becomes_a_zero(
+    world: tuple[FakeS3, FakeDb, Path], record: dict[str, object] | None
+) -> None:
+    s3, db, tmp = world
+    if record is not None:
+        s3.add(BUCKET, "alpha.json", record)
+    s3.add(BUCKET, "beta.json", plan_record(12.0))
+    lg = ledger(
+        tmp,
+        s3,
+        db,
+        usage={
+            "live_meters": [{"key": "alpha.json", "model": "alpha"}, {"key": "beta.json", "model": "beta"}],
+            "labels": {"alpha": "Alpha", "beta": "Beta"},
+            "pace_hours": 150.0,
+            "cap_pct": 95.0,
+        },
+    )
+    readings = usage_readings(lg)
+    assert [(r.model, r.meter_pct) for r in readings] == [("beta", 12.0)]
+    state = LedgerState()
+
+    def no_backfill(key: str) -> None:
+        pytest.fail(f"unexpected nightly read: {key}")
+
+    assert lg.config.usage is not None
+    collect_usage(state, no_backfill, IN_WINDOW, readings, lg.config.usage)
+    assert len(usage_rows(state.weeks, IN_WINDOW, lg.config.usage)) == 1
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_legacy_and_list_meters_preserve_the_backstop_row(world: tuple[FakeS3, FakeDb, Path], legacy: bool) -> None:
+    s3, db, tmp = world
+    s3.add(
+        BUCKET,
+        "live.json",
+        {
+            "generated_at": IN_WINDOW.isoformat(),
+            "rows": [{"weekly_pct": 43.0, "weekly_resets_at": "2026-03-21T00:30:00+00:00"}],
+        },
+    )
+    raw = settings().model_dump(mode="python")["usage"]
+    raw.update(
+        {"live_meter_key": "live.json", "live_meter_model": "alpha"}
+        if legacy
+        else {"live_meters": [{"key": "live.json", "model": "alpha"}]}
+    )
+    [rd] = usage_readings(ledger(tmp, s3, db, usage=raw))
+    assert rd.meter_pct == 43.0 and rd.backstop_pct == 60.0
+    assert rd.week_resets_at == datetime(2026, 3, 21, tzinfo=UTC)
+    assert rd.night == "2026-03-19" and rd.read_at == IN_WINDOW
+
+
+def test_multiple_plan_records_replace_only_newer_same_week_backstop_readings(
+    world: tuple[FakeS3, FakeDb, Path],
+) -> None:
+    s3, db, tmp = world
+    raw = settings().model_dump(mode="python")["usage"]
+    raw["labels"]["beta"] = "Beta"
+    raw["live_meters"] = [{"key": f"{model}.json", "model": model} for model in ("alpha", "beta")]
+    backstop = s3.json("ops/usage/backstop.json")
+    backstop["rows"].append({**backstop["rows"][0], "meter": "beta"})
+    s3.add(BUCKET, "ops/usage/backstop.json", backstop)
+    s3.add(BUCKET, "alpha.json", plan_record(42.0))
+    s3.add(BUCKET, "beta.json", plan_record(51.0))
+    lg = ledger(tmp, s3, db, usage=raw)
+    assert [(r.model, r.meter_pct) for r in usage_readings(lg)] == [("alpha", 42.0), ("beta", 51.0)]
+    s3.add(BUCKET, "beta.json", plan_record(51.0, IN_WINDOW - timedelta(hours=1)))
+    assert usage_readings(lg)[1].meter_pct == 40.0
+    s3.add(
+        BUCKET,
+        "beta.json",
+        {
+            **plan_record(),
+            "weekly": {
+                "used_percent": 51.0,
+                "week_start": "2026-03-21T00:00:00+00:00",
+                "resets_at": "2026-03-28T00:00:00+00:00",
+            },
+        },
+    )
+    assert usage_readings(lg)[1].meter_pct == 40.0
 
 
 def test_unknown_usage_timezone_is_refused_at_load() -> None:

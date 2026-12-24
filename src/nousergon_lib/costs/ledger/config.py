@@ -88,12 +88,20 @@ class AwsSpec(_Model):
     services: dict[str, LineSpec] = {}
 
 
+class LiveMeterSpec(_Model):
+    """One model's plan-meter record."""
+
+    key: Key
+    model: Annotated[str, Field(min_length=1)]
+
+
 class UsageSpec(_Model):
     """Weekly model-usage readings, charted against the backstop on the same page."""
 
-    backstop_key: Key
+    backstop_key: Key | None = None
     #: ``{night}`` is replaced by the night's date, ``YYYY-MM-DD``.
-    backstop_night_key: Annotated[str, Field(pattern=r"^[^/\s].*\{night\}.*$")]
+    backstop_night_key: Annotated[str, Field(pattern=r"^[^/\s].*\{night\}.*$")] | None = None
+    live_meters: list[LiveMeterSpec] = []
     #: The plan meter's newer reading of one model, which replaces that model's backstop copy.
     live_meter_key: Key | None = None
     #: The model the live meter reads; required with ``live_meter_key``.
@@ -115,9 +123,21 @@ class UsageSpec(_Model):
 
     @model_validator(mode="after")
     def _live_names_its_model(self) -> Self:
+        if (self.backstop_key is None) != (self.backstop_night_key is None):
+            raise ValueError("backstop_key and backstop_night_key go together")
         if (self.live_meter_key is None) != (self.live_meter_model is None):
             raise ValueError("live_meter_key and live_meter_model go together")
         return self
+
+    @property
+    def meters(self) -> list[LiveMeterSpec]:
+        """The list and the legacy pair share the same reader."""
+        legacy = (
+            [LiveMeterSpec(key=self.live_meter_key, model=self.live_meter_model)]
+            if self.live_meter_key is not None and self.live_meter_model is not None
+            else []
+        )
+        return [*legacy, *self.live_meters]
 
 
 class ReviewSpec(_Model):
