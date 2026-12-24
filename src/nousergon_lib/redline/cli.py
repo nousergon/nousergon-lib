@@ -13,6 +13,9 @@ Each classified unit prints one JSON object on its own stdout line::
     {"sha": "<40 hex>", "base": "<rev>" | null, "red_lines": [1, 3],
      "findings": [{"line": 3, "path": "...", "rule": "...", "detail": "...", "text": "red line 3 [...] ..."}]}
 
+``change`` grades what a pull request would merge, as one change under the rules that BASE itself keeps, and
+prints the ``text`` of each finding on its own line, for a person to read.
+
 ``base`` is null for a commit graded on its own (its ``Red-line:`` trailers count) and the ``--against``
 revision for a delta graded as one change set (no trailers). An empty range prints nothing and exits 0.
 
@@ -46,8 +49,8 @@ import yaml
 from pydantic import ValidationError
 
 from nousergon_lib.redline.diff import Finding, classify, lines_of
-from nousergon_lib.redline.git import classify_git, commits, git_changes, recent
-from nousergon_lib.redline.policy import PolicyError, RedLinePolicy, load_policy
+from nousergon_lib.redline.git import classify_change, classify_git, commits, git_changes, recent
+from nousergon_lib.redline.policy import PolicyError, RedLinePolicy, load_policy, policy_at
 
 
 def _artifact() -> dict[str, str]:
@@ -132,6 +135,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     cl.add_argument("rev", nargs="+", help="a commit, or BASE..HEAD for each commit of the range")
     cl.add_argument("--against", metavar="BASE",
                     help="also grade the delta from BASE to each REV's last commit as one change set, trailers excluded")
+    ch = sub.add_parser("change", help="classify a pull request as one change, by the policy file of its base")
+    ch.add_argument("base", help="the trusted commit it would merge into")
+    ch.add_argument("head", help="its last commit")
     pa = sub.add_parser("parity", help="run another classifier beside this one (exit 1: drift, 2: could not compare)")
     pa.add_argument("--expected-version", help="required installed nousergon-lib version")
     pa.add_argument("--base", required=True, help="the trusted ref (e.g. origin/main)")
@@ -141,6 +147,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="the other classifier's command; the SHAs are appended, one JSON row per SHA expected")
     for p in (cl, pa):
         p.add_argument("--policy", type=Path, required=True, help="the red-line policy file (YAML or JSON)")
+    for p in (cl, ch, pa):
         p.add_argument("--repo", required=True, help="the repository's name, selecting its trading paths")
         p.add_argument("--root", type=Path, default=Path.cwd(), help="the Git clone (default: the current directory)")
     args = ap.parse_args(argv)
@@ -151,6 +158,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             installed = _artifact()["classifier_version"]
             if installed != args.expected_version:
                 raise ValueError(f"expected classifier {args.expected_version}, installed {installed}")
+        if args.cmd == "change":
+            on = classify_change(root, repo, args.base, args.head, policy_at(root, args.base))
+            for finding in on:
+                print(finding.text())
+            return 1 if on else 0
         policy = load_policy(args.policy)
         if args.cmd == "parity":
             shas = comparison_set(root, str(args.base), str(args.head), int(args.window))
