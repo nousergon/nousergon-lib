@@ -91,6 +91,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from nousergon_lib.github_http import api_json
 from nousergon_lib.github_repos import org_repos
+from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check
 
 if TYPE_CHECKING:
@@ -392,13 +393,6 @@ def _log(step: str, run_id: str, **fields: object) -> None:
     print(json.dumps({"component": "actions-billing", "step": step, "run_id": run_id, **fields}), flush=True)
 
 
-def _env(name: str) -> str:
-    value = os.environ.get(name, "")
-    if not value:
-        raise RuntimeError(f"{name} is not set")
-    return value
-
-
 def _final_at(day: date, settle_hours: int) -> datetime:
     return datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(days=1, hours=settle_hours)
 
@@ -418,7 +412,7 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
     """Take a snapshot, read the usage, store the usable days, then state each graded day."""
     window = _window(args, now)
     cap: int = args.daily_cap
-    token, database_url = _env(TOKEN_ENV), _env(DATABASE_URL_ENV)
+    token, database_url = required_env(TOKEN_ENV), required_env(DATABASE_URL_ENV)
     observed_at = database_time(database_url)
     grades: dict[date, tuple[Literal["ok", "attention", "unknown"], str]]
     asked = "the list of repositories"
