@@ -29,6 +29,8 @@ class Host:
         self.units.mkdir()
         self.systemd = Systemd(self.units)
         self.failing = ""
+        #: The readiness report exits 1, printing what is not ready.
+        self.not_ready = False
         self.tree = "a" * 40
         self.calls: list[str] = []
         self.slept: list[float] = []
@@ -76,8 +78,13 @@ class Host:
             return self.systemd(*argv[1:])
         elif argv[0] == "systemd-analyze":
             return self.systemd.unit_paths()
+        elif argv[0] == "timeout" and self.block.get("preflight"):  # the admission check, run for real
+            return host_release.run_command(argv)
         elif "report" in argv:
-            return json.dumps({"pid": 100, "release": os.path.realpath(self.root / "current/config/config.yaml")})
+            state = {"pid": 100, "release": os.path.realpath(self.root / "current/config/config.yaml")}
+            if self.not_ready:
+                raise host_release.CommandFailed(1, stdout=json.dumps({**state, "unstarted": ["token=hunter2"]}))
+            return json.dumps(state)
         return ""
 
     def deploy(self, running: host_deploy.Deploy) -> str:
@@ -282,6 +289,11 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         ({"lock_path": None}, "one lock source"),
         ({"source": {"repository": "example/host-config", "config": "../example/config.yaml"}}, "own folder"),
         ({"source": {"repository": "example/host-config", "config": "config.yaml"}}, "own folder"),
+        ({"preflight": ["admit"]}, "set together"),
+        ({"preflight_timeout_seconds": 30}, "set together"),
+        ({"preflight": [], "preflight_timeout_seconds": 30}, "deploy.preflight: "),
+        ({"preflight": ["admit"], "preflight_timeout_seconds": 0}, "deploy.preflight_timeout_seconds: "),
+        ({"preflight": ["admit"], "preflight_timeout_seconds": 601}, "deploy.preflight_timeout_seconds: "),
     ],
 )
 def test_a_section_that_would_fail_during_activation_is_refused_by_check(
@@ -341,8 +353,8 @@ def test_a_first_install_that_failed_is_tried_again_and_a_held_upgrade_is_not(
     on_host.failing = ""
     _ = deploy_missing(on_host, tmp_path)
     assert aws.stored[-1] == "ok" and on_host.systemd.active == {WORKER, TIMER}
-    held = on_host.root / "releases" / ("b" * 40) / ".held"
-    held.parent.mkdir()
+    held = on_host.root / "held" / ("b" * 40)
+    held.parent.mkdir(exist_ok=True)  # the first install's failure held its release there
     held.touch()
     _ = deploy_missing(on_host, tmp_path)
     assert held.exists()
@@ -582,7 +594,9 @@ def repository(host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> R
 
 @pytest.mark.parametrize("case", ["missing", "misspelled-key", "valid"])
 def test_a_missing_or_bad_artifact_registry_fails_check_repository(
-    repository: Repository, capsys: pytest.CaptureFixture[str], case: str,
+    repository: Repository,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
 ) -> None:
     repository.put(
         "repository.yaml",
@@ -626,10 +640,14 @@ def _write_deploy_service(repository: Repository, home: str, protect: str) -> No
     _ = host.write(repository.root / "example")
 
 
-@pytest.mark.parametrize("home, value", [("/home/x", "yes"), ("/root", "true"), ("/run/user/1", "tmpfs"),
-                                         ("/home", "on"), ("/root/x", "1")])
+@pytest.mark.parametrize(
+    "home, value", [("/home/x", "yes"), ("/root", "true"), ("/run/user/1", "tmpfs"), ("/home", "on"), ("/root/x", "1")]
+)
 def test_a_home_that_the_deploy_unit_hides_is_refused(
-    repository: Repository, capsys: pytest.CaptureFixture[str], home: str, value: str,
+    repository: Repository,
+    capsys: pytest.CaptureFixture[str],
+    home: str,
+    value: str,
 ) -> None:
     _write_deploy_service(repository, home, f"ProtectHome={value}\n")
     assert repository.check() == 1
@@ -637,8 +655,15 @@ def test_a_home_that_the_deploy_unit_hides_is_refused(
     assert home in output and "the deploy unit hides this home from its own commands" in output
 
 
-@pytest.mark.parametrize("home, protect", [("/", "ProtectHome=yes\n"), ("/opt/x", "ProtectHome=yes\n"),
-                                           ("/home/x", ""), ("/home-sibling", "ProtectHome=yes\n")])
+@pytest.mark.parametrize(
+    "home, protect",
+    [
+        ("/", "ProtectHome=yes\n"),
+        ("/opt/x", "ProtectHome=yes\n"),
+        ("/home/x", ""),
+        ("/home-sibling", "ProtectHome=yes\n"),
+    ],
+)
 def test_a_home_that_the_deploy_unit_can_see_passes(repository: Repository, home: str, protect: str) -> None:
     _write_deploy_service(repository, home, protect)
     assert repository.check() == 0
@@ -935,3 +960,43 @@ def test_the_repository_check_installs_with_uv_and_a_host_with_pip(
     deployed = "\n".join(host.calls)
     assert " -m venv " in deployed and "bin/pip install --no-deps --require-hashes" in deployed
     assert "uv " not in deployed
+
+
+@pytest.mark.parametrize(("code", "status"), [("raise SystemExit(2)", "error"), ("pass", "ok")])
+def test_a_declared_preflight_admits_the_candidate_release_by_its_exit_status_alone(
+    host: Host, tmp_path: Path, code: str, status: str
+) -> None:
+    """Admission ran after the swap would refuse a release only once it had replaced the running one."""
+    check = f"import pathlib, sys; assert pathlib.Path(sys.argv[1]).is_file(); {code}"
+    host.block |= {"preflight": [sys.executable, "-c", check, "{release}/config/config.yaml"]}
+    host.block |= {"preflight_timeout_seconds": 30}
+    assert host.deploy(host_deploy.load(host.write(tmp_path / "bootstrap"))) == status
+    assert (host.root / "current").exists() == (status == "ok")
+    assert not host_release.Activation.path(host.root).exists()
+
+
+def test_a_failed_readiness_report_is_named_by_its_place_and_read_only_for_the_release_it_runs(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A report that exits 1 still says which release runs; what else it printed is never shown."""
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert host.deploy(running) == "ok"
+    host.tree, host.not_ready = "b" * 40, True
+    _ = capsys.readouterr()
+    assert host.deploy(running) == "error"
+    out = capsys.readouterr().out
+    lines = [json.loads(line) for line in out.splitlines()]
+    (failed,) = [line for line in lines if (line["step"], line["outcome"]) == ("activate", "failed")]
+    assert failed["reason"] == "health: report exited 1" and "hunter2" not in out
+    assert host_deploy.reported_release('{"release": "/a/config.yaml"}') == "/a/config.yaml"
+    assert [host_deploy.reported_release(text) for text in ("", "[]", '{"release": 1}')] == [None] * 3
+
+
+def test_deploy_set_aside_moves_an_unreadable_record_aside_under_the_lock(host: Host, tmp_path: Path) -> None:
+    """The action an unreadable record publishes has to be a command that exists."""
+    config = host.write(tmp_path / "product")
+    host.root.mkdir()
+    record = host_release.Activation.path(host.root)
+    _ = record.write_text("{")
+    assert host_deploy.main(["--config", str(config), "deploy", "--set-aside"]) == 0
+    assert not record.exists() and [path.read_text() for path in host.root.glob("activation.json.aside-*")] == ["{"]

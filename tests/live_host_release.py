@@ -231,7 +231,7 @@ def test_a_release_whose_worker_does_not_run_it_is_rolled_back(host: Host, failu
     for _ in range(2):
         assert host.deploy() == "error"
         host.assert_runs(running)
-    assert (held / ".held").exists()
+    assert (ROOT / "held" / held.name).exists()  # kept by prune, unlike the release
     if failure.startswith("worker crash-loops"):  # else this proved nothing about the limit
         assert "Start request repeated too quickly" in sh("journalctl", f"--unit={WORKER}", f"--since={since}")
 
@@ -322,7 +322,7 @@ def test_a_running_unit_of_another_owner_with_a_name_of_the_release_is_refused(
     release = host.commit()
     assert host.deploy() == "error"
     assert [show(unit, name) for name in ("ActiveState", "FragmentPath", "InvocationID")] == before
-    assert tree() == {} and not (release / ".held").exists()
+    assert tree() == {} and not (ROOT / "held" / release.name).exists()
     _ = sh("systemctl", "stop", unit)
     if folder:
         (folder / file).unlink()
@@ -400,7 +400,7 @@ def test_a_foreign_unit_is_left_running_until_it_is_moved_away(
         _ = sh("systemctl", "enable", "--now", TICK)
     before, state = tree(), show(TICK, "ActiveState")
     assert host.deploy() == "error"
-    assert (tree(), show(TICK, "ActiveState")) == (before, state) and not (release / ".held").exists()
+    assert (tree(), show(TICK, "ActiveState")) == (before, state) and not (ROOT / "held" / release.name).exists()
     old = [TICK] if installed else [TICK, f"{PRODUCT}-tick.service"]
     if foreign == "mask":
         (UNITS / TICK).unlink()
