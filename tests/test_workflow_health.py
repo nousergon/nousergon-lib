@@ -11,9 +11,10 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
-from typing import cast
+from typing import ClassVar, cast
 from urllib.parse import parse_qs, urlsplit
 
+import boto3
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -21,7 +22,15 @@ from hypothesis import strategies as st
 from nousergon_lib import run_check, workflow_health
 from nousergon_lib.github_http import GitHubRateLimitFault
 from nousergon_lib.run_check import ATTENTION_EXIT
-from nousergon_lib.workflow_health import Repository, Schedule, last_fires, main, measure_repository, read_schedule
+from nousergon_lib.workflow_health import (
+    Repository,
+    Schedule,
+    declares_push,
+    last_fires,
+    main,
+    measure_repository,
+    read_schedule,
+)
 
 NOW = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)  # a Tuesday
 REPO = "acme/widgets"
@@ -31,6 +40,8 @@ LIST, TREE, TEXT, RUNS, COMMITS, OLD = (
     "/actions/workflows", "/git/trees/HEAD:.github/workflows", f"/contents/{FILE}?ref=HEAD", "/actions/workflows/7/runs",
     "/commits", f"/contents/{FILE}?ref={'a' * 40}")
 PUSHES = f"{RUNS}?event=push&branch=main&per_page=10&exclude_pull_requests=true"
+SUCCESS = f"{RUNS}?branch=main&status=success&per_page=1&exclude_pull_requests=true"
+PUSH_AND_SCHEDULE = f"on:\n  push:\n  schedule:\n    - cron: '{DAILY}'\n"
 
 
 def _at(days: float) -> str:
@@ -115,7 +126,7 @@ def _get(replies: Replies) -> Callable[[str], object]:
 
 def _measure(replies: Replies, **known: date) -> run_check.Measurement:
     settings = Repository(known_failing={f"{name}.yml": until for name, until in known.items()})
-    return measure_repository(REPO, settings, _get(replies), NOW, timedelta(days=1))
+    return measure_repository(REPO, settings, _get(replies), NOW, timedelta(days=1))[0]
 
 
 @pytest.mark.parametrize(("cron", "runs", "state", "reported"), [
@@ -163,11 +174,41 @@ def test_state_from_runs(cron: str, runs: list[tuple[float, str]], state: str, r
 def test_state_of_the_default_branch(
     pushes: list[dict[str, object]], accepted: bool, state: str, reported: str) -> None:
     known = {"nightly": NOW.date()} if accepted else {}
-    measured = _measure(_github(pushes=pushes), **known)
+    measured = _measure({**_github(pushes=pushes), TEXT: _file(PUSH_AND_SCHEDULE)}, **known)
     assert (measured.state, reported in measured.detail) == (state, True), measured.detail
     assert "nightly.yml green" not in measured.detail
     if any(push["conclusion"] == "cancelled" for push in pushes) and state == "attention":
         assert "cancelled" in measured.detail and "time limit" in measured.detail
+
+
+def _newest_success(age: float) -> dict[str, object]:
+    return {"total_count": 9, "workflow_runs": [{"event": "schedule", "conclusion": "success", "created_at": _at(age)}]}
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled"])
+def test_a_push_failure_that_no_push_can_clear_ends_with_a_later_success(conclusion: str) -> None:
+    measured = _measure({**_github(pushes=[_push(conclusion, 200)]), SUCCESS: _newest_success(0.2)})
+    assert (measured.state, "red" in measured.detail) == ("ok", False), measured.detail
+
+
+@pytest.mark.parametrize(("changes", "state"), [
+    pytest.param({SUCCESS: _newest_success(1.2)}, "attention", id="a-success-before-the-failure"),
+    pytest.param({SUCCESS: {"total_count": 0, "workflow_runs": []}}, "attention", id="no-success-at-all"),
+    pytest.param({SUCCESS: _newest_success(0.2), TEXT: _file(PUSH_AND_SCHEDULE)}, "attention", id="a-file-that-runs-on-pushes"),
+    pytest.param({SUCCESS: {"total_count": 1, "workflow_runs": []}}, "unknown", id="an-answer-cut-short"),
+    pytest.param({SUCCESS: _newest_success(-2)}, "unknown", id="a-success-in-the-future"),
+    pytest.param({SUCCESS: {"total_count": 1, "workflow_runs": [_push("failure", 0.2)]}}, "unknown", id="status-filter-ignored"),
+])
+def test_a_push_failure_stays_without_a_later_success_that_counts(changes: Replies, state: str) -> None:
+    measured = _measure({**_github(pushes=[_push("failure", 1)]), **changes})
+    assert measured.state == state, measured.detail
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("on: push\n", True), ("on: [pull_request, push]\n", True), ("'on':\n  push:\n    branches: [main]\n", True),
+    ("on: workflow_dispatch\n", False), ("on: [pull_request]\n", False), ("on:\n  pull_request:\n    branches: [push]\n", False)])
+def test_every_spelling_of_a_push_trigger_is_read(text: str, expected: bool) -> None:
+    assert declares_push(text) is expected
 
 
 @pytest.mark.parametrize(("scheduled", "pushes", "state"), [
@@ -180,7 +221,7 @@ def test_a_repository_without_schedules_is_graded_by_its_default_branch(
     scheduled: bool, pushes: list[dict[str, object]], state: str) -> None:
     replies = {**_github(pushes=pushes), TEXT: _file("on: push\n")}
     settings = Repository() if scheduled else Repository(scheduled=False)
-    measured = measure_repository(REPO, settings, _get(replies), NOW, timedelta(days=1))
+    measured = measure_repository(REPO, settings, _get(replies), NOW, timedelta(days=1))[0]
     assert measured.state == state, measured.detail
 
 
@@ -341,20 +382,33 @@ def test_a_repository_with_more_workflows_than_one_page_is_read_to_the_end() -> 
 CONFIG = "check_id: workflow-health\nbucket: example-bucket\ncadence_minutes: 60\ngrace_minutes: 30\nrepositories:\n  acme/widgets: {}\n"
 
 
+class Bucket:
+    """Keeps what was put, by key."""
+
+    kept: ClassVar[dict[str, dict[str, object]]] = {}
+
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> None:  # noqa: N803
+        assert (Bucket, ContentType) == ("example-bucket", "application/json")
+        self.kept[Key] = json.loads(Body)
+
+
 @pytest.fixture
 def stored(monkeypatch: pytest.MonkeyPatch) -> list[tuple[dict[str, object], str]]:
     records: list[tuple[dict[str, object], str]] = []
+    Bucket.kept.clear()
 
     def emit(envelope: dict[str, object], *, bucket: str) -> str:
         records.append((envelope, bucket))
         return "s3://stored"
 
     monkeypatch.setattr(run_check, "emit", emit)
+    monkeypatch.setattr(boto3, "client", lambda _: Bucket())
     monkeypatch.setenv("GH_TOKEN", "t")
     return records
 
 
-def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, replies: Replies, *flags: str, config: str = CONFIG) -> int:
+def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, replies: Replies, *flags: str, config: str = CONFIG,
+         api: Callable[[str, str, str], tuple[object, str]] | None = None) -> int:
     seconds = itertools.count()
 
     class Clock(datetime):  # moves on at every reading, as a real one does
@@ -364,7 +418,7 @@ def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, replies: Replies, *fla
 
     monkeypatch.setattr(workflow_health, "datetime", Clock)
     monkeypatch.setattr(run_check, "datetime", Clock)
-    monkeypatch.setattr(workflow_health, "api_json", lambda _method, path, _token: (_get(replies)(path), ""))
+    monkeypatch.setattr(workflow_health, "api_json", api or (lambda _method, path, _token: (_get(replies)(path), "")))
     path = tmp_path / "config.yaml"
     path.write_text(config)
     return main(["--config", str(path), *flags])
@@ -384,7 +438,49 @@ def test_the_exit_status_is_the_published_verdict(
 def test_a_run_without_publish_stores_nothing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]]) -> None:
     assert _run(monkeypatch, tmp_path, _github()) == 1
-    assert stored == []
+    assert (stored, Bucket.kept) == ([], {})
+
+
+def _states(name: str, rows: str = "ops/checks/workflow-health/rows.json") -> dict[str, str]:
+    found = cast("list[dict[str, str]]", Bucket.kept[rows]["rows"])
+    assert [row["origin"] for row in found] == sorted(row["origin"] for row in found)
+    return {row["origin"].removeprefix(f"{name}/.github/workflows/"): row["state"] for row in found}
+
+
+@pytest.mark.parametrize(("push", "known", "expected"), [
+    ("failure", "{}", "attention"), ("failure", "{other.yml: 2026-03-10}", "ok"),
+    ("failure", "{other.yml: 2026-03-09}", "attention"), (None, "{}", "error")])
+@pytest.mark.usefixtures("stored")
+def test_one_red_workflow_does_not_color_the_others_and_is_not_hidden_by_its_schedule(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, push: str | None, known: str, expected: str) -> None:
+    replies, other = _github(), ".github/workflows/other.yml"
+    replies[LIST] = {"total_count": 2, "workflows": [_workflow(), _workflow(id=8, path=other)]}
+    tree = cast("list[object]", cast("dict[str, object]", replies[TREE])["tree"])
+    tree += [{"path": name, "type": "blob"} for name in ("other.yml", "ungraded.yml")]
+    replies[f"/contents/{other}?ref=HEAD"] = _file(PUSH_AND_SCHEDULE)
+    replies["/contents/.github/workflows/ungraded.yml?ref=HEAD"] = _file("on: workflow_dispatch\n")
+    for query, runs in (("event=schedule&status=success&per_page=1", [{"event": "schedule", "status": "completed",
+                                                                         "conclusion": "success", "created_at": _at(0.2)}]),
+                        ("event=push&branch=main&per_page=10", [_push(push)] if push else [])):
+        replies[f"/actions/workflows/8/runs?{query}&exclude_pull_requests=true"] = {"total_count": 1, "workflow_runs": runs}
+    config = CONFIG.replace("widgets: {}", f"widgets: {{known_failing: {known}}}")
+    _ = _run(monkeypatch, tmp_path, replies, "--publish", config=config)
+    assert _states("widgets") == {"nightly.yml": "ok", "other.yml": expected}
+
+
+@pytest.mark.usefixtures("stored")
+def test_an_unreadable_repository_has_no_rows_and_costs_the_others_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    good, down = _get(_github()), "/repos/acme/gadgets/git/trees"
+
+    def api(_method: str, path: str, _token: str) -> tuple[object, str]:
+        if path.startswith(down):
+            raise urllib.error.HTTPError(path, 502, "", Message(), None)
+        return good(path), ""
+
+    config = f"{CONFIG}  acme/gadgets: {{}}\n"
+    assert _run(monkeypatch, tmp_path, _github(), "--publish", config=config, api=api) == 1
+    assert _states("widgets") == {"nightly.yml": "ok"}
 
 
 def test_a_missing_token_is_published_as_an_error(
