@@ -135,6 +135,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `costs`: Forecasts, a daily cost ledger, and a check of which IAM grants can spend. Commands: `costs.ledger` †, `costs.capability` †.
 - `spend`: Month-to-date spend per provider against a budget. Command: `spend.monitor` †.
 - `actions_billing` †: Daily GitHub Actions minutes against a cap.
+- `actions_workflows` †: Actions minutes of private repositories by repository and workflow, the settled day and today's pace against caps.
 
 ### GitHub and pull requests
 
