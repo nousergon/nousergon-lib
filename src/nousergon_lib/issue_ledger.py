@@ -16,14 +16,15 @@ open                ``in progress`` while someone holds it and its issue or pull
                     (the date may be left out) makes it wait for that, until a newer start.
 closed, with proof  ``done``: a merged pull request names it with a closing keyword; or a closing comment links a
                     merged pull request that names it, or a run record (``run_records``)
-closed as not       ``dropped``: a comment gives the reason
-planned
+closed as not       ``dropped``: the comment with which it was closed is the reason; or a comment line
+planned             ``Dropped: <why>`` gives it, then or later
 closed, neither     ``waiting`` for proof
 not found           ``waiting``: cannot be found, unless it was done or dropped
 ==================  ============================================================================================
 
 An issue of ``track_repository`` can't be done while a sub-issue of it is open. Closing comments are those from an hour
-before the close onwards, by a member of the organization or an app. Several changes between two runs become one row,
+before the close onwards. Only comments by a member of the organization or an app count. A reopened issue needs new
+proof: nothing from before it was last reopened ends it again. Several changes between two runs become one row,
 so an item that left a state and came back to it within the hour shows no move.
 
 **Tables.** ``nousergon.issue_move`` only grows: the database refuses updates and deletes. An item's current state is
@@ -80,11 +81,13 @@ MAX_AGE = timedelta(hours=1)
 OVERLAP = timedelta(minutes=10)
 #: A closing comment may come just before the close.
 BEFORE_CLOSE = timedelta(hours=1)
+#: Whoever closes an item with a comment writes it at most this long before the close. GitHub's two times can differ.
+WITH_CLOSE, CLOCKS = timedelta(minutes=5), timedelta(seconds=5)
 #: GitHub allows 900 reads a minute; four at a time stay below it.
 READERS = 4
 #: Items named in the verdict; the log has all of them.
 NAMED = 10
-MEMBERS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+MEMBERS = frozenset({"OWNER", "MEMBER"})
 
 DDL = """CREATE SCHEMA IF NOT EXISTS nousergon;
 CREATE TABLE IF NOT EXISTS nousergon.issue_move (
@@ -93,6 +96,7 @@ CREATE TABLE IF NOT EXISTS nousergon.issue_move (
   seq        integer     NOT NULL,
   repo       text        NOT NULL,
   number     integer     NOT NULL,
+  kind       text        NOT NULL CHECK (kind IN ('issue', 'pull request')),
   -- The issue of the track repository that this one is a sub-issue of, as repo#number.
   track      text,
   from_state text        NOT NULL,
@@ -122,7 +126,7 @@ CREATE OR REPLACE TRIGGER only_added BEFORE UPDATE OR DELETE OR TRUNCATE ON nous
 #: The console reads these by name and column, so renaming one breaks it. They live in its schema, which its read-only
 #: role can read; a view runs with its owner's rights, so that role needs no grant on nousergon.
 VIEWS = """CREATE OR REPLACE VIEW {schema}.issue_item AS
-SELECT DISTINCT ON (m.item) m.item, CASE WHEN m.item LIKE 'PR\\_%' THEN 'pull request' ELSE 'issue' END AS kind,
+SELECT DISTINCT ON (m.item) m.item, m.kind,
   m.repo, m.number, 'https://github.com/' || m.repo || '/issues/' || m.number AS url, m.track, m.to_state AS state,
   m.waits_for, m.owner, m.until, coalesce(m.until < current_date, false) AS overdue, m.evidence,
   s.at AS started_at, m.at AS moved_at, floor(extract(epoch FROM now() - s.at) / 86400)::integer AS age_days
@@ -135,13 +139,13 @@ SELECT (at AT TIME ZONE 'UTC')::date AS day, repo, coalesce(track, '') AS track,
   count(*) FILTER (WHERE to_state = 'dropped' AND from_state <> 'dropped') AS dropped
 FROM nousergon.issue_move GROUP BY 1, 2, 3;
 CREATE OR REPLACE VIEW {schema}.issue_pass AS SELECT run_id, read_to, finished_at FROM nousergon.issue_pass"""
-CURRENT = """SELECT DISTINCT ON (item) item, seq, repo, number, track, to_state, waits_for, owner, until, evidence, pulls,
-  at, min(at) FILTER (WHERE seq = 1) OVER (PARTITION BY item) AS started
+CURRENT = """SELECT DISTINCT ON (item) item, seq, repo, number, kind, track, to_state, waits_for, owner, until, evidence,
+  pulls, at, min(at) FILTER (WHERE seq = 1) OVER (PARTITION BY item) AS started
 FROM nousergon.issue_move ORDER BY item, seq DESC"""
 INSERT = """INSERT INTO nousergon.issue_move
-  (item, seq, repo, number, track, from_state, to_state, waits_for, owner, until, evidence, pulls, at, event_id,
+  (item, seq, repo, number, kind, track, from_state, to_state, waits_for, owner, until, evidence, pulls, at, event_id,
    run_id)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
 #: Items whose rows do not form one chain from the pool.
 BROKEN = """SELECT DISTINCT item FROM (
   SELECT item, seq, from_state, lag(seq, 1, 0) OVER w AS before, lag(to_state, 1, 'pool') OVER w AS ended
@@ -207,6 +211,7 @@ _TRACKER = re.compile(r"^[^\w\n]*Tracker[^\w\n:]*:(.*)$", re.IGNORECASE | re.MUL
 _PULL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b")
 _WAITS = re.compile(r"^[ \t]*Waiting for:[ \t]*(?P<what>.*?\S)(?:[ \t]+until[ \t]+(?P<until>\d{4}-\d\d-\d\d)\.?)?[ \t\r]*$",
                     re.IGNORECASE | re.MULTILINE)
+_DROPPED = re.compile(r"^[ \t]*Dropped:[ \t]*\S", re.IGNORECASE | re.MULTILINE)
 
 
 def _keys(matches: Iterable[re.Match[str]], repo: str) -> frozenset[Key]:
@@ -247,6 +252,10 @@ class Thing:
     names: frozenset[Key]
 
     @property
+    def kind(self) -> str:
+        return "pull request" if self.is_pull else "issue"
+
+    @property
     def repo_name(self) -> str:
         return self.key.repo.partition("/")[2]
 
@@ -278,6 +287,7 @@ def thing(payload: Json) -> Thing:
 class Comment:
     id: str
     at: datetime
+    who: str | None
     url: str
     body: str
 
@@ -302,6 +312,7 @@ class History:
     #: Comments by a member or an app, oldest first.
     comments: tuple[Comment, ...]
     pulls: tuple[Thing, ...]
+    reopened: datetime | None
 
 
 def history(events: Iterable[Json], settings: Settings) -> History:
@@ -309,6 +320,7 @@ def history(events: Iterable[Json], settings: Settings) -> History:
     others: list[Event] = []
     comments: list[Comment] = []
     pulls: list[Thing] = []
+    reopened: datetime | None = None
     for event in events:
         kind, at = event.get("event"), _time(event.get("created_at"))
         if kind == "cross-referenced":
@@ -319,14 +331,15 @@ def history(events: Iterable[Json], settings: Settings) -> History:
             continue
         elif kind == "commented":
             if event.get("author_association") in MEMBERS or _json(event.get("user")).get("type") == "Bot":
-                comments.append(Comment(str(event["id"]), at, cast("str", event["html_url"]),
+                comments.append(Comment(str(event["id"]), at, _login(event.get("user")), cast("str", event["html_url"]),
                                         cast("str | None", event.get("body")) or ""))
         elif kind == "assigned" or (kind == "labeled" and _json(event.get("label")).get("name") in settings.start_labels):
             who = _login(event.get("assignee")) if kind == "assigned" else _login(event.get("actor"))
             starts.append(Event(str(event["id"]), at, who))
         elif kind in ("unassigned", "unlabeled", "closed", "reopened"):
             others.append(Event(str(event["id"]), at, _login(event.get("actor"))))
-    return History(tuple(starts), tuple(others), tuple(comments), tuple(pulls))
+            reopened = at if kind == "reopened" else reopened
+    return History(tuple(starts), tuple(others), tuple(comments), tuple(pulls), reopened)
 
 
 @dataclass(frozen=True)
@@ -369,20 +382,24 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], settings: Settin
     event_id = past.others[-1].id if past.others else f"{item.id}:closed"
     if item.repo_name == settings.track_repository and item.open_sub_issues:
         return Stand(WAITING, at, event_id, SUB_ISSUES, item.closed_by)
-    words = [comment for comment in past.comments if comment.at >= at - BEFORE_CLOSE]
+    opened = past.reopened or item.created
+    words = [comment for comment in past.comments if comment.at >= max(opened, at - BEFORE_CLOSE)]
     linked = {Key(m[1].lower(), int(m[2])) for comment in words for m in _PULL.finditer(comment.body)}
     if item.is_pull and item.merged:
         return Stand(DONE, at, event_id, owner=item.author, evidence=item.url)
     for pull in pulls:
-        if pull.merged and (item.key in pull.closes or pull.key in linked):
+        news = pull.closed is not None and pull.closed >= opened
+        if pull.merged and ((news and item.key in pull.closes) or pull.key in linked):
             return Stand(DONE, at, event_id, owner=pull.author, evidence=pull.url)
     for comment in words:
         for pattern in settings.run_records:
             if record := pattern.search(comment.body):
                 return Stand(DONE, at, event_id, owner=item.closed_by, evidence=record[0])
-    if words and (item.not_planned or item.is_pull):
-        reason = min(words, key=lambda comment: abs(comment.at - at))
-        return Stand(DROPPED, at, event_id, owner=item.closed_by, evidence=reason.url)
+    if item.not_planned or item.is_pull:
+        given = [comment for comment in words if _DROPPED.search(comment.body)] or [
+            comment for comment in words if comment.who == item.closed_by and at - WITH_CLOSE <= comment.at <= at + CLOCKS]
+        if given:
+            return Stand(DROPPED, at, event_id, owner=item.closed_by, evidence=given[-1].url)
     return Stand(WAITING, at, event_id, PROOF, item.closed_by)
 
 
@@ -420,6 +437,7 @@ class Row:
     item: str
     seq: int
     key: Key
+    kind: str
     track: str | None
     state: str
     waits_for: str | None
@@ -442,16 +460,17 @@ class Move:
     event_id: str
 
 
-def moves(before: Row | None, item_id: str, key: Key, track: str | None, pulls: tuple[str, ...], first: Event,
+def moves(before: Row | None, item_id: str, key: Key, kind: str, track: str | None, pulls: tuple[str, ...], first: Event,
           to: Stand) -> list[Move]:
     """The rows that take an item from its last one to where it stands: none, one, or two for a new item that moved on."""
     made: list[Move] = []
     if before is None:
-        before = Row(item_id, 1, key, track, IN_PROGRESS, None, first.who, None, first.evidence, pulls, first.at, first.at)
+        before = Row(item_id, 1, key, kind, track, IN_PROGRESS, None, first.who, None, first.evidence, pulls, first.at,
+                     first.at)
         made.append(Move(before, "pool", first.id))
         if to.state == IN_PROGRESS:
             return [Move(replace(before, owner=to.owner, evidence=to.evidence), "pool", first.id)]
-    after = Row(item_id, before.seq + 1, key, track, to.state, to.waits_for, to.owner, to.until, to.evidence,
+    after = Row(item_id, before.seq + 1, key, kind, track, to.state, to.waits_for, to.owner, to.until, to.evidence,
                 pulls, max(before.at, to.at), before.started)
     if after.place() != before.place():
         made.append(Move(after, before.state, to.event_id))
@@ -597,7 +616,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         if item is None:
             row = rows[item_id]
             gone = Stand(WAITING, now, f"missing@{now.isoformat()}", MISSING)
-            return moves(row, item_id, row.key, row.track, row.pulls, Event("", row.at, None), gone)
+            return moves(row, item_id, row.key, row.kind, row.track, row.pulls, Event("", row.at, None), gone)
         past = history(github.pages(f"/repos/{item.key.repo}/issues/{item.key.number}/timeline?per_page=100"), settings)
         naming = {pull.key: pull for pull in past.pulls if item.key in pull.names}
         naming.update({pull.key: pull for pull in reading.naming.get(item.key, {}).values()})
@@ -620,8 +639,8 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             to = Stand(DROPPED, now, f"{issue.id}:named", owner=item.author, evidence=issue.url)
         else:
             to = stand(item, past, named, claim, begun, settings, now)
-        return moves(row, item_id, item.key, _track(item, settings), tuple(sorted(str(pull.key) for pull in named)),
-                     begun[0], to)
+        return moves(row, item_id, item.key, item.kind, _track(item, settings),
+                     tuple(sorted(str(pull.key) for pull in named)), begun[0], to)
 
     return reading, [move for made in pool.map(look, items) for move in made]
 
@@ -646,20 +665,21 @@ def disagreements(reading: Reading, rows: Mapping[str, Row], settings: Settings)
     return sorted(wrong)
 
 
-_Current = tuple[str, int, str, int, "str | None", str, "str | None", "str | None", "date | None", "str | None", "list[str]",
+_Current = tuple[str, int, str, int, str, "str | None", str, "str | None", "str | None", "date | None", "str | None", "list[str]",
                  datetime, datetime]
 
 
 def current(cursor: Cursor) -> dict[str, Row]:
     cursor.execute(CURRENT)
-    return {item: Row(item, seq, Key(repo, number), track, state, waits_for, owner, until, evidence, tuple(pulls), at, started)
-            for item, seq, repo, number, track, state, waits_for, owner, until, evidence, pulls, at, started
+    return {item: Row(item, seq, Key(repo, number), kind, track, state, waits_for, owner, until, evidence, tuple(pulls),
+                      at, started)
+            for item, seq, repo, number, kind, track, state, waits_for, owner, until, evidence, pulls, at, started
             in cast("list[_Current]", cursor.fetchall())}
 
 
 def write(cursor: Cursor, made: Sequence[Move], run_id: str, read_to: datetime) -> None:
     cursor.executemany(INSERT, [
-        (row.item, row.seq, row.key.repo, row.key.number, row.track, move.from_state, row.state, row.waits_for, row.owner,
+        (row.item, row.seq, row.key.repo, row.key.number, row.kind, row.track, move.from_state, row.state, row.waits_for, row.owner,
          row.until, row.evidence, list(row.pulls), row.at, move.event_id, run_id) for move in made for row in (move.row,)])
     cursor.execute("INSERT INTO nousergon.issue_pass (run_id, read_to) VALUES (%s, %s)", (run_id, read_to))
 

@@ -63,9 +63,9 @@ class World:
         item["labels"] = [*item["labels"], {"name": name}] if on else [one for one in item["labels"] if one["name"] != name]
         self.event(item, "labeled" if on else "unlabeled", label={"name": name})
 
-    def say(self, item: dict[str, Any], body: str) -> None:
-        self.event(item, "commented", body=body, html_url=f"{item['html_url']}#said", author_association="MEMBER",
-                   user={"login": "bob", "type": "User"})
+    def say(self, item: dict[str, Any], body: str, *, who: str = "bob", trust: str = "MEMBER") -> None:
+        self.event(item, "commented", body=body, html_url=f"{item['html_url']}#said", author_association=trust,
+                   user={"login": who, "type": "User"})
 
     def close(self, item: dict[str, Any], *, reason: str | None = "completed", merged: bool = False) -> None:
         item.update(state="closed", closed_at=iso(self.now), closed_by={"login": "bob"}, state_reason=reason)
@@ -215,7 +215,6 @@ def test_an_item_freezes_when_github_no_longer_shows_its_start(world: World, led
     world.say(claimed, "Waiting for: the vendor until 2027-02-29")
     world.say(other, "Waiting for: the vendor until 2027-02-28")
     ledger.run()
-    world.say(finished, "Thanks!")
     for _ in range(2):
         assert ledger.run()["books"].state == "ok"
         assert ledger.items() == {"a#1": ("done", None, pull["html_url"]),
@@ -249,8 +248,34 @@ def test_a_reopened_issue_stays_done(world: World, ledger: Ledger) -> None:
     issue.update(state="open", closed_at=None, state_reason="reopened")
     world.event(issue, "reopened")
     assert ledger.run()["books"].state == "ok"
+    # The fix did not work, so the old merge is no proof for closing it again. Naming that merge anew is.
+    world.close(issue)
+    ledger.run()
+    assert ledger.items() == {"a#1": ("waiting", "proof", None)}
+    world.say(issue, f"It was the wrong alarm; {pull['html_url']} holds.")
+    ledger.run()
+    assert ledger.items() == {"a#1": ("done", None, pull["html_url"])}
     moves = "SELECT from_state, to_state FROM nousergon.issue_move WHERE number = 1 ORDER BY seq"
-    assert ledger.ask(moves) == [("pool", "in progress"), ("in progress", "done"), ("done", "waiting")]
+    assert ledger.ask(moves) == [("pool", "in progress"), ("in progress", "done"), ("done", "waiting"),
+                                 ("waiting", "waiting"), ("waiting", "done")]
+
+
+def test_a_remark_or_an_outsider_ends_an_issue(world: World, ledger: Ledger) -> None:
+    thanked, outside, late = (world.add("a", number) for number in range(1, 4))
+    for item in (thanked, outside, late):
+        world.label(item, "started")
+    ledger.run()
+    world.say(thanked, "I need this.", who="ann")
+    world.say(outside, "Seen working: https://runs.example/42", trust="COLLABORATOR")
+    for item in (thanked, late):
+        world.close(item, reason="not_planned")
+    world.close(outside)
+    world.now += timedelta(minutes=2)
+    world.say(thanked, "Thanks!")
+    world.say(late, "Dropped: the vendor does it now.")
+    ledger.run()
+    assert ledger.items() == {"a#1": ("waiting", "proof", None), "a#2": ("waiting", "proof", None),
+                              "a#3": ("dropped", None, f"{late['html_url']}#said")}
 
 
 def test_a_pull_request_ends_issues_that_it_did_not_finish(world: World, ledger: Ledger) -> None:
@@ -258,8 +283,12 @@ def test_a_pull_request_ends_issues_that_it_did_not_finish(world: World, ledger:
     pull = world.add("a", 4, body="Closes #1\nTracker: #2", pull=True)
     unmerged = world.add("a", 5, body="Closes #3", pull=True)
     alone = world.add("a", 6, pull=True)
+    # GitHub still gives old pull requests an id that does not say what they are.
+    world.events["MDExOlB1bGw2"] = world.events.pop(alone["node_id"])
+    alone["node_id"] = "MDExOlB1bGw2"
     ledger.run()
-    assert set(ledger.items()) == {"a#1", "a#2", "a#3", "a#6"}
+    kinds = ledger.ask("SELECT number, kind FROM console.issue_item ORDER BY number")
+    assert kinds == [(1, "issue"), (2, "issue"), (3, "issue"), (6, "pull request")]
     world.close(pull, merged=True)
     world.close(finished)
     world.close(unmerged, reason=None)
