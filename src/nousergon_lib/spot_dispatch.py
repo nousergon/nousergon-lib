@@ -1,22 +1,19 @@
 """Shared EC2-spot dispatch primitives for the fleet's Lambda dispatchers.
 
-Extracted (config#2106) from two independent implementations of the same
-three primitives — tag-based concurrency lock, spot-launch-with-on-demand-
-fallback, terminate-on-post-launch-failure — that had accumulated in
-`scheduled-groom-dispatcher/index.py` (config#1432) and
-`ci-watch-dispatcher/index.py` (config#2001). Both files are in
-nousergon-data. A third independent copy (`sf-watch-spot-dispatcher`) was
-about to be written when this module was extracted instead, per the fleet's
-own "second adoption is a strong consolidation signal" convention.
+Extracted from two independent implementations of the same three primitives —
+tag-based concurrency lock, spot-launch-with-on-demand-fallback,
+terminate-on-post-launch-failure — that had accumulated in two dispatcher
+files. A third independent copy was about to be written when this module was
+extracted instead, per the fleet's own "second adoption is a strong
+consolidation signal" convention.
 
 No raise/return-clean posture opinion here — callers choose. These
-functions RAISE on failure (matches groom's native fail-loud posture,
-appropriate for an EventBridge-triggered caller where retry-on-error is
-correct). A caller wanting a synchronous fail-soft contract (ci-watch's
-`lambda invoke` RequestResponse caller needs a clean JSON verdict, not an
-invocation error to unwrap) wraps calls in its own try/except and converts
-to `{"launched": False, "reason": ...}` — exactly as
-`ci-watch-dispatcher/index.py` already does.
+functions RAISE on failure (a fail-loud posture, appropriate for an
+EventBridge-triggered caller where retry-on-error is correct). A caller
+wanting a synchronous fail-soft contract (a `lambda invoke` RequestResponse
+caller needs a clean JSON verdict, not an invocation error to unwrap) wraps
+calls in its own try/except and converts to `{"launched": False, "reason":
+...}` — exactly as the second dispatcher already does.
 """
 
 from __future__ import annotations
@@ -148,15 +145,15 @@ ec2_spot = cast(_Ec2Spot, _ec2_spot)
 
 logger = logging.getLogger(__name__)
 
-# ── Launch provenance (alpha-engine-config-I5727) ────────────────────────────
+# ── Launch provenance ────────────────────────────────────────────────────────
 # Which market a box launched on, and why, recorded ON the box itself.
 #
-# Before this, an escalation off spot appeared in exactly two places: a
+# Without this, an escalation off spot appears in exactly two places: a
 # logger.warning in one Lambda's log group, and an on-demand line on the AWS
 # bill weeks later attributable to no lane. cost-management-policy.md §2.1
 # requires on-demand to be reached only through a bounded automatic escalation
 # and §2.8 requires that escalation to be recorded where it can be counted;
-# neither was checkable, because nothing recorded the decision.
+# neither is checkable unless the decision itself is recorded.
 #
 # These are the vocabulary. Consumers match on the tag VALUES, so treat them as
 # a contract: add a reason, never repurpose one.
@@ -186,10 +183,10 @@ class SpotProbeError(Exception):
     determine whether a matching box is live — DescribeInstances itself
     failed. Distinct from the probe's clean-empty ``[]`` result ("no
     instances"): a degraded EC2 API must never masquerade as "no duplicate
-    running" (config#2267 site 1 — the old fail-open ``return []`` silently
-    dropped the duplicate-box guard). Callers choose their posture explicitly:
-    fail the dispatch loudly, or proceed to launch with a recorded
-    ``dedupe_degraded`` marker (coverage beats dedupe)."""
+    running" (an old fail-open ``return []`` silently dropped the
+    duplicate-box guard). Callers choose their posture explicitly: fail the
+    dispatch loudly, or proceed to launch with a recorded ``dedupe_degraded``
+    marker (coverage beats dedupe)."""
 
 
 def launch_with_fallback(
@@ -207,44 +204,41 @@ def launch_with_fallback(
     extra_tags: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     """Launch a box; spot first, on-demand fallback on SpotCapacityExhausted
-    OR SpotQuotaExceededError (config#2698 — an account-wide spot quota
-    ceiling, e.g. ``MaxSpotInstanceCountExceeded``, gets the identical
-    on-demand fallback as ordinary per-AZ capacity exhaustion, plus an
-    operator page since a quota ceiling only clears via a human-requested
-    increase), or immediately on-demand if ``force_on_demand`` (e.g.
-    config#1645's bounded relaunch escalation after repeated mid-run spot
-    interruption). Returns ``(instance_id, market)`` where market is
-    ``"spot"`` or ``"on-demand"``. Raises ``SpotLaunchError`` (or its
-    ``SpotCapacityExhausted``/``SpotQuotaExceededError`` subclasses) if
-    every attempt is exhausted/fails.
+    OR SpotQuotaExceededError (an account-wide spot quota ceiling, e.g.
+    ``MaxSpotInstanceCountExceeded``, gets the identical on-demand fallback as
+    ordinary per-AZ capacity exhaustion, plus an operator page since a quota
+    ceiling only clears via a human-requested increase), or immediately
+    on-demand if ``force_on_demand`` (e.g. a bounded relaunch escalation after
+    repeated mid-run spot interruption). Returns ``(instance_id, market)``
+    where market is ``"spot"`` or ``"on-demand"``. Raises ``SpotLaunchError``
+    (or its ``SpotCapacityExhausted``/``SpotQuotaExceededError`` subclasses)
+    if every attempt is exhausted/fails.
 
-    ``extra_tags`` (config#2292, root fix for config#2267 site 2): additional
-    ``{key: value}`` instance tags threaded straight through to
-    :func:`krepis.ec2_spot.launch`, which merges them into the SAME
-    RunInstances ``TagSpecifications`` entry as ``tag_name`` — the box is
-    never observably untagged. Callers that previously wrote load-bearing
-    discriminator tags via a separate post-launch ``create_tags`` call (with
-    its own bounded retry) should pass them here instead and delete that
-    retry path entirely.
+    ``extra_tags``: additional ``{key: value}`` instance tags threaded
+    straight through to :func:`krepis.ec2_spot.launch`, which merges them
+    into the SAME RunInstances ``TagSpecifications`` entry as ``tag_name`` —
+    the box is never observably untagged. Callers that previously wrote
+    load-bearing discriminator tags via a separate post-launch ``create_tags``
+    call (with its own bounded retry) should pass them here instead and delete
+    that retry path entirely.
 
     Every launch is tagged with its provenance — ``LaunchMarket`` and
     ``LaunchReason`` (see the module constants) — on the same RunInstances
     call, so an escalation off spot is countable from the instance itself
     rather than only from a log line and the bill
-    (alpha-engine-config-I5727, cost-management-policy.md §2.1/§2.8). These
-    library-set keys take precedence over ``extra_tags`` on collision: they
-    are measured facts about the launch, not a caller preference.
+    (cost-management-policy.md §2.1/§2.8). These library-set keys take
+    precedence over ``extra_tags`` on collision: they are measured facts
+    about the launch, not a caller preference.
     """
     def common(market: str, reason: str) -> _LaunchKwargs:
         # Launch provenance rides the SAME RunInstances TagSpecifications entry
         # as Name (krepis.ec2_spot merges extra_tags into it), so recording it
         # costs no new IAM anywhere: every caller can already tag the box it is
         # launching. That constraint is why this is tags rather than an S3
-        # write — the eight dispatcher Lambdas that call this function run under
-        # execution roles that are not yet codified in nous-ergon-ops'
-        # infrastructure/iam tree (alpha-engine-config-I4925), so granting each
-        # of them s3:PutObject would mean eight out-of-band IAM writes against
-        # the single-writer rule.
+        # write — the dispatcher Lambdas that call this function run under
+        # execution roles that are not yet codified in a shared
+        # infrastructure/iam tree, so granting each of them s3:PutObject would
+        # mean out-of-band IAM writes against the single-writer rule.
         #
         # Tagged on EVERY launch, not only on fallbacks. A tag written only when
         # something goes wrong cannot distinguish "spot succeeded" from "this
@@ -286,11 +280,10 @@ def launch_with_fallback(
                               **common("on-demand", REASON_CAPACITY))
         return iid, "on-demand"
     except SpotQuotaExceededError as exc:
-        # Account-wide (config#2698) — distinct from ordinary capacity
-        # rotation exhaustion, so this gets its own operator page: capacity
-        # exhaustion self-heals as AWS capacity shifts, but a quota ceiling
-        # only clears via a service-quota increase, which needs a human to
-        # notice and request.
+        # Account-wide — distinct from ordinary capacity rotation exhaustion,
+        # so this gets its own operator page: capacity exhaustion self-heals as
+        # AWS capacity shifts, but a quota ceiling only clears via a
+        # service-quota increase, which needs a human to notice and request.
         logger.warning("spot quota exceeded (%s) — relaunching ON-DEMAND", exc)
         alerts.publish(
             f"EC2 spot quota exceeded for {tag_name!r} in {region} — "
@@ -363,10 +356,10 @@ def running_instance_ids(
 
     ``[]`` means exactly one thing: the probe RAN and found no matching box.
     A DescribeInstances failure raises :class:`SpotProbeError` (chained) —
-    it never returns ``[]`` (config#2267 site 1: the old fail-open ``[]``
-    made a degraded EC2 API indistinguishable from "no duplicate", silently
-    vanishing the duplicate-box guard). The caller decides whether a failed
-    probe blocks the launch or degrades to launch-with-logged-flag."""
+    it never returns ``[]`` (an old fail-open ``[]`` made a degraded EC2 API
+    indistinguishable from "no duplicate", silently vanishing the
+    duplicate-box guard). The caller decides whether a failed probe blocks the
+    launch or degrades to launch-with-logged-flag."""
     try:
         ec2 = cast(_Ec2Client, boto3.client("ec2", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no stubs
         filters = [
@@ -407,9 +400,8 @@ TERMINATION_SOURCE_TAG = "termination-source"
 # guard found is the dying prior attempt, not a competing workload. AWS retains
 # a spot-reclaimed instance in `running` for ~2 min after the interruption
 # NOTICE fires (the on-box IMDS watcher catches it there); `shutting-down`/
-# `terminated`/`stopping` follow. The reconciler's own comment
-# (scheduled-groom-dispatcher) acknowledges the same ~1h describe-instances
-# retention of terminated instances.
+# `terminated`/`stopping` follow. A reconciler that lists instances also sees
+# terminated instances for about an hour after termination.
 _TERMINAL_OR_STOPPING = frozenset({
     "shutting-down", "terminated", "stopping", "stopped",
 })
@@ -418,9 +410,9 @@ _TERMINAL_OR_STOPPING = frozenset({
 # flipping to shutting-down — the 2-minute interruption-notice window where the
 # box is observably `running` to describe-instances but already marked for
 # reclamation. `describe-spot-instance-requests` surfaces these BEFORE the
-# state change (verified: AWS docs + the live 2026-08-02 reclaim where
-# sir-me6zkjnk read `instance-terminated-no-capacity` while the instance was
-# still terminating). This is the discriminator a tag/state-only guard misses.
+# state change (AWS documents these codes, and a reclaim observed live read
+# `instance-terminated-no-capacity` while the instance was still terminating).
+# This is the discriminator a tag/state-only guard misses.
 _SPOT_RECLAIM_CODES = frozenset({
     "marked-for-termination", "marked-for-stop",
     "instance-stopped", "instance-terminated",
@@ -431,14 +423,14 @@ _SPOT_RECLAIM_CODES = frozenset({
 def termination_imminent(instance_ids: list[str], *, region: str) -> set[str]:
     """The subset of ``instance_ids`` already terminating or spot-reclaimed.
 
-    A relaunch past the concurrent-tier guard (config#1979) is safe for these:
-    they are the dying prior attempt, not a competing live box. Used by the
-    groom dispatcher's relaunch ladder — the on-box spot watcher fires
+    A relaunch past the concurrent-tier guard is safe for these: they are the
+    dying prior attempt, not a competing live box. Used by a dispatcher's
+    relaunch ladder — the on-box spot watcher fires
     ``send_task_failure(SpotInterrupted)`` on the IMDS notice ~2 min before AWS
-    terminates the box, so the SF's relaunch runs while the prior instance is
-    still ``running`` and the concurrent guard would otherwise suppress the
-    replacement (measured 2026-08-02 20:00 UTC: low-only reclaimed, relaunch
-    skipped as a "duplicate", lane died unworked).
+    terminates the box, so the relaunch runs while the prior instance is still
+    ``running`` and the concurrent guard would otherwise suppress the
+    replacement (measured: the lane died unworked because the relaunch was
+    skipped as a "duplicate").
 
     Two signals, both consulted:
       1. EC2 ``State.Name`` in shutting-down/terminated/stopping/stopped.
@@ -525,16 +517,15 @@ def terminate_on_failure(
     error (logged, not raised) — the caller still surfaces/raises/returns
     the original failure.
 
-    ``reason`` (alpha-engine-config-I6199) is recorded on the instance as the
-    ``termination-reason`` tag BEFORE the terminate call, so a downstream
-    consumer can distinguish "the dispatcher killed this box, here is why" from
-    "the spot market reclaimed it". Every fleet dispatcher tears boxes down
-    through this one function, and every one of them used to discard the
-    exception text — leaving reconcilers to infer a cause from EC2 state alone.
-    On 2026-08-03 that produced 11 pages reading ``instance is shutting-down``
-    for boxes the dispatcher itself had terminated after
-    ``SSM agent not Online after 180s``, and two groom cycles were spent
-    diagnosing a groom defect that did not exist.
+    ``reason`` is recorded on the instance as the ``termination-reason`` tag
+    BEFORE the terminate call, so a downstream consumer can distinguish "the
+    dispatcher killed this box, here is why" from "the spot market reclaimed
+    it". Every fleet dispatcher tears boxes down through this one function, and
+    every one of them used to discard the exception text — leaving reconcilers
+    to infer a cause from EC2 state alone, so pages read ``instance is
+    shutting-down`` for boxes the dispatcher itself had terminated after
+    ``SSM agent not Online after 180s``, and cycles went into diagnosing a
+    dispatcher defect that did not exist.
 
     Tagging is best-effort and strictly subordinate: a create_tags failure must
     never prevent the terminate, and the terminate must never be delayed by it.

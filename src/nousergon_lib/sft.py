@@ -4,16 +4,16 @@ record schema cannot drift between them.
 
 Two producers feed one downstream curate/fine-tune/eval pipeline:
 
-- ``crucible_research`` — per-LLM-call capture in alpha-engine-research's
-  ``graph/llm_cost_tracker.py`` (LangChain off-the-wire, one JSONL file per run at
+- ``crucible_research`` — per-LLM-call capture (LangChain off-the-wire, one
+  JSONL file per run at
   ``decision_artifacts/_sft_raw/{date}/{run_id}/{agent_id}.jsonl``).
-- ``metron_advisor`` — per-advisory-call capture in metron-ops'
-  ``metron_ext/advisor/sft_capture.py`` (Anthropic SDK, one object per call at
-  ``metron/_sft_raw/advisor/{date}/{portfolio}/…json``).
+- ``metron_advisor`` — per-advisory-call capture (Anthropic SDK, one object per
+  call at ``metron/_sft_raw/advisor/{date}/{portfolio}/…json``).
 
 Before this module the two emitted *different* field names while both claiming
-``schema_version = 1`` (research: ``timestamp``/``model_name`` + top-level frame
-dims; metron: ``captured_at``/``model`` + ``meta``). This module defines the
+``schema_version = 1`` (both now say ``captured_at``/``model``; the research
+producer once wrote ``timestamp``/``model_name`` with frame dims at the top
+level, and metron kept its dimensions in ``meta``). This module defines the
 canonical **v2** envelope they converge on.
 
 **Scope boundary:** each producer serializes its own message objects (LangChain
@@ -24,13 +24,13 @@ NOT the message serialization. Producer-specific dimensions (research frame dims
 ``tenant_id``/``portfolio_id``/``source``/``posture``) live in the free-form
 ``meta`` map, so adding a producer dimension never touches the shared schema.
 
-**Provenance (v3, config#1539):** every record carries a typed
-:class:`SftProvenance` — ``source`` (``live`` | ``replay`` | ``synthetic``) so
-teacher-REPLAYED and self-instruct SYNTHETIC traces are separable from
-naturally-accrued LIVE ones, and a stable ``content_hash`` over the model INPUT
-so live/replay duplicates of the same teacher call collapse cleanly. Teacher
-segregation keys off the envelope ``model`` field (the dated teacher version,
-e.g. ``claude-haiku-4-5-20251001``) — a distillation corpus must never silently
+**Provenance (v3):** every record carries a typed :class:`SftProvenance` —
+``source`` (``live`` | ``replay`` | ``synthetic``) so teacher-REPLAYED and
+self-instruct SYNTHETIC traces are separable from naturally-accrued LIVE ones,
+and a stable ``content_hash`` over the model INPUT so live/replay duplicates of
+the same teacher call collapse cleanly. Teacher segregation keys off the
+envelope ``model`` field (the dated teacher version, e.g.
+``claude-haiku-4-5-20251001``) — a distillation corpus must never silently
 BLEND teacher versions (:func:`assert_single_teacher`).
 
 **Public surface:** :data:`SFT_SCHEMA_VERSION`, :class:`SftRecord`,
@@ -51,11 +51,11 @@ from typing import Literal, Protocol, TypeAlias, TypeGuard, cast
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing_extensions import TypeAliasType
 
-# v3 (config#1539): adds the typed `provenance` envelope field (source +
-# content_hash) so replay/synthetic corpora are separable from live and dupes
-# collapse. v2 was the producer-convergence schema; v1 the pre-convergence era
-# where research and metron emitted divergent field names. Readers of historical
-# _sft_raw must branch on schema_version.
+# v3: adds the typed `provenance` envelope field (source + content_hash) so
+# replay/synthetic corpora are separable from live and dupes collapse. v2 was
+# the producer-convergence schema; v1 the pre-convergence era where research
+# and metron emitted divergent field names. Readers of historical _sft_raw must
+# branch on schema_version.
 SFT_SCHEMA_VERSION = 3
 
 Source = Literal["live", "replay", "synthetic"]
@@ -100,7 +100,7 @@ def content_hash(input_messages: JsonValue) -> str:
 
 
 class SftProvenance(BaseModel):
-    """Typed provenance for one SFT record (config#1539).
+    """Typed provenance for one SFT record.
 
     ``source`` distinguishes naturally-accrued ``live`` traces from teacher-
     ``replay`` mints and self-instruct ``synthetic`` inputs — a distillation run
@@ -138,8 +138,8 @@ class SftRecord(BaseModel):
     usage: JsonObject | None = None
     cost_usd: float | None = None
     meta: JsonObject = Field(default_factory=dict)
-    # Typed provenance (v3, config#1539). Optional on the model for read-back
-    # tolerance of historical v1/v2 dicts; `build_record` always populates it.
+    # Typed provenance (v3). Optional on the model for read-back tolerance of
+    # historical v1/v2 dicts; `build_record` always populates it.
     provenance: SftProvenance | None = None
 
     @field_validator("producer")
