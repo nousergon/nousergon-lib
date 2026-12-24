@@ -88,7 +88,14 @@ from nousergon_lib.costs.ledger.trust import (
     send_alerts,
     track,
 )
-from nousergon_lib.costs.ledger.usage import Reading, collect_usage, readings_from, usage_rows, with_live
+from nousergon_lib.costs.ledger.usage import (
+    Reading,
+    collect_usage,
+    meter_reading,
+    readings_from,
+    usage_rows,
+    with_live,
+)
 from nousergon_lib.costs.ledger.window import write_window
 
 UTC = timezone.utc
@@ -212,14 +219,23 @@ def collect_month(
 
 
 def usage_readings(ledger: Ledger) -> list[Reading]:
+    """Every model's reading: the backstop's copy, each meter's newer one replacing it, or -- with no
+    backstop -- the meter's reading alone. A meter that gives none adds no row, never a zero."""
     spec = ledger.config.usage
     if spec is None:
         return []
+    if spec.backstop_key is None:
+        readings: list[Reading] = []
+        for meter in spec.meters:
+            reading = meter_reading(ledger.read(meter.key), meter.model, spec, ledger.clock())
+            if reading is not None and not any(r.model == meter.model for r in readings):
+                readings.append(reading)
+        return readings
     record = ledger.read(spec.backstop_key)
     readings = readings_from(record, spec.labels) if record is not None else []
-    if spec.live_meter_key is None or spec.live_meter_model is None:
-        return readings
-    return with_live(readings, ledger.read(spec.live_meter_key), spec.live_meter_model)
+    for meter in spec.meters:
+        readings = with_live(readings, ledger.read(meter.key), meter.model, ledger.clock())
+    return readings
 
 
 @contextmanager
