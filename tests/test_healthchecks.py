@@ -30,6 +30,7 @@ class Vendor:
         self.pings: list[str] = []
         self.refuse: dict[str, int] = {}
         self.ignores: str | None = None
+        self.drops_pings = False
 
     def add(self, settings: dict[str, Any], **more: Any) -> dict[str, Any]:
         ping_url = f"https://hc-ping.com/{settings['slug']}"
@@ -56,7 +57,10 @@ class Vendor:
                 answer = known[0] if known else self.add(json, status="new")
                 answer.update({field: value for field, value in json.items() if field != self.ignores})
         reply = requests.Response()
-        reply.status_code, reply._content = status, globals()["json"].dumps(answer).encode()  # pyright: ignore[reportPrivateUsage]
+        content = globals()["json"].dumps(answer).encode()
+        if url.startswith("https://hc-ping.com/"):
+            content = b"OK (rate limited)" if self.drops_pings else b"OK"
+        reply.status_code, reply._content = status, content  # pyright: ignore[reportPrivateUsage]
         return reply
 
 
@@ -112,6 +116,21 @@ def test_a_job_that_is_silent_reads_as_a_fault_of_this_check(
         vendor: Vendor, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _ = vendor.add(HOURLY, status="down")
     assert run(tmp_path, capsys, HOURLY)["exit"] == 0
+
+
+def test_a_first_ping_that_the_vendor_dropped_counts_as_armed(
+        vendor: Vendor, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    vendor.drops_pings = True
+    assert run(tmp_path, capsys, HOURLY)["status"] == "error"
+    vendor.drops_pings = False  # and a check that takes the ping but stays new, because it filters it out
+    assert "never pinged until now" in run(tmp_path, capsys, HOURLY)["hourly"]
+    assert vendor.pings == ["hourly", "hourly"]
+
+
+def test_a_job_that_went_silent_without_a_channel_is_told_to_nobody(
+        vendor: Vendor, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _ = vendor.add(HOURLY, status="down", channels="")
+    assert "did not go to this channel" in run(tmp_path, capsys, HOURLY)["hourly"]
 
 
 def test_what_only_a_person_may_settle_is_changed_or_passes(

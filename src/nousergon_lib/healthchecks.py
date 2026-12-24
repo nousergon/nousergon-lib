@@ -15,7 +15,11 @@ never pinged, so without it a job that never runs would alarm nobody. With it, t
 
 It never deletes, pauses or resumes a check. One that the list lacks, one that exists twice and one that is
 paused are ``attention``, for a person to settle on the project's page. So is a list longer than
-``--max-checks``, of which nothing is written. A check that is ``down`` is fine here: it has alarmed.
+``--max-checks``, of which nothing is written. A check that is ``down`` is fine here, unless this run had to
+change its channel: the vendor alarms once, on the channel of that moment.
+
+Only checks with a ``timeout`` are supported: the vendor answers none for a check with a cron ``schedule``, so
+such a one stays ``attention``.
 
 :func:`nousergon_lib.run_check.run_check` publishes the verdict. Without ``--publish`` only GET requests are sent.
 It needs the read-write key also for that: a read-only key is refused the channel list. The API does not say
@@ -45,7 +49,7 @@ API_URL: Final = "https://healthchecks.io/api/v3/"
 PING_URL: Final = "https://hc-ping.com/"
 #: The key of what concerns the whole project and no declared check.
 PROJECT: Final = "project"
-ARMED: Final = ("up", "grace", "down")  # the vendor's statuses whose silence alarms, or already has
+ARMED: Final = ("up", "grace", "down")  # the vendor's statuses whose silence alarms, or already did
 TIMEOUT_SECONDS: Final = 15
 
 
@@ -121,7 +125,9 @@ class Project:
     def ping(self, check: Held) -> None:
         if not check.ping_url.startswith(PING_URL):
             raise ValueError("the ping address is not the vendor's")
-        _ = self._call("POST", check.ping_url, {})
+        # The vendor answers 200 also for a ping that it dropped, with the reason after the OK.
+        if self._call("POST", check.ping_url, {}).strip() != b"OK":
+            raise ValueError("the first ping was not taken")
 
 
 def _differs(want: dict[str, JsonValue], held: Held) -> list[str]:
@@ -133,9 +139,10 @@ def settle(project: Project, want: dict[str, JsonValue], held: list[Held], *, wr
     """Bring one check to its settings if ``write``, and say how it is now."""
     if len(held) > 1:
         return "attention", f"{len(held)} checks have this slug: delete all but one on the project's page"
-    did = ""
+    did, waited, missed = "", bool(held) and held[0].status == "new", False
     if write and (not held or _differs(want, held[0])):
         did = "updated; " if held else "created; "
+        missed = bool(held) and held[0].status == "down" and "channels" in _differs(want, held[0])
         held = [project.write(want)]
     if not held:
         return "attention", "the check does not exist, so nobody is told when the job stops"
@@ -144,10 +151,14 @@ def settle(project: Project, want: dict[str, JsonValue], held: list[Held], *, wr
         return "attention", f"{did}the vendor holds another {', '.join(differs)}"
     if write and now.status == "new":
         project.ping(now)
+        if waited:  # the ping of the run that created it was not sent, or the check filters it out
+            return "attention", f"{did}it was never pinged until now: if the next run says so too, it refuses pings"
         return "ok", f"{did}as declared, and armed with a first ping"
     if now.status not in ARMED:
         why = {"new": "it was never pinged", "paused": "it is paused"}.get(now.status, "its status is unknown")
         return "attention", f"{did}{why}, so its silence alarms nobody"
+    if missed:
+        return "attention", f"{did}the job was silent already, and the alarm did not go to this channel"
     return "ok", f"{did}as declared"
 
 
