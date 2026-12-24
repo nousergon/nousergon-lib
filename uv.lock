@@ -1526,6 +1526,7 @@ dev = [
     { name = "pygount" },
     { name = "pytest" },
     { name = "pytest-cov" },
+    { name = "pytest-impacted" },
     { name = "pytest-socket" },
     { name = "pytest-xdist" },
     { name = "semgrep" },
@@ -1634,6 +1635,7 @@ requires-dist = [
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'github-app'", specifier = ">=2.8" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=4.0" },
+    { name = "pytest-impacted", marker = "extra == 'dev'", specifier = ">=0.47.3" },
     { name = "pytest-socket", marker = "extra == 'dev'", specifier = ">=0.7" },
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.8" },
     { name = "pyyaml", specifier = ">=6.0" },
@@ -2592,6 +2594,23 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/b1/51/a849f96e117386044471c8ec2bd6cfebacda285da9525c9106aeb28da671/pytest_cov-7.1.0.tar.gz", hash = "sha256:30674f2b5f6351aa09702a9c8c364f6a01c27aae0c1366ae8016160d1efc56b2", size = 55592, upload-time = "2026-03-21T20:11:16.284Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/9d/7a/d968e294073affff457b041c2be9868a40c1c71f4a35fcc1e45e5493067b/pytest_cov-7.1.0-py3-none-any.whl", hash = "sha256:a0461110b7865f9a271aa1b51e516c9a95de9d696734a2f71e3e78f46e1d4678", size = 22876, upload-time = "2026-03-21T20:11:14.438Z" },
+]
+
+[[package]]
+name = "pytest-impacted"
+version = "0.47.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "click" },
+    { name = "gitpython" },
+    { name = "iniconfig" },
+    { name = "networkx" },
+    { name = "pytest" },
+    { name = "rich" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e4/7a/150b6fdf57d7a691bedf51885b3ce2f6d28e21e1239f377ee2a29cf20d34/pytest_impacted-0.47.3.tar.gz", hash = "sha256:60d7e58305b84fdf16fe5e136604ae519e32789c5184d6bee28a4477bf131c72", size = 1021590, upload-time = "2026-12-09T14:21:49.631Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/21/a2/f2d0999b39a84c8a71bb7006a0bf101cd37163babd4fd9e77a8d7f9375f2/pytest_impacted-0.47.3-py3-none-any.whl", hash = "sha256:2e6a6ddac30d29d1ae1a9cde9e66d2c10cc1fbc05db1f62d7e60b27400bf1f1a", size = 125156, upload-time = "2026-12-09T14:21:47.993Z" },
 ]
 
 [[package]]

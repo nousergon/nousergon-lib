@@ -34,6 +34,13 @@ pip install -e ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-xs,quan
 python -m pytest -q -n auto --cov --cov-report=term-missing
 ```
 
+A pull request runs only the test files that import what it changed, directly or through other modules; the merge
+queue runs them all. The same for your uncommitted work:
+
+```bash
+python -m pytest -q -n auto --impacted --impacted-git-mode=unstaged
+```
+
 ## Date-axis review chokepoint
 
 This repo consumes `krepis.dates` and/or `krepis.trading_calendar`. Two axes
