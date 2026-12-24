@@ -29,7 +29,7 @@ import json
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Final, Literal, cast
+from typing import Final, Literal, cast
 
 import requests
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
@@ -83,13 +83,10 @@ class _Channels(BaseModel):
     channels: list[Channel]
 
 
-_LIST: Final = TypeAdapter(Annotated[list[Declared], Field(min_length=1)])
-
-
 def declared_list(text: str) -> list[Declared]:
-    found = _LIST.validate_python(safe_load_unique(text))
-    if len({check.slug for check in found}) != len(found) or any(check.slug == PROJECT for check in found):
-        raise ValueError("a slug is declared twice, or is a reserved word")
+    found = TypeAdapter(list[Declared]).validate_python(safe_load_unique(text))
+    if not found or len({check.slug for check in found}) != len(found) or any(check.slug == PROJECT for check in found):
+        raise ValueError("the list is empty, or a slug is declared twice or is a reserved word")
     return found
 
 
