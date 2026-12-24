@@ -42,7 +42,7 @@ import logging
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Callable, TypeVar, cast
 
 import yaml
 
@@ -426,14 +426,36 @@ def _parse_operator_gate_declaration(
     ), []
 
 
-def declared_operator_gated(
-    workflow_dir: Path, *, strict: bool = False,
-) -> dict[str, OperatorGated]:
-    """Every workflow in ``workflow_dir`` declaring `operator-gated`
-    semantics, keyed by filename. Same strict/non-strict contract as
-    :func:`declared_finding_surfaces` - see that docstring."""
+#: A declaration read out of one workflow file: the parsed value (or ``None``)
+#: and the errors that make it malformed.
+Declared = TypeVar("Declared", FindingSurface, OperatorGated)
+Parser = Callable[[str, dict[str, object]], "tuple[Declared | None, list[str]]"]
+
+
+def _declarations(
+    workflow_dir: Path,
+    *,
+    strict: bool,
+    parse: Parser[Declared],
+    kind: str,
+    subject: str,
+) -> dict[str, Declared]:
+    """The ONE read of a folder of workflow files, for either declaration kind.
+
+    Each file is parsed once and handed to ``parse`` (``_parse_declaration``
+    or ``_parse_operator_gate_declaration``); every malformed declaration is
+    collected, then either raises (``strict``) or is logged at ERROR. The two
+    public functions used to carry this loop twice, so a correction to how a
+    broken file is handled had to be made twice and nothing failed when one
+    was forgotten.
+
+    ``kind`` is the words that name the declaration in the errors
+    (``operator-gated`` / ``workflow-health``) and ``subject`` the words in
+    the log line; they are passed in whole because the two messages differ in
+    more than that word and those differences are kept verbatim.
+    """
     d = Path(workflow_dir)
-    found: dict[str, OperatorGated] = {}
+    found: dict[str, Declared] = {}
     all_errors: list[str] = []
     for path in sorted(d.glob("*.y*ml")):
         try:
@@ -444,20 +466,31 @@ def declared_operator_gated(
         doc_map = _as_dict(doc)
         if doc_map is None:
             continue
-        decl, errors = _parse_operator_gate_declaration(path.name, doc_map)
+        decl, errors = parse(path.name, doc_map)
         all_errors.extend(errors)
         if decl is not None:
             found[path.name] = decl
     if all_errors:
         if strict:
             raise ValueError(
-                "invalid operator-gated declaration(s) in "
+                f"invalid {kind} declaration(s) in "
                 f"{d}:\n  " + "\n  ".join(all_errors))
         for msg in all_errors:
             logger.error(
-                "operator-gated declaration REJECTED (graded on execution "
-                "health instead, un-muted): %s", msg)
+                "%s declaration REJECTED (graded on execution "
+                "health instead, un-muted): %s", subject, msg)
     return found
+
+
+def declared_operator_gated(
+    workflow_dir: Path, *, strict: bool = False,
+) -> dict[str, OperatorGated]:
+    """Every workflow in ``workflow_dir`` declaring `operator-gated`
+    semantics, keyed by filename. Same strict/non-strict contract as
+    :func:`declared_finding_surfaces` - see that docstring."""
+    return _declarations(
+        workflow_dir, strict=strict, parse=_parse_operator_gate_declaration,
+        kind="operator-gated", subject="operator-gated")
 
 
 def declared_finding_surfaces(
@@ -484,32 +517,9 @@ def declared_finding_surfaces(
     repo because one of them was renamed - collateral silence, in a script
     whose whole purpose is to notice silence.
     """
-    d = Path(workflow_dir)
-    found: dict[str, FindingSurface] = {}
-    all_errors: list[str] = []
-    for path in sorted(d.glob("*.y*ml")):
-        try:
-            doc = yaml.safe_load(path.read_text())
-        except yaml.YAMLError as exc:
-            all_errors.append(f"{path.name}: unparseable workflow ({exc})")
-            continue
-        doc_map = _as_dict(doc)
-        if doc_map is None:
-            continue
-        decl, errors = _parse_declaration(path.name, doc_map)
-        all_errors.extend(errors)
-        if decl is not None:
-            found[path.name] = decl
-    if all_errors:
-        if strict:
-            raise ValueError(
-                "invalid workflow-health declaration(s) in "
-                f"{d}:\n  " + "\n  ".join(all_errors))
-        for msg in all_errors:
-            logger.error(
-                "workflow-health declaration REJECTED (graded on execution "
-                "health instead, un-muted): %s", msg)
-    return found
+    return _declarations(
+        workflow_dir, strict=strict, parse=_parse_declaration,
+        kind="finding-surface", subject="workflow-health")
 
 
 def main(argv: list[str] | None = None) -> int:
