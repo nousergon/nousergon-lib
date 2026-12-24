@@ -70,8 +70,8 @@ class Host:
             _ = self.write(self.root / "source/example")
         elif "rev-parse" in argv:
             return self.tree
-        elif argv[1:3] == ["-m", "venv"]:
-            (Path(argv[3]) / "bin").mkdir(parents=True)
+        elif "venv" in argv:  # a host builds with `-m venv`, the check with uv
+            (Path(argv[-1]) / "bin").mkdir(parents=True, exist_ok=True)
         elif argv[0] == "systemctl":
             return self.systemd(*argv[1:])
         elif argv[0] == "systemd-analyze":
@@ -559,8 +559,8 @@ class Repository:
             return host_release.run_command(argv)
         if "nousergon_lib.host_deploy" in argv:
             return host_release.run_command([sys.executable, *argv[1:]], show_failure=show_failure)
-        if argv[1:3] == ["-m", "venv"]:
-            (Path(argv[3]) / "bin").mkdir(parents=True)
+        if "venv" in argv:  # the check builds each environment with uv; its own `host_deploy check` uses pip
+            (Path(argv[-1]) / "bin").mkdir(parents=True, exist_ok=True)
         elif "render" in argv:
             Path(argv[-1]).mkdir()
             _ = (Path(argv[-1]) / "own.service").write_text("# rendered\n[Service]\n" + self.unit_line)
@@ -931,3 +931,24 @@ def test_a_lock_that_is_not_the_pinned_one_is_never_installed(repository: Reposi
     _ = (repository.root / "example/host.lock").write_text("other")
     assert repository.check() == 1
     assert not [call for call in repository.calls if " -m venv " in call or " install " in call]
+
+
+def test_the_repository_check_installs_with_uv_and_a_host_with_pip(
+    repository: Repository, host: Host, tmp_path: Path
+) -> None:
+    """`check-repository` spent nearly all of its time in `python -m venv` and pip. It installs with
+    uv, which is where it runs, while a host keeps both, because uv is not installed there."""
+    repository.calls.clear()
+    assert repository.check() == 0
+    checked = "\n".join(repository.calls)
+    assert "--no-deps --require-hashes" in checked
+    assert "uv --no-config venv -q --allow-existing --python " in checked
+    assert "uv --no-config pip install -q --python " in checked
+    assert not [line for line in repository.calls if "bin/pip" in line]
+    assert not [line for line in repository.calls if " -m venv " in line]
+
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert host.deploy(running) == "ok"
+    deployed = "\n".join(host.calls)
+    assert " -m venv " in deployed and "bin/pip install --no-deps --require-hashes" in deployed
+    assert "uv " not in deployed

@@ -585,17 +585,23 @@ class Deployer:
             raise Refused("the lock does not match the pinned lock_sha256")
         return lock
 
+    def install(self, python: str, target: Path, lock: bytes) -> None:
+        """Make the virtualenv at `target` with `python` and install the pinned lock into it, so that the
+        lock is the whole truth: every requirement is pinned, hashed and installed without its
+        dependencies. The lock is written into `target` first, and stays there afterwards."""
+        _ = self.run([python, "-m", "venv", str(target)])
+        file = target / "host.lock"
+        _ = file.write_bytes(lock)
+        _ = self.run([str(target / "bin/pip"), "install", "--no-deps", "--require-hashes", "-r", str(file)])
+
     def venv(self, pin: ReleasePin) -> Path:
         """The virtualenv of the pinned lock, Python and `prepare` commands, built in place once (each
         script's shebang names its directory). One left unfinished is built again from nothing."""
         identity = hashlib.sha256(json.dumps([pin.lock_sha256, pin.python, pin.prepare]).encode()).hexdigest()
         target = self.spec.root / "venvs" / identity[:16]
         if not (target / ".complete").exists():
-            lock, file = self.lock(pin), target / "host.lock"
             shutil.rmtree(target, ignore_errors=True)
-            _ = self.run([pin.python, "-m", "venv", str(target)])
-            _ = file.write_bytes(lock)
-            _ = self.run([str(target / "bin/pip"), "install", "--no-deps", "--require-hashes", "-r", str(file)])
+            self.install(pin.python, target, self.lock(pin))
             for number, argv in enumerate(pin.prepare):
                 command = [part.replace("{venv}", str(target)) for part in argv]
                 try:
