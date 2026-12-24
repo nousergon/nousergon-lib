@@ -1,19 +1,8 @@
 #!/usr/bin/env python3
-"""Reusable end-to-end alert-transport liveness probe (alpha-engine-config-I9335).
+"""Probe end-to-end alert-transport liveness across substrates.
 
-WHY THIS IS LIFTED HERE, AND WHY NOW
--------------------------------------
-`claude-code-config/laptop-checks/alert_transport_liveness.py`
-(claude-code-config-PR218, alpha-engine-config-I9209) proved that a laptop
-alert emitted through `krepis.fleet_events.emit_alert_event` actually ARRIVES,
-not merely that the call returned. alpha-engine-config-I9335 measured that the
-laptop is the ONLY origin with that proof — every other substrate (a Lambda, an
-EC2 spot box, a scheduled GHA workflow, a Step Functions execution) is
-IAM-configured but never probed end-to-end. Generalising the check to a second
-substrate is this module's second adoption, which is exactly
-`shared-code-policy.md` §2's lift trigger: copy once, lift on the second
-consumer. `laptop-checks/alert_transport_liveness.py` keeps running unchanged;
-it now imports its three probe functions from here instead of defining them.
+An accepted alert write does not prove arrival; each substrate needs its
+own end-to-end probe, even when its IAM permissions are configured.
 
 WHAT THIS MODULE DOES AND DOES NOT KNOW
 ----------------------------------------
@@ -24,19 +13,18 @@ finding dicts in the exact shape every caller already expects:
 the `fleet_check_result` envelope stay in each substrate's own thin wrapper —
 those differ per substrate by construction and do not belong in a shared lib.
 
-THE NONCE-EXACT ARRIVAL GAP (alpha-engine-config-I9334)
---------------------------------------------------------
+COUNTER AND NONCE ARRIVAL PROOFS
+------------------------------
 `probe_arrival_by_counter` is the ORIGINAL, weaker arrival proof: it watches the
 `AWS/Events` `SuccessfulInvocationAttempts` counter on the intake rule move by
 at least the number of accepted `PutEvents`. A counter cannot distinguish "our
 synthetic event arrived" from "somebody else's real alert arrived in the same
-window" — measured 2026-08-29 at 8-72 events/day on the production rule. It is
+window". It is
 kept ONLY as an explicit degraded fallback for a caller that has not yet
 provisioned the nonce-exact log-group route (`probe_arrival_by_nonce`), and it
 must never be silently preferred when the exact route is configured.
 `probe_arrival_by_nonce` reads the event back by its exact nonce from a
-CloudWatch Logs group an EventBridge rule delivers into
-(`/alpha-engine/alert-transport-liveness` for the production bus), which is an
+CloudWatch Logs group an EventBridge rule delivers into, which is an
 exact, unambiguous, per-run proof with no collision window at all.
 """
 
@@ -184,7 +172,7 @@ def probe_arrival_by_counter(
     timeout_s: int = 300,
     poll_s: int = 20,
 ) -> dict[str, Any]:
-    """DEGRADED arrival proof — a counter, not a nonce (alpha-engine-config-I9334).
+    """DEGRADED arrival proof — a counter, not a nonce.
 
     Keep only as an explicit fallback when the nonce-exact route
     (`probe_arrival_by_nonce`) is not yet provisioned for this bus. A lost
@@ -274,7 +262,7 @@ def probe_arrival_by_nonce(
     timeout_s: int = 180,
     poll_s: int = 10,
 ) -> dict[str, Any]:
-    """EXACT arrival proof (alpha-engine-config-I9334): find OUR nonce.
+    """EXACT arrival proof: find OUR nonce.
 
     Requires an EventBridge rule on the bus routing this probe's synthetic
     events (pattern `detail.origin == <origin>`) into `log_group`, and a
