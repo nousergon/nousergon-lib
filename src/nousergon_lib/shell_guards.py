@@ -1,4 +1,4 @@
-"""Static checks on spot-bootstrap shell scripts (alpha-engine-config#6916).
+"""Static checks on spot-bootstrap shell scripts.
 
 Every EC2-spot repo writes its instance bootstrap as a bash heredoc: a systemd
 unit, a package install, a git clone, a staged config fetch. Those heredocs are
@@ -6,21 +6,17 @@ unit, a package install, a git clone, a staged config fetch. Those heredocs are
 tooling ever parses the unit, and the failure only appears on a freshly
 launched instance minutes into a pipeline stage.
 
-Three such defects hit production within 24 hours on 2026-08-10/11, each in a
-separate copy of the same helper, and each hidden behind the one ahead of it:
+Three defects are worth checking for, and one often hides the next behind it:
 
 1. a watchdog unit declaring ``Type=oneshot`` around an endless ExecStart, so
-   ``systemctl start`` blocked until SSM killed the command
-   (nousergon-data#1294, crucible-predictor#461);
+   ``systemctl start`` blocks until SSM kills the command;
 2. ``command -v python3.12 || exit 1`` with nothing that installs it — an AMI
-   contract nothing provided (nousergon-data#1296, crucible-predictor#462);
+   contract nothing provided;
 3. a single-quoted heredoc reading ``${REPO_URL}`` that the launcher never
-   exported, so ``git clone`` ran against the empty string
-   (crucible-predictor#463).
+   exported, so ``git clone`` runs against the empty string.
 
-Each was first fixed in one repo and re-discovered in its twin. This module is
-the second-adoption lift (`shared-code-policy` §2): the checks live here once,
-and each consuming repo's test calls them against its own script.
+The checks live here once, and each consuming repo's test calls them against
+its own script.
 
 Every function is **pure text analysis** — no subprocess, no filesystem beyond
 what the caller reads — and returns a list of human-readable violation strings,

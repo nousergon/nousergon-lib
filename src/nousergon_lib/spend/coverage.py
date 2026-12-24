@@ -19,12 +19,12 @@ from typing import Annotated, Literal, Protocol, TypedDict, cast
 from uuid import uuid4
 
 import boto3  # pyright: ignore[reportMissingTypeStubs]
-import yaml
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
 from krepis.aws_region import resolve_region
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import Self
 
+from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
@@ -138,19 +138,6 @@ def measure(
     ]
 
 
-def _refusal(exc: Exception) -> str:
-    if isinstance(exc, ValidationError):
-        names = CoverageConfig.model_fields.keys()
-        parts: list[str] = []
-        for err in exc.errors(include_url=False, include_context=False, include_input=False):
-            loc = [str(p) for p in err["loc"] if p in names][:1]
-            parts.append(f"{'.'.join(loc) or 'top level'}: {err['type']}")
-        return "; ".join(parts)
-    if isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark is not None:
-        return f"{type(exc).__name__} at line {exc.problem_mark.line + 1}"
-    return failure_location(exc)
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.spend.coverage", description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -163,7 +150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = CoverageConfig.model_validate(safe_load_unique(args.config.read_text(encoding="utf-8")))
     except Exception as exc:  # noqa: BLE001 - validation messages may quote rejected values
-        print(json.dumps({"step": "config", "error": _refusal(exc)}), flush=True)
+        print(json.dumps({"step": "config", "error": config_refusal(exc, CoverageConfig)}), flush=True)
         return 1
     now = datetime.now(timezone.utc)
     run_id = os.environ.get("INVOCATION_ID") or str(uuid4())

@@ -19,10 +19,10 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 import requests
-import yaml
 from krepis.http_retry import request_with_retry
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
+from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -95,18 +95,6 @@ def measure(config: BoxSizeConfig, now: datetime, run_id: str) -> list[Measureme
     return [size, review]
 
 
-def _refusal(exc: Exception) -> str:
-    """Report declared field names and error categories, never config values."""
-    if isinstance(exc, ValidationError):
-        return "; ".join(
-            f"{error['loc'][0] if error['loc'] and error['loc'][0] in BoxSizeConfig.model_fields else 'top level'}: {error['type']}"
-            for error in exc.errors(include_url=False, include_context=False, include_input=False)
-        )
-    if isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark is not None:
-        return f"{type(exc).__name__} at line {exc.problem_mark.line + 1}"
-    return type(exc).__name__
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.costs.box_size", description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -116,7 +104,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = BoxSizeConfig.model_validate(safe_load_unique(args.config.read_text(encoding="utf-8")))
     except Exception as exc:  # noqa: BLE001 - parser messages can expose config values
-        print(json.dumps({"step": "config", "run_id": run_id, "error": _refusal(exc)}), flush=True)
+        print(json.dumps({"step": "config", "run_id": run_id, "error": config_refusal(exc, BoxSizeConfig)}), flush=True)
         return 1
     _log(config, "config", run_id, status="ok")
     now = datetime.now(timezone.utc)

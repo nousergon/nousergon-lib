@@ -1,17 +1,12 @@
 """The decision set — one definition of *which names the system is deciding on*.
 
-``rag-corpus-policy.md`` §2.1 states the rule and names the constant:
+The **scanner focus list** is the top-N by the scanner's own ranking —
+``ATTRACTIVENESS_FEED_TOP_N``, today 60 — the names passed forward to research
+and prediction. The constant long existed in the ranking policy and in no code:
+each consumer picked its own 60, and they were not the same 60.
 
-    the **scanner focus list** (top-N by the scanner's own ranking —
-    ``ATTRACTIVENESS_FEED_TOP_N``, today 60) — the names passed forward to
-    research and prediction
-
-That constant existed in the policy and in **no code anywhere in the fleet**
-(measured 2026-08-07). Each consumer picked its own 60, and they were not the
-same 60.
-
-WHAT WENT WRONG WITHOUT IT (alpha-engine-config-I6630)
-------------------------------------------------------
+WHAT WENT WRONG WITHOUT IT
+--------------------------
 The scanner publishes several 60-wide cuts, and they come from two different
 rankings:
 
@@ -22,12 +17,11 @@ rankings:
   rank over the whole ~900-name board (quality / value / momentum / growth /
   stewardship / defensiveness).
 
-The predictor consumes ``attractiveness_top_20`` (alpha-engine-config-I4983,
-Brian 2026-07-28) and Think Tank's gap-fill window is the attractiveness
-top-60. The RAG corpus scoped itself to ``scanner_candidates``. Measured on
-the live 2026-08-07 membership artifact: the corpus's 60 and the predictor's
-20 overlapped on **2 names**, so 18 of 20 scored names carried no fresh
-evidence and the vendor spend went to names no arm decides on.
+The predictor consumes ``attractiveness_top_20`` and Think Tank's gap-fill
+window is the attractiveness top-60. The RAG corpus scoped itself to
+``scanner_candidates``. Measured on one live membership artifact, the corpus's
+60 and the predictor's 20 overlapped on **2 names**, so 18 of 20 scored names
+carried no fresh evidence and the vendor spend went to names no arm decides on.
 
 The funnel was never a funnel. This module makes it one, by construction:
 
@@ -35,7 +29,7 @@ The funnel was never a funnel. This module makes it one, by construction:
       → top ``ATTRACTIVENESS_FEED_TOP_N`` (60)   the feed / evidence set
         → top ``PREDICTOR_CUT_TOP_N`` (20)       the scored set
 
-``assert_cut_nests`` is the invariant that would have caught it. It reads the
+``assert_cut_nests`` is the invariant that catches that. It reads the
 membership artifact alone — no ranking re-derivation, no producer knowledge.
 
 WHAT THIS MODULE IS NOT
@@ -47,10 +41,9 @@ posture for exactly the same reason — the predicate is shared, the plumbing
 is not.
 
 Not the owner of *which* cut the predictor consumes. That is published by the
-producer in the artifact's ``predictor_universe_cut`` field
-(``crucible-research/scoring/universe_membership.py``), so changing it stays a
-producer-side, versioned, reviewable decision. :func:`predictor_cut_name`
-reads that field rather than asserting a value.
+producer in the artifact's ``predictor_universe_cut`` field, so changing it
+stays a producer-side, versioned, reviewable decision.
+:func:`predictor_cut_name` reads that field rather than asserting a value.
 """
 
 from __future__ import annotations
@@ -72,13 +65,12 @@ __all__ = [
 
 ATTRACTIVENESS_FEED_TOP_N = 60
 """Width of the decision set fed forward to research, evidence ingestion and
-the challenger arms (``rag-corpus-policy.md`` §2.1).
+the challenger arms.
 
 60 is count-matched to the scanner's ``momentum_top_n`` so the gate cut and
-the rank cut stay directly comparable as champion/challenger arms
-(``champion-challenger-policy.md`` §4 — an arm's win must not be confounded
-between selection rule and breadth), and to Think Tank's
-``thinktank/run.py::GAP_FILL_TOP_N``.
+the rank cut stay directly comparable as champion/challenger arms (an arm's
+win must not be confounded between selection rule and breadth), and to Think
+Tank's ``thinktank/run.py::GAP_FILL_TOP_N``.
 """
 
 PREDICTOR_CUT_TOP_N = 20
@@ -165,8 +157,8 @@ def assert_cut_nests(
     The funnel invariant. ``assert_cut_nests(m, inner="attractiveness_top_20",
     outer="attractiveness_top_60")`` holds by construction when both are cuts
     of one ranking, and fails loudly the moment the two are computed from
-    different rankings — which is exactly the state
-    alpha-engine-config-I6630 found live and no test could see.
+    different rankings — the state that live artifact was in and no test
+    could see.
 
     Raises :class:`DecisionSetContractError` naming the escaping tickers.
     """

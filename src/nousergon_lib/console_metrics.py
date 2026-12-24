@@ -12,6 +12,8 @@ where the console's dashboards read them:
   check a component reports through. A component reports through its own id unless its row names another check
   under ``state_from``, as an event-driven component does when a scheduled check tests it. A check with no file
   has no row, which the console shows as unknown, never as healthy. An older file never replaces a newer row.
+  A check whose file cannot be read keeps its last row, which ages to stale, and the run's verdict names it; the
+  other checks are still written.
 - ``metric_day``: one number per check, metric, subject and day, for the metrics a row declares under ``metrics``
   (``name``, ``block``, ``unit`` and, when the check measures several things, ``subject``: the row field that
   names each one, such as a repository). A number comes from a row with a ``day`` in the check's ``rows`` list,
@@ -47,7 +49,6 @@ import argparse
 import importlib
 import json
 import math
-import os
 import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -68,6 +69,7 @@ from nousergon_lib.component_registry import Component as Component_
 from nousergon_lib.component_registry import Metric
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.repo_lines import fetch, newest
+from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -161,7 +163,8 @@ UPSERT_COMPONENT = """INSERT INTO component (component_id, product, owning_repo,
         declared_metrics = excluded.declared_metrics, loaded_at = excluded.loaded_at"""
 DELETE_GONE = "DELETE FROM component WHERE component_id <> ALL(%s)"
 #: A check with no result this run, because its file is missing or it is no longer declared, keeps no result:
-#: an old one would show its last state as current until it aged to stale.
+#: an old one would show its last state as current until it aged to stale. A check whose file could not be read is
+#: kept: its last result ages to stale on the page while the run's verdict names it.
 DELETE_UNREAD = "DELETE FROM check_result WHERE check_id <> ALL(%s)"
 UPSERT_RESULT = """INSERT INTO check_result (check_id, status, summary, ran_at, cadence_minutes, run_id, loaded_at)
     VALUES (%s, %s, %s, %s, %s, %s, %s)
@@ -400,14 +403,14 @@ def _get_json(s3: _S3, bucket: str, key: str) -> object | None:
 
 def read_results(
     s3: _S3, bucket: str, found: Sequence[Component]
-) -> tuple[dict[str, Result], list[MetricDay], list[str]]:
-    """Each check's newest result and its metric rows, and the checks whose files could not be read."""
+) -> tuple[dict[str, Result], list[MetricDay], dict[str, str]]:
+    """Each check's newest result and its metric rows, and each check whose files could not be read, with why."""
     metrics: dict[str, dict[str, Metric]] = {}
     for component in found:
         metrics.setdefault(component.state_from, {}).update({metric.name: metric for metric in component.metrics})
     results: dict[str, Result] = {}
     rows: dict[tuple[str, str, str, date], MetricDay] = {}
-    unreadable: list[str] = []
+    unreadable: dict[str, str] = {}
     for check_id, declared in sorted(metrics.items()):
         wanted = list(declared.values())
         try:
@@ -421,7 +424,7 @@ def read_results(
             history = _get_json(s3, bucket, f"{CHECKS_PREFIX}{check_id}/rows.json") if wanted else None
             history_rows = _RowsDocument.model_validate(history).rows if history is not None else []
         except (ClientError, ValueError) as exc:
-            unreadable.append(f"{check_id} ({type(exc).__name__})")
+            unreadable[check_id] = type(exc).__name__
             continue
         results[check_id] = Result(check_id, envelope.status, envelope.summary, envelope.ran_at,
                                    envelope.cadence_minutes, envelope.run_id)
@@ -463,8 +466,10 @@ def tables(found: Sequence[Component], results: Mapping[str, Result], metric_row
     )
 
 
-def store(database_url: str, schema: str, rows: Tables) -> bool:
+def store(database_url: str, schema: str, rows: Tables, kept: Sequence[str] = ()) -> bool:
     """Write the three tables and the views in one connection and one transaction.
+
+    ``kept`` names checks whose files could not be read this run: their last result stays.
 
     ``run_success_7d`` reads ``component_run_day``, which success_share creates. Until it exists that view is not
     made and this returns ``False``; everything else is still written.
@@ -487,16 +492,9 @@ def store(database_url: str, schema: str, rows: Tables) -> bool:
         cursor.executemany(UPSERT_COMPONENT, rows.component)
         cursor.execute(DELETE_GONE, ([row[0] for row in rows.component],))
         cursor.executemany(UPSERT_RESULT, rows.check_result)
-        cursor.execute(DELETE_UNREAD, ([row[0] for row in rows.check_result],))
+        cursor.execute(DELETE_UNREAD, ([row[0] for row in rows.check_result] + list(kept),))
         cursor.executemany(UPSERT_METRIC, rows.metric_day)
     return runs
-
-
-def _env(name: str) -> str:
-    value = os.environ.get(name, "")
-    if not value:
-        raise RuntimeError(f"{name} is not set")
-    return value
 
 
 def _log(check_id: str, step: str, run_id: str, **fields: object) -> None:
@@ -516,8 +514,8 @@ class Options:
 def measure(options: Options, now: datetime) -> list[Measurement]:
     """Read the registry and the results, write them, and state each expected key."""
     run_id = uuid4().hex
-    token = _env("GITHUB_TOKEN")
-    database_url = _env("DATABASE_URL") if options.publish else ""
+    token = required_env("GITHUB_TOKEN")
+    database_url = required_env("DATABASE_URL") if options.publish else ""
     s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
 
     def stated(key: str, ok: bool, detail: str) -> Measurement:
@@ -554,13 +552,10 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     counts = ", ".join(f"{states.count(name)} {name}" for name in sorted(set(states)))
     detail = f"{len(results)} of {len(checks)} checks have a result; components: {counts}"
     if unreadable:
-        detail = f"{len(unreadable)} checks could not be read: {', '.join(unreadable)}. {detail}"
+        named = ", ".join(f"{check_id} ({why})" for check_id, why in sorted(unreadable.items()))
+        detail = f"{len(unreadable)} checks could not be read: {named}. {detail}"
     measured = [registry, stated("results", not unreadable, detail)]
     rows = tables(found, results, metric_rows, now)
-    if unreadable and options.publish:
-        # A check that could not be read may be readable on the next run; until then the last snapshot stands and
-        # ages to stale on the page, rather than a write that drops that check's last known result.
-        return [*measured, stated("store", False, "nothing written, because a check could not be read")]
     if not options.publish:
         print(json.dumps({"component_now": [
             {"component_id": item.component_id, "product": item.product, "state_from": item.state_from, "state": shown}
@@ -568,11 +563,14 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
         ], "metric_rows": len(rows.metric_day)}, indent=1), flush=True)
         return [*measured, stated("store", True, "nothing written: a dry run")]
     try:
-        runs = store(database_url, options.schema, rows)
+        runs = store(database_url, options.schema, rows, list(unreadable))
     except Exception as exc:  # noqa: BLE001 - the transaction rolled back, so nothing was written
         return [*measured, stated("store", False, f"nothing written: {failure_location(exc)}")]
     written = (f"wrote {len(rows.component)} components, {len(rows.check_result)} results and "
                f"{len(rows.metric_day)} metric rows")
+    if unreadable:
+        # One producer's bad file must not freeze every other check's page; it keeps its last result.
+        written += f", and kept the last result of {len(unreadable)} checks that could not be read"
     if not runs:
         return [*measured, stated("store", False, f"{written}; run_success_7d not made: component_run_day is missing")]
     return [*measured, stated("store", True, written)]

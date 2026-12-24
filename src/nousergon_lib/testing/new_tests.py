@@ -16,6 +16,11 @@ Without a usable record, or when a Python file is newer than the record, the rep
 code, and is otherwise the caller's to know.
 Code run in a child process is not seen. On Python 3.14 the run behind ``--data`` needs ``COVERAGE_CORE=ctrace``;
 without it the report lists nothing, wrongly. Needs ``pytest-cov``. Run it from the directory pytest ran in.
+
+Mark a test with ``@pytest.mark.regression("what broke")`` to have it counted and not listed.
+
+In GitHub Actions, check out with ``fetch-depth: 2``, so that ``HEAD^1``, the base of the pull request, is there.
+``.github/workflows/test.yml`` of this repository has the steps.
 """
 
 from __future__ import annotations

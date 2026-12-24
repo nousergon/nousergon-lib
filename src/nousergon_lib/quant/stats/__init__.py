@@ -16,8 +16,8 @@ Modules:
   - ``intervals``               — bootstrap CI, Newey-West SE, Wilson score interval
   - ``risk_matched_benchmark``  — EW-high-vol + beta-matched-SPY baselines + IR
   - ``regime_sortino``          — regime-stratified cross-sectional pick-alpha Sortino
-  - ``trial_accumulator``       — cumulative multiple-testing trial count (config#2454);
-                                   the shared S3-backed counter ``dsr``'s ``n_trials``
+  - ``trial_accumulator``       — cumulative multiple-testing trial count; the
+                                   shared S3-backed counter ``dsr``'s ``n_trials``
                                    reads from, incremented by the backtester's 4 sweep
                                    producers
 

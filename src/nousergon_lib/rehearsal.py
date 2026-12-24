@@ -14,8 +14,8 @@ a process is never a rehearsal to one layer and live to another:
 
 * ``RUN_TOKEN`` — the Step Functions execution name, exported by
   ``krepis.ssm_log_capture`` and forwarded onto every spot by the launchers —
-  starting with ``rehearsal-`` (the same prefix
-  :data:`nousergon_lib.phase_registry.REHEARSAL_EXECUTION_PREFIX` keys on);
+  starting with ``rehearsal-`` (the prefix :data:`REHEARSAL_EXECUTION_PREFIX`
+  below defines — the only definition in this library);
 * ``AE_PIPELINE_ROLE=rehearsal``, the explicit override for a hand run.
 
 **Where a rehearsal's records go.** :func:`namespaced_key` puts them under a
@@ -32,9 +32,11 @@ import os
 import re
 from collections.abc import Mapping
 
-#: Same value as :data:`nousergon_lib.phase_registry.REHEARSAL_EXECUTION_PREFIX`
-#: (asserted by tests). Not imported from there: that module pulls boto3 and
-#: PyYAML at import time, and the writers below must stay importable without them.
+#: The ONLY definition of this literal: :mod:`nousergon_lib.phase_registry` and
+#: :mod:`nousergon_lib.pipeline_status.cycle_shape` import it from here rather
+#: than restating it. This module imports nothing but the standard library, so
+#: both can do that without pulling boto3 or PyYAML in at import time. One copy
+#: means a rehearsal can never be labelled live by one module and not another.
 REHEARSAL_EXECUTION_PREFIX = "rehearsal-"
 
 RUN_TOKEN_ENV = "RUN_TOKEN"  # noqa: S105 — an env var NAME, not a secret

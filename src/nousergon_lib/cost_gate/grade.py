@@ -1,45 +1,35 @@
 """Price the DIFF: refuse a change that adds spend with no budget line.
 
-Most cost controls are detective-after-spend — a daily monitor grades
-yesterday, a budget action fires on a breach that already happened, a
-capability gate grades entitlements as they currently stand. Nothing looks at
-a *change*. So "a cost above the budget needs human approval" is enforced at
-runtime and merely *remembered* at authoring time: a pull request that adds a
-call site on a per-request-billed API, or grants an entitlement on a service
-with no line in the SSoT, lands with nothing objecting, and the first thing
-that notices is a bill.
+Every other cost control is detective-after-spend — a monitor grades
+yesterday, a budget action fires on a breach that already happened. This one
+reads a change before it merges, over the lines a branch ADDS: a line already
+on the base branch was approved already, or is a finding for another control.
+Grading the whole file instead would red every PR that touches a file which
+already held a call site, and noise is what gets a gate muted.
 
 WHAT COUNTS AS APPROVED
 
-The approved set is read from the SSoT document and from nowhere else::
+The approved set comes from the SSoT document and from nowhere else::
 
     approved = every `iam_prefixes` entry on a budgeted service line
                (a row published `approved: false` approves nothing)
              + `capability_gate.free_prefixes`
                (narrowed to `capability_gate.free_actions` where listed)
 
-An entitlement is graded as an IAM GRANT, with the same semantics as the
-private resolver (I11674): `*` and a glob in the service part are wildcards,
-`Allow` + `NotAction` is "everything except" and so a wildcard, action globs
-(`svc:*`, `svc:Get*`, `?`) match case-insensitively, a Deny grants nothing,
-and a Deny subtracts from an Allow in the same policy document only when it
-is unconditional, has no `NotResource`, and has `Resource: "*"`.
+So widening the gate means editing the SSoT in a reviewed PR — that edit is
+the approval, and there is no second registry to keep in step.
 
-This adds **no second registry to maintain**: widening the gate means editing
-the SSoT in a PR, which is the approval, which is the whole design.
+By default the SSoT is the prefix-only document packaged with this library
+(``data/budget_prefixes.yaml``): service names and billing prefixes, no
+amounts. A caller may substitute its own with ``--ssot`` / the ``doc``
+argument.
 
-By default the SSoT is the prefix-only document packaged with this library —
-derived by allowlist from a private source, carrying service names and billing
-prefixes and no amounts at all (see ``data/budget_prefixes.yaml``). A caller
-may substitute its own with ``--ssot`` / the ``doc`` argument.
-
-WHY IT READS ONLY ADDED LINES
-
-A gate that grades the whole file reds every PR that touches a file which
-already contained a call site, which makes it noise, which gets it removed. It
-grades what the diff ADDS. A line that was already on the base branch was
-already approved, or is already a finding for a different control with a
-different remedy.
+An entitlement is graded as an IAM GRANT: `*` and a glob in the service part
+are wildcards, `Allow` + `NotAction` is "everything except" and so a
+wildcard, action globs (`svc:*`, `svc:Get*`, `?`) match case-insensitively, a
+Deny grants nothing, and a Deny subtracts from an Allow in the same policy
+document only when it is unconditional, has no `NotResource`, and has
+``Resource: "*"``.
 
 THE TWO CLASSES THAT ARE COUNTED *AND* GRADED
 
@@ -53,10 +43,10 @@ THE TWO CLASSES THAT ARE COUNTED *AND* GRADED
   * **new schedules.** Two independent questions, both asked:
 
       1. *Does the target bill to a budgeted service?* The target is resolved
-         structurally — ``!GetAtt Dispatcher.Arn`` and ``!Ref EodStateMachine``
-         are the shapes fleet templates use, so a line-level regex cannot
-         answer it. When it cannot be resolved the gate says so and counts it;
-         it never reports an unresolved target as a pass.
+         structurally — ``!GetAtt Dispatcher.Arn`` and ``!Ref StateMachine``
+         are the shapes templates use, so a line-level regex cannot answer it.
+         When it cannot be resolved the gate says so and counts it; it never
+         reports an unresolved target as a pass.
 
       2. *Is the retry bounded?* A schedule target with no ``RetryPolicy``
          inherits the AWS default of **185 attempts**. A per-call price cap
@@ -73,10 +63,8 @@ THE TWO CLASSES THAT ARE COUNTED *AND* GRADED
 CloudFormation is read STRUCTURALLY for the schedule class, from the head
 tree, and only for the schedule resources the diff actually touched.
 
-ZERO metered API calls. This reads two YAML documents and a diff. The
+ZERO metered API calls: this reads two YAML documents and a diff. The
 instrument is not exempt from the budget it polices.
-
-Refs alpha-engine-config-I11228.
 """
 
 from __future__ import annotations
@@ -116,14 +104,17 @@ class Counts(TypedDict):
 #: Where the packaged, derived SSoT lives.
 BUDGET_PREFIXES_PATH = resource_map_mod.DATA_DIR / "budget_prefixes.yaml"
 
-#: A cloud SDK client/resource construction, in any of the spellings the fleet
-#: uses. The captured group is the service name, which is also the billing
-#: prefix for every service in the SSoT.
+#: A cloud SDK client/resource construction, in any of the spellings this
+#: gate has seen. The captured group is the service name, which is also the
+#: billing prefix for every service in the SSoT.
 _CLIENT = re.compile(r"""boto3\s*\.\s*(?:client|resource)\s*\(\s*["']([a-z0-9-]+)["']""")
 
 #: An entitlement string in a policy document or a policy literal. Deliberately
-#: anchored on the quote so that prose mentioning ``ce:GetCostAndUsage`` in a
-#: comment is not a finding — a comment is not a grant.
+#: anchored on the quote so that prose mentioning an action (``ce:GetCostAndUsage``
+#: in a comment) is not a finding — a comment is not a grant.
+#:
+#: ``_ACTION_NAME`` is the action half: an IAM action name is PascalCase (one
+#: upper-case letter, at least one lower-case letter), or a glob.
 #:
 #: LINE-LEVEL FALLBACK ONLY. For a JSON/YAML file this is used only when the
 #: head file could not be parsed structurally (see ``parse_action_values``);
@@ -153,20 +144,20 @@ _CLIENT = re.compile(r"""boto3\s*\.\s*(?:client|resource)\s*\(\s*["']([a-z0-9-]+
 #: The ACTION half must look like an IAM action name: PascalCase (it starts
 #: upper-case and holds at least one lower-case letter), or a glob. An
 #: all-upper-case alphanumeric id after the colon is an opaque identifier, not
-#: an action — a Slack DM or channel target (``dm`` colon ``U0…``, ``channel``
-#: colon ``C0…``) has exactly the ``word:Upper`` shape and read as a grant on
-#: ``dm``/``channel`` until alpha-engine-config-I14905. No real IAM action is
-#: all upper-case, so the lower-case-or-glob requirement costs no coverage.
+#: an action — a chat-app DM or channel target (``dm`` colon ``U0…``, ``channel``
+#: colon ``C0…``) has exactly the ``word:Upper`` shape and otherwise reads as a
+#: grant on ``dm``/``channel``. No real IAM action is all upper-case, so the
+#: lower-case-or-glob requirement costs no coverage.
 #:
 #: The SERVICE half stays any plausible prefix (lower-case alnum and hyphen),
 #: not a closed list of AWS services: an unknown prefix is exactly what this
 #: gate exists to catch, so pinning it to the services the SSoT already names
-#: would blind it to the next new one. One exception (I15209): an unkeyed
-#: match whose action half is a bare glob (colon then star) on a prefix that
-#: is not an AWS IAM service prefix (``aws_iam_prefixes``) names no action of
-#: any service, so it is not graded; a Slack audience pattern (``channel``
-#: colon star) has exactly that shape. A named action under an unknown prefix
-#: is still graded, and every prefix AWS publishes keeps its glob graded.
+#: would blind it to the next new one. One exception: an unkeyed match whose
+#: action half is a bare glob (colon then star) on a prefix that is not an AWS
+#: IAM service prefix (``aws_iam_prefixes``) names no action of any service,
+#: so it is not graded; a chat-app audience pattern (``channel`` colon star)
+#: has exactly that shape. A named action under an unknown prefix is still
+#: graded, and every prefix AWS publishes keeps its glob graded.
 _ACTION_NAME = r"(?=[A-Za-z0-9*?]*[a-z*?])[A-Z*?][A-Za-z0-9*?]*"
 _IAM_ACTION = re.compile(r"""["']([a-z0-9-]+):""" + _ACTION_NAME + r"""["']""")
 
@@ -199,8 +190,8 @@ _IAM_ACTION_VALUE = re.compile(r"^(?:\*|[a-z0-9-]+:" + _ACTION_NAME + r")$")
 #: is an action, so ``"SAGEMAKER:createendpoint"`` and ``"*:Get*"`` are graded.
 _IAM_ACTION_GRAMMAR = re.compile(r"^(?:\*|[A-Za-z0-9*?-]+:[A-Za-z0-9*?]+)$")
 
-#: A quoted value directly keyed by ``Action``/``NotAction`` on the same line
-#: (I11674). Under IAM's own case-sensitive key spelling the value is graded
+#: A quoted value directly keyed by ``Action``/``NotAction`` on the same line.
+#: Under IAM's own case-sensitive key spelling the value is graded
 #: as a GRANT in any case and glob form — ``"*"``, ``"CodeBuild:StartBuild"``,
 #: ``"ce:Get?ostAndUsage"`` — because the key says what it is, but only when
 #: it fits IAM's action grammar at all (``_IAM_ACTION_GRAMMAR``). Under any
@@ -208,8 +199,8 @@ _IAM_ACTION_GRAMMAR = re.compile(r"^(?:\*|[A-Za-z0-9*?-]+:[A-Za-z0-9*?]+)$")
 #: field name — ``{"action": "close", "number": 12}``, a GitHub token's
 #: ``actions: read`` — so the value is graded only when it has the strict
 #: ``_IAM_ACTION_VALUE`` shape. A plain word under such a key is not an
-#: action; until alpha-engine-config-I14905 ``"keep"`` read as "a wildcard
-#: across services" because it had no colon.
+#: action: with no colon it would otherwise read as a wildcard across
+#: services, and ``{"action": "close"}`` would be graded as a grant.
 _KEYED_ACTION = re.compile(
     r"""["'](?P<key>Action|NotAction|Actions)["']\s*:\s*["'](?P<value>[^"']+)["']""",
     re.IGNORECASE,
@@ -312,11 +303,10 @@ _IAC_FILE = re.compile(r"\.(ya?ml|json|template)$", re.IGNORECASE)
 #: verdict on its own, because the same four tokens occur as ordinary text in
 #: any module that *searches for* them — including this one, whose own
 #: pattern list and "not graded" message both name all four. Grading the
-#: token rather than the syntax made this module's own source report a
-#: permanently unresolvable schedule (alpha-engine-config-I11289): the
-#: scanner matched its own pattern list. Same class as the `Condition`-key
-#: and component-id false positives above — a token graded outside the
-#: context that gives it meaning.
+#: token rather than the syntax makes such a module report a permanently
+#: unresolvable schedule: the scanner matched its own pattern list. Same
+#: class as the `Condition`-key and component-id false positives above — a
+#: token graded outside the context that gives it meaning.
 _SDK_SCHEDULE = re.compile(
     r"(create_schedule|update_schedule|put_rule|put_targets|ScheduleExpression\s*=)"
 )
@@ -503,8 +493,9 @@ def unapproved_prefixes(doc: dict[str, object]) -> dict[str, str]:
 def free_actions(doc: dict[str, object]) -> dict[str, list[str]]:
     """``capability_gate.free_actions``: a free prefix listed here is free ONLY
     for these action patterns. Any other action under it is graded against the
-    prefix's service line, like any prefix that is not free. Same semantics as
-    the private resolver (alpha-engine-config-I11674)."""
+    prefix's service line, like any prefix that is not free. See
+    ``grade_action_pattern`` for the narrowing rule; a pattern inside one of
+    the listed action patterns is free, anything else under it is not."""
     gate = _mapping(
         _mapping(doc.get("capability_gate"), "capability_gate").get("free_actions"),
         "free_actions",
@@ -537,11 +528,10 @@ class Approval:
 
 # -- IAM action-glob semantics ------------------------------------------------
 #
-# Mirrors the private resolver in alpha-engine-config
-# `scripts/check_capability_budget_coverage.py` (I11674), so the public and
-# private gates answer the same question the same way: `*` and `?` are globs,
-# matching is case-insensitive, and a pattern the gate cannot prove is inside
-# an approved one is NOT inside it.
+# `*` and `?` are globs, matching is case-insensitive, and a pattern this
+# cannot prove is inside an approved one is NOT inside it — the direction that
+# produces a finding. Shared by the structural and the line-level passes so
+# both answer the same question the same way.
 
 
 @lru_cache(maxsize=4096)
@@ -760,9 +750,8 @@ def _note_ungraded(
     """Increment ``counts[key]`` (``ungraded_schedules``/``ungraded_targets``)
     and record WHAT could not be read, so the "NOT GRADED" line in the CLI
     output can name it instead of only counting it. A could-not-grade that
-    names no file is indistinguishable from one that never happened —
-    alpha-engine-config-I11289 was exactly a caller unable to identify which
-    of ~150 commits, let alone which file within it, tripped this counter.
+    names no file is indistinguishable from one that never happened — a
+    caller cannot act on "something was not graded" when it cannot say what.
     """
     counts[key] += 1
     counts["ungraded"].append(detail)
@@ -770,10 +759,10 @@ def _note_ungraded(
 
 def _note_fallback(counts: Counts, path: str, reason: str) -> None:
     """Increment ``actions_context_fallback`` and record WHICH file fell back
-    and why. The count alone told a caller that some file in the diff was
-    graded by the weaker line-level scan without saying which, so the one
-    action it asks for — fix that file's syntax — could not be taken
-    (alpha-engine-config-I11289). Same shape as :func:`_note_ungraded`."""
+    and why. The count alone tells a caller that some file in the diff was
+    graded by the weaker line-level scan without saying which, and the one
+    action it asks for — fix that file's syntax — cannot be taken without the
+    file's name. Same shape as :func:`_note_ungraded`."""
     counts["actions_context_fallback"] += 1
     counts["fallback"].append(f"{path}: {reason}")
 
@@ -871,9 +860,9 @@ def _grade_actions_by_line(
     """The pre-context-aware behaviour: every quoted ``prefix:Word`` token on
     an added line is graded, with no regard for whether it sits in an
     ``Action`` value, a ``Condition`` key, or a ``Principal`` — except for the
-    same-line keyed-value disambiguation documented on ``_IAM_ACTION``. A value
-    keyed by ``Action``/``NotAction`` on the same line is graded whatever its
-    shape (``_KEYED_ACTION``). Used for non-structured files (Python, shell)
+    same-line keyed-value rule: a value keyed by
+    ``Action``/``NotAction`` on the same line is graded whatever its shape
+    (``_KEYED_ACTION``). Used for non-structured files (Python, shell)
     and as the fallback when a file that should be gradeable structurally
     could not be parsed — never silently, always counted (see
     ``actions_context_fallback`` in :func:`findings`)."""
@@ -936,7 +925,7 @@ def _grade_actions_structurally(
     """Only an ``Action``/``NotAction`` value the diff actually added is
     graded — resolved from the head file's real structure, not from any
     quoted string that happens to look like one — and graded as a GRANT in
-    its statement (I11674):
+    its statement:
 
       * a Deny grants nothing, so its values are not graded as grants;
       * ``Allow`` + ``NotAction`` is "everything except", a wildcard;
@@ -1119,9 +1108,8 @@ def findings(
         "lines": 0, "schedules": 0, "resources": 0, "clients": 0, "actions": 0,
         "ungraded_schedules": 0, "ungraded_targets": 0, "actions_context_fallback": 0,
         # Named detail for every ungraded_schedules/ungraded_targets increment
-        # above — see _note_ungraded. A count with no name attached is exactly
-        # the diagnostics gap alpha-engine-config-I11289 hit: "1 schedule not
-        # graded" over 150 commits, with no way to say which one.
+        # above — see _note_ungraded. A count with no name attached cannot be
+        # acted on: "1 schedule not graded" does not say which file to fix.
         "ungraded": [],
         # Named detail for every actions_context_fallback increment — see
         # _note_fallback. The remedy the fallback line names ("fix the file's
@@ -1292,8 +1280,8 @@ class RootNotAGitWorkTree(RuntimeError):
     ``cwd=`` — NEVER on the process's own working directory (see
     ``resolve_root``). That means a ``--root`` this gate cannot resolve to a
     work tree cannot be graded at all: a named, exit-2 cause here, rather
-    than a bare subprocess traceback, or — the actual defect this class
-    exists to close — a silent grade of whatever repo the process happened to
+    than a bare subprocess traceback, or — the failure this class exists to
+    close — a silent grade of whatever repo the process happened to
     be launched from.
     """
 
@@ -1330,10 +1318,10 @@ def _git(
     """Run git. ``cwd`` — always ``--root``, resolved by :func:`resolve_root` —
     is the ONLY thing that decides which repo's history this reads.
     ``subprocess.run(cwd=...)`` is used rather than a bare process launch plus
-    ``git -C``, because it also fixes the historical failure mode: a caller
-    invoking this CLI from a shell whose CWD is a DIFFERENT repo's checkout
-    used to grade THAT repo's history instead of the one named by ``--root``,
-    silently and without error (alpha-engine-config-I11289)."""
+    ``git -C`` because it also closes the failure mode of grading the wrong
+    repo: a caller invoking this CLI from a shell whose CWD is a DIFFERENT
+    repo's checkout must not have THAT repo's history graded instead of the
+    one named by ``--root``, silently and without error."""
     return subprocess.run(
         ["git", *args],  # noqa: S607 — git from PATH
         cwd=cwd,

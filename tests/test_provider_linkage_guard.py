@@ -1,23 +1,18 @@
-"""Tests for scripts/provider_linkage_guard.py (alpha-engine-config-I9263).
+"""Tests for scripts/provider_linkage_guard.py.
 
-Brian's 2026-08-29 ruling: everything funnels through the krepis router, with
-no parallel setups. This guard is the detector for the negative case.
+Provider calls must use the krepis router, without parallel setups.
+This guard detects bypasses.
 
-Every test builds a real throwaway git repo, because the script enumerates its
-scan surface with `git ls-files` -- same convention as test_openrouter_guard.py.
+Every test builds a real throwaway git repo because the script enumerates its
+scan surface with `git ls-files`, as in test_openrouter_guard.py.
 
-**The regression cases that matter** are the ones the predecessor guards could
-not see, each of which shipped to production undetected:
-
-  * ``anthropic.Anthropic(api_key=...)`` in a Lambda handler -- three call
-    sites in crucible-research's eval-judge path. The OpenRouter guard was
-    scoped to a different vendor, so it was structurally blind to this.
-  * ``openai.OpenAI`` / ``ChatOpenAI`` and every other vendor with no guard
-    at all.
-  * A launchd plist or systemd unit exporting a provider credential -- a live
-    call site with no source file. Neither predecessor guard read those
-    extensions.
-  * A TypeScript surface importing the npm SDK.
+Regression cases cover surfaces a vendor-specific source scan cannot see:
+  * ``anthropic.Anthropic(api_key=...)`` in a Lambda handler is invisible
+    to an OpenRouter-only guard.
+  * ``openai.OpenAI`` / ``ChatOpenAI`` and other vendor SDKs need coverage.
+  * A launchd plist or systemd unit exporting a provider credential is a
+    call site without a source file; those extensions must be scanned.
+  * TypeScript can import the npm SDK and bypass the router too.
 """
 
 from __future__ import annotations
@@ -91,11 +86,8 @@ def _classes(matches) -> set[str]:
 
 
 def test_detects_direct_anthropic_sdk_client(tmp_path):
-    """The exact shape that shipped in crucible-research's eval-judge handlers.
-
-    This is the whole reason the guard is generalized: the fleet had a
-    direct-linkage guard, and it was scoped to OpenRouter, so this was
-    invisible to it.
+    """Detect direct Anthropic SDK construction in a handler;
+    an OpenRouter-only guard cannot see this router bypass.
     """
     repo = _git_repo(tmp_path)
     _add(repo, "lambda/eval_judge_submit_handler.py", (
@@ -158,7 +150,7 @@ def test_detects_credential_in_a_systemd_unit(tmp_path):
 
 
 def test_detects_base_url_repointing(tmp_path):
-    """Addressing a model by base URL is a principle-8 violation on its own."""
+    """Addressing a model by base URL directly bypasses the router."""
     repo = _git_repo(tmp_path)
     _add(repo, "run.sh", 'export ANTHROPIC_BASE_URL="https://openrouter.ai/api"\n')
     classes = _classes(_scan(repo))
@@ -563,12 +555,9 @@ def test_stale_entry_fails(tmp_path):
 
 
 def test_unmatched_entry_for_a_disabled_class_is_not_stale(tmp_path):
-    """alpha-engine-config-I10225: a `dist` allowlist entry added ahead of
-    `nousergon-lib-PR397`'s enforcement flip must not fail the pre-flip
-    reusable workflow run (no `--include-dist`) that never scans `dist` at
-    all -- an entry for a class this invocation did not look at is
-    unknowable, not stale. Unmatched, disabled, no `raw_matches` covering it
-    at all (mirrors the reusable workflow's real pre-flip shape)."""
+    """An unmatched `dist` allowance must not fail a run without
+    `--include-dist`: a class the invocation never scans is unknown,
+    not stale, even when no `raw_matches` cover the entry."""
     repo = _git_repo(tmp_path)
     _add(repo, "clean.py", "x = 1\n")
     p = _allowlist(repo, (
@@ -740,7 +729,7 @@ def test_every_declared_pattern_compiles():
 
 
 def test_the_two_retired_vendors_of_todays_rulings_are_covered():
-    """OpenRouter (2026-08-03 ruling) and Anthropic (2026-08-29 ruling)."""
+    """Both OpenRouter and Anthropic bypasses must be detected."""
     classes = plg.all_pattern_classes()
     assert "openrouter:base_url" in classes
     assert "openrouter:env_key" in classes
@@ -767,8 +756,7 @@ def test_cli_exit_codes(tmp_path, capsys):
 
 
 _SWEEP_ALLOWLIST = (
-    # The shape nous-ergon-ops carries for its sweep lanes (alpha-engine-config-I14953 S6):
-    # one entry per path and class, for the existing literals only.
+    # One entry per path and class covers only existing literals.
     "entries:\n"
     "  - path: bin/deepseek_draft.py\n"
     "    pattern: deepinfra:base_url\n"
@@ -787,10 +775,9 @@ _SWEEP_ALLOWLIST = (
     ("https://generativelanguage.googleapis.com/v1beta/models", "google:base_url"),
 ])
 def test_a_new_direct_provider_url_fails_ci_beside_the_sweep_allowlist(tmp_path, capsys, url, klass):
-    """Negative test for alpha-engine-config-I14953 S6, run with the exact arguments the
-    consumer repos' PR guard passes (`--repo <tree> --include-dist`). The allowlisted
-    literals pass; a NEW file addressing a provider URL directly fails the check, whatever
-    the allowlist already clears elsewhere."""
+    """With the consumer guard arguments (`--repo <tree> --include-dist`),
+    allowlisted literals pass but a new provider URL in another file fails,
+    regardless of allowances elsewhere."""
     repo = _git_repo(tmp_path)
     _add(repo, "bin/deepseek_draft.py",
          'HOSTS = ("api.deepinfra.com", "api.deepseek.com")  # X-Upstream-Host values\n')
@@ -819,13 +806,8 @@ def test_cli_list_providers(capsys):
         assert name in out
 
 
-# -- comments are not linkage (alpha-engine-config-I9295) --------------------
-#
-# Measured 2026-08-29 before this change: alpha-engine-config 469 findings,
-# crucible-research 77, nous-ergon-ops 58. Wiring the guard fleet-wide on that
-# baseline means an allowlist of hundreds of entries, which is the guard being
-# switched off one entry at a time rather than a baseline. A comment is not an
-# execution surface -- the same reason DOC_EXTENSIONS are excluded by default.
+# Comments are not execution surfaces, just as documentation is not;
+# flagging them forces redundant allowances that obscure real linkage.
 
 
 def test_a_python_comment_is_not_linkage(tmp_path):
@@ -922,14 +904,8 @@ def test_an_entry_covering_nothing_at_all_is_still_stale(tmp_path):
     assert plg.main(["--repo", str(repo)]) == 1
 
 
-# -- a declared registry is not a call site (alpha-engine-config-I9295) -----
-#
-# A registry of provider linkage necessarily NAMES providers -- that is its
-# job. The remaining 360 findings measured on alpha-engine-config's main
-# after comment-stripping were ONE class: the declared registry files
-# themselves, plus the validators/tests whose entire subject is one of them.
-# Generalized the same way comment-stripping was: a STRUCTURAL property, not
-# a path list.
+# A declared registry necessarily names providers, as do its validators and
+# tests; recognize this structural property without a hardcoded path list.
 
 
 def test_a_declared_registry_file_is_not_a_call_site(tmp_path):
@@ -1038,16 +1014,9 @@ def test_declared_registry_exemption_does_not_redden_a_consumer(tmp_path):
     assert plg.main(["--repo", str(repo)]) == 0
 
 
-# -- a docstring is prose, not a call site (alpha-engine-config-I9263) ------
-#
-# Five allowlist entries EXPIRED 2026-09-05 on crucible-research covering the
-# exact same shape comment-stripping already fixed once: a migration's own
-# module docstring narrating the retired `anthropic.Anthropic(api_key=...)`
-# construction it replaced, and a test asserting that pattern's absence. A
-# docstring is a real syntax position (first statement of a module, class or
-# function), identified structurally -- never a text heuristic over what the
-# string says -- exactly the discipline `_blank_python_comments` and
-# `_is_declared_registry` already use.
+# A docstring describing retired linkage is prose, not a call site; identify
+# it structurally as the first statement of a module, class or function,
+# never by guessing from its text, as with comment and registry exemptions.
 
 
 def test_a_module_docstring_naming_a_retired_pattern_is_not_linkage(tmp_path):
@@ -1135,17 +1104,9 @@ def test_docstring_exemption_does_not_redden_a_consumer(tmp_path):
     assert plg.main(["--repo", str(repo)]) == 0
 
 
-# -- a declared "asserts-absence" file is not a call site (alpha-engine-
-# config-I9263) --------------------------------------------------------------
-#
-# A test's literal tuple of forbidden strings, compared with `not in` against
-# a module's source to prove a retired pattern is GONE, is ordinary CODE, not
-# a docstring -- `tests/test_eval_judge_batch_transport.py`'s
-# `test_no_anthropic_sdk_construction` is the exact shape. Exempted the same
-# way `_is_declared_registry` exempts a registry: an explicit, opt-in,
-# structural marker the file declares about itself, narrower than "any
-# string in a test file is exempt" so a genuine accidental construction
-# elsewhere in a test is still caught.
+# An explicit asserts-absence marker exempts tests whose forbidden-string
+# tuples prove retired linkage is gone; these tuples are code, not docstrings,
+# and unmarked tests must still be checked for accidental construction.
 
 
 def test_a_file_marked_asserts_absence_is_not_a_call_site(tmp_path):
@@ -1171,14 +1132,9 @@ def test_a_test_file_without_the_marker_still_trips_the_guard(tmp_path):
     assert "anthropic:sdk_client" in _classes(matches)
 
 
-# -- dist: dependency/lock files (alpha-engine-config-I10032) ---------------
-#
-# I7723: the `anthropic` SDK sat in the trading box's venv for three months,
-# pulled transitively through krepis's old `flow-doctor[diagnosis]` extra,
-# with zero `import anthropic` anywhere in `crucible-executor`'s tree --
-# undetectable by every call-site-shaped class above. `dist` closes that gap
-# by reading dependency/lock files for a bare PEP 503 distribution name.
-# Off by default (mirrors `--include-docs`) -- see DEPENDENCY_FILENAME_RE.
+# Dependency/lock files expose transitive SDKs even without source imports;
+# `dist` reads bare PEP 503 distribution names and is off by default, like
+# `--include-docs` -- see DEPENDENCY_FILENAME_RE.
 
 
 def _dist_patterns():
@@ -1218,9 +1174,8 @@ def test_dist_catches_a_pyproject_dependency_string(tmp_path):
 
 
 def test_dist_catches_a_uv_lock_package_table(tmp_path):
-    """A TRANSITIVE dependency never named in requirements.in at all -- only
-    the compiled lock names it. Skipping lock files would recreate I7723's
-    exact blind spot."""
+    """A transitive dependency may appear only in the compiled lock;
+    skipping lock files would miss it."""
     repo = _git_repo(tmp_path)
     _add(repo, "uv.lock", '[[package]]\nname = "anthropic"\nversion = "0.34.0"\n')
     matches = _scan(repo, _dist_patterns(), manifests=True)
@@ -1261,9 +1216,8 @@ def test_dependency_filename_matches_a_nested_requirements_file(tmp_path):
 
 
 def test_a_bare_requirements_txt_stays_out_of_scope_without_the_filename_pattern(tmp_path):
-    """requirements.txt is `.txt`, a DOC_EXTENSION -- confirms it never enters
-    scope through the ordinary extension path, only through the filename
-    match. Regression guard for "cleaner, preferred" per the issue."""
+    """requirements.txt is a DOC_EXTENSION, so it must enter scope through
+    the filename match rather than the ordinary extension path."""
     repo = _git_repo(tmp_path)
     _add(repo, "clean.py", "x = 1\n")
     _add(repo, "requirements.txt", "anthropic==0.34.0\n")
@@ -1302,19 +1256,9 @@ def test_asserts_absence_exemption_does_not_redden_a_consumer(tmp_path):
     assert plg.main(["--repo", str(repo)]) == 0
 
 
-# -- the ROUTER's own extras (alpha-engine-config-I11017) -------------------
-#
-# `krepis` IS the router (Brian's 2026-08-29 ruling, -I9294/-I9295). The
-# `[openai]` extra installs the openai SDK for KREPIS's own use, so the router
-# can speak the OpenAI WIRE FORMAT to its endpoint -- transport-plane, inside
-# the one declared adapter. A dist spec whose PACKAGE is the router cannot, by
-# construction, be a bypass of the router. The guard's 0.124.128 bump began
-# matching `krepis[openai]==0.59.62` at nousergon-data's requirements.txt:208
-# and held that repo's `main` red for four consecutive runs with no commit in
-# it. The rule below is keyed on the package being the router -- not on the
-# literal string `krepis[openai]`, and not on a per-consumer allowlist entry.
-# The narrowing must not become a hole: the last tests here prove a genuine
-# direct linkage still fails.
+# The router's own extras install SDKs for its adapter transport, not bypasses;
+# exempt the router package regardless of extra or pin, without per-consumer
+# allowances, while still rejecting direct provider dependencies.
 
 
 def _router_scan(repo: Path):
@@ -1332,14 +1276,14 @@ def _router_scan(repo: Path):
     "krepis",
 ])
 def test_router_dist_spec_is_never_a_direct_linkage(tmp_path, line):
-    """The literal I11017 case and its general form: any extras, any pin."""
+    """Router requirements pass with any extras and any pin."""
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.txt", f"boto3==1.34.0\n{line}\n")
     assert _router_scan(repo) == []
 
 
 def test_router_extra_in_a_pyproject_dependency_string(tmp_path):
-    """crucible's shape (-I10473): the pin lives in pyproject, quoted."""
+    """A quoted router pin in crucible's pyproject must pass."""
     repo = _git_repo(tmp_path)
     _add(repo, "pyproject.toml", '[project]\ndependencies = ["krepis[openai]>=0.59.62"]\n')
     assert _router_scan(repo) == []
@@ -1412,11 +1356,9 @@ def test_an_unrelated_package_whose_name_contains_the_router_is_not_exempt(tmp_p
 
 
 def test_the_router_exemption_never_stales_an_existing_allowlist_entry(tmp_path):
-    """The guard is checked out UNPINNED by the reusable workflow, so this
-    relaxation re-verdicts every consumer `main` with no commit there. A
-    consumer holding the interim `krepis[openai]` entry (nousergon-data-PR1789)
-    must go GREEN on the finding AND not be reddened by a stale entry -- the
-    entry is deleted on their next PR, not by this script landing."""
+    """The unpinned reusable guard rechecks consumers without local commits;
+    exempting router requirements must also keep their existing allowances
+    from becoming stale before callers can remove them."""
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.txt", "krepis[openai]==0.59.62\n")
     _allowlist(repo, (
@@ -1438,23 +1380,14 @@ def test_router_aware_is_off_in_the_raw_staleness_scan(tmp_path):
     assert _classes(raw) == {"openai:dist"}
 
 
-# -- the other half of the I11017 narrowing: it must not over-apply ----------
-#
-# nousergon-lib-PR422 exempts a `dist` match inside the ROUTER's own
-# requirement spec. The exemption is keyed on the package being the router,
-# and the cases below pin the two consequences of that wording which nothing
-# else asserts: a provider extra belonging to some OTHER distribution is not
-# covered by it, and a repo may DELETE its now-unnecessary allowlist entry
-# without the staleness check reddening it.
+# The router exemption must reject other packages' provider extras and let
+# consumers remove redundant allowances without a stale-entry failure.
 
 
 def test_a_provider_extra_of_a_NON_router_distribution_is_still_a_finding(tmp_path):
-    """The narrowing is not keyed on the SHAPE `name[extra]`. Any other
-    package's provider extra installs that SDK with nothing between it and the
-    call site -- the I7723 failure mode the `dist` class exists for -- so it
-    must still fail. Distinct from the `krepis-shim` case above, which tests
-    the NAME boundary; this tests that an unrelated, plausible, real-world
-    package spelling does not inherit the router's exemption."""
+    """Other packages' provider extras install SDKs outside the router and
+    must fail, even though they share the `name[extra]` shape; this tests an
+    unrelated package, beyond the `krepis-shim` name-boundary case."""
     repo = _git_repo(tmp_path)
     _add(
         repo, "requirements.txt",
@@ -1468,20 +1401,16 @@ def test_a_provider_extra_of_a_NON_router_distribution_is_still_a_finding(tmp_pa
 
 
 def test_a_repo_may_delete_its_now_unnecessary_router_entry(tmp_path):
-    """The second half of the no-lockstep property. The test above this block
-    proves an EXISTING `krepis[openai]` entry is not staled by the narrowing
-    landing; this proves the cleanup that removes it is green too. Neither
-    order of merges can redden anyone, which is why the guard fix and the
-    per-repo allowlist cleanups are independent PRs with no merge order
-    (crucible-evaluator, crucible-backtester, crucible-dashboard,
-    alpha-engine-config-I11017)."""
+    """Removing a redundant router allowance must pass too, so consumers
+    may clean up before or after the guard exemption lands without a
+    coordinated merge order."""
     repo = _git_repo(tmp_path)
     _add(repo, "requirements.txt", "krepis[flow-doctor, openai]==0.59.62\n")
     _allowlist(repo, "schema_version: 1\nentries: []\n")
     assert plg.main(["--repo", str(repo), "--include-dist"]) == 0
 
 
-# -- the scan prefilters are exact (alpha-engine-config-I9938) ---------------
+# -- the scan prefilters are exact ------------------------------------------
 #
 # `scan` skips a pattern for a file when `required_literals` or
 # `body_prefilter_safe` proves it cannot hit any line. These pin that the
