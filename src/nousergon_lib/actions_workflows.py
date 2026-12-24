@@ -22,9 +22,11 @@ never low. Minutes are counted at face value: GitHub's included monthly allowanc
 and larger, Windows and macOS runners are not weighted. A completed job whose end is before its start
 counts 0 minutes, and the detail says how many there were.
 
-A job that has not finished counts its minutes so far for today, so the pace is current. In the
-settled day it is not counted, and the day is ``unknown`` while any is left. A job that has not
-started counts nothing. Minutes belong to the day the run was created: a run started just before
+Today counts every job only up to the cutoff, the time the run noted: a job still running counts its
+minutes so far, so the pace is current, and one that finished after the cutoff stops there. In the
+settled day a job not finished, running or still queued, is not counted, and the day is ``unknown``,
+with no total in its detail, while any is left. A finished job that never started counts nothing.
+Only a run whose every job completed by the cutoff is cached. Minutes belong to the day the run was created: a run started just before
 midnight counts entirely on that day. A re-run keeps its run's creation time, so a re-run of a run of
 the settled day made before the settle time is counted there; a re-run made later, or of an older run,
 is not seen.
@@ -74,8 +76,9 @@ minutes, at that one rate.
 
 With ``--alerts``, a ``today`` in ``attention`` pages once per UTC day through :mod:`krepis.alerts`
 (``dedup_key`` and ``identity_key`` ``actions-workflows:over:DATE``, a day's window). The days paged
-are kept in the state directory, so a day is paged once across runs; a failed publish is not
-recorded, and the next run tries again.
+are kept in the state directory, so a day is paged once across runs. A day is recorded only when the
+result says a channel delivered the page; a publish that raised or reached no channel is tried again
+by the next run.
 
 ``--publish`` needs a state directory: ``--state-dir``, or ``$STATE_DIRECTORY``, which systemd sets.
 Without ``--publish`` it is a dry run: it may read the state directory, but the documents and the
@@ -360,17 +363,24 @@ def ends_before_start(job: Job) -> bool:
 def job_minutes(job: Job, window: Window) -> int | None:
     """The job's billed minutes in ``window``, or ``None`` for a job left out as not finished. Pure.
 
-    Self-hosted and never started jobs count nothing, and so does a job whose end is before its start.
-    A job not finished counts its minutes until ``window.now`` unless the window is settled.
+    Self-hosted jobs count nothing. In a settled window a job not finished, started or still queued, is
+    ``None``; a finished job that never started, or whose end is before its start, counts nothing. Today
+    counts every job only up to ``window.now``, the cutoff: one still running, and one that finished
+    after the cutoff but before its page was read, stop there, so a run's later reads cannot add to it.
     """
-    if is_self_hosted(job) or job.started_at is None:
+    if is_self_hosted(job):
         return 0
-    if job.status != "completed" or job.completed_at is None:
-        if window.settled:
-            return None
+    finished = job.status == "completed"
+    if not finished and window.settled:
+        return None
+    if job.started_at is None:
+        return 0
+    if not finished:
         ended = window.now
+    elif job.completed_at is None:
+        raise ValueError("a completed job that started has no end")
     else:
-        ended = job.completed_at
+        ended = job.completed_at if window.settled else min(job.completed_at, window.now)
     seconds = (ended - job.started_at).total_seconds()
     return -int(-seconds // 60) if seconds > 0 else 0
 
@@ -430,6 +440,13 @@ def list_jobs(get: Get, owner: str, repo: str, run_id: int) -> list[Job]:
     return _all_pages(get, f"/repos/{owner}/{repo}/actions/runs/{run_id}/jobs?filter=all", _jobs_page)
 
 
+def done_by(job: Job, cutoff: datetime) -> bool:
+    """Whether the job is self-hosted, or completed at or before ``cutoff``. Pure."""
+    return is_self_hosted(job) or (
+        job.status == "completed" and (job.completed_at is None or job.completed_at <= cutoff)
+    )
+
+
 def cache_key(repo: str, run: Run) -> str | None:
     """The key of a completed run's minutes: a re-run changes its attempt and ``updated_at``. Pure."""
     if run.status != "completed" or run.updated_at is None:
@@ -440,7 +457,8 @@ def cache_key(repo: str, run: Run) -> str | None:
 def measure_repo(get: Get, org: str, repo: str, window: Window, cache: RunCache) -> RepoFigures:
     """One repository's figures in one window. Raises on anything that cannot be counted.
 
-    A completed run found in ``cache`` is not read again; one read now whose jobs all finished is added.
+    A completed run found in ``cache`` is not read again; one read now whose jobs all completed by the
+    window's cutoff is added.
     """
     owner, name = urllib.parse.quote(org, safe=""), urllib.parse.quote(repo, safe="")
     figures = RepoFigures()
@@ -452,7 +470,9 @@ def measure_repo(get: Get, org: str, repo: str, window: Window, cache: RunCache)
         hit = cache.runs.get(key) if key else None
         if hit is None:
             minutes = negative = unfinished = 0
+            final = True
             for job in list_jobs(get, owner, name, run.id):
+                final = final and done_by(job, window.now)
                 used = job_minutes(job, window)
                 negative += ends_before_start(job)
                 if used is None:
@@ -460,7 +480,8 @@ def measure_repo(get: Get, org: str, repo: str, window: Window, cache: RunCache)
                 else:
                     minutes += used
             figures.unfinished_jobs += unfinished
-            if key and not unfinished and run.created_at is not None:
+            # Only a run whose every job completed by the cutoff: its minutes can no longer change.
+            if key and final and run.created_at is not None:
                 cache.runs[key] = CachedRun(minutes=minutes, negative_jobs=negative, created=run.created_at.date())
         else:
             minutes, negative = hit.minutes, hit.negative_jobs
@@ -609,7 +630,8 @@ def detail(
     def usd(minutes: float | None) -> float | None:
         return None if minutes is None or usd_per_minute is None else round(minutes * usd_per_minute, 2)
 
-    complete = figures.complete
+    # A settled day with a job still unfinished is graded unknown, so its total is not given either.
+    complete = figures.complete and not (window.settled and figures.unfinished)
     total = figures.minutes if complete else None
     workflows = [
         {
@@ -731,18 +753,30 @@ def _paged(path: Path) -> list[str]:
     return [day for day in cast(list[object], days) if isinstance(day, str)]
 
 
+def delivered(result: object) -> bool:
+    """Whether :func:`krepis.alerts.publish` says a channel delivered the page. Pure.
+
+    ``publish`` raises only when nothing at all took the alert; it returns normally when the intake event
+    was recorded but neither SNS nor Telegram delivered it. Its ``any_ok`` is true when a channel did,
+    when the environment's digest record was written, or when an earlier publish of the same key within
+    the window did (``dedup_skipped``). Anything else, a result without ``any_ok`` included, is not a
+    delivery.
+    """
+    return getattr(result, "any_ok", False) is True
+
+
 def page_once(alerts: AlertsModule, state_file: Path, day: date, text: str, check_id: str) -> str:
     """Page that today is heading over the cap, once for the UTC day. Returns what happened.
 
-    The day is written to ``state_file`` only after the transport took the page, so a failed publish
-    is tried again by the next run.
+    The day is written to ``state_file`` only after a channel delivered the page (:func:`delivered`), so
+    a publish that raised or reached no channel is tried again by the next run.
     """
     days = _paged(state_file)
     if day.isoformat() in days:
         return "already paged today"
     key = f"actions-workflows:over:{day.isoformat()}"
     try:
-        _ = alerts.publish(
+        result = alerts.publish(
             f"GitHub Actions minutes on private repositories are heading over the daily cap: {text}.",
             severity="error",
             source=check_id,
@@ -755,6 +789,8 @@ def page_once(alerts: AlertsModule, state_file: Path, day: date, text: str, chec
         )
     except Exception as exc:  # noqa: BLE001 - not recorded, so the next run pages again
         return f"page failed ({type(exc).__name__}), tried again next run"
+    if not delivered(result):
+        return "page reached no channel, tried again next run"
     try:
         _write(state_file, json.dumps({"paged": sorted({*days, day.isoformat()})[-PAGED_KEPT:]}))
     except OSError as exc:

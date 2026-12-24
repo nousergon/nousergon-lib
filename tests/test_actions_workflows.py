@@ -12,6 +12,7 @@ from email.message import Message
 
 import boto3
 import pytest
+from krepis.alerts import ChannelResult, PublishResult
 from moto import mock_aws
 
 from nousergon_lib import actions_workflows as aw
@@ -270,6 +271,7 @@ def test_any_failed_read_makes_the_figures_unknown_never_zero_or_ok(github, fail
         {"labels": "ubuntu-latest"},
         {"id": "7"},
         {"started_at": "2030-03-03 00:00:00"},
+        {"status": "completed", "completed_at": None},
     ],
 )
 def test_an_answer_of_the_wrong_shape_is_unknown(github, bad):
@@ -301,7 +303,7 @@ def test_public_repositories_are_skipped_and_internal_ones_counted(github):
 )
 def test_today_is_projected_over_the_day_but_not_in_its_first_hour(github, hour, so_far, state, says):
     now = datetime(2030, 3, 4, tzinfo=timezone.utc) + timedelta(hours=hour)
-    github.run("private-a", now - timedelta(minutes=5), [job(1, now - timedelta(minutes=5), so_far * 60 - 30)])
+    github.run("private-a", now - timedelta(minutes=5), [job(1, now - timedelta(minutes=so_far), so_far * 60 - 30)])
     fact = measure(now=now)["today"]
     assert fact.state == state
     assert says in fact.detail
@@ -364,17 +366,25 @@ def test_refused_arguments_stop_before_anything_is_read(bad, github):
     assert not github.asked
 
 
+def outcome(*, sns: bool = False, telegram: bool = False, **more: object) -> PublishResult:
+    """What krepis.alerts.publish returns, with the channels that delivered."""
+    return PublishResult(sns=ChannelResult(ok=sns), telegram=ChannelResult(ok=telegram), **more)
+
+
 class FakeAlerts:
-    def __init__(self, fail: int = 0) -> None:
+    """``fail`` publishes raise first; then each publish returns the next of ``results``, else SNS delivered."""
+
+    def __init__(self, fail: int = 0, results: list[object] | None = None) -> None:
         self.sent: list[dict] = []
         self.fail = fail
+        self.results = list(results or [])
 
     def publish(self, message: str, **kwargs: object) -> object:
         if self.fail:
             self.fail -= 1
             raise RuntimeError("transport down")
         self.sent.append({"message": message, **kwargs})
-        return object()
+        return self.results.pop(0) if self.results else outcome(sns=True)
 
 
 @pytest.fixture
@@ -454,7 +464,7 @@ def test_a_published_run_writes_both_details_and_the_record(github, monkeypatch,
     monkeypatch.setenv("FLEET_CHECK_RESULT_ALLOW_TEST_WRITES", "1")
     now = datetime.now(timezone.utc).replace(microsecond=0)
     CLOCK[0] = now
-    github.run("private-a", now, [job(1, now, 1)])
+    github.run("private-a", now, [job(1, now - timedelta(seconds=30), 1)])
     with mock_aws():
         s3 = boto3.client("s3", region_name="us-east-1")
         s3.create_bucket(Bucket="example-bucket")
@@ -641,3 +651,72 @@ def test_the_row_is_not_dated_by_a_day_other_than_the_one_measured(github):
     late = CLOCK[0]
     CLOCK[0] = late + timedelta(seconds=2)  # run_check started after midnight
     assert {fact.key: fact for fact in aw.measure(args, late, None)}["today"].value is None
+
+
+@pytest.mark.parametrize(
+    "result, paged",
+    [
+        (outcome(sns=True), True),
+        (outcome(telegram=True), True),
+        (outcome(dedup_skipped=True), True),
+        (outcome(digest=ChannelResult(ok=True)), True),
+        (outcome(), False),  # the event was recorded, but no channel delivered it
+        (outcome(digest=ChannelResult(ok=False)), False),
+        (object(), False),
+        (None, False),
+    ],
+)
+def test_a_day_counts_as_paged_only_when_a_channel_delivered(over_today, tmp_path, result, paged):
+    """publish returns normally when only the intake event was recorded; such a day must page again."""
+    alerts = FakeAlerts(results=[result])
+    first = measure("--alerts", "--state-dir", str(tmp_path), alerts=alerts, publish=True)["today"]
+    state_file = tmp_path / "actions-workflows-pages.json"
+    if paged:
+        assert first.detail.endswith("; paged")
+        assert json.loads(state_file.read_text()) == {"paged": ["2030-03-04"]}
+    else:
+        assert first.detail.endswith("; page reached no channel, tried again next run")
+        assert not state_file.exists()
+    second = measure("--alerts", "--state-dir", str(tmp_path), alerts=alerts, publish=True)["today"]
+    assert len(alerts.sent) == (1 if paged else 2)
+    assert second.detail.endswith("already paged today" if paged else "; paged")
+
+
+def test_today_stops_at_the_cutoff_and_such_a_run_is_not_cached(github, state):
+    """A job that finished between the cutoff and the read of its page must not add minutes past the cutoff."""
+    github.run("private-a", NOW - timedelta(hours=1), [job(1, NOW - timedelta(minutes=30), 35 * 60)])
+    facts = measure(*state, publish=True)
+    assert "from 30 so far" in facts["today"].detail
+    assert facts["today"].value == 30.0
+    github.asked.clear()
+    later = measure(*state, publish=True, now=NOW + timedelta(minutes=10))
+    assert len(github.jobs_asked()) == 1  # read again, as it was not final at the first cutoff
+    assert "from 35 so far" in later["today"].detail
+
+
+def test_a_settled_day_with_an_unfinished_job_gives_no_total(github, capsys):
+    github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 600), job(2, YESTERDAY + timedelta(hours=23), None)])
+    fact = measure()["day:2030-03-03"]
+    assert fact.state == "unknown"
+    day = details(capsys)["days/2030-03-03.json"]
+    assert (day["complete"], day["total_minutes"], day["total_runs"], day["counted_minutes"]) == (False, None, None, 10)
+    assert day["unfinished_jobs"] == 1
+
+
+@pytest.mark.parametrize(
+    "never_started, state",
+    [
+        ({"status": "queued", "started_at": None, "completed_at": None}, "unknown"),
+        ({"status": "completed", "started_at": None, "completed_at": "2030-03-03T01:00:00Z"}, "ok"),
+    ],
+)
+def test_a_queued_job_keeps_the_day_open_and_a_finished_one_that_never_started_counts_zero(
+    github, never_started, state
+):
+    github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 120), {**job(2, YESTERDAY, 60), **never_started}])
+    fact = measure()["day:2030-03-03"]
+    assert fact.state == state
+    if state == "ok":
+        assert fact.detail == "2 minutes, cap 100"
+    else:
+        assert fact.detail.startswith("1 jobs not finished after the settle time; at least 2 minutes counted")
