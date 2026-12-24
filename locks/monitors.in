@@ -1,0 +1,2 @@
+# The scheduled checks and the cost ledger on one host: nousergon_lib.host_deploy installs them together.
+nousergon-lib[console-metrics,costs-ledger,github-app,postgres,repo-lines]

@@ -1,8 +1,8 @@
 name: Publish to PyPI
 
 # The one release step. A push to main that changed the package since the last release builds it as the next
-# patch version, tags that commit and publishes it. The Git tag is the version's only home (setuptools-scm in
-# pyproject.toml), so no pull request edits a version and nothing pushes a commit to main.
+# patch version, tags that commit, publishes it and attaches the host locks. The Git tag is the version's only home
+# (setuptools-scm in pyproject.toml), so no pull request edits a version and nothing pushes a commit to main.
 #
 # For a minor or major release, push an annotated tag (git tag -a v1.2.0) on the newest main commit and start this
 # workflow by hand. After a failed run, the next run on main (or one started by hand) publishes what is missing.
@@ -27,6 +27,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      version: ${{ steps.next.outputs.version }}
       sha: ${{ steps.next.outputs.sha }}
       tag: ${{ steps.next.outputs.tag }}
     steps:
@@ -39,6 +40,7 @@ jobs:
         id: next
         with:
           package: nousergon-lib
+          paths: src pyproject.toml locks
 
   tag:
     name: Tag the release
@@ -79,8 +81,26 @@ jobs:
         with:
           skip-existing: true # a second attempt after an upload that did succeed
 
-  notify-main-failure:
+  locks:
+    name: Attach the host locks to the release
     needs: [build, tag, publish]
+    # Also when this run had nothing to publish: an earlier run may have stopped before the locks.
+    if: ${{ !cancelled() && !failure() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/host-locks
+        with:
+          package: nousergon-lib
+          version: ${{ needs.build.outputs.version }}
+
+  notify-main-failure:
+    needs: [build, tag, publish, locks]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
     uses: ./.github/workflows/notify-ci-failure.yml
     secrets: inherit
