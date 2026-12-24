@@ -238,6 +238,8 @@ impacted_invalidate_all = [
     ".github/**", "scripts/**", "tofu/**", "locks/**", "tests/fixtures/**", "redline-policy.yaml", ".*.yaml",
     "src/**/*.json", "src/**/*.yaml", "src/**/*.sql", "src/**/*.txt", "src/**/*.md",
 ]
+# Run as a program by one test file.
+impacted_map = ["tests/release_channel_fake.py=tests/test_release_channel.py"]
 
 [tool.coverage.run]
 source = ["src"]
