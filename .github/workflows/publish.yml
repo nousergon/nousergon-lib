@@ -5,7 +5,7 @@ name: Publish to PyPI
 # (setuptools-scm in pyproject.toml), so no pull request edits a version and nothing pushes a commit to main.
 #
 # For a minor or major release, push an annotated tag (git tag -a v1.2.0) on the newest main commit and start this
-# workflow by hand. After a failed run, the next run on main (or one started by hand) publishes what is missing.
+# workflow by hand. After a failed run, the next run on main (or one started by hand) first finishes that release.
 # PyPI's trusted publisher names this file and the environment "pypi": renaming either stops publishing.
 
 on:
@@ -27,7 +27,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      version: ${{ steps.next.outputs.version }}
+      versions: ${{ steps.next.outputs.versions }}
       sha: ${{ steps.next.outputs.sha }}
       tag: ${{ steps.next.outputs.tag }}
     steps:
@@ -84,10 +84,16 @@ jobs:
   locks:
     name: Attach the host locks to the release
     needs: [build, tag, publish]
-    # Also when this run had nothing to publish: an earlier run may have stopped before the locks.
+    # The two newest, oldest first, also when this run had nothing to publish: an earlier run may have stopped before the
+    # locks. A version that has them ends at once.
     if: ${{ !cancelled() && !failure() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        version: ${{ fromJSON(needs.build.outputs.versions) }}
     permissions:
       contents: write
     steps:
@@ -97,7 +103,7 @@ jobs:
       - uses: ./.github/actions/host-locks
         with:
           package: nousergon-lib
-          version: ${{ needs.build.outputs.version }}
+          version: ${{ matrix.version }}
 
   notify-main-failure:
     needs: [build, tag, publish, locks]

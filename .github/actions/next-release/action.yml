@@ -2,7 +2,8 @@ name: Next release
 description: Build the next patch release when the package changed since the last one
 # For a push to main or a run started by hand. Check out main with fetch-depth 0 first. The version's only home is the
 # Git tag (setuptools-scm in pyproject.toml). The caller's next jobs create the tag, then publish the artifact `dist`:
-# see this repository's publish.yml. A release whose upload to PyPI failed is built again from its tag.
+# see this repository's publish.yml. A run first finishes the newest release: when its upload to PyPI failed, `dist` holds
+# it again, built from its tag, also when the run releases a newer version beside it.
 inputs:
   package:
     description: The project's name on PyPI
@@ -11,9 +12,9 @@ inputs:
     description: What a release holds, separated by spaces. A change elsewhere releases nothing.
     default: src pyproject.toml
 outputs:
-  version:
-    description: The newest version, without the v, whether or not this run releases it
-    value: ${{ steps.next.outputs.version }}
+  versions:
+    description: The two newest versions, without the v, oldest first, as a JSON list. The newest may be this run's.
+    value: ${{ steps.next.outputs.versions }}
   tag:
     description: The tag to create and publish, or empty when PyPI has everything
     value: ${{ steps.next.outputs.tag }}
@@ -36,34 +37,35 @@ runs:
         set -euo pipefail
         read -ra paths <<< "$PATHS"
         tag="$(git tag --merged HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname | sed -n 1p)"
-        build=yes
-        if git diff --quiet "$tag" HEAD -- "${paths[@]}"; then
-          # PyPI is asked, not the tag: a release whose upload failed, wholly or for one of its two files, is
-          # built and sent again by the next run.
-          files="$(curl -sS --retry 3 "https://pypi.org/pypi/$PACKAGE/${tag#v}/json" |
-            jq 'if .urls then (.urls | length) elif .message == "Not Found" then 0 else error("unknown answer") end')"
-          if [ "$files" -ge 2 ]; then
-            echo "Nothing in the package changed since $tag."
-            build=""
-          fi
-        else
+        builds=()
+        # PyPI is asked, not the tag: a release whose upload failed, wholly or for one of its two files, is sent again.
+        files="$(curl -sS --retry 3 "https://pypi.org/pypi/$PACKAGE/${tag#v}/json" |
+          jq 'if .urls then (.urls | length) elif .message == "Not Found" then 0 else error("unknown answer") end')"
+        [ "$files" -ge 2 ] || builds+=("$tag")
+        if ! git diff --quiet "$tag" HEAD -- "${paths[@]}"; then
           tag="${tag%.*}.$((${tag##*.} + 1))"
           git tag "$tag" # here only, so that the build reads it; the caller's next job creates it on GitHub
+          builds+=("$tag")
         fi
-        printf 'version=%s\ntag=%s\nsha=%s\n' "${tag#v}" "${build:+$tag}" "$(git rev-parse "$tag^{commit}")" | tee -a "$GITHUB_OUTPUT"
+        versions="$(git tag --merged HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname |
+          jq -Rnc '[limit(2; inputs) | ltrimstr("v")] | reverse')"
+        printf 'versions=%s\nbuilds=%s\ntag=%s\nsha=%s\n' "$versions" "${builds[*]}" "${builds[*]:+$tag}" \
+          "$(git rev-parse "$tag^{commit}")" | tee -a "$GITHUB_OUTPUT"
     - name: Build and check
       if: steps.next.outputs.tag
       shell: bash
       env:
         PACKAGE: ${{ inputs.package }}
-        TAG: ${{ steps.next.outputs.tag }}
+        BUILDS: ${{ steps.next.outputs.builds }}
       run: |
         set -euo pipefail
         python -m pip install --quiet build twine
-        git worktree add --quiet --detach "$RUNNER_TEMP/release" "$TAG"
-        python -m build --outdir "$RUNNER_TEMP/dist" "$RUNNER_TEMP/release"
+        for tag in $BUILDS; do
+          git worktree add --quiet --detach "$RUNNER_TEMP/$tag" "$tag"
+          python -m build --outdir "$RUNNER_TEMP/dist" "$RUNNER_TEMP/$tag"
+          test -f "$RUNNER_TEMP/dist/${PACKAGE//-/_}-${tag#v}-py3-none-any.whl"
+        done
         twine check --strict "$RUNNER_TEMP"/dist/*
-        test -f "$RUNNER_TEMP/dist/${PACKAGE//-/_}-${TAG#v}-py3-none-any.whl"
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       if: steps.next.outputs.tag
       with:
