@@ -231,6 +231,30 @@ def test_an_acknowledged_finding_clears_its_stored_episode(db: Connection) -> No
         ("check_failed|cleared,disk_full|cleared",)]
 
 
+def test_the_console_views_show_each_open_fault_and_only_what_a_channel_delivered_per_day(db: Connection) -> None:
+    """The console page reads both views; a count of attempts as deliveries would hide what the send gate stopped."""
+    now = datetime.now(timezone.utc)
+    # Noon of two whole days in the past, so each event's day is certain whatever the clock.
+    day = (now - 24 * HOUR).replace(hour=12, minute=0, second=0, microsecond=0)
+    yesterday = day - 24 * HOUR
+
+    def sent(source_id: str, at: datetime, sent_to: object) -> Row:
+        return {**event(source_id, None, at), "sent_to": sent_to}
+
+    events = [sent("a", yesterday, {"telegram": True, "sns": None}), sent("b", yesterday, {"telegram": True}),
+              sent("c", day, {"telegram": False, "sns": True}), sent("d", day, None), sent("e", day, ["telegram"]),
+              event("f", "job_failed", now - 2 * HOUR)]
+    _ = load(db, "r1", yesterday - HOUR, events, [fault("job_failed", now - 2 * HOUR, now - HOUR, wait_until="2030-01-01"),
+                                                fault("disk", now - 3 * HOUR, state="closed", closed_at=iso(now),
+                                                      close_reason="cleared")])
+    # f, the fault's own event, went to Telegram as event() says.
+    assert query(db, "SELECT day, channel, delivered FROM alerts.sent_per_day ORDER BY 1, 2") == [
+        (yesterday.date(), "telegram", 2), (day.date(), "sns", 1), ((now - 2 * HOUR).date(), "telegram", 1)]
+    rows = query(db, "SELECT component, condition, treatment, event_count, wait_until::text, work_link, "
+                     "age_hours >= 2 FROM alerts.fault_open")
+    assert rows == [("job", "job_failed", "person", 1, "2030-01-01", None, True)]
+
+
 def _upload(client: object, run: datetime, content: Mapping[str, bytes], complete: bool = True) -> str:
     name = run.strftime("%Y-%m-%dT%H:%M:%SZ")
     folder = f"{PREFIX}dt={run.date().isoformat()}/{name}/"
@@ -274,6 +298,11 @@ def test_an_incomplete_upload_is_skipped_and_never_fails_the_run(
     assert runs[whole]["outcome"] == "loaded" and runs[whole]["events_new"] == 1
     assert (code, status, findings) == (0, "ok", {})
     assert query(db, "SELECT run FROM alerts.load") == [(whole,)]
+    # The next hour: the run already loaded is neither read again nor logged; it is counted.
+    bucket.delete_object(Bucket=BUCKET, Key=f"{PREFIX}dt={(now - HOUR).date().isoformat()}/{whole}/events.ndjson")
+    assert _run(monkeypatch, server)[:2] == (0, "ok")
+    out = capsys.readouterr().out
+    assert whole not in out and '"detail": "0 loaded, 1 already loaded, 1 incomplete skipped"' in out
 
 
 def test_a_failed_run_logs_a_fixed_reason_never_the_rejected_row_and_the_next_run_still_loads(

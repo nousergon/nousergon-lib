@@ -15,6 +15,10 @@ Each run loads in one transaction, so it lands whole or not at all:
 - ``load``: one row per run loaded, with its counts. A run already there is skipped, so loading a run twice
   changes nothing.
 
+The console reads two views by name and column: ``fault_open``, one row per open fault with its ``age_hours``, and
+``sent_per_day``, the events each channel delivered per UTC day (``sent_to`` holds the sender's outcome per channel,
+such as ``{"telegram": true, "sns": null}``; only ``true`` counts).
+
 An open episode last seen before the run's window closes as ``quiet``; a clear the run saw closes the stored
 episode it comes after as ``cleared``; each episode the run saw joins the stored one it overlaps or opens a new one.
 A run that fails does not stop the next one; it is tried again at the next hour.
@@ -24,7 +28,8 @@ whole run was loaded or was already there, and ``unknown`` when one could not be
 newest run in ``alerts.load`` is at most ``--stale-after-minutes`` old, ``attention`` past that, and ``unknown`` when
 ``alerts.load`` has no row: an hourly sorter that stops uploading must not look like success.
 
-Each run logs one JSON line: its run, its outcome and its counts. A failure's reason is a fixed classification, the
+Each run it reads logs one JSON line: its run, its outcome and its counts. A run already in ``alerts.load`` is
+neither downloaded nor logged again; the ``runs`` detail counts it. A failure's reason is a fixed classification, the
 SQLSTATE, a connection class or the AWS error code, never the driver's text, which can hold the address, the role
 or a rejected row.
 
@@ -57,6 +62,7 @@ from nousergon_lib.run_check import Measurement, run_check
 
 if TYPE_CHECKING:
     from psycopg2.extensions import connection as Connection  # noqa: N812 - the driver's own class name
+    from psycopg2.extensions import cursor as Cursor  # noqa: N812 - the driver's own class name
 
 #: A read that takes longer than this grades old figures.
 MAX_AGE = timedelta(minutes=30)
@@ -116,7 +122,20 @@ CREATE TABLE IF NOT EXISTS alerts.load (
   events_new  integer     NOT NULL,
   faults_read integer     NOT NULL,
   closed      integer     NOT NULL
-)"""
+);
+-- The console reads these two views by name and column, so renaming one breaks it.
+CREATE OR REPLACE VIEW alerts.fault_open AS
+SELECT component, condition, treatment, opened_at, last_seen_at,
+  round((extract(epoch FROM now() - opened_at) / 3600)::numeric, 1) AS age_hours, event_count, wait_until, work_link
+FROM alerts.fault WHERE state = 'open';
+-- What each sender delivered, per UTC day and channel: a channel whose value in sent_to is true. Events are kept
+-- 90 days, so this covers 90 days.
+CREATE OR REPLACE VIEW alerts.sent_per_day AS
+SELECT (e.seen_at AT TIME ZONE 'UTC')::date AS day, c.channel, count(*) AS delivered
+FROM alerts.event e
+  CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(e.sent_to) = 'object' THEN e.sent_to END) AS c (channel, outcome)
+WHERE c.outcome = 'true'::jsonb
+GROUP BY 1, 2"""
 LOADED = "SELECT EXISTS (SELECT 1 FROM alerts.load WHERE run = %s)"
 STAGE = """CREATE TEMP TABLE staged_fault (doc jsonb) ON COMMIT DROP;
 CREATE TEMP TABLE staged_event (doc jsonb) ON COMMIT DROP;
@@ -282,12 +301,25 @@ def load_run(conn: Connection, run: str, files: Mapping[str, bytes]) -> Loaded:
                                     "faults_read": faults_read, "closed": closed})
 
 
+def _has_load_table(cursor: Cursor) -> bool:
+    # Before the first load the table does not exist, which is no row, not a failure to read.
+    cursor.execute("SELECT to_regclass('alerts.load') IS NOT NULL")
+    return cast("tuple[bool]", cursor.fetchone())[0]
+
+
+def loaded_runs(conn: Connection) -> frozenset[str]:
+    """Every run in ``alerts.load``; none before the first load."""
+    with conn, conn.cursor() as cursor:
+        if not _has_load_table(cursor):
+            return frozenset()
+        cursor.execute("SELECT run FROM alerts.load")
+        return frozenset(run for (run,) in cast("list[tuple[str]]", cursor.fetchall()))
+
+
 def newest_age_minutes(conn: Connection) -> int | None:
     """Minutes since the newest run in ``alerts.load``, or ``None`` when it has no row."""
     with conn, conn.cursor() as cursor:
-        # Before the first load the table does not exist, which is no row, not a failure to read.
-        cursor.execute("SELECT to_regclass('alerts.load') IS NOT NULL")
-        if not cast("tuple[bool]", cursor.fetchone())[0]:
+        if not _has_load_table(cursor):
             return None
         cursor.execute(NEWEST)
         return cast("tuple[int | None]", cursor.fetchone())[0]
@@ -382,24 +414,10 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     failed = [f"day {day} ({why})" for day, why in unlisted.items()]
     for day, why in unlisted.items():
         _log(options.check_id, "list", run_id, day=day, outcome="failed", reason=why)
-    complete: list[tuple[str, str]] = []
-    incomplete = 0
-    for folder in folders:
-        run = folder.rstrip("/").rpartition("/")[2]
-        try:
-            keys = _list(s3, options.bucket, folder)[0]
-        except (ClientError, BotoCoreError) as exc:
-            failed.append(f"{run} ({reason(exc)})")
-            _log(options.check_id, "load", run_id, run=run, outcome="failed", reason=reason(exc))
-            continue
-        if f"{folder}{COMPLETE}" not in keys:
-            incomplete += 1
-            _log(options.check_id, "load", run_id, run=run, outcome="skipped", reason="incomplete upload")
-            continue
-        complete.append((run, folder))
+    runs = [(folder.rstrip("/").rpartition("/")[2], folder) for folder in folders]
     if not options.publish:
-        print(json.dumps({"would_load": [run for run, _ in complete], "incomplete": incomplete}, indent=1), flush=True)
-        return [stated("runs", "ok", f"nothing loaded: a dry run; {len(complete)} whole runs, {incomplete} incomplete"),
+        print(json.dumps({"would_read": [run for run, _ in runs]}, indent=1), flush=True)
+        return [stated("runs", "ok", f"nothing loaded: a dry run; {len(runs)} run folders"),
                 stated("freshness", "unknown", "not read: a dry run")]
     import psycopg2
 
@@ -408,12 +426,28 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     except psycopg2.Error as exc:
         why = reason(exc)
         _log(options.check_id, "connect", run_id, outcome="failed", reason=why)
-        return [stated("runs", "unknown", f"{len(complete)} whole runs not loaded: {why}"),
+        return [stated("runs", "unknown", f"{len(runs)} run folders not loaded: {why}"),
                 stated("freshness", "unknown", f"not read: {why}")]
-    loaded = skipped = 0
     with closing(conn):
-        for run, folder in complete:
+        try:
+            # Read once, so that a run already loaded costs neither a download nor a transaction. load_run still
+            # skips one that a run elsewhere loaded since.
+            done_before = loaded_runs(conn)
+        except psycopg2.Error as exc:
+            why = reason(exc)
+            _log(options.check_id, "connect", run_id, outcome="failed", reason=why)
+            return [stated("runs", "unknown", f"{len(runs)} run folders not loaded: {why}"),
+                    stated("freshness", "unknown", f"not read: {why}")]
+        loaded = incomplete = 0
+        skipped = sum(run in done_before for run, _ in runs)
+        for run, folder in runs:
+            if run in done_before:
+                continue
             try:
+                if f"{folder}{COMPLETE}" not in _list(s3, options.bucket, folder)[0]:
+                    incomplete += 1
+                    _log(options.check_id, "load", run_id, run=run, outcome="skipped", reason="incomplete upload")
+                    continue
                 files = {name: s3.get_object(Bucket=options.bucket, Key=f"{folder}{name}")["Body"].read()
                          for name in FILES}
                 done = load_run(conn, run, files)
@@ -426,19 +460,21 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
             _log(options.check_id, "load", run_id, run=run, outcome=done.outcome,
                  **({"reason": done.reason} if done.reason else {}), **(done.counts or {}))
         detail = f"{loaded} loaded, {skipped} already loaded, {incomplete} incomplete skipped"
-        runs = stated("runs", "unknown", f"{len(failed)} failed: {', '.join(failed)}; {detail}") if failed else \
-            stated("runs", "ok", detail)
+        if failed:
+            measured = stated("runs", "unknown", f"{len(failed)} failed: {', '.join(failed)}; {detail}")
+        else:
+            measured = stated("runs", "ok", detail)
         try:
             age = newest_age_minutes(conn)
         except psycopg2.Error as exc:
-            return [runs, stated("freshness", "unknown", f"not read: {reason(exc)}")]
+            return [measured, stated("freshness", "unknown", f"not read: {reason(exc)}")]
     _log(options.check_id, "freshness", run_id, newest_run_age_minutes=age)
     if age is None:
-        return [runs, stated("freshness", "unknown", "alerts.load has no row")]
+        return [measured, stated("freshness", "unknown", "alerts.load has no row")]
     if age > options.stale_after_minutes:
-        return [runs, stated("freshness", "attention",
+        return [measured, stated("freshness", "attention",
                              f"the newest run loaded is {age} minutes old, over {options.stale_after_minutes}")]
-    return [runs, stated("freshness", "ok", f"the newest run loaded is {age} minutes old")]
+    return [measured, stated("freshness", "ok", f"the newest run loaded is {age} minutes old")]
 
 
 def _pattern(pattern: str, what: str) -> Callable[[str], str]:
