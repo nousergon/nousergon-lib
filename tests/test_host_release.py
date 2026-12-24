@@ -118,10 +118,7 @@ class Systemd:
                 "FragmentPath": str(self.file(units[0]) or ""),
                 **({"MainPID": "0" if units[0] in self.exited else MAIN} if units[0].endswith(".service") else {}),
             }
-            known["ControlGroup"] = f"/system.slice/{units[0]}" if units[0] in self.invocations else ""
             asked = [word.removeprefix("--property=") for word in argv if word.startswith("--property=")]
-            if "--value" in argv:
-                return "\n".join(known[name] for name in asked if name in known)
             return "\n".join(f"{name}={known[name]}" for name in asked if name in known)
         if verb == "reset-failed" and units[0] not in self.invocations:
             raise CommandFailed(1)  # not loaded
@@ -198,8 +195,8 @@ class Host:
         self.unhealthy = False
         #: The worker ignores `systemctl reload`: its health report keeps naming the release it started on.
         self.deaf = False
-        #: Where a worker's processes are listed, as `/sys/fs/cgroup` and `/proc` are.
-        self.cgroups, self.proc = tmp_path / "cgroup", tmp_path / "proc"
+        #: What the product's `in_use` command prints: release directories a reloaded worker still reads.
+        self.using: list[str] = []
         #: One-shot raw reports of the readiness probe, by the release it is asked about.
         self.report_once: dict[str, str] = {}
         #: Releases whose readiness probe reports not ready, as a product's probe does.
@@ -236,7 +233,8 @@ class Host:
     def load_pin(self, path: Path) -> deploy.ReleasePin:
         pin = json.loads(path.read_text())
         if reload := pin.pop("reload", None):
-            pin["reload"] = deploy.Reload(tuple(reload["check"]), reload["seconds"])
+            in_use = tuple(reload["in_use"]) if "in_use" in reload else None
+            pin["reload"] = deploy.Reload(tuple(reload["check"]), reload["seconds"], in_use)
         if preflight := pin.pop("preflight", None):
             pin["preflight"] = deploy.Preflight(tuple(preflight["argv"]), preflight["timeout_seconds"])
         units = deploy.Units((self.worker,), (self.timer, self.beat_timer))
@@ -318,6 +316,8 @@ class Host:
             deploy.write_record(prepared, "done")
         elif "--render" in argv:
             deploy.write_units(Path(argv[-1]), self.shipped())
+        elif argv[0] == "in-use":
+            return "".join(f"{path}\n" for path in self.using)
         elif line == f"systemctl reload {self.worker}" and not self.deaf:
             self.running = os.path.realpath(self.root / "current/config/config.yaml")
         elif line == f"systemctl restart {self.worker}":
@@ -363,8 +363,6 @@ class Host:
             units_dir=self.units_dir,
             sleep=lambda _: None,
             fetch_url=self.fetch_url,
-            cgroups=self.cgroups,
-            proc=self.proc,
         )
 
     def deploy(self) -> tuple[str, str, str | None]:
@@ -780,24 +778,25 @@ def test_a_release_the_workers_cannot_take_in_place_is_restarted_not_reloaded(tm
     assert not any("reload-check" in line for line in host.calls) or change == "units"
 
 
-def test_prune_keeps_a_release_a_reloaded_workers_child_still_runs_from(tmp_path: Path) -> None:
+def test_prune_keeps_a_release_a_reloaded_worker_still_reads_and_every_release_when_it_cannot_tell(
+    tmp_path: Path,
+) -> None:
     host = Host(tmp_path)
-    host.pin_extra = RELOAD
+    host.pin_extra = {"reload": {**RELOAD["reload"], "in_use": ["in-use"]}}
     _ = host.deploy()
     first = host.root / "releases" / ("a" * 40)
-    group = host.cgroups / "system.slice" / host.worker / "child"
-    group.mkdir(parents=True)
-    _ = (group / "cgroup.procs").write_text("4242\n")
-    (host.proc / "4242").mkdir(parents=True)
-    _ = (host.proc / "4242" / "cmdline").write_bytes(f"{first}/venv/bin/python\0-m\0job\0".encode())
+    host.using = [str(first), "/elsewhere/releases/x"]  # a path outside the releases is never a release
     for commit in ("b", "c"):
         host.commit = commit * 40
         assert host.deploy()[0] == "ok"
     assert first.exists()
-    (host.proc / "4242" / "cmdline").unlink()  # the item in hand finished
+    host.using, host.fail_once = [], {"in-use"}
     host.commit = "d" * 40
     assert host.deploy()[0] == "ok"
-    assert not first.exists()
+    assert first.exists() and (host.root / "releases" / ("b" * 40)).exists()
+    host.commit = "e" * 40
+    assert host.deploy()[0] == "ok"
+    assert sorted(p.name for p in (host.root / "releases").iterdir()) == ["d" * 40, "e" * 40]
 
 
 def test_a_new_lock_builds_its_own_venv_and_prunes_to_current_and_previous(tmp_path: Path) -> None:

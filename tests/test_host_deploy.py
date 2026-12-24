@@ -1066,9 +1066,14 @@ def test_deploy_set_aside_moves_an_unreadable_record_aside_under_the_lock(host: 
 def test_a_declared_reload_reaches_the_deployer_with_the_release_filled_and_the_origin_left_for_it(
     host: Host, tmp_path: Path
 ) -> None:
-    host.block["reload"] = {"check": ["{release}/venv/bin/example", "may-reload", "{origin}"]}
+    host.block["reload"] = {
+        "check": ["{release}/venv/bin/example", "may-reload", "{origin}"],
+        "in_use": ["{release}/venv/bin/example", "in-use"],
+    }
     pin = host_deploy.spec(host_deploy.load(host.write(tmp_path / "bootstrap"))).load_pin(
         host.write(tmp_path / "release" / "config")
     )
     release = tmp_path / "release"
-    assert pin.reload == host_release.Reload((f"{release}/venv/bin/example", "may-reload", "{origin}"), 300)
+    assert pin.reload == host_release.Reload(
+        (f"{release}/venv/bin/example", "may-reload", "{origin}"), 300, (f"{release}/venv/bin/example", "in-use")
+    )

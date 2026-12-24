@@ -198,6 +198,8 @@ class ReloadSection(_Section):
     check: Annotated[Argv, Field(min_length=1)]
     #: How long the health report may take to name this release after `systemctl reload`.
     seconds: int = Field(default=300, ge=1, le=3600)
+    #: Prints the release directories the running workers still read, one per line; prune keeps them.
+    in_use: Argv | None = Field(default=None, min_length=1)
 
 
 class LockSource(_Section):
@@ -417,7 +419,11 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
             prepare=stated.prepare,
             staged=stated.release.staged,
             preflight=Preflight(tuple(_filled(argv, values)), timeout) if argv and timeout else None,
-            reload=Reload(tuple(_filled(stated.reload.check, values)), stated.reload.seconds)
+            reload=Reload(
+                tuple(_filled(stated.reload.check, values)),
+                stated.reload.seconds,
+                tuple(_filled(stated.reload.in_use, values)) if stated.reload.in_use else None,
+            )
             if stated.reload
             else None,
         )

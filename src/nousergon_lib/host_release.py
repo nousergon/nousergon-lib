@@ -185,10 +185,14 @@ class Reload:
     drains. `check` exits 0 when the running release, whose configuration file replaces `{origin}` in
     it, may be reloaded to this one; the deployer asks only when both share the virtualenv and the
     rendered units. A reload is confirmed when the health report names this release's configuration,
-    within `seconds`, before the health window starts; a refusal or no confirmation rolls it back."""
+    within `seconds`, before the health window starts; a refusal or no confirmation rolls it back.
+    A reloaded worker may finish its work in hand from the release it started on, so `in_use`, when
+    given, prints the release directories the running workers still read, one per line, and prune
+    keeps them; one that fails keeps every release for that run."""
 
     check: tuple[str, ...]
     seconds: int
+    in_use: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -690,8 +694,6 @@ class Deployer:
     fetch_url: Callable[[str], bytes] = download
     boot_id: Path = Path("/proc/sys/kernel/random/boot_id")
     #: Where the workers' processes are read from (`in_use`).
-    cgroups: Path = Path("/sys/fs/cgroup")
-    proc: Path = Path("/proc")
     #: The running release's credential helper lives next to the interpreter.
     bin: Path = field(default_factory=lambda: Path(sys.executable).parent)
     #: Raises and clears the alert of one failure class; None sends none. It never stops a run.
@@ -1293,34 +1295,30 @@ class Deployer:
         )
         return errors
 
-    def in_use(self) -> set[Path]:
-        """The releases a process of a current worker names in its command line: after a reload a worker's
-        child may still run its item in hand from the release it started on."""
+    def in_use(self) -> set[Path] | None:
+        """The releases the current release's `Reload.in_use` names; None when it cannot tell."""
         current = linked(self.spec.root / "current")
-        units = self.units(current) if current else None
-        prefix, found = f"{self.spec.root}/releases/", set[Path]()
-        for worker in units.workers if units else ():
-            group = self.run(["systemctl", "show", worker, "--property=ControlGroup", "--value"]).strip()
-            if not group.strip("/"):  # never the whole host's
-                continue
-            for procs in (self.cgroups / group.lstrip("/")).rglob("cgroup.procs"):
-                for pid in procs.read_text().split():
-                    with suppress(OSError):  # it exited meanwhile
-                        argv = (self.proc / pid / "cmdline").read_bytes().decode(errors="replace").split("\0")
-                        found |= {
-                            self.spec.root / "releases" / a[len(prefix) :].split("/")[0]
-                            for a in argv
-                            if a.startswith(prefix) and a[len(prefix) :]
-                        }
-        return found
+        stated = self.pin(current).reload if current else None
+        if stated is None or stated.in_use is None:
+            return set()
+        try:
+            output = self.run(list(stated.in_use))
+        except CommandFailed as failure:
+            self.log("prune", "skipped", reason="in_use failed", exit=failure.returncode)
+            return None
+        releases = (self.spec.root / "releases").resolve()
+        named = (Path(line.strip()).resolve() for line in output.splitlines() if line.strip())
+        return {self.spec.root / "releases" / path.name for path in named if path.parent == releases}
 
     def prune(self) -> None:
-        """Remove every release and virtualenv the links no longer name and no worker process still
-        names (`in_use`); called only with no activation record open, so neither side of an
+        """Remove every release and virtualenv the links no longer name and no reloaded worker still
+        reads (`in_use`); called only with no activation record open, so neither side of an
         activation is ever removed."""
         root = self.spec.root
         keep = {release for release in (linked(root / "current"), linked(root / "previous")) if release}
-        keep |= self.in_use()
+        if (using := self.in_use()) is None:
+            return
+        keep |= using
         for old in (root / "releases").iterdir():
             if old not in keep:
                 shutil.rmtree(old)
