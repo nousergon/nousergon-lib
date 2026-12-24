@@ -25,8 +25,11 @@ jobs:
         with:
           fetch-depth: 2  # HEAD^1 of a pull request's test merge is the base the report compares with
       - uses: ./.github/actions/test-setup
+      # Not `new_tests --run`: its COVERAGE_FILE reaches the tests that run coverage in a child process, which erase it.
+      - name: Run pytest with contexts
+        env:
+          COVERAGE_CORE: ctrace  # the default core cannot record contexts
+        run: python -m pytest -q -n auto --cov --cov-context=test --cov-report= --cov-fail-under=0
       - name: Report
         shell: bash  # with pipefail, so a crash shows
-        env:
-          PYTEST_ADDOPTS: -n auto
-        run: python -m nousergon_lib.testing.new_tests --run --base HEAD^1 | tee -a "${GITHUB_STEP_SUMMARY}"
+        run: python -m nousergon_lib.testing.new_tests --data .coverage --base HEAD^1 | tee -a "${GITHUB_STEP_SUMMARY}"
