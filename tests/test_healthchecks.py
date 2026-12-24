@@ -30,7 +30,9 @@ class Vendor:
         self.pings: list[str] = []
         self.refuse: dict[str, int] = {}
         self.ignores: str | None = None
-        self.drops_pings = False
+        self.drops_pings = self.filters_pings = False
+        self.meanwhile: dict[str, Any] = {}
+        self.adds_twin = False
 
     def add(self, settings: dict[str, Any], **more: Any) -> dict[str, Any]:
         ping_url = f"https://hc-ping.com/{settings['slug']}"
@@ -44,6 +46,12 @@ class Vendor:
         if url.startswith("https://hc-ping.com/"):
             assert not headers, "the API key went to the ping host"
             self.pings.append(url.rpartition("/")[2])
+            if self.adds_twin:
+                _ = self.add(HOURLY, ping_url="https://hc-ping.com/twin")
+                self.adds_twin = False
+            for check in self.checks:
+                if check["ping_url"] == url and not (self.drops_pings or self.filters_pings):
+                    check["status"] = "up"
         else:
             assert headers == {"X-Api-Key": KEY}
             what = url.removeprefix("https://healthchecks.io/api/v3/")
@@ -55,6 +63,11 @@ class Vendor:
                 status = self.refuse.get(json["slug"], 200)
                 known = [check for check in self.checks if check["slug"] == json["slug"]]
                 answer = known[0] if known else self.add(json, status="new")
+                if self.meanwhile:
+                    answer.update(self.meanwhile)
+                    del answer["timeout"]
+                if "timeout" in json:
+                    _ = answer.pop("schedule", None)
                 answer.update({field: value for field, value in json.items() if field != self.ignores})
         reply = requests.Response()
         content = globals()["json"].dumps(answer).encode()
@@ -99,7 +112,6 @@ def test_a_merged_check_waits_for_a_person_to_create_it_and_a_job_that_never_ran
     assert run(tmp_path, capsys) == {"exit": 0, "status": "ok"}
     assert (vendor.writes, vendor.pings) == (["daily"], ["daily"])
     assert vendor.checks[1].items() >= {**DAILY, "channels": "c-1"}.items()
-    vendor.checks[1]["status"] = "up"
     assert run(tmp_path, capsys) == {"exit": 0, "status": "ok"}
     assert (vendor.writes, vendor.pings) == (["daily"], ["daily"]), "a second run changes nothing"
 
@@ -122,9 +134,30 @@ def test_a_first_ping_that_the_vendor_dropped_counts_as_armed(
         vendor: Vendor, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     vendor.drops_pings = True
     assert run(tmp_path, capsys, HOURLY)["status"] == "error"
-    vendor.drops_pings = False  # and a check that takes the ping but stays new, because it filters it out
-    assert "never pinged until now" in run(tmp_path, capsys, HOURLY)["hourly"]
-    assert vendor.pings == ["hourly", "hourly"]
+    vendor.drops_pings, vendor.filters_pings = False, True
+    assert "did not arm it" in run(tmp_path, capsys, HOURLY)["hourly"]
+    vendor.checks.clear()
+    vendor.adds_twin = True  # a person gives another check the same slug during that run
+    assert "did not arm it" in run(tmp_path, capsys, HOURLY)["hourly"], "in the run that creates it"
+    _ = vendor.checks.pop()
+    vendor.filters_pings = False
+    assert run(tmp_path, capsys, HOURLY)["status"] == "ok", "the next run arms it"
+    assert vendor.pings == ["hourly"] * 4
+
+
+def test_a_cron_schedule_that_a_person_set_is_lost(
+        vendor: Vendor, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    check = vendor.add({**HOURLY, "schedule": "0 4 * * 6", "tz": "UTC"})
+    del check["timeout"]
+    assert "cron schedule" in run(tmp_path, capsys, HOURLY)["hourly"] and vendor.writes == vendor.pings == []
+
+
+def test_a_cron_schedule_set_while_the_name_is_updated_is_lost(
+        vendor: Vendor, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    check = vendor.add({**HOURLY, "name": "an old name"})
+    vendor.meanwhile = {"schedule": "0 4 * * 6"}
+    assert "another timeout" in run(tmp_path, capsys, HOURLY)["hourly"]
+    assert (check["name"], check["schedule"]) == ("hourly", "0 4 * * 6")
 
 
 def test_a_job_that_went_silent_without_a_channel_is_told_to_nobody(
