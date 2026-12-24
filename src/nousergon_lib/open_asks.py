@@ -34,7 +34,7 @@ import os
 import re
 from collections import Counter
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Protocol, TypedDict, cast
 from urllib.parse import quote
 
@@ -92,7 +92,7 @@ def open_asks(repo: str, labels: Sequence[str], token: str) -> list[_Issue]:
     return [found[number] for number in sorted(found)]
 
 
-def grade(repo: str, issue: _Issue, token: str, aws: _Boto3, now: datetime) -> Row:
+def grade(repo: str, issue: _Issue, token: str, aws: _Boto3, bucket: str, now: datetime) -> Row:
     """One ask's row: the worst of its conditions."""
     row = Row(repo=repo, number=issue.number, title=issue.title, outcome="NO_LINE", reason="", clauses=[])
     try:
@@ -102,7 +102,7 @@ def grade(repo: str, issue: _Issue, token: str, aws: _Boto3, now: datetime) -> R
     if clauses is None:
         return row
     read = closes_when.measure(clauses, s3=aws.client("s3"), cloudwatch=aws.client("cloudwatch"),
-                               sfn=aws.client("stepfunctions"), token=token, now=now)
+                               sfn=aws.client("stepfunctions"), token=token, checks_bucket=bucket, now=now)
     if not read:
         raise ValueError("no condition came back for a line that has one")
     outcome = max(map(clause_member_status, read), key=CLAUSE_MEMBER_RANK.__getitem__)
@@ -118,7 +118,7 @@ def measure(repos: Sequence[str], labels: Sequence[str], bucket: str, check_id: 
     complete = True
     for repo in repos:
         try:
-            graded = [grade(repo, issue, token, aws, now) for issue in open_asks(repo, labels, token)]
+            graded = [grade(repo, issue, token, aws, bucket, now) for issue in open_asks(repo, labels, token)]
             rows += graded
             counts = Counter(row["outcome"] for row in graded)
             conditions = [clause for row in graded for clause in row["clauses"]]
@@ -158,7 +158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     repos = tuple(dict.fromkeys(cast("list[str]", args.repo)))
     bucket, check_id, publish = cast(str, args.bucket), cast(str, args.check_id), cast(bool, args.publish)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     return run_check(
         check_id, lambda: measure(repos, cast("list[str]", args.label), bucket, check_id, publish, now),
         label="Open asks", expected=repos, bucket=bucket, cadence_minutes=cast(int, args.cadence_minutes),
