@@ -11,7 +11,9 @@ every line, paid only; the second is the AWS subtotal. A verdict comes from the 
 - ``no budget``      the line has no budget;
 - ``unknown``        its paid month to date is unknown;
 - ``uncapped trial`` its provider runs a dated uncapped window: the budget is shown, not graded;
-- ``stale``          its source data is more than ``STALE_AFTER_DAYS`` days old.
+- ``stale``          its source data is more than ``STALE_AFTER_DAYS`` days old, or its newest month to
+                     date fell below the last good one (a bad source read): the row shows that last
+                     good figure and the day it ran through.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ from typing import cast
 
 from nousergon_lib.costs import HOLD_DAYS, LineSpend, aws_subtotal, fleet_paid_total, line_verdict
 from nousergon_lib.costs.ledger.config import LineSpec
-from nousergon_lib.costs.ledger.lines import num, paid_series, trend_daily
+from nousergon_lib.costs.ledger.lines import fell_from, num, paid_series, trend_daily
 from nousergon_lib.costs.ledger.store import (
     BUDGET,
     CREDIT,
@@ -154,8 +156,11 @@ def _row(
     uncapped_until: str | None = None,
     through: date | None = None,
     today: date | None = None,
+    *,
+    stale: bool = False,
 ) -> Row:
-    stale = today is not None and is_stale(through, today)
+    """``stale`` marks the row stale whatever its date says, as a fallen month to date does."""
+    stale = stale or (today is not None and is_stale(through, today))
     st = "stale" if stale else line_verdict(budget, mtd, forecast, days, uncapped_until)
     daily = daily_spend(trend)
     verdict = VERDICT[st] + (f" until {uncapped_until[5:10]}" if uncapped_until and not stale else "")
@@ -237,6 +242,17 @@ def page_rows(
         trend = _paid_trend(recs, spec)
         stored_through = last[THROUGH]
         through: date = stored_through if isinstance(stored_through, date) else cast(date, last[DAY])
+        # A month to date that fell below the last good one is a bad read: show the good one, as stale.
+        good = None
+        if str(last[PROVIDER]) != "aws":
+            good = fell_from({cast(date, r[DAY]): num(r[MTD]) for r in recs}, cast(date, last[DAY]))
+        fallen = gross
+        if good is not None:
+            good_row = next(r for r in recs if r[DAY] == good[0])
+            gross = good[1]
+            mtd = _paid(gross, credit, has_credit)
+            good_through = good_row[THROUGH]
+            through = good_through if isinstance(good_through, date) else good[0]
         row = _row(
             line_id,
             str(last[PROVIDER]),
@@ -251,7 +267,14 @@ def page_rows(
             (uncapped or {}).get(str(last[PROVIDER])),
             through,
             today,
+            stale=good is not None,
         )
+        if good is not None:
+            row["note"] = (
+                f"month to date read ${fallen or 0:,.2f} on {cast(date, last[DAY]).isoformat()[5:]}, below the "
+                f"${good[1]:,.2f} of {good[0].isoformat()[5:]}: a bad source read. Showing the last good figure, "
+                f"through {through.isoformat()[5:]}; no budget verdict"
+            )
         row.update(
             gross_mtd_usd=gross,
             credit_usd=credit if credit is not None else (None if has_credit else 0.0),

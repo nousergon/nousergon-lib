@@ -5,7 +5,8 @@ Without ``--publish`` it reads its sources and prints the lines and the trust ch
 nothing anywhere. The config is :class:`.config.LedgerConfig`; the ``[costs-ledger]`` extra is needed.
 The write window is the first five minutes of each UTC hour. The steps, in order, and what is true if the run dies after each:
 
-1. Read the sources (CUR export, the spend monitor's snapshot, spend documents, usage records).
+1. Read the sources (CUR export, the spend monitor's snapshot or the expense document, spend documents,
+   usage records).
    Nothing has changed anywhere.
 2. Fold the readings into the local readback and outbox, claim the write window, and save the
    state file by rename. Dying here leaves the old or the new file whole; the next run re-reads
@@ -18,7 +19,8 @@ The write window is the first five minutes of each UTC hour. The steps, in order
 5. Queue the health line; inside the window's first run, write the page's rows, the queued health
    lines and any changed console view in one transaction, on the flush's connection
    (:func:`.store.write_console`). A failure keeps the health lines queued for the next window.
-6. Page (never while ``shadow``), and publish a closed month once per export revision. With a
+6. Page (never while ``shadow``): each trust condition, and once per line per month a line over its
+   budget (the pairs paged ride in the state file). Publish a closed month once per export revision. With a
    ``review``, review each closed month after its record (:mod:`.review`).
 
 While ``shadow`` is true every S3 key is under ``<prefix>shadow/`` and both tables carry the
@@ -51,6 +53,7 @@ from nousergon_lib.costs.ledger.cur import (
     read_json_strict,
     read_local_json,
 )
+from nousergon_lib.costs.ledger.expenses import provider_snapshot
 from nousergon_lib.costs.ledger.lines import (
     Line,
     aws_backfill,
@@ -91,6 +94,7 @@ from nousergon_lib.costs.ledger.trust import (
     read_aws_reference,
     reconcile,
     send_alerts,
+    send_budget_alerts,
     track,
 )
 from nousergon_lib.costs.ledger.usage import (
@@ -128,6 +132,19 @@ class Ledger:
 
     def read(self, key: str) -> Mapping[str, object] | None:
         return read_json(self.s3, self.config.bucket, key)
+
+    def providers(self) -> Mapping[str, object] | None:
+        """The other providers' newest document, in the spend monitor's shape whichever source is set."""
+        return self._provider_document(self.config.provider_key)
+
+    def provider_day(self, day: date) -> Mapping[str, object] | None:
+        """The source's copy of ``day``, in the same shape; ``None`` when it keeps no dated copies."""
+        key = self.config.provider_day_key(day)
+        return None if key is None else self._provider_document(key)
+
+    def _provider_document(self, key: str) -> Mapping[str, object] | None:
+        document = self.read(key)
+        return provider_snapshot(document) if self.config.provider_source == "expenses" else document
 
     def read_strict(self, key: str) -> Mapping[str, object] | None:
         if not key.startswith(self.config.out_prefix):
@@ -187,7 +204,7 @@ def collect_month(
     d = day.replace(day=1)
     while d < day:
         if any((ln.line_id, d) not in held for ln in providers):
-            snap = ledger.read(config.snapshot_key.format(day=d.isoformat()))
+            snap = ledger.provider_day(d)
             if snap is not None:
                 snapshots[d] = provider_backfill(snap)
         d += timedelta(days=1)
@@ -278,7 +295,7 @@ def run(ledger: Ledger) -> dict[str, object]:
     ledger.step = "read previous health"
     previous = ledger.read_strict(config.health_key)
     ledger.step = "read sources"
-    monitor = ledger.read(config.monitor_key)
+    monitor = ledger.providers()
     export = CurExport(config.aws.cur_bucket, config.aws.cur_prefix)
     doc = read_current(ledger.s3, export, config.aws, now, monitor, ledger.state_dir / config.cur_cache_file)
     period = str(doc["billing_period"])
@@ -352,7 +369,7 @@ def _publish(
     ledger.step = "publish table"
     windows_file = config.uncapped_windows_file
     uncapped = uncapped_windows(read_local_json(Path(windows_file)) if windows_file else None, now)
-    missing = missing_sources(doc, state.period)
+    missing = missing_sources(doc, state.period, config.provider_source_name)
     rows = page_rows(state.month, state.period, uncapped, now.astimezone(UTC).date(), credited_lines(config), missing)
     usage = usage_rows(state.weeks, now, config.usage) if config.usage is not None else []
     source = f"local ledger view of {config.cost_relation}, {config.usage_relation}"
@@ -372,12 +389,20 @@ def _publish(
     # Deliver before publishing the health line, which records any clear that was not delivered: the
     # next run reads it back and sends that clear again, so a failed clear is never lost.
     sent: list[str] = []
+    budget_sent: list[str] = []
     ledger.step = "alerts"
     if config.alerts and not config.shadow and ledger.alerts is not None:
         delivery = send_alerts(h, previous, ledger.alerts, config.page_url)
         sent = delivery.sent
         h["pending_clears"] = delivery.pending_clears
         errors.extend(f"alerts: {e}" for e in delivery.errors)
+        # One page per line per month: only a delivered page is recorded, so a failed one is sent next run.
+        budget = send_budget_alerts(rows, state.period, set(state.budget_paged), ledger.alerts, config.page_url)
+        budget_sent = budget.sent
+        state.budget_paged = [p for p in state.budget_paged if p[1] >= state.period] + [
+            (line_id, state.period) for line_id in budget.sent
+        ]
+        errors.extend(f"budget alerts: {e}" for e in budget.errors)
     ledger.step = "publish health"
     ledger.put(config.health_key, h)
     state.note_health(h)
@@ -406,6 +431,7 @@ def _publish(
         "health": h["status"],
         "conditions": h["conditions"],
         "alerts": sent,
+        "budget_alerts": budget_sent,
         "closed": closed,
         "reviewed": reviewed,
         "errors": errors,
@@ -413,14 +439,14 @@ def _publish(
     }, rows
 
 
-def missing_sources(doc: Mapping[str, object], period: str) -> list[tuple[str, str]]:
+def missing_sources(doc: Mapping[str, object], period: str, source: str = "the spend monitor") -> list[tuple[str, str]]:
     """The month's required sources that gave nothing: (scope, name). ``aws`` makes the AWS subtotal and
     the total unknown; ``providers`` makes the total unknown."""
     missing: list[tuple[str, str]] = []
     if "totals" not in doc:
         missing.append(("aws", f"the AWS CUR export for {period}"))
     if "providers" not in doc:
-        missing.append(("providers", f"the spend monitor's provider snapshot for {period}"))
+        missing.append(("providers", f"{source}'s provider snapshot for {period}"))
     return missing
 
 
@@ -432,7 +458,7 @@ def trust_checks(
     ref = read_aws_reference(
         ledger.cloudwatch, ledger.budgets, ledger.account_id, ledger.config.account_budget, read, period, now
     )
-    checks, note = reconcile(doc, monitor, ref, now, ledger.config.providers)
+    checks, note = reconcile(doc, monitor, ref, now, ledger.config.providers, ledger.config.provider_source_name)
     return checks, note, ref
 
 
@@ -533,7 +559,7 @@ def _main(args: argparse.Namespace, where: list[str]) -> int:
     if not cast(bool, args.publish):
         where.append("dry run")
         now = ledger.clock()
-        monitor = ledger.read(config.monitor_key)
+        monitor = ledger.providers()
         doc = read_current(s3, CurExport(config.aws.cur_bucket, config.aws.cur_prefix), config.aws, now, monitor, None)
         today = now.date()
         for ln in lines_from(doc, today, config.providers, providers_through(doc, monitor)):
