@@ -1553,14 +1553,6 @@ quant-stats = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pandas" },
-    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-]
-quant-xs = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "pandas" },
-    { name = "scikit-learn" },
 ]
 rag = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -1610,12 +1602,10 @@ requires-dist = [
     { name = "nousergon-lib", extras = ["pr-body"], marker = "extra == 'dev'" },
     { name = "numpy", marker = "extra == 'quant'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'quant-stats'", specifier = ">=1.24" },
-    { name = "numpy", marker = "extra == 'quant-xs'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'rag'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'rag-local-ann'", specifier = ">=1.24" },
     { name = "pandas", marker = "extra == 'arcticdb'", specifier = ">=2.0,<3" },
     { name = "pandas", marker = "extra == 'quant-stats'", specifier = ">=2.0" },
-    { name = "pandas", marker = "extra == 'quant-xs'", specifier = ">=2.0,<3" },
     { name = "pandas", marker = "extra == 'rag-local-ann'", specifier = ">=2.0" },
     { name = "pandas", marker = "extra == 'rag-parquet'", specifier = ">=2.0" },
     { name = "pandas", marker = "extra == 'series-contract'", specifier = ">=2.0" },
@@ -1640,13 +1630,11 @@ requires-dist = [
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.8" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "requests", specifier = ">=2.31" },
-    { name = "scikit-learn", marker = "extra == 'quant-xs'", specifier = ">=1.0" },
-    { name = "scipy", marker = "extra == 'quant-stats'", specifier = ">=1.7" },
     { name = "semgrep", marker = "extra == 'dev'", specifier = "==1.190.0" },
     { name = "sentence-transformers", marker = "extra == 'rerank'", specifier = ">=5.6.0" },
     { name = "typing-extensions", specifier = ">=4.4" },
 ]
-provides-extras = ["arcticdb", "quant", "quant-xs", "series-contract", "quant-stats", "flow-doctor", "github-app", "contracts", "gates", "postgres", "costs-ledger", "repo-lines", "console-metrics", "rag", "rag-parquet", "rag-local-ann", "rerank", "artifact-completeness-parquet", "pr-body", "dev", "type-check"]
+provides-extras = ["arcticdb", "quant", "series-contract", "quant-stats", "flow-doctor", "github-app", "contracts", "gates", "postgres", "costs-ledger", "repo-lines", "console-metrics", "rag", "rag-parquet", "rag-local-ann", "rerank", "artifact-completeness-parquet", "pr-body", "dev", "type-check"]
 
 [[package]]
 name = "numpy"
