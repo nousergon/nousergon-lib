@@ -17,9 +17,12 @@ home, the same one the deployer reads:
 When the pin is behind, the release line (``version`` and ``lock_sha256``; every other key kept) and, for a
 ``lock_path``, the lock are committed to ``release-follow/<product>`` from ``GITHUB_SHA`` through the REST git
 data API, and the operator's agent-pr workflow is asked to open the pull request (:mod:`nousergon_lib.agent_pr`).
-Each product has that one branch and at most one open pull request: a newer release, or a pull request that no
-longer merges, moves the branch to the newest version on the current base and updates the pull request. A version
-whose pull request a person closed unmerged is not offered again.
+Each product has that one branch and at most one open pull request. One whose checks are green stands until it is
+merged: by a person or, for a file the settings list under ``merge``, by the next run, which asks the same workflow
+to merge that exact commit. One that isn't green an hour after it was opened gives way to a new pull request,
+whatever the reason: a failure that passes the next time, a base that moved, checks that never started. It is never
+updated in place, because GitHub holds back the checks of a push made with a workflow's own token until a person
+approves them. One that holds somebody else's commit is left to that person. A version whose pull request a person closed unmerged is not offered again.
 
 Fail closed: an unreadable file, a release without its lock, a lock that does not match GitHub's digest or the pin,
 or a pin still behind ``max_behind_hours`` after the first newer release was published is ``failed`` with a fixed
@@ -38,19 +41,21 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Final, Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from nousergon_lib import agent_pr, host_deploy
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import api_json
 from nousergon_lib.host_release import Refused, download, release_asset_url
+from nousergon_lib.merge_policy import COMPLEXITY_LABEL_PREFIX
 from nousergon_lib.yaml_strict import safe_load_unique
 
 COMPONENT: Final = "release-follow"
@@ -62,11 +67,21 @@ MAX_RELEASE_PAGES: Final = 10
 RELEASE_LINE: Final = re.compile(r"^(?P<lead>[ \t]*release:[ \t]*)(?P<body>\{.*?\})[ \t]*$", re.MULTILINE)
 NUMERIC: Final = re.compile(r"[0-9]+(?:\.[0-9]+)*")
 
+#: Starts the title of a proposal this follower closed. One closed under any other title was declined by a person.
+REPLACED: Final = "replaced by: "
+#: How often, and how far apart, a pull request is read until GitHub says whether it can merge.
+MERGEABLE_READS: Final = 6
+MERGEABLE_SECONDS: Final = 5
+#: A pull request opened more recently than this may still be under test.
+TESTING: Final = timedelta(hours=1)
+LOW: Final = f"{COMPLEXITY_LABEL_PREFIX}low"
+
 Json = dict[str, object]
 FetchJson = Callable[[str], object]
 Fetch = Callable[[str], bytes]
 Compile = Callable[[Path, Path, str, str], bytes]
 OpenPull = Callable[[str, str, str], bool]
+MergePull = Callable[[int, str], bool]
 
 
 class Failed(Exception):
@@ -88,6 +103,14 @@ class Settings(BaseModel):
     max_behind_hours: Annotated[float, Field(gt=0)] = 24
     #: Configuration files, relative to the repository root, whose `deploy.release` line may move.
     follow: Annotated[tuple[str, ...], Field(min_length=1)]
+    #: Those of `follow` whose green pull request the next run merges. The others wait for a person.
+    merge: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _merge_is_followed(self) -> Settings:
+        if not set(self.merge) <= set(self.follow):
+            raise ValueError("merge names a file that follow does not")
+        return self
 
 
 class GitHub(Protocol):
@@ -280,8 +303,10 @@ class Follower:
     fetch_json: FetchJson = lambda url: cast(object, json.loads(download(url)))
     compile_lock: Compile = compile_lock
     open_pull: OpenPull | None = None
+    merge_pull: MergePull | None = None
     dry_run: bool = False
     now: datetime | None = None
+    sleep: Callable[[float], None] = time.sleep
 
     def follow(self, config: str) -> Json:
         path = self.root / config
@@ -302,46 +327,38 @@ class Follower:
         now = self.now or datetime.now(timezone.utc)
         hours = round((now - newest.behind_since).total_seconds() / 3600, 1)
         result |= {"behind_hours": hours, "branch": (branch := f"{BRANCH_PREFIX}{deploy.product}")}
-        result["outcome"] = self.offer(config, deploy, newest, branch)
-        if hours > self.settings.max_behind_hours:
+        result["outcome"] = self.offer(config, deploy, newest, branch, now)
+        if result["outcome"] != "merged" and hours > self.settings.max_behind_hours:
             return {**result, "outcome": "failed", "reason": "behind_too_long", "pull": result["outcome"]}
         return result
 
-    def offer(self, config: str, deploy: host_deploy.Deploy, newest: Newest, branch: str) -> str:
-        """``declined``, ``pull_open``, ``would_open``, ``would_update``, ``opened`` or ``updated``.
+    def offer(self, config: str, deploy: host_deploy.Deploy, newest: Newest, branch: str, now: datetime) -> str:
+        """``declined``, ``pull_open``, ``merged``, ``opened`` or ``replaced``; in a dry run ``would_`` and the act.
 
-        One branch and at most one open pull request per product, like Renovate's branch per dependency: a newer
-        release, or a pin proposal that no longer merges, moves that branch to the newest version on the current
-        base and retitles its pull request, so two proposals never race for the same line. A person who closed the
-        proposal for a version without merging it declined that version; a later version is offered again.
+        One branch and at most one open pull request per product, like Renovate's branch per dependency, so two
+        proposals never race for the same line. A person who closed the proposal for a version without merging it
+        declined that version; a later version is offered again.
         """
         title = f"chore({deploy.product}): follow release {newest.version}"
         api = f"/repos/{self.repository}"
         owner = self.repository.split("/")[0]
         pulls = _rows(self.github.get(
             f"{api}/pulls?state=all&per_page=100&head={owner}:{urllib.parse.quote(branch, safe='/')}"))
-        # A decline is read from the closed proposal's own head commit, which never changes, not from its title,
-        # which a failed retitle can leave behind.
-        if any(self.proposes(_obj(pull.get("head")).get("sha")) == title
-               for pull in pulls if pull.get("state") == "closed" and not pull.get("merged_at")):
+        # What a closed proposal offered is read from its own head commit, which never changes.
+        if any(self.proposes(_obj(pull.get("head")).get("sha")) == title for pull in pulls
+               if pull.get("state") == "closed" and not pull.get("merged_at")
+               and not str(pull.get("title")).startswith(REPLACED)):
             return "declined"
-        open_pull = next((pull for pull in pulls if pull.get("state") == "open"), None)
-        refs = _rows(self.github.get(f"{api}/git/matching-refs/heads/{branch}"))
-        head = next((_obj(ref.get("object")).get("sha") for ref in refs
-                     if ref.get("ref") == f"refs/heads/{branch}"), None)
-        body = self.body(config, deploy, newest)
-        if open_pull is not None and head is not None and self.proposes(head) == title:
-            pull = _obj(self.github.get(f"{api}/pulls/{open_pull.get('number')}"))
-            if pull.get("mergeable") is not False:
-                # The branch already carries this version: only the pull request's words may lag (a retitle that
-                # failed after the branch moved). Repair them here rather than leave a proposal that misdescribes
-                # its own diff.
-                if (pull.get("title"), pull.get("body")) == (title, body):
-                    return "pull_open"
-                if self.dry_run:
-                    return "would_update"
-                _ = self.github.patch(f"{api}/pulls/{open_pull.get('number')}", {"title": title, "body": body})
-                return "updated"
+        number = next((pull.get("number") for pull in pulls if pull.get("state") == "open"), None)
+        if number is not None:
+            pull = self.read_pull(f"{api}/pulls/{number}")
+            head = _obj(pull.get("head")).get("sha")
+            if not self.own(pull, head):
+                return "pull_open"
+            if pull.get("mergeable_state") == "clean":
+                return self.merge(pull, str(head)) if config in self.settings.merge else "pull_open"
+            if pull.get("mergeable") is None or now - _when(pull.get("created_at")) < TESTING:
+                return "pull_open"  # GitHub did not say, or not yet
         files = {config: moved_release_line((self.root / config).read_text(encoding="utf-8"), newest.version,
                                             sha256(newest.lock))}
         moved = _load(self.root / config, files[config])
@@ -350,19 +367,50 @@ class Follower:
         if deploy.lock_path is not None:
             files[deploy.lock_path.as_posix()] = newest.lock.decode("utf-8")
         if self.dry_run:
-            return "would_update" if open_pull is not None else "would_open"
+            return "would_open" if number is None else "would_replace"
         commit_sha = self.commit(files, title)
-        if head is None:
-            _ = self.github.post(f"{api}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit_sha})
-        else:
+        if number is not None:
+            _ = self.github.patch(f"{api}/pulls/{number}",
+                                  {"state": "closed", "title": f"{REPLACED}{title}"})
+        refs = _rows(self.github.get(f"{api}/git/matching-refs/heads/{branch}"))
+        if any(ref.get("ref") == f"refs/heads/{branch}" for ref in refs):
             # The branch belongs to this follower alone; it is rebuilt on the current base, never merged into.
             _ = self.github.patch(f"{api}/git/refs/heads/{branch}", {"sha": commit_sha, "force": True})
-        if open_pull is not None:
-            _ = self.github.patch(f"{api}/pulls/{open_pull.get('number')}", {"title": title, "body": body})
-            return "updated"
-        if self.open_pull is None or not self.open_pull(branch, title, body):
+        else:
+            _ = self.github.post(f"{api}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit_sha})
+        if self.open_pull is None or not self.open_pull(branch, title, self.body(config, deploy, newest)):
             raise Failed("pull_not_opened")
-        return "opened"
+        return "opened" if number is None else "replaced"
+
+    def read_pull(self, path: str) -> Json:
+        """The pull request once GitHub has worked out whether it can merge. It forgets that whenever the base moves,
+        and only a read starts the work, so the first answer after a quiet time is always ``null``."""
+        pull = _obj(self.github.get(path))
+        for _ in range(MERGEABLE_READS - 1):
+            if pull.get("mergeable") is not None:
+                break
+            self.sleep(MERGEABLE_SECONDS)
+            pull = _obj(self.github.get(path))
+        return pull
+
+    def own(self, pull: Json, head: object) -> bool:
+        """Whether the pull request holds one commit and GitHub signed it for this workflow's token, as
+        :meth:`commit` leaves it. An amended or pushed commit has another committer: it is neither merged nor replaced."""
+        commit = _obj(self.github.get(f"/repos/{self.repository}/commits/{head}"))
+        verification = _obj(_obj(commit.get("commit")).get("verification"))
+        signed_by = [_obj(commit.get(role) or {}).get("login") for role in ("author", "committer")]
+        return (pull.get("commits") == 1 and verification.get("verified") is True
+                and signed_by == ["github-actions[bot]", "web-flow"])
+
+    def merge(self, pull: Json, head: str) -> str:
+        if self.dry_run:
+            return "would_merge"
+        number = pull.get("number")
+        # The workflow asks for a review of anything not labelled low.
+        _ = self.github.post(f"/repos/{self.repository}/issues/{number}/labels", {"labels": [LOW]})
+        if self.merge_pull is None or not isinstance(number, int) or not self.merge_pull(number, head):
+            raise Failed("pull_not_merged")
+        return "merged"
 
     def proposes(self, sha: object) -> str | None:
         """The first line of a proposal commit's message: the version it proposes, fixed for good with the commit."""
@@ -409,6 +457,16 @@ def request_open(settings: Settings, repository: str) -> OpenPull:
     return opened
 
 
+def request_merge(settings: Settings, repository: str) -> MergePull:
+    """Ask the agent-pr workflow to merge one exact commit. It refuses one that is not green or on a red line."""
+
+    def merged(pull: int, head: str) -> bool:
+        return agent_pr.main(["request", "--workflow", settings.agent_pr_workflow, "merge", "--repo",
+                              repository.split("/")[1], "--pull", str(pull), "--head", head]) == 0
+
+    return merged
+
+
 def run(follower: Follower, run_id: str) -> int:
     failed = 0
     for config in follower.settings.follow:
@@ -440,7 +498,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                           "reason": f"settings_unreadable_{type(exc).__name__}"}), flush=True)
         return 1
     follower = Follower(settings, Path.cwd(), repository, base_sha, RestGitHub(token),
-                        open_pull=request_open(settings, repository), dry_run=args.dry_run)
+                        open_pull=request_open(settings, repository),
+                        merge_pull=request_merge(settings, repository), dry_run=args.dry_run)
     return run(follower, run_id)
 
 
