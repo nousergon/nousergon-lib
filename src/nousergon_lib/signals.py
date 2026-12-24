@@ -28,7 +28,29 @@ from __future__ import annotations
 import json
 from datetime import date as _date
 from datetime import timedelta as _td
-from typing import Any
+from typing import Protocol, TypedDict, cast
+
+
+class _S3Body(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _S3ObjectResponse(Protocol):
+    def __getitem__(self, key: str) -> _S3Body: ...
+
+
+class S3JsonClient(Protocol):
+    """The S3 surface used by the JSON readers."""
+
+    def get_object(self, *, Bucket: str, Key: str) -> _S3ObjectResponse: ...
+
+
+class _ErrorDetail(TypedDict, total=False):
+    Code: object
+
+
+class _ErrorResponse(TypedDict, total=False):
+    Error: _ErrorDetail
 
 
 def fallback_research_date_keys(
@@ -78,10 +100,10 @@ def fallback_research_date_keys(
 
 
 def try_read_s3_json(
-    s3_client: Any,
+    s3_client: S3JsonClient,
     bucket: str,
     key: str,
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     """Read a single S3 JSON object, returning ``None`` on a resolvable miss.
 
     This is deliberately forgiving on transient errors (permission,
@@ -114,9 +136,11 @@ def try_read_s3_json(
         body = obj["Body"].read()
         if not body:
             return None
-        return json.loads(body.decode("utf-8"))
+        # The document is not checked here; preserve even non-object JSON values.
+        return cast("dict[str, object]", json.loads(body.decode("utf-8")))
     except ClientError as e:
-        code = e.response.get("Error", {}).get("Code", "")
+        response: _ErrorResponse = e.response
+        code = response.get("Error", {}).get("Code", "")
         # "NoSuchKey", "AccessDenied", 403, 404 — these are expected for
         # a key that simply doesn't exist or isn't readable.
         if code in ("NoSuchKey", "AccessDenied", "403", "404"):
@@ -127,10 +151,10 @@ def try_read_s3_json(
 
 
 def load_json_with_fallback(
-    s3_client: Any,
+    s3_client: S3JsonClient,
     bucket: str,
     keys: list[str],
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     """Walk a priority-ordered list of S3 keys, returning the first payload found.
 
     Parameters
