@@ -22,7 +22,7 @@ from pydantic import ValidationError
 from nousergon_lib.costs.ledger import config as cfg
 from nousergon_lib.costs.ledger.config import AwsSpec, UsageSpec
 from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period, read_current
-from nousergon_lib.costs.ledger.lines import Line, credit_split, line_forecast, trend_daily, trend_line
+from nousergon_lib.costs.ledger.lines import Line, credit_split, fell_from, line_forecast, trend_daily, trend_line
 from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, GROUP, TOTAL_ID, daily_spend, page_rows
 from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run, usage_readings
 from nousergon_lib.costs.ledger.store import (
@@ -249,10 +249,15 @@ class FakeConn:
 class FakeAlerts:
     def __init__(self) -> None:
         self.sent: list[str] = []
+        self.calls: list[dict[str, object]] = []
 
     def publish(self, message: str, **kwargs: object) -> object:
         self.sent.append(message)
+        self.calls.append({"message": message, **kwargs})
         return None
+
+    def budget_pages(self) -> list[dict[str, object]]:
+        return [c for c in self.calls if str(c.get("dedup_key", "")).startswith("cost-ledger:budget:")]
 
     def publish_clear(self, message: str, **kwargs: object) -> object:
         self.sent.append(message)
@@ -1568,3 +1573,191 @@ def test_a_closed_month_carries_its_month_end_budgets_not_the_next_months(world:
     fresh.mkdir()
     assert run(ledger(fresh, s3, db, april + timedelta(minutes=5)))["closed"] == []
     assert s3.json("ops/checks/ledger/shadow/monthly/2026-03.json")["lines"] == lines
+
+
+# ----------------------------------------------------------------------------- a fallen month to date
+
+
+def provider_days(line_id: str, values: Mapping[int, float], budget: float = 40.0) -> list[tuple[object, ...]]:
+    """Stored rows for one provider line, one reading a day in March: day -> month to date."""
+    return [
+        (
+            line_id,
+            line_id,
+            "Vendor A",
+            date(2026, 3, n),
+            budget,
+            mtd,
+            30.0,
+            n - 1,
+            "reading",
+            datetime(2026, 3, n, 23, tzinfo=UTC),
+            date(2026, 3, n),
+            0.0,
+            30.0,
+        )
+        for n, mtd in values.items()
+    ]
+
+
+def test_a_month_to_date_that_falls_to_zero_shows_the_last_good_one_as_stale() -> None:
+    stored = provider_days("vendor_a", {8: 8.0, 9: 9.0, 10: 0.0})
+    rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
+    row = rows["vendor_a"]
+    assert row["mtd_usd"] == 9.0 and row["gross_mtd_usd"] == 9.0
+    assert row["data_through"] == "2026-03-09"
+    assert row["status"] == "stale" and row["state"] == "FAILED"
+    assert "bad source read" in str(row["note"])
+    assert rows[TOTAL_ID]["mtd_usd"] == 9.0  # the total carries the good figure, not the fallen one
+
+
+def test_a_small_fall_within_tolerance_is_shown_as_read() -> None:
+    stored = provider_days("vendor_a", {8: 8.0, 9: 9.0, 10: 8.995})
+    row = next(r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10)) if r["line_id"] == "vendor_a")
+    assert row["mtd_usd"] == pytest.approx(8.995, abs=0.01) and row["data_through"] == "2026-03-10"
+    assert row["status"] != "stale"
+
+
+def test_fell_from_finds_the_last_good_day_and_skips_an_earlier_fall() -> None:
+    d = {n: date(2026, 3, n) for n in range(1, 6)}
+    assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 0.0}, d[3]) == (d[2], 9.0)
+    assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 0.0, d[4]: 0.0}, d[4]) == (d[2], 9.0)
+    assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 8.995}, d[3]) is None
+    assert fell_from({d[1]: 5.0, d[2]: None, d[3]: 0.0}, d[3]) is None  # nothing known to compare with
+    assert fell_from({d[1]: 5.0, d[2]: 9.0}, d[2]) is None
+
+
+def test_the_forecast_after_a_fall_works_from_the_last_good_month_to_date() -> None:
+    trend = {date(2026, 3, n): float(n) for n in range(1, 10)}
+    fallen = trend_line(
+        Line("vendor_a", "vendor_a", "Vendor A", 40.0, 0.0, None, 9), trend, date(2026, 3, 10), cfg.LineSpec()
+    )
+    good = trend_line(
+        Line("vendor_a", "vendor_a", "Vendor A", 40.0, 9.0, None, 9), trend, date(2026, 3, 10), cfg.LineSpec()
+    )
+    assert fallen.mtd_usd == 0.0  # stored as read
+    assert fallen.forecast_usd == good.forecast_usd == pytest.approx(9.0 + 22 * 1.0)
+
+
+def test_a_fall_to_zero_in_a_run_is_stale_on_the_page_and_the_health_line(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db))
+    monitor = s3.json("ops/monitor/latest.json")
+    monitor["checked_at"] = "2026-03-20T01:01:00+00:00"
+    monitor["expenses_as_of"] = "2026-03-20T01:00:00+00:00"
+    monitor["providers"] = [{**p, "mtd_usd": 0.0} if p["key"] == "vendor_a" else p for p in monitor["providers"]]
+    s3.add(BUCKET, "ops/monitor/latest.json", monitor)
+    run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))
+    row = next(r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"] if r["line_id"] == "vendor_a")
+    assert row["mtd_usd"] == 19.0 and row["status"] == "stale" and row["data_through"] == "2026-03-19"
+    assert row["forecast_usd"] is not None and row["forecast_usd"] >= 19.0
+    health = s3.json("ops/checks/ledger/shadow/health.json")
+    assert "stale" in health["conditions"] and "Vendor A" in health["stale_lines"]
+
+
+# ----------------------------------------------------------------------------- one budget page per line per month
+
+
+def over_budget(s3: FakeS3, mtd: float = 50.0, at: str = "2026-03-20T00:01:00+00:00") -> None:
+    """Vendor A's month to date above its 40.0 budget."""
+    monitor = s3.json("ops/monitor/latest.json")
+    monitor["checked_at"] = at
+    if not at.startswith("2026-03"):
+        monitor["expenses_as_of"] = at
+    monitor["providers"] = [{**p, "mtd_usd": mtd} if p["key"] == "vendor_a" else p for p in monitor["providers"]]
+    s3.add(BUCKET, "ops/monitor/latest.json", monitor)
+
+
+def live(tmp: Path, s3: FakeS3, db: FakeDb, now: datetime, transport: FakeAlerts, **overrides: object) -> Ledger:
+    lg = ledger(tmp, s3, db, now, **{"shadow": False, "alerts": True, **overrides})
+    lg.alerts = transport
+    return lg
+
+
+def test_a_line_over_budget_pages_once_that_month(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    over_budget(s3)
+    alerts = FakeAlerts()
+    summary = run(live(tmp, s3, db, IN_WINDOW, alerts))
+    assert summary["budget_alerts"] == ["vendor_a"]
+    (page,) = alerts.budget_pages()
+    assert page["dedup_key"] == page["identity_key"] == "cost-ledger:budget:vendor_a:2026-03"
+    assert cast(int, page["dedup_window_min"]) >= 31 * 24 * 60
+    assert page["severity"] == "warning"
+    assert page["message"] == "Vendor A is over its budget: $50 month to date against a $40 budget for 2026-03."
+    # The second run that month, and a run after the line went back under and over again, stay quiet.
+    again = FakeAlerts()
+    assert run(live(tmp, s3, db, OUT_OF_WINDOW, again))["budget_alerts"] == []
+    over_budget(s3, 30.0, "2026-03-20T00:20:00+00:00")
+    run(live(tmp, s3, db, OUT_OF_WINDOW + timedelta(minutes=10), again))
+    over_budget(s3, 55.0, "2026-03-20T00:30:00+00:00")
+    run(live(tmp, s3, db, OUT_OF_WINDOW + timedelta(minutes=20), again))
+    assert again.budget_pages() == []
+
+
+def test_a_new_month_pages_afresh(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    over_budget(s3)
+    run(live(tmp, s3, db, IN_WINDOW, FakeAlerts()))
+    over_budget(s3, 45.0, "2026-04-02T00:01:00+00:00")
+    april = FakeAlerts()
+    summary = run(live(tmp, s3, db, datetime(2026, 4, 2, 0, 12, tzinfo=UTC), april))
+    assert summary["budget_alerts"] == ["vendor_a"]
+    assert [p["dedup_key"] for p in april.budget_pages()] == ["cost-ledger:budget:vendor_a:2026-04"]
+    state = LedgerState.load(tmp / settings(shadow=False).state_file)
+    assert state.budget_paged == [("vendor_a", "2026-04")]  # March's pair is dropped once April pages
+
+
+def test_a_failed_budget_page_is_sent_again_next_run(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    over_budget(s3)
+
+    class Down(FakeAlerts):
+        def publish(self, message: str, **kwargs: object) -> object:
+            if str(kwargs.get("dedup_key", "")).startswith("cost-ledger:budget:"):
+                raise RuntimeError("down")
+            return super().publish(message, **kwargs)
+
+    summary = run(live(tmp, s3, db, IN_WINDOW, Down()))
+    assert summary["budget_alerts"] == [] and "budget alerts: vendor_a: RuntimeError" in cast(
+        list[str], summary["errors"]
+    )
+    alerts = FakeAlerts()
+    assert run(live(tmp, s3, db, OUT_OF_WINDOW, alerts))["budget_alerts"] == ["vendor_a"]
+    assert len(alerts.budget_pages()) == 1
+
+
+@pytest.mark.parametrize("overrides", [{"shadow": True, "alerts": False}, {"alerts": False}])
+def test_shadow_or_alerts_off_never_pages_a_budget(
+    world: tuple[FakeS3, FakeDb, Path], overrides: dict[str, object]
+) -> None:
+    s3, db, tmp = world
+    over_budget(s3)
+    alerts = FakeAlerts()
+    summary = run(live(tmp, s3, db, IN_WINDOW, alerts, **overrides))
+    assert summary["budget_alerts"] == [] and alerts.calls == []
+    assert LedgerState.load(tmp / settings(**overrides).state_file).budget_paged == []
+
+
+def test_a_forecast_over_budget_does_not_page(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    from nousergon_lib.costs.ledger.trust import send_budget_alerts
+
+    alerts = FakeAlerts()
+    rows: list[dict[str, object]] = [
+        {"line_id": "vendor_a", "service": "Vendor A", "status": "going over", "mtd_usd": 30.0, "budget_usd": 40.0},
+        {"line_id": TOTAL_ID, "service": "All", "status": "over now", "mtd_usd": 90.0, "budget_usd": 80.0},
+    ]
+    assert send_budget_alerts(rows, "2026-03", set(), alerts, None).sent == []
+    assert alerts.calls == []
+
+
+def test_a_state_file_without_budget_pages_loads(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db))
+    path = tmp / settings().state_file
+    body = json.loads(path.read_text())
+    del body["budget_paged"]
+    path.write_text(json.dumps(body))
+    assert LedgerState.load(path).budget_paged == []
+    over_budget(s3)
+    assert run(live(tmp, s3, db, OUT_OF_WINDOW, FakeAlerts()))["budget_alerts"] == ["vendor_a"]

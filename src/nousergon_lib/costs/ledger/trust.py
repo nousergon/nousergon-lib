@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Protocol, cast
@@ -34,6 +34,8 @@ FAILS_TO_PAGE = 2
 OUTBOX_ATTENTION_AFTER = timedelta(hours=2)
 #: Per condition: how long a repeat page is held.
 ALERT_WINDOW_MIN = {"stale": 1440, "reconciliation-failed": 1440, "reconciliation-ungraded": 1440}
+#: How long the transport holds a repeat budget page: the longest month, so one line pages once a month.
+BUDGET_WINDOW_MIN = 31 * 24 * 60
 
 
 @dataclass(frozen=True)
@@ -372,7 +374,8 @@ def health(
     parts: list[str] = []
     if stale:
         parts.append(
-            f"{len(stale)} line{'s' if len(stale) != 1 else ''} on data over {STALE_AFTER_DAYS} days old: {stale_text}"
+            f"{len(stale)} line{'s' if len(stale) != 1 else ''} on stale data (over {STALE_AFTER_DAYS} days old, "
+            f"or a month to date that fell below its last good figure): {stale_text}"
         )
     if aws is not None and aws.result == "fail":
         parts.append(
@@ -531,3 +534,44 @@ def send_alerts(
             pending.append(cond)
             errors.append(f"cleared:{cond}: {type(exc).__name__}")
     return Delivery(sent, pending, errors)
+
+
+def send_budget_alerts(
+    rows: Sequence[Row],
+    period: str,
+    paged: Collection[tuple[str, str]],
+    alerts: AlertsModule,
+    page_url: str | None,
+) -> Delivery:
+    """Page once per line per month when its month to date is over its budget (status ``over now``).
+
+    ``paged`` holds the (line_id, month) pairs already paged; a pair in it is never paged again, so a
+    line that drops back under and goes over again that month stays quiet. ``sent`` names the lines
+    paged now; the caller records them. A failed page is not sent, so the next run tries again. A
+    forecast over budget (``going over``) never pages, and neither do the total and the AWS subtotal.
+    """
+    sent: list[str] = []
+    errors: list[str] = []
+    for r in rows:
+        line_id = str(r.get("line_id"))
+        if r.get("status") != "over now" or line_id in (TOTAL_ID, AWS_SUBTOTAL_ID) or (line_id, period) in paged:
+            continue
+        key = f"cost-ledger:budget:{line_id}:{period}"
+        try:
+            _ = alerts.publish(
+                f"{r.get('service')} is over its budget: ${num(r.get('mtd_usd')) or 0:,.0f} month to date "
+                f"against a ${num(r.get('budget_usd')) or 0:,.0f} budget for {period}.",
+                severity="warning",
+                source="cost-ledger",
+                dedup_key=key,
+                identity_key=key,
+                dedup_window_min=BUDGET_WINDOW_MIN,
+                impact="Spend on this line this month is already above its budget.",
+                auto_fix="none; this pages once a month for the line.",
+                action="open the Costs page, check what drove the line's spend, and cut it or raise its budget.",
+                details_url=page_url,
+            )
+            sent.append(line_id)
+        except Exception as exc:  # noqa: BLE001 - not recorded as paged, so the next run pages again
+            errors.append(f"{line_id}: {type(exc).__name__}")
+    return Delivery(sent, [], errors)

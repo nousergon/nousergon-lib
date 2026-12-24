@@ -205,22 +205,52 @@ def trend_daily(trend: Mapping[date, float | None]) -> dict[date, float | None]:
     return out
 
 
+def fell_from(trend: Mapping[date, float | None], day: date) -> tuple[date, float] | None:
+    """The last good month to date before ``day``, as (day, value), when ``day``'s fell more than
+    ``FALL_TOLERANCE_USD`` below it: a bad source read, such as a provider meter dropping to 0 mid-month.
+
+    "Good" is as :func:`trend_daily` counts it: a day that itself fell is skipped, and an unknown day
+    leaves nothing to compare with. ``None`` when ``day``'s month to date did not fall, or is unknown.
+    """
+    before: tuple[date, float] | None = None
+    for d in sorted(trend):
+        if d >= day:
+            break
+        mtd = trend[d]
+        if mtd is None:
+            before = None
+        elif before is None or mtd >= before[1] - FALL_TOLERANCE_USD:
+            before = (d, mtd)
+    now = trend.get(day)
+    if now is None or before is None or now >= before[1] - FALL_TOLERANCE_USD:
+        return None
+    return before
+
+
 def trend_line(line: Line, trend: Mapping[date, float | None], day: date, spec: LineSpec) -> Line:
     """A line known only by its month to date on each day it was read (other providers, meters).
 
     Each stored day is that day's last reading, so the day's spend is its month to date less the
     day before's. Today is partial, so the pace runs through yesterday. A first stored day after the
     1st holds every earlier day's spend too, so it counts in the month to date and never in the pace.
+
+    A month to date that fell below the last good one (:func:`fell_from`) is kept as read, so the
+    stored day records what the source said, but the forecast and the credit split work from the
+    last good month to date; the page shows that figure as stale (:func:`.page.page_rows`).
     """
     month = day.replace(day=1)
     full = {d: v for d, v in trend.items() if month <= d < day}
     full[day] = line.mtd_usd
+    good = fell_from(full, day)
+    mtd = line.mtd_usd
+    if good is not None:
+        mtd = full[day] = good[1]
     daily = trend_daily(full)
     first = min(daily)
     one_off: set[date] = {first} if first.day != 1 else set()
     through = day - timedelta(days=1) if day > month else None
-    forecast = line_forecast(daily, month, through, line.mtd_usd, spec, one_off=one_off)
-    split = credit_split(daily, spec, month, forecast, line.mtd_usd)
+    forecast = line_forecast(daily, month, through, mtd, spec, one_off=one_off)
+    split = credit_split(daily, spec, month, forecast, mtd)
     return Line(
         line.line_id,
         line.provider,

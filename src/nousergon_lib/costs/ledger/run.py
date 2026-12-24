@@ -18,7 +18,8 @@ The write window is the first five minutes of each UTC hour. The steps, in order
 5. Queue the health line; inside the window's first run, write the page's rows, the queued health
    lines and any changed console view in one transaction, on the flush's connection
    (:func:`.store.write_console`). A failure keeps the health lines queued for the next window.
-6. Page (never while ``shadow``), and publish a closed month once per export revision. With a
+6. Page (never while ``shadow``): each trust condition, and once per line per month a line over its
+   budget (the pairs paged ride in the state file). Publish a closed month once per export revision. With a
    ``review``, review each closed month after its record (:mod:`.review`).
 
 While ``shadow`` is true every S3 key is under ``<prefix>shadow/`` and both tables carry the
@@ -91,6 +92,7 @@ from nousergon_lib.costs.ledger.trust import (
     read_aws_reference,
     reconcile,
     send_alerts,
+    send_budget_alerts,
     track,
 )
 from nousergon_lib.costs.ledger.usage import (
@@ -372,12 +374,20 @@ def _publish(
     # Deliver before publishing the health line, which records any clear that was not delivered: the
     # next run reads it back and sends that clear again, so a failed clear is never lost.
     sent: list[str] = []
+    budget_sent: list[str] = []
     ledger.step = "alerts"
     if config.alerts and not config.shadow and ledger.alerts is not None:
         delivery = send_alerts(h, previous, ledger.alerts, config.page_url)
         sent = delivery.sent
         h["pending_clears"] = delivery.pending_clears
         errors.extend(f"alerts: {e}" for e in delivery.errors)
+        # One page per line per month: only a delivered page is recorded, so a failed one is sent next run.
+        budget = send_budget_alerts(rows, state.period, set(state.budget_paged), ledger.alerts, config.page_url)
+        budget_sent = budget.sent
+        state.budget_paged = [p for p in state.budget_paged if p[1] >= state.period] + [
+            (line_id, state.period) for line_id in budget.sent
+        ]
+        errors.extend(f"budget alerts: {e}" for e in budget.errors)
     ledger.step = "publish health"
     ledger.put(config.health_key, h)
     state.note_health(h)
@@ -406,6 +416,7 @@ def _publish(
         "health": h["status"],
         "conditions": h["conditions"],
         "alerts": sent,
+        "budget_alerts": budget_sent,
         "closed": closed,
         "reviewed": reviewed,
         "errors": errors,

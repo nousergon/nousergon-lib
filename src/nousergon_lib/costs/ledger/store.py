@@ -474,6 +474,8 @@ class LedgerState:
     closed: dict[str, dict[str, dict[str, object]]] = field(default_factory=lambda: {})
     #: Each run's health line (checked_at, status, conditions as JSON) not yet in the health table.
     health: list[tuple[str, str, str]] = field(default_factory=lambda: [])
+    #: The (line_id, month) pairs whose over-budget page was delivered: one page per line per month.
+    budget_paged: list[tuple[str, str]] = field(default_factory=lambda: [])
 
     def note_health(self, doc: Mapping[str, object]) -> None:
         """Queue the run's health line for the next write, dropping any past the table's retention and
@@ -514,6 +516,8 @@ class LedgerState:
         window, since = body.get("window"), body.get("pending_since")
         closed = body.get("closed")
         health = body.get("health")
+        # Absent from a state file written before budget pages: nothing paged yet.
+        budget_paged = body.get("budget_paged")
         return cls(
             str(body["period"]),
             _decode(body["month"]),
@@ -525,6 +529,9 @@ class LedgerState:
             cast(dict[str, dict[str, dict[str, object]]], closed) if isinstance(closed, dict) else {},
             [(str(a), str(b), str(c)) for a, b, c in cast(list[list[object]], health)]
             if isinstance(health, list)
+            else [],
+            [(str(a), str(b)) for a, b in cast(list[list[object]], budget_paged)]
+            if isinstance(budget_paged, list)
             else [],
         )
 
@@ -541,6 +548,7 @@ class LedgerState:
             "pending_since": self.pending_since.isoformat() if self.pending_since is not None else None,
             "closed": self.closed,
             "health": [list(h) for h in self.health],
+            "budget_paged": [list(p) for p in self.budget_paged],
         }
         atomic_write(path, json.dumps(body))
 
