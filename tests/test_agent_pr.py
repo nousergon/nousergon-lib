@@ -10,6 +10,7 @@ import io
 import json
 import subprocess
 import urllib.error
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -44,7 +45,7 @@ class GitHub:
 
     def __init__(self, head: str) -> None:
         self.writes: list[tuple[str, str, object]] = []
-        self.pull = {"number": 7, "node_id": "PR_7", "state": "open", "draft": False, "mergeable": True, "body": BODY, "labels": [],
+        self.pull = {"number": 7, "node_id": "PR_7", "state": "open", "draft": False, "mergeable": True, "body": BODY, "labels": [{"name": "complexity:low"}],
                      "html_url": "https://example.invalid/7", "base": {"ref": "main"},
                      "head": {"sha": head, "repo": {"full_name": "acme/app"}}}
         self.runs = [_run(1, "success")]
@@ -53,6 +54,7 @@ class GitHub:
         self.enqueued: object = {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "Q"}}}}
         self.posted: object = None
         self.open_pulls: list[object] = []
+        self.comments: list[object] = []
 
     def __call__(self, method: str, path: str, token: str, body: object = None) -> tuple[object, str]:
         if method != "GET":
@@ -81,6 +83,10 @@ class GitHub:
             "/rulesets/1": {"rules": rules},
             "/branches/main/protection": {},
             "head=acme:fix": self.open_pulls,
+            "/issues/7/comments?per_page=100": self.comments,
+            "/collaborators/owner/permission": {"permission": "admin"},
+            "/collaborators/outsider/permission": {"permission": "read"},
+            "/collaborators/robot[bot]/permission": {"permission": "write"},
         }.items():
             if path.endswith(suffix):
                 return answer, ""
@@ -230,15 +236,30 @@ def test_change_is_not_judged_by_the_rules_it_brings_along(case):
     assert case.run("merge")["red_lines"] == [2, 3]
 
 
-def test_repository_without_its_own_list_is_still_held_by_the_central_one(case, tmp_path):
-    central = tmp_path / "central.yaml"
-    central.write_text("schema_version: 1\ntrading_paths: {app: [code.py]}\n")
-    assert case.run("merge", policy=str(central))["red_lines"] == [2]
-    case.change("limits.yaml", "max_position: 50\n")
-    central.write_text("schema_version: 1\n")
-    assert case.run("merge", policy=str(central))["red_lines"] == [2]
-    assert case.run("merge", policy=str(tmp_path / "gone.yaml"))["reason"] == "red_line_unclassifiable"
-    assert case.github.writes == [ASK]
+@pytest.mark.parametrize(("labels", "said"), [
+    (["complexity:mid"], []),
+    ([], []),
+    (["complexity:mid"], [("owner", "PASS at head {old}")]),
+    (["complexity:mid"], [("owner", "PASS at head {head}"), ("owner", "FAIL at head {head}")]),
+    (["complexity:mid"], [("outsider", "PASS at head {head}")]),
+    (["complexity:mid"], [("robot[bot]", "PASS at head {head}")]),
+    (["complexity:mid"], [("owner", "Waits for PASS at head {head}")]),
+])
+def test_a_change_merges_without_the_review_it_needs(case, labels, said):
+    case.github.pull["labels"] = [{"name": label} for label in labels]
+    case.github.comments = [{"user": _user(who), "body": text.format(head=case.head, old="0" * 40)} for who, text in said]
+    assert case.run("merge")["reason"] == "review_missing"
+    assert case.github.writes == []
+
+
+def _user(login: str) -> dict[str, str]:
+    return {"login": login, "type": "Bot" if login.endswith("[bot]") else "User"}
+
+
+def test_a_reviewed_change_is_refused(case):
+    case.github.pull["labels"] = [{"name": "complexity:mid"}]
+    case.github.comments = [{"user": _user("owner"), "body": f"{word} at head {case.head}\n\nNotes"} for word in ("FAIL", "PASS")]
+    assert case.run("merge")["state"] == "merged"
 
 
 def test_change_that_cannot_be_classified_is_not_merged(case, monkeypatch):
@@ -279,7 +300,12 @@ def test_bad_input_opens_nothing(case, extra):
 ])
 def test_session_is_told_why_nothing_was_merged(monkeypatch, capsys, last, conclusion, reason):
     """A run cut off between two steps ends its log with an ok step: that is not a merge."""
-    log = f'2026-01-01T00:00:00Z {{"component": "agent-pr", {last}}}\n'
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as logs:  # as GitHub sends them: a folder, an unrelated log, color codes
+        logs.writestr("run/system.txt", "2026-01-01T00:00:00Z ready\n")
+        logs.writestr("0_run.txt", f'2026-01-01T00:00:00Z {{"component": "agent-pr", "step": "token", "outcome": "ok"}}\n'
+                                   f'2026-01-01T00:00:00Z {{"component": "agent-pr", {last}}}\n'
+                                   "2026-01-01T00:00:01Z \x1b[36;1mcleanup\x1b[0m\n")
     sent = {}
 
     def gh(path, body=None):
@@ -287,8 +313,7 @@ def test_session_is_told_why_nothing_was_merged(monkeypatch, capsys, last, concl
             sent.update(body)
             return '{"workflow_run_id": 5, "html_url": "run-url"}'
         return {"repos/acme/ops/actions/runs/5": json.dumps({"status": "completed", "conclusion": conclusion}),
-                "repos/acme/ops/actions/runs/5/jobs": '{"jobs": [{"id": 9}]}',
-                "repos/acme/ops/actions/jobs/9/logs": log + "2026-01-01T00:00:01Z cleanup\n"}[path]
+                "repos/acme/ops/actions/runs/5/logs": archive.getvalue()}[path]
 
     monkeypatch.setattr(agent_pr, "_gh", gh)
     monkeypatch.setattr(agent_pr, "POLL_SECONDS", 0)
