@@ -68,7 +68,6 @@ from typing import Literal, NamedTuple, Protocol, cast
 from uuid import uuid4
 
 from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs; botocore-stubs is not a dependency
-    BotoCoreError,
     ClientError,
 )
 from pydantic import AwareDatetime, BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -265,6 +264,10 @@ class _CloudWatch(Protocol):
     ) -> Mapping[str, object]: ...
 
 
+#: Every kind of alarm that CloudWatch has, as its answer names them. Without a list it leaves some out.
+ALARM_KINDS = ("MetricAlarms", "CompositeAlarms", "LogAlarms")
+
+
 class Unreadable(Exception):  # noqa: N818 - an outcome of one input, not a fault of the run
     """Why an input could not be read. Its text is published, so it holds only names from configuration."""
 
@@ -453,10 +456,11 @@ def read_results(
 
 
 def read_alarms(
-    cloudwatch: _CloudWatch, found: Sequence[Component], now: datetime
+    connect: Callable[[], _CloudWatch], found: Sequence[Component], now: datetime
 ) -> tuple[dict[str, Result], dict[str, str]]:
     """The result of each component that names alarms, and why each unread one is unknown.
 
+    ``connect`` gives the client. Whatever fails here makes only these components unknown, never the others.
     An unread one keeps no earlier result: an event-driven component is never stale, so it would read as ok for good.
     """
     results: dict[str, Result] = {}
@@ -466,12 +470,12 @@ def read_alarms(
             continue
         states: dict[str, str] = {}
         try:
-            answer = cloudwatch.describe_alarms(AlarmNames=list(component.alarms),
-                                                AlarmTypes=["MetricAlarm", "CompositeAlarm"])
-        except (BotoCoreError, ClientError) as exc:
+            answer = connect().describe_alarms(AlarmNames=list(component.alarms),
+                                               AlarmTypes=[kind.removesuffix("s") for kind in ALARM_KINDS])
+        except Exception as exc:  # noqa: BLE001 - no region, no credentials, a refusal: each leaves it unread
             unread[component.component_id] = type(exc).__name__
         else:
-            for kind in ("MetricAlarms", "CompositeAlarms"):
+            for kind in ALARM_KINDS:
                 for alarm in cast("list[Mapping[str, str]]", answer.get(kind, [])):
                     states[alarm["AlarmName"]] = alarm["StateValue"]
             missing = [name for name in component.alarms if name not in states]
@@ -608,7 +612,7 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     try:
         results, metric_rows, unreadable = read_results(s3, options.bucket, found)
         if any(item.alarms for item in found):
-            alarmed, unread = read_alarms(cast("_CloudWatch", boto3.client("cloudwatch")), found, now)
+            alarmed, unread = read_alarms(lambda: cast("_CloudWatch", boto3.client("cloudwatch")), found, now)
             results, unreadable = {**results, **alarmed}, {**unreadable, **unread}
     except Exception as exc:  # noqa: BLE001 - listing or credentials failed for every check
         return [registry, stated("results", False, f"could not be read: {failure_location(exc)}"),
