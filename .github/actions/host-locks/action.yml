@@ -1,0 +1,74 @@
+name: Host locks
+description: Attach hash locks for Python 3.12 hosts to the GitHub release of a published version
+# Each locks/<name>.in names the package with its extras, and whatever else the host needs. It becomes the asset
+# <name>-host.lock, which nousergon_lib.host_deploy installs (`lock_asset`). The job needs `contents: write`.
+# A lock that is published is never replaced, because a host pins its digest. A run that stops publishes nothing, and the
+# next one tries again while the version is still the newest.
+#
+# With `wheel`, a pull request proves its locks: they are compiled and installed with that file, and nothing is published.
+inputs:
+  package:
+    description: The project's name on PyPI, as locks/*.in write it
+    required: true
+  version:
+    description: The version that PyPI has, without the v. Its tag is checked out, so locks/ is the one it was built with.
+    default: ""
+  wheel:
+    description: The path of a wheel to use in place of a published version
+    default: ""
+  verify:
+    description: A command that must work once the locks are installed. It starts in the folder that holds one environment per lock.
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Check whether the release has its locks
+      id: release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ inputs.version }}
+        WHEEL: ${{ inputs.wheel }}
+      run: |
+        set -euo pipefail
+        [ -n "$VERSION" ] || [ -n "$WHEEL" ]
+        # A release shows only with its locks. If this read fails for another reason, `gh release create` refuses a second one.
+        if [ -z "$WHEEL" ] && gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --silent; then
+          echo "v$VERSION has its release."
+        else
+          echo "missing=yes" >> "$GITHUB_OUTPUT"
+        fi
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      if: steps.release.outputs.missing && !inputs.wheel
+      with:
+        ref: refs/tags/v${{ inputs.version }}
+        path: host-locks-release
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      if: steps.release.outputs.missing
+      with:
+        python-version: "3.12"
+    # This step runs what the locks install, so it gets no token.
+    - name: Compile and install the locks
+      if: steps.release.outputs.missing
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+        PIN: ${{ inputs.wheel && format(' @ file://{0}', inputs.wheel) || format('=={0}', inputs.version) }}
+        SOURCES: ${{ inputs.wheel && 'locks' || 'host-locks-release/locks' }}
+        VERIFY: ${{ inputs.verify }}
+      run: |
+        set -euo pipefail
+        python -m pip install --quiet uv==0.11.32
+        "$GITHUB_ACTION_PATH/host_locks.sh" "$PACKAGE" "$PIN" "$SOURCES" "$RUNNER_TEMP/host-locks" "$RUNNER_TEMP/host-environments"
+        (cd "$RUNNER_TEMP/host-environments" && bash -euo pipefail -c "$VERIFY")
+        (cd "$RUNNER_TEMP/host-locks" && sha256sum -- *-host.lock) | tee -a "$GITHUB_STEP_SUMMARY"
+    - name: Release the locks
+      if: steps.release.outputs.missing && !inputs.wheel
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        VERSION: ${{ inputs.version }}
+      # With its assets, a release is created as a draft and shown only once they are all uploaded.
+      run: gh release create "v$VERSION" "$RUNNER_TEMP"/host-locks/*-host.lock --verify-tag --title "v$VERSION" --generate-notes
