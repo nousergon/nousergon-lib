@@ -3763,6 +3763,24 @@
                     "lineCount": 1
                 }
             }
+        ],
+        "./src/nousergon_lib/universe.py": [
+            {
+                "code": "reportUnknownVariableType",
+                "range": {
+                    "startColumn": 8,
+                    "endColumn": 14,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportUnknownMemberType",
+                "range": {
+                    "startColumn": 17,
+                    "endColumn": 25,
+                    "lineCount": 1
+                }
+            }
         ]
     }
 }

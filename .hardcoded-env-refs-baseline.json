@@ -71,7 +71,13 @@
     "src/nousergon_lib/sources/protocols.py": {
       "bucket": 1
     },
+    "src/nousergon_lib/universe.py": {
+      "bucket": 1
+    },
     "tests/test_rag.py": {
+      "bucket": 1
+    },
+    "tests/test_universe.py": {
       "bucket": 1
     }
   }

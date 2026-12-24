@@ -36,7 +36,8 @@ WHAT THIS MODULE IS NOT
 -----------------------
 Not an IO layer. It holds no bucket, key, or client: consumers resolve the
 membership artifact however their context sources it (S3 pointer, dated key,
-fixture) and pass the parsed dict in: the predicate is shared, the plumbing
+fixture) and pass the parsed dict in. Mirrors ``nousergon_lib.universe``'s
+posture for exactly the same reason — the predicate is shared, the plumbing
 is not.
 
 Not the owner of *which* cut the predictor consumes. That is published by the
