@@ -182,3 +182,36 @@ def test_a_component_known_only_by_its_alarms_reads_unknown_or_healthier_than_th
     assert {name: result.status for name, result in results.items()} == {
         "a": "ok", "b": "attention", "c": "unknown", "d": "unknown"}
     assert unreadable == {"d": "no alarm gone"}
+
+
+@mock_aws
+def test_the_home_page_rows_are_written_when_the_database_write_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket=BUCKET)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example")
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    found = rows(tmp_path, {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
+                                      "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n",
+                            "b.yaml": "component_id: b\nowning_repo: example\nlifecycle: in-service\n"
+                                      "substrate: shared-box\norigin: systemd:y\ncadence_minutes: 60\n"})
+    result = Result("a", "ok", "fine", NOW, 60, None)
+
+    def refused(*_args: object) -> bool:
+        raise OSError("the database is asleep")
+
+    monkeypatch.setattr(console_metrics, "read_registry", lambda *_args: (found, "0" * 40))
+    monkeypatch.setattr(console_metrics, "read_results", lambda *_args: ({"a": result}, [], {}))
+    monkeypatch.setattr(console_metrics, "store", refused)
+    _ = console_metrics.main(["--bucket", BUCKET, "--registry-repo", "example/registry", "--cadence-minutes", "60",
+                              "--grace-minutes", "30", "--publish"])
+    keys = [item["Key"] for item in client.list_objects_v2(Bucket=BUCKET)["Contents"]]
+    key = next(name for name in keys if name.endswith("console-metrics/rows.json"))
+    written = json.loads(client.get_object(Bucket=BUCKET, Key=key)["Body"].read())["rows"]
+    by_id = {row["component_id"]: row for row in written}
+    assert by_id["a"]["product"] == "Gen"
+    assert by_id["b"]["state"] == "unknown" and by_id["b"]["ran_at"] is None
+    assert by_id["a"]["summary"] == "fine"

@@ -38,6 +38,11 @@ Why once an hour, in one connection: the database is billed by the time it is aw
 goes in one transaction and the database wakes at most 24 times a day. ``run_check`` itself never connects to
 it, and the console can lag a result by up to an hour; the age on each row shows by how much.
 
+Each run also replaces ``ops/checks/<check id>/rows.json`` with one row per component (``component_id``,
+``product``, ``owning_repo``, ``lifecycle``, ``state``, ``summary``, ``ran_at``), judged by the rule above. The
+console's home page reads that one file, so it shows every product without waking the database. Without
+``--publish`` the rows are printed instead.
+
 The verdict comes from :func:`nousergon_lib.run_check.run_check` with three declared keys: ``registry``,
 ``results`` and ``store``. Each is ``ok``, or ``unknown`` when that step could not be done in full.
 
@@ -74,7 +79,7 @@ from nousergon_lib.component_registry import Metric
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.repo_lines import fetch, newest
 from nousergon_lib.required_env import required_env
-from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.run_check import Measurement, run_check, store_rows
 from nousergon_lib.yaml_strict import safe_load_unique
 
 #: A read that takes longer than this grades old figures.
@@ -490,6 +495,17 @@ def state(component: Component, result: Result | None, now: datetime) -> str:
     return result.status
 
 
+def component_rows(found: Sequence[Component], results: Mapping[str, Result], states: Sequence[str]) -> list[dict[str, object]]:
+    """One row per component with its judged state, for ``rows.json``. Pure."""
+    rows: list[dict[str, object]] = []
+    for item, shown in zip(found, states, strict=True):
+        result = results.get(item.state_from)
+        rows.append({"component_id": item.component_id, "product": item.product, "owning_repo": item.owning_repo,
+                     "lifecycle": item.lifecycle, "state": shown, "summary": result.summary if result else None,
+                     "ran_at": result.ran_at.isoformat() if result else None})
+    return rows
+
+
 def tables(found: Sequence[Component], results: Mapping[str, Result], metric_rows: Sequence[MetricDay],
            loaded_at: datetime) -> Tables:
     """The parameter tuples of the three writes. Pure."""
@@ -605,11 +621,14 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
         detail = f"{len(unreadable)} checks could not be read: {named}. {detail}"
     measured = [registry, stated("results", not unreadable, detail)]
     rows = tables(found, results, metric_rows, now)
+    try:
+        # Before the database: the home page reads this file, and must not wait on, or wake, the database.
+        store_rows(options.check_id, component_rows(found, results, states), bucket=options.bucket, now=now,
+                   publish=options.publish)
+    except Exception as exc:  # noqa: BLE001 - the page keeps the old file, which ages; the verdict says why
+        return [*measured, stated("store", False, f"nothing written: rows.json could not be written: {failure_location(exc)}")]
     if not options.publish:
-        print(json.dumps({"component_now": [
-            {"component_id": item.component_id, "product": item.product, "state_from": item.state_from, "state": shown}
-            for item, shown in zip(found, states)
-        ], "metric_rows": len(rows.metric_day)}, indent=1), flush=True)
+        print(json.dumps({"metric_rows": len(rows.metric_day)}), flush=True)
         return [*measured, stated("store", True, "nothing written: a dry run")]
     try:
         runs = store(database_url, options.schema, rows, list(unreadable))
