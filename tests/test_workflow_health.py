@@ -33,6 +33,7 @@ from nousergon_lib.workflow_health import (
 )
 
 NOW = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)  # a Tuesday
+DAY = timedelta(days=1)
 REPO = "acme/widgets"
 FILE = ".github/workflows/nightly.yml"
 DAILY, WEEKLY, HOURLY, WEEKDAYS = "17 4 * * *", "0 4 * * 1", "5 * * * *", "0 4 * * MON-FRI"
@@ -564,3 +565,115 @@ def test_fires_follow_the_declared_timezone_across_daylight_saving() -> None:
 def test_a_schedule_that_cannot_be_followed_raises(schedule: Schedule) -> None:
     with pytest.raises(ValueError):
         last_fires([schedule], datetime(2026, 3, 9, tzinfo=timezone.utc), 1)
+
+
+def test_new_repositories_in_neither_list_are_named_in_sorted_order() -> None:
+    measured = workflow_health.measure_owner(
+        "acme", [REPO], {}, lambda _: {REPO: False, "acme/zebra": False, "acme/alpha": False}, NOW, DAY)
+    assert measured.state == "attention"
+    assert measured.detail == "not covered by the config: acme/alpha, acme/zebra; 3 non-archived repositories listed"
+    assert (measured.key, measured.observed_at, measured.final_at, measured.max_age) == ("acme/*", NOW, NOW, DAY)
+
+
+@pytest.mark.parametrize("watched", [[REPO], []])
+def test_archived_repositories_are_neither_reported_nor_counted_as_live(watched: list[str]) -> None:
+    listed = {REPO: False, "acme/retired": True} if watched else {"acme/retired": True}
+    measured = workflow_health.measure_owner("acme", watched, {}, lambda _: listed, NOW, DAY)
+    assert measured.state == "ok"
+    assert measured.detail == f"{len(watched)} non-archived repositories listed"
+
+
+@pytest.mark.parametrize("archived", [True, None])
+def test_deleted_or_archived_unwatched_entries_are_reported(archived: bool | None) -> None:
+    listed = {REPO: False}
+    if archived is not None:
+        listed["acme/retired"] = archived
+    measured = workflow_health.measure_owner(
+        "acme", [REPO], {"ACME/Retired": "history"}, lambda _: listed, NOW, DAY)
+    assert measured.state == "attention"
+    assert "ACME/Retired" in measured.detail
+
+
+def test_case_differences_do_not_make_declared_repositories_uncovered_or_stale() -> None:
+    measured = workflow_health.measure_owner(
+        "ACME", ["ACME/Widgets"], {"Acme/Lab": "experiment"},
+        lambda _: {REPO: False, "acme/lab": False}, NOW, DAY)
+    assert (measured.state, measured.detail) == ("ok", "2 non-archived repositories listed")
+
+
+@pytest.mark.parametrize("reply", [[], RuntimeError("secret-host"),
+                                  urllib.error.HTTPError("u", 502, "secret-host", Message(), None)])
+def test_an_unreadable_or_empty_inventory_does_not_hide_repository_faults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]], reply: object,
+) -> None:
+    replies = {**_github(runs=_runs("FFF")), "/orgs/acme/repos": reply}
+    assert _run(monkeypatch, tmp_path, replies, "--publish", config=CONFIG + "unwatched: {}\n") == 1
+    [(envelope, _)] = stored
+    assert envelope["status"] == "error"
+    findings = cast("list[dict[str, str]]", envelope["findings"])
+    assert {finding["key"] for finding in findings} == {"acme/*", REPO}
+    assert "nightly.yml failing" in str(envelope["summary"])
+    assert "secret-host" not in str(envelope)
+    assert _states("widgets") == {"nightly.yml": "attention"}
+
+
+def test_omitting_unwatched_makes_no_inventory_request_or_extra_measurement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]],
+) -> None:
+    asked: list[str] = []
+
+    def api(_method: str, path: str, _token: str) -> tuple[object, str]:
+        asked.append(path)
+        return _get(_github())(path), ""
+
+    assert _run(monkeypatch, tmp_path, _github(), "--publish", api=api) == 0
+    assert all(path.startswith(f"/repos/{REPO}/") or path == f"/repos/{REPO}" for path in asked)
+    assert str(stored[0][0]["summary"]).startswith("1 of 1 ok")
+
+
+def test_empty_unwatched_adds_an_expected_owner_measurement_but_no_workflow_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]],
+) -> None:
+    replies = {**_github(), "/orgs/acme/repos": [
+        {"full_name": REPO, "archived": False}, {"full_name": "acme/new", "archived": False}]}
+    assert _run(monkeypatch, tmp_path, replies, "--publish", config=CONFIG + "unwatched: {}\n") == ATTENTION_EXIT
+    assert str(stored[0][0]["summary"]).startswith("1 of 2 ok")
+    assert stored[0][0]["findings"] == [{
+        "key": "acme/*", "detail": "not covered by the config: acme/new; 2 non-archived repositories listed"}]
+    assert _states("widgets") == {"nightly.yml": "ok"}
+
+
+def test_owner_case_variants_are_measured_once_and_unwatched_entries_stay_with_their_owner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[tuple[dict[str, object], str]],
+) -> None:
+    asked: list[str] = []
+
+    def api(_method: str, path: str, _token: str) -> tuple[object, str]:
+        if path.startswith("/orgs/"):
+            asked.append(path)
+            owner = path.split("/")[2].lower()
+            return [{"full_name": f"{owner}/{name}", "archived": False} for name in ("widgets", "lab")], ""
+        normalized = path.replace("/repos/ACME/gadgets", f"/repos/{REPO}")
+        normalized = normalized.replace("/repos/other/widgets", f"/repos/{REPO}")
+        return _get(_github())(normalized), ""
+
+    config = (CONFIG + "  ACME/gadgets: {}\n  other/widgets: {}\nunwatched:\n"
+              "  Acme/Lab: experiment\n  OTHER/LAB: experiment\n")
+    assert _run(monkeypatch, tmp_path, _github(), "--publish", config=config, api=api) == 0
+    assert asked == ["/orgs/acme/repos?per_page=100&page=1", "/orgs/other/repos?per_page=100&page=1"]
+    assert str(stored[0][0]["summary"]).startswith("5 of 5 ok")
+
+
+@pytest.mark.parametrize("value", [
+    "{ACME/Widgets: duplicate}", "{other/lab: experiment}", "{acme/lab: '  '}",
+    "{acme/lab: '\u2003'}", "{acme/lab: 1}", "{lab: reason}", "[acme/lab]", "null",
+])
+def test_invalid_unwatched_config_is_refused_before_publishing_without_repeating_input(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    stored: list[tuple[dict[str, object], str]], value: str,
+) -> None:
+    assert _run(monkeypatch, tmp_path, _github(), "--publish", config=CONFIG + f"unwatched: {value}\n") == 1
+    printed = capsys.readouterr()
+    assert json.loads(printed.out)["step"] == "config"
+    assert value not in printed.out + printed.err
+    assert stored == []
