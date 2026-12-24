@@ -193,10 +193,9 @@ def phase(name: str, *, logger_name: str = DEFAULT_PHASE_LOGGER, **context: obje
         sys.stdout.flush()
 
 
-#: SF execution names that start with this are rehearsals of the weekly run
-#: (nous-ergon-ops `weekly-sf-rehearsal.yml`). Defined once, in
-#: :mod:`nousergon_lib.rehearsal`, and re-exported here; that module imports
-#: nothing but the standard library, so this costs no boto3/PyYAML import.
+#: Execution names that start with this are rehearsals. Defined once, in
+#: :mod:`krepis.rehearsal`, which imports only the standard library, so this
+#: costs no boto3/PyYAML import.
 REHEARSAL_EXECUTION_PREFIX = rehearsal.REHEARSAL_EXECUTION_PREFIX
 
 

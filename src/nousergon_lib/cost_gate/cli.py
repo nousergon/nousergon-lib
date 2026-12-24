@@ -14,8 +14,6 @@ conflates them teaches the reader to ignore both.
 deliberately does NOT downgrade 2: a gate that could not run at all is a
 broken control, not a soft finding, and silencing that is how a check becomes
 warn-only forever.
-
-Refs alpha-engine-config-I11228.
 """
 
 from __future__ import annotations
@@ -143,9 +141,8 @@ def main(argv: list[str] | None = None) -> int:
             f"whose billing service could not be resolved. These are UNKNOWN, "
             f"not approved."
         )
-        # Named, not just counted: alpha-engine-config-I11289 hit a
-        # could-not-grade in this repo's own history that the CLI gave no
-        # file-level detail for, over 150 commits of replay.
+        # Named, not just counted: a count alone leaves a caller with no
+        # file-level detail to act on.
         for detail in counts["ungraded"]:
             print(f"    ? {detail}")
     if counts["actions_context_fallback"]:
@@ -157,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
             f"— fix the file's syntax to get context-aware grading back."
         )
         # Named, not just counted: "fix the file's syntax" is unactionable
-        # when the message names no file (alpha-engine-config-I11289).
+        # when the message names no file.
         for detail in counts["fallback"]:
             print(f"    ? {detail}")
 

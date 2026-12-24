@@ -31,7 +31,7 @@ dependencies = [
     # Scanner rules for egress.proxy and private_repo_check are krepis package
     # data (`dlp_config/gitleaks-custom.toml` and `gitleaks-egress.toml`).
     # 0.59.172 already ships both files.
-    "krepis>=0.59.172",
+    "krepis>=0.59.240",
 ]
 
 [project.scripts]
@@ -115,7 +115,7 @@ contracts = ["jsonschema>=4.21"]
 # console that renders it as state -- so the dependency is declared rather than
 # guarded by a try/except that would publish unvalidated.
 gates = ["jsonschema>=4.21"]
-# Postgres driver alone, for writers that need no vector stack (actions_billing, success_share).
+# Postgres driver alone, for writers that need no vector stack (actions_billing, success_share, alerts_catalog).
 postgres = ["psycopg2-binary>=2.9"]
 # The cost ledger (nousergon_lib.costs.ledger): its Postgres tables and the CUR 2.0 export's parquet files.
 costs-ledger = ["psycopg2-binary>=2.9", "pyarrow>=14.0"]

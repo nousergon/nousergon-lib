@@ -181,12 +181,9 @@ __all__ = [
 #: docstring and ``roles.py``'s own invariant.
 CONTRIBUTING_ROLES = CADENCE_ROLES | RECOVERY_ROLES
 
-#: SF execution names that start with this are rehearsals of the weekly run
-#: (nous-ergon-ops ``weekly-sf-rehearsal.yml`` names every one
-#: ``rehearsal-<ET date>-<n>``). Defined once, in
-#: :mod:`nousergon_lib.rehearsal` — which imports nothing but the standard
-#: library — and imported here, re-exported through ``__all__``
-#: (``alpha-engine-config-I12382``).
+#: Execution names that start with this are rehearsals, each named
+#: ``rehearsal-<ET date>-<n>``. Defined once, in :mod:`krepis.rehearsal`, which
+#: imports only the standard library, and re-exported through ``__all__``.
 REHEARSAL_EXECUTION_PREFIX = rehearsal_execution_prefix
 
 #: ``run_mode`` value that marks an execution as a rehearsal.

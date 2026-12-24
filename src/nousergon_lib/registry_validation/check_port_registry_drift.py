@@ -67,7 +67,13 @@ def _parse_box_health_arrays(text: str) -> tuple[list[str], list[str]]:
 
 
 def _load_budget_services(path: Path) -> dict[str, str]:
-    """`budget.yaml`'s `services:` as {unit: port}, skipping `port: none`.
+    """`budget.yaml`'s port-bearing units as {unit: port}, skipping `port: none`.
+
+    Units come from `services:` and from `release_capped:`, whose rows a pinned
+    release's own unit file caps. A `release_capped` row is a budgeted unit like
+    any other, so one that declares a `port:` is compared too; one without a
+    port (a unit with no socket, or a legacy unit awaiting its switch-off) is
+    not a port claim and is skipped.
 
     `port: none` is budget.yaml's explicit opt-out for a service with no
     listening socket; it is a declared value there, so it is not a gap here
@@ -82,8 +88,12 @@ def _load_budget_services(path: Path) -> dict[str, str]:
             f"{path} has no `services:` list this parser can read. Nothing was "
             f"compared against PORT_REGISTRY.yaml."
         )
+    capped = cast("dict[str, object]", data).get("release_capped")
+    rows = list(cast("list[object]", declared))
+    if isinstance(capped, list):
+        rows += [r for r in cast("list[object]", capped) if isinstance(r, dict) and "port" in r]
     out: dict[str, str] = {}
-    for raw_svc in cast("list[object]", declared):
+    for raw_svc in rows:
         if not isinstance(raw_svc, dict) or "unit" not in raw_svc:
             continue
         svc = cast("dict[str, object]", raw_svc)

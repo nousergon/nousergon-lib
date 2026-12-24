@@ -770,13 +770,12 @@ def close(s3: S3Client, export: CurExport, config: LedgerConfig, month: date, no
     bucket = config.bucket
     report_key = f"{prefix}{month:%Y-%m}.json"
     # Reads in the REVERSE of the writers' order. Every writer of these keys writes the report JSON, then
-    # the .md, then latest.json: this module below, and the old job (alpha-engine-config
-    # scripts/monthly_budget_review.py write_outputs, line 1140 at 6dd38464: json, md, latest.json). So
-    # this run reads latest.json, then the .md, then the JSON last, each with its ETag, and writes each
-    # only over the version it read (_Writer.put_over). If another writer's JSON lands before our JSON
-    # read, we build from it (and keep it if it is FINAL). If it lands after, its .md and index land
-    # after our reads of them too, so our conditional puts of them fail (Changed) or its later writes
-    # replace ours: its set ends whole. The invariant holds only while every writer keeps that order.
+    # the .md, then latest.json: this module below, and the older budget-review job. So this run reads
+    # latest.json, then the .md, then the JSON last, each with its ETag, and writes each only over the
+    # version it read (_Writer.put_over). If another writer's JSON lands before our JSON read, we build
+    # from it (and keep it if it is FINAL). If it lands after, its .md and index land after our reads of
+    # them too, so our conditional puts of them fail (Changed) or its later writes replace ours: its set
+    # ends whole. The invariant holds only while every writer keeps that order.
     md_key = f"{prefix}{month:%Y-%m}.md"
     index, index_tag = _read_tagged(s3, bucket, prefix + INDEX)
     stored_md, md_tag = _get(s3, bucket, md_key)
