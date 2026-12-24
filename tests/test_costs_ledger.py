@@ -20,7 +20,7 @@ from botocore.exceptions import ClientError
 from pydantic import ValidationError
 
 from nousergon_lib.costs.ledger import config as cfg
-from nousergon_lib.costs.ledger.config import AwsSpec
+from nousergon_lib.costs.ledger.config import AwsSpec, UsageSpec
 from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period, read_current
 from nousergon_lib.costs.ledger.lines import Line, credit_split, line_forecast, trend_line
 from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, GROUP, TOTAL_ID, page_rows
@@ -37,7 +37,7 @@ from nousergon_lib.costs.ledger.store import (
     Statements,
     atomic_write,
 )
-from nousergon_lib.costs.ledger.usage import collect_usage, usage_rows
+from nousergon_lib.costs.ledger.usage import Reading, collect_usage, usage_row, usage_rows, usage_values
 from nousergon_lib.costs.ledger.window import write_window
 
 UTC = timezone.utc
@@ -432,6 +432,52 @@ def test_usage_refuses_half_a_backstop_pair(key: str) -> None:
     del raw[key]
     with pytest.raises(ValidationError, match="backstop_key and backstop_night_key go together"):
         cfg.UsageSpec.model_validate(raw)
+
+
+def test_a_label_repeated_by_the_fall_back_carries_its_zone_and_keeps_both_readings() -> None:
+    """The night clocks fall back: two UTC hours share "Sun 11-01 01:00", and the second overwrote the first."""
+    spec = UsageSpec(labels={"alpha": "Alpha"}, pace_hours=168, cap_pct=100, timezone="America/New_York")
+    resets = datetime(2026, 11, 7, 12, tzinfo=UTC)
+    now = datetime(2026, 11, 1, 8, tzinfo=UTC)
+    stored = [
+        usage_values(
+            Reading(
+                "alpha",
+                datetime(2026, 11, 1, 5, tzinfo=UTC),
+                resets,
+                10.0,
+                50.0,
+                datetime(2026, 11, 1, 5, 30, tzinfo=UTC),
+                "2026-10-31",
+            ),
+            "reading",
+            now,
+        ),
+        usage_values(
+            Reading(
+                "alpha",
+                datetime(2026, 11, 1, 6, tzinfo=UTC),
+                resets,
+                20.0,
+                60.0,
+                datetime(2026, 11, 1, 6, 30, tzinfo=UTC),
+                "2026-10-31",
+            ),
+            "reading",
+            now,
+        ),
+    ]
+    row = usage_row("alpha", resets, stored, now, spec)
+    used = cast(dict[str, float | None], row["used_pct"])
+    assert len(used) == 21  # one point per UTC hour, though two share a local hour
+    assert used["Sun 11-01 01:00 EDT"] == 10.0
+    assert used["Sun 11-01 01:00 EST"] == 20.0
+    # The three series keep identical keys.
+    assert set(used) == set(cast(dict[str, float | None], row["backstop_pct"]))
+    assert set(used) == set(cast(dict[str, float | None], row["pace_pct"]))
+    # Every other hour keeps today's form.
+    assert "Sat 10-31 08:00" in used and "Sun 11-01 00:00" in used and "Sun 11-01 03:00" in used
+    assert sum(1 for k in used if k.endswith(("EDT", "EST"))) == 2
 
 
 @pytest.mark.parametrize("pair", [{"live_meter_key": "plan.json"}, {"live_meter_model": "alpha"}])

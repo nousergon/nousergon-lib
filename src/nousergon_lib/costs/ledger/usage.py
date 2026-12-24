@@ -8,6 +8,7 @@ no row rather than a zero. A new week's earlier nights are filled once from the 
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
@@ -191,13 +192,22 @@ def _f(v: object) -> float | None:
     return num(float(str(v))) if v is not None else None
 
 
+def hour_labels(hours: Sequence[datetime], spec: UsageSpec) -> list[str]:
+    """One label per UTC hour: its local hour in ``spec.timezone``, as ``"%a %m-%d %H:00"``.
+
+    On the night the clocks fall back two UTC hours share a local hour, so a label that would repeat
+    carries the zone abbreviation (``"Sun 11-01 01:00 EDT"``, ``"Sun 11-01 01:00 EST"``) and keeps both
+    readings; every other hour keeps the plain form."""
+    tz = ZoneInfo(spec.timezone)
+    plain = [t.astimezone(tz).strftime("%a %m-%d %H:00") for t in hours]
+    repeated = {lab for lab, n in Counter(plain).items() if n > 1}
+    return [t.astimezone(tz).strftime("%a %m-%d %H:00 %Z") if lab in repeated else lab for t, lab in zip(hours, plain)]
+
+
 def usage_row(model: str, resets: datetime, stored: Sequence[Values], now: datetime, spec: UsageSpec) -> Row:
     """One chart per model: the week's hours from its start to now, with the usage reached, each night's
     backstop and the even pace."""
     tz = ZoneInfo(spec.timezone)
-
-    def label(t: datetime) -> str:
-        return t.astimezone(tz).strftime("%a %m-%d %H:00")
 
     def stamp(t: datetime) -> str:
         return t.astimezone(tz).strftime("%a %m-%d %H:%M %Z")
@@ -205,19 +215,24 @@ def usage_row(model: str, resets: datetime, stored: Sequence[Values], now: datet
     by_hour = {cast(datetime, r[1]).astimezone(UTC): r for r in stored}
     start = resets - WEEK
     end = min(now, resets).astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    hours: list[datetime] = []
+    t = start.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    while t <= end:
+        hours.append(t)
+        t += timedelta(hours=1)
+    # The labels come from the whole list of hours, so a repeated one is known before either is written.
+    labels = hour_labels(hours, spec)
     used: dict[str, float | None] = {}
     backstop: dict[str, float | None] = {}
     pace: dict[str, float | None] = {}
     line: float | None = None
-    t = start.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
-    while t <= end:
+    for t, lab in zip(hours, labels):
         rec = by_hour.get(t)
         if rec is not None and rec[4] is not None:
             line = _f(rec[4])
-        used[label(t)] = _f(rec[3]) if rec is not None else None
-        backstop[label(t)] = line
-        pace[label(t)] = pace_pct(t, resets, spec)
-        t += timedelta(hours=1)
+        used[lab] = _f(rec[3]) if rec is not None else None
+        backstop[lab] = line
+        pace[lab] = pace_pct(t, resets, spec)
     newest = next((r for r in reversed(stored) if r[3] is not None), None)
     now_pct = _f(newest[3]) if newest is not None else None
     now_line = _f(newest[4]) if newest is not None else None
