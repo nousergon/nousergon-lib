@@ -28,7 +28,8 @@ cannot follow a SUCCEEDED-but-degraded run, and the request is for the revised d
 
 ``{"drill": true}`` starts nothing, writes nothing and alerts nothing: it reads the four live dependencies a real
 request needs (the GitHub token parameter, GitHub, the market-hours gate, ``ListExecutions``) and returns
-``DRILL_OK`` or ``DRILL_FAILED`` with one reason per failed read.
+``DRILL_OK``, or logs ``DRILL_FAILED`` with one reason per failed read and raises ``DrillFailed`` through the same
+fixed-code boundary, so a failed drill shows on the function's error alarm.
 
 Every account-specific value comes from the environment; see ``Settings.from_env``.
 """
@@ -63,6 +64,7 @@ STARTED = "STARTED"
 START_FAILED = "START_FAILED"
 START_FAILED_REASON = "StartExecution failed after acceptance (see the record's start_error)."
 FAILED_CODE = "sf_recovery failed"
+DRILL_OK, DRILL_FAILED = "DRILL_OK", "DRILL_FAILED"
 FAILED_STATUSES = frozenset({"FAILED", "TIMED_OUT", "ABORTED"})
 GITHUB_OWNER = "nousergon"
 GITHUB_MAIN = "main"
@@ -527,6 +529,10 @@ def announce(cfg: Settings, sns: SNSClient, out: Json) -> None:
     sns.publish(TopicArn=cfg.alert_topic_arn, Subject=subject, Message=json.dumps(out, indent=2, sort_keys=True))
 
 
+class DrillFailed(RuntimeError):
+    """A drill read failed. Its reasons are in the drill's log line; the type name is the code that leaves."""
+
+
 def drill(cfg: Settings, clients: Clients, now_utc: datetime, decision_id: str, gh_get: GitHubGet | None) -> Json:
     """Read every live dependency a real request needs; report each failure, start and write nothing."""
     failed: list[str] = []
@@ -556,7 +562,7 @@ def drill(cfg: Settings, clients: Clients, now_utc: datetime, decision_id: str, 
         return True
 
     check("list_executions", list_one, "")
-    return outward("DRILL_FAILED" if failed else "DRILL_OK", failed, decision_id)
+    return outward(DRILL_FAILED if failed else DRILL_OK, failed, decision_id)
 
 
 def _run(
@@ -570,6 +576,8 @@ def _run(
     if "drill" in event:
         out = drill(cfg, clients, now_utc, decision_id, gh_get)
         _log(out)
+        if out["verdict"] == DRILL_FAILED:
+            raise DrillFailed  # no text: the reasons are in the line above; a return would never reach the alarm
         return out
 
     rec = decide(event, cfg, clients, now_utc, gh_get or _lazy_github(cfg, clients.ssm), decision_id)
