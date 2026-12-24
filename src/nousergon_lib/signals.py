@@ -26,9 +26,53 @@ Usage::
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import date as _date
 from datetime import timedelta as _td
-from typing import Any
+from typing import Literal, Protocol, cast
+
+
+class _S3Body(Protocol):
+    """The slice of ``botocore.response.StreamingBody`` this module reads."""
+
+    def read(self) -> bytes:
+        """Read the whole object body as bytes."""
+        ...
+
+
+class _S3GetObjectResponse(Protocol):
+    """The slice of a ``get_object`` response this module reads."""
+
+    def __getitem__(self, key: Literal["Body"], /) -> _S3Body:
+        """Return the ``Body`` stream of the response."""
+        ...
+
+
+class _S3Client(Protocol):
+    """The slice of ``boto3.client("s3")`` this module calls.
+
+    boto3 generates client methods at runtime from service JSON, so there is
+    no static signature to import; this structural protocol names exactly the
+    call and its keywords instead of ``Any``.
+    """
+
+    def get_object(self, *, Bucket: str, Key: str) -> _S3GetObjectResponse:
+        """Fetch one object; boto3 spells the keywords ``Bucket`` and ``Key``."""
+        ...
+
+
+class _ClientErrorResponse(Protocol):
+    """The shape of ``ClientError.response`` this module reads.
+
+    botocore types ``ClientError.response`` as ``dict[str, Any]`` because the
+    document is the service's own error JSON; this protocol names the nested
+    string mapping the Error/Code lookup actually needs instead.
+    """
+
+    @property
+    def response(self) -> Mapping[str, Mapping[str, str]]:
+        """The parsed error document, e.g. ``{"Error": {"Code": "NoSuchKey"}}``."""
+        ...
 
 
 def fallback_research_date_keys(
@@ -78,10 +122,10 @@ def fallback_research_date_keys(
 
 
 def try_read_s3_json(
-    s3_client: Any,
+    s3_client: _S3Client,
     bucket: str,
     key: str,
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     """Read a single S3 JSON object, returning ``None`` on a resolvable miss.
 
     This is deliberately forgiving on transient errors (permission,
@@ -114,9 +158,12 @@ def try_read_s3_json(
         body = obj["Body"].read()
         if not body:
             return None
-        return json.loads(body.decode("utf-8"))
+        # The document is not checked here: whatever JSON the object holds is
+        # returned as-is, and a caller that needs a shape validates it itself.
+        return cast("dict[str, object]", json.loads(body.decode("utf-8")))
     except ClientError as e:
-        code = e.response.get("Error", {}).get("Code", "")
+        error = cast("_ClientErrorResponse", e)
+        code = error.response.get("Error", {}).get("Code", "")
         # "NoSuchKey", "AccessDenied", 403, 404 — these are expected for
         # a key that simply doesn't exist or isn't readable.
         if code in ("NoSuchKey", "AccessDenied", "403", "404"):
@@ -127,10 +174,10 @@ def try_read_s3_json(
 
 
 def load_json_with_fallback(
-    s3_client: Any,
+    s3_client: _S3Client,
     bucket: str,
     keys: list[str],
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     """Walk a priority-ordered list of S3 keys, returning the first payload found.
 
     Parameters
