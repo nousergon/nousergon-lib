@@ -66,33 +66,6 @@ def test_an_unreadable_registry_file_writes_a_partial_component_table(
     assert "unclosed" not in capsys.readouterr().out
 
 
-@mock_aws
-def test_one_unreadable_check_does_not_stop_the_others_being_written(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    client = boto3.client("s3", region_name="us-east-1")
-    client.create_bucket(Bucket=BUCKET)
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    monkeypatch.setenv("GITHUB_TOKEN", "t")
-    monkeypatch.setenv("DATABASE_URL", "postgresql://example")
-    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
-    found = rows(tmp_path, {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
-                                      "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n"})
-    written: list[list[str]] = []
-
-    def stored(_url: str, _schema: str, _rows: object, kept: list[str]) -> bool:
-        written.append(kept)
-        return True
-
-    monkeypatch.setattr(console_metrics, "read_registry", lambda *_args: (found, "0" * 40))
-    monkeypatch.setattr(console_metrics, "read_results", lambda *_args: ({}, [], {"a": "ValidationError"}))
-    monkeypatch.setattr(console_metrics, "store", stored)
-    code = console_metrics.main(["--bucket", BUCKET, "--registry-repo", "example/registry", "--cadence-minutes", "60",
-                                 "--grace-minutes", "30", "--publish"])
-    assert code == 1
-    assert written == [["a"]]
-
-
 def test_a_component_without_a_result_reads_as_healthy(tmp_path: Path) -> None:
     found = rows(tmp_path, {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
                                       "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n"})
@@ -147,24 +120,6 @@ def test_a_check_that_could_not_be_read_keeps_no_result_from_an_earlier_run(serv
     with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
         cursor.execute("SELECT component_id, state FROM console.component_now ORDER BY 1")
         assert cursor.fetchall() == [("a", "ok"), ("b", "unknown")]
-
-
-def test_an_unreadable_check_keeps_its_last_result(server: str, tmp_path: Path) -> None:
-    found = rows(tmp_path, {
-        "a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\nsubstrate: shared-box\n"
-                  "origin: systemd:x\ncadence_minutes: 60\n",
-        "b.yaml": "component_id: b\nowning_repo: example\nlifecycle: in-service\nsubstrate: shared-box\n"
-                  "origin: systemd:y\ncadence_minutes: 60\n",
-    })
-    now = datetime.now(timezone.utc)
-    both = {name: Result(name, "ok", "fine", now, 60, None) for name in ("a", "b")}
-    _ = console_metrics.store(server, "console", console_metrics.tables(found, both, [], now))
-    _ = console_metrics.store(server, "console", console_metrics.tables(found, {"a": both["a"]}, [], now), ["b"])
-    import psycopg2
-
-    with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
-        cursor.execute("SELECT component_id, state FROM console.component_now ORDER BY 1")
-        assert cursor.fetchall() == [("a", "ok"), ("b", "ok")]
 
 
 @mock_aws
@@ -290,12 +245,17 @@ def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(
     assert shown("unknown")["release"] == "attention", "the last result stays while the file can't be read"
     client.put_object(Bucket=BUCKET, Key="ops/checks/own/latest.json", Body=b"not JSON")
     assert shown("unknown") == {"release": "attention", "own": "ok", "ungraded": "unknown", "bound": "ok", "health": "ok"}
-    # The home page got a result that the database missed, and then the source can't be read.
-    put("own/latest", {**record("own", 1), "status": "error", "run_id": "r9"})
-    monkeypatch.setenv("DATABASE_URL", "postgresql://127.0.0.1:1/none")
-    assert {item.key: item.state for item in console_metrics.measure(options, now)}["store"] == "unknown"
-    monkeypatch.setenv("DATABASE_URL", server)
-    client.put_object(Bucket=BUCKET, Key="ops/checks/own/latest.json", Body=b"not JSON")
-    assert shown("unknown")["own"] == "error"
+    # The home page changed and the database missed it, once with a new result and once without the old one, and then
+    # the source can't be read: neither may leave the database with what the page no longer shows.
+    for key, body, name, state in (("own/latest", {**record("own", 1), "status": "error", "run_id": "r9"}, "own", "error"),
+                                   ("health/rows", graded(1, "ungraded"), "release", "unknown")):
+        put(key, body)
+        monkeypatch.setenv("DATABASE_URL", "postgresql://127.0.0.1:1/none")
+        assert {item.key: item.state for item in console_metrics.measure(options, now)}["store"] == "unknown"
+        monkeypatch.setenv("DATABASE_URL", server)
+        client.put_object(Bucket=BUCKET, Key=f"ops/checks/{key}.json", Body=b"not JSON")
+        assert shown("unknown")[name] == state
+    put("own/latest", record("own", 5))
+    assert shown("unknown")["own"] == "ok", "a file that went back in time counts on both"
     client.put_object(Bucket=BUCKET, Key="ops/checks/console-metrics/rows.json", Body=b"not JSON")
     assert {item.key: item.state for item in console_metrics.measure(options, now)}["store"] == "unknown"

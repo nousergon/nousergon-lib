@@ -11,7 +11,7 @@ where the console's dashboards read them:
 - ``check_result``: the newest ``latest.json`` that :func:`nousergon_lib.run_check.run_check` published for each
   check a component reports through. A component reports through its own id unless its row names another check
   under ``state_from``, as an event-driven component does when a scheduled check tests it. A check with no file
-  has no row, which the console shows as unknown, never as healthy. An older file never replaces a newer row.
+  has no row, which the console shows as unknown, never as healthy. The table is replaced in each run.
   A row that names CloudWatch ``alarms`` instead of a check gets its result from them, under its own id and as of
   this read: the worst state counts, ``ALARM`` before not enough data before ``OK``. An alarm that could not
   be read, or does not exist, shows as unknown and the run's verdict names it.
@@ -174,16 +174,11 @@ UPSERT_COMPONENT = """INSERT INTO component (component_id, product, owning_repo,
         lifecycle = excluded.lifecycle, cadence_minutes = excluded.cadence_minutes, state_from = excluded.state_from,
         declared_metrics = excluded.declared_metrics, loaded_at = excluded.loaded_at"""
 DELETE_GONE = "DELETE FROM component WHERE component_id <> ALL(%s)"
-#: A check with no result this run, because its file is missing or it is no longer declared, keeps no result:
-#: an old one would show its last state as current until it aged to stale. A check whose file could not be read is
-#: kept: its last result ages to stale on the page while the run's verdict names it.
-DELETE_UNREAD = "DELETE FROM check_result WHERE check_id <> ALL(%s)"
-UPSERT_RESULT = """INSERT INTO check_result (check_id, status, summary, ran_at, cadence_minutes, run_id, loaded_at)
-    VALUES (%s, %s, %s, %s, %s, %s, %s)
-    ON CONFLICT (check_id) DO UPDATE SET status = excluded.status, summary = excluded.summary,
-        ran_at = excluded.ran_at, cadence_minutes = excluded.cadence_minutes, run_id = excluded.run_id,
-        loaded_at = excluded.loaded_at
-    WHERE excluded.ran_at >= check_result.ran_at"""
+#: The table is what this run wrote to ``rows.json``, no more and no less, so that a run after a failed write leaves
+#: nothing behind that the home page doesn't show. What an unread check keeps is decided once, in ``last_results``.
+DELETE_RESULTS = "DELETE FROM check_result"
+INSERT_RESULT = """INSERT INTO check_result (check_id, status, summary, ran_at, cadence_minutes, run_id, loaded_at)
+    VALUES (%s, %s, %s, %s, %s, %s, %s)"""
 UPSERT_METRIC = """INSERT INTO metric_day (check_id, metric, subject, day, value, unit, block, run_id, loaded_at)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
     ON CONFLICT (check_id, metric, subject, day) DO UPDATE SET value = excluded.value, unit = excluded.unit,
@@ -578,7 +573,7 @@ def component_rows(found: Sequence[Component], results: Mapping[str, Result], st
 def last_results(s3: _S3, bucket: str, check_id: str, wanted: Collection[str]) -> dict[str, Result]:
     """The results named in ``wanted`` that the last ``rows.json`` of this job shows.
 
-    It is written before the database, so it is never the older of the two. The run writes these results to both again,
+    That file is the only place a result is kept from: the database is replaced by what the file shows, in every run,
     which also repairs a database that missed a write.
 
     A missing file has none. One that can't be read raises, so that the run doesn't replace it with less.
@@ -612,10 +607,8 @@ def tables(found: Sequence[Component], results: Mapping[str, Result], metric_row
     )
 
 
-def store(database_url: str, schema: str, rows: Tables, kept: Sequence[str] = ()) -> bool:
+def store(database_url: str, schema: str, rows: Tables) -> bool:
     """Write the three tables and the views in one connection and one transaction.
-
-    ``kept`` names checks whose files could not be read this run: their last result stays.
 
     ``run_success_7d`` reads ``component_run_day``, which success_share creates. Until it exists that view is not
     made and this returns ``False``; everything else is still written.
@@ -637,8 +630,8 @@ def store(database_url: str, schema: str, rows: Tables, kept: Sequence[str] = ()
             cursor.execute(RUN_VIEW)
         cursor.executemany(UPSERT_COMPONENT, rows.component)
         cursor.execute(DELETE_GONE, ([row[0] for row in rows.component],))
-        cursor.executemany(UPSERT_RESULT, rows.check_result)
-        cursor.execute(DELETE_UNREAD, ([row[0] for row in rows.check_result] + list(kept),))
+        cursor.execute(DELETE_RESULTS)
+        cursor.executemany(INSERT_RESULT, rows.check_result)
         cursor.executemany(UPSERT_METRIC, rows.metric_day)
     return runs
 
@@ -733,15 +726,14 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
         print(json.dumps({"metric_rows": len(rows.metric_day)}), flush=True)
         return [*measured, stated("store", True, "nothing written: a dry run")]
     try:
-        runs = store(database_url, options.schema, rows, kept)
+        runs = store(database_url, options.schema, rows)
     except Exception as exc:  # noqa: BLE001 - the transaction rolled back, so nothing was written
         return [*measured, stated("store", False, f"nothing written: {failure_location(exc)}")]
     written = (f"wrote {len(rows.component)} components, {len(rows.check_result)} results and "
                f"{len(rows.metric_day)} metric rows")
-    kept = [check_id for check_id in unreadable if check_id not in results]
-    if kept:
+    if again := shown.keys() - results.keys():
         # One producer's bad file must not freeze every other check's page; it keeps its last result.
-        written += f", and kept the last result of {len(kept)} checks that could not be read"
+        written += f", {len(again)} of them the last result of a check that could not be read"
     if not runs:
         return [*measured, stated("store", False, f"{written}; run_success_7d not made: component_run_day is missing")]
     return [*measured, stated("store", True, written)]
