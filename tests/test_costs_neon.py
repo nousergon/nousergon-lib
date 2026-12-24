@@ -528,3 +528,94 @@ def test_main_runs_the_check_and_refuses_a_bad_config(tmp_path: Path, monkeypatc
     )
     monkeypatch.setitem(__import__("sys").modules, "boto3", type("B", (), {"client": staticmethod(lambda name: None)}))
     assert neon.main(["--config", str(good)]) == 1  # a dry run exits 1 by run_check's rule
+
+
+def store_frozen(s3: FakeS3, fake: FakeNeon, pids: list[str], *, period: str = PERIOD) -> None:
+    """Yesterday's snapshot holds today's counters for ``pids``: Neon's reading did not move in a day."""
+    s3.store(NOW - 2 * DAY, {A: 0})
+    body = {
+        "checked_at": (NOW - DAY).isoformat(),
+        "projects": {
+            pid: {
+                "consumption_period_start": period,
+                "raw": {name: fake.projects[pid][name] for name in neon.FROZEN_COUNTERS},
+            }
+            for pid in pids
+        },
+    }
+    s3.objects["example-bucket/ops/example_neon/2031-03-13.json"] = json.dumps(body).encode()
+
+
+def test_a_frozen_day_is_an_unknown_awake_share_never_ok(world):
+    fake, s3 = world
+    store_frozen(s3, fake, [A])  # the day before yesterday's share would be low enough to pass
+    measured = run(world)
+    assert measured[f"{A}:awake"].state == "unknown"
+    assert "frozen" in measured[f"{A}:awake"].detail
+    alpha = s3.snapshot("latest")["projects"][A]
+    assert alpha["reading_freshness"] == {"level": "STALE_READING", "counters_unchanged_since": (NOW - DAY).isoformat()}
+    assert alpha["awake_share"] is None
+    assert s3.snapshot("latest")["projects"][B]["reading_freshness"] == {"level": "OK"}
+    assert measured["snapshot"].state == "ok"  # one project frozen is stated by its awake key
+
+
+def test_a_stored_frozen_day_is_not_used_by_the_next_run(world):
+    fake, s3 = world
+    store_frozen(s3, fake, [A])
+    run(world)
+    later = neon.awake_from(
+        neon._Previous.model_validate_json(s3.objects["example-bucket/ops/example_neon/latest.json"]), A, NOW.date()
+    )
+    assert later is None
+
+
+def test_one_moved_counter_or_a_new_period_is_not_frozen(world):
+    fake, s3 = world
+    store_frozen(s3, fake, [A], period="2031-02-01T00:00:00Z")
+    assert s3.snapshot("2031-03-13")  # stored
+    run(world)
+    assert s3.snapshot("latest")["projects"][A]["reading_freshness"] == {"level": "OK"}
+    store_frozen(s3, fake, [A])
+    fake.projects[A]["data_transfer_bytes"] += 1
+    run(world)
+    assert s3.snapshot("latest")["projects"][A]["reading_freshness"] == {"level": "OK"}
+
+
+@pytest.mark.parametrize("publish", [True, False])
+def test_every_declared_project_frozen_makes_the_snapshot_attention(world, publish):
+    fake, s3 = world
+    store_frozen(s3, fake, [A, B])
+    measured = run(world, publish=publish)
+    assert measured["snapshot"].state == "attention"
+    assert "frozen" in measured["snapshot"].detail
+
+
+def test_an_axis_without_a_reading_is_left_out_of_the_snapshot(world):
+    fake, s3 = world
+    healthy_history(s3)
+    fake.projects[B]["synthetic_storage_size"] = None
+    measured = run(world)
+    assert measured[f"{B}:storage"].state == "unknown"
+    beta = s3.snapshot("latest")["projects"][B]
+    assert set(beta["axes"]) == {"compute", "transfer"}
+    for entry in s3.snapshot("latest")["projects"].values():  # what aws_spend_monitor's Neon line formats
+        for axis in entry["axes"].values():
+            assert f"{axis.get('used', 0):.2f}"
+
+
+def test_the_awake_alarm_needs_a_daily_cadence():
+    with pytest.raises(ValueError, match="cadence_minutes must be 1440"):
+        config(cadence_minutes=60, grace_minutes=10)
+    projects = {B: config().projects[B].model_dump()}
+    assert config(cadence_minutes=60, grace_minutes=10, projects=projects).cadence_minutes == 60
+
+
+@pytest.mark.parametrize("start", ["not-a-date", "2031-03-01T00:00:00"])
+def test_a_malformed_period_start_makes_that_project_unknown(world, start):
+    fake, s3 = world
+    healthy_history(s3)
+    fake.projects[A]["consumption_period_start"] = start
+    measured = run(world)
+    assert {measured[f"{A}:{key}"].state for key in ("compute", "awake", "quota", "max_cu")} == {"unknown"}
+    assert "consumption_period_start" in measured[f"{A}:compute"].detail
+    assert measured[f"{B}:compute"].state == "ok"

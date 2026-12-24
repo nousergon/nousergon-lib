@@ -15,20 +15,26 @@ The check states, for each project the config declares (``<id>`` is the Neon pro
   compute was awake, from ``active_time_seconds`` between two daily snapshots taken
   ``cadence_minutes`` apart (plus or minus ``grace_minutes``). ``attention`` when each of the last
   ``awake_days`` daily shares is above the percent. Across a billing-period start the counters restart,
-  so that day's share is read from the period start. ``unknown`` only when a missing day could change
-  the answer.
+  so that day's share is read from the period start. ``unknown`` when a missing day could change the
+  answer, and always when today's reading is frozen: ``active_time_seconds``, ``compute_time_seconds`` and
+  ``data_transfer_bytes`` all equal to the day before's, in the same period. A frozen counter would read
+  as 0% awake. The snapshot marks that project ``reading_freshness.level: STALE_READING``, and the
+  ``snapshot`` key is ``attention`` when every declared project is frozen.
 * ``<id>:quota``: the live ``settings.quota.compute_time_seconds`` against the declared one. A project
   declared ``limits: alert_only`` must have no quota; 0 and absent both mean none.
 * ``<id>:max_cu``: every endpoint's ``autoscaling_limit_max_cu`` against the declared value.
 
 And once: ``projects`` (``attention`` for a project in the organisation that the config does not
-declare), ``plan`` (the organisation's plan against the declared one) and ``snapshot``.
+declare), ``plan`` (the organisation's plan against the declared one) and ``snapshot``. A project whose
+``consumption_period_start`` is not a time with a zone has every key ``unknown``. The awake alarm needs
+``cadence_minutes: 1440``.
 
 The snapshot is the day's reading, written with ``--publish`` to ``snapshot_key`` with ``{day}`` set to
 the UTC date and again with ``{day}`` set to ``latest``. Its shape follows the earlier daily usage monitor's,
 so readers of that one keep working: ``checked_at``, ``plan``, ``level`` and, per project id, ``name``,
 ``consumption_period_start``, ``consumption_period_end``, ``axes.<axis>.{used, unit, quota, level}``,
-``endpoints``, ``raw`` (the project's counters) and the v2 figures. The awake share is read back from it.
+``endpoints``, ``raw`` (the project's counters), ``reading_freshness`` and the v2 figures. An axis
+without a reading is left out of ``axes``. The awake share is read back from it.
 """
 
 from __future__ import annotations
@@ -65,6 +71,10 @@ V2_PAGE_LIMIT = 100
 V2_METRICS = {"compute": "compute_unit_seconds", "transfer": "public_network_transfer_bytes"}
 BYTES_PER_GB = 1e9
 SECONDS_PER_HOUR = 3600.0
+#: The awake share compares one day's snapshot with the next, so it needs a daily cadence.
+MINUTES_PER_DAY = 1440
+#: The counters that must all stand still, from one daily snapshot to the next, for a reading to count as frozen.
+FROZEN_COUNTERS = ("active_time_seconds", "compute_time_seconds", "data_transfer_bytes")
 SCHEMA_VERSION = 5
 AXES = ("compute", "transfer", "storage")
 UNITS = {"compute": "CU-h", "transfer": "GB", "storage": "GB"}
@@ -127,6 +137,14 @@ class NeonConfig(_Model):
     #: An S3 key holding ``{day}`` once; it is written for the UTC date and for ``latest``.
     snapshot_key: Annotated[str, Field(pattern=r"^[^/\s][^\s{}]*\{day\}[^\s{}]*$")]
     projects: Annotated[dict[Annotated[str, Field(pattern=r"^[a-z0-9-]+$")], ProjectSpec], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def _awake_needs_a_daily_cadence(self) -> Self:
+        if self.cadence_minutes != MINUTES_PER_DAY and any(
+            spec.awake_max_percent is not None for spec in self.projects.values()
+        ):
+            raise ValueError("the awake alarm compares daily snapshots, so cadence_minutes must be 1440")
+        return self
 
 
 # -- Neon's answers: only the fields read here; anything else is ignored. --
@@ -222,6 +240,8 @@ class Usage(_Answer):
 
 class _PreviousRaw(_Answer):
     active_time_seconds: float | None = None
+    compute_time_seconds: float | None = None
+    data_transfer_bytes: float | None = None
 
 
 class _PreviousFreshness(_Answer):
@@ -375,6 +395,13 @@ def _number(value: float | None) -> float:
 
 def read_project(api: Api, pid: str, usage: Mapping[str, Usage]) -> Reading:
     project = _ProjectDetail.model_validate_json(api.get(f"/projects/{pid}")).project
+    if project.consumption_period_start is not None:
+        try:
+            start = _parse(project.consumption_period_start)
+        except ValueError:
+            raise NeonError("the project's consumption_period_start is not a date and time") from None
+        if start.tzinfo is None:
+            raise NeonError("the project's consumption_period_start has no time zone")
     endpoints = _Endpoints.model_validate_json(api.get(f"/projects/{pid}/endpoints")).endpoints
     return Reading(project=project, endpoints=endpoints, usage=usage.get(pid))
 
@@ -457,6 +484,21 @@ def awake_from(previous: _Previous | None, pid: str, day: date) -> AwakeReading 
     return AwakeReading(at=previous.checked_at, period=entry.consumption_period_start, seconds=seconds)
 
 
+def frozen_since(previous: _Previous | None, pid: str, day: date, reading: Reading, now: datetime) -> str | None:
+    """When ``day``'s snapshot has this project in the same billing period with every one of
+    :data:`FROZEN_COUNTERS` equal to now, that snapshot's time; else ``None``. A frozen reading would
+    make the awake share 0% and pass, so it is never graded."""
+    if previous is None or previous.checked_at.astimezone(timezone.utc).date() != day:
+        return None
+    entry = previous.projects.get(pid)
+    if entry is None or entry.raw is None or entry.consumption_period_start != reading.period_start(now):
+        return None
+    before, after = entry.raw.model_dump(), reading.project.model_dump()
+    if all(before[name] is not None and before[name] == after[name] for name in FROZEN_COUNTERS):
+        return previous.checked_at.isoformat()
+    return None
+
+
 def awake_share(before: AwakeReading | None, after: AwakeReading | None, config: NeonConfig) -> float | None:
     """Awake seconds per wall-clock second between two readings one cadence apart, or ``None``."""
     if before is None or after is None:
@@ -492,7 +534,12 @@ def grade_awake(limit: float, shares: Sequence[float | None]) -> tuple[State, st
 
 
 def _snapshot_entry(
-    reading: Reading, spec: ProjectSpec | None, now: datetime, config: NeonConfig, share: float | None
+    reading: Reading,
+    spec: ProjectSpec | None,
+    now: datetime,
+    config: NeonConfig,
+    share: float | None,
+    frozen: str | None,
 ) -> dict[str, object]:
     project = reading.project
     lines = {"compute": spec.compute_cu_hours, "transfer": spec.transfer_gb, "storage": spec.storage_gb} if spec else {}
@@ -501,8 +548,7 @@ def _snapshot_entry(
         try:
             used = reading.used(axis)
         except NeonError:
-            axes[axis] = {"used": None, "unit": UNITS[axis], "quota": lines.get(axis), "level": "UNCONFIGURED"}
-            continue
+            continue  # no reading: left out, because readers format "used" as a number
         axes[axis] = {
             "used": round(used, 4),
             "unit": UNITS[axis],
@@ -526,6 +572,9 @@ def _snapshot_entry(
             project.settings.quota.compute_time_seconds if project.settings and project.settings.quota else None
         ),
         "awake_share": None if share is None else round(share, 4),
+        "reading_freshness": (
+            {"level": "STALE_READING", "counters_unchanged_since": frozen} if frozen else {"level": "OK"}
+        ),
     }
 
 
@@ -605,6 +654,7 @@ def measure(
     stored: dict[date, _Previous | None] = {}
     today = now.astimezone(timezone.utc).date()
     shares: dict[str, float | None] = {}
+    frozen: dict[str, str | None] = {}
     for pid, spec in config.projects.items():
         keys = [f"{pid}:{axis}" for axis in AXES] + [f"{pid}:quota", f"{pid}:max_cu"]
         keys += [f"{pid}:awake"] if spec.awake_max_percent is not None else []
@@ -628,24 +678,28 @@ def measure(
         for key, grade in (("quota", grade_quota), ("max_cu", grade_max_cu)):
             st, detail = grade(spec, reading)
             state(f"{pid}:{key}", st, f"{name}: {detail}")
-        current = None
-        if reading.project.active_time_seconds is not None:
-            current = AwakeReading(
-                at=now, period=reading.period_start(now), seconds=reading.project.active_time_seconds
-            )
         days = [today - timedelta(days=back) for back in range(config.awake_days, 0, -1)]
         for day in days:
             if day not in stored:
                 stored[day] = _read_previous(s3, config, day)
+        frozen[pid] = frozen_since(stored[days[-1]], pid, days[-1], reading, now)
+        current = None
+        if reading.project.active_time_seconds is not None and frozen[pid] is None:
+            current = AwakeReading(
+                at=now, period=reading.period_start(now), seconds=reading.project.active_time_seconds
+            )
         chain = [awake_from(stored[day], pid, day) for day in days] + [current]
         daily = [awake_share(before, after, config) for before, after in zip(chain[:-1], chain[1:])]
         shares[pid] = daily[-1]
         if spec.awake_max_percent is not None:
             st, detail = grade_awake(spec.awake_max_percent, daily)
+            if frozen[pid] is not None:  # a frozen day must never pass on the strength of an earlier one
+                st = "unknown"
+                detail += f"; the counters are unchanged since {frozen[pid]}: Neon's reading is frozen"
             state(f"{pid}:awake", st, f"{name}: {detail}", None if daily[-1] is None else round(100 * daily[-1], 2))
 
     projects = {
-        pid: _snapshot_entry(reading, config.projects.get(pid), now, config, shares.get(pid))
+        pid: _snapshot_entry(reading, config.projects.get(pid), now, config, shares.get(pid), frozen.get(pid))
         for pid, reading in readings.items()
     }
     levels = [
@@ -662,9 +716,10 @@ def measure(
     }
     if failures:
         state("snapshot", "unknown", f"not written: {len(failures)} project(s) could not be read")
-    elif not publish:
-        state("snapshot", "ok", "complete; a dry run does not write it")
-    else:
+        return out
+    stale = bool(frozen) and all(since is not None for since in frozen.values())
+    written = "complete; a dry run does not write it"
+    if publish:
         try:
             body = json.dumps(snapshot, indent=2).encode()
             for day in (today.isoformat(), "latest"):
@@ -674,9 +729,19 @@ def measure(
                     Body=body,
                     ContentType="application/json",
                 )
-            state("snapshot", "ok", "written")
+            written = "written"
         except Exception as exc:  # noqa: BLE001
             state("snapshot", "unknown", f"may not have been written: {_reason(exc)}")
+            return out
+    if stale:
+        state(
+            "snapshot",
+            "attention",
+            f"{written}, but every declared project's counters are unchanged since the day before: Neon's reading "
+            "is frozen, so usage and awake shares are not current. Check Neon's status",
+        )
+    else:
+        state("snapshot", "ok", written)
     return out
 
 
