@@ -262,6 +262,7 @@ def test_no_run_is_ever_short_because_systemctl_answers_in_another_form(
     release = host.commit()
     assert host.deploy() == "ok"
     monkeypatch.setattr(deploy_idle, "_remote_id", lambda *_: release.name)  # no GitHub here
+    _ = (ROOT / "github-app.yaml").write_text("")  # host_deploy writes it before it fetches
     deploy_idle.remember(ROOT, {
         "component": PRODUCT, "started": time.time(), "folder": "", "token": "", "files": deploy_idle.files(ROOT),
         "units": [WORKER, SLOT, TICK], "health": [], "report": ["cat", str(STATE)],
