@@ -245,17 +245,9 @@ class Deploy(LockSource):
         return self
 
 
-class OwnDeployer(LockSource):
-    """A product whose own package reads its deploy section and installs it. Of that section only `release` is read."""
-
-    #: Writes the units to `{units}`.
-    render: Argv
-
-
 class ProductCheck(_Section):
     """A product's `check.yaml`."""
 
-    own_deployer: OwnDeployer | None = None
     #: Run in the built release. Each must exit 0. `{repository}` is the root of the configuration repository.
     commands: tuple[Argv, ...] = ()
     #: Its pin is 0.0.0 until its first release exists. Refused with any other pin, so it is removed then.
@@ -836,14 +828,10 @@ def _check_product(
     source = root / "source"
     config, beside = source / file, source / file.with_name("check.yaml")
     extra = _validated(ProductCheck, _document(beside), "check.yaml") if beside.exists() else ProductCheck()
-    own, block = extra.own_deployer, None
-    if own:
-        release, wanted = _own_release(config), _own_spec(own, file)
-    else:
-        block = load(config, other_release=True)
-        if block.source.config != file:
-            raise Refused("deploy.source.config names another file than this one")
-        release, wanted = block.release, spec(block)
+    block = load(config, other_release=True)
+    if block.source.config != file:
+        raise Refused("deploy.source.config names another file than this one")
+    release, wanted = block.release, spec(block)
     if (release.version == "0.0.0") != extra.first_release:
         raise Refused("deploy.release is 0.0.0 exactly while check.yaml says `first_release: true`")
     if (source / file.with_name("expected-units")).is_dir() != extra.expected_units:
@@ -851,7 +839,7 @@ def _check_product(
     if release.staged and (source / file.with_name("deploy-alarm.json")).exists():
         raise Refused("a staged product has no deploy-alarm.json: delete it, or set staged to false")
     if extra.first_release:
-        if own or not release.staged:
+        if not release.staged:
             raise Refused("only a staged product may wait for its first release")
         check(config, load(config))
         return None
@@ -860,7 +848,7 @@ def _check_product(
         pin = wanted.load_pin(path)
         python = Path(pin.python).name  # the host's path; here, this interpreter or one on PATH
         same = python == f"python{sys.version_info.major}.{sys.version_info.minor}"
-        return replace(pin, python=sys.executable if same or own else python, prepare=())
+        return replace(pin, python=sys.executable if same else python, prepare=())
 
     run = partial(run_command, show_failure=True)
     deployer = _UvDeployer(replace(wanted, root=root, load_pin=load_pin), run=run, fetch_url=fetch)
@@ -873,7 +861,7 @@ def _check_product(
     deployer.build(built)
 
     python = str(built / "venv/bin/python")
-    package = own.package if own else block.package if block else ""
+    package = block.package
     if not package:
         raise Refused("deploy.package is missing: it names what deploy.release.version is the version of")
     installed = run([python, "-I", "-c", "import importlib.metadata as m, sys; print(m.version(sys.argv[1]))", package])
@@ -881,18 +869,17 @@ def _check_product(
         raise Refused("the lock installs another version of deploy.package than deploy.release.version")
     values = {"release": built, "config": built / "config" / file.name, "repository": source}
     checks = {f"check.yaml: commands[{number}]": _filled(argv, values) for number, argv in enumerate(extra.commands)}
-    if block:
-        host_deploy = [python, "-I", "-m", "nousergon_lib.host_deploy", "--config", str(values["config"])]
-        checks["host_deploy check"] = [*host_deploy, "check"]
-        if not release.staged:
-            checks["deploy-alarm.json"] = [*host_deploy, "contract", "--alarm", str(built / "config/deploy-alarm.json")]
+    host_deploy = [python, "-I", "-m", "nousergon_lib.host_deploy", "--config", str(values["config"])]
+    checks["host_deploy check"] = [*host_deploy, "check"]
+    if not release.staged:
+        checks["deploy-alarm.json"] = [*host_deploy, "contract", "--alarm", str(built / "config/deploy-alarm.json")]
     for place, argv in checks.items():
         try:
             _ = run(argv)
         except CommandFailed as failure:
             raise Refused(f"{place} exited {failure.returncode}") from None
     rendered = _unit_lines(built / "systemd")
-    if block and not release.staged:
+    if not release.staged:
         _check_deploy_home(block, rendered)
     for unit in sorted(rendered):
         for _, name in retired_names_in("\n".join(rendered[unit]), retired):
@@ -949,53 +936,6 @@ def _unit_lines(folder: Path) -> dict[str, list[str]]:
         path.name: [line for line in path.read_text().splitlines() if not line.lstrip().startswith(("#", ";"))]
         for path in folder.iterdir()
     }
-
-
-def _own_release(config: Path) -> Release:
-    section = _deploy_section(config)
-    release = cast(dict[str, object], section).get("release") if isinstance(section, dict) else None
-    return _validated(Release, release, "deploy", "release")
-
-
-def _own_spec(own: OwnDeployer, file: Path) -> ReleaseSpec:
-    """Enough of a `ReleaseSpec` to build the product here. It is staged, because another deployer owns its units."""
-
-    def load_pin(config: Path) -> ReleasePin:
-        release = _own_release(config)
-        return ReleasePin(
-            version=release.version,
-            lock_sha256=release.lock_sha256,
-            units=Units(),
-            python=sys.executable,
-            user="",
-            group="",
-            home=Path("/"),
-            health_seconds=0,
-            package=own.package,
-            lock_asset=own.lock_asset,
-            release_url_template=own.release_url_template,
-            lock_path=own.lock_path,
-            staged=True,
-        )
-
-    def render_units(release: Path, directory: Path, run: Run) -> None:
-        _ = run(_filled(own.render, {"release": release, "config": release / "config" / file.name, "units": directory}))
-
-    def health_probe(_current: Path, _run: Run) -> HealthObservation:
-        raise Refused("a product with its own deployer has no health probe here")
-
-    return ReleaseSpec(
-        product=own.package,
-        root=Path("/"),
-        source_repo="",
-        config_path=file,
-        load_pin=load_pin,
-        render_units=render_units,
-        qualify_argv=lambda _release, _rehearsal: (),
-        health_probe=health_probe,
-        metric_namespace="",
-        metric_region="",
-    )
 
 
 if __name__ == "__main__":

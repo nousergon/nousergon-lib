@@ -480,13 +480,7 @@ def test_a_units_folder_with_anything_but_supported_unit_files_is_refused_by_che
     assert "is not a unit file" in refused(config, capsys)
 
 
-OWN_DEPLOY = {"release": {"version": "2.0", "lock_sha256": hashlib.sha256(LOCK).hexdigest()}, "unknown_here": 1}
 OWN_CHECK = {
-    "own_deployer": {
-        "package": "own",
-        "lock_path": "own/host.lock",
-        "render": ["{release}/venv/bin/own", "render", "{units}"],
-    },
     "commands": [["{release}/venv/bin/own", "check", "{config}", "{repository}/own/config.yaml"]],
     "expected_units": True,
 }
@@ -520,7 +514,8 @@ server {
 
 
 class Repository:
-    """A Git repository with a product of this module's, one that deploys itself and one that waits for a release."""
+    """A Git repository with a product that installs units/, a staged one that renders its units and one that waits
+    for a release."""
 
     def __init__(self, host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.host, self.root = host, tmp_path / "repository"
@@ -535,7 +530,15 @@ class Repository:
             },
         )
         _ = host.write(self.root / "example")
-        self.put("own/config.yaml", {"deploy": OWN_DEPLOY})
+        own = host.block | {
+            "product": "own",
+            "package": "own",
+            "release": {"version": "2.0", "lock_sha256": hashlib.sha256(LOCK).hexdigest(), "staged": True},
+            "source": {"repository": "example/host-config", "config": "own/config.yaml"},
+            "lock_path": "own/host.lock",
+            "render": ["{release}/venv/bin/own", "render", "{units}"],
+        }
+        self.put("own/config.yaml", {"deploy": own})
         self.put("own/check.yaml", OWN_CHECK)
         self.put("own/host.lock", LOCK.decode())
         self.put("own/expected-units/own.service", "# written by hand\n[Service]\n")
