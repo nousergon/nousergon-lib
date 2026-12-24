@@ -13,7 +13,9 @@ An existing prompt corpus usually strands static content already, so a hard
 threshold would fail every change on day one and be switched off within a
 week. Instead each template's count is recorded in a baseline file, and the
 gate is directional: a count may fall, never rise. New prefix templates must
-declare themselves. Each baseline entry is a standing invitation to lower it.
+declare themselves, and an entry whose template is gone fails too. Each
+baseline entry is a standing invitation to lower it. The placeholders that
+count as volatile are in ``VOLATILE_PLACEHOLDERS``.
 
 ROLE MATTERS, OR THE LINT IS NOISE
 `*_user.txt` templates are the post-breakpoint USER turn. Volatile-first is

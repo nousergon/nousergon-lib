@@ -755,6 +755,38 @@ def test_an_invalid_config_is_refused_without_echoing_input(tmp_path, capsys, ov
     assert ("top level" in log["error"]) or (where in log["error"])
 
 
+@pytest.mark.parametrize("prefix", ["ec2", "EC2", "Ec2"])
+def test_a_prefix_claimed_by_two_service_lines_in_any_case_is_refused(prefix):
+    two_lines = services(**{"Example Old Compute": {"monthly_budget_usd": 0, "iam_prefixes": [prefix]}})
+    with pytest.raises(ValueError, match="iam_prefixes names a prefix on two service lines"):
+        mod.CapabilityConfig.model_validate(config_dict(services=two_lines))
+    # Swapping which line comes last changes nothing: the order of `services` never decides a verdict.
+    swapped = {name: two_lines[name] for name in reversed(list(two_lines))}
+    with pytest.raises(ValueError, match="iam_prefixes names a prefix on two service lines"):
+        mod.CapabilityConfig.model_validate(config_dict(services=swapped))
+
+
+def test_a_repeated_prefix_within_one_line_is_refused_too():
+    line = {"monthly_budget_usd": 5, "iam_prefixes": ["ec2", "EC2"]}
+    with pytest.raises(ValueError, match="iam_prefixes names a prefix on two service lines"):
+        mod.CapabilityConfig.model_validate(config_dict(services=services(**{"Example Compute": line})))
+
+
+def test_distinct_prefixes_across_lines_still_load():
+    config = mod.CapabilityConfig.model_validate(config_dict())
+    assert config.services["Example Compute"].iam_prefixes == ["ec2"]
+
+
+def test_the_refusal_names_no_config_value(tmp_path, capsys):
+    path = _write_config(tmp_path, services=services(**{
+        "Example Old Compute": {"monthly_budget_usd": 0, "iam_prefixes": ["ec2"]}}))
+    with patch.object(mod, "run_check") as run:
+        assert mod.main(["--config", str(path)]) == 1
+    run.assert_not_called()
+    log = json.loads(capsys.readouterr().out)
+    assert "Example Old Compute" not in log["error"] and "ec2" not in log["error"]
+
+
 def test_duplicate_config_keys_are_refused(tmp_path, capsys):
     path = tmp_path / "capability.yaml"
     path.write_text("check_id: a\ncheck_id: private-value\n")

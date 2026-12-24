@@ -51,6 +51,8 @@ import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 import yaml
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
 
+from nousergon_lib import rehearsal
+
 logger = logging.getLogger(__name__)
 
 #: A JSON object as read from / written to S3 (markers, phase ``detail``).
@@ -192,8 +194,10 @@ def phase(name: str, *, logger_name: str = DEFAULT_PHASE_LOGGER, **context: obje
 
 
 #: SF execution names that start with this are rehearsals of the weekly run
-#: (nous-ergon-ops `weekly-sf-rehearsal.yml`).
-REHEARSAL_EXECUTION_PREFIX = "rehearsal-"
+#: (nous-ergon-ops `weekly-sf-rehearsal.yml`). Defined once, in
+#: :mod:`nousergon_lib.rehearsal`, and re-exported here; that module imports
+#: nothing but the standard library, so this costs no boto3/PyYAML import.
+REHEARSAL_EXECUTION_PREFIX = rehearsal.REHEARSAL_EXECUTION_PREFIX
 
 
 def _marker_key(

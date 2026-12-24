@@ -1,12 +1,10 @@
-"""LLM egress proxy — content-scanning outbound gateway (config-I3482).
+"""LLM egress proxy — content-scanning outbound gateway.
 
 A gitleaks-scanning HTTP proxy that sits between an LLM client and ONE upstream
 provider.  Every outbound request body is scanned for secrets before forwarding;
 responses stream back untouched and unbuffered.  Fail-closed throughout.
 
-Consolidated canonical source of truth (v2.1, 2026-07-25) — previously vendored
-at ``alpha-engine-config/infrastructure/groom-llm-routing/`` and Brian's laptop
-``claude-code-config/llm-routing/``.
+The canonical source of truth for its route contract; the only copy.
 
 Usage::
 

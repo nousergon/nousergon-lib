@@ -78,6 +78,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, Str
 from nousergon_lib.cron import schedule_crons
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.github_http import api_json
+from nousergon_lib.required_env import required_env
 from nousergon_lib.retired_uses import Unit, from_release, loaded_units
 from nousergon_lib.run_check import ATTENTION_EXIT, Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
@@ -628,13 +629,6 @@ def _log(step: str, run_id: str, **fields: object) -> None:
     print(json.dumps({"component": "success-share", "step": step, "run_id": run_id, **fields}), flush=True)
 
 
-def _env(name: str) -> str:
-    value = os.environ.get(name, "")
-    if not value:
-        raise RuntimeError(f"{name} is not set")
-    return value
-
-
 def undeclared(config: Config, units: Iterable[Unit], now: datetime) -> Measurement:
     """The timers a release installed that the config does not declare, and the excuses that excuse nothing.
 
@@ -657,7 +651,7 @@ def undeclared(config: Config, units: Iterable[Unit], now: datetime) -> Measurem
 def _read(component: Component, start: datetime, end: datetime, now: datetime) -> tuple[str, Days]:
     if component.timer is not None:
         return timer_days(component.timer, component.run_check, start, end, now)
-    return workflow_days(str(component.repository), str(component.workflow), start, end, _env("GH_TOKEN"))
+    return workflow_days(str(component.repository), str(component.workflow), start, end, required_env("GH_TOKEN"))
 
 
 def measure(config: Config, days: int, publish: bool, now: datetime) -> list[Measurement]:
@@ -673,7 +667,7 @@ def measure(config: Config, days: int, publish: bool, now: datetime) -> list[Mea
             failed[name] = failure_location(exc)
     _log("read", run_id, read=len(read), failed=failed)
     names = list(config.components)
-    rows = (store(_env("DATABASE_URL"), read, names) if publish
+    rows = (store(required_env("DATABASE_URL"), read, names) if publish
             else {name: merge({}, *read[name]) if name in read else {} for name in names})
     window = _days(end - config.window_days * DAY, end)
     measured: list[Measurement] = []

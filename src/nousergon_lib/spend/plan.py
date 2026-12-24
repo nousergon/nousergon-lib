@@ -22,9 +22,8 @@ from uuid import uuid4
 
 import boto3  # pyright: ignore[reportMissingTypeStubs] - boto3 has no inline types
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs] - untyped SDK
-from pydantic import ValidationError
-from yaml import MarkedYAMLError
 
+from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.spend.models import ClaudePlanSource, CodexPlanSource, PlanConfig
@@ -71,28 +70,6 @@ def _log(config: PlanConfig, step: str, run_id: str, **fields: object) -> None:
 
 def _code(exc: ClientError) -> str:
     return cast("dict[str, dict[str, str]]", exc.response).get("Error", {}).get("Code", "an unnamed error")
-
-
-def _declared(loc: tuple[int | str, ...]) -> str:
-    """Only declared field names and list positions, never an input value or unknown key."""
-    names = PlanConfig.model_fields.keys() | CodexPlanSource.model_fields.keys() | ClaudePlanSource.model_fields.keys()
-    kept: list[str] = []
-    for part in loc:
-        if part not in names and not (isinstance(part, int) and kept and kept[-1] in names):
-            break
-        kept.append(str(part))
-    return ".".join(kept) or "top level"
-
-
-def _refusal(exc: Exception) -> str:
-    if isinstance(exc, ValidationError):
-        return "; ".join(
-            f"{_declared(error['loc'])}: {error['type']}"
-            for error in exc.errors(include_url=False, include_context=False, include_input=False)
-        )
-    if isinstance(exc, MarkedYAMLError) and exc.problem_mark is not None:
-        return f"{type(exc).__name__} at line {exc.problem_mark.line + 1}"
-    return failure_location(exc)
 
 
 def _object(value: object) -> dict[str, object]:
@@ -466,7 +443,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = PlanConfig.model_validate(safe_load_unique(args.config.read_text(encoding="utf-8")))
     except Exception as exc:  # noqa: BLE001 - validation messages may contain input values
-        print(json.dumps({"step": "config", "error": _refusal(exc)}), flush=True)
+        print(json.dumps({"step": "config", "error": config_refusal(exc, PlanConfig, CodexPlanSource, ClaudePlanSource)}), flush=True)
         return 1
     now = datetime.now(timezone.utc)
     run_id = os.environ.get("INVOCATION_ID") or str(uuid4())

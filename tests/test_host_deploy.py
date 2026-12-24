@@ -520,7 +520,6 @@ class Repository:
             {
                 "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
                 "refusal": "configuration only",
-                "warn_file_lines": 40,
             },
         )
         _ = host.write(self.root / "example")
@@ -590,7 +589,6 @@ def test_a_missing_or_bad_artifact_registry_fails_check_repository(
         {
             "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
             "refusal": "configuration only",
-            "warn_file_lines": 40,
             "artifact_registry": "registry.yaml",
             "artifact_registry_extra_keys": [],
         },
@@ -644,19 +642,6 @@ def test_a_home_that_the_deploy_unit_hides_is_refused(
 def test_a_home_that_the_deploy_unit_can_see_passes(repository: Repository, home: str, protect: str) -> None:
     _write_deploy_service(repository, home, protect)
     assert repository.check() == 0
-
-
-def test_a_long_file_is_named_but_never_blocks_a_merge(
-    repository: Repository, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repository.put("example/long.yaml", "# line\n" * 41)
-    repository.put("example/other.lock", "# line\n" * 41)
-    assert repository.check() == 0
-    out = capsys.readouterr().out
-    assert [line for line in out.splitlines() if "::warning::" in line] == [
-        "::warning::example/long.yaml has 41 lines, over 40"
-    ]
-    assert json.loads(out.splitlines()[-1]) == {"ok": True, "products": 2, "registries": 1}
 
 
 @pytest.mark.parametrize(
@@ -833,7 +818,6 @@ def test_a_tracked_file_that_still_names_a_retired_repository_is_refused(
         {
             "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
             "refusal": "configuration only",
-            "warn_file_lines": 40,
             "retired_repositories": ["old-home"],
             "retired_uses": retired_uses,
         },
@@ -882,7 +866,6 @@ def test_a_rendered_unit_that_names_a_retired_repository_is_refused(
         {
             "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
             "refusal": "configuration only",
-            "warn_file_lines": 40,
             "retired_repositories": ["old-home"],
             "retired_uses": retired_uses,
         },

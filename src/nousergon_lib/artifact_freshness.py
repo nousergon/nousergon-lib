@@ -1450,11 +1450,6 @@ def listable_prefix(template: str) -> str:
     return re.split(r"[{*]", template, maxsplit=1)[0]
 
 
-def _listable_prefix(template: str) -> str:  # pyright: ignore[reportUnusedFunction]  # kept importable for back-compat
-    """Backwards-compatible private alias for :func:`listable_prefix`."""
-    return listable_prefix(template)
-
-
 def key_suffix(template: str) -> str:
     """The fixed suffix used to filter listed objects to the artifact (not its
     siblings under the same prefix) — everything after the last ``}``
@@ -1474,11 +1469,6 @@ def key_suffix(template: str) -> str:
     if has_wildcard_segment(template):
         return template.rsplit(WILDCARD_SEGMENT, 1)[-1]
     return template
-
-
-def _key_suffix(template: str) -> str:  # pyright: ignore[reportUnusedFunction]  # kept importable for back-compat
-    """Backwards-compatible private alias for :func:`key_suffix`."""
-    return key_suffix(template)
 
 
 def _list_prefix(
