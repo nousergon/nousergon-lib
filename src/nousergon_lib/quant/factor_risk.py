@@ -17,8 +17,7 @@ is estimator-agnostic: it consumes any ``FactorRiskModel`` (B, F, D). Two
 estimators are supported as factor *sources*: the time-series factor-ETF
 regression here (``estimate_factor_model``), and — once wired — a universe-wide
 cross-sectional Fama-MacBeth build (the alpha-engine predictor's ``risk_model``).
-Both feed the same Σ=BFBᵀ+D core. See nousergon-lib OVERVIEW for the leverage
-rationale.
+Both feed the same Σ=BFBᵀ+D core.
 """
 
 from __future__ import annotations
