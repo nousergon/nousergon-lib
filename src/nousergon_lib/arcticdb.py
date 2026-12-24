@@ -25,16 +25,16 @@ Requires the ``arcticdb`` optional extra
 from __future__ import annotations
 
 import gc
+import json
 import logging
 import os
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from datetime import date, datetime
+from typing import TYPE_CHECKING, Protocol, cast
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:  # pragma: no cover
-    from datetime import date
-
     import pandas as pd
     from arcticdb.version_store.library import Library, ReadRequest, VersionedItem
 
@@ -45,12 +45,70 @@ class _OpenedArctic(Protocol):
     def get_library(self, name: str, *, create_if_missing: bool = False) -> Library: ...
 
 
+class _ReadRequestCall(Protocol):
+    """``arcticdb.ReadRequest`` as this module constructs it.
+
+    The extension ships no stubs, so ``ReadRequest`` itself is Unknown-typed and
+    ``Callable[..., ReadRequest]`` named no call at all. This protocol states the
+    one call made here: the symbol plus its ``date_range``/``columns`` selection,
+    all keyword.
+    """
+
+    def __call__(
+        self,
+        *,
+        symbol: str,
+        date_range: tuple[pd.Timestamp, pd.Timestamp],
+        columns: Sequence[str] | None,
+    ) -> ReadRequest: ...
+
+
 class _ArcticModule(Protocol):
     """Attributes touched on a lazily imported ``arcticdb`` module."""
 
     Arctic: Callable[[str], _OpenedArctic]
-    ReadRequest: Callable[..., ReadRequest]
+    ReadRequest: _ReadRequestCall
     DataError: type[object]
+
+
+class _VersionedFrame(Protocol):
+    """The slice of a ``VersionedItem`` that a read is consumed through."""
+
+    @property
+    def data(self) -> pd.DataFrame | None: ...
+
+
+class _ReadLibrary(Protocol):
+    """The single-symbol read :func:`read_settled_only` makes on ``Library``."""
+
+    def read(
+        self, symbol: str, *, as_of: object = None, **kwargs: object
+    ) -> _VersionedFrame: ...
+
+
+class _BatchReadLibrary(Protocol):
+    """The chunked batch read :func:`_load_arctic_frames` makes on ``Library``."""
+
+    def read_batch(self, symbols: Sequence[object]) -> Sequence[object]: ...
+
+
+class _WriteLibrary(Protocol):
+    """The versioned write :func:`write_correction` makes on ``Library``."""
+
+    def write(
+        self,
+        symbol: str,
+        data: pd.DataFrame,
+        *,
+        metadata: Mapping[str, object],
+        prune_previous_versions: bool = False,
+    ) -> VersionedItem: ...
+
+
+class _ListSymbolsLibrary(Protocol):
+    """The symbol listing :func:`get_universe_symbols` makes on ``Library``."""
+
+    def list_symbols(self) -> Sequence[str]: ...
 
 
 class _S3Body(Protocol):
@@ -258,7 +316,11 @@ def _apply_loaded_io_threads(chosen: str) -> None:
     except ImportError:
         log.debug("arcticdb.config.set_config_int unavailable", exc_info=True)
         return
-    set_config_int(IO_THREADS_CONFIG_KEY, threads)
+    # arcticdb ships no stubs, so the imported setter is Unknown-typed. This
+    # cast states the (key, value) call made here; it is the package's typing
+    # limitation, not an unchecked conversion.
+    setter = cast("Callable[[str, int], None]", set_config_int)
+    setter(IO_THREADS_CONFIG_KEY, threads)
 
 
 def _import_arcticdb() -> _ArcticModule:
@@ -368,7 +430,7 @@ def read_settled_only(
     *,
     region: str | None = None,
     as_of: int | str | pd.Timestamp | None = None,
-    **read_kwargs: Any,  # pyright: ignore[reportExplicitAny]  # forwarded unchanged to Library.read
+    **read_kwargs: object,
 ) -> pd.DataFrame | None:
     """THE read-path chokepoint for a published/final-report price read.
 
@@ -404,10 +466,14 @@ def read_settled_only(
     for the bitemporal use case.
 
     Any other ``read_kwargs`` (e.g. ``columns``, ``date_range``) forward
-    to ``lib.read`` unchanged. Note: passing ``columns=[...]`` without
-    ``SETTLED_COL`` in the list makes the settled-row filter a no-op (the
-    column isn't in the returned frame to filter on) — the physical
-    library split is still the load-bearing guarantee in that case.
+    to ``lib.read`` unchanged. The mapping is typed ``object`` because
+    arcticdb ships no stubs: this is a forwarding boundary, so every
+    keyword the callee accepts still passes through — the annotation
+    describes what crosses it, it neither restricts nor validates those
+    keywords. Note: passing ``columns=[...]`` without ``SETTLED_COL`` in
+    the list makes the settled-row filter a no-op (the column isn't in the
+    returned frame to filter on) — the physical library split is still the
+    load-bearing guarantee in that case.
 
     Raises ``RuntimeError`` on library-open failure (via
     :func:`open_universe_lib`); propagates ArcticDB's own exception types
@@ -416,12 +482,12 @@ def read_settled_only(
     module's read helpers.
     """
     lib = open_universe_lib(bucket, region=region)
-    result = lib.read(symbol, as_of=as_of, **read_kwargs)
-    # arcticdb's Library.read() return type is a union that includes
-    # LazyDataFrame/ExpressionNode (only reachable when the caller passes
-    # lazy=True, which read_kwargs never does here) — cast to the arm this
-    # call can actually return rather than splitting the read.
-    df = cast("pd.DataFrame | None", result.data)
+    # arcticdb ships no stubs, so ``Library.read`` is Unknown-typed. This
+    # protocol states the call this function makes and the single attribute it
+    # reads back (``data``, the arm reachable when ``lazy`` is unset); every
+    # accepted keyword still forwards unchanged through ``**read_kwargs``.
+    result = cast("_ReadLibrary", lib).read(symbol, as_of=as_of, **read_kwargs)
+    df = result.data
     if df is not None and not df.empty and SETTLED_COL in df.columns:
         mask = df[SETTLED_COL].fillna(False).astype(bool)
         if not bool(mask.all()):
@@ -509,7 +575,9 @@ def write_correction(
         "source": source,
         "correction_time": ts.isoformat(),
     }
-    return lib.write(symbol, df, metadata=metadata, prune_previous_versions=False)
+    return cast("_WriteLibrary", lib).write(
+        symbol, df, metadata=metadata, prune_previous_versions=False
+    )
 
 
 def _load_constituent_membership(
@@ -538,8 +606,6 @@ def _load_constituent_membership(
             ) from exc
         s3_client = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
 
-    import json
-
     try:
         resp = s3_client.get_object(
             Bucket=bucket, Key=HISTORICAL_CONSTITUENTS_KEY
@@ -559,7 +625,12 @@ def _load_constituent_membership(
             f"PIT constituent map s3://{bucket}/{HISTORICAL_CONSTITUENTS_KEY} "
             f"has no usable 'membership' object (got {type(membership).__name__})."
         )
-    return membership
+    # The producer's documented shape is ``{"schema_version": 1, "membership":
+    # {"YYYY-MM-DD": [tickers]}, "n_snapshots": len(membership)}`` (see
+    # :data:`HISTORICAL_CONSTITUENTS_KEY`). Nothing here validates version or
+    # element types — only the non-empty-dict check the consumer relies on —
+    # so this states the documented producer boundary, not a checked one.
+    return cast("dict[str, list[str]]", membership)
 
 
 def pit_membership_as_of(
@@ -583,19 +654,16 @@ def pit_membership_as_of(
     Pure (no IO) so it is cheaply unit-testable and can be called per-date in
     a tight backtest loop.
     """
-    from datetime import date as _date
-    from datetime import datetime as _datetime
-
-    if isinstance(as_of, _datetime):
+    if isinstance(as_of, datetime):
         as_of = as_of.date()
 
-    def _parse(key: str) -> _date:
-        return _datetime.strptime(key, "%Y-%m-%d").date()
+    def _parse(key: str) -> date:
+        return datetime.strptime(key, "%Y-%m-%d").date()
 
     # Smallest change date strictly greater than as_of -> that snapshot is
     # "membership before this change" == membership as of as_of.
     best_key: str | None = None
-    best_dt: _date | None = None
+    best_dt: date | None = None
     for key in membership:
         try:
             dt = _parse(key)
@@ -664,7 +732,7 @@ def get_universe_symbols(
 
     lib = open_universe_lib(bucket, region=region)
     try:
-        symbols = set(lib.list_symbols())
+        symbols = set(cast("_ListSymbolsLibrary", lib).list_symbols())
     except Exception as exc:
         raise RuntimeError(
             f"ArcticDB {UNIVERSE_LIB}.list_symbols() failed on bucket "
@@ -751,6 +819,10 @@ def _load_arctic_frames(
 
     adb = _import_arcticdb()
 
+    # arcticdb's Library ships no stubs; this protocol states the one batch
+    # call this core makes and drops the lazy-collection arm it never requests.
+    batch_lib = cast("_BatchReadLibrary", lib)
+
     # pd.Timestamp(...)'s constructor stub includes a NaT-producing branch
     # (its generic fallback for unparseable input); `end` is documented as
     # pd.Timestamp/str/None and this is a controlled internal call, so NaT
@@ -761,7 +833,11 @@ def _load_arctic_frames(
     ).normalize()
     if end_ts.tz is not None:
         end_ts = end_ts.tz_localize(None)
-    start_ts = end_ts - pd.Timedelta(days=lookback_days)
+    # ``Timestamp.__sub__`` is stubbed as returning ``Timestamp | NaTType``
+    # (the NaT arm comes from the entirely-NaT operand case). ``end_ts`` is a
+    # concrete out-of-sample Timestamp here, so the difference is a real
+    # Timestamp; this states that rather than widening the request tuple.
+    start_ts = cast("pd.Timestamp", end_ts - pd.Timedelta(days=lookback_days))
 
     def _normalize(df: pd.DataFrame | None) -> pd.DataFrame | None:
         if df is None or df.empty:
@@ -770,10 +846,12 @@ def _load_arctic_frames(
             df.index = pd.to_datetime(df.index)
         if df.index.tz is not None:
             df.index = df.index.tz_convert("UTC").tz_localize(None)
-        return cast(
-            "pd.DataFrame",
-            df[~df.index.duplicated(keep="last")].sort_index(),  # pyright: ignore[reportUnknownMemberType]
-        )
+        # A boolean row mask on a DataFrame is a DataFrame, but pandas-stubs
+        # declares ``DataFrame.__getitem__`` with a Hashable arm that
+        # hypothetically selects a column (Series), so it cannot narrow the
+        # result here. The mask is an ndarray of bools over rows, never a
+        # column label, so this states the DataFrame the subscript returns.
+        return cast("pd.DataFrame", df[~df.index.duplicated(keep="last")]).sort_index()
 
     # list is invariant, so a list[ReadRequest] is not a list[str | ReadRequest].
     requests: list[str | ReadRequest] = []
@@ -793,7 +871,7 @@ def _load_arctic_frames(
     # that is the whole store being unreachable, not a partial load.
     # Chunks keep that contract and release each raw result before the
     # next read_batch, so a full universe cannot pin every payload at once.
-    data_error = getattr(adb, "DataError", ())
+    data_error: type[object] | tuple[()] = getattr(adb, "DataError", ())
 
     out: dict[str, pd.DataFrame] = {}
     errors = 0
@@ -806,16 +884,11 @@ def _load_arctic_frames(
     while start < total:
         chunk_reqs = requests[start : start + READ_BATCH_CHUNK_SIZE]
         chunk_syms = symbols[start : start + READ_BATCH_CHUNK_SIZE]
-        # lazy=False (the default) returns a list. The union also includes
-        # LazyDataFrameCollection, which this call never requests.
-        # list is invariant, so list[ReadRequest] is not list[str | ReadRequest].
-        # DataError comes from the untyped extension, so the declared return
-        # is partially unknown. The cast drops the lazy-collection arm this
-        # call never requests.
-        results = cast(
-            "list[object]",
-            lib.read_batch(chunk_reqs),  # pyright: ignore[reportUnknownMemberType]
-        )
+        # lazy=False (the default) returns one result per request, in request
+        # order, each a VersionedItem or a DataError. The extension ships no
+        # stubs, so ``_BatchReadLibrary`` states the sequence this call returns
+        # and the per-result fields are read with ``getattr``.
+        results = batch_lib.read_batch(chunk_reqs)
         res: object | None = None
         for sym, res in zip(chunk_syms, results):
             if isinstance(res, data_error):
