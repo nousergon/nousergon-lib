@@ -20,6 +20,10 @@ GitHub REPLACES a workflow-level ``permissions:`` block with a job-level one
 rather than merging them, so a job-level block must grant ``id-token: write``
 itself.
 
+A workflow that gets its credentials another way opts out with the comment
+``# oidc-permissions: exempt -- <reason>`` on the ``uses:`` line. A file that
+is not valid YAML is a violation.
+
 Usage (from the repository root):
   python3 -m nousergon_lib.workflow_oidc_permissions            # all workflows
   python3 -m nousergon_lib.workflow_oidc_permissions --changed a.yml b.yml

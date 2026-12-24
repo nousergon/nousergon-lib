@@ -262,7 +262,8 @@ class LeafScanCache:
         paths = [GITLEAKS_CONFIG]
         try:
             with open(GITLEAKS_CONFIG, encoding="utf-8", errors="replace") as f:
-                paths.extend(re.findall(r'^\s*path\s*=\s*"([^"]+)"', f.read(), re.M))
+                found = re.findall(r'^\s*path\s*=\s*"([^"]+)"', f.read(), re.M)
+                paths.extend(os.path.join(CONFIG_DIR, p) for p in found)  # as gitleaks resolves them
         except OSError:
             pass
         for p in paths:

@@ -281,6 +281,25 @@ def test_a_final_bill_comes_from_the_reconciliation_otherwise_the_ledger_not_fin
     assert r["totals"]["actual_usd"] == round(36.4 + 23.5 + 3.0, 2)
 
 
+def test_a_zero_budget_provider_without_a_figure_is_not_collected() -> None:
+    month_end: dict[str, rv.Doc] = {
+        "zero-line": {"provider": "zero-line", "label": "Zero line", "budget_usd": 0.0, "mtd_usd": None},
+        "ten-line": {"provider": "ten-line", "label": "Ten line", "budget_usd": 10.0, "mtd_usd": None},
+        "no-budget": {"provider": "no-budget", "label": "No budget", "budget_usd": None, "mtd_usd": None},
+    }
+
+    lines, missing = rv.provider_lines(month_end, {}, None, {})
+
+    assert lines == []
+    assert [m["key"] for m in missing] == ["ten-line", "zero-line"]
+    assert missing[1] == {
+        "key": "zero-line",
+        "label": "Zero line",
+        "budget_usd": 0.0,
+        "reason": "no month-close reconciliation",
+    }
+
+
 def test_an_unreadable_reconciliation_fails_and_the_stored_report_stays(s3: S3) -> None:
     close(s3)
     before = s3.objects[(BUCKET, f"{OUT}2026-02.json")]

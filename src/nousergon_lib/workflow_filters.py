@@ -1,4 +1,12 @@
-"""Evaluate GitHub Actions branch and path filters on concrete repo inputs."""
+"""Evaluate GitHub Actions branch and path filters on concrete repo inputs.
+
+The patterns follow GitHub's documented grammar: ``*`` stops at ``/``, ``?`` and ``+`` act on the character before
+them, a pattern that starts with ``!`` excludes, and the last pattern that matches decides.
+
+:func:`audit_workflow_scope` lists every push-to-main and pull request trigger of a repository that its path filter
+does not narrow, judged against the tracked files. A test in the repository asserts that the list is empty and names
+the exemptions.
+"""
 
 from __future__ import annotations
 

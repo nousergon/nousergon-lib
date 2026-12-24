@@ -11,6 +11,8 @@ A change needs a row for that earlier day. When there is none, because the day w
 run, the run counts the commit the default branch was at then. A repository that did not exist yet, or that can't
 be counted at that commit, has no figure for that change.
 
+A stored commit is not counted again, so a new version of pygount changes a repository's figures at its next commit.
+
 ``config`` is code lines in data and configuration languages, ``code`` those in every other language, and
 ``docs`` comments, Markdown and plain text. Pygount leaves out blank lines and lines of brackets only, binary
 files, which include UTF-16 without a byte-order mark, generated files and lock files. Copies of a file all
@@ -34,7 +36,6 @@ import gzip
 import http.client
 import importlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -57,6 +58,7 @@ from nousergon_lib import rehearsal
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX
 from nousergon_lib.github_http import GITHUB_API, api_json, safe_urlopen
 from nousergon_lib.github_repos import list_org_repos_archived_flags
+from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check
 
 #: Days in the published document.
@@ -284,6 +286,33 @@ def measure_repo(org: str, repo: str, commit: str, token: str) -> Lines:
         return total(commit, count(folder))
 
 
+def known(database_url: str, repos: Sequence[str]) -> dict[tuple[str, str], Lines]:
+    """The newest stored figures for each repository and commit, including its languages."""
+    import psycopg2
+
+    with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
+        cursor.execute("SET LOCAL statement_timeout = '30s'")
+        cursor.execute("SELECT to_regclass('repo_lines_daily')")
+        if cursor.fetchone() == (None,):
+            return {}
+        cursor.execute("""SELECT DISTINCT ON (repo, commit_sha)
+            repo, commit_sha, code, config, docs, unknown_files, generated_files, languages
+            FROM repo_lines_daily WHERE repo = ANY(%s)
+            ORDER BY repo, commit_sha, day DESC, observed_at DESC""", (list(repos),))
+        rows = cast("list[tuple[str, str, int, int, int, int, int, dict[str, dict[str, int]]]]", cursor.fetchall())
+    return {(repo, commit): Lines(commit=commit, code=code, config=config, docs=docs,
+                                 unknown_files=unknown_files, generated_files=generated_files, languages=languages)
+            for repo, commit, code, config, docs, unknown_files, generated_files, languages in rows}
+
+
+def figures(org: str, repo: str, commit: str, token: str, cached: dict[tuple[str, str], Lines]) -> Lines:
+    """Reuse a commit's figures, counting it only when this run has not seen them."""
+    key = (repo, commit)
+    if key not in cached:
+        cached[key] = measure_repo(org, repo, commit, token)
+    return cached[key]
+
+
 def store(database_url: str, today: date, repos: Sequence[str], found: Mapping[tuple[date, str], Lines],
           observed_at: datetime, run_id: str) -> list[dict[str, object]]:
     """Write a row per day and repository and return the last ``HISTORY_DAYS`` days, in one transaction."""
@@ -311,15 +340,8 @@ def _log(step: str, run_id: str, **fields: object) -> None:
     print(json.dumps({"component": "repo-lines", "step": step, "run_id": run_id, **fields}), flush=True)
 
 
-def _env(name: str) -> str:
-    value = os.environ.get(name, "")
-    if not value:
-        raise RuntimeError(f"{name} is not set")
-    return value
-
-
 def missing_days(org: str, token: str, now: datetime, heads: Mapping[str, _Commit], rows: Sequence[Mapping[str, object]],
-                 run_id: str) -> dict[tuple[date, str], Lines]:
+                 run_id: str, cached: dict[tuple[str, str], Lines]) -> dict[tuple[date, str], Lines]:
     """Count each repository as it was on the days a change needs and the table lacks."""
     stored = {(row["day"], row["repo"]) for row in rows}
     found: dict[tuple[date, str], Lines] = {}
@@ -329,11 +351,8 @@ def missing_days(org: str, token: str, now: datetime, heads: Mapping[str, _Commi
         if not moments:
             continue
         try:
-            counted: dict[str, Lines] = {}
             for day, commit in commits_at(org, repo, token, head, moments).items():
-                if commit not in counted:
-                    counted[commit] = measure_repo(org, repo, commit, token)
-                found[day, repo] = counted[commit]
+                found[day, repo] = figures(org, repo, commit, token, cached)
         except NotCounted as exc:
             _log("earlier-days", run_id, repo=repo, state="unknown", detail=str(exc))
     return found
@@ -343,38 +362,43 @@ def measure(org: str, repos: Sequence[str], bucket: str, check_id: str, publish:
     """Count every repository, store and publish the figures, then state each expected key."""
     if not repos:
         raise RuntimeError("GitHub listed no repository")
-    run_id, token = uuid4().hex, _env("GITHUB_TOKEN")
-    database_url = _env("DATABASE_URL") if publish else ""
+    run_id, token = uuid4().hex, required_env("GITHUB_TOKEN")
+    database_url = required_env("DATABASE_URL") if publish else ""
+    cached = known(database_url, repos) if publish else {}
+    previously_known = len(cached)
     heads: dict[str, _Commit] = {}
     found: dict[tuple[date, str], Lines] = {}
     measured: list[Measurement] = []
     for repo in repos:
+        counted = False
         try:
             head = newest(org, repo, token)
-            lines = found[now.date(), repo] = measure_repo(org, repo, head.sha, token)
+            counted = (repo, head.sha) not in cached
+            lines = found[now.date(), repo] = figures(org, repo, head.sha, token, cached)
             heads[repo] = head
             state, detail = "ok", f"{lines.code:,} code, {lines.config:,} config, {lines.docs:,} docs"
         except NotCounted as exc:
             state, detail = "unknown", str(exc)
-        _log("count", run_id, repo=repo, state=state, detail=detail)
+        _log("count", run_id, repo=repo, state=state, detail=detail, counted=counted)
         measured.append(Measurement(key=f"repo:{repo}", state=state, detail=detail, observed_at=now,
                                     max_age=MAX_AGE, final_at=now))
     if publish:
         rows = store(database_url, now.date(), repos, found, now, run_id)
-        earlier = missing_days(org, token, now, heads, rows, run_id)
+        earlier = missing_days(org, token, now, heads, rows, run_id, cached)
         rows = store(database_url, now.date(), repos, earlier, now, run_id)
         body = json.dumps({"generated_utc": now.isoformat(), "rows": rows}).encode()
         key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/rows.json", rehearsal.rehearsal_token())
         _ = cast("_S3", importlib.import_module("boto3").client("s3")).put_object(
             Bucket=bucket, Key=key, Body=body, ContentType="application/json")
-        _log("store", run_id, stored=len(found), earlier=len(earlier), published=len(rows))
+        _log("store", run_id, stored=len(found), earlier=len(earlier), published=len(rows),
+             reused=len(found) + len(earlier) - (len(cached) - previously_known))
     return measured
 
 
 def active_repos(org: str) -> tuple[str, ...]:
     """The organization's repositories that are not archived, or none when GitHub can't list them."""
     try:
-        flags = list_org_repos_archived_flags(org, _env("GITHUB_TOKEN"))
+        flags = list_org_repos_archived_flags(org, required_env("GITHUB_TOKEN"))
     except (OSError, http.client.HTTPException, RuntimeError, ValueError) as exc:
         _log("list", "", state="unknown", detail=type(exc).__name__)
         return ()

@@ -1,7 +1,7 @@
 """Cross-sectional 6-pillar attractiveness composite (Grinold-Kahn z-blend).
 
-Mirrors the institutional method in ``crucible-research`` ``scoring/universe_board.py``
-(schema v3): sector-neutral pillar percentiles → per-pillar cross-sectional winsorized
+Mirrors the institutional universe-board method (schema v3): sector-neutral
+pillar percentiles → per-pillar cross-sectional winsorized
 z-scores → coverage-renormalized weighted blend → terminal cross-sectional percentile
 (0–100). Pure stdlib — no S3, no pandas — so Metron, Research, and the backtester can
 share byte-identical numbers for the same factor-profile inputs.
@@ -35,7 +35,7 @@ DEFAULT_PILLAR_WEIGHTS: dict[str, float] = {
 }
 
 # With ddof=0, max |z| = (n - 1) / sqrt(n), so this clip is unreachable for
-# n < 11. See https://github.com/nousergon/alpha-engine-config/issues/7273.
+# n < 11.
 _ZSCORE_CLIP = 3.0
 
 
@@ -109,17 +109,14 @@ def _zscore(value: float, mean: float, std: float) -> float | None:
     z-score against a zero-dispersion cohort, and ``0.0`` is EXACTLY the value
     a genuinely at-the-mean ticker produces, so returning it would make "there
     was nothing to compare against" indistinguishable from "this name sits at
-    its cohort mean" (config-I7272). Worse than the ambiguity: the fabricated
-    ``0.0`` was then VOTED into the weighted blend, diluting every measured
-    pillar toward neutral with a number nobody measured.
+    its cohort mean". Worse than the ambiguity: a fabricated ``0.0`` gets
+    VOTED into the weighted blend, diluting every measured pillar toward
+    neutral with a number nobody measured.
 
     The caller DROPS an undefined leg and lets the surviving weights
-    renormalize — the same coverage-renormalization already applied to a
-    pillar that is simply missing — and a ticker with no surviving leg is
-    EXCLUDED from the terminal percentile rather than ranked. This matches the
-    convention adopted at the two sibling sites in the same arc:
-    ``regime/composite.py::_zscore`` (crucible-predictor PR490) and
-    ``scoring/attractiveness_trajectory.py::_zmap`` (crucible-research PR628).
+    renormalize — the same coverage-renormalization applied to a pillar that is
+    simply missing — and a ticker with no surviving leg is EXCLUDED from the
+    terminal percentile rather than ranked.
     """
     if std <= 0:
         return None
@@ -151,8 +148,9 @@ def compute_cross_sectional_attractiveness(
     for callers that do not publish the coverage report. ONE implementation, two
     renderings — the excluded count can never disagree with the scores it
     describes. Prefer the coverage variant on any path that writes an artifact
-    or renders a surface: an exclusion nobody can see is the same failure as the
-    fabricated ``0.0`` this replaced (config-I7272, ``principles.md`` §2.7).
+    or renders a surface: an exclusion nobody can see is the same failure as a
+    fabricated ``0.0`` — a fabricated value would rank excluded names against
+    measured ones.
     """
     return compute_cross_sectional_attractiveness_with_coverage(
         pillar_scores_by_ticker, pillar_weights
@@ -213,12 +211,11 @@ def compute_cross_sectional_attractiveness_with_coverage(
             mean, std = pillar_stats[p]
             z = _zscore(v, mean, std)
             if z is None:
-                # config-I7272: the z is UNDEFINED (zero cross-sectional
-                # dispersion). DROP the leg — `wsum` deliberately does not
-                # advance, so the surviving pillars renormalize — rather than
-                # vote a fabricated 0.0 that would drag the blend toward
-                # neutral. Recorded on the row and counted in the coverage
-                # report so the drop is inspectable, never silent.
+                # The z is UNDEFINED (zero cross-sectional dispersion). Drop
+                # it — `wsum` does not advance, so the surviving pillars
+                # renormalize — rather than vote a fabricated 0.0 that would
+                # drag the blend toward neutral. Recorded on the row and in the
+                # coverage report so the drop is never silent.
                 undefined.append(p)
                 degenerate_pillars[p] = degenerate_pillars.get(p, 0) + 1
                 continue

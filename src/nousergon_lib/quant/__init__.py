@@ -14,7 +14,7 @@ stdlib-only modules stay importable without numpy):
   - ``risk_measures``  — parametric + historical VaR / CVaR (stdlib)
   - ``riskstats``      — volatility, Sharpe, Sortino, downside deviation,
                           max drawdown (stdlib). The fleet's ONLY implementation
-                          of these — see its module docstring (config-I7597).
+                          of these — see its module docstring.
   - ``returns``        — XIRR (money-weighted) + time-weighted return (stdlib)
   - ``attribution``    — Brinson-Fachler decomposition + Cariño linking (stdlib)
   - ``transaction_cost`` — √-impact (Almgren-Chriss) cost + tradeability score (stdlib)
@@ -23,7 +23,7 @@ stdlib-only modules stay importable without numpy):
   - ``selftest``       — shared known-answer self-test runner: the PASS/FAIL/
                           UNKNOWN taxonomy, ``Case`` record, SIGALRM budget and
                           provenance helpers every stage's own numeric battery
-                          reuses (stdlib; alpha-engine-config-I7238)
+                          reuses (stdlib)
 
 Example::
 
