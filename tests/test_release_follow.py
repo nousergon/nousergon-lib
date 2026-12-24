@@ -19,10 +19,10 @@ class FakeGitHub:
     """``pull`` is the open proposal as GitHub states it alone; ``commits`` maps a commit to its first line."""
 
     def __init__(self, *, assets: tuple[str, ...] = ("host.lock",), pulls: tuple[Json, ...] = (),
-                 pull: Json | None = None, commits: dict[str, str] | None = None, closer: str = "User",
-                 author: str = "github-actions[bot]") -> None:
+                 pull: Json | None = None, commits: dict[str, str] | None = None, committer: str = "web-flow",
+                 computing: int = 0) -> None:
         self.assets, self.pulls, self.pull, self.commits = assets, pulls, pull or {}, commits or {}
-        self.closer, self.author = closer, author
+        self.committer, self.computing = committer, computing
         self.written: list[tuple[str, Json]] = []
 
     def get(self, path: str) -> object:
@@ -38,15 +38,15 @@ class FakeGitHub:
         if name.startswith("pulls?"):
             return list(self.pulls)
         if name.startswith("pulls/"):
-            return self.pull
-        if name.startswith("issues/"):
-            return {"closed_by": {"type": self.closer}}
+            self.computing -= 1
+            return self.pull if self.computing < 0 else {**self.pull, "mergeable": None, "mergeable_state": "unknown"}
         if name.startswith("git/matching-refs/"):
             return [{"ref": "refs/heads/release-follow/example"}] if self.pulls else []
         if name.startswith("git/commits/"):
             return {"message": self.commits.get(name[-40:], "base"), "tree": {"sha": "t" * 40}}
         if name.startswith("commits/"):
-            return {"author": {"login": self.author}, "commit": {"verification": {"verified": True}}}
+            return {"author": {"login": "github-actions[bot]"}, "committer": {"login": self.committer},
+                    "commit": {"verification": {"verified": True}}}
         raise AssertionError(path)
 
     def post(self, path: str, body: Json) -> object:
@@ -80,7 +80,7 @@ def follower(tmp_path: Path, github: FakeGitHub, asked: list[object], *, merge: 
     return Follower(settings, tmp_path, "example/config", "b" * 40, github, fetch=lambda url: NEW,
                     open_pull=lambda branch, title, body: asked.append(title) or True,
                     merge_pull=lambda pull, head: asked.append((pull, head)) or True,
-                    now=datetime(2026, 12, 23, 6, tzinfo=timezone.utc))
+                    sleep=lambda seconds: None, now=datetime(2026, 12, 23, 6, tzinfo=timezone.utc))
 
 
 THIS, OLDER = "chore(example): follow release 1.0.1", "chore(example): follow release 1.0.0.9"
@@ -121,7 +121,7 @@ def test_a_newer_release_is_offered_once_and_the_checkout_is_never_edited(tmp_pa
 @pytest.mark.parametrize(("state", "message", "mergeable"), [
     ("clean", OLDER, True),  # green: a newer release does not take away what a person is about to merge
     ("blocked", THIS, True),  # red or running: offering the same version again would change nothing
-    ("unknown", OLDER, None),  # GitHub is still computing
+    ("unknown", OLDER, None),  # GitHub never says
 ])
 def test_a_standing_proposal_is_neither_doubled_nor_merged_without_the_setting(
         tmp_path: Path, capsys, state: str, message: str, mergeable: bool | None) -> None:
@@ -136,12 +136,12 @@ def test_a_proposal_that_cannot_merge_gives_way_to_a_new_pull_request_whose_chec
     github = proposal(state, message, mergeable=mergeable)
     line, asked = outcome(tmp_path, github, capsys, merge=CONFIG)
     assert (line["outcome"], asked) == ("replaced", [THIS])
-    assert github.written[-2:] == [("pulls/5", {"state": "closed"}),
+    assert github.written[-2:] == [("pulls/5", {"state": "closed", "title": f"replaced by: {THIS}"}),
                                    ("git/refs/heads/release-follow/example", {"sha": "c" * 40, "force": True})]
 
 
 def test_a_green_proposal_is_merged_at_its_exact_commit_only_where_the_settings_say_so(tmp_path: Path, capsys) -> None:
-    github = proposal("clean", OLDER)
+    github = proposal("clean", OLDER, computing=2)  # the base moved, so GitHub first answers that it does not know
     line, asked = outcome(tmp_path, github, capsys, merge=CONFIG)
     assert (line["outcome"], asked) == ("merged", [(5, HEAD)])
     assert github.written == [("issues/5/labels", {"labels": ["complexity:low"]})]
@@ -149,9 +149,9 @@ def test_a_green_proposal_is_merged_at_its_exact_commit_only_where_the_settings_
         _ = Settings(agent_pr_workflow="a/b/c.yml", follow=("one.yaml",), merge=("two.yaml",))
 
 
-@pytest.mark.parametrize("change", ["second commit", "pushed by a person"])
+@pytest.mark.parametrize("change", ["second commit", "amended"])
 def test_what_somebody_else_put_on_the_branch_is_never_merged(tmp_path: Path, capsys, change: str) -> None:
-    github = proposal("clean", THIS, author="someone" if change == "pushed by a person" else "github-actions[bot]")
+    github = proposal("clean", THIS, committer="someone" if change == "amended" else "web-flow")
     if change == "second commit":
         github.pull["commits"] = 2
     line, asked = outcome(tmp_path, github, capsys, merge=CONFIG)
@@ -165,9 +165,9 @@ def test_a_refused_merge_fails_the_run(tmp_path: Path, capsys) -> None:
     assert json.loads(capsys.readouterr().out)["reason"] == "pull_not_merged"
 
 
-@pytest.mark.parametrize(("closer", "expected"), [("User", "declined"), ("Bot", "opened")])
-def test_only_a_version_that_a_person_closed_is_declined(tmp_path: Path, capsys, closer: str, expected: str) -> None:
-    closed: Json = {"number": 6, "state": "closed", "merged_at": None, "head": {"sha": "d" * 40}}
-    github = FakeGitHub(pulls=(closed,), commits={"d" * 40: THIS}, closer=closer)
+@pytest.mark.parametrize(("title", "expected"), [(OLDER, "declined"), (f"replaced by: {THIS}", "opened")])
+def test_only_a_version_that_a_person_closed_is_declined(tmp_path: Path, capsys, title: str, expected: str) -> None:
+    closed: Json = {"number": 6, "state": "closed", "merged_at": None, "title": title, "head": {"sha": "d" * 40}}
+    github = FakeGitHub(pulls=(closed,), commits={"d" * 40: THIS})
     line, _ = outcome(tmp_path, github, capsys)
     assert line["outcome"] == expected

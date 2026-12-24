@@ -40,6 +40,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -65,6 +66,11 @@ MAX_RELEASE_PAGES: Final = 10
 RELEASE_LINE: Final = re.compile(r"^(?P<lead>[ \t]*release:[ \t]*)(?P<body>\{.*?\})[ \t]*$", re.MULTILINE)
 NUMERIC: Final = re.compile(r"[0-9]+(?:\.[0-9]+)*")
 
+#: Starts the title of a proposal this follower closed. One closed under any other title was declined by a person.
+REPLACED: Final = "replaced by: "
+#: How often, and how far apart, a pull request is read until GitHub says whether it can merge.
+MERGEABLE_READS: Final = 6
+MERGEABLE_SECONDS: Final = 5
 LOW: Final = f"{COMPLEXITY_LABEL_PREFIX}low"
 
 Json = dict[str, object]
@@ -297,6 +303,7 @@ class Follower:
     merge_pull: MergePull | None = None
     dry_run: bool = False
     now: datetime | None = None
+    sleep: Callable[[float], None] = time.sleep
 
     def follow(self, config: str) -> Json:
         path = self.root / config
@@ -335,19 +342,20 @@ class Follower:
         pulls = _rows(self.github.get(
             f"{api}/pulls?state=all&per_page=100&head={owner}:{urllib.parse.quote(branch, safe='/')}"))
         # What a closed proposal offered is read from its own head commit, which never changes.
-        if any(self.proposes(_obj(pull.get("head")).get("sha")) == title and self.closed_by_a_person(pull)
-               for pull in pulls if pull.get("state") == "closed" and not pull.get("merged_at")):
+        if any(self.proposes(_obj(pull.get("head")).get("sha")) == title for pull in pulls
+               if pull.get("state") == "closed" and not pull.get("merged_at")
+               and not str(pull.get("title")).startswith(REPLACED)):
             return "declined"
         number = next((pull.get("number") for pull in pulls if pull.get("state") == "open"), None)
         if number is not None:
-            pull = _obj(self.github.get(f"{api}/pulls/{number}"))
+            pull = self.read_pull(f"{api}/pulls/{number}")
             head = _obj(pull.get("head")).get("sha")
             if pull.get("mergeable_state") == "clean":
                 if config in self.settings.merge and self.own(pull, head):
                     return self.merge(pull, str(head))
                 return "pull_open"
             if pull.get("mergeable") is None or (pull.get("mergeable") and self.proposes(head) == title):
-                return "pull_open"  # GitHub is still computing, or this version's checks are not green
+                return "pull_open"  # GitHub did not say, or this version's checks are not green
         files = {config: moved_release_line((self.root / config).read_text(encoding="utf-8"), newest.version,
                                             sha256(newest.lock))}
         moved = _load(self.root / config, files[config])
@@ -359,7 +367,8 @@ class Follower:
             return "would_open" if number is None else "would_replace"
         commit_sha = self.commit(files, title)
         if number is not None:
-            _ = self.github.patch(f"{api}/pulls/{number}", {"state": "closed"})
+            _ = self.github.patch(f"{api}/pulls/{number}",
+                                  {"state": "closed", "title": f"{REPLACED}{title}"})
         refs = _rows(self.github.get(f"{api}/git/matching-refs/heads/{branch}"))
         if any(ref.get("ref") == f"refs/heads/{branch}" for ref in refs):
             # The branch belongs to this follower alone; it is rebuilt on the current base, never merged into.
@@ -370,20 +379,25 @@ class Follower:
             raise Failed("pull_not_opened")
         return "opened" if number is None else "replaced"
 
-    def closed_by_a_person(self, pull: Json) -> bool:
-        """Whether a person closed it, not this follower. Unknown counts as a person: nothing is offered again."""
-        issue = _obj(self.github.get(f"/repos/{self.repository}/issues/{pull.get('number')}"))
-        closer = issue.get("closed_by")
-        return not isinstance(closer, dict) or cast(Json, closer).get("type") != "Bot"
+    def read_pull(self, path: str) -> Json:
+        """The pull request once GitHub has worked out whether it can merge. It forgets that whenever the base moves,
+        and only a read starts the work, so the first answer after a quiet time is always ``null``."""
+        pull = _obj(self.github.get(path))
+        for _ in range(MERGEABLE_READS - 1):
+            if pull.get("mergeable") is not None:
+                break
+            self.sleep(MERGEABLE_SECONDS)
+            pull = _obj(self.github.get(path))
+        return pull
 
     def own(self, pull: Json, head: object) -> bool:
         """Whether the pull request holds one commit and GitHub signed it for this workflow's token, as
-        :meth:`commit` leaves it. A commit that anybody pushed to the branch is never merged here."""
+        :meth:`commit` leaves it. An amended or pushed commit has another committer, and is never merged here."""
         commit = _obj(self.github.get(f"/repos/{self.repository}/commits/{head}"))
         verification = _obj(_obj(commit.get("commit")).get("verification"))
-        author = commit.get("author")
-        return (pull.get("commits") == 1 and verification.get("verified") is True and isinstance(author, dict)
-                and cast(Json, author).get("login") == "github-actions[bot]")
+        signed_by = [_obj(commit.get(role) or {}).get("login") for role in ("author", "committer")]
+        return (pull.get("commits") == 1 and verification.get("verified") is True
+                and signed_by == ["github-actions[bot]", "web-flow"])
 
     def merge(self, pull: Json, head: str) -> str:
         if self.dry_run:
