@@ -183,7 +183,7 @@ runs:
         gitleaks detect --source . $BASELINE_ARGS "${SCOPE[@]}" \
           --report-format sarif --report-path gitleaks-results.sarif \
           --redact
-        if [[ "$PUBLICATION" == true && "$GITHUB_EVENT_NAME" == pull_request* ]]; then
+        if [[ "$PUBLICATION" == true && "$GITHUB_EVENT_NAME" =~ ^pull_request(_target)?$ ]]; then
           gitleaks detect --source . --config "$GITHUB_ACTION_PATH/publication.toml" "${SCOPE[@]}" --redact --verbose ||
             { echo "::error::This change adds something that a public repository may not hold; the lines are named above"; exit 1; }
         fi
