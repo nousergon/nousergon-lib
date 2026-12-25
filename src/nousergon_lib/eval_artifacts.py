@@ -1,67 +1,24 @@
 """
 eval_artifacts.py — Canonical S3 layout for eval-style judgment artifacts.
 
-Codifies the institutional partition template that emerged from two
-parallel implementations:
-
-- alpha-engine-research ``evals/orchestrator.py`` — LLM-as-judge rubric
-  evaluations of decision-capture artifacts (shipped 2026-05-08;
-  alpha-engine-research #143/#144/#145).
-- alpha-engine-predictor ``analysis/triple_barrier_cutover_runner.py`` —
-  Stage 3 cutover-gate evaluations of parallel triple-barrier predictions
-  (shipped 2026-05-10; alpha-engine-predictor #129+).
-
-Both pipelines share the same shape: a JUDGMENT artifact produced by a
-batch invocation against captured source data, with a need to preserve
-forensic capture across same-day re-runs. This module is the single
-source of truth for the partition / run-identifier / sidecar conventions
-those pipelines share, so future eval-style pipelines (Stage 4
-continuous regime feature gate, Stage 5 meta-labeling, etc.) ship
-LdP-correct dating + run-identifier discipline by default.
-
-Canonical S3 layout::
+An eval-style pipeline judges captured source data and may run more than
+once a day, so the dated artifact is kept as forensic capture and a
+sidecar points at the newest one. Canonical S3 layout::
 
     {prefix}/
       {run_id}.json    ← per-invocation artifact (YYMMDDHHMM encodes date)
       latest.json      ← single-fetch operator UX (mirror)
 
-Where:
+``prefix`` is the pipeline's S3 prefix. ``run_id`` is a ``YYMMDDHHMM``
+UTC timestamp from :func:`new_eval_run_id`, so it sorts lexicographically
+and listings come back in chronological order; a ``{calendar_date}/``
+sub-partition would only repeat it, and date scoping stays available via
+``StartAfter="{prefix}/2605"``.
 
-- ``prefix`` is the eval pipeline's S3 prefix (e.g.,
-  ``predictor/variant_gates/triple_barrier``).
-- ``run_id`` is a structured timestamp produced by
-  :func:`new_eval_run_id` — ``YYMMDDHHMM`` (year, month, day, hour,
-  minute, UTC). Sortable lexicographically across the entire prefix —
-  no date partition needed because the timestamp itself encodes the
-  date. Listings yield chronological order automatically.
-
-The flat layout (no ``{calendar_date}/`` sub-partition) is deliberate:
-once the run_id is timestamp-encoded, a date prefix is pure redundancy.
-A weekly-cadence eval pipeline accumulates ~52 entries/year — trivial
-for S3 list operations even over multi-year history. Date scoping is
-still possible by listing with ``StartAfter="{prefix}/2605"`` (everything
-in May 2026) etc.
-
-The artifact payload still carries both ``calendar_date`` (UTC wall-clock)
-and ``trading_day`` (last closed NYSE session) per
-``DATE_CONVENTIONS.md`` dual-tracking — those are FACTS about the
-artifact for downstream join queries, distinct from the path's role as
-addressing.
-
-Same-minute collisions are by design (see ``new_eval_run_id`` docstring):
-production cron cadence makes them effectively impossible. Sub-minute
-re-runs would overwrite — for tests and deterministic-id needs, callers
-inject explicit ``run_id`` strings to whatever helper consumes them.
-
-The ``latest.json`` sidecar provides a stable single-fetch endpoint for
-dashboards / evaluator email rendering / operator scripts.
-
-Use this only for **eval-style judgment artifacts** — pipelines that
-produce a verdict against captured source data and may run multiple
-times per day. Config-recommendation artifacts (assembler, regression
-monitor, cost-anomaly) use simple ``{date}.json`` partitioning since
-they're single-writer-per-day and overwrite-on-rerun is the desired
-semantic (the latest verdict IS the canonical config).
+Use this only for eval-style judgment artifacts. Config-recommendation
+artifacts (assembler, regression monitor, cost-anomaly) partition on
+``{date}.json`` because they have one writer per day and overwrite is the
+intent: the latest verdict is the canonical config.
 
 Example::
 
@@ -99,8 +56,8 @@ from typing import Protocol, cast
 logger = logging.getLogger(__name__)
 
 
-# Stable filename for the operator-UX single-fetch sidecar. Constant
-# rather than configurable so dashboards / scripts can hard-code it.
+# Stable filename for the operator-UX single-fetch sidecar: dashboards and
+# scripts hard-code it, so it is a constant rather than a setting.
 EVAL_LATEST_FILENAME: str = "latest.json"
 
 
@@ -121,22 +78,14 @@ class _S3Client(Protocol):
 def new_eval_run_id(*, now: datetime | None = None) -> str:
     """Mint a structured-timestamp run identifier in ``YYMMDDHHMM`` form.
 
-    Returns the UTC wall-clock moment formatted as a 10-character
-    ``YYMMDDHHMM`` string. Sortable lexicographically — the partition
-    listing automatically yields chronological order. Human-readable
-    in path listings, S3 console UI, and operator dashboards.
+    Returns the UTC wall-clock moment as a 10-character ``YYMMDDHHMM``
+    string: sortable lexicographically, so listings come back in
+    chronological order, and readable in path listings and dashboards.
 
-    Replaces the prior UUIDv4 convention (used in the early eval-judge
-    +  triple-barrier-gate implementations) — UUIDs are globally unique
-    but provide no temporal information at the path level. Operators
-    routinely needed to open each JSON to see when it ran; the
-    structured timestamp encodes that in the filename itself.
-
-    Collision profile: minute granularity. Two runs firing in the same
-    UTC minute would collide and overwrite. In production this is
-    essentially impossible (Sat SF cron fires once weekly; ad-hoc
-    operator runs are sparse). For tests and deterministic-id needs,
-    callers can construct any ``YYMMDDHHMM``-shaped string and pass it
+    Collision profile: minute granularity. Two runs in the same UTC
+    minute would collide and overwrite, which the production cadence
+    makes effectively impossible. For tests and deterministic ids,
+    callers construct a ``YYMMDDHHMM``-shaped string and pass it
     explicitly to whatever helper consumes a ``run_id``.
 
     Args:
@@ -144,8 +93,8 @@ def new_eval_run_id(*, now: datetime | None = None) -> str:
             replay). When None, uses ``datetime.now(timezone.utc)``.
 
     Returns:
-        10-character string ``YYMMDDHHMM``. Example: a run at 2026-05-10
-        14:37 UTC returns ``"2605101437"``.
+        10-character string ``YYMMDDHHMM``. A run at 2026-05-10 14:37
+        UTC returns ``"2605101437"``.
     """
     moment = now if now is not None else datetime.now(timezone.utc)
     if moment.tzinfo is None:
@@ -162,36 +111,24 @@ def eval_artifact_key(
 ) -> str:
     """Format the canonical S3 key for an eval-style artifact.
 
-    Returns ``{prefix}/{run_id}.json`` when ``basename`` is the default;
-    otherwise ``{prefix}/{run_id}_{basename}`` (multi-file-per-run
-    pipelines). No date sub-partition — the YYMMDDHHMM run_id encodes
-    the date itself, so listings yield chronological order across the
-    full prefix without a ``{calendar_date}/`` partition.
-
-    Two forms supported:
-
-    - **Single-file-per-run pipelines** (e.g., cutover gate): one JSON
-      per invocation, default basename.
-    - **Multi-file-per-run pipelines** (e.g., eval-judge with per-stage
-      outputs): caller supplies per-file basename like
-      ``"haiku_eval.json"``, ``"sonnet_escalation.json"``, etc. The
-      run_id prefix keeps files for the same run grouped in path
-      listings.
+    Returns ``{prefix}/{run_id}.json`` when ``basename`` is the default,
+    otherwise ``{prefix}/{run_id}_{basename}``. The default covers
+    single-file-per-run pipelines; any other basename — say
+    ``"haiku_eval.json"`` — marks a per-stage output, and sharing the
+    run_id prefix keeps one run's files together in path listings.
 
     Trailing/leading slashes on ``prefix`` are normalized away. ``run_id``
-    is NOT validated here — callers should derive it via
-    :func:`new_eval_run_id`.
+    is not validated here.
 
     Args:
         prefix: S3 prefix root for the eval pipeline. Example:
             ``"predictor/variant_gates/triple_barrier"``.
         run_id: ``YYMMDDHHMM`` string from :func:`new_eval_run_id` (or
-            any caller-supplied identifier — the function does not
-            constrain shape, only formats the key).
-        basename: per-file name. Defaults to ``"result.json"`` →
-            simplified to ``{run_id}.json``. Any other basename →
-            ``{run_id}_{basename}`` to preserve run-id grouping in
-            sub-file listings.
+            any caller-supplied identifier — the function formats the
+            key whatever its shape).
+        basename: per-file name. ``"result.json"`` collapses to
+            ``{run_id}.json``; any other basename gives
+            ``{run_id}_{basename}``.
 
     Returns:
         Fully-formatted S3 key string.
@@ -205,9 +142,9 @@ def eval_artifact_key(
 def eval_latest_key(prefix: str) -> str:
     """Format the canonical S3 key for the operator-UX latest sidecar.
 
-    Returns ``{prefix}/latest.json``. Pure mirror of the most-recently-
-    written dated artifact for the pipeline; the dated key remains the
-    forensic source of truth so re-runs are preserved.
+    Returns ``{prefix}/latest.json``: a mirror of the most-recently-
+    written dated artifact; the dated key remains the forensic source
+    of truth so re-runs are preserved.
 
     Trailing/leading slashes on ``prefix`` are normalized away.
 
@@ -221,12 +158,9 @@ def eval_latest_key(prefix: str) -> str:
 
 
 # ─ Canonical readers ──────────────────────────────────────────────────
-# Symmetric counterpart to the write helpers above. Multiple repos
-# need to read eval-artifact-shaped artifacts (regime substrate from
-# research + predictor + executor + dashboard; future eval pipelines
-# similarly) — these helpers are the single source of truth for the
-# sidecar-resolution + history-listing patterns so consumers don't
-# each reimplement them with slightly different fail-graceful semantics.
+# The read side of the write helpers above: sidecar resolution and
+# history listing live here so consumers share one fail-graceful
+# semantic instead of reimplementing it.
 
 
 def load_latest_eval_artifact(
@@ -235,30 +169,28 @@ def load_latest_eval_artifact(
     bucket: str,
     prefix: str,
 ) -> dict[str, object] | None:
-    """Load the most recent eval-style artifact via canonical sidecar pointer.
+    """Load the most recent eval-style artifact via the sidecar pointer.
 
-    Resolution sequence (all-or-nothing, returns None on any failure):
+    Resolution, all-or-nothing:
 
     1. ``s3_client.get_object`` on ``{prefix}/latest.json``
-    2. Parse sidecar JSON, extract ``artifact_key``
+    2. Parse the sidecar JSON, extract ``artifact_key``
     3. ``s3_client.get_object`` on the artifact key
-    4. Parse + return the artifact payload
+    4. Parse and return the artifact payload
 
-    Returns ``None`` and logs at INFO level on any failure mode:
-    missing sidecar, malformed sidecar, missing artifact_key in
-    sidecar, missing artifact body, parse errors, transient S3 hiccups.
-    Callers handle the None case to fall back to whatever default
-    behavior makes sense for their domain (regime substrate: macro
-    agent falls back to LLM + post-LLM-guardrail; etc.).
+    Returns ``None`` on any failure: missing or malformed sidecar,
+    no ``artifact_key``, missing body, a parse error, a transient S3
+    error. A failure to read the sidecar logs at INFO (no artifact
+    written yet is normal), later failures at WARNING. Callers supply
+    their own fallback for the ``None`` case.
 
-    The ``s3_client`` parameter is a boto3-like S3 client — any object
-    that responds to ``get_object(Bucket=, Key=)`` with a dict whose
-    ``Body`` field is readable. Pass a real ``boto3.client("s3")`` in
-    production, or an in-memory stub in tests.
+    ``s3_client`` is anything that answers ``get_object(Bucket=, Key=)``
+    with a dict whose ``Body`` is readable — a real
+    ``boto3.client("s3")`` or an in-memory stub.
 
     Args:
         s3_client: boto3-like S3 client.
-        bucket: S3 bucket name (e.g. ``"example-research-bucket"``).
+        bucket: S3 bucket name.
         prefix: S3 prefix root for the pipeline (e.g. ``"regime"``,
             ``"predictor/variant_gates/triple_barrier"``).
 
@@ -307,22 +239,20 @@ def list_eval_artifacts(
 ) -> list[dict[str, object]]:
     """List eval-style artifacts under ``prefix``, oldest → newest by run_id.
 
-    Lists ``{prefix}/{YYMMDDHHMM}.json`` keys (canonical eval_artifacts
-    shape — flat layout, no calendar_date sub-partition), filters out:
+    Lists ``{prefix}/{YYMMDDHHMM}.json`` keys, the canonical flat shape,
+    and filters out:
 
-    - the ``latest.json`` sidecar (pure pointer, not an artifact)
-    - any nested keys (none expected under the canonical shape)
-    - filenames that aren't 10-digit run_ids (defensive — catches
-      accidentally-written files)
+    - the ``latest.json`` sidecar (a pointer, not an artifact)
+    - nested keys (none expected under the canonical shape)
+    - names that are not 10-digit run_ids, which catches stray files
     - non-``.json`` files
 
-    Sorts lexicographically by run_id (= chronological since the
-    timestamp encoding is left-padded), then loads up to ``n_recent``
-    most-recent payloads. ``n_recent=None`` returns all.
+    Sorts lexicographically by run_id — chronological, since the
+    timestamp encoding is left-padded — then loads up to ``n_recent``
+    most-recent payloads. ``n_recent=None`` loads all.
 
-    Partial progress on fetch failures — one S3 hiccup on a single
-    artifact doesn't drop the rest of the window. Failed reads are
-    logged at WARNING and silently skipped.
+    Failure of one fetch does not drop the rest of the window: the read
+    is logged at WARNING and that artifact skipped.
 
     Args:
         s3_client: boto3-like S3 client.
