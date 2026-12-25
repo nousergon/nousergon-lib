@@ -1,17 +1,17 @@
-"""Rehearsal executions never join a production cycle — ``alpha-engine-config-I12382``.
+"""Rehearsal executions never join a production cycle.
 
-Measured read-only 2026-10-17 08:00Z on lib v0.124.172::
+Measured read-only on lib v0.124.172::
 
-    read_cycle_shape(ne-weekly-freshness-pipeline, "2026-10-16", calendar_date="2026-10-17")
+    read_cycle_shape(ne-weekly-freshness-pipeline, <week>, calendar_date=<day>)
     -> incomplete (partial_cycle), stages 8/16 across 3 executions
        contributors: Fri gate-skip (weekly, skipped),
-                     rehearsal-2026-10-16-1 (watch-rerun, FAILED),
-                     rehearsal-2026-10-16-2 (watch-rerun, SUCCEEDED)
+                     rehearsal-...-1 (watch-rerun, FAILED),
+                     rehearsal-...-2 (watch-rerun, SUCCEEDED)
 
 Every entered stage came from the two rehearsals. They got in twice over:
-their cycle key came from the NAME's date (their input carried
-``calendar_date 2026-10-15``), and their ``watch-rerun`` role is a recovery
-role the union admits. The fake SFN below replays that shape.
+their cycle key came from the NAME's date (their input carried an earlier
+``calendar_date``), and their ``watch-rerun`` role is a recovery role the
+union admits. The fake SFN below replays that shape.
 """
 
 from __future__ import annotations
@@ -125,8 +125,8 @@ def test_the_2026_10_16_rehearsals_are_not_contributors_to_the_production_cycle(
 
 
 def test_a_rehearsal_cannot_complete_a_production_cycle_that_skipped_a_stage():
-    """The impact the issue names: a Saturday run that skipped a stage reading
-    COMPLETED because a rehearsal had entered it."""
+    """The impact: a Saturday run that skipped a stage reading COMPLETED
+    because a rehearsal had entered it."""
     sfn = _WeekSFN(
         [
             ("rehearsal-2026-10-16-1", "SUCCEEDED", _REHEARSAL_INPUT, ["ReportCard"]),

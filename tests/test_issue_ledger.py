@@ -21,7 +21,8 @@ from nousergon_lib.run_check import Measurement
 T0 = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 SETTINGS = issue_ledger.Settings.model_validate({
     "org": "example", "start_labels": ["started", "asked"], "holding_labels": ["started"], "track_repository": "plans",
-    "claims": ["SELECT repo, number, 'queue', since FROM public.claimed"], "run_records": [r"https://runs\.example/\d+"], "quiet_hours": 24, "left_out": {"old": "archived soon"}})
+    "claims": ["SELECT repo, number, 'queue', since FROM public.claimed"], "run_records": [r"https://runs\.example/\d+"], "quiet_hours": 24, "left_out": {"old": "archived soon"},
+    "ignored_authors": ["helper"]})
 
 
 def iso(at: datetime) -> str:
@@ -310,6 +311,7 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
     assert world.plans == [[]]
     track, old, held, idle = world.add("plans", 1), world.add("plans", 2), world.add("b", 1), world.add("a", 1)
     track["milestone"] = {"title": "Week 1", "due_on": "2027-01-07T08:00:00Z"}
+    track["user"] = {"login": "helper"}
     for item in (track, old):
         world.label(item, "track:console")
     world.close(old)
@@ -350,3 +352,57 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
          "due": None, "milestone": None}]
     ledger.run(hours=24 * 7)
     assert [row["track"] for row in world.plans[-1] if row["table"] == "track"] == ["plans#1"]
+
+
+def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, ledger: Ledger) -> None:
+    ledger.run()
+    world.now += timedelta(hours=1)
+    older, merged = (world.add("a", number, body="Tracker: none", pull=True) for number in (1, 3))
+    unmerged = world.add("a", 2, body="Tracker: none", pull=True)
+    for pull in (older, merged):
+        world.close(pull, merged=True)
+    track = world.add("plans", 9)
+    world.label(track, "track:console")
+    world.add("plans", 10)
+    world.now += timedelta(minutes=10)
+    items = {name: world.add("plans", number) for number, name in enumerate(
+        ("proven", "landed", "open", "mentioned", "asked", "dropped", "unwanted", "other"), 11)}
+    for name, item in items.items():
+        item["parent_issue_url"] = f"https://api.github.com/repos/example/plans/issues/{10 if name == 'other' else 9}"
+    items["asked"]["labels"] = [{"name": "asked"}]
+    world.label(items["dropped"], "started")
+    world.now += timedelta(minutes=10)
+    for item in items.values():
+        world.close(item)
+    for name in ("dropped", "unwanted"):
+        items[name]["state_reason"] = "not_planned"
+    evidence, wrong = merged["html_url"], older["html_url"]
+    world.say(items["proven"], f"It took a while.\n\n- **Proof:** {evidence}, which replaces {wrong}")
+    world.say(items["landed"], f"Landed by Praxis: {evidence} merged into main.")
+    world.say(items["open"], f"**Proof:** {unmerged['html_url']}")
+    world.say(items["mentioned"], f"Proof: none yet, {evidence} covers only half.")
+    world.say(items["dropped"], f"Dropped: replaced.\nProof: {evidence}")
+    world.say(items["other"], f"Proof: {evidence}")
+    ledger.run()
+    found = {
+        "a#1": ("done", None, wrong), "a#2": ("in progress", None, unmerged["html_url"]), "a#3": ("done", None, evidence),
+        "plans#11": ("done", None, evidence), "plans#12": ("done", None, evidence), "plans#13": ("waiting", "proof", None),
+        "plans#14": ("waiting", "proof", None), "plans#15": ("waiting", "proof", None),
+        "plans#16": ("dropped", None, f"{items['dropped']['html_url']}#said")}
+    # Not there: what nobody started and then dropped, and what belongs to no track.
+    assert ledger.items() == found
+    # The close starts an item only when nothing else did, whatever the age of its proof.
+    closed, made = datetime(2026, 12, 1, 14, 20, tzinfo=timezone.utc), datetime(2026, 12, 1, 14, 10, tzinfo=timezone.utc)
+    assert dict(ledger.ask("SELECT number, at FROM nousergon.issue_move WHERE number IN (11, 15) AND seq = 1")) == {
+        11: closed, 15: made}
+    # Later talk, or a track without its label, changes nothing; a proof may come later; a reopened item needs a new one.
+    track["labels"] = []
+    world.say(items["proven"], f"{wrong} broke this for an hour, see https://runs.example/9.")
+    world.say(items["mentioned"], f"Proof: {evidence}")
+    items["landed"].update(state="open", closed_at=None, closed_by=None)
+    world.event(items["landed"], "reopened")
+    assert ledger.run()["books"].state == "ok"
+    assert [ledger.items()[f"plans#{number}"] for number in (11, 12, 14)] == [
+        ("done", None, evidence), ("waiting", "a new owner", None), ("done", None, evidence)]
+    # Its start and its end, and nothing since.
+    assert ledger.ask("SELECT count(*) FROM nousergon.issue_move WHERE number = 11") == [(2,)]

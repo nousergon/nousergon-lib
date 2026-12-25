@@ -1,44 +1,26 @@
 """Did the pipeline actually do the work? — the three-way verdict.
 
 ``read.py`` answers *what the execution's status was*. That is not the same
-question as *did the work happen*, and on ``ne-weekly-freshness-pipeline``
-the two answers routinely disagree.
-
-## The defect this module exists to close (alpha-engine-config-I8045)
-
-The weekly SF fires THU-SAT and self-selects the single correct run day
-behind ``WeeklyRunDayGate``. On the other two days the execution enters
-``InitializeInput`` -> ``CheckWeeklyRunDayGate`` -> ``WeeklyRunDayGate`` ->
-``WeeklyRunDayGateChoice`` -> ``WeeklyRunDaySkip`` and reports **SUCCEEDED**
-in a few seconds, having deliberately done nothing. That behaviour is
-CORRECT — the state's own comment calls it a designed no-op.
-
-What is not correct is every reader that saw ``SUCCEEDED`` and concluded the
-pipeline was healthy. Measured 2026-08-21 against the live state machine:
-across the trailing 30 executions every SUCCEEDED scheduled run lasted 2.7
-to 5.7 seconds and entered exactly those five states. The one longer success,
-``watch-rerun-2026-08-16-4``, ran 8m40s, wrote a completion marker, and
-entered **zero** of the sixteen declared substantive stages. The genuine
-scheduled run on 2026-08-15 FAILED at ``PredictorTraining``-depth after 3h53m.
-Not one full weekly graph completed in that window, and two independent
-agent sessions read ``list-executions`` and reported the pipeline as
-succeeding.
+question as *did the work happen*: a scheduled run can select the one correct
+run day, deliberately enter a short chain of gate states and report
+SUCCEEDED in a few seconds having done nothing — and every reader that took
+that SUCCEEDED for a healthy pipeline was wrong, which is the defect this
+module closes.
 
 ## Three outcomes, never two
 
 A boolean cannot carry this. ``SUCCEEDED``/``FAILED`` collapses a correct
-skip into the same bucket as a real run, and any fix that instead reported
-the skip as a failure would page a human through working-as-designed
-behaviour. So :class:`WorkVerdict` has three terminal values:
+skip into the same bucket as a real run, and reporting the skip as a failure
+would page a human through working-as-designed behaviour. So
+:class:`WorkVerdict` has three terminal values:
 
 - :attr:`WorkVerdict.COMPLETED` — succeeded and entered every stage on the
-  pipeline's declared substantive spine. This is the only value that counts
-  as a clean cycle.
+  pipeline's declared substantive spine. The only value that counts as a
+  clean cycle.
 - :attr:`WorkVerdict.SKIPPED` — succeeded by reaching a **declared** skip
-  terminal (``WeeklyRunDaySkip``, ``ShellRunComplete``, ``NotifyHolidaySkip``).
-  Correct behaviour. Never alerts, and never counts as a cycle either — a
-  surface that folds skips into a success rate reports a rate over a
-  denominator that did no work.
+  terminal (e.g. ``WeeklyRunDaySkip``). Correct behaviour. Never alerts, and
+  never counts as a cycle either — a surface that folds skips into a success
+  rate reports a rate over a denominator that did no work.
 - :attr:`WorkVerdict.INCOMPLETE` — the work did not happen. Three reasons,
   named rather than merged: ``execution_failed``, ``vacuous_success``
   (succeeded, not via a declared skip terminal, entered no substantive
@@ -51,19 +33,18 @@ matching :attr:`cycles.CycleReliability.first_attempt_succeeded` returning
 
 ## Why a declared list and not a duration threshold
 
-The gate-out is legible by its duration — 3 seconds against a 4-hour graph —
-and a threshold would have caught these four executions. It is still the
-wrong instrument. A threshold has to be re-tuned every time the graph grows
-or a stage moves to spot, it cannot tell a fast skip from a fast failure, and
-it silently reclassifies when the pipeline gets faster. ``DISABLED`` /
-``SKIPPED`` are **declared, never inferred** (``observability-policy.md``
-§8.3), so the verdict rests on two declarations in :mod:`.registry` —
-:data:`~.registry.SKIP_TERMINALS` and :data:`~.registry.PIPELINE_STAGE_ORDER`
-— and duration is reported alongside for the reader, deciding nothing.
+A gate-out is legible by its duration, and a threshold would catch it, but it
+is the wrong instrument: it has to be re-tuned every time the graph grows or
+a stage moves to spot, it cannot tell a fast skip from a fast failure, and it
+silently reclassifies when the pipeline gets faster. A skip is **declared,
+never inferred**, so the verdict rests on two declarations in :mod:`.registry`
+— :data:`~.registry.SKIP_TERMINALS` and
+:data:`~.registry.PIPELINE_STAGE_ORDER` — and duration is reported alongside
+for the reader, deciding nothing.
 
 A state machine with no declared spine cannot be judged: :func:`classify_work`
 raises rather than returning a green it has no basis for. *No data* is never
-rendered as a pass (``principles.md`` §2.7).
+rendered as a pass.
 """
 
 from __future__ import annotations
@@ -122,8 +103,7 @@ class UndeclaredPipeline(ValueError):
 
     Raised rather than defaulted. A pipeline with no declared spine has no
     basis on which any execution of it can be called complete, and returning
-    :attr:`WorkVerdict.COMPLETED` for it would be exactly the silent green
-    this module exists to remove.
+    :attr:`WorkVerdict.COMPLETED` for it would be a silent green.
     """
 
 
@@ -265,16 +245,15 @@ def classify_work(
     hit = tuple(s for s in spine if s in entered)
     # A stage declared ahead of its definition cannot be entered by an
     # execution of a definition that lacks it; not entering it is not a
-    # finding (registry.PENDING_DEFINITION_STAGES, alpha-engine-config-I10762).
+    # finding (registry.PENDING_DEFINITION_STAGES).
     pending = pending_definition_stages_for(state_machine_name)
     # Mirror image: a stage declared retiring may already be gone from the
     # definition, in which case no execution can ever enter it again; not
-    # entering it is not a finding either (registry.RETIRING_DEFINITION_STAGES,
-    # alpha-engine-config-I11267).
+    # entering it is not a finding either (registry.RETIRING_DEFINITION_STAGES).
     retiring = retiring_definition_stages_for(state_machine_name)
     # A successor whose predecessor this walk entered was served under the old
-    # name by a pre-change definition (registry.SUPERSEDED_STAGES,
-    # alpha-engine-config-I12271). Evidence from the walk, never absence.
+    # name by a pre-change definition (registry.SUPERSEDED_STAGES). Evidence
+    # from the walk, never absence.
     served = superseded_stages_served(state_machine_name, entered)
     missing = tuple(
         s for s in spine
@@ -305,9 +284,8 @@ def classify_work(
         return outcome(verdict=WorkVerdict.SKIPPED, reason="declared_skip")
     if not hit:
         # Succeeded without touching one declared stage and without a
-        # declared skip terminal. This is the shape of watch-rerun-2026-08-16-4,
-        # which even wrote a completion marker — so an artifact-freshness
-        # detector reading that marker sees a clean cycle too.
+        # declared skip terminal. A completion marker written by such a run
+        # is no evidence of work either.
         return outcome(verdict=WorkVerdict.INCOMPLETE, reason="vacuous_success")
     if missing:
         return outcome(verdict=WorkVerdict.INCOMPLETE, reason="partial_success")

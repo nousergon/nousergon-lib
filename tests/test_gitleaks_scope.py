@@ -56,7 +56,7 @@ def checkout(tmp_path: Path) -> dict[str, str]:
 def _scan(checkout: dict[str, str], event: str, *, head: str = "", base: str = "main") -> subprocess.CompletedProcess[str]:
     steps = yaml.safe_load(ACTION.read_text())["runs"]["steps"]
     script = next(s["run"] for s in steps if s.get("id") == "detect")
-    env = {"PATH": checkout["path"], "GITHUB_EVENT_NAME": event, "PULL_HEAD": head, "GITHUB_BASE_REF": base}
+    env = {"PATH": checkout["path"], "GITHUB_EVENT_NAME": event, "PULL_HEAD": head, "GITHUB_BASE_REF": base, "PUBLICATION": ""}
     return subprocess.run(["bash", "-c", script], cwd=checkout["root"], env=env, capture_output=True, text=True, check=False)  # noqa: S607
 
 

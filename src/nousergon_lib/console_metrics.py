@@ -90,6 +90,7 @@ from nousergon_lib.argument_pattern import argument_pattern
 from nousergon_lib.component_registry import Component as Component_
 from nousergon_lib.component_registry import Metric
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
+from nousergon_lib.pg_schema import create_schema
 from nousergon_lib.repo_lines import fetch, newest
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, run_check, store_rows
@@ -722,7 +723,7 @@ def store(database_url: str, schema: str, rows: Tables) -> bool:
 
     with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
         cursor.execute("SET LOCAL statement_timeout = '60s'")
-        cursor.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
+        cursor.execute(create_schema(schema))
         # New tables go to the schema; component_run_day is found in public, where success_share keeps it.
         cursor.execute(sql.SQL("SET LOCAL search_path TO {}, public").format(sql.Identifier(schema)))
         cursor.execute(DDL)

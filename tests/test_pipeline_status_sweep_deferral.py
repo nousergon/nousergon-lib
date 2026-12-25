@@ -1,22 +1,17 @@
 """The sweep may not assert an absence a cycle cannot support.
 
-``alpha-engine-config-I10161``. Every number in this file is a VERBATIM
-measurement of the live 2026-09-04 weekly cycle, taken 2026-09-08:
+A cycle that is still running cannot support the claim that a stage was
+expected, entered and recorded nothing, so the sweep must not make it.
 
-- ``s3://example-research-bucket/_stage_coverage/_sweep/ne-weekly-freshness-pipeline/2026-09-04.json``
-  recorded ``counts {expected: 43, covered: 26, findings: 3, absent: 13,
-  unmeasured: 1, not_entered: 9}``, ``should_alert: true``, and — in the SAME
-  object — ``cycle.verdict: in_flight`` / ``cycle.reason: still_running`` with
-  ``cycle.walk_exhausted: true``.
-- ``swept_at`` was ``2026-09-05T21:39:18Z``. ``DescribeExecution`` on
-  ``watch-rerun-2026-09-04-4`` — the execution the sweep reported RUNNING —
-  returns ``startDate 2026-09-05T21:34:07Z``, ``stopDate 2026-09-05T21:39:19Z``,
-  ``status SUCCEEDED``. The sweep is a state INSIDE that execution, so it
-  graded the cycle ONE SECOND before the cycle's last execution terminated,
-  and could never have done otherwise.
-- The 2026-08-28 cycle's artifact carries the same ``in_flight`` /
-  ``walk_exhausted: true`` pair, so this is the mechanism's normal state
-  rather than an incident.
+The sweep is a state INSIDE the weekly pipeline: its own execution is RUNNING
+while it grades, and it grades the cycle a moment before the cycle's last
+execution terminates. It can never do otherwise, so this is the mechanism's
+normal state rather than an incident.
+
+The published artifact carries both the coverage counts and the reading of the
+cycle, and both must agree: one recorded ``absent`` verdicts with
+``should_alert: true`` beside ``cycle.verdict: in_flight`` and
+``cycle.walk_exhausted: true``.
 """
 
 from __future__ import annotations
@@ -137,7 +132,7 @@ REGISTRY = {
 
 
 def test_the_sweeps_own_stage_is_never_absent():
-    """``WeeklyCoverageSweep`` was 1 of the 13 absences on 2026-09-04. It is
+    """``WeeklyCoverageSweep`` is one of a cycle's absences, because it is
     executing while it grades and has written no verdict BY CONSTRUCTION —
     an absence guaranteed on every run is not evidence of anything."""
     sweep = sweep_coverage(
@@ -205,7 +200,7 @@ def _cycle(status, *, walk_exhausted=False, entered=("A",), observer=None):
 
 
 def test_an_in_flight_cycle_defers_the_absent_claim_but_still_pages():
-    """The 2026-09-04 shape. ABSENT means "expected, entered, recorded
+    """The in-flight shape. ABSENT means "expected, entered, recorded
     nothing" — a claim only a cycle that has stopped changing can support.
     Deferral is NOT silence: the sweep still pages, and it names every
     would-be-absent stage so the page stays diagnosable."""
@@ -338,10 +333,10 @@ def _rows(days: list[str]) -> list[dict[str, Any]]:
 
 
 def test_the_walk_stops_on_a_date_bound_not_on_the_count_cap():
-    """``walk_exhausted: true`` appeared on EVERY weekly sweep because 60 was
-    smaller than a week's execution count. Executions come back newest-first,
-    so once one started before the cycle window no later page can hold a
-    contributor — a correct termination condition, not a budget."""
+    """``walk_exhausted: true`` appeared on EVERY weekly sweep because 60, the
+    count cap, was smaller than a week's execution count. Executions come back
+    newest-first, so once one started before the cycle window no later page
+    can hold a contributor — a correct termination condition, not a budget."""
     days = ["2026-09-04"] + [f"2026-08-{d:02d}" for d in range(31, 0, -1)]
     stub = _StubSFN(_rows(days))
     shape = read_cycle_shape(

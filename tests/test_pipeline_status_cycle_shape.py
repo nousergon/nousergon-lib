@@ -1,8 +1,8 @@
-"""A cadence cycle's real shape — replayed against 2026-08-22.
+"""A cadence cycle's real shape — replayed against a recorded fixture.
 
-``alpha-engine-config-I8186``. The fixture is a verbatim capture of the four
-executions that contributed to the 2026-08-22 weekly cycle, read live from
-``ListExecutions`` + ``GetExecutionHistory`` on that date.
+The fixture is a verbatim capture of the four executions that contributed to
+the 2026-08-22 weekly cycle, read live from ``ListExecutions`` +
+``GetExecutionHistory`` on that date.
 """
 
 from __future__ import annotations
@@ -47,13 +47,12 @@ def _outcome(status, entered, *, name="e", arn="arn", spine=SPINE):
 def test_a_scheduled_execution_gets_its_cycle_key_from_its_start_date():
     """The class defect: scheduled weekly runs carry NO run_date in their input.
 
-    Measured 2026-08-22 against the live state machine — every
-    ``pipeline_role: weekly`` execution has ``run_date: None`` in its
+    Every ``pipeline_role: weekly`` execution has ``run_date: None`` in its
     DescribeExecution input and an opaque UUID name, because the state
     machine's own ``InitializeInput`` stamps ``run_date`` from
     ``$$.Execution.StartTime``. Reading only input+name drops every scheduled
-    run out of its own cycle: on 2026-08-22 that left the cycle looking like
-    three ``watch-rerun`` executions at 1/16 stages, hiding the 02:00
+    run out of its own cycle: on a measured cycle that left the cycle looking
+    like three ``watch-rerun`` executions at 1/16 stages, hiding the 02:00
     scheduled run that reached 14/16.
     """
     desc = {
@@ -81,7 +80,7 @@ def test_no_start_date_and_no_run_date_is_none_never_a_guess():
 
 
 def test_a_cycle_completed_across_two_executions_is_completed_not_failed():
-    """The overcorrection ``I8186`` forbids: a legitimate recovery is not a failure."""
+    """The overcorrection the union forbids: a legitimate recovery is not a failure."""
     shape = build_cycle_shape(
         pipeline=PIPELINE,
         run_date="2026-08-22",
@@ -244,8 +243,8 @@ class _DeniedSFN:
 
 def test_a_denial_raises_rather_than_reporting_an_empty_cycle():
     """A transport or authorization failure rendered as "no executions" is a
-    verdict manufactured from a denial — six instances of that class in one
-    week, one of which failed OPEN on a live trading gate."""
+    verdict manufactured from a denial — one such case failed OPEN on a live
+    trading gate."""
     with pytest.raises(SFNAccessDenied):
         read_cycle_shape(
             "arn:aws:states:us-east-1:1:stateMachine:x",
@@ -267,7 +266,7 @@ def test_walk_exhaustion_is_stated_not_swallowed():
     assert "walk cap reached" in shape.explain()
 
 
-# ── Cadence-declared skips (alpha-engine-config-I11170) ──────────────────────
+# ── Cadence-declared skips ───────────────────────────────────────────────────
 
 PARITY_SPINE = ("A", "ParityParallel", "PitParityCompare", "Director")
 PARITY_MARKER = "MarkParityVerdictUnknownByCadence"
@@ -286,7 +285,7 @@ def _parity_outcome(status, entered, *, name="e", arn="arn"):
 
 
 def test_a_cadence_declared_skip_is_not_a_missing_stage():
-    """Measured 2026-09-18: `skip_parity: true` on the live Saturday trigger.
+    """Declared skip: `skip_parity: true` on the scheduled Saturday trigger.
 
     The cycle read ``incomplete (partial_cycle), 15/16, missing
     PitParityCompare`` on a run that SUCCEEDED with
@@ -355,7 +354,7 @@ def test_a_complete_cycle_with_no_skip_marker_still_reads_full_cycle():
 
 
 def test_absence_without_a_marker_stays_missing():
-    """``sf-pipeline-policy.md`` §2.3a — absence is UNKNOWN, never a pass.
+    """The pipeline policy rule: absence is UNKNOWN, never a pass.
 
     Inferring the skip from the stage's own absence is the tautology that
     would forgive every missing stage on every pipeline.

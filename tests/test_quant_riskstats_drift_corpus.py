@@ -11,9 +11,8 @@ n < 2), from values written out by hand from the definition rather than from a
 lib call. A library change that moves any of these numbers fails here first, and
 the consumer drift tests then say who else it moved.
 
-Keep `CORPUS` byte-identical to the copies in the consumer drift tests
-(crucible-backtester, crucible-predictor, crucible-dashboard and
-crucible-evaluator, each `tests/test_riskstats_drift.py`).
+Keep `CORPUS` byte-identical to the copies in the consumer drift tests (each
+Crucible consumer that keeps `tests/test_riskstats_drift.py`).
 """
 
 from __future__ import annotations

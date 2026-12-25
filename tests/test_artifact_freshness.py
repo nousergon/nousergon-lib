@@ -1565,9 +1565,6 @@ class TestEventDrivenLivenessAnchorReferentialIntegrity:
             build_dependency_graph(specs)
 
 
-# ── check_completeness (config#3086) ─────────────────────────────────────────
-
-
 # ══════════════════════════════════════════════════════════════════════════
 # A truncated LIST is a probe failure, not a verdict
 # (alpha-engine-config-I7617)

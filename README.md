@@ -105,6 +105,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `box_units` †: The state, memory and CPU of a host's systemd units.
 - `preflight`: Check environment variables, S3 and ArcticDB before a job starts.
 - `artifact_freshness`: Find S3 files that are missing or late.
+- `pg_schema`: The SQL that makes a Postgres schema only when it is missing, for a login that may not make one.
 - `run_identity`, `run_manifest`: Run ids, and one record of what each run read, wrote and cost.
 - `phase_registry`: Run a long job in phases with checkpoints and time limits.
 - `guard_mode`: Let a new guard observe before it can stop a job.
@@ -129,7 +130,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 
 - `cost_gate`: Refuse a change that adds spend with no budget line (`nousergon-cost-gate`).
 - `costs`: Forecasts, a daily cost ledger, a check of which IAM grants can spend, and a check of Neon usage and compute limits. Commands: `costs.ledger` †, `costs.capability` †, `costs.neon` †.
-- `spend`: Month-to-date spend per provider against a budget. Command: `spend.monitor` †.
+- `spend`: Month-to-date spend per provider against a budget, and how long each prepaid credit lasts. Command: `spend.monitor` †.
 - `actions_billing` †: Daily GitHub Actions minutes against a cap.
 - `actions_workflows` †: Actions minutes of private repositories by repository and workflow, the settled day and today's pace against caps.
 

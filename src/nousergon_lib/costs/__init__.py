@@ -86,7 +86,7 @@ _COMMITMENT_TYPES = {
 
 
 def _timestamp(value: object) -> datetime:
-    timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    timestamp = datetime.fromisoformat(str(value))
     if timestamp.tzinfo is None:
         return timestamp.replace(tzinfo=timezone.utc)
     return timestamp.astimezone(timezone.utc)

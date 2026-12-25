@@ -219,8 +219,12 @@ class Place:
 
 
 def _python_sources(root: Path, required: Optional[set[str]] = None) -> Iterator[tuple[str, str]]:
-    """Each readable Python file's path and text, as jscpd must see it. An unreadable required file is an error."""
-    for name in _python_files(root):
+    return _texts(root, _python_files(root), required)
+
+
+def _texts(root: Path, names: Iterable[str], required: Optional[set[str]]) -> Iterator[tuple[str, str]]:
+    """Each readable file's path and text, as jscpd must see it. An unreadable required file is an error."""
+    for name in names:
         data = (root / name).read_bytes()
         problem = f"over the {_MAX_BYTES} byte scan limit" if len(data) > _MAX_BYTES else ""
         text = ""
@@ -308,6 +312,69 @@ def _jscpd(
         for first, second, lines, copies in pairs
         if first < releases <= second
     ]
+
+
+_FORMATS = {"service": "ini", "timer": "ini", "conf": "ini", "tf": "hcl", "yaml": "yaml", "yml": "yaml", "json": "json"}
+
+
+def _configuration(names: Iterable[str], patterns: Sequence[str]) -> list[str]:
+    """The configuration files that the patterns choose, in order: the last one that matches a file counts, and
+    one that starts with `!` leaves it out."""
+    chosen: list[str] = []
+    for name in names:
+        matched = [pattern for pattern in patterns if fnmatch(name, pattern.removeprefix("!"))]
+        if matched and not matched[-1].startswith("!"):
+            if PurePosixPath(name).suffix[1:] not in _FORMATS:
+                raise ValueError(f"{name}: no configuration format is known for it")
+            chosen.append(name)
+    return chosen
+
+
+def _repeated(
+    tree: Path, patterns: Sequence[str], limits: Mapping[str, int], scratch: Path, required: set[str]
+) -> dict[tuple[str, int], tuple[str, str]]:
+    """Each configuration line, by file and number, inside a block that the tree holds twice: its text and the
+    file of another copy. Blank lines are left out, so they count toward no size. Only the chosen files are
+    copied, so the tree cannot configure jscpd."""
+    sources = [
+        (name, [(number, line.strip()) for number, line in enumerate(text.split("\n"), 1) if line.strip()], text)
+        for name, text in _texts(tree, _configuration(_files(tree), patterns), required)
+    ]
+    report_path = scratch / "jscpd-report.json"
+    report_path.unlink(missing_ok=True)
+    options = f"--reporters json --silent --absolute --no-gitignore --mode weak --max-size {2 * _MAX_BYTES}".split()
+    sizes = ["--min-lines", str(limits["minLines"]), "--min-tokens", str(limits["minTokens"])]
+    with TemporaryDirectory(prefix="jscpd-", dir=scratch) as temporary:
+        root = Path(temporary).resolve()
+        for number, (name, _, text) in enumerate(sources):
+            filled = "".join(f"{line}\n" for line in text.split("\n") if line.strip())
+            (root / f"{number:09}.{_FORMATS[PurePosixPath(name).suffix[1:]]}").write_text(filled, encoding="utf-8")
+        formats = ["--formats-exts", "ini:ini;hcl:hcl;yaml:yaml;json:json"]
+        _run(["jscpd", *options, *sizes, *formats, "--output", str(scratch), str(root)], scratch)
+    held: dict[tuple[str, int], tuple[str, str]] = {}
+    for clone in json.loads(report_path.read_text(encoding="utf-8"))["duplicates"]:
+        sides = [(int(Path(side["name"]).stem), side) for side in (clone["firstFile"], clone["secondFile"])]
+        for (number, side), (other, _) in (sides, sides[::-1]):
+            name, lines, _ = sources[number]
+            for line, text in lines[side["start"] - 1 : side["end"]]:
+                held.setdefault((name, line), (text, sources[other][0]))
+    return held
+
+
+def _new_repeats(
+    base: Mapping[tuple[str, int], tuple[str, str]], head: Mapping[tuple[str, int], tuple[str, str]], minimum: int
+) -> Iterator[Finding]:
+    """Files that repeat at least `minimum` lines which the tree now holds more often than before. A block that
+    moves to another file or loses a copy is no finding."""
+    known, current = (Counter(text for text, _ in held.values()) for held in (base, head))
+    added: dict[str, list[tuple[int, str]]] = {}
+    for (name, line), (text, other) in sorted(head.items()):
+        if current[text] > known[text]:
+            added.setdefault(name, []).append((line, other))
+    for name, lines in added.items():
+        if len(lines) >= minimum:
+            others = ", ".join(sorted({other for _, other in lines}))
+            yield Finding("no_duplication", name, lines[0][0], f"Repeats {len(lines)} lines of {others}")
 
 
 def _duplicated(places: Sequence[Place], allowed: Mapping[str, int]) -> Counter[tuple[str, Line]]:
@@ -407,6 +474,8 @@ def compare(
     vulture_confidence: int,
     vulture_exclude: Sequence[str] = (),
     vulture_report: Optional[Sequence[str]] = None,
+    configuration: Sequence[str] = (),
+    repeats: Optional[Mapping[str, int]] = None,
 ) -> list[Finding]:
     """Run each tool independently on identical inputs apart from the candidate tree.
 
@@ -427,6 +496,9 @@ def compare(
         before, after = (_jscpd(tree, references, jscpd, scratch, required) for tree, required in trees)
         minimum = int(str(jscpd["minLines"]))
         findings = [row for row in _new_duplicates(before, after, allowed, minimum) if row.file in changed_set]
+        if configuration and repeats:
+            old, new = (_repeated(tree, configuration, repeats, scratch, needed) for tree, needed in trees)
+            findings.extend(row for row in _new_repeats(old, new, repeats["minLines"]) if row.file in changed_set)
         findings.extend(_new(*(_semgrep(tree, rules, scratch, required) for tree, required in trees)))
         # The action installs actionlint only for a change that adds or edits a workflow, so a deleted one is not read.
         kept = {name for name in changed_set if (head / name).is_file()}
@@ -517,6 +589,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--head", help="Full Git head commit SHA")
     parser.add_argument("--rules", type=Path, default=_DEFAULTS / "rules.semgrep.yaml")
     parser.add_argument("--config", type=Path, default=_DEFAULTS / "config.yaml")
+    parser.add_argument(
+        "--configuration", default="", help="patterns of the configuration files to scan for repeated blocks, `!` leaves out"
+    )
     parser.add_argument("--references", type=Path, required=True, help="Folder holding the released packages")
     args = parser.parse_args(argv)
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -534,6 +609,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             vulture_confidence=config["vulture"]["min_confidence"],
             vulture_exclude=config["vulture"].get("exclude", ()),
             vulture_report=config["vulture"].get("report"),
+            configuration=args.configuration.split(),
+            repeats=config["repeats"] if args.configuration.strip() else None,
         )
 
     if args.repo is None:

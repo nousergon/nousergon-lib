@@ -193,6 +193,25 @@ def test_a_product_with_both_or_neither_unit_source_is_refused(
     assert "exactly one unit source" in refused(host.write(tmp_path / "product"), capsys)
 
 
+def test_deploy_unit_writes_units_that_keep_deploying_the_product(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host.block |= {"deploy_unit": {"memory_max": "1G"}}
+    host.unit_content = {WORKER: host.unit_content[WORKER]}
+    config = host.write(tmp_path / "bootstrap")
+    assert host.deploy(host_deploy.load(config)) == "ok"
+    assert TIMER in host.systemd.active
+    service = (host.units / "example-deploy.service").read_text().splitlines()
+    live = host.root / "current"
+    assert (f"ExecStart={live}/venv/bin/python -I -m nousergon_lib.host_deploy"
+            f" --config {live}/config/config.yaml deploy") in service
+    assert {f"ReadWritePaths={host.root} /etc/systemd/system", "SuccessExitStatus=75", "MemoryMax=1G", "ProtectHome=no"} <= {*service}  # its home is /root
+
+    _ = capsys.readouterr()
+    host.unit_content[TIMER] = "[Timer]\nOnBootSec=1\n[Install]\nWantedBy=timers.target\n"
+    assert "which the product also brings" in refused(host.write(config.parent), capsys)
+
+
 GIT_ERROR = "fatal: unable to access 'https://user@private-git.invalid/private-text'"
 
 
@@ -1001,6 +1020,21 @@ def test_a_live_product_is_not_taken_off_by_a_staged_pin(
     (repository.root / "example/deploy-alarm.json").unlink()
     _ = capsys.readouterr()
     assert repository.check() == 0
+
+
+def test_a_product_without_an_alarm_of_its_own_is_checked_against_the_shared_one(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A shared alarm that watches no product's metric would page for nobody."""
+    (repository.root / "example/deploy-alarm.json").unlink()
+    settings = yaml.safe_load((repository.root / "repository.yaml").read_text())
+    repository.put("repository.yaml", settings | {"deploy_alarm": "alarms/deploy.json"})
+    repository.put("alarms/deploy.json", json.dumps(ALARM).replace("example_deploy", "{product}_deploy"))
+    assert repository.check() == 0
+    repository.put("alarms/deploy.json", json.dumps(ALARM).replace("example_deploy", "other_deploy"))
+    _ = capsys.readouterr()
+    assert repository.check() == 1
+    assert "example: deploy-alarm.json exited 1" in capsys.readouterr().err
 
 
 def test_a_lock_that_is_not_the_pinned_one_is_never_installed(repository: Repository) -> None:

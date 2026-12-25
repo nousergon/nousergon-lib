@@ -1,92 +1,31 @@
-"""The reader of the stage-coverage surface — expected set versus what landed.
+"""Read the stage-coverage surface: the expected stage set versus what landed.
 
-``krepis.stage_coverage`` makes every stage record its own verdict. Nothing
-read the resulting surface. This is that reader.
+``krepis.stage_coverage`` makes every stage record its own verdict. This module
+compares that expected set against the verdicts that actually landed, and asks
+the one question a single stage's own verdict cannot answer: did every stage of
+a run report, and what did it say?
 
-## The defect this module exists to close (``alpha-engine-config-I8154``)
+It reads the verdict objects in S3 rather than the CloudWatch metric, because
+the metric cannot tell "denied the write" from "never entered": a stage whose
+role lacks ``s3:PutObject`` publishes its datapoint normally and writes no
+verdict, and a stage the graph never entered publishes and writes nothing. On
+the S3 surface both are the same absence, and it is the expected set that tells
+them apart.
 
-``krepis/src/krepis/stage_coverage.py`` documents its own metric as *"the
-absence of the datapoint is itself visible as a gap — ``no data`` is never
-rendered as green"*. Measured 2026-08-22, there was **no alarm on it**::
+Expected = the registry's ``pipeline_stages`` INTERSECTED with the states the
+cycle's contributing executions entered
+(:func:`~.cycle_shape.read_cycle_shape`). The registry alone over-counts, since
+a run enters a subset of its declared stages; the entered set alone under-counts
+and cannot see a stage that entered, ran and was denied its write. When the
+entered set cannot be read, the denominator falls back to the declared set and
+:attr:`CoverageSweep.denominator_source` says so — and that fallback pages,
+because a coverage reader that cannot establish its own denominator is
+unobserved, not healthy.
 
-    $ aws cloudwatch describe-alarms \\
-        --query 'MetricAlarms[?MetricName==`StageCoverage`].AlarmName'
-    (empty)
-
-and no consumer anywhere compared the expected stage set against the verdicts
-that actually landed. All three things reading the mechanism read a *single
-stage's own* verdict, in observe mode:
-
-- ``crucible-dashboard/health_checker.py::_assert_stage_coverage`` — per-stage,
-  self-reported, explicitly "can never fail the stage".
-- ``nousergon-data/infrastructure/spot_*.sh`` — each box stage asserting itself.
-- ``alpha-engine-config/scripts/check_stage_coverage_drift.py`` — compares the
-  registry's ``pipeline_stages`` against the SF *definition*. Both sides are
-  static files; it never reads S3.
-
-So nothing asked *"did every stage of run X report, and what did they say?"*
-— the only question that catches either of the two classes that blindness hid:
-
-1. **Four stages had never recorded a verdict at all** (``Director``,
-   ``ReportCard``, ``EvaluatorDeployDriftCheck``,
-   ``EvaluatorDirectorDeployDriftCheck``) — denied by IAM since the prefix was
-   created, for eight days (``alpha-engine-config-I8152``). Their CloudWatch
-   datapoints published normally, so the metric surface and the S3 surface
-   disagreed and nothing compared them.
-2. **Three stages reported ``MISSING``/``is_finding: true`` and nothing paged**
-   — ``Backtester`` (8 of 14 declared artifacts absent), ``Scanner`` (1),
-   ``RegimeSubstrate`` (1, on two consecutive runs).
-
-## Why this reads S3 and not the metric
-
-**The metric cannot distinguish "denied" from "never entered."** A stage whose
-role lacks ``s3:PutObject`` publishes its CloudWatch datapoint normally and
-writes no verdict object; a stage the graph never entered publishes nothing
-and writes nothing. On the metric surface the first looks healthy and the
-second looks like a gap; on the S3 surface both are the same absence — and it
-is the *expected set* that tells them apart. So the sweep reads the objects.
-
-## The three counts, and why ABSENT is the serious one
-
-:class:`CoverageSweep` reports ``covered`` / ``findings`` / ``absent``.
-
-``absent`` — expected, no verdict object — is the most serious of the three
-and pages **at all**, with no threshold. It is the one state that looks
-identical to a stage that never ran, and it is the state the recording
-mechanism itself produces when it is broken. A findings count has a
-distribution; an absent count must be zero by construction.
-
-``findings`` pages above a declared threshold (:data:`DEFAULT_FINDING_THRESHOLD`,
-zero — any finding pages). The threshold exists so it can be *raised* with a
-written reason, never so the default is permissive.
-
-## The denominator, and the one thing that must not be guessed
-
-Expected = the artifact registry's ``pipeline_stages`` INTERSECTED with the
-states the cycle's contributing executions actually entered
-(:func:`~.cycle_shape.read_cycle_shape`). Both halves are load-bearing:
-
-- **Registry alone** over-counts. The weekly graph has ~49 declared stages and
-  a given run enters a subset — conditional parity stages, the first-Saturday
-  judge submit, the degraded-path twins. Reporting 38 absent on a healthy run
-  is the noise that trains a reader to ignore the surface.
-- **Entered set alone** under-counts, and worse, it cannot see the
-  ``I8152`` class at all: a stage that entered, ran, and was denied its write
-  is exactly a stage in the entered set with no verdict.
-
-When the entered set cannot be read, the denominator falls back to the
-declared set and :attr:`CoverageSweep.denominator_source` says so. That is
-**not** a silent degrade: a sweep running on the declared-only denominator is
-itself reported and pages, because a coverage reader that cannot establish its
-own denominator is unobserved, not healthy.
-
-Public surface:
-
-- :class:`RowState` / :class:`StageRow` / :class:`CoverageSweep`
-- :func:`sweep_coverage` — the pure core.
-- :func:`read_coverage_sweep` — the boto3 front door.
-- :func:`publish_sweep` — metrics + the S3 console artifact.
-- :func:`render_rows` — the console/CLI table.
+Public surface: :class:`RowState`, :class:`StageRow`, :class:`CoverageSweep`,
+:func:`sweep_coverage` (the pure core), :func:`read_coverage_sweep` (the boto3
+front door), :func:`publish_sweep` (metrics and the S3 console artifact) and
+:func:`render_rows` (the console/CLI table).
 """
 
 from __future__ import annotations
@@ -143,21 +82,20 @@ __all__ = [
 #: Prefix ``krepis.stage_coverage`` writes per-stage verdicts under.
 VERDICT_PREFIX = "_stage_coverage"
 
-#: Prefix this sweep's own per-run artifact lands under — the console's row
-#: source and the durable record of what the sweep saw.
+#: Prefix this sweep's per-run artifact lands under: the console's row source
+#: and the durable record of what the sweep saw.
 SWEEP_ARTIFACT_PREFIX = "_stage_coverage/_sweep"
 
-#: CloudWatch namespace. Same as the per-stage metric so one dashboard covers
-#: the mechanism and its reader.
+#: CloudWatch namespace, the same as the per-stage metric so one dashboard
+#: covers the mechanism and its reader.
 METRIC_NAMESPACE = "AlphaEngine"
 
-#: Verdict statuses that are a pass. ``COVERED_NO_OUTPUT`` is a pass by
-#: POSITIVE declaration — the stage said it writes nothing — which is the
-#: distinction the registry's stage section exists to draw.
+#: Verdict statuses that are a pass. ``COVERED_NO_OUTPUT`` passes by positive
+#: declaration: the stage said it writes nothing.
 COVERED_STATUSES = frozenset({"COVERED", "COVERED_NO_OUTPUT"})
 
 #: Findings above this count page. Zero: any finding pages. Raising it is a
-#: declaration with a written reason, never a default.
+#: declaration with a written reason, never a permissive default.
 DEFAULT_FINDING_THRESHOLD = 0
 
 
@@ -168,7 +106,9 @@ class RowState(str, Enum):
     COVERED = "covered"
     #: A verdict landed and it declared itself a finding.
     FINDING = "finding"
-    #: The stage was expected and NO verdict object exists. The serious one.
+    #: The stage was expected and NO verdict object exists. The serious one:
+    #: it looks identical to a stage that never ran, and it is what a broken
+    #: recording mechanism produces. Pages with no threshold.
     ABSENT = "absent"
     #: A verdict landed but establishes no claim — the module's own
     #: ``UNMEASURED``, or a status that is neither a pass nor a declared
@@ -184,13 +124,12 @@ class RowState(str, Enum):
     #: Outside the denominator and outside every not-entered count — a
     #: declared skip and a stage nobody ran must never produce the same
     #: number, or the exclusion mechanism becomes a way to quiet a real
-    #: absence (``alpha-engine-config-I10199``, ``-I10175``).
+    #: absence.
     DECLARED_SKIP = "declared_skip"
     #: The sweep's OWN stage. It is executing at the moment it grades, so it
-    #: has not completed and cannot have written a verdict about its own
-    #: completion. Outside the denominator, reported — never ``ABSENT``, which
-    #: it would otherwise be on every single run by construction
-    #: (``alpha-engine-config-I10161``).
+    #: cannot have written a verdict about its own completion. Outside the
+    #: denominator and reported, never ``ABSENT``: it would be absent on every
+    #: run by construction.
     SELF = "self"
 
 
@@ -210,9 +149,9 @@ class StageRow:
     unmeasured_artifacts: tuple[str, ...] = ()
     verdict_key: str | None = None
     recorded_at: str = ""
-    #: The date partition the verdict was actually found under. Equal to the
-    #: sweep's ``run_date`` for a converged stage; the calendar partition for
-    #: one still writing to the legacy family (alpha-engine-config-I8809).
+    #: The date partition the verdict was found under. Equal to the sweep's
+    #: ``run_date`` for a converged stage; the calendar partition for one
+    #: still writing to the legacy family.
     partition_date: str = ""
 
     @property
@@ -248,17 +187,15 @@ class CoverageSweep:
     #: ``declared_only`` (the entered set could not be read).
     denominator_source: str
     denominator_reason: str = ""
-    #: Every date partition this sweep unioned, canonical first. One entry once
-    #: the 2026-09-05 cutover lands; two during the migration window
-    #: (alpha-engine-config-I8809). Reported so a reader can never mistake a
-    #: union for a single-partition result.
+    #: Every date partition this sweep unioned, canonical first. Reported so a
+    #: reader can never mistake a union for a single-partition result.
     partitions_read: tuple[str, ...] = ()
     cycle: CycleShape | None = field(default=None, repr=False)
     finding_threshold: int = DEFAULT_FINDING_THRESHOLD
     swept_at: str = ""
     #: Stages the CALLER declared this cycle deliberately does not run. A
     #: declaration, never an inference: this module has no reader for
-    #: ``run_scope.json`` and must not grow one (``nousergon-lib-PR392``).
+    #: ``run_scope.json`` and must not grow one.
     declared_skips: tuple[str, ...] = ()
     #: Declared skips the graph nevertheless ENTERED. The declaration and the
     #: run disagree; the sweep says so rather than reconciling them.
@@ -315,10 +252,10 @@ class CoverageSweep:
         """The cycle's EFFECTIVE substantive spine, or ``()``.
 
         Taken from the cycle rather than from the registry, so a caller that
-        excluded deliberately-skipped stages (``nousergon-lib-PR392``) is
-        honoured here too. ``()`` when no cycle could be read — a sweep in
-        that state already pages under ``denominator_unestablished`` and must
-        not also assert a spine claim it has no spine for.
+        excluded deliberately-skipped stages is honoured here too. ``()`` when
+        no cycle could be read — a sweep in that state already pages under
+        ``denominator_unestablished`` and must not also assert a spine claim it
+        has no spine for.
         """
         return self.cycle.stage_spine if self.cycle else ()
 
@@ -329,11 +266,10 @@ class CoverageSweep:
         The discriminator that makes ``not_entered`` alertable at all.
         ``not_entered`` in the raw is 9-12 rows on a perfectly healthy weekly
         run — the monthly judge-submit fork, the parity branch, every
-        degraded-path twin — so paging on the raw count would page on every
-        healthy week, which is the chronic-false-positive class this fleet
-        already carries an incident register for. The spine is the standing
-        declaration of which stages' entry is what "the pipeline ran" MEANS,
-        so a spine stage nobody entered is work that was due and was not done.
+        degraded-path twin — so paging on the raw count would page every healthy
+        week. The spine is the standing declaration of which stages' entry is
+        what "the pipeline ran" MEANS, so a spine stage nobody entered is work
+        that was due and was not done.
         """
         spine = set(self.spine)
         return tuple(s for s in self.not_entered_stages if s in spine)
@@ -359,10 +295,10 @@ class CoverageSweep:
     def legacy_partition_rows(self) -> int:
         """Verdicts found OUTSIDE the canonical partition.
 
-        Never an alert condition on its own — during the migration window it
-        is the expected shape, and paging on it would page on the very thing
-        the window exists to tolerate. It is reported because at the cutover
-        it becomes the number that must be zero.
+        Never an alert condition on its own: while both partitions are in use
+        it is the expected shape, and paging on it would page on the very thing
+        the two-partition window exists to tolerate. It is reported because at
+        the cutover it becomes the number that must be zero.
         """
         return sum(
             1
@@ -374,24 +310,21 @@ class CoverageSweep:
     def deferral_reason(self) -> str:
         """Why an ABSENCE cannot yet be asserted about this cycle, or ``""``.
 
-        ``alpha-engine-config-I10161``. ``ABSENT`` means *"expected, entered,
-        and recorded nothing"* — a claim only a cycle that has stopped
-        changing can support. Two conditions make the claim unsupportable,
-        and before this property existed the sweep paged on both anyway:
+        ``ABSENT`` means *"expected, entered, and recorded nothing"* — a claim
+        only a cycle that has stopped changing can support. Two conditions make
+        it unsupportable:
 
         1. **the cycle is still IN_FLIGHT** — a stage that has not finished is
            indistinguishable from one that finished and wrote nothing;
         2. **the contributor walk was truncated on a non-COMPLETED cycle** —
-           :attr:`CycleShape.verdict_trustworthy`, the downgrade
-           ``cycle_shape`` documents and no caller applied.
+           :attr:`CycleShape.verdict_trustworthy`.
 
-        Deferral is NOT silence and never renders green: the sweep still
-        pages (see :attr:`alert_conditions`), the artifact still names every
+        Deferral is NOT silence and never renders green: the sweep still pages
+        (see :attr:`alert_conditions`), the artifact still names every
         would-be-absent stage in ``rows``, and ``publish_sweep`` emits
         ``StageCoverageSweepDeferred=1`` while WITHHOLDING the absent count —
         an absent datapoint the alarm would page on is a number the sweep
-        cannot stand behind, and publishing one anyway is what produced the
-        2026-09-04 false page.
+        cannot stand behind.
         """
         if self.cycle is None:
             return ""
@@ -409,9 +342,9 @@ class CoverageSweep:
     def coverage_established(self) -> bool:
         """Can this sweep stand behind its absent count? Inverse of deferral.
 
-        ``True`` when there is no cycle to check against: a sweep run without
-        a state machine ARN already pages under ``denominator_unestablished``,
-        and adding a second reason for the same fact would double-report it.
+        ``True`` when there is no cycle to check against: a sweep run without a
+        state machine ARN already pages under ``denominator_unestablished``, and
+        a second reason for the same fact would double-report it.
         """
         return not self.deferral_reason
 
@@ -433,9 +366,8 @@ class CoverageSweep:
             )
         if self.deferred:
             # Loud, and about the RIGHT thing. The would-be-absent stages are
-            # named so the page is still diagnosable, but they are named as
-            # UNESTABLISHED rather than asserted as absences the sweep cannot
-            # support.
+            # named so the page stays diagnosable, but as UNESTABLISHED rather
+            # than as absences the sweep cannot support.
             names = ", ".join(self.absent_stages) or "none"
             conditions.append(
                 f"coverage_deferred: {self.deferral_reason}; the absent count is "
@@ -451,13 +383,11 @@ class CoverageSweep:
                 "verdict object; indistinguishable from a stage that never ran"
             )
         if not self.deferred and self.spine_not_entered_stages:
-            # alpha-engine-config-I10199. Declared substantive, entered by no
-            # contributing execution, and covered by no declared skip: the
-            # cycle did not do that work, and before this nothing said so —
-            # NOT_ENTERED was outside the denominator, published no metric and
-            # listed no condition. Deferred cycles are excluded because a
-            # stage that has not been entered YET is not a stage that was
-            # never entered; the deferral already pages, naming the cycle.
+            # Declared substantive, entered by no contributing execution, and
+            # covered by no declared skip: the cycle did not do that work.
+            # Deferred cycles are excluded because a stage not entered YET is
+            # not a stage never entered; the deferral already pages, naming the
+            # cycle.
             names = ", ".join(self.spine_not_entered_stages)
             conditions.append(
                 f"spine_not_entered={self.spine_not_entered} ({names}) — declared "
@@ -571,24 +501,22 @@ def sweep_coverage(
     a verdict for a stage nobody declared means the two declarations have
     drifted, and silently ignoring it is how the drift stays invisible.
 
-    ``observer_stage`` names the pipeline state the sweep is ITSELF running
-    as. It is executing while it grades, so it can never have written its own
+    ``observer_stage`` names the pipeline state the sweep is ITSELF running as.
+    It is executing while it grades, so it can never have written its own
     verdict — reporting it ``ABSENT`` is a false positive guaranteed on every
-    run, and it was one of the 13 on 2026-09-04. It gets
-    :attr:`RowState.SELF`, outside the denominator and visible in the rows.
-    A verdict that DOES exist for it (written by an earlier execution of the
-    same cycle) is graded normally: the carve-out covers the impossible case
-    only, never a real absence.
+    run. It gets :attr:`RowState.SELF`, outside the denominator and visible in
+    the rows. A verdict that DOES exist for it (written by an earlier execution
+    of the same cycle) is graded normally: the carve-out covers the impossible
+    case only, never a real absence.
 
     ``declared_skips`` names the stages the CALLER declared this cycle
     deliberately does not run — a cadence declaration or a recorded operator
-    flag, read from ``run_scope.json`` by the caller, never inferred here
-    (``alpha-engine-config-I10175``). They get :attr:`RowState.DECLARED_SKIP`
-    rather than :attr:`RowState.NOT_ENTERED`, so a deliberate exclusion and a
-    stage nobody ran are never the same number
-    (``alpha-engine-config-I10199``). Two things keep the mechanism from
-    becoming a way to quiet a real absence, and both PAGE: a declared skip
-    naming no declared stage, and a declared skip the graph entered anyway.
+    flag, read from ``run_scope.json`` by the caller, never inferred here. They
+    get :attr:`RowState.DECLARED_SKIP` rather than
+    :attr:`RowState.NOT_ENTERED`, so a deliberate exclusion and a stage nobody
+    ran are never the same number. Two things keep the mechanism from becoming
+    a way to quiet a real absence, and both PAGE: a declared skip naming no
+    declared stage, and a declared skip the graph entered anyway.
     """
     now = now or datetime.now(timezone.utc)
     partitions = tuple(partitions_read) if partitions_read else (run_date,)
@@ -762,15 +690,14 @@ def _load_verdicts(
 
     ``partitions`` is the ordered family list from
     :func:`~.partition.partition_dates`, canonical FIRST. A stage found in an
-    earlier partition is never overwritten by a later one, so a converged
-    stage is always reported from the canonical family and the legacy family
-    only FILLS GAPS (``alpha-engine-config-I8809``). Each verdict carries the
-    partition it came from under ``_partition_date`` so the row can say so.
+    earlier partition is never overwritten by a later one, so a converged stage
+    is always reported from the canonical family and the legacy family only
+    FILLS GAPS. Each verdict carries the partition it came from under
+    ``_partition_date`` so the row can say so.
 
     A key that lists but will not parse is kept with an explicit
     ``status: UNREADABLE``: dropping it would make a corrupt verdict
-    indistinguishable from an absent one, and only the second is the
-    ``I8152`` class.
+    indistinguishable from an absent one.
     """
     out: dict[str, dict[str, object]] = {}
     for partition in partitions or (run_date,):
@@ -848,38 +775,36 @@ def read_coverage_sweep(
 
     ``run_date`` is the CANONICAL partition — the cycle's trading day.
     ``calendar_date`` is the legacy family, unioned in only while the
-    ``alpha-engine-config-I8809`` migration window is open
-    (:func:`~.partition.dual_partition_active`). Passing it after the cutover
-    is a no-op rather than an error: the window is closed by
-    :data:`~.partition.CUTOVER_DATE`, not by every caller remembering.
+    two-partition window is open (:func:`~.partition.dual_partition_active`).
+    Passing it after the cutover is a no-op rather than an error: the window is
+    closed by :data:`~.partition.CUTOVER_DATE`, not by every caller
+    remembering.
 
     ``observer_execution_arn`` and ``observer_stage`` are the caller's answer
     to "where am I running from?" — the execution and the pipeline state the
-    sweep is itself inside. Both default to ``None``, the correct answer for
-    an out-of-band re-sweep, a backfill or the CLI: those observe from
-    OUTSIDE the cycle and have no self to exclude
-    (``alpha-engine-config-I10161``).
+    sweep is itself inside. Both default to ``None``, the correct answer for an
+    out-of-band re-sweep, a backfill or the CLI: those observe from OUTSIDE the
+    cycle and have no self to exclude.
 
     ``stage_spine`` overrides the declared spine
     (:func:`~.registry.stage_order_for`) forwarded to
     :func:`~.cycle_shape.read_cycle_shape` verbatim — ``None`` (the default)
     uses the full declared spine. This is the caller's answer to "does this
-    CYCLE intend to run every declared stage" — a question the registry
-    cannot answer alone: :data:`~.registry.PIPELINE_STAGE_ORDER` names
+    CYCLE intend to run every declared stage" — a question the registry cannot
+    answer alone: :data:`~.registry.PIPELINE_STAGE_ORDER` names
     ``ParityParallel`` / ``PitParityCompare`` unconditionally, but a run with
     ``skip_parity: true`` (a recorded operator flag, not a defect) never
     intends to enter them. Without an exclusion, such a cycle reads
-    ``INCOMPLETE`` forever, on every run for as long as the flag is set —
-    ``alpha-engine-config-I10175``, measured live on the 2026-09-04 cycle.
-    The caller (not this function) is responsible for deriving which stages
-    a given cycle deliberately excludes — this module has no reader for
-    ``run_scope.json`` and must not grow one just to answer this.
+    ``INCOMPLETE`` forever, on every run for as long as the flag is set. The
+    caller (not this function) derives which stages a given cycle deliberately
+    excludes — this module has no reader for ``run_scope.json`` and must not
+    grow one just to answer this.
 
     ``declared_skips`` is the same declaration expressed on the COVERAGE
     surface: those stages are reported ``declared_skip`` rather than
     ``not_entered``, so a deliberate exclusion never lands in the count that
-    pages (``alpha-engine-config-I10199``). Pass both, from the same source,
-    or the two surfaces will disagree about the same cycle.
+    pages. Pass both, from the same source, or the two surfaces will disagree
+    about the same cycle.
     """
     if s3_client is None:  # pragma: no cover — production path
         import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
@@ -903,11 +828,11 @@ def read_coverage_sweep(
     if state_machine_arn:
         try:
             # The cycle's identity keys are NOT the artifact partitions:
-            # partition_dates expires at the I8809 cutover, cycle_keys does
-            # not. A scheduled execution's key falls through to startDate —
-            # its wall-clock day — so a trading-day-keyed cycle must admit
-            # the calendar key forever, or the Saturday run that did the
-            # week's work is not a contributor to its own cycle.
+            # partition_dates expires at the cutover, cycle_keys does not. A
+            # scheduled execution's key falls through to startDate — its
+            # wall-clock day — so a trading-day-keyed cycle must admit the
+            # calendar key forever, or the Saturday run that did the week's
+            # work is not a contributor to its own cycle.
             cycle = read_cycle_shape(
                 state_machine_arn,
                 run_date,
@@ -967,10 +892,9 @@ def publish_sweep(
     """Persist the sweep and publish its counts. Never raises.
 
     ``StageCoverageSweepRan`` is published unconditionally and FIRST. The
-    surface has to be observable itself (``observability-policy.md`` §9): a
-    sweep that stops running publishes no count at all, and an alarm on the
-    absence of *that* datapoint is the only thing that can tell a clean week
-    from a dead reader.
+    surface has to be observable itself: a sweep that stops running publishes
+    no count at all, and an alarm on the absence of *that* datapoint is the only
+    thing that can tell a clean week from a dead reader.
     """
     if cloudwatch_client is not None:
         dims = [
@@ -986,12 +910,12 @@ def publish_sweep(
             # EVERY sweep, so the alarm on it separates "not deferred" from
             # "the sweep stopped running" — that second fact belongs to
             # StageCoverageSweepRan, and neither is ever inferred from the
-            # other's silence (alpha-engine-config-I10161, principles.md 2.7).
+            # other's silence.
             ("StageCoverageSweepDeferred", 1.0 if sweep.deferred else 0.0),
             # The caller's DECLARATION, not a claim about the cycle's shape —
-            # nothing about a still-running cycle makes it unsupportable, so
-            # it publishes on every sweep. It is the denominator against which
-            # a rising NotEntered is read: a week that moved a stage from
+            # nothing about a still-running cycle makes it unsupportable, so it
+            # publishes on every sweep. It is the denominator against which a
+            # rising NotEntered is read: a week that moved a stage from
             # "declared skip" to "nobody ran it" shows as one falling and the
             # other rising, which neither number says alone.
             ("StageCoverageSweepDeclaredSkip", sweep.declared_skip),
@@ -999,18 +923,16 @@ def publish_sweep(
         if sweep.coverage_established:
             # WITHHELD, not zeroed, when the cycle cannot support the claim.
             # Publishing 0 would render an unestablished surface green;
-            # publishing the count anyway is what produced the 2026-09-04
-            # false page of 13 absences on a cycle the same artifact declared
-            # in_flight. The deferred metric above is what stays loud.
+            # publishing the count anyway pages on absences the same artifact
+            # declares in_flight. The deferred metric above is what stays loud.
             emitted.append(("StageCoverageSweepAbsent", sweep.absent))
-            # alpha-engine-config-I10199. Withheld on the same condition and
-            # for the same reason as the absent count: a stage that has not
-            # been entered YET is not a stage that was never entered, and a 0
-            # published on an unestablished sweep renders the surface green.
-            # StageCoverageSweepDeferred (above, every sweep) and
+            # Withheld on the same condition and for the same reason as the
+            # absent count: a stage not entered YET is not a stage never
+            # entered, and a 0 published on an unestablished sweep renders the
+            # surface green. StageCoverageSweepDeferred (above, every sweep) and
             # StageCoverageSweepRan (below, every sweep) are what separate
             # "clean" from "withheld" from "the reader is dead" — no data is
-            # never inferred from another metric's silence (principles.md 2.7).
+            # never inferred from another metric's silence.
             emitted.append(("StageCoverageSweepNotEntered", sweep.not_entered))
             emitted.append(("StageCoverageSweepSpineNotEntered", sweep.spine_not_entered))
         for name, value in emitted:

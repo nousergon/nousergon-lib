@@ -5,8 +5,10 @@ reports to it, so a worker that stops can't lose an issue.
 
 **What enters.** An issue with a start label, an assignee, a pull request that names it with a closing keyword or on a
 ``Tracker:`` line, or a claim in a work queue (``claims``). An open pull request that names no open issue enters by
-itself. The authors in ``ignored_authors`` are left out. The first run takes every open issue whose history holds such
-a start; an issue that closed before that run stays out.
+itself. A closed sub-issue of a track (an issue of ``track_repository`` with a label ``track:<name>``) that nothing
+started enters with its close, so that its proof is looked for too; one closed as not planned stays out. The authors in
+``ignored_authors`` are left out. The first run takes every open issue whose history holds such a start; an issue that
+closed before that run stays out.
 
 **Where an item stands** is worked out from its whole GitHub history on every run, so a missed event repairs itself:
 
@@ -15,7 +17,9 @@ open                ``in progress`` while someone holds it and its issue or pull
                     otherwise ``waiting`` for a new owner. A comment line ``Waiting for: <what> until <YYYY-MM-DD>``
                     (the date may be left out) makes it wait for that, until a newer start.
 closed, with proof  ``done``: a merged pull request names it with a closing keyword; or a closing comment links a
-                    merged pull request that names it, or a run record (``run_records``)
+                    merged pull request that names it, or a run record (``run_records``); or a comment line
+                    ``Proof: <link>`` (or ``Landed by <name>: <link>``) gives any merged pull request, as a public one
+                    can't name a private issue
 closed as not       ``dropped``: the reason is what whoever closed it wrote just before, as GitHub's "Close with
 planned             comment" does; or a comment line ``Dropped: <why>``, then or later
 closed, neither     ``waiting`` for proof
@@ -34,10 +38,10 @@ its moves and that row in one transaction, or nothing, so the next run reads the
 that the opening balance is incomplete. The console reads the views ``issue_item``, ``issue_day`` and ``issue_pass`` in
 its own schema by name and column.
 
-**The plan.** ``rows.json``, next to the check's verdict, has one row for each track (an issue of ``track_repository``
-with a label ``track:<name>`` that is open or closed within ``PLAN_KEEPS``) and one for each of its sub-issues, in the
-track's order, with the ledger's state of it. A sub-issue that is not on the ledger is ``not started``,
-or ``waiting`` for proof if it was closed.
+**The plan.** ``rows.json``, next to the check's verdict, has one row for each track that is open or closed within
+``PLAN_KEEPS`` and one for each of its sub-issues, in the track's order, with the ledger's state of it. A sub-issue
+that is not on the ledger is ``not started``; if it was closed it is ``dropped`` when GitHub says "not planned", and
+else ``waiting`` for proof. Every author's track counts, also one in ``ignored_authors``.
 
 **The books.** The measurement ``books`` is ``attention`` and names the items when a move does not start where the last
 one ended, or an item disagrees with GitHub. The other measurements carry the day's figures. A run that can't read
@@ -68,6 +72,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from nousergon_lib.github_http import api_json, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
+from nousergon_lib.pg_schema import create_schema
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
 from nousergon_lib.yaml_strict import load_private
@@ -98,7 +103,7 @@ READERS = 4
 NAMED = 10
 MEMBERS = frozenset({"OWNER", "MEMBER"})
 
-DDL = """CREATE SCHEMA IF NOT EXISTS nousergon;
+DDL = create_schema("nousergon") + """;
 CREATE TABLE IF NOT EXISTS nousergon.issue_move (
   -- GitHub's permanent id of the issue or pull request.
   item       text        NOT NULL,
@@ -220,6 +225,8 @@ _TRACKER = re.compile(r"^[^\w\n]*Tracker[^\w\n:]*:(.*)$", re.IGNORECASE | re.MUL
 _PULL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b")
 _WAITS = re.compile(r"^[ \t]*Waiting for:[ \t]*(?P<what>.*?\S)(?:[ \t]+until[ \t]+(?P<until>\d{4}-\d\d-\d\d)\.?)?[ \t\r]*$",
                     re.IGNORECASE | re.MULTILINE)
+#: The proof that whoever closed the item gives in words. A public pull request can't name a private issue.
+_PROOF = re.compile(r"^[^\w\n]*(?:Proof|Landed by \w+)[^\w\n]*:[^\w\n]*" + _PULL.pattern, re.IGNORECASE | re.MULTILINE)
 _DROPPED = re.compile(r"^[ \t]*Dropped:[ \t]*\S", re.IGNORECASE | re.MULTILINE)
 
 
@@ -401,7 +408,18 @@ def starts(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | No
     return sorted(found, key=lambda event: (event.at, event.id))
 
 
-def _closed(item: Thing, past: History, pulls: Sequence[Thing], settings: Settings) -> Stand:
+def _is_track(item: Thing, settings: Settings) -> bool:
+    return (item.repo_name == settings.track_repository and not item.is_pull
+            and any(label.startswith(TRACK_LABEL) for label in item.labels))
+
+
+def _proofs(past: History) -> list[Key]:
+    """The pull requests that a ``Proof:`` line since the item was last reopened gives, oldest first."""
+    return [Key(m[1].lower(), int(m[2])) for comment in past.comments[past.before_reopened:]
+            for m in _PROOF.finditer(comment.body)]
+
+
+def _closed(item: Thing, past: History, pulls: Sequence[Thing], proof: Thing | None, settings: Settings) -> Stand:
     at = cast("datetime", item.closed)
     event_id = past.others[-1].id if past.others else f"{item.id}:closed"
     if item.repo_name == settings.track_repository and item.open_sub_issues:
@@ -414,6 +432,8 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], settings: Settin
         news = past.reopened is None or (pull.closed is not None and pull.closed > past.reopened)
         if pull.merged and ((news and item.key in pull.closes) or pull.key in linked):
             return Stand(DONE, at, event_id, owner=pull.author, evidence=pull.url)
+    if proof and not item.not_planned:
+        return Stand(DONE, at, event_id, owner=proof.author, evidence=proof.url)
     for comment in words:
         for pattern in settings.run_records:
             if record := pattern.search(comment.body):
@@ -428,10 +448,11 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], settings: Settin
 
 
 def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | None, begun: Sequence[Event],
-          settings: Settings, now: datetime) -> Stand:
-    """Where an item is now. ``pulls`` are the pull requests that name it, ``begun`` its starts: at least one."""
+          proof: Thing | None, settings: Settings, now: datetime) -> Stand:
+    """Where an item is now. ``pulls`` are the pull requests that name it, ``proof`` the merged one that a
+    ``Proof:`` line gives, ``begun`` its starts: at least one."""
     if not item.is_open:
-        return _closed(item, past, pulls, settings)
+        return _closed(item, past, pulls, proof, settings)
     live = [pull for pull in pulls if pull.is_open]
     holder = (claim.owner if claim else None) or next(iter(item.assignees), None) or (live[-1].author if live else None)
     held = item.is_pull or holder is not None or bool(item.labels & set(settings.holding_labels))
@@ -652,33 +673,41 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         for key in others - set(naming):
             if ours(key) and (found := reading.things.get(key) or github.one(key)) and item.key in found.names:
                 naming[key] = found
+        # Kept apart from the pull requests that name the item: a proof doesn't start it.
+        proof = next((found for key in (_proofs(past) if item.closed and not item.is_pull else ()) if ours(key)
+                      and (found := reading.things.get(key) or github.one(key)) and found.merged), None)
         named = sorted((pull for pull in naming.values() if pull.author not in settings.ignored_authors
                         and ours(pull.key)), key=lambda pull: pull.created)
         claim = claimed.get(item.key)
         begun = starts(item, past, named, claim, settings, row.started if row else None)
+        if not begun and item.closed and not item.not_planned and item.parent and _track(item, settings):
+            track = reading.things.get(item.parent) or github.one(item.parent)
+            if track and _is_track(track, settings):
+                begun = [Event(f"{item.id}:closed", item.closed, item.closed_by)]
         if not begun:
             return []
         if item.is_pull and item.is_open and not alone(item):
             issue = next(reading.things[key] for key in sorted(item.names) if key in reading.things)
             to = Stand(DROPPED, now, f"{issue.id}:named", owner=item.author, evidence=issue.url)
         else:
-            to = stand(item, past, named, claim, begun, settings, now)
+            to = stand(item, past, named, claim, begun, proof, settings, now)
         return moves(row, item_id, item.key, item.kind, _track(item, settings),
                      tuple(sorted(str(pull.key) for pull in named)), begun[0], to)
 
     return reading, [move for made in pool.map(look, items) for move in made]
 
 
-def read_tracks(github: GitHub, reading: Reading, settings: Settings, now: datetime,
+def read_tracks(github: GitHub, settings: Settings, now: datetime,
                 pool: ThreadPoolExecutor) -> list[tuple[Thing, list[Thing]]]:
-    """The tracks of the plan, each with its sub-issues in their order. The run's lists already hold the open tracks."""
+    """The tracks of the plan, each with its sub-issues in their order.
+
+    It reads the track repository itself: the run's lists leave out authors and repositories that the plan must show.
+    """
     since = now - PLAN_KEEPS
-    closed = github.pages(f"/repos/{settings.org}/{settings.track_repository}/issues?state=closed&sort=updated&direction=desc"
-                          + f"&per_page=100&since={since.strftime('%Y-%m-%dT%H:%M:%SZ')}")
-    found = {one.key: one for one in [*reading.things.values(), *map(thing, closed)]
-             if one.repo_name == settings.track_repository and not one.is_pull
-             and any(label.startswith(TRACK_LABEL) for label in one.labels)
-             and (one.closed is None or one.closed >= since)}
+    path = f"/repos/{settings.org}/{settings.track_repository}/issues?sort=updated&direction=desc&per_page=100&state="
+    found = {one.key: one for query in ("open", f"closed&since={since.strftime('%Y-%m-%dT%H:%M:%SZ')}")
+             for one in map(thing, github.pages(path + query))
+             if _is_track(one, settings) and (one.closed is None or one.closed >= since)}
     tracks = [found[key] for key in sorted(found)]
 
     def children(track: Thing) -> list[Thing]:
@@ -756,7 +785,7 @@ def prepare(cursor: Cursor, console_schema: str) -> None:
     cursor.execute("SET LOCAL statement_timeout = '60s'")
     cursor.execute(DDL)
     schema = sql.Identifier(console_schema)
-    cursor.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
+    cursor.execute(create_schema(console_schema))
     cursor.execute(sql.SQL(VIEWS).format(schema=schema))
 
 
@@ -803,7 +832,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     # The database is not connected while GitHub is read, which takes minutes on the first run.
     with ThreadPoolExecutor(READERS) as pool:
         reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool)
-        tracks = read_tracks(github, reading, settings, now, pool)
+        tracks = read_tracks(github, settings, now, pool)
     broken: list[str] = []
     if connect:
         with closing(connect()) as conn, conn, conn.cursor() as cursor:

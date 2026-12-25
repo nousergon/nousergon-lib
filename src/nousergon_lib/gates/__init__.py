@@ -6,28 +6,25 @@ or UNMEASURABLE, and UNMEASURABLE is never met.** **The gate's job succeeds when
 the MEASUREMENT succeeds** — the ladder is written and the process exits
 non-zero unless the gate is met, so nobody reads "not there yet" as "done".
 
-Lifted from `crucible/crucible/gate.py` on its second adoption
-(`shared-code-policy`), commissioned by `alpha-engine-config-I10748`'s data
-collector plan §4.1 item P-02. What moved is the ENGINE — the clause state
-machine, the containment wrapper, the gate reading, the ladder document and its
-schema, and fault exclusion. What did NOT move is any clause definition: those
-stay in the repo that owns the thing being graded (`architecture.d/146` rule 1),
-which is why this package has no notion of a phase 0 or of crucible's arcs.
+What moved here from `crucible` is the ENGINE — the clause state machine, the
+containment wrapper, the gate reading, the ladder document and its schema, and
+fault exclusion. What did NOT move is any clause definition: those stay in the
+repository that owns the thing being graded, which is why this package has no
+notion of a phase 0 or of any one system's arcs.
 
 Two more modules sit beside the engine and are imported by PATH, not
 re-exported here (`nousergon_lib.gates.report`, `nousergon_lib.gates.tracker`):
 the system-agnostic core of a daily accountability report and the rolling-issue
-adapter it posts through, lifted from `crucible/crucible/morning.py` and
-`tracker.py` on their second adoption (`alpha-engine-config-I10951`). They are
-deliberately not folded into this namespace — ``Read`` and ``DocumentRead`` are
-different records for different jobs, and one flat namespace carrying both
-invites a caller to reach for whichever name it remembers.
+adapter it posts through. They are deliberately not folded into this namespace
+— ``Read`` and ``DocumentRead`` are different records for different jobs, and
+one flat namespace carrying both invites a caller to reach for whichever name
+it remembers.
 
-One engine, two ladders, one schema. `crucible`'s re-import onto this package
-is a tracked follow-up; until it lands crucible keeps its own copy, and the two
-schemas are kept compatible on purpose — this one is a strict generalization
-(`phase`, `number` and the tracker refs are no longer bounded to crucible's
-own), so a document crucible produces validates here unchanged.
+One engine, two ladders, one schema. `crucible` still keeps its own copy of the
+engine, and the two schemas are kept compatible on purpose — this one is a
+strict generalization (`phase`, `number` and the tracker refs are no longer
+bounded to one system's own), so a document crucible produces validates here
+unchanged.
 
 Usage sketch::
 

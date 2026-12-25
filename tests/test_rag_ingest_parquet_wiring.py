@@ -1,6 +1,6 @@
-"""ingest_document -> parquet_mirror wiring (config#2958).
+"""ingest_document -> parquet_mirror wiring.
 
-Neon is mocked (this repo's established fake-cursor pattern, see
+The Neon database is mocked (this repo's established fake-cursor pattern, see
 test_rag_retrieval_hybrid.py); the parquet mirror call itself is asserted
 via patch, not exercised end to end (that's test_rag_parquet_mirror.py's
 job) — this file only proves ingest_document calls it with the right
@@ -66,8 +66,8 @@ def test_ingest_document_skips_mirror_when_disabled():
 
 
 def test_ingest_document_mirror_failure_does_not_fail_ingest():
-    """A mirror-side exception must never surface to the caller — Neon's
-    insert already committed by the time the mirror runs."""
+    """A mirror-side exception must never surface to the caller — the Neon
+    insert has already committed by the time the mirror runs."""
     from nousergon_lib.rag.retrieval import ingest_document
 
     chunks = [{"content": "hello", "section_label": None, "embedding": [0.1] * 512}]

@@ -128,6 +128,26 @@ def code_lines(path: str, lines: Iterable[str]) -> list[str]:
     return [ln for ln in lines if ln.strip() and not (prefixes and ln.strip().startswith(prefixes))]
 
 
+#: A line that sets a description or a reason: its value is prose that nothing runs, so the words in it
+#: (an ARN, "DeleteObjects") grant and delete nothing. system-ops#527 adopted an alarm whose text named
+#: DeleteObjects and read as red line 4.
+#: The value must be the whole of a string literal (any value of such a key in YAML, which runs nothing), so
+#: `reason = s3.delete_objects(...)` in code still reads as the delete it is. A value with a command substitution
+#: (`$(...)` or a backtick) is never prose: a shell runs it inside double quotes, and in a workflow's `run:` block.
+_PROSE_KEY = r"""^\s*["']?\w*(?:description|reason|comment)["']?\s*"""
+_PROSE = re.compile(_PROSE_KEY + r"""[:=]\s*(?:"[^"$`]*"|'[^']*')\s*,?\s*$""", re.IGNORECASE)
+_PROSE_YAML = re.compile(_PROSE_KEY + r":(?!.*(?:\$\(|`))", re.IGNORECASE)
+#: An alarm's metric dimensions name what it watches, never who may act on it: system-ops#606 adopted two
+#: alarms on a state machine's ARN and read as red line 1.
+_DIMENSIONS = re.compile(r"""^\s*["']?dimensions["']?\s*[:=]""", re.IGNORECASE)
+
+
+def acting_lines(path: str, lines: Iterable[str]) -> list[str]:
+    """The code lines whose words can do something: not a description's prose."""
+    prose = _PROSE_YAML if path.endswith((".yaml", ".yml")) else _PROSE
+    return [ln for ln in code_lines(path, lines) if not prose.search(ln)]
+
+
 _VERSIONISH = re.compile(r"\b[0-9a-f]{7,40}\b|\d+(?:\.\d+)*")
 
 
@@ -371,7 +391,7 @@ def _template_findings(c: Change) -> list[Finding]:
     the general ``iam-grant-in-script`` rule's."""
     if is_test(c.path) or not c.path.endswith(TEMPLATE_SUFFIXES):
         return []
-    hits = [ln.strip() for ln in code_lines(c.path, c.added) if _IAM_LINE.search(ln)]
+    hits = [ln.strip() for ln in acting_lines(c.path, c.added) if _IAM_LINE.search(ln) and not _DIMENSIONS.search(ln)]
     return [Finding(1, c.path, "iam-grant-in-template", hits[0])] if hits else []
 
 
@@ -398,12 +418,20 @@ CONFIG_SUFFIXES = (".json", ".yaml", ".yml", ".toml")
 _EXEMPT_LINE = re.compile(r"grandfather|exempt|allow-?list|carve-?out|waive|bypass", re.IGNORECASE)
 _CHECK_SCRIPT = re.compile(r"^(?:check|lint|gate|guard|verify|validate)[_-]|[_-](?:check|gate|guard|lint)\.py$")
 _GUARD_STMT = re.compile(r"\b(?:raise|sys\.exit|assert|return\s+(?:False|1)\b|exit\s+[1-9]|fail|refuse)")
+#: The names an unpacking assigns to (`refused, unknown, _ = judge(...)`): naming a result stops nothing, so a
+#: line whose only guard word is there is no guard (nousergon-lib#910 renamed `_` to `standing` in one). Every
+#: other use of the word still counts: a call, a method on it (`refused.append(...)`), a single assignment.
+_UNPACK_TARGETS = re.compile(r"^\s*\w+(?:\s*,\s*\w+)+\s*=(?!=)")
+
+
+def _guards(line: str) -> bool:
+    return bool(_GUARD_STMT.search(_UNPACK_TARGETS.sub("", line)))
 _DELETE = re.compile(
     r"\bdelete-(?:bucket|objects?|table|stack|db-instance|db-cluster|secret|parameters?|function|role"
     r"|role-policy|policy|alarms|log-group|repository|snapshot|user|cluster|backup)\b|\bs3\s+(?:rm|rb)\b"
     r"|\bs3api\s+delete|(?<!:)\bDelete(?:Bucket|Objects?|Table|Secret|DBInstance|LogGroup|Stack)\b"
     r"|\.delete_(?:bucket|objects?|table|secret|stack|db_instance|log_group|parameters?)\("
-    r"|\bDROP\s+(?:TABLE|SCHEMA|DATABASE)\b|\bTRUNCATE\b|\bDELETE\s+FROM\s+[\w.\"]+\s*(?:;|[\"']|$)|terminate[-_]instances"
+    r"|\bDROP\s+(?:TABLE|SCHEMA|DATABASE)\b|\bTRUNCATE\b(?!\s+ON\b)|\bDELETE\s+FROM\s+[\w.\"]+\s*(?:;|[\"']|$)|terminate[-_]instances"
     r"|\bpush\s+(?:--force|-f)\b|force_destroy|\bsync\b.*\s--delete\b")
 
 
@@ -872,7 +900,7 @@ def _trading(c: Change, scope: Scope) -> list[Finding]:
 
 
 def _check_script(c: Change, scope: Scope) -> list[Finding]:
-    gone = [r.strip() for r in _removed_code(c) if _GUARD_STMT.search(r)] if c.status != "removed" else []
+    gone = [r.strip() for r in _removed_code(c) if _guards(r)] if c.status != "removed" else []
     return [Finding(3, c.path, "check-statement-removed", gone[0])] if gone else []
 
 
@@ -1021,7 +1049,7 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
         added = code_lines(c.path, c.added)
         loosens = _loosening(c, added)
         if not is_test(c.path):
-            dels = [a.strip() for a in added if _DELETE.search(a)]
+            dels = [a.strip() for a in acting_lines(c.path, c.added) if _DELETE.search(a)]
             if dels:
                 out.append(Finding(4, c.path, "irreversible-delete", dels[0]))
             iam_calls = [a.strip() for a in added if re.search(r"\baws\s+iam\s+(?:put|attach|create|update-assume)", a)]

@@ -2207,6 +2207,51 @@ def build_dependency_graph(specs: Iterable[ArtifactSpec]) -> DependencyGraph:
     )
 
 
+def _valid_trigger(trigger: object) -> bool:
+    """True when ``trigger`` is a ``surface:target`` text, or a list of them.
+
+    Accepts one text or a list of texts, each shaped ``surface:target`` with
+    today's rules for ``events``, ``scheduler`` and ``gha``; an empty list is valid.
+    """
+    triggers = [trigger] if isinstance(trigger, str) else trigger
+    if not isinstance(triggers, list):
+        return False
+    return all(
+        isinstance(value, str) and _valid_trigger_text(value)
+        for value in cast(list[object], triggers)
+    )
+
+
+def _valid_trigger_text(value: str) -> bool:
+    """One ``producer_trigger`` entry: ``surface:target`` per the surface's shape rules."""
+    surface, separator, target = value.partition(":")
+    parts = target.split("/")
+    return bool(
+        separator
+        and surface in {"events", "scheduler", "gha"}
+        and target.strip()
+        and not (surface == "gha" and (len(parts) != 3 or not all(parts)))
+        and not (surface == "scheduler" and (len(parts) not in (1, 2) or not all(parts)))
+    )
+
+
+def _artifact_spec(merged: Mapping[object, object], declared: Collection[str]) -> ArtifactSpec:
+    """Build one :class:`ArtifactSpec` from a merged registry row.
+
+    Converts ``created_at`` and the list fields, and lets the dataclass raise on
+    anything it rejects; :func:`registry_problems` catches what it raises.
+    """
+    values = {key: merged[key] for key in declared if key in merged}
+    if isinstance(values.get("created_at"), str):
+        values["created_at"] = date.fromisoformat(cast(str, values["created_at"]))
+    for key in ("active_hours_utc", "produces", "depends_on"):
+        value = values.get(key)
+        if isinstance(value, list):
+            values[key] = tuple(cast(list[object], value))
+    # The dataclass validates dynamically loaded YAML field values.
+    return ArtifactSpec(**cast(dict[str, Any], values))  # pyright: ignore[reportExplicitAny]
+
+
 def registry_problems(document: object, extra_keys: Collection[str] = ()) -> list[str]:
     """Validate registry shape, rows and lineage, collecting independent failures."""
     if not isinstance(document, Mapping):
@@ -2238,38 +2283,10 @@ def registry_problems(document: object, extra_keys: Collection[str] = ()) -> lis
         name = row.get("artifact_id", f"row {index}")
         merged = dict(defaults) | dict(row)
         problems.extend(f"{name}: unknown key {key!r}" for key in merged if key not in allowed)
-        if "producer_trigger" in merged:
-            trigger = merged["producer_trigger"]
-            triggers = [trigger] if isinstance(trigger, str) else trigger
-            valid = isinstance(triggers, list)
-            if isinstance(triggers, list):
-                for value in cast(list[object], triggers):
-                    if not isinstance(value, str):
-                        valid = False
-                        break
-                    surface, separator, target = value.partition(":")
-                    parts = target.split("/")
-                    if (
-                        not separator
-                        or surface not in {"events", "scheduler", "gha"}
-                        or not target.strip()
-                        or (surface == "gha" and (len(parts) != 3 or not all(parts)))
-                        or (surface == "scheduler" and (len(parts) not in (1, 2) or not all(parts)))
-                    ):
-                        valid = False
-                        break
-            if not valid:
-                problems.append(f"{name}: malformed producer_trigger")
+        if "producer_trigger" in merged and not _valid_trigger(merged["producer_trigger"]):
+            problems.append(f"{name}: malformed producer_trigger")
         try:
-            values = {key: merged[key] for key in declared if key in merged}
-            if isinstance(values.get("created_at"), str):
-                values["created_at"] = date.fromisoformat(cast(str, values["created_at"]))
-            for key in ("active_hours_utc", "produces", "depends_on"):
-                value = values.get(key)
-                if isinstance(value, list):
-                    values[key] = tuple(cast(list[object], value))
-            # The dataclass validates dynamically loaded YAML field values.
-            specs.append(ArtifactSpec(**cast(dict[str, Any], values)))  # pyright: ignore[reportExplicitAny]
+            specs.append(_artifact_spec(merged, declared))
         except (ValueError, TypeError, KeyError) as exc:
             problems.append(f"{name}: {exc}")
     if len(specs) == len(rows):
