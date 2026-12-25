@@ -2,6 +2,7 @@
 
 import json
 from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -38,7 +39,7 @@ def test_an_unreadable_imds_is_unknown_not_a_match(failure, stage, capsys):
     assert measured[1].state == "ok"
     assert derive(measured, box_size.EXPECTED, now, now)[0] == "error"
     logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert [line["step"] for line in logs] == ["type", "review"]
+    assert [line["step"] for line in logs] == ["type", "review", "disk_used_percent"]
     assert all(line["run_id"] == "example-run" for line in logs)
     assert "private response" not in json.dumps(logs)
 
@@ -87,11 +88,11 @@ def test_the_cli_routes_both_keys_and_publication_through_run_check(tmp_path, pu
                     "grace_minutes: 60\ninstance_type: example1.small\nnext_review: 2030-04-05\nreason: review\n")
     with patch.object(box_size, "run_check", return_value=3) as run:
         assert box_size.main(["--config", str(path), *(["--publish"] if publish else [])]) == 3
-    assert run.call_args.kwargs["expected"] == ("type", "review")
+    assert run.call_args.kwargs["expected"] == ("type", "review", "disk_used_percent")
     assert run.call_args.kwargs["publish"] is publish
     assert run.call_args.kwargs["bucket"] == "example-checks"
     with patch.object(box_size, "live_type", return_value="example1.small"):
-        assert [item.key for item in run.call_args.args[1]()] == ["type", "review"]
+        assert [item.key for item in run.call_args.args[1]()] == ["type", "review", "disk_used_percent"]
 
 
 @pytest.mark.parametrize("field, value", [
@@ -125,3 +126,12 @@ def test_duplicate_config_keys_are_refused_before_measurement(tmp_path, capsys):
     log = json.loads(capsys.readouterr().out)
     assert log["error"] == "DuplicateKeyError at line 1"
     assert "private-value" not in log["error"]
+
+
+def test_a_disk_that_no_job_can_write_to_reads_as_full():
+    """Root's reserve is free to root only: a percent of the total would stop short of 100 on a disk that is full."""
+    usage = SimpleNamespace(total=100, used=95, free=0)
+    now = datetime(2030, 4, 5, tzinfo=timezone.utc)
+    with (patch.object(box_size, "live_type", return_value="example1.small"),
+          patch.object(box_size.shutil, "disk_usage", return_value=usage)):
+        assert box_size.measure(config(), now, "example-run")[2].value == 100.0

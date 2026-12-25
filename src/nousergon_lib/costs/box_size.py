@@ -1,8 +1,10 @@
-"""Compare EC2's live size with its record and check the UTC size-review date.
+"""Compare EC2's live size with its record, check the UTC size-review date, and note how full the root disk is.
 
 Run with ``--config FILE [--publish]``. AWS IMDSv2 supplies the live type;
 ``run_check`` owns verdicts, freshness and publishing. The companion system-ops
-lib-monitors timer owns scheduling and alarms.
+lib-monitors timer owns scheduling and alarms. ``disk_used_percent`` records one
+figure a day, so that a page can show when the disk fills; the host's own disk
+alarm judges it.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
@@ -29,7 +32,7 @@ from nousergon_lib.yaml_strict import safe_load_unique
 
 TYPE_PATTERN = r"^[a-z][a-z0-9-]*\.[a-z0-9]+$"
 IMDS = "http://169.254.169.254/latest"
-EXPECTED = ("type", "review")
+EXPECTED = ("type", "review", "disk_used_percent")
 MAX_AGE = timedelta(hours=1)
 
 
@@ -69,7 +72,7 @@ def live_type() -> str:
 
 
 def measure(config: BoxSizeConfig, now: datetime, run_id: str) -> list[Measurement]:
-    """Read both fixed keys, retaining the review result even if IMDS fails."""
+    """Read the three fixed keys, retaining the others' results even if IMDS fails."""
     state: Literal["ok", "attention", "unknown"]
     try:
         live = live_type()
@@ -89,7 +92,12 @@ def measure(config: BoxSizeConfig, now: datetime, run_id: str) -> list[Measureme
         observed_at=now, max_age=MAX_AGE, final_at=now,
     )
     step_log(config.check_id, "review", run_id, state=review.state, detail=review.detail)
-    return [size, review]
+    usage = shutil.disk_usage("/")
+    percent = round(100 * usage.used / (usage.used + usage.free), 1)  # as `df`: root's reserve counts as full
+    disk = Measurement(key="disk_used_percent", state="ok", detail=f"{percent}% of the root disk is used", value=percent,
+                       observed_at=now, max_age=MAX_AGE, final_at=now)
+    step_log(config.check_id, "disk_used_percent", run_id, state=disk.state, detail=disk.detail)
+    return [size, review, disk]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
