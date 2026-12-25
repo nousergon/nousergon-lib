@@ -44,7 +44,7 @@ chokepoint for it is right.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import SupportsInt, cast
 
 __all__ = [
@@ -205,12 +205,6 @@ class HorizonPolicy:
         cols = outcome_columns(horizon_days)
         return cols.log_alpha if self.is_primary(horizon_days) else cols.stock_return
 
-    def resolved_gate_column(self) -> str:
-        """The column whose non-null-ness marks a resolved (canonical) outcome —
-        the starvation gate. Absorbs the backtester's ``_RESOLVED_OUTCOME``
-        (= the primary horizon's ``beat_spy`` column)."""
-        return outcome_columns(self.primary_horizon).beat_spy
-
     def require_primary_present(self, resolved_horizons: Iterable[SupportsInt | str]) -> None:
         """Fail-loud if the canonical primary horizon is absent from a produced/
         resolved horizon set. Diagnostic absence is tolerated (graceful-empty);
@@ -271,11 +265,6 @@ class HorizonPolicy:
             "diagnostic_horizons": list(self.diagnostic_horizons),
             "label_definition": self.label.as_dict(),
         }
-
-    def with_overrides(self, **kwargs: object) -> HorizonPolicy:
-        """Return a copy with fields replaced (re-runs validation)."""
-        return replace(self, **kwargs)
-
 
 # The ratified fleet-default policy — the 90% import for consumers that just want
 # "the horizons" without threading a config object.

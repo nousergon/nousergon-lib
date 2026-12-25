@@ -84,10 +84,6 @@ class TestAbsorbedBacktesterConstants:
         assert outcome_columns(5).beat_spy == "beat_spy_5d"
         assert outcome_columns(PRIMARY_HORIZON).beat_spy == "beat_spy_21d"
 
-    def test_resolved_gate_column(self):
-        # _RESOLVED_OUTCOME = _LONG_OUTCOME (primary's beat_spy)
-        assert DEFAULT_POLICY.resolved_gate_column() == "beat_spy_21d"
-
     def test_skill_target_map(self):
         # _SKILL_TARGET = {"beat_spy_5d": "return_5d", "beat_spy_21d": "log_alpha_21d"}
         assert DEFAULT_POLICY.skill_target_column(5) == "return_5d"
@@ -161,13 +157,6 @@ class TestHorizonPolicy:
     def test_round_trips_through_as_dict(self):
         p = HorizonPolicy(primary_horizon=21, diagnostic_horizons=(5, 10))
         assert HorizonPolicy.from_mapping(p.as_dict()) == p
-
-    def test_with_overrides_revalidates(self):
-        p = DEFAULT_POLICY.with_overrides(primary_horizon=63)
-        assert p.primary_horizon == 63
-        # override that violates an invariant still raises
-        with pytest.raises(ValueError):
-            DEFAULT_POLICY.with_overrides(diagnostic_horizons=(21,))
 
     def test_frozen(self):
         with pytest.raises(dataclasses.FrozenInstanceError):

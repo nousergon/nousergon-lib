@@ -133,34 +133,3 @@ def try_read_s3_json(
         raise
     except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
         return None
-
-
-def load_json_with_fallback(
-    s3_client: object,
-    bucket: str,
-    keys: list[str],
-) -> dict[str, object] | None:
-    """Walk a priority-ordered list of S3 keys, returning the first payload found.
-
-    Parameters
-    ----------
-    s3_client:
-        A ``boto3.client("s3")`` instance.
-    bucket:
-        S3 bucket name.
-    keys:
-        Priority-ordered S3 key list — the first one that resolves to a
-        non-empty JSON dict is returned.  Typically produced by
-        :func:`fallback_research_date_keys`.
-
-    Returns
-    -------
-    dict or None
-        The first non-empty payload in *keys*, or ``None`` if none
-        resolved.
-    """
-    for key in keys:
-        payload = try_read_s3_json(s3_client, bucket, key)
-        if payload:
-            return payload
-    return None

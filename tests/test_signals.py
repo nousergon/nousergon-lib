@@ -5,8 +5,6 @@ Validates:
   fallback, malformed date handling, configurable max_weekdays.
 - ``try_read_s3_json`` — happy path, NoSuchKey, AccessDenied,
   malformed JSON, auth errors that must propagate.
-- ``load_json_with_fallback`` — first-hit semantics, full-chain miss,
-  empty key list.
 """
 from __future__ import annotations
 
@@ -19,7 +17,6 @@ from moto import mock_aws
 
 from nousergon_lib.signals import (
     fallback_research_date_keys,
-    load_json_with_fallback,
     try_read_s3_json,
 )
 
@@ -139,40 +136,4 @@ class TestTryReadS3Json:
         s3.put_object(Bucket="test-bucket", Key="empty/signals.json",
                       Body=b"")
         result = try_read_s3_json(s3, "test-bucket", "empty/signals.json")
-        assert result is None
-
-
-# ── load_json_with_fallback ─────────────────────────────────────────
-
-
-class TestLoadJsonWithFallback:
-
-    def test_returns_first_hit(self, s3):
-        s3.put_object(Bucket="test-bucket",
-                      Key="signals/2026-07-20/signals.json",
-                      Body=json.dumps({"date": "2026-07-20", "universe": ["SPY"]}))
-        s3.put_object(Bucket="test-bucket",
-                      Key="signals/latest.json",
-                      Body=json.dumps({"date": "latest"}))
-
-        keys = ["signals/2026-07-20/signals.json", "signals/latest.json"]
-        result = load_json_with_fallback(s3, "test-bucket", keys)
-        assert result == {"date": "2026-07-20", "universe": ["SPY"]}
-
-    def test_skips_missing_then_uses_fallback(self, s3):
-        s3.put_object(Bucket="test-bucket",
-                      Key="signals/latest.json",
-                      Body=json.dumps({"date": "latest"}))
-
-        keys = ["signals/2026-07-20/signals.json", "signals/latest.json"]
-        result = load_json_with_fallback(s3, "test-bucket", keys)
-        assert result == {"date": "latest"}
-
-    def test_returns_none_when_all_miss(self, s3):
-        keys = ["signals/missing1/signals.json", "signals/missing2/signals.json"]
-        result = load_json_with_fallback(s3, "test-bucket", keys)
-        assert result is None
-
-    def test_empty_keys_list_returns_none(self, s3):
-        result = load_json_with_fallback(s3, "test-bucket", [])
         assert result is None

@@ -24,7 +24,7 @@ import time
 import urllib.error
 import urllib.request
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -45,7 +45,6 @@ class _HTTPResponse(Protocol):
 
 class _S3(Protocol):
     def head_bucket(self, *, Bucket: str) -> object: ...  # noqa: N803 - boto3's names
-    def head_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]: ...  # noqa: N803 - boto3's names
 
 
 # Default location for the deploy-time GIT_SHA stamp inside a Lambda
@@ -100,33 +99,6 @@ class BasePreflight:
             raise RuntimeError(
                 f"Pre-flight: S3 bucket {self.bucket!r} unreachable: {exc}"
             ) from exc
-
-    def check_s3_key(self, key: str, max_age_days: int | None = None) -> None:
-        """Raise if ``s3://{bucket}/{key}`` is missing or older than ``max_age_days``.
-
-        ``max_age_days=None`` disables the freshness check — existence only.
-        """
-        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-        from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # no stubs
-        try:
-            head = cast("_S3", boto3.client("s3")).head_object(Bucket=self.bucket, Key=key)  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
-        except ClientError as exc:
-            err_code = cast("Mapping[str, Mapping[str, object]]", exc.response).get("Error", {}).get("Code")
-            if err_code in ("404", "NoSuchKey"):
-                raise RuntimeError(
-                    f"Pre-flight: S3 key s3://{self.bucket}/{key} does not exist"
-                ) from exc
-            raise RuntimeError(
-                f"Pre-flight: S3 key s3://{self.bucket}/{key} unreachable: {exc}"
-            ) from exc
-        if max_age_days is not None:
-            last_modified = cast(datetime, head["LastModified"])
-            age_days = (datetime.now(timezone.utc) - last_modified).days
-            if age_days > max_age_days:
-                raise RuntimeError(
-                    f"Pre-flight: S3 key s3://{self.bucket}/{key} is "
-                    f"{age_days} days stale (threshold {max_age_days})"
-                )
 
     def check_arcticdb_fresh(
         self,

@@ -56,8 +56,6 @@ PROPERTIES = (
 )
 #: What systemd and the kernel write for a value they do not give.
 MISSING = frozenset({"", "[not set]", "infinity", "18446744073709551615"})
-#: Properties whose ``@<n>`` is microseconds, as systemd's ``USec`` suffix says.
-USEC_PROPERTIES = frozenset({"LastTriggerUSec"})
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 MEMINFO = Path("/proc/meminfo")
 Kind = Literal["service", "timer", "slice"]

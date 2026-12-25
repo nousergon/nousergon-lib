@@ -428,11 +428,6 @@ class CycleShape:
         return f"{len(self.stages_entered)}/{len(self.stage_spine)}"
 
     @property
-    def has_declared_skips(self) -> bool:
-        """This cycle's plan excluded part of the declared spine."""
-        return bool(self.stages_declared_skipped)
-
-    @property
     def did_work(self) -> bool:
         return self.verdict is CycleVerdict.COMPLETED
 
