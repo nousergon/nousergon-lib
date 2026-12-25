@@ -16,7 +16,8 @@ from nousergon_lib.run_check import derive
 
 NOW = datetime.fromtimestamp(1700000100, timezone.utc)
 CONFIG = box_units.Config(check_id="example-units", bucket="example-bucket", cadence_minutes=5,
-                          grace_minutes=2, unit_prefixes=["example-"])
+                          grace_minutes=2, unit_prefixes=["example-"],
+                          pointer_keys=["ROUTER_CREDENTIAL_SECRET", "API_TOKEN"])
 RUNNING = """Id=example-worker@one.service
 LoadState=loaded
 ActiveState=active
@@ -296,7 +297,11 @@ SECRET = "hunter2-example-value"
     ("GITHUB_TOKEN_FILE=/run/box-secrets/GITHUB_TOKEN API_KEY=/alpha/example/key "
      "HEALTHCHECKS_API_KEY=ssm:/example/key", "", "ok"),
     # A credential's bare name, which the job looks up, and a reference are pointers too.
+    # A key the config lists as holding a credential's bare name, and a reference, are pointers too.
     ("ROUTER_CREDENTIAL_SECRET=ROUTER_CONSUMER_EXAMPLE DB_PASS=$DB_PASS", "", "ok"),
+    # A literal in capitals is still a literal under a key the config does not list.
+    ("GITHUB_TOKEN=ABC123DEF", "", "attention"),
+    ("", "{capitals} (ignore_errors=no)", "attention"),
     (f"SENTRY_DSN={SECRET}", "", "attention"),
     (f'"BROKER_URL=amqp://:{SECRET}@mq.example/"', "", "attention"),
     ("", "{world} (ignore_errors=no)", "attention"),
@@ -316,8 +321,11 @@ def test_a_unit_that_shows_a_credential_to_other_users_is_a_finding_that_never_r
         path.chmod(mode)
     names.write_text("# settings\nREGION=us-east-1\nAPI_TOKEN=ROUTER_CONSUMER_EXAMPLE\n", encoding="utf-8")
     names.chmod(0o644)
+    capitals = tmp_path / "capitals.env"
+    capitals.write_text("DB_PASSWORD=HUNTER2\n", encoding="utf-8")
+    capitals.chmod(0o644)
     listed = "\n".join(f"EnvironmentFiles={line}" for line in files.format(
-        world=world, private=private, names=names, absent=tmp_path / "absent").splitlines())
+        world=world, private=private, names=names, capitals=capitals, absent=tmp_path / "absent").splitlines())
     shown = RUNNING + f"\nEnvironment={environment}" + (f"\n{listed}" if listed else "")
     recorded(monkeypatch, "example-worker@one.service", "", shown)
     document, measured, secrets = box_units.read_units(CONFIG, NOW)

@@ -17,6 +17,7 @@ The config file is YAML (:class:`Config`)::
     cadence_minutes: 15
     grace_minutes: 5
     unit_prefixes: [example-worker, example-timer]
+    pointer_keys: [EXAMPLE_CREDENTIAL_SECRET]
 
 Names come from both ``list-units`` and ``list-unit-files`` because systemd unloads a
 finished unit that nothing refers to. A template itself (``name@.service``, ``name@.timer``) is left out;
@@ -27,8 +28,9 @@ A second measurement, ``unit-secrets``, is ``attention`` when a unit holds a lit
 read it: in ``Environment=``, which ``systemctl show`` prints to every local user, or in an ``EnvironmentFile`` that
 other users can read. A literal credential is a URL with its password, or a value under a key that names one
 (ending in TOKEN, SECRET, SECRET_KEY, ACCESS_KEY, API_KEY, PRIVATE_KEY, PASSWORD, PASSWD, PASS or DSN) that is not a
-pointer. A pointer is a path, an SSM or ARN name, a credential's bare name (``ROUTER_CONSUMER_X``, which the job
-looks up) or a reference (``$VAR``, a ``%`` specifier). A file that others can read but holds no literal credential
+pointer. A pointer is a path, an SSM or ARN name or a reference (``$VAR``, a ``%`` specifier). A key whose value is
+the bare name of a credential that the job looks up (``EXAMPLE_CREDENTIAL_SECRET=ROUTER_CONSUMER_X``) is listed in
+``pointer_keys``: no rule tells such a name from a password in capitals, so the config says which keys hold names. A file that others can read but holds no literal credential
 is fine; one that cannot be read leaves the measurement unknown. The values are compared in memory only; the
 finding names the unit and the kind.
 
@@ -75,9 +77,9 @@ SECRET_KEY = re.compile(r"(?:TOKEN|SECRET|SECRET_KEY|ACCESS_KEY|API_KEY|PRIVATE_
                         re.IGNORECASE)
 #: A URL that carries its own password: ``scheme://user:password@host``, the user possibly empty.
 URL_PASSWORD = re.compile(r"://[^/\s:@]*:[^\s@]+@")
-#: A value that points at a secret rather than holding it: a path, an SSM or ARN name, a credential's bare name in
-#: capitals, or a variable or systemd specifier reference.
-POINTER = re.compile(r"^(?:/|\./|~/|ssm:|arn:|[A-Z][A-Z0-9_]*$|\$\{?\w+\}?$|%[a-zA-Z]$)")
+#: A value that points at a secret rather than holding it: a path, an SSM or ARN name, or a variable or systemd
+#: specifier reference. A bare name in capitals is not one: ``GITHUB_TOKEN=ABC123DEF`` is a literal token.
+POINTER = re.compile(r"^(?:/|\./|~/|ssm:|arn:|\$\{?\w+\}?$|%[a-zA-Z]$)")
 #: What systemd and the kernel write for a value they do not give.
 MISSING = frozenset({"", "[not set]", "infinity", "18446744073709551615"})
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -110,6 +112,8 @@ class Config(BaseModel):
     cadence_minutes: Annotated[int, Field(gt=0)]
     grace_minutes: Annotated[int, Field(gt=0)]
     unit_prefixes: Annotated[list[Nonempty], Field(min_length=1)]
+    #: Keys whose value names a credential held elsewhere, never the credential itself.
+    pointer_keys: list[Nonempty] = Field(default_factory=list)
 
 
 class Row(BaseModel):
@@ -303,24 +307,26 @@ def _blocks(answer: str) -> list[dict[str, str]]:
     return blocks
 
 
-def _holds_credential(pairs: Iterable[str]) -> bool:
+def _holds_credential(pairs: Iterable[str], pointer_keys: frozenset[str]) -> bool:
     """Whether any ``KEY=value`` holds a literal credential. The values are compared here and never kept."""
     for pair in pairs:
         key, _, value = pair.partition("=")
-        if URL_PASSWORD.search(value) or (SECRET_KEY.search(key) and value and not POINTER.match(value)):
+        if URL_PASSWORD.search(value):
+            return True
+        if SECRET_KEY.search(key) and value and key not in pointer_keys and not POINTER.match(value):
             return True
     return False
 
 
-def _file_holds_credential(path: str) -> bool:
+def _file_holds_credential(path: str, pointer_keys: frozenset[str]) -> bool:
     """Whether an environment file holds a literal credential, read as systemd reads one: ``KEY=value`` lines."""
     lines = Path(path).read_text(encoding="utf-8").splitlines()
-    return _holds_credential(
+    return _holds_credential((
         pair for line in lines if line.strip() and not line.lstrip().startswith(("#", ";"))
-        for pair in shlex.split(line.strip().removeprefix("export "))[:1])
+        for pair in shlex.split(line.strip().removeprefix("export "))[:1]), pointer_keys)
 
 
-def _secret_findings(values: Mapping[str, str]) -> tuple[list[str], bool]:
+def _secret_findings(values: Mapping[str, str], pointer_keys: frozenset[str]) -> tuple[list[str], bool]:
     """What in one unit exposes a credential, by kind only, and whether every part could be read.
 
     A literal credential in ``Environment=`` is a finding whatever any file's mode: ``systemctl show`` prints it to
@@ -328,7 +334,7 @@ def _secret_findings(values: Mapping[str, str]) -> tuple[list[str], bool]:
     found: list[str] = []
     readable = True
     try:
-        if _holds_credential(shlex.split(values.get("Environment", ""))):
+        if _holds_credential(shlex.split(values.get("Environment", "")), pointer_keys):
             found.append("credential in Environment=")
     except ValueError:
         readable = False
@@ -347,7 +353,7 @@ def _secret_findings(values: Mapping[str, str]) -> tuple[list[str], bool]:
         if not mode & stat.S_IROTH:
             continue
         try:
-            if _file_holds_credential(path):
+            if _file_holds_credential(path, pointer_keys):
                 found.append("credential in an environment file readable by other users")
         except (OSError, UnicodeDecodeError, ValueError):
             readable = False
@@ -355,11 +361,11 @@ def _secret_findings(values: Mapping[str, str]) -> tuple[list[str], bool]:
 
 
 def _secrets_measurement(blocks: Mapping[str, Mapping[str, str]], complete: bool, now: datetime,
-                         max_age: timedelta) -> Measurement:
+                         max_age: timedelta, pointer_keys: frozenset[str]) -> Measurement:
     named: list[str] = []
     readable = complete
     for name, values in sorted(blocks.items()):
-        found, whole = _secret_findings(values)
+        found, whole = _secret_findings(values, pointer_keys)
         readable = readable and whole
         named += [f"{name}: {kind}" for kind in found]
     if named:
@@ -396,7 +402,7 @@ def read_units(config: Config, now: datetime) -> tuple[Document, Measurement, Me
     max_age = timedelta(minutes=config.cadence_minutes)
     measured = Measurement(key="systemd-read", state="ok" if complete else "unknown", detail=detail,
                            observed_at=now, max_age=max_age, final_at=now)
-    return document, measured, _secrets_measurement(by_id, complete, now, max_age)
+    return document, measured, _secrets_measurement(by_id, complete, now, max_age, frozenset(config.pointer_keys))
 
 
 def _log(step: str, **fields: object) -> None:
