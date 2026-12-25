@@ -28,14 +28,10 @@ dependencies = [
     # The reachability validator uses entry_transport, added in 0.59.116.
     # The spend monitor uses agent_slot.secret_files.ssm_secret, added in 0.59.167.
     # env reports a rejected registry through safe_errors, complete in 0.59.172.
-    # Scanner rules for egress.proxy are krepis package
-    # data (`dlp_config/gitleaks-custom.toml` and `gitleaks-egress.toml`).
-    # 0.59.172 already ships both files.
     "krepis>=0.59.240",
 ]
 
 [project.scripts]
-llm-egress-proxy = "nousergon_lib.egress.proxy:main"
 # Pre-merge cost gate (alpha-engine-config-I11228). Shipped as a console entry
 # so every fleet repo runs the SAME grader from the library it already pins,
 # rather than a reusable workflow a public repo structurally cannot call.
@@ -205,7 +201,6 @@ where = ["src"]
 # the private repo and published by PR — see cost_gate/data/README.md.
 "nousergon_lib.cost_gate" = ["data/aws_iam_prefixes.txt", "data/budget_prefixes.yaml", "data/resource_map.yaml"]
 "nousergon_lib.rag" = ["schema.sql", "migrations/0001_content_tsv.sql", "migrations/0002_news_external_id.sql"]
-"nousergon_lib.egress" = ["routes.v1.json", "routes.schema.v1.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -215,10 +210,6 @@ markers = ["regression(what): kept for a failure it caught; nousergon_lib.testin
 
 [tool.coverage.run]
 source = ["src"]
-# Process-entry HTTP server (llm-egress-proxy). Unit suite does not drive
-# BaseHTTPRequestHandler; omit so the 92% ratchet is not dragged by ~440
-# lines that are exercised operationally / via integration, not pytest.
-omit = ["src/nousergon_lib/egress/proxy.py"]
 # The release channel's tests run it as a subprocess, so a SIGKILL after a write leaves the
 # state a dead run would; measure those processes too (coverage.py >= 7.10).
 patch = ["subprocess"]

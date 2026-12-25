@@ -139,11 +139,10 @@ never silently re-grandfather. An entry that no longer matches anything also
 fails: a stale entry is undetected drift in the other direction, hiding that
 a linkage was actually removed and letting the allowance quietly widen.
 
-Router-owned config is NOT exempted by path. The egress proxy's route table
-naming a provider host as an upstream, and a LangChain client bound to
-``krepis.router.resolve_group_spec()``'s returned base URL, are both
-legitimate -- and both get an allowlist entry with a reason and an expiry, so
-a change to either is still visible in a diff. A path-based exemption would
+Router-owned config is NOT exempted by path. A LangChain client bound to
+``krepis.router.resolve_group_spec()``'s returned base URL is legitimate -- and
+gets an allowlist entry with a reason and an expiry, so
+a change to it is still visible in a diff. A path-based exemption would
 have hidden precisely the call sites this guard exists for.
 
 **``krepis`` is excluded fleet-wide** -- it is the router's own repo and

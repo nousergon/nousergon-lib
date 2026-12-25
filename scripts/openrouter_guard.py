@@ -62,8 +62,7 @@ comparison shape is exempted, not the whole file class.
 **Baseline, not a blank ban.** Measured 2026-08-19 across the fleet: the
 literal ``openrouter.ai`` / ``OPENROUTER_API_KEY`` strings already appear
 dozens of times in ALREADY-LEGITIMATE places — the router's own model
-registry declaring OpenRouter as a fallback member's ``upstream_host``, the
-egress proxy's fallback-route bootstrap args, guard tests asserting the
+registry declaring OpenRouter as a fallback member's ``upstream_host``, guard tests asserting the
 string's ABSENCE, and code comments describing the bug this guard exists to
 catch. A guard that reds every one of those on rollout day trains everyone to
 ignore it. So, mirroring this fleet's own ``gitleaks-scan.yml`` baseline

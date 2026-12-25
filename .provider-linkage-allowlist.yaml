@@ -14,110 +14,10 @@
 # reports. The key is (path, pattern) -- one entry covers every line in that
 # file matching that class.
 #
-# Nothing here is exempted by PATH. The egress proxy is the fleet's DLP
-# chokepoint and legitimately names provider hosts; that legitimacy is
-# recorded as a dated, expiring reason rather than as a silent path rule,
-# because a path rule would have hidden exactly the call sites this guard
-# exists to catch.
+# Nothing here is exempted by PATH: a path rule would hide exactly the call
+# sites this guard exists to catch.
 
 entries:
-
-  # -- the egress proxy: the one component whose JOB is naming upstream hosts --
-  #
-  # These are not call sites. `nousergon_lib.egress.proxy` is the DLP
-  # chokepoint that traffic is forwarded THROUGH; the host and credential
-  # env-var names appear as CLI argument documentation and as the published
-  # route contract. A model is never selected here -- the router upstream of
-  # it has already done that.
-
-  - path: src/nousergon_lib/egress/proxy.py
-    pattern: deepseek:base_url
-    reason: >-
-      Egress-proxy CLI usage examples and --upstream-host help text. The proxy
-      forwards to a caller-supplied host; it does not choose a provider.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/proxy.py
-    pattern: deepseek:env_key
-    reason: >-
-      --api-key-env help text naming an example credential variable the proxy
-      reads once at startup to authenticate a forwarded request.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/proxy.py
-    pattern: xai:base_url
-    reason: >-
-      Same as the deepseek entry above -- the second worked example in the
-      proxy's own CLI documentation.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/proxy.py
-    pattern: xai:env_key
-    reason: >-
-      Same as the deepseek entry above -- --api-key-env help text.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/__init__.py
-    pattern: deepseek:base_url
-    reason: >-
-      Package docstring reproducing the proxy's launch example.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/__init__.py
-    pattern: deepseek:env_key
-    reason: >-
-      Package docstring reproducing the proxy's launch example.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/routes.v1.json
-    pattern: anthropic:base_url
-    reason: >-
-      The proxy's published multi-tenant ROUTE CONTRACT -- `upstream_host` per
-      keyed route. This file is the declared adapter boundary principle 8
-      permits: one place naming vendors, downstream of routing.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/routes.v1.json
-    pattern: openai:base_url
-    reason: >-
-      Route contract `upstream_host` -- see the anthropic entry above.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I11792
-
-  - path: src/nousergon_lib/egress/routes.v1.json
-    pattern: deepseek:base_url
-    reason: >-
-      Route contract `upstream_host` -- see the anthropic entry above.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/routes.v1.json
-    pattern: google:base_url
-    reason: >-
-      Route contract `upstream_host` -- see the anthropic entry above.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/routes.v1.json
-    pattern: openrouter:base_url
-    reason: >-
-      Route contract `upstream_host` -- see the anthropic entry above.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/routes.v1.json
-    pattern: xai:base_url
-    reason: >-
-      Route contract `upstream_host` -- see the anthropic entry above.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
 
   # -- the predecessor guard, pending retirement --
   #
@@ -192,30 +92,6 @@ entries:
     tracking: alpha-engine-config-I9263
 
 
-  - path: src/nousergon_lib/egress/routes.v1.json
-    pattern: deepinfra:base_url
-    reason: Generated public proxy route contract. The field identifies a provider endpoint.
-    expires: "2027-02-28"
-    tracking: alpha-engine-config-I11792
-
-  - path: tests/test_egress_routes_contract.py
-    pattern: anthropic:base_url
-    reason: Contract assertion for a provider endpoint. The test reads the packaged artifact.
-    expires: "2027-02-28"
-    tracking: alpha-engine-config-I11792
-
-  - path: tests/test_egress_routes_contract.py
-    pattern: openai:base_url
-    reason: Contract assertion for a provider endpoint. The test reads the packaged artifact.
-    expires: "2027-02-28"
-    tracking: alpha-engine-config-I11792
-
-  - path: tests/test_egress_routes_contract.py
-    pattern: deepinfra:base_url
-    reason: Contract assertion for a provider endpoint. The test reads the packaged artifact.
-    expires: "2027-02-28"
-    tracking: alpha-engine-config-I11792
-
   # -- embeddings: a real direct linkage, moving behind the router --
 
   - path: src/nousergon_lib/rag/embeddings.py
@@ -242,18 +118,6 @@ entries:
     pattern: voyage:env_key
     reason: >-
       The list of credential names the secret scanner must recognise.
-    expires: 2027-02-28
-
-  - path: src/nousergon_lib/egress/routes.v1.json
-    pattern: moonshot:base_url
-    reason: >-
-      Route contract `upstream_host` -- see the anthropic entry above.
-    expires: 2027-02-28
-
-  - path: src/nousergon_lib/egress/routes.v1.json
-    pattern: zai:base_url
-    reason: >-
-      Route contract `upstream_host` -- see the anthropic entry above.
     expires: 2027-02-28
 
   # -- the spend monitor: reads bills, never calls a model --

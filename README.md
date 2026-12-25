@@ -152,7 +152,6 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 ### Language models and retrieval
 
 - `rag`: Store and search filings and transcripts in Postgres with pgvector.
-- `egress`: Proxy that blocks secrets in requests to a model provider (`llm-egress-proxy`).
 - `decision_capture`, `eval_artifacts`: Store an agent's decisions, and judgments about them, in S3.
 - `sft`: Records for fine-tuning data.
 
