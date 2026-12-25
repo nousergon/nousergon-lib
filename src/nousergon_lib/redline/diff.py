@@ -128,6 +128,20 @@ def code_lines(path: str, lines: Iterable[str]) -> list[str]:
     return [ln for ln in lines if ln.strip() and not (prefixes and ln.strip().startswith(prefixes))]
 
 
+#: A line that sets a description or a reason: its value is prose that nothing runs, so the words in it
+#: (an ARN, "DeleteObjects") grant and delete nothing. system-ops#527 adopted an alarm whose text named
+#: DeleteObjects and read as red line 4.
+_PROSE = re.compile(r"""^\s*["']?\w*(?:description|reason|comment)["']?\s*[:=]""", re.IGNORECASE)
+#: An alarm's metric dimensions name what it watches, never who may act on it: system-ops#606 adopted two
+#: alarms on a state machine's ARN and read as red line 1.
+_DIMENSIONS = re.compile(r"""^\s*["']?dimensions["']?\s*[:=]""", re.IGNORECASE)
+
+
+def acting_lines(path: str, lines: Iterable[str]) -> list[str]:
+    """The code lines whose words can do something: not a description's prose."""
+    return [ln for ln in code_lines(path, lines) if not _PROSE.search(ln)]
+
+
 _VERSIONISH = re.compile(r"\b[0-9a-f]{7,40}\b|\d+(?:\.\d+)*")
 
 
@@ -371,7 +385,7 @@ def _template_findings(c: Change) -> list[Finding]:
     the general ``iam-grant-in-script`` rule's."""
     if is_test(c.path) or not c.path.endswith(TEMPLATE_SUFFIXES):
         return []
-    hits = [ln.strip() for ln in code_lines(c.path, c.added) if _IAM_LINE.search(ln)]
+    hits = [ln.strip() for ln in acting_lines(c.path, c.added) if _IAM_LINE.search(ln) and not _DIMENSIONS.search(ln)]
     return [Finding(1, c.path, "iam-grant-in-template", hits[0])] if hits else []
 
 
@@ -397,13 +411,15 @@ _EXEMPT_NAME = re.compile(r"allow-?list|exempt|grandfather|waiver|carve-?out", r
 CONFIG_SUFFIXES = (".json", ".yaml", ".yml", ".toml")
 _EXEMPT_LINE = re.compile(r"grandfather|exempt|allow-?list|carve-?out|waive|bypass", re.IGNORECASE)
 _CHECK_SCRIPT = re.compile(r"^(?:check|lint|gate|guard|verify|validate)[_-]|[_-](?:check|gate|guard|lint)\.py$")
-_GUARD_STMT = re.compile(r"\b(?:raise|sys\.exit|assert|return\s+(?:False|1)\b|exit\s+[1-9]|fail|refuse)")
+#: A statement that stops or refuses, by its word: `refused` or `raised_at` is a name, not a statement
+#: (nousergon-lib#910 renamed `_` to `standing` in `refused, unknown, attention, healthy, _ = _judge(...)`).
+_GUARD_STMT = re.compile(r"\b(?:(?:raise|sys\.exit|assert|fail|refuse)\b|return\s+(?:False|1)\b|exit\s+[1-9])")
 _DELETE = re.compile(
     r"\bdelete-(?:bucket|objects?|table|stack|db-instance|db-cluster|secret|parameters?|function|role"
     r"|role-policy|policy|alarms|log-group|repository|snapshot|user|cluster|backup)\b|\bs3\s+(?:rm|rb)\b"
     r"|\bs3api\s+delete|(?<!:)\bDelete(?:Bucket|Objects?|Table|Secret|DBInstance|LogGroup|Stack)\b"
     r"|\.delete_(?:bucket|objects?|table|secret|stack|db_instance|log_group|parameters?)\("
-    r"|\bDROP\s+(?:TABLE|SCHEMA|DATABASE)\b|\bTRUNCATE\b|\bDELETE\s+FROM\s+[\w.\"]+\s*(?:;|[\"']|$)|terminate[-_]instances"
+    r"|\bDROP\s+(?:TABLE|SCHEMA|DATABASE)\b|\bTRUNCATE\b(?!\s+ON\b)|\bDELETE\s+FROM\s+[\w.\"]+\s*(?:;|[\"']|$)|terminate[-_]instances"
     r"|\bpush\s+(?:--force|-f)\b|force_destroy|\bsync\b.*\s--delete\b")
 
 
@@ -1021,7 +1037,7 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
         added = code_lines(c.path, c.added)
         loosens = _loosening(c, added)
         if not is_test(c.path):
-            dels = [a.strip() for a in added if _DELETE.search(a)]
+            dels = [a.strip() for a in acting_lines(c.path, c.added) if _DELETE.search(a)]
             if dels:
                 out.append(Finding(4, c.path, "irreversible-delete", dels[0]))
             iam_calls = [a.strip() for a in added if re.search(r"\baws\s+iam\s+(?:put|attach|create|update-assume)", a)]

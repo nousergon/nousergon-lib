@@ -889,3 +889,35 @@ def test_parity_refuses_an_installed_version_other_than_the_pin(capsys: pytest.C
                      "--head", "0" * 40, "--expected-version", "0.0.0",
                      "--reference-cmd", "unused"]) == 2
     assert "expected classifier 0.0.0, installed" in capsys.readouterr().err
+
+
+# ── words that look like a red line but do nothing ───────────────────────────
+
+
+@pytest.mark.parametrize(("path", "removed", "added"), [
+    # nousergon-lib#910: a name that contains "refused" is not a refuse statement.
+    ("src/x/run_check.py", "    refused, unknown, attention, healthy, _ = _judge(m)",
+     "    refused, unknown, attention, healthy, standing = _judge(m)"),
+    # system-ops#606: an alarm's dimension names the state machine it watches, and grants nothing.
+    ("infrastructure/x.tf", "", '  dimensions          = { StateMachineArn = "arn:aws:states:${local.region}:${local.account}:stateMachine:p" }'),
+    # system-ops#527: an alarm's description names DeleteObjects, and deletes nothing.
+    ("infrastructure/x.tf", "", '  alarm_description   = "Find the principal in CloudTrail (DeleteObject/DeleteObjects, key arcticdb/)."'),
+    ("infrastructure/alarms/x.json", "", '  "AlarmDescription": "Fires when the stack arn:aws:cloudformation:x DeleteStack ran",'),
+    # nousergon-lib#887: a trigger that refuses TRUNCATE names it as an event, and truncates nothing.
+    ("src/x/ledger.py", "", "CREATE OR REPLACE TRIGGER only_added BEFORE UPDATE OR DELETE OR TRUNCATE ON nousergon.moves"),
+])
+def test_a_word_in_a_name_a_description_or_a_dimension_is_not_a_red_line(path: str, removed: str, added: str) -> None:
+    assert lines(change(path, removed, added)) == []
+
+
+@pytest.mark.parametrize(("path", "removed", "added", "expected"), [
+    ("src/x/run_check.py", "        refuse(reason)", "", [3]),
+    ("src/x/run_check.py", "        raise SystemExit(1)", "", [3]),
+    ("scripts/check_x.sh", '  fail "missing"', "", [3]),
+    ("infrastructure/x.tf", "", '      Resource = "arn:aws:s3:::example/*"', [1]),
+    ("infrastructure/x.tf", "", '  description = "x"\n  policy = jsonencode({ Effect = "Allow" })', [1]),
+    ("scripts/x.sh", "", "aws s3 rb s3://example --force", [4]),
+    ("scripts/x.py", "", 'cur.execute("TRUNCATE TABLE runs")', [4]),
+])
+def test_the_same_rules_still_catch_a_real_red_line(path: str, removed: str, added: str, expected: list[int]) -> None:
+    assert lines(change(path, removed, added)) == expected
