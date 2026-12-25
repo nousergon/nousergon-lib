@@ -1,16 +1,13 @@
-"""Tests for the local (in-process) ANN batch tier (config#2958).
+"""Tests for the parquet batch tier (config#2958).
 
 Builds a small parquet corpus via the mirror module, then reads it back
-through local_ann and verifies both the plain-DataFrame path (what
-filing_change_detection-style groupby consumers use) and the HNSW index
-path (what nearest-neighbor batch consumers use) work end to end against
+through local_ann and verifies that the plain-DataFrame path (what
+filing_change_detection-style groupby consumers use) works end to end against
 a moto-mocked S3 bucket — no live Neon or live S3 involved.
 """
 
 from __future__ import annotations
 
-import subprocess
-import sys
 from datetime import date
 
 import boto3
@@ -35,24 +32,6 @@ pytest.importorskip(
 pytest.importorskip(
     "pyarrow",
     reason="requires the nousergon-lib[rag-parquet] extra (pyarrow)",
-)
-
-_hnswlib_available = (
-    subprocess.run(
-        [sys.executable, "-c", "import hnswlib"],
-        capture_output=True,
-        timeout=30,
-    ).returncode == 0
-)
-# Runtime detection: hnswlib's pre-compiled wheel uses CPU instructions (AVX-512
-# or similar) not available on all ubuntu-latest GitHub Actions runners. Importing
-# it can crash the entire pytest process with SIGILL (exit code 132), not just raise
-# a Python ImportError. We test import via subprocess so a SIGILL kills only the
-# probe, not the test runner.
-
-skip_no_hnswlib = pytest.mark.skipif(
-    not _hnswlib_available,
-    reason="hnswlib native extension unavailable on this runner (wheel uses CPU instructions not supported by this CPU)",
 )
 
 
@@ -122,32 +101,3 @@ def test_load_corpus_dataframe_empty_keys_returns_empty_frame():
     df = load_corpus_dataframe([])
     assert len(df) == 0
     assert "embedding" in df.columns
-
-
-@skip_no_hnswlib
-def test_build_local_ann_index_and_query(corpus):
-    from nousergon_lib.rag.local_ann import (
-        build_local_ann_index,
-        list_parquet_keys,
-        load_corpus_dataframe,
-    )
-
-    keys = list_parquet_keys(s3_client=corpus)
-    df = load_corpus_dataframe(keys, s3_client=corpus)
-    index = build_local_ann_index(df)
-
-    results = index.query([1.0] * 512, k=1)
-    assert len(results) == 1
-    assert results[0]["ticker"] == "AAPL"
-    assert results[0]["cosine_similarity"] > 0.99
-
-
-@skip_no_hnswlib
-def test_build_local_ann_index_handles_empty_corpus():
-    from nousergon_lib.rag.local_ann import build_local_ann_index, load_corpus_dataframe
-
-    df = load_corpus_dataframe([])
-    index = build_local_ann_index(df)
-    assert index.rows.empty
-
-

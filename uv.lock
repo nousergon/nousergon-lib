@@ -862,16 +862,6 @@ wheels = [
 ]
 
 [[package]]
-name = "hnswlib"
-version = "0.8.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/cf/7a/1a9b1405f2eb59515f06c3074750b03e0e96edf7fee0f6dd6df81d9c21d7/hnswlib-0.8.0.tar.gz", hash = "sha256:cb6d037eedebb34a7134e7dc78966441dfd04c9cf5ee93911be911ced951c44c", size = 36206, upload-time = "2023-12-03T04:16:17.55Z" }
-
-[[package]]
 name = "httpcore"
 version = "1.0.9"
 source = { registry = "https://pypi.org/simple" }
@@ -1568,9 +1558,6 @@ rag = [
     { name = "psycopg2-binary" },
 ]
 rag-local-ann = [
-    { name = "hnswlib" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pandas" },
     { name = "pyarrow" },
 ]
@@ -1597,7 +1584,6 @@ requires-dist = [
     { name = "arcticdb", marker = "extra == 'arcticdb'", specifier = ">=6.11,<7" },
     { name = "boto3", specifier = ">=1.35.69" },
     { name = "cronsim", specifier = ">=2.6" },
-    { name = "hnswlib", marker = "extra == 'rag-local-ann'", specifier = ">=0.8" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.0" },
     { name = "jsonschema", marker = "extra == 'contracts'", specifier = ">=4.21" },
     { name = "jsonschema", marker = "extra == 'gates'", specifier = ">=4.21" },
@@ -1611,7 +1597,6 @@ requires-dist = [
     { name = "numpy", marker = "extra == 'quant-stats'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'quant-xs'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'rag'", specifier = ">=1.24" },
-    { name = "numpy", marker = "extra == 'rag-local-ann'", specifier = ">=1.24" },
     { name = "pandas", marker = "extra == 'arcticdb'", specifier = ">=2.0,<3" },
     { name = "pandas", marker = "extra == 'quant-stats'", specifier = ">=2.0" },
     { name = "pandas", marker = "extra == 'quant-xs'", specifier = ">=2.0,<3" },

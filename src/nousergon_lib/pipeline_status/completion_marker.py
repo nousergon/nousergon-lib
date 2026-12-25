@@ -89,7 +89,6 @@ class _S3(Protocol):
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803 - boto3's names
 
 __all__ = [
-    "CLAIM_CYCLE_VERDICT",
     "CLAIM_SF_EXECUTION_TERMINAL",
     "MARKER_PREFIX",
     "VERDICT_UNKNOWN",
@@ -106,10 +105,6 @@ MARKER_PREFIX = "_sf_completion"
 #: The claim the STATE MACHINE makes by writing the object: this execution
 #: reached a real terminal. Narrower than the file's name, and now said so.
 CLAIM_SF_EXECUTION_TERMINAL = "sf_execution_terminal"
-
-#: The claim the augmented marker makes: the cycle's shape has been read and
-#: is recorded in the ``cycle`` block.
-CLAIM_CYCLE_VERDICT = "cycle_verdict"
 
 #: What a marker with no cycle block resolves to. Never ``completed``.
 VERDICT_UNKNOWN = "unknown"

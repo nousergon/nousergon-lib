@@ -56,7 +56,6 @@ __all__ = [
     "PREDICTOR_CUT_TOP_N",
     "FEED_CUT_NAME",
     "DecisionSetContractError",
-    "attractiveness_cut_name",
     "predictor_cut_name",
     "cut_tickers",
     "assert_cut_nests",
@@ -90,16 +89,6 @@ class DecisionSetContractError(RuntimeError):
     covers is silent at the point it happens and surfaces only as degraded
     predictions or a vendor bill weeks later.
     """
-
-
-def attractiveness_cut_name(n: int) -> str:
-    """Cut name for the top-``n`` attractiveness rank cut.
-
-    The producer emits these for ``_RANK_CUTS`` (20, 25, 60). Consumers that
-    need a width this module does not name should slice the artifact's
-    ``ranks`` table rather than inventing a cut name the producer never wrote.
-    """
-    return f"attractiveness_top_{int(n)}"
 
 
 def predictor_cut_name(membership: Mapping[str, object]) -> str:

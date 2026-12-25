@@ -272,7 +272,7 @@ def _units(taken: datetime, *units: dict[str, object]) -> dict[str, object]:
 def test_a_trading_box_unit_reads_its_own_run_and_never_fresh_from_a_stopped_timer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """strategy#80: 14 trading-box units showed no result. A timer that stopped weeks ago must not read fresh from the
+    """14 trading-box units showed no result. A timer that stopped weeks ago must not read fresh from the
     snapshot's time, a failed oneshot behind a timer must read failed, and an absent unit stays unknown."""
     client = boto3.client("s3", region_name="us-east-1")
     client.create_bucket(Bucket=BUCKET)

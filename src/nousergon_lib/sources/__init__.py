@@ -1,8 +1,8 @@
 """Shared data-source contracts — Pydantic shapes + Protocols.
 
 This package defines the canonical normalized shapes (``NewsArticle``,
-``AnalystSnapshot``, ``FilingDocument``) and the adapter Protocols
-(``NewsSource``, ``AnalystSource``, ``FilingSource``) that both
+``AnalystSnapshot``) and the adapter Protocols
+(``NewsSource``, ``AnalystSource``) that both
 producers (alpha-engine-data) and consumers (alpha-engine-research,
 alpha-engine-backtester) consume.
 
@@ -19,8 +19,6 @@ full context. PR α — lib (this); PR β — data (adapter implementations).
 from nousergon_lib.sources.protocols import (
     AnalystSnapshot,
     AnalystSource,
-    FilingDocument,
-    FilingSource,
     NewsArticle,
     NewsSource,
 )
@@ -28,8 +26,6 @@ from nousergon_lib.sources.protocols import (
 __all__ = [
     "NewsArticle",
     "AnalystSnapshot",
-    "FilingDocument",
     "NewsSource",
     "AnalystSource",
-    "FilingSource",
 ]

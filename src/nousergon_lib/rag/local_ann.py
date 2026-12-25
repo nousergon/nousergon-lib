@@ -1,46 +1,31 @@
-"""Local (in-process) ANN index over the S3 parquet batch tier.
+"""Batch reads of the S3 parquet tier.
 
 Pairs with :mod:`nousergon_lib.rag.parquet_mirror`: that module writes the
 corpus to S3 as partitioned parquet at ingest time; this module reads it
-back and builds an ephemeral HNSW index (hnswlib) on whatever box runs the
+back on whatever box runs the
 batch job (the canary/predictor spot box, an eval run, a backtest). No
 Neon connection is opened by either half — this is the "zero Neon egress
 for batch workloads" path the RAG storage-tiering design calls for.
 
 Batch jobs whose access pattern is a groupby/aggregate (e.g.
-``filing_change_detection``'s per-ticker centroid) don't need the ANN
-index at all — :func:`load_corpus_dataframe` alone (a plain pandas
-DataFrame) is enough; pandas groupby replaces the Neon-side ``AVG(...)
-GROUP BY``. The :class:`LocalANNIndex` is for consumers that need
-nearest-neighbor *search* (evals judging retrieval quality, backtests
-replaying historical retrieval) rather than aggregation.
-
-Not a replacement for Neon's pgvector HNSW index on the live retrieval
-path — this is a batch/offline structure, rebuilt per-run from whatever
-parquet partitions the caller selects, with no incremental-update or
-concurrent-write story. See parquet_mirror.py's module docstring for why
-that's an acceptable, deliberate scope boundary.
+``filing_change_detection``'s per-ticker centroid) need only
+:func:`load_corpus_dataframe` (a plain pandas DataFrame); pandas groupby
+replaces the Neon-side ``AVG(...) GROUP BY``.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
 from datetime import date
 from typing import IO, TYPE_CHECKING, NotRequired, Protocol, TypedDict, Unpack, runtime_checkable
 
 from .parquet_mirror import DEFAULT_BUCKET, DEFAULT_PREFIX
 
 if TYPE_CHECKING:
-    import hnswlib
-    import numpy as np
-    from numpy.typing import ArrayLike, NDArray
     from pandas import DataFrame  # pyright: ignore[reportMissingTypeStubs]  # pandas ships no stubs
 
 logger = logging.getLogger(__name__)
-
-EMBEDDING_DIM = 512  # must match rag.chunks.embedding vector(512) — voyage-3-lite
 
 
 class _ListedObject(TypedDict):
@@ -101,35 +86,6 @@ class _Pandas(Protocol):
 
     def read_parquet(self, path: IO[bytes], *, engine: str) -> DataFrame: ...
     def concat(self, objs: Sequence[DataFrame], *, ignore_index: bool) -> DataFrame: ...
-
-
-class _EmbeddingColumn(Protocol):
-    """A corpus ``embedding`` column: one float sequence per row (parquet_mirror.py writes lists of floats)."""
-
-    def to_numpy(self) -> NDArray[np.object_]: ...
-
-
-class _CorpusFrame(Protocol):
-    """The ``DataFrame`` operations :func:`build_local_ann_index` uses."""
-
-    def __len__(self) -> int: ...
-    def __getitem__(self, key: str, /) -> _EmbeddingColumn: ...
-    def reset_index(self, *, drop: bool) -> DataFrame: ...
-
-
-class _Row(Protocol):
-    def to_dict(self) -> dict[str, object]: ...
-
-
-class _RowsByPosition(Protocol):
-    def __getitem__(self, position: int, /) -> _Row: ...
-
-
-class _RowSource(Protocol):
-    """Positional row lookup, as ``DataFrame.iloc`` provides it."""
-
-    @property
-    def iloc(self) -> _RowsByPosition: ...
 
 
 def _default_s3_client(boto3: _Boto3) -> _S3ReadClient:
@@ -228,52 +184,3 @@ def _concat_parquet_objects(pandas: _Pandas, client: _S3GetClient, bucket: str, 
         frames.append(pandas.read_parquet(io.BytesIO(obj["Body"].read()), engine="pyarrow"))
 
     return pandas.concat(frames, ignore_index=True)
-
-
-@dataclass
-class LocalANNIndex:
-    """A built HNSW index plus the row metadata it was built from.
-
-    ``index.knn_query(vector, k=k)`` returns hnswlib-internal integer
-    labels; use :meth:`query` instead, which resolves labels back to the
-    source DataFrame rows.
-    """
-
-    index: hnswlib.Index
-    rows: DataFrame  # same row order as the labels used to build the index
-
-    def query(self, embedding: ArrayLike, k: int = 10) -> list[dict[str, object]]:
-        import numpy as np
-
-        labels, distances = self.index.knn_query(np.asarray(embedding, dtype=np.float32), k=k)
-        results: list[dict[str, object]] = []
-        for label, distance in zip(labels[0], distances[0]):
-            row = _row_at(self.rows, int(label))
-            row["cosine_similarity"] = 1.0 - float(distance)  # hnswlib "cosine" space returns 1 - cos_sim
-            results.append(row)
-        return results
-
-
-def _row_at(rows: _RowSource, position: int) -> dict[str, object]:
-    return rows.iloc[position].to_dict()
-
-
-def build_local_ann_index(rows: _CorpusFrame, *, ef_construction: int = 200, m: int = 16) -> LocalANNIndex:
-    """Build an in-memory cosine HNSW index over a corpus DataFrame's embeddings.
-
-    ``rows`` is typically the output of :func:`load_corpus_dataframe`. Its
-    ``embedding`` column entries must all be ``EMBEDDING_DIM``-length
-    sequences (as parquet stores them — see parquet_mirror.py).
-    """
-    import hnswlib
-    import numpy as np
-
-    n = len(rows)
-    index = hnswlib.Index(space="cosine", dim=EMBEDDING_DIM)
-    index.init_index(max_elements=max(n, 1), ef_construction=ef_construction, M=m)
-    if n:
-        vectors = np.stack(list(rows["embedding"].to_numpy())).astype(np.float32)
-        index.add_items(vectors, np.arange(n))
-        index.set_ef(max(ef_construction, 2 * m))
-
-    return LocalANNIndex(index=index, rows=rows.reset_index(drop=True))

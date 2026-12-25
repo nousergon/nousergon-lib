@@ -16,6 +16,11 @@ on:
         type: boolean
         default: false
         required: false
+      publication:
+        description: Also refuse private references and account ids in what a pull request adds; for a public repository.
+        type: boolean
+        default: false
+        required: false
 
 jobs:
   scan:
@@ -59,3 +64,4 @@ jobs:
       - uses: ./.nousergon-gitleaks-action/.github/actions/gitleaks
         with:
           force_sarif_upload: ${{ inputs.force_sarif_upload }}
+          publication: ${{ inputs.publication }}

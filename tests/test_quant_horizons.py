@@ -41,7 +41,7 @@ class TestDefaults:
         assert set(horizons.all_horizons()) == {PRIMARY_HORIZON, *DIAGNOSTIC_HORIZONS}
 
     def test_canonical_label_is_log_spy_sector(self):
-        label = horizons.canonical_label()
+        label = DEFAULT_POLICY.label
         assert (label.domain, label.relative_to, label.neutralization) == (
             "log",
             "spy",

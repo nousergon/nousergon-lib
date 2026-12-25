@@ -36,10 +36,8 @@ from urllib.parse import urlsplit
 if TYPE_CHECKING:  # pragma: no cover
     import pandas as pd  # pyright: ignore[reportMissingTypeStubs]  # pandas ships no stubs and pandas-stubs is not a dependency
     from arcticdb.version_store.library import (  # pyright: ignore[reportMissingTypeStubs]  # arcticdb ships no stubs
-        LazyDataFrame,
         Library,
         ReadRequest,
-        VersionedItem,
     )
     from pandas._libs.tslibs.nattype import NaTType
 
@@ -54,18 +52,6 @@ class _ReadRequestFactory(Protocol):
         date_range: tuple[pd.Timestamp | NaTType, pd.Timestamp | NaTType],
         columns: list[str] | None,
     ) -> ReadRequest: ...
-
-
-class _ReadForwarder(Protocol):
-    """Opaque keyword forwarding; ArcticDB owns keyword/value validation."""
-
-    def __call__(
-        self,
-        symbol: str,
-        *,
-        as_of: int | str | pd.Timestamp | None,
-        **kwargs: object,
-    ) -> VersionedItem | LazyDataFrame: ...
 
 
 class _ConstituentsDocument(TypedDict):
@@ -108,54 +94,10 @@ UNIVERSE_LIB = "universe"
 MACRO_LIB = "macro"
 
 # Preliminary/intraday values library. Physically SEPARATE from ``universe``
-# so a "published"/"final" price read can never touch intraday rows: it goes
-# through :func:`read_settled_only`, which hard-codes the settled library,
-# rather than relying on per-caller discipline to filter them out. Producers
+# so a "published"/"final" price read never touches intraday rows. Producers
 # (intraday/preliminary collectors) write here directly via
 # ``open_preliminary_lib``; nothing in the settled read path opens it.
 PRELIMINARY_LIB = "preliminary"
-
-# Bitemporal schema fields. Additive to the canonical universe/macro layout:
-# absent on every symbol written before they existed, and a no-op there.
-# New writers add these five columns; nothing in the existing OHLCV+source+
-# FEATURES contract changes shape or order because of them.
-#
-#   settled         bool      True once a value is treated as final/
-#                              published-report-eligible; False for
-#                              preliminary/intraday rows. The preliminary/
-#                              universe library split is the load-bearing
-#                              guard; this column lets anyone inspecting a
-#                              raw frame see the same fact.
-#   as_of           Timestamp UTC capture time — when this datum was
-#                              observed/ingested, independent of the
-#                              trading day it describes ("knowledge time"
-#                              axis half A).
-#   source_tier     str       Coarse vendor-quality tier (e.g. "primary",
-#                              "secondary", "derived") — distinct from the
-#                              existing ``PROVENANCE_COL`` ("source"),
-#                              which names the specific vendor
-#                              (polygon/yfinance/fred). There is
-#                              deliberately no second, redundant
-#                              vendor-name column.
-#   valid_date      date      The trading/business date this datum
-#                              describes (the DataFrame index already
-#                              carries this for OHLCV rows; this column
-#                              exists for symbols/records where the
-#                              valid date and the physical index key can
-#                              diverge, e.g. a correction record whose
-#                              index is the correction's own timestamp).
-#   knowledge_time  Timestamp When the system's BELIEF about this datum
-#                              was last updated — equal to ``as_of`` on
-#                              first write, advanced on every correction
-#                              (see ``write_correction`` below). Together
-#                              with ``valid_date`` this is the bitemporal
-#                              pair that answers "what did we believe on
-#                              date X" queries.
-SETTLED_COL: str = "settled"
-AS_OF_COL: str = "as_of"
-SOURCE_TIER_COL: str = "source_tier"
-VALID_DATE_COL: str = "valid_date"
-KNOWLEDGE_TIME_COL: str = "knowledge_time"
 
 # Point-in-time constituent membership map, written weekly by the
 # constituents producer to the SAME bucket that backs ArcticDB, as a plain S3
@@ -371,8 +313,7 @@ def open_preliminary_lib(
     split that lets intraday/preliminary values exist without any risk of
     a "final report" consumer accidentally reading them. Producers writing
     intraday/preliminary ticks call this directly; nothing that reads for a
-    published artifact should — use :func:`read_settled_only` instead, which
-    never opens this library.
+    published artifact should.
 
     Raises ``RuntimeError`` on any library-open failure, matching
     :func:`open_universe_lib` / :func:`open_macro_lib`.
@@ -388,160 +329,6 @@ def open_preliminary_lib(
             f"ArcticDB {PRELIMINARY_LIB!r} library open failed on bucket "
             f"{bucket!r} (uri={arctic_uri(bucket, region=region)}): {exc}"
         ) from exc
-
-
-def read_settled_only(
-    bucket: str,
-    symbol: str,
-    *,
-    region: str | None = None,
-    as_of: int | str | pd.Timestamp | None = None,
-    **read_kwargs: object,
-) -> pd.DataFrame | None:
-    """THE read-path chokepoint for a published/final-report price read.
-
-    Opens :data:`UNIVERSE_LIB` — never :data:`PRELIMINARY_LIB` — so a
-    caller cannot accidentally read preliminary/intraday data into a
-    "final" artifact just by getting the library name wrong; the function
-    itself hard-codes the settled library and offers no parameter that
-    could point it at ``preliminary``. Returns ``None`` iff ArcticDB's own
-    read returns ``None`` data (rare — e.g. some empty-symbol read modes);
-    callers that always expect a frame should check for this the same way
-    they would guard any other ArcticDB read.
-
-    If the bitemporal ``settled`` column (:data:`SETTLED_COL`) is present
-    in the returned frame, rows where it is falsy are dropped — belt on
-    top of the physical library split, not a substitute for it (most
-    existing symbols predate the column and have none, in which case
-    every row is treated as settled). Because the whole point of the
-    physical split is that an unsettled row should NEVER be able to land
-    in :data:`UNIVERSE_LIB` in the first place, finding one here is
-    itself a data-integrity violation, not a routine occurrence — so
-    unlike a normal filter this logs at ERROR (best-effort import of
-    :func:`gate_alerts.alert_gate_failure`, so a monitored caller's
-    flow-doctor singleton picks it up the same way any other L0-layer gate
-    failure would) before silently continuing to drop the rows. Never
-    raises for the alerting side-effect itself — a broken alert path must
-    not turn a read into a hard failure.
-
-    ``as_of`` forwards to ``lib.read`` for a bitemporal "what did we
-    believe as of version/timestamp X" query (correction-record
-    versioning) — an int version, a ``pd.Timestamp``, or ``None`` for the
-    current head version. A plain ``str`` is ArcticDB *snapshot-name*
-    lookup, not a point-in-time query — pass a ``pd.Timestamp``/``int``
-    for the bitemporal use case.
-
-    Any other ``read_kwargs`` (e.g. ``columns``, ``date_range``) forward
-    to ``lib.read`` unchanged. Note: passing ``columns=[...]`` without
-    ``SETTLED_COL`` in the list makes the settled-row filter a no-op (the
-    column isn't in the returned frame to filter on) — the physical
-    library split is still the load-bearing guarantee in that case.
-
-    Raises ``RuntimeError`` on library-open failure (via
-    :func:`open_universe_lib`); propagates ArcticDB's own exception types
-    (e.g. ``NoSuchVersionException``) for read failures — callers that want
-    a soft-fail should catch at the call site, matching the rest of this
-    module's read helpers.
-    """
-    lib = open_universe_lib(bucket, region=region)
-    # The wrapper deliberately does not enumerate or validate ArcticDB's
-    # keywords. Preserve its return union, including lazy=True; this helper's
-    # DataFrame contract still requires eager frame data, as before.
-    read = cast("_ReadForwarder", lib.read)
-    result = read(symbol, as_of=as_of, **read_kwargs)
-    df = cast("pd.DataFrame | None", result.data)
-    if df is not None and not df.empty and SETTLED_COL in df.columns:
-        # pandas' source annotations leave selection/fillna/astype partially
-        # unknown. A duplicate column label can select a DataFrame, so do not
-        # narrow this to Series or claim its reductions must be scalars.
-        mask = df[SETTLED_COL].fillna(False).astype(bool)  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
-        if not bool(mask.all()):  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # pandas leaves reduction kwargs/results untyped.
-            _n_dropped = int((~mask).sum())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # Preserve pandas' reduction and int conversion, including their errors.
-            try:
-                from nousergon_lib.gate_alerts import alert_gate_failure
-
-                alert_gate_failure(
-                    layer="L0",
-                    series=symbol,
-                    detail=(
-                        f"read_settled_only dropped {_n_dropped} unsettled "
-                        f"row(s) found INSIDE the settled library "
-                        f"({UNIVERSE_LIB!r}) — the physical preliminary/"
-                        f"settled split should make this impossible; a "
-                        f"producer likely wrote an unsettled row to the "
-                        f"wrong library"
-                    ),
-                    severity="error",
-                )
-            except Exception:  # noqa: BLE001 — alerting must never break a read.
-                log.error(
-                    "read_settled_only: dropped %d unsettled row(s) for "
-                    "%r found inside %r (alert_gate_failure unavailable)",
-                    _n_dropped, symbol, UNIVERSE_LIB,
-                )
-            df = cast("pd.DataFrame", df[mask])
-    return df
-
-
-def write_correction(
-    lib: Library,
-    symbol: str,
-    df: pd.DataFrame,
-    *,
-    reason: str,
-    source: str,
-    correction_time: pd.Timestamp | None = None,
-) -> VersionedItem:
-    """Write a post-hoc correction to a previously-published settled
-    value as a NEW ArcticDB version — never an in-place overwrite.
-
-    This is deliberately a thin wrapper, not a new storage mechanism:
-    ArcticDB already versions every ``lib.write``, and THIS call always
-    passes ``prune_previous_versions=False`` (hard-coded below, not a
-    caller option) so the version this call creates never prunes an
-    earlier one out from under itself. A symbol written, then
-    "corrected", keeps its original version fully readable by version
-    index AND by a timestamp taken at/after the original write and before
-    the correction. No side table is needed: the version history IS the
-    bitemporal correction log.
-
-    ``df`` is the FULL corrected frame (the same identity-preserving
-    discipline as every other write site in this codebase) — pass the
-    complete series with the correction applied, not a delta.
-
-    ``reason`` and ``source`` are stamped into the write's metadata dict
-    (queryable via ``lib.read(symbol, as_of=...).metadata`` or
-    ``lib.read_metadata(symbol)``) along with ``correction_time`` (UTC,
-    defaults to ``pd.Timestamp.now(tz="UTC")``) — this is the audit trail
-    (reason/source/timestamp per correction), riding on ArcticDB's native
-    per-write metadata rather than a bespoke side-table.
-
-    Returns the ``VersionedItem`` ArcticDB gives back from the write
-    (carries the new version number + write timestamp) so the caller can
-    log/alert on it.
-
-    Caveat this function CANNOT enforce on its own: the "prior value
-    stays queryable forever" guarantee depends on every OTHER writer that
-    ever touches this symbol also avoiding version pruning. A later,
-    ordinary write to the same symbol with ``prune_previous_versions=True``
-    can still prune away a correction's predecessor version. This helper
-    only controls the one write it makes; it is not a library-wide pruning
-    policy and cannot, from a single call site, prevent a
-    differently-configured writer from pruning history later. Treat "never
-    prune the ``universe`` library" as an operational invariant the
-    correction-audit-trail feature depends on.
-    """
-    import pandas as pd  # pyright: ignore[reportMissingTypeStubs]  # pandas ships no stubs and pandas-stubs is not a dependency
-
-    ts = correction_time if correction_time is not None else pd.Timestamp.now(tz="UTC")
-    metadata = {
-        "correction": True,
-        "reason": reason,
-        "source": source,
-        "correction_time": ts.isoformat(),
-    }
-    # ArcticDB leaves its normalizable data parameter incompletely typed.
-    return lib.write(symbol, df, metadata=metadata, prune_previous_versions=False)  # pyright: ignore[reportUnknownMemberType]
 
 
 def _load_constituent_membership(

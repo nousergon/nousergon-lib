@@ -1,9 +1,7 @@
 """alert-message-lint's warn-only step must survive a CRASH, not just a finding.
 
-alpha-engine-config-I10147. Measured 2026-09-07: metron run 33718023593
-crashed this step with `ModuleNotFoundError: No module named 'yaml'` under
-`set -euo pipefail`, and the crash failed the CI job -- indistinguishable from
-an enforced finding, and it blocked seven metron dependency PRs for four days.
+Under `set -euo pipefail`, a crash in this step (a missing `yaml` module, for
+instance) fails the CI job -- indistinguishable from an enforced finding.
 Separately, `alert_message_lint.py::main` (nousergon-data) returns 1 on its
 own UNMEASURED paths (bad --repo-root, a GuardError while scanning) even
 under --warn-only -- only the *findings* path honors the flag. Either way,
@@ -38,7 +36,7 @@ def test_a_nonzero_lint_exit_cannot_propagate_through_set_e():
     assert "set +e" in block, (
         f"{WORKFLOW.name}'s lint step invokes the script without disabling "
         "`set -e` first -- a crash or an internal UNMEASURED exit(1) fails "
-        "the job, defeating warn-only (alpha-engine-config-I10147)"
+        "the job, defeating warn-only"
     )
     assert "rc=$?" in block, (
         f"{WORKFLOW.name}'s lint step does not capture the invocation's exit "
@@ -58,6 +56,6 @@ def test_a_crash_is_recorded_not_silenced():
     after = block.split('if [ "$rc" -ne 0 ]', 1)[1]
     assert "::warning" in after, (
         f"{WORKFLOW.name}'s lint step swallows a nonzero exit silently -- a "
-        "crash must still emit a ::warning annotation naming it, per "
-        "alpha-engine-config-I10147"
+        "crash must still emit a ::warning annotation naming it, so warn-only "
+        "records the crash instead of hiding it"
     )

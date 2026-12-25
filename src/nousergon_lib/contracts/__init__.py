@@ -44,7 +44,7 @@ of truth for those schemas:
   audit record, emitted by ``optimizer/champion_promotion.py`` →
   ``config/apply_audit/producer_champion/{date}.json``
   (+ ``latest.json`` mirror), regardless of outcome. Consumed by the
-  backtester's experiment views (blocked_by-slug labels,
+  dashboard's experiment views (blocked_by-slug labels,
   ``arm_confidence`` evidence verdicts). It lives here, not beside the
   producer, so producer and consumer both import the SAME frozen resource,
   like every other contract in this module. Eval-storage contract, not a slot.
