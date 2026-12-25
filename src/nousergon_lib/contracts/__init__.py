@@ -1,60 +1,53 @@
 """Cross-repo contracts — versioned JSON Schemas + conformance validation (M0).
 
 The fleet exchanges artifacts across repo boundaries; those artifacts are
-PRODUCT CONTRACTS, not internal conveniences (M0 contract discipline, ratified
-2026-06-11 — config#638, ne_product_architecture_plan v2.0). This module is the
-single source of truth for those schemas:
+PRODUCT CONTRACTS, not internal conveniences. This module is the single source
+of truth for those schemas:
 
 - ``signals``        — Slot R (research orchestration) → ``signals/{date}/signals.json``
 - ``predictions``    — Slot M (model/prediction)       → ``predictor/predictions/{date}.json``
 - ``research_intel`` — Slot R neutral product intel     → ``research_intel/{date}.json``
 - ``outcome_record`` — long-format eval outcome (one row per signal/date/horizon;
-  the config#1483 replacement for wide horizon-suffixed ``score_performance``
-  columns). NOT a product SLOT (R/M/S) — it's a cross-repo eval-storage contract,
-  so it lives in :data:`CONTRACT_SCHEMAS` but not :data:`SLOT_SCHEMAS`.
+  used instead of wide horizon-suffixed ``score_performance`` columns). NOT a
+  product SLOT (R/M/S) — it's a cross-repo eval-storage contract, so it lives
+  in :data:`CONTRACT_SCHEMAS` but not :data:`SLOT_SCHEMAS`.
 - ``attractiveness_eval`` — universe-board attractiveness vs realized forward
-  alpha (crucible-backtester → crucible-evaluator) →
+  alpha (the backtester → the evaluator) →
   ``backtest/{date}/attractiveness_eval.json``. Eval-storage contract, not a
   slot. v2 renames ``counterfactual.*.mean_alpha_21d`` → ``mean_alpha``
-  (horizon-is-a-parameter, config#1861).
+  (the horizon is a parameter, not part of the field name).
 - ``apply_audit`` — one record per auto-apply loop, emitted every evaluate run
-  so a blocked/starved apply loop is impossible to miss (crucible-backtester →
-  crucible-evaluator) → ``config/apply_audit/{date}.json``. Eval-storage
-  contract, not a slot.
-- ``report_card`` — the evaluator's unified system report card (RC v2: v1
+  so a blocked/starved apply loop is impossible to miss →
+  ``config/apply_audit/{date}.json``. Eval-storage contract, not a slot.
+- ``report_card`` — the evaluator's unified system report card (v1
   letter grades for research/predictor/executor + the 9-tile MetricRecord
   substrate + provenance), emitted by ``grading/aggregate.py::build_report_card``
-  (crucible-evaluator) → ``evaluator/{date}/report_card.json`` and consumed by
-  the dashboard. Eval-storage contract, not a slot (config#2343).
+  → ``evaluator/{date}/report_card.json`` and consumed by the dashboard.
+  Eval-storage contract, not a slot.
 - ``experiment`` — the Crucible declarative experiment MANIFEST (input
   envelope: per-slot stock|artifact|command|entry_point binding, window,
-  universe, evaluation config). Phase A of crucible_ux_output_plan_260708.md
-  (config#1966). Envelope contract, not a slot.
+  universe, evaluation config). Envelope contract, not a slot.
 - ``experiment_record`` — the per-run INDEX a Crucible run emits (manifest
   hash + slot fingerprints + typed artifact link table with honest absences);
   the results renderer consumes this record, never a directory listing.
   Envelope contract, not a slot.
 - ``data_run_manifest`` — one run record per execution of one data-collection
-  unit (the audit's D01–D46), emitted by
-  ``nousergon_lib.run_manifest.run_unit`` →
+  unit, emitted by ``nousergon_lib.run_manifest.run_unit`` →
   ``data_collection/runs/{unit_id}/{trading_day}/{run_id}.json``, on the
   success path, the failure path and the correctly-had-nothing-to-do path.
-  Lifted from crucible's ``run_manifest.v2`` on second adoption
-  (alpha-engine-config-I10773). Run-record contract, not a slot.
+  Adopted from crucible's ``run_manifest.v2``. Run-record contract, not a slot.
 - ``arena_cycle`` — one champion/challenger evaluation cycle of one slot,
   emitted by ``nousergon_lib.arena.engine.run_cycle`` → the slot's
   ``arena/{slot}/{date}.json``. The shared engine all four slots consume;
   see ``nousergon_lib.arena``. Eval-storage contract, not a slot.
 - ``producer_champion_audit`` — the weekly winner-take-all champion-promotion
-  audit record, emitted by ``optimizer/champion_promotion.py``
-  (crucible-backtester) → ``config/apply_audit/producer_champion/{date}.json``
-  (+ ``latest.json`` mirror), regardless of outcome. Consumed by
-  crucible-dashboard's ``views/46_Experiments.py`` (blocked_by-slug labels,
-  ``arm_confidence`` evidence verdicts). Previously reached the dashboard's
-  contract test via a sibling-checkout filesystem walk of crucible-backtester's
-  working tree (alpha-engine-config-I7605) — moved here so producer and
-  consumer both import the SAME frozen resource, like every other contract in
-  this module. Eval-storage contract, not a slot.
+  audit record, emitted by ``optimizer/champion_promotion.py`` →
+  ``config/apply_audit/producer_champion/{date}.json``
+  (+ ``latest.json`` mirror), regardless of outcome. Consumed by the
+  backtester's experiment views (blocked_by-slug labels,
+  ``arm_confidence`` evidence verdicts). It lives here, not beside the
+  producer, so producer and consumer both import the SAME frozen resource,
+  like every other contract in this module. Eval-storage contract, not a slot.
 
 Producers validate a representative emitted artifact in CI; consumers validate
 the fixtures their readers are tested against; external slot implementations
@@ -106,20 +99,18 @@ CONTRACT_SCHEMAS: dict[str, str] = {
     "research_intel": "research_intel.schema.json",
     "attractiveness_eval": "attractiveness_eval.schema.json",
     "apply_audit": "apply_audit.schema.json",
-    # Evaluator report card (RC v2): grading/aggregate.py::build_report_card →
+    # Evaluator report card: grading/aggregate.py::build_report_card →
     # ``evaluator/{date}/report_card.json``; consumed by the dashboard System
-    # Report Card + 9-tile substrate. Eval-storage contract, not a slot
-    # (config#2343, sibling of config#692).
+    # Report Card + 9-tile substrate. Eval-storage contract, not a slot.
     "report_card": "report_card.schema.json",
-    # Crucible harness envelope contracts (Phase A of the ratified
-    # crucible_ux_output_plan_260708.md — config#1966). Not slot boundaries:
+    # Crucible harness envelope contracts. Not slot boundaries:
     # ``experiment`` DECLARES which slot implementations run (the manifest);
     # ``experiment_record`` indexes what a run emitted (the results renderer
     # consumes the record, never a directory listing).
     "experiment": "experiment.schema.json",
     "experiment_record": "experiment_record.schema.json",
-    # Weekly champion-promotion audit record (crucible-backtester) — see the
-    # module docstring bullet above. Eval-storage contract, not a slot.
+    # Weekly champion-promotion audit record — see the module docstring bullet
+    # above. Eval-storage contract, not a slot.
     "producer_champion_audit": "producer_champion_audit.schema.json",
     # One champion/challenger evaluation cycle of one slot, emitted by
     # ``nousergon_lib.arena.engine.run_cycle`` for all four slots (universe
@@ -127,17 +118,15 @@ CONTRACT_SCHEMAS: dict[str, str] = {
     # score ladder, every pairwise verdict with the common window it rests
     # on, the pointer decision with its anytime-valid bound, and every
     # retirement verdict INCLUDING the non-retirements and their reasons.
-    # Eval-storage contract, not a slot. Normative source:
-    # nous-ergon-ops/policies/champion-challenger-policy.md.
+    # Eval-storage contract, not a slot.
     "arena_cycle": "arena_cycle.schema.json",
-    # One run record per execution of one data-collection unit (D01-D46),
+    # One run record per execution of one data-collection unit,
     # emitted by ``nousergon_lib.run_manifest.run_unit`` →
     # ``data_collection/runs/{unit_id}/{trading_day}/{run_id}.json``. Consumed
-    # by nousergon-data's `data` gate ladder (the `data.<unit>.run_record`
-    # clause) and by the freshness/completeness objectives computed from
-    # `rows_out` rather than from HEAD alone. Lifted from crucible's
-    # ``run_manifest.v2`` on second adoption (`shared-code-policy` §2);
-    # alpha-engine-config-I10773. Run-record contract, not a slot.
+    # by the data gate ladder (the ``data.<unit>.run_record`` clause) and by
+    # the freshness/completeness objectives computed from ``rows_out`` rather
+    # than from HEAD alone. Adopted from crucible's ``run_manifest.v2``.
+    # Run-record contract, not a slot.
     "data_run_manifest": "data_run_manifest.schema.json",
 }
 
@@ -162,7 +151,7 @@ SCHEMA_VERSIONS: dict[str, int] = {
     "report_card": 1,
     "experiment": 1,
     "experiment_record": 1,
-    "producer_champion_audit": 2,  # schema_version const: 2 (winner-take-all, config-I2518)
+    "producer_champion_audit": 2,  # schema_version const: 2 (winner-take-all)
     "arena_cycle": 1,
     "data_run_manifest": 1,
 }

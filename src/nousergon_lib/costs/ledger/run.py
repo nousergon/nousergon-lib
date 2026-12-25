@@ -2,9 +2,11 @@
 
 ``python -m nousergon_lib.costs.ledger --config FILE --publish`` runs once; a timer repeats it.
 Without ``--publish`` it reads its sources and prints the lines and the trust checks, and writes
-nothing anywhere. The steps, in order, and what is true if the run dies after each:
+nothing anywhere. The config is :class:`.config.LedgerConfig`; the ``[costs-ledger]`` extra is needed.
+The write window is the first five minutes of each UTC hour. The steps, in order, and what is true if the run dies after each:
 
-1. Read the sources (CUR export, the spend monitor's snapshot, spend documents, usage records).
+1. Read the sources (CUR export, the spend monitor's snapshot or the expense document, spend documents,
+   usage records).
    Nothing has changed anywhere.
 2. Fold the readings into the local readback and outbox, claim the write window, and save the
    state file by rename. Dying here leaves the old or the new file whole; the next run re-reads
@@ -14,7 +16,12 @@ nothing anywhere. The steps, in order, and what is true if the run dies after ea
    only a later reading win, so a replay is harmless.
 4. Publish ``table.json`` and ``health.json`` from the local view, changes waiting for the next
    window included. Dying between the two leaves a newer table beside an older health line.
-5. Page (never while ``shadow``), and publish a closed month once per export revision.
+5. Queue the health line; inside the window's first run, write the page's rows, the queued health
+   lines and any changed console view in one transaction, on the flush's connection
+   (:func:`.store.write_console`). A failure keeps the health lines queued for the next window.
+6. Page (never while ``shadow``): each trust condition, and once per line per month a line over its
+   budget (the pairs paged ride in the state file). Publish a closed month once per export revision. With a
+   ``review``, review each closed month after its record (:mod:`.review`).
 
 While ``shadow`` is true every S3 key is under ``<prefix>shadow/`` and both tables carry the
 ``_shadow`` suffix; a key outside the ledger's own prefix is refused before any request.
@@ -29,21 +36,24 @@ import json
 import os
 import sys
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast
 
 from nousergon_lib.costs.ledger import config as cfg
+from nousergon_lib.costs.ledger import review
 from nousergon_lib.costs.ledger.cur import (
     CurExport,
     S3Client,
     publish_closed_period,
     read_current,
     read_json,
+    read_json_strict,
     read_local_json,
 )
+from nousergon_lib.costs.ledger.expenses import provider_snapshot
 from nousergon_lib.costs.ledger.lines import (
     Line,
     aws_backfill,
@@ -72,6 +82,7 @@ from nousergon_lib.costs.ledger.store import (
     buffer,
     flush,
     month_end_lines,
+    write_console,
 )
 from nousergon_lib.costs.ledger.trust import (
     AlertsModule,
@@ -83,9 +94,17 @@ from nousergon_lib.costs.ledger.trust import (
     read_aws_reference,
     reconcile,
     send_alerts,
+    send_budget_alerts,
     track,
 )
-from nousergon_lib.costs.ledger.usage import Reading, collect_usage, readings_from, usage_rows, with_live
+from nousergon_lib.costs.ledger.usage import (
+    Reading,
+    collect_usage,
+    meter_reading,
+    readings_from,
+    usage_rows,
+    with_live,
+)
 from nousergon_lib.costs.ledger.window import write_window
 
 UTC = timezone.utc
@@ -114,6 +133,24 @@ class Ledger:
     def read(self, key: str) -> Mapping[str, object] | None:
         return read_json(self.s3, self.config.bucket, key)
 
+    def providers(self) -> Mapping[str, object] | None:
+        """The other providers' newest document, in the spend monitor's shape whichever source is set."""
+        return self._provider_document(self.config.provider_key)
+
+    def provider_day(self, day: date) -> Mapping[str, object] | None:
+        """The source's copy of ``day``, in the same shape; ``None`` when it keeps no dated copies."""
+        key = self.config.provider_day_key(day)
+        return None if key is None else self._provider_document(key)
+
+    def _provider_document(self, key: str) -> Mapping[str, object] | None:
+        document = self.read(key)
+        return provider_snapshot(document) if self.config.provider_source == "expenses" else document
+
+    def read_strict(self, key: str) -> Mapping[str, object] | None:
+        if not key.startswith(self.config.out_prefix):
+            raise OutsidePrefix("refused a strict read outside the ledger's prefix")
+        return read_json_strict(self.s3, self.config.bucket, key)
+
     def put(self, key: str, body: Mapping[str, object]) -> None:
         if not key.startswith(self.config.out_prefix):
             raise OutsidePrefix("refused a write outside the ledger's prefix")
@@ -127,7 +164,9 @@ class Ledger:
     @property
     def statements(self) -> Statements:
         c = self.config
-        return Statements(c.schema_name, c.cost_relation, c.usage_relation)
+        return Statements(
+            c.schema_name, c.cost_relation, c.usage_relation, c.console_schema, "shadow" if c.shadow else "live"
+        )
 
 
 def collect_month(
@@ -165,7 +204,7 @@ def collect_month(
     d = day.replace(day=1)
     while d < day:
         if any((ln.line_id, d) not in held for ln in providers):
-            snap = ledger.read(config.snapshot_key.format(day=d.isoformat()))
+            snap = ledger.provider_day(d)
             if snap is not None:
                 snapshots[d] = provider_backfill(snap)
         d += timedelta(days=1)
@@ -204,14 +243,23 @@ def collect_month(
 
 
 def usage_readings(ledger: Ledger) -> list[Reading]:
+    """Every model's reading: the backstop's copy, each meter's newer one replacing it, or -- with no
+    backstop -- the meter's reading alone. A meter that gives none adds no row, never a zero."""
     spec = ledger.config.usage
     if spec is None:
         return []
+    if spec.backstop_key is None:
+        readings: list[Reading] = []
+        for meter in spec.meters:
+            reading = meter_reading(ledger.read(meter.key), meter.model, spec, ledger.clock())
+            if reading is not None and not any(r.model == meter.model for r in readings):
+                readings.append(reading)
+        return readings
     record = ledger.read(spec.backstop_key)
     readings = readings_from(record, spec.labels) if record is not None else []
-    if spec.live_meter_key is None or spec.live_meter_model is None:
-        return readings
-    return with_live(readings, ledger.read(spec.live_meter_key), spec.live_meter_model)
+    for meter in spec.meters:
+        readings = with_live(readings, ledger.read(meter.key), meter.model, ledger.clock())
+    return readings
 
 
 @contextmanager
@@ -244,8 +292,10 @@ def run(ledger: Ledger) -> dict[str, object]:
     """One publishing run. Returns the run's summary; ``errors`` non-empty fails the run."""
     config = ledger.config
     now = ledger.clock()
+    ledger.step = "read previous health"
+    previous = ledger.read_strict(config.health_key)
     ledger.step = "read sources"
-    monitor = ledger.read(config.monitor_key)
+    monitor = ledger.providers()
     export = CurExport(config.aws.cur_bucket, config.aws.cur_prefix)
     doc = read_current(ledger.s3, export, config.aws, now, monitor, ledger.state_dir / config.cur_cache_file)
     period = str(doc["billing_period"])
@@ -253,7 +303,6 @@ def run(ledger: Ledger) -> dict[str, object]:
         ledger.read(f"{config.spend_document_prefix}{period}.json") if config.spend_document_prefix else None
     )
     checks, provider_note, ref = trust_checks(ledger, doc, monitor, now)
-    previous = ledger.read(config.health_key)
     path = ledger.state_dir / config.state_file
     ledger.step = "load state"
     state = LedgerState.load(path)
@@ -271,24 +320,56 @@ def run(ledger: Ledger) -> dict[str, object]:
     ledger.step = "save state"
     state.save(path)
     errors: list[str] = []
-    postgres = "buffered" if state.costs or state.usage else "unchanged"
-    if first and (state.costs or state.usage) and write_window(ledger.clock()) == window:
-        ledger.step = "flush"
-        try:
-            conn = ledger.connect()
+    with ExitStack() as held:
+        conn: Connection | None = None
+        postgres = "buffered" if state.costs or state.usage else "unchanged"
+        # The window's first run connects even with an empty outbox: it still writes the console's rows.
+        if first and write_window(ledger.clock()) == window:
+            ledger.step = "flush"
             try:
-                flush(conn, ledger.statements, state)
-            finally:
-                conn.close()
-            state.save(path)
-            postgres = "written"
-        except Exception as exc:  # noqa: BLE001 - publish and alert from the local view; the run fails
-            errors.append(f"flush: {type(exc).__name__}")
-            postgres = "failed"
+                conn = ledger.connect()
+                _ = held.callback(conn.close)
+                if state.costs or state.usage:
+                    flush(conn, ledger.statements, state)
+                    state.save(path)
+                    postgres = "written"
+            except Exception as exc:  # noqa: BLE001 - publish and alert from the local view; the run fails
+                errors.append(f"flush: {type(exc).__name__}")
+                postgres = "failed"
+        summary, rows = _publish(ledger, state, doc, checks, provider_note, ref, previous, export, now, errors)
+        console = "buffered"
+        # Still inside the window: the steps before can take minutes, and rows are written only in it.
+        if conn is not None and write_window(ledger.clock()) == window:
+            ledger.step = "console"
+            try:
+                _ = write_console(conn, ledger.statements, rows, state, tables_ready=postgres == "written")
+                console = "written"
+            except Exception as exc:  # noqa: BLE001 - the health lines stay queued; the run fails
+                errors.append(f"console: {type(exc).__name__}")
+                console = "failed"
+        state.save(path)
+    return {**summary, "postgres": postgres, "console": console}
+
+
+def _publish(
+    ledger: Ledger,
+    state: LedgerState,
+    doc: Mapping[str, object],
+    checks: list[Check],
+    provider_note: str,
+    ref: Reference,
+    previous: Mapping[str, object] | None,
+    export: CurExport,
+    now: datetime,
+    errors: list[str],
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Steps 4 to 6 but the console write: the page, the health line, alerts and closed months.
+    Returns the run's summary, whose ``errors`` is ``errors``, and the page's rows."""
+    config = ledger.config
     ledger.step = "publish table"
     windows_file = config.uncapped_windows_file
     uncapped = uncapped_windows(read_local_json(Path(windows_file)) if windows_file else None, now)
-    missing = missing_sources(doc, state.period)
+    missing = missing_sources(doc, state.period, config.provider_source_name)
     rows = page_rows(state.month, state.period, uncapped, now.astimezone(UTC).date(), credited_lines(config), missing)
     usage = usage_rows(state.weeks, now, config.usage) if config.usage is not None else []
     source = f"local ledger view of {config.cost_relation}, {config.usage_relation}"
@@ -308,15 +389,25 @@ def run(ledger: Ledger) -> dict[str, object]:
     # Deliver before publishing the health line, which records any clear that was not delivered: the
     # next run reads it back and sends that clear again, so a failed clear is never lost.
     sent: list[str] = []
+    budget_sent: list[str] = []
     ledger.step = "alerts"
     if config.alerts and not config.shadow and ledger.alerts is not None:
         delivery = send_alerts(h, previous, ledger.alerts, config.page_url)
         sent = delivery.sent
         h["pending_clears"] = delivery.pending_clears
         errors.extend(f"alerts: {e}" for e in delivery.errors)
+        # One page per line per month: only a delivered page is recorded, so a failed one is sent next run.
+        budget = send_budget_alerts(rows, state.period, set(state.budget_paged), ledger.alerts, config.page_url)
+        budget_sent = budget.sent
+        state.budget_paged = [p for p in state.budget_paged if p[1] >= state.period] + [
+            (line_id, state.period) for line_id in budget.sent
+        ]
+        errors.extend(f"budget alerts: {e}" for e in budget.errors)
     ledger.step = "publish health"
     ledger.put(config.health_key, h)
+    state.note_health(h)
     closed: list[str] = []
+    reviewed: list[str] = []
     ledger.step = "closed months"
     for month in closed_months(now):
         try:
@@ -326,29 +417,36 @@ def run(ledger: Ledger) -> dict[str, object]:
                 closed.append(f"{month:%Y-%m}")
         except Exception as exc:  # noqa: BLE001 - one closed month must not hide the other
             errors.append(f"closed {month:%Y-%m}: {type(exc).__name__}")
+        if config.review is not None:
+            try:
+                if outcome := review.close(ledger.s3, export, config, month, now):
+                    reviewed.append(f"{month:%Y-%m} {outcome}")
+            except Exception as exc:  # noqa: BLE001 - the stored report stays; the run fails
+                errors.append(f"review {month:%Y-%m}: {type(exc).__name__}")
     return {
         "shadow": config.shadow,
-        "postgres": postgres,
         "rows": len(rows),
         "over": [str(r["service"]) for r in rows if r["status"] in ("over now", "going over")],
         "usage": len(usage),
         "health": h["status"],
         "conditions": h["conditions"],
         "alerts": sent,
+        "budget_alerts": budget_sent,
         "closed": closed,
+        "reviewed": reviewed,
         "errors": errors,
         "published": [f"s3://{config.bucket}/{config.table_key}", f"s3://{config.bucket}/{config.health_key}"],
-    }
+    }, rows
 
 
-def missing_sources(doc: Mapping[str, object], period: str) -> list[tuple[str, str]]:
+def missing_sources(doc: Mapping[str, object], period: str, source: str = "the spend monitor") -> list[tuple[str, str]]:
     """The month's required sources that gave nothing: (scope, name). ``aws`` makes the AWS subtotal and
     the total unknown; ``providers`` makes the total unknown."""
     missing: list[tuple[str, str]] = []
     if "totals" not in doc:
         missing.append(("aws", f"the AWS CUR export for {period}"))
     if "providers" not in doc:
-        missing.append(("providers", f"the spend monitor's provider snapshot for {period}"))
+        missing.append(("providers", f"{source}'s provider snapshot for {period}"))
     return missing
 
 
@@ -360,13 +458,37 @@ def trust_checks(
     ref = read_aws_reference(
         ledger.cloudwatch, ledger.budgets, ledger.account_id, ledger.config.account_budget, read, period, now
     )
-    checks, note = reconcile(doc, monitor, ref, now, ledger.config.providers)
+    checks, note = reconcile(doc, monitor, ref, now, ledger.config.providers, ledger.config.provider_source_name)
     return checks, note, ref
 
 
 def _client(name: str, region: str) -> object | None:
     try:
         return cast(object, importlib.import_module("boto3").client(name, region_name=region))
+    except Exception:  # noqa: BLE001 - a missing client is a stated gap in the reconciliation
+        return None
+
+
+def _budgets_client(role_arn: str | None) -> object | None:
+    """The Budgets client, through ``role_arn`` when one is set. A failed assume is a stated gap, as a missing client is."""
+    if role_arn is None:
+        return _client("budgets", "us-east-1")
+    try:
+        boto3 = importlib.import_module("boto3")
+        creds = cast(
+            "dict[str, dict[str, str]]",
+            boto3.client("sts").assume_role(RoleArn=role_arn, RoleSessionName="cost-ledger"),
+        )["Credentials"]
+        return cast(
+            object,
+            boto3.client(
+                "budgets",
+                region_name="us-east-1",
+                aws_access_key_id=creds["AccessKeyId"],
+                aws_secret_access_key=creds["SecretAccessKey"],
+                aws_session_token=creds["SessionToken"],
+            ),
+        )
     except Exception:  # noqa: BLE001 - a missing client is a stated gap in the reconciliation
         return None
 
@@ -431,13 +553,13 @@ def _main(args: argparse.Namespace, where: list[str]) -> int:
         Path("."),
         lambda: database_connection(config),
         cast("MetricsClient | None", _client("cloudwatch", config.region)),
-        cast("BudgetsClient | None", _client("budgets", "us-east-1")),
+        cast("BudgetsClient | None", _budgets_client(config.budgets_role_arn)),
         _account(config.region),
     )
     if not cast(bool, args.publish):
         where.append("dry run")
         now = ledger.clock()
-        monitor = ledger.read(config.monitor_key)
+        monitor = ledger.providers()
         doc = read_current(s3, CurExport(config.aws.cur_bucket, config.aws.cur_prefix), config.aws, now, monitor, None)
         today = now.date()
         for ln in lines_from(doc, today, config.providers, providers_through(doc, monitor)):

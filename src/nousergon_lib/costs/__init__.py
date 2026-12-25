@@ -86,7 +86,7 @@ _COMMITMENT_TYPES = {
 
 
 def _timestamp(value: object) -> datetime:
-    timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    timestamp = datetime.fromisoformat(str(value))
     if timestamp.tzinfo is None:
         return timestamp.replace(tzinfo=timezone.utc)
     return timestamp.astimezone(timezone.utc)
@@ -372,9 +372,12 @@ def forecast_line(
 
     ``through`` is the last complete day. The series starts at the line's first supplied day in
     the month; days before it are not spend. A gap or ``None`` after that is unknown, so the
-    forecast is ``None``. ``one_off`` days (a fixed fee, a subscription, a one-time charge) count
-    in the month to date but never in the pace. The month to date is held when the line is
-    stopped, has fewer than ``min_days`` paced days, or its recent pace is not positive.
+    forecast is ``None``. A line that started after ``through`` holds what it has charged so far,
+    the same way fewer than ``min_days`` paced days do, and is ``None`` if any of those later days
+    is ``None`` or the series has no day in the month at all. ``one_off`` days (a fixed fee, a
+    subscription, a one-time charge) count in the month to date but never in the pace. The month
+    to date is held when the line is stopped, has fewer than ``min_days`` paced days, or its
+    recent pace is not positive.
     """
     if month.day != 1:
         raise ValueError("Billing month must begin on the first")
@@ -384,7 +387,10 @@ def forecast_line(
         raise ValueError("Pace window must contain at least one day")
     started = [day for day in daily_usd if month <= day <= through]
     if not started:
-        return None
+        later = [daily_usd[day] for day in sorted(daily_usd) if through < day and day.replace(day=1) == month]
+        if not later:
+            return None
+        return None if any(value is None for value in later) else round(fsum(_cost(value) for value in later), 2)
     values: list[float] = []
     paced: list[float] = []
     day = min(started)

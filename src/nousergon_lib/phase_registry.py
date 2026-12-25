@@ -1,15 +1,9 @@
 """
 nousergon_lib.phase_registry — reusable phase-execution framework for the
-Saturday/weekday spot pipelines (L4528).
+Saturday/weekday spot pipelines.
 
-Lifted verbatim-in-spirit from the alpha-engine-backtester's
-``pipeline_common.py`` (where it was proven across the 2026-04→06 orchestration
-hardening: phase markers, per-phase watchdog, the 3-way outcome taxonomy, and
-the L4524 artifact-validated checkpoints). The data + predictor weekly spots are
-sibling orchestration that run monolithically today; hosting the framework here
-lets each consume one battle-tested implementation rather than re-growing its
-own (per [[feedback_lift_invariants_to_chokepoint_after_second_recurrence]] —
-second adoption is the consolidation signal).
+Shared phase markers, per-phase watchdogs, three-way outcomes and
+artifact-validated checkpoints prevent orchestration implementations drifting.
 
 The two backtester couplings are generalized for cross-repo use:
 
@@ -50,6 +44,8 @@ from typing import Any, Callable, Protocol, TypeAlias, cast
 import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 import yaml
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
+
+from nousergon_lib import rehearsal
 
 logger = logging.getLogger(__name__)
 
@@ -128,16 +124,8 @@ class PhaseOutcome:
     detail: _JsonDict = field(default_factory=dict)
 
     @property
-    def is_success(self) -> bool:
-        return self.status is PhaseStatus.SUCCESS
-
-    @property
     def is_empty(self) -> bool:
         return self.status is PhaseStatus.EMPTY
-
-    @property
-    def is_failure(self) -> bool:
-        return self.status is PhaseStatus.FAILURE
 
     def to_dict(self) -> _JsonDict:
         """JSON-serializable record for structured logging / markers."""
@@ -191,9 +179,10 @@ def phase(name: str, *, logger_name: str = DEFAULT_PHASE_LOGGER, **context: obje
         sys.stdout.flush()
 
 
-#: SF execution names that start with this are rehearsals of the weekly run
-#: (nous-ergon-ops `weekly-sf-rehearsal.yml`).
-REHEARSAL_EXECUTION_PREFIX = "rehearsal-"
+#: Execution names that start with this are rehearsals. Defined once, in
+#: :mod:`krepis.rehearsal`, which imports only the standard library, so this
+#: costs no boto3/PyYAML import.
+REHEARSAL_EXECUTION_PREFIX = rehearsal.REHEARSAL_EXECUTION_PREFIX
 
 
 def _marker_key(
@@ -201,12 +190,9 @@ def _marker_key(
 ) -> str:
     """Where a phase's completion marker lives.
 
-    A rehearsal's markers are namespaced under its own execution name
-    (alpha-engine-config-I11660). Before, a rehearsal shared the weekly's
-    run_date and left ``status=ok`` markers at the shared key. The real
-    weekly then auto-skipped those phases and shipped the rehearsal's
-    outputs as its own evidence. A non-rehearsal run never reads under
-    ``.rehearsal/``. A rehearsal still resumes its own markers across a
+    Namespace rehearsal markers by execution name so a production run cannot
+    auto-skip phases using rehearsal outputs as evidence. A non-rehearsal run
+    never reads under ``.rehearsal/``. A rehearsal resumes its own markers across a
     relaunch or redrive of the same execution.
     """
     if run_token and run_token.startswith(REHEARSAL_EXECUTION_PREFIX):
@@ -326,7 +312,7 @@ class PhaseRegistry:
         # (krepis.ssm_log_capture --correlation-id). It is only read to tell
         # a rehearsal from a real run; see `_marker_key`.
         self.run_token = run_token if run_token is not None else os.environ.get("RUN_TOKEN", "")
-        # Opt-in fail-closed provenance check (alpha-engine-config-I12351 C30).
+        # Opt-in fail-closed provenance check.
         # When set, a run that HAS a token never auto-skips on a marker that
         # does not carry one; see `_marker_provenance_refusal`.
         self.require_attributed_markers = bool(require_attributed_markers)
@@ -338,7 +324,7 @@ class PhaseRegistry:
         self._force_phases = set(force_phases or [])
         self._hard_caps = dict(hard_caps or {})
         self._markers: dict[str, _JsonDict | None] = {}
-        # Per-phase cache of artifact-validation results (L4524) so a marker
+        # Per-phase cache of artifact-validation results so a marker
         # whose declared artifacts were head_object'd once isn't re-checked on
         # the second should_run call. Value is the first-missing key, or None.
         self._artifact_checks: dict[str, str | None] = {}
@@ -353,7 +339,7 @@ class PhaseRegistry:
 
     def _client(self) -> _S3MarkerClient:
         if self._s3 is None:
-            self._s3 = boto3.client("s3")
+            self._s3 = boto3.client("s3")  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         return cast(_S3MarkerClient, self._s3)
 
     @property
@@ -418,7 +404,7 @@ class PhaseRegistry:
         """Return the first declared artifact key that is absent on S3, or None
         if every key is present (or none were declared).
 
-        L4524 — artifact-validated checkpoints. A ``status=ok`` marker only
+        Artifact-validated checkpoints: a ``status=ok`` marker only
         earns an auto-skip if the outputs it *claims* to have produced are
         actually on S3; a marker whose declared artifact has gone missing is
         lying (a phase marked ok while its critical output was never written /
@@ -444,13 +430,10 @@ class PhaseRegistry:
     def _marker_provenance_refusal(self, marker: _JsonDict) -> str | None:
         """Why ``marker`` may not earn this run an auto-skip, or None.
 
-        alpha-engine-config-I12351 (C30). A marker's key says which run it is
-        FOR; its ``run_token`` says which run WROTE it. The namespace in
-        `_marker_key` only works when the writer knew its own token. On
-        2026-10-16 ``rehearsal-2026-10-16-2``'s DataPhase2 box had an empty
-        ``RUN_TOKEN``, so it wrote ``data/2026-10-16/.phases/alternative.json``
-        at the SHARED key with ``status: ok, run_token: null`` - and the next
-        production run for that date would have skipped the phase on it.
+        A marker's key says which run it is FOR; its ``run_token`` says which
+        run WROTE it. A rehearsal writer without ``RUN_TOKEN`` can write an
+        unattributed successful marker at the shared key and cause a production
+        run to skip the phase, so namespace isolation alone is insufficient.
 
         * ``marker_from_rehearsal`` (always on): the marker names a rehearsal
           execution other than this run. A rehearsal's markers live under its
@@ -490,7 +473,7 @@ class PhaseRegistry:
         ``--force`` wins; ``--force`` overrides auto-skip; auto-skip if the
         phase is auto-skippable AND a prior-run marker is present with
         status=ok AND every artifact the marker declares still exists on S3
-        (L4524 — a marker whose declared artifact is missing is invalid →
+        (a marker whose declared artifact is missing is invalid →
         re-run); else run.
 
         Reason strings are grep-able: ``only_phases_filter`` | ``explicit_skip``
@@ -655,7 +638,7 @@ class PhaseContext:
         """Attach an S3 key to the phase's END marker (recorded on exit).
 
         Downstream phases / loaders read ``load_marker(name)["artifact_keys"]``
-        to find the outputs; the L4524 validation re-checks they still exist.
+        to find the outputs; artifact validation re-checks they still exist.
         """
         if not isinstance(s3_key, str) or not s3_key:  # pyright: ignore[reportUnnecessaryIsInstance]  # runtime guard: untyped callers pass anything
             raise ValueError(f"record_artifact: expected non-empty str, got {s3_key!r}")

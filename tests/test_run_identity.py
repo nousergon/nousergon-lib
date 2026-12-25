@@ -1,10 +1,9 @@
 """`nousergon_lib.run_identity` — the contract-neutral run-id/code-sha module.
 
-`alpha-engine-config-I10831` deliverable 2. `resolve_code_sha` and
-`new_run_id` were lifted out of `run_manifest` (bound to
-`data_run_manifest.v1`) so a second writer (crucible's `run_manifest.v2`,
-crucible-PR305) can import them without coupling to the data contract's
-module. The tests here assert the two things that make the lift safe:
+`resolve_code_sha` and `new_run_id` were lifted out of `run_manifest` (bound to
+`data_run_manifest.v1`) so a second writer's own contract module can import
+them without coupling to the data contract's module. The tests here assert the
+two things that make the lift safe:
 
 1. The primitives are importable from `run_identity` directly — the point of
    the lift.

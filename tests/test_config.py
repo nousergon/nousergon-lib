@@ -1,6 +1,6 @@
 """Tests for ``nousergon_lib.config.resolve_experiment_config`` — the canonical
-experiment-package-first config resolver lifted from the five inline copies
-(alpha-engine-config#1157).
+experiment-package-first config resolver, one copy in place of the inline
+copies each module used to carry.
 
 The search-order consensus under test (per config root, then repo-local):
 
@@ -8,9 +8,9 @@ The search-order consensus under test (per config root, then repo-local):
   2. ``<root>/<subdir>/<file>``                      (legacy top-level)
   3. repo-local fallback(s)
 
-config roots = ``~/alpha-engine-config`` then ``<repo_root>/../alpha-engine-config``
-(+ ``$GITHUB_WORKSPACE/alpha-engine-config`` when opted in). ``exp`` defaults to
-``$ALPHA_ENGINE_EXPERIMENT_ID`` or ``reference``.
+config roots = ``$NOUSERGON_CONFIG_ROOT`` when set, else the home config-repo
+checkout then the one beside the repo (+ ``$GITHUB_WORKSPACE``'s copy when
+opted in). ``exp`` defaults to ``$ALPHA_ENGINE_EXPERIMENT_ID`` or ``reference``.
 """
 
 from __future__ import annotations
@@ -51,6 +51,7 @@ def repo_root(tmp_path):
 def _clear_experiment_env(monkeypatch):
     monkeypatch.delenv("ALPHA_ENGINE_EXPERIMENT_ID", raising=False)
     monkeypatch.delenv("GITHUB_WORKSPACE", raising=False)
+    monkeypatch.delenv("NOUSERGON_CONFIG_ROOT", raising=False)
 
 
 def _write(path: Path, content: str = "x: 1\n") -> Path:
@@ -406,3 +407,52 @@ def test_executor_shape(fake_home, repo_root):
     )
     assert cands[0] == fake_home / "alpha-engine-config" / "experiments" / "reference" / "executor" / "risk.yaml"
     assert cands[-1] == repo_root / "config" / "risk.yaml"
+
+
+# ── NOUSERGON_CONFIG_ROOT: the host names the only config root ────────────────
+
+
+def test_config_root_from_env_is_the_only_root(fake_home, repo_root, tmp_path, monkeypatch):
+    """A stale copy in the home checkout is not found once the variable points
+    elsewhere: the variable's folder is the ONLY config root."""
+    # A stale config in the home checkout that the default roots would find.
+    _write(fake_home / "alpha-engine-config" / "executor" / "risk.yaml", "stale: true\n")
+    # The host's own root, holding the current config.
+    root = tmp_path / "host-config"
+    live = _write(root / "executor" / "risk.yaml", "live: true\n")
+    monkeypatch.setenv("NOUSERGON_CONFIG_ROOT", str(root))
+
+    got = resolve_experiment_config("executor", "risk.yaml", repo_root=repo_root, resolve=True)
+    assert got == live
+
+    # The candidate list holds the host root's two layers, then the repo-local
+    # fallback — the home and sibling clones are not searched at all.
+    cands = resolve_experiment_config("executor", "risk.yaml", repo_root=repo_root)
+    assert cands == [
+        root / "experiments" / "reference" / "executor" / "risk.yaml",
+        root / "executor" / "risk.yaml",
+        repo_root / "executor" / "risk.yaml",
+    ]
+    assert not any(fake_home in c.parents for c in cands)
+
+    # A github_workspace argument adds nothing once the variable is set.
+    ws = tmp_path / "ws"
+    with_ws = resolve_experiment_config(
+        "executor", "risk.yaml", repo_root=repo_root, github_workspace=str(ws)
+    )
+    assert with_ws == cands
+
+
+def test_config_root_from_env_that_does_not_exist_raises(repo_root, tmp_path, monkeypatch):
+    """A typing mistake in the variable stops the service instead of running it
+    on old settings — and never falls back to another root."""
+    # The default roots do hold a config; it must not be used.
+    missing = tmp_path / "no-such-config-root"
+    monkeypatch.setenv("NOUSERGON_CONFIG_ROOT", str(missing))
+    _write(repo_root / "executor" / "risk.yaml")
+
+    with pytest.raises(FileNotFoundError, match="NOUSERGON_CONFIG_ROOT"):
+        resolve_experiment_config("executor", "risk.yaml", repo_root=repo_root)
+
+    with pytest.raises(FileNotFoundError, match="NOUSERGON_CONFIG_ROOT"):
+        resolve_experiment_config("executor", "risk.yaml", repo_root=repo_root, resolve=True)

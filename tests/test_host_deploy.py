@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import re
+import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -27,6 +29,8 @@ class Host:
         self.units.mkdir()
         self.systemd = Systemd(self.units)
         self.failing = ""
+        #: The readiness report exits 1, printing what is not ready.
+        self.not_ready = False
         self.tree = "a" * 40
         self.calls: list[str] = []
         self.slept: list[float] = []
@@ -68,14 +72,19 @@ class Host:
             _ = self.write(self.root / "source/example")
         elif "rev-parse" in argv:
             return self.tree
-        elif argv[1:3] == ["-m", "venv"]:
-            (Path(argv[3]) / "bin").mkdir(parents=True)
+        elif "venv" in argv:  # a host builds with `-m venv`, the check with uv
+            (Path(argv[-1]) / "bin").mkdir(parents=True, exist_ok=True)
         elif argv[0] == "systemctl":
             return self.systemd(*argv[1:])
         elif argv[0] == "systemd-analyze":
             return self.systemd.unit_paths()
+        elif argv[0] == "timeout" and self.block.get("preflight"):  # the admission check, run for real
+            return host_release.run_command(argv)
         elif "report" in argv:
-            return json.dumps({"pid": 100, "release": os.path.realpath(self.root / "current/config/config.yaml")})
+            state = {"pid": 100, "release": os.path.realpath(self.root / "current/config/config.yaml")}
+            if self.not_ready:
+                raise host_release.CommandFailed(1, stdout=json.dumps({**state, "unstarted": ["token=hunter2"]}))
+            return json.dumps(state)
         return ""
 
     def deploy(self, running: host_deploy.Deploy) -> str:
@@ -184,6 +193,25 @@ def test_a_product_with_both_or_neither_unit_source_is_refused(
     assert "exactly one unit source" in refused(host.write(tmp_path / "product"), capsys)
 
 
+def test_deploy_unit_writes_units_that_keep_deploying_the_product(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host.block |= {"deploy_unit": {"memory_max": "1G"}}
+    host.unit_content = {WORKER: host.unit_content[WORKER]}
+    config = host.write(tmp_path / "bootstrap")
+    assert host.deploy(host_deploy.load(config)) == "ok"
+    assert TIMER in host.systemd.active
+    service = (host.units / "example-deploy.service").read_text().splitlines()
+    live = host.root / "current"
+    assert (f"ExecStart={live}/venv/bin/python -I -m nousergon_lib.host_deploy"
+            f" --config {live}/config/config.yaml deploy") in service
+    assert {f"ReadWritePaths={host.root} /etc/systemd/system", "SuccessExitStatus=75", "MemoryMax=1G", "ProtectHome=no"} <= {*service}  # its home is /root
+
+    _ = capsys.readouterr()
+    host.unit_content[TIMER] = "[Timer]\nOnBootSec=1\n[Install]\nWantedBy=timers.target\n"
+    assert "which the product also brings" in refused(host.write(config.parent), capsys)
+
+
 GIT_ERROR = "fatal: unable to access 'https://user@private-git.invalid/private-text'"
 
 
@@ -257,6 +285,7 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         ({"workers": [], "enable": [WORKER]}, "enable takes"),
         ({"enable": ["example-deploy.service"]}, "enable takes"),
         ({"workers": [TIMER], "enable": []}, "workers takes"),
+        ({"qualify_changes": 1}, "qualify_changes counts"),
         ({"workers": [], "enable": [TIMER], "health": {"seconds": -5}}, "greater than 0"),
         ({"workers": [], "enable": [TIMER], "health": {"seconds": 0}}, "greater than 0"),
         ({"workers": [], "enable": [TIMER], "health": {"seconds": float("nan")}}, "health.seconds"),
@@ -279,6 +308,11 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         ({"lock_path": None}, "one lock source"),
         ({"source": {"repository": "example/host-config", "config": "../example/config.yaml"}}, "own folder"),
         ({"source": {"repository": "example/host-config", "config": "config.yaml"}}, "own folder"),
+        ({"preflight": ["admit"]}, "set together"),
+        ({"preflight_timeout_seconds": 30}, "set together"),
+        ({"preflight": [], "preflight_timeout_seconds": 30}, "deploy.preflight: "),
+        ({"preflight": ["admit"], "preflight_timeout_seconds": 0}, "deploy.preflight_timeout_seconds: "),
+        ({"preflight": ["admit"], "preflight_timeout_seconds": 601}, "deploy.preflight_timeout_seconds: "),
     ],
 )
 def test_a_section_that_would_fail_during_activation_is_refused_by_check(
@@ -288,6 +322,133 @@ def test_a_section_that_would_fail_during_activation_is_refused_by_check(
         host.unit_content["example-slot@.timer"] = template
     host.block |= change
     assert reason in refused(host.write(tmp_path / "product"), capsys)
+
+
+@pytest.fixture
+def on_host(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
+    """The command line of `host_deploy` acts on the fake host."""
+    real = host_release.Deployer
+
+    def deployer(spec: host_release.ReleaseSpec) -> host_release.Deployer:
+        return real(spec, run=host.run, units_dir=host.units, sleep=host.slept.append)
+
+    monkeypatch.setattr(host_release, "Deployer", deployer)
+    monkeypatch.setattr(host_deploy, "Deployer", deployer)
+    return host
+
+
+def deploy_missing(host: Host, tmp_path: Path, *arguments: str) -> int:
+    """One run over a list that also names a product whose file is missing, first."""
+    host.calls.clear()
+    _ = host.write(tmp_path / "checkout/example")
+    listed = tmp_path / "products.yaml"
+    _ = listed.write_text(yaml.safe_dump({"products": ["absent/config.yaml", "example/config.yaml"]}))
+    argv = ["--config", str(listed), "deploy-missing", "--repository", str(tmp_path / "checkout"), *arguments]
+    return host_deploy.main(argv)
+
+
+def test_a_missing_product_is_installed_once_and_a_failed_one_neither_stops_the_others_nor_passes(
+    on_host: Host,
+    tmp_path: Path,
+    aws: Aws,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert deploy_missing(on_host, tmp_path) == 1
+    assert on_host.systemd.active == {WORKER, TIMER} and aws.stored == ["ok"]
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"ok": False, "failed": ["absent/config.yaml"]}
+    on_host.block["key_of_a_newer_version"] = 1
+    assert (deploy_missing(on_host, tmp_path), on_host.calls) == (1, [])  # its own timer deploys it from here
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["failed"] == ["absent/config.yaml"]
+
+
+def test_a_first_install_that_failed_is_tried_again_and_a_held_upgrade_is_not(
+    on_host: Host,
+    tmp_path: Path,
+    aws: Aws,  # noqa: F811
+) -> None:
+    on_host.failing = "/config/probe"
+    _ = deploy_missing(on_host, tmp_path)
+    assert aws.stored == ["error"] and not on_host.systemd.active
+    on_host.failing = ""
+    _ = deploy_missing(on_host, tmp_path)
+    assert aws.stored[-1] == "ok" and on_host.systemd.active == {WORKER, TIMER}
+    held = on_host.root / "held" / ("b" * 40)
+    held.parent.mkdir(exist_ok=True)  # the first install's failure held its release there
+    held.touch()
+    _ = deploy_missing(on_host, tmp_path)
+    assert held.exists()
+
+
+def test_a_staged_product_and_a_stopped_first_install_are_deployed_again(
+    on_host: Host,
+    tmp_path: Path,
+    aws: Aws,  # noqa: F811
+) -> None:
+    """Neither has a timer of its own that would."""
+    on_host.block["release"]["staged"] = True
+    _ = deploy_missing(on_host, tmp_path)
+    assert (on_host.root / "current").is_symlink() and not on_host.systemd.active
+    on_host.block["release"]["staged"], on_host.tree = False, "b" * 40
+    _ = deploy_missing(on_host, tmp_path)
+    assert on_host.systemd.active == {WORKER, TIMER}
+    current = (on_host.root / "current").resolve()
+    host_release.Activation(current, None, None, "").write(on_host.root)
+    _ = deploy_missing(on_host, tmp_path)
+    assert on_host.calls and not host_release.Activation.path(on_host.root).exists()
+    assert aws.stored == ["ok"] * 3
+
+
+@pytest.mark.parametrize("machine", ["the candidate", "", None], ids=["same id", "empty id", "unreadable id"])
+def test_a_candidate_never_acts_as_the_real_host_until_its_disk_is_on_another_machine(
+    on_host: Host,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    aws: Aws,  # noqa: F811
+    machine: str | None,
+) -> None:
+    """Two hosts running one product's jobs, a migration of the live database, or a metric that says the
+    real host deployed, are each harm that a rebuild test must not do."""
+    marker, machine_id = tmp_path / "candidate", tmp_path / "instance-id"
+    _ = marker.write_text("the candidate\n")
+    monkeypatch.setattr(host_deploy, "MACHINE_ID", machine_id)
+    if machine is not None:
+        _ = machine_id.write_text(machine)
+    on_host.block |= {"qualify": [["looks"], ["migrates"]], "qualify_changes": 1}
+    assert deploy_missing(on_host, tmp_path, "--candidate", str(marker)) == 1
+    calls = "\n".join(on_host.calls)
+    assert "looks" in calls and "migrates" not in calls and "systemctl" not in calls
+    assert not list(on_host.units.iterdir()) and not (on_host.root / "current").exists()
+    assert (aws.stored, aws.metric) == ([], [])
+    changes = {key: on_host.block.pop(key) for key in ("qualify", "qualify_changes")}
+    config = on_host.write(tmp_path / "bootstrap")  # what runs says nothing of a migration; the release it fetches does
+    on_host.block |= changes
+    assert host_deploy.main(["--config", str(config), "deploy", "--candidate", str(marker)]) == 1
+    assert not on_host.systemd.active and not any("migrates" in call for call in on_host.calls)
+    del on_host.block["qualify_changes"], on_host.block["qualify"]
+    on_host.tree = "c" * 40
+    config = on_host.write(tmp_path / "bootstrap")
+    assert host_deploy.main(["--config", str(config), "deploy", "--candidate", str(marker)]) == 0
+    assert on_host.systemd.active == {WORKER, TIMER} and (aws.stored, aws.metric) == ([], [])
+
+    on_host.block |= {"qualify": [["looks"], ["migrates"]], "qualify_changes": 1}
+    config = on_host.write(tmp_path / "bootstrap")
+    _ = machine_id.write_text("the real host")
+    on_host.tree = "b" * 40
+    assert host_deploy.main(["--config", str(config), "deploy", "--candidate", str(marker)]) == 0
+    assert any("migrates" in call for call in on_host.calls) and aws.stored == ["ok"]
+
+
+def test_a_failed_rehearsal_fails_the_run(on_host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = tmp_path / "candidate"
+    _ = marker.write_text("the candidate")
+    monkeypatch.setattr(host_deploy, "MACHINE_ID", marker)
+    _ = on_host.write(tmp_path / "checkout/example")
+    listed = tmp_path / "products.yaml"
+    _ = listed.write_text("products: [example/config.yaml]")
+    argv = ["--config", str(listed), "deploy-missing", "--repository", str(tmp_path / "checkout")]
+    assert host_deploy.main([*argv, "--candidate", str(marker)]) == 0
+    on_host.failing = "setpriv"
+    assert host_deploy.main([*argv, "--candidate", str(marker)]) == 1
 
 
 @pytest.mark.parametrize(
@@ -364,6 +525,19 @@ ALARM = {
 STAGED_PLACEHOLDER = {"release": {"version": "0.0.0", "lock_sha256": "0" * 64, "staged": True}}
 
 
+SITE = """\
+server {
+    listen 443 ssl;
+    listen [::]:80;
+    listen 8443;
+    access_log /var/log/nginx/site.log vhost;
+    ssl_certificate     /etc/ssl/certs/origin.pem;
+    ssl_certificate_key /etc/ssl/private/origin.key;
+    location / { proxy_pass https://127.0.0.1; proxy_ssl_trusted_certificate /etc/pki/bundle.crt return 301 https://$host/x; }
+}
+"""
+
+
 class Repository:
     """A Git repository with a product of this module's, one that deploys itself and one that waits for a release."""
 
@@ -377,7 +551,6 @@ class Repository:
             {
                 "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
                 "refusal": "configuration only",
-                "warn_file_lines": 40,
             },
         )
         _ = host.write(self.root / "example")
@@ -393,8 +566,6 @@ class Repository:
         self.put("waiting/config.yaml", {"deploy": waiting})
         self.put("waiting/check.yaml", {"first_release": True})
         self.put("example/deploy-alarm.json", json.dumps(ALARM))
-        signals = {name: {"status": "emitted"} for name in ("execution", "cost", "resource", "data", "outcome")}
-        text = ("authority_tier", "log_location", "alert_channel", "severity_source", "console_surface", "retention")
         self.put(
             "example/observability.d/example.yaml",
             {
@@ -402,10 +573,7 @@ class Repository:
                 "owning_repo": "example",
                 "substrate": "shared-box",
                 "origin": "systemd:example",
-                "owner": "example",
                 "lifecycle": "in-service",
-                "signals": signals,
-                **dict.fromkeys(text, "stated"),
             },
         )
         monkeypatch.setattr(host_deploy, "run_command", self.run)
@@ -421,8 +589,8 @@ class Repository:
             return host_release.run_command(argv)
         if "nousergon_lib.host_deploy" in argv:
             return host_release.run_command([sys.executable, *argv[1:]], show_failure=show_failure)
-        if argv[1:3] == ["-m", "venv"]:
-            (Path(argv[3]) / "bin").mkdir(parents=True)
+        if "venv" in argv:  # the check builds each environment with uv; its own `host_deploy check` uses pip
+            (Path(argv[-1]) / "bin").mkdir(parents=True, exist_ok=True)
         elif "render" in argv:
             Path(argv[-1]).mkdir()
             _ = (Path(argv[-1]) / "own.service").write_text("# rendered\n[Service]\n" + self.unit_line)
@@ -432,10 +600,13 @@ class Repository:
             raise host_release.CommandFailed(3)
         return ""
 
-    def check(self) -> int:
+    def git(self, *argv: str) -> str:
+        return host_release.run_command(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@t", *argv])
+
+    def check(self, *arguments: str) -> int:
         for argv in (["init", "--quiet"], ["add", "--all"]):
-            _ = host_release.run_command(["git", "-C", str(self.root), *argv])
-        return host_deploy.main(["--config", str(self.root / "repository.yaml"), "check-repository"])
+            _ = self.git(*argv)
+        return host_deploy.main(["--config", str(self.root / "repository.yaml"), "check-repository", *arguments])
 
 
 @pytest.fixture
@@ -443,17 +614,147 @@ def repository(host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> R
     return Repository(host, tmp_path, monkeypatch)
 
 
-def test_a_long_file_is_named_but_never_blocks_a_merge(
+@pytest.mark.parametrize("case", ["missing", "misspelled-key", "valid"])
+def test_a_missing_or_bad_artifact_registry_fails_check_repository(
+    repository: Repository,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    repository.put(
+        "repository.yaml",
+        {
+            "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
+            "refusal": "configuration only",
+            "artifact_registry": "registry.yaml",
+            "artifact_registry_extra_keys": [],
+        },
+    )
+    row: dict[str, object] = {
+        "artifact_id": "a",
+        "s3_bucket": "example-bucket",
+        "s3_key_template": "x/{date}.json",
+        "cadence": "weekday_sf",
+        "sla_minutes_after_cron": 30,
+        "severity": "warning",
+        "owner_repo": "example",
+        "created_at": "2026-01-01",
+    }
+    if case == "misspelled-key":
+        row["sla_minutes_after_crom"] = 30
+    if case != "missing":
+        repository.put("registry.yaml", {"artifacts": [row]})
+    assert repository.check() == (0 if case == "valid" else 1)
+    err = capsys.readouterr().err
+    if case == "missing":
+        assert "registry.yaml: the artifact registry is missing" in err
+    elif case == "misspelled-key":
+        assert "registry.yaml:" in err and "sla_minutes_after_crom" in err
+
+
+def test_two_products_that_bring_the_same_unit_are_refused(
     repository: Repository, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repository.put("example/long.yaml", "# line\n" * 41)
-    repository.put("example/other.lock", "# line\n" * 41)
     assert repository.check() == 0
-    out = capsys.readouterr().out
-    assert [line for line in out.splitlines() if "::warning::" in line] == [
-        "::warning::example/long.yaml has 41 lines, over 40"
-    ]
-    assert json.loads(out.splitlines()[-1]) == {"ok": True, "products": 2, "registries": 1}
+    _ = repository.git("commit", "--quiet", "-m", "base")
+    repository.put("example/units/own.service", "[Service]\nExecStart=/usr/bin/true\n")
+    assert repository.check() == 1
+    assert "own: own.service is also a unit of example" in capsys.readouterr().err
+    _ = repository.git("commit", "--quiet", "-m", "the change that a pull request without own's build would miss")
+    repository.put("own/extra.yaml", "x: 1\n")
+    assert repository.check("--since", "HEAD") == 1
+    assert "own: own.service is also a unit of example" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("changed", "added", "built"),
+    [
+        ("notes/a.yaml", "y: 1\n", []),
+        ("own/extra.yaml", "y: 1\n", ["own"]),
+        ("own-sibling/a.yaml", "y: 1\n", []),
+        ("example/config.yaml", "y: 1\n", ["example", "own"]),  # own's check.yaml names {repository}/example/config.yaml
+        ("example/new.yaml", "y: 1\n", ["example"]),
+        ("root.yaml", "y: 1\n", ["example", "own", "waiting"]),
+        ("shared/new.yaml", "y: 1\n", ["example", "own", "waiting"]),
+        ("shared/pin.yaml", "y: 1\n", []),  # the release it pins stays the same
+        ("shared/pin.yaml", "    lock_sha256: b\n", ["example", "own", "waiting"]),
+    ],
+)
+def test_since_builds_every_product_that_the_change_reaches_and_no_other(
+    repository: Repository, capsys: pytest.CaptureFixture[str], changed: str, added: str, built: list[str]
+) -> None:
+    settings = {"allowed_files": ["*"], "refusal": "configuration only", "reaches_every_product": ["shared/*"],
+                "retired_repositories": ["old-home"], "retired_uses": {"example": "its unit names it"}}
+    repository.put("repository.yaml", settings)
+    repository.put("shared/pin.yaml", "deploy:\n  release:\n    version: a\n")
+    command = ["{release}/venv/bin/own", "check", "{repository}/example/config.yaml"]
+    repository.put("own/check.yaml", {**OWN_CHECK, "commands": [command]})
+    repository.put("example/config.yaml", (repository.root / "example/config.yaml").read_text() + "x: old-home\n")
+    assert repository.check() == 0
+    _ = repository.git("commit", "--quiet", "-m", "base")
+    before = (repository.root / changed).read_text() if (repository.root / changed).exists() else ""
+    repository.put(changed, before + added)
+    _ = capsys.readouterr()
+    assert repository.check("--since", "HEAD") == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [row["product"] for row in rows if "product" in row] == built
+    assert rows[-1]["unreached"] == [name for name in ("example", "own", "waiting") if name not in built]
+
+
+def test_a_file_longer_than_the_first_limit_that_matches_it_is_refused(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    limits = 'allowed_files: ["*"]\nrefusal: configuration only\nmax_words: {"old/*.md": 4, "*.md": 2}\n'
+    repository.put("repository.yaml", limits)
+    for name, text in (("old/README.md", "one two three"), ("own/README.md", "one\ntwo"), ("own/three.txt", "one two three")):
+        repository.put(name, text)
+    assert repository.check() == 0
+    repository.put("own/README.md", "one two\nthree")
+    assert repository.check() == 1
+    assert "own/README.md: 3 words, at most 2 here" in capsys.readouterr().err
+
+
+def test_since_an_unknown_commit_fails(repository: Repository) -> None:
+    assert repository.check("--since", "0" * 40) == 1
+
+
+def _write_deploy_service(repository: Repository, home: str, protect: str) -> None:
+    host = repository.host
+    host.block["home"] = home
+    config = host.root / "current/config/config.yaml"
+    host.unit_content["example-deploy.service"] = (
+        "[Service]\nType=oneshot\n"
+        f"ExecStart=/usr/bin/python3 -I -m nousergon_lib.host_deploy --config {config} deploy\n{protect}"
+    )
+    _ = host.write(repository.root / "example")
+
+
+@pytest.mark.parametrize(
+    "home, value", [("/home/x", "yes"), ("/root", "true"), ("/run/user/1", "tmpfs"), ("/home", "on"), ("/root/x", "1")]
+)
+def test_a_home_that_the_deploy_unit_hides_is_refused(
+    repository: Repository,
+    capsys: pytest.CaptureFixture[str],
+    home: str,
+    value: str,
+) -> None:
+    _write_deploy_service(repository, home, f"ProtectHome={value}\n")
+    assert repository.check() == 1
+    output = capsys.readouterr().err
+    assert home in output and "the deploy unit hides this home from its own commands" in output
+
+
+@pytest.mark.parametrize(
+    "home, protect",
+    [
+        ("/", "ProtectHome=yes\n"),
+        ("/opt/x", "ProtectHome=yes\n"),
+        ("/home/x", ""),
+        ("/home-sibling", "ProtectHome=yes\n"),
+    ],
+)
+def test_a_home_that_the_deploy_unit_can_see_passes(repository: Repository, home: str, protect: str) -> None:
+    _write_deploy_service(repository, home, protect)
+    assert repository.check() == 0
 
 
 @pytest.mark.parametrize(
@@ -505,6 +806,66 @@ def test_a_fault_in_one_product_or_nothing_to_check_fails_and_the_others_are_sti
     assert json.loads(out.splitlines()[-1])["ok"] is False and '"product": "waiting", "ok": true' in out
 
 
+def test_a_broken_site_or_first_boot_file_fails_before_it_can_merge(
+    repository: Repository, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings: dict[str, list[str]] = yaml.safe_load((repository.root / "repository.yaml").read_text())
+    settings["allowed_files"].append("*.conf")
+    repository.put(
+        "repository.yaml", {**settings, "nginx_sites": ["*/first.conf", "*/site.conf"], "first_boot": ["*/boot.yaml"]}
+    )
+    repository.put("example/first.conf", "log_format vhost '$host';\ninclude /opt/other/site.conf;\n")
+    repository.put("example/site.conf", SITE)
+    repository.put("example/boot.yaml", 'write_files: [{path: /a, content: "${base64encode(config)}"}]\n')
+    given: dict[str, str] = {}
+
+    def run(argv: Sequence[str], *, show_failure: bool = False) -> str:
+        if argv[0] == "openssl":
+            key = Path(argv[argv.index("-keyout") + 1])
+            _ = key.write_text("key\n"), Path(f"{key}.crt").write_text("certificate\n")
+        elif argv[0] in ("nginx", "cloud-init"):
+            main = Path(argv[-1])
+            given[argv[0]] = main.read_text() + "".join(p.read_text() for p in sorted(main.parent.glob("*+*.conf")))
+            if argv[0] in failing:
+                raise host_release.CommandFailed(1)
+            return "Valid schema"
+        else:
+            return repository.run(argv, show_failure=show_failure)
+        return ""
+
+    def find(name: str) -> str | None:
+        return name if name in installed else None
+
+    failing: list[str] = []
+    installed = ["nginx", "cloud-init"]
+    monkeypatch.setattr(host_deploy, "run_command", run)
+    monkeypatch.setattr(shutil, "which", find)
+    monkeypatch.setenv("CI", "true")
+    assert repository.check() == 0
+    nginx = given["nginx"]
+    assert nginx.index("first.conf") < nginx.index("site.conf")
+    # What only the host has is replaced: no path of its own, and no port that needs root.
+    assert not [path for path in ("/etc/", "/var/log/", "/opt/") if path in nginx.replace(str(repository.root), "")]
+    assert "listen 20443 ssl;" in nginx and "listen [::]:20080;" in nginx and "listen 8443;" in nginx
+    # The missing semicolon in SITE is still missing, so nginx refuses it.
+    assert re.search(r"certificate\.pem return 301 https://\$host/x;", nginx)
+    assert "include /dev/null;" in nginx
+    assert 'content: "x"' in given["cloud-init"]
+
+    for program, setting in (("nginx", "nginx_sites"), ("cloud-init", "first_boot")):
+        failing[:] = [program]
+        assert repository.check() == 1
+        err = capsys.readouterr().err
+        assert err.startswith(f"{setting}: ") and "exited 1" in err
+    failing.clear()
+    installed.clear()
+    assert repository.check() == 1  # CI never passes files that nothing looked at
+    assert "nginx_sites: nginx is not installed" in capsys.readouterr().err
+    monkeypatch.delenv("CI")
+    assert repository.check() == 0
+    assert "::warning::nginx is not installed here" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     ("files", "retired_uses", "reason"),
     [
@@ -532,23 +893,8 @@ def test_a_fault_in_one_product_or_nothing_to_check_fails_and_the_others_are_sti
                     "owning_repo": "example",
                     "substrate": "shared-box",
                     "origin": "systemd:example",
-                    "owner": "example",
                     "lifecycle": "in-service",
-                    "signals": {
-                        name: {"status": "emitted"} for name in ("execution", "cost", "resource", "data", "outcome")
-                    },
-                    **dict.fromkeys(
-                        (
-                            "authority_tier",
-                            "log_location",
-                            "alert_channel",
-                            "severity_source",
-                            "console_surface",
-                            "retention",
-                        ),
-                        "stated",
-                    ),
-                    "log_location": "/srv/old-home/x",
+                    "produces": ["/srv/old-home/x"],
                 }
             },
             {},
@@ -585,7 +931,6 @@ def test_a_tracked_file_that_still_names_a_retired_repository_is_refused(
         {
             "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
             "refusal": "configuration only",
-            "warn_file_lines": 40,
             "retired_repositories": ["old-home"],
             "retired_uses": retired_uses,
         },
@@ -634,7 +979,6 @@ def test_a_rendered_unit_that_names_a_retired_repository_is_refused(
         {
             "allowed_files": ["*.yaml", "*.lock", "*.json", "*.service", "*.timer"],
             "refusal": "configuration only",
-            "warn_file_lines": 40,
             "retired_repositories": ["old-home"],
             "retired_uses": retired_uses,
         },
@@ -661,8 +1005,86 @@ def test_a_products_own_failed_check_is_reported_and_not_passed_over(
     assert "own: check.yaml: commands[0] exited 3" in capsys.readouterr().err
 
 
+def test_a_live_product_is_not_taken_off_by_a_staged_pin(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A staged release installs no unit, so `staged: true` copied into a live product's config would
+    remove its units at the next deploy: a live product keeps its alarm, a staged one has none."""
+    repository.host.block["release"]["staged"] = True
+    _ = repository.host.write(repository.root / "example")
+    assert repository.check() == 1
+    assert (
+        "example: a staged product has no deploy-alarm.json: delete it, or set staged to false"
+        in capsys.readouterr().err
+    )
+    (repository.root / "example/deploy-alarm.json").unlink()
+    _ = capsys.readouterr()
+    assert repository.check() == 0
+
+
 def test_a_lock_that_is_not_the_pinned_one_is_never_installed(repository: Repository) -> None:
     repository.put("own/host.lock", "other")
     _ = (repository.root / "example/host.lock").write_text("other")
     assert repository.check() == 1
     assert not [call for call in repository.calls if " -m venv " in call or " install " in call]
+
+
+def test_the_repository_check_installs_with_uv_and_a_host_with_pip(
+    repository: Repository, host: Host, tmp_path: Path
+) -> None:
+    """`check-repository` spent nearly all of its time in `python -m venv` and pip. It installs with
+    uv, which is where it runs, while a host keeps both, because uv is not installed there."""
+    repository.calls.clear()
+    assert repository.check() == 0
+    checked = "\n".join(repository.calls)
+    assert "--no-deps --require-hashes" in checked
+    assert "uv --no-config venv -q --allow-existing --python " in checked
+    assert "uv --no-config pip install -q --python " in checked
+    assert not [line for line in repository.calls if "bin/pip" in line]
+    assert not [line for line in repository.calls if " -m venv " in line]
+
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert host.deploy(running) == "ok"
+    deployed = "\n".join(host.calls)
+    assert " -m venv " in deployed and "bin/pip install --no-deps --require-hashes" in deployed
+    assert "uv " not in deployed
+
+
+@pytest.mark.parametrize(("code", "status"), [("raise SystemExit(2)", "error"), ("pass", "ok")])
+def test_a_declared_preflight_admits_the_candidate_release_by_its_exit_status_alone(
+    host: Host, tmp_path: Path, code: str, status: str
+) -> None:
+    """Admission ran after the swap would refuse a release only once it had replaced the running one."""
+    check = f"import pathlib, sys; assert pathlib.Path(sys.argv[1]).is_file(); {code}"
+    host.block |= {"preflight": [sys.executable, "-c", check, "{release}/config/config.yaml"]}
+    host.block |= {"preflight_timeout_seconds": 30}
+    assert host.deploy(host_deploy.load(host.write(tmp_path / "bootstrap"))) == status
+    assert (host.root / "current").exists() == (status == "ok")
+    assert not host_release.Activation.path(host.root).exists()
+
+
+def test_a_failed_readiness_report_is_named_by_its_place_and_read_only_for_the_release_it_runs(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A report that exits 1 still says which release runs; what else it printed is never shown."""
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert host.deploy(running) == "ok"
+    host.tree, host.not_ready = "b" * 40, True
+    _ = capsys.readouterr()
+    assert host.deploy(running) == "error"
+    out = capsys.readouterr().out
+    lines = [json.loads(line) for line in out.splitlines()]
+    (failed,) = [line for line in lines if (line["step"], line["outcome"]) == ("activate", "failed")]
+    assert failed["reason"] == "health: report exited 1" and "hunter2" not in out
+    assert host_deploy.reported_release('{"release": "/a/config.yaml"}') == "/a/config.yaml"
+    assert [host_deploy.reported_release(text) for text in ("", "[]", '{"release": 1}')] == [None] * 3
+
+
+def test_deploy_set_aside_moves_an_unreadable_record_aside_under_the_lock(host: Host, tmp_path: Path) -> None:
+    """The action an unreadable record publishes has to be a command that exists."""
+    config = host.write(tmp_path / "product")
+    host.root.mkdir()
+    record = host_release.Activation.path(host.root)
+    _ = record.write_text("{")
+    assert host_deploy.main(["--config", str(config), "deploy", "--set-aside"]) == 0
+    assert not record.exists() and [path.read_text() for path in host.root.glob("activation.json.aside-*")] == ["{"]

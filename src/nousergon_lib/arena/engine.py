@@ -2,37 +2,32 @@
 
 This is the single implementation all four slots (universe cut, selection
 producer, model M, strategy S) consume, so the rules cannot drift into four
-versions (`shared-code-policy.md`). It is pure compute: no I/O, no S3, no
-logging. Callers supply per-date scores and receive an :class:`ArenaCycle`
-to persist.
+versions. It is pure compute: no I/O, no S3, no logging. Callers supply
+per-date scores and receive an :class:`ArenaCycle` to persist.
 
-**The decision rule, from Brian's rulings of 2026-08-29:**
+**The decision rule:**
 
 - The pointer goes to the arm leading the incumbent on the **longest window
   the two of them share**, among arms whose lead the **anytime-valid
   sequence** supports. If no arm's lead is supported, the incumbent holds.
 - A challenger is promotable only once its **paired** window with the
-  incumbent reaches ``promote_min_weeks`` (Brian ruling 2026-09-01). The
-  evidence bar itself is per-slot: ``promote_evidence`` is the anytime-valid
-  sequence by default, or ``point`` — the largest positive mean paired
-  difference among age-eligible challengers — where a slot has declared that
-  delta (Brian ruling 2026-09-12, `alpha-engine-config-I10546`). Under
-  ``point`` the sequence is still computed and emitted; it just does not
-  decide.
+  incumbent reaches ``promote_min_weeks``. The evidence bar itself is
+  per-slot: ``promote_evidence`` is the anytime-valid sequence by default, or
+  ``point`` — the largest positive mean paired difference among age-eligible
+  challengers — where a slot has declared that delta. Under ``point`` the
+  sequence is still computed and emitted; it just does not decide.
 - WHO a challenger must beat is per-slot too (``promote_against``). By
-  default it is the incumbent alone. Under ``every_arm`` — Brian's ruling of
-  2026-10-03, `alpha-engine-config#11849`, defined on ``point`` evidence — a
-  challenger takes the pointer only when it leads the incumbent after
-  ``promote_min_weeks`` paired weeks AND beats every other eligible
-  challenger head to head, each pair on its own longest common window. Every
-  one of those head-to-heads is computed and emitted each cycle.
+  default it is the incumbent alone. Under ``every_arm``, defined on
+  ``point`` evidence, a challenger takes the pointer only when it leads the
+  incumbent after ``promote_min_weeks`` paired weeks AND beats every other
+  eligible challenger head to head, each pair on its own longest common
+  window. Every one of those head-to-heads is computed and emitted each
+  cycle.
 - The pointer moves **freely, in both directions, with no cooldown and no
-  hysteresis** — "if for a time period version 1 beats version 2, but over
-  time version 2 regains the edge, then version 1 should be champion while it
-  beats, but should be replaced by version 2 when version 2 regains the
-  edge." What makes that safe is that the decision window is CUMULATIVE: a
-  single bad week cannot flip a cumulative ranking. A trailing window under
-  the same rule would thrash.
+  hysteresis**: an arm that leads for a time holds the pointer, and hands it
+  back when the other arm regains the edge. What makes that safe is that the
+  decision window is CUMULATIVE: a single bad week cannot flip a cumulative
+  ranking. A trailing window under the same rule would thrash.
 - An arm is **retired** when it is at least ``grace_weeks`` old AND at least
   ``cap`` arms beat it pairwise. Arms are never blocked from being created;
   the pool may exceed ``cap`` while a newly added recipe is inside its grace
@@ -45,18 +40,14 @@ recipe itself declares. A retrain is therefore the arm doing its job, and its
 score series stays continuous across every refit. A new arm exists only when
 a recipe is deliberately added or changed.
 
-**Improper training is a HARD TASK FAILURE, never a miss.** Brian ruled
-2026-08-29: "if any of the arms is not trained properly then the predictor
-module should fail the task." :func:`run_cycle` raises
-:class:`TrainingIntegrityError` rather than scoring, because arms in a slot
-share a training substrate — a defect that spoils one arm's fit is evidence
-the whole cycle's inputs are compromised, and recording it as a miss lets the
-pipeline continue and publish a verdict built on void inputs. That is exactly
-what happened the week of 2026-08-29: ``PredictorTraining`` returned SSM
-``Status: Success``, all four zoo specs reported ``spec_status: OK``,
-``ModelZooSelect`` wrote a complete leaderboard and ``branch_b_degraded`` was
-``false`` — on a week when every model was fitted with seven features
-hard-zeroed. §7.2's "a record asserting an action that never happened."
+**Improper training is a HARD TASK FAILURE, never a miss.** :func:`run_cycle`
+raises :class:`TrainingIntegrityError` rather than scoring, because arms in a
+slot share a training substrate — a defect that spoils one arm's fit is
+evidence the whole cycle's inputs are compromised, and recording it as a miss
+lets the pipeline continue and publish a verdict built on void inputs: a
+record asserting an action that never happened. A training step can report
+success on every model while the features every model was fitted on were
+hard-zeroed, and the cycle must not publish a verdict built on that.
 
 ``ArmSeries.misses`` keeps its original and much narrower meaning: an arm
 that legitimately had nothing to say for a cycle, such as a cut that selected
@@ -68,27 +59,24 @@ lead the ladder and still not be allowed to serve. Both are supplied by the
 caller as :class:`ServingPrecondition` results because both are slot-specific
 facts the engine cannot compute:
 
-1. **The behavioural veto** (slot M). Measured 2026-08-29 to be the only
-   guard that actually worked. It must stay in its scale-DEPENDENT form: a
-   scale-invariant version would have passed both the collapsed 2026-08-28
-   model AND the 2026-08-21 model that produced five live sessions with zero
-   high-confidence names (standardized ratios 0.943 and 0.973 — both look
-   healthy once you divide the collapse away).
+1. **The behavioural veto** (slot M). It must stay in its scale-DEPENDENT
+   form: a scale-invariant version looks healthy once you divide the collapse
+   away, so it would pass a model that emits almost no signal at all.
 2. **Input completeness.** An arm scored on partial inputs may rank first
    and still be unfit to trade.
 
 A precondition failure on the INCUMBENT forces the pointer to move to the
 best eligible arm even without a supported lead — the alternative is serving
 an arm that is known to be unfit. If no arm is eligible, the cycle's status
-is ``unservable`` and it fails loud; it is never an empty pass (§7.2).
+is ``unservable`` and it fails loud; it is never an empty pass.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import combinations
-from typing import Any
+from typing import cast
 
 from .arms import ArmRegister
 from .confseq import DEFAULT_ALPHA, DEFAULT_OPT_N, ConfSeqBound, confidence_sequence
@@ -144,14 +132,13 @@ PROMOTE_AGAINST_INCUMBENT = "incumbent"
 
 #: A challenger is promotable only when it leads the incumbent AND beats every
 #: other eligible challenger head to head, each pair on its own longest common
-#: window — Brian's ruling 2026-10-03 (`alpha-engine-config#11849`). See
-#: ``ArenaConfig.promote_against``.
+#: window. See ``ArenaConfig.promote_against``.
 PROMOTE_AGAINST_EVERY_ARM = "every_arm"
 
 #: Slot kinds whose job is to beat the population they drew from, and which
-#: therefore may never be graded against SPY. Found 2026-08-17: arms were
-#: graded against SPY when SPY trailed the population they were drawn from by
-#: 140bp at 21d, which inverted wins and losses outright.
+#: therefore may never be graded against SPY. Grading a selection stage
+#: against SPY inverts wins and losses outright whenever SPY trails the
+#: population the arms were drawn from.
 SELECTION_SLOT_KINDS = ("universe_cut", "selection_producer")
 
 
@@ -165,7 +152,7 @@ class TrainingIntegrityError(RuntimeError):
     Deliberately a hard raise and not a status field: a status field can be
     read, logged, and ignored by a caller that then writes a complete-looking
     artifact. Raising means the task fails and the pipeline stops, which is
-    the ruling (Brian, 2026-08-29).
+    the rule.
     """
 
 
@@ -183,7 +170,7 @@ class TrainingStatus:
     ok: bool
     reason: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {"arm_id": self.arm_id, "ok": self.ok, "reason": self.reason}
 
 
@@ -195,15 +182,15 @@ def assert_training_integrity(
 
     A missing status is as fatal as a failed one: an arm whose training was
     never asserted about is indistinguishable from an arm whose training
-    silently failed, and the whole point of the ruling is that the cycle must
-    not proceed on inputs nobody vouched for.
+    silently failed, and the cycle must not proceed on inputs nobody vouched
+    for.
     """
     missing = sorted(a for a in required_arms if a not in statuses)
     if missing:
         raise TrainingIntegrityError(
             f"no training status reported for arm(s) {missing}; an unasserted fit is "
             "treated as a failed fit — the cycle does not run on inputs "
-            "nobody vouched for (Brian ruling 2026-08-29)"
+            "nobody vouched for"
         )
     failed = sorted(a for a in required_arms if not statuses[a].ok)
     if failed:
@@ -212,8 +199,7 @@ def assert_training_integrity(
             f"arm(s) not trained properly, so the whole cycle fails: {detail}. Arms "
             "in a slot share a training substrate, so a defect that spoils one "
             "arm's fit is evidence the cycle's inputs are compromised. This is "
-            "a TASK FAILURE, not a miss and not a degraded run "
-            "(Brian ruling 2026-08-29)."
+            "a TASK FAILURE, not a miss and not a degraded run."
         )
 
 
@@ -236,31 +222,28 @@ class ArenaConfig:
     #: NOT a thin-evidence gate — the confidence sequence is the evidence bar
     #: — it only refuses a window from which no statistic can be formed.
     min_paired_dates: int = 1
-    #: Brian's cap, applied as a RETIREMENT criterion, never as an admission gate.
+    #: The cap, applied as a RETIREMENT criterion, never as an admission gate.
     cap: int = 5
     #: An arm younger than this is never retired, whatever its ranking.
     grace_weeks: int = 4
-    #: Brian's ruling, 2026-09-01: a new arm is promotable only after this many
-    #: paired weeks (20 paired trading days at the default of 4) against the
-    #: incumbent. Scored and laddered from week one; the pointer cannot move
-    #: to the arm before this threshold — within eligibility the decision is
-    #: the confidence sequence alone. Previously carried on crucible's
-    #: `SlotSpec` as a declared second place because this field did not exist
-    #: here (`alpha-engine-config-I9763`, `-I10504`).
+    #: A new arm is promotable only after this many paired weeks (20 paired
+    #: trading days at the default of 4) against the incumbent. Scored and
+    #: laddered from week one; the pointer cannot move to the arm before this
+    #: threshold — within eligibility the decision is the confidence sequence
+    #: alone. Previously declared a second time on the consumer side because
+    #: this field did not exist here.
     promote_min_weeks: int = 4
-    #: Evidence bar for SERVING. The anytime-valid sequence is the policy
-    #: default (`champion-challenger-policy.md` §5.0): a lead promotes only
+    #: Evidence bar for SERVING. The anytime-valid sequence is the default:
+    #: a lead promotes only
     #: when the confidence sequence's lower bound clears zero. ``point``
     #: promotes the age-eligible challenger with the largest positive mean
     #: paired difference instead, and is a PER-SLOT DECLARED DELTA — never a
-    #: fleet default — recorded under §5.2(B) with its skipped-SOTA rationale
-    #: (Brian ruling 2026-09-12, `alpha-engine-config-I10546`: the
-    #: ``universe_cut`` slot promotes the point-estimate leader after two
-    #: paired weeks, because a paper account re-deciding weekly makes a
-    #: reversible false promotion cheaper than never promoting at all). The
-    #: confidence sequence is still computed and emitted on every comparison
-    #: under ``point``, so the evidence the sequence would have required stays
-    #: on the record even when it did not decide.
+    #: global default — recorded with its rationale: a paper account that
+    #: re-decides weekly makes a reversible false promotion cheaper
+    #: than never promoting at all. The confidence sequence is still computed
+    #: and emitted on every comparison under ``point``, so the evidence the
+    #: sequence would have required stays on the record even when it did not
+    #: decide.
     promote_evidence: str = EVIDENCE_ANYTIME_VALID
     #: WHICH statistic the pointer ranks on, orthogonal to the evidence bar
     #: above. ``mean_diff`` (the default, and every slot's behaviour before
@@ -273,7 +256,6 @@ class ArenaConfig:
     #: mean alpha per name declines with depth whenever a ranking carries any
     #: signal — so the narrowest arm wins a comparison it did not earn. IR
     #: prices the concentration (IR ~= IC x sqrt(breadth)).
-    #: `alpha-engine-config-I11403`, for crucible-research's `research` slot.
     promote_statistic: str = STATISTIC_MEAN_DIFF
     #: WHO a promotable challenger must beat, orthogonal to the evidence bar
     #: and the statistic above. ``incumbent`` (the default, and every slot's
@@ -281,39 +263,36 @@ class ArenaConfig:
     #: best lead over the incumbent, each lead measured on that challenger's
     #: own common window with the incumbent.
     #:
-    #: ``every_arm`` is Brian's ruling of 2026-10-03
-    #: (`alpha-engine-config#11849`), verbatim: "All arms should be compared
-    #: each week, performance tracked, and if after minimum two weeks an arm
-    #: outperforms the champion and all other challengers then it gets
-    #: promoted. Otherwise we compare the common window of weeks for each arm
-    #: in making our comparison." A challenger is promotable only when it
-    #: (1) leads the incumbent on a paired window of at least
-    #: ``promote_min_weeks``, AND (2) beats every OTHER challenger that passes
-    #: its serving preconditions, each head to head on that pair's own longest
-    #: common window. Every such head-to-head is computed every cycle and
-    #: emitted on ``PointerDecision.rivals`` whatever the outcome.
+    #: ``every_arm`` compares all arms each week, tracks their performance,
+    #: and promotes an arm only when, after the minimum paired weeks, it
+    #: outperforms the champion and all other challengers; otherwise each arm
+    #: is compared on the common window of weeks it shares. A challenger is
+    #: promotable only when it (1) leads the incumbent on a paired window of
+    #: at least ``promote_min_weeks``, AND (2) beats every OTHER challenger
+    #: that passes its serving preconditions, each head to head on that pair's
+    #: own longest common window. Every such head-to-head is computed every
+    #: cycle and emitted on ``PointerDecision.rivals`` whatever the outcome.
     #:
     #: Why it matters under ``point``: ``incumbent`` mode picks the largest
     #: lead over the incumbent, and leads measured on DIFFERENT windows are not
     #: comparable — a challenger with a large lead over a short window can take
     #: the pointer from one that beats it head to head on the window the two
     #: actually share. Requiring a head-to-head win over every rival removes
-    #: that cross-window comparison from the promotion path, the same way §6.2
-    #: removed it from retirement. The winner, when one exists, is unique: a
-    #: strict win is antisymmetric on a shared window.
+    #: that cross-window comparison from the promotion path. The winner, when
+    #: one exists, is unique: a strict win is antisymmetric on a shared window.
     #:
     #: Declared only with ``promote_evidence=point``: what "beats" means under
     #: the anytime-valid sequence across several simultaneous head-to-heads is
-    #: a different multiplicity question, and no slot has been ruled onto it.
+    #: a different multiplicity question, and no slot has declared it.
     promote_against: str = PROMOTE_AGAINST_INCUMBENT
     #: Never retire below this many active arms. Two arms are the bare
     #: minimum for a comparison to exist at all; three leaves slack for one
     #: arm to miss a cycle or fail a serving precondition and still leave a
-    #: live comparison. A slot stranded at one arm is the 2026-08-21/28
+    #: live comparison. A slot stranded at one arm is the
     #: `no_promotable_challenger` defect this engine exists to prevent.
     min_active_arms: int = 3
-    #: §3 — a retired arm keeps being scored for this many cycles past
-    #: retirement, so "we retired the wrong one" stays detectable.
+    #: A retired arm keeps being scored for this many cycles past retirement,
+    #: so "we retired the wrong one" stays detectable.
     retired_trailing_cycles: int = 8
     #: Evidence bar for a pairwise loss in the RETIREMENT ranking. Point
     #: estimate by default: the four-week grace period IS the evidence bar
@@ -331,8 +310,8 @@ class ArenaConfig:
             raise ArenaConfigError(
                 "min_active_arms must be >= 2: a slot with one arm produces "
                 "ZERO comparisons, which is exactly the "
-                "`no_promotable_challenger` defect of 2026-08-21 and "
-                f"2026-08-28; got {self.min_active_arms}"
+                "`no_promotable_challenger` defect this engine exists to "
+                f"prevent; got {self.min_active_arms}"
             )
         if self.min_active_arms > self.cap:
             raise ArenaConfigError(
@@ -345,7 +324,7 @@ class ArenaConfig:
             raise ArenaConfigError(
                 f"promote_min_weeks must be >= 1; got {self.promote_min_weeks}. Zero "
                 "would promote an arm on its first cycle, which is the eligibility "
-                "age Brian's 2026-09-01 ruling exists to set."
+                "age the minimum exists to set."
             )
         if self.retire_evidence not in (EVIDENCE_POINT, EVIDENCE_ANYTIME_VALID):
             raise ArenaConfigError(
@@ -374,13 +353,13 @@ class ArenaConfig:
             raise ArenaConfigError(
                 f"slot {self.slot!r} declares promote_against="
                 f"{PROMOTE_AGAINST_EVERY_ARM!r} with promote_evidence="
-                f"{self.promote_evidence!r}. The every-arm rule (Brian ruling "
-                "2026-10-03, alpha-engine-config#11849) is defined on the point "
-                "estimate: a challenger must beat the incumbent and every other "
-                "eligible challenger head to head. Requiring the anytime-valid "
-                "sequence to support several simultaneous head-to-heads is a "
-                "different false-promotion question that no slot has been ruled "
-                "onto, so the combination is refused rather than guessed."
+                f"{self.promote_evidence!r}. The every-arm rule is defined on "
+                "the point estimate: a challenger must beat the incumbent and "
+                "every other eligible challenger head to head. Requiring the "
+                "anytime-valid sequence to support several simultaneous "
+                "head-to-heads is a different false-promotion question that no "
+                "slot has ruled on, so the combination is refused rather than "
+                "guessed."
             )
         if (
             self.promote_statistic == STATISTIC_INFORMATION_RATIO
@@ -390,9 +369,9 @@ class ArenaConfig:
                 f"slot {self.slot!r} declares promote_statistic="
                 f"{STATISTIC_INFORMATION_RATIO!r} with promote_evidence="
                 f"{self.promote_evidence!r}. The anytime-valid sequence is a "
-                "bound on the MEAN of bounded per-date differences "
-                "(champion-challenger-policy.md §5.0); it says nothing about a "
-                "difference of two ratios, and applying it there would report a "
+                "bound on the MEAN of bounded per-date differences; it says "
+                "nothing about a difference of two ratios, and applying it "
+                "there would report a "
                 "coverage guarantee the construction does not have. A slot "
                 "ranking on the information ratio must declare "
                 f"promote_evidence={EVIDENCE_POINT!r}, whose bar is the point "
@@ -404,12 +383,11 @@ class ArenaConfig:
             raise ArenaConfigError(
                 f"slot {self.slot!r} is a selection-stage slot ({self.slot_kind}) and must be graded "
                 f"against the POPULATION it selected from, not {self.benchmark!r}. Grading a "
-                "selection stage against SPY inverted wins and losses on "
-                "2026-08-17, when SPY trailed the drawn-from population by "
-                "140bp at 21d."
+                "selection stage against SPY inverts wins and losses whenever "
+                "SPY trails the drawn-from population."
             )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         """The decision-governing knobs, for the cycle record.
 
         ``slot``, ``slot_kind`` and ``benchmark`` are deliberately omitted:
@@ -417,7 +395,7 @@ class ArenaConfig:
         emitted twice is a fact that can disagree with itself. Everything
         here is a parameter that changed an outcome — a reader reconstructing
         why the pointer did what it did needs the thresholds that were in
-        force, not the thresholds in today's config (`principles.md` §2.1).
+        force, not the thresholds in today's config.
         """
         return {
             "alpha": self.alpha,
@@ -438,7 +416,7 @@ class ArenaConfig:
 
     @classmethod
     def from_dict(
-        cls, data: Mapping[str, Any], *, slot: str, slot_kind: str, benchmark: str
+        cls, data: Mapping[str, object], *, slot: str, slot_kind: str, benchmark: str
     ) -> ArenaConfig:
         """The inverse of :meth:`to_dict`.
 
@@ -458,18 +436,19 @@ class ArenaConfig:
         under; nothing it governs (ladder emission size) is read by a
         decision.
         """
+        numbers = cast("Mapping[str, float]", data)
         return cls(
             slot=slot,
             slot_kind=slot_kind,
             benchmark=benchmark,
-            alpha=float(data["alpha"]),
-            diff_clip=float(data["diff_clip"]),
+            alpha=float(numbers["alpha"]),
+            diff_clip=float(numbers["diff_clip"]),
             variance_mode=str(data["variance_mode"]),
-            opt_n=int(data["opt_n"]),
-            min_paired_dates=int(data["min_paired_dates"]),
-            cap=int(data["cap"]),
-            grace_weeks=int(data["grace_weeks"]),
-            promote_min_weeks=int(data["promote_min_weeks"]),
+            opt_n=int(numbers["opt_n"]),
+            min_paired_dates=int(numbers["min_paired_dates"]),
+            cap=int(numbers["cap"]),
+            grace_weeks=int(numbers["grace_weeks"]),
+            promote_min_weeks=int(numbers["promote_min_weeks"]),
             promote_evidence=str(data["promote_evidence"]),
             # `.get` with the pre-field default: a cycle recorded before
             # `promote_statistic` existed was decided on the mean paired
@@ -479,8 +458,8 @@ class ArenaConfig:
             # Same convention: a cycle recorded before `promote_against`
             # existed was decided against the incumbent alone.
             promote_against=str(data.get("promote_against", PROMOTE_AGAINST_INCUMBENT)),
-            min_active_arms=int(data["min_active_arms"]),
-            retired_trailing_cycles=int(data["retired_trailing_cycles"]),
+            min_active_arms=int(numbers["min_active_arms"]),
+            retired_trailing_cycles=int(numbers["retired_trailing_cycles"]),
             retire_evidence=str(data["retire_evidence"]),
         )
 
@@ -493,11 +472,11 @@ class ServingPrecondition:
     passed: bool
     reason: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {"name": self.name, "passed": self.passed, "reason": self.reason}
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ServingPrecondition:
+    def from_dict(cls, data: Mapping[str, object]) -> ServingPrecondition:
         """The inverse of :meth:`to_dict`. Every field is stored directly."""
         return cls(
             name=str(data["name"]),
@@ -525,7 +504,7 @@ class Comparison:
     def supported(self) -> bool:
         return self.bound is not None and self.bound.supported
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         payload = self.window.to_dict()
         payload.update(
             {
@@ -540,7 +519,7 @@ class Comparison:
         return payload
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> Comparison:
+    def from_dict(cls, data: Mapping[str, object]) -> Comparison:
         """The inverse of :meth:`to_dict`.
 
         ``window`` is reconstructed from the SAME dict: ``to_dict`` starts
@@ -557,7 +536,7 @@ class Comparison:
             challenger=str(data["challenger"]),
             incumbent=str(data["incumbent"]),
             window=PairedWindow.from_dict(data),
-            bound=ConfSeqBound.from_dict(bound) if bound is not None else None,
+            bound=ConfSeqBound.from_dict(cast("Mapping[str, object]", bound)) if bound is not None else None,
             status=str(data["status"]),
             reason=str(data.get("reason") or ""),
         )
@@ -580,12 +559,12 @@ class PointerDecision:
     #: eligible challengers, each on that pair's own longest common window,
     #: with the confidence-sequence bound computed and carried. Emitted on
     #: every cycle the mode is in force, whatever the outcome, so "all arms
-    #: compared each week, performance tracked" (Brian, 2026-10-03) is a
-    #: reading of the artifact rather than a claim. Empty under ``incumbent``
-    #: mode, which compares no challenger against another.
+    #: compared each week, performance tracked" is a reading of the artifact
+    #: rather than a claim. Empty under ``incumbent`` mode, which compares no
+    #: challenger against another.
     rivals: tuple[PairVerdict, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "slot": self.slot,
             "as_of": self.as_of,
@@ -603,23 +582,31 @@ class PointerDecision:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> PointerDecision:
+    def from_dict(cls, data: Mapping[str, object]) -> PointerDecision:
         """The inverse of :meth:`to_dict`."""
         return cls(
             slot=str(data["slot"]),
             as_of=str(data["as_of"]),
-            incumbent=data.get("incumbent"),
-            champion=data.get("champion"),
+            incumbent=cast("str | None", data.get("incumbent")),
+            champion=cast("str | None", data.get("champion")),
             moved=bool(data["moved"]),
             status=str(data["status"]),
             reason=str(data.get("reason") or ""),
-            comparisons=tuple(Comparison.from_dict(c) for c in data.get("comparisons") or ()),
+            comparisons=tuple(
+                Comparison.from_dict(c)
+                for c in cast("Iterable[Mapping[str, object]]", data.get("comparisons") or ())
+            ),
             # `.get`: a decision recorded before `rivals` existed compared no
             # challenger against another, which is exactly the empty tuple.
-            rivals=tuple(PairVerdict.from_dict(v) for v in data.get("rivals") or ()),
+            rivals=tuple(
+                PairVerdict.from_dict(v)
+                for v in cast("Iterable[Mapping[str, object]]", data.get("rivals") or ())
+            ),
             ineligible={
                 str(arm): tuple(ServingPrecondition.from_dict(p) for p in checks)
-                for arm, checks in (data.get("ineligible") or {}).items()
+                for arm, checks in cast(
+                    "Mapping[object, Iterable[Mapping[str, object]]]", data.get("ineligible") or {}
+                ).items()
             },
         )
 
@@ -635,7 +622,7 @@ class RetirementVerdict:
     pairwise_losses: int
     is_champion: bool
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "arm_id": self.arm_id,
             "retire": self.retire,
@@ -646,14 +633,14 @@ class RetirementVerdict:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> RetirementVerdict:
+    def from_dict(cls, data: Mapping[str, object]) -> RetirementVerdict:
         """The inverse of :meth:`to_dict`. Every field is stored directly."""
         return cls(
             arm_id=str(data["arm_id"]),
             retire=bool(data["retire"]),
             reason=str(data.get("reason") or ""),
-            age_weeks=int(data["age_weeks"]),
-            pairwise_losses=int(data["pairwise_losses"]),
+            age_weeks=int(cast("int | float | str", data["age_weeks"])),
+            pairwise_losses=int(cast("int | float | str", data["pairwise_losses"])),
             is_champion=bool(data["is_champion"]),
         )
 
@@ -666,8 +653,7 @@ class ArmExclusion:
     that were in the arena on that day. Every other registered arm is
     excluded — and named here, with the two dates that decide it, so a reader
     comparing the cycle's arm count against the register today can tell an
-    intentional point-in-time exclusion from a silently dropped arm
-    (`principles.md` §2.7, `alpha-engine-config-I11084`).
+    intentional point-in-time exclusion from a silently dropped arm.
     """
 
     arm_id: str
@@ -675,7 +661,7 @@ class ArmExclusion:
     created_date: str
     filed_date: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "arm_id": self.arm_id,
             "reason": self.reason,
@@ -684,7 +670,7 @@ class ArmExclusion:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ArmExclusion:
+    def from_dict(cls, data: Mapping[str, object]) -> ArmExclusion:
         """The inverse of :meth:`to_dict`. Every field is stored directly."""
         filed = data.get("filed_date")
         return cls(
@@ -714,18 +700,16 @@ class ArenaCycle:
     #: counts off this field — do not repurpose it to exclude controls; use
     #: `promotable_arms` for that instead. POINT-IN-TIME, like the rest of
     #: the cycle: an arm registered after `as_of` is absent from this field
-    #: and named in `not_yet_registered_arms` instead
-    #: (`alpha-engine-config-I11084`).
+    #: and named in `not_yet_registered_arms` instead.
     active_arms: tuple[str, ...]
     #: `active_arms` with controls excluded — the pool `min_active_arms`
-    #: actually governs (`evaluate_retirements`'s docstring,
-    #: alpha-engine-config-I9770). A control is a real point of comparison
-    #: but can never take the pointer, so it can never serve as the floor's
-    #: slack; `len(promotable_arms)` is the number a consumer should compare
-    #: against a slot's `min_active_arms` floor, not `len(active_arms)`.
-    #: Computed by the same helper (`_promotable_arms`) that
-    #: `evaluate_retirements` uses to check the floor, so the two can never
-    #: disagree about which arms count.
+    #: actually governs (`evaluate_retirements`'s docstring). A control is a
+    #: real point of comparison but can never take the pointer, so it can
+    #: never serve as the floor's slack; `len(promotable_arms)` is the number
+    #: a consumer should compare against a slot's `min_active_arms` floor, not
+    #: `len(active_arms)`. Computed by the same helper (`_promotable_arms`)
+    #: that `evaluate_retirements` uses to check the floor, so the two can
+    #: never disagree about which arms count.
     promotable_arms: tuple[str, ...]
     #: The parameters in force for THIS cycle. Emitted so a reader can
     #: reconstruct the decision without the current config, which may since
@@ -735,12 +719,12 @@ class ArenaCycle:
     #: Registered arms the cycle deliberately did NOT score because they were
     #: not in the arena on ``as_of`` — filed later, or declaring a later
     #: ``created_date``. Emitted on EVERY cycle, the empty tuple included, so
-    #: that "no arm was excluded" is a reading rather than an absence
-    #: (`alpha-engine-config-I11084`). Defaulted only so a hand-built cycle in
-    #: a test need not state it; :func:`run_cycle` always sets it.
+    #: that "no arm was excluded" is a reading rather than an absence.
+    #: Defaulted only so a hand-built cycle in a test need not state it;
+    #: :func:`run_cycle` always sets it.
     not_yet_registered_arms: tuple[ArmExclusion, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "schema_version": self.schema_version,
             "slot": self.slot,
@@ -761,7 +745,7 @@ class ArenaCycle:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ArenaCycle:
+    def from_dict(cls, data: Mapping[str, object]) -> ArenaCycle:
         """The inverse of :meth:`to_dict` — the whole `arena_cycle` artifact.
 
         This is the entry point a consumer that only ever reads the artifact
@@ -778,30 +762,41 @@ class ArenaCycle:
         (see that method) and which this cycle's own decision never reads.
         """
         config = ArenaConfig.from_dict(
-            data["config"],
+            cast("Mapping[str, object]", data["config"]),
             slot=str(data["slot"]),
             slot_kind=str(data["slot_kind"]),
             benchmark=str(data["benchmark"]),
         )
         ranking = data.get("ranking")
         return cls(
-            schema_version=int(data["schema_version"]),
+            schema_version=int(cast("int | float | str", data["schema_version"])),
             slot=str(data["slot"]),
             slot_kind=str(data["slot_kind"]),
             benchmark=str(data["benchmark"]),
             as_of=str(data["as_of"]),
-            ladders=tuple(ScoreLadder.from_dict(d) for d in data.get("ladders") or ()),
-            ranking=PairwiseRanking.from_dict(ranking) if ranking is not None else None,
-            decision=PointerDecision.from_dict(data["decision"]),
-            retirements=tuple(
-                RetirementVerdict.from_dict(v) for v in data.get("retirements") or ()
+            ladders=tuple(
+                ScoreLadder.from_dict(d)
+                for d in cast("Iterable[Mapping[str, object]]", data.get("ladders") or ())
             ),
-            scored_arms=tuple(str(a) for a in data.get("scored_arms") or ()),
-            active_arms=tuple(str(a) for a in data.get("active_arms") or ()),
-            promotable_arms=tuple(str(a) for a in data.get("promotable_arms") or ()),
+            ranking=(
+                PairwiseRanking.from_dict(cast("Mapping[str, object]", ranking))
+                if ranking is not None
+                else None
+            ),
+            decision=PointerDecision.from_dict(cast("Mapping[str, object]", data["decision"])),
+            retirements=tuple(
+                RetirementVerdict.from_dict(v)
+                for v in cast("Iterable[Mapping[str, object]]", data.get("retirements") or ())
+            ),
+            scored_arms=tuple(str(a) for a in cast("Iterable[object]", data.get("scored_arms") or ())),
+            active_arms=tuple(str(a) for a in cast("Iterable[object]", data.get("active_arms") or ())),
+            promotable_arms=tuple(str(a) for a in cast("Iterable[object]", data.get("promotable_arms") or ())),
             config=config,
             not_yet_registered_arms=tuple(
-                ArmExclusion.from_dict(d) for d in data.get("not_yet_registered_arms") or ()
+                ArmExclusion.from_dict(d)
+                for d in cast(
+                    "Iterable[Mapping[str, object]]", data.get("not_yet_registered_arms") or ()
+                )
             ),
         )
 
@@ -847,8 +842,8 @@ def _measured_reason(
     A comparison below the age bar keeps status ``measured`` and stays in the
     record: it WAS measured, and a reader must be able to see the lead that
     was not acted on. Dropping it, or restating it as ``unmeasurable``, would
-    make a deliberate hold indistinguishable from an absent comparison —
-    §7.2's dominant bug class.
+    make a deliberate hold indistinguishable from an absent comparison — the
+    dominant bug class this module guards against.
     """
     if not _age_eligible(config, window):
         return (
@@ -881,8 +876,7 @@ def _lead_margin(config: ArenaConfig, window: PairedWindow) -> float:
 
     Reported as the DECIDING statistic rather than always as ``mean_diff``: a
     pointer that moved on an information-ratio lead and whose record states a
-    mean-difference margin is a record that explains the wrong decision
-    (`principles.md` §2.1 — reconstructable from durable artifacts alone).
+    mean-difference margin is a record that explains the wrong decision.
     """
     value = promotion_statistic(config, window)
     return window.mean_diff if value is None else value
@@ -954,13 +948,12 @@ def _head_to_head(
 ) -> tuple[PairVerdict, ...]:
     """Every pair of ``challengers``, each on that pair's own longest common window.
 
-    The ``promote_against="every_arm"`` record (Brian ruling 2026-10-03,
-    `alpha-engine-config#11849`): "All arms should be compared each week,
-    performance tracked ... Otherwise we compare the common window of weeks
-    for each arm in making our comparison." Each verdict rests on the dates
-    BOTH arms produced, so a young arm is judged only against the slice of an
-    older arm's history it overlaps, and no pool-wide window ever truncates an
-    established arm's record (the §6.2 rule, applied here to promotion).
+    The ``promote_against="every_arm"`` record: all arms are compared each
+    week with their performance tracked, and otherwise each arm is compared on
+    the common window of weeks it shares. Each verdict rests on the dates BOTH
+    arms produced, so a young arm is judged only against the slice of an older
+    arm's history it overlaps, and no pool-wide window ever truncates an
+    established arm's record — the same rule retirement already applies.
 
     The winner is decided on the same statistic the pointer ranks on
     (:func:`promotion_statistic`). The confidence-sequence bound is computed
@@ -1156,9 +1149,9 @@ def decide_pointer(
 ) -> PointerDecision:
     """Move the pointer to the best promotable lead, or hold the incumbent.
 
-    Free movement in both directions, no cooldown, no hysteresis margin
-    (Brian ruling 2026-08-29). The self-damping property that makes this safe
-    is that the comparison window is cumulative, not trailing.
+    Free movement in both directions, no cooldown, no hysteresis margin. The
+    self-damping property that makes this safe is that the comparison window
+    is cumulative, not trailing.
 
     Two bars stand between a lead and the pointer:
 
@@ -1168,19 +1161,18 @@ def decide_pointer(
       ``comparisons`` with status ``measured`` and a reason naming the
       shortfall — a lead held back is a fact about this cycle, not an absence.
     - **Evidence**, per ``config.promote_evidence``: the anytime-valid
-      sequence's lower bound above zero (the policy default), or the largest
-      positive mean paired difference (``point``, a per-slot declared delta —
-      Brian ruling 2026-09-12, `alpha-engine-config-I10546`). The bound is
-      computed and emitted either way.
+      sequence's lower bound above zero (the default), or the largest
+      positive mean paired difference (``point``, a per-slot declared delta).
+      The bound is computed and emitted either way.
 
-    Under ``config.promote_against="every_arm"`` (Brian ruling 2026-10-03,
-    `alpha-engine-config#11849`) a third bar applies: the challenger must also
-    beat every OTHER challenger that passes its serving preconditions, head to
-    head on each pair's own longest common window. Every such head-to-head is
-    computed and returned on ``rivals`` whatever the outcome. Arms failing a
-    serving precondition — the behavioural veto, input completeness, a
-    control's exclusion — are neither candidates nor rivals: an arm that may
-    not serve cannot hold the pointer, and so cannot keep another arm off it.
+    Under ``config.promote_against="every_arm"`` a third bar applies: the
+    challenger must also beat every OTHER challenger that passes its serving
+    preconditions, head to head on each pair's own longest common window.
+    Every such head-to-head is computed and returned on ``rivals`` whatever
+    the outcome. Arms failing a serving precondition — the behavioural veto,
+    input completeness, a control's exclusion — are neither candidates nor
+    rivals: an arm that may not serve cannot hold the pointer, and so cannot
+    keep another arm off it.
     """
     checks = {arm: tuple(preconditions.get(arm, ())) for arm in series_by_arm} if preconditions else dict.fromkeys(series_by_arm, ())
     ineligible = {arm: c for arm, c in checks.items() if not _eligible(c)}
@@ -1205,8 +1197,8 @@ def decide_pointer(
     incumbent_eligible = incumbent is not None and incumbent in eligible_arms
 
     if incumbent is None or incumbent not in series_by_arm:
-        # Bootstrap (§9.1): no incumbent, an arm must serve, and the
-        # alternative is no production behaviour at all.
+        # Bootstrap: no incumbent, an arm must serve, and the alternative is
+        # no production behaviour at all.
         ranking = rank_pairwise(
             {arm: series_by_arm[arm] for arm in eligible_arms},
             created_dates=dict.fromkeys(eligible_arms, as_of),
@@ -1228,7 +1220,7 @@ def decide_pointer(
             status="bootstrap",
             reason=(
                 "no eligible incumbent; bootstrap-promoted the highest Copeland "
-                "arm (champion-challenger-policy.md §9.1)"
+                "arm"
             ),
             comparisons=(),
             ineligible=ineligible,
@@ -1354,9 +1346,8 @@ def decide_pointer(
         else:
             reason = (
                 "slot contains only the incumbent and therefore has no challenger; "
-                "a slot with one arm produces zero comparisons "
-                "(champion-challenger-policy.md §9.2 requires the champion "
-                "still be scored)"
+                "a slot with one arm produces zero comparisons, and the "
+                "champion is still scored"
             )
         return PointerDecision(
             slot=config.slot,
@@ -1453,14 +1444,14 @@ def _promotable_arms(register: ArmRegister, as_of: str | None = None) -> tuple[s
 
     A control (synthetic benchmark) is a real point of comparison but can
     never take the pointer, so it can never serve as the floor's slack
-    (`evaluate_retirements`'s docstring, alpha-engine-config-I9770). This is
-    the single computation both `evaluate_retirements` (which checks the
-    floor) and `run_cycle` (which emits it as `ArenaCycle.promotable_arms`)
-    read, so the "controls excluded" rule lives in exactly one place.
+    (`evaluate_retirements`'s docstring). This is the single computation both
+    `evaluate_retirements` (which checks the floor) and `run_cycle` (which
+    emits it as `ArenaCycle.promotable_arms`) read, so the "controls
+    excluded" rule lives in exactly one place.
 
     ``as_of`` makes the pool POINT-IN-TIME: an arm registered after that day
     was not in the arena then, so it is neither part of the floor nor a
-    candidate for retirement (`alpha-engine-config-I11084`).
+    candidate for retirement.
     """
     active = register.active_arms(as_of)
     control_ids = frozenset(a for a in active if register.state(a).record.control)
@@ -1474,7 +1465,7 @@ def evaluate_retirements(
     ranking: PairwiseRanking,
     champion: str | None,
 ) -> tuple[RetirementVerdict, ...]:
-    """Apply Brian's cap-with-grace rule, in his literal form.
+    """Apply the cap-with-grace rule, in its literal form.
 
     An active arm is retired when **both** hold:
 
@@ -1491,12 +1482,11 @@ def evaluate_retirements(
     that ``cap`` arms beat pairwise cannot simultaneously hold a lead that
     the pointer decision supports. Both are asserted in the test suite.
 
-    **Control arms (`alpha-engine-config-I9770`) are excluded from the cap in
-    both directions, never as a side effect of §6.2's ranking.** A control is
-    a real point of comparison — it stays in ``ranking`` unchanged, exactly
-    like any other arm, because §6.2's pairwise aggregation must not be
-    slot-aware. Only this function, which owns the cap/grace/floor rule, is
-    control-aware:
+    **Control arms are excluded from the cap in both directions, never as a
+    side effect of the pairwise ranking.** A control is a real point of
+    comparison — it stays in ``ranking`` unchanged, exactly like any other
+    arm, because the pairwise aggregation must not be slot-aware. Only this
+    function, which owns the cap/grace/floor rule, is control-aware:
 
     - a control never receives a retirement verdict at all (never in
       ``ordered``, never in the returned tuple) — it is not part of the
@@ -1504,8 +1494,8 @@ def evaluate_retirements(
     - a control's pairwise **win** never counts toward another arm's
       ``pairwise_losses`` — a benchmark beating a real arm says nothing about
       that arm's standing among its actual competitors. ``ranking.standings``
-      is control-blind by construction (§6.2's ranking must not be
-      slot-aware), so this function subtracts, from each arm's reported
+      is control-blind by construction (the ranking must not be slot-aware),
+      so this function subtracts, from each arm's reported
       ``standing.losses``, the count of that arm's losses in
       ``ranking.verdicts`` whose winner is a control. This composes with any
       ``standings`` a caller supplies (including a hand-built
@@ -1514,8 +1504,8 @@ def evaluate_retirements(
     - ``min_active_arms`` is checked against the **real-arm** pool size
       (``active`` below already excludes controls), not
       ``register.active_arms()`` — a deliberate choice: the floor exists so a
-      comparison always has slack (§6.1), and a control cannot serve as that
-      slack since it can never lose its exemption or take the pointer.
+      comparison always has slack, and a control cannot serve as that slack
+      since it can never lose its exemption or take the pointer.
       ``register.active_arms()`` itself is unchanged and still includes
       controls, since `run_cycle` and the emitted ``ArenaCycle.active_arms``
       correctly report every live arm, controls included.
@@ -1634,8 +1624,8 @@ def run_cycle(
     """Score every arm, decide the pointer, evaluate retirements, emit the artifact.
 
     ``series_by_arm`` must cover every arm the register says should be scored
-    this cycle — active arms plus retired arms still inside their §3 trailing
-    window. A missing series is a defect, not an omission, and raises.
+    this cycle — active arms plus retired arms still inside their trailing
+    scoring window. A missing series is a defect, not an omission, and raises.
 
     ``training`` must carry a :class:`TrainingStatus` for every ACTIVE arm in
     any slot whose arms are fitted. Any arm reporting an unsound fit — or no
@@ -1650,13 +1640,12 @@ def run_cycle(
     pointer and receives no retirement verdict, and it is named in
     :attr:`ArenaCycle.not_yet_registered_arms` with the dates that decide it.
 
-    Neither of the two shortcuts is taken, and both are forbidden
-    (`alpha-engine-config-I11084`):
+    Neither of the two shortcuts is taken, and both are forbidden:
     :func:`~nousergon_lib.arena.window.elapsed_weeks` still RAISES on a
     negative age — that refusal is the only reason this defect was ever found
     — and an absent arm's age is never clamped to zero, which would hand an
     arm that did not exist a standing and a retirement verdict on a day it
-    was absent from (the `-I10948` defect re-entering through the writer).
+    was absent from.
 
     A series supplied for a not-yet-registered arm is DROPPED for the same
     reason, not scored: a shadow backfilled for a recipe that did not exist
@@ -1686,15 +1675,13 @@ def run_cycle(
         raise ValueError(
             f"no series supplied for arm(s) {missing}; every registered arm is scored "
             f"every cycle, and a retired arm keeps being scored for {config.retired_trailing_cycles} cycle(s) "
-            "so that 'we retired the wrong one' stays detectable "
-            "(champion-challenger-policy.md §3)"
+            "so that 'we retired the wrong one' stays detectable"
         )
     unregistered = sorted(supplied - set(register.all_arms()))
     if unregistered:
         raise ValueError(
             f"series supplied for unregistered arm(s) {unregistered}; writing shadow output "
-            "without a register row is the `thinktank_coverage` defect — the "
-            "data rots unnoticed (champion-challenger-policy.md §3)"
+            "without a register row leaves the data to rot unnoticed"
         )
 
     if training is not None:

@@ -1,11 +1,10 @@
-"""S3 parquet mirror of the RAG corpus — batch-read tier (config#2958).
+"""S3 parquet mirror of the RAG corpus — batch-read tier.
 
 ``rag.documents`` + ``rag.chunks`` live only in Neon today; every batch
 consumer (``filing_change_detection``, evals, future backtests) that needs
-to scan the corpus does so by querying Neon directly, which is the exact
-shape of the 2026-07-16 egress lockout (config-I2780/I2938 audit) — Neon's
-free-tier 5GB/month transfer quota is a binding constraint, not a
-theoretical one.
+to scan the corpus does so by querying Neon directly. Neon's free-tier
+5GB/month transfer quota is a binding constraint, so batch consumers must
+not hit Neon for full corpus scans.
 
 This module gives ingestion a second, append-only write target: one
 parquet file per ingested document, partitioned Hive-style by
@@ -19,11 +18,9 @@ The mirror is intentionally best-effort relative to the Neon write: Neon is
 the system of record (:func:`nousergon_lib.rag.retrieval.ingest_document`
 already committed the document there by the time this is called), so a
 mirror failure must never roll back or fail an otherwise-successful
-ingest — it's logged loudly and left for the next backfill pass
-(``rebuild_parquet_mirror`` — not yet needed since nothing has been
-written any other way yet) to reconcile. Silent failure is not
-acceptable either, hence the ``logger.error`` with full context on any
-write exception.
+ingest — it's logged loudly and left for the next backfill pass to
+reconcile. Silent failure is not acceptable either, hence the
+``logger.error`` with full context on any write exception.
 """
 
 from __future__ import annotations
@@ -103,7 +100,11 @@ def mirror_document_to_parquet(
         import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs; boto3-stubs is not a dependency
         import pandas as pd  # pyright: ignore[reportMissingTypeStubs]  # pandas ships no stubs and pandas-stubs is not a dependency
 
-        client = s3_client if s3_client is not None else boto3.client("s3")
+        client = (
+            s3_client
+            if s3_client is not None
+            else cast(_S3PutClient, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
+        )
 
         rows = [
             {
@@ -129,8 +130,7 @@ def mirror_document_to_parquet(
         df.to_parquet(buf, engine="pyarrow", index=False)
 
         key = parquet_mirror_key(doc_type, filed_date, document_id, prefix=prefix)
-        # boto3 ships no stubs, so the default client is untyped; name its one call.
-        cast(_S3PutClient, client).put_object(
+        client.put_object(
             Bucket=bucket,
             Key=key,
             Body=buf.getvalue(),

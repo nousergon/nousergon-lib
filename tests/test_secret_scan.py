@@ -1,8 +1,8 @@
-"""Tests for ``nousergon_lib.testing.secret_scan`` (alpha-engine-config-I7925).
+"""Tests for ``nousergon_lib.testing.secret_scan``.
 
 The scanner exists specifically to catch a pinned-secret ``os.environ.get``
 read inside an INSTALLED first-party package (the surface a repo-tree-only
-scan cannot see — see the module docstring for the incident this fixes).
+scan cannot see).
 The critical test below therefore does not just assert the scanner runs:
 it builds a real importable package on disk, deliberately reintroduces
 ``os.environ.get("GITHUB_TOKEN")`` inside it, and proves
@@ -26,10 +26,10 @@ from nousergon_lib.testing.secret_scan import (
 
 _PINNED = frozenset({"GITHUB_TOKEN", "POLYGON_API_KEY"})
 
-# The full pinned-secrets set consumer repos (crucible-predictor,
-# nousergon-data) enforce — mirrored here (not imported, to keep this
-# self-scan independent of any one consumer's copy) so the self-scan below
-# tests what those repos will actually see, not a narrower stand-in.
+# The full pinned-secrets set consumer repos enforce — mirrored here (not
+# imported, to keep this self-scan independent of any one consumer's copy) so
+# the self-scan below tests what those repos will actually see, not a narrower
+# stand-in.
 _CONSUMER_PINNED_SECRETS = frozenset(
     [
         "ANTHROPIC_API_KEY",
@@ -96,12 +96,12 @@ def test_resolve_installed_package_root_returns_none_for_missing_package():
 def test_scan_installed_packages_catches_reintroduced_secret_read(tmp_path, monkeypatch):
     """The load-bearing regression test.
 
-    Reproduces the exact failure class from alpha-engine-config-I7924/I7925:
-    a first-party package installed in the environment (not the repo tree)
-    reads a pinned secret via ``os.environ.get``. Builds a real importable
-    package under a temp path, inserts it onto ``sys.path`` so
-    ``importlib.util.find_spec`` resolves it exactly as it would resolve a
-    real installed dependency, then asserts the scanner flags it.
+    Reproduces the exact failure class: a first-party package installed in the
+    environment (not the repo tree) reads a pinned secret via
+    ``os.environ.get``. Builds a real importable package under a temp path,
+    inserts it onto ``sys.path`` so ``importlib.util.find_spec`` resolves it
+    exactly as it would resolve a real installed dependency, then asserts the
+    scanner flags it.
     """
     package_name = "fake_nousergon_lib_i7925"
     _write_fake_package(
@@ -166,13 +166,11 @@ def test_scan_installed_packages_flags_violations_even_when_other_package_missin
 
 def test_nousergon_lib_itself_has_no_pinned_secret_reads():
     """Self-scan: nousergon-lib's own installed tree, using the real spec
-    resolution path (no monkeypatch) — the invariant applied to itself,
-    per the issue's "or lift the check into a shared nousergon-lib test
-    helper that ... the library itself runs" requirement. Uses the FULL
+    resolution path (no monkeypatch) — the scanner applied to itself, so a
+    violation here fails in the library that runs the scan. Uses the FULL
     consumer pinned-secrets set: a narrower set here previously missed two
     real violations (rag/db.py's RAG_DATABASE_URL, rag/embeddings.py's
-    VOYAGE_API_KEY) that this same scanner, run with the real set, caught —
-    both fixed alongside preflight.py's GITHUB_TOKEN in this PR."""
+    VOYAGE_API_KEY) that this same scanner, run with the real set, caught."""
     violations, missing = scan_installed_packages(
         ["nousergon_lib"], _CONSUMER_PINNED_SECRETS
     )

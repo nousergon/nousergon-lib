@@ -1,5 +1,5 @@
 name: Gitleaks scan
-description: Scan the caller's full Git history and publish redacted SARIF
+description: Scan the caller's Git history for secrets and publish redacted SARIF
 
 # Fleet-wide gitleaks primitive (alpha-engine-config-I3005): full-history
 # secret/sensitive-content scan for org repos, complementing GitHub's native
@@ -44,11 +44,24 @@ description: Scan the caller's full Git history and publish redacted SARIF
 # no committed twin still fails the job. That includes a different secret in
 # the same place, which shows as a different width or entropy.
 #
+# What is scanned. gitleaks reads the history of every branch it finds, so one
+# finding on any branch turned every open pull request of a repository red
+# (system-ops, 2026-12-24). A pull request is now judged by its own commits,
+# and a push or a merge group by the history it would leave on the branch.
+# Every other event, a schedule above all, still reads every branch.
+#
+# `publication`, for a public repository: the lines that a pull request adds must also hold nothing private
+# (publication.toml). Lines that are already there don't count, so a repository switches it on without a clean-up.
+#
 # Call this step after checkout with fetch-depth: 0. Public repos and
 # private repos opting into Code Scanning need security-events: write.
 inputs:
   force_sarif_upload:
     description: Upload SARIF to Code Scanning even from a private repository
+    required: false
+    default: 'false'
+  publication:
+    description: Also refuse private references and account ids in what a pull request adds
     required: false
     default: 'false'
 runs:
@@ -74,21 +87,38 @@ runs:
         ./gitleaks version
         echo "$tools" >> "$GITHUB_PATH"
 
-    - name: Run gitleaks (full history, baseline-aware, SARIF)
+    - name: Run gitleaks (baseline-aware, SARIF)
       id: detect
       shell: bash
       working-directory: ${{ github.workspace }}
+      env:
+        PULL_HEAD: ${{ github.event.pull_request.head.sha }}
+        PUBLICATION: ${{ inputs.publication }}
       run: |
         set -euo pipefail
         if [ "$(git rev-parse --is-shallow-repository)" != "false" ]; then
           echo "::error::Gitleaks requires a full checkout (fetch-depth: 0)"
           exit 1
         fi
+        # BEGIN scope
+        # gitleaks reports nothing found when git refuses its range, so both ends are resolved first.
+        SCOPE=()
+        case "$GITHUB_EVENT_NAME" in
+          pull_request|pull_request_target)
+            base="$(git rev-parse --verify --quiet "origin/$GITHUB_BASE_REF^{commit}")" || { echo "::error::The base branch is not in the checkout"; exit 1; }
+            head="$(git rev-parse --verify --quiet "$PULL_HEAD^{commit}")" || { echo "::error::The pull request's head is not in the checkout"; exit 1; }
+            SCOPE=("--log-opts=--full-history $base..$head") ;;
+          push|merge_group)
+            head="$(git rev-parse --verify "HEAD^{commit}")"
+            SCOPE=("--log-opts=--full-history $head") ;;
+        esac
+        echo "scanning: ${SCOPE[*]:-every branch}"
+        # END scope
         BASELINE_ARGS=""
         if [ -f .gitleaks-baseline.json ]; then
           # Pass 1: unfiltered, redacted, never fails on findings. Its report
           # stays in RUNNER_TEMP and is never uploaded.
-          gitleaks detect --source . --redact --exit-code 0 \
+          gitleaks detect --source . --redact --exit-code 0 "${SCOPE[@]}" \
             --report-format json --report-path "$RUNNER_TEMP/gitleaks-unfiltered.json"
           # Effective baseline = committed records + current findings that
           # share a committed record's commit-independent identity. See the
@@ -150,9 +180,13 @@ runs:
           BASELINE_ARGS="--baseline-path $RUNNER_TEMP/gitleaks-effective-baseline.json"
         fi
         # shellcheck disable=SC2086
-        gitleaks detect --source . $BASELINE_ARGS \
+        gitleaks detect --source . $BASELINE_ARGS "${SCOPE[@]}" \
           --report-format sarif --report-path gitleaks-results.sarif \
           --redact
+        if [[ "$PUBLICATION" == true && "$GITHUB_EVENT_NAME" =~ ^pull_request(_target)?$ ]]; then
+          gitleaks detect --source . --config "$GITHUB_ACTION_PATH/publication.toml" "${SCOPE[@]}" --redact --verbose ||
+            { echo "::error::This change adds something that a public repository may not hold; the lines are named above"; exit 1; }
+        fi
 
     # The findings signal is the `detect` step's exit status, NOT this upload.
     # gitleaks exits non-zero on a finding, so a real leak reddens the job

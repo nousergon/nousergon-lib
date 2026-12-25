@@ -64,11 +64,11 @@ def rest_get(path: str, *, token: str) -> object:
     return json.loads(raw) if raw else None
 
 
-def _org_repos(org: str, token: str, rest_fn: RestGet | None) -> Iterator[_OrgRepo]:
+def _org_repos(org: str, token: str, rest_fn: RestGet | None, *, kind: str = "orgs") -> Iterator[_OrgRepo]:
     fetch = rest_fn if rest_fn is not None else rest_get
     page = 1
     while True:
-        batch = cast(list[_OrgRepo], fetch(f"/orgs/{org}/repos?per_page=100&page={page}", token=token) or [])
+        batch = cast(list[_OrgRepo], fetch(f"/{kind}/{org}/repos?per_page=100&page={page}", token=token) or [])
         yield from batch
         if len(batch) < 100:
             return
@@ -93,6 +93,16 @@ def list_org_repos_archived_flags(org: str, token: str, *,
                                   rest_fn: RestGet | None = None) -> dict[str, bool]:
     """``{owner/name: archived}`` for every repository in ``org``. Raises on API failure."""
     return {r["full_name"]: bool(r.get("archived", False)) for r in _org_repos(org, token, rest_fn)}
+
+
+def list_owner_repos_archived_flags(owner: str, token: str, *, rest_fn: RestGet | None = None) -> dict[str, bool]:
+    """As :func:`list_org_repos_archived_flags`, for an organization or a personal account: GitHub lists each at a path of
+    its own, and only the organization's holds private repositories. Raises on API failure."""
+    fetch = rest_fn if rest_fn is not None else rest_get
+    account = fetch(f"/users/{owner}", token=token)
+    personal = isinstance(account, dict) and cast("dict[str, object]", account).get("type") == "User"
+    return {r["full_name"]: bool(r.get("archived", False))
+            for r in _org_repos(owner, token, rest_fn, kind="users" if personal else "orgs")}
 
 
 def search_issues_paginated(query: str, token: str, *,

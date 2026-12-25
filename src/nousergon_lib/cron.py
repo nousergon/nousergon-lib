@@ -1,10 +1,8 @@
 """Read GitHub Actions cron schedules and derive the cadence they keep.
 
-Lifted from nous-ergon-ops ``scripts/authority_surface.py``
-(``schedule_crons`` / ``cron_interval_minutes`` and their helpers) so that
-consumers can share one implementation. The behaviour is the ops contract,
-unchanged: ``tests/test_cron.py`` carries that repo's parametrized cases
-verbatim, and a divergence from them is a defect here, not an improvement.
+One implementation consumers share. The behaviour is a fixed contract:
+``tests/test_cron.py`` carries the parametrized cases verbatim, and a
+divergence from them is a defect here, not an improvement.
 
 The interval answers "how long until this SHOULD have fired once" — the
 input to a staleness threshold. It is not a scheduler.

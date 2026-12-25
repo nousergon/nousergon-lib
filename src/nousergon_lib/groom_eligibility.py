@@ -1,52 +1,37 @@
-"""Groom eligibility + demand-driven slot-dispatch decision (config#1933).
+"""Groom eligibility and demand-driven slot-dispatch decisions.
 
-Single source of truth for the label semantics BOTH groom consumers apply:
+Single source of truth for the label semantics both groom consumers apply:
+an on-box enumeration script, which does not install this package at run
+time and whose inline constants are contract-tested against this module,
+and the scheduled groom dispatcher Lambda, which enumerates and then
+decides launch/skip/bundle for a daily slot before any compute is spent.
 
-- ``alpha-engine-config/scripts/groom_driver.py`` — on-box enumeration (its
-  inline constants are contract-tested against this module; the spot box does
-  not install nousergon-lib at runtime).
-- ``nousergon-data`` ``scheduled-groom-dispatcher`` Lambda — pre-boot
-  enumerate-then-decide: at each daily slot, count actionable issues per
-  complexity tier and decide launch/skip/bundle BEFORE any spot spend.
+One constant set, two consumers, contract tests on both sides: without it,
+the two copies drift and one consumer starts reading a different filter
+than the other, silently.
 
-The 2026-07-07 nousergon-data-PR683 incident (dispatcher silently downgraded
-``gated-reverify`` to ``mid-only`` because its private filter set drifted from
-the driver's) is the bug class this module closes: one constant set, two
-consumers, contract tests on both sides.
-
-config#2146 (Brian ruling 2026-07-10): eligibility is DISPOSITION-STRUCTURAL,
-not time-window. The 72h ``fresh_skip_active`` cooldown this module used to
-export is retired — an issue is eligible unless closed / ``in-progress`` /
-gated / PR-covered, all already enforced by ``BASE_EXCLUDE_LABELS`` +
-``is_gate_excluded`` below. The one real anti-thrash gap that cooldown
-covered (repeated comment-only, no-progress engagement) is now its own
-disposition-structural rule: ``comment_only_strikes_exceeded``.
+Eligibility is structural, not a time window: an issue is eligible unless
+it is closed, ``in-progress``, gated or covered by a PR, all enforced by
+``BASE_EXCLUDE_LABELS`` and ``is_gate_excluded`` below. Repeated
+comment-only engagement with no progress is handled by its own rule,
+``comment_only_strikes_exceeded``.
 
 Everything here is PURE — no I/O, no GitHub calls. Consumers fetch issues
 their own way (gh CLI on-box, urllib in the Lambda) and pass plain label
 lists / counts in.
 
-alpha-engine-config-I9297 (Brian ruling 2026-08-29: "the entire nous ergon
-system should now be running through the krepis router... we should have no
-other parallel setups"): this module used to hardcode its own tier -> VENDOR
-MODEL ID tables (``TIER_MODELS``, ``FALLBACK_TIER_MODELS``) — a second
-routing plane duplicating what ``krepis``'s model registry already owns, and
-one two of five hand-kept copies fleet-wide drifted from (nousergon-data-
-PR683 / alpha-engine-config-I4796). Both are REMOVED. A decided run now
-carries a registry **model group** (``krepis.router.group_for_tier``'s
-answer — "low"/"med"/"high", not a model id), resolved through the ONE
-tier->group mapping ``krepis.router`` owns (fleet-wide, alpha-engine-config-
-I9297). ``group_for_tier`` does zero I/O (a dict lookup that raises on an
-unknown tier), so importing and calling it here does not break this
-module's PURE contract — only the registry's OWN model/provider/endpoint
+A decided run carries a registry **model group** (``krepis.router.
+group_for_tier``'s answer — "low"/"med"/"high", not a model id), resolved
+through the one tier->group mapping ``krepis.router`` owns; this module
+keeps no copy of it. ``group_for_tier`` does zero I/O (a dict lookup that
+raises on an unknown tier), so importing and calling it here keeps this
+module's PURE contract. Only the registry's own model/provider/endpoint
 resolution (``resolve_group_spec`` et al, which DOES call the router over
 the network) is deliberately never invoked from here: this module runs in
-the ``lambda`` execution context (the scheduled-groom-dispatcher), where the
-router's loopback address does not resolve (model-router-policy R28/R29) —
-a Lambda-side router call would be exactly the silent-degrade failure mode
-R20 forbids. The registry group is resolved on the box where the router IS
-reachable (measured fact: the groom spot box already installs krepis and
-invokes ``python -m krepis.router resolve <group>``), never in this Lambda.
+the ``lambda`` execution context (the scheduled groom dispatcher), where
+the router's loopback address does not resolve and a router call would fail
+silently instead of loudly. The registry group is resolved on the box where
+the router is reachable, never in this Lambda.
 """
 
 from __future__ import annotations
@@ -63,37 +48,31 @@ MID_LABEL = "complexity:mid"
 HIGH_LABEL = "complexity:high"
 ULTRA_LABEL = "complexity:ultra"
 
-#: config#2146 flap-breaker output: an issue that already oscillated complexity
-#: judgment (>= FLAP_BREAKER_ADD_THRESHOLD relabels in the trailing window, see
-#: groom_driver.py) or was 2-strike comment-only-stalled gets routed to the
-#: human Decision Queue instead of the machine. Structurally excluding both
-#: labels here (not just relying on the agent declining solo) is the actual
-#: fix for the 2026-07-11 alpha-engine-config#688 floor-breach: gate:weekly-sf's
-#: gate-due re-entry does not check these, so a stalled issue kept re-entering
-#: the autonomous queue every gate cycle, burning a shared chunk's turn budget
-#: and then a wasted solo retry, until it fell just short of the (correctly
-#: pool-capped, config#1947) floor and paged as a false CRITICAL. Cleared only
-#: by a human ruling in the /backlog-triage session (or new activity resets
-#: the flap window) — never by re-admission via a gate.
+#: Flap-breaker output: an issue that already oscillated complexity judgment
+#: (repeated relabels in the trailing window, see the driver script) or was
+#: twice comment-only-stalled is routed to the human Decision Queue instead of
+#: the machine. Structurally excluding both labels here, rather than relying on
+#: the agent declining solo, is what keeps a stalled issue out: gate re-entry
+#: does not check these labels, so without this exclusion the issue re-enters
+#: the autonomous queue every gate cycle, burns a shared turn budget and a
+#: wasted retry, then falls just short of the pool-capped floor and pages as a
+#: false CRITICAL. Cleared only by a human ruling in the triage session (or new
+#: activity resets the flap window) — never by re-admission via a gate.
 GROOM_STALLED_LABEL = "groom:stalled"
 TRIAGE_SESSION_LABEL = "triage:session"
 
 #: An incident record is a RECORD, not a work item. It answers "what happened
 #: and what did we learn", closes on verify-and-classify under sev1-sev4, and is
 #: write-once — none of grooming's machinery applies to it. Remediation an
-#: incident implies is filed separately as an ordinary backlog issue in whichever
-#: repo owns the fix (nous-ergon-ops-I127 / alpha-engine-config-I5222 is the
-#: worked example).
+#: incident implies is filed separately as an ordinary backlog issue in
+#: whichever repo owns the fix.
 #:
-#: incident-management-policy §4 already routes records to `nous-ergon-ops`,
-#: which is not in BACKLOG_REPOS, so by the documented path they never reach a
-#: groom queue at all. This exclusion is the ENFORCEMENT for that convention,
-#: and that is exactly why it exists: a rule with nothing checking it is
-#: `convention-stated-but-never-enforced`, a failure class carrying four recorded
-#: instances in this fleet's own registry. The realistic breach is an agent
-#: filing from memory rather than from the policy — which nearly happened on
-#: 2026-07-28, when the /incident skill still carried a superseded instruction
-#: (nous-ergon-ops-I132).
+#: The incident policy already files records to a repository that is not in
+#: BACKLOG_REPOS, so by the documented path they never reach a groom queue at
+#: all. This exclusion is the ENFORCEMENT for that convention, and that is
+#: exactly why it exists: a rule with nothing checking it is stated but never
+#: enforced, and the realistic breach is an agent filing from memory rather
+#: than from the policy.
 #:
 #: Note this wins over an explicit complexity label: an unlabelled issue defaults
 #: to "mid" (see tier_for_labels), so an incident record filed without thought is
@@ -106,19 +85,18 @@ BASE_EXCLUDE_LABELS = frozenset({
     GROOM_STALLED_LABEL, TRIAGE_SESSION_LABEL, INCIDENT_LABEL,
 })
 
-#: config#1805 gate exclusion: HARD — no automated re-entry path exists.
-# config#4824: gate:authoring is agent-applied on draft PRs being actively
-# authored — categorically not groom-actionable (only the agent that applied
-# it knows when to remove it). Registered as a PR-only gate family
-# (PR_GATE_FAMILIES in alpha-engine-config's gate_labels.py).
+#: Hard gate exclusion: no automated re-entry path exists.
+# gate:authoring is agent-applied on draft PRs being actively authored —
+# categorically not groom-actionable (only the agent that applied it knows when
+# to remove it). Registered as a PR-only gate family.
 GATE_HARD_EXCLUDE_LABELS = frozenset({"gate:operator", "gate:decision", "gate:device", "gate:authoring"})
-#: SOFT — excluded unless the issue also carries ``gate-due``. ``gate:live-run``
-#: retired 2026-07-09, split by named pipeline into the three gate:*-sf labels
-#: (config#2057) so gate_sf_run_sweep.py can deterministically re-admit them.
-#: ``gate:milestone`` (config#2519) is event-driven — no calendar Re-exam at
-#: all — auto-cleared directly by alpha-engine-config's gate_milestone_sweep.py
-#: (same posture as gate:data's config#2431 promoted auto-clear) the moment
-#: MILESTONE_REGISTRY.yaml marks the referenced milestone ``reached``.
+#: SOFT — excluded unless the issue also carries ``gate-due``. The retired
+#: ``gate:live-run`` was split by named pipeline into the three gate:*-sf labels
+#: so the gate sweep can deterministically re-admit them.
+#: ``gate:milestone`` is event-driven — no calendar re-exam at all — and is
+#: auto-cleared by the gate sweep the moment the milestone registry marks the
+#: referenced milestone ``reached`` (the same posture as ``gate:data``'s
+#: promoted auto-clear).
 GATE_SOFT_EXCLUDE_LABELS = frozenset({
     "gate:date", "gate:data", "gate:dependency",
     "gate:weekly-sf", "gate:preopen-sf", "gate:postclose-sf",
@@ -126,59 +104,41 @@ GATE_SOFT_EXCLUDE_LABELS = frozenset({
 })
 GATE_DUE_LABEL = "gate-due"
 
-#: config#3199 (2026-07-21): applied by the console Decision Queue
-#: (crucible-dashboard ``decision_queue_loader.post_ruling``) when an operator
-#: ruling leaves follow-on work behind (any ``gate:*`` label still on the item
-#: after de-gating). It marks "a binding ruling is awaiting EXECUTION" — the
+#: Applied by the console Decision Queue when an operator ruling leaves
+#: follow-on work behind (any ``gate:*`` label still on the item after
+#: de-gating). It marks "a binding ruling is awaiting EXECUTION" — the
 #: opposite of blocked — so it overrides the SOFT gate exclusion: the item
 #: must enter the groom queue even though a gate label remains (executing the
-#: ruling is exactly what resolves that gate). Root cause it closes: ~20
-#: Option-A rulings on 2026-07-20 were recorded, nothing executed them
-#: (gate-labeled items are excluded at enumeration; PRs are skipped entirely),
-#: and gate_sf_run_sweep re-escalated every one back into the Decision Queue.
-#: Hard excludes still win — a re-escalated item (``gate:decision``) is owned
-#: by a human again, marker or not.
+#: ruling is exactly what resolves that gate). Without it, rulings are recorded
+#: and nothing executes them: gate-labeled items are excluded at enumeration,
+#: PRs are skipped entirely, and the gate sweep re-escalates each one back into
+#: the Decision Queue. Hard excludes still win — a re-escalated item
+#: (``gate:decision``) is owned by a human again, marker or not.
 RULING_PENDING_LABEL = "ruling:pending-exec"
-
-#: Non-blocking informational label for expected-CI-red PRs (config#TBD).
-#: Applied by the Haiku end-of-SF sweep when every failing CI check
-#: is a known expected-failure (drift check, pre-existing broken test).
-#: Intentionally OUTSIDE the gate:* namespace -- gate means "blocking",
-#: ci:expected-red means "merge is fine despite the red."
-CI_EXPECTED_RED_LABEL = "ci:expected-red"
-
-#: CI check names (from gh pr checks --json name) that are expected to
-#: fail on PR branches for structural reasons. Updated when new drift
-#: guards or known-failing check patterns are added.
-_KNOWN_EXPECTED_RED_CHECKS: frozenset[str] = frozenset({
-    "iam-drift",
-    "drift-detection",
-})
 
 #: Tier order, cheapest first. Unlabeled issues default to "mid".
 TIERS = ("low", "mid", "high")
 
-#: Tier → registry model GROUP that works it (alpha-engine-config-I9297: the
-#: ONLY tier->group mapping lives in ``krepis.router.TIER_GROUPS``; this
-#: module resolves it via ``group_for_tier`` rather than keeping a second
-#: copy). A bundled run uses the group of the HIGHEST tier actually present
-#: in its queue; high-tier issues never run below the high tier's own group.
-#: config#2409: high moved Opus -> Sonnet (Brian-ratified cutover,
-#: 2026-07-13) — the tier split is now schedule/budget/dedicated-attention
-#: only, not a model-capability step up from mid.
+#: Tier → registry model GROUP that works it (the ONLY tier->group mapping
+#: lives in ``krepis.router.TIER_GROUPS``; this module resolves it via
+#: ``group_for_tier`` rather than keeping a second copy). A bundled run uses the
+#: group of the HIGHEST tier actually present in its queue; high-tier issues
+#: never run below the high tier's own group. Mid and high run on the same
+#: model: the split is now schedule/budget/dedicated-attention only, not a
+#: model-capability step up from mid.
 #: The vendor model, provider, endpoint, credential and reasoning params
 #: behind each group are a registry decision, resolved through
 #: ``krepis.router`` wherever the router is reachable (never here — see the
 #: module docstring for why this module never makes that call itself).
 #: Every issue_filter value the driver accepts. Single-tier forms keep the
-#: legacy names; bundled forms are "+"-joined highest-first (config#1933).
+#: legacy names; bundled forms are "+"-joined highest-first.
 SINGLE_TIER_FILTERS = {"low": "low-only", "mid": "mid-only", "high": "high-only"}
 BUNDLED_FILTERS = frozenset({"mid+low", "high+mid", "high+low", "high+mid+low"})
 VALID_ISSUE_FILTERS = frozenset(
     {"default", "gated-reverify", *SINGLE_TIER_FILTERS.values(), *BUNDLED_FILTERS}
 )
 
-#: config#1933 dispatch parameters.
+#: Dispatch parameters.
 DEFAULT_FLOOR = 8            # min queue size worth a spot boot (= driver floor)
 DEFAULT_MAX_WAIT_HOURS = 72  # anti-starvation escape valve (ARCH §66)
 
@@ -231,8 +191,8 @@ def tier_of(labels: Iterable[str]) -> str | None:
 
 
 def is_gate_excluded(labels: Iterable[str]) -> bool:
-    """config#1805 gate exclusion: hard gates always; soft unless gate-due
-    or a pending operator ruling (config#3199 — see RULING_PENDING_LABEL)."""
+    """Gate exclusion: hard gates always; soft unless gate-due
+    or a pending operator ruling (see RULING_PENDING_LABEL)."""
     label_set = set(labels)
     if label_set & GATE_HARD_EXCLUDE_LABELS:
         return True
@@ -249,33 +209,19 @@ def is_actionable(labels: Iterable[str]) -> str | None:
     return tier
 
 
-def expected_red_labels_for_checks(failing_checks: Iterable[str]) -> list[str]:
-    """Return [CI_EXPECTED_RED_LABEL] if every failing check is
-    known-expected, or [] if any check is NOT known-expected
-    (genuine CI failure).
-    """
-    fail_set = set(failing_checks)
-    if not fail_set:
-        return []
-    unknown = fail_set - _KNOWN_EXPECTED_RED_CHECKS
-    if unknown:
-        return []
-    return [CI_EXPECTED_RED_LABEL]
-
-
 @dataclass(frozen=True)
 class SlotDecision:
-    """Outcome of a slot's enumerate-then-decide (config#1933)."""
+    """Outcome of a slot's enumerate-then-decide."""
 
     launch: bool
     tiers: tuple[str, ...]      # tiers in the queue, cheapest first ((), if skip)
     issue_filter: str           # driver filter to export ("" if skip)
     model_group: str            # registry model GROUP for the run ("" if skip) —
-                                 # alpha-engine-config-I9297: a krepis group name
-                                 # ("low"/"med"/"high"), never a vendor model id.
+                                 # a krepis group name ("low"/"med"/"high"),
+                                 # never a vendor model id.
     reason: str                 # human-readable, rendered in the decision record
 
-    def as_record(self) -> dict:
+    def as_record(self) -> dict[str, object]:
         return {
             "launch": self.launch, "tiers": list(self.tiers),
             "issue_filter": self.issue_filter, "model_group": self.model_group,
@@ -294,7 +240,7 @@ def decide_slot(
 ) -> SlotDecision:
     """Decide what (if anything) this slot launches.
 
-    Rules (config#1933, Brian-ratified 2026-07-07):
+    Rules:
     - The slot considers its OWN tier plus every LOWER tier whose own count
       is below ``floor`` (those were/will be skipped at their own slot —
       they bundle upward; higher tiers never bundle down).
@@ -304,10 +250,9 @@ def decide_slot(
     - The run's model_group = registry group of the highest tier actually
       PRESENT in the queue — a bundle of only low+mid issues runs on mid's
       group even at the high-tier slot; high-tier issues never run below
-      the high tier's own group (COMPLEXITY GUARDRAIL — config#2409: mid and
-      high resolved to the same underlying model as of the 2026-07-13
-      cutover; the guardrail now protects the dedicated queue/budget, not a
-      model-capability step up).
+      the high tier's own group (COMPLEXITY GUARDRAIL — mid and high resolve
+      to the same underlying model; the guardrail protects the dedicated
+      queue/budget, not a model-capability step up).
     """
     if slot_tier not in TIERS:
         raise ValueError(f"unknown slot tier: {slot_tier!r}")
@@ -340,82 +285,71 @@ def decide_slot(
     )
 
 
-# ── Symmetric-trigger decision (config#1933 scope correction, 2026-07-07) ────
+# ── Symmetric-trigger decision ──────────────────────────────────────────────
 # All daily triggers are IDENTICAL: each evaluates the full backlog and
 # launches a run per tier that clears the floor. decide_slot() above remains
 # for single-tier manual dispatches; scheduled triggers use decide_trigger().
 
-# config#2146 (Brian ruling 2026-07-10): the 72h fresh-skip TIME-WINDOW
-# cooldown (``fresh_skip_active``, retired below) is gone. It was a
-# compensating patch for incomplete dispositions, not a real eligibility
-# rule: every legitimate "don't re-touch" state is ALREADY structurally
-# excluded elsewhere in this module (``BASE_EXCLUDE_LABELS`` — closed issues
-# don't enumerate at all; ``in-progress`` — PR-covered; ``is_gate_excluded``
-# — gated). The two dispositions the cooldown actually suppressed were
-# ``commented`` (a comment-only engagement is a DEFECT under the
-# complete-or-gate contract, config#2135 — rate-limiting churn to ~1/72h
-# instead of fixing it was the wrong layer) and ``labeled`` (a tier
-# downgrade SHOULD make an issue immediately eligible in its new tier —
-# that handoff is the point of the downgrade, and the cooldown blocked it
-# for up to 72h). Measured 2026-07-04→07-10: 76% of queued-issue
-# dispositions were `commented`; the cooldown merely rate-limited that
-# churn rather than preventing it. See ``COMMENT_ONLY_STRIKE_LIMIT`` below
-# for the disposition-structural replacement: 2 no-progress comment-only
-# engagements route the issue to the human Decision Queue instead of a
-# machine cooldown.
-# config#2038: harmonized to groom_driver.py's own value (was 900.0) — the
-# real gap between a chunk's nominal end (elapsed_min) and its groom comment
-# actually landing. Retained post-config#2146: still used to compute each
-# S3 run artifact's "horizon" epoch for the comment-only-strike scan below
-# (a groom's own comment bumping ``updated_at`` must not itself look like
-# new activity that resets the strike count).
+# Eligibility is disposition-structural, not a time window: there is no
+# fresh-skip cooldown. A cooldown is a compensating patch for incomplete
+# dispositions, not an eligibility rule: every legitimate "don't re-touch"
+# state is already structurally excluded elsewhere in this module
+# (``BASE_EXCLUDE_LABELS`` —
+# closed issues don't enumerate at all; ``in-progress`` — PR-covered;
+# ``is_gate_excluded`` — gated). A cooldown was the wrong layer for the two
+# dispositions it suppressed: ``commented`` (a comment-only engagement is a
+# DEFECT under the complete-or-gate contract — rate-limiting churn instead of
+# fixing it) and ``labeled`` (a tier change SHOULD make an issue immediately
+# eligible in its new tier — that handoff is the point of the change). See
+# ``COMMENT_ONLY_STRIKE_LIMIT`` below for the disposition-structural
+# replacement: no-progress comment-only engagements route the issue to the
+# human Decision Queue instead of a machine cooldown.
+# Used to compute each run artifact's "horizon" epoch for the
+# comment-only-strike scan below (a groom's own comment bumping
+# ``updated_at`` must not itself look like new activity that resets the
+# strike count).
 FRESH_SKIP_SLACK_SEC = 1800.0
 
-# config#2038: every disposition that counts as an ENGAGEMENT for the
-# comment-only-strike scan — SSoT for groom_driver.py's ENGAGED_DISPOSITIONS
-# (contract-tested, the box doesn't import this module at runtime) and the
-# scheduled-groom-dispatcher Lambda's engagement scan (which DOES import this
-# module and must use this constant directly, never a local hardcoded tuple
-# — that hardcode is exactly how this and FRESH_SKIP_SLACK_SEC drifted in
-# the first place).
+# Every disposition that counts as an ENGAGEMENT for the
+# comment-only-strike scan — SSoT for the driver script's
+# ENGAGED_DISPOSITIONS (contract-tested, the box doesn't import this module at
+# runtime) and the scheduled groom dispatcher Lambda's engagement scan (which
+# DOES import this module and must use this constant directly, never a local
+# hardcoded tuple — a hardcode is how the copies drift).
 ENGAGED_DISPOSITIONS = ("closed", "pr_opened", "commented", "labeled")
 
-# config#2038/#2146: how many trailing daily S3 prefixes (``groom/{date}/``)
-# to scan when building the engagement map the comment-only-strike scan
-# (and, historically, fresh-skip) reads. Kept at 4 post-retirement of the
-# 72h fresh-skip window: it remains a safe cover for the strike scan's own
-# short lookback (``COMMENT_ONLY_STRIKE_LOOKBACK_DAYS`` below) against
-# calendar-day bucket boundaries.
+# How many trailing daily run prefixes (``groom/{date}/``) to scan when
+# building the engagement map the comment-only-strike scan reads. 4 is a safe
+# cover for the strike scan's own short lookback
+# (``COMMENT_ONLY_STRIKE_LOOKBACK_DAYS`` below) against calendar-day bucket
+# boundaries.
 ENGAGEMENT_LOOKBACK_DAYS = 4
 
-# config#2146 (deliverable 2 — the anti-thrash replacement for the retired
-# 72h cooldown): after this many CONSECUTIVE comment-only (``commented``)
-# engagements on an issue with NO intervening state change (closed /
-# pr_opened / labeled reset the count), the issue is a groom DEFECT that
-# machine grooming cannot resolve — route it to the human Decision Queue
-# (``GROOM_STALLED_LABEL`` + ``TRIAGE_SESSION_LABEL``) instead of a third
-# bare comment. 2, not 3: a single comment-only pass is normal (e.g. an
-# exempt priority-drift/tier-reservation/metadata note, or the first
-# config#2135 defect-flag); a SECOND comment-only pass with nothing having
-# changed is the thrash pattern (171 issues comment-groomed >=3x with zero
-# completions, measured 2026-07-04->07-10) — never let it reach a third.
+# The anti-thrash rule: after this many CONSECUTIVE comment-only
+# (``commented``) engagements on an issue with NO intervening state change
+# (closed / pr_opened / labeled reset the count), the issue is a groom DEFECT
+# that machine grooming cannot resolve — route it to the human Decision Queue
+# (``GROOM_STALLED_LABEL`` + ``TRIAGE_SESSION_LABEL``) instead of a third bare
+# comment. 2, not 3: a single comment-only pass is normal (e.g. an exempt
+# priority-drift/tier-reservation/metadata note, or the first defect-flag); a
+# SECOND comment-only pass with nothing having changed is the thrash pattern —
+# never let it reach a third.
 COMMENT_ONLY_STRIKE_LIMIT = 2
 
-# config#2146: trailing days of S3 run artifacts scanned for the strike
-# count. Wider than ENGAGEMENT_LOOKBACK_DAYS (4) because 2 strikes can
-# legitimately span more than 3 tier-run cycles for a P2/P3 issue that
-# isn't re-groomed every day — this must cover the realistic gap between
-# two comment-only passes on a lower-priority issue, not just a 72h window.
+# Trailing days of run artifacts scanned for the strike count. Wider than
+# ENGAGEMENT_LOOKBACK_DAYS (4) because 2 strikes can legitimately span more
+# than 3 tier-run cycles for a P2/P3 issue that isn't re-groomed every day —
+# this must cover the realistic gap between two comment-only passes on a
+# lower-priority issue, not just a 3-day window.
 COMMENT_ONLY_STRIKE_LOOKBACK_DAYS = 21
 
 
 def comment_only_strikes_exceeded(dispositions_desc: Iterable[str], *,
                                   limit: int = COMMENT_ONLY_STRIKE_LIMIT) -> bool:
-    """config#2146 pure predicate: given an issue's disposition history in
-    REVERSE chronological order (most recent run first, restricted to runs
-    that actually engaged it — i.e. already filtered to
-    ``ENGAGED_DISPOSITIONS``), does it have >= ``limit`` CONSECUTIVE
-    ``"commented"`` entries counting back from the most recent?
+    """Given an issue's disposition history in REVERSE chronological order
+    (most recent run first, restricted to runs that actually engaged it — i.e.
+    already filtered to ``ENGAGED_DISPOSITIONS``), does it have >= ``limit``
+    CONSECUTIVE ``"commented"`` entries counting back from the most recent?
 
     Any ``"closed"``/``"pr_opened"``/``"labeled"`` entry is a real state
     change and stops the count (it resets the thrash streak — a downgrade,
@@ -441,13 +375,12 @@ def decide_trigger(
 ) -> list[SlotDecision]:
     """Full-backlog trigger decision: 0..3 launches.
 
-    groom-primary-deepseek (2026-07-23): EVERY tier with actionable issues
-    launches its own dedicated box — no floor check, no thin-tier bundling.
-    Each tier runs independently at its own model. A tier with zero
-    actionable issues is skipped. The ``floor`` and ``max_wait_hours`` params
-    are accepted for signature compatibility but unused (no tier is ever
-    deferred or bundled). ``p0_tiers`` is likewise unused (every tier launches
-    regardless of P0 presence).
+    EVERY tier with actionable issues launches its own dedicated box — no
+    floor check, no thin-tier bundling. Each tier runs independently at its
+    own model. A tier with zero actionable issues is skipped. The ``floor``
+    and ``max_wait_hours`` params are accepted for signature compatibility
+    but unused (no tier is ever deferred or bundled). ``p0_tiers`` is
+    likewise unused (every tier launches regardless of P0 presence).
 
     The ``oldest_wait_hours`` param is accepted for signature compatibility
     but unused. Returns decisions in highest-first order (high, mid, low)

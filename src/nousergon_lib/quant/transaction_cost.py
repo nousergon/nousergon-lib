@@ -1,4 +1,4 @@
-"""Transaction-cost / tradeability — the institutional square-root impact model.
+"""Transaction cost — the institutional square-root impact model.
 
 The SOTA market-impact model (Almgren-Chriss / Kissell "square-root law" /
 Kyle's λ) on top of a half-spread + commission floor. Per-side cost in basis
@@ -12,10 +12,8 @@ i.e. ``cost ≈ half_spread + c·σ·√(Q/ADV) + commission`` — cost scales w
 volatility (σ) and the *square root* of the participation rate (Q/ADV).
 
 This is the ONE shared cost engine for the fleet (ARCHITECTURE §15 / §43): the
-backtester turns gross per-horizon alpha into NET with it (``horizon_net_alpha``),
-and the live research universe board lifts it into a per-name **tradeability**
-score emitted alongside (but never blended into — §43) attractiveness. Keeping
-the math here means consumers read one definition instead of re-deriving it.
+backtester turns gross per-horizon alpha into NET with it (``horizon_net_alpha``).
+Keeping the math here means consumers read one definition instead of re-deriving it.
 
 Design:
 - **Pure + config-driven.** No I/O, no logging — fully unit-testable; callers
@@ -39,7 +37,6 @@ Design:
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TypedDict
 
@@ -132,8 +129,7 @@ class TransactionCostModel:
         sigma: float | None = None,
         ref_sigma: float | None = None,
     ) -> float:
-        """Round-trip (enter + exit) cost in bps at a reference ``notional`` —
-        the headline ``expected_cost_bps`` for a tradeability score. A buy then
+        """Round-trip (enter + exit) cost in bps at a reference ``notional``. A buy then
         a sell is two same-side applications, so this is ``2 × per_side_bps``."""
         return 2.0 * self.per_side_bps(
             notional, adv_dollar, sigma=sigma, ref_sigma=ref_sigma
@@ -159,33 +155,3 @@ class TransactionCostModel:
             * self.per_side_bps(notional, adv_dollar, sigma=sigma, ref_sigma=ref_sigma)
             / 1e4
         )
-
-
-def tradeability_percentiles(
-    cost_bps_by_name: Mapping[str, float | None],
-) -> dict[str, float | None]:
-    """Map per-name expected cost (bps) → a 0-100 cross-sectional tradeability
-    score where **lower cost ⇒ HIGHER score** (100 = the cheapest/most tradeable
-    name in the cross-section). Uses average-rank percentile (ties share their
-    mean rank), matching pandas ``rank(pct=True)*100`` on ``-cost``.
-
-    Names with a ``None`` cost (e.g. no price/ADV coverage) get a ``None`` score
-    — a coverage gap, never a fabricated rank — and are excluded from the ranked
-    population so they do not distort the live names' percentiles.
-    """
-    import bisect
-
-    ranked = {k: float(v) for k, v in cost_bps_by_name.items() if v is not None}
-    out: dict[str, float | None] = dict.fromkeys(cost_bps_by_name)
-    if not ranked:
-        return out
-    # Rank on -cost so cheapest → highest percentile.
-    arr = sorted(-c for c in ranked.values())
-    n = len(arr)
-    for k, c in ranked.items():
-        x = -c
-        lo = bisect.bisect_left(arr, x)
-        hi = bisect.bisect_right(arr, x)
-        avg_rank = (lo + 1 + hi) / 2.0  # 1-indexed average rank
-        out[k] = round(avg_rank / n * 100, 2)
-    return out

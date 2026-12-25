@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing_extensions import Self
 
 from nousergon_lib.yaml_strict import safe_load_unique
@@ -19,6 +20,8 @@ Usd = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 Key = Annotated[str, Field(min_length=1, pattern=r"^[^/\s][^\s]*$")]
 Prefix = Annotated[str, Field(pattern=r"^(?:[^/\s]+/)+$")]
 Ident = Annotated[str, Field(pattern=r"^[a-z_][a-z0-9_]{0,47}$")]
+#: A key template naming one day's copy: ``{day}`` is replaced by ``YYYY-MM-DD``.
+DayKey = Annotated[str, Field(pattern=r"^[^/\s].*\{day\}.*$")]
 #: A YAML date, or its ISO text.
 Day = Annotated[date, Field(strict=False)]
 
@@ -87,13 +90,24 @@ class AwsSpec(_Model):
     services: dict[str, LineSpec] = {}
 
 
-class UsageSpec(_Model):
-    """Weekly model-usage readings, charted against the backstop on the same page."""
+class LiveMeterSpec(_Model):
+    """One model's plan-meter record: its S3 key and the model it reads."""
 
-    backstop_key: Key
+    key: Key
+    model: Annotated[str, Field(min_length=1)]
+
+
+class UsageSpec(_Model):
+    """Weekly model-usage readings, from the plan meters' records and an optional backstop on the same page."""
+
+    #: The backstop record and the nightly copies' key template. Both are set, or neither: with neither,
+    #: each model's reading comes from its meter record alone.
+    backstop_key: Key | None = None
     #: ``{night}`` is replaced by the night's date, ``YYYY-MM-DD``.
-    backstop_night_key: Annotated[str, Field(pattern=r"^[^/\s].*\{night\}.*$")]
-    #: The plan meter's newer reading of one model, which replaces that model's backstop copy.
+    backstop_night_key: Annotated[str, Field(pattern=r"^[^/\s].*\{night\}.*$")] | None = None
+    #: Each meter's newer reading replaces that model's backstop copy, or is the model's only reading.
+    live_meters: list[LiveMeterSpec] = []
+    #: The plan meter's newer reading of one model; a one-entry form of ``live_meters``.
     live_meter_key: Key | None = None
     #: The model the live meter reads; required with ``live_meter_key``.
     live_meter_model: str | None = None
@@ -103,30 +117,85 @@ class UsageSpec(_Model):
     cap_pct: Annotated[float, Field(gt=0, le=100)]
     timezone: str = "UTC"
 
+    @field_validator("timezone")
+    @classmethod
+    def _known_timezone(cls, value: str) -> str:
+        try:
+            _ = ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("timezone: unknown zone") from None
+        return value
+
     @model_validator(mode="after")
     def _live_names_its_model(self) -> Self:
+        if (self.backstop_key is None) != (self.backstop_night_key is None):
+            raise ValueError("backstop_key and backstop_night_key go together")
         if (self.live_meter_key is None) != (self.live_meter_model is None):
             raise ValueError("live_meter_key and live_meter_model go together")
+        for meter in self.meters:
+            if meter.model not in self.labels:
+                raise ValueError(f"a live meter names a model that labels does not: {meter.model}")
         return self
+
+    @property
+    def meters(self) -> list[LiveMeterSpec]:
+        """Every meter to read: the legacy pair first, then the list."""
+        legacy = (
+            [LiveMeterSpec(key=self.live_meter_key, model=self.live_meter_model)]
+            if self.live_meter_key is not None and self.live_meter_model is not None
+            else []
+        )
+        return [*legacy, *self.live_meters]
+
+
+class ReviewSpec(_Model):
+    """The monthly budget review, run as the ledger's month close (:mod:`.review`)."""
+
+    #: Required and apart from the ledger's own ``shadow``: ``true`` writes under ``<output_prefix>shadow/``.
+    shadow: bool
+    #: Where the reports and ``latest.json`` go. Never inside the ledger's prefix, nor it inside this.
+    output_prefix: Prefix
+    #: The expense collector's month-close bills, ``<prefix>YYYY-MM.json``.
+    reconciliation_prefix: Prefix
+    #: The first month reviewed, ``YYYY-MM``. Earlier months are skipped: the ledger did not hold them.
+    first_month: Annotated[str, Field(pattern=r"^\d{4}-(?:0[1-9]|1[0-2])$")]
+    #: The first day of the month on which the month before is reviewed.
+    not_before_day: Annotated[int, Field(ge=1, le=28)] = 3
 
 
 class LedgerConfig(_Model):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     #: ``true`` writes beside the live ledger: S3 keys under ``<prefix>shadow/`` and ``<table>_shadow`` tables.
     #: Required, so no file reaches the live keys by leaving it out.
     shadow: bool
     bucket: Key
     #: The ledger's own S3 prefix: ``table.json``, ``health.json`` and ``monthly/YYYY-MM.json`` below it.
     prefix: Prefix
+    #: Where the other providers' month to date comes from. ``monitor``: the spend monitor's snapshot
+    #: (``monitor_key``, dated copies at ``snapshot_key``). ``expenses``: the expense collector's document
+    #: (``expenses_key``), turned into the same shape by :mod:`.expenses`. The other pair's keys may stay
+    #: in the file, unread, so switching back is one line.
+    provider_source: Literal["monitor", "expenses"] = "monitor"
     #: The spend monitor's newest snapshot (other providers' month to date) and its dated copies.
-    monitor_key: Key
-    snapshot_key: Annotated[str, Field(pattern=r"^[^/\s].*\{day\}.*$")]
+    monitor_key: Key | None = None
+    snapshot_key: DayKey | None = None
+    #: The expense collector's newest document, and its dated copies of the same shape if it keeps any.
+    #: With no dated copies the ledger's own stored days are the providers' only history.
+    expenses_key: Key | None = None
+    expenses_snapshot_key: DayKey | None = None
     #: ``nousergon_lib.spend`` documents, ``<prefix>YYYY-MM.json``: each row is a metered line.
     spend_document_prefix: Prefix | None = None
     schema_name: Ident
     cost_table: Ident = "cost_line_day"
     usage_table: Ident = "usage_meter_hour"
+    #: The console's schema, which its read-only role reads: the ledger keeps its views there.
+    console_schema: Ident = "console"
     #: The unfiltered monthly AWS Budget whose actual spend reconciles the AWS lines.
     account_budget: Annotated[str, Field(min_length=1)] | None = None
+    #: A role the ledger assumes to read AWS Budgets, when the identity it runs as has no Budgets read.
+    #: ``None``: it reads Budgets with its own identity.
+    budgets_role_arn: Annotated[str, Field(pattern=r"^arn:aws:iam::\d{12}:role/[\w+=,.@/-]+$")] | None = None
     region: Annotated[str, Field(min_length=1)]
     #: A local JSON file whose ``models`` rows carry ``provider`` and a dated ``uncapped_until``.
     uncapped_windows_file: Annotated[str, Field(pattern=r"^/")] | None = None
@@ -137,11 +206,29 @@ class LedgerConfig(_Model):
     aws: AwsSpec
     providers: dict[str, LineSpec] = {}
     usage: UsageSpec | None = None
+    #: The monthly budget review. ``None``: no review.
+    review: ReviewSpec | None = None
 
     @model_validator(mode="after")
     def _shadow_is_quiet(self) -> Self:
         if self.shadow and self.alerts:
             raise ValueError("a shadow ledger does not page: set alerts to false")
+        return self
+
+    @model_validator(mode="after")
+    def _source_keys(self) -> Self:
+        if self.provider_source == "monitor" and (self.monitor_key is None or self.snapshot_key is None):
+            raise ValueError("provider_source monitor needs monitor_key and snapshot_key")
+        if self.provider_source == "expenses" and self.expenses_key is None:
+            raise ValueError("provider_source expenses needs expenses_key")
+        return self
+
+    @model_validator(mode="after")
+    def _review_apart(self) -> Self:
+        if self.review is not None:
+            mine, ledger = self.review.output_prefix, self.prefix
+            if mine.startswith(ledger) or ledger.startswith(mine):
+                raise ValueError("the review's prefix overlaps the ledger's")
         return self
 
     # ------------------------------------------------------------------ where it writes
@@ -182,6 +269,26 @@ class LedgerConfig(_Model):
         """The CUR aggregate cache. Versioned names: the ops ledger's table-copy.json and cur-copy.json
         may sit in the same state directory and are never read or written here."""
         return "cur-state-v2.shadow.json" if self.shadow else "cur-state-v2.json"
+
+    # ------------------------------------------------------------------ where it reads providers
+
+    @property
+    def provider_key(self) -> str:
+        """The newest provider document of the configured source."""
+        key = self.expenses_key if self.provider_source == "expenses" else self.monitor_key
+        if key is None:  # _source_keys refuses this at load
+            raise ValueError(f"provider_source {self.provider_source} has no key")
+        return key
+
+    def provider_day_key(self, day: date) -> str | None:
+        """The source's copy of ``day``, or ``None`` when the source keeps no dated copies."""
+        template = self.expenses_snapshot_key if self.provider_source == "expenses" else self.snapshot_key
+        return None if template is None else template.format(day=day.isoformat())
+
+    @property
+    def provider_source_name(self) -> str:
+        """The source as the health line and the page name it."""
+        return "the expense document" if self.provider_source == "expenses" else "the spend monitor"
 
     # ------------------------------------------------------------------ lines
 

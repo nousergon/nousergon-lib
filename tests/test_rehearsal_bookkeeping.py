@@ -50,6 +50,7 @@ def test_the_prefix_is_the_one_phase_markers_key_on() -> None:
     ("env", "want"),
     [
         ({"RUN_TOKEN": TOKEN}, TOKEN),
+        ({"RUN_TOKEN": TOKEN, "AE_PIPELINE_ROLE": "rehearsal"}, TOKEN),
         ({"RUN_TOKEN": "rehearsal-a/b c"}, "rehearsal-abc"),
         ({"AE_PIPELINE_ROLE": "rehearsal"}, rehearsal.UNNAMED_TOKEN),
         ({"RUN_TOKEN": SFN_EXEC}, None),
@@ -58,7 +59,7 @@ def test_the_prefix_is_the_one_phase_markers_key_on() -> None:
     ],
 )
 def test_rehearsal_token(env: dict, want: str | None) -> None:
-    assert rehearsal.rehearsal_token(env) == want
+    assert rehearsal.rehearsal_token(env=env) == want
 
 
 def test_namespaced_key() -> None:

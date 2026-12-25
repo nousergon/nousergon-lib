@@ -1,44 +1,22 @@
 """
-Decision-artifact persistence schema for Alpha Engine agent capture.
+Decision-artifact persistence schema for agent decision capture.
 
-Every LLM agent invocation across the Alpha Engine stack persists a
-``DecisionArtifact`` to S3 at ``s3://<research-bucket>/decision_artifacts/
-{YYYY}/{MM}/{DD}/{agent_id}/{run_id}.json``. The artifact captures the full
-prompt + input data snapshot + agent output + cost so each decision can be:
+Each agent decision is persisted as a ``DecisionArtifact`` in S3, holding the
+prompt, the input snapshot, the output and the cost, so later analysis can
+replay, cluster, judge or price it.
 
-- replayed against a different model version (capability-delta measurement
-  vs Claude 5 / Sonnet 5 / etc. as frontier models ship);
-- analyzed for rationale clustering (does this agent do varied work or
-  collapse to deterministic patterns?);
-- judged for output quality (LLM-as-judge eval against held-out decisions);
-- audited for cost regressions (token spend per agent over time).
+```python
+from nousergon_lib.decision_capture import capture_decision
 
-**Public surface:**
-
-- :class:`DecisionArtifact` — the schema (top-level capture record).
-- :class:`ModelMetadata` / :class:`FullPromptContext` — nested metadata.
-- :func:`truncate_snapshot` — 1MB cap enforcer for input snapshots.
-- :func:`capture_decision` — construct a ``DecisionArtifact`` and write
-  it to S3. Hard-fails on S3 errors per ``feedback_no_silent_fails``.
-- :exc:`DecisionCaptureWriteError` — raised by ``capture_decision`` on
-  S3 failure (do not swallow).
-
-**Schema versioning rule:** ``schema_version`` accepts ``1`` (legacy
-LLM-only artifacts, pre-2026-05-11) or ``2`` (current — adds support for
-deterministic decisions with ``model_metadata = None`` and
-``full_prompt_context = None``). New writes go out as v2. Reads accept
-either. Fields are additive-only within a version; any rename or removal
-would trigger ``schema_version=3``. Use :func:`is_llm_decision` to
-discriminate LLM vs deterministic artifacts at read time.
-
-**Compatibility posture:** the top-level ``DecisionArtifact`` model is
-``extra="forbid"`` (the contract is locked); the per-agent ``input_data_snapshot``
-and ``agent_output`` dicts use ``extra="allow"`` since their shapes vary by
-agent. ``ModelMetadata`` and ``FullPromptContext`` lock down the cross-cutting
-metadata fields.
-
-Workstream design: ``alpha-engine-docs/private/alpha-engine-research-typed-
-state-capture-260429.md``.
+key = capture_decision(
+    run_id="run-abc123",
+    agent_id="sector_quant",
+    model_metadata=model_metadata,
+    full_prompt_context=prompt_context,
+    input_data_snapshot=snapshot,
+    agent_output=output.model_dump(),
+)
+```
 """
 
 from __future__ import annotations
@@ -79,13 +57,10 @@ class _Boto3(Protocol):
 
 
 class FullPromptContext(BaseModel):
-    """Captures the full prompt the agent saw — system prompt, user prompt,
-    and any tool definitions registered for the call.
+    """The prompt the agent saw: system prompt, user prompt and the tool
+    definitions registered for the call.
 
-    ``prompt_version_hash`` ties the capture to a specific prompt revision
-    via the prompt-versioning pipeline (P2.3 in the workstream design).
-    None until prompt versioning ships, at which point the wrapper begins
-    populating it.
+    ``prompt_version_hash`` ties the capture to one prompt revision.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -103,46 +78,27 @@ _INPUT_SNAPSHOT_DEFAULT_CAP_BYTES = 1_000_000  # 1 MB — see truncate_snapshot(
 
 
 class DecisionArtifact(BaseModel):
-    """One captured agent decision — the substrate for replay, rationale
-    clustering, agent-justification, and LLM-as-judge eval.
+    """One captured agent decision.
 
-    Fields:
+    - ``schema_version``: ``1`` (LLM-only) or ``2`` (also allows
+      deterministic decisions). Writes use v2, reads accept either; fields
+      are additive-only within a version.
+    - ``run_id``: unique per pipeline invocation; ties one run's artifacts
+      together.
+    - ``timestamp``: ISO-8601 capture time, wall clock at the S3 write.
+    - ``agent_id``: the producing agent, e.g. ``"sector_quant"`` or
+      ``"executor:risk_guard"``.
+    - ``model_metadata`` / ``full_prompt_context``: model, cost and prompt;
+      both ``None`` for a deterministic decision, never just one.
+    - ``input_data_snapshot``: the input payload the agent saw. Truncated
+      past ``_INPUT_SNAPSHOT_DEFAULT_CAP_BYTES``;
+      ``input_data_truncated_at`` then holds the original byte size.
+    - ``input_data_summary``: deterministic text view of the snapshot, not
+      load-bearing for replay.
+    - ``agent_output``: the agent's output dict, including its reasoning
+      and structured decision.
 
-    - ``schema_version``: ``1`` (legacy LLM-only) or ``2`` (current —
-      supports deterministic decisions with ``model_metadata=None`` +
-      ``full_prompt_context=None``). New writes go out as v2.
-    - ``run_id``: unique per pipeline invocation; ties multiple agents'
-      artifacts together for one Weekly Freshness SF run or weekday morning run.
-    - ``timestamp``: ISO-8601 capture time (wall clock at the moment the
-      wrapper writes to S3).
-    - ``agent_id``: identifies which agent produced this — e.g.
-      ``"sector_quant"``, ``"sector_qual"``, ``"macro_economist"``,
-      ``"ic_cio"``, ``"executor:entry_triggers"``, ``"executor:risk_guard"``.
-    - ``model_metadata``: model + version + cost. ``None`` for
-      deterministic decisions (e.g. ``executor:*`` algorithmic agents).
-      Required-paired with ``full_prompt_context``: both present or both
-      ``None``, never half-populated.
-    - ``full_prompt_context``: prompt + tool definitions. ``None`` for
-      deterministic decisions. Required-paired with ``model_metadata``.
-    - ``input_data_snapshot``: full input payload the agent saw at
-      decision time (market state, portfolio state, retrieved RAG chunks,
-      etc.). Truncated to fit ``_INPUT_SNAPSHOT_DEFAULT_CAP_BYTES`` if
-      pathologically large; ``input_data_truncated_at`` records the
-      pre-truncation byte size when truncation fires.
-    - ``input_data_summary``: deterministic human-readable view of the
-      snapshot (no LLM call). Populated by the wrapper from a typed
-      input model's ``__str__`` or equivalent. Not load-bearing for
-      replay — the full snapshot is.
-    - ``input_data_truncated_at``: byte size of the original snapshot
-      if truncation fired; None otherwise.
-    - ``agent_output``: serialized agent output dict (typed Pydantic
-      model dumped via ``model_dump()``). Includes reasoning, tool
-      calls, final structured decision. For deterministic decisions,
-      the decision verdict (chosen trigger / sizing / veto verdict).
-
-    Use :func:`is_llm_decision` to discriminate LLM vs deterministic at
-    read time — consumers (cost telemetry, replay harness, LLM-as-judge,
-    rationale clustering) gate on it to skip deterministic rows.
+    :func:`is_llm_decision` tells LLM rows from deterministic ones.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -157,31 +113,21 @@ class DecisionArtifact(BaseModel):
     input_data_summary: str | None = None
     input_data_truncated_at: int | None = Field(default=None, ge=0)
     agent_output: dict[str, object]
-    # Reproducibility provenance (optional, additive). Stamp the producing
-    # code revision + the data snapshot/version the agent's inputs were
-    # built from, so a later faithful replay can re-run against the SAME
-    # code + data by construction (the SOTA reproducibility contract —
-    # MLflow/DVC-style: run = code SHA + data version). ``None`` on artifacts
-    # written before the producer populates them; consumers must tolerate
-    # absence. See ROADMAP L4567 (reproducible-replay arc).
+    # Reproducibility provenance: the code revision plus the data version the
+    # inputs came from, so a replay re-runs the same run by construction.
+    # ``None`` when the producer does not populate them.
     code_sha: str | None = None
     data_snapshot_id: str | None = None
-    # The join to the ``llm_trace.v1`` record of the call that produced this
-    # decision (optional, additive; alpha-engine-config-I12312). ``trace_id``
-    # is the W3C trace id (32 hex), shared by every call in a run;
-    # ``span_id`` (16 hex) names the one call. ``None`` for deterministic
-    # decisions and for producers not yet tracing.
+    # Join to the ``llm_trace.v1`` record of the producing call: ``trace_id``
+    # is the W3C trace id (32 hex) shared by a run, ``span_id`` (16 hex) names
+    # the one call. ``None`` for deterministic decisions and untraced calls.
     trace_id: str | None = None
     span_id: str | None = None
 
     @model_validator(mode="after")
     def _llm_fields_paired(self) -> DecisionArtifact:
         """``model_metadata`` and ``full_prompt_context`` must both be
-        present (LLM agent) or both be ``None`` (deterministic decision).
-
-        Catches the silent-bug case where an LLM-agent producer accidentally
-        omits one of the two fields. Deterministic-producer callers pass
-        ``None`` for both, explicitly, by convention.
+        present or both be ``None``; catches an LLM producer omitting one.
         """
         if (self.model_metadata is None) != (self.full_prompt_context is None):
             raise ValueError(
@@ -195,22 +141,12 @@ class DecisionArtifact(BaseModel):
 
 
 def is_llm_decision(artifact: DecisionArtifact) -> bool:
-    """True iff ``artifact`` was produced by an LLM agent (vs a deterministic
-    decision).
+    """True if ``artifact`` came from an LLM agent rather than a deterministic
+    decision.
 
-    Consumers gate on this to skip rows they can't or shouldn't process:
-
-    - **Cost telemetry** — skips deterministic rows ($0 cost, 0 tokens).
-    - **Replay harness** — deterministic decisions don't replay through an
-      LLM model; dispatch to a different replay path (or skip).
-    - **LLM-as-judge** — judge has nothing to evaluate without a prompt.
-    - **Rationale clustering** — clustering needs the reasoning text inside
-      ``agent_output``, which deterministic rows don't carry.
-
-    Discrimination rule: ``model_metadata is not None``. The
-    :meth:`DecisionArtifact._llm_fields_paired` validator guarantees that
-    ``model_metadata`` and ``full_prompt_context`` are both present or both
-    ``None``, so either field is sufficient to decide.
+    Consumers gate on this to skip deterministic rows: cost telemetry ($0,
+    0 tokens), the replay harness (no model to replay), LLM-as-judge (no
+    prompt) and rationale clustering (no reasoning text in ``agent_output``).
     """
     return artifact.model_metadata is not None
 
@@ -219,8 +155,8 @@ def is_llm_decision(artifact: DecisionArtifact) -> bool:
 
 
 def _serialized_size(payload: dict[str, object]) -> int:
-    """JSON-serialize and return the byte length. Used as the size metric
-    for the cap check (matches what S3 will actually store)."""
+    """JSON-serialized byte length of ``payload`` — what S3 stores, so the
+    cap is checked against the same number."""
     return len(json.dumps(payload, default=str).encode("utf-8"))
 
 
@@ -228,37 +164,25 @@ def truncate_snapshot(
     payload: dict[str, object],
     cap_bytes: int = _INPUT_SNAPSHOT_DEFAULT_CAP_BYTES,
 ) -> tuple[dict[str, object], int | None]:
-    """Truncate ``payload`` to fit under ``cap_bytes`` when serialized to JSON.
+    """Truncate ``payload`` to fit under ``cap_bytes`` as JSON.
 
-    Strategy:
+    Returns ``(payload, None)`` when it already fits. Otherwise drops the
+    largest top-level field repeatedly, replacing each with a
+    ``{"_truncated": True, "original_field": <name>, "original_size_bytes":
+    <N>}`` marker, and returns the result with the pre-truncation byte size,
+    which the caller stores on ``DecisionArtifact.input_data_truncated_at``.
 
-    1. If serialized size ≤ ``cap_bytes`` → return ``(payload, None)``.
-       No truncation marker.
-    2. Otherwise, repeatedly drop the largest top-level field by size and
-       replace it with a ``{"_truncated": True, "original_field": <name>,
-       "original_size_bytes": <N>}`` marker until under cap.
-    3. Return ``(truncated_payload, original_size)`` where ``original_size``
-       is the pre-truncation byte size — the wrapper stores this on
-       ``DecisionArtifact.input_data_truncated_at`` so consumers can detect
-       truncation.
-
-    Replay correctness note: a truncated artifact loses the dropped fields,
-    so replay against a different model would feed it different inputs and
-    produce non-comparable output. The truncation marker is a flag for
-    consumers to skip replay on truncated artifacts (or fall back to the
-    summary view). Steady-state agent inputs (sector_quant ~10-50KB,
-    macro_economist ~20-50KB, sector_qual ~300-400KB) are well under the
-    1 MB default cap; truncation is a safety net for pathological cases,
-    not the steady-state path.
+    A truncated artifact cannot be replayed faithfully — it no longer feeds
+    the same inputs — so the marker tells consumers to skip replay or fall
+    back to the summary. Normal inputs are far smaller than the cap.
     """
     original_size = _serialized_size(payload)
     if original_size <= cap_bytes:
         return payload, None
 
-    # Truncation: drop largest top-level field, replace with marker, repeat.
+    # Truncation drops the largest top-level field, marks it, and repeats.
     truncated = dict(payload)
     while _serialized_size(truncated) > cap_bytes:
-        # Find largest top-level field by serialized size.
         sized_fields = [
             (k, _serialized_size({k: v}))
             for k, v in truncated.items()
@@ -268,8 +192,7 @@ def truncate_snapshot(
             )
         ]
         if not sized_fields:
-            # Every field is already a truncation marker; pathological case.
-            # Replace whole payload with a single marker.
+            # Every field is a truncation marker already; collapse to one.
             truncated = cast(
                 dict[str, object],
                 {
@@ -280,7 +203,7 @@ def truncate_snapshot(
                 },
             )
             break
-        sized_fields.sort(key=lambda x: -x[1])  # largest first
+        sized_fields.sort(key=lambda x: -x[1])
         largest_field, largest_size = sized_fields[0]
         truncated[largest_field] = {
             "_truncated": True,
@@ -301,11 +224,9 @@ _DEFAULT_S3_PREFIX = "decision_artifacts"
 class DecisionCaptureWriteError(RuntimeError):
     """Raised when the S3 write of a captured ``DecisionArtifact`` fails.
 
-    Per ``feedback_no_silent_fails``, the capture path does not swallow
-    S3 errors — every captured artifact must land or the run hard-fails.
-    Callers that wish to make capture best-effort should catch this
-    exception explicitly at the call site (and add a CloudWatch metric
-    so silent capture loss is observable).
+    Capture never swallows S3 errors: an artifact must land or the run
+    hard-fails. A caller that makes capture best-effort catches this and
+    alerts on it, so loss stays visible.
     """
 
 
@@ -318,13 +239,9 @@ def _build_s3_key(
 ) -> str:
     """Compute the canonical S3 key for a captured artifact.
 
-    Format: ``{s3_prefix}/{YYYY}/{MM}/{DD}/{agent_id}/{run_id}.json``
-
-    Date-partitioned by capture date (UTC) so consumers (replay harness,
-    rationale clustering, LLM-as-judge) can window by day cheaply.
-    Per-agent partitioning lets a single agent's corpus be queried
-    independently. ``run_id`` is the leaf so all artifacts from one
-    pipeline run can be discovered by listing the directory.
+    Format: ``{s3_prefix}/{YYYY}/{MM}/{DD}/{agent_id}/{run_id}.json``, dated
+    by the UTC capture day and grouped by agent, so one day's or one agent's
+    corpus is a cheap listing.
     """
     yyyy = capture_dt.strftime("%Y")
     mm = capture_dt.strftime("%m")
@@ -353,73 +270,50 @@ def capture_decision(
 ) -> str:
     """Construct a :class:`DecisionArtifact` and write it to S3.
 
-    Returns the S3 key the artifact was written to. Raises
-    :exc:`DecisionCaptureWriteError` on any S3 failure — the caller MUST
-    NOT swallow this silently per ``feedback_no_silent_fails``.
+    Returns the S3 key written to. Raises :exc:`DecisionCaptureWriteError` on
+    any S3 failure; the caller must not swallow it.
 
     Parameters
     ----------
-    run_id
-        Unique-per-pipeline-invocation identifier. Ties artifacts from
-        multiple agents in one run together.
-    agent_id
-        Identifies which agent produced this — e.g. ``"sector_quant"``,
-        ``"sector_qual"``, ``"macro_economist"``, ``"ic_cio"``,
-        ``"executor:entry_triggers"``, ``"executor:risk_guard"``.
-    model_metadata
-        Model identifier + token counts + cost. Pass ``None`` for
-        deterministic decisions (e.g. ``executor:*`` algorithmic agents).
-        Must be paired with ``full_prompt_context`` — both ``None`` or
-        both populated; half-populated raises.
-    full_prompt_context
-        System prompt + user prompt + tool definitions seen by the agent.
-        Pass ``None`` for deterministic decisions; paired with
-        ``model_metadata``.
+    run_id, agent_id
+        The run (shared by every agent in one pipeline invocation) and the
+        agent that produced the decision.
+    model_metadata, full_prompt_context
+        Model, token counts, cost and prompt. Both ``None`` for a
+        deterministic decision; half-populated raises.
     input_data_snapshot
-        Full input payload — load-bearing for replay correctness. Will
-        be truncated to ``snapshot_cap_bytes`` if oversized; truncation
-        is recorded in ``DecisionArtifact.input_data_truncated_at``.
+        The input payload, load-bearing for replay. Truncated to
+        ``snapshot_cap_bytes`` if larger, recorded in
+        ``DecisionArtifact.input_data_truncated_at``.
     agent_output
-        Serialized agent output dict (typed Pydantic model dumped via
+        The agent's output dict (a Pydantic model dumped via
         ``model_dump()``).
     input_data_summary
-        Optional human-readable summary derived deterministically from
-        the typed input model. Not load-bearing for replay; useful for
-        dashboards + click-through views.
+        Optional text summary of the input, derived without an LLM. Useful
+        for dashboards; not load-bearing for replay.
     code_sha, data_snapshot_id
-        Optional reproducibility provenance — the producing code revision
-        and the data snapshot/version the agent's inputs were built from.
-        Stamp both so a later faithful replay re-runs against the SAME
-        code + data by construction. ``None`` when the producer hasn't
-        wired them yet; consumers must tolerate absence.
+        Optional provenance: the producing code revision and the data
+        snapshot the inputs came from, so a later replay re-runs against the
+        same code and data. Consumers must tolerate ``None``.
     trace_id, span_id
-        Optional join to the ``llm_trace.v1`` record of the LLM call that
-        produced this decision — copy ``LLMResult.trace_id`` /
-        ``LLMResult.span_id``. ``None`` when the call was not traced.
+        Optional join to the ``llm_trace.v1`` record of the call (copy
+        ``LLMResult.trace_id`` / ``LLMResult.span_id``). ``None`` when the
+        call was not traced.
     s3_bucket, s3_prefix
-        S3 location overrides. Defaults to
-        ``s3://<research-bucket>/decision_artifacts/`` per the
-        workstream design.
+        S3 location overrides.
     s3_client
-        For testing — pass a moto-mocked or otherwise stubbed boto3 S3
-        client. Defaults to ``boto3.client("s3")`` if not provided.
+        For testing: a stubbed boto3 S3 client. Defaults to
+        ``boto3.client("s3")``.
     timestamp
-        For testing — pass a fixed UTC datetime. Defaults to
-        ``datetime.now(timezone.utc)`` if not provided.
+        For testing: a fixed UTC datetime. Defaults to now.
     snapshot_cap_bytes
-        Override the default 1MB truncation cap.
-
-    Returns
-    -------
-    str
-        The S3 key the artifact was written to (e.g.
-        ``"decision_artifacts/2026/04/29/sector_quant/run-abc123.json"``).
+        Override the default 1 MB truncation cap.
 
     Raises
     ------
     DecisionCaptureWriteError
-        If the S3 ``PutObject`` call fails for any reason
-        (BotoCoreError, ClientError including AccessDenied, etc.).
+        If the S3 ``PutObject`` call fails (``BotoCoreError`` or
+        ``ClientError``, including ``AccessDenied``).
     """
     capture_dt = timestamp if timestamp is not None else datetime.now(timezone.utc)
 

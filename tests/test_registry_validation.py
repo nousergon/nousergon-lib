@@ -180,6 +180,40 @@ def test_port_registry_drift_compares_watchdog_and_budget(tmp_path, capsys):
     assert "array does not include 8123" in capsys.readouterr().err
 
 
+def test_port_registry_drift_counts_release_capped_units_with_a_port(tmp_path, capsys):
+    from nousergon_lib.registry_validation import check_port_registry_drift
+
+    registry = write_yaml(
+        tmp_path / "ports.yml",
+        {
+            "services": [
+                {"service": "demo.service", "port": 8123, "status": "active", "owner_repo": "demo"},
+                {"service": "pinned.service", "port": 8124, "status": "active", "owner_repo": "demo"},
+            ]
+        },
+    )
+    budget_doc = {
+        "services": [{"unit": "demo.service", "port": 8123}],
+        "release_capped": [
+            {"unit": "pinned.service", "memory_max": "64M", "port": 8124},
+            {"unit": "legacy.service", "memory_max": "64M"},
+        ],
+    }
+    budget = write_yaml(tmp_path / "budget.yml", budget_doc)
+    watchdog = tmp_path / "watchdog.sh"
+    watchdog.write_text("SERVICES=(demo.service pinned.service)\nPORTS=(8123 8124)\n", encoding="utf-8")
+    args = ["--registry", registry, "--budget", budget, "--watchdog", str(watchdog), "--owner", "demo"]
+    assert check_port_registry_drift.main(args) == 0
+    assert "2 budgeted services" in capsys.readouterr().out
+
+    budget_doc["release_capped"][0]["port"] = 8125
+    write_yaml(tmp_path / "budget.yml", budget_doc)
+    with pytest.raises(SystemExit) as raised:
+        check_port_registry_drift.main(args)
+    assert raised.value.code == 1
+    assert "'pinned.service' is port 8125 in budget.yaml" in capsys.readouterr().err
+
+
 def test_cadence_drift_uses_configured_symbols_and_artifact_ids(tmp_path, capsys):
     import json
 

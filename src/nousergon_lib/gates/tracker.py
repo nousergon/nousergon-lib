@@ -1,16 +1,14 @@
 """The rolling-issue adapter: comment, create, rewrite a body — never close.
 
-Lifted from `crucible/crucible/tracker.py` on its second adoption
-(`shared-code-policy`, commissioned by `alpha-engine-config-I10951`). What
-moved is the WIRE: request construction, credential resolution, the
-find-or-create by title, and the three mutating calls. What did not move is
-any caller's vocabulary — the repository, the environment-variable names and
-the issue title are all constructor arguments or call arguments, so nothing
-here names crucible.
+Lifted from crucible. What moved is the WIRE: request construction, credential
+resolution, the find-or-create by title, and the three mutating calls. What did
+not move is any caller's vocabulary — the repository, the environment-variable
+names and the issue title are all constructor arguments or call arguments, so
+nothing here names one system.
 
 **It may comment, create, and rewrite a body. It may never close.** Closing
-or reopening an issue is a human's authority (`principles.md` §3.2). A
-machine comment is a RECORD, not a closure. The mutating requests this module
+or reopening an issue is a human's authority. A machine comment is a RECORD,
+not a closure. The mutating requests this module
 can construct are a ``POST`` to an issue's ``/comments``, a ``POST`` creating
 an issue, and a ``PATCH`` on ``/issues/{n}`` whose payload is the LITERAL
 ``{"body": ...}`` — never a caller-supplied dict, so it cannot carry
@@ -35,9 +33,11 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import cast
+
+from nousergon_lib.gates.store import JsonObject, as_json_object
 
 __all__ = [
     "API_ROOT",
@@ -93,6 +93,17 @@ COMMENT_PAGE_CEILING = 10
 Opener = Callable[[urllib.request.Request], "tuple[int, bytes]"]
 
 
+def _field(document: object, name: str) -> object:
+    """``name`` out of a decoded JSON answer, or ``None`` when it has none.
+
+    An answer that is not a JSON object carries no field at all, so every
+    reader below narrows through this one place rather than testing the shape
+    of the document at each call.
+    """
+    fields: JsonObject | None = as_json_object(document)
+    return None if fields is None else fields.get(name)
+
+
 class TrackerError(RuntimeError):
     """A tracker call that could not be performed.
 
@@ -128,10 +139,9 @@ class TrackerConfig:
     #: The exact operator step that grants this adapter its credential, in the
     #: caller's own vocabulary (which stack, which role, which repo variable).
     #: Appended verbatim to every credential-absence message, because an
-    #: operator step recorded in an issue and nowhere else is
-    #: `alpha-engine-config-I1906` — closed as *fixed* on a PR whose command
-    #: was never run. Empty is legal and means the caller has nothing shorter
-    #: to say than the two variable names already in the message.
+    #: operator step recorded in an issue and nowhere else is a step nobody
+    #: runs. Empty is legal and means the caller has nothing shorter to say
+    #: than the two variable names already in the message.
     grant_hint: str = ""
 
 
@@ -243,7 +253,7 @@ class Tracker:
         *,
         token: str,
         method: str = "GET",
-        payload: dict[str, Any] | None = None,
+        payload: Mapping[str, object] | None = None,
     ) -> tuple[int, bytes]:
         """The one request builder every call goes through.
 
@@ -267,7 +277,7 @@ class Tracker:
         *,
         token: str,
         method: str = "GET",
-        payload: dict[str, Any] | None = None,
+        payload: Mapping[str, object] | None = None,
     ) -> tuple[int, bytes]:
         return self._send(
             f"{API_ROOT}/repos/{self.config.repo}{path}",
@@ -277,7 +287,7 @@ class Tracker:
         )
 
     @staticmethod
-    def _decode(body: bytes, *, doing: str) -> Any:
+    def _decode(body: bytes, *, doing: str) -> object:
         try:
             return json.loads(body.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -320,14 +330,14 @@ class Tracker:
         if status != 200:
             raise TrackerError(f"GitHub answered {status} {doing}: {body.decode('utf-8', 'replace')[:200]}")
         document = self._decode(body, doing=doing)
-        items = document.get("items") if isinstance(document, dict) else None
+        items = _field(document, "items")
         if not isinstance(items, list):
             raise TrackerError(f"{doing} answered with no `items` list: {document!r}")
         exact: list[tuple[int, str]] = []
-        for item in cast(list[object], items):
-            if not isinstance(item, dict):
+        for item in cast("list[object]", items):
+            fields = as_json_object(item)
+            if fields is None:
                 continue
-            fields = cast(dict[str, object], item)
             number = fields.get("number")
             if fields.get("title") == title and isinstance(number, int):
                 exact.append((number, str(fields.get("state"))))
@@ -388,7 +398,7 @@ class Tracker:
             document = self._decode(body, doing=f"reading {repo}#{issue}")
         except TrackerError as exc:
             return IssueRead(None, str(exc), access_problem=True)
-        state = document.get("state") if isinstance(document, dict) else None
+        state = _field(document, "state")
         if state not in ISSUE_STATES:
             return IssueRead(
                 None,
@@ -426,8 +436,12 @@ class Tracker:
             document = self._decode(body, doing=doing)
             if not isinstance(document, list):
                 raise TrackerError(f"{doing} answered with a {type(document).__name__}, not a list")
-            bodies.extend(str(item.get("body") or "") for item in document if isinstance(item, dict))
-            if len(document) < COMMENT_PAGE_SIZE:
+            comments = cast("list[object]", document)
+            for comment in comments:
+                fields = as_json_object(comment)
+                if fields is not None:
+                    bodies.append(str(fields.get("body") or ""))
+            if len(comments) < COMMENT_PAGE_SIZE:
                 return bodies
         raise TrackerError(
             f"{repo}#{issue} carries more than {COMMENT_PAGE_CEILING * COMMENT_PAGE_SIZE} comments; "
@@ -464,7 +478,7 @@ class Tracker:
         if status != 201:
             raise TrackerError(f"GitHub answered {status} {doing}: {raw.decode('utf-8', 'replace')[:200]}")
         document = self._decode(raw, doing=doing)
-        number = document.get("number") if isinstance(document, dict) else None
+        number = _field(document, "number")
         if not isinstance(number, int):
             raise TrackerError(
                 f"the issue {title!r} was created in {repo} but the answer carries no usable `number`: {document!r}"
@@ -510,7 +524,7 @@ class Tracker:
         if status != 201:
             raise TrackerError(f"GitHub answered {status} {doing}: {raw.decode('utf-8', 'replace')[:200]}")
         document = self._decode(raw, doing=doing)
-        url = document.get("html_url") if isinstance(document, dict) else None
+        url = _field(document, "html_url")
         if not isinstance(url, str) or not url:
             raise TrackerError(
                 f"the comment on {repo}#{issue} was accepted but carries no html_url, so the "

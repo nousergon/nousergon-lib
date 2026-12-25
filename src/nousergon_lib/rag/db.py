@@ -47,14 +47,13 @@ def coerce_embedding(value: object) -> NDArray[np.float32]:
     pgvector's read representation has flip-flopped across builds — a numpy
     ndarray in most versions, a plain ``list`` in some, a naked
     ``pgvector.Vector`` (which has NO numpy interop: no
-    ``__array__``/``__len__``/``__iter__``) in the build that resolved on the
-    weekly data spot, and a raw bracketed *string* when the codec never
-    registered at all. Any consumer that SELECTs a ``vector`` column and does
-    the natural ``np.array(value, dtype=np.float32)`` therefore crashes with
+    ``__array__``/``__len__``/``__iter__``) in certain builds, and a raw
+    bracketed *string* when the codec never registered at all. Any consumer
+    that SELECTs a ``vector`` column and does the natural
+    ``np.array(value, dtype=np.float32)`` therefore crashes with
     ``TypeError: float() argument must be ... not 'Vector'`` the moment the
-    build shifts under it (the 2026-07-11 weekly-freshness break at RAG Step
-    8/9, filing change detection). Route every embedding read through here so
-    that class of crash cannot recur regardless of which representation the
+    build shifts under it. Route every embedding read through here so that
+    class of crash cannot recur regardless of which representation the
     active pgvector/psycopg2 build hands back.
 
     Accepts a numpy ndarray, a ``pgvector.Vector`` (normalized via its
@@ -76,7 +75,7 @@ def coerce_embedding(value: object) -> NDArray[np.float32]:
             "connection, so a stringified vector was returned. Refusing to "
             "silently parse it — read vectors through "
             "nousergon_lib.rag.get_connection (which registers the codec) with "
-            "pgvector installed. This is fail-loud on purpose (config#2221)."
+            "pgvector installed. This is fail-loud on purpose."
         )
     if hasattr(value, "to_numpy"):  # pgvector.Vector — not numpy-coercible
         value = cast(_ToNumpy, value).to_numpy()
@@ -90,10 +89,10 @@ def _get_url() -> str:
     if _database_url is None:
         from krepis.secrets import get_secret
 
-        # RAG_DATABASE_URL is a pinned secret (alpha-engine-config-I7925) —
-        # resolve through the sanctioned SSM-with-env-fallback path rather
-        # than a literal os.environ.get, which consumer repos' CI forbids
-        # in-repo but could not see inside this installed library.
+        # RAG_DATABASE_URL is a pinned secret — resolve through the sanctioned
+        # SSM-with-env-fallback path rather than a literal os.environ.get,
+        # which consumer repos' CI forbids in-repo but could not see inside
+        # this installed library.
         _database_url = get_secret("RAG_DATABASE_URL", required=False)
         if not _database_url:
             raise RuntimeError("RAG_DATABASE_URL not set — cannot connect to vector DB")
@@ -113,15 +112,15 @@ def get_connection() -> Generator[connection, None, None]:
     (ndarray / list / naked ``pgvector.Vector`` / raw string). Do NOT rely on
     the codec's output type. The ENFORCED guarantee lives in
     :func:`coerce_embedding`: normalize every embedding you read through it and
-    the representation-fragility can't reach your arithmetic (config#2221).
+    the representation-fragility can't reach your arithmetic.
     """
     conn = psycopg2.connect(_get_url())
     # Best-effort: register pgvector's psycopg2 codec so SELECTs on `vector`
     # columns deserialize to numpy arrays where the resolved build supports it.
     # This is NOT the guarantee — the codec's read representation is build-
-    # dependent (see get_connection docstring / config#2221); coerce_embedding
-    # is the enforced normalization. Must run per-connection because psycopg2
-    # scopes type adapters to the connection.
+    # dependent (see get_connection docstring); coerce_embedding is the
+    # enforced normalization. Must run per-connection because psycopg2 scopes
+    # type adapters to the connection.
     register_vector(conn)
     try:
         yield conn
@@ -141,13 +140,6 @@ def execute_query(sql: str, params: Sequence[object] = ()) -> list[dict[str, obj
             return [dict(row) for row in cur.fetchall()]
 
 
-def execute_insert(sql: str, params: Sequence[object] = ()) -> None:
-    """Execute an INSERT/UPDATE statement."""
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(sql, params)
-
-
 def execute_batch(sql: str, params_list: Sequence[Sequence[object]]) -> None:
     """Execute a batch of INSERT statements efficiently."""
     with get_connection() as conn:
@@ -158,12 +150,10 @@ def execute_batch(sql: str, params_list: Sequence[Sequence[object]]) -> None:
 def is_available() -> bool:
     """Check if the RAG database is reachable. Never raises.
 
-    NOTE (2026-04-14): currently has zero callers inside alpha-engine-data.
-    The ingestion pipelines call ``get_connection()`` directly, which
-    hard-fails on connect errors (correct behavior while the system is
-    unstable). Kept in the module in case retrieval-side consumers want
-    a non-raising probe; flag for deletion if still unused after the
-    cross-repo audit completes.
+    Currently has zero callers in the ingestion pipeline, which calls
+    ``get_connection()`` directly and hard-fails on connect errors (correct
+    behavior while the system is unstable). Kept in the module in case
+    retrieval-side consumers want a non-raising probe.
     """
     try:
         with get_connection() as conn:

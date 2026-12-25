@@ -7,17 +7,16 @@ scored over) was, until this module, encoded in scattered **wide-suffixed
 column names** across every producer and consumer in the fleet:
 ``beat_spy_10d``, ``spy_21d_return``, ``return_5d``, ``log_alpha_21d``, ….
 
-That encoding IS a bug class (config#1456 root cause, EPIC config#1483):
+That encoding IS a bug class:
 
   * Changing the horizon requires a fleet-wide rename across N repos.
   * An INCOMPLETE rename **silently starves** consumers — a reader of a
-    now-dead column gets ``None``/stale rows with no error (exactly what bit
-    the fleet 2026-05-09 → June: the 10d/30d consumers ran dark for months).
+    now-dead column gets ``None``/stale rows with no error, so its consumers
+    run dark for months with nothing raised.
 
-This is the second horizon-driven fleet cutover, so per the standing "lift the
-invariant to a chokepoint after the second recurrence" rule the horizon becomes
-a **parameter**, not a schema fact. This module is that chokepoint: the one
-place that (a) pins the canonical label horizon, (b) enumerates the diagnostic
+After the second recurrence of that failure the horizon becomes a
+**parameter**, not a schema fact. This module is the chokepoint: the one place
+that (a) pins the canonical label horizon, (b) enumerates the diagnostic
 horizons, and (c) maps a horizon → its wide-column names. Consumers import from
 here instead of hardcoding ``_5d``/``_21d`` literals.
 
@@ -37,16 +36,16 @@ This module is pure stdlib (no numpy/pandas) — importable without any extra.
 
 Absorbs the embryonic ``_SHORT_OUTCOME`` / ``_LONG_OUTCOME`` /
 ``_RESOLVED_OUTCOME`` / ``_HORIZON_BLEND`` / ``_SKILL_TARGET`` constants that
-lived in ``crucible-backtester/optimizer/weight_optimizer.py`` — that module was
-the sole place the parameterization existed, which is itself evidence this is
-the right chokepoint (EPIC config#1483 Phase 1).
+lived in ``crucible-backtester/optimizer/weight_optimizer.py``. That module was
+the sole place the parameterization existed, which is itself evidence that one
+chokepoint for it is right.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
-from typing import Any
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import SupportsInt, cast
 
 __all__ = [
     "PRIMARY_HORIZON",
@@ -57,13 +56,12 @@ __all__ = [
     "PrimaryHorizonMissing",
     "DEFAULT_POLICY",
     "outcome_columns",
-    "canonical_label",
     "is_primary",
     "all_horizons",
     "skill_target_column",
 ]
 
-# ── Canonical defaults (the ratified HorizonPolicy, config#1483) ──────────────
+# ── Canonical defaults (the ratified HorizonPolicy) ───────────────────────────
 # 21 trading days, log-domain, market-relative, sector-neutral alpha. Changing
 # this is a system-wide decision, never a local override.
 PRIMARY_HORIZON: int = 21
@@ -86,7 +84,7 @@ class PrimaryHorizonMissing(RuntimeError):
 class LabelDefinition:
     """Pins WHAT the canonical label is, so a bare horizon integer can never
     masquerade as the canonical alpha. Matches the ratified ``label_definition``
-    config block (config#1483).
+    config block.
     """
 
     domain: str = "log"          # log-return domain (not simple/arithmetic)
@@ -112,9 +110,9 @@ class OutcomeColumns:
     Phase-2 dual-write is an unambiguous per-field copy.
 
     Ground truth verified against the live ``score_performance`` table
-    (research.db, 2026-06-27): ``price_{h}d``, ``return_{h}d``,
-    ``spy_{h}d_return``, ``beat_spy_{h}d``, ``eval_date_{h}d``,
-    ``log_alpha_{h}d`` (``log_alpha`` populated for the primary horizon only).
+    (research.db): ``price_{h}d``, ``return_{h}d``, ``spy_{h}d_return``,
+    ``beat_spy_{h}d``, ``eval_date_{h}d``, ``log_alpha_{h}d`` (``log_alpha``
+    populated for the primary horizon only).
     """
 
     horizon_days: int
@@ -149,7 +147,7 @@ def outcome_columns(horizon_days: int) -> OutcomeColumns:
 
 @dataclass(frozen=True)
 class HorizonPolicy:
-    """Config-driven horizon policy (the ratified ``HorizonPolicy``, config#1483).
+    """Config-driven horizon policy (the ratified ``HorizonPolicy``).
 
     The default instance (:data:`DEFAULT_POLICY`) carries the ratified fleet
     defaults; an experiment/config may build an override via
@@ -206,13 +204,7 @@ class HorizonPolicy:
         cols = outcome_columns(horizon_days)
         return cols.log_alpha if self.is_primary(horizon_days) else cols.stock_return
 
-    def resolved_gate_column(self) -> str:
-        """The column whose non-null-ness marks a resolved (canonical) outcome —
-        the starvation gate. Absorbs the backtester's ``_RESOLVED_OUTCOME``
-        (= the primary horizon's ``beat_spy`` column)."""
-        return outcome_columns(self.primary_horizon).beat_spy
-
-    def require_primary_present(self, resolved_horizons: Any) -> None:
+    def require_primary_present(self, resolved_horizons: Iterable[SupportsInt | str]) -> None:
         """Fail-loud if the canonical primary horizon is absent from a produced/
         resolved horizon set. Diagnostic absence is tolerated (graceful-empty);
         only the primary raises :class:`PrimaryHorizonMissing`.
@@ -226,7 +218,7 @@ class HorizonPolicy:
             )
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> HorizonPolicy:
+    def from_mapping(cls, data: Mapping[str, object]) -> HorizonPolicy:
         """Build a policy from a config mapping (the ratified YAML shape)::
 
             primary_horizon: 21
@@ -237,7 +229,7 @@ class HorizonPolicy:
               neutralization: sector
 
         Unknown top-level keys raise (a typo'd key in a live config that
-        silently no-ops is the exact failure mode this EPIC exists to kill).
+        silently no-ops would otherwise leave the defaults in force).
         """
         known = {"primary_horizon", "diagnostic_horizons", "label_definition"}
         unknown = set(data) - known
@@ -250,19 +242,22 @@ class HorizonPolicy:
         if label_data is None:
             label = LabelDefinition()
         else:
-            label_unknown = set(label_data) - {"domain", "relative_to", "neutralization"}
+            label_fields = cast("Mapping[str, str]", label_data)
+            label_unknown = set(label_fields) - {"domain", "relative_to", "neutralization"}
             if label_unknown:
                 raise ValueError(
                     f"unknown label_definition key(s): {sorted(label_unknown)}"
                 )
-            label = LabelDefinition(**label_data)
+            label = LabelDefinition(**label_fields)
         return cls(
-            primary_horizon=int(data.get("primary_horizon", PRIMARY_HORIZON)),
-            diagnostic_horizons=tuple(data.get("diagnostic_horizons", DIAGNOSTIC_HORIZONS)),
+            primary_horizon=int(cast("int | str", data.get("primary_horizon", PRIMARY_HORIZON))),
+            diagnostic_horizons=tuple(
+                cast("Iterable[int]", data.get("diagnostic_horizons", DIAGNOSTIC_HORIZONS))
+            ),
             label=label,
         )
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(self) -> dict[str, object]:
         """Round-trippable with :meth:`from_mapping`."""
         return {
             "primary_horizon": self.primary_horizon,
@@ -270,22 +265,12 @@ class HorizonPolicy:
             "label_definition": self.label.as_dict(),
         }
 
-    def with_overrides(self, **kwargs: Any) -> HorizonPolicy:
-        """Return a copy with fields replaced (re-runs validation)."""
-        return replace(self, **kwargs)
-
-
 # The ratified fleet-default policy — the 90% import for consumers that just want
 # "the horizons" without threading a config object.
 DEFAULT_POLICY = HorizonPolicy()
 
 
 # ── Module-level convenience bound to DEFAULT_POLICY ──────────────────────────
-def canonical_label() -> LabelDefinition:
-    """The canonical label definition (log-domain, SPY-relative, sector-neutral)."""
-    return DEFAULT_POLICY.label
-
-
 def is_primary(horizon_days: int) -> bool:
     """True iff ``horizon_days`` is the canonical primary horizon (default policy)."""
     return DEFAULT_POLICY.is_primary(horizon_days)

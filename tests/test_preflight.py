@@ -114,64 +114,6 @@ def test_check_s3_bucket_failure_raises():
             p.check_s3_bucket()
 
 
-# ── check_s3_key ─────────────────────────────────────────────────────────
-
-
-def test_check_s3_key_exists():
-    p = _Concrete("bkt")
-    mock_client = mock.Mock()
-    mock_client.head_object.return_value = {
-        "LastModified": datetime.now(timezone.utc),
-    }
-    with mock.patch("boto3.client", return_value=mock_client):
-        p.check_s3_key("some/key")
-
-
-def test_check_s3_key_missing_raises():
-    from botocore.exceptions import ClientError
-    p = _Concrete("bkt")
-    mock_client = mock.Mock()
-    mock_client.head_object.side_effect = ClientError(
-        {"Error": {"Code": "404", "Message": "Not Found"}}, "HeadObject"
-    )
-    with mock.patch("boto3.client", return_value=mock_client):
-        with pytest.raises(RuntimeError, match="does not exist"):
-            p.check_s3_key("some/key")
-
-
-def test_check_s3_key_stale_raises():
-    p = _Concrete("bkt")
-    mock_client = mock.Mock()
-    mock_client.head_object.return_value = {
-        "LastModified": datetime.now(timezone.utc) - timedelta(days=10),
-    }
-    with mock.patch("boto3.client", return_value=mock_client):
-        with pytest.raises(RuntimeError, match="10 days stale"):
-            p.check_s3_key("some/key", max_age_days=4)
-
-
-def test_check_s3_key_fresh_passes():
-    p = _Concrete("bkt")
-    mock_client = mock.Mock()
-    mock_client.head_object.return_value = {
-        "LastModified": datetime.now(timezone.utc) - timedelta(days=2),
-    }
-    with mock.patch("boto3.client", return_value=mock_client):
-        p.check_s3_key("some/key", max_age_days=4)
-
-
-def test_check_s3_key_non_404_error_raises_generic():
-    from botocore.exceptions import ClientError
-    p = _Concrete("bkt")
-    mock_client = mock.Mock()
-    mock_client.head_object.side_effect = ClientError(
-        {"Error": {"Code": "AccessDenied"}}, "HeadObject"
-    )
-    with mock.patch("boto3.client", return_value=mock_client):
-        with pytest.raises(RuntimeError, match="unreachable"):
-            p.check_s3_key("some/key")
-
-
 # ── check_ib_paper_account ───────────────────────────────────────────────
 
 

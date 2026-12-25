@@ -13,6 +13,15 @@ publishes the record and sets the exit status. This module states:
   its last good reading, with that reading's own time, so ``run_check`` makes it unknown once that is
   older than ``max_unread_hours``.
 * ``document``. ``unknown`` when it could not be read or written. The figures are in the lines anyway.
+
+The YAML config is :class:`nousergon_lib.spend.models.SpendConfig`. The caller needs read, write and list permission
+on the prefix of the document. A threshold passed after the month's last run is not reported.
+
+A figure below one read earlier in the month counts as unread. If the provider really corrected its bill, delete the
+month's document: every line then reports again each threshold that it is past.
+
+While the check already fails, a service that sends a message only when the status changes says nothing about a new
+threshold. Read the record.
 """
 
 from __future__ import annotations
@@ -28,24 +37,20 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-import yaml
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.aws_region import resolve_region
-from pydantic import ValidationError
 
+from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.spend.meters import Secret, deepinfra
 from nousergon_lib.spend.models import DeepInfraSource, Document, LastRead, Row, SpendConfig, SpendError
 from nousergon_lib.spend.store import DocumentStore
+from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
 #: A run that takes longer than this has not shown that its document is current.
 MAX_AGE = timedelta(hours=1)
-
-
-def _log(config: SpendConfig, step: str, run_id: str, **fields: object) -> None:
-    print(json.dumps({"component": config.check_id, "step": step, "run_id": run_id, **fields}), flush=True)
 
 
 def _reason(exc: Exception) -> str:
@@ -121,12 +126,12 @@ def measure(
     for source in config.sources:
         row = read_line(source, before.get(source.line), now, secret)
         rows.append(row)
-        _log(config, "read", run_id, line=row.key, mtd_cost_usd=row.mtd_cost_usd, error=row.error)
+        step_log(config.check_id, "read", run_id, line=row.key, mtd_cost_usd=row.mtd_cost_usd, error=row.error)
     document = Document(period=_period(now), as_of=now, check_id=config.check_id, run_id=run_id, providers=rows)
     if publish and not unread:
         try:
             store.save(document)
-            _log(config, "store", run_id, lines=len(rows))
+            step_log(config.check_id, "store", run_id, lines=len(rows))
         except Exception as exc:  # noqa: BLE001 - stated below, beside what the lines say
             unwritten = f"the document may not have been written: {_reason(exc)}"
     problem = unread or unwritten
@@ -140,27 +145,6 @@ def measure(
                                 max_age=MAX_AGE, final_at=now)], reported
 
 
-def _declared(loc: tuple[int | str, ...]) -> str:
-    """The start of ``loc`` that cannot come from the input: declared field names, each with a list position."""
-    names = SpendConfig.model_fields.keys() | DeepInfraSource.model_fields.keys()
-    kept: list[str] = []
-    for part in loc:
-        if part not in names and not (isinstance(part, int) and kept and kept[-1] in names):
-            break
-        kept.append(str(part))
-    return ".".join(kept) or "top level"
-
-
-def _refusal(exc: Exception) -> str:
-    """Where a config is wrong: names this package declares, and positions. Never a value or an unknown key."""
-    if isinstance(exc, ValidationError):
-        return "; ".join(f"{_declared(error['loc'])}: {error['type']}" for error in exc.errors(
-            include_url=False, include_context=False, include_input=False))
-    if isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark is not None:
-        return f"{type(exc).__name__} at line {exc.problem_mark.line + 1}"
-    return failure_location(exc)
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.spend.monitor", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -171,7 +155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = SpendConfig.model_validate(safe_load_unique(args.config.read_text(encoding="utf-8")))
     except Exception as exc:  # noqa: BLE001 - a library's own message can quote the rejected value
-        print(json.dumps({"step": "config", "error": _refusal(exc)}), flush=True)
+        print(json.dumps({"step": "config", "error": config_refusal(exc, SpendConfig, DeepInfraSource)}), flush=True)
         return 1
     now = datetime.now(timezone.utc)
     run_id = os.environ.get("INVOCATION_ID") or str(uuid4())
@@ -190,7 +174,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     def published() -> None:
         if mark_reported is not None:
             mark_reported()
-            _log(config, "reported", run_id)
+            step_log(config.check_id, "reported", run_id)
 
     return run_check(
         config.check_id, measured, label="Spend",

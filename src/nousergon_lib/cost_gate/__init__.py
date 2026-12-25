@@ -9,8 +9,6 @@ Console entry: ``nousergon-cost-gate``. See :mod:`nousergon_lib.cost_gate.cli`
 for the flags and the exit-code contract, :mod:`nousergon_lib.cost_gate.grade`
 for what each class grades, and ``data/README.md`` for where the packaged
 documents come from.
-
-Refs alpha-engine-config-I11228.
 """
 
 from __future__ import annotations
@@ -18,7 +16,6 @@ from __future__ import annotations
 from nousergon_lib.cost_gate.grade import (
     MergeBaseUnreachable,
     SsotError,
-    added_lines,
     added_with_lines,
     approved_prefixes,
     cron_interval_minutes,
@@ -42,7 +39,6 @@ __all__ = [
     "MergeBaseUnreachable",
     "ResourceMapError",
     "SsotError",
-    "added_lines",
     "added_with_lines",
     "approved_prefixes",
     "cron_interval_minutes",

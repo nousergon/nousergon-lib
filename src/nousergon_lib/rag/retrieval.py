@@ -27,7 +27,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
-from typing import Any, Literal
+from typing import Literal, cast
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ class RetrievalResult:
     combined_score: float | None = None  # blended score in hybrid mode; None for non-hybrid
     rerank_score: float | None = None    # cross-encoder score; None if rerank wasn't run
     rerank_method: str | None = None     # "cross_encoder" / None — disambiguates which reranker stamped this
-    document_id: str | None = None       # rag.documents.id of the parent document (alpha-engine-config-I12312)
+    document_id: str | None = None       # rag.documents.id of the parent document
     url: str | None = None               # rag.documents.url — where a human can read the source
 
     def as_source(
@@ -61,7 +61,7 @@ class RetrievalResult:
         text: str | None = None,
         query: str | None = None,
         retrieved_at: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         """This chunk as a citable prompt source, for the ``llm_trace.v1`` record.
 
         Returns a plain dict in the shape ``krepis.llm_trace.SourceBlock.
@@ -69,8 +69,7 @@ class RetrievalResult:
         ``text``, ``document_id``, ``uri``, ``version``, ``retrieval``,
         ``meta``), so a caller can pass it straight to an LLM call's
         ``sources=`` or to ``krepis.llm_trace.render_sources`` without this
-        module importing anything from krepis (alpha-engine-config-I12312,
-        audit §6.3 PR 2a).
+        module importing anything from krepis.
 
         The point is identity: the chunk id, the parent document id and the
         URL survive into the trace instead of being reduced to a
@@ -93,12 +92,10 @@ class RetrievalResult:
         Raises:
             ValueError: :attr:`chunk_id` or :attr:`document_id` is ``None``.
                 A source with no stable id is exactly the uncitable shape
-                this exists to end, and knowledge-integrity § Retrieval
-                provenance requires both ids or a loud failure
-                (alpha-engine-config-I12680). A caller that may hold
-                results without ids filters them first and logs what it
-                withheld, as crucible-research's ``rag_retrieval_tools``
-                does (``RAG_UNIDENTIFIED``).
+                this exists to end. Both ids are required so that an eval
+                or audit can trace a citation back to the source row.
+                A caller that may hold results without ids filters them
+                first and logs what it withheld.
         """
         if not self.chunk_id:
             raise ValueError(
@@ -110,7 +107,7 @@ class RetrievalResult:
                 "RetrievalResult.as_source: document_id is None — a cited "
                 "chunk must name its parent rag.documents row"
             )
-        retrieval: dict[str, Any] = {
+        retrieval: dict[str, object] = {
             "method": self.retrieval_method,
             "rank": rank,
             "score": self.similarity,
@@ -125,10 +122,12 @@ class RetrievalResult:
             ),
             "retrieved_at": retrieved_at,
         }
+        # A caller can build a result with a string or no date at all.
+        filed_date = cast("object", self.filed_date)
         filed = (
-            self.filed_date.isoformat()
-            if isinstance(self.filed_date, date) else (
-                str(self.filed_date) if self.filed_date is not None else None
+            filed_date.isoformat()
+            if isinstance(filed_date, date) else (
+                str(filed_date) if filed_date is not None else None
             )
         )
         return {
@@ -249,7 +248,7 @@ def retrieve(
     return results
 
 
-def _opt_str(value: Any) -> str | None:
+def _opt_str(value: object) -> str | None:
     """``str(value)`` for a UUID column, ``None`` kept as ``None``."""
     return None if value is None else str(value)
 
@@ -272,8 +271,8 @@ def _vector_search(
     where, params = _build_metadata_where(tickers, doc_types, min_date)
     # First param is the SELECT-clause vector for the similarity score; then any
     # metadata-filter params; then the ORDER BY vector + LIMIT.
-    select_params: list = [str(query_vec)]
-    order_params: list = [str(query_vec), top_k]
+    select_params: list[object] = [str(query_vec)]
+    order_params: list[object] = [str(query_vec), top_k]
     # S608 false positive: `where` is built by _build_metadata_where, which
     # only ever composes fixed column/operator strings ("d.ticker = ANY(%s)"
     # etc.) — every actual value flows through the %s placeholders passed to
@@ -356,9 +355,9 @@ def _keyword_search(
         where = f"{where} AND {fts_clause}"
     else:
         where = f"WHERE {fts_clause}"
-    rank_params: list = [query]   # ts_rank_cd query in SELECT
-    fts_params: list = [query]    # OR-tsquery in WHERE
-    order_params: list = [top_k]
+    rank_params: list[object] = [query]   # ts_rank_cd query in SELECT
+    fts_params: list[object] = [query]    # OR-tsquery in WHERE
+    order_params: list[object] = [top_k]
     # S608 false positive: same as _vector_search above — `where` and
     # `or_tsquery` are fixed SQL-fragment strings (column names, PG function
     # calls, %s placeholders), never user data. Actual values flow through
@@ -412,9 +411,9 @@ def _blend(
     Missing-side handling: a chunk that appears only in the vector list
     has ``keyword_score=None`` pre-blend → 0.0 after normalization. The
     weighted blend then leans entirely on the vector side for that chunk
-    (and vice versa). This is the standard convention; the eval harness
-    in PR 4 will expose whether it's the right choice or whether RRF
-    (Reciprocal Rank Fusion) better fits the corpus.
+    (and vice versa). This is the standard convention; eval results
+    will determine whether RRF (Reciprocal Rank Fusion) better fits the
+    corpus.
 
     Pure function: no DB / network. Easy to test.
     """
@@ -497,14 +496,14 @@ def _build_metadata_where(
     tickers: list[str] | None,
     doc_types: list[str] | None,
     min_date: date | None,
-) -> tuple[str, list]:
+) -> tuple[str, list[object]]:
     """Build the metadata pre-filter WHERE clause + param list.
 
     Returns ('', []) when no filters apply. Caller composes additional
     conditions (e.g. FTS @@) on top of the returned WHERE string.
     """
     conditions: list[str] = []
-    params: list = []
+    params: list[object] = []
     if tickers:
         conditions.append("d.ticker = ANY(%s)")
         params.append(tickers)
@@ -532,9 +531,9 @@ def document_exists(
     """Check if a document has already been ingested (dedup).
 
     ``external_id`` is the per-article identity news ingestion must pass
-    (config#2957) — without it, distinct same-day articles for one
-    (ticker, source) collapse onto a single existing row. Every other
-    doc_type omits it; the query keys on the original 4-column shape.
+    — without it, distinct same-day articles for one (ticker, source)
+    collapse onto a single existing row. Every other doc_type omits it;
+    the query keys on the original 4-column shape.
     """
     from .db import execute_query
 
@@ -576,13 +575,12 @@ def ingest_document(
         url: Source URL (optional).
         chunks: List of dicts with keys: content, section_label, embedding.
         external_id: Stable per-article identity, REQUIRED for reliable
-            dedup when doc_type='news' (config#2957) — omit for every
-            other doc_type.
+            dedup when doc_type='news' — omit for every other doc_type.
         mirror_to_parquet: also write the document + chunks to the S3
-            parquet batch tier (config#2958) after the Neon insert
-            commits. Best-effort — a mirror failure is logged, not
-            raised (Neon already has the durable copy by that point);
-            see ``parquet_mirror.py``'s module docstring. Set False for
+            parquet batch tier after the Neon insert commits.
+            Best-effort — a mirror failure is logged, not raised (Neon
+            already has the durable copy by that point); see
+            ``parquet_mirror.py``'s module docstring. Set False for
             callers that intentionally don't want the [rag-parquet]
             extra's pandas/pyarrow dependency pulled at import time
             (mirroring is a plain top-level ``import pandas`` inside the
@@ -620,7 +618,9 @@ def ingest_document(
                 (doc_id, i, c["content"], c.get("section_label"), str(c["embedding"]))
                 for i, c in enumerate(chunks)
             ]
-            from psycopg2.extras import execute_batch
+            from psycopg2.extras import (
+                execute_batch,  # pyright: ignore[reportUnknownVariableType]  # psycopg2 ships no types for it
+            )
             execute_batch(
                 cur,
                 """INSERT INTO rag.chunks (document_id, chunk_index, content, section_label, embedding)

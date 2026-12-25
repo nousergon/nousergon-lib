@@ -11,7 +11,6 @@ from nousergon_lib.shell_guards import (
     embedded_units,
     endless_execstart_violations,
     unprovided_binary_violations,
-    unsupplied_variable_violations,
 )
 
 _ENDLESS_ONESHOT = """
@@ -124,49 +123,3 @@ def test_a_non_fatal_probe_is_not_a_guard():
     """`command -v X && A || B` chooses a path; it does not assert."""
     block = "command -v python3.12 >/dev/null && PY=python3.12 || PY=python3"
     assert unprovided_binary_violations(block) == []
-
-
-# ── unsupplied_variable_violations ───────────────────────────────────────────
-
-def test_a_variable_nobody_supplies_is_flagged():
-    body = 'git clone --branch "${BRANCH:-main}" "${REPO_URL}" /srv/app'
-    violations = unsupplied_variable_violations(body, {"BRANCH"})
-    assert len(violations) == 1
-    assert "REPO_URL" in violations[0]
-
-
-def test_an_exported_variable_is_clean():
-    body = 'git clone "${REPO_URL}" /srv/app'
-    assert unsupplied_variable_violations(body, {"REPO_URL"}) == []
-
-
-def test_a_defaulted_read_is_clean():
-    body = 'git clone --branch "${BRANCH:-main}" /srv/app'
-    assert unsupplied_variable_violations(body, set()) == []
-
-
-def test_a_variable_assigned_in_the_body_is_clean():
-    body = 'REPO_URL=https://example.invalid/x.git\ngit clone "${REPO_URL}" /srv/app'
-    assert unsupplied_variable_violations(body, set()) == []
-
-
-def test_a_variable_exported_inline_in_the_body_is_clean():
-    body = 'export HOME=/home/ec2-user FOO=bar\necho "$FOO"'
-    assert unsupplied_variable_violations(body, set()) == []
-
-
-def test_runtime_ambient_variables_are_not_demanded_of_the_launcher():
-    body = 'echo "$HOME $AWS_REGION $PATH"'
-    assert unsupplied_variable_violations(body, set()) == []
-
-
-def test_bare_dollar_reads_are_covered_too():
-    body = "git clone $REPO_URL /srv/app"
-    assert len(unsupplied_variable_violations(body, set())) == 1
-
-
-def test_violations_are_sorted_for_stable_output():
-    body = 'echo "${ZULU}${ALPHA}${MIKE}"'
-    violations = unsupplied_variable_violations(body, set())
-    names = [v.split("${")[1].split("}")[0] for v in violations]
-    assert names == sorted(names)

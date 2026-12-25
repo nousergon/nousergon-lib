@@ -1,18 +1,9 @@
 """The immutable arm register — an append-only event log, never a mutable table.
 
-**Brian's ruling, 2026-08-29, verbatim:**
-
-    "going forward we should not 'change' a vintage, if we make a change the
-    updated version becomes a challenger arm."
-
-**An arm is a RECIPE, not a set of frozen weights.** Brian, same day, when
-the first reading of the ruling was taken too far:
-
-    "i'm not following how the retrain goes away. Won't we need to retrain
-    predictor models on a cadence regardless? What I'm thinking is say the
-    pool is 5 arms. we promote the arm that has the longest common cumulative
-    record each week as the champion, the others stay in the rotation as
-    challengers."
+**An arm is a RECIPE, not a set of frozen weights.** A vintage is never
+changed in place; a change to a recipe becomes a challenger arm with a new
+id. A vintage that beats the champion while it beats, and is replaced when the
+challenger regains the edge, is exactly what the register makes possible.
 
 The immutable thing is the **recipe INCLUDING its retrain cadence** —
 features, hyperparameters, training-window rule and refit schedule are all
@@ -28,34 +19,29 @@ Editing a recipe in place destroys the only thing a champion/challenger loop
 has — a track record that means what it says.
 
 Refits are still recorded (:data:`EVENT_REFIT`), because "which fit produced
-this score" must be reconstructible from durable artifacts alone
-(`principles.md` §2.1). Recording one changes no id and resets no series.
+this score" must be reconstructible from durable artifacts alone. Recording
+one changes no id and resets no series.
 
 **How that is enforced, not merely asked for.** The arm id CONTAINS the hash
 of its own spec (:func:`derive_arm_id`), so a changed spec cannot reuse an
 id; and :class:`ArmRegister` is an append-only log of
 :class:`ArmEvent` records whose state is a fold, so there is no field to
 overwrite. Retirement appends a ``retired`` event rather than setting a flag
-on the record. ``retired_date`` stays queryable (§6) as a derived property
-of the fold — derived, but deterministic and never an inference from prose.
+on the record. ``retired_date`` stays queryable as a derived property of the
+fold — derived, but deterministic and never an inference from prose.
 
-**Shape mirrored from a working precedent.** Predictor registry bundles at
-``predictor/registry/{version_id}/`` are already immutable and ETag-verified;
-this is the same shape lifted to the register itself so all four slots share
-one implementation (`shared-code-policy.md`).
+**Shape mirrored from a working precedent.** Registries that are already
+immutable and verified at read time use one directory per version; this is
+the same shape lifted to the register itself so all four slots share one
+implementation.
 
-**What this module deliberately does NOT do: admission control.** Brian ruled
-2026-08-29 that the cap is a RETIREMENT criterion with a grace period, not an
-admission gate:
-
-    "we can temporarily have more than 5 arms in a process if the
-    underperforming arms are less than 4 weeks old. at 4 weeks, assuming they
-    are still not in the top 5 they are deprecated, removed from the process"
-
-So registration is never blocked and the pool may exceed the cap while a
-newly added recipe is inside its grace window. Because the roster is a set of
-recipes rather than a weekly vintage cohort, the cap only bites when a sixth
-recipe is deliberately added. The rule is applied by
+**What this module deliberately does NOT do: admission control.** The cap is
+a RETIREMENT criterion with a grace period, not an admission gate. An arm
+younger than the grace period is never retired, so the pool may temporarily
+hold more arms than the cap while the newcomers age out of it. Registration
+is never blocked. Because the roster is a set of recipes rather than a
+weekly vintage cohort, the cap only bites when an extra recipe is
+deliberately added. The rule is applied by
 :func:`nousergon_lib.arena.engine.evaluate_retirements`.
 """
 
@@ -64,9 +50,9 @@ from __future__ import annotations
 import hashlib
 import json
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import cast
 
 from .window import elapsed_weeks as _elapsed_weeks
 
@@ -88,7 +74,7 @@ EVENT_RETIRED = "retired"
 
 #: A scheduled refit of an existing recipe. Provenance only: it changes no
 #: arm id, starts no new series, and never resets a ladder. A refit is the
-#: arm executing its own recipe, not a new arm (Brian ruling 2026-08-29).
+#: arm executing its own recipe, not a new arm.
 EVENT_REFIT = "refit"
 
 _EVENT_KINDS = (EVENT_REGISTERED, EVENT_RETIRED, EVENT_REFIT)
@@ -102,26 +88,26 @@ class ImmutableArmError(Exception):
     Never caught-and-continued anywhere in this package: a register that has
     silently accepted a mutation is worse than one that refused to load,
     because every score attributed to that id afterwards is a lie about its
-    own provenance (§7.5).
+    own provenance.
     """
 
 
-def _canonical(spec: Mapping[str, Any]) -> str:
+def _canonical(spec: Mapping[str, object]) -> str:
     return json.dumps(spec, sort_keys=True, separators=(",", ":"), default=str)
 
 
-def spec_hash(spec: Mapping[str, Any]) -> str:
+def spec_hash(spec: Mapping[str, object]) -> str:
     """Stable hash of an arm spec. Key order and whitespace are irrelevant."""
     digest = hashlib.sha256(_canonical(spec).encode("utf-8")).hexdigest()
     return digest[:_SPEC_HASH_CHARS]
 
 
-def derive_arm_id(slot: str, name: str, spec: Mapping[str, Any]) -> str:
+def derive_arm_id(slot: str, name: str, spec: Mapping[str, object]) -> str:
     """``{slot}:{name}:{spec_hash}`` — a changed spec cannot reuse an id.
 
-    This is the mechanical half of ruling 3. A caller who "tweaks a vintage"
-    and re-derives the id gets a different id and therefore a new arm, with
-    no way to inherit the old arm's record.
+    This is the mechanical half of the immutability rule. A caller who
+    "tweaks a vintage" and re-derives the id gets a different id and therefore
+    a new arm, with no way to inherit the old arm's record.
     """
     if not slot or ":" in slot:
         raise ValueError(f"slot must be non-empty and contain no ':'; got {slot!r}")
@@ -144,11 +130,10 @@ class ArmRecord:
     notes: str = ""
     #: A control (synthetic benchmark) arm. Scored and ranked exactly like
     #: any other arm — it is a real point of comparison — but excluded from
-    #: the §6 retirement cap in both directions: a control's pairwise win
+    #: the retirement cap in both directions: a control's pairwise win
     #: never counts toward another arm's `pairwise_losses`, and a control is
     #: never itself retired (`nousergon_lib.arena.engine.evaluate_retirements`).
-    #: Additive: absent on every prior record, which folds to False
-    #: (`alpha-engine-config-I9770`).
+    #: Additive: absent on every prior record, which folds to False.
     control: bool = False
 
     def __post_init__(self) -> None:
@@ -162,10 +147,10 @@ class ArmRecord:
         if not self.arm_id.endswith(self.spec_hash):
             raise ImmutableArmError(
                 f"arm_id {self.arm_id!r} does not carry spec_hash {self.spec_hash!r}: a changed spec "
-                "MUST produce a new arm id (Brian ruling 2026-08-29)"
+                "MUST produce a new arm id"
             )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "arm_id": self.arm_id,
             "slot": self.slot,
@@ -187,9 +172,8 @@ class ArmEvent:
     a ``registered``, the day the arm was retired for a ``retired``, the day
     the refit ran for a ``refit``. It is never the recipe's declared
     ``created_date``, which lives on :class:`ArmRecord` and answers a
-    different question (`alpha-engine-config-I10948`); see
-    :meth:`ArmRegister.register` for what went wrong when the two were the
-    same value.
+    different question; see :meth:`ArmRegister.register` for what goes wrong
+    when the two are the same value.
     """
 
     kind: str
@@ -210,8 +194,8 @@ class ArmEvent:
                 f"event arm_id {self.arm_id!r} disagrees with its record's {self.record.arm_id!r}"
             )
 
-    def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
             "kind": self.kind,
             "arm_id": self.arm_id,
             "date": self.date,
@@ -233,9 +217,8 @@ class ArmState:
     #: the recipe's declared ``created_date`` (:meth:`ArmRegister.register`).
     #: It is the only thing that answers "was this row in the register on day
     #: D", which is the axis :meth:`exists_at` and every point-in-time read
-    #: below are built on (`alpha-engine-config-I10948`, `-I11084`). Optional
-    #: only so a hand-built :class:`ArmState` in a test need not state it; the
-    #: fold always sets it.
+    #: below are built on. Optional only so a hand-built :class:`ArmState` in
+    #: a test need not state it; the fold always sets it.
     filed_date: str | None = None
 
     @property
@@ -261,8 +244,7 @@ class ArmState:
           refuses to invent one.
 
         Either being in the future of ``as_of`` means the same thing: the arm
-        was absent, so it has no standing and no retirement question
-        (`alpha-engine-config-I11084`).
+        was absent, so it has no standing and no retirement question.
         """
         if self.record.created_date > as_of:
             return False
@@ -289,7 +271,7 @@ class ArmState:
         return _elapsed_weeks(self.record.created_date, as_of)
 
     def in_trailing_scoring_window(self, as_of: str, trailing_cycles: int, cadence_days: int = 7) -> bool:
-        """§3: a retired arm is still scored for a trailing window.
+        """A retired arm is still scored for a trailing window.
 
         "We retired the wrong one" must be detectable rather than a matter of
         opinion, so retirement stops an arm SERVING and stops it counting
@@ -298,8 +280,7 @@ class ArmState:
         POINT-IN-TIME: an arm retired AFTER ``as_of`` was still active on
         ``as_of``, so it is in the window. A replay of an earlier day reads a
         register that already carries the later retirement, and asking
-        ``elapsed_weeks`` for a negative span raised instead
-        (`alpha-engine-config-I11084`).
+        ``elapsed_weeks`` for a negative span raised instead.
         """
         if self.retired_date is None or self.retired_date > as_of:
             return True
@@ -329,8 +310,7 @@ class ArmRegister:
                     if existing.record != event.record:
                         raise ImmutableArmError(
                             f"arm {event.arm_id} re-registered with a DIFFERENT record; an "
-                            "arm id is permanently bound to one vintage "
-                            "(Brian ruling 2026-08-29)"
+                            "arm id is permanently bound to one vintage"
                         )
                     raise ImmutableArmError(
                         f"arm {event.arm_id} registered twice; the log is append-only but "
@@ -356,7 +336,7 @@ class ArmRegister:
                     raise ImmutableArmError(
                         f"arm {event.arm_id} retired twice ({state.retired_date} then {event.date}); a second "
                         "retirement would silently rewrite retired_date and "
-                        "move the §3 trailing scoring window"
+                        "move the trailing scoring window"
                     )
                 states[event.arm_id] = ArmState(
                     record=state.record,
@@ -367,17 +347,22 @@ class ArmRegister:
         return states
 
     @classmethod
-    def from_dicts(cls, payload: Iterable[Mapping[str, Any]]) -> ArmRegister:
+    def from_dicts(cls, payload: Iterable[Mapping[str, object]]) -> ArmRegister:
         events: list[ArmEvent] = []
         for item in payload:
             record_payload = item.get("record")
-            record = ArmRecord(**dict(record_payload)) if record_payload else None
+            # The register's own rows: the constructor refuses a missing or unknown field.
+            record = (
+                cast("Callable[..., ArmRecord]", ArmRecord)(**dict(cast("Mapping[str, object]", record_payload)))
+                if record_payload
+                else None
+            )
             events.append(
                 ArmEvent(
-                    kind=item["kind"],
-                    arm_id=item["arm_id"],
-                    date=item["date"],
-                    reason=item.get("reason", ""),
+                    kind=cast("str", item["kind"]),
+                    arm_id=cast("str", item["arm_id"]),
+                    date=cast("str", item["date"]),
+                    reason=cast("str", item.get("reason", "")),
                     record=record,
                 )
             )
@@ -396,7 +381,7 @@ class ArmRegister:
             raise KeyError(
                 f"arm {arm_id!r} is not registered. An arm that writes shadow "
                 "artifacts without a register row is never scored and its "
-                "data rots unnoticed (champion-challenger-policy.md §3)"
+                "data rots unnoticed"
             ) from exc
 
     def __contains__(self, arm_id: object) -> bool:
@@ -409,7 +394,7 @@ class ArmRegister:
         present-tense caller wants. Passing a past trading day makes the read
         POINT-IN-TIME: an arm whose row was filed after that day, or whose
         recipe declares a later ``created_date``, was not in the arena then
-        and is excluded rather than aged (`alpha-engine-config-I11084`).
+        and is excluded rather than aged.
         """
         return tuple(
             sorted(
@@ -428,21 +413,19 @@ class ArmRegister:
         The complement of the point-in-time reads above, returned so a
         consumer can NAME the arms it excluded. A cycle that scores fewer
         arms than the register holds, with no statement of why, is
-        indistinguishable from one that silently dropped them
-        (`principles.md` §2.7).
+        indistinguishable from one that silently dropped them.
         """
         return tuple(
             sorted(arm for arm, state in self._states.items() if not state.exists_at(as_of))
         )
 
     def scored_arms(self, as_of: str, trailing_cycles: int) -> tuple[str, ...]:
-        """Arms to score on ``as_of``: active plus retired-but-trailing (§3).
+        """Arms to score on ``as_of``: active plus retired-but-trailing.
 
         POINT-IN-TIME on both ends. An arm retired more than
         ``trailing_cycles`` ago has left the window; an arm that had not yet
         been registered on ``as_of`` had not entered it. Both are absences
-        from the day being graded, and neither is a series the caller owes
-        (`alpha-engine-config-I11084`).
+        from the day being graded, and neither is a series the caller owes.
         """
         return tuple(
             sorted(
@@ -459,7 +442,7 @@ class ArmRegister:
         self,
         slot: str,
         name: str,
-        spec: Mapping[str, Any],
+        spec: Mapping[str, object],
         created_date: str,
         supersedes: str | None = None,
         bootstrap: bool = False,
@@ -482,31 +465,29 @@ class ArmRegister:
           in the register on day D", and a grader that asks that question of
           ``created_date`` demands an arm on days before it was filed.
 
-        Copying one into the other is `alpha-engine-config-I10948`: every
-        `registered` event in the live U and M registers carried
-        ``date == record.created_date``, so seven arms appended on one evening
-        read as having been registered weeks earlier, and the clause grading
-        "every registered arm was scored" demanded them on days whose cycles
-        ran before the rows existed.
+        Copying one into the other is a defect, not a shorthand: every
+        ``registered`` event would take the recipe's declared date, so arms
+        appended on a single evening read as having been registered weeks
+        earlier, and a grader checking "every registered arm was scored"
+        demands them on days whose cycles ran before the rows existed.
 
         ``filed_on=None`` is a DEPRECATED compatibility path for callers
-        pinned to a release older than this one: it reproduces the defect
-        above (the event takes ``created_date``) and warns. It is not a
-        graceful degrade for a caller that could state the day — every caller
-        in this package's own tree passes it — and it is removed once the v1
-        `crucible-research` / `crucible-predictor` call sites are retired.
+        pinned to an older release: it reproduces the defect above (the event
+        takes ``created_date``) and warns. It is not a graceful degrade for a
+        caller that could state the day, and it is removed once those
+        callers upgrade.
         """
         if filed_on is None:
             warnings.warn(
                 "ArmRegister.register(filed_on=...) is not set: the appended `registered` "
                 "event will take its date from `created_date`, which is the recipe's "
                 "declared date and NOT the day the row was filed. Pass the trading day of "
-                "the run doing the append. See alpha-engine-config-I10948.",
+                "the run doing the append.",
                 DeprecationWarning,
                 stacklevel=2,
             )
             filed_on = created_date
-        elif not isinstance(filed_on, str) or not filed_on.strip():
+        elif not isinstance(cast("object", filed_on), str) or not filed_on.strip():
             raise ValueError(
                 f"filed_on must be a non-empty ISO-8601 trading day; got {filed_on!r}"
             )
@@ -537,13 +518,13 @@ class ArmRegister:
         Appends provenance and nothing else. The arm id, its spec hash and
         its score series are all unchanged — a refit is the arm executing the
         cadence its own recipe declares, so the series stays continuous
-        across it (Brian ruling 2026-08-29).
+        across it.
         """
         state = self.state(arm_id)
         if state.retired_date is not None:
             raise ImmutableArmError(
                 f"arm {arm_id} was retired on {state.retired_date}; a retired arm is not refit, it is "
-                "only scored for its §3 trailing window"
+                "only scored for its trailing window"
             )
         event = ArmEvent(kind=EVENT_REFIT, arm_id=arm_id, date=refit_date, reason=reason)
         return ArmRegister(self._events + (event,))
@@ -559,11 +540,11 @@ class ArmRegister:
         if not reason:
             raise ValueError(
                 "retirement requires a reason; an unexplained retirement cannot "
-                "be reviewed later (principles.md §2.1)"
+                "be reviewed later"
             )
         self.state(arm_id)  # raises with guidance if unregistered
         event = ArmEvent(kind=EVENT_RETIRED, arm_id=arm_id, date=retired_date, reason=reason)
         return ArmRegister(self._events + (event,))
 
-    def to_dicts(self) -> list[dict[str, Any]]:
+    def to_dicts(self) -> list[dict[str, object]]:
         return [event.to_dict() for event in self._events]

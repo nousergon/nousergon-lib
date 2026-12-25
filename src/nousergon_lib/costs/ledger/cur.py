@@ -13,15 +13,17 @@ import io
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from math import fsum
 from pathlib import Path
-from typing import Protocol, cast
+from typing import NoReturn, Protocol, cast
+
+from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
 
 from nousergon_lib.costs import BillingPeriod, CostLine, aggregate_billing_period, forecast_tax, line_verdict
 from nousergon_lib.costs import normalize_cur_row as _normalize
 from nousergon_lib.costs.ledger.config import AwsSpec, LineSpec
-from nousergon_lib.costs.ledger.lines import credit_split, line_forecast, num, recent_pace
+from nousergon_lib.costs.ledger.lines import credit_split, line_forecast, num, recent_pace, ts
 from nousergon_lib.costs.ledger.store import atomic_write
 
 Row = dict[str, object]
@@ -41,18 +43,23 @@ class S3Client(Protocol):
     def get_paginator(self, operation_name: str) -> Paginator: ...
 
 
-class _Table(Protocol):
+class Table(Protocol):
     def to_pylist(self) -> list[Row]: ...
 
 
-class _Schema(Protocol):
+class Schema(Protocol):
     @property
     def names(self) -> list[str]: ...
 
 
-class _Parquet(Protocol):
-    def read_table(self, source: io.BytesIO, *, columns: list[str]) -> _Table: ...
-    def read_schema(self, where: io.BytesIO) -> _Schema: ...
+class Parquet(Protocol):
+    def read_table(self, source: io.BytesIO, *, columns: list[str]) -> Table: ...
+    def read_schema(self, where: io.BytesIO) -> Schema: ...
+
+
+def parquet_reader() -> Parquet:
+    """pyarrow's parquet module, described by :class:`Parquet`, imported when called."""
+    return cast(Parquet, importlib.import_module("pyarrow.parquet"))
 
 
 #: The CUR 2.0 columns ``normalize_cur_row`` reads. Only these are decoded; one a file lacks is left out.
@@ -86,6 +93,32 @@ def read_json(s3: S3Client, bucket: str, key: str) -> Mapping[str, object] | Non
     return cast(Mapping[str, object], parsed) if isinstance(parsed, Mapping) else None
 
 
+class LedgerReadError(RuntimeError):
+    """A ledger object exists or may exist, but could not be read as JSON."""
+
+
+def _invalid_json_constant(_value: str) -> NoReturn:
+    raise ValueError("not a JSON constant")
+
+
+def read_json_strict(s3: S3Client, bucket: str, key: str) -> Mapping[str, object] | None:
+    """Read an object, distinguishing a missing key from an unreadable record."""
+    try:
+        try:
+            found = s3.get_object(Bucket=bucket, Key=key)
+        except ClientError as exc:
+            response = cast("dict[str, dict[str, str]]", exc.response)
+            if response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+                return None
+            raise
+        parsed: object = json.loads(cast(Body, found["Body"]).read(), parse_constant=_invalid_json_constant)
+    except Exception:  # noqa: BLE001 - do not retain the retrieval or decoding exception
+        parsed = None
+    if not isinstance(parsed, Mapping):
+        raise LedgerReadError(key)
+    return cast(Mapping[str, object], parsed)
+
+
 def read_local_json(path: Path) -> Mapping[str, object] | None:
     try:
         parsed: object = json.loads(path.read_text())
@@ -112,7 +145,7 @@ class CurExport:
         self, s3: S3Client, month: date, objects: Sequence[Mapping[str, object]], *, closed: bool = False
     ) -> tuple[BillingPeriod, int]:
         """Read each listed version (``IfMatch`` its ETag, so a file replaced mid-read fails the run)."""
-        parquet = cast(_Parquet, importlib.import_module("pyarrow.parquet"))
+        parquet = parquet_reader()
         lines: list[CostLine] = []
         for obj in sorted(objects, key=lambda item: str(item["Key"])):
             data = s3.get_object(Bucket=self.bucket, Key=obj["Key"], IfMatch=obj["ETag"])
@@ -238,7 +271,10 @@ def read_current(
         if cache is not None:
             atomic_write(cache, json.dumps({"revision": revision, "document": doc}))
     doc["checked_at"] = now.isoformat()
-    if monitor is not None and str(monitor.get("checked_at") or "") >= month.isoformat():
+    # The monitor's rows belong to this month only when its check falls in it: compared as an aware
+    # time in UTC, so an offset either way and an unreadable value are graded as they are.
+    at = ts(monitor.get("checked_at")) if monitor is not None else None
+    if monitor is not None and at is not None and at.astimezone(timezone.utc).date() >= month:
         doc["providers"] = monitor.get("providers", [])
     return doc
 

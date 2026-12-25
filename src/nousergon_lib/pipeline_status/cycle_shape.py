@@ -135,6 +135,8 @@ from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, TypedDict, cast
 
+from nousergon_lib.rehearsal import REHEARSAL_EXECUTION_PREFIX as rehearsal_execution_prefix
+
 from .partition import cycle_keys
 from .read import (
     RunStatus,
@@ -179,13 +181,10 @@ __all__ = [
 #: docstring and ``roles.py``'s own invariant.
 CONTRIBUTING_ROLES = CADENCE_ROLES | RECOVERY_ROLES
 
-#: SF execution names that start with this are rehearsals of the weekly run
-#: (nous-ergon-ops ``weekly-sf-rehearsal.yml`` names every one
-#: ``rehearsal-<ET date>-<n>``). The same literal as
-#: ``nousergon_lib.phase_registry.REHEARSAL_EXECUTION_PREFIX``, restated rather
-#: than imported because ``phase_registry`` pulls boto3 and PyYAML in at import
-#: time; a test asserts the two are equal (``alpha-engine-config-I12382``).
-REHEARSAL_EXECUTION_PREFIX = "rehearsal-"
+#: Execution names that start with this are rehearsals, each named
+#: ``rehearsal-<ET date>-<n>``. Defined once, in :mod:`krepis.rehearsal`, which
+#: imports only the standard library, and re-exported through ``__all__``.
+REHEARSAL_EXECUTION_PREFIX = rehearsal_execution_prefix
 
 #: ``run_mode`` value that marks an execution as a rehearsal.
 _REHEARSAL_RUN_MODE = "rehearsal"
@@ -427,11 +426,6 @@ class CycleShape:
     @property
     def stage_coverage(self) -> str:
         return f"{len(self.stages_entered)}/{len(self.stage_spine)}"
-
-    @property
-    def has_declared_skips(self) -> bool:
-        """This cycle's plan excluded part of the declared spine."""
-        return bool(self.stages_declared_skipped)
 
     @property
     def did_work(self) -> bool:

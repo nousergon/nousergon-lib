@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 import io
-import os
-import shutil
-import subprocess
+import json
 import urllib.error
-from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
 from email.message import Message
-from pathlib import Path
 
+import boto3
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from moto import mock_aws
 
 from nousergon_lib import actions_billing
 
@@ -31,21 +29,6 @@ def item(day: str, quantity: float, repo: str | None = "private-a", **changes: o
             "unitType": "Minutes", "organizationName": "example", "repositoryName": repo, **changes}
 
 
-@pytest.fixture(scope="module")
-def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """A throwaway local Postgres: the write rule is SQL, so only a real server can test it."""
-    found = sorted(Path("/usr/lib/postgresql").glob("*/bin/pg_ctl")) or [Path(shutil.which("pg_ctl") or "")]
-    if not found[-1].is_file():
-        assert not os.environ.get("CI"), "CI must run the Postgres tests"
-        pytest.skip("no local Postgres")
-    root = tmp_path_factory.mktemp("pg")
-    ctl = [str(found[-1]), "-D", str(root / "data"), "-w", "-s"]
-    subprocess.run([*ctl, "initdb", "-o", "-A trust -U test"], check=True)
-    subprocess.run([*ctl, "-l", str(root / "log"), "-o", f"-k {root} -c listen_addresses=''", "start"], check=True)
-    yield f"host={root} user=test dbname=postgres"
-    subprocess.run([*ctl, "-m", "immediate", "stop"], check=True)
-
-
 @pytest.fixture
 def database_url(server: str) -> str:
     """The server without the tables, so no test sees another's rows."""
@@ -56,7 +39,15 @@ def database_url(server: str) -> str:
 
 
 @pytest.fixture
-def measured(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+def row_publisher(monkeypatch):
+    """Keep grading tests independent of publication; the publication test restores the real writer."""
+    publish = actions_billing.publish_rows
+    monkeypatch.setattr(actions_billing, "publish_rows", lambda *_: None)
+    return publish
+
+
+@pytest.fixture
+def measured(monkeypatch: pytest.MonkeyPatch, row_publisher) -> list[dict]:
     """Per run, ``{key: (state, detail)}``. ``run_check`` has its own tests; here it checks the keys agree
     and that every ``ok`` is final."""
     class Clock(datetime):
@@ -117,6 +108,29 @@ def rows(database_url):
         found = dict(cursor.fetchall())
     conn.close()
     return found
+
+
+def test_a_published_run_writes_each_stored_day_as_a_row(database_url, measured, monkeypatch, row_publisher, capsys):
+    monkeypatch.setattr(actions_billing, "publish_rows", row_publisher)
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    fake_github(monkeypatch, [item("2030-03-01", 70), item("2030-02-28", 60), item("2030-03-01", 9, "public-b")])
+    for taken in AROUND:
+        actions_billing.store_snapshot(database_url, taken, "around")
+    with mock_aws():
+        s3 = boto3.client("s3", region_name="us-east-1")
+        s3.create_bucket(Bucket="example-bucket")
+        assert actions_billing.main(ARGS) == 0
+        response = s3.get_object(Bucket="example-bucket", Key="ops/checks/actions-billing/rows.json")
+        assert response["ContentType"] == "application/json"
+        assert json.loads(response["Body"].read()) == {
+            "generated_utc": NOW.isoformat(),
+            "rows": [
+                {"day": "2030-02-28", "total_minutes": 60, "billed_minutes": 60, "daily_cap": 100},
+                {"day": "2030-03-01", "total_minutes": 79, "billed_minutes": 70, "daily_cap": 100},
+            ],
+        }
+    logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [entry["rows"] for entry in logs if entry["step"] == "rows"] == [2]
 
 
 def test_a_corrected_total_replaces_the_stored_one_and_a_rerun_changes_nothing(database_url, measured, monkeypatch, capsys):

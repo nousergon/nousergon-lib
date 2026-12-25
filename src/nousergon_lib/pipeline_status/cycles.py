@@ -43,7 +43,6 @@ the absence is visible rather than inferred.
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -275,11 +274,6 @@ class ReliabilityWindow:
         return streak
 
     @property
-    def repeat_cause_cycles(self) -> list[CycleReliability]:
-        """Cycles that re-encountered a cause seen in an earlier cycle."""
-        return [c for c in self.cycles if c.repeat_causes]
-
-    @property
     def looping(self) -> bool | None:
         """Whether the most-recent settled cycle repeated an earlier cause.
 
@@ -294,29 +288,8 @@ class ReliabilityWindow:
         return None
 
     @property
-    def depth_trend(self) -> list[tuple[str, int | None]]:
-        """``(cycle_key, depth_index)`` oldest first — the getting-further signal."""
-        return [(c.cycle_key, c.depth_index) for c in self.cycles]
-
-    @property
     def unresolved_attempts(self) -> int:
         return sum(c.unresolved_attempts for c in self.cycles)
-
-    def cause_frequency(self) -> Counter[str]:
-        """How often each identified cause appeared, across the window.
-
-        Unresolved fingerprints are excluded — they are unique by
-        construction, so counting them would pad the table with N entries of
-        1 and bury the causes that actually recur.
-        """
-        counts: Counter[str] = Counter()
-        for cycle in self.cycles:
-            for attempt in cycle.attempts:
-                fp = attempt.fingerprint
-                if fp and not attempt.cause_is_unresolved:
-                    counts[fp] += 1
-        return counts
-
 
 def _sm_name_of(execution_arn: str) -> str:
     """State-machine name out of an execution ARN.

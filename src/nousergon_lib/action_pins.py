@@ -1,4 +1,4 @@
-"""Shared classification of GitHub Actions ``uses:`` pins (alpha-engine-config-I13935).
+"""Shared classification of GitHub Actions ``uses:`` pins.
 
 Two questions, answered once for every guard that has to ask them:
 

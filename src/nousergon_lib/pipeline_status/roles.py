@@ -1,76 +1,35 @@
 """The ``pipeline_role`` vocabulary — one classification, fleet-wide.
 
-Every Step Functions execution in the fleet carries a ``pipeline_role`` on
-its input JSON (the "Option-D taxonomy", 2026-05-25). Consumers resolve
-"what is this pipeline's current state" by filtering executions to a set of
-roles: the cadence run, plus whatever overlays may legitimately stand in for
-it. That filter is the reason this module exists.
+Every Step Functions execution carries a ``pipeline_role`` on its input JSON,
+and consumers filter executions to a set of roles to read a pipeline's current
+state. Producers mint roles, consumers import these sets, and a producer's
+contract test fails on a role outside :data:`ALL_ROLES`. An unknown role raises
+nowhere: filtering skips it silently.
 
-**The failure this closes** (alpha-engine-config#5590, 2026-07-29): roles are
-minted in PRODUCER repos (``nousergon-data``'s SF JSONs, ``crucible-executor``'s
-daemon, EventBridge inputs) and were allow-listed by hand in CONSUMER repos.
-An unknown role does not raise anywhere — the newest-first role walk simply
-skips it — so adding ``exercise`` to the post-close SF left the dashboard's
-weekly row reporting a FAILED execution from four days earlier while an
-exercise run was live. Silent, and indistinguishable from a healthy read.
-
-With the vocabulary here, a producer repo's contract test fails at MINT
-time (see ``nousergon-data/tests/test_pipeline_role_vocabulary.py``) and
-consumers import these sets instead of re-declaring them.
-
-**The buckets, and why the split is load-bearing:**
-
-``CADENCE_ROLES``
-    Cron-triggered first-try runs. These ARE the cycle.
-``RECOVERY_ROLES``
-    Ad-hoc executions that legitimately COMPLETE the current cadence cycle
-    after its scheduled run failed. A consumer may let one of these clear a
-    failed cadence verdict.
-``EXERCISE_ROLES``
-    Synthetic runs of a real pipeline for iteration/debugging — currently
-    the post-close-chained daily exercise run (alpha-engine-config#5489).
-    **Never a member of RECOVERY_ROLES**, and the separation is a binding
-    invariant, not a taste call: an exercise run is not the cycle's
-    deliverable, so letting a Tuesday exercise SUCCESS mark the week's
-    cadence COMPLETE would hide a failed Saturday belief refresh behind a
-    green dot. Exercise runs get their own surface.
-``ADHOC_ROLES``
-    Everything operator-initiated that must never displace a cadence
-    verdict: smoke tests, shell runs, backfills, operator replays.
-
-An execution with NO role is legitimate and common (untagged manual runs) —
-absence is not a vocabulary violation. Only a non-empty role outside
-:data:`ALL_ROLES` is.
-
-**Not modelled here:** the Saturday-SF-watch dispatcher's "fast-path rerun"
-is NOT its own role — it re-submits the failed execution's own input
-verbatim, so it carries whatever cadence role was already there and is
-identified by its execution-name prefix instead.
+A missing role is legitimate — untagged manual runs are common — so only a
+non-empty role outside :data:`ALL_ROLES` is a violation.
 """
 
 from __future__ import annotations
 
-# Cron-triggered cadence runs: ne-weekly-freshness (weekly),
-# ne-preopen-trading (daily), ne-postclose-trading and
-# ne-postclose-reconcile (both eod — the reconcile machine is started with
-# pipeline_role "eod" by nousergon-data's alpha-engine-eod-backstop).
+# Cron-triggered first-try runs; these ARE the cycle.
 CADENCE_ROLES = frozenset({"weekly", "daily", "eod"})
 
-# Overlays that may complete a cadence cycle after its scheduled run failed.
-# ``watch-rerun`` is nousergon-data ``scripts/weekly_sf_rerun.py``'s emitted
-# role; ``recovery`` is the general operator/agent convention.
+# Ad-hoc executions that may COMPLETE a cadence cycle whose scheduled run
+# failed, so a consumer may let one clear a failed cadence verdict. The weekly
+# rerun script sets ``watch-rerun``; ``recovery`` is for any other recovery. A
+# rerun that re-submits a failed execution's own input keeps the role it had.
 RECOVERY_ROLES = frozenset({"watch-rerun", "recovery"})
 
-# Synthetic exercise runs — real pipeline, real writes, but a debugging
-# cadence rather than the cycle's deliverable. See the module docstring for
-# why this must never merge into RECOVERY_ROLES.
+# Synthetic runs of a real pipeline for debugging. Never a member of
+# RECOVERY_ROLES: an exercise success is not the cycle's deliverable and must
+# not mark the week complete.
 EXERCISE_ROLES = frozenset({"exercise"})
 
-# Operator-initiated one-offs. Never cycle-completing.
+# Operator-initiated one-offs that must never displace a cadence verdict.
 ADHOC_ROLES = frozenset({"smoke", "shell-run", "backfill", "operator-replay"})
 
-#: Every role a fleet producer may legitimately mint. A literal outside this
-#: set is a contract violation, caught by the producer repo's own CI.
+#: Every role a fleet producer may legitimately mint.
 ALL_ROLES = CADENCE_ROLES | RECOVERY_ROLES | EXERCISE_ROLES | ADHOC_ROLES
 
 _BUCKETS: tuple[tuple[str, frozenset[str]], ...] = (
@@ -84,11 +43,9 @@ _BUCKETS: tuple[tuple[str, frozenset[str]], ...] = (
 def classify(role: str | None) -> str | None:
     """Bucket name for ``role``, or None when it is untagged or unknown.
 
-    Returns one of ``"cadence"``/``"recovery"``/``"exercise"``/``"adhoc"``.
-    ``None`` for a missing role (legitimate — untagged manual run) and for a
-    role outside :data:`ALL_ROLES` (a contract violation the caller should
-    SURFACE, never silently drop). Callers that need to tell those two apart
-    check ``role`` for emptiness themselves.
+    A role outside :data:`ALL_ROLES` is a contract violation the caller should
+    surface, not drop; callers that need to tell it from a missing role check
+    ``role`` for emptiness themselves.
     """
     if not role:
         return None
@@ -99,10 +56,10 @@ def classify(role: str | None) -> str | None:
 
 
 def cadence_filter(cadence_role: str) -> frozenset[str]:
-    """Role filter for a cadence row: the cadence role plus recovery overlays.
+    """The roles a cadence row reads: ``cadence_role`` plus the recovery overlays.
 
-    The canonical consumer filter. Deliberately excludes exercise and ad-hoc
-    roles — neither may displace or complete the cadence verdict.
+    Exercise and ad-hoc roles are absent, so neither can displace or complete
+    the cadence verdict.
     """
     if cadence_role not in CADENCE_ROLES:
         raise ValueError(

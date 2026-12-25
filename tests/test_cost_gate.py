@@ -1,20 +1,11 @@
-"""Does the pre-merge cost gate actually refuse — and does it stay quiet?
+"""Does the pre-merge cost gate refuse unbudgeted work and stay quiet otherwise?
 
-Ported from the single-repo original on its second adoption
-(``policy-shared-code``). The load-bearing test is
-``test_a_new_call_site_on_an_unbudgeted_service_is_refused``, and it asserts a
-non-zero exit rather than merely that some text was printed.
+``test_a_new_call_site_on_an_unbudgeted_service_is_refused`` asserts a non-zero
+exit rather than merely printed text. Both refusal and ordinary clean work
+must pass their tests: a permanently noisy gate becomes ``--warn-only``.
 
-The gate has to be shown to fire and shown to STAY QUIET, in equal measure. A
-check that cannot reach zero on ordinary work becomes ``--warn-only`` forever,
-which is indistinguishable from not having it.
-
-Tests that needed the PRIVATE source document were dropped rather than copied:
-the fleet-tree coverage sweep and the "unbudgeted mapped prefix is deliberate"
-pin both grade a file this repo does not and must not hold. They stay in
-``alpha-engine-config``, where the source lives.
-
-Refs alpha-engine-config-I11228.
+Tests requiring an operator's source document stay with that document;
+this suite checks the packaged data and caller-supplied overrides.
 """
 
 from __future__ import annotations
@@ -35,22 +26,10 @@ RMAP = crm.load()
 
 
 def _mapped_but_unbudgeted():
-    """Every prefix the resource map knows that the budget map does NOT.
+    """Derive prefixes known to the resource map but absent from the budget.
 
-    DERIVED, never hardcoded. Two tests below need a CloudFormation type whose
-    billing service has no budget line, and the obvious move is to name one --
-    which is what this file used to do, with ``AWS::CloudFront::Distribution``.
-    That coupling breaks the moment the named service gets a budget line, and
-    it broke exactly that way on 2026-09-22: the private SSoT gave
-    ``cloudfront`` a $0.00 line after the pre-merge gate raised five true
-    findings on a live, enabled distribution nothing budgeted, and the
-    auto-opened republish PR went red on these two tests alone.
-
-    The set is meant to SHRINK -- a budget line is the remedy this gate prints
-    -- so a fixture pinned to a member of it is a test that fails on success.
-    The same fix landed in the private twin
-    (``alpha-engine-config/scripts/test_check_diff_cost.py``) in the same pass;
-    this is the second call site of one defect, not a second defect.
+    A fixed service fixture fails as soon as that service gains a budget line;
+    derive the set because adding budget lines is the remedy, not a failure.
     """
     budgeted = {
         prefix
@@ -126,13 +105,6 @@ def test_an_ssot_that_is_not_a_mapping_raises(tmp_path):
     p.write_text("- a\n- b\n")
     with pytest.raises(gate.SsotError):
         gate.load_ssot(p)
-
-
-def test_load_yaml_doc_refuses_a_non_mapping(tmp_path):
-    p = tmp_path / "s.yaml"
-    p.write_text("- a\n")
-    with pytest.raises(gate.SsotError):
-        gate.load_yaml_doc(p, "ssot")
 
 
 # -- it fires ----------------------------------------------------------------
@@ -610,12 +582,9 @@ def test_cron_interval_is_the_shortest_gap_not_the_average():
     assert gate.cron_interval_minutes("0-5 * * * *") == 1
     assert gate.cron_interval_minutes("*/0 0 * * *") == 1440
     assert gate.cron_interval_minutes("nonsense") is None
-    # A fixed minute with an unreadable HOUR field falls back to once-a-day.
-    # Ported as-is rather than tightened: the minute field alone already bounds
-    # this at one firing per hour at worst, so the fallback cannot understate
-    # the cadence by more than a factor of 24 on an expression no fleet repo
-    # writes — and diverging from the private copy's behaviour would mean two
-    # gates that look alike and grade differently.
+    # An unreadable HOUR with a fixed minute falls back to once a day;
+    # that minute bounds firing to hourly, so understatement is at most 24x.
+    # Preserve the shared gate behavior to keep verdicts consistent.
     assert gate.cron_interval_minutes("0 MON * * *") == 1440
 
 
@@ -628,12 +597,6 @@ def test_it_reports_how_much_it_graded():
     )
     assert counts["clients"] == 2
     assert counts["lines"] == 2
-
-
-def test_added_lines_drops_the_numbers():
-    d = _diff("x.py", "a", "b")
-    assert gate.added_lines(d) == [("x.py", "a"), ("x.py", "b")]
-    assert [n for _, n, _ in gate.added_with_lines(d)] == [1, 2]
 
 
 def test_context_lines_advance_the_line_counter():
@@ -772,10 +735,8 @@ def test_the_ungraded_count_is_printed_not_swallowed(tmp_path, capsys):
 
 
 def test_the_ungraded_count_names_the_file_not_just_a_number(tmp_path, capsys):
-    """alpha-engine-config-I11289: a could-not-grade in this repo's own
-    150-commit history could not be identified from the CLI's output — it
-    printed a count with no file attached. The NOT GRADED line must now name
-    what it could not read."""
+    """The NOT GRADED line must name the unreadable file so a caller can
+    locate the failure instead of receiving only a count."""
     d = tmp_path / "x.diff"
     d.write_text(_diff("scripts/x.py", "  c.create_schedule(ScheduleExpression='x')"))
     cli.main(["--diff-file", str(d), "--root", str(tmp_path)])
@@ -796,14 +757,9 @@ def test_findings_reports_the_ungraded_detail_in_its_counts():
 # -- `--root` is authoritative for git ref resolution, never the process's
 # -- own CWD -------------------------------------------------------------
 #
-# Refs alpha-engine-config-I11289. Measured independently by five dispatched
-# workers plus the orchestrating session: `--base`/`--head` used to be
-# resolved by git against the process's CURRENT WORKING DIRECTORY, so running
-# the CLI from a shell `cd`'d into a DIFFERENT repo silently graded that
-# repo's history instead of the one named by `--root` — no error, a
-# plausible-looking wrong answer. Every git call in `grade.py` now takes
-# `cwd=root` explicitly (see `resolve_root`/`_git`), and this is the
-# regression test that proves it end to end with two real, unrelated repos.
+# Resolve every git ref with `cwd=root`: resolving against the process CWD
+# can silently grade another repository with a plausible but wrong answer;
+# two unrelated repositories prove the CLI honors `--root` end to end.
 
 
 def _git(*args: str, cwd: Path) -> None:
@@ -1072,17 +1028,13 @@ def test_an_unresolvable_target_is_none_and_never_a_guess():
 
 # -- the action class is context-aware ---------------------------------------
 #
-# Refs alpha-engine-config-I11228 (the false positives), alpha-engine-config-I11285
-# (this fix). A token shaped `word:Word` is graded as an IAM action ONLY when
-# it is the value of an `Action`/`NotAction` key in a JSON/YAML document — not
-# a `Condition` key, not a `Principal`, not a bare component id that happens to
-# contain a colon.
+# Grade `word:Word` as an IAM action only under `Action`/`NotAction` in
+# JSON/YAML, not under `Condition`, `Principal`, or component-id keys.
 
 
 def test_a_component_id_with_a_colon_is_not_an_action(tmp_path):
-    """`nousergon-data`'s false positive: a registry entry id shaped
-    `pipeline:unit`, not a `service:Action` grant. No `Action`/`NotAction` key
-    is anywhere in the document, so nothing structural is found."""
+    """A `pipeline:unit` registry id is not a `service:Action` grant;
+    without an `Action`/`NotAction` key there is nothing structural to grade."""
     issues, counts = _graded(
         tmp_path, "registry.d/units/x.yaml",
         "id: ne-weekly-freshness-pipeline:daily-close\n"
@@ -1093,10 +1045,9 @@ def test_a_component_id_with_a_colon_is_not_an_action(tmp_path):
 
 
 def test_a_condition_key_is_not_an_action(tmp_path):
-    """`nous-ergon-ops`'s false positive, reproduced as a synthetic trust
-    policy: `aws:SourceAccount` is a Condition operator's argument, not a
-    grant of a service called `aws`. `sts:AssumeRole` is the real Action and
-    is declared free, so this is a clean pass end to end."""
+    """In a trust policy, `aws:SourceAccount` is a Condition argument,
+    not an `aws` service grant; `sts:AssumeRole` is the real Action and
+    is declared free, so the policy passes."""
     issues, counts = _graded(tmp_path, "infrastructure/iam/trust-policy.json", (
         '{\n'
         '  "Version": "2012-10-17",\n'
@@ -1117,9 +1068,8 @@ def test_a_condition_key_is_not_an_action(tmp_path):
 
 
 def test_a_creation_actions_registry_key_is_not_an_action(tmp_path):
-    """The private twin's worked-around shape: a registry key NAMED
-    `creation_actions` whose string values read like grants
-    (`rds:CreateDBInstance`) but are not under an `Action`/`NotAction` key."""
+    """A registry key named `creation_actions` may hold grant-shaped
+    `rds:CreateDBInstance` strings without an `Action`/`NotAction` key."""
     issues, counts = _graded(tmp_path, "private-docs/EXPENSE_BUDGETS.yaml", (
         "capability_gate:\n"
         "  creation_actions:\n"
@@ -1131,19 +1081,14 @@ def test_a_creation_actions_registry_key_is_not_an_action(tmp_path):
 
 # -- the LINE-LEVEL fallback is also context-aware ---------------------------
 #
-# Refs alpha-engine-config-I11289. Every case above grades a JSON/YAML file
-# that parses structurally. A `.py`/`.sh` source file never does — it always
-# goes through the line-level fallback, which had no context awareness at
-# all until this fix. `flow-doctor`'s false positive was exactly this shape,
-# in a `.py` file the structural pass never sees.
+# Python and shell sources use the line-level fallback rather than a
+# structural JSON/YAML parse, so that fallback must also distinguish context.
 
 
 def test_a_boto3_filter_dict_name_value_is_not_an_action():
-    """`flow-doctor`'s false positive, reproduced: a boto3 EC2 `describe_*`
-    filter dict entry (`Filters=[{"Name": "tag:Name", "Values": [...]}]`) is
-    not an IAM grant — `tag:Name` here is the VALUE of a `Name` key, not an
-    Action string. Source is a `.py` file, so this exercises the LINE-LEVEL
-    path directly (no structural parse exists for Python)."""
+    """A boto3 EC2 `describe_*` filter (`Filters=[{"Name": "tag:Name",
+    "Values": [...]}]`) is not a grant: `tag:Name` is a `Name` value,
+    not an Action string; Python source exercises the line-level fallback."""
     issues, counts = gate.findings(
         _diff(
             "flow_doctor/remediation/executor.py",
@@ -1189,15 +1134,9 @@ def test_a_component_id_value_in_a_python_source_line_is_not_an_action():
 
 
 def test_a_quoted_action_with_no_preceding_key_in_python_is_still_a_finding():
-    """A bare list element — the shape a real grant takes when building a
-    policy document by hand in Python — has no key on the same line at all,
-    so it is NOT suppressed. Uses `textract` (unbudgeted): the canonical
-    positive fixture in this file — the PR that motivated this fix (I11289)
-    names `ce:GetCostAndUsage` as the illustrative "must stay a finding"
-    shape, but `ce` is itself budgeted (see
-    `test_the_packaged_ssot_and_resource_map_load`), so that exact string
-    would pass on approval, not on being excluded from grading — this test
-    isolates the mechanism instead."""
+    """A bare policy-list element has no key on its line and must be graded;
+    unbudgeted `textract` proves this, while budgeted `ce:GetCostAndUsage`
+    would pass on approval and could not prove the exclusion stayed narrow."""
     issues, counts = gate.findings(
         _diff("scripts/build_policy.py", '    actions = ["textract:DetectDocumentText"]'),
         DOC,
@@ -1222,10 +1161,8 @@ def test_a_quoted_action_keyed_by_action_in_python_is_still_a_finding():
 
 
 def test_ce_get_cost_and_usage_in_a_policy_dict_is_graded_as_an_action():
-    """The issue's own illustrative shape (I11289): `ce:GetCostAndUsage`
-    inside a policy-building Python dict must still be GRADED as an
-    entitlement string — it passes here because `ce` is budgeted, not
-    because the line-level fallback stopped looking at it."""
+    """`ce:GetCostAndUsage` in a Python policy dict must be graded;
+    it passes because `ce` is budgeted, not because the fallback ignores it."""
     issues, counts = gate.findings(
         _diff(
             "scripts/build_policy.py",
@@ -1272,10 +1209,8 @@ def test_an_action_value_in_yaml_form_is_still_graded(tmp_path):
 
 
 def test_a_deny_not_action_is_not_a_grant(tmp_path):
-    """A Deny grants nothing, whatever it names. Until I11674 its values were
-    graded as grants, which read `Deny` + `NotAction sagemaker:*` as a
-    sagemaker grant and missed that the ALLOW + NotAction shape is the one
-    that grants almost everything (see the I11674 tests below)."""
+    """Deny grants nothing, including with `NotAction`; Allow + NotAction
+    grants almost everything and must be distinguished from it."""
     issues, _ = _graded(tmp_path, "infra/policy.json", (
         '{\n'
         '  "Statement": [\n'
@@ -1349,17 +1284,9 @@ def test_a_captured_policy_backup_json_is_not_a_new_grant(tmp_path):
 
 # -- an SDK schedule call site is SYNTAX, not a token ------------------------
 #
-# Refs alpha-engine-config-I11289. The gate reported one permanently
-# unresolvable schedule over 150 commits of this repo's own history, and the
-# file it could not grade was THE GRADER'S OWN SOURCE: `grade.py` names
-# `create_schedule`/`put_rule`/`put_targets`/`ScheduleExpression=` because
-# those are the patterns it searches FOR, and the scanner matched its own
-# pattern list. Same class as the `Condition`-key, component-id and
-# `tag:Name` false positives above — a token graded outside the context that
-# gives it meaning — so it is fixed the same way, structurally, and NOT with
-# a path exclusion: a hardcoded `grade.py` denylist would blind the gate to a
-# real schedule added to that file and would not cover the next module that
-# names these strings.
+# Match SDK schedule syntax, not the tokens in the grader's pattern list;
+# a path exclusion would hide real schedules added to that file and still
+# misclassify another module describing those same patterns.
 
 
 _GRADE_PY = "src/nousergon_lib/cost_gate/grade.py"
@@ -1367,10 +1294,8 @@ _GRADE_PY_SOURCE = Path(gate.__file__).read_text()
 
 
 def test_the_graders_own_pattern_list_is_not_a_schedule_call_site():
-    """The regression that closes I11289's unidentified schedule: `grade.py`'s
-    REAL source, added in full, grades with zero NOT-GRADED schedules. Uses
-    the live file rather than a copy of its pattern list, so it keeps holding
-    as that list changes."""
+    """The grader's real source must yield no NOT-GRADED schedules;
+    using the live file keeps the check valid as its pattern list changes."""
     issues, counts = gate.findings(
         _whole_file_diff(_GRADE_PY, _GRADE_PY_SOURCE),
         DOC, resource_map=RMAP,
@@ -1466,11 +1391,8 @@ def test_parse_sdk_schedule_calls_refuses_unparseable_python():
 
 # -- the FALLBACK line names the file too ------------------------------------
 #
-# Refs alpha-engine-config-I11289. The fallback notice told a caller that some
-# JSON/YAML file in the diff had been graded by the weaker line-level scan and
-# named no file, so the one action it asks for — fix that file's syntax —
-# could not be taken. Measured live against a `krepis` replay, which printed
-# `FALLBACK 1 JSON/YAML file(s)` and nothing else.
+# The FALLBACK notice must name the malformed JSON/YAML file so the caller
+# can fix its syntax rather than receiving only a count.
 
 
 def test_the_fallback_detail_names_the_file_in_its_counts():
@@ -1511,13 +1433,9 @@ def test_the_cli_prints_the_fallback_file_not_just_a_count(tmp_path, capsys):
 
 # -- the real-world shapes of the component-id false positive -----------------
 #
-# Refs alpha-engine-config-I11285. The synthetic fixture above uses an
-# all-lowercase id (`pipeline:daily-close`), which does not even match the
-# entitlement regex — it proves the pass is clean without exercising the
-# disambiguation. These use the LITERAL strings from `nousergon-data`'s
-# generated registry rows, whose suffix IS capitalised and therefore does
-# match: `ne-weekly-freshness-pipeline:DataPhase1`, both as a bare YAML
-# scalar and quoted inside a prose field.
+# Capitalized component-id suffixes match the entitlement regex, unlike
+# `pipeline:daily-close`; test both bare YAML and prose-quoted values so
+# passing proves disambiguation rather than a regex miss.
 
 
 def test_the_real_registry_row_component_id_shape_is_not_an_action(tmp_path):
@@ -1534,13 +1452,8 @@ def test_the_real_registry_row_component_id_shape_is_not_an_action(tmp_path):
     assert counts["actions_context_fallback"] == 0
 
 
-# -- IAM semantics: wildcards, NotAction, globs, standing denies (I11674) -----
-#
-# The audit's public-gate counterexamples. On the parent commit each graded
-# `[]` with actions=1: `Action: "*"`, `Allow` + `NotAction: iam:*`, and
-# `codebuild:StartBuild` under a free prefix whose declaration covers two
-# reads only. The semantics mirror the private resolver in alpha-engine-config
-# `scripts/check_capability_budget_coverage.py`, not a second invention.
+# IAM semantics: wildcard actions, Allow + NotAction, and action globs must
+# not pass merely because one action was counted or its prefix has free reads.
 
 
 def _policy(*statements: str) -> str:
@@ -1667,10 +1580,8 @@ def test_star_is_not_subtracted_by_a_narrower_standing_deny(tmp_path):
 
 
 def _as_regenerated(doc: dict) -> dict:
-    """DOC as alpha-engine-config's derivation publishes it once I11674 lands:
-    `free_actions` for codebuild, and the $0 CodeBuild line `approved: false`.
-    Measured against that branch's `derive_budget_prefixes` output, not
-    invented here."""
+    """Use `free_actions` for codebuild and an unapproved $0 budget line
+    to verify that approval is limited to the declared free actions."""
     import copy
     out = _with(doc, free_actions={
         "codebuild": ["codebuild:BatchGetProjects", "codebuild:ListProjects"]})
@@ -1682,9 +1593,8 @@ def _as_regenerated(doc: dict) -> dict:
 
 
 def test_free_actions_narrows_a_free_prefix(tmp_path):
-    """`codebuild` is free for ListProjects + BatchGetProjects ONLY; the audit's
-    public repro accepted `codebuild:StartBuild` because the gate read the bare
-    prefix. With `free_actions` published, only the two reads pass."""
+    """Only ListProjects and BatchGetProjects are free for `codebuild`;
+    `free_actions` must not approve `codebuild:StartBuild` by prefix alone."""
     doc = _as_regenerated(DOC)
     assert "codebuild" in gate.approved_prefixes(doc)[1]
     for action in ("codebuild:StartBuild", "codebuild:*", "codebuild:Start*"):
@@ -1736,10 +1646,7 @@ def test_the_iam_glob_helpers_match_the_private_resolver():
     assert not gate.is_wildcard_pattern("s3:*")
 
 
-# -- non-IAM `word:Id` targets and `action` fields (alpha-engine-config-I14905) --
-#
-# Three false positives raised on one nous-ergon-ops diff. Each must stay
-# quiet, and each neighbouring real grant must still fail.
+# Non-IAM targets and `action` fields must pass while adjacent real grants fail.
 
 
 @pytest.mark.parametrize("line", [
@@ -1749,9 +1656,8 @@ def test_the_iam_glob_helpers_match_the_private_resolver():
     '    targets = ["channel:C0AB12CD34E", "dm:U0AB12CD34E"]',
 ])
 def test_a_slack_target_id_is_not_an_entitlement(line):
-    """An all-upper-case id after the colon is an opaque identifier, not a
-    PascalCase IAM action, so `dm:`/`channel:` read as services nobody
-    budgeted until I14905."""
+    """An uppercase id after `dm:` or `channel:` is an opaque target,
+    not a PascalCase IAM action or an unbudgeted service."""
     issues, counts = gate.findings(_diff("scripts/notify.py", line), DOC)
     assert issues == []
     assert counts["actions"] == 0
@@ -1763,10 +1669,8 @@ def test_a_slack_target_id_is_not_an_entitlement(line):
     '    ANY = "user:?*"',
 ])
 def test_a_glob_on_a_prefix_aws_does_not_publish_is_not_an_entitlement(line):
-    """alpha-engine-config-I15209: `channel:*` in nous-ergon-ops
-    scripts/native_router/qualification.py was reported as an unbudgeted
-    `channel` service. A bare glob names no action, and `channel` is no AWS
-    IAM service prefix, so nothing is granted."""
+    """`channel:*` grants nothing: the bare glob names no action and
+    `channel` is not an AWS IAM service prefix."""
     issues, counts = gate.findings(_diff("scripts/native_router/qualification.py", line), DOC)
     assert issues == []
     assert counts["actions"] == 0

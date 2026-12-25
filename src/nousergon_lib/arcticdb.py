@@ -1,11 +1,9 @@
 """
 ArcticDB helpers: uniform library-open path + common read patterns.
 
-Centralizes the ``adb.Arctic(uri).get_library("...")`` boilerplate that was
-duplicated across predictor, research, backtester, data, and executor. Every
-site was constructing the same S3 URI string by hand — one escape bug in
-that string (path_prefix= query param collapsing under shell double-quote
-interpolation) surfaced 2026-04-21 during the SNDK incident.
+Centralizes the ``adb.Arctic(uri).get_library("...")`` boilerplate, so the S3
+URI string is built in one place instead of by hand at each call site (one
+escaping bug in a hand-built URI takes the whole store down).
 
 Using this module guarantees that:
 
@@ -31,14 +29,37 @@ import logging
 import os
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from datetime import date, datetime
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:  # pragma: no cover
-    from datetime import date
+    import pandas as pd  # pyright: ignore[reportMissingTypeStubs]  # pandas ships no stubs and pandas-stubs is not a dependency
+    from arcticdb.version_store.library import (  # pyright: ignore[reportMissingTypeStubs]  # arcticdb ships no stubs
+        Library,
+        ReadRequest,
+    )
+    from pandas._libs.tslibs.nattype import NaTType
 
-    import pandas as pd
-    from arcticdb.version_store.library import Library, ReadRequest, VersionedItem
+
+class _ReadRequestFactory(Protocol):
+    """The request constructor call used here, including pandas' NaT endpoints."""
+
+    def __call__(
+        self,
+        *,
+        symbol: str,
+        date_range: tuple[pd.Timestamp | NaTType, pd.Timestamp | NaTType],
+        columns: list[str] | None,
+    ) -> ReadRequest: ...
+
+
+class _ConstituentsDocument(TypedDict):
+    """Producer's v1 JSON contract, not a claim of consumer validation."""
+
+    schema_version: Literal[1]
+    membership: dict[str, list[str]]
+    n_snapshots: int  # len(membership)
 
 
 class _OpenedArctic(Protocol):
@@ -51,7 +72,7 @@ class _ArcticModule(Protocol):
     """Attributes touched on a lazily imported ``arcticdb`` module."""
 
     Arctic: Callable[[str], _OpenedArctic]
-    ReadRequest: Callable[..., ReadRequest]
+    ReadRequest: _ReadRequestFactory
     DataError: type[object]
 
 
@@ -68,96 +89,26 @@ class _S3Client(Protocol):
 
 log = logging.getLogger(__name__)
 
-# Library name constants — these match what every alpha-engine module uses.
-# Centralized so a rename propagates from one place.
+# Library name constants, centralized so a rename propagates from one place.
 UNIVERSE_LIB = "universe"
 MACRO_LIB = "macro"
 
-# Preliminary/intraday values library (market-value-integrity L0/L5,
-# config#2459). Physically SEPARATE from ``universe`` — mirrors the
-# ``delisted_history`` precedent (config#1943 Leg 3, see
-# ``nousergon-data store.arctic_store.get_delisted_history_lib``): a new
-# consumer that reads prices for a "published"/"final" artifact must go
-# through :func:`read_settled_only`, which structurally can never touch this
-# library, rather than relying on per-caller discipline to filter out
-# preliminary rows. Producers (intraday/preliminary collectors) write here
-# directly via ``open_preliminary_lib``; nothing in the settled read path
-# ever opens this library.
+# Preliminary/intraday values library. Physically SEPARATE from ``universe``
+# so a "published"/"final" price read never touches intraday rows. Producers
+# (intraday/preliminary collectors) write here directly via
+# ``open_preliminary_lib``; nothing in the settled read path opens it.
 PRELIMINARY_LIB = "preliminary"
 
-# Bitemporal schema fields (config#2459 scope item 1). Additive to the
-# existing canonical universe/macro layout — same discipline as
-# ``TOTAL_RETURN_COL`` (nousergon-data store.arctic_store): absent on
-# every symbol written before this PR lands, and a no-op there. New
-# writers add these six columns; nothing in the existing OHLCV+source+
-# FEATURES contract changes shape or order because of them.
-#
-#   settled         bool      True once a value is treated as final/
-#                              published-report-eligible; False for
-#                              preliminary/intraday rows (also enforced
-#                              structurally by the preliminary/universe
-#                              library split — this column is a same-
-#                              library-would-be-redundant belt for anyone
-#                              inspecting a raw frame, not the sole guard).
-#   as_of           Timestamp UTC capture time — when this datum was
-#                              observed/ingested, independent of the
-#                              trading day it describes ("knowledge time"
-#                              axis half A).
-#   source_tier     str       Coarse vendor-quality tier (e.g. "primary",
-#                              "secondary", "derived") — distinct from the
-#                              existing ``PROVENANCE_COL`` ("source"),
-#                              which names the specific vendor
-#                              (polygon/yfinance/fred). ``source`` already
-#                              satisfies the bitemporal "source" field
-#                              (config#2459 asks for a source field among
-#                              the six; it does not ask for a second,
-#                              redundant vendor-name column) — see
-#                              ``to_arctic_canonical`` in nousergon-data
-#                              for how the existing column is reused rather
-#                              than duplicated.
-#   valid_date      date      The trading/business date this datum
-#                              describes (the pre-existing DataFrame index
-#                              already carries this for OHLCV rows; this
-#                              column exists for symbols/records where the
-#                              valid date and the physical index key can
-#                              diverge, e.g. a correction record whose
-#                              index is the correction's own timestamp).
-#   knowledge_time  Timestamp When the system's BELIEF about this datum
-#                              was last updated — equal to ``as_of`` on
-#                              first write, advanced on every correction
-#                              (see ``write_correction`` below). Together
-#                              with ``valid_date`` this is the bitemporal
-#                              pair that answers "what did we believe on
-#                              date X" queries.
-SETTLED_COL: str = "settled"
-AS_OF_COL: str = "as_of"
-SOURCE_TIER_COL: str = "source_tier"
-VALID_DATE_COL: str = "valid_date"
-KNOWLEDGE_TIME_COL: str = "knowledge_time"
-
-# Ordered list of the new bitemporal columns, appended (in this order)
-# after PROVENANCE_COL/FEATURES in the canonical layout — see
-# ``to_arctic_canonical``'s ``BITEMPORAL_COLS`` splice.
-BITEMPORAL_COLS: tuple[str, ...] = (
-    SETTLED_COL,
-    AS_OF_COL,
-    SOURCE_TIER_COL,
-    VALID_DATE_COL,
-    KNOWLEDGE_TIME_COL,
-)
-
-# Point-in-time constituent membership map, written weekly by
-# alpha-engine-data ``collectors/historical_constituents.py`` (#490/#645) to
-# the SAME bucket that backs ArcticDB, as a plain S3 JSON object (NOT an
-# ArcticDB symbol). The document shape is::
+# Point-in-time constituent membership map, written weekly by the
+# constituents producer to the SAME bucket that backs ArcticDB, as a plain S3
+# JSON object (NOT an ArcticDB symbol). The document shape is::
 #
 #     {"schema_version": 1, "membership": {"YYYY-MM-DD": [tickers], ...}, ...}
 #
 # where each ``membership`` key is an index *change date* and its value is the
-# roster that held *immediately before* that change took effect (see the
-# producer's ``build_pit_membership`` docstring). The as-of lookup semantics
-# in :func:`pit_membership_as_of` follow directly from that "before-the-change"
-# keying.
+# roster that held *immediately before* that change took effect. The as-of
+# lookup semantics in :func:`pit_membership_as_of` follow directly from that
+# "before-the-change" keying.
 HISTORICAL_CONSTITUENTS_KEY = "market_data/historical_constituents.json"
 
 
@@ -211,19 +162,19 @@ def arctic_uri(
 
 
 # ArcticDB reads ARCTICDB_* once, inside its own import
-# (``set_config_from_env_vars``). On a small host the default I/O pool is
-# about 1.5x the CPU count — 3 threads where a scanner measured 150 symbols
-# at 45-47s, and 5-6s at 32. ``setdefault`` so a value already in the
-# environment always wins. The config API outranks the environment, so once
-# arcticdb is loaded we push that same winning value through
+# (``set_config_from_env_vars``). Its default I/O pool is about 1.5x the CPU
+# count, which leaves a small host with 3 threads where a scanner measured
+# 150 symbols at 45-47s, and 5-6s at 32. ``setdefault`` so a value already in
+# the environment always wins. The config API outranks the environment, so
+# once arcticdb is loaded we push that same winning value through
 # ``set_config_int`` and never a different default.
 IO_THREADS_ENV = "ARCTICDB_VersionStore_NumIOThreads_int"
 IO_THREADS_CONFIG_KEY = "VersionStore.NumIOThreads"
 DEFAULT_IO_THREADS = 32
 
-# nousergon-data ``UNIVERSE_CHUNK_SIZE`` after the 2026-05-11 daily_append
-# OOM: one read_batch of ~900 full histories held the process over the
-# 2GB trading host. 150 symbols is the batch the 32-thread measurement used.
+# One read_batch of ~900 full histories held the process over the 2GB of the
+# trading host, so reads are batched instead. 150 symbols is the batch size
+# the 32-thread measurement above used.
 READ_BATCH_CHUNK_SIZE = 150
 
 
@@ -270,6 +221,7 @@ def _apply_loaded_io_threads(chosen: str) -> None:
         )
         return
     try:
+        # ArcticDB's extension config setter has no published type stubs.
         from arcticdb.config import (  # pyright: ignore[reportMissingTypeStubs]
             set_config_int,  # pyright: ignore[reportUnknownVariableType]
         )
@@ -283,7 +235,7 @@ def _import_arcticdb() -> _ArcticModule:
     """Lazy import helper with a uniform error message."""
     configure_arcticdb_io_threads()
     try:
-        import arcticdb as adb
+        import arcticdb as adb  # pyright: ignore[reportMissingTypeStubs]  # arcticdb ships no stubs
     except ImportError as exc:
         raise RuntimeError(
             "arcticdb is not importable — install "
@@ -355,22 +307,19 @@ def open_macro_lib(
 def open_preliminary_lib(
     bucket: str, *, region: str | None = None, create_if_missing: bool = False
 ) -> Library:
-    """Open the ``preliminary`` library on ``bucket`` (config#2459).
+    """Open the ``preliminary`` library on ``bucket``.
 
-    Structurally separate from :data:`UNIVERSE_LIB` — the physical-library
+    Structurally separate from :data:`UNIVERSE_LIB`: the physical-library
     split that lets intraday/preliminary values exist without any risk of
-    a "final report" consumer accidentally reading them (mirrors the
-    ``delisted_history`` precedent). Producers writing intraday/preliminary
-    ticks call this directly; nothing that reads for a published artifact
-    should — use :func:`read_settled_only` instead, which never opens this
-    library.
+    a "final report" consumer accidentally reading them. Producers writing
+    intraday/preliminary ticks call this directly; nothing that reads for a
+    published artifact should.
 
     Raises ``RuntimeError`` on any library-open failure, matching
     :func:`open_universe_lib` / :func:`open_macro_lib`.
 
     ``create_if_missing`` defaults to ``False`` (read-only-by-default
-    convention); the preliminary-data producer passes ``True`` to bootstrap
-    on a fresh bucket.
+    convention); a producer that bootstraps a fresh bucket passes ``True``.
     """
     arctic = open_arctic(bucket, region=region)
     try:
@@ -380,167 +329,6 @@ def open_preliminary_lib(
             f"ArcticDB {PRELIMINARY_LIB!r} library open failed on bucket "
             f"{bucket!r} (uri={arctic_uri(bucket, region=region)}): {exc}"
         ) from exc
-
-
-def read_settled_only(
-    bucket: str,
-    symbol: str,
-    *,
-    region: str | None = None,
-    as_of: int | str | pd.Timestamp | None = None,
-    **read_kwargs: Any,  # pyright: ignore[reportExplicitAny]  # forwarded unchanged to Library.read
-) -> pd.DataFrame | None:
-    """THE read-path chokepoint for a published/final-report price read
-    (config#2459 scope item 2).
-
-    Opens :data:`UNIVERSE_LIB` — never :data:`PRELIMINARY_LIB` — so a
-    caller cannot accidentally read preliminary/intraday data into a
-    "final" artifact just by getting the library name wrong; the function
-    itself hard-codes the settled library and offers no parameter that
-    could point it at ``preliminary``. Returns ``None`` iff ArcticDB's own
-    read returns ``None`` data (rare — e.g. some empty-symbol read modes);
-    callers that always expect a frame should check for this the same way
-    they would guard any other ArcticDB read.
-
-    If the bitemporal ``settled`` column (:data:`SETTLED_COL`) is present
-    in the returned frame, rows where it is falsy are dropped — belt on
-    top of the physical library split, not a substitute for it (most
-    existing symbols predate the column and have none, in which case
-    every row is treated as settled, matching current behavior
-    byte-for-byte). Because the whole point of the physical split is that
-    an unsettled row should NEVER be able to land in :data:`UNIVERSE_LIB`
-    in the first place, finding one here is itself a data-integrity
-    violation, not a routine occurrence — so unlike a normal filter this
-    logs at ERROR (best-effort import of :func:`gate_alerts
-    .alert_gate_failure`, so a monitored caller's flow-doctor singleton
-    picks it up the same way any other L0-layer gate failure would)
-    before silently continuing to drop the rows. Never raises for the
-    alerting side-effect itself — a broken alert path must not turn a
-    read into a hard failure.
-
-    ``as_of`` forwards to ``lib.read`` for a bitemporal "what did we
-    believe as of version/timestamp X" query (correction-record
-    versioning, config#2459 scope item 3) — an int version, a
-    ``pd.Timestamp``, or ``None`` for the current head version. A plain
-    ``str`` is ArcticDB *snapshot-name* lookup, not a point-in-time query
-    — pass a ``pd.Timestamp``/``int`` for the bitemporal use case.
-
-    Any other ``read_kwargs`` (e.g. ``columns``, ``date_range``) forward
-    to ``lib.read`` unchanged. Note: passing ``columns=[...]`` without
-    ``SETTLED_COL`` in the list makes the settled-row filter a no-op (the
-    column isn't in the returned frame to filter on) — the physical
-    library split is still the load-bearing guarantee in that case.
-
-    Raises ``RuntimeError`` on library-open failure (via
-    :func:`open_universe_lib`); propagates ArcticDB's own exception types
-    (e.g. ``NoSuchVersionException``) for read failures — callers that want
-    a soft-fail should catch at the call site, matching the rest of this
-    module's read helpers.
-    """
-    lib = open_universe_lib(bucket, region=region)
-    result = lib.read(symbol, as_of=as_of, **read_kwargs)
-    # arcticdb's Library.read() return type is a union that includes
-    # LazyDataFrame/ExpressionNode (only reachable when the caller passes
-    # lazy=True, which read_kwargs never does here) — cast matches the
-    # existing precedent in preflight.py (BasePreflight.check_arcticdb_*)
-    # rather than inventing a second pattern for the same stub gap.
-    df = cast("pd.DataFrame | None", result.data)
-    if df is not None and not df.empty and SETTLED_COL in df.columns:
-        mask = df[SETTLED_COL].fillna(False).astype(bool)
-        if not bool(mask.all()):
-            _n_dropped = int((~mask).sum())
-            try:
-                from nousergon_lib.gate_alerts import alert_gate_failure
-
-                alert_gate_failure(
-                    layer="L0",
-                    series=symbol,
-                    detail=(
-                        f"read_settled_only dropped {_n_dropped} unsettled "
-                        f"row(s) found INSIDE the settled library "
-                        f"({UNIVERSE_LIB!r}) — the physical preliminary/"
-                        f"settled split should make this impossible; a "
-                        f"producer likely wrote an unsettled row to the "
-                        f"wrong library"
-                    ),
-                    severity="error",
-                )
-            except Exception:  # noqa: BLE001 — alerting must never break a read.
-                log.error(
-                    "read_settled_only: dropped %d unsettled row(s) for "
-                    "%r found inside %r (alert_gate_failure unavailable)",
-                    _n_dropped, symbol, UNIVERSE_LIB,
-                )
-            df = cast("pd.DataFrame", df[mask])
-    return df
-
-
-def write_correction(
-    lib: Library,
-    symbol: str,
-    df: pd.DataFrame,
-    *,
-    reason: str,
-    source: str,
-    correction_time: pd.Timestamp | None = None,
-) -> VersionedItem:
-    """Write a post-hoc correction to a previously-published settled
-    value as a NEW ArcticDB version — never an in-place overwrite
-    (config#2459 scope item 3).
-
-    This is deliberately a thin wrapper, not a new storage mechanism:
-    ArcticDB already versions every ``lib.write``, and THIS call always
-    passes ``prune_previous_versions=False`` (hard-coded below, not a
-    caller option) so the version this call creates never prunes an
-    earlier one out from under itself. Investigated and confirmed against
-    a local ``lmdb://`` instance (see ``tests/test_arcticdb_bitemporal.py``
-    ``test_write_correction_*``): a symbol written, then "corrected",
-    keeps its original version fully readable by version index AND by a
-    timestamp taken at/after the original write and before the
-    correction. This is the SOTA approach the issue asks for — no side
-    table needed; the version history IS the bitemporal correction log.
-
-    ``df`` is the FULL corrected frame (same identity-preserving
-    discipline as every other write site in this codebase — see
-    ``nousergon-data corporate_actions.migrate_symbol`` / this module's
-    ``delisted_history`` precedent) — pass the complete series with the
-    correction applied, not a delta.
-
-    ``reason`` and ``source`` are stamped into the write's metadata dict
-    (queryable via ``lib.read(symbol, as_of=...).metadata`` or
-    ``lib.read_metadata(symbol)``) along with ``correction_time`` (UTC,
-    defaults to ``pd.Timestamp.now(tz="UTC")``) — this is the audit trail
-    scope item 3 asks for (reason/source/timestamp per correction),
-    riding on ArcticDB's native per-write metadata rather than a bespoke
-    side-table.
-
-    Returns the ``VersionedItem`` ArcticDB gives back from the write
-    (carries the new version number + write timestamp) so the caller can
-    log/alert on it.
-
-    Caveat this function CANNOT enforce on its own: the "prior value
-    stays queryable forever" guarantee depends on every OTHER writer that
-    ever touches this symbol also avoiding version pruning. A later,
-    ordinary write to the same symbol with ``prune_previous_versions=True``
-    (the convention several producers in this fleet already use — see
-    ``nousergon-data builders/daily_append.py``) can still prune away a
-    correction's predecessor version. This helper only controls the one
-    write it makes; it is not a library-wide pruning policy and does not
-    (cannot, from a single call site) prevent a differently-configured
-    writer from pruning history later. Treat "never prune the ``universe``
-    library" as an operational invariant the correction-audit-trail
-    feature depends on, not something this function alone guarantees.
-    """
-    import pandas as pd
-
-    ts = correction_time if correction_time is not None else pd.Timestamp.now(tz="UTC")
-    metadata = {
-        "correction": True,
-        "reason": reason,
-        "source": source,
-        "correction_time": ts.isoformat(),
-    }
-    return lib.write(symbol, df, metadata=metadata, prune_previous_versions=False)
 
 
 def _load_constituent_membership(
@@ -553,7 +341,7 @@ def _load_constituent_membership(
     :data:`HISTORICAL_CONSTITUENTS_KEY`). ``s3_client`` is an optional
     boto3-like client injection point for tests; when ``None`` a
     ``boto3.client("s3")`` is constructed (region resolves from the standard
-    AWS env, matching the producer collector).
+    AWS env, matching the producer that wrote the map).
 
     Raises ``RuntimeError`` if the object is missing or malformed — an
     ``as_of`` backtest that silently fell back to the current roster would
@@ -562,11 +350,12 @@ def _load_constituent_membership(
     """
     if s3_client is None:
         try:
-            import boto3
+            import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs; boto3-stubs is not a dependency
         except ImportError as exc:  # pragma: no cover - boto3 is a core dep
             raise RuntimeError(
                 f"boto3 is required to read {HISTORICAL_CONSTITUENTS_KEY}: {exc}"
             ) from exc
+        # boto3's generated client factory is untyped; retain the local S3 surface.
         s3_client = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
 
     import json
@@ -575,17 +364,20 @@ def _load_constituent_membership(
         resp = s3_client.get_object(
             Bucket=bucket, Key=HISTORICAL_CONSTITUENTS_KEY
         )
-        doc = json.loads(resp["Body"].read())
+        # Describe the producer boundary only: the existing membership check
+        # below does not validate the version, count, or individual elements.
+        doc = cast("_ConstituentsDocument", json.loads(resp["Body"].read()))
     except Exception as exc:
         raise RuntimeError(
             f"Failed to read PIT constituent map "
             f"s3://{bucket}/{HISTORICAL_CONSTITUENTS_KEY}: {exc}. The weekly "
-            f"producer (alpha-engine-data historical_constituents) must have "
-            f"written it before an as_of backtest can run."
+            f"constituents producer must have written it before an as_of "
+            f"backtest can run."
         ) from exc
 
     membership = doc.get("membership")
-    if not isinstance(membership, dict) or not membership:
+    # The producer annotation is not validation of this untrusted JSON value.
+    if not isinstance(cast("object", membership), dict) or not membership:
         raise RuntimeError(
             f"PIT constituent map s3://{bucket}/{HISTORICAL_CONSTITUENTS_KEY} "
             f"has no usable 'membership' object (got {type(membership).__name__})."
@@ -600,9 +392,8 @@ def pit_membership_as_of(
 
     ``membership`` is ``{change_date: tickers}`` where each key is an index
     change date and its value is the roster that held *immediately before*
-    that change (the producer's ``build_pit_membership`` keying). So the
-    roster in effect *on* ``as_of`` is the snapshot for the **earliest change
-    date strictly greater than** ``as_of``:
+    that change. So the roster in effect *on* ``as_of`` is the snapshot for
+    the **earliest change date strictly greater than** ``as_of``:
 
       * for change dates ``D1 < D2 < D3``, ``membership[D2]`` is "after D1,
         before D2", i.e. the roster for any day in ``[D1, D2)``;
@@ -615,19 +406,16 @@ def pit_membership_as_of(
     Pure (no IO) so it is cheaply unit-testable and can be called per-date in
     a tight backtest loop.
     """
-    from datetime import date as _date
-    from datetime import datetime as _datetime
-
-    if isinstance(as_of, _datetime):
+    if isinstance(as_of, datetime):
         as_of = as_of.date()
 
-    def _parse(key: str) -> _date:
-        return _datetime.strptime(key, "%Y-%m-%d").date()
+    def _parse(key: str) -> date:
+        return datetime.strptime(key, "%Y-%m-%d").date()
 
     # Smallest change date strictly greater than as_of -> that snapshot is
     # "membership before this change" == membership as of as_of.
     best_key: str | None = None
-    best_dt: _date | None = None
+    best_dt: date | None = None
     for key in membership:
         try:
             dt = _parse(key)
@@ -663,7 +451,7 @@ def get_universe_symbols(
     membership that held on that date, read from the weekly PIT constituent
     map (:data:`HISTORICAL_CONSTITUENTS_KEY`). This removes look-ahead
     *inclusion* survivorship bias: a backtest date no longer sees today's
-    constituent snapshot applied to all history. When ``as_of`` falls
+    constituent snapshot applied to all history.
     on/after the most recent recorded index change (i.e. the PIT map has no
     pre-change snapshot past it), the membership *is* the current roster, so
     this falls back to the live ``list_symbols()`` set — identical to the
@@ -707,14 +495,14 @@ def get_universe_symbols(
 
 
 # Default OHLCV columns. ``None`` (the load_universe_ohlcv default) reads the
-# full stored frame so the result is a faithful slim-cache equivalent; pass
-# this explicitly to narrow the read for perf when only prices are needed.
+# full stored frame; pass this explicitly to narrow the read for perf when
+# only prices are needed.
 OHLCV_COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 
-# The slim cache (alpha-engine-data collectors/slim_cache.py) writes a ~2-year
-# tail slice of the full price_cache parquets. 730d is the parity-equivalent
-# default so a load_universe_ohlcv() result lines up with load_slim_cache()
-# over the same window; widen via lookback_days for backtester-style reads.
+# The slim cache holds a ~2-year tail slice of the full price parquets. 730d
+# is the parity-equivalent default so a load_universe_ohlcv() result lines up
+# with a slim-cache read over the same window; widen via lookback_days for
+# backtester-style reads.
 _SLIM_EQUIVALENT_LOOKBACK_DAYS = 730
 
 
@@ -730,25 +518,24 @@ def _load_arctic_frames(
     """Shared read core for the universe + macro ArcticDB readers.
 
     Reads a date-windowed slice of each ``symbols`` entry out of an
-    already-opened ArcticDB ``lib``, normalizing exactly like
-    ``load_slim_cache`` (tz-naive monotonic ``DatetimeIndex``, dup dates
-    collapsed keep=last) so a ``reconcile`` against slim compares
-    like-for-like. ``label`` only tunes log messages.
+    already-opened ArcticDB ``lib``, normalizing to a tz-naive monotonic
+    ``DatetimeIndex`` with duplicate dates collapsed ``keep="last"``, so a
+    ``reconcile`` against a slim-cache read compares like-for-like.
+    ``label`` only tunes log messages.
 
-    Contract (mirrors ``load_slim_cache``): individual symbol read failures
-    / empty frames are logged at WARNING and dropped — the caller decides
-    how to handle a partial load.
+    Contract: individual symbol read failures / empty frames are logged at
+    WARNING and dropped — the caller decides how to handle a partial load.
 
     ``read_batch`` in chunks of :data:`READ_BATCH_CHUNK_SIZE`, not N threaded
-    ``read`` calls (alpha-engine-config-I7812). ArcticDB's batch API pipelines
-    a request set through its own C++ IO pool, which issues the object-store
-    GETs with far more concurrency than a Python ``ThreadPoolExecutor`` of
-    per-symbol ``lib.read`` calls and pays the per-symbol index lookup once
-    per batch rather than once per thread hop. The pool size is set by
+    ``read`` calls. ArcticDB's batch API pipelines a request set through its
+    own C++ IO pool, which issues the object-store GETs with far more
+    concurrency than a Python ``ThreadPoolExecutor`` of per-symbol
+    ``lib.read`` calls and pays the per-symbol index lookup once per batch
+    rather than once per thread hop. The pool size is set by
     :func:`configure_arcticdb_io_threads` (default 32; an explicit
     ``ARCTICDB_VersionStore_NumIOThreads_int`` wins) before arcticdb is
-    imported. Measured 2026-08-20 against the live research bucket's
-    universe library, 905 symbols, ``columns=["Close"]``:
+    imported. Measured on a 905-symbol universe library with
+    ``columns=["Close"]``:
 
     ==========================  ==========  =========
     read shape                  569d window 65d window
@@ -764,22 +551,19 @@ def _load_arctic_frames(
     rather than by narrowing a window in one consumer — every consumer of
     this function was paying it.
 
-    ``max_workers`` was REMOVED with this change rather than left as an
-    ignored knob: the batch API owns its own parallelism, so a thread-width
-    argument would describe nothing. No fleet call site passed it (grepped
-    2026-08-20 across all repos under ``~/Development``); the two public
-    wrappers dropped it in the same commit.
+    There is deliberately no ``max_workers`` knob: the batch API owns its
+    own parallelism, so a thread-width argument would describe nothing.
 
-    Chunks of :data:`READ_BATCH_CHUNK_SIZE` (150) match nousergon-data's
-    ``UNIVERSE_CHUNK_SIZE`` after the 2026-05-11 daily_append OOM. Each
-    normalized frame is copied into the result, the raw ``read_batch``
-    result is dropped, and ``gc.collect()`` runs before the next chunk.
-    That bounds the live raw payload to one chunk. It does not bound the
-    returned dict (every frame is retained), ArcticDB's decompression
-    buffers, or the library's storage connections. A universe smaller
-    than one chunk is still a single ``read_batch`` and does not collect.
+    Chunks of :data:`READ_BATCH_CHUNK_SIZE` (150) bound the OOM risk of one
+    huge batch. Each normalized frame is copied into the result, the raw
+    ``read_batch`` result is dropped, and ``gc.collect()`` runs before the
+    next chunk. That bounds the live raw payload to one chunk. It does not
+    bound the returned dict (every frame is retained), ArcticDB's
+    decompression buffers, or the library's storage connections. A universe
+    smaller than one chunk is still a single ``read_batch`` and does not
+    collect.
     """
-    import pandas as pd  # lazy: only needed with the [arcticdb] extra
+    import pandas as pd  # pyright: ignore[reportMissingTypeStubs]  # no stubs; lazy: only needed with the [arcticdb] extra
 
     symbols = sorted(set(symbols))
     if not symbols:
@@ -787,10 +571,9 @@ def _load_arctic_frames(
 
     adb = _import_arcticdb()
 
-    # pd.Timestamp(...)'s constructor stub includes a NaT-producing branch
-    # (its generic fallback for unparseable input); `end` is documented as
-    # pd.Timestamp/str/None and this is a controlled internal call, so NaT
-    # can't actually occur here.
+    # normalize requires a Timestamp (e.g. end="NaT" still fails here).
+    # Subsequent arithmetic/localization can be inferred as Timestamp | NaT;
+    # the request factory preserves that union instead of narrowing the pair.
     end_ts = cast(
         "pd.Timestamp",
         pd.Timestamp(end) if end is not None else pd.Timestamp.now(tz="UTC"),
@@ -803,9 +586,12 @@ def _load_arctic_frames(
         if df is None or df.empty:
             return None
         if not isinstance(df.index, pd.DatetimeIndex):
-            df.index = pd.to_datetime(df.index)
+            # pandas' overloads include unparameterized list/tuple arguments.
+            df.index = pd.to_datetime(df.index)  # pyright: ignore[reportUnknownMemberType]
         if df.index.tz is not None:
-            df.index = df.index.tz_convert("UTC").tz_localize(None)
+            # pandas leaves the timezone parameters unannotated.
+            df.index = df.index.tz_convert("UTC").tz_localize(None)  # pyright: ignore[reportUnknownMemberType]
+        # pandas leaves sort_index's key callable incompletely annotated.
         return cast(
             "pd.DataFrame",
             df[~df.index.duplicated(keep="last")].sort_index(),  # pyright: ignore[reportUnknownMemberType]
@@ -907,20 +693,16 @@ def load_universe_ohlcv(
 ) -> dict[str, pd.DataFrame]:
     """Load a ticker -> OHLCV DataFrame dict from the ArcticDB **universe** lib.
 
-    This is the **single source of truth** for "read a 2y-ish OHLCV slice per
-    ticker out of ArcticDB" — the read+dedup+normalize idiom that was
-    copy-pasted into predictor ``inference/stages/load_prices.py`` and is
-    needed again by the data macro-breadth / feature-compute and backtester
-    exit-timing consumers as they migrate off the
-    ``predictor/price_cache_slim/`` parquet tier. Returns the **same shape**
-    as ``alpha-engine-data store.parquet_loader.load_slim_cache`` (ticker ->
-    DataFrame with a tz-naive monotonic ``DatetimeIndex``) so it is a drop-in
-    substitute for slim-cache reads.
+    The **single source of truth** for "read a 2y-ish OHLCV slice per ticker
+    out of ArcticDB" — the read+dedup+normalize idiom, so consumers migrating
+    off a parquet price cache do not each re-derive it. Returns the **same
+    shape** as the slim-cache loader (ticker -> DataFrame with a tz-naive
+    monotonic ``DatetimeIndex``) so it is a drop-in substitute for a parquet
+    read.
 
-    Contract (mirrors ``load_slim_cache``): individual ticker read failures /
-    empty frames are logged at WARNING and dropped from the result — the
-    caller decides how to handle a partial load. Returns ``{}`` if the
-    universe library has no symbols.
+    Contract: individual ticker read failures / empty frames are logged at
+    WARNING and dropped from the result — the caller decides how to handle a
+    partial load. Returns ``{}`` if the universe library has no symbols.
 
     Note: the universe lib holds equities + SPY only. Macro/index series
     (VIX, TNX, IRX, GLD, USO, VIX3M) and sector ETFs live in the **macro**
@@ -969,12 +751,10 @@ def load_macro_series(
     """Load a symbol -> OHLCV DataFrame dict from the ArcticDB **macro** lib.
 
     The macro-lib analog of :func:`load_universe_ohlcv`, sharing the exact
-    same read+dedup+tz-normalize core so a ``reconcile`` against the slim
-    cache compares like-for-like. The macro lib holds the index/macro series
+    same read+dedup+tz-normalize core so a ``reconcile`` against a slim-cache
+    read compares like-for-like. The macro lib holds the index/macro series
     (SPY, VIX, VIX3M, TNX, IRX, GLD, USO) and the sector ETFs (XL*) that the
-    universe lib does **not** carry — i.e. exactly what
-    ``alpha-engine-data features/compute.py::_extract_macro`` needs as it
-    migrates off ``predictor/price_cache_slim/``.
+    universe lib does **not** carry.
 
     ``symbols`` is **required** (no read-all default): the macro lib is
     heterogeneous and contains non-price composite keys (e.g. a ``features``

@@ -18,10 +18,26 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from moto import mock_aws
 
+from nousergon_lib import actions_billing, repo_lines, run_check
 from nousergon_lib import fleet_check_result as fcr
-from nousergon_lib import run_check
 
 NOW = datetime(2026, 7, 29, 20, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("module, base, extra", [
+    (actions_billing, ["--bucket", "example-bucket", "--cadence-minutes", "1440", "--grace-minutes", "120"],
+     ["--org", "example", "--daily-cap", "100"]),
+    (repo_lines, ["--org", "example", "--bucket", "example-bucket", "--cadence-minutes", "1440", "--grace-minutes", "120"],
+     []),
+])
+@pytest.mark.parametrize("bad", [["--cadence-minutes", "0"], ["--grace-minutes", "-1"]])
+def test_a_schedule_argument_that_cannot_be_right_is_refused_by_every_check(module, base, extra, bad, monkeypatch):
+    monkeypatch.setattr(module, "run_check", lambda *a, **kw: pytest.fail("started the check"))
+    monkeypatch.setattr(module, "measure", lambda *a, **kw: pytest.fail("measured"))
+    monkeypatch.setattr(repo_lines, "active_repos", lambda *a: pytest.fail("listed repositories"))
+    with pytest.raises(SystemExit) as refused:
+        module.main([*base, *extra, *bad])
+    assert refused.value.code == 2
 
 
 def _m(key="a", state="ok", detail="d", age=timedelta(0), final_in=timedelta(0)):
@@ -239,10 +255,9 @@ calls = iter([interrupted, restore])
 module.failure_location = lambda exc: next(calls)(exc)
 fail()""", "failed: KeyboardInterrupt at"),
     "second run": ("run()", "measure: RuntimeError at"),
+    "exception group": ("raise BaseExceptionGroup(SECRET, [KeyboardInterrupt(SECRET)])",
+                        "measure: BaseExceptionGroup at"),
 }
-if sys.version_info >= (3, 11):
-    ROUTES["exception group"] = ("raise BaseExceptionGroup(SECRET, [KeyboardInterrupt(SECRET)])",
-                                 "measure: BaseExceptionGroup at")
 
 SCRIPT = """
 import logging, sys, threading, warnings
@@ -330,3 +345,15 @@ def test_an_event_is_marked_as_reported_only_after_its_record_is_stored(s3, monk
     assert _run(lambda: _fresh("attention"), on_published=lambda: marked.append("lost")) == 1
     assert _run(lambda: _fresh("attention"), publish=False, on_published=lambda: marked.append("dry")) == 1
     assert marked == ["attention"]
+
+
+def test_a_measured_value_is_published_as_a_day_row(capsys):
+    def measure():
+        now = datetime.now(timezone.utc)
+        return [_m("a").model_copy(update={"observed_at": now, "value": 3.5}),
+                _m("b", "attention").model_copy(update={"observed_at": now, "value": 2})]
+
+    started = datetime.now(timezone.utc).date().isoformat()
+    assert _run(measure, expected=("a", "b"), publish=False) == 1
+    envelope = json.loads(capsys.readouterr().out.split("\n{\"component\"")[0])
+    assert envelope["rows"] == [{"day": started, "a": 3.5, "b": 2.0}]

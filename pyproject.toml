@@ -1,23 +1,14 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=80", "setuptools-scm==10.3.4"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "nousergon-lib"
-version = "0.124.315"
-description = "Shared utilities for the Nous Ergon (Crucible) modules: preflight, logging, ArcticDB, dates, decision capture, cost telemetry, Claude API payload chokepoint, artifact freshness, windowed artifact resolution, RAG, agent schemas, SSM secrets, Telegram + SNS alerts, EC2 spot resilience, SSM log-capture, SSM dispatcher, Step-Functions execution-state projection, S3-conditional-PUT writer locks, and bounded-backoff HTTP retry. Full surface documented in README."
+dynamic = ["version"]  # from the Git tag, see .github/workflows/publish.yml
+description = "Shared Python utilities for scheduled jobs, AWS and GitHub automation, cost control, retrieval and quantitative finance. The README lists every module."
 readme = "README.md"
-# Floor is 3.10 (alpha-engine-config-I11251/I11253/I11254/I11255/I11256).
-# Every patched release of requests (2.33.0), python-dotenv (1.2.2),
-# pytest (9.0.3), pyarrow (23.0.1) and msgpack (1.2.1) requires Python >=3.10,
-# so a 3.9 floor kept a `python_full_version < '3.10'` fork in uv.lock that
-# could only lock the vulnerable versions. Dependabot's uv security updater
-# resolves every fork at once, so each update job failed
-# `dependency_file_not_resolvable` (red since 2026-10-06) and the alerts
-# could never close. The 3.9 consumer this floor existed for (the always-on
-# micro's AL2023 python3.9 venv) was rebuilt on python3.12 by
-# alpha-engine-config#6063 (nousergon-data install-daily-news.sh).
-requires-python = ">=3.10"
+# The fleet runs 3.12. The trading host is the one that still runs 3.11; when it moves, this becomes >=3.12.
+requires-python = ">=3.11"
 authors = [{ name = "Brian McMahon" }]
 license = { text = "AGPL-3.0-only" }
 dependencies = [
@@ -37,12 +28,10 @@ dependencies = [
     # The reachability validator uses entry_transport, added in 0.59.116.
     # The spend monitor uses agent_slot.secret_files.ssm_secret, added in 0.59.167.
     # env reports a rejected registry through safe_errors, complete in 0.59.172.
-    "krepis>=0.59.172",
-    # principles_review and release_channel read pyproject.toml; `tomllib` is stdlib from 3.11.
-    "tomli>=2.0; python_version < '3.11'",
-    # No eval_type_backport: it existed only for Python 3.9, where Pydantic V2
-    # cannot eval PEP 604 unions. requires-python >=3.10 makes its marker
-    # unsatisfiable, so it was a dead declaration (alpha-engine-config-I11735).
+    # Scanner rules for egress.proxy and private_repo_check are krepis package
+    # data (`dlp_config/gitleaks-custom.toml` and `gitleaks-egress.toml`).
+    # 0.59.172 already ships both files.
+    "krepis>=0.59.240",
 ]
 
 [project.scripts]
@@ -75,28 +64,22 @@ nousergon-redline = "nousergon_lib.redline.cli:main"
 git-credential-github-app = "nousergon_lib.github_app:git_credential_main"
 # Opens and merges agent pull requests as the App; `request` asks the operator's workflow to. Needs [github_app].
 nousergon-agent-pr = "nousergon_lib.agent_pr:main"
+nousergon-agent-pr-call = "nousergon_lib.agent_pr_lambda:main"
 # Release channel: binds a product's tested CI wheel to the hash-locked GitHub release
 # that nousergon_lib.host_release installs. The product's facts live in its pyproject.
 nousergon-release-channel = "nousergon_lib.release_channel:main"
 
 [project.optional-dependencies]
-# ArcticDB 6.x round-trips pandas 3's datetime64[us] indexes as
-# datetime64[ns], so the bitemporal dtype-preservation checks fail even though
-# the values are unchanged (alpha-engine-config#11020). Keep pandas on the
-# 2.x line verified by tests/test_arcticdb_bitemporal.py. The normal CI extras
-# install resolves the newest admitted 2.x release and runs that file, so a
-# separate maximum-version job would duplicate the existing coverage.
+# ArcticDB 6.x round-trips pandas 3's datetime64[us] indexes as datetime64[ns]: the values
+# are unchanged, the dtype is not (alpha-engine-config#11020). Keep pandas on the 2.x line.
 # arcticdb below 7: 7.0.0 (2026-11-23) no longer names StreamDescriptorMismatch
 # in the static-schema DataError that daily_append keys on (alpha-engine-config-I14262).
-arcticdb = ["arcticdb>=6.11,<8", "pandas>=2.0,<3"]
+arcticdb = ["arcticdb>=6.11,<7", "pandas>=2.0,<3"]
 # Quantitative portfolio analytics (nousergon_lib.quant). Only the
 # factor-risk module needs numpy; the VaR/CVaR, riskstats, returns, and
 # attribution modules are pure stdlib and import without this extra.
 quant = ["numpy>=1.24"]
-# Cross-sectional (Fama-MacBeth) factor risk model — quant.factor_risk_xs.
-# Needs pandas (always) + scikit-learn (LedoitWolf/OAS shrinkage). Kept
-# separate from [quant] so the numpy-only consumers (e.g. robodashboard)
-# don't pull pandas+sklearn.
+# No module needs this extra any more. It goes with the test workflow's line that installs it.
 quant-xs = ["numpy>=1.24", "pandas>=2.0,<3", "scikit-learn>=1.0"]
 # Per-series L2 data-contract validation gates (nousergon_lib.series_contract
 # — alpha-engine-config#2456): schema/sanity/staleness/continuity/outlier/
@@ -105,10 +88,8 @@ quant-xs = ["numpy>=1.24", "pandas>=2.0,<3", "scikit-learn>=1.0"]
 # folded into [arcticdb] so a pure-validation consumer (predictor,
 # backtester) doesn't have to pull the ArcticDB C++ extension transitively.
 series-contract = ["pandas>=2.0"]
-# Statistical evaluation utilities (nousergon_lib.quant.stats — PSR/DSR, IC,
-# expectancy, BH-FDR, risk-matched benchmarks). numpy + pandas always; scipy is
-# used by information_coefficient for the p-value (numpy fallback otherwise).
-quant-stats = ["numpy>=1.24", "pandas>=2.0", "scipy>=1.7"]
+# Statistical evaluation utilities (nousergon_lib.quant.stats).
+quant-stats = ["numpy>=1.24", "pandas>=2.0"]
 # Pinned to the 0.6.0 soak (exact, explicit pre-release so pip installs it).
 # Carries the notify_success / notify_on / auto-issue+fix-PR-toggle features,
 # the init()->from_config removal (logging.py uses the from_config shim), and
@@ -126,18 +107,20 @@ contracts = ["jsonschema>=4.21"]
 # console that renders it as state -- so the dependency is declared rather than
 # guarded by a try/except that would publish unvalidated.
 gates = ["jsonschema>=4.21"]
-# Postgres driver alone, for writers that need no vector stack (actions_billing, success_share).
+# Postgres driver alone, for writers that need no vector stack (actions_billing, success_share, alerts_catalog, issue_ledger).
 postgres = ["psycopg2-binary>=2.9"]
 # The cost ledger (nousergon_lib.costs.ledger): its Postgres tables and the CUR 2.0 export's parquet files.
 costs-ledger = ["psycopg2-binary>=2.9", "pyarrow>=14.0"]
 repo-lines = ["psycopg2-binary>=2.9", "pygount>=3.2,<4"]
+# The console tables (nousergon_lib.console_metrics).
+console-metrics = ["psycopg2-binary>=2.9"]
 rag = [
     "psycopg2-binary>=2.9",
     "pgvector>=0.2",
     "numpy>=1.24",
 ]
 # S3 parquet batch-tier mirror (nousergon_lib.rag.parquet_mirror, config#2958).
-# Referenced by that module's own docstring and by test.yml's install step —
+# Referenced by that module's own docstring and by .github/actions/test-setup —
 # added here to make the reference true (nousergon-lib-I265): it did not
 # previously exist, so `pip install nousergon-lib[rag-parquet]` silently
 # installed nothing extra and mirror writes failed via the module's
@@ -147,40 +130,20 @@ rag-parquet = [
     "pandas>=2.0",
     "pyarrow>=14.0",
 ]
-# In-process HNSW batch index over the parquet mirror
-# (nousergon_lib.rag.local_ann, config#2958). Needs [rag-parquet]'s
-# pandas/pyarrow (reads the mirror back) plus hnswlib for the index itself.
-# hnswlib's pre-compiled wheel can SIGILL on some CI runners (see
-# tests/test_rag_local_ann.py's subprocess-probe comment) — that's a runtime
-# concern for the test suite, not a reason to leave the extra undeclared.
+# Batch reads of the parquet mirror (nousergon_lib.rag.local_ann, config#2958). Needs [rag-parquet]'s
+# pandas/pyarrow.
 rag-local-ann = [
     "pandas>=2.0",
     "pyarrow>=14.0",
-    "hnswlib>=0.8",
-    "numpy>=1.24",
 ]
 # Cross-encoder rerank dependency. Pulls torch + transformers + the
 # ~600MB BAAI bge-reranker-v2-m3 model on first use. Kept as a
 # separate extra so vector/hybrid-only consumers don't pay the install
 # cost.
 #
-# Floor 5.6.0 + Python >=3.10 marker (alpha-engine-config-I12017, dependabot
-# #48 / GHSA local-model loading bypasses trust_remote_code): every release
-# below 5.6.0 is vulnerable, and 5.2.0+ require Python >=3.10, so no patched
-# release exists for 3.9. On 3.9 the extra installs nothing and
-# CrossEncoderReranker raises its ImportError rather than resolving to the
-# vulnerable 5.1.2. No fleet consumer installs [rerank] (checked 2026-10-06).
-#
-# Marker raised to >=3.11 (2026-10-24): sentence-transformers pulls filelock
-# (via torch + huggingface-hub), and every filelock release fixing the
-# <=4.2.0 advisories (first fixed 4.2.1) requires Python >=3.11, so the 3.10
-# lock fork could only hold the vulnerable 4.0.7. Dependabot's uv security
-# updater resolves every fork at once, so its filelock job failed
-# `security_update_not_possible` (latest resolvable 4.0.7, lowest
-# non-vulnerable 4.2.1). Same shape as the 3.9 cut above: on 3.10 the extra
-# installs nothing and CrossEncoderReranker raises its ImportError.
+# Every release below 5.6.0 is vulnerable (GHSA: a local model bypasses trust_remote_code).
 rerank = [
-    "sentence-transformers>=5.6.0; python_version >= '3.11'",
+    "sentence-transformers>=5.6.0",
 ]
 # Parquet row-count completeness predicate (nousergon_lib.artifact_freshness
 # .check_completeness, config#3086, CompletenessCheck.kind="parquet_row_count").
@@ -195,12 +158,15 @@ dev = [
     "nousergon-lib[pr-body]",
     "pytest>=7.0",
     "pytest-cov>=4.0",
+    "pytest-xdist>=3.8",
+    "pytest-impacted>=0.47.3",
     "moto>=5.0",
     "hypothesis>=6.0",
     "pygount>=3.2,<4",
     "pyarrow>=14.0",
     # tests/test_provider_linkage_guard.py scans with it, offline; the principles action's pin.
     "semgrep==1.190.0",
+    "pytest-socket>=0.7",
 ]
 # Stub-only package for pyright's benefit — gives pipeline_status/read.py's
 # `if TYPE_CHECKING: from mypy_boto3_stepfunctions.client import SFNClient`
@@ -209,6 +175,13 @@ dev = [
 type-check = [
     "mypy-boto3-stepfunctions>=1.43",
 ]
+
+[tool.setuptools_scm]
+# An archive from GitHub carries its version in .git_archival.txt. Any other copy without Git history has none.
+fallback_version = "0.0.0"
+
+[tool.setuptools]
+include-package-data = false  # setuptools-scm would ship every tracked file; package-data below is the list
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -237,12 +210,26 @@ where = ["src"]
 # the private repo and published by PR — see cost_gate/data/README.md.
 "nousergon_lib.cost_gate" = ["data/aws_iam_prefixes.txt", "data/budget_prefixes.yaml", "data/resource_map.yaml"]
 "nousergon_lib.rag" = ["schema.sql", "migrations/0001_content_tsv.sql", "migrations/0002_news_external_id.sql"]
-"nousergon_lib.egress" = ["gitleaks-egress.toml", "gitleaks-custom.toml", "routes.v1.json", "routes.schema.v1.json"]
+"nousergon_lib.egress" = ["routes.v1.json", "routes.schema.v1.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+addopts = "--disable-socket --allow-hosts=127.0.0.1,::1 --allow-unix-socket"
 markers = ["regression(what): kept for a failure it caught; nousergon_lib.testing.new_tests only counts it"]
+# For `pytest --impacted`, which runs the test files that import what changed, directly or through other modules. A pull
+# request runs those; the merge queue and main run every test. Locally: `pytest -n auto --impacted --impacted-git-mode=unstaged`.
+impacted_module = "src/nousergon_lib"
+impacted_tests_dir = "tests"
+impacted_git_mode = "branch"
+impacted_base_branch = "origin/main"
+# Read by tests, but by path, so no import shows which tests: a change to one runs them all.
+impacted_invalidate_all = [
+    ".github/**", "scripts/**", "tofu/**", "locks/**", "tests/fixtures/**", "redline-policy.yaml", ".*.yaml",
+    "src/**/*.json", "src/**/*.yaml", "src/**/*.sql", "src/**/*.txt", "src/**/*.md",
+]
+# Run as a program by one test file.
+impacted_map = ["tests/release_channel_fake.py=tests/test_release_channel.py"]
 
 [tool.coverage.run]
 source = ["src"]
@@ -256,16 +243,13 @@ patch = ["subprocess"]
 
 [tool.coverage.report]
 # Ratchet floor (config#2530): measured 92.78% with the same [dev,rag,
-# arcticdb,quant,quant-xs,quant-stats,contracts] extras test.yml's pytest job
-# installs, rounded down to integer. Prevents regression; raise
+# arcticdb,quant,quant-xs,quant-stats,contracts] extras that .github/actions/
+# test-setup installs, rounded down to integer. Prevents regression; raise
 # opportunistically as coverage grows.
 fail_under = 92
 
 [tool.basedpyright]
-# STRICT typing gate (alpha-engine-config-I12607; replaces config#2534's
-# pyright basic mode). Pinned to the 3.10 floor — the oldest supported
-# version is where PEP604-class regressions actually bite (see test.yml's
-# origin note), so one pinned run catches what a 3.10-3.13 matrix would.
+# STRICT typing gate, read as the oldest Python that requires-python accepts.
 #
 # `.basedpyright/baseline.json` records the errors that existed when strict
 # mode was switched on. basedpyright ignores exactly those and fails on any
@@ -279,7 +263,7 @@ include = ["src/nousergon_lib"]
 # consume (src/), not the test suite. Typing 1200+ test cases is a later
 # ratchet.
 exclude = ["**/__pycache__"]
-pythonVersion = "3.10"
+pythonVersion = "3.11"
 typeCheckingMode = "strict"
 # Strict mode does not flag an explicit `Any`; this does. A needed `Any` (an
 # untyped SDK object, raw JSON) gets a line-level ignore with a reason.
@@ -295,13 +279,12 @@ reportUnnecessaryTypeIgnoreComment = "error"
 
 [tool.ruff]
 line-length = 120
-# py39, deliberately one BELOW `requires-python = ">=3.10"`: ruff's
-# target-version controls which syntax UP-rules may assume, and raising it
-# turns on rewrites (PEP 604 unions etc.) across the tree. Raising the floor
-# (alpha-engine-config-I11254) is a dependency-resolution change, kept apart
-# from a repo-wide syntax rewrite; py39-safe syntax is valid on every
-# supported version. Raise this as its own change.
+# Below requires-python on purpose: a higher target turns on syntax rewrites (PEP 604 unions etc.) across the tree.
+# Raise it as its own change.
 target-version = "py39"
+
+[tool.ruff.lint.isort]
+extra-standard-library = ["tomllib"]  # the target version above predates it
 
 [tool.ruff.lint]
 # Baseline mirrors the fleet's established ruff selection (metron:
@@ -337,6 +320,8 @@ ignore = ["E501", "S603"]
 # an intentional module-level ordering, not an accidental one; the skip
 # must run before the guarded import is attempted.
 "tests/**" = ["S101", "S105", "S106", "S311", "E402"]
+# The run with nothing to do ends before this module's imports, which cost more than all of its work.
+"src/nousergon_lib/host_deploy.py" = ["E402"]
 # selftest_perturbation.py is a TEST-SUPPORT module that ships in the main
 # package (mirroring nousergon_lib.pytest_time_shift) so every consumer test
 # suite can import one proven-correct perturbation-assertion helper rather

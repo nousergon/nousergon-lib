@@ -52,7 +52,6 @@ from nousergon_lib.artifact_freshness import (
     build_dependency_graph,
     check_completeness,
     check_freshness,
-    check_workflow_freshness,
     cycle_completion,
     has_wildcard_segment,
     key_pattern,
@@ -62,6 +61,7 @@ from nousergon_lib.artifact_freshness import (
     localize_root_causes,
     matches_key_template,
     parse_deadline_local,
+    registry_problems,
     resolve_current_cycle,
     resolve_dedup_key,
     resolve_local_deadline_utc,
@@ -70,6 +70,67 @@ from nousergon_lib.artifact_freshness import (
 from nousergon_lib.trading_calendar import last_closed_trading_day
 
 # ── Fixtures ────────────────────────────────────────────────────────────────
+
+
+def _registry_row() -> dict[str, object]:
+    return {
+        "artifact_id": "a",
+        "s3_bucket": "example-bucket",
+        "s3_key_template": "x/{date}.json",
+        "cadence": "weekday_sf",
+        "sla_minutes_after_cron": 30,
+        "severity": "warning",
+        "owner_repo": "example",
+        "created_at": "2026-01-01",
+    }
+
+
+def test_registry_problems_refuses_a_misspelled_key() -> None:
+    row = _registry_row()
+    assert registry_problems({"artifacts": [row]}) == []
+    assert registry_problems({"artifacts": [row | {"sla_minutes_after_crom": 30}]}) == [
+        "a: unknown key 'sla_minutes_after_crom'"
+    ]
+    assert registry_problems({"artifacts": [row | {"recovery": "operator-owned"}]}, extra_keys=["recovery"]) == []
+
+
+def test_registry_problems_refuses_two_rows_with_one_id() -> None:
+    assert registry_problems({"artifacts": [_registry_row(), _registry_row()]}) == [
+        "duplicate artifact_id 'a' in dependency graph"
+    ]
+
+
+def test_registry_problems_refuses_a_liveness_anchor_that_names_no_row() -> None:
+    row = _registry_row() | {"cadence": "event_driven", "liveness_via": "missing"}
+    problems = registry_problems({"artifacts": [row]})
+    assert len(problems) == 1
+    assert "liveness_via='missing'" in problems[0]
+    assert "dangling liveness anchor" in problems[0]
+
+
+@pytest.mark.parametrize(
+    ("trigger", "valid"),
+    [
+        ("cron:x", False),
+        ("gha:owner/repo", False),
+        ("scheduler:a/b/c", False),
+        ("events:rule-a", True),
+        (["scheduler:g/n", "gha:o/r/w.yml"], True),
+    ],
+)
+def test_registry_problems_refuses_a_malformed_producer_trigger(trigger: object, valid: bool) -> None:
+    problems = registry_problems({"artifacts": [_registry_row() | {"producer_trigger": trigger}]})
+    assert problems == ([] if valid else ["a: malformed producer_trigger"])
+
+
+def test_registry_problems_reports_every_bad_row_not_only_the_first() -> None:
+    problems = registry_problems({"artifacts": [
+        _registry_row() | {"cadence": "invalid"},
+        _registry_row() | {"artifact_id": "b", "severity": "invalid"},
+    ]})
+    assert len(problems) == 2
+    assert problems[0].startswith("a: ") and "cadence" in problems[0]
+    assert problems[1].startswith("b: ") and "severity" in problems[1]
 
 
 def _spec(**overrides) -> ArtifactSpec:
@@ -2551,55 +2612,3 @@ class TestInertSlaMinutesValidator:
     def test_market_hours_daily_interval_also_refused(self):
         with pytest.raises(ValueError, match="inert"):
             _open_orders_spec(interval_minutes=1440, sla_minutes_after_cron=30)
-
-
-@pytest.mark.parametrize(
-    ("updated_at", "conclusion", "expected"),
-    [
-        ("2026-01-01T00:00:00Z", "success", "fresh"),
-        ("2025-12-31T23:59:59Z", "success", "stale"),
-        ("2025-12-31T23:59:59Z", "failure", "failing"),
-        ("invalid", "success", "unobserved"),
-        (None, "success", "unobserved"),
-    ],
-)
-def test_workflow_freshness_uses_latest_eligible_completed_run(updated_at, conclusion, expected):
-    def fetch(endpoint):
-        assert endpoint == "repos/example/project/actions/workflows/check.yml/runs?per_page=30"
-        return {"workflow_runs": [
-            {"status": "queued", "event": "schedule"},
-            {"status": "completed", "event": "workflow_dispatch", "conclusion": "failure"},
-            {"status": "completed", "event": "repository_dispatch",
-             "conclusion": conclusion, "updated_at": updated_at},
-            {"status": "completed", "event": "schedule", "conclusion": "success",
-             "updated_at": "2026-01-01T00:00:00Z"},
-        ]}
-
-    state, _ = check_workflow_freshness(
-        "example/project/check.yml", timedelta(hours=24),
-        now=datetime(2026, 1, 2, tzinfo=timezone.utc),
-        excluded_events=frozenset({"workflow_dispatch"}), fetch=fetch,
-    )
-    assert state == expected
-
-
-def test_manual_only_workflow_history_does_not_prove_cadence():
-    state, _ = check_workflow_freshness(
-        "example/project/check.yml", timedelta(hours=24),
-        now=datetime(2026, 1, 2, tzinfo=timezone.utc),
-        excluded_events=frozenset({"workflow_dispatch"}),
-        fetch=lambda _: {"workflow_runs": [{"status": "completed", "event": "workflow_dispatch"}]},
-    )
-    assert state == "unobserved"
-
-
-def test_workflow_freshness_reports_gh_read_errors(monkeypatch):
-    def unreadable(_):
-        raise RuntimeError("unauthorized")
-
-    monkeypatch.setattr("nousergon_lib.artifact_freshness.gh_json", unreadable)
-    state, _ = check_workflow_freshness(
-        "example/project/check.yml", timedelta(hours=24),
-        now=datetime(2026, 1, 2, tzinfo=timezone.utc),
-    )
-    assert state == "unobserved"

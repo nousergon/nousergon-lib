@@ -14,13 +14,12 @@ conflates them teaches the reader to ignore both.
 deliberately does NOT downgrade 2: a gate that could not run at all is a
 broken control, not a soft finding, and silencing that is how a check becomes
 warn-only forever.
-
-Refs alpha-engine-config-I11228.
 """
 
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from nousergon_lib.cost_gate import grade
@@ -72,7 +71,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    # One subcommand, dispatched before the grading parser so today's callers of
+    # this entry (a bare `--base/--head` argv) parse exactly as they always did.
+    # `coverage` is imported here, not at module scope, so the grader's import
+    # cost does not grow with a check it never runs.
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ["coverage"]:
+        from nousergon_lib.cost_gate import coverage
+
+        return coverage.main(args[1:])
+    args = build_parser().parse_args(args)
 
     doc = grade.load_ssot(args.ssot) if args.ssot else grade.load_ssot()
     rmap = resource_map_mod.load(args.resource_map) if args.resource_map else resource_map_mod.load()
@@ -133,9 +141,8 @@ def main(argv: list[str] | None = None) -> int:
             f"whose billing service could not be resolved. These are UNKNOWN, "
             f"not approved."
         )
-        # Named, not just counted: alpha-engine-config-I11289 hit a
-        # could-not-grade in this repo's own history that the CLI gave no
-        # file-level detail for, over 150 commits of replay.
+        # Named, not just counted: a count alone leaves a caller with no
+        # file-level detail to act on.
         for detail in counts["ungraded"]:
             print(f"    ? {detail}")
     if counts["actions_context_fallback"]:
@@ -147,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
             f"— fix the file's syntax to get context-aware grading back."
         )
         # Named, not just counted: "fix the file's syntax" is unactionable
-        # when the message names no file (alpha-engine-config-I11289).
+        # when the message names no file.
         for detail in counts["fallback"]:
             print(f"    ? {detail}")
 

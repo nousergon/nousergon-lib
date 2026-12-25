@@ -190,7 +190,6 @@ def test_peeling_the_onion_reads_as_progress_not_looping():
     )
     assert all(not c.repeat_causes for c in w.cycles)
     assert w.looping is False
-    assert [d for _, d in w.depth_trend] == [0, 1, 3]
 
 
 def test_undiagnosable_failures_are_counted_not_folded_into_the_verdict():
@@ -202,7 +201,6 @@ def test_undiagnosable_failures_are_counted_not_folded_into_the_verdict():
     )
     assert w.unresolved_attempts == 2
     assert w.looping is False, "two unknown causes are not one cause recurring"
-    assert w.cause_frequency() == {}
 
 
 def test_looping_is_none_when_nothing_has_settled():

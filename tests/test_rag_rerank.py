@@ -44,7 +44,7 @@ def _clear_reranker_registry():
     _RERANKER_REGISTRY.clear()
 
 
-def _make_result(content: str, chunk_id: str, similarity: float = 0.5) -> RetrievalResult:
+def _make_result(content: str, chunk_id: str | None, similarity: float = 0.5) -> RetrievalResult:
     return RetrievalResult(
         content=content,
         ticker="AAPL",
@@ -152,6 +152,13 @@ class TestCrossEncoderReranker:
         # Second call with the same (query, chunk_id) pairs — all hits.
         reranker.rerank("query", candidates, top_k=2)
         assert fake_model.predict_calls == first_call_count
+
+    def test_results_without_chunk_id_keep_their_own_cached_score(self) -> None:
+        reranker = CrossEncoderReranker(_model=_FakeCrossEncoder({"low": 0.1, "high": 0.9}))
+        candidates = [_make_result("high", None), _make_result("low", None)]
+        for _ in range(2):  # the second call reads the cache
+            out = reranker.rerank("q", candidates, top_k=2)
+            assert [(r.content, r.rerank_score) for r in out] == [("high", 0.9), ("low", 0.1)]
 
     def test_partial_cache_hits_only_score_new(self) -> None:
         fake_model = _FakeCrossEncoder({"x": 0.5, "y": 0.7, "z": 0.3})

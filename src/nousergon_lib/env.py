@@ -31,6 +31,10 @@ CLI (what the private repo's CI runs)::
 
     python -m nousergon_lib.env check [--registry PATH]  # schema and isolation
     python -m nousergon_lib.env show [NAME]  # print the resolved environment
+
+``check`` exits 1 when an environment is not isolated from the default one: a shared account or
+bucket, order routes, unmuted pages, fixed instances, the same start times, or a role that only one
+of the two declares. Its options name each allowed exception.
 """
 
 from __future__ import annotations
@@ -66,7 +70,6 @@ __all__ = [
     "load_registry",
     "validate_registry",
     "environment_names",
-    "current_name",
     "registry_path",
     "resolve",
     "isolation_errors",
@@ -255,12 +258,6 @@ def load_registry(path: str | os.PathLike[str] | None = None) -> _Registry:
 def environment_names(path: str | os.PathLike[str] | None = None) -> list[str]:
     """The declared environment names, in registry order."""
     return list(load_registry(path).environments)
-
-
-def current_name(path: str | os.PathLike[str] | None = None) -> str:
-    """``$NE_ENV`` if set, else the registry's ``default``."""
-    name = os.environ.get(ENV_VAR, "").strip()
-    return name or load_registry(path).default
 
 
 # ------------------------------------------------------------------ resolving

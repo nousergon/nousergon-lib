@@ -16,15 +16,19 @@ from typing import Any, cast
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from botocore.exceptions import ClientError
 from pydantic import ValidationError
 
 from nousergon_lib.costs.ledger import config as cfg
-from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period
-from nousergon_lib.costs.ledger.lines import Line, credit_split, line_forecast, trend_line
-from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, TOTAL_ID, page_rows
-from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run
+from nousergon_lib.costs.ledger.config import AwsSpec, UsageSpec
+from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period, read_current
+from nousergon_lib.costs.ledger.lines import Line, credit_split, fell_from, line_forecast, trend_daily, trend_line
+from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, GROUP, TOTAL_ID, daily_spend, page_rows
+from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run, usage_readings
 from nousergon_lib.costs.ledger.store import (
     COLUMNS,
+    HEALTH_COLUMNS,
+    LINE_COLUMNS,
     MONTH_FIELDS,
     USAGE_COLUMNS,
     WEEK_FIELDS,
@@ -33,6 +37,7 @@ from nousergon_lib.costs.ledger.store import (
     Statements,
     atomic_write,
 )
+from nousergon_lib.costs.ledger.usage import Reading, collect_usage, usage_row, usage_rows, usage_values
 from nousergon_lib.costs.ledger.window import write_window
 
 UTC = timezone.utc
@@ -46,10 +51,6 @@ OUT_OF_WINDOW = datetime(2026, 3, 20, 0, 12, tzinfo=UTC)
 
 
 # ----------------------------------------------------------------------------- fakes
-
-
-class Missing(Exception):
-    pass
 
 
 class Body:
@@ -81,6 +82,7 @@ class FakeS3:
         self.objects: dict[tuple[str, str], tuple[bytes, str]] = {}
         self.puts: list[str] = []
         self.fail_put: set[str] = set()
+        self.fail_get: dict[str, str] = {}
         self.swap_on_get: set[str] = set()
 
     def add(self, bucket: str, key: str, data: bytes | Mapping[str, object]) -> None:
@@ -89,8 +91,10 @@ class FakeS3:
 
     def get_object(self, **kwargs: object) -> Mapping[str, object]:
         key = (str(kwargs["Bucket"]), str(kwargs["Key"]))
+        if code := self.fail_get.get(key[1]):
+            raise ClientError({"Error": {"Code": code, "Message": "fixture response"}}, "GetObject")
         if key not in self.objects:
-            raise Missing(key)
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         data, etag = self.objects[key]
         if key[1] in self.swap_on_get:  # the export replaced the file after it was listed
             etag = '"replaced"'
@@ -115,17 +119,26 @@ class FakeS3:
 
 
 class FakeDb:
-    """The two tables, with the ledger's own upsert precedence, shared by every connection."""
+    """The ledger's tables, with its own upsert precedence, and the console's views with their comments,
+    shared by every connection."""
 
     def __init__(self) -> None:
         self.cost: dict[tuple[object, object], dict[str, object]] = {}
         self.usage: dict[tuple[object, object], dict[str, object]] = {}
+        self.lines: dict[object, dict[str, object]] = {}
+        self.health: dict[object, dict[str, object]] = {}
+        #: Each console view by name: its statement and its comment.
+        self.views: dict[str, dict[str, str | None]] = {}
+        #: now() for the health table's retention; None keeps every row.
+        self.now: datetime | None = None
         self.sql: list[str] = []
         self.commits = 0
         self.fail_commit = False
         self.lose_commit_answer = False
         self.connects = 0
         self.columns: set[str] = set()
+        #: A statement containing this text raises, to fail one transaction and not the other.
+        self.fail_on: str | None = None
         self.column_lookups: list[tuple[object, ...]] = []
 
     def connect(self) -> FakeConn:
@@ -141,7 +154,31 @@ class FakeCursor:
     def execute(self, query: str, values: Any = None) -> object:
         db, staged = self.conn.db, self.conn.staged
         db.sql.append(query)
-        if query.startswith("ALTER"):
+        if db.fail_on is not None and db.fail_on in query:
+            raise RuntimeError("injected statement failure")
+        if query.startswith("CREATE OR REPLACE VIEW"):
+            name = query.split()[4].split(".")[1]
+            staged["views"][name] = {"sql": query, "mark": staged["views"].get(name, {}).get("mark")}
+        elif query.startswith("COMMENT ON VIEW"):
+            staged["views"][query.split()[3].split(".")[1]]["mark"] = query.split(" IS '")[1].rstrip("'")
+        elif "pg_class" in query:
+            self.rows = [(name, view["mark"]) for name, view in sorted(staged["views"].items())]
+        elif query.startswith("DELETE FROM") and query.split()[2].endswith("_lines"):
+            staged["lines"] = {}
+        elif query.startswith("DELETE FROM") and query.split()[2].endswith("_health"):
+            if db.now is not None:
+                staged["health"] = {
+                    k: v
+                    for k, v in staged["health"].items()
+                    if datetime.fromisoformat(str(k)) >= db.now - timedelta(days=90)
+                }
+        elif query.startswith("INSERT") and query.split()[2].endswith("_lines"):
+            row = dict(zip(LINE_COLUMNS, values))
+            staged["lines"][row["line_id"]] = row
+        elif query.startswith("INSERT") and query.split()[2].endswith("_health"):
+            row = dict(zip(HEALTH_COLUMNS, values))
+            _ = staged["health"].setdefault(row["checked_at"], row)
+        elif query.startswith("ALTER"):
             db.columns.add(query.split("ADD COLUMN IF NOT EXISTS ")[1].split()[0])
         elif "information_schema" in query:
             db.column_lookups.append(tuple(values))
@@ -181,7 +218,13 @@ class FakeCursor:
 class FakeConn:
     def __init__(self, db: FakeDb) -> None:
         self.db = db
-        self.staged = {"cost": dict(db.cost), "usage": dict(db.usage)}
+        self.staged: dict[str, dict[Any, Any]] = {
+            "cost": dict(db.cost),
+            "usage": dict(db.usage),
+            "lines": dict(db.lines),
+            "health": dict(db.health),
+            "views": {k: dict(v) for k, v in db.views.items()},
+        }
         self.rolled_back = False
 
     def cursor(self) -> FakeCursor:
@@ -191,6 +234,7 @@ class FakeConn:
         if self.db.fail_commit:
             raise RuntimeError("injected commit failure")
         self.db.cost, self.db.usage = self.staged["cost"], self.staged["usage"]
+        self.db.lines, self.db.health, self.db.views = self.staged["lines"], self.staged["health"], self.staged["views"]
         self.db.commits += 1
         if self.db.lose_commit_answer:
             raise ConnectionError("the commit's answer was lost")
@@ -202,13 +246,25 @@ class FakeConn:
         pass
 
 
+class Published:
+    """What ``krepis.alerts.publish`` returns: ``any_ok`` true when a channel delivered."""
+
+    def __init__(self, any_ok: bool) -> None:
+        self.any_ok = any_ok
+
+
 class FakeAlerts:
     def __init__(self) -> None:
         self.sent: list[str] = []
+        self.calls: list[dict[str, object]] = []
 
     def publish(self, message: str, **kwargs: object) -> object:
         self.sent.append(message)
-        return None
+        self.calls.append({"message": message, **kwargs})
+        return Published(True)
+
+    def budget_pages(self) -> list[dict[str, object]]:
+        return [c for c in self.calls if str(c.get("dedup_key", "")).startswith("cost-ledger:budget:")]
 
     def publish_clear(self, message: str, **kwargs: object) -> object:
         self.sent.append(message)
@@ -351,6 +407,61 @@ def world(tmp_path: Path) -> tuple[FakeS3, FakeDb, Path]:
     return s3, FakeDb(), tmp_path
 
 
+# ----------------------------------------------------------------------------- budgets role
+
+
+def test_the_budgets_role_is_optional_and_must_be_a_role_arn() -> None:
+    assert settings().budgets_role_arn is None
+    arn = "arn:aws:iam::123456789012:role/example-budgets-read"
+    assert settings(budgets_role_arn=arn).budgets_role_arn == arn
+    with pytest.raises(ValidationError):
+        settings(budgets_role_arn="arn:aws:iam::123456789012:user/someone")
+
+
+def test_budgets_are_read_through_the_role_when_one_is_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nousergon_lib.costs.ledger import run as run_mod
+
+    made: list[tuple[str, dict[str, object]]] = []
+
+    class FakeSts:
+        def assume_role(self, **kwargs: object) -> dict[str, object]:
+            made.append(("assume", dict(kwargs)))
+            return {"Credentials": {"AccessKeyId": "AK", "SecretAccessKey": "SK", "SessionToken": "ST"}}
+
+    class FakeBoto3:
+        def client(self, name: str, **kwargs: object) -> object:
+            made.append((name, dict(kwargs)))
+            return FakeSts() if name == "sts" else object()
+
+    monkeypatch.setattr(run_mod.importlib, "import_module", lambda _name: FakeBoto3())
+    arn = "arn:aws:iam::123456789012:role/example-budgets-read"
+    assert run_mod._budgets_client(arn) is not None  # pyright: ignore[reportPrivateUsage]
+    assert made[1] == ("assume", {"RoleArn": arn, "RoleSessionName": "cost-ledger"})
+    assert made[2] == (
+        "budgets",
+        {
+            "region_name": "us-east-1",
+            "aws_access_key_id": "AK",
+            "aws_secret_access_key": "SK",
+            "aws_session_token": "ST",
+        },
+    )
+
+
+def test_a_failed_assume_is_a_missing_budgets_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nousergon_lib.costs.ledger import run as run_mod
+
+    def refuse(_name: str) -> object:
+        raise RuntimeError("AccessDenied")
+
+    monkeypatch.setattr(run_mod.importlib, "import_module", refuse)
+    assert run_mod._budgets_client("arn:aws:iam::123456789012:role/example-budgets-read") is None  # pyright: ignore[reportPrivateUsage]
+    seen: list[str] = []
+    monkeypatch.setattr(run_mod, "_client", lambda name, _region: seen.append(name))
+    run_mod._budgets_client(None)  # pyright: ignore[reportPrivateUsage]
+    assert seen == ["budgets"]
+
+
 # ----------------------------------------------------------------------------- shadow switch
 
 
@@ -361,6 +472,247 @@ def test_shadow_is_required_and_never_pages() -> None:
         cfg.LedgerConfig.model_validate(raw)
     with pytest.raises(ValidationError, match="does not page"):
         settings(alerts=True)
+
+
+def plan_record(pct: float | None = 42.0, at: datetime = IN_WINDOW, **row: object) -> dict[str, object]:
+    """A plan meter's own record: its newest reading of the week, as the meter writes it."""
+    resets = "2026-03-21T00:00:00+00:00"
+    return {
+        "generated_at": at.isoformat(),
+        "rows": [{"weekly_pct": pct, "weekly_resets_at": resets, **row}],
+    }
+
+
+def meter_only_spec(*models: str) -> dict[str, object]:
+    models = models or ("alpha",)
+    return {
+        "live_meters": [{"key": f"{m}.json", "model": m} for m in models],
+        "labels": {m: m.capitalize() for m in models},
+        "pace_hours": 150.0,
+        "cap_pct": 95.0,
+    }
+
+
+@pytest.mark.parametrize("key", ["backstop_key", "backstop_night_key"])
+def test_usage_refuses_half_a_backstop_pair(key: str) -> None:
+    raw = settings().model_dump(mode="python")["usage"]
+    del raw[key]
+    with pytest.raises(ValidationError, match="backstop_key and backstop_night_key go together"):
+        cfg.UsageSpec.model_validate(raw)
+
+
+def test_a_label_repeated_by_the_fall_back_carries_its_zone_and_keeps_both_readings() -> None:
+    """The night clocks fall back: two UTC hours share "Sun 11-01 01:00", and the second overwrote the first."""
+    spec = UsageSpec(labels={"alpha": "Alpha"}, pace_hours=168, cap_pct=100, timezone="America/New_York")
+    resets = datetime(2026, 11, 7, 12, tzinfo=UTC)
+    now = datetime(2026, 11, 1, 8, tzinfo=UTC)
+    stored = [
+        usage_values(
+            Reading(
+                "alpha",
+                datetime(2026, 11, 1, 5, tzinfo=UTC),
+                resets,
+                10.0,
+                50.0,
+                datetime(2026, 11, 1, 5, 30, tzinfo=UTC),
+                "2026-10-31",
+            ),
+            "reading",
+            now,
+        ),
+        usage_values(
+            Reading(
+                "alpha",
+                datetime(2026, 11, 1, 6, tzinfo=UTC),
+                resets,
+                20.0,
+                60.0,
+                datetime(2026, 11, 1, 6, 30, tzinfo=UTC),
+                "2026-10-31",
+            ),
+            "reading",
+            now,
+        ),
+    ]
+    row = usage_row("alpha", resets, stored, now, spec)
+    used = cast(dict[str, float | None], row["used_pct"])
+    assert len(used) == 21  # one point per UTC hour, though two share a local hour
+    assert used["Sun 11-01 01:00 EDT"] == 10.0
+    assert used["Sun 11-01 01:00 EST"] == 20.0
+    # The three series keep identical keys.
+    assert set(used) == set(cast(dict[str, float | None], row["backstop_pct"]))
+    assert set(used) == set(cast(dict[str, float | None], row["pace_pct"]))
+    # Every other hour keeps today's form.
+    assert "Sat 10-31 08:00" in used and "Sun 11-01 00:00" in used and "Sun 11-01 03:00" in used
+    assert sum(1 for k in used if k.endswith(("EDT", "EST"))) == 2
+
+
+@pytest.mark.parametrize("pair", [{"live_meter_key": "plan.json"}, {"live_meter_model": "alpha"}])
+def test_usage_refuses_half_a_legacy_meter_pair(pair: dict[str, str]) -> None:
+    with pytest.raises(ValidationError, match="live_meter_key and live_meter_model go together"):
+        cfg.UsageSpec(labels={"alpha": "Alpha"}, pace_hours=150.0, cap_pct=95.0, **pair)
+
+
+def test_usage_refuses_a_meter_whose_model_has_no_label() -> None:
+    with pytest.raises(ValidationError, match="a live meter names a model that labels does not: beta"):
+        cfg.UsageSpec(
+            labels={"alpha": "Alpha"}, pace_hours=150.0, cap_pct=95.0, live_meters=[{"key": "b.json", "model": "beta"}]
+        )
+
+
+def test_usage_refuses_a_legacy_meter_whose_model_has_no_label() -> None:
+    """The one-entry legacy pair got no check: a typo's reading was stored and then dropped from the rows."""
+    with pytest.raises(ValidationError, match="a live meter names a model that labels does not: beta"):
+        cfg.UsageSpec(
+            labels={"alpha": "Alpha"},
+            pace_hours=150.0,
+            cap_pct=95.0,
+            live_meter_key="b.json",
+            live_meter_model="beta",
+        )
+
+
+def test_usage_keeps_the_legacy_meter_as_one_entry() -> None:
+    spec = cfg.UsageSpec.model_validate(settings().model_dump(mode="python")["usage"])
+    assert spec.meters == [] and spec.backstop_key is not None
+    legacy = cfg.UsageSpec(
+        labels={"alpha": "Alpha"}, pace_hours=150.0, cap_pct=95.0, live_meter_key="a.json", live_meter_model="alpha"
+    )
+    assert [(m.key, m.model) for m in legacy.meters] == [("a.json", "alpha")]
+
+
+def test_current_config_produces_the_same_usage_rows(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    """The backstop plus one live meter: the meter's newer reading replaces alpha's copy, as before."""
+    s3, db, tmp = world
+    s3.add(BUCKET, "ops/usage/live.json", plan_record(43.0, row={"weekly_resets_at": "2026-03-21T00:30:00+00:00"}))
+    raw = settings().model_dump(mode="python")["usage"]
+    for overrides in (
+        {"live_meter_key": "ops/usage/live.json", "live_meter_model": "alpha"},
+        {"live_meters": [{"key": "ops/usage/live.json", "model": "alpha"}]},
+    ):
+        [rd] = usage_readings(ledger(tmp, s3, db, usage={**raw, **overrides}))
+    assert (rd.model, rd.meter_pct, rd.backstop_pct) == ("alpha", 43.0, 60.0)
+    assert rd.week_resets_at == datetime(2026, 3, 21, tzinfo=UTC) and rd.night == "2026-03-19"
+
+
+def test_meter_only_config_produces_rows_from_the_meters(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    s3.add(BUCKET, "alpha.json", plan_record(42.0))
+    s3.add(BUCKET, "beta.json", plan_record(0.0))
+    lg = ledger(tmp, s3, db, usage=meter_only_spec("alpha", "beta"))
+    assert [(r.model, r.meter_pct, r.backstop_pct) for r in usage_readings(lg)] == [
+        ("alpha", 42.0, 95.0),
+        ("beta", 0.0, 95.0),
+    ]
+    summary = run(lg)
+    assert summary["errors"] == [] and summary["usage"] == 2
+    rows = {r["model"]: r for r in s3.json(lg.config.table_key)["usage"]}
+    assert rows["alpha"]["meter_pct"] == 42.0 and rows["alpha"]["backstop_now_pct"] == 95.0
+    assert rows["alpha"]["week_started_at"] == "2026-03-14T00:00:00+00:00"
+    assert rows["alpha"]["week_resets_at"] == "2026-03-21T00:00:00+00:00"
+    assert rows["alpha"]["pace_now_pct"] == pytest.approx(91.22)
+    assert {float(str(r["meter_pct"])) for r in db.usage.values()} == {0.0, 42.0}
+    # A later missing record gives no reading; the week already charted is kept, not zeroed or dropped.
+    del s3.objects[(BUCKET, "alpha.json")]
+    lg.clock = lambda: IN_WINDOW + timedelta(hours=1)
+    assert [r.model for r in usage_readings(lg)] == ["beta"]
+    assert run(lg)["usage"] == 2
+    rows = {r["model"]: r for r in s3.json(lg.config.table_key)["usage"]}
+    assert rows["alpha"]["meter_pct"] == 42.0
+
+
+def weekly_window_record(pct: float | None = 61.0, at: datetime = IN_WINDOW, **meter: object) -> dict[str, object]:
+    """The Codex plan meter's record (nousergon_lib.spend.plan, schema codex-usage/1)."""
+    return {
+        "schema": "codex-usage/1",
+        "utc": at.isoformat(),
+        "reason": None,
+        "meter": {"observed_at": at.isoformat(), "confidence": "measured", "stale": False, **meter},
+        "weekly": {
+            "used_percent": pct,
+            "resets_at": "2026-03-21T00:00:00+00:00",
+            "week_start": "2026-03-14T00:00:00+00:00",
+        },
+    }
+
+
+def test_a_weekly_window_record_is_a_meter_reading(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    s3.add(BUCKET, "alpha.json", plan_record(42.0))
+    s3.add(BUCKET, "beta.json", weekly_window_record(61.0))
+    lg = ledger(tmp, s3, db, usage=meter_only_spec("alpha", "beta"))
+    assert [(r.model, r.meter_pct, r.backstop_pct) for r in usage_readings(lg)] == [
+        ("alpha", 42.0, 95.0),
+        ("beta", 61.0, 95.0),
+    ]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        weekly_window_record(at=IN_WINDOW - timedelta(hours=3)),
+        weekly_window_record(pct=None),
+        weekly_window_record(stale=True),
+        weekly_window_record(confidence="estimated"),
+        {**weekly_window_record(), "weekly": None},
+    ],
+)
+def test_a_stale_weekly_window_record_never_becomes_a_reading(
+    world: tuple[FakeS3, FakeDb, Path], record: dict[str, object]
+) -> None:
+    s3, db, tmp = world
+    s3.add(BUCKET, "beta.json", record)
+    lg = ledger(tmp, s3, db, usage=meter_only_spec("beta"))
+    assert usage_readings(lg) == []
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        None,
+        plan_record(at=IN_WINDOW - timedelta(hours=3)),
+        plan_record(at=IN_WINDOW + timedelta(minutes=1)),
+        plan_record(pct=None),
+        plan_record(state="unmeasured"),
+        plan_record(stale=True),
+        {"generated_at": IN_WINDOW.isoformat(), "stale": True, "rows": plan_record()["rows"]},
+        {"generated_at": IN_WINDOW.isoformat()},
+    ],
+)
+def test_a_missing_or_stale_meter_never_becomes_a_zero(
+    world: tuple[FakeS3, FakeDb, Path], record: dict[str, object] | None
+) -> None:
+    s3, db, tmp = world
+    if record is not None:
+        s3.add(BUCKET, "alpha.json", record)
+    lg = ledger(tmp, s3, db, usage=meter_only_spec())
+    assert usage_readings(lg) == []
+    state = LedgerState()
+    assert lg.config.usage is not None
+
+    def no_backfill(key: str) -> None:
+        pytest.fail(f"unexpected nightly read: {key}")
+
+    collect_usage(state, no_backfill, IN_WINDOW, usage_readings(lg), lg.config.usage)
+    assert usage_rows(state.weeks, IN_WINDOW, lg.config.usage) == []
+
+
+def test_a_meter_only_week_is_never_backfilled_from_the_nightly_copies(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    s3.add(BUCKET, "alpha.json", plan_record())
+    lg = ledger(tmp, s3, db, usage=meter_only_spec())
+    run(lg)
+    assert not any(k.startswith("ops/usage/2026-") for k in s3.puts)
+    summary = run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1), usage=meter_only_spec()))
+    assert summary["errors"] == [] and summary["usage"] == 1
+
+
+def test_unknown_usage_timezone_is_refused_at_load() -> None:
+    raw = settings().model_dump(mode="python")
+    raw["usage"]["timezone"] = "Mars/Olympus"
+    with pytest.raises(ValidationError, match="timezone: unknown zone") as caught:
+        cfg.LedgerConfig.model_validate(raw)
+    assert "Mars/Olympus" not in str(caught.value)
 
 
 def test_shadow_and_live_keys_and_tables() -> None:
@@ -388,7 +740,9 @@ def test_shadow_run_writes_only_shadow_keys_and_tables(world: tuple[FakeS3, Fake
     touched = [
         q
         for q in db.sql
-        if q.startswith(("INSERT", "SELECT", "CREATE TABLE", "ALTER")) and "information_schema" not in q
+        if q.startswith(("INSERT", "SELECT", "CREATE TABLE", "ALTER", "DELETE", "CREATE OR REPLACE VIEW"))
+        and "information_schema" not in q
+        and "pg_class" not in q
     ]
     assert touched and all("_shadow" in q for q in touched)
     assert db.column_lookups == [("example", "cost_line_day_shadow")]
@@ -542,12 +896,51 @@ def test_line_forecast_one_off_fixed_and_stopped() -> None:
     assert line_forecast(daily, MARCH, None, 19.0, plain) is None  # no complete day: no guess
 
 
+def test_a_non_finite_figure_is_an_unknown_reading_never_a_nan_line() -> None:
+    """``json.loads`` accepts NaN and Infinity, and ``decimal`` then raised in ``reading_rows``."""
+    from decimal import Decimal
+
+    from nousergon_lib.costs.ledger.lines import lines_from, num, reading_rows
+
+    for v in (float("nan"), float("inf"), float("-inf"), Decimal("NaN"), Decimal("Infinity")):
+        assert num(v) is None, v
+    assert num(1) == 1.0 and num(2.5) == 2.5 and num(True) is None and num("3.0") is None and num(None) is None
+    now = datetime(2026, 12, 10, 6, tzinfo=UTC)
+    doc = json.loads(
+        '{"checked_at": "2026-12-10T06:00:00+00:00", "providers": [{"key": "llm", "mtd_usd": NaN},'
+        ' {"key": "other", "mtd_usd": Infinity}]}'
+    )
+    lines = lines_from(doc, date(2026, 12, 10), {})
+    assert [ln.mtd_usd for ln in lines] == [None, None]
+    rows = reading_rows(lines, "2026-12", date(2026, 12, 10), now, now)
+    assert [row[COLUMNS.index("mtd_usd")] for row in rows] == [None, None]
+
+
 def test_trend_line_keeps_an_earlier_lump_out_of_the_pace() -> None:
     line = Line("vendor_a", "vendor_a", "Vendor A", 40.0, 30.0, None, 9)
     trend = {date(2026, 3, 5): 20.0, **{date(2026, 3, n): 20.0 + (n - 5) for n in range(6, 10)}}
     out = trend_line(line, trend, date(2026, 3, 10), cfg.LineSpec())
     # The 5th holds every earlier day: one-off. The pace is 1.0 a day over the 6th to the 9th.
     assert out.forecast_usd == pytest.approx(24.0 + 22 * 1.0)
+
+
+def test_a_falling_month_to_date_is_an_unknown_day_not_a_negative_one() -> None:
+    d1, d2, d3, d4 = (date(2026, 3, n) for n in range(1, 5))
+    # The 3rd reads 0.00 after 11.97: a bad read. The 4th is compared with 11.97, not with 0.00.
+    assert trend_daily({d1: 5.0, d2: 11.97, d3: 0.0, d4: 12.5}) == {d1: 5.0, d2: 6.97, d3: None, d4: 0.53}
+
+
+def test_a_falling_month_to_date_gives_no_forecast_rather_than_going_over() -> None:
+    line = Line("vendor_a", "vendor_a", "Vendor A", 40.0, 0.0, None, 3)
+    trend = {date(2026, 3, 1): 5.0, date(2026, 3, 2): 11.97, date(2026, 3, 3): 0.0}
+    assert trend_line(line, trend, date(2026, 3, 4), cfg.LineSpec()).forecast_usd is None
+
+
+def test_the_page_counts_daily_spend_as_the_ledger_does() -> None:
+    trend: dict[str, float | None] = {"2026-03-01": 5.0, "2026-03-02": 11.97, "2026-03-03": 0.0, "2026-03-04": 12.5}
+    expected = trend_daily({date.fromisoformat(d): v for d, v in trend.items()})
+    assert daily_spend(trend) == {d.isoformat(): v for d, v in expected.items()}
+    assert daily_spend(trend)["2026-03-03"] is None
 
 
 def test_fixed_needs_exactly_one_amount() -> None:
@@ -597,7 +990,8 @@ def test_a_failed_commit_keeps_the_outbox_and_the_next_window_replays_it(world: 
     s3, db, tmp = world
     db.fail_commit = True
     summary = run(ledger(tmp, s3, db))
-    assert summary["postgres"] == "failed" and summary["errors"] == ["flush: RuntimeError"]
+    assert summary["postgres"] == "failed" and summary["console"] == "failed"
+    assert summary["errors"] == ["flush: RuntimeError", "console: RuntimeError"]
     assert db.cost == {}
     assert "ops/checks/ledger/shadow/table.json" in s3.puts  # the page publishes from the local view
     kept = LedgerState.load(tmp / settings().state_file)
@@ -705,6 +1099,43 @@ def test_main_refuses_to_publish_without_a_state_directory(tmp_path: Path, monke
     assert main(["--config", str(path), "--publish"]) == 2
 
 
+def test_missing_previous_health_is_a_first_run(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    lg = ledger(tmp, s3, db)
+    assert (BUCKET, lg.config.health_key) not in s3.objects
+    assert run(lg)["errors"] == []
+    assert lg.config.health_key in s3.puts
+
+
+@pytest.fixture
+def previous_health_run(world: tuple[FakeS3, FakeDb, Path], monkeypatch: pytest.MonkeyPatch):
+    s3, db, tmp = world
+    config = settings()
+    path = tmp / "ledger.yaml"
+    path.write_text(json.dumps(config.model_dump(mode="json", exclude_none=True)))
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run._client", lambda name, _: s3 if name == "s3" else None)
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run._account", lambda _: None)
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run.database_connection", lambda _: db.connect())
+    return s3, db, config.health_key, ["--config", str(path), "--publish", "--state-dir", str(tmp)]
+
+
+def test_unreadable_previous_health_fails_the_run_and_writes_nothing(previous_health_run, capsys) -> None:
+    s3, db, key, argv = previous_health_run
+    s3.fail_get[key] = "SlowDown"
+    assert main(argv) == 1
+    assert json.loads(capsys.readouterr().out) == {"step": "run: read previous health", "error": "LedgerReadError"}
+    assert s3.puts == [] and db.connects == 0
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[]", b'{"value": NaN}'])
+def test_corrupt_previous_health_fails_the_run(previous_health_run, capsys, body) -> None:
+    s3, db, key, argv = previous_health_run
+    s3.add(BUCKET, key, body)
+    assert main(argv) == 1
+    assert json.loads(capsys.readouterr().out) == {"step": "run: read previous health", "error": "LedgerReadError"}
+    assert s3.puts == [] and db.connects == 0
+
+
 def test_a_failed_closed_month_fails_the_run_but_not_the_page(world: tuple[FakeS3, FakeDb, Path]) -> None:
     s3, db, tmp = world
     feb = [cur_row(date(2026, 2, 3), 1.0, "Example Compute")]
@@ -759,6 +1190,156 @@ def test_the_fence_refuses_any_statement_outside_the_two_tables() -> None:
         "INSERT INTO example.other (a) VALUES (%s)",
         "DELETE FROM example.cost_line_day_shadow",
         "SELECT 1; DROP TABLE x",
+    ):
+        with pytest.raises(ValueError):
+            sql.check(bad)
+
+
+# ----------------------------------------------------------------------------- the console's views
+
+#: The console reads these by name and column: a change here is a change to the console.
+CONSOLE_VIEWS = {
+    "cost_day": "billing_period, day, line_id, provider, label, budget_usd, mtd_usd, forecast_usd, data_days, "
+    "data_through, credit_usd, paid_forecast_usd, source, read_at",
+    "usage_hour": "model, hour, week_resets_at, meter_pct, backstop_pct, night",
+    "cost_lines": "line_id, provider, label, budget_usd, mtd_usd, forecast_usd, paid_forecast_usd, credit_usd, "
+    "verdict, verdict_label, note, as_of",
+    "cost_health": "checked_at, status, conditions",
+}
+
+
+def view_sources(db: FakeDb) -> dict[str, str]:
+    """Each view's columns and the table it reads."""
+    out: dict[str, str] = {}
+    for name, view in db.views.items():
+        assert view["mark"] is not None and str(view["mark"]).startswith("cost ledger ")
+        out[name] = str(view["sql"]).split(" AS SELECT ")[1]
+    return out
+
+
+def test_the_window_writes_the_page_rows_the_health_line_and_the_console_views(
+    world: tuple[FakeS3, FakeDb, Path],
+) -> None:
+    s3, db, tmp = world
+    summary = run(ledger(tmp, s3, db))
+    assert summary["errors"] == [] and summary["console"] == "written"
+    assert view_sources(db) == {
+        "cost_day": f"{CONSOLE_VIEWS['cost_day']} FROM example.cost_line_day_shadow",
+        "usage_hour": f"{CONSOLE_VIEWS['usage_hour']} FROM example.usage_meter_hour_shadow",
+        "cost_lines": f"{CONSOLE_VIEWS['cost_lines']} FROM example.cost_line_day_shadow_lines",
+        "cost_health": f"{CONSOLE_VIEWS['cost_health']} FROM example.cost_line_day_shadow_health",
+    }
+    assert all(q.split()[4].startswith("console.") for q in db.sql if q.startswith("CREATE OR REPLACE VIEW"))
+    page = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
+    assert set(db.lines) == set(page) and {TOTAL_ID, AWS_SUBTOTAL_ID} <= set(db.lines)
+    for line_id, row in db.lines.items():
+        shown = page[line_id]
+        assert row["verdict"] == shown["status"] and row["verdict"] in GROUP
+        assert (row["label"], row["verdict_label"], row["note"]) == (shown["service"], shown["verdict"], shown["note"])
+        assert row["as_of"] == date.fromisoformat(shown["as_of"])
+        # Gross figures as in the cost table, and the page's paid forecast beside them.
+        assert (row["mtd_usd"], row["paid_forecast_usd"]) == (shown["gross_mtd_usd"], shown["forecast_usd"])
+    credited = db.lines["vendor_b"]
+    gross, credit = cast(float, credited["mtd_usd"]), cast(float, credited["credit_usd"])
+    assert credit > 0 and gross - credit == pytest.approx(page["vendor_b"]["mtd_usd"])
+    health = s3.json("ops/checks/ledger/shadow/health.json")
+    assert list(db.health.values()) == [
+        {
+            "checked_at": health["generated_utc"],
+            "status": health["status"],
+            "conditions": json.dumps(health["conditions"]),
+        }
+    ]
+    assert LedgerState.load(tmp / settings().state_file).health == []
+
+
+def test_unchanged_views_are_not_made_again_and_every_run_keeps_a_health_line(
+    world: tuple[FakeS3, FakeDb, Path],
+) -> None:
+    s3, db, tmp = world
+    assert run(ledger(tmp, s3, db))["console"] == "written"
+    db.sql.clear()
+    # Outside the window nothing connects: the run's health line waits for the next window.
+    assert run(ledger(tmp, s3, db, OUT_OF_WINDOW))["console"] == "buffered" and db.connects == 1
+    assert len(LedgerState.load(tmp / settings().state_file).health) == 1
+    # The next window connects with nothing in the outbox, rewrites the page rows and adds both health lines.
+    later = run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))
+    assert (later["postgres"], later["console"]) == ("unchanged", "written")
+    assert len(db.health) == 3
+    assert not any(q.startswith(("CREATE OR REPLACE VIEW", "COMMENT", "CREATE SCHEMA")) for q in db.sql)
+    assert not any(q.startswith("ALTER") or "information_schema" in q for q in db.sql)
+
+
+def test_the_live_ledger_takes_the_views_at_cutover_and_a_shadow_never_takes_them_back(
+    world: tuple[FakeS3, FakeDb, Path],
+) -> None:
+    s3, db, tmp = world
+    assert run(ledger(tmp, s3, db))["console"] == "written"
+    assert run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1), shadow=False))["console"] == "written"
+    live = view_sources(db)
+    assert live["cost_day"].endswith("FROM example.cost_line_day")
+    assert live["cost_lines"].endswith("FROM example.cost_line_day_lines")
+    assert all(str(v["mark"]).startswith("cost ledger live ") for v in db.views.values())
+    db.sql.clear()
+    assert run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=2)))["console"] == "written"
+    assert view_sources(db) == live
+    assert not any(q.startswith("CREATE OR REPLACE VIEW") for q in db.sql)
+
+
+def test_a_failed_console_write_keeps_the_health_lines_for_the_next_window(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    db.fail_on = "_health"
+    summary = run(ledger(tmp, s3, db))
+    assert (summary["postgres"], summary["console"]) == ("written", "failed")
+    assert summary["errors"] == ["console: RuntimeError"]
+    assert db.cost and db.lines == {} and db.views == {}
+    assert len(LedgerState.load(tmp / settings().state_file).health) == 1
+    db.fail_on = None
+    assert run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))["console"] == "written"
+    assert len(db.health) == 2 and db.lines and len(db.views) == 4
+
+
+def test_health_lines_are_kept_ninety_days(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    old = (IN_WINDOW - timedelta(days=91)).isoformat()
+    db.health = {old: {"checked_at": old, "status": "ok", "conditions": "[]"}}
+    db.now = IN_WINDOW
+    assert run(ledger(tmp, s3, db))["console"] == "written"
+    assert list(db.health) == [IN_WINDOW.isoformat()]
+    assert any(q.endswith("_health WHERE checked_at < now() - interval '90 days'") for q in db.sql)
+    state = LedgerState()
+    state.health = [(old, "ok", "[]")]
+    state.note_health({"generated_utc": IN_WINDOW.isoformat(), "status": "error", "conditions": ["stale"]})
+    assert state.health == [(IN_WINDOW.isoformat(), "error", '["stale"]')]
+    path = tmp / "health-state.json"
+    state.save(path)
+    assert LedgerState.load(path).health == state.health
+
+
+def test_queued_health_lines_stop_at_a_week_of_runs() -> None:
+    from nousergon_lib.costs.ledger.store import HEALTH_QUEUE_MAX
+
+    state = LedgerState()
+    start = IN_WINDOW - timedelta(minutes=5 * (HEALTH_QUEUE_MAX + 10))
+    state.health = [((start + timedelta(minutes=5 * i)).isoformat(), "ok", "[]") for i in range(HEALTH_QUEUE_MAX + 10)]
+    state.note_health({"generated_utc": IN_WINDOW.isoformat(), "status": "ok", "conditions": []})
+    assert len(state.health) == HEALTH_QUEUE_MAX
+    assert state.health[-1][0] == IN_WINDOW.isoformat()
+    assert state.health[0][0] == (start + timedelta(minutes=5 * 11)).isoformat()
+
+
+def test_the_fence_admits_the_console_statements_by_exact_text_only() -> None:
+    sql = Statements("example", "example.cost_line_day_shadow", "example.usage_meter_hour_shadow")
+    for query in sql.console_statements:
+        sql.check(query)
+    for bad in (
+        "DELETE FROM example.cost_line_day_shadow_lines WHERE line_id = %s",
+        "DELETE FROM example.cost_line_day_shadow_health",
+        "CREATE OR REPLACE VIEW console.cost_day AS SELECT * FROM example.secrets",
+        "CREATE OR REPLACE VIEW console.other AS SELECT line_id FROM example.cost_line_day_shadow",
+        "COMMENT ON VIEW console.cost_day IS 'x'",
+        "CREATE SCHEMA IF NOT EXISTS other",
+        "DROP VIEW console.cost_day",
     ):
         with pytest.raises(ValueError):
             sql.check(bad)
@@ -859,7 +1440,7 @@ def test_main_names_only_the_step_and_the_type(
     def boom(*_: object) -> None:
         raise RuntimeError("secret-looking text postgres://user:pw@host")
 
-    monkeypatch.setattr("nousergon_lib.costs.ledger.run._client", lambda *_: None)
+    monkeypatch.setattr("nousergon_lib.costs.ledger.run._client", lambda name, _: FakeS3() if name == "s3" else None)
     monkeypatch.setattr("nousergon_lib.costs.ledger.run._account", lambda *_: None)
     monkeypatch.setattr("nousergon_lib.costs.ledger.run.read_current", boom)
     assert main(["--config", str(path), "--publish", "--state-dir", str(tmp_path)]) == 1
@@ -1003,6 +1584,25 @@ def test_a_failed_clear_is_sent_again_on_the_next_run(world: tuple[FakeS3, FakeD
     assert s3.json("ops/checks/ledger/health.json")["pending_clears"] == []
 
 
+def test_a_monitor_checked_in_another_month_is_graded_in_utc(tmp_path: Path) -> None:
+    """The string test copied last month's 00:30+05:00 snapshot and dropped this month's -05:00 one."""
+    now = datetime(2026, 12, 1, 3, tzinfo=UTC)
+    aws = AwsSpec(cur_bucket="b", cur_prefix="cur/")
+    providers = [{"key": "vendor_a", "mtd_usd": 1.0}]
+
+    def current(checked_at: object) -> dict[str, object]:
+        monitor = {"checked_at": checked_at, "providers": providers}
+        return read_current(FakeS3(), CurExport(CUR_BUCKET, CUR_PREFIX), aws, now, monitor, None)
+
+    # 00:30+05:00 is 2026-11-30 19:30 UTC: last month's snapshot, so not copied.
+    assert "providers" not in current("2026-12-01T00:30:00+05:00")
+    # 20:30-05:00 is 2026-12-01 01:30 UTC: this month's snapshot, so copied.
+    assert "providers" in current("2026-11-30T20:30:00-05:00")
+    # An unreadable or naive value names no month: no providers, so the run reports a missing source.
+    for unreadable in ("unknown", "2026-12-01T01:00:00"):
+        assert "providers" not in current(unreadable), unreadable
+
+
 def test_a_closed_month_carries_its_month_end_budgets_not_the_next_months(world: tuple[FakeS3, FakeDb, Path]) -> None:
     """The monthly review graded March against April's budgets when only table.json held budgets."""
     s3, db, tmp = world
@@ -1025,3 +1625,448 @@ def test_a_closed_month_carries_its_month_end_budgets_not_the_next_months(world:
     fresh.mkdir()
     assert run(ledger(fresh, s3, db, april + timedelta(minutes=5)))["closed"] == []
     assert s3.json("ops/checks/ledger/shadow/monthly/2026-03.json")["lines"] == lines
+
+
+# ----------------------------------------------------------------------------- a fallen month to date
+
+
+def provider_days(line_id: str, values: Mapping[int, float], budget: float = 40.0) -> list[tuple[object, ...]]:
+    """Stored rows for one provider line, one reading a day in March: day -> month to date."""
+    return [
+        (
+            line_id,
+            line_id,
+            "Vendor A",
+            date(2026, 3, n),
+            budget,
+            mtd,
+            30.0,
+            n - 1,
+            "reading",
+            datetime(2026, 3, n, 23, tzinfo=UTC),
+            date(2026, 3, n),
+            0.0,
+            30.0,
+        )
+        for n, mtd in values.items()
+    ]
+
+
+def test_a_month_to_date_that_falls_to_zero_shows_the_last_good_one_as_stale() -> None:
+    stored = provider_days("vendor_a", {8: 8.0, 9: 9.0, 10: 0.0})
+    rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
+    row = rows["vendor_a"]
+    assert row["mtd_usd"] == 9.0 and row["gross_mtd_usd"] == 9.0
+    assert row["data_through"] == "2026-03-09"
+    assert row["status"] == "stale" and row["state"] == "FAILED"
+    assert "bad source read" in str(row["note"])
+    assert rows[TOTAL_ID]["mtd_usd"] == 9.0  # the total carries the good figure, not the fallen one
+
+
+@pytest.mark.parametrize(
+    ("good", "now"),
+    [(9.0, 8.995), (9.0, 8.01), (100.0, 98.01)],  # within max(1, 2% of the good figure)
+)
+def test_a_fall_within_the_reconciliation_tolerance_is_shown_as_read(good: float, now: float) -> None:
+    stored = provider_days("vendor_a", {8: good - 1.0, 9: good, 10: now}, budget=200.0)
+    row = next(r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10)) if r["line_id"] == "vendor_a")
+    assert row["mtd_usd"] == pytest.approx(now, abs=0.01) and row["data_through"] == "2026-03-10"
+    assert row["status"] != "stale"
+
+
+def test_successive_downward_revisions_are_shown_as_read() -> None:
+    stored = provider_days("vendor_a", {8: 9.0, 9: 8.5, 10: 7.75}, budget=200.0)
+    row = next(r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10)) if r["line_id"] == "vendor_a")
+    assert row["mtd_usd"] == 7.75 and row["data_through"] == "2026-03-10" and row["status"] != "stale"
+
+
+def test_a_drop_to_zero_after_revisions_shows_the_last_revision_as_stale() -> None:
+    stored = provider_days("vendor_a", {7: 9.0, 8: 8.5, 9: 7.75, 10: 0.0}, budget=200.0)
+    row = next(r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10)) if r["line_id"] == "vendor_a")
+    assert row["mtd_usd"] == 7.75 and row["data_through"] == "2026-03-09" and row["status"] == "stale"
+
+
+@pytest.mark.parametrize(
+    ("good", "now"),
+    [(9.0, 7.99), (100.0, 97.99)],  # just past max(1, 2% of the good figure)
+)
+def test_a_fall_past_the_reconciliation_tolerance_is_stale(good: float, now: float) -> None:
+    stored = provider_days("vendor_a", {8: good - 1.0, 9: good, 10: now}, budget=200.0)
+    row = next(r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10)) if r["line_id"] == "vendor_a")
+    assert row["mtd_usd"] == good and row["data_through"] == "2026-03-09" and row["status"] == "stale"
+
+
+def test_fell_from_finds_the_last_good_day_and_skips_an_earlier_fall() -> None:
+    d = {n: date(2026, 3, n) for n in range(1, 6)}
+    assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 0.0}, d[3]) == (d[2], 9.0)
+    assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 0.0, d[4]: 0.0}, d[4]) == (d[2], 9.0)
+    assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 8.995}, d[3]) is None
+    assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 8.5}, d[3]) is None  # a refund: under $1 and 2%
+    assert fell_from({d[1]: 5.0, d[2]: 9.0, d[3]: 8.5, d[4]: 0.0}, d[4]) == (d[3], 8.5)  # 8.5 is a good revision
+    # Two revisions, each within tolerance of the one before: 7.75 is compared with 8.50, not 9.00.
+    assert fell_from({d[1]: 9.0, d[2]: 8.5, d[3]: 7.75}, d[3]) is None
+    # A real drop to 0 after them is flagged against the last good revision, 7.75.
+    assert fell_from({d[1]: 9.0, d[2]: 8.5, d[3]: 7.75, d[4]: 0.0}, d[4]) == (d[3], 7.75)
+    assert fell_from({d[1]: 5.0, d[2]: None, d[3]: 0.0}, d[3]) is None  # nothing known to compare with
+    assert fell_from({d[1]: 5.0, d[2]: 9.0}, d[2]) is None
+
+
+def test_the_forecast_after_a_fall_works_from_the_last_good_month_to_date() -> None:
+    trend = {date(2026, 3, n): float(n) for n in range(1, 10)}
+    fallen = trend_line(
+        Line("vendor_a", "vendor_a", "Vendor A", 40.0, 0.0, None, 9), trend, date(2026, 3, 10), cfg.LineSpec()
+    )
+    good = trend_line(
+        Line("vendor_a", "vendor_a", "Vendor A", 40.0, 9.0, None, 9), trend, date(2026, 3, 10), cfg.LineSpec()
+    )
+    assert fallen.mtd_usd == 0.0  # stored as read
+    assert fallen.forecast_usd == good.forecast_usd == pytest.approx(9.0 + 22 * 1.0)
+
+
+def test_a_fall_to_zero_in_a_run_is_stale_on_the_page_and_the_health_line(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db))
+    monitor = s3.json("ops/monitor/latest.json")
+    monitor["checked_at"] = "2026-03-20T01:01:00+00:00"
+    monitor["expenses_as_of"] = "2026-03-20T01:00:00+00:00"
+    monitor["providers"] = [{**p, "mtd_usd": 0.0} if p["key"] == "vendor_a" else p for p in monitor["providers"]]
+    s3.add(BUCKET, "ops/monitor/latest.json", monitor)
+    run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))
+    row = next(r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"] if r["line_id"] == "vendor_a")
+    assert row["mtd_usd"] == 19.0 and row["status"] == "stale" and row["data_through"] == "2026-03-19"
+    assert row["forecast_usd"] is not None and row["forecast_usd"] >= 19.0
+    health = s3.json("ops/checks/ledger/shadow/health.json")
+    assert "stale" in health["conditions"] and "Vendor A" in health["stale_lines"]
+
+
+# ----------------------------------------------------------------------------- one budget page per line per month
+
+
+def over_budget(s3: FakeS3, mtd: float = 50.0, at: str = "2026-03-20T00:01:00+00:00") -> None:
+    """Vendor A's month to date above its 40.0 budget."""
+    monitor = s3.json("ops/monitor/latest.json")
+    monitor["checked_at"] = at
+    if not at.startswith("2026-03"):
+        monitor["expenses_as_of"] = at
+    monitor["providers"] = [{**p, "mtd_usd": mtd} if p["key"] == "vendor_a" else p for p in monitor["providers"]]
+    s3.add(BUCKET, "ops/monitor/latest.json", monitor)
+
+
+def live(tmp: Path, s3: FakeS3, db: FakeDb, now: datetime, transport: FakeAlerts, **overrides: object) -> Ledger:
+    lg = ledger(tmp, s3, db, now, **{"shadow": False, "alerts": True, **overrides})
+    lg.alerts = transport
+    return lg
+
+
+def test_a_line_over_budget_pages_once_that_month(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    over_budget(s3)
+    alerts = FakeAlerts()
+    summary = run(live(tmp, s3, db, IN_WINDOW, alerts))
+    assert summary["budget_alerts"] == ["vendor_a"]
+    (page,) = alerts.budget_pages()
+    assert page["dedup_key"] == page["identity_key"] == "cost-ledger:budget:vendor_a:2026-03"
+    assert cast(int, page["dedup_window_min"]) >= 31 * 24 * 60
+    assert page["severity"] == "warning"
+    assert page["message"] == "Vendor A is over its budget: $50 month to date against a $40 budget for 2026-03."
+    # The second run that month, and a run after the line went back under and over again, stay quiet.
+    again = FakeAlerts()
+    assert run(live(tmp, s3, db, OUT_OF_WINDOW, again))["budget_alerts"] == []
+    over_budget(s3, 30.0, "2026-03-20T00:20:00+00:00")
+    run(live(tmp, s3, db, OUT_OF_WINDOW + timedelta(minutes=10), again))
+    over_budget(s3, 55.0, "2026-03-20T00:30:00+00:00")
+    run(live(tmp, s3, db, OUT_OF_WINDOW + timedelta(minutes=20), again))
+    assert again.budget_pages() == []
+
+
+def test_a_new_month_pages_afresh(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    over_budget(s3)
+    run(live(tmp, s3, db, IN_WINDOW, FakeAlerts()))
+    over_budget(s3, 45.0, "2026-04-02T00:01:00+00:00")
+    april = FakeAlerts()
+    summary = run(live(tmp, s3, db, datetime(2026, 4, 2, 0, 12, tzinfo=UTC), april))
+    assert summary["budget_alerts"] == ["vendor_a"]
+    assert [p["dedup_key"] for p in april.budget_pages()] == ["cost-ledger:budget:vendor_a:2026-04"]
+    state = LedgerState.load(tmp / settings(shadow=False).state_file)
+    assert state.budget_paged == [("vendor_a", "2026-04")]  # March's pair is dropped once April pages
+
+
+def test_a_failed_budget_page_is_sent_again_next_run(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    over_budget(s3)
+
+    class Down(FakeAlerts):
+        def publish(self, message: str, **kwargs: object) -> object:
+            if str(kwargs.get("dedup_key", "")).startswith("cost-ledger:budget:"):
+                raise RuntimeError("down")
+            return super().publish(message, **kwargs)
+
+    summary = run(live(tmp, s3, db, IN_WINDOW, Down()))
+    assert summary["budget_alerts"] == [] and "budget alerts: vendor_a: RuntimeError" in cast(
+        list[str], summary["errors"]
+    )
+    alerts = FakeAlerts()
+    assert run(live(tmp, s3, db, OUT_OF_WINDOW, alerts))["budget_alerts"] == ["vendor_a"]
+    assert len(alerts.budget_pages()) == 1
+
+
+@pytest.mark.parametrize("overrides", [{"shadow": True, "alerts": False}, {"alerts": False}])
+def test_shadow_or_alerts_off_never_pages_a_budget(
+    world: tuple[FakeS3, FakeDb, Path], overrides: dict[str, object]
+) -> None:
+    s3, db, tmp = world
+    over_budget(s3)
+    alerts = FakeAlerts()
+    summary = run(live(tmp, s3, db, IN_WINDOW, alerts, **overrides))
+    assert summary["budget_alerts"] == [] and alerts.calls == []
+    assert LedgerState.load(tmp / settings(**overrides).state_file).budget_paged == []
+
+
+def test_a_forecast_over_budget_does_not_page(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    from nousergon_lib.costs.ledger.trust import send_budget_alerts
+
+    alerts = FakeAlerts()
+    rows: list[dict[str, object]] = [
+        {"line_id": "vendor_a", "service": "Vendor A", "status": "going over", "mtd_usd": 30.0, "budget_usd": 40.0},
+        {"line_id": TOTAL_ID, "service": "All", "status": "over now", "mtd_usd": 90.0, "budget_usd": 80.0},
+    ]
+    assert send_budget_alerts(rows, "2026-03", set(), alerts, None).sent == []
+    assert alerts.calls == []
+
+
+def test_a_state_file_without_budget_pages_loads(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db))
+    path = tmp / settings().state_file
+    body = json.loads(path.read_text())
+    del body["budget_paged"]
+    path.write_text(json.dumps(body))
+    assert LedgerState.load(path).budget_paged == []
+    over_budget(s3)
+    assert run(live(tmp, s3, db, OUT_OF_WINDOW, FakeAlerts()))["budget_alerts"] == ["vendor_a"]
+
+
+# ----------------------------------------------------------------------------- the expense document as the provider source
+
+EXPENSES: dict[str, object] = {"provider_source": "expenses", "expenses_key": "ops/expenses/latest.json"}
+
+
+def expense_row(key: str, mtd: float | None, status: str = "ok", **extra: object) -> dict[str, object]:
+    """One provider row in the expense collector's shape."""
+    return {
+        "key": key,
+        "label": key.replace("_", " ").title(),
+        "status": status,
+        "mtd_cost_usd": mtd,
+        "projected_month_end_usd": None if mtd is None else mtd * 2,
+        "budget_usd": 999.0,
+        "pace": "under",
+        "quota": None,
+        "funded_balance_usd": None,
+        "days_to_zero": None,
+        "source": "example_api",
+        "note": None,
+        "error": None if status in ("ok", "fixed") else "fixture failure",
+        "detail": {},
+        **extra,
+    }
+
+
+def expense_document(monitor: Mapping[str, object]) -> dict[str, object]:
+    """The expense document holding the same provider facts as a monitor snapshot."""
+    as_of = monitor.get("expenses_as_of") or monitor.get("checked_at")
+    return {
+        "schema_version": 1,
+        "period": "2026-03",
+        "as_of": as_of,
+        "month_start": "2026-03-01T00:00:00+00:00",
+        "providers": [
+            {**expense_row(str(p["key"]), cast(float, p["mtd_usd"])), **({"label": p["label"]} if "label" in p else {})}
+            for p in cast(list[dict[str, object]], monitor["providers"])
+        ],
+        "totals": {"mtd_usd": 0.0, "projected_usd": 0.0, "budget_usd": 0.0, "incomplete": False},
+        "warnings": [],
+    }
+
+
+def as_expenses(s3: FakeS3, *, dated: bool = True) -> None:
+    """Write the seeded monitor's facts as expense documents; ``dated`` also writes each day's copy."""
+    s3.add(BUCKET, "ops/expenses/latest.json", expense_document(s3.json("ops/monitor/latest.json")))
+    for n in range(1, 20):
+        if dated:
+            day = s3.json(f"ops/monitor/2026-03-{n:02d}.json")
+            s3.add(BUCKET, f"ops/expenses/2026-03-{n:02d}.json", expense_document({**day, "checked_at": "x"}))
+
+
+def test_the_provider_source_defaults_to_the_monitor_and_each_source_needs_its_key() -> None:
+    assert settings().provider_source == "monitor"
+    assert settings().provider_key == "ops/monitor/latest.json"
+    chosen = settings(**EXPENSES, monitor_key=None, snapshot_key=None)
+    assert chosen.provider_key == "ops/expenses/latest.json"
+    assert chosen.provider_day_key(date(2026, 3, 4)) is None
+    assert chosen.provider_source_name == "the expense document"
+    dated = settings(**EXPENSES, expenses_snapshot_key="ops/expenses/{day}.json")
+    assert dated.provider_day_key(date(2026, 3, 4)) == "ops/expenses/2026-03-04.json"
+    with pytest.raises(ValidationError, match="needs expenses_key"):
+        settings(provider_source="expenses")
+    with pytest.raises(ValidationError, match="needs monitor_key and snapshot_key"):
+        settings(monitor_key=None)
+    with pytest.raises(ValidationError):
+        settings(provider_source="ledger")
+    with pytest.raises(ValidationError):
+        settings(**EXPENSES, expenses_snapshot_key="ops/expenses/latest.json")
+
+
+def test_the_adapter_gives_the_monitors_shape() -> None:
+    from nousergon_lib.costs.ledger.expenses import provider_snapshot
+
+    doc = {
+        "as_of": "2026-03-19T23:00:00+00:00",
+        "providers": [
+            expense_row("vendor_a", 12.5, label="Vendor A"),
+            expense_row("flat_fee", 30.0, status="fixed"),
+            {"label": "no key", "status": "ok", "mtd_cost_usd": 1.0},
+            "not a row",
+        ],
+    }
+    snap = provider_snapshot(doc)
+    assert snap is not None
+    assert snap["checked_at"] == snap["expenses_as_of"] == "2026-03-19T23:00:00+00:00"
+    assert snap["providers"] == [
+        {
+            "key": "vendor_a",
+            "label": "Vendor A",
+            "mtd_usd": 12.5,
+            "projected_usd": 25.0,
+            "budget_usd": 999.0,
+            "status": "ok",
+        },
+        {
+            "key": "flat_fee",
+            "label": "Flat Fee",
+            "mtd_usd": 30.0,
+            "projected_usd": 60.0,
+            "budget_usd": 999.0,
+            "status": "fixed",
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        expense_row("vendor_a", 12.5, status="error"),
+        expense_row("vendor_a", 12.5, status="not_configured"),
+        expense_row("vendor_a", 12.5, status="unheard_of"),
+        expense_row("vendor_a", None),
+        expense_row("vendor_a", None, status="fixed"),
+        {**expense_row("vendor_a", 12.5), "mtd_cost_usd": "12.5"},
+        {**expense_row("vendor_a", 12.5), "status": None},
+    ],
+)
+def test_a_row_the_collector_could_not_read_is_unknown_never_zero(row: dict[str, object]) -> None:
+    from nousergon_lib.costs.ledger.expenses import provider_snapshot
+
+    snap = provider_snapshot({"as_of": "2026-03-19T23:00:00+00:00", "providers": [row]})
+    assert snap is not None
+    (got,) = cast(list[dict[str, object]], snap["providers"])
+    assert got["key"] == "vendor_a" and got["mtd_usd"] is None and got["projected_usd"] is None
+
+
+def test_a_missing_or_listless_expense_document_is_no_snapshot() -> None:
+    from nousergon_lib.costs.ledger.expenses import provider_snapshot
+
+    assert provider_snapshot(None) is None
+    assert provider_snapshot({"as_of": "2026-03-19T23:00:00+00:00"}) is None
+    assert provider_snapshot({"as_of": "2026-03-19T23:00:00+00:00", "providers": {}}) is None
+    # An unreadable time names no month: read_current copies no rows, and the run names a missing source.
+    assert provider_snapshot({"as_of": "2026-03-19T23:00:00", "providers": []}) == {
+        "checked_at": None,
+        "expenses_as_of": None,
+        "providers": [],
+    }
+
+
+def test_the_expense_document_gives_the_monitors_rows(tmp_path: Path) -> None:
+    by_monitor, by_expenses = FakeS3(), FakeS3()
+    seed(by_monitor)
+    seed(by_expenses)
+    as_expenses(by_expenses)
+    for key in [k for b, k in by_expenses.objects if b == BUCKET and k.startswith("ops/monitor/")]:
+        del by_expenses.objects[(BUCKET, key)]
+    for name in ("m", "e"):
+        (tmp_path / name).mkdir()
+    run(ledger(tmp_path / "m", by_monitor, FakeDb()))
+    overrides = {
+        **EXPENSES,
+        "expenses_snapshot_key": "ops/expenses/{day}.json",
+        "monitor_key": None,
+        "snapshot_key": None,
+    }
+    run(ledger(tmp_path / "e", by_expenses, FakeDb(), IN_WINDOW, **overrides))
+    table = "ops/checks/ledger/shadow/table.json"
+    monitor_rows, expense_rows = by_monitor.json(table)["rows"], by_expenses.json(table)["rows"]
+    assert expense_rows == monitor_rows
+    assert {r["line_id"] for r in expense_rows} >= {"vendor_a", "vendor_b"}
+    health = "ops/checks/ledger/shadow/health.json"
+    assert by_monitor.json(health)["providers_text"] == "2 of 2 provider lines match the spend monitor's snapshot"
+    assert by_expenses.json(health)["providers_text"] == "2 of 2 provider lines match the expense document's snapshot"
+    renamed = json.dumps(by_expenses.json(health)["checks"]).replace("the expense document", "the spend monitor")
+    assert json.loads(renamed) == by_monitor.json(health)["checks"]
+
+
+def test_without_dated_copies_the_month_to_date_still_matches(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    as_expenses(s3, dated=False)
+    run(ledger(tmp, s3, db, IN_WINDOW, **EXPENSES))
+    rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
+    assert rows["vendor_a"]["mtd_usd"] == 19.0 and rows["vendor_a"]["data_through"] == "2026-03-19"
+    assert rows["vendor_a"]["budget_usd"] == 40.0  # the document said 999.0
+    # No earlier day to read: the month to date so far is one-off, so no pace until the ledger stores days.
+    assert rows["vendor_a"]["forecast_usd"] == 19.0
+    assert not [k for k in s3.puts if k.startswith("ops/expenses/")]
+
+
+def test_a_provider_the_collector_could_not_read_is_a_gap_on_the_page(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    doc = expense_document(s3.json("ops/monitor/latest.json"))
+    providers = cast(list[dict[str, object]], doc["providers"])
+    doc["providers"] = [
+        expense_row("vendor_a", 0.0, status="error") if p["key"] == "vendor_a" else p for p in providers
+    ]
+    s3.add(BUCKET, "ops/expenses/latest.json", doc)
+    run(ledger(tmp, s3, db, IN_WINDOW, **EXPENSES))
+    rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
+    assert rows["vendor_a"]["mtd_usd"] is None
+    assert rows[TOTAL_ID]["mtd_usd"] is None
+    health = s3.json("ops/checks/ledger/shadow/health.json")
+    check = next(c for c in health["checks"] if c["check"] == "vendor_a")
+    assert check["result"] == "unavailable"
+    assert health["providers_text"] == "1 of 2 provider lines match the expense document's snapshot; 1 do not"
+
+
+def test_no_expense_document_names_it_as_the_missing_source(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db, IN_WINDOW, **EXPENSES))
+    rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
+    assert rows[TOTAL_ID]["mtd_usd"] is None
+    assert "the expense document's provider snapshot for 2026-03" in rows[TOTAL_ID]["note"]
+
+
+def test_a_budget_page_that_reached_no_channel_is_sent_again_next_run(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    over_budget(s3)
+
+    class NoChannel(FakeAlerts):
+        def publish(self, message: str, **kwargs: object) -> object:
+            _ = super().publish(message, **kwargs)
+            return Published(False)
+
+    summary = run(live(tmp, s3, db, IN_WINDOW, NoChannel()))
+    assert summary["budget_alerts"] == []
+    assert "budget alerts: vendor_a: reached no channel" in cast(list[str], summary["errors"])
+    assert LedgerState.load(tmp / settings(shadow=False).state_file).budget_paged == []
+    alerts = FakeAlerts()
+    assert run(live(tmp, s3, db, OUT_OF_WINDOW, alerts))["budget_alerts"] == ["vendor_a"]
+    assert len(alerts.budget_pages()) == 1

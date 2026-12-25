@@ -95,6 +95,15 @@ def test_a_refused_or_silent_app_server_writes_nothing_and_is_unknown(tmp_path: 
         assert s3.calls == []
 
 
+def test_the_app_server_ends_by_itself_so_that_it_can_save_a_renewed_sign_in(tmp_path: Path) -> None:
+    result = {"rateLimits": {"limitId": "codex", "primary": {
+        "usedPercent": 1, "windowDurationMins": WEEK, "resetsAt": int((NOW + timedelta(days=1)).timestamp())}}}
+    saving = f"\nimport time\ntime.sleep(0.5)\nopen({str(tmp_path / 'saved')!r}, 'w').close()\n"
+    binary = script(tmp_path, ANSWER % json.dumps(result) + saving)
+    assert by_key(measure(config(tmp_path, binary), NOW, "run-1", publish=True, s3=FakeS3()))["plan:codex"].state == "ok"
+    assert (tmp_path / "saved").exists()
+
+
 def test_a_hung_app_server_is_killed_at_the_timeout(tmp_path: Path) -> None:
     binary = script(tmp_path, "import time\ntime.sleep(60)\n")
     s3 = FakeS3()

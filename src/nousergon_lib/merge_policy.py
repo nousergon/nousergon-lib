@@ -10,7 +10,8 @@ classified: what nobody could read is held as a red line.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import re
+from collections.abc import Callable, Iterable
 from typing import Literal, cast, get_args
 
 Complexity = Literal["low", "mid", "high"]
@@ -20,6 +21,8 @@ Family = Literal["deepseek", "openai", "anthropic"]
 Landing = Literal["review", "approval", "merge"]
 
 COMPLEXITY_LABEL_PREFIX = "complexity:"
+#: The first line of the comment that a review leaves on its pull request.
+VERDICT = re.compile(r"(PASS|FAIL) at head ([0-9a-f]{40})\b")
 
 _WRITERS: tuple[Family, ...] = ("deepseek", "openai", "anthropic")
 _REVIEWERS: dict[Family, tuple[Family, ...]] = {
@@ -60,3 +63,10 @@ def complexity_of(labels: Iterable[str]) -> Complexity | None:
     if len(values) == 1 and values[0] in get_args(Complexity):
         return cast(Complexity, values[0])
     return None
+
+
+def reviewed_at(head: str, comments: Iterable[tuple[str, str]], may_judge: Callable[[str], bool]) -> bool:
+    """Whether the newest verdict on exactly this commit is a pass. ``comments`` are (login, text), oldest first;
+    ``may_judge`` says whose word counts."""
+    said = [found[1] for login, text in comments if (found := VERDICT.match(text)) and found[2] == head and may_judge(login)]
+    return said[-1:] == ["PASS"]

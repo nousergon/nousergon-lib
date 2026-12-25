@@ -8,12 +8,15 @@ for it in the log that the readers of alerts use (``PREFIX/dt=YYYY-MM-DD/``, one
 event carries a fresh nonce, so another alert that arrives at the same time proves nothing.
 
 The probe is also the log's coverage marker: a reader that finds no probe for longer than the interval knows
-that the log is incomplete, and that a quiet log is no proof of health. So the origin is fixed.
+that the log is incomplete, and that a quiet log is no proof of health. So the origin is fixed. Run it well within
+the longest gap that the readers allow.
 
 It is ``attention`` when the bus answers that it did not take the event or the event does not arrive within
 ``--wait-seconds``, and ``unknown`` when the call itself fails or the log can't be read. Neither passes.
 :func:`nousergon_lib.run_check.run_check` publishes the verdict. Without ``--publish`` nothing is sent, because a
 sent probe is a write: the run only shows that the log can be listed.
+
+The caller needs ``events:PutEvents`` on the bus, and read and list permission on the log.
 """
 
 from __future__ import annotations
@@ -31,7 +34,7 @@ from pydantic import BaseModel
 
 from nousergon_lib.alert_transport_probe import new_nonce, synthetic_detail
 from nousergon_lib.fleet_check_result import failure_location
-from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.run_check import ATTENTION_EXIT, Measurement, run_check
 
 State = Literal["ok", "attention", "unknown"]
 #: What the readers of the log look for.
@@ -153,8 +156,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"component": check_id, "step": "probe", "identity": identity, "state": state, "detail": detail}), flush=True)
         return [Measurement(key=identity, state=state, detail=detail, observed_at=_now(), max_age=MAX_AGE, final_at=started)]
 
-    return run_check(check_id, measure, label="Alert delivery", expected=(identity,), bucket=cast(str, args.bucket),
+    code = run_check(check_id, measure, label="Alert delivery", expected=(identity,), bucket=cast(str, args.bucket),
                      cadence_minutes=cast(int, args.cadence_minutes), grace_minutes=cast(int, args.grace_minutes), publish=publish)
+    # The finding is that alerts from here are lost, so no reader of the records will tell anyone: the unit itself has to fail.
+    return 1 if code == ATTENTION_EXIT else code
 
 
 if __name__ == "__main__":

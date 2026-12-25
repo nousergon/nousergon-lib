@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ import pytest
 import yaml
 from moto import mock_aws
 
-from nousergon_lib import fleet_check_result, host_deploy, host_release
+from nousergon_lib import deploy_idle, fleet_check_result, host_deploy, host_release, retired_uses
 
 PRODUCT = "livefixture"
 ROOT, UNITS, STATE = Path("/opt") / PRODUCT, Path("/etc/systemd/system"), Path("/run") / PRODUCT / "state.json"
@@ -230,7 +231,7 @@ def test_a_release_whose_worker_does_not_run_it_is_rolled_back(host: Host, failu
     for _ in range(2):
         assert host.deploy() == "error"
         host.assert_runs(running)
-    assert (held / ".held").exists()
+    assert (ROOT / "held" / held.name).exists()  # kept by prune, unlike the release
     if failure.startswith("worker crash-loops"):  # else this proved nothing about the limit
         assert "Start request repeated too quickly" in sh("journalctl", f"--unit={WORKER}", f"--since={since}")
 
@@ -252,6 +253,43 @@ def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(h
         assert show(WORKER, "InvocationID") == since
         host.assert_runs(release)
         _ = sh("systemctl", "enable", "--no-reload", f"other-{PRODUCT}.timer")
+
+
+def test_no_run_is_ever_short_because_systemctl_answers_in_another_form(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """deploy_idle reads `systemctl show` for several units at once; its other tests write that answer themselves."""
+    release = host.commit()
+    assert host.deploy() == "ok"
+    monkeypatch.setattr(deploy_idle, "_remote_id", lambda *_: release.name)  # no GitHub here
+    _ = (ROOT / "github-app.yaml").write_text("")  # host_deploy writes it before it fetches
+    deploy_idle.remember(ROOT, {
+        "component": PRODUCT, "started": time.time(), "folder": "", "token": "", "files": deploy_idle.files(ROOT),
+        "units": [WORKER, SLOT, TICK], "health": [], "report": ["cat", str(STATE)],
+        "config": str(release / "config/config.yaml")})
+    run = ["--config", f"{ROOT}/current/config/config.yaml", "deploy"]
+    assert deploy_idle.unchanged(run), capfd.readouterr().out
+    _ = sh("systemctl", "stop", SLOT)
+    assert not deploy_idle.unchanged(run)
+    _ = sh("systemctl", "start", SLOT)
+    assert deploy_idle.unchanged(run), capfd.readouterr().out
+    _ = sh("systemctl", "restart", WORKER)
+    assert not deploy_idle.unchanged(run)
+    assert '"reason": "units"' in capfd.readouterr().out
+
+
+def test_a_drop_in_that_still_uses_the_old_home_is_found_among_the_units_of_a_real_host(host: Host) -> None:
+    """retired_uses reads systemctl's own output here; its other tests write that output themselves."""
+    _ = host.commit()
+    assert host.deploy() == "ok"
+    (UNITS / f"{WORKER}.d").mkdir()
+    _ = (UNITS / f"{WORKER}.d" / "old.conf").write_text("[Service]\nEnvironment=DATA=/srv/old-home/x\n")
+    _ = sh("systemctl", "daemon-reload")
+    config = retired_uses.Config(check_id="retired-uses", bucket="example-bucket", cadence_minutes=1440,
+                                 grace_minutes=120, names=["old-home"], releases=["/opt/*/releases/*"])
+    moved, others = retired_uses.measure(config, datetime.now(timezone.utc))
+    assert moved.state == "attention" and f"{WORKER} (drop-in old.conf: old-home)" in moved.detail
+    assert others.state == "ok" and " of 0 units" not in others.detail
 
 
 SLEEP = "[Service]\nExecStart=/usr/bin/sleep infinity\n"
@@ -284,7 +322,7 @@ def test_a_running_unit_of_another_owner_with_a_name_of_the_release_is_refused(
     release = host.commit()
     assert host.deploy() == "error"
     assert [show(unit, name) for name in ("ActiveState", "FragmentPath", "InvocationID")] == before
-    assert tree() == {} and not (release / ".held").exists()
+    assert tree() == {} and not (ROOT / "held" / release.name).exists()
     _ = sh("systemctl", "stop", unit)
     if folder:
         (folder / file).unlink()
@@ -362,7 +400,7 @@ def test_a_foreign_unit_is_left_running_until_it_is_moved_away(
         _ = sh("systemctl", "enable", "--now", TICK)
     before, state = tree(), show(TICK, "ActiveState")
     assert host.deploy() == "error"
-    assert (tree(), show(TICK, "ActiveState")) == (before, state) and not (release / ".held").exists()
+    assert (tree(), show(TICK, "ActiveState")) == (before, state) and not (ROOT / "held" / release.name).exists()
     old = [TICK] if installed else [TICK, f"{PRODUCT}-tick.service"]
     if foreign == "mask":
         (UNITS / TICK).unlink()

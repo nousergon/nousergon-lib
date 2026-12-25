@@ -8,25 +8,30 @@ pydantic, and callers of ``emit`` install that one without dependencies.
 
 from __future__ import annotations
 
+import argparse
+import importlib
 import json
 import logging
+import math
 import re
 import sys
 import threading
 import warnings
-from collections.abc import Callable, Collection, Generator, Iterable
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Literal, Protocol, cast
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from nousergon_lib import rehearsal
 from nousergon_lib.fleet_check_result import (
+    CHECKS_PREFIX,
     STATUS_ATTENTION,
     STATUS_ERROR,
     STATUS_OK,
-    build,  # pyright: ignore[reportUnknownVariableType]  # its findings are bare dicts
-    emit,  # pyright: ignore[reportUnknownVariableType]  # takes a bare dict
+    build,
+    emit,
     failure_location,
 )
 
@@ -39,6 +44,28 @@ ATTENTION_EXIT = 3
 
 #: Longest summary :func:`run_check` publishes. Problems come first, and findings are never cut.
 SUMMARY_LIMIT = 1000
+
+
+def _positive_minutes(text: str) -> int:
+    try:
+        minutes = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive whole number") from None
+    if minutes <= 0:
+        raise argparse.ArgumentTypeError("must be a positive whole number")
+    return minutes
+
+
+def add_arguments(parser: argparse.ArgumentParser, *, check_id: str) -> None:
+    """A module calls this instead of declaring the five scheduled-check arguments itself."""
+    _ = parser.add_argument("--bucket", required=True, help="S3 bucket the check is published to")
+    _ = parser.add_argument("--check-id", default=check_id, help="fleet check to publish (default %(default)s)")
+    _ = parser.add_argument("--cadence-minutes", type=_positive_minutes, required=True,
+                            help="minutes between scheduled runs")
+    _ = parser.add_argument("--grace-minutes", type=_positive_minutes, required=True,
+                            help="minutes a run may be late before the record is stale")
+    _ = parser.add_argument("--publish", action="store_true",
+                            help="store and publish; only the scheduled unit passes this")
 
 
 class Measurement(BaseModel):
@@ -60,6 +87,19 @@ class Measurement(BaseModel):
     #: ``observed_at`` and the start of the run. For a statement about now, use a time the caller
     #: noted before it called ``run_check``.
     final_at: AwareDatetime
+    #: The measured figure for the day of the run, or ``None``. It is published in the record's day
+    #: row only when the measurement is accepted with state ``ok`` or ``attention``.
+    value: float | None = None
+    #: For an ``attention``: the short name of what was found, such as ``security_dependabot``. It is published on
+    #: the finding, so that whatever routes alerts can route this one apart from the check's other findings.
+    condition: str | None = Field(default=None, min_length=1)
+
+    @field_validator("value")
+    @classmethod
+    def _finite(cls, value: float | None) -> float | None:
+        if value is not None and not math.isfinite(value):
+            raise ValueError("value must be a finite number")
+        return value
 
 
 def _checked(item: object) -> Measurement | None:
@@ -70,6 +110,44 @@ def _checked(item: object) -> Measurement | None:
         return Measurement.model_validate(dict(vars(item)))
     except ValidationError:
         return None
+
+
+def _judge(
+    measured: Collection[object], expected: Collection[str], started: datetime, ended: datetime
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]], list[Measurement]]:
+    """``(refused, unknown, attention, healthy, standing)`` by the rules :func:`derive` documents.
+
+    ``standing`` holds the accepted measurements whose state is ``ok`` or ``attention``.
+    """
+    declared = frozenset(expected)
+    refused = [] if declared else [("declaration", "no expected key is declared")]
+    accepted: dict[str, list[Measurement]] = {key: [] for key in declared}
+    for position, item in enumerate(measured, start=1):
+        checked = _checked(item)
+        if checked is None:
+            refused.append(("measurement", f"number {position} is not a valid Measurement"))
+        elif checked.key not in declared:
+            refused.append(("measurement", f"number {position} has a key that is not declared"))
+        else:
+            accepted[checked.key].append(checked)
+    unknown: list[tuple[str, str]] = []
+    attention: list[tuple[str, str]] = []
+    healthy: list[tuple[str, str]] = []
+    standing: list[Measurement] = []
+    for key, items in sorted(accepted.items()):
+        if len(items) != 1:
+            refused.append((key, f"measured {len(items)} times" if items else "expected but not measured"))
+            continue
+        item = items[0]
+        if not -CLOCK_SKEW <= ended - item.observed_at <= item.max_age:
+            refused.append((key, "read too long ago, or in the future"))
+        elif item.state == "ok" and min(started, item.observed_at) < item.final_at:
+            refused.append((key, "not final yet when it was read"))
+        else:
+            {"ok": healthy, "attention": attention, "unknown": unknown}[item.state].append((key, item.detail))
+            if item.state != "unknown":
+                standing.append(item)
+    return refused, unknown, attention, healthy, standing
 
 
 def derive(
@@ -91,39 +169,33 @@ def derive(
     that key is named, so an operator knows which one to look at: it is text from the check's own
     configuration. Any other refused item is given by its position. An undeclared key and a refused
     item's detail are never repeated. The detail of every other measurement is published as the check wrote it.
+    An accepted ``attention`` with a ``condition`` publishes it on its finding.
     """
+    refused, unknown, attention, healthy, standing = _judge(measured, expected, started, ended)
+    conditions = {item.key: item.condition for item in standing if item.state == "attention" and item.condition}
     declared = frozenset(expected)
-    refused = [] if declared else [("declaration", "no expected key is declared")]
-    accepted: dict[str, list[Measurement]] = {key: [] for key in declared}
-    for position, item in enumerate(measured, start=1):
-        checked = _checked(item)
-        if checked is None:
-            refused.append(("measurement", f"number {position} is not a valid Measurement"))
-        elif checked.key not in declared:
-            refused.append(("measurement", f"number {position} has a key that is not declared"))
-        else:
-            accepted[checked.key].append(checked)
-    unknown: list[tuple[str, str]] = []
-    attention: list[tuple[str, str]] = []
-    healthy: list[tuple[str, str]] = []
-    for key, items in sorted(accepted.items()):
-        if len(items) != 1:
-            refused.append((key, f"measured {len(items)} times" if items else "expected but not measured"))
-            continue
-        item = items[0]
-        if not -CLOCK_SKEW <= ended - item.observed_at <= item.max_age:
-            refused.append((key, "read too long ago, or in the future"))
-        elif item.state == "ok" and min(started, item.observed_at) < item.final_at:
-            refused.append((key, "not final yet when it was read"))
-        else:
-            {"ok": healthy, "attention": attention, "unknown": unknown}[item.state].append((key, item.detail))
     problems = refused + unknown + attention
     status = STATUS_ERROR if refused or unknown else STATUS_ATTENTION if attention else STATUS_OK
     details = "; ".join(f"{key}: {detail}" for key, detail in problems + healthy)
     summary = f"{len(healthy)} of {len(declared)} ok. {details}"
     if len(summary) > SUMMARY_LIMIT:
         summary = summary[: SUMMARY_LIMIT - 1] + "\u2026"
-    return status, summary, [{"key": key, "detail": detail} for key, detail in problems]
+    return status, summary, [
+        {"key": key, "detail": detail, **({"condition": conditions[key]} if key in conditions else {})}
+        for key, detail in problems
+    ]
+
+
+def day_row(
+    measured: Collection[object], expected: Collection[str], started: datetime, ended: datetime
+) -> dict[str, object] | None:
+    """The run's day row, ``{"day": <UTC date of started>, key: value, ...}``, or ``None``. Pure.
+
+    It holds the value of each measurement :func:`derive` accepts as ``ok`` or ``attention``. A refused
+    or ``unknown`` measurement's value is never in it, and a run with no such value has no row.
+    """
+    values = {item.key: item.value for item in _judge(measured, expected, started, ended)[4] if item.value is not None}
+    return {"day": started.astimezone(timezone.utc).date().isoformat(), **values} if values else None
 
 
 #: Held while a check runs: what :func:`_text_withheld` changes belongs to the whole process.
@@ -177,6 +249,30 @@ def _text_withheld() -> Generator[None, None, None]:
         _RUNNING.release()
 
 
+class _S3(Protocol):
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803
+
+
+class _Boto3(Protocol):
+    def client(self, name: str) -> object: ...
+
+
+def store_rows(check_id: str, rows: Sequence[Mapping[str, object]], *, bucket: str, now: datetime, publish: bool) -> None:
+    """Replace ``ops/checks/<check id>/rows.json``, the table behind a check's verdict, for readers that look up one row.
+
+    The document is ``{"generated_utc": "...", "rows": [...]}``. A failed write raises: the caller's run must fail, so
+    that nobody takes the old rows for new ones. Without ``publish`` the document is printed.
+    """
+    body = json.dumps({"generated_utc": now.isoformat(), "rows": rows}, indent=2)
+    if not publish:
+        print(body, flush=True)
+        return
+    s3 = cast("_S3", cast("_Boto3", importlib.import_module("boto3")).client("s3"))
+    key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/rows.json", rehearsal.rehearsal_token())
+    _ = s3.put_object(Bucket=bucket, Key=key, Body=body.encode(), ContentType="application/json")
+    print(json.dumps({"component": check_id, "step": "rows", "rows": len(rows)}), flush=True)
+
+
 def _exit_status(exc: BaseException) -> int:
     return 130 if isinstance(exc, KeyboardInterrupt) else 1
 
@@ -200,6 +296,9 @@ def run_check(
     unit that runs the check, and its failure hook tells someone. The record is a display for the
     console, not the alarm: this function does not page.
 
+    A unit may list :data:`ATTENTION_EXIT` in ``SuccessExitStatus=``, so that it fails only when the check
+    broke. Then a reader of the records, such as the alert sorter, has to send what the check found.
+
     ``expected`` comes from the caller's declared configuration and is fixed before measuring. The
     record is stale after ``valid_until``: the start plus ``cadence_minutes`` plus ``grace_minutes``.
 
@@ -207,6 +306,10 @@ def run_check(
     scheduled unit should publish. Run each check id from one systemd unit, so that a second start
     joins the run in progress. The record is written with one plain put, so two processes that
     publish the same check id at once are not supported: the last one to finish wins.
+
+    A measurement's ``value`` is published as the record's one day row (:func:`day_row`). The row is
+    what the console loader reads; a component declares which keys it shows under ``metrics`` in its
+    registry row.
 
     ``on_published`` runs once, after an ``ok`` or ``attention`` record is stored: a check that reports
     an event once marks it as reported there. An ``error`` record may lack a measurement, so the event
@@ -230,21 +333,25 @@ def run_check(
     if any(type(minutes) is not int or minutes <= 0 for minutes in (cadence_minutes, grace_minutes)):
         raise ValueError("a positive cadence and grace are required: without them an old record never reads as stale")
     with _text_withheld():
-        code, status, count = 1, STATUS_ERROR, 0
+        code, status, count, row = 1, STATUS_ERROR, 0, None
         try:
             started = datetime.now(timezone.utc)
             try:
-                status, summary, findings = derive(list(measure()), expected, started, datetime.now(timezone.utc))
+                measured, ended = list(measure()), datetime.now(timezone.utc)
+                status, summary, findings = derive(measured, expected, started, ended)
+                row = day_row(measured, expected, started, ended)
                 code = {STATUS_OK: 0, STATUS_ATTENTION: ATTENTION_EXIT}.get(status, 1)
             except BaseException as exc:  # noqa: BLE001 - a check that breaks must say so
                 code = _exit_status(exc)
                 status, summary = STATUS_ERROR, f"The check failed before it could measure: {failure_location(exc)}"
                 findings = [{"key": "check-failed", "detail": summary}]
             count = len(findings)
-            envelope: dict[str, object] = build(  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict
+            envelope: dict[str, object] = build(
                 check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
                 grace_minutes=grace_minutes, findings=findings, now=started,
             )
+            if row is not None:
+                envelope["rows"] = [row]
             if publish:
                 outcome = "failed" if emit(envelope, bucket=bucket) is None else "published"
                 if outcome == "published" and status != STATUS_ERROR and on_published is not None:

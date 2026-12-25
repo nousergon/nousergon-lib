@@ -1,4 +1,4 @@
-"""Run a test suite as if it were N days from now (alpha-engine-config#6923).
+"""Run a test suite as if it were N days from now.
 
 The bug class this exists to find: a **fixed date literal inside a relative
 window**. A fixture seeds `2026-04-12`; the code under test filters on
@@ -7,15 +7,8 @@ test passes for months, and then one morning the literal turns 121 days old and
 the assertion fails — with no code change, on whoever's PR happens to run CI
 that day, presenting as a row-count mismatch that reads like a logic bug.
 
-That is not hypothetical: it happened on 2026-08-11 to three tests in
-`crucible-backtester` (config#6923), and the second fixture date in the same
-module was due to expire seven days later.
-
-Static detection does not work. "A test file contains a date literal and
-imports a module that mentions `timedelta`" matches hundreds of files, almost
-all of them fine — a scan over seven repos on 2026-08-11 produced ~100 such
-pairs, every one of which passed. The distinguishing property is not textual;
-it is *what the test does when the clock moves*.
+Date literals and `timedelta` imports alone do not identify this coupling;
+what matters is what the test does when the clock moves.
 
 So move the clock. A test that passes today and fails at ``--time-shift-days``
 is, by construction, coupled to the wall clock. There is no heuristic and no
@@ -31,12 +24,10 @@ subclasses whose ``today()`` / ``now()`` / ``utcnow()`` return the shifted
 instant. Construction, arithmetic and comparison are untouched, so a test that
 never asks the clock behaves identically.
 
-**Run it with a per-test timeout.** Wall-clock coupling does not only surface
-as a failed assertion: measured on `crucible-backtester` at ``+400`` days, a
-module that passes in seconds today ran past ten minutes without finishing —
-code that iterates or retries toward a date condition the shift pushes out of
-reach. A hang is a finding, but an un-timed job cannot report it, so pair this
-with ``pytest-timeout`` (``--timeout=120``) and treat a timeout as a hit.
+**Run it with a per-test timeout.** Code that iterates or retries toward a
+date condition can hang when the shift pushes it out of reach, so pair this
+with ``pytest-timeout`` (``--timeout=120``, in seconds) and treat a timeout
+as a finding.
 
 **Known limit, stated rather than hidden:** C extensions that captured the
 original types before the shift (pandas' own `Timestamp.now`, for instance)

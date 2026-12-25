@@ -1,52 +1,73 @@
 """List the new tests that run no line of the package that another test does not also run.
 
-    python -m nousergon_lib.testing.new_tests --run              # before a push: runs the whole suite
-    python -m nousergon_lib.testing.new_tests --data .coverage   # in CI: after a finished run of the whole suite
+    python -m nousergon_lib.testing.new_tests --run
 
 This is a question for the author, not a check. Coverage shows that a line ran, not that a result was checked, so
 a listed test can still be the only one to catch a bug. The exit status is 0 whatever is listed.
 
 A new test is a ``test*`` function in a test file that the merge base with ``--base`` lacks; a new case of an old
-parametrized test is not one. Which test ran which line comes from the contexts that ``pytest --cov
---cov-context=test`` records (a line counts once per test function, its fixtures included). Only lines are
+parametrized test is not one. They are read from source before pytest starts; no unmarked new
+tests means no run. Otherwise it runs the old tests without contexts, then only unmarked new tests with
+``--cov-context=test`` and ``COVERAGE_CORE=ctrace``. Exact function node IDs select all parametrized cases,
+including in xdist workers. Each run writes coverage's usual file, which is moved aside after it finishes;
+no temporary ``COVERAGE_FILE`` is inherited by tests that themselves run coverage in child processes.
+A new test is listed if the old run or other new tests ran all its lines (fixtures included). Only lines are
 compared: recording branches would lower the coverage total that a repository's floor is set against.
 
-Without a usable record, or when a Python file is newer than the record, the report says "Not measured". Whether
-``--data`` came from the whole suite is not in the file: it is refused when under half of the test files ran package
-code, and is otherwise the caller's to know.
-Code run in a child process is not seen. On Python 3.14 the run behind ``--data`` needs ``COVERAGE_CORE=ctrace``;
-without it the report lists nothing, wrongly. Needs ``pytest-cov``. Run it from the directory pytest ran in.
+Without a finished run the report says "Not measured". Code run in a child process is not seen. Needs ``pytest-cov``.
+Run it from the directory pytest runs in.
+
+Mark a test with ``@pytest.mark.regression("what broke")`` to have it counted and not listed.
+
+In GitHub Actions, check out with ``fetch-depth: 2``, so that ``HEAD^1``, the base of the pull request, is there.
+``.github/workflows/new-tests.yml`` of this repository has the steps.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections import Counter
 from collections.abc import Iterator
 from fnmatch import fnmatch
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
-from coverage import CoverageData
+from coverage import Coverage, CoverageData
 from coverage.exceptions import CoverageException
 
 from nousergon_lib.private_repo_check import git
 
-#: The whole suite with contexts. ``--maxfail=0`` undoes an ``-x`` in the project's own options.
-SUITE = ("--cov", "--cov-context=test", "--cov-fail-under=0", "--cov-report=", "--maxfail=0")
+if TYPE_CHECKING:
+    import pytest
+
+#: ``--maxfail=0`` undoes an ``-x`` in the project's own options.
+SUITE = ("--cov", "--cov-fail-under=0", "--cov-report=", "--maxfail=0")
 #: coverage.py's ``sysmon`` core, its default from Python 3.14, credits a line only to the first test that ran it.
 CORE = {"COVERAGE_CORE": "ctrace"}
+SELECTION = "NOUSERGON_NEW_TESTS"
+SELECTION_MODE = "NOUSERGON_NEW_TESTS_MODE"
 
 Line = tuple[str, int]
 
 
 class NotMeasured(Exception):
     """The record cannot answer the question; the message is written here and quotes no input."""
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Select exact test functions, with the same environment available to xdist workers."""
+    mode = os.environ.get(SELECTION_MODE)
+    if mode not in ("keep", "drop"):
+        return
+    selected = set(cast(list[str], json.loads(os.environ[SELECTION])))
+    items[:] = [item for item in items if (item.nodeid.split("[", 1)[0] in selected) == (mode == "keep")]
 
 
 def _is_test_file(path: str) -> bool:
@@ -72,8 +93,6 @@ def defined_tests(node: ast.AST, prefix: str, marker: str, marked: bool = False)
 
 def tests_by_line(data_file: Path) -> dict[Line, set[str]]:
     """The test functions that ran each package line."""
-    if not data_file.is_file():
-        raise NotMeasured("there is no coverage file")
     data = CoverageData(str(data_file))
     data.read()
     ran: dict[Line, set[str]] = {}
@@ -84,39 +103,29 @@ def tests_by_line(data_file: Path) -> dict[Line, set[str]]:
             # "path::Class::test[case]|phase"; "" is code that ran outside any test.
             if tests := {c.rsplit("|", 1)[0].split("[")[0] for c in contexts if c}:
                 ran[file, line] = tests
-    if not ran:
-        raise NotMeasured("the coverage file does not say which test ran which line (--cov-context=test)")
     return ran
 
 
-def report(root: Path, base: str, data_file: Path, marker: str) -> str:
-    """The Markdown report on the tests that ``root`` has and its merge base with ``base`` lacks."""
-    ran = tests_by_line(data_file)
-    lines: dict[str, set[Line]] = {}
-    for line, tests in ran.items():
-        for test in tests:
-            lines.setdefault(test, set()).add(line)
-
+def new_test_functions(root: Path, base: str, marker: str) -> dict[str, bool]:
+    """Each test function that the merge base lacks, and whether it is marked, without running pytest."""
     fork = git(root, "merge-base", base, "HEAD").strip()
     at_fork = set(git(root, "ls-tree", "-rz", "--name-only", fork).split("\0"))
-    python = [p for p in git(root, "ls-files", "-zco", "--exclude-standard").split("\0") if p.endswith(".py")]
-    now = [p for p in python if (root / p).is_file()]
-    recorded = {file for file, _ in ran} | {test.split("::")[0] for test in lines}
-    written = data_file.stat().st_mtime_ns
-    if any(not (root / p).is_file() or (root / p).stat().st_mtime_ns > written for p in recorded.union(now)):
-        raise NotMeasured("a Python file changed since the run")
-    defined: set[str] = set()
+    now = git(root, "ls-files", "-zco", "--exclude-standard").split("\0")
     new: dict[str, bool] = {}
-    for path in sorted(filter(_is_test_file, now)):
+    for path in sorted(p for p in now if _is_test_file(p) and (root / p).is_file()):
         tests = dict(defined_tests(ast.parse((root / path).read_text(encoding="utf-8")), path, marker))
-        if tests:
-            defined.add(path)
         old = ast.parse(git(root, "show", f"{fork}:./{path}")) if path in at_fork else ast.Module([], [])
         known = {test for test, _ in defined_tests(old, path, marker)}
         new.update((test, marked) for test, marked in tests.items() if test not in known)
-    seen = defined & {test.split("::")[0] for test in lines}
-    if 2 * len(seen) < len(defined):
-        raise NotMeasured(f"only {len(seen)} of {len(defined)} test files ran package code; is this a partial run?")
+    return new
+
+
+def format_report(new: dict[str, bool], ran: dict[Line, set[str]], marker: str) -> str:
+    """The Markdown report. In ``ran``, "" stands for the old tests."""
+    lines: dict[str, set[Line]] = {}
+    for line, tests in ran.items():
+        for test in tests - {""}:
+            lines.setdefault(test, set()).add(line)
 
     marked = {test for test, is_marked in new.items() if is_marked}
     idle = new.keys() - marked - lines.keys()
@@ -125,38 +134,59 @@ def report(root: Path, base: str, data_file: Path, marker: str) -> str:
     if listed:
         out += ["These new tests run no new code. That is fine if they check a new input or result.", ""]
         for test in listed:
-            shared = Counter(other for line in lines[test] for other in ran[line] if other != test)
-            closest, count = min(shared.items(), key=lambda item: (-item[1], item[0]))
-            entry = f"- `{test}`: `{closest}` runs {count} of its {len(lines[test])} lines"
+            entry = f"- `{test}`: other tests already run its {len(lines[test])} lines"
             out.append(" ".join(entry.splitlines()))  # a file name may hold a line break
-        out += ["", f'For each: keep it; mark it `@pytest.mark.{marker}("what broke")`; or make it a case of the '
-                "test named beside it.", ""]
+        out += ["", f'For each: keep it; mark it `@pytest.mark.{marker}("what broke")`; or make it a case of '
+                "an existing test.", ""]
     out.append(f"{len(new)} new tests: {len(listed)} listed, {len(new) - len(marked) - len(idle) - len(listed)} run "
                f"a line no other test runs, {len(marked)} marked, {len(idle)} ran no package code or were skipped. "
-               f"Compared with every test that ran package code ({len(lines)}), by line and not by branch.")
+               "Compared with the old suite and other new tests, by line and not by branch.")
     return "\n".join(out)
+
+
+def run_report(root: Path, base: str, marker: str, temporary: Path) -> str:
+    """Run the baseline cheaply, then record contexts only for unmarked new tests."""
+    new = new_test_functions(root, base, marker)
+    unmarked = [test for test, marked in new.items() if not marked]
+    if not unmarked:
+        return format_report(new, {}, marker)
+    data_file = Path(Coverage().config.data_file)
+    for mode, selected in (("drop", list(new)), ("keep", unmarked)):
+        env = {**os.environ, SELECTION: json.dumps(selected), SELECTION_MODE: mode}
+        options = ["--cov-context=test"] if mode == "keep" else []
+        if mode == "keep":
+            env.update(CORE)
+        code = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "nousergon_lib.testing.new_tests", *SUITE, *options],
+            check=False, env=env,
+        ).returncode
+        if code not in (0, 1, 5):  # 5: no tests collected in this partition
+            raise NotMeasured("the test run did not finish")
+        if code == 1:
+            print("Some tests failed; what they did not reach counts as not run.\n")
+        if not data_file.is_file():
+            raise NotMeasured("there is no coverage file")
+        shutil.move(str(data_file), temporary / mode)
+    ran = tests_by_line(temporary / "keep")
+    baseline = CoverageData(str(temporary / "drop"))
+    baseline.read()
+    for file in baseline.measured_files():
+        if not _is_test_file(file):
+            for line in baseline.lines(file) or []:
+                ran.setdefault((file, line), set()).add("")
+    return format_report(new, ran, marker)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.testing.new_tests", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--run", action="store_true", help="run the whole suite now")
-    source.add_argument("--data", type=Path, help="the coverage file of a finished run of the whole suite")
+    parser.add_argument("--run", action="store_true", required=True, help="run the whole suite now")
     parser.add_argument("--base", default="origin/main", help="a test this lacks is new (default: %(default)s)")
     parser.add_argument("--marker", default="regression", help="tests with this pytest marker are only counted")
     args = parser.parse_args(argv)
     with tempfile.TemporaryDirectory() as temporary:
-        data_file: Path = args.data or Path(temporary, "coverage")
         try:
-            if args.run:
-                code = subprocess.run([sys.executable, "-m", "pytest", "-q", *SUITE], check=False,
-                                      env={**os.environ, "COVERAGE_FILE": str(data_file), **CORE}).returncode
-                if code not in (0, 1):  # 1: some tests failed, but all of them ran
-                    raise NotMeasured("the test run did not finish")
-                if code:
-                    print("Some tests failed; what they did not reach counts as not run.\n")
-            print(report(Path.cwd(), args.base, data_file, args.marker))
+            print(run_report(Path.cwd(), args.base, args.marker, Path(temporary)))
         except NotMeasured as why:
             print(f"### New-test coverage\n\nNot measured: {why}.")
         except (CoverageException, sqlite3.Error, subprocess.CalledProcessError, OSError, SyntaxError, ValueError) as error:

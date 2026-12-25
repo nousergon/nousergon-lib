@@ -6,9 +6,9 @@
   "totals": {
     "account_hits": 1,
     "account_files": 1,
-    "bucket_hits": 41,
-    "bucket_files": 24,
-    "files": 25
+    "bucket_hits": 27,
+    "bucket_files": 18,
+    "files": 19
   },
   "files": {
     ".github/workflows/changelog.yml": {
@@ -16,15 +16,6 @@
     },
     ".gitleaks-baseline.json": {
       "bucket": 4
-    },
-    "src/nousergon_lib/agent_schemas.py": {
-      "bucket": 3
-    },
-    "src/nousergon_lib/artifact_freshness.py": {
-      "bucket": 1
-    },
-    "src/nousergon_lib/config.py": {
-      "bucket": 1
     },
     "src/nousergon_lib/decision_capture.py": {
       "bucket": 1
@@ -40,9 +31,6 @@
     },
     "src/nousergon_lib/health.py": {
       "bucket": 1
-    },
-    "src/nousergon_lib/pillars.py": {
-      "bucket": 7
     },
     "src/nousergon_lib/pipeline_status/completion_marker.py": {
       "bucket": 1
@@ -65,9 +53,6 @@
     "src/nousergon_lib/rag/rerank.py": {
       "bucket": 1
     },
-    "src/nousergon_lib/sft.py": {
-      "bucket": 1
-    },
     "src/nousergon_lib/sources/__init__.py": {
       "bucket": 2
     },
@@ -75,9 +60,6 @@
       "bucket": 1
     },
     "src/nousergon_lib/universe.py": {
-      "bucket": 1
-    },
-    "tests/test_pillars.py": {
       "bucket": 1
     },
     "tests/test_rag.py": {

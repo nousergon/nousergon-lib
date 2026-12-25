@@ -1,0 +1,93 @@
+name: Next release
+description: Build the next patch release when the package changed since the last one
+# For a push to main or a run started by hand. Check out main with fetch-depth 0 first. The version's only home is the
+# Git tag (setuptools-scm in pyproject.toml). The caller's next jobs create the tag, then publish the artifact `dist`:
+# see this repository's publish.yml. Releases whose upload to PyPI failed are in `dist` again, built from their tags, also
+# when the run releases a newer version beside them.
+inputs:
+  package:
+    description: The project's name on PyPI
+    required: true
+  paths:
+    description: What a release holds, separated by spaces. A change elsewhere releases nothing.
+    default: src pyproject.toml
+outputs:
+  version:
+    description: The newest version, without the v, whether or not this run releases it
+    value: ${{ steps.next.outputs.version }}
+  recent:
+    description: The newest five versions and the one this run releases as a JSON list, for what follows the upload. A stopped run may have left any of them undone.
+    value: ${{ steps.next.outputs.recent }}
+  tag:
+    description: The tag to create and publish, or empty when PyPI has everything
+    value: ${{ steps.build.outputs.tag }}
+  sha:
+    description: The commit that the tag names
+    value: ${{ steps.next.outputs.sha }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.12"
+    - name: Find the next version
+      id: next
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+        PATHS: ${{ inputs.paths }}
+      run: |
+        set -euo pipefail
+        read -ra paths <<< "$PATHS"
+        mapfile -t tags < <(git tag --merged HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname)
+        tags=("${tags[@]:0:5}") # one list for the upload and for what follows it: a version sent again is also followed up
+        tag=${tags[0]}
+        builds=()
+        # PyPI is asked, not the tag: each of the newest five releases that lacks one of its two files there is sent again.
+        # A whole one says nothing of those before it, because a stopped upload can leave any of its files out.
+        for sent in "${tags[@]}"; do
+          files="$(curl -sS --retry 3 "https://pypi.org/pypi/$PACKAGE/${sent#v}/json" |
+            jq 'if .urls then (.urls | length) elif .message == "Not Found" then 0 else error("unknown answer") end')"
+          if [ "$files" -lt 2 ]; then builds+=("$sent"); fi
+        done
+        if ! git diff --quiet "$tag" HEAD -- "${paths[@]}"; then
+          tag="${tag%.*}.$((${tag##*.} + 1))"
+          git tag "$tag" # here only, so that the build reads it; the caller's next job creates it on GitHub
+          builds+=("$tag") tags=("$tag" "${tags[@]}")
+        fi
+        recent=$(printf '%s\n' "${tags[@]}" | jq -cnR '[inputs | ltrimstr("v")]')
+        printf 'version=%s\nrecent=%s\nbuilds=%s\ntag=%s\nsha=%s\n' "${tag#v}" "$recent" "${builds[*]}" \
+          "${builds[*]:+$tag}" "$(git rev-parse "$tag^{commit}")" | tee -a "$GITHUB_OUTPUT"
+    - name: Build and check
+      id: build
+      if: steps.next.outputs.tag
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+        TAG: ${{ steps.next.outputs.tag }}
+        BUILDS: ${{ steps.next.outputs.builds }}
+      run: |
+        set -euo pipefail
+        python -m pip install --quiet build twine
+        mkdir "$RUNNER_TEMP/dist"
+        for tag in $BUILDS; do
+          git worktree add --quiet --detach "$RUNNER_TEMP/$tag" "$tag"
+          out="$RUNNER_TEMP/$tag-dist"
+          if python -m build --outdir "$out" "$RUNNER_TEMP/$tag" && test -f "$out/${PACKAGE//-/_}-${tag#v}-py3-none-any.whl"; then
+            mv "$out"/* "$RUNNER_TEMP/dist/"
+          elif [ "$tag" = "$TAG" ]; then
+            exit 1
+          else # an older release that can't be built must not hold back this one
+            echo "::warning::$tag is not on PyPI and can't be built again."
+          fi
+        done
+        if [ -n "$(ls "$RUNNER_TEMP/dist")" ]; then
+          twine check --strict "$RUNNER_TEMP"/dist/*
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+        fi
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: steps.build.outputs.tag
+      with:
+        name: dist
+        path: ${{ runner.temp }}/dist/
+        if-no-files-found: error

@@ -2,31 +2,13 @@
 Artifact-freshness substrate for the load-bearing-S3-artifact absence
 bug class.
 
-**Why this exists.** 2026-05-17 → 2026-05-27 `pit_parity.json` incident:
-a load-bearing artifact (open ROADMAP item L3293's manual-flip gate
-preconditioning input) was silently absent for 11 days across 4
-consecutive Weekly Freshness SF firings. Brian's manual audit caught it only
-because he asked "what are priority actionable items" and we walked
-the gate's preconditions. The narrow PR (#255) fixed the proximate
-``copy.deepcopy(s3_resource)`` bug but not the SHAPE of the failure:
-neither flow-doctor, SF Catch, nor substrate-health-check noticed
-absence-of-artifact because all three are *event-driven* — failure →
-alert. None watches for silence.
-
-Same class as:
-
-* 2026-05-18 factor-profiles orphan (``s3://<research-bucket>/factors/``
-  empty for ~2 weeks before audit caught it).
-* 2026-05-23 missing ``signals.json`` (visible only after SF Catch fired
-  on the downstream Predictor inference Lambda's hard-fail).
-* 2026-05-15 Wave-1 ``latest_weekly.json`` pointer staleness.
+**Why this exists.** Failure-triggered alerts cannot detect a producer that
+silently stops writing required artifacts, so absence needs its own probe.
 
 The architectural fix is *absence-driven* monitoring: a declarative
 registry of load-bearing artifacts + their SLAs, walked by a probe
 that fires :func:`nousergon_lib.alerts.publish` on misses past SLA.
-This module is the substrate; PR 2 ships the registry SoT
-(``alpha-engine-config/private-docs/ARTIFACT_REGISTRY.yaml``); PR 3
-ships the freshness-monitor Lambda that wires the two together.
+This module supplies the checks; callers supply the registry and route alerts.
 
 **Public surface:**
 
@@ -40,9 +22,7 @@ ships the freshness-monitor Lambda that wires the two together.
   No side effects, no alerting. The Lambda is responsible for
   consuming the result and routing to :func:`nousergon_lib.alerts.publish`.
   ``list_cache`` is an optional per-run dict that lets one sweep LIST each
-  ``(bucket, prefix)`` once instead of once per spec — 106.7 s → 9.7 s over
-  the live 185-spec registry (alpha-engine-config-I9206). It must not
-  outlive a single sweep.
+  ``(bucket, prefix)`` once instead of once per spec. It must not outlive a sweep.
 - :func:`resolve_dedup_key` — pure ``(spec, now) → str`` producing the
   stable per-cycle dedup key used by ``alerts.publish``.
 - :func:`resolve_current_cycle` — pure helper exposing the
@@ -52,11 +32,9 @@ ships the freshness-monitor Lambda that wires the two together.
   :func:`matches_key_template`, :func:`listable_prefix`, :func:`key_suffix`
   — the ``s3_key_template`` grammar and its resolver, public so the
   stage-output sweep and the registry validator resolve the SAME shapes
-  instead of each re-deriving them (alpha-engine-config-I10200,
-  ``policy-shared-code``).
+  instead of each re-deriving them.
 
-**Design invariants** (mirror the plan doc at
-``~/Development/alpha-engine-docs/private/artifact-freshness-monitor-260527.md``):
+**Design invariants:**
 
 1. **Pure.** No S3 calls except via the injected ``s3_client``. No
    datetime.now() — caller passes ``now`` for testability.
@@ -88,11 +66,10 @@ ships the freshness-monitor Lambda that wires the two together.
 
 from __future__ import annotations
 
-import json
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, field, fields
 from dataclasses import replace as dc_replace
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as dt_time
@@ -109,10 +86,8 @@ from krepis.trading_calendar import (
     subtract_trading_days,
 )
 
-from nousergon_lib.github_repos import gh_json
-
 # ── Cadence symbols ──────────────────────────────────────────────────────────
-# Plan §4 PR 2 commits the registry to a closed set of cadence symbols
+# The registry uses a closed set of cadence symbols
 # rather than free-form cron strings. The symbols encode the cron
 # expression AND the calendar-awareness rule. New symbols added here
 # require both a cycle-resolution rule in ``resolve_current_cycle`` and
@@ -142,16 +117,8 @@ CADENCE_SYMBOLS: Final[frozenset[str]] = frozenset(
 # is relocated to a signal that CAN go stale. ``build_dependency_graph``
 # enforces that every ``event_driven`` row names a real, non-``event_driven``
 # anchor (so liveness can never chain into another never-paging row).
-# See config#1718 (this primitive) + config#1726 (registry application).
 
-# Cron-tick hours (UTC) per the live EventBridge rules. Source:
-# ``~/Development/CLAUDE.md`` § Architecture diagrams (Weekly Freshness SF at
-# 09:00 UTC, Pre-open Trading SF at 13:00 UTC). Post-close Trading SF is daemon-triggered
-# post-close so its "expected cron" anchors to a conservative 21:00 UTC
-# (after the daemon shutdown + EOD reconcile typically completes). ModelZoo
-# Sunday SF fires 09:00 UTC Sun (EventBridge rule ``alpha-engine-modelzoo-sunday``,
-# ``cron(0 9 ? * SUN *)``) — the weekly counterpart to saturday_sf, anchored to
-# Sunday instead of Saturday.
+# Weekly cron ticks are 09:00 UTC on Saturday and Sunday respectively.
 #
 # ``saturday_sf`` / ``sunday_sf`` stay FIXED-UTC: the weekly SF is a
 # calendar-day batch job with no wall-clock local-business-day meaning, and
@@ -162,14 +129,12 @@ _SUNDAY_SF_CRON_UTC: Final[int] = 9
 
 # ``weekday_sf`` / ``eod_sf`` DO carry local-business-day meaning — pre-open
 # and end-of-day are Eastern-market-hours concepts — so a FIXED-UTC anchor is
-# wrong for half the year (alpha-engine-config-I10805 measured this exact
-# defect for `sla_minutes_after_cron`; the cadence anchor is the same class of
-# bug one layer up). Declared in `America/New_York` and converted to UTC PER
+# wrong for half the year. Declared in `America/New_York` and converted to UTC per
 # DATE by `_sf_anchor_utc`, so the UTC instant moves with the zone's own
 # offset (13:00 UTC under EDT, 14:00 UTC under EST) with no per-season
 # constant to maintain. 09:00 / 17:00 America/New_York reproduce the prior
-# fixed 13:00 / 21:00 UTC constants exactly while EDT is in force (today,
-# 2026-09-14); the divergence begins at the 2026-11-01 changeover.
+# fixed 13:00 / 21:00 UTC constants while EDT is in force; EST shifts them one hour.
+# The post-close anchor allows for daemon shutdown and EOD reconciliation.
 _WEEKDAY_SF_CRON_LOCAL: Final[dt_time] = dt_time(9, 0)
 _EOD_SF_ANCHOR_LOCAL: Final[dt_time] = dt_time(17, 0)
 _SF_ANCHOR_ZONE: Final[ZoneInfo] = ZoneInfo("America/New_York")
@@ -186,68 +151,12 @@ def _sf_anchor_utc(local_time: dt_time, on_date: date) -> datetime:
         on_date, local_time, tzinfo=_SF_ANCHOR_ZONE,
     ).astimezone(timezone.utc)
 
-WorkflowFreshnessState = Literal["fresh", "stale", "failing", "unobserved"]
-
-
-def check_workflow_freshness(
-    workflow: str,
-    max_age: timedelta,
-    *,
-    now: datetime,
-    excluded_events: frozenset[str] = frozenset(),
-    fetch: Callable[[str], object] | None = None,
-) -> tuple[WorkflowFreshnessState, str]:
-    """Grade the newest eligible completed run of an owner/repo/workflow.
-
-    Uses the unfiltered GitHub Actions REST listing so queued runs and a lagging
-    server-side completion index cannot hide recent completions. Scan up to
-    ten completed runs from the first page, newest first.
-    """
-    parts = workflow.split("/")
-    if len(parts) != 3 or not all(parts):
-        return "unobserved", f"expected owner/repo/workflow, got {workflow!r}"
-    endpoint = f"repos/{parts[0]}/{parts[1]}/actions/workflows/{parts[2]}/runs?per_page=30"
-    try:
-        document = fetch(endpoint) if fetch else gh_json(["api", endpoint])
-    except (OSError, RuntimeError, json.JSONDecodeError):
-        return "unobserved", f"could not read runs for {workflow}"
-    if not isinstance(document, dict):
-        return "unobserved", f"no workflow run listing for {workflow}"
-    runs = cast("Mapping[str, object]", document).get("workflow_runs")
-    if not isinstance(runs, list):
-        return "unobserved", f"no workflow run listing for {workflow}"
-    run_mappings = (
-        cast("Mapping[str, object]", run) for run in cast("list[object]", runs)
-        if isinstance(run, dict)
-    )
-    completed = [run for run in run_mappings if run.get("status") == "completed"][:10]
-    run = next((run for run in completed if str(run.get("event")) not in excluded_events), None)
-    if run is None:
-        return "unobserved", f"{workflow} has no eligible completed run"
-    updated_at = run.get("updated_at")
-    if not isinstance(updated_at, str):
-        return "unobserved", f"{workflow} latest eligible run has no updated_at"
-    try:
-        updated = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
-    except ValueError:
-        return "unobserved", f"{workflow} has invalid updated_at={updated_at!r}"
-    age = _utc(now) - _utc(updated)
-    detail = f"{workflow} latest {run.get('event')}-triggered run ({age.total_seconds() / 3600:.1f}h old)"
-    conclusion = run.get("conclusion")
-    if conclusion != "success":
-        return "failing", f"{detail} concluded {conclusion!r}"
-    if age > max_age:
-        return "stale", f"{detail} exceeds max age of {max_age.total_seconds() / 3600:g}h"
-    return "fresh", f"{detail} succeeded"
-
-
 CheckState = Literal["fresh", "stale", "missing", "probe_failed", "grace_period"]
 
-# ── Completeness predicates (config#3086) ────────────────────────────────────
+# ── Completeness predicates ────────────────────────────────────
 # Freshness (above) answers "does a recent instance exist?" — it says nothing
-# about whether that instance's CONTENT is complete. config-I3053 (weekly SF
-# green while research_free_backfill went unrefreshed) is the trigger: a
-# producer can write a well-formed, freshly-timestamped artifact that is
+# about whether that instance's CONTENT is complete: a producer can write a
+# well-formed, freshly-timestamped artifact that is
 # nonetheless a partial/empty write (a truncated backfill, a universe pass
 # that silently dropped tickers). Completeness is a SEPARATE, OPT-IN check —
 # most rows have no sensible cheap content predicate and stay freshness-only.
@@ -262,11 +171,8 @@ CompletenessState = Literal["complete", "incomplete", "probe_failed"]
 
 # ── Run-calendar symbols ─────────────────────────────────────────────────────
 # The producer's actual run calendar — the single source of truth for a
-# ``continuous`` artifact's calendar-awareness (Brian's directive 2026-06-28:
-# "all freshness checks tied to trading day unless there is a clear reason
-# not to"). Subsumed the prior ad-hoc ``active_trading_days_only`` boolean
-# (removed in v0.102.0, config#1334) and parameterizes the idle
-# short-circuit AND the freshness floor:
+# ``continuous`` artifact's calendar-awareness, defaulting new specs to trading
+# days unless justified otherwise; it controls the idle gate AND freshness floor:
 #
 # - ``trading_days`` — producer runs only on NYSE session days (the
 #   DEFAULT-by-principle for new continuous specs). Non-trading days
@@ -282,7 +188,7 @@ CompletenessState = Literal["complete", "incomplete", "probe_failed"]
 #   session days; requires ``active_hours_utc``. Idle outside the window
 #   (overnight / weekends / holidays) AND for one ``interval + sla`` after
 #   the window opens, where the rolling floor still reaches back before the
-#   window existed (config-I8681). Past that, the rolling floor applies so
+#   window existed. Past that, the rolling floor applies so
 #   a mid-session death is still caught.
 RunCalendarSymbol = Literal["trading_days", "all_days", "market_hours"]
 
@@ -291,7 +197,7 @@ RUN_CALENDAR_SYMBOLS: Final[frozenset[str]] = frozenset(
 )
 
 
-# ── Wall-clock local deadlines (alpha-engine-config-I10805 / I10829) ────────
+# ── Wall-clock local deadlines ────────
 #
 # `sla_minutes_after_cron` is a fixed-UTC-minutes offset from a cadence
 # anchor. For a cadence that is a real deadline in somebody's local business
@@ -304,14 +210,8 @@ RUN_CALENDAR_SYMBOLS: Final[frozenset[str]] = frozenset(
 # ``08:30 America/New_York``) with no per-season maintenance and no second
 # constant to keep in step.
 #
-# Lifted from ``nousergon-data/infrastructure/lambdas/freshness-monitor/``
-# (nousergon-data-PR1723) onto :class:`ArtifactSpec` as a first-class field
-# per ``policy-shared-code``'s second-adoption trigger — the freshness
-# monitor was the first consumer; ``crucible-executor``'s
-# ``upstream_artifact_gate.py`` (and any other ``check_freshness`` caller) is
-# the second, and now inherits the re-grade for free: it is wired into
-# :func:`check_freshness` itself (§4b below) rather than requiring every
-# caller to remember a second call.
+# A first-class :class:`ArtifactSpec` field applied by :func:`check_freshness`
+# ensures every caller inherits the re-grade without remembering a second call.
 _DEADLINE_LOCAL_HELP: Final[str] = (
     "expected '<HH:MM> <IANA zone>', e.g. '08:30 America/New_York'"
 )
@@ -383,9 +283,8 @@ def resolve_local_deadline_utc(
     DST-correct BY CONSTRUCTION, not by table: the wall-clock time is
     attached to the local calendar day with ``tzinfo=`` and the zone
     resolves its own UTC offset for that date, so ``08:30
-    America/New_York`` is 12:30 UTC while EDT is in force and 13:30 UTC from
-    the 2026-11-01 changeover onward, with no constant anywhere that has to
-    be edited on either side of it.
+    America/New_York`` is 12:30 UTC under EDT and 13:30 UTC under EST,
+    with no constant to edit at a changeover.
     """
     hhmm, tz = deadline
     return datetime.combine(on_local_date, hhmm, tzinfo=tz).astimezone(timezone.utc)
@@ -573,19 +472,16 @@ class ArtifactSpec:
             classifies the artifact ``missing``.
         severity: Routed to :func:`nousergon_lib.alerts.publish` on
             a miss. One of ``"warning"`` / ``"critical"``.
-        owner_repo: Producing repo identifier
-            (``alpha-engine-research`` / etc.) — used by the dashboard
-            surface for grouping and by the CI-guard cascade
-            (Phase 4 PRs).
+        owner_repo: Producing repo identifier — used by the dashboard
+            for grouping and by the CI-guard cascade.
         created_at: Date the spec was added to the registry. Drives
             the ``grace_period_cycles`` short-circuit.
         grace_period_cycles: Number of cadence cycles after
             ``created_at`` during which the check returns
             ``state="grace_period"`` regardless of artifact presence.
-            Default ``2`` per plan §3 invariant 7.
+            Default ``2``.
         recovery_key_template: Optional alternate key checked when the
-            canonical key is missing / stale. Enables the
-            recovery-SF-substitution semantic from plan §3 invariant 3.
+            canonical key is missing / stale, allowing recovery-run substitution.
             ``None`` disables substitution.
         calendar_aware: When ``True`` (the institutional default for
             weekday-keyed cadences), NYSE-holiday cycles short-circuit
@@ -612,8 +508,8 @@ class ArtifactSpec:
             ``open_orders`` only during the NYSE session) — and for the
             first ``interval_minutes + sla_minutes_after_cron`` minutes
             AFTER ``start``, during which the recency floor still precedes
-            the window opening and no compliant producer could satisfy it
-            (config-I8681). Past that point the normal recency floor
+            the window opening and no compliant producer could satisfy it.
+            Past that point the normal recency floor
             applies, so a producer that never starts, or dies mid-window,
             is still caught.
         produces: Optional lineage edge — the ``artifact_id``s this
@@ -640,7 +536,7 @@ class ArtifactSpec:
             enforces that the target exists and is NOT itself
             ``event_driven`` (liveness cannot chain into another
             never-paging row). ``None`` for every non-event-driven cadence.
-        completeness: Optional content predicate (config#3086), evaluated
+        completeness: Optional content predicate, evaluated
             only on a ``state="fresh"`` freshness result — a cheap defense
             against a well-timestamped but partial/empty write. ``None``
             (the default) means freshness-only, matching every existing row.
@@ -648,12 +544,11 @@ class ArtifactSpec:
             ``liveness_via`` anchor. Declares that this key is written only
             when some condition fires (e.g. a violation) — never-written is
             the HEALTHY state, not a producer gap, so the never-written probe
-            (config-I8810) skips rows carrying this flag; the anchor still
+            skips rows carrying this flag; the anchor still
             proves the producer runs. Default ``False`` — a plain
             ``event_driven`` row without this flag remains eligible for the
-            never-written probe (config-I10614).
-        deadline_local: Optional wall-clock local deadline
-            (alpha-engine-config-I10805/I10829), grammar
+            never-written probe.
+        deadline_local: Optional wall-clock local deadline, grammar
             ``"<HH:MM> <IANA zone>"`` (e.g. ``"08:30 America/New_York"``),
             parsed by :func:`parse_deadline_local` and applied by
             :func:`check_freshness` (via :func:`apply_local_deadline`) on
@@ -720,7 +615,7 @@ class ArtifactSpec:
                 )
         self._validate_active_window()
         self._validate_lineage()
-        # alpha-engine-config-I10200 — an unresolvable wildcard shape is
+        # An unresolvable wildcard shape is
         # rejected at spec construction, not at probe time. A row that cannot
         # be resolved must never reach the sweep and quietly become a verdict.
         validate_key_template(self.s3_key_template)
@@ -742,7 +637,7 @@ class ArtifactSpec:
         """Refuse a declared ``sla_minutes_after_cron`` on a cadence shape
         whose :func:`_freshness_floor` never consults it.
 
-        Measured (alpha-engine-config-I10805): for
+        For
         ``cadence="continuous"`` + a resolved ``run_calendar`` of
         ``"trading_days"``/``"market_hours"`` + ``interval_minutes >= 1440``,
         ``_freshness_floor`` returns a trading-day-counted floor
@@ -782,7 +677,7 @@ class ArtifactSpec:
         meaningless outside ``cadence="event_driven"`` and requires the
         ``liveness_via`` anchor that already proves the producer runs — a
         row cannot be exempted from the never-written probe while its
-        producer's liveness goes unverified (config-I10614).
+        producer's liveness goes unverified.
         """
         if self.absence_expected and (
             self.cadence != "event_driven" or not self.liveness_via
@@ -947,7 +842,7 @@ class CheckResult:
             and the dashboard surface.
         canonical_key: The resolved canonical key the probe HEADed. For a
             template carrying the producer-chosen ``*`` segment
-            (alpha-engine-config-I10200) this is the PATTERN, ``*`` and all —
+            this is the PATTERN, ``*`` and all —
             it is a reporting hint about where the artifact was expected, and
             it is not a key any client can GET. Use ``observed_key`` for that.
         observed_key: The key of the freshest matching instance actually
@@ -1079,7 +974,7 @@ def resolve_current_cycle(
         # Walk back to the most recent calendar weekday whose cron anchor
         # has passed — the anchor is declared in America/New_York and
         # resolved to UTC per date via `_sf_anchor_utc`, so it tracks the
-        # 2026-11-01 DST changeover instead of drifting by an hour. The
+        # DST changeovers instead of drifting by an hour. The
         # cycle is the calendar weekday — NYSE holidays are NOT snapped
         # away here. The holiday gate in :func:`check_freshness` is what
         # suppresses the alert on holidays (state="fresh" with a holiday
@@ -1135,12 +1030,9 @@ def _format_key(template: str, cycle_label: str, cycle_tick: datetime) -> str:
     - ``{trading_day}``: ``last_closed_trading_day(cycle_tick)`` — the
       NYSE session the artifact's *data* refers to, per the fleet
       ``now_dual()`` convention. Must NOT be aliased to ``{date}``: a
-      continuous 7-day producer (Think Tank events) partitions weekend
-      writes onto Friday's trading-day key, and a Sunday probe that
-      expected ``…/2026-08-23.jsonl`` while the freshest instance was
-      ``…/2026-08-21.jsonl`` is exactly the false canonical_key that
-      landed in freshness page ``01a02e7f51225b4da307617c4008``
-      (alpha-engine-config-I8240). Age classification still walks the
+      continuous 7-day producer can partition weekend writes onto Friday's
+      trading-day key, so a Sunday calendar key would name the wrong object.
+      Age classification still walks the
       prefix; the key must still name the object the producer writes.
     - ``{cycle_label}``: the raw cycle label (e.g. ``"2026-W22"``).
 
@@ -1289,7 +1181,7 @@ def _head_object(
 # Some producers scope a key by a segment whose VALUE they choose at write
 # time and no consumer can derive. The live instance is the predictor's OOS
 # diagnostic: ``predictor/diagnostics/oos_rows/{model_version}/{date}.parquet``
-# (alpha-engine-config-I9378), where ``model_version`` is the model FAMILY the
+# where ``model_version`` is the model FAMILY the
 # producer trained, chosen so a parallel zoo spec cannot overwrite the
 # champion's diagnostic. The registry cannot resolve that value — and a fourth
 # ``{placeholder}`` would have had to, so the registry declares the segment's
@@ -1304,8 +1196,7 @@ def _head_object(
 # template's shape, and the freshness verdict is taken over the newest
 # survivor — the same recency model every date-templated row already uses, one
 # segment wider. Zero matches is ``missing``, loud, and NEVER a fallback to
-# the unscoped key: falling back would resurrect the overwrite hazard I9378
-# exists to prevent (alpha-engine-config-I10200).
+# the unscoped key: falling back would resurrect the overwrite hazard.
 #
 # Nothing here knows what a predictor is. The mechanism is the registry's, and
 # the next producer to scope a key the same way declares it the same way.
@@ -1340,8 +1231,8 @@ def validate_key_template(template: str) -> None:
     resolvable.
 
     The rules are deliberately narrow, because every relaxation is a shape the
-    three resolvers (this module, ``nousergon-data``'s stage-output sweep,
-    ``alpha-engine-config``'s registry validator) would each have to agree
+    three resolvers (this module, the stage-output sweep,
+    and the registry validator) would each have to agree
     about independently:
 
     * **At most one** ``*``. Two producer-chosen segments in one key is a
@@ -1433,8 +1324,7 @@ def _is_templated(template: str) -> bool:
 
     The ``*`` clause matters on its own: ``oos_rows/*/latest.parquet`` carries
     no brace at all, so without it the probe would HEAD a key containing a
-    literal ``*``, 404, and report ``missing`` forever
-    (alpha-engine-config-I10200).
+    literal ``*``, 404, and report ``missing`` forever.
     """
     return "{" in template or has_wildcard_segment(template)
 
@@ -1448,11 +1338,6 @@ def listable_prefix(template: str) -> str:
     ``predictor/diagnostics/oos_rows/``.
     """
     return re.split(r"[{*]", template, maxsplit=1)[0]
-
-
-def _listable_prefix(template: str) -> str:  # pyright: ignore[reportUnusedFunction]  # kept importable for back-compat
-    """Backwards-compatible private alias for :func:`listable_prefix`."""
-    return listable_prefix(template)
 
 
 def key_suffix(template: str) -> str:
@@ -1474,11 +1359,6 @@ def key_suffix(template: str) -> str:
     if has_wildcard_segment(template):
         return template.rsplit(WILDCARD_SEGMENT, 1)[-1]
     return template
-
-
-def _key_suffix(template: str) -> str:  # pyright: ignore[reportUnusedFunction]  # kept importable for back-compat
-    """Backwards-compatible private alias for :func:`key_suffix`."""
-    return key_suffix(template)
 
 
 def _list_prefix(
@@ -1508,7 +1388,7 @@ def _list_prefix(
         truncated = False
         for page_idx, page in enumerate(pages):
             if page_idx >= cap_pages:
-                # A TRUNCATED SCAN CANNOT ANSWER "newest" (alpha-engine-config-I7617).
+                # A TRUNCATED SCAN CANNOT ANSWER "newest".
                 #
                 # S3 LIST returns keys in LEXICAL order, and every prefix this
                 # function is pointed at is date-templated, so the keys it
@@ -1517,16 +1397,6 @@ def _list_prefix(
                 # approximation that degrades gracefully — it is a confident,
                 # specifically-wrong answer that names a stale instance as the
                 # freshest, and it gets wronger every day the prefix grows.
-                #
-                # Measured 2026-08-18: `market_data/weekly/` crossed the old
-                # 8-page (8000-object) cap at 8208 objects. The scan stopped
-                # 208 objects short, reported
-                # `market_data/weekly/2026-08-13/short_interest.json` as the
-                # freshest instance when `.../2026-08-14/short_interest.json`
-                # (written 2026-08-15T09:49Z, two days newer and NEWER THAN
-                # THE FRESHNESS FLOOR) was just past the cut. Five registry
-                # rows sit under that one prefix, and every one of them paged
-                # CRITICAL for an artifact that was fresh.
                 #
                 # So the cap becomes a PROBE FAILURE, not a verdict. "I could
                 # not measure this" and "this is stale" are different claims
@@ -1582,31 +1452,16 @@ def _newest_under_prefix(
     ``("", None, reason)`` so the caller can surface ``probe_failed`` rather
     than mis-reporting ``missing``.
 
-    **Hitting the cap is a probe failure, never a verdict**
-    (alpha-engine-config-I7617). The docstring used to claim "every
-    freshness-tracked date-templated prefix is far smaller"; on 2026-08-18
-    ``market_data/weekly/`` reached 8208 objects and the claim stopped being
-    true, silently. Because S3 lists lexically and these prefixes are
-    date-templated, the objects past the cap are the NEWEST — so a truncated
-    scan does not degrade gracefully, it names a stale instance as the
-    freshest and pages five registry rows CRITICAL for artifacts that were
-    fresh. The cap was raised so today's prefixes clear it by ~8×, AND made
-    loud so the next prefix to cross it says "I could not measure this"
-    instead of answering wrongly. A backstop whose limit is reachable by
-    ordinary growth needs both.
+    **Hitting the cap is a probe failure, never a verdict**: lexical listing
+    of date-templated prefixes can leave the newest objects past the cap,
+    so a partial scan can falsely label a fresh artifact stale.
 
-    **``cache`` — one LIST per prefix per sweep** (alpha-engine-config-I9206).
+    **``cache`` — one LIST per prefix per sweep**.
     The registry's specs are not one-per-prefix: dozens share ``research/``,
     ``backtest/``, ``predictor/``, differing only in the key SUFFIX. Every
     templated spec re-paginated the whole shared prefix, so the LIST cost grew
     with (specs × prefix size) rather than with the number of distinct
-    prefixes. Measured 2026-09-06 against the live registry's 185 specs: LIST
-    time summed **per spec is 106.7 s**, summed once per distinct
-    ``(bucket, prefix)`` it is **9.7 s** — an ~11× reduction. That is the
-    difference between the freshness-monitor Lambda's 71 s run of 2026-08-22
-    and the 120 s timeout it has hit every day since 2026-09-01 (3 Errors/day
-    = the initial invoke plus two async retries, firing two CloudWatch alarms
-    daily).
+    prefixes, risking sweep timeouts as the registry grows.
 
     Pass a plain ``dict`` and it is keyed by ``(bucket, prefix, cap_pages)``.
     The cached value is the *raw listing outcome* — the objects seen and the
@@ -1621,15 +1476,14 @@ def _newest_under_prefix(
     sweeps would answer a later sweep with an earlier sweep's S3, which is
     precisely the silent-staleness class this module exists to catch. Build a
     fresh ``dict`` at the top of each sweep and drop it at the end — never a
-    module-level or warm-Lambda-global cache. The freshness-monitor Lambda
-    (``nousergon-data/infrastructure/lambdas/freshness-monitor/index.py``)
-    passes it as ``check_freshness(..., list_cache=list_cache)``, with
+    module-level or warm-Lambda-global cache. Pass it as
+    ``check_freshness(..., list_cache=list_cache)``, with
     ``list_cache`` created inside the handler.
 
     ``cache=None`` (the default) is today's behaviour exactly: one LIST per
     call, no sharing.
 
-    **``pattern`` — the wildcard-segment filter** (alpha-engine-config-I10200).
+    **``pattern`` — the wildcard-segment filter**.
     When given it REPLACES the ``suffix`` filter: a listed key survives only
     if it fully matches the compiled template shape. Passed only for templates
     carrying the producer-chosen ``*`` segment, where a bare suffix filter is
@@ -1663,8 +1517,7 @@ def _newest_under_prefix(
 # Max-age staleness window for the saturday weekly cadence, counted in
 # CALENDAR days from ``now``. The freshness floor is ``now − 10 days``: the
 # newest existing instance is FRESH iff its ``last_modified`` is within the
-# last 10 calendar days, STALE otherwise. (config#1297, Brian's directive
-# 2026-06-27.)
+# last 10 calendar days, STALE otherwise.
 #
 # Why 10 calendar days anchored to ``now`` (not the prior trading-day slack
 # anchored to ``cycle_tick``):
@@ -1674,7 +1527,7 @@ def _newest_under_prefix(
 #      the Saturday cron ticked, the "current cycle" flipped to this week, but
 #      this week's multi-hour SF had not yet produced its artifacts — so last
 #      week's ~7-day-old instances were judged against a freshly-advanced floor
-#      and flipped STALE, paging ~22 false alerts at 2am PT (2026-06-27).
+#      and incorrectly flipped STALE.
 #      Anchoring the window to ``now`` and sizing it at 10 days means last
 #      week's run (≤7 days old) is comfortably inside the window regardless of
 #      whether this Saturday's run has started — the burst is structurally
@@ -1729,7 +1582,7 @@ def _freshness_floor(
         isn't held against the producer. For a longer interval (e.g. a
         weekly producer, ``interval_minutes == 10080``) the SAME hardcoded
         one-trading-day floor was a guaranteed false ``stale`` from Monday
-        of every week (alpha-engine-config-I8694) — the lookback now scales
+        of every week — the lookback now scales
         with the declared interval instead of silently ignoring it. The
         non-trading-day case is already short-circuited to ``fresh``
         upstream by the idle gate.
@@ -1756,7 +1609,7 @@ def _freshness_floor(
             # the current session is not counted against the producer. The
             # lookback SCALES with the declared interval — a weekly producer
             # (interval_minutes=10080) gets a ~7-trading-day floor, not the
-            # same ~1-trading-day floor as a daily one (config-I8694): a
+            # same ~1-trading-day floor as a daily one: a
             # floor that ignores interval_minutes for anything longer than a
             # day is stale-by-construction for every producer slower than
             # daily. ceil(1440/1440) == 1, so the daily case is unchanged.
@@ -1868,9 +1721,7 @@ def _window_leading_edge_reason(
       eighteen hours behind that floor.
 
     So the row is stale by construction on the 14:00 sweep, every trading
-    day, no matter how healthy the daemon is. Measured live 2026-08-26:
-    a CRITICAL page citing ``sla_violated_by_minutes=1035``
-    (alpha-engine-config-I8681).
+    day, no matter how healthy the daemon is.
 
     The condition is DERIVED, not a tuned grace constant. "No compliant
     producer can satisfy the floor" is exactly ``floor < window_open``:
@@ -1917,24 +1768,22 @@ def check_freshness(
     spec: ArtifactSpec,
     now: datetime,
     *,
-    list_cache: dict | None = None,
+    list_cache: _ListCache | None = None,
 ) -> CheckResult:
     """Probe ``spec`` and return the classified outcome.
 
     When ``spec.deadline_local`` is set, the substrate verdict computed by
     :func:`_check_freshness_impl` is re-graded against that wall-clock local
     deadline via :func:`apply_local_deadline` before it is returned — every
-    caller of ``check_freshness`` (the freshness-monitor Lambda,
-    ``crucible-executor``'s ``upstream_artifact_gate.py``, and any future
-    consumer) inherits the deadline semantics for free, with no second call
-    to remember (alpha-engine-config-I10805/I10829). ``deadline_local=None``
+    caller of ``check_freshness`` inherits the deadline semantics,
+    with no second call to remember. ``deadline_local=None``
     (the default) makes this byte-identical to every row that predates the
     field.
 
     See :func:`_check_freshness_impl` for the substrate probe this wraps.
     """
     result = _check_freshness_impl(
-        s3_client, spec, now, list_cache=cast("_ListCache | None", list_cache),
+        s3_client, spec, now, list_cache=list_cache,
     )
     return apply_local_deadline(spec, result, now)
 
@@ -1960,21 +1809,13 @@ def _check_freshness_impl(
     and each spec's own suffix filter, freshness floor and classification run
     unchanged.
 
-    Why (alpha-engine-config-I9206): the live registry's 185 specs share a
-    handful of prefixes (``research/``, ``backtest/``, ``predictor/``), so the
-    per-spec LIST cost measured 2026-09-06 sums to **106.7 s** against
-    **9.7 s** when each distinct ``(bucket, prefix)`` is listed once. The
-    freshness-monitor Lambda's daily 12:00 UTC run grew from 71 s
-    (2026-08-22) to hitting its 120 s timeout every day since 2026-09-01,
-    firing two CloudWatch alarms a day.
+    Shared prefixes otherwise incur repeated LIST costs that can time out a sweep.
 
     **The cache is per-run and must not outlive one sweep** — freshness is a
     claim about what exists *now*, and a listing reused across sweeps would
     answer a later sweep with an earlier sweep's S3. Create the dict inside
     the sweep and drop it at the end; never a module-level or warm-Lambda
-    global. The freshness-monitor Lambda
-    (``nousergon-data/infrastructure/lambdas/freshness-monitor/index.py``)
-    passes it as ``check_freshness(s3, spec, now, list_cache=list_cache)``.
+    global. Pass it as ``check_freshness(s3, spec, now, list_cache=list_cache)``.
 
     Pure with respect to side effects beyond the ``s3_client.head_object``
     call (no logging, no alerting, no DDB / S3 marker writes). The
@@ -2015,7 +1856,7 @@ def _check_freshness_impl(
        no instance at all ⇒ ``missing``. The 10-day ``saturday_sf`` window
        is anchored to ``now`` (not the Saturday cron tick) so last week's
        artifacts stay fresh at the instant this Saturday's SF starts —
-       killing the Saturday-SF-start false-positive burst (config#1297).
+       preventing a Saturday-SF-start false-positive burst.
 
     ``sla_violated_by_minutes`` reports how far the breach is past the
     SLA/floor; clipped at zero so the field is always non-negative.
@@ -2030,7 +1871,7 @@ def _check_freshness_impl(
     # (``spec.liveness_via``, validated real + non-event_driven in
     # build_dependency_graph) — the proxy going stale is what pages. So the
     # row's own freshness is always ``fresh`` here: liveness is not lost, it
-    # is relocated to a signal that CAN go stale (config#1718/#1726). This
+    # is relocated to a signal that CAN go stale. This
     # replaces the ``grace_period_cycles: 999`` blind-spot with an explicit,
     # enforced contract.
     if spec.cadence == "event_driven":
@@ -2084,10 +1925,10 @@ def _check_freshness_impl(
     # ONLY while paper-trading on an NYSE session day — is correctly idle
     # overnight, on weekends, and on holidays. Judging it against the 24/7
     # continuous floor (now - interval - sla) false-alarms every interval
-    # outside that window (the 2026-06-26 open_orders overnight alert storm).
+    # outside that window.
     # The same wall-clock floor false-alarms again at the window's LEADING
-    # EDGE, where it reaches back before the window opened (config-I8681 —
-    # the 14:00 UTC sweep and the 14:00 UTC window open on the same minute
+    # EDGE, where it reaches back before the window opened (the 14:00 UTC
+    # sweep and the 14:00 UTC window open on the same minute
     # against a 13:15 floor). Both cases are one gate.
     # Short-circuit to fresh when the producer is idle by design or has not
     # yet had one interval inside the window; past that point the floor
@@ -2230,8 +2071,7 @@ def check_completeness(
         # A wildcard PATTERN is not a key. GET-ing it would 404 and this
         # function would report probe_failed with an error that reads like an
         # S3 problem. Callers pass ``CheckResult.observed_key`` — the instance
-        # the freshness verdict was actually taken over
-        # (alpha-engine-config-I10200).
+        # the freshness verdict was actually taken over.
         raise ValueError(
             f"check_completeness called with the wildcard PATTERN "
             f"{canonical_key!r} rather than a resolved key — pass "
@@ -2499,8 +2339,7 @@ def cycle_completion(
 # correct for freshness but wrong for *alerting*: on a recovery-stitched cycle a
 # single upstream miss (say DataPhase1) makes every downstream artifact that
 # reads it also read "missing", so the operator gets a cascade of alerts whose
-# real root is one stage. Two symptoms this closes (design doc
-# `artifact-completion-monitoring-design-260529.md` §4 Move 2):
+# real root is one stage. Two symptoms this closes:
 #
 #   1. Root-cause localization — page the *first missing upstream* (the actual
 #      failed stage), not the downstream deliverables it starved.
@@ -2691,6 +2530,96 @@ def build_dependency_graph(specs: Iterable[ArtifactSpec]) -> DependencyGraph:
         roots=roots,
         leaves=leaves,
     )
+
+
+def _valid_trigger(trigger: object) -> bool:
+    """True when ``trigger`` is a ``surface:target`` text, or a list of them.
+
+    Accepts one text or a list of texts, each shaped ``surface:target`` with
+    today's rules for ``events``, ``scheduler`` and ``gha``; an empty list is valid.
+    """
+    triggers = [trigger] if isinstance(trigger, str) else trigger
+    if not isinstance(triggers, list):
+        return False
+    return all(
+        isinstance(value, str) and _valid_trigger_text(value)
+        for value in cast(list[object], triggers)
+    )
+
+
+def _valid_trigger_text(value: str) -> bool:
+    """One ``producer_trigger`` entry: ``surface:target`` per the surface's shape rules."""
+    surface, separator, target = value.partition(":")
+    parts = target.split("/")
+    return bool(
+        separator
+        and surface in {"events", "scheduler", "gha"}
+        and target.strip()
+        and not (surface == "gha" and (len(parts) != 3 or not all(parts)))
+        and not (surface == "scheduler" and (len(parts) not in (1, 2) or not all(parts)))
+    )
+
+
+def _artifact_spec(merged: Mapping[object, object], declared: Collection[str]) -> ArtifactSpec:
+    """Build one :class:`ArtifactSpec` from a merged registry row.
+
+    Converts ``created_at`` and the list fields, and lets the dataclass raise on
+    anything it rejects; :func:`registry_problems` catches what it raises.
+    """
+    values = {key: merged[key] for key in declared if key in merged}
+    if isinstance(values.get("created_at"), str):
+        values["created_at"] = date.fromisoformat(cast(str, values["created_at"]))
+    for key in ("active_hours_utc", "produces", "depends_on"):
+        value = values.get(key)
+        if isinstance(value, list):
+            values[key] = tuple(cast(list[object], value))
+    # The dataclass validates dynamically loaded YAML field values.
+    return ArtifactSpec(**cast(dict[str, Any], values))  # pyright: ignore[reportExplicitAny]
+
+
+def registry_problems(document: object, extra_keys: Collection[str] = ()) -> list[str]:
+    """Validate registry shape, rows and lineage, collecting independent failures."""
+    if not isinstance(document, Mapping):
+        return ["top level: expected a mapping"]
+    document = cast(Mapping[object, object], document)
+    rows = document.get("artifacts")
+    if not isinstance(rows, list) or not rows:
+        return ["artifacts: expected a non-empty list"]
+    rows = cast(list[object], rows)
+    problems = [
+        f"top level: unknown key {key!r}"
+        for key in document
+        if key not in {"schema_version", "defaults", "artifacts", *extra_keys}
+    ]
+    declared = {item.name for item in fields(ArtifactSpec)}
+    allowed = declared | {"producer_trigger", *extra_keys}
+    defaults = document.get("defaults", {})
+    if not isinstance(defaults, Mapping):
+        problems.append("defaults: expected a mapping")
+        defaults = {}
+    defaults = cast(Mapping[object, object], defaults)
+    problems.extend(f"defaults: unknown key {key!r}" for key in defaults if key not in allowed)
+    specs: list[ArtifactSpec] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            problems.append(f"row {index}: expected a mapping")
+            continue
+        row = cast(Mapping[object, object], row)
+        name = row.get("artifact_id", f"row {index}")
+        merged = dict(defaults) | dict(row)
+        problems.extend(f"{name}: unknown key {key!r}" for key in merged if key not in allowed)
+        if "producer_trigger" in merged and not _valid_trigger(merged["producer_trigger"]):
+            problems.append(f"{name}: malformed producer_trigger")
+        try:
+            specs.append(_artifact_spec(merged, declared))
+        except (ValueError, TypeError, KeyError) as exc:
+            problems.append(f"{name}: {exc}")
+    if len(specs) == len(rows):
+        try:
+            _ = build_dependency_graph(specs)
+        except ValueError as exc:
+            problems.append(str(exc))
+    return problems
 
 
 def _raise_on_cycle(depends_on: dict[str, tuple[str, ...]]) -> None:

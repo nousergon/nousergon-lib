@@ -14,18 +14,18 @@ listen ports, no host of ours (see ``routes.schema.v1.json``).
 
 Producer / consumer
 -------------------
-* Producer: ``claude-code-config/llm-routing/publish_egress_routes.py`` derives
-  :data:`CONTRACT_PATH` from the route files and fails that repo's CI when the two
-  diverge. A stale published contract is worse than none, because it is green
-  while wrong.
-* Reference consumer: ``alpha-engine-config/scripts/egress_proxy_routes.py``,
-  which backs the LLM model registry's servability invariants 18/19.
+* Producer: a private route-file repository runs a publish script that derives
+  :data:`CONTRACT_PATH` from its route files and fails that repo's CI when the
+  two diverge. A stale published contract is worse than none, because it is
+  green while wrong.
+* Reference consumer: an LLM model registry, which backs its model servability
+  invariants 18/19 on this contract.
 
-Why it is published at all: alpha-engine-config-I8337. The consumer used to
-``actions/checkout`` the private producer repo with a PAT, which made every
-Dependabot pull_request run there permanently red — Dependabot runs cannot see
-repository Actions secrets. Brian ruled 2026-08-25 to remove the need for the
-private read rather than widen the credential or narrow the guard.
+Why it is published at all: a consumer used to ``actions/checkout`` the private
+producer repo with a PAT, which made every Dependabot pull_request run there
+permanently red — Dependabot runs cannot see repository Actions secrets.
+Publishing the contract removes the need for the private read rather than
+widening the credential or narrowing the guard.
 
 Deployments are never unioned. ``box`` and ``laptop`` are different tables; a
 host the laptop serves is not thereby servable by anything routed through the
