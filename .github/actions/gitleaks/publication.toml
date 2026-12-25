@@ -1,0 +1,30 @@
+title = "What a public repository may not hold"
+
+# A line that is right although it matches ends in `gitleaks:allow`, with the reason beside it.
+
+# Everything is private that is not listed here. Add a new public repository.
+[[rules]]
+id = "private-reference"
+description = "An issue or pull request that a reader of this repository can't open"
+regex = '''\b(nousergon/[\w.-]+|[a-z][a-z0-9]*(?:-[a-z0-9]+)+|aec|config|ops|strategy)(?:-(?:I|PR)|#|/(?:issues|pull)/)\d+\b'''
+secretGroup = 1
+[[rules.allowlists]]
+regexes = [
+    '''^(?:nousergon/)?(?:agens|alert-sorter|crucible(?:-(?:dashboard|trader))?|flow-doctor|krepis|metron|morning-signal|ne-console|nousergon-(?:auth|console|data|docs|lib)|oiax|praxis|scannerctl|shipru|template-(?:rust|typescript)|vires)$''',
+    '''^(?:nousergon/)?(?:example|old|other|some)-''',
+]
+
+[[rules]]
+id = "aws-account-id"
+description = "An AWS account id; in a test, write 123456789012 or one digit twelve times"
+regex = '''(?:arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:|(?i:account)[^\n]{0,20}\b)(\d{12})\b'''
+secretGroup = 1
+[[rules.allowlists]]
+regexes = ['''^(?:123456789012|0{12}|1{12}|2{12}|3{12}|4{12}|5{12}|6{12}|7{12}|8{12}|9{12})$''']
+
+[[rules]]
+id = "ec2-instance-id"
+description = "An EC2 instance id; in a test, write one that starts with i-0123456789abcdef"
+regex = '''\bi-[0-9a-f]{17}\b'''
+[[rules.allowlists]]
+regexes = ['''^i-0123456789abcdef''']
