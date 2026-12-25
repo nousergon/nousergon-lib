@@ -5,9 +5,6 @@ Schema is the cross-cutting contract every captured agent decision must
 satisfy. These tests lock down: extra-field rejection at the artifact level,
 range constraints on token counts + cost, schema_version pinning, and the
 1 MB truncation helper's behavior on small / large / pathological payloads.
-
-Workstream design: ``alpha-engine-docs/private/alpha-engine-research-typed-
-state-capture-260429.md``.
 """
 
 from __future__ import annotations
@@ -785,7 +782,7 @@ class TestReproducibilityProvenance:
 class TestTraceJoin:
     """trace_id + span_id — the join from a DecisionArtifact to the
     ``llm_trace.v1`` record of the call that produced it. Optional,
-    additive, back-compat (alpha-engine-config-I12312)."""
+    additive, back-compat."""
 
     def test_default_none(self):
         art = DecisionArtifact(**_minimal_artifact_kwargs())
