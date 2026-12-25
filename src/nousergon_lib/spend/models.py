@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
@@ -19,12 +20,16 @@ class _Model(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
 
+Line = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]*$")]
+ParameterName = Annotated[str, Field(pattern=r"^(/[A-Za-z0-9_.-]+)+$")]
+
+
 class DeepInfraSource(_Model):
     """A spend line metered by DeepInfra's billing API."""
 
     meter: Literal["deepinfra"]
     #: The document's row key, and ``line:<line>`` in the check.
-    line: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]*$")]
+    line: Line
     label: Annotated[str, Field(min_length=1)]
     budget_usd: Positive
     #: Percentages of the budget. Each is reported once a month, when month-to-date spend passes it.
@@ -32,7 +37,62 @@ class DeepInfraSource(_Model):
     #: While a line cannot be read, its last good reading stands for this long. Then it is unknown.
     max_unread_hours: Annotated[float, Field(gt=0, le=72)]
     #: Full name of the SSM parameter that holds the API key. The key needs the billing:read scope.
-    secret: Annotated[str, Field(pattern=r"^(/[A-Za-z0-9_.-]+)+$")]
+    secret: ParameterName
+
+
+class _Balance(_Model):
+    """A prepaid credit: what is left, and how long it lasts at the burn. ``balance:<line>`` in the check."""
+
+    line: Line
+    label: Annotated[str, Field(min_length=1)]
+    #: Attention when what is left lasts fewer days than this at the burn. Whole days, as expiry is a date.
+    warn_days: Annotated[int, Field(ge=0)]
+    #: Attention when what is left is at or under this, whatever the burn.
+    floor_usd: Usd
+
+
+class DeepInfraBalanceSource(_Balance):
+    """A prepaid DeepInfra account, read from its billing checklist. The burn is the fall of the balance over
+    the readings the document keeps since the last top-up, so a top-up does not count as negative spend."""
+
+    meter: Literal["deepinfra_balance"]
+    secret: ParameterName
+    #: The burn is measured over this many days of stored readings.
+    burn_days: Annotated[float, Field(gt=0, le=14)]
+    #: Until the readings since the last top-up span this many hours the burn is not known, and only the floor
+    #: and a suspension count. At most half of ``burn_days``, so a missed or late run cannot keep the burn
+    #: unknown. A burn still unknown after ``burn_days`` makes the line unknown, unless the floor or a
+    #: suspension makes it attention.
+    min_burn_hours: Annotated[float, Field(gt=0)]
+    max_unread_hours: Annotated[float, Field(gt=0, le=72)]
+
+    @model_validator(mode="after")
+    def _readings_outlast_the_unread_window(self) -> Self:
+        # Readings older than burn_days are dropped, so a shorter window would make an unread balance unknown
+        # before max_unread_hours.
+        if self.burn_days * 24 < self.max_unread_hours:
+            raise ValueError("burn_days must cover max_unread_hours")
+        if self.min_burn_hours > self.burn_days * 12:
+            raise ValueError("min_burn_hours must be at most half of burn_days")
+        return self
+
+
+class RecordedBalanceSource(_Balance):
+    """A prepaid credit no API key we hold can read, recorded by a person: the balance on the provider's page,
+    when it was read, and the burn they expect. What is left now is estimated from those, and the line is
+    unknown once the record is older than ``max_record_days``, so a forgotten record never reads as healthy."""
+
+    meter: Literal["recorded_balance"]
+    balance_usd: Usd
+    #: With its offset. A string or a YAML timestamp.
+    recorded_at: Annotated[AwareDatetime, Field(strict=False)]
+    burn_usd_per_day: Usd
+    max_record_days: Annotated[float, Field(gt=0, le=31)]
+    #: The day the credit expires, if it does. Attention from ``warn_days`` days before it, that day included.
+    expires_on: Annotated[date | None, Field(strict=False)] = None
+
+
+BalanceSource = Annotated[DeepInfraBalanceSource | RecordedBalanceSource, Field(discriminator="meter")]
 
 
 class SpendConfig(_Model):
@@ -46,11 +106,15 @@ class SpendConfig(_Model):
     #: Each run writes ``<document>YYYY-MM.json``.
     document: Annotated[str, Field(pattern=r"^s3://[^/]+/(?:[^/]+/)+$")]
     sources: Annotated[list[DeepInfraSource], Field(min_length=1)]
+    #: Prepaid credits that stop every caller when they run out.
+    balances: list[BalanceSource] = []
 
     @model_validator(mode="after")
     def _each_line_once(self) -> Self:
         if len({source.line for source in self.sources}) != len(self.sources):
             raise ValueError("a line is configured twice")
+        if len({balance.line for balance in self.balances}) != len(self.balances):
+            raise ValueError("a balance is configured twice")
         return self
 
 
@@ -113,6 +177,25 @@ class Row(_Model):
     reported_percent: Usd
 
 
+class BalanceReading(_Model):
+    at: AwareDatetime
+    #: Dollars ready to spend. Negative when the account owes.
+    usd: Annotated[float, Field(allow_inf_nan=False)]
+    suspended: bool
+
+
+class BalanceRow(_Model):
+    """One API-read prepaid balance and the good readings its burn is measured from, oldest first."""
+
+    key: str
+    label: str
+    status: Literal["ok", "error"]
+    error: str | None
+    readings: list[BalanceReading]
+    #: Since when the burn could not be measured from the readings; ``None`` while it can.
+    burn_unknown_since: AwareDatetime | None = None
+
+
 class Document(_Model):
     #: UTC calendar month, ``YYYY-MM``.
     period: str
@@ -121,3 +204,4 @@ class Document(_Model):
     check_id: str
     run_id: str
     providers: list[Row]
+    balances: list[BalanceRow] = []
