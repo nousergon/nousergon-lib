@@ -1,0 +1,548 @@
+"""Read a Claude plan's usage windows with a file-backed sign-in, and refresh that sign-in when it nears expiry.
+
+The sign-in is Claude Code's own credential file, ``<home>/.claude/.credentials.json`` (its
+``claudeAiOauth`` object), made once by a person with ``claude auth login``. This module shares that
+file with any other meter on the host that follows the same protocol:
+
+* **One refresher at a time.** The refresh token rotates on every refresh, and a refresh token sent
+  twice signs the host out. Every refresh happens under an exclusive ``flock`` on ``.credentials.lock``
+  beside the file, and re-reads the file and the backoff under it, so a process that waited sees the
+  winner's token and does not send the old refresh token again.
+* **A shared backoff.** A failed refresh writes ``.credentials.refresh-backoff.json``; until its
+  ``next_attempt_at`` no process on the host sends the refresh token again. The wait doubles from five
+  minutes to an hour, or follows the server's ``Retry-After`` up to six hours.
+* **Atomic, private writes.** The credential file is replaced in one rename, mode 0600 from creation,
+  because it holds the only copy of a rotated refresh token.
+* **A login-age sidecar.** ``.credentials.login-meta.json`` records when the sign-in behind the token
+  was made. The credential file carries no issue time, so a credential file changed by anything but a
+  refresh is taken as a new sign-in, dated by its modification time.
+
+It reaches exactly two endpoints, both account calls that spend no plan quota: the usage read and the
+token refresh. :func:`check_endpoint_allowed` refuses every other Anthropic or Claude URL before a byte
+is sent. Nothing this module raises or writes carries token text, a response body or file contents:
+messages hold HTTP statuses, exception type names and times only.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Literal, cast
+from urllib.parse import urlsplit
+
+from nousergon_lib.spend.models import ClaudeOAuthSource, SpendError
+
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+TOKEN_URL = "https://platform.claude.com/v1/oauth/token"  # noqa: S105 - an endpoint URL, not a credential
+ALLOWED_URLS = frozenset({USAGE_URL, TOKEN_URL})
+_ANTHROPIC_HOST_SUFFIXES = ("anthropic.com", "claude.com", "claude.ai")
+
+#: Used only when the stored sign-in records no scopes of its own; ``user:profile`` is the one the usage read needs.
+DEFAULT_SCOPES = ("user:profile", "user:inference", "user:sessions:claude_code", "user:mcp_servers", "user:file_upload")
+#: Refresh this long before the access token expires: three five-minute ticks before it lapses.
+REFRESH_MARGIN = timedelta(minutes=15)
+BACKOFF_BASE_SECONDS = 5 * 60
+BACKOFF_CAP_SECONDS = 60 * 60
+RETRY_AFTER_CAP_SECONDS = 6 * 60 * 60
+#: The token endpoint refuses a refresh whose User-Agent starts with ``claude-code/`` (it answers 429 before
+#: reading the token) and one with Python's default User-Agent, so the refresh always sends this one.
+REFRESH_USER_AGENT = "nousergon-usage-meter/1.0"
+#: The usage read's User-Agent and beta header, as the earlier meter sends them.
+USAGE_USER_AGENT = "claude-code/2.1.0"
+USAGE_BETA = "oauth-2025-04-20"
+
+_MAX_BODY_BYTES = 1 << 20
+_LOCK_POLL_SECONDS = 0.2
+#: HTTP statuses from the token endpoint that mean the refresh token itself was refused.
+_REFUSED = frozenset({400, 401, 403})
+
+SignInKind = Literal[
+    "missing", "unreadable", "no_refresh_token", "lock_busy", "deferred", "refused", "failed", "rejected"
+]
+
+
+class ForbiddenEndpointError(RuntimeError):
+    """A request to an Anthropic or Claude URL that is not one of the two allowed endpoints."""
+
+
+class SignInError(SpendError):
+    """The sign-in cannot be used now. ``kind`` says why; the message is safe to publish."""
+
+    def __init__(self, kind: SignInKind, message: str) -> None:
+        super().__init__(message)
+        self.kind: SignInKind = kind
+
+    @property
+    def needs_person(self) -> bool:
+        """Only a new sign-in fixes it: the refresh token was refused, is absent, or the token was rejected."""
+        return self.kind in ("no_refresh_token", "refused", "rejected")
+
+
+class UsageReadError(SpendError):
+    """The usage read answered something other than a usage document. The message is safe to publish."""
+
+
+@dataclass(frozen=True)
+class Reply:
+    """An HTTP answer reduced to what this module reads. ``body`` is empty for an error status."""
+
+    status: int
+    body: bytes
+    retry_after: str | None = None
+
+
+#: Sends one request with a timeout. Raises ``OSError`` (``URLError`` included) when nothing was answered.
+Transport = Callable[[urllib.request.Request, float], Reply]
+
+
+@dataclass(frozen=True)
+class LoginAge:
+    """When the sign-in behind the token was made. ``estimated`` when only its first sighting is known."""
+
+    issued_at: datetime
+    estimated: bool
+
+
+@dataclass(frozen=True)
+class Usage:
+    """A usage read: the parsed document and, when the refresh failed but the access token still works, why."""
+
+    payload: dict[str, object]
+    refreshed: bool
+    warning: str | None
+
+
+def credentials_path(home: str) -> Path:
+    return Path(home) / ".claude" / ".credentials.json"
+
+
+def lock_path(credentials: Path) -> Path:
+    return credentials.with_name(".credentials.lock")
+
+
+def backoff_path(credentials: Path) -> Path:
+    return credentials.with_name(".credentials.refresh-backoff.json")
+
+
+def login_meta_path(credentials: Path) -> Path:
+    """Beside the credential file, never inside it: that file is Claude Code's format."""
+    return credentials.with_name(".credentials.login-meta.json")
+
+
+def check_endpoint_allowed(url: str) -> None:
+    """Raise unless ``url`` is outside Anthropic and Claude hosts or exactly one of the two allowed endpoints.
+
+    A query string or fragment does not widen the allowlist.
+    """
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if not any(host == suffix or host.endswith("." + suffix) for suffix in _ANTHROPIC_HOST_SUFFIXES):
+        return
+    if parts.query or parts.fragment or f"{parts.scheme}://{host}{parts.path}" not in ALLOWED_URLS:
+        raise ForbiddenEndpointError("refusing an Anthropic URL that is not the usage read or the token refresh")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is answered as its own status: it would carry the bearer token to a URL the guard never saw."""
+
+    def redirect_request(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+
+def urllib_transport(request: urllib.request.Request, timeout: float) -> Reply:
+    """The default transport. It follows no redirect, and returns an error status without its body."""
+    check_endpoint_allowed(request.full_url)
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            status = cast(int, response.status)
+            body = cast(bytes, response.read(_MAX_BODY_BYTES + 1))
+    except urllib.error.HTTPError as exc:
+        retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        exc.close()
+        return Reply(status=exc.code, body=b"", retry_after=retry_after)
+    if len(body) > _MAX_BODY_BYTES:
+        raise UsageReadError("answer larger than the read limit")
+    return Reply(status=status, body=body)
+
+
+def _send(transport: Transport, request: urllib.request.Request, timeout: float) -> Reply:
+    """Every request goes through here, so the allowlist holds whatever transport is passed in."""
+    check_endpoint_allowed(request.full_url)
+    return transport(request, timeout)
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _object(value: object) -> dict[str, object]:
+    return cast(dict[str, object], value) if isinstance(value, dict) else {}
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _read_json(path: Path) -> dict[str, object]:
+    """A JSON object from ``path``, or ``{}`` when it is absent, unreadable or not an object."""
+    try:
+        return _object(json.loads(path.read_bytes()))
+    except (OSError, ValueError):
+        return {}
+
+
+def write_atomically(path: Path, data: Mapping[str, object]) -> None:
+    """Replace ``path`` in one rename, mode 0600 from creation; a crash leaves the previous file whole."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".credentials.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+@contextmanager
+def sign_in_lock(credentials: Path, wait_seconds: float) -> Generator[None]:
+    """Hold the host's one sign-in lock, waiting at most ``wait_seconds`` for another holder to let go."""
+    with open(lock_path(credentials), "ab") as lock:
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise SignInError("lock_busy", "the sign-in lock is held by another process") from None
+                time.sleep(_LOCK_POLL_SECONDS)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _load_credentials(credentials: Path) -> tuple[dict[str, object], dict[str, object]]:
+    """The whole file and its ``claudeAiOauth`` object."""
+    try:
+        data = json.loads(credentials.read_bytes())
+    except FileNotFoundError:
+        raise SignInError("missing", "no sign-in file") from None
+    except (OSError, ValueError) as exc:
+        raise SignInError("unreadable", f"sign-in file not readable ({type(exc).__name__})") from None
+    if not isinstance(data, dict):
+        raise SignInError("unreadable", "sign-in file is not an object")
+    data = cast(dict[str, object], data)
+    return data, _object(data.get("claudeAiOauth"))
+
+
+def access_token(credentials: Path) -> str:
+    token = _load_credentials(credentials)[1].get("accessToken")
+    if not isinstance(token, str) or not token:
+        raise SignInError("unreadable", "sign-in file holds no access token")
+    return token
+
+
+def _expires_at(oauth: dict[str, object]) -> datetime | None:
+    millis = _number(oauth.get("expiresAt"))
+    if millis is None:
+        return None
+    try:
+        return datetime.fromtimestamp(millis / 1000, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def needs_refresh(oauth: dict[str, object], now: datetime) -> bool:
+    """True when the access token is missing, has no usable expiry, or expires inside the margin."""
+    expires = _expires_at(oauth)
+    return not oauth.get("accessToken") or expires is None or expires - now < REFRESH_MARGIN
+
+
+def _still_valid(oauth: dict[str, object], now: datetime) -> bool:
+    expires = _expires_at(oauth)
+    return bool(oauth.get("accessToken")) and expires is not None and expires > now
+
+
+def parse_retry_after(value: str | None, now: datetime) -> float | None:
+    """Seconds from a ``Retry-After`` header (delta-seconds or an HTTP date), or ``None``."""
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - now).total_seconds())
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def backoff_seconds(failures: int, retry_after: float | None = None) -> float:
+    """The wait after ``failures`` consecutive failed refreshes (``failures`` >= 1)."""
+    delay = min(BACKOFF_BASE_SECONDS * 2 ** max(0, min(failures, 32) - 1), BACKOFF_CAP_SECONDS)
+    if retry_after is not None:
+        delay = max(delay, min(retry_after, RETRY_AFTER_CAP_SECONDS))
+    return float(delay)
+
+
+def _aware(raw: object) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+class _RefreshFailed(Exception):
+    def __init__(self, kind: Literal["refused", "failed"], summary: str, retry_after: float | None) -> None:
+        super().__init__(summary)
+        self.kind: Literal["refused", "failed"] = kind
+        self.summary = summary
+        self.retry_after = retry_after
+
+
+def _post_refresh(
+    refresh_token: str, scopes: list[str], client_id: str, now: datetime, timeout: float, transport: Transport
+) -> dict[str, object]:
+    """One refresh round trip. A failure names only the HTTP status or the exception type."""
+    body = json.dumps(
+        {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+            "scope": " ".join(scopes),
+        }
+    ).encode()
+    request = urllib.request.Request(  # noqa: S310 - TOKEN_URL is an https constant
+        TOKEN_URL,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": REFRESH_USER_AGENT},
+    )
+    try:
+        reply = _send(transport, request, timeout)
+    except OSError as exc:
+        raise _RefreshFailed("failed", f"refresh failed ({type(exc).__name__})", None) from None
+    if reply.status != 200:
+        kind: Literal["refused", "failed"] = "refused" if reply.status in _REFUSED else "failed"
+        raise _RefreshFailed(kind, f"refresh failed (HTTP {reply.status})", parse_retry_after(reply.retry_after, now))
+    try:
+        answer = _object(json.loads(reply.body))
+    except ValueError:
+        answer = {}
+    if (
+        not isinstance(answer.get("access_token"), str)
+        or not answer["access_token"]
+        or _number(answer.get("expires_in")) is None
+    ):
+        raise _RefreshFailed("failed", "refresh failed (no access_token or expires_in in the answer)", None)
+    return answer
+
+
+def _record_refresh_mtime(credentials: Path, prior_mtime_ns: int) -> None:
+    """After a refresh rewrote the file, remember the mtime it left, so a later different mtime means a new sign-in.
+
+    If the sidecar does not hold ``prior_mtime_ns``, a sign-in replaced the file before this refresh: record it
+    as a new sign-in first, or overwriting the mtime would erase the only evidence of it.
+    """
+    meta = _read_json(login_meta_path(credentials))
+    if not meta:
+        return  # No sidecar yet: track_login records the first sighting.
+    if meta.get("cred_mtime_ns") != prior_mtime_ns:
+        issued = datetime.fromtimestamp(prior_mtime_ns / 1e9, timezone.utc)
+        meta: dict[str, object] = {"issued_at": issued.isoformat(), "estimated": False, "alerted_at": None}
+    meta["cred_mtime_ns"] = credentials.stat().st_mtime_ns
+    write_atomically(login_meta_path(credentials), meta)
+
+
+def refresh_if_needed(
+    source: ClaudeOAuthSource,
+    now: datetime,
+    *,
+    transport: Transport = urllib_transport,
+    rejected_token: str | None = None,
+) -> tuple[bool, str | None]:
+    """Refresh the sign-in when its access token nears expiry, under the host's sign-in lock.
+
+    With ``rejected_token`` (the token the usage read just refused), refresh even if the expiry says it
+    is current, unless the file already holds another token: then someone else refreshed, and that one
+    is used. Returns ``(refreshed, warning)``: a warning when the refresh failed or is deferred but the
+    access token still works. Raises :class:`SignInError` when the access token is not usable and it
+    could not refresh. A failure never clears or rewrites the stored sign-in.
+    """
+    credentials = credentials_path(source.home)
+    if not credentials.exists():
+        raise SignInError("missing", "no sign-in file")
+    with sign_in_lock(credentials, source.timeout_seconds):
+        prior_mtime_ns = credentials.stat().st_mtime_ns
+        data, oauth = _load_credentials(credentials)
+        force = rejected_token is not None and oauth.get("accessToken") == rejected_token
+        if rejected_token is not None and not force:
+            return False, None
+        if not force and not needs_refresh(oauth, now):
+            return False, None
+        refresh_token = oauth.get("refreshToken")
+        if not isinstance(refresh_token, str) or not refresh_token:
+            raise SignInError("no_refresh_token", "the sign-in holds no refresh token; sign in again")
+        usable = not force and _still_valid(oauth, now)
+
+        backoff = _read_json(backoff_path(credentials))
+        next_at = _aware(backoff.get("next_attempt_at"))
+        raw_failures = backoff.get("failures")
+        prior_failures = raw_failures if isinstance(raw_failures, int) and not isinstance(raw_failures, bool) else 0
+        if next_at is not None and now < next_at:
+            deferred = f"refresh deferred until {_stamp(next_at)} after {max(prior_failures, 1)} failed attempt(s)"
+            if usable:
+                return False, deferred
+            raise SignInError("deferred", deferred)
+
+        raw_scopes = oauth.get("scopes")
+        scopes = (
+            [scope for scope in cast(list[object], raw_scopes) if isinstance(scope, str)]
+            if isinstance(raw_scopes, list)
+            else []
+        ) or list(DEFAULT_SCOPES)
+        try:
+            answer = _post_refresh(refresh_token, scopes, source.client_id, now, source.timeout_seconds, transport)
+        except _RefreshFailed as exc:
+            failures = max(prior_failures, 0) + 1
+            next_at = now + timedelta(seconds=backoff_seconds(failures, exc.retry_after))
+            write_atomically(
+                backoff_path(credentials),
+                {
+                    "failures": failures,
+                    "next_attempt_at": next_at.isoformat(),
+                    "last_attempt_at": now.isoformat(),
+                    "retry_after": exc.retry_after,
+                    "last_error": exc.summary,
+                },
+            )
+            message = f"{exc.summary}; failure {failures}, next attempt after {_stamp(next_at)}"
+            if usable:
+                return False, message
+            raise SignInError(exc.kind, message) from None
+        try:
+            backoff_path(credentials).unlink()
+        except FileNotFoundError:
+            pass
+        expires_in = cast(float, _number(answer["expires_in"]))
+        rotated = answer.get("refresh_token")
+        oauth = {
+            **oauth,
+            "accessToken": answer["access_token"],
+            "refreshToken": rotated if isinstance(rotated, str) and rotated else refresh_token,
+            "expiresAt": int(now.timestamp() * 1000 + expires_in * 1000),
+        }
+        granted = answer.get("scope")
+        if isinstance(granted, str) and granted.strip():
+            oauth["scopes"] = granted.split()
+        write_atomically(credentials, {**data, "claudeAiOauth": oauth})
+        _record_refresh_mtime(credentials, prior_mtime_ns)
+        return True, None
+
+
+def track_login(source: ClaudeOAuthSource, now: datetime) -> LoginAge | None:
+    """Read and keep current the login-age sidecar, under the sign-in lock.
+
+    With no sidecar, the first sighting is recorded and marked estimated. A credential file whose mtime
+    is not the one a refresh left was replaced by a sign-in, dated by that mtime. Returns ``None`` when
+    there is no sign-in file or the sidecar cannot be read or written. It never changes ``alerted_at``
+    except to clear it for a new sign-in, so another meter's once-per-sign-in notice keeps working.
+    """
+    credentials = credentials_path(source.home)
+    if not credentials.exists():
+        return None
+    try:
+        with sign_in_lock(credentials, source.timeout_seconds):
+            mtime_ns = credentials.stat().st_mtime_ns
+            meta = _read_json(login_meta_path(credentials))
+            if not meta.get("issued_at"):
+                meta = {"issued_at": now.isoformat(), "estimated": True, "cred_mtime_ns": mtime_ns, "alerted_at": None}
+                write_atomically(login_meta_path(credentials), meta)
+            elif meta.get("cred_mtime_ns") != mtime_ns:
+                issued = datetime.fromtimestamp(mtime_ns / 1e9, timezone.utc)
+                meta = {
+                    "issued_at": issued.isoformat(),
+                    "estimated": False,
+                    "cred_mtime_ns": mtime_ns,
+                    "alerted_at": None,
+                }
+                write_atomically(login_meta_path(credentials), meta)
+    except (OSError, SignInError):
+        return None
+    issued_at = _aware(meta.get("issued_at"))
+    if issued_at is None:
+        return None
+    return LoginAge(issued_at=issued_at, estimated=meta.get("estimated") is True)
+
+
+def _get_usage(token: str, timeout: float, transport: Transport) -> Reply:
+    request = urllib.request.Request(  # noqa: S310 - USAGE_URL is an https constant
+        USAGE_URL,
+        headers={"Authorization": f"Bearer {token}", "anthropic-beta": USAGE_BETA, "User-Agent": USAGE_USER_AGENT},
+    )
+    return _send(transport, request, timeout)
+
+
+def read_usage(source: ClaudeOAuthSource, now: datetime, *, transport: Transport = urllib_transport) -> Usage:
+    """Refresh if needed, read the usage document, and on a 401 refresh once and read once more, never a loop.
+
+    Raises :class:`SignInError` for a sign-in that cannot be used, :class:`UsageReadError` for any other
+    answer than a JSON object with status 200, and ``OSError`` when nothing answered.
+    """
+    refreshed, warning = refresh_if_needed(source, now, transport=transport)
+    credentials = credentials_path(source.home)
+    token = access_token(credentials)
+    reply = _get_usage(token, source.timeout_seconds, transport)
+    if reply.status == 401:
+        again, warning = refresh_if_needed(source, now, transport=transport, rejected_token=token)
+        refreshed = refreshed or again
+        retry = access_token(credentials)
+        if retry == token:
+            raise SignInError("rejected", "the usage read refused the access token and no other token is available")
+        reply = _get_usage(retry, source.timeout_seconds, transport)
+        if reply.status == 401:
+            raise SignInError("rejected", "the usage read refused the refreshed access token; sign in again")
+    if reply.status != 200:
+        raise UsageReadError(f"usage read answered HTTP {reply.status}")
+    try:
+        payload = json.loads(reply.body)
+    except ValueError:
+        raise UsageReadError("usage read answered something other than JSON") from None
+    if not isinstance(payload, dict):
+        raise UsageReadError("usage read answered something other than an object")
+    return Usage(payload=cast(dict[str, object], payload), refreshed=refreshed, warning=warning)
