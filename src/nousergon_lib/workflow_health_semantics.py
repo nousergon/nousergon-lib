@@ -1,35 +1,12 @@
 """Finding-surface semantics, declared by a workflow in its own file.
 
-Lives in this library so that every repo which carries a declaration runs the
-SAME validator as a pull-request check, from the library version it already
-pins, instead of a copy per repo or a cross-checkout of another repo:
+Shipped in this library so every repo declaring them runs one validator from
+the library version it already pins:
 
     workflow-health-semantics --workflow-dir .github/workflows
 
-It exits non-zero on any declaration that names a step the workflow does not
-have, omits its tracking issue or reason, or uses a semantics value outside
-the closed vocabulary, and on a ``continue-on-error`` step of a finding surface
-that is not declared. The reconciler (``check_scheduled_workflow_health.py``)
-imports the same functions, so the guard and the grader can never disagree
-about what a declaration means.
-
-The declaration is in the workflow's top-level ``env:`` block::
-
-    WORKFLOW_HEALTH_SEMANTICS: finding-surface     # a non-zero exit of these steps is a finding, not a break
-    WORKFLOW_HEALTH_FINDING_STEPS: |
-      Compare the live alarms with the files
-    WORKFLOW_HEALTH_FINDING_ISSUE: <tracking issue>
-    WORKFLOW_HEALTH_FINDING_REASON: <why a non-zero exit is the finding>
-    WORKFLOW_HEALTH_NOT_A_FINDING: |               # continue-on-error steps that are not findings
-      Set up credentials
-
-``operator-gated`` is for a workflow that stays red until a person runs a command. It takes
-``WORKFLOW_HEALTH_GATE_STEPS``, ``WORKFLOW_HEALTH_GATE_ISSUE`` and ``WORKFLOW_HEALTH_GATE_REASON``.
-
-Dependencies stay at **yaml and the standard library**: no AWS, no GitHub
-credentials, and nothing else from this package. A guard job that installs
-only ``pyyaml`` can still run this file directly by path, and
-``tests/test_workflow_health_semantics.py`` pins that in a subprocess.
+Dependencies stay at **yaml and the standard library**: a guard job that
+installs only ``pyyaml`` can run this file by path.
 """
 
 from __future__ import annotations
@@ -46,67 +23,22 @@ import yaml
 logger = logging.getLogger(__name__)
 
 
-# --------------------------------------------------------------------------
-# DECLARED FINDING SURFACES
-# --------------------------------------------------------------------------
-# A workflow whose CONTRACT is "exit non-zero when it finds something" (an
-# alarm-drift comparator, a latched-alarm flagger, a registry completeness
-# scan, a sweep that failed on one of several targets, a guard job, an
-# aggregator summarizing per-step outcomes) is not broken when it exits 1 —
-# it is doing its job. Grading purely on run CONCLUSION cannot tell "found
-# something" apart from "cannot run", which is why REPORTING_FINDINGS exists.
+# A workflow whose contract is "exit non-zero when it finds something" (an
+# alarm-drift comparator, a guard job) is not broken when it exits 1. Grading
+# on run conclusion alone cannot tell "found something" apart from "cannot
+# run", which is why finding-surface exists.
 #
-# WHERE THE DECLARATION LIVES, AND WHY
-# ------------------------------------
-# The declaration was first kept as a hand-maintained dict keyed by
-# (repo, workflow) in THIS file. That is a second inventory of the covered
-# repos' workflows, and this module's own docstring forbids exactly that
-# shape: "coverage is
-# derived from a registry, never hand-listed ... a hand-maintained allowlist
-# drifts and its drift is invisible because the missing rows produce no
-# signal" (observability-policy.md 2.2). A mute list is the worst possible
-# thing to keep in a second inventory: when it drifts, it drifts toward
-# silence.
-#
-# So the declaration lives in the WORKFLOW FILE ITSELF, co-located with
-# the steps it describes, and is discovered by the same read that already
-# parses every workflow for its `schedule:` trigger. In the workflow's
-# top-level environment block:
-#
-#     WORKFLOW_HEALTH_SEMANTICS: finding-surface
-#     WORKFLOW_HEALTH_FINDING_STEPS: |
-#       Flag alarms latched in ALARM more than 7 days
-#     WORKFLOW_HEALTH_FINDING_ISSUE: <tracking issue>
-#     WORKFLOW_HEALTH_FINDING_REASON: >-
-#       Exits 1 whenever an alarm has been latched in ALARM for more than
-#       7 days - the non-zero exit IS the latched-alarm finding.
-#
-# Consequences that are the point rather than side effects:
-#   - Deleting the workflow deletes its declaration. A separate registry of
-#     covered workflows could outlive the file it muted; this cannot.
-#   - Renaming a step is caught by `declared_finding_surfaces(strict=True)`,
-#     which reads the step names out of the SAME file - a check with no
-#     second list to agree with.
-#   - A repo owns the semantics of its own workflows: it declares that one of
-#     its detectors reports findings in its own workflow file, with no pull
-#     request against another repo.
-#   - STEPS IS A LIST. One workflow can have two finding steps ("Fail on
-#     real IAM drift (CONTENT/COVERAGE)" and "Scan the complete roster for
-#     scheduled human identities"). A single-`step` field could not express
-#     it, so such a workflow could not be declared at all without muting one
-#     of its two real finding steps.
+# The declaration lives in the workflow file itself, discovered by the same
+# read that parses its `schedule:` trigger, so deleting the workflow deletes
+# its declaration and a renamed step is caught by reading that same file.
 
 #: The only legal values of `WORKFLOW_HEALTH_SEMANTICS`. A closed vocabulary,
-#: because a typo (`finding_surface`, `findings-surface`) must fail loudly
-#: rather than silently fall through to execution-health grading - the reader
-#: would have declared the semantics and got the old behaviour with no signal.
+#: because a typo must fail loudly rather than silently fall through to
+#: execution-health grading with no signal.
 SEMANTICS_EXECUTION_HEALTH = "execution-health"
 SEMANTICS_FINDING_SURFACE = "finding-surface"
-#: A workflow implementing pull-request-policy.md
-#: §4.2 form 3 - an operator-gated post-merge security boundary, e.g.
-#: `crucible-v2-stack-apply.yml` - whose contract is "stay RED until a human
-#: runs the command this merge printed". See the OPERATOR-GATED SEMANTICS
-#: section below for the full rationale.
+#: A post-merge security boundary whose contract is "stay RED until a human
+#: runs the command this merge printed".
 SEMANTICS_OPERATOR_GATED = "operator-gated"
 LEGAL_SEMANTICS = (SEMANTICS_EXECUTION_HEALTH, SEMANTICS_FINDING_SURFACE,
                     SEMANTICS_OPERATOR_GATED)
@@ -116,19 +48,15 @@ SEMANTICS_KEY = "WORKFLOW_HEALTH_SEMANTICS"
 FINDING_STEPS_KEY = "WORKFLOW_HEALTH_FINDING_STEPS"
 FINDING_ISSUE_KEY = "WORKFLOW_HEALTH_FINDING_ISSUE"
 FINDING_REASON_KEY = "WORKFLOW_HEALTH_FINDING_REASON"
-#: operator-gated declaration keys - deliberately separate names
-#: from the FINDING_* keys above, even though the shape (steps/issue/reason)
-#: is the same: the two semantics answer different questions ("did this find
-#: something" vs "is this waiting on an operator") and a workflow declaring
-#: one must never be silently read as declaring the other.
+#: operator-gated declaration keys - deliberately separate names even though
+#: the shape (steps/issue/reason) is the same: the two semantics answer
+#: different questions, and one must never be read as the other.
 GATE_STEPS_KEY = "WORKFLOW_HEALTH_GATE_STEPS"
 GATE_ISSUE_KEY = "WORKFLOW_HEALTH_GATE_ISSUE"
 GATE_REASON_KEY = "WORKFLOW_HEALTH_GATE_REASON"
 
 #: Steps a finding surface deliberately does NOT declare, listed by name so
-#: the omission is a decision on the page rather than an oversight. Required
-#: by the reverse check below: inside a `finding-surface` workflow, every
-#: `continue-on-error` step is either a declared finding step or named here.
+#: the omission is a decision rather than an oversight.
 FINDING_EXEMPT_KEY = "WORKFLOW_HEALTH_NOT_A_FINDING"
 
 
@@ -143,16 +71,11 @@ class FindingSurface:
 
 @dataclass(frozen=True)
 class OperatorGated:
-    """One workflow's declared operator-gated (§4.2 form 3) semantics, read
-    from its own file.
+    """One workflow's declared operator-gated semantics, read from its own file.
 
     ``steps`` are the step(s) whose failure IS the "waiting on the operator"
-    signal - e.g. crucible-v2-stack-apply.yml's ``Live template matches
-    main``, inside the job named ``the stack is applied and matches main
-    (RED until the command runs)``. Same shape and same reasoning as
-    ``FindingSurface.steps``: a form-3 detector commonly has exactly one such
-    step, but the field is a tuple so a detector checking more than one
-    gated resource is not forced to under-declare.
+    signal. A tuple, though a detector commonly has exactly one such step, so
+    a detector gating more than one resource is not forced to under-declare.
     """
     workflow: str
     steps: tuple[str, ...]
@@ -202,9 +125,9 @@ def _declared_lines(value: object) -> list[str]:
 def _workflow_step_names(doc: dict[str, object]) -> set[str]:
     """Every `steps[].name` declared anywhere in a parsed workflow document.
 
-    The denominator a declaration's finding steps are checked against.
-    Unnamed steps contribute nothing: GitHub synthesises a display name for
-    them, so a declaration can never legitimately match one.
+    The denominator a declaration's steps are checked against. Unnamed steps
+    contribute nothing: GitHub synthesises their display name, so a
+    declaration can never legitimately match one.
     """
     return {str(step["name"]).strip() for step in _named_steps(doc)}
 
@@ -212,10 +135,8 @@ def _workflow_step_names(doc: dict[str, object]) -> set[str]:
 def _tolerated_step_names(doc: dict[str, object]) -> set[str]:
     """Every named step carrying ``continue-on-error: true``.
 
-    These are the steps whose non-zero exit does NOT fail their job, which in
-    a finding surface is exactly the shape of "this red is a finding". They
-    are therefore the population the declaration must account for — see
-    :func:`_parse_declaration`'s reverse check.
+    In a finding surface that flag IS the statement "a non-zero exit here is
+    a finding", so these are the population the declaration must account for.
     """
     return {
         str(step["name"]).strip()
@@ -240,8 +161,7 @@ def _parse_declaration(
     raw = declared.get(SEMANTICS_KEY)
     if raw is None:
         # No declaration. Not an error, and not a finding surface: a workflow
-        # that says nothing is graded on execution health, which is the
-        # correct default for the overwhelming majority.
+        # that says nothing is graded on execution health.
         return None, []
     if not isinstance(raw, str) or raw.strip() not in LEGAL_SEMANTICS:
         return None, [
@@ -250,11 +170,8 @@ def _parse_declaration(
             f"execution health, which is the defect the declaration exists to fix"
         ]
     if raw.strip() in (SEMANTICS_EXECUTION_HEALTH, SEMANTICS_OPERATOR_GATED):
-        # Not a finding surface. operator-gated is a DIFFERENT declared
-        # semantics entirely - see _parse_operator_gate_declaration - so this
-        # function (finding-surface only) has nothing further to validate;
-        # validating it here too would mean the same field could fail twice
-        # under two different error messages for one typo.
+        # Not a finding surface. operator-gated is validated by its own
+        # parser, so one typo cannot fail twice under two messages.
         return None, []
 
     errors: list[str] = []
@@ -267,24 +184,11 @@ def _parse_declaration(
             f"revoked credential")
     step_names = _workflow_step_names(doc)
 
-    # ── THE REVERSE DIRECTION ────────────────────────────────────────────────
-    # The check below asserts declared -> exists: a declared step must be a
-    # real step, which catches a RENAME. It did not assert exists -> declared,
-    # so ADDING a checker step and forgetting to declare it passed silently —
-    # and its red would then be graded as a broken check rather than as the
-    # finding it is.
-    #
-    # This is a real failure that shipped green: a checker step was added to
-    # a drift-check workflow, given an id, wired into the terminal gate, and
-    # left undeclared. A guard that checks one direction reads as coverage
-    # for both.
-    #
-    # The population is the `continue-on-error` steps, because in a finding
-    # surface that flag IS the statement "a non-zero exit here is a finding,
-    # not a break". A step that is deliberately not a finding — remediation,
-    # credential setup, a publish — is named in WORKFLOW_HEALTH_NOT_A_FINDING,
-    # so the omission is a decision someone wrote down rather than one nobody
-    # noticed.
+    # The declared -> exists direction below catches a RENAME. The reverse
+    # direction, exists -> declared, is the population of continue-on-error
+    # steps: adding a checker step and forgetting to declare it used to pass
+    # silently, and its red was then graded as a broken check rather than as
+    # the finding it is.
     exempt = set(_declared_lines(declared.get(FINDING_EXEMPT_KEY)))
     for bogus in sorted(exempt - step_names):
         errors.append(
@@ -309,8 +213,8 @@ def _parse_declaration(
     if not isinstance(issue, str) or not issue.strip():
         errors.append(
             f"{name}: {SEMANTICS_FINDING_SURFACE} requires {FINDING_ISSUE_KEY} "
-            f"- the findings themselves need a destination that is not this "
-            f"reconciler's own row (observability-policy.md 7.3)")
+            f"- the findings need a destination that is not this reconciler's "
+            f"own row")
     reason = declared.get(FINDING_REASON_KEY)
     if not isinstance(reason, str) or not reason.strip():
         errors.append(
@@ -324,50 +228,14 @@ def _parse_declaration(
     ), []
 
 
-# --------------------------------------------------------------------------
-# OPERATOR-GATED SEMANTICS
-# ------------------------
-# pull-request-policy.md §4.2 sanctions exactly one manual post-merge step -
-# form 3, an operator-gated security boundary - and it requires BOTH halves:
-# the merge emits the exact command, AND a detector stays RED until that
-# command runs. `scheduled-workflow-health` graded that detector on plain
-# execution health and filed it `chronic`: every failing run was a run that
-# failed in the job "the stack is applied and matches main (RED until the
-# command runs)" - the detector working exactly as designed. The longer a
-# form-3 detector correctly holds the line, the worse its old grade got: a
-# control penalised in proportion to how well it works.
-#
-# The declaration follows the exact shape and placement FindingSurface
-# already proved out: in the workflow's own top-level `env:` block,
-# discovered by the same read, so a repo owns the semantics of its own
-# workflow and deleting the file deletes the declaration.
-#
-#     env:
-#       WORKFLOW_HEALTH_SEMANTICS: operator-gated
-#       WORKFLOW_HEALTH_GATE_STEPS: |
-#         Live template matches main
-#       WORKFLOW_HEALTH_GATE_ISSUE: <tracking issue>
-#       WORKFLOW_HEALTH_GATE_REASON: >-
-#         pull-request-policy.md §4.2 form 3 - stays red until the operator
-#         runs the apply command this merge printed.
-#
-# WHAT THE DECLARATION CHANGES, AND WHAT IT NEVER CAN
-# ----------------------------------------------------
-# A form-3 detector is graded HEALTHY only when BOTH hold, checked in
-# `check_scheduled_workflow_health._reclassify_operator_gated`:
-#   (a) it has gone green at least once in the grading window - proving the
-#       gate mechanism and the check both work;
-#   (b) EVERY failing run in the window failed at one of the declared gate
-#       step(s) - the exact anti-mute guard `_reclassify_declared_findings`
-#       already uses, so a broken credential or a checkout failure can never
-#       be laundered into "waiting on the operator".
-#
-# (a) is the load-bearing property. A workflow that has NEVER gone green,
-# even under this declaration, keeps its original ungraded status - loud,
-# unmuted, exactly as before. Dropping that check would turn the
-# declaration into a suppression: "Fail loud and fast. No silent swallows."
-# A control nobody has ever seen clear is never "expected", whatever it
-# declares about itself.
+# Operator-gated: a workflow that stays RED until an operator runs the command
+# the merge printed. Graded as healthy only when it has gone green at least
+# once in the window - proving the gate mechanism and the check both work -
+# AND every failing run failed at one of the declared gate steps, the same
+# anti-mute guard the finding surfaces use, so a broken credential or a
+# checkout failure is never laundered into "waiting on the operator". A
+# workflow that has never gone green keeps its ungraded status: a control
+# nobody has seen clear is never "expected", whatever it declares.
 def _parse_operator_gate_declaration(
     name: str, doc: dict[str, object],
 ) -> tuple[OperatorGated | None, list[str]]:
@@ -375,9 +243,8 @@ def _parse_operator_gate_declaration(
     `operator-gated` semantics - the counterpart to `_parse_declaration`.
 
     Returns ``(None, [])`` for a workflow declaring nothing, `execution-
-    health`, or `finding-surface` (that vocabulary is validated once, by
-    `_parse_declaration`, so an invalid `WORKFLOW_HEALTH_SEMANTICS` value is
-    reported exactly once rather than by both parsers for the same typo).
+    health`, or `finding-surface`: an invalid `WORKFLOW_HEALTH_SEMANTICS` is
+    reported once, by `_parse_declaration`, not by both parsers.
     """
     declared = _as_dict(doc.get("env"))
     if declared is None:
@@ -437,12 +304,9 @@ def _declarations(
 ) -> dict[str, Declared]:
     """The ONE read of a folder of workflow files, for either declaration kind.
 
-    Each file is parsed once and handed to ``parse`` (``_parse_declaration``
-    or ``_parse_operator_gate_declaration``); every malformed declaration is
-    collected, then either raises (``strict``) or is logged at ERROR. The two
-    public functions used to carry this loop twice, so a correction to how a
-    broken file is handled had to be made twice and nothing failed when one
-    was forgotten.
+    Each file is parsed once and handed to ``parse``; every malformed
+    declaration is collected, then either raises (``strict``) or is logged at
+    ERROR.
 
     ``kind`` is the words that name the declaration in the errors
     (``operator-gated`` / ``workflow-health``) and ``subject`` the words in
@@ -499,18 +363,13 @@ def declared_finding_surfaces(
     files, where a wrong declaration is a merge-blocking defect.
 
     ``strict=False`` (the grading path) DROPS a malformed declaration and
-    logs it at ERROR. That is deliberate and is not a silent swallow:
-
-      (a) the failure mode swallowed is "one repo's declaration is broken";
-      (b) the primary deliverable survives - the workflow keeps its ORIGINAL,
-          un-muted grade, which is the safe direction: a broken declaration
-          can only ever make this reconciler page MORE, never less;
-      (c) the recording surface is the ERROR log line plus the un-muted row
-          itself, which stays on the console and in the artifact.
+    logs it at ERROR. That is not a silent swallow: the workflow keeps its
+    ORIGINAL, un-muted grade, so a broken declaration can only ever make this
+    reconciler page MORE, never less, and the ERROR line plus the un-muted
+    row stay on the console and in the artifact.
 
     Raising here instead would take down grading for every workflow in a
-    repo because one of them was renamed - collateral silence, in a script
-    whose whole purpose is to notice silence.
+    repo because one of them was renamed.
     """
     return _declarations(
         workflow_dir, strict=strict, parse=_parse_declaration,
