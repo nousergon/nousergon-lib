@@ -1,27 +1,13 @@
-"""Longest-common-window pairing — the ONLY basis on which two arms are compared.
+"""Longest-common-window pairing: the only basis on which two arms are compared.
 
-**Why this exists.** Two arms must be compared on the same cohort dates, and
-the intersection must be reported alongside the metric. Comparing an arm's
-good month with another's bad quarter is not a comparison, and without a
-single rule nothing enforces it.
+Two arms are compared only over the dates on which both produced output,
+paired per date. Every statistic downstream (:mod:`nousergon_lib.arena.confseq`,
+:mod:`nousergon_lib.arena.ranking`) consumes a :class:`PairedWindow`, so it
+cannot see un-paired data.
 
-This module makes the rule mechanical: two arms are compared ONLY over the
-set of dates on which **both** produced output, paired per date. Every
-statistic downstream (:mod:`nousergon_lib.arena.confseq`,
-:mod:`nousergon_lib.arena.ranking`) consumes a :class:`PairedWindow` and
-therefore cannot see un-paired data even by accident.
-
-**Failure is loud.** An empty or too-short intersection produces a
-:class:`PairedWindow` with ``n_dates`` below the caller's floor and an
-``unmeasurable_reason`` string. It never renders as a pass, a tie, or a
-zero — the dominant bug class is "a well-formed artifact containing
-nothing", and an empty comparison is exactly that shape.
-
-**A miss is data.** :class:`ArmSeries` carries ``misses`` — dates on which
-the arm was expected to produce output and did not — separately from
-``scores``. Silent absence and a genuine zero must never render
-identically, so absence gets its own field rather than being represented as
-a zero score or by omission from an expectation set.
+An intersection that is empty or too short yields a window with an
+``unmeasurable_reason``, never a pass, a tie or a zero. A miss is not a zero:
+:class:`ArmSeries` carries ``misses`` separately from ``scores``.
 """
 
 from __future__ import annotations
@@ -54,9 +40,8 @@ def _as_date(value: str) -> date:
 def span_weeks(start_date: str, end_date: str) -> int:
     """Inclusive calendar span of ``[start_date, end_date]`` in whole weeks.
 
-    A single date is one week (a one-observation window is not a zero-week
-    window — rendering it as zero would make an arm's first cycle
-    indistinguishable from an arm with no history at all).
+    A single date is one week, not zero: zero would make an arm's first cycle
+    indistinguishable from an arm with no history at all.
     """
     delta = (_as_date(end_date) - _as_date(start_date)).days
     if delta < 0:
@@ -87,9 +72,8 @@ def _normalize_lineage(
 
     Deterministic ordering is what makes two runs of the same cycle produce
     byte-identical artifacts. A dimension mapped to no values is refused
-    rather than emitted: "this arm declared `feature_version` and it took no
-    value" is a well-formed record of nothing — a slot with no provenance to
-    report omits the dimension.
+    rather than emitted: a slot with no provenance to report omits the
+    dimension.
     """
     if not lineage:
         return {}
@@ -127,29 +111,21 @@ class ArmSeries:
     selection-stage slot grade against SPY).
 
     ``misses`` holds dates on which this arm was expected to produce and did
-    not. They are excluded from every window — a miss is not a zero — but
-    they are carried so the artifact can report them.
+    not. They are excluded from every window, but carried so the artifact can
+    report them.
 
-    ``lineage`` is the **slot's own** provenance for this series, and the
-    engine never reads it. It maps a dimension name the slot chooses — the
-    M slot uses ``feature_version`` — to the DISTINCT values that dimension
-    took across the dates in ``scores``. One value means the whole series
-    rests on one upstream version; two or more means it spans a change, and
-    that is the fact a verdict surface has to carry (see
-    :class:`nousergon_lib.arena.ladder.ScoreLadder`, which emits it).
+    ``lineage`` is the slot's own provenance for this series, and the engine
+    never reads it. It maps a dimension name the slot chooses to the DISTINCT
+    values that dimension took across the dates in ``scores``. One value means
+    the whole series rests on one upstream version; two or more means it spans
+    a change (see :class:`nousergon_lib.arena.ladder.ScoreLadder`, which emits
+    it).
 
-    **Why it is an opaque map and not a ``feature_version`` field.** This
-    engine scores four slot kinds and only one of them reads a feature layer
-    at all. A ``feature_version`` on a slot-agnostic contract would make the
-    engine know about a specific consumer, which is forbidden: address the
-    capability class — "a slot has provenance" — not
-    the consumer. Nothing in this package inspects a key or a value.
-
-    It records WHICH values, not which date took which. The per-date
-    attribution already exists, once, in the produce run's manifest
-    ``inputs[]``; duplicating it here would create a second copy that can
-    disagree with the first. What the verdict surface could not answer
-    before, and now can, is "one version or several".
+    It is an opaque map rather than a ``feature_version`` field because only
+    one slot kind reads a feature layer, and the contract must not name a
+    consumer. It records WHICH values, not which date took which: the
+    per-date attribution already exists once, in the produce run's manifest
+    ``inputs[]``, and a second copy could disagree with it.
     """
 
     arm_id: str
@@ -211,14 +187,12 @@ class PairedWindow:
     unmeasurable_reason: str | None = None
     #: Each arm's own information ratio ON THIS WINDOW — see
     #: :func:`_information_ratio`. STORED rather than computed on demand
-    #: because :meth:`to_dict` emits only aggregates and :meth:`from_dict`
-    #: therefore has no per-date series to recompute them from: a reader
-    #: reconstructing a cycle must get back the ratio that DECIDED it, not a
-    #: null standing in for a number the artifact actually carried.
+    #: because :meth:`to_dict` emits only aggregates, so :meth:`from_dict` has
+    #: no per-date series to recompute them from: a reader reconstructing a
+    #: cycle must get back the ratio that DECIDED it.
     #:
     #: Left as None by a caller, they are derived from ``scores_a``/``scores_b``
-    #: in ``__post_init__``, so every construction from real per-date data is
-    #: correct by construction and no call site can forget to pass them.
+    #: in ``__post_init__``, so no call site can forget to pass them.
     information_ratio_a: float | None = None
     information_ratio_b: float | None = None
 
@@ -265,16 +239,14 @@ class PairedWindow:
         """``information_ratio_a - information_ratio_b``, or None when either
         leg is unestimable.
 
-        WHY A SLOT WOULD DECIDE ON THIS. When arms in a slot are allowed
-        DIFFERENT widths on purpose — the "what does depth cost?" experiment —
-        a raw mean selects for concentration rather than skill, because mean
-        alpha per name declines with depth whenever a ranking carries any
-        signal. IR ~= IC x sqrt(breadth) prices that: a narrow arm must beat a
-        wider one by enough to pay for the dispersion its concentration bought.
+        Where a slot allows arms of DIFFERENT widths, a raw mean selects for
+        concentration rather than skill, because mean alpha per name declines
+        with depth whenever a ranking carries any signal. IR ~= IC x
+        sqrt(breadth) prices that: a narrow arm must beat a wider one by
+        enough to pay for the dispersion its concentration bought.
 
         None rather than a signed default: an arm whose IR cannot be estimated
-        has not lost the comparison, it has not been in one, and a slot ranking
-        on this must be able to tell the two apart.
+        has not lost the comparison, it has not been in one.
         """
         a, b = self.information_ratio_a, self.information_ratio_b
         return None if a is None or b is None else a - b
@@ -301,33 +273,18 @@ class PairedWindow:
     def from_dict(cls, data: Mapping[str, object]) -> PairedWindow:
         """The inverse of :meth:`to_dict` — for a READER, not a re-scorer.
 
-        ``to_dict`` never serialises the per-date ``dates``/``diffs``/
-        ``scores_a``/``scores_b`` — only the aggregates a decision reader
-        needs (``n_dates``, ``weeks``, ``start_date``, ``end_date``,
-        ``mean_diff``). Every property this class exposes (``n_dates``,
-        ``weeks``, ``start_date``, ``end_date``, ``mean_diff``,
-        ``measurable``) is derived from those four sequences, so
-        reconstructing a window that answers them identically requires
-        *some* sequence to sit behind each property — not the original one,
-        which was never retained.
+        Every property here is derived from the per-date sequences that
+        ``to_dict`` never serialises, so the reconstruction is synthetic.
+        ``dates`` is ``start_date`` repeated up to ``end_date`` so
+        ``len(dates) == n_dates`` and the endpoints match; ``weeks`` comes
+        from those two endpoints alone (:func:`span_weeks`), so the filler
+        never affects it. ``diffs`` is ``(mean_diff,)``, which makes
+        ``mean_diff`` exact without inventing a per-date series that the
+        artifact never stored. ``scores_a``/``scores_b`` are left empty.
 
-        The reconstruction is synthetic and deliberately documented as such:
-        ``dates`` is filled with ``start_date`` repeated up to ``end_date``
-        so ``len(dates) == n_dates`` and ``dates[0]``/``dates[-1]`` match
-        (``weeks`` is computed from those two endpoints alone — see
-        :func:`span_weeks` — so the filler in between never affects it).
-        ``diffs`` is the single-element tuple ``(mean_diff,)`` rather than
-        ``n_dates`` values that would have to average to it: a caller
-        cannot recover the original per-date differences from an artifact
-        that never stored them, and re-deriving a *plausible* per-date series
-        would be a fabrication. A one-element series makes ``mean_diff``
-        exact (``sum((x,)) / 1 == x``) without pretending to be the real
-        one. ``scores_a``/``scores_b`` are never read by anything outside
-        this class's own construction and are left empty.
-
-        Callers that need the real per-date series must recompute it from
-        the underlying score series (`nousergon_lib.arena.window
-        .pair_on_common_window`), never from this artifact.
+        A caller that needs the real per-date series must recompute it from
+        the score series (``pair_on_common_window``), never from this
+        artifact.
         """
         unmeasurable_reason = data.get("unmeasurable_reason")
         if unmeasurable_reason is not None:
@@ -340,9 +297,8 @@ class PairedWindow:
                 scores_b=(),
                 unmeasurable_reason=str(unmeasurable_reason),
             )
-        # The stored ratios, restored verbatim. They cannot be recomputed here
-        # — `to_dict` emits no per-date scores — and a reader reconstructing a
-        # cycle must get back the number that DECIDED the pointer.
+        # The stored ratios, restored verbatim: `to_dict` emits no per-date
+        # scores, so they cannot be recomputed here.
         numbers = cast("Mapping[str, float | None]", data)
         ir_a = numbers.get("information_ratio_a")
         ir_b = numbers.get("information_ratio_b")
@@ -374,9 +330,9 @@ class PairedWindow:
 def _information_ratio(scores: Sequence[float]) -> float | None:
     """Mean over SAMPLE standard deviation, or None where neither is defined.
 
-    Deliberately NOT annualised. Annualising assumes independent periods, and
-    a slot's cohort dates routinely overlap — scaling by sqrt(periods) there
-    would report a ratio inflated by the overlap rather than by skill.
+    Not annualised: annualising assumes independent periods, and cohort dates
+    routinely overlap, so scaling by sqrt(periods) would report a ratio
+    inflated by the overlap rather than by skill.
     """
     n = len(scores)
     if n < 2:
@@ -395,15 +351,14 @@ def pair_on_common_window(
 ) -> PairedWindow:
     """Pair two arms per date over the LONGEST window on which both produced.
 
-    This is the decision statistic's only input. The window is the full
-    intersection of both arms' scored dates — "longest" is not a search over
-    candidate windows, it is the single deterministic window the two arms
-    share, which is why the horizon ladder is not a multiple-comparison
-    problem (see :mod:`nousergon_lib.arena.ladder`).
+    The window is the full intersection of both arms' scored dates: not a
+    search over candidate windows but the single deterministic window the two
+    arms share, so the horizon ladder is not a multiple-comparison problem
+    (see :mod:`nousergon_lib.arena.ladder`).
 
-    Returns an unmeasurable :class:`PairedWindow` — never raises — when the
-    intersection is smaller than ``min_dates``, carrying the reason so the
-    caller can record ``unmeasurable``.
+    An intersection smaller than ``min_dates`` yields an unmeasurable
+    :class:`PairedWindow` (never a raise), carrying the reason so the caller
+    can record ``unmeasurable``.
     """
     if min_dates < 1:
         raise ValueError(f"min_dates must be >= 1; got {min_dates}")
