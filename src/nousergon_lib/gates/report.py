@@ -1,47 +1,29 @@
 """The system-agnostic core of a daily accountability report.
 
-Lifted from `crucible`, so a second system — a data collector in another
-repository — can publish a daily report without a second copy of the defect
-classes crucible already paid for in incidents.
+The parts that are true of any daily report that reads artifacts it does not own
+and pushes a pointer at an operator: the staleness headline, the three-way
+present/absent/denied classifier, the previous-reading diff, the clause
+withholding, the wire budget, the delivery call, the trigger resolution and the
+history index. A caller's own vocabulary — phases, keys, forbidden tokens, the
+tracker repository — is always a parameter.
 
-What moved is the part that is TRUE OF ANY daily report that reads artifacts
-it does not own and pushes a pointer at an operator: the staleness headline,
-the three-way present/absent/**denied** classifier, the previous-reading
-diff, the clause-withholding mechanism, the wire budget, the delivery call,
-the trigger resolution, and the rolling history index. What did NOT move is
-any caller's vocabulary — no phase list, no ladder key, no board key, no
-forbidden-token set, no tracker repository. Every one of those is a
-parameter, which is the whole test of whether the lift was honest.
+Four rules, each enforced below:
 
-The reasoning in the docstrings below is the original's, kept in meaning
-rather than in words, because it is the part that was paid for in outages
-rather than in design:
+* Absent and denied are different facts. A store may answer 403 for a missing
+  key when the caller also lacks ``s3:ListBucket``, so rendering a denial as
+  absence hides a permission gap behind a normal-looking report.
+* The wire budget is spent on the wire body, which the transport measures on
+  ``len()`` before escaping, prefix included. Over budget RAISES; it never
+  truncates.
+* A delivery is never silent: a report the recipient is not shown has not been
+  delivered.
+* A clause withheld by a caller's policy is replaced by a marker counting it,
+  never dropped.
 
-* **Absent and DENIED are different facts.** One early live run died
-  `AccessDenied` reading an OPTIONAL artifact, and S3 answers 403 for a
-  MISSING key when the caller also lacks `s3:ListBucket` on the prefix.
-  Rendering a denial as absence hides an IAM gap behind a normal-looking
-  report.
-* **The wire budget is spent on the wire body, and the body is not what a
-  caller hands over.** `krepis.alerts.publish` prepends
-  ``[SEV] source: `` and the transport truncates on ``len()`` BEFORE
-  escaping — measured, a 4117-character body plus a 37-character prefix
-  POSTed at 4152 and was refused ``400 message is too long``, which is not
-  an entity-parse error, so krepis' plain-text retry never fired and the
-  report was not delivered at all. Over budget RAISES; it never truncates.
-* **Delivery is not silent.** A delivery sent ``silent=True`` alongside the
-  day's other alerts is not shown to the recipient, and the manifest read
-  ``ok`` while they never saw it. A report the recipient does not see is the
-  accountability gap the job exists to close, one layer down.
-* **Withheld, never silently dropped.** A clause removed by a caller's
-  policy is REPLACED by a marker counting it, so a reader can see that the
-  source said something this surface refused to repeat.
-
-**Ordering invariant, owned by the caller and tested on both sides.** The
-tracker comment is posted BEFORE the headline is rendered, because the
-headline's indispensable content is that comment's permalink. Both tracker
-calls raise, so a failed post means the job's manifest is ``failed`` and NO
-message is sent.
+The caller owns one ordering rule: the tracker comment is posted BEFORE the
+headline is rendered, because the headline's indispensable content is that
+comment's permalink. Both tracker calls raise, so a failed post leaves the
+manifest ``failed`` and sends no message.
 """
 
 from __future__ import annotations
@@ -86,41 +68,38 @@ __all__ = [
 
 
 #: A trigger name that is safe as one segment of a store key. The value is
-#: written to the store as a KEY (``trigger.<name>``), so a predicate over it
-#: is an ``exists`` op with no body parse — which is only sound if the name
-#: cannot carry a separator.
+#: written as a KEY (``trigger.<name>``), so a predicate over it is an
+#: ``exists`` op with no body parse — which is only sound if the name cannot
+#: carry a separator.
 TRIGGER_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
-#: What a run whose starter said nothing is recorded as. A DECLARED value,
-#: not a swallow: it is written like any other trigger, so a run whose starter
-#: is unknown is VISIBLE as unknown rather than missing, and it satisfies no
-#: predicate asking for a schedule.
+#: What a run whose starter said nothing is recorded as: a declared value,
+#: written like any other trigger, so such a run is visible as unknown rather
+#: than missing and satisfies no predicate asking for a schedule.
 TRIGGER_UNKNOWN = "unknown"
 
 #: Where the trigger is read from, in priority order, before a caller's own
 #: override variable is appended by :func:`resolve_trigger`.
 #:
-#: ``GITHUB_EVENT_NAME`` FIRST, and that ordering is the whole provenance
-#: argument: GitHub Actions sets it itself on every run, and ``GITHUB_*`` is a
-#: reserved prefix a workflow's own ``env:`` block cannot override. A human
-#: who dispatches the report therefore cannot produce evidence saying a
-#: schedule did.
+#: ``GITHUB_EVENT_NAME`` FIRST, and that ordering is the provenance argument:
+#: GitHub Actions sets it itself on every run, and ``GITHUB_*`` is a reserved
+#: prefix a workflow's own ``env:`` block cannot override. A human who
+#: dispatches the report therefore cannot produce evidence saying a schedule
+#: did.
 TRIGGER_VARS: tuple[str, ...] = ("GITHUB_EVENT_NAME",)
 
-#: What replaces the clauses a caller's policy withholds. The COUNT is
-#: rendered in their place: a clause that vanished without a trace is
-#: indistinguishable from a source that never carried it, which is the defect
-#: the whole instrument exists to remove one layer down.
+#: What replaces the clauses a caller's policy withholds; the count is
+#: rendered in their place, because a clause that vanished without a trace is
+#: indistinguishable from a source that never carried it.
 WITHHELD_MARKER = "[{n} clause{s} withheld — {note}]"
 
 #: What a history index renders where a cell was not filed.
 _MISSING_CELL = "—"
 
 #: Recognises the trading-day segment of a history-row key, so a row that
-#: could not be PARSED still lands under the day it belongs to rather than
-#: under an opaque key. Deliberately a segment match, not a substring search
-#: anywhere in the key: a bucket or prefix carrying a date would otherwise
-#: capture every row in the listing.
+#: could not be PARSED still lands under the day it belongs to. Deliberately a
+#: segment match, not a substring search: a bucket or prefix carrying a date
+#: would otherwise capture every row in the listing.
 _DAY_IN_KEY_RE = re.compile(r"(?:^|/)(\d{4}-\d{2}-\d{2})(?:/|$)")
 
 
@@ -137,8 +116,8 @@ class UndeliveredError(RuntimeError):
     """The report was rendered and did not reach the operator.
 
     A distinct type so a manifest's ``reason`` names the failure rather than a
-    transport's stringified internals, and so a caller cannot confuse it with
-    a failure to READ the inputs — those two want different responses.
+    transport's internals, and so a caller cannot confuse it with a failure to
+    READ the inputs — those two want different responses.
     """
 
 
@@ -147,10 +126,9 @@ def wire_length(text: str) -> int:
 
     Under ``parse_mode="HTML"`` the caller owns the markup and the transport
     escapes nothing for it, so what a caller renders IS the wire body and
-    ``len()`` is exact rather than a lower bound. Kept as a named function,
-    not inlined as ``len()`` at every call site, so the budget's unit of
-    measure stays one declared thing if a future parse mode needs a different
-    rule again.
+    ``len()`` is exact rather than a lower bound. Named rather than inlined so
+    the budget's unit of measure stays one declared thing if a future parse
+    mode needs a different rule.
     """
     return len(text)
 
@@ -161,8 +139,8 @@ def escape(text: str) -> str:
     `krepis.telegram.escape_html` is the ONE escaper: a second implementation
     here would let this module's idea of "escaped" drift from what
     `send_message` assumes the caller already did. Imported lazily, like every
-    krepis reference in this package — a caller that only RENDERS a report
-    should not need an HTTP client on the import path.
+    krepis reference here — a caller that only RENDERS a report should not need
+    an HTTP client on the import path.
     """
     from krepis.telegram import escape_html  # noqa: PLC0415 - lazy on purpose
 
@@ -174,11 +152,9 @@ def transport_prefix(*, severity: str, source: str) -> str:
 
     Composed from the same two values :func:`deliver` publishes under rather
     than restated as a literal, so the two cannot drift. krepis exposes no
-    public formatter (`_format_message` is private, and importing a private
-    symbol would make this budget silently wrong the day it is renamed), so
-    `tests/test_gates_report.py` PINS this against krepis' real output by
-    calling that formatter from the test — a disagreement fails a test
-    instead of dropping a report.
+    public formatter, so `tests/test_gates_report.py` PINS this against
+    krepis' real output — a disagreement fails a test instead of dropping a
+    report.
     """
     return f"[{severity.upper()}] {source}: "
 
@@ -186,9 +162,9 @@ def transport_prefix(*, severity: str, source: str) -> str:
 def wire_budget(*, severity: str, source: str, max_chars: int) -> int:
     """How many characters of BODY fit, once the transport prefix is paid for.
 
-    See the module docstring: the 4152-character refusal that made this
-    arithmetic exist was a body of 4117 plus a prefix of 37, and the failure
-    mode is total — the report was not delivered at all, and no retry fired.
+    The failure this arithmetic prevents is total: a body that overshoots the
+    transport's limit is refused whole, so the report is not delivered at all
+    and no retry fires.
     """
     return max_chars - wire_length(transport_prefix(severity=severity, source=source))
 
@@ -216,10 +192,9 @@ class Read:
 
     Three outcomes because absent and denied are different facts about an
     artifact this job does not own and cannot write. Reporting a denied read
-    as absent hides an IAM gap behind a normal-looking report, and it is
-    exactly what happened live before the fix this lift carries — S3 returns
-    403 for a missing key when the caller also lacks ``s3:ListBucket`` on the
-    prefix, so absence is a LISTING, not a get.
+    as absent hides a permission gap behind a normal-looking report: S3
+    returns 403 for a missing key when the caller also lacks ``s3:ListBucket``
+    on the prefix, so absence is a LISTING, not a get.
     """
 
     document: JSONDocument | None
@@ -273,9 +248,8 @@ class _BytesStore(Protocol):
 def _fetch_document(store: object, key: str) -> JSONDocument:
     """``key`` as a JSON object, however this store spells "fetch".
 
-    The contract names ``get_json``; `nousergon_lib.gates.store.GateStore` —
-    the protocol this package's engine already reads through — names
-    ``get_bytes``. Both are accepted so the two halves of the same package
+    The contract names ``get_json``; `nousergon_lib.gates.store.GateStore`
+    names ``get_bytes``. Both are accepted so the two halves of this package
     agree about what a store is, and neither adopter has to carry an adapter
     whose only job is renaming one method.
     """
@@ -300,12 +274,12 @@ def read_optional(store: object, key: str) -> Read:
     FAILURE MODES SWALLOWED: a missing key, a malformed document, and a
     botocore read failure that is not a not-found (``AccessDenied``, a
     throttle, a network failure before the request reached the service) are
-    all REPORTED rather than raised, because a corrupt or unreachable
-    optional artifact must not stop today's report from going out — the
-    report is the thing that would tell somebody it is broken. RECORDING
-    SURFACE: ``.reason`` and ``.denied_code``, which a caller renders verbatim
-    into the delivered message, so every swallow here is visible on the
-    operator's phone rather than only in a log.
+    REPORTED rather than raised, because a corrupt or unreachable optional
+    artifact must not stop today's report from going out — the report is the
+    thing that would tell somebody it is broken. RECORDING SURFACE:
+    ``.reason`` and ``.denied_code``, which a caller renders verbatim into the
+    delivered message, so every swallow here is visible on the operator's
+    phone rather than only in a log.
 
     A ``NoSuchKey``/``404``-coded failure is still ABSENT, not denied: a store
     that normalizes that shape to ``KeyError`` and one that re-raises the
@@ -359,11 +333,9 @@ def staleness(
     confident about an age that was never measured.
 
     ``prefix`` is the alarm word the line opens with. It is a parameter and
-    not a constant because a caller migrating onto this function has a live
-    surface whose first line an operator already recognises, and changing that
-    word as a side effect of consolidating two implementations is exactly the
-    un-shipped behaviour this lift exists to avoid. It is the ALARM, not a
-    label: a caller may spell it for its own artifact, never soften it.
+    not a constant so a caller whose operator already recognises its own word
+    keeps it. It is the ALARM, not a label: a caller may spell it for its own
+    artifact, never soften it.
     """
     if generated_at is None or not str(generated_at).strip():
         return f"{prefix}: {label} carries no generated_at, so the age of every reading below is unknown."
@@ -460,17 +432,13 @@ def moved_since(
 
     A row present before and gone now reads ``VANISHED``; a row that appeared
     reads ``ABSENT`` on the left. Both are named rather than skipped, because
-    a row LEAVING a board is the change most worth seeing and a diff that only
-    reports rows present in both would be silent about it.
+    a row LEAVING a board is the change most worth seeing.
 
-    **``defer`` separates a state change from a schedule phase.**
-    A blind state diff counted 30 component rows that were RUNNING at one
-    render as having "moved" against a board rendered after the work
-    finished — a number that is arithmetically correct and reads as news when
-    none of it is. A caller passes the predicate for its own vocabulary
-    (crucible's is
-    ``crucible.console.classify.not_yet_due`` over ``component_state``), and
-    the rows it names go to :attr:`MovedResult.deferred` instead of being
+    **``defer`` separates a state change from a schedule phase.** A blind
+    state diff counts a component that was RUNNING at one render as having
+    "moved" against a board rendered after the work finished — arithmetically
+    correct and not news. A caller passes the predicate for its own vocabulary,
+    and the rows it names go to :attr:`MovedResult.deferred` instead of being
     counted as moves. They are RENDERED, separately and with their count — a
     deferred row dropped silently would be the same blindness pointed the
     other way.
@@ -530,15 +498,14 @@ def filter_withheld_clauses(
     **Withheld, never silently dropped.** The count of removed clauses is
     rendered in their place (:data:`WITHHELD_MARKER`), so a reader can see
     that the source said something this surface refused to repeat and go read
-    the source. A clause that vanished without a trace is indistinguishable
-    from a source that never carried it.
+    the source.
 
     **Clean text is passed through byte for byte.** A scrubber that rewrote
     detail it had no objection to would make the report an unfaithful copy of
-    the thing it reports on, which is worse than the defect it fixes. Escaping
-    is NOT done here: the same filtered text is rendered into a Markdown
-    comment body and into an HTML wire body, and only the second one escapes
-    — a shared escape here would print literal ``&amp;`` in the first.
+    the thing it reports on. Escaping is NOT done here: the same filtered text
+    is rendered into a Markdown comment body and into an HTML wire body, and
+    only the second one escapes — a shared escape here would print literal
+    ``&amp;`` in the first.
 
     ``note`` names WHOSE rule withheld it, because a marker that says only
     "withheld" tells a reader nothing about where to go and ask.
@@ -658,13 +625,13 @@ def _destination(*, destination: str | None, destination_override_var: str | Non
 
     `krepis.alerts.resolve_destination` routes a non-``error`` severity to the
     LOG chat when one is configured, and reaches the operator chat only
-    through its documented "no log chat configured" fallback. A report lands
-    on the operator's chat today by the ABSENCE of a fleet-wide setting, and
-    the day someone configures one it would move off that chat with the job's
-    manifest still reading ``ok`` — a delivery that silently changed audience.
-    So the destination is passed by name, from krepis' own constant rather
-    than a literal here, and the routing is a decision in the diff instead of
-    a property of the environment.
+    through its documented "no log chat configured" fallback. The day someone
+    configures a fleet-wide log chat, an automatically resolved destination
+    would move the report off the operator chat with the manifest still
+    reading ``ok`` — a delivery that silently changed audience. So the
+    destination is passed by name, from krepis' own constant rather than a
+    literal here, and the routing is a decision in the diff instead of a
+    property of the environment.
     """
     if destination:
         return destination
@@ -692,12 +659,11 @@ def deliver(
 
     **The return value is the destination the transport says it reached**, not
     the one this function asked for. A caller records it on its run manifest,
-    and the two are not the same claim: krepis resolves what it was handed,
-    and a manifest that recorded the REQUEST would keep reading ``ok`` on the
-    day the resolution changed underneath it — which is the silent
-    audience-change this function's explicit ``destination`` already refuses
-    one step earlier. It falls back to the transport's own name when the
-    result does not say, never to the requested value.
+    and the two are not the same claim: a manifest that recorded the REQUEST
+    would keep reading ``ok`` on the day the resolution changed underneath it
+    — the same silent audience change ``destination`` already refuses one step
+    earlier. It falls back to the transport's own name when the result does
+    not say, never to the requested value.
 
     ``transport`` substitutes the publish call for one test or one tier. The
     module attribute :func:`_krepis_publish` is substitutable too; the
@@ -709,9 +675,8 @@ def deliver(
     channel someone mutes.
 
     **It notifies.** A delivery sent ``silent=True`` into the operator chat
-    under the day's CI-failure alerts is not shown to the recipient; the
-    manifest read ``ok`` and the report went unread. One push per day is the
-    accepted cost.
+    under the day's other alerts is not shown to the recipient, while the
+    manifest reads ``ok``. One push per day is the accepted cost.
 
     **No dedup key.** `krepis.alerts.publish` suppresses a repeat within its
     window, and this message is SUPPOSED to arrive every day even when it is
