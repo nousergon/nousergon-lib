@@ -12,16 +12,8 @@ other side: address a capability class or a registry model group through the
 router -- never a model ID, a base URL, a provider name, or an SDK client
 constructed at the call site.
 
-**What this replaces, and why the replacement is the point.** The fleet had
-``scripts/openrouter_guard.py`` (I6564/I6367, Brian's 2026-08-03 OpenRouter
-ruling) and then ``scripts/anthropic_guard.py`` (I9263, today's Anthropic
-ruling) -- the second a near-verbatim copy of the first with the provider's
-name swapped. That architecture costs one new script + one new reusable
-workflow + one new allowlist file + one new per-repo caller for EVERY
-provider, so provider N+1 is always undetected until someone notices by
-hand. Direct ``anthropic.Anthropic(...)`` construction in
-``crucible-research``'s eval-judge handlers survived every guard the fleet
-had for exactly this reason: the guard was scoped to a different vendor.
+**One guard for every vendor.** A guard per vendor needs a script, a workflow,
+an allowlist and a caller for each, so the next vendor is always undetected.
 
 So the provider is DATA here, not code. Adding a provider is one entry in
 ``PROVIDERS`` below and nothing else -- no new file, no new workflow, no new
@@ -38,7 +30,9 @@ allowlist entry is specific about which vendor linkage it is clearing:
                    three catch its supporting furniture. Imports of a row's
                    ``py_modules`` / ``npm_packages`` are found by Semgrep, not
                    by text (see ``sdk_imports``).
-  ``env_key``      a provider credential env-var name being read.
+  ``env_key``      a provider credential env-var name being read, in any case:
+                   ``settings.openai_api_key`` reads the same variable
+                   through a settings class.
   ``base_url``     a provider hostname literal.
   ``base_url_env`` an env-var name that REPOINTS a client's base URL
                    (``ANTHROPIC_BASE_URL``, ``OPENAI_BASE_URL``). Addressing
@@ -110,7 +104,7 @@ flip -- baseline measured 2026-09-08 against all 15 current callers, 6 with
 legitimate pre-existing matches, 9 clean).
 
 Docs and markdown are excluded by default (``--include-docs`` to override),
-same rationale both predecessor guards carried: this fleet's policy library
+as this fleet's policy library
 discusses every one of these vendors constantly as a TOPIC, and prose is not
 linkage. **Comments are excluded for the same reason** (I9295): prose after a
 ``#`` or ``//`` is not an execution surface, and the file it sits in does not
@@ -390,8 +384,8 @@ class Provider:
 
 
 #: When everything this script did not detect before starts to fail: new rows,
-#: imports, npm dependencies, added distributions and added file suffixes (see
-#: `_starts`). What failed before keeps failing.
+#: imports, npm dependencies, added distributions, added file suffixes and
+#: credential names in lower case (see `_starts`). What failed before keeps failing.
 _FLEET_BASELINE_DATE = _dt.date(2027, 1, 31)
 
 PROVIDERS: tuple[Provider, ...] = (
@@ -615,7 +609,7 @@ def _starts(klass: str, rel: str, found: str | None = None) -> _dt.date | None:
     ) or (
         klass.endswith(f":{CLASS_DIST}")
         and re.fullmatch(_dist_boundary(*row.added_modules, "-"), found, re.IGNORECASE) is not None
-    )
+    ) or (klass.endswith(f":{CLASS_ENV_KEY}") and not found.isupper())
     return _FLEET_BASELINE_DATE if added else None
 
 
@@ -636,9 +630,10 @@ def compile_patterns(
                 continue
             # Hostnames match case-insensitively (a URL authority is not
             # case-sensitive), and so does `dist` (PEP 503 normalization
-            # lowercases a distribution name); env-var names and SDK symbols
-            # match EXACTLY, because case is meaning there.
-            flags = re.IGNORECASE if klass in (CLASS_BASE_URL, CLASS_DIST) else 0
+            # lowercases a distribution name). So do credential names: a
+            # settings class reads OPENAI_API_KEY into `openai_api_key`. SDK
+            # symbols and base-URL variables match EXACTLY.
+            flags = re.IGNORECASE if klass in (CLASS_ENV_KEY, CLASS_BASE_URL, CLASS_DIST) else 0
             out.append((pattern_class(name, klass), re.compile(raw, flags)))
     return tuple(out)
 
@@ -663,7 +658,7 @@ DEFAULT_EXTENSIONS = frozenset({
     ".yaml", ".yml", ".json", ".toml", ".cfg", ".ini",
     # Non-code EXECUTION surfaces. A launchd plist or a systemd unit that
     # exports a provider credential is a live call site with no source file,
-    # and neither predecessor guard looked at them.
+    # and no earlier guard looked at them.
     ".plist", ".service", ".timer",
 }) | _ADDED_SUFFIXES
 DOC_EXTENSIONS = frozenset({".md", ".mdx", ".rst", ".txt"})
@@ -1007,8 +1002,7 @@ def read_tracked(
 
 # -- the scanner never scans itself -----------------------------------------
 #
-# Inherited as a PROPERTY from openrouter_guard.py (alpha-engine-config-I9111):
-# every pattern this module detects is necessarily written out in this module
+# A PROPERTY, not a path list (alpha-engine-config-I9111): every pattern this module detects is necessarily written out in this module
 # and in the tests that exercise it, so self-scanning would generate one
 # allowlist entry per pattern class forever -- and here that is 33 of them,
 # growing with every provider added. Both signals are structural: a production

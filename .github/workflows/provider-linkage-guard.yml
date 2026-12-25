@@ -11,16 +11,8 @@ name: Provider direct-linkage guard
 # parallel setups, it should all funnel through the krepis router."
 # Tracker: alpha-engine-config-I9263.
 #
-# WHY THIS REPLACES THE PER-VENDOR GUARDS. The fleet reached this point with
-# `openrouter-guard.yml` (I6564, the 2026-08-03 OpenRouter ruling) and was
-# about to add `anthropic-guard.yml` (the 2026-08-29 Anthropic ruling) -- a
-# near-verbatim copy with the vendor name swapped. That shape costs a new
-# script, a new reusable workflow, a new allowlist file and a new caller in
-# every repo for EVERY vendor, so vendor N+1 is always undetected. Direct
-# direct Anthropic SDK-client construction in three of crucible-research's
-# eval-judge Lambda handlers passed every guard the fleet had, for exactly
-# that reason. Here the vendor is DATA: `PROVIDERS` in
-# scripts/provider_linkage_guard.py. Adding one is a table row, not a repo.
+# The vendor is DATA: `PROVIDERS` in scripts/provider_linkage_guard.py. Adding
+# one is a table row, not a repo.
 #
 # EXCLUDED entirely: `krepis` -- the router's own repo, holding the single
 # legitimate declared provider adapter (`krepis/src/krepis/llm.py`
@@ -41,8 +33,7 @@ name: Provider direct-linkage guard
 # so a caller declaring the same bare `${{ github.workflow }}-...` group
 # this workflow's own top-level `concurrency:` block uses lands in the
 # identical group and GitHub kills the run with zero jobs and no check --
-# the defect that kept alpha-engine-config's first openrouter-guard caller
-# dead for 35 runs (alpha-engine-config-I7862, I7864).
+# the defect that kept one repo's first guard caller dead for 35 runs (alpha-engine-config-I7862, I7864).
 #
 #   name: Provider direct-linkage guard
 #   on:
@@ -111,7 +102,7 @@ jobs:
 
       # Under workflow_call the checkout above gets the CALLER's repo. The
       # script lives here, so fetch it separately (unpinned, matching
-      # openrouter-guard.yml and action-pin-guard.yml: the consumer pins the
+      # action-pin-guard.yml: the consumer pins the
       # SKELETON, not the script -- a fix to the script, or a newly covered
       # vendor, should not wait on every consumer's pin bump) and leave CWD
       # at the caller's checkout.

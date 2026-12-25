@@ -81,7 +81,7 @@ jobs:
       # The script ref FLOATS by decision (alpha-engine-config-I9118, option
       # (c)); every run records the nousergon-lib commit and script sha256 it
       # executed, so a fleet-wide verdict change after a merge here is
-      # traceable to the script that moved (see openrouter-guard.yml).
+      # traceable to the script that moved (see provider-linkage-guard.yml).
       - name: Record the guard script this run executed
         env:
           SCRIPT: _nousergon-lib-script/scripts/check_action_pins.py
