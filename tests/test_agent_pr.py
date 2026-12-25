@@ -338,11 +338,12 @@ def test_session_is_told_why_nothing_was_merged(monkeypatch, capsys, last, concl
 
 
 @pytest.fixture
-def push(case, tmp_path, capsys):
+def push(case, tmp_path, capsys, monkeypatch):
     """An agent's own clone. ``push(branch)`` sends its commits; ``push.commit(file)`` adds one."""
     work = tmp_path / "work"
     origin = tmp_path / "acme" / "app.git"
     work.mkdir()
+    monkeypatch.chdir(tmp_path)
     _git(work, "clone", "-q", "-b", "main", str(origin), ".")
 
     class Push:
@@ -357,7 +358,7 @@ def push(case, tmp_path, capsys):
 
         def __call__(self, branch: str, what: str = "origin/main..main") -> dict[str, object]:
             _git(work, "bundle", "create", "-q", str(tmp_path / "sent"), *what.split())
-            return case.run("push", head=branch, bundle=str(tmp_path / "sent"))
+            return case.run("push", head=branch, bundle="sent")
 
         def there(self, branch: str) -> str:
             return _git(origin, "for-each-ref", "--format=%(objectname)", f"refs/heads/{branch}")
@@ -439,6 +440,22 @@ def test_a_merge_takes_an_older_workflow_through_the_push(push, tmp_path, monkey
     _merge_that_takes_back(tmp_path / "acme" / "app.git", ".github/workflows/ci.yml", monkeypatch)
     _git(push.root, "fetch", "-q", "origin")
     assert push("claude/fix", "origin/main..origin/fix").get("reason") == "changes_a_workflow"
+
+
+def test_a_deleted_workflow_hides_behind_a_conflict_with_main(push, tmp_path):
+    origin, file = tmp_path / "acme" / "app.git", ".github/workflows/ci.yml"
+    _git(origin, "checkout", "-q", "main")
+    (origin / file).parent.mkdir(parents=True)
+    for text in ("one\n", "two\n"):
+        (origin / file).write_text(text)
+        _git(origin, "add", ".")
+        _git(origin, "commit", "-qm", "work")
+    _git(push.root, "fetch", "-q", "origin")
+    _git(push.root, "reset", "-q", "--hard", "origin/main~1")
+    _git(push.root, "rm", "-q", file)
+    _git(push.root, "commit", "-qm", "delete")
+    assert push("claude/fix")["reason"] == "conflicts_with_main"
+    assert push.there("claude/fix") == ""
 
 
 def test_a_merge_takes_an_older_limit_past_the_red_lines(case, tmp_path, monkeypatch):

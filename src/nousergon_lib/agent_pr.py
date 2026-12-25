@@ -149,12 +149,13 @@ class Clone:
 
     def merged(self, base: str, head: str) -> str:
         """The tree that merging ``head`` into ``base`` gives. Unlike a diff from one merge base, it also shows what
-        a merge commit inside ``head`` took back. A conflict (exit 1) leaves its marks in the tree."""
+        a merge commit inside ``head`` took back. A conflict (exit 1) is refused: Git's tree then holds only one side
+        of it, so it can hide what ``head`` changes."""
         try:
-            return self.git("merge-tree", "--write-tree", base, head).split("\n", 1)[0]
+            return self.git("merge-tree", "--write-tree", base, head)
         except subprocess.CalledProcessError as exc:
             if exc.returncode == 1:
-                return str(exc.stdout).split("\n", 1)[0]
+                raise Stopped("refused", "conflicts_with_main") from None
             raise
 
     def says(self, *args: str) -> bool:
@@ -181,7 +182,7 @@ def push_branch(repo: Repository, *, branch: str, bundle: Path) -> Json:
                   *([f"{ref}:refs/heads/there"] if there else []), login=True)
         try:
             # The names in a bundle are the caller's text, so only the commit is used.
-            sent = [line.split(" ", 1)[0] for line in clone.git("bundle", "unbundle", str(bundle)).splitlines()]
+            sent = [line.split(" ", 1)[0] for line in clone.git("bundle", "unbundle", str(bundle.absolute())).splitlines()]
             if len(sent) != 1:
                 raise Stopped("refused", "bundle_needs_one_branch")
             clone.git("update-ref", "refs/heads/sent", sent[0])
