@@ -84,6 +84,13 @@ def test_a_caller_that_may_only_push_and_open_merges(asked, monkeypatch, alias, 
     assert all(last == asked.last or last["reason"] == "not_for_this_caller" for last in said.values())
 
 
+def test_a_session_writes_under_the_name_of_another_model_family(asked, monkeypatch):
+    monkeypatch.setenv("AGENT_PR_ALIASES", '{"$LATEST": {"commands": ["push", "open", "merge"], "branches": ["claude/"]}}')
+    assert agent_pr_lambda.handler({**PUSH, "head": "claude/fix"}, CONTEXT)["outcome"] == "ok"
+    assert agent_pr_lambda.handler({**PUSH, "head": "codex/fix"}, CONTEXT)["reason"] == "not_for_this_caller"
+    assert agent_pr_lambda.handler(MERGE, CONTEXT)["outcome"] == "ok"
+
+
 @pytest.mark.parametrize("event", ["push", "open"])
 def test_a_lead_writes_the_branch_of_another_agent(asked, monkeypatch, event):
     monkeypatch.setenv("AGENT_PR_ALIASES", '{"leads": {"commands": ["push", "open"], "branches": ["claude/lead-"]}}')

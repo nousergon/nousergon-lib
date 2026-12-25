@@ -523,6 +523,7 @@ def review(case, tmp_path, capsys):
     """``review(verdict, ...)`` writes a review of the pull request's commit and returns the last step's record."""
     (tmp_path / "review.md").write_text("Reads well.\n")
     case.github.pull["head"] = {**case.github.pull["head"], "ref": "claude/fix"}
+    case.github.pull["user"] = _user("robot[bot]")
 
     def run(verdict: str = "PASS", *, head: str = case.head, reviewer: str = "openai", writer: str = "anthropic") -> dict[str, object]:
         agent_pr.main(["review", f"--config={tmp_path}/app.yaml", "--repo=app", "--pull=7", f"--head={head}", f"--verdict={verdict}",
@@ -547,6 +548,13 @@ def test_a_review_counts_for_another_commit(case, review, verdict, event):
 def test_a_family_passes_its_own_change(case, review, who, reason):
     assert review(**who)["reason"] == reason
     assert case.github.writes == []
+
+
+def test_a_session_gives_its_change_the_branch_name_of_another_family(case, review):
+    case.github.pull["user"] = _user("owner")
+    assert review()["reason"] == "agent_branch_opened_by_no_app"
+    case.github.pull["head"]["ref"] = "fix/by-hand"
+    assert review()["outcome"] == "ok"
 
 
 @pytest.mark.parametrize(("runs", "held", "again"), [

@@ -376,6 +376,9 @@ def review_refusal(pull: Json, *, repo: Repository, head: str, reviewer: Family,
     branch = str(_obj(pull.get("head")).get("ref"))
     if any(branch.startswith(prefix) and family != writer for prefix, family in AGENT_BRANCHES.items()):
         return "branch_names_another_writer"
+    # With a person's login a session could have chosen another family's name; an App takes it from its caller's rights.
+    if branch.startswith(tuple(AGENT_BRANCHES)) and _obj(pull.get("user")).get("type") != "Bot":
+        return "agent_branch_opened_by_no_app"
     return None if reviewer in reviewers(writer) else "reviewer_is_of_the_writers_family"
 
 

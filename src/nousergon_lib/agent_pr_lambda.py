@@ -19,7 +19,8 @@ each function may do, so the one that writes reviews can't merge and the one tha
 the branches it may push or open begin, for example ``{"leads": {"commands": ["push", "open"], "branches":
 ["codex/lead-"]}}``. AWS decides who may call which alias, so a caller that may invoke only ``NAME:leads`` can't merge
 or write another agent's branch. Callers of one alias share its branches: whoever starts several agents behind it gives
-each its own. An alias that it doesn't name answers nothing. The function's own name answers all.
+each its own. An alias that it doesn't name answers nothing. The function's own name answers all,
+or what the entry ``$LATEST`` says: so everybody else can be kept off the branch names of an agent that has its alias.
 
 It prints the last step's JSON line as :mod:`~nousergon_lib.agent_pr` wrote it, and exits 0 when its ``outcome`` is ``ok``.
 The call names the session that asks (``--asked-by``), and every step's log line repeats it as ``actor``: what the caller
@@ -117,11 +118,11 @@ class _Limit(BaseModel):
 
 
 def _answers(function_arn: str, asked: Push | Open | Merge | Review) -> bool:
-    alias = function_arn.split(":")[7:]
-    if alias in ([], ["$LATEST"]):
-        return True
+    alias = (function_arn.split(":")[7:] or ["$LATEST"])[0]
     limits = TypeAdapter(dict[str, _Limit]).validate_json(os.environ.get("AGENT_PR_ALIASES", "{}"))
-    limit = limits.get(alias[0])
+    if alias == "$LATEST" and alias not in limits:
+        return True
+    limit = limits.get(alias)
     return limit is not None and asked.action in limit.commands and (
         isinstance(asked, Merge | Review) or asked.head.startswith(tuple(limit.branches)))
 
