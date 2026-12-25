@@ -13,7 +13,8 @@ The commands run where the App's credentials are, inside the operator's own work
 ``open``, ``merge`` and ``review`` modes say which repositories each command may act on and with which permissions; the token is
 minted for that one repository. What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
 shared rules and the repository's own file on ``main``, as the pull request check reads them. Whether it needs
-a review is :func:`~nousergon_lib.merge_policy.review_required`; the verdict is a comment on the pull request whose
+a review is :func:`~nousergon_lib.merge_policy.review_required`; the verdict is GitHub's own review by one of the Apps
+in ``AGENT_PR_REVIEWERS``, or a comment on the pull request whose
 first line is ``PASS at head SHA``, by a person who can write to the repository or by an App that the operator names in
 ``AGENT_PR_REVIEWERS`` (its logins, with a space between).
 
@@ -27,8 +28,8 @@ classified, or the review it needs has not passed this commit. It never approves
 
 ``review`` writes GitHub's own review of exactly that commit, so a later commit needs a new one. It refuses when the
 reviewer is of the model family that wrote the change (:func:`~nousergon_lib.merge_policy.reviewers`). Give it an App of
-its own, whose key no writer can reach: GitHub lets no login approve what it opened. Then it runs the pull request's
-``principles`` check again if that waited for the review.
+its own, whose key no writer can reach: GitHub lets no login approve what it opened. The App needs write access to
+Actions too: when the pull request's ``principles`` check doesn't show the new verdict, it is run again.
 
 A session that has no App credentials asks the workflow, through ``gh api``, and waits for its result::
 
@@ -66,13 +67,13 @@ from nousergon_lib.merge_policy import Family, complexity_of, review_required, r
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
-from nousergon_lib.redline.approval import approved, reviews_of
+from nousergon_lib.redline.approval import VOTES, reviews_of
 
 COMPONENT = "agent-pr"
 BASE = "main"
 #: The branches that ``push`` may write, by the family that wrote the change: a reviewer comes from another one.
 AGENT_BRANCHES: dict[str, Family] = {"claude/": "anthropic", "codex/": "openai", "deepseek/": "deepseek"}
-#: The required workflow that holds a change until it has its review.
+#: The required workflow that can hold a change until it has its review.
 HOLDS = ".github/workflows/principles.yml"
 GITHUB = "https://github.com"
 GREEN = frozenset({"success", "neutral", "skipped"})
@@ -251,11 +252,14 @@ def _pages(repo: Repository, path: str, field: str) -> Iterable[Json]:
         path = _next(link)
 
 
-def _comments(repo: Repository, pull: int, reviewers: Sequence[str]) -> list[tuple[str, str]]:
-    """Every comment of a person or of one of the ``reviewers`` on the pull request, oldest first: login and text.
-    Another App's is left out, and so are an edited one and one that an App
-    wrote with a person's login: somebody else may have written the words."""
-    out: list[tuple[str, str]] = []
+def _verdicts(repo: Repository, pull: int, reviewers: Sequence[str]) -> list[tuple[str, str]]:
+    """Every comment of a person or of one of the ``reviewers`` on the pull request, and every review of the latter in the
+    words of a verdict, oldest first: login and text. Another App's is left out, and so are an edited one and one that an
+    App wrote with a person's login: somebody else may have written the words."""
+    votes = [vote for vote in reviews_of(partial(repo.call, "GET"), repo.full_name, pull)
+             if vote.user is not None and vote.user.login in reviewers and vote.state in VOTES] if reviewers else []
+    out = [(vote.submitted_at or "", vote.user.login if vote.user else "",
+            f"{'PASS' if vote.state == 'APPROVED' else 'FAIL'} at head {vote.commit_id}") for vote in votes]
     path = f"/repos/{repo.full_name}/issues/{pull}/comments?per_page=100"
     while path:
         page, link = repo.call("GET", path)
@@ -263,9 +267,9 @@ def _comments(repo: Repository, pull: int, reviewers: Sequence[str]) -> list[tup
             user = _obj(row.get("user") or {})
             own = user.get("type") == "User" and row.get("performed_via_github_app") is None
             if (own or user.get("login") in reviewers) and row.get("updated_at") == row.get("created_at"):
-                out.append((str(user.get("login")), str(row.get("body"))))
+                out.append((str(row.get("created_at")), str(user.get("login")), str(row.get("body"))))
         path = _next(link)
-    return out
+    return [(login, text) for _, login, text in sorted(out, key=lambda said: said[0])]
 
 
 def _may_judge(repo: Repository, login: str) -> bool:
@@ -382,8 +386,9 @@ def review_refusal(pull: Json, *, repo: Repository, head: str, reviewer: Family,
     return None if reviewer in reviewers(writer) else "reviewer_is_of_the_writers_family"
 
 
-def run_held_check_again(repo: Repository, head: str) -> str:
-    """Start the held check of this commit again, once it has ended: it may have read the reviews too early."""
+def run_check_again(repo: Repository, head: str, *, passed: bool) -> str:
+    """Start the check of this commit again, once it has ended, unless its result is the verdict's: it may have read the
+    reviews too early, or have been green for a review that has failed since."""
     deadline = time.monotonic() + MERGE_WAIT_SECONDS
     while True:
         runs = [run for run in _pages(repo, f"actions/runs?head_sha={head}&event=pull_request&per_page=100", "workflow_runs")
@@ -396,9 +401,9 @@ def run_held_check_again(repo: Repository, head: str) -> str:
         if time.monotonic() > deadline:
             raise Stopped("failed", "check_still_running")
         time.sleep(POLL_SECONDS)
-    if newest.get("conclusion") == "success":
-        return "green"
-    repo.call("POST", f"/repos/{repo.full_name}/actions/runs/{newest['id']}/rerun-failed-jobs", {})
+    if (newest.get("conclusion") == "success") == passed:
+        return "agrees"
+    repo.call("POST", f"/repos/{repo.full_name}/actions/runs/{newest['id']}/rerun", {})
     return "started"
 
 
@@ -443,11 +448,6 @@ def _ask_operator(repo: Repository, pull: int, log: Log) -> None:
         log.step("ask-label", outcome="added")
 
 
-def _approved_by_one(repo: Repository, pull: int, head: str, apps: Sequence[str]) -> bool:
-    given = list(reviews_of(partial(repo.call, "GET"), repo.full_name, pull)) if apps else []
-    return any(approved(given, head, app) for app in apps)
-
-
 def _review(args: argparse.Namespace, log: Log) -> None:
     text = cast(Path, args.body_file).read_text(encoding="utf-8")
     config = CredentialConfig.load(args.config)
@@ -460,7 +460,7 @@ def _review(args: argparse.Namespace, log: Log) -> None:
         "commit_id": args.head, "event": "APPROVE" if args.verdict == "PASS" else "REQUEST_CHANGES",
         "body": f"{args.verdict} at head {args.head}\n\n{text}"})[0])
     log.step("review", verdict=args.verdict, reviewer=args.reviewer, writer=args.writer, url=done.get("html_url"))
-    log.step("check", held=run_held_check_again(repo, args.head))
+    log.step("check", run=run_check_again(repo, args.head, passed=args.verdict == "PASS"))
 
 
 def _merge(args: argparse.Namespace, log: Log) -> None:
@@ -492,8 +492,7 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     log.step("red-line")
     if review_required(complexity, red_line=False):
         apps = os.environ.get("AGENT_PR_REVIEWERS", "").split()
-        if not reviewed_at(head, _comments(repo, args.pull, apps), lambda who: who in apps or _may_judge(repo, who)) \
-                and not _approved_by_one(repo, args.pull, head, apps):
+        if not reviewed_at(head, _verdicts(repo, args.pull, apps), lambda who: who in apps or _may_judge(repo, who)):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))

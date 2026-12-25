@@ -22,7 +22,7 @@ exits 0: use it to see what the check would stop.
 The approval is a comment and no review, because GitHub says of a comment whether an App wrote it for the
 approver, and because nobody may review a pull request that was opened with their own login. A comment that an
 App wrote or that was edited is no approval: somebody else may have written its words. A program that holds the
-approver's own login still looks like them.
+approver's own login still looks like them. A comment starts no check: run this one again after it.
 """
 
 from __future__ import annotations
@@ -60,6 +60,7 @@ class Review(BaseModel):
     user: _User | None
     state: str
     commit_id: str | None
+    submitted_at: str | None = None
 
 
 class Comment(BaseModel):
@@ -113,18 +114,18 @@ _REVIEWS = TypeAdapter(list[Review])
 _COMMENTS = TypeAdapter(list[Comment])
 _PULLS = TypeAdapter(list[Pull])
 #: Votes. A comment leaves the reviewer's last vote as it was.
-_VOTES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
+VOTES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
 
 
 def said_yes(comments: Iterable[Comment], head: str, approver: str) -> bool:
-    """Whether ``approver`` wrote ``approve`` and exactly this commit, with their own hands and unedited since."""
+    """Whether ``approver``'s login wrote ``approve`` and exactly this commit, not through an App, and unedited since."""
     return any(c.user is not None and c.user.login == approver and c.performed_via_github_app is None
-               and c.created_at == c.updated_at and c.body.strip() == f"approve {head}" for c in comments)
+               and c.created_at == c.updated_at and c.body.strip().lower() == f"approve {head}" for c in comments)
 
 
 def approved(reviews: Iterable[Review], head: str, reviewer: str) -> bool:
     """Whether ``reviewer``'s last vote approves exactly ``head``. GitHub lists reviews oldest first."""
-    votes = [r for r in reviews if r.user is not None and r.user.login == reviewer and r.state in _VOTES]
+    votes = [r for r in reviews if r.user is not None and r.user.login == reviewer and r.state in VOTES]
     return bool(votes) and votes[-1].state == "APPROVED" and votes[-1].commit_id == head
 
 

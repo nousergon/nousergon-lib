@@ -1,6 +1,6 @@
-r"""Ask for an agent's branch to be pushed, or its pull request opened or merged, as the GitHub App, through an AWS Lambda.
+r"""Ask for an agent's branch to be pushed, or its pull request opened, reviewed or merged, as a GitHub App, through an AWS Lambda.
 
-:mod:`nousergon_lib.agent_pr` holds the App's key and every rule about what may be pushed, opened or merged. This module only
+:mod:`nousergon_lib.agent_pr` holds the App's key and every rule about what may be pushed, opened, reviewed or merged. This module only
 carries a request to it: a call takes the seconds that it works, where a workflow in a private repository is billed a
 whole minute. Who may ask is the operator's AWS setup: a role that may invoke the function and nothing else.
 

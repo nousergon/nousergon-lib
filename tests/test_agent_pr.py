@@ -282,6 +282,27 @@ def test_the_verdict_of_the_operators_reviewer_does_not_count(case, monkeypatch)
     assert case.run("merge")["outcome"] == "ok"
 
 
+@pytest.mark.parametrize(("first", "then"), [
+    ("review APPROVED judge[bot]", "comment FAIL owner"),
+    ("review APPROVED judge[bot]", "comment FAIL judge[bot]"),
+    ("review APPROVED judge[bot]", "review DISMISSED judge[bot]"),
+    ("comment PASS judge[bot]", "review CHANGES_REQUESTED judge[bot]"),
+    ("comment PASS owner", "review CHANGES_REQUESTED judge[bot]"),
+])
+def test_an_older_pass_outlives_a_newer_fail_of_the_other_kind(case, monkeypatch, first, then):
+    monkeypatch.setenv("AGENT_PR_REVIEWERS", "judge[bot]")
+    case.github.pull["labels"] = [{"name": "complexity:mid"}]
+    for minute, (kind, said, who) in enumerate(map(str.split, (first, then))):
+        at = f"2027-01-01T00:0{minute}:00Z"
+        if kind == "review":
+            case.github.reviews.append({"user": _user(who), "state": said, "commit_id": case.head, "submitted_at": at})
+        else:
+            case.github.comments.append({"user": _user(who), "body": f"{said} at head {case.head}", "created_at": at, "updated_at": at})
+    assert case.run("merge")["reason"] == "review_missing"
+    case.github.comments.append({"user": _user("owner"), "body": f"PASS at head {case.head}", "created_at": "2027-01-02", "updated_at": "2027-01-02"})
+    assert case.run("merge")["outcome"] == "ok"
+
+
 def test_a_reviewed_change_is_refused(case):
     case.github.pull["labels"] = [{"name": "complexity:mid"}]
     case.github.comments = [{"user": _user("owner"), "body": f"{word} at head {case.head}\n\nNotes"} for word in ("FAIL", "PASS")]
@@ -511,7 +532,7 @@ def test_a_rule_of_github_raises_the_functions_alarm(case, push, tmp_path):
 
 # ── review ───────────────────────────────────────────────────────────────────
 
-RERUN = ("POST", "/repos/acme/app/actions/runs/9/rerun-failed-jobs", {})
+RERUN = ("POST", "/repos/acme/app/actions/runs/9/rerun", {})
 
 
 def _held(number: int, status: str, conclusion: str | None, path: str = agent_pr.HOLDS) -> dict[str, object]:
@@ -557,14 +578,17 @@ def test_a_session_gives_its_change_the_branch_name_of_another_family(case, revi
     assert review()["outcome"] == "ok"
 
 
-@pytest.mark.parametrize(("runs", "held", "again"), [
-    ([[_held(9, "completed", "failure"), _held(8, "completed", "success")]], "started", True),
+@pytest.mark.parametrize(("verdict", "runs", "said", "again"), [
+    ("PASS", [[_held(9, "completed", "failure"), _held(8, "completed", "success")]], "started", True),
     # It still runs and may have read the reviews before this one came.
-    ([[_held(9, "in_progress", None)], [_held(9, "completed", "failure")]], "started", True),
-    ([[_held(9, "in_progress", None)], [_held(9, "completed", "success")]], "green", False),
-    ([[_held(9, "completed", "failure", "ci.yml")]], "no_check", False),
+    ("PASS", [[_held(9, "in_progress", None)], [_held(9, "completed", "failure")]], "started", True),
+    ("PASS", [[_held(9, "in_progress", None)], [_held(9, "completed", "success")]], "agrees", False),
+    # The review before this one had passed.
+    ("FAIL", [[_held(9, "completed", "success")]], "started", True),
+    ("FAIL", [[_held(9, "completed", "failure")]], "agrees", False),
+    ("PASS", [[_held(9, "completed", "failure", "ci.yml")]], "no_check", False),
 ])
-def test_a_reviewed_change_stays_held_until_somebody_reruns_the_check(case, review, runs, held, again):
+def test_the_check_shows_another_verdict_than_the_newest_review(case, review, verdict, runs, said, again):
     case.github.held = runs
-    assert review()["held"] == held
+    assert review(verdict)["run"] == said
     assert (RERUN in case.github.writes) is again
