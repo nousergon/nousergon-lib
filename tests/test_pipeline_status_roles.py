@@ -122,11 +122,11 @@ class TestKnownProducerLiterals:
     @pytest.mark.parametrize(
         "role",
         [
-            "weekly",  # the weekly pipeline's EventBridge input
-            "daily",  # EventBridge pre-open input
-            "eod",  # crucible-executor daemon.py
-            "exercise",  # nousergon-data step_function_eod.json
-            "watch-rerun",  # nousergon-data scripts/weekly_sf_rerun.py
+            "weekly",  # the weekly pipeline's scheduled input
+            "daily",  # pre-open scheduled input
+            "eod",  # end-of-day daemon
+            "exercise",  # data step-function definition
+            "watch-rerun",  # weekly step-function rerun script
             "recovery",  # operator/agent convention
             "smoke",
             "shell-run",

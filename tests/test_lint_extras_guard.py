@@ -66,7 +66,7 @@ def test_cli_contract_holds_out_of_process():
 def test_rejects_the_reverted_spelling(tmp_path, capsys):
     """Reverting to an underscored extra must fail the guard."""
     _write(tmp_path, "requirements.txt", "krepis[flow_doctor]==0.38.0\n")
-    assert _rc(tmp_path) == 1, "the guard PASSED on the spelling that caused I6963"
+    assert _rc(tmp_path) == 1, "the guard PASSED on the spelling that was the defect"
     err = capsys.readouterr().err
     assert "flow_doctor" in err
     assert "flow-doctor" in err, "the message must name the correct spelling"
