@@ -7,13 +7,10 @@ import boto3
 from botocore.config import Config
 
 
-def new(name: str):  # noqa: ANN201 - boto3 makes its clients' types at run time
+def new(name: str):  # noqa: ANN201 - region and key come from the unit's environment; boto3 makes its clients' types at run time
     return boto3.client(
         name,
         endpoint_url="http://127.0.0.1:5000",
-        region_name="us-east-1",
-        aws_access_key_id="test",
-        aws_secret_access_key="test",
         config=Config(retries={"max_attempts": 10}),
     )
 

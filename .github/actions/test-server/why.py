@@ -17,7 +17,11 @@ for argv in deploy.get("qualify", []) if releases else []:
         ["/usr/sbin/runuser", "-u", deploy["user"], "--", *filled], capture_output=True, text=True, check=False
     )
     print("qualify exited", done.returncode, (done.stdout + done.stderr)[-3000:])
-for unit in deploy.get("workers", []):
+# A health command that starts a unit fails with that unit's own words.
+started = [
+    argv[-1] for argv in deploy.get("health", {}).get("commands", []) if "systemctl" in argv[0] and "start" in argv
+]
+for unit in [*deploy.get("workers", []), *started]:
     print(
         subprocess.run(
             ["/usr/bin/journalctl", "-b", "-o", "cat", "-n", "40", "-u", unit],
