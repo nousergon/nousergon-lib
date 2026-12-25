@@ -1,0 +1,36 @@
+name: Test server
+description: Build a server and its products from a repository, as a new machine would, and check them after a restart
+# For a repository whose server is one product of nousergon_lib.host_deploy: a folder with config.yaml, user-data.yaml (its
+# first start) and products.yaml (what it installs). The first start runs as on a rented server, in a test machine whose
+# cloud, database and GitHub are imitations, so it needs no account and no secret.
+inputs:
+  config:
+    description: The settings file of the test. `server` is the folder of the server. `parameters` names the prefixes of the parameters that get a made-up value, with `values` by ending (`database`, `certificate`, `key`, or a literal). `buckets` maps each bucket to prefixes and the files put there. `hostnames` are the server's own names, `certificates` the paths without ending where it expects one. `leave_out` maps a config file to the keys that have no stand-in.
+    required: true
+  products:
+    description: Folders with commas, `all`, or `changed` for those whose config.yaml differs from this commit's first parent, which the checkout must hold
+    default: changed
+  memory_mib:
+    description: Memory of the machine
+    default: "4096"
+  disk_gib:
+    description: Size of its disk
+    default: "60"
+  timeout_minutes:
+    description: For both starts together
+    default: "30"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        PRODUCTS: ${{ inputs.products }}
+      run: python3 "$GITHUB_ACTION_PATH/prepare.py" "$RUNNER_TEMP/test-server" "$CONFIG" "$PRODUCTS"
+    - uses: nousergon/nousergon-lib/.github/actions/test-machine@a32ac54a410f1848e92d1fd020cadb2f3b8fa4a3
+      with:
+        files: ${{ runner.temp }}/test-server
+        check: check.sh
+        memory_mib: ${{ inputs.memory_mib }}
+        disk_gib: ${{ inputs.disk_gib }}
+        timeout_minutes: ${{ inputs.timeout_minutes }}
