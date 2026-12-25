@@ -9,12 +9,17 @@ fewer than ``warn_days`` at the burn; for a recorded credit also from ``warn_day
 day included. Unlike a budget threshold, this stays ``attention`` until someone tops the credit up, because the
 condition stands.
 
-* ``deepinfra_balance`` reads the account each run. The burn is how far the balance fell over the stored
-  readings of the last ``burn_days``, per day of the intervals in which it did not rise: an interval holding a
-  top-up says nothing about the spend in it, so it counts neither as negative spend nor as time without spend.
-  Until those intervals span ``min_burn_hours`` the burn is not known, and the detail says so. A burn still not
-  known after ``burn_days`` makes the line unknown, never ok. A balance that cannot be read now is stated from
-  its last good reading, so the check makes it unknown after ``max_unread_hours``.
+* ``deepinfra_balance`` reads the account each run. The burn is how far the balance fell per day over the stored
+  readings of the last ``burn_days``. A rise is a top-up, and the readings before it say nothing about the
+  credit now, so once one rises the burn is measured only from the reading after the last rise. Until those
+  readings span ``min_burn_hours`` the burn is not known, and the detail says so; a balance that has not fallen
+  since a top-up is not known either, never "nothing was spent". A burn still not known after ``burn_days``
+  makes the line unknown instead of ok, though ``attention`` for the floor or a suspension wins over unknown. A
+  balance that cannot be read now is stated from its last good reading, so the check makes it unknown after
+  ``max_unread_hours``.
+
+  Known limit: a top-up smaller than the spend between two readings shows only as a smaller fall, so balances
+  alone cannot see it and the burn reads low for that interval. The floor still catches a credit near empty.
 * ``recorded_balance`` is for a credit no key we hold can read. What is left now is the recorded balance less
   the recorded burn since it was read. It is ``unknown`` once the record is older than ``max_record_days``.
 """
@@ -69,17 +74,21 @@ def read_balance(
 
 
 def burn_per_day(readings: list[BalanceReading], min_hours: float) -> float | None:
-    """Dollars a day by which the balance fell, over the intervals between readings in which it did not rise.
+    """Dollars a day by which the balance fell since the last top-up in the readings, or over all of them.
 
-    An interval with a net rise holds a top-up, and its own spend is not known, so neither its change nor its
-    length counts. ``None`` while the intervals that count span fewer than ``min_hours``.
+    A top-up is a reading higher than the one before. ``None`` while the readings since it span fewer than
+    ``min_hours``, and while the balance has not fallen since it. A top-up smaller than the spend in its
+    interval is a fall, so it lowers the burn: balances alone cannot tell it apart.
     """
-    fallen, span = 0.0, timedelta(0)
-    for old, new in zip(readings, readings[1:], strict=False):
-        if new.usd <= old.usd:
-            fallen += old.usd - new.usd
-            span += new.at - old.at
+    first = max((i for i in range(1, len(readings)) if readings[i].usd > readings[i - 1].usd), default=0)
+    since = readings[first:]
+    if len(since) < 2:
+        return None
+    span = since[-1].at - since[0].at
     if span <= timedelta(0) or span < timedelta(hours=min_hours):
+        return None
+    fallen = since[0].usd - since[-1].usd
+    if first and fallen <= 0:
         return None
     return fallen / (span / DAY)
 

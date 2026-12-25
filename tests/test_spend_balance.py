@@ -14,9 +14,15 @@ from pydantic import ValidationError
 
 from nousergon_lib.run_check import derive
 from nousergon_lib.spend import monitor
-from nousergon_lib.spend.balance import burn_per_day, state_recorded
+from nousergon_lib.spend.balance import burn_per_day, state_deepinfra, state_recorded
 from nousergon_lib.spend.meters import DEEPINFRA_CHECKLIST_URL
-from nousergon_lib.spend.models import BalanceReading, RecordedBalanceSource, SpendConfig
+from nousergon_lib.spend.models import (
+    BalanceReading,
+    BalanceRow,
+    DeepInfraBalanceSource,
+    RecordedBalanceSource,
+    SpendConfig,
+)
 from nousergon_lib.spend.store import DocumentStore
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -27,7 +33,7 @@ CREDIT: dict[str, object] = {
     "line": "models-credit",
     "label": "Models credit",
     "secret": "/example/models",
-    "warn_days": 3.0,
+    "warn_days": 3,
     "floor_usd": 5.0,
     "burn_days": 7.0,
     "min_burn_hours": 6.0,
@@ -37,7 +43,7 @@ RECORDED: dict[str, object] = {
     "meter": "recorded_balance",
     "line": "chat-credit",
     "label": "Chat credit",
-    "warn_days": 3.0,
+    "warn_days": 3,
     "floor_usd": 2.0,
     "balance_usd": 40.0,
     "recorded_at": "2031-12-12T15:00:00Z",
@@ -152,8 +158,32 @@ def readings(*points: tuple[float, float]) -> list[BalanceReading]:
 
 
 def test_a_top_up_is_not_negative_spend() -> None:
-    # 6 fell in 12 hours and 6 in 11; the hour of the top-up says nothing about the spend.
-    assert burn_per_day(readings((0, 10.0), (12, 4.0), (13, 104.0), (24, 98.0)), 6.0) == pytest.approx(12 / 23 * 24)
+    # 6 fell in the 11 hours since the top-up; what fell before it says nothing about the credit now.
+    assert burn_per_day(readings((0, 10.0), (12, 4.0), (13, 104.0), (24, 98.0)), 6.0) == pytest.approx(6 / 11 * 24)
+
+
+def test_the_burn_is_measured_after_the_last_top_up() -> None:
+    points = ((0, 50.0), (6, 44.0), (7, 140.0), (13, 139.0), (14, 240.0), (26, 237.0))
+    assert burn_per_day(readings(*points), 6.0) == pytest.approx(6.0)
+
+
+def test_a_large_top_up_between_flat_readings_is_an_unknown_burn_not_nothing_spent() -> None:
+    """A top-up hides the spend of its interval: flat readings around it do not show that nothing was spent."""
+    points = ((0, 50.0), (12, 50.0), (13, 150.0), (25, 150.0), (37, 150.0))
+    assert burn_per_day(readings(*points), 6.0) is None
+    source = DeepInfraBalanceSource.model_validate(CREDIT)
+    row = BalanceRow(key="models-credit", label="Models credit", status="ok", error=None, readings=readings(*points))
+    measurement = state_deepinfra(source, row, NOW + 37 * HOUR)
+    assert "the burn is not measured yet" in measurement.detail
+    assert "nothing was spent" not in measurement.detail
+    assert burn_per_day(readings((0, 50.0), (12, 50.0), (24, 50.0)), 6.0) == 0.0  # no top-up: nothing spent
+
+
+def test_a_top_up_smaller_than_the_spend_reads_as_a_lower_burn() -> None:
+    """The known limit, pinned: 6 spent in each 12 hours, with 2 topped up in the second interval, reads as
+    16 over 36 hours. Balances alone cannot tell it apart; the floor still catches a credit near empty."""
+    points = ((0, 50.0), (12, 44.0), (24, 40.0), (36, 34.0))
+    assert burn_per_day(readings(*points), 6.0) == pytest.approx(16 / 36 * 24)
 
 
 def test_spend_in_the_interval_of_a_top_up_does_not_dilute_the_burn() -> None:
@@ -245,10 +275,10 @@ def test_a_credit_about_to_expire_is_attention_even_when_full(world: World) -> N
 
 @pytest.mark.parametrize(
     ("warn_days", "expires_on"),
-    [(1.0, "2031-12-15"), (3.0, "2031-12-17")],
+    [(1, "2031-12-15"), (3, "2031-12-17")],
     ids=["warn_days 1, the day before", "exactly warn_days left"],
 )
-def test_a_credit_expiring_exactly_warn_days_from_now_is_attention(warn_days: float, expires_on: str) -> None:
+def test_a_credit_expiring_exactly_warn_days_from_now_is_attention(warn_days: int, expires_on: str) -> None:
     """A strict comparison would warn a day late, and with warn_days 1 only on the day it expires."""
     source = RecordedBalanceSource.model_validate(
         {**RECORDED, "warn_days": warn_days, "burn_usd_per_day": 0.0, "expires_on": expires_on}, strict=False
@@ -271,6 +301,12 @@ def test_a_burn_that_could_never_be_measured_is_refused(min_burn_hours: float) -
     never be known and only the floor would ever warn."""
     with pytest.raises(ValidationError, match="min_burn_hours must be at most half of burn_days"):
         config(credit={**CREDIT, "min_burn_hours": min_burn_hours})
+
+
+def test_a_fractional_warn_days_is_refused() -> None:
+    """Expiry is compared in whole days: 2.5 would be read as 2 or 3 depending on the comparison."""
+    with pytest.raises(ValidationError, match="warn_days"):
+        config(recorded={**RECORDED, "warn_days": 2.5})
 
 
 def test_a_burn_measured_over_half_its_window_is_accepted() -> None:
@@ -330,7 +366,7 @@ def test_a_recorded_credit_written_in_yaml_is_read_as_written() -> None:
         "check_id: example-spend\nchecks_bucket: example-bucket\ncadence_minutes: 60\ngrace_minutes: 30\n"
         "document: s3://example-bucket/spend/\nsources: [{meter: deepinfra, line: models, label: Models, "
         "secret: /example/models, budget_usd: 20.0, alert_at_percent: [80.0], max_unread_hours: 3.0}]\n"
-        "balances:\n  - {meter: recorded_balance, line: chat-credit, label: Chat credit, warn_days: 3.0, "
+        "balances:\n  - {meter: recorded_balance, line: chat-credit, label: Chat credit, warn_days: 3, "
         "floor_usd: 2.0, balance_usd: 40.0, recorded_at: 2031-12-12T15:00:00Z, burn_usd_per_day: 4.0, "
         "max_record_days: 10.0, expires_on: 2032-01-30}\n"
     )

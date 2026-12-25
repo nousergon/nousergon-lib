@@ -45,23 +45,24 @@ class _Balance(_Model):
 
     line: Line
     label: Annotated[str, Field(min_length=1)]
-    #: Attention when what is left lasts fewer days than this at the burn.
-    warn_days: Positive
+    #: Attention when what is left lasts fewer days than this at the burn. Whole days, as expiry is a date.
+    warn_days: Annotated[int, Field(ge=0)]
     #: Attention when what is left is at or under this, whatever the burn.
     floor_usd: Usd
 
 
 class DeepInfraBalanceSource(_Balance):
     """A prepaid DeepInfra account, read from its billing checklist. The burn is the fall of the balance over
-    the readings the document keeps, so a top-up does not count as negative spend."""
+    the readings the document keeps since the last top-up, so a top-up does not count as negative spend."""
 
     meter: Literal["deepinfra_balance"]
     secret: ParameterName
     #: The burn is measured over this many days of stored readings.
     burn_days: Annotated[float, Field(gt=0, le=14)]
-    #: Until the readings span this many hours of spending the burn is not known, and only the floor and a
-    #: suspension count. At most half of ``burn_days``, so a missed or late run cannot keep the burn unknown.
-    #: A burn still unknown after ``burn_days`` makes the line unknown.
+    #: Until the readings since the last top-up span this many hours the burn is not known, and only the floor
+    #: and a suspension count. At most half of ``burn_days``, so a missed or late run cannot keep the burn
+    #: unknown. A burn still unknown after ``burn_days`` makes the line unknown, unless the floor or a
+    #: suspension makes it attention.
     min_burn_hours: Annotated[float, Field(gt=0)]
     max_unread_hours: Annotated[float, Field(gt=0, le=72)]
 
