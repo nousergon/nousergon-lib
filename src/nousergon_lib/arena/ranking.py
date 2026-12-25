@@ -1,9 +1,8 @@
 """Pairwise-wins ranking — how a 4-week arm and a 54-week arm are ranked together.
 
-**The problem.** Brian's cap rule (2026-08-29) needs a "top 5", and the pool
-legitimately mixes arms of wildly different ages. Two wrong ways to build
-that ranking, both of which reintroduce the defect this engine exists to
-remove:
+**The problem.** The cap rule needs a "top 5", and the pool legitimately
+mixes arms of wildly different ages. Two wrong ways to build that ranking,
+both of which reintroduce the defect this engine exists to remove:
 
 - **Rank on each arm's own longest score.** That compares a 4-week number
   against a 54-week number — the incomparable-window defect, removed from
@@ -30,7 +29,7 @@ exactly ``cap`` arms can have fewer than ``cap`` losses, so the rule keeps
 **Condorcet cycles are possible and are resolved conservatively.** A cycle
 (A beats B beats C beats A) can leave more than ``cap`` arms with fewer than
 ``cap`` losses. The pool then temporarily exceeds the cap and nobody extra is
-retired. That is the deliberate choice: retirement destroys optionality (§6)
+retired. That is the deliberate choice: retirement destroys optionality
 and the counterfactual is unrecoverable, so an ambiguous ranking resolves
 toward keeping an arm. The cycle itself is reported
 (:attr:`PairwiseRanking.cycles_present`) rather than silently smoothed away.
@@ -300,7 +299,7 @@ def rank_pairwise(
     if missing:
         raise ValueError(
             f"no created_date for arm(s) {missing}; every ranked arm must be in the "
-            "register (champion-challenger-policy.md §3)"
+            "register"
         )
 
     arms = sorted(series_by_arm)

@@ -30,20 +30,18 @@ overwrite. Retirement appends a ``retired`` event rather than setting a flag
 on the record. ``retired_date`` stays queryable as a derived property of the
 fold — derived, but deterministic and never an inference from prose.
 
-**Shape mirrored from a working precedent.** Predictor registry bundles at
-``predictor/registry/{version_id}/`` are already immutable and ETag-verified;
-this is the same shape lifted to the register itself so all four slots share
-one implementation.
+**Shape mirrored from a working precedent.** Registries that are already
+immutable and verified at read time use one directory per version; this is
+the same shape lifted to the register itself so all four slots share one
+implementation.
 
 **What this module deliberately does NOT do: admission control.** The cap is
 a RETIREMENT criterion with a grace period, not an admission gate. An arm
 younger than the grace period is never retired, so the pool may temporarily
-hold more arms than the cap while the newcomers age out of it:
-
-So registration is never blocked and the pool may exceed the cap while a
-newly added recipe is inside its grace window. Because the roster is a set of
-recipes rather than a weekly vintage cohort, the cap only bites when an extra
-recipe is deliberately added. The rule is applied by
+hold more arms than the cap while the newcomers age out of it. Registration
+is never blocked. Because the roster is a set of recipes rather than a
+weekly vintage cohort, the cap only bites when an extra recipe is
+deliberately added. The rule is applied by
 :func:`nousergon_lib.arena.engine.evaluate_retirements`.
 """
 
@@ -476,9 +474,8 @@ class ArmRegister:
         ``filed_on=None`` is a DEPRECATED compatibility path for callers
         pinned to an older release: it reproduces the defect above (the event
         takes ``created_date``) and warns. It is not a graceful degrade for a
-        caller that could state the day — every caller in this package's own
-        tree passes it — and it is removed once the older call sites in
-        **crucible-research** and **crucible-predictor** are retired.
+        caller that could state the day, and it is removed once those
+        callers upgrade.
         """
         if filed_on is None:
             warnings.warn(
