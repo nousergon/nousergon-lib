@@ -46,6 +46,7 @@ class Systemd:
         self.states: dict[str, str] = {}  # of units in any state but active or inactive
         self.count = 0
         self.exited: set[str] = set()  # active units without a main process, as RemainAfterExit= leaves them
+        self.jobs: dict[str, str] = {}  # each unit's queued or running job, by id
         #: What `systemd-analyze unit-paths` prints, first to last; a test makes the directories it uses.
         self.load_path = [
             *(units_dir.parent / name for name in ("control", "transient")),
@@ -116,15 +117,23 @@ class Systemd:
                 "ActiveState": self.states.get(units[0], "active" if units[0] in self.invocations else "inactive"),
                 "InvocationID": self.invocations.get(units[0], ""),
                 "FragmentPath": str(self.file(units[0]) or ""),
+                "Job": self.jobs.get(units[0], ""),
                 **({"MainPID": "0" if units[0] in self.exited else MAIN} if units[0].endswith(".service") else {}),
             }
             asked = [word.removeprefix("--property=") for word in argv if word.startswith("--property=")]
+            if "--value" in argv:
+                return "\n".join(str(known[name]) for name in asked if name in known)
             return "\n".join(f"{name}={known[name]}" for name in asked if name in known)
+        if verb == "cancel":
+            self.jobs = {unit: job for unit, job in self.jobs.items() if job not in units}
+            return ""
         if verb == "reset-failed" and units[0] not in self.invocations:
             raise CommandFailed(1)  # not loaded
         for unit in units if verb in {"start", "restart", "stop"} else ():
             if self.file(unit) is None and (verb != "stop" or unit not in self.invocations):
                 raise CommandFailed(5)
+            if self.jobs.get(unit) and verb == "restart":
+                raise CommandFailed(1)  # a restart behind a hung reload job waits for it: never in time
             if verb == "stop":
                 self.invocations.pop(unit, None)
             elif verb == "restart" or unit not in self.invocations:
@@ -195,6 +204,9 @@ class Host:
         self.unhealthy = False
         #: The worker ignores `systemctl reload`: its health report keeps naming the release it started on.
         self.deaf = False
+        #: The worker's `ExecReload` hangs: its reload job stays; `took` whether it read the release first.
+        self.hung: bool = False
+        self.took = False
         #: Releases whose health report exits 1 printing nothing, so it names no release.
         self.silent: set[str] = set()
         #: The deployer's monotonic clock, advanced by its sleeps and by each probe's `probe_seconds`.
@@ -295,7 +307,9 @@ class Host:
         if any(word in line for word in self.fail):
             raise CommandFailed(1)
         answer = ""
-        if argv[:2] == ["timeout", "--kill-after=10"] and (argv[3] == "systemctl" or "health" in argv):
+        if argv[:2] == ["timeout", "--kill-after=10"] and (
+            argv[3] in ("systemctl", "reload-check", "in-use") or "health" in argv
+        ):
             return self.run(argv[3:])  # a reload's command, bounded by its deadline
         if argv[0] == "systemctl":
             answer = self.systemd(*argv[1:])
@@ -324,6 +338,10 @@ class Host:
             deploy.write_units(Path(argv[-1]), self.shipped())
         elif argv[0] == "in-use":
             return "".join(f"{path}\n" for path in self.using)
+        elif line == f"systemctl reload --no-block {self.worker}" and self.hung:
+            self.systemd.jobs[self.worker] = "7"  # queued; the client has returned
+            if self.took:
+                self.running = os.path.realpath(self.root / "current/config/config.yaml")
         elif line == f"systemctl reload --no-block {self.worker}" and not self.deaf:
             self.running = os.path.realpath(self.root / "current/config/config.yaml")
         elif line == f"systemctl restart {self.worker}":
@@ -931,7 +949,12 @@ def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
     assert fake.deploy() == ("error", "0", "b" * 40)
 
 
-RELOAD = {"reload": {"check": ["reload-check", "--running", "{origin}"], "seconds": 30}}
+def reload_pin(**extra: object) -> dict[str, object]:
+    """A release pin's `reload`, as `Host.load_pin` reads it."""
+    return {"reload": {"check": ["reload-check", "--running", "{origin}"], "seconds": 30, **extra}}
+
+
+RELOAD = reload_pin()
 
 
 def reloads(host: Host) -> int:
@@ -975,7 +998,7 @@ def test_a_reload_gives_up_at_its_deadline_in_elapsed_time_and_bounds_each_comma
     host.commit, host.deaf, host.probe_seconds = "b" * 40, True, 20.0
     status, _, current = host.deploy()
     assert (status, current) == ("error", "a" * 40)
-    asked = [line for line in host.calls if line.startswith("timeout --kill-after=10 ")]
+    asked = [line for line in host.calls if line.startswith("timeout --kill-after=10 ") and "reload-check" not in line]
     assert asked[0] == f"timeout --kill-after=10 20 systemctl reload --no-block {host.worker}"
     assert len([line for line in asked if "health" in line]) == 1  # 20 s, then 5 s left: under the grace
 
@@ -989,6 +1012,36 @@ def test_a_confirmation_that_arrives_after_the_deadline_is_rolled_back(tmp_path:
     status, _, current = host.deploy()
     assert (status, current, host.held("b" * 40), reloads(host)) == ("error", "a" * 40, True, 1)
     assert host.running == host.deployer().config(host.root / "current")
+
+
+@pytest.mark.parametrize("took", [False, True], ids=["never took it", "took it, then hung"])
+def test_a_reload_job_that_outlives_its_client_is_rolled_back_by_a_real_restart(tmp_path: Path, took: bool) -> None:
+    """`timeout` bounded only the `systemctl` client: a hung `ExecReload` left its job queued while
+    the worker stayed active and healthy on the origin, so the rollback's `if_down` restarted
+    nothing, every later reload merged into that job, and a worker that took the release before it
+    hung was confirmed and closed with the job still running."""
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()
+    origin = host.deployer().config(host.root / "current")
+    host.commit, host.hung, host.took = "b" * 40, True, took
+    status, restarts, current = host.deploy()
+    assert (status, current, host.held("b" * 40), restarts) == ("error", "a" * 40, True, "1")
+    assert "systemctl cancel 7" in host.calls and host.worker not in host.systemd.jobs
+    assert host.running == origin and host.record() is None
+    host.commit, host.hung = "c" * 40, False  # the next reload-only release runs a fresh ExecReload
+    assert (*host.deploy(), reloads(host)) == ("ok", "0", "c" * 40, 1)
+
+
+def test_the_reload_check_and_the_in_use_command_are_bounded(tmp_path: Path) -> None:
+    """A product command that hung stalled the run outside the reload window."""
+    host = Host(tmp_path)
+    host.pin_extra = reload_pin(in_use=["in-use"])
+    _ = host.deploy()
+    host.commit = "b" * 40
+    assert host.deploy()[0] == "ok"
+    assert any(line.startswith("timeout --kill-after=10 20 reload-check --running ") for line in host.calls)
+    assert "timeout --kill-after=10 20 in-use" in host.calls
 
 
 def test_a_release_whose_reload_check_refuses_the_running_configuration_is_restarted(tmp_path: Path) -> None:
@@ -1020,7 +1073,7 @@ def test_prune_keeps_a_release_a_reloaded_worker_still_reads_and_every_release_w
     tmp_path: Path,
 ) -> None:
     host = Host(tmp_path)
-    host.pin_extra = {"reload": {**RELOAD["reload"], "in_use": ["in-use"]}}
+    host.pin_extra = reload_pin(in_use=["in-use"])
     _ = host.deploy()
     first = host.root / "releases" / ("a" * 40)
     host.using = [str(first), "/elsewhere/releases/x"]  # a path outside the releases is never a release

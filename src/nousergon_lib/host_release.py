@@ -936,16 +936,30 @@ class Deployer:
         if rendered[0] != rendered[1] or any(self.show(w, "ActiveState")[0] != "active" for w in units.workers):
             return False
         try:
-            _ = self.run([part.replace("{origin}", self.config(origin)) for part in pin.reload.check])
+            check = [part.replace("{origin}", self.config(origin)) for part in pin.reload.check]
+            _ = self.bounded(check, pin.reload.seconds)
         except CommandFailed as failure:
             self.log("reload", "restart", release=release.name, check_exit=failure.returncode)
             return False
         return True
 
+    def bounded(self, argv: Sequence[str], seconds: int) -> str:
+        """`argv` run under `timeout`, killed `RELOAD_KILL_GRACE_SECONDS` after its TERM: a product
+        command (`Reload.check`, `Reload.in_use`) never stalls a run past `seconds`."""
+        left = seconds - RELOAD_KILL_GRACE_SECONDS
+        return self.run(["timeout", f"--kill-after={RELOAD_KILL_GRACE_SECONDS}", str(max(left, 1)), *argv])
+
+    def job(self, unit: str) -> str | None:
+        """The id of the job systemd holds for `unit` (queued or running), or None."""
+        found = self.run(["systemctl", "show", unit, "--property=Job", "--value"]).strip()
+        return None if found in ("", "0") else found
+
     def reload(self, release: Path) -> list[str]:
         """Reload `release`'s workers, then wait until the health report names `release`'s
         configuration, looking every `RELOAD_POLL_SECONDS`. The reload job is queued (`--no-block`), so
-        an `ExecReload` that hangs is bounded by that wait too, and a rollback's restart replaces it. One monotonic deadline, `Reload.seconds`
+        `timeout` bounds only the client: a confirmation counts only once no worker still holds a job,
+        and a job left past the deadline makes the rollback restart that worker (`down`, `restart`).
+        One monotonic deadline, `Reload.seconds`
         from the first reload, bounds the whole wait, and each reload and probe command is killed at
         it (`timeout`), so a hung `ExecReload` or report cannot outlast it. Where the configuration
         declares each one that was reloaded."""
@@ -972,6 +986,8 @@ class Deployer:
             if self.clock() > deadline:  # a confirmation that arrives late is no confirmation
                 raise Unproven(f"the reload was not confirmed in {limit}s")
             if seen == self.config(release):
+                if busy := [number for number, worker in enumerate(workers) if self.job(worker)]:
+                    raise Unproven(f"workers[{busy[0]}]'s reload job is still running after it took the release")
                 self.log("reload", "confirmed", release=release.name, seconds=round(limit - deadline + self.clock(), 1))
                 return [f"workers[{number}]" for number in range(len(workers))]
             if self.clock() + RELOAD_POLL_SECONDS >= deadline:
@@ -987,6 +1003,10 @@ class Deployer:
         if restart == "if_down" and workers:
             chosen = self.down(release, workers)
         for worker in chosen:
+            # A hung reload job: cancelled first, so the restart is not merged into or queued behind it.
+            if job := self.job(worker):
+                with suppress(CommandFailed):  # it finished meanwhile
+                    _ = self.run(["systemctl", "cancel", job])
             # A crash loop of the release being left would have used up the start limit of this one.
             with suppress(CommandFailed):  # fails for a unit systemd has not loaded, which has no count
                 _ = self.run(["systemctl", "reset-failed", worker])
@@ -998,14 +1018,15 @@ class Deployer:
         return str(release.resolve() / "config" / self.spec.config_path.name)
 
     def down(self, release: Path | None, workers: Sequence[str]) -> list[str]:
-        """The workers `if_down` restarts: each one that is not active, and every one when the release
-        they run is not proven to be the one `current` names. Unknown counts as another release: a
+        """The workers `if_down` restarts: each one that is not active or holds a job (a reload whose
+        `ExecReload` hung: active and healthy, yet no later reload can run), and every one when the
+        release they run is not proven to be the one `current` names. Unknown counts as another release: a
         probe that could not run, reported no configuration, or reported one without observing a
         process (no pid), which may be the path `current` names rather than what runs, restarts them
         all. A readiness report that fails while they run this release is never a reason."""
         if release is None:
             return list(workers)
-        inactive = [unit for unit in workers if self.show(unit, "ActiveState")[0] != "active"]
+        inactive = [unit for unit in workers if self.show(unit, "ActiveState")[0] != "active" or self.job(unit)]
         if len(inactive) == len(workers):
             return inactive
         try:
@@ -1330,7 +1351,7 @@ class Deployer:
         if stated is None or stated.in_use is None:
             return set()
         try:
-            output = self.run(list(stated.in_use))
+            output = self.bounded(stated.in_use, stated.seconds)
         except CommandFailed as failure:
             self.log("prune", "skipped", reason="in_use failed", exit=failure.returncode)
             return None
