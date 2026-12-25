@@ -17,6 +17,8 @@ from nousergon_lib import agent_pr, agent_pr_lambda
 MERGE = {"action": "merge", "repo": "app", "pull": 7, "head": "a" * 40}
 OPEN = {"action": "open", "repo": "app", "head": "fix", "title": "Fix it", "body": "Why.\n", "draft": True}
 PUSH = {"action": "push", "repo": "app", "head": "claude/fix", "bundle": base64.b64encode(b"\x00commits").decode()}
+REVIEW = {"action": "review", "repo": "app", "pull": 7, "head": "a" * 40, "verdict": "FAIL", "reviewer": "openai",
+          "writer": "anthropic", "body": "Why.\n"}
 CONTEXT = SimpleNamespace(aws_request_id="request-1", client_context=None, invoked_function_arn="arn:aws:lambda:r:1:function:ask")
 
 
@@ -29,7 +31,7 @@ def asked(monkeypatch):
 
     def main(argv):
         seen.args = agent_pr._arguments(argv)
-        seen.body = (Path(seen.args.body_file).read_text() if argv[0] == "open"
+        seen.body = (Path(seen.args.body_file).read_text() if argv[0] in ("open", "review")
                      else Path(seen.args.bundle).read_bytes() if argv[0] == "push" else None)
         print('{"step": "token", "outcome": "ok"}')
         print(json.dumps(seen.last))
@@ -46,6 +48,9 @@ def test_the_request_reaches_the_command_whole(asked):
     assert (asked.args.head, asked.args.title, asked.body, asked.args.draft) == ("fix", "Fix it", "Why.\n", True)
     agent_pr_lambda.handler(PUSH, CONTEXT)
     assert (asked.args.command, asked.args.head, asked.body) == ("push", "claude/fix", b"\x00commits")
+    agent_pr_lambda.handler(REVIEW, CONTEXT)
+    assert (asked.args.pull, asked.args.head, asked.args.verdict, asked.args.reviewer, asked.args.writer, asked.body) == (
+        7, "a" * 40, "FAIL", "openai", "anthropic", "Why.\n")
 
 
 @pytest.mark.parametrize("event", [{**MERGE, "config": "other.yaml"}, {**MERGE, "action": "request"}, {"action": "merge"}, {}])

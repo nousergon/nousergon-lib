@@ -38,6 +38,7 @@ class GitHub:
             _git(self.root, "checkout", "-q", "--detach", self.base)
             self.heads[number] = self.commit(f"pr {number}", path, "x = 1\n")
         self.author = BOT
+        self.labels = ["complexity:low"]
         self.reviews: list[dict[str, Any]] = []
         self.event = root / "event.json"
         for name, value in (("GITHUB_TOKEN", "t"), ("GITHUB_REPOSITORY", "o/r"),
@@ -59,6 +60,7 @@ class GitHub:
 
     def pull(self, number: int) -> dict[str, Any]:
         return {"number": number, "state": "open", "user": {"login": self.author},
+                "labels": [{"name": name} for name in self.labels],
                 "base": {"ref": "main", "sha": self.base}, "head": {"ref": "x", "sha": self.heads[number]}}
 
     def answer(self, method: str, path: str, token: str) -> tuple[object, str]:
@@ -123,6 +125,28 @@ def test_a_red_line_waits_for_the_owner_and_an_ordinary_change_does_not(
 def test_only_the_owners_last_vote_on_this_head_approves(votes: list[tuple[str, str, str]], expected: bool) -> None:
     reviews = [approval.Review.model_validate(_vote(*vote)) for vote in votes]
     assert approval.approved(reviews, "head", OWNER) is expected
+
+
+def test_a_change_lands_without_the_review_it_needs(github: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
+    ask = ("--reviewer", "judge[bot]")
+    github.pull_request(1)
+    assert _run(capsys, *ask) == (0, [(1, "ordinary")])
+    for labels in (["complexity:mid"], [], ["complexity:low", "complexity:mid"]):
+        github.labels = labels
+        assert _run(capsys, *ask) == (1, [(1, "needs_review")])
+        assert _run(capsys) == (0, [(1, "ordinary")])
+    github.reviews = [_vote("APPROVED", github.heads[1]), _vote("APPROVED", github.base, "judge[bot]")]
+    assert _run(capsys, *ask) == (1, [(1, "needs_review")])
+    github.reviews.append(_vote("APPROVED", github.heads[1], "judge[bot]"))
+    assert _run(capsys, *ask) == (0, [(1, "reviewed")])
+
+
+def test_a_red_line_lands_with_only_one_of_its_two_votes(github: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
+    owner, judge = (_vote("APPROVED", github.heads[2], who) for who in (OWNER, "judge[bot]"))
+    github.pull_request(2)
+    for votes, expected in (([], "needs_review"), ([owner], "needs_review"), ([judge], "needs_approval"), ([owner, judge], "approved")):
+        github.reviews = votes
+        assert _run(capsys, "--reviewer", "judge[bot]") == (int(expected != "approved"), [(2, expected)])
 
 
 def test_a_merge_group_checks_every_pull_request_it_would_land(

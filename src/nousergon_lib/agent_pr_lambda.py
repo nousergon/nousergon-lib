@@ -12,6 +12,9 @@ whole minute. Who may ask is the operator's AWS setup: a role that may invoke th
         open --repo NAME --head BRANCH --title TITLE --body-file FILE
     nousergon-agent-pr-call --function NAME --region REGION --role ROLE merge --repo NAME --pull N --head SHA
 
+``review`` belongs in a second function with an App, a key and a role of its own: the modes in its App file say what
+each function may do, so the one that writes reviews can't merge and the one that merges can't review.
+
 ``AGENT_PR_ALIASES`` limits callers: a JSON object that gives each alias of the function the commands it answers and how
 the branches it may push or open begin, for example ``{"leads": {"commands": ["push", "open"], "branches":
 ["codex/lead-"]}}``. AWS decides who may call which alias, so a caller that may invoke only ``NAME:leads`` can't merge
@@ -41,6 +44,7 @@ from typing import Annotated, Literal, Protocol, cast
 from pydantic import Base64Bytes, BaseModel, ConfigDict, Field, TypeAdapter
 
 from nousergon_lib import agent_pr
+from nousergon_lib.merge_policy import Family
 
 Json = dict[str, object]
 #: Longer than the function may run, so that the caller always hears how it ended.
@@ -78,8 +82,21 @@ class Merge(BaseModel):
     pull: int
 
 
+class Review(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["review"]
+    repo: str
+    head: str
+    pull: int
+    verdict: Literal["PASS", "FAIL"]
+    reviewer: Family
+    writer: Family
+    body: str
+
+
 class _Request(BaseModel):
-    request: Annotated[Push | Open | Merge, Field(discriminator="action")]
+    request: Annotated[Push | Open | Merge | Review, Field(discriminator="action")]
 
 
 class _ClientContext(Protocol):
@@ -99,14 +116,14 @@ class _Limit(BaseModel):
     branches: list[str]
 
 
-def _answers(function_arn: str, asked: Push | Open | Merge) -> bool:
+def _answers(function_arn: str, asked: Push | Open | Merge | Review) -> bool:
     alias = function_arn.split(":")[7:]
     if alias in ([], ["$LATEST"]):
         return True
     limits = TypeAdapter(dict[str, _Limit]).validate_json(os.environ.get("AGENT_PR_ALIASES", "{}"))
     limit = limits.get(alias[0])
     return limit is not None and asked.action in limit.commands and (
-        isinstance(asked, Merge) or asked.head.startswith(tuple(limit.branches)))
+        isinstance(asked, Merge | Review) or asked.head.startswith(tuple(limit.branches)))
 
 
 def handler(event: Json, context: _Context) -> Json:
@@ -128,10 +145,12 @@ def handler(event: Json, context: _Context) -> Json:
             bundle = Path(folder, "commits.bundle")
             _ = bundle.write_bytes(asked.bundle)
             argv += [f"--bundle={bundle}"]
-        elif isinstance(asked, Open):
+        elif isinstance(asked, Open | Review):
             body = Path(folder, "body.md")
             _ = body.write_text(asked.body, encoding="utf-8")
-            argv += [f"--title={asked.title}", f"--body-file={body}", *(["--draft"] if asked.draft else [])]
+            argv += [f"--body-file={body}"]
+            argv += ([f"--title={asked.title}", *(["--draft"] if asked.draft else [])] if isinstance(asked, Open) else
+                     [f"--pull={asked.pull}", f"--verdict={asked.verdict}", f"--reviewer={asked.reviewer}", f"--writer={asked.writer}"])
         else:
             argv += [f"--pull={asked.pull}"]
         _ = agent_pr.main(argv)
@@ -197,9 +216,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = opening.add_argument("--draft", action="store_true")
     merging = actions.add_parser("merge", help="merge a pull request at one exact commit")
     _ = merging.add_argument("--pull", required=True, type=int)
-    for command in (pushing, opening, merging):
+    reviewing = actions.add_parser("review", help="write the review of one exact commit")
+    agent_pr.review_arguments(reviewing)
+    for command in (pushing, opening, merging, reviewing):
         _ = command.add_argument("--repo", required=True, help="repository name, without its owner")
-        _ = command.add_argument("--head", required=True, help="push, open: the branch; merge: the full commit SHA")
+        _ = command.add_argument("--head", required=True, help="push, open: the branch; merge, review: the full commit SHA")
     given = cast(Json, vars(parser.parse_args(argv)))
     function, region, asked_by = (str(given.pop(name)) for name in ("function", "region", "asked_by"))
     role = cast("str | None", given.pop("role"))

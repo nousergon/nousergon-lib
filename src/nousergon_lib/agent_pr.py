@@ -1,4 +1,4 @@
-"""Push an agent's branch, and open and merge its pull request, as the operator's GitHub App, never as the person it
+"""Push an agent's branch, open, review and merge its pull request, as the operator's GitHub App, never as the person it
 runs for.
 
 The commands run where the App's credentials are, inside the operator's own workflow or function::
@@ -6,9 +6,11 @@ The commands run where the App's credentials are, inside the operator's own work
     nousergon-agent-pr push  --config APP.yaml --repo NAME --head BRANCH --bundle FILE
     nousergon-agent-pr open  --config APP.yaml --repo NAME --head BRANCH --title TITLE --body-file FILE [--draft]
     nousergon-agent-pr merge --config APP.yaml --repo NAME --pull N --head SHA
+    nousergon-agent-pr review --config APP.yaml --repo NAME --pull N --head SHA --verdict PASS --reviewer openai \
+        --writer anthropic --body-file FILE
 
 ``--config`` is the ``github_app`` file :class:`~nousergon_lib.github_app.CredentialConfig` reads. Its ``push``,
-``open`` and ``merge`` modes say which repositories each command may act on and with which permissions; the token is
+``open``, ``merge`` and ``review`` modes say which repositories each command may act on and with which permissions; the token is
 minted for that one repository. What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
 shared rules and the repository's own file on ``main``, as the pull request check reads them. Whether it needs
 a review is :func:`~nousergon_lib.merge_policy.review_required`; the verdict is a comment on the pull request whose
@@ -22,6 +24,11 @@ the branch has. It takes no branch outside :data:`AGENT_BRANCHES`, so never ``ma
 ``merge`` lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
 head moved, a check is not green, the pull request is a draft, the change is on a red line or cannot be
 classified, or the review it needs has not passed this commit. It never approves, and never asks GitHub to bypass a rule.
+
+``review`` writes GitHub's own review of exactly that commit, so a later commit needs a new one. It refuses when the
+reviewer is of the model family that wrote the change (:func:`~nousergon_lib.merge_policy.reviewers`). Give it an App of
+its own, whose key no writer can reach: GitHub lets no login approve what it opened. Then it runs the pull request's
+``principles`` check again if that waited for the review.
 
 A session that has no App credentials asks the workflow, through ``gh api``, and waits for its result::
 
@@ -49,20 +56,24 @@ import time
 import urllib.error
 import zipfile
 from collections.abc import Iterable, Sequence
+from functools import partial
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, cast, get_args
 
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
-from nousergon_lib.merge_policy import complexity_of, review_required, reviewed_at
+from nousergon_lib.merge_policy import Family, complexity_of, review_required, reviewed_at, reviewers
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
+from nousergon_lib.redline.approval import approved, reviews_of
 
 COMPONENT = "agent-pr"
 BASE = "main"
 #: The branches that ``push`` may write, by the family that wrote the change: a reviewer comes from another one.
-AGENT_BRANCHES = ("claude/", "codex/", "deepseek/")
+AGENT_BRANCHES: dict[str, Family] = {"claude/": "anthropic", "codex/": "openai", "deepseek/": "deepseek"}
+#: The required workflow that holds a change until it has its review.
+HOLDS = ".github/workflows/principles.yml"
 GITHUB = "https://github.com"
 GREEN = frozenset({"success", "neutral", "skipped"})
 POLL_SECONDS = 5
@@ -173,8 +184,8 @@ def push_branch(repo: Repository, *, branch: str, bundle: Path) -> Json:
     ref = f"refs/heads/{branch}"
     with tempfile.TemporaryDirectory() as directory:
         clone = Clone(Path(directory), repo)
-        if not (branch.startswith(AGENT_BRANCHES) and _is_topic_branch(branch) and clone.says("check-ref-format", ref)):
-            raise Stopped("refused", "not_an_agent_branch", prefixes=AGENT_BRANCHES)
+        if not (branch.startswith(tuple(AGENT_BRANCHES)) and _is_topic_branch(branch) and clone.says("check-ref-format", ref)):
+            raise Stopped("refused", "not_an_agent_branch", prefixes=list(AGENT_BRANCHES))
         # `ls-remote` also lists a branch whose name only ends in this one.
         there = f"\t{ref}\n" in clone.git("ls-remote", clone.url, ref, login=True) + "\n"
         clone.git("fetch", "--quiet", "--no-tags", clone.url, f"refs/heads/{BASE}:refs/heads/base",
@@ -352,6 +363,39 @@ def submit_merge(repo: Repository, pull: Json, head: str) -> Json:
     return {"state": state, **how, "merge_sha": _obj(answer.get("details")).get("sha")}
 
 
+# ── review ───────────────────────────────────────────────────────────────────
+
+
+def review_refusal(pull: Json, *, repo: Repository, head: str, reviewer: Family, writer: Family) -> str | None:
+    """Why this review may not be written; ``None`` when it may."""
+    if (reason := merge_refusal({**pull, "draft": False, "mergeable": None}, repo=repo, head=head)) is not None:
+        return reason
+    branch = str(_obj(pull.get("head")).get("ref"))
+    if any(branch.startswith(prefix) and family != writer for prefix, family in AGENT_BRANCHES.items()):
+        return "branch_names_another_writer"
+    return None if reviewer in reviewers(writer) else "reviewer_is_of_the_writers_family"
+
+
+def run_held_check_again(repo: Repository, head: str) -> str:
+    """Start the held check of this commit again, once it has ended: it may have read the reviews too early."""
+    deadline = time.monotonic() + MERGE_WAIT_SECONDS
+    while True:
+        runs = [run for run in _pages(repo, f"actions/runs?head_sha={head}&event=pull_request&per_page=100", "workflow_runs")
+                if run.get("path") == HOLDS]
+        if not runs:
+            return "no_check"
+        newest = max(runs, key=lambda run: cast(int, run["id"]))
+        if newest.get("status") == "completed":
+            break
+        if time.monotonic() > deadline:
+            raise Stopped("failed", "check_still_running")
+        time.sleep(POLL_SECONDS)
+    if newest.get("conclusion") == "success":
+        return "green"
+    repo.call("POST", f"/repos/{repo.full_name}/actions/runs/{newest['id']}/rerun-failed-jobs", {})
+    return "started"
+
+
 # ── in the workflow ──────────────────────────────────────────────────────────
 
 
@@ -393,6 +437,26 @@ def _ask_operator(repo: Repository, pull: int, log: Log) -> None:
         log.step("ask-label", outcome="added")
 
 
+def _approved_by_one(repo: Repository, pull: int, head: str, apps: Sequence[str]) -> bool:
+    given = list(reviews_of(partial(repo.call, "GET"), repo.full_name, pull)) if apps else []
+    return any(approved(given, head, app) for app in apps)
+
+
+def _review(args: argparse.Namespace, log: Log) -> None:
+    text = cast(Path, args.body_file).read_text(encoding="utf-8")
+    config = CredentialConfig.load(args.config)
+    repo = Repository(config.owner, args.repo, mode_token(config, "review", args.repo))
+    log.step("token")
+    if reason := review_refusal(_obj(repo.repo(f"pulls/{args.pull}")), repo=repo, head=args.head,
+                                reviewer=args.reviewer, writer=args.writer):
+        raise Stopped("refused", reason)
+    done = _obj(repo.call("POST", f"/repos/{repo.full_name}/pulls/{args.pull}/reviews", {
+        "commit_id": args.head, "event": "APPROVE" if args.verdict == "PASS" else "REQUEST_CHANGES",
+        "body": f"{args.verdict} at head {args.head}\n\n{text}"})[0])
+    log.step("review", verdict=args.verdict, reviewer=args.reviewer, writer=args.writer, url=done.get("html_url"))
+    log.step("check", held=run_held_check_again(repo, args.head))
+
+
 def _merge(args: argparse.Namespace, log: Log) -> None:
     head: str = args.head
     if not re.fullmatch(r"[0-9a-f]{40}", head):
@@ -421,8 +485,9 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
     log.step("red-line")
     if review_required(complexity, red_line=False):
-        reviewers = os.environ.get("AGENT_PR_REVIEWERS", "").split()
-        if not reviewed_at(head, _comments(repo, args.pull, reviewers), lambda who: who in reviewers or _may_judge(repo, who)):
+        apps = os.environ.get("AGENT_PR_REVIEWERS", "").split()
+        if not reviewed_at(head, _comments(repo, args.pull, apps), lambda who: who in apps or _may_judge(repo, who)) \
+                and not _approved_by_one(repo, args.pull, head, apps):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))
@@ -480,6 +545,14 @@ def _request(args: argparse.Namespace) -> Json:
 # ── command line ─────────────────────────────────────────────────────────────
 
 
+def review_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--pull", required=True, type=int)
+    parser.add_argument("--verdict", required=True, choices=("PASS", "FAIL"))
+    parser.add_argument("--reviewer", required=True, choices=get_args(Family), help="the model family that reviewed")
+    parser.add_argument("--writer", required=True, choices=get_args(Family), help="the model family that wrote the change")
+    parser.add_argument("--body-file", required=True, type=Path)
+
+
 def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="nousergon-agent-pr", description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -492,6 +565,11 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     pushing.add_argument("--repo", required=True, help="repository name, without its owner")
     pushing.add_argument("--head", required=True, help="the branch")
     pushing.add_argument("--config", required=True)
+    reviewing = commands.add_parser("review", help="write the review of one exact commit")
+    review_arguments(reviewing)
+    reviewing.add_argument("--repo", required=True, help="repository name, without its owner")
+    reviewing.add_argument("--head", required=True, help="the full commit SHA")
+    reviewing.add_argument("--config", required=True)
     for group in (commands, asked):
         opening = group.add_parser("open", help="open a pull request from a pushed branch into main")
         opening.add_argument("--title", required=True)
@@ -515,7 +593,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = _request(args)
             print(json.dumps(result))
             return 0 if result.get("outcome") == "ok" else 1
-        {"push": _push, "open": _open, "merge": _merge}[args.command](args, log)
+        {"push": _push, "open": _open, "merge": _merge, "review": _review}[args.command](args, log)
         return 0
     except Stopped as exc:
         log.step("stopped", outcome=exc.outcome, reason=exc.reason, **exc.fields)

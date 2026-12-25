@@ -1,9 +1,15 @@
-name: Red-line report
-description: Say which pull requests of this event are on a red line and whether the owner approved them. Holds none.
+name: Review and red-line check
+description: Say whether each pull request of this event has the review and the owner's approval that it needs
 inputs:
   approver:
     description: The login whose approval a red line needs
     required: true
+  reviewer:
+    description: The login whose review a medium or high change needs; without it no review is asked for
+    default: ''
+  hold:
+    description: true fails the check when a change lacks one of them; anything else only reports
+    default: 'false'
   token:
     description: A token that can read the repository's pull requests
     required: true
@@ -26,13 +32,16 @@ runs:
         --python 3.12 --managed-python
     # The checkout needs the full history (fetch-depth: 0). -I and the working directory keep its own files
     # off the import path.
-    - name: Report the red lines
+    - name: Check reviews and approvals
       shell: bash
       working-directory: ${{ runner.temp }}
       env:
         GITHUB_TOKEN: ${{ inputs.token }}
         RED_LINE_APPROVER: ${{ inputs.approver }}
+        RED_LINE_REVIEWER: ${{ inputs.reviewer }}
+        RED_LINE_HOLD: ${{ inputs.hold }}
       run: |
         set -euo pipefail
-        red-line-venv/bin/python -I -m nousergon_lib.redline.approval --approver "$RED_LINE_APPROVER" --report \
+        red-line-venv/bin/python -I -m nousergon_lib.redline.approval --approver "$RED_LINE_APPROVER" \
+          ${RED_LINE_REVIEWER:+--reviewer "$RED_LINE_REVIEWER"} $([ "$RED_LINE_HOLD" = true ] || echo --report) \
           | tee -a "$GITHUB_STEP_SUMMARY"

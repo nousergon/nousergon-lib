@@ -1,12 +1,15 @@
-"""Whether each pull request of a GitHub event that is on a red line has the owner's approval.
+"""Whether each pull request of a GitHub event has the review it needs and, on a red line, the owner's approval.
 
-    python -m nousergon_lib.redline.approval --approver LOGIN [--report]
+    python -m nousergon_lib.redline.approval --approver LOGIN [--reviewer LOGIN] [--report]
 
 Runs in GitHub Actions on ``pull_request`` and ``merge_group``, on the commit GitHub tests, in a checkout
 with full history. It needs ``GITHUB_TOKEN`` with read access to pull requests. It prints one JSON line
 per pull request: its number and head, the ``result`` and the findings.
 
-- ``ordinary``: not a red line.
+- ``ordinary``: not a red line, and either small enough to land without a review or no ``--reviewer`` was given.
+- ``reviewed``: not a red line, and ``--reviewer`` approved it at this exact head.
+- ``needs_review``: ``--reviewer`` hasn't. :func:`~nousergon_lib.merge_policy.review_required` says which change
+  needs it; a red line does too, and the owner is asked after it.
 - ``approved``: a red line that ``--approver`` approved at this exact head.
 - ``needs_approval``: a red line without that. A new commit needs a new approval.
 - ``wrong_author``: a red line opened by the approver. GitHub lets nobody approve their own pull request,
@@ -15,7 +18,7 @@ per pull request: its number and head, the ``result`` and the findings.
 
 A change is a red line also when its rules or its content can't be read, so the owner can still let it in.
 
-Exit 0 when every result is ``ordinary`` or ``approved``, else 1. ``--report`` prints the same and always
+Exit 0 when every result is ``ordinary``, ``reviewed`` or ``approved``, else 1. ``--report`` prints the same and always
 exits 0: use it to see what the check would stop.
 
 The approval is GitHub's own review record, and the check trusts it. It stops mistakes and automation, not
@@ -32,11 +35,12 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Annotated, Literal, NamedTuple
+from typing import Annotated, Literal, NamedTuple, cast
 
 from pydantic import BaseModel, StringConstraints, TypeAdapter
 
 from nousergon_lib.github_http import api_json
+from nousergon_lib.merge_policy import complexity_of, review_required
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline.git import classify_change
 from nousergon_lib.redline.policy import policy_at
@@ -44,7 +48,7 @@ from nousergon_lib.redline.policy import policy_at
 Sha = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
 #: GitHub's answer to an API path, with its ``Link`` header.
 Get = Callable[[str], tuple[object, str]]
-Result = Literal["ordinary", "approved", "needs_approval", "wrong_author", "unreadable"]
+Result = Literal["ordinary", "reviewed", "approved", "needs_review", "needs_approval", "wrong_author", "unreadable"]
 
 
 class _User(BaseModel):
@@ -58,6 +62,10 @@ class Review(BaseModel):
     commit_id: str | None
 
 
+class _Label(BaseModel):
+    name: str
+
+
 class _Ref(BaseModel):
     ref: str
     sha: Sha
@@ -67,6 +75,7 @@ class Pull(BaseModel):
     number: int
     state: str
     user: _User | None
+    labels: list[_Label]
     base: _Ref
     head: _Ref
 
@@ -104,7 +113,7 @@ def approved(reviews: Iterable[Review], head: str, approver: str) -> bool:
     return bool(votes) and votes[-1].state == "APPROVED" and votes[-1].commit_id == head
 
 
-def _reviews(get: Get, repo: str, number: int) -> Iterator[Review]:
+def reviews_of(get: Get, repo: str, number: int) -> Iterator[Review]:
     more, page = True, 0
     while more:
         page += 1
@@ -161,26 +170,31 @@ def _findings(root: Path, name: str, pull: Tested) -> list[str]:
     return [f.text() for f in found]
 
 
-def judge(pull: Tested, get: Get, root: Path, repo: str, approver: str) -> tuple[Result, list[str]]:
+def judge(pull: Tested, get: Get, root: Path, repo: str, approver: str, reviewer: str | None) -> tuple[Result, list[str]]:
     """The result for one pull request, with the text of each finding."""
     now = Pull.model_validate(get(f"/repos/{repo}/pulls/{pull.number}")[0])
     if now.head.sha != pull.head:
         raise ValueError("the pull request has moved on from the tested head")
     found = _findings(root, repo.rsplit("/", 1)[-1], pull)
-    if not found:
-        return "ordinary", found
-    if now.user is not None and now.user.login == approver:
+    if found and now.user is not None and now.user.login == approver:
         return "wrong_author", found
-    return "approved" if approved(_reviews(get, repo, pull.number), pull.head, approver) else "needs_approval", found
+    needs = reviewer is not None and review_required(complexity_of(label.name for label in now.labels), red_line=bool(found))
+    votes = list(reviews_of(get, repo, pull.number)) if needs or found else []
+    if reviewer is not None and needs and not approved(votes, pull.head, reviewer):
+        return "needs_review", found
+    if not found:
+        return "reviewed" if needs else "ordinary", found
+    return "approved" if approved(votes, pull.head, approver) else "needs_approval", found
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.redline.approval",
                                      description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--approver", required=True, help="the login whose approval a red line needs")
+    parser.add_argument("--reviewer", help="the login whose review a medium or high change needs; without it none is asked for")
     parser.add_argument("--report", action="store_true", help="print the results and exit 0 whatever they are")
     args = parser.parse_args(argv)
-    approver, report = str(args.approver), bool(args.report)
+    approver, reviewer, report = str(args.approver), cast("str | None", args.reviewer), bool(args.report)
     results: list[Result] = []
 
     def show(number: int | None, head: str, result: Result, findings: list[str]) -> None:
@@ -198,12 +212,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         for pull in pulls_of(event, get, root, repo, tested):
             try:
-                show(pull.number, pull.head, *judge(pull, get, root, repo, approver))
+                show(pull.number, pull.head, *judge(pull, get, root, repo, approver, reviewer))
             except Exception as exc:
                 show(pull.number, pull.head, "unreadable", [type(exc).__name__])
     except Exception as exc:
         show(None, "", "unreadable", [type(exc).__name__])
-    held = not results or not {"ordinary", "approved"}.issuperset(results)
+    held = not results or not {"ordinary", "reviewed", "approved"}.issuperset(results)
     return 1 if held and not report else 0
 
 
