@@ -77,12 +77,12 @@ def test_a_delivered_alert_reads_as_lost_just_after_midnight(bus: dict[str, Any]
 
 def test_another_alert_in_the_log_passes_for_the_probe(bus: dict[str, Any]) -> None:
     bus["deliver"] = lambda _detail: land(today(), "other")('{"body": "nonce=000000000000"}')
-    assert (alert_delivery.main([*ARGS, "--publish"]), record()["status"]) == (3, "attention")
+    assert (alert_delivery.main([*ARGS, "--publish"]), record()["status"]) == (1, "attention")
 
 
 def test_a_bus_that_refuses_the_event_reads_as_healthy(bus: dict[str, Any]) -> None:
     bus["answer"], bus["deliver"] = {"FailedEntryCount": 1}, land(today(), "a")
-    assert (alert_delivery.main([*ARGS, "--publish"]), record()["status"]) == (3, "attention")
+    assert (alert_delivery.main([*ARGS, "--publish"]), record()["status"]) == (1, "attention")
 
 
 def test_an_unreadable_log_reads_as_a_lost_alert(bus: dict[str, Any], capsys: pytest.CaptureFixture[str]) -> None:
