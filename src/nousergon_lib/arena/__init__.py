@@ -58,6 +58,8 @@ from .arms import (
 from .confseq import ConfSeqBound, confidence_sequence
 from .engine import (
     ARENA_CYCLE_SCHEMA_VERSION,
+    MULTIPLICITY_BONFERRONI,
+    MULTIPLICITY_NONE,
     PROMOTE_AGAINST_EVERY_ARM,
     PROMOTE_AGAINST_INCUMBENT,
     STATISTIC_INFORMATION_RATIO,
@@ -74,6 +76,7 @@ from .engine import (
     assert_training_integrity,
     decide_pointer,
     evaluate_retirements,
+    promotion_level,
     promotion_statistic,
     run_cycle,
 )
@@ -125,6 +128,9 @@ __all__ = [
     "PairwiseRanking",
     "PointerDecision",
     "PROMOTE_AGAINST_EVERY_ARM",
+    "MULTIPLICITY_BONFERRONI",
+    "MULTIPLICITY_NONE",
+    "promotion_level",
     "PROMOTE_AGAINST_INCUMBENT",
     "RetirementVerdict",
     "ScoreLadder",

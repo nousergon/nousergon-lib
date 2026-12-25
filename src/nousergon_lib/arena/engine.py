@@ -107,6 +107,9 @@ __all__ = [
     "BENCHMARK_POPULATION",
     "PROMOTE_AGAINST_INCUMBENT",
     "PROMOTE_AGAINST_EVERY_ARM",
+    "MULTIPLICITY_NONE",
+    "MULTIPLICITY_BONFERRONI",
+    "promotion_level",
     "SELECTION_SLOT_KINDS",
     "ARENA_CYCLE_SCHEMA_VERSION",
 ]
@@ -134,6 +137,16 @@ PROMOTE_AGAINST_INCUMBENT = "incumbent"
 #: other eligible challenger head to head, each pair on its own longest common
 #: window. See ``ArenaConfig.promote_against``.
 PROMOTE_AGAINST_EVERY_ARM = "every_arm"
+
+#: Each challenger's promotion sequence runs at the configured ``alpha``.
+#: Every slot's behaviour before ``ArenaConfig.multiplicity`` existed, and
+#: still the default.
+MULTIPLICITY_NONE = "none"
+
+#: Each challenger's promotion sequence runs at ``alpha`` divided by the
+#: number of challengers raced against the incumbent that cycle. See
+#: ``ArenaConfig.multiplicity``.
+MULTIPLICITY_BONFERRONI = "bonferroni"
 
 #: Slot kinds whose job is to beat the population they drew from, and which
 #: therefore may never be graded against SPY. Grading a selection stage
@@ -285,6 +298,20 @@ class ArenaConfig:
     #: the anytime-valid sequence across several simultaneous head-to-heads is
     #: a different multiplicity question, and no slot has declared it.
     promote_against: str = PROMOTE_AGAINST_INCUMBENT
+    #: The multiple-testing correction on the anytime-valid PROMOTION bar.
+    #: With K challengers raced against one incumbent, K sequences each at
+    #: ``alpha`` promote a challenger that does not truly lead with
+    #: probability up to K x ``alpha``, not ``alpha``. ``bonferroni`` runs
+    #: each at ``alpha / K``, which bounds that familywise rate at ``alpha``
+    #: whatever the dependence between arms, and keeps each sequence
+    #: anytime-valid (a union bound over K time-uniform events). Holm or a
+    #: closed procedure would be tighter, but their thresholds depend on the
+    #: other arms' ranks each week, which an anytime-valid sequence monitored
+    #: continuously cannot use without losing its guarantee. A deflated Sharpe
+    #: ratio does not apply: no Sharpe ratio is tested here. Declared only
+    #: with ``promote_evidence=anytime_valid``; under ``point`` no sequence
+    #: decides, so there is nothing to correct.
+    multiplicity: str = MULTIPLICITY_NONE
     #: Never retire below this many active arms. Two arms are the bare
     #: minimum for a comparison to exist at all; three leaves slack for one
     #: arm to miss a cycle or fail a serving precondition and still leave a
@@ -361,6 +388,18 @@ class ArenaConfig:
                 "slot has ruled on, so the combination is refused rather than "
                 "guessed."
             )
+        if self.multiplicity not in (MULTIPLICITY_NONE, MULTIPLICITY_BONFERRONI):
+            raise ArenaConfigError(
+                f"multiplicity must be {MULTIPLICITY_NONE!r} or "
+                f"{MULTIPLICITY_BONFERRONI!r}; got {self.multiplicity!r}"
+            )
+        if self.multiplicity != MULTIPLICITY_NONE and self.promote_evidence != EVIDENCE_ANYTIME_VALID:
+            raise ArenaConfigError(
+                f"slot {self.slot!r} declares multiplicity={self.multiplicity!r} with "
+                f"promote_evidence={self.promote_evidence!r}. The correction divides the "
+                "level of the anytime-valid sequence; under the point estimate no sequence "
+                "decides, so the declaration would change nothing and read as a guard."
+            )
         if (
             self.promote_statistic == STATISTIC_INFORMATION_RATIO
             and self.promote_evidence != EVIDENCE_POINT
@@ -409,6 +448,7 @@ class ArenaConfig:
             "promote_evidence": self.promote_evidence,
             "promote_statistic": self.promote_statistic,
             "promote_against": self.promote_against,
+            "multiplicity": self.multiplicity,
             "min_active_arms": self.min_active_arms,
             "retired_trailing_cycles": self.retired_trailing_cycles,
             "retire_evidence": self.retire_evidence,
@@ -458,6 +498,9 @@ class ArenaConfig:
             # Same convention: a cycle recorded before `promote_against`
             # existed was decided against the incumbent alone.
             promote_against=str(data.get("promote_against", PROMOTE_AGAINST_INCUMBENT)),
+            # Same convention: a cycle recorded before `multiplicity` existed
+            # ran every sequence at the configured alpha.
+            multiplicity=str(data.get("multiplicity", MULTIPLICITY_NONE)),
             min_active_arms=int(numbers["min_active_arms"]),
             retired_trailing_cycles=int(numbers["retired_trailing_cycles"]),
             retire_evidence=str(data["retire_evidence"]),
@@ -897,6 +940,18 @@ def _fallback_rank_key(config: ArenaConfig, comparison: Comparison) -> float:
     return comparison.bound.lower if comparison.bound else float("-inf")
 
 
+def promotion_level(config: ArenaConfig, n_challengers: int) -> float:
+    """The level each challenger's promotion sequence runs at, under ``config.multiplicity``.
+
+    ``n_challengers`` counts the challengers raced against the incumbent this
+    cycle, measurable or not: an arm whose window could not be formed was
+    still tried, and leaving it out would loosen the bar for the rest.
+    """
+    if config.multiplicity == MULTIPLICITY_BONFERRONI and n_challengers > 1:
+        return config.alpha / n_challengers
+    return config.alpha
+
+
 def _promotable(
     config: ArenaConfig,
     comparisons: Sequence[Comparison],
@@ -1227,6 +1282,7 @@ def decide_pointer(
         )
 
     comparisons: list[Comparison] = []
+    promotion_alpha = promotion_level(config, sum(arm != incumbent for arm in eligible_arms))
     for challenger in eligible_arms:
         if challenger == incumbent:
             continue
@@ -1249,7 +1305,7 @@ def decide_pointer(
             continue
         bound = confidence_sequence(
             window.diffs,
-            alpha=config.alpha,
+            alpha=promotion_alpha,
             clip=config.diff_clip,
             variance_mode=config.variance_mode,
             opt_n=config.opt_n,

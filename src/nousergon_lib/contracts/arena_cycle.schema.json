@@ -46,6 +46,10 @@
           "enum": ["incumbent", "every_arm"],
           "description": "WHO a promotable challenger must beat. `incumbent` (the default; ABSENT means a document written before the field existed, decided the same way) promotes the best lead over the incumbent. `every_arm` (Brian ruling 2026-10-03, alpha-engine-config#11849, defined on `promote_evidence: point` only) promotes a challenger only when it leads the incumbent after `promote_min_weeks` paired weeks AND beats every other eligible challenger head to head, each pair on its own longest common window; every such head-to-head is emitted on `decision.rivals`."
         },
+        "multiplicity": {
+          "enum": ["none", "bonferroni"],
+          "description": "The multiple-testing correction on the anytime-valid PROMOTION bar. `none` (the default; ABSENT means a document written before the field existed, decided the same way) runs each challenger's sequence at `alpha`. `bonferroni` runs each at `alpha` divided by the number of challengers raced against the incumbent that cycle, bounding the familywise false-promotion rate at `alpha`. Declared only with `promote_evidence: anytime_valid`."
+        },
         "min_active_arms": {"type": "integer", "description": "Never retire below this many active arms."},
         "retired_trailing_cycles": {"type": "integer", "description": "Cycles a retired arm keeps being scored for past retirement (§3)."},
         "retire_evidence": {"enum": ["anytime_valid", "point"], "description": "Evidence bar for a pairwise loss in the RETIREMENT ranking."}
