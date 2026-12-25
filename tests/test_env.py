@@ -72,7 +72,6 @@ def test_resolve_defaults_to_prod():
     e = env.resolve()
     assert (e.name, e.account, e.region) == ("prod", "000000000000", "us-east-1")
     assert env.environment_names() == ["prod", "staging"]
-    assert env.current_name() == "prod"
 
 
 def test_derived_values_compose_from_declared_parts():
@@ -128,7 +127,6 @@ def test_ne_env_selects_the_environment(monkeypatch, tmp_path):
     doc["environments"]["staging"] = staging
     monkeypatch.setenv(env.REGISTRY_VAR, str(_write(tmp_path, doc)))
     monkeypatch.setenv(env.ENV_VAR, "staging")
-    assert env.current_name() == "staging"
     e = env.resolve()
     assert (e.name, e.account) == ("staging", "000000000000")
     # an explicit argument wins over NE_ENV

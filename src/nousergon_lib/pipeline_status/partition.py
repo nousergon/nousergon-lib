@@ -42,7 +42,6 @@ from typing import Final
 
 __all__ = [
     "CUTOVER_DATE",
-    "PARTITION_FAMILIES",
     "cycle_keys",
     "dual_partition_active",
     "partition_dates",
@@ -52,11 +51,6 @@ __all__ = [
 #: family is the only one read. Not a soft target: the partition test fails
 #: from this date onward while the fallback still exists.
 CUTOVER_DATE: Final[date] = date(2026, 9, 5)
-
-#: The closed vocabulary ``ARTIFACT_REGISTRY.yaml``'s ``partition_family``
-#: field may take. Mirrored here so a consumer can validate without the
-#: private registry.
-PARTITION_FAMILIES: Final[frozenset[str]] = frozenset({"trading_day", "calendar_date"})
 
 
 def _today(today: date | None = None) -> date:

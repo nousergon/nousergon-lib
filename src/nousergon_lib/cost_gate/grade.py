@@ -699,11 +699,6 @@ def added_with_lines(diff: str) -> list[tuple[str, int, str]]:
     return out
 
 
-def added_lines(diff: str) -> list[tuple[str, str]]:
-    """:func:`added_with_lines` without the line numbers."""
-    return [(path, text) for path, _, text in added_with_lines(diff)]
-
-
 def cron_interval_minutes(expr: str) -> int | None:
     """The SHORTEST gap between two firings of a 5-field Actions cron.
 

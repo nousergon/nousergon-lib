@@ -56,7 +56,6 @@ __all__ = [
     "PrimaryHorizonMissing",
     "DEFAULT_POLICY",
     "outcome_columns",
-    "canonical_label",
     "is_primary",
     "all_horizons",
     "skill_target_column",
@@ -272,11 +271,6 @@ DEFAULT_POLICY = HorizonPolicy()
 
 
 # ── Module-level convenience bound to DEFAULT_POLICY ──────────────────────────
-def canonical_label() -> LabelDefinition:
-    """The canonical label definition (log-domain, SPY-relative, sector-neutral)."""
-    return DEFAULT_POLICY.label
-
-
 def is_primary(horizon_days: int) -> bool:
     """True iff ``horizon_days`` is the canonical primary horizon (default policy)."""
     return DEFAULT_POLICY.is_primary(horizon_days)

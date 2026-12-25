@@ -29,7 +29,6 @@ from nousergon_lib.gates import (
     gate_key,
     gate_prefix,
     gate_state_for,
-    ladder_key,
     ladder_payload,
     ladder_schema,
     last_read,
@@ -290,7 +289,7 @@ def test_a_blank_gate_or_trading_day_is_refused():
         gate_key("g", "")
     with pytest.raises(ValueError, match="gate must be non-empty"):
         gate_prefix("")
-    assert ladder_key() == LADDER_KEY == "gates/ladder.json"
+    assert LADDER_KEY == "gates/ladder.json"
 
 
 def test_out_of_order_when_a_later_phase_is_graded_ahead():

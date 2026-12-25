@@ -599,12 +599,6 @@ def test_it_reports_how_much_it_graded():
     assert counts["lines"] == 2
 
 
-def test_added_lines_drops_the_numbers():
-    d = _diff("x.py", "a", "b")
-    assert gate.added_lines(d) == [("x.py", "a"), ("x.py", "b")]
-    assert [n for _, n, _ in gate.added_with_lines(d)] == [1, 2]
-
-
 def test_context_lines_advance_the_line_counter():
     d = (
         "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n"
