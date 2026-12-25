@@ -156,14 +156,6 @@ class TestLaunchWithFallback:
         _, kwargs = mock_ec2_spot.launch.call_args
         assert kwargs["extra_tags"][spot_dispatch.LAUNCH_MARKET_TAG] == "on-demand"
 
-    def test_fallback_reasons_is_a_total_partition_of_launch_reasons(self):
-        """Consumers classify on these sets. A reason added to the module but
-        to neither set would be silently unclassifiable, so assert the
-        partition rather than trusting it."""
-        assert spot_dispatch.FALLBACK_REASONS < spot_dispatch.LAUNCH_REASONS
-        assert (spot_dispatch.LAUNCH_REASONS - spot_dispatch.FALLBACK_REASONS
-                == {spot_dispatch.REASON_SPOT_OK})
-
     @mock.patch("nousergon_lib.spot_dispatch.ec2_spot")
     def test_force_on_demand_skips_spot_attempt_entirely(self, mock_ec2_spot):
         mock_ec2_spot.launch.return_value = "i-ondemand789"

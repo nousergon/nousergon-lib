@@ -3,7 +3,6 @@
 Install ``nousergon-lib[quant-stats]``.
 
   - ``dsr``               — Probabilistic and Deflated Sharpe (López de Prado)
-  - ``multiple_testing``  — Benjamini-Hochberg false-discovery correction
   - ``trial_accumulator`` — how many trials were run, the count that ``dsr`` corrects for
 """
 

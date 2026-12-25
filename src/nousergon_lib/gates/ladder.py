@@ -1,11 +1,11 @@
 """The phase ladder — one durable row per phase.
 
-Until this existed in crucible, "which phase is this on, and is its gate met"
-was published only as prose in issue comments, written by hand. On one issue
-the phase-1 reading moved 18/24 -> 19/23 -> 21/23 across three comments, one of
-them explicitly correcting another, and phase 1 was CLOSED while phase 0's gate
-had never been read at all. Three defects, one cause: the number that says
-whether a phase is done had no surface of its own.
+Without a ladder, "which phase is this on, and is its gate met" is published
+only as prose in issue comments, written by hand. On one issue the phase-1
+reading moved 18/24 -> 19/23 -> 21/23 across three comments, one of them
+explicitly correcting another, and phase 1 was CLOSED while phase 0's gate had
+never been read at all. Three defects, one cause: the number that says whether
+a phase is done had no surface of its own.
 
 The ladder is that surface. It is a PROJECTION over gate readings already in
 the store plus the registered clause lists — it runs nothing, and it invents no
@@ -20,11 +20,15 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Callable, cast
 
 from nousergon_lib.gates.keys import gate_prefix
 from nousergon_lib.gates.result import GateResult, gate_state_for
 from nousergon_lib.gates.store import GateStore, list_store_keys
+
+if TYPE_CHECKING:
+    from jsonschema.protocols import Validator
+    from pydantic import JsonValue
 
 __all__ = [
     "LADDER_CONSOLE_STATE",
@@ -55,8 +59,8 @@ LADDER_SCHEMA_VERSION = "phase_ladder.v1"
 #:                           phase's gate is not met.
 LADDER_STATES: tuple[str, ...] = ("MET", "UNMET", "UNMEASURED", "UNMEASURABLE", "OUT_OF_ORDER")
 
-#: How a ladder state renders on the fleet console, in `observability-policy`
-#: §8.3's vocabulary. ``UNMEASURED`` maps to ``UNREPORTED`` and therefore counts
+#: How a ladder state renders on the fleet console, in that surface's own
+#: vocabulary. ``UNMEASURED`` maps to ``UNREPORTED`` and therefore counts
 #: against the transparency gap whose objective is zero — a phase nobody can
 #: read is unobserved, not healthy. ``UNMEASURABLE`` and ``OUT_OF_ORDER`` both
 #: map to ``FAILED``: one is an access fault, the other an invariant breach, but
@@ -96,8 +100,8 @@ class Phase:
     id: str
     number: int
     title: str
-    #: The tracker ref, e.g. ``alpha-engine-config-I10748``. Supplied rather
-    #: than derived: the engine has two adopters and must not hard-code one
+    #: The tracker ref, e.g. ``<tracker>-I<issue>``. Supplied rather than
+    #: derived: the engine has two adopters and must not hard-code one
     #: tracker repository.
     tracker: str
     tracker_url: str
@@ -107,12 +111,12 @@ class Phase:
 
     @classmethod
     def on_alpha_engine_config(cls, *, id: str, number: int, title: str, issue: int, gate: str | None = None) -> Phase:
-        """A rung tracked on ``nousergon/alpha-engine-config``.
+        """A rung tracked on the alpha-engine tracker, whatever repository the
+        code lands in.
 
-        The alpha-engine ecosystem files to that tracker whatever repo the code
-        lands in, so the ref is ``alpha-engine-config-I<N>`` — deliberately the
-        SAME identifier a console `git-host` adapter mints for the issue, so the
-        two claims merge into one row instead of rendering the phase twice.
+        The ref is ``alpha-engine-config-I<N>`` — deliberately the SAME
+        identifier a console `git-host` adapter mints for the issue, so the two
+        claims merge into one row instead of rendering the phase twice.
         """
         return cls(
             id=id,
@@ -168,7 +172,7 @@ class PhaseRow:
     read_on: str | None
     blocked_by: str | None
 
-    def to_dict(self, generated_utc: str) -> dict[str, Any]:
+    def to_dict(self, generated_utc: str) -> dict[str, object]:
         return {
             "decision_id": self.phase.tracker,
             "phase": self.phase.id,
@@ -186,7 +190,7 @@ class PhaseRow:
             "clauses_unmeasurable": self.clauses_unmeasurable,
             # `null`, never 0.0, when nothing was measured. Zero is a
             # measurement; absence is not, and rendering one as the other is
-            # the whole defect (principle 7).
+            # the whole defect this ladder exists to remove.
             "met_ratio": self.met_ratio,
             "read_on": self.read_on,
             "blocked_by": self.blocked_by,
@@ -224,8 +228,8 @@ class Ladder:
     def unmeasured(self) -> int:
         return sum(1 for r in self.rows if r.gate_state == "UNMEASURED")
 
-    def to_dict(self) -> dict[str, Any]:
-        document: dict[str, Any] = {
+    def to_dict(self) -> dict[str, object]:
+        document: dict[str, object] = {
             "schema_version": LADDER_SCHEMA_VERSION,
             "trading_day": self.trading_day.isoformat(),
             "generated_utc": self.generated_utc,
@@ -385,7 +389,7 @@ LADDER_SCHEMA_PATH = Path(__file__).parent / "schemas" / "phase_ladder.v1.json"
 
 
 @lru_cache(maxsize=1)
-def ladder_schema() -> dict[str, Any]:
+def ladder_schema() -> dict[str, object]:
     """The ``phase_ladder.v1`` JSON Schema, loaded once.
 
     A missing schema is a broken build, not a degraded read: it ships inside the
@@ -396,11 +400,11 @@ def ladder_schema() -> dict[str, Any]:
             f"phase ladder schema missing at {LADDER_SCHEMA_PATH}. It ships inside the package; a missing "
             "schema means a broken build."
         )
-    return json.loads(LADDER_SCHEMA_PATH.read_text(encoding="utf-8"))
+    return cast("dict[str, object]", json.loads(LADDER_SCHEMA_PATH.read_text(encoding="utf-8")))
 
 
 @lru_cache(maxsize=1)
-def _ladder_validator() -> Any:
+def _ladder_validator() -> Validator:
     try:
         from jsonschema import Draft202012Validator
     except ImportError as exc:  # pragma: no cover - exercised by the extras matrix
@@ -415,13 +419,13 @@ def _ladder_validator() -> Any:
     return Draft202012Validator(schema)
 
 
-def validate_ladder_document(document: dict[str, Any]) -> None:
+def validate_ladder_document(document: dict[str, object]) -> None:
     """Refuse a ladder document that does not conform to ``phase_ladder.v1``.
 
     Producer-side validation: a malformed ladder is refused before it reaches
     the store, not discovered by whatever reads it next.
     """
-    errors = sorted(_ladder_validator().iter_errors(document), key=lambda e: list(e.path))
+    errors = sorted(_ladder_validator().iter_errors(cast("dict[str, JsonValue]", document)), key=lambda e: list(e.path))
     if errors:
         detail = "\n".join("  - {}: {}".format("/".join(str(p) for p in e.path) or "<root>", e.message) for e in errors)
         raise ValueError(f"ladder document does not conform to {LADDER_SCHEMA_VERSION}:\n{detail}")

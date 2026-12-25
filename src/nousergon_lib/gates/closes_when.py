@@ -80,7 +80,7 @@ class _Outcome:
 def _instant(value: object) -> dt.datetime:
     if not isinstance(value, str):
         raise ValueError("timestamp is not a string")
-    stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    stamp = dt.datetime.fromisoformat(value)
     if stamp.tzinfo is None:
         raise ValueError("timestamp has no offset")
     return stamp

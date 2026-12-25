@@ -394,7 +394,7 @@ class S3ManifestSink:
         if self.s3_client is None:
             import boto3  # pyright: ignore[reportMissingTypeStubs]  # local import keeps the lib core importable without boto3, which ships no stubs
 
-            self.s3_client = boto3.client("s3")
+            self.s3_client = boto3.client("s3")  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         return cast(S3ManifestClient, self.s3_client)
 
     def write(self, key: str, payload: bytes) -> str | None:
