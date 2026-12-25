@@ -100,6 +100,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `component_registry` †: Read and check one YAML declaration per running component.
 - `console_metrics` †: Copy check results and component rows into Postgres for dashboards.
 - `alerts_catalog` †: Load the alert sorter's runs into Postgres as fault episodes and events, with console views.
+- `issue_expiry` †: Close the open issues that nobody will finish, so that every open issue is one that somebody will.
 - `issue_ledger` †: Keep every started issue on one ledger in Postgres until it is done with proof or dropped with a reason.
 - `success_share` †: The share of each job's runs that finished correctly, reruns included.
 - `alert_delivery` †, `alert_transport_probe`: Prove that an alert sent from here arrives.
