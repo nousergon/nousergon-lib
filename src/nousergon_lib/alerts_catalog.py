@@ -66,7 +66,7 @@ from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # 
 
 from nousergon_lib.argument_pattern import argument_pattern
 from nousergon_lib.required_env import required_env
-from nousergon_lib.run_check import Measurement, run_check, store_rows
+from nousergon_lib.run_check import ATTENTION_EXIT, Measurement, run_check, store_rows
 from nousergon_lib.step_log import step_log
 
 if TYPE_CHECKING:
@@ -544,12 +544,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return
         store_rows(options.check_id, faults[0], bucket=options.bucket, now=now, publish=True)
 
-    return run_check(
+    code = run_check(
         options.check_id, lambda: measure(options, now, faults), label="Alert catalog load", expected=EXPECTED,
         bucket=options.bucket, cadence_minutes=cast(int, args.cadence_minutes),
         grace_minutes=cast(int, args.grace_minutes), publish=options.publish,
         on_published=publish_faults if options.publish else None,
     )
+    # The finding is that the alert sorter has stopped, so no reader of the records will tell anyone: the unit itself has to fail.
+    return 1 if code == ATTENTION_EXIT else code
 
 
 if __name__ == "__main__":
