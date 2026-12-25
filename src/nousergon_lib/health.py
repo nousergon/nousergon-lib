@@ -1,32 +1,10 @@
 """
-Shared module-health *enrichment* writer/reader.
+Write and read the per-module health stamp at ``health/{module}.json``.
 
-**Why this exists.** Shared writers and readers prevent schema drift in
-``s3://<research-bucket>/health/{module}.json`` stamps written after each run.
-
-**Framing: enrichment, not gating.** These stamps answer the honest *"why"*
-on a freshness alert and back the dashboard's System Health page — they are
-NOT a gating authority. Callers that gate safety on self-reported stamps must
-migrate to independent freshness checks before adopting enrichment-only writes.
-
-**Public surface:**
-
-- :class:`Deliverable` — one declared per-run output artifact
-  (``name`` / ``required`` / ``produced`` / ``detail``).
-- :func:`derive_status` — pure ``(deliverables, error, warnings) → status``
-  computing ``"ok"`` / ``"degraded"`` / ``"failed"``. The
-  required-deliverable-missing → not-``"ok"`` invariant is *structural*
-  (see the function docstring): the "all good" branch is only reachable
-  when no required deliverable is absent, so a caller cannot pass a status
-  string that bypasses it.
-- :func:`write_health` — build the canonical payload (the eight legacy keys
-  + the new ``deliverables`` field) and PUT it to ``health/{module}.json``.
-  The S3 client is injectable for unit-testing without live S3.
-- :func:`read_health` / :func:`check_upstream_health` — the readers ported
-  verbatim-in-behaviour from the existing copies.
-- :data:`HEALTH_KEYS` — the canonical module → S3-key map derived from the
-  five modules' names.
-- :data:`STATUSES` — the closed set of status strings.
+One writer and one reader keep the payload's shape from drifting between the
+modules that publish it. The stamps explain *why* a freshness alert fired and
+feed the dashboard's System Health page; they are enrichment, not a gating
+authority, so anything that gates on one needs an independent check.
 """
 
 from __future__ import annotations
@@ -54,10 +32,10 @@ class _DeliverableRow(TypedDict):
 
 
 class _JsonDict(TypedDict, total=False):
-    """The canonical health payload :func:`write_health` builds and returns.
+    """The health payload :func:`build_health_payload` builds.
 
-    ``status`` is not optional: :func:`build_health_payload` derives it on
-    every path, and :func:`write_health` logs it.
+    ``status`` is not optional: every path derives it, and :func:`write_health`
+    logs it.
     """
 
     status: Required[str]
@@ -80,36 +58,29 @@ class _UpstreamHealth(TypedDict):
 
 
 #: Grace window subtracted from the verification cutoff (``now -
-#: duration_seconds``) to absorb clock skew between the writer and S3, and
-#: the gap between an artifact's own write and this module's write_health()
-#: call at the end of the same run. See :func:`verify_fresh_s3`.
+#: duration_seconds``) to absorb clock skew between the writer and S3, and the
+#: gap between an artifact's write and the stamp written at the end of the run.
 _ARTIFACT_FRESHNESS_BUFFER_SECONDS: Final[int] = 60
 
 # ── Canonical constants ──────────────────────────────────────────────────────
 
-#: The default research bucket every fleet module writes its health stamp to.
-#: Matches the live ``s3://<research-bucket>/health/{module}.json`` path.
+#: The research bucket every fleet module writes its health stamp to.
 DEFAULT_HEALTH_BUCKET: Final[str] = "alpha-engine-research"
 
 Status = Literal["ok", "degraded", "failed"]
 
-#: Closed set of status strings, worst → best. Ordering is load-bearing for
-#: any consumer that wants to reduce a fleet of stamps to a single worst-case.
+#: Closed set of status strings, worst → best. The order matters to any
+#: consumer that reduces a fleet of stamps to a single worst case.
 STATUSES: Final[tuple[str, ...]] = ("failed", "degraded", "ok")
 
-#: Canonical module → ``health/`` S3 key map, derived from the five copied
-#: implementations' module names. Keys are the logical module names callers
-#: pass as ``module_name``; values are the S3 keys they resolve to. Kept as
-#: an explicit registry (rather than an f-string at every call site) so the
-#: dashboard / upstream-health readers share one source of truth for *which*
-#: stamps exist.
+#: Canonical module → ``health/`` S3 key. Keys are the logical names callers
+#: pass as ``module_name``; values are the S3 keys they resolve to. An explicit
+#: registry, rather than an f-string at every call site, so the readers of
+#: which stamps exist share one source of truth.
 #:
-#: ``data`` is the weekly collector's module name (its
-#: inline ``_write_module_health`` is called with ``module_name="daily_data"``
-#: on the daily path and per-phase names elsewhere; ``data`` is the umbrella
-#: entry the dashboard groups under). Values match the live
-#: ``ARTIFACT_REGISTRY.yaml`` ``health_*`` rows — NOT the stale
-#: ``health/{module}.json`` shorthand that was never written for data/predictor.
+#: ``data`` is the umbrella name the dashboard groups the weekly collector
+#: under; the collector itself stamps ``daily_data`` and per-phase names.
+#: Values match the ``health_*`` rows of ``ARTIFACT_REGISTRY.yaml``.
 HEALTH_KEYS: Final[dict[str, str]] = {
     "data": "health/daily_data.json",
     "daily_data": "health/daily_data.json",
@@ -123,8 +94,8 @@ HEALTH_KEYS: Final[dict[str, str]] = {
     "eod_reconcile": "health/eod_reconcile.json",
 }
 
-#: ``health_*`` rows in ``ARTIFACT_REGISTRY.yaml`` — artifact_id → S3 key.
-#: Single source for registry validator + dashboard alignment tests.
+#: ``health_*`` rows in ``ARTIFACT_REGISTRY.yaml`` — artifact_id → S3 key,
+#: the single source the registry validator and dashboard alignment test read.
 REGISTRY_HEALTH_ARTIFACTS: Final[dict[str, str]] = {
     "health_alpha_engine_data": "health/daily_data.json",
     "health_alpha_engine_research": "health/research.json",
@@ -133,7 +104,6 @@ REGISTRY_HEALTH_ARTIFACTS: Final[dict[str, str]] = {
 }
 
 #: Candidate ``health/`` filenames per logical module for staleness checks.
-#: Used by the dashboard health checker.
 HEALTH_CHECK_CANDIDATES: Final[dict[str, tuple[str, ...]]] = {
     "data": ("daily_data.json", "data_phase1.json", "data_phase2.json"),
     "executor": ("executor.json",),
@@ -159,9 +129,8 @@ DASHBOARD_HEALTH_MODULES: Final[tuple[tuple[str, str, int], ...]] = (
 def health_key(module_name: str) -> str:
     """Resolve the ``health/`` S3 key for ``module_name``.
 
-    Uses :data:`HEALTH_KEYS` for the five canonical modules and falls back to
-    the ``health/{module_name}.json`` convention for any other name, so the
-    writer stays a drop-in for the legacy per-module f-string.
+    Uses :data:`HEALTH_KEYS`, falling back to ``health/{module_name}.json``
+    for a name it does not hold.
     """
     return HEALTH_KEYS.get(module_name, f"health/{module_name}.json")
 
@@ -173,20 +142,17 @@ def health_key(module_name: str) -> str:
 class Deliverable:
     """One declared output artifact of a module run.
 
-    ``required`` deliverables gate the ``"ok"`` status: if any required
-    deliverable did not materialise (``produced=False``), the run cannot be
-    ``"ok"`` (see :func:`derive_status`). ``detail`` is a free-form human note
-    surfaced on the dashboard's System Health page (e.g. row counts, the S3
-    key written, or *why* it is absent).
+    A required deliverable gates the ``"ok"`` status: if any required
+    deliverable did not materialise, the run cannot be ``"ok"``. ``detail`` is
+    a free-form human note shown on the dashboard's System Health page (row
+    counts, the S3 key written, or why the artifact is absent).
 
-    ``artifact_key`` is an OPTIONAL S3 key backing a ``produced=True`` claim.
+    ``artifact_key`` is an optional S3 key backing a ``produced=True`` claim.
     When set, :func:`write_health` re-derives ``produced`` via
-    :func:`verify_fresh_s3` before deriving status — turning "trust the
-    boolean" into "verify the S3 object" so a stale artifact cannot silently
-    support a successful production claim. Leave unset (the default) to
-    keep the pre-existing self-reported behavior — verification is opt-in
-    per deliverable, since not every deliverable has a single natural S3
-    artifact to check (e.g. "sent notification email").
+    :func:`verify_fresh_s3` before deriving status, so a stale artifact cannot
+    support a successful production claim. Left unset, the claim is taken as
+    self-reported: not every deliverable has one S3 artifact to check (e.g.
+    "sent notification email").
     """
 
     name: str
@@ -236,9 +202,8 @@ def _default_s3_client() -> _S3HealthClient:
     """A real S3 client for callers that pass none (constructed lazily)."""
     import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
-    # `boto3.client` is untyped (no stubs ship with boto3), so its call is
-    # Unknown at this one import-time-optional boundary. The cast names the
-    # three calls this module makes, all of which a boto3 S3 client answers.
+    # `boto3.client` is untyped, so its result is Unknown here; the cast names
+    # the three calls this module makes, all of which a boto3 S3 client answers.
     return cast(_S3HealthClient, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no type stubs
 
 
@@ -246,8 +211,8 @@ def _error_code(exc: BaseException) -> str:
     """Botocore's ``Error.Code`` from a raised S3 error, or ``""`` if it has none.
 
     The parsed payload is a nested mapping filled from the service's XML; a
-    level that is absent or not a string leaves the code empty, and the
-    caller then treats the error as transient.
+    level that is absent or not a string leaves the code empty, and the caller
+    then treats the error as transient.
     """
     response: object = getattr(exc, "response", None)
     if not isinstance(response, dict):
@@ -274,23 +239,18 @@ def verify_fresh_s3(
     ``None`` or ``produced`` is already ``False`` — there is nothing to
     verify or disprove.
 
-    Otherwise ``head_object``\\s the key (metadata only — never downloads the
-    artifact just to confirm it exists):
+    Otherwise it ``head_object``\\s the key (metadata only; never downloads
+    the artifact just to confirm it exists):
 
-    - Confirmed absent (404 / NoSuchKey / NotFound) → returns a copy with
-      ``produced=False`` and a ``detail`` note. This is a real, definitive
-      signal: the run claimed to have produced the artifact and it isn't
-      there.
-    - Present but ``LastModified`` predates ``since`` (minus a small clock-
-      skew/timing buffer) → same downgrade, with a stale-artifact note. This
-      catches an artifact that exists but wasn't touched by *this* run, so ``produced=True``
-      would otherwise be believed on a stale file.
-    - Present and fresh (or ``since`` not given) → returns a copy with
+    - Confirmed absent (404 / NoSuchKey / NotFound) → a copy with
+      ``produced=False`` and a ``detail`` note.
+    - Present but ``LastModified`` predates ``since`` (minus a small
+      clock-skew buffer) → the same downgrade, with a stale-artifact note.
+    - Present and fresh (or ``since`` not given) → a copy with
       ``produced=True`` confirmed.
     - Any other S3 error (permission, network, throttling) → the claim is
-      left AS DECLARED and a warning is logged. Don't flip a trust decision on
-      incomplete information — only a *confirmed* absence or staleness downgrades the
-      claim.
+      left as declared and a warning is logged, because a trust decision is
+      not flipped on incomplete information.
     """
     if deliverable.artifact_key is None or not deliverable.produced:
         return deliverable
@@ -305,7 +265,7 @@ def verify_fresh_s3(
             logger.warning(
                 "verify_fresh_s3: deliverable %r claims produced=True but "
                 "s3://%s/%s is absent — downgrading to produced=False "
-                "(config#3153 artifact-verified marker).",
+                "(artifact-verified marker).",
                 deliverable.name, bucket, deliverable.artifact_key,
             )
             return replace(
@@ -331,7 +291,7 @@ def verify_fresh_s3(
             logger.warning(
                 "verify_fresh_s3: deliverable %r claims produced=True but "
                 "s3://%s/%s was last modified %s (before this run's %s cutoff) "
-                "— downgrading to produced=False (config#3153).",
+                "— downgrading to produced=False.",
                 deliverable.name, bucket, deliverable.artifact_key, last_modified, cutoff,
             )
             return replace(
@@ -359,9 +319,8 @@ def verify_fresh_s3(
 def missing_required(deliverables: list[Deliverable]) -> list[Deliverable]:
     """Return the required deliverables that were not produced.
 
-    Factored out of :func:`derive_status` so the "is this run structurally
-    allowed to be ok?" question has one name, and so callers/tests can assert
-    on *which* deliverable is the blocker.
+    The one name for "is this run structurally allowed to be ok?", so a
+    caller or test can assert on which deliverable is the blocker.
     """
     return [d for d in deliverables if d.required and not d.produced]
 
@@ -373,29 +332,20 @@ def derive_status(
 ) -> Status:
     """Derive the run status from its outcome — pure, no side effects.
 
-    Precedence (worst wins):
+    Precedence (worst wins): an ``error`` or a missing required deliverable is
+    ``"failed"``; a warning, a missing non-required deliverable, or no
+    declared deliverables at all is ``"degraded"``; anything else is ``"ok"``.
 
-    1. ``error`` present                       → ``"failed"``
-    2. a *required* deliverable is absent       → ``"failed"``
-    3. warnings present, a *non-required*
-       deliverable is absent, or NO deliverable
-       was declared at all                      → ``"degraded"``
-    4. otherwise                                → ``"ok"``
+    An empty ``deliverables`` list is ``"degraded"``, never ``"ok"``: a run
+    that declared nothing asserted no work, so every "all of them were
+    produced" clause is vacuously true. That is a run nothing observed, not a
+    clean one.
 
-    An empty ``deliverables`` list is ``"degraded"``, never ``"ok"``
-    because a run that declared nothing asserted no work,
-    and an empty population makes every "all of them were produced" clause
-    vacuously true. That is a run nothing observed, not a clean run.
-
-    **Structural invariant.** It is impossible for this function to return
-    ``"ok"`` while a required deliverable is absent. The ``"ok"`` value is
-    *only* returned from the final branch, and that branch is guarded by
-    ``not missing_required(...)``. Status is *derived* from the deliverables
-    here rather than accepted as a caller-supplied string, so there is no
-    parameter a caller can set to force ``"ok"`` past a missing required
-    deliverable — the check cannot be bypassed. :func:`write_health` calls
-    this internally and does not accept a ``status`` override, so the
-    invariant holds end-to-end at the write boundary too.
+    ``"ok"`` is returned only from the final branch, which is guarded by
+    ``not missing_required(...)``, so no argument can make this return
+    ``"ok"`` past a missing required deliverable. :func:`write_health` calls
+    this and accepts no ``status`` override, so the invariant holds at the
+    write boundary too.
     """
     warnings = warnings or []
     blockers = missing_required(deliverables)
@@ -427,13 +377,12 @@ def build_health_payload(
 ) -> _JsonDict:
     """Build the canonical health payload without touching S3.
 
-    Returns the eight legacy keys the five copies write —
-    ``module`` / ``status`` / ``last_success`` / ``run_date`` /
-    ``duration_seconds`` / ``summary`` / ``warnings`` / ``error`` — plus the
-    new ``deliverables`` array. ``status`` is *derived* (never accepted) via
-    :func:`derive_status`, and ``last_success`` is nulled on ``"failed"`` so
-    downstream staleness checks can distinguish "ran and failed today" from
-    "hasn't run in N hours" (behaviour preserved from the legacy writers).
+    Returns the stamp readers expect — ``module`` / ``status`` /
+    ``last_success`` / ``run_date`` / ``duration_seconds`` / ``summary`` /
+    ``warnings`` / ``error`` — plus the ``deliverables`` array. ``status`` is
+    derived via :func:`derive_status`, and ``last_success`` is nulled on
+    ``"failed"`` so a staleness check can tell "ran and failed today" from
+    "hasn't run in N hours".
     """
     warnings = warnings or []
     status = derive_status(deliverables, error=error, warnings=warnings)
@@ -466,27 +415,22 @@ def write_health(
 ) -> _JsonDict:
     """Derive status, build the payload, and PUT it to ``health/{module}.json``.
 
-    The status is *derived* from ``deliverables`` / ``error`` / ``warnings``
-    (see :func:`derive_status`) — there is deliberately no ``status``
-    parameter, so a caller cannot stamp ``"ok"`` over a missing required
-    deliverable. Returns the payload that was written (so callers can log /
-    assert on it).
+    There is deliberately no ``status`` parameter, so a caller cannot stamp
+    ``"ok"`` over a missing required deliverable. Returns the payload that was
+    written, so callers can log or assert on it.
 
-    ``s3_client`` is injectable: pass a client (real or fake) to make the
-    write unit-testable without live S3. When omitted a real
-    ``boto3.client("s3")`` is constructed lazily — importing this module does
-    not require boto3 credentials.
+    ``s3_client`` is injectable, so a write is unit-testable without live S3.
+    When omitted, a real ``boto3.client("s3")`` is constructed lazily —
+    importing this module requires no AWS credentials.
 
-    Write failures are logged and swallowed (never raised): health is
-    enrichment, so a health-write outage must never take down the run it is
-    describing (behaviour preserved from the legacy writers).
+    Write failures are logged and swallowed: a health-write outage must never
+    take down the run it describes.
 
-    Any deliverable declaring ``artifact_key`` is re-verified against S3 via
-    :func:`verify_fresh_s3` before status is derived — a ``produced=True``
-    claim only survives if the artifact actually exists and was touched
-    within this run's window (``now - duration_seconds``).
-    Deliverables without ``artifact_key`` are untouched, so callers that
-    don't opt in see no behavior change and pay no extra S3 round-trip.
+    A deliverable declaring ``artifact_key`` is re-verified against S3 by
+    :func:`verify_fresh_s3` before status is derived, so a ``produced=True``
+    claim survives only if the artifact exists and was touched within this
+    run's window (``now - duration_seconds``). Deliverables without
+    ``artifact_key`` are untouched and cost no extra S3 round-trip.
     """
     run_started_at = datetime.now(timezone.utc) - timedelta(seconds=duration_seconds)
     verified_deliverables = deliverables
@@ -531,7 +475,7 @@ def write_health(
     return payload
 
 
-# ── Readers (ported from the existing copies) ────────────────────────────────
+# ── Readers ──────────────────────────────────────────────────────────────────
 
 
 def read_health(
@@ -542,10 +486,9 @@ def read_health(
 ) -> dict[str, object] | None:
     """Read the health JSON for ``module_name``. Returns ``None`` if absent.
 
-    Ported from the copies' ``read_health``: any read failure (missing key,
-    permission, malformed JSON) collapses to ``None`` so a downstream
-    upstream-health check treats "no stamp" and "unreadable stamp"
-    identically. ``s3_client`` is injectable as in :func:`write_health`.
+    Any read failure (missing key, permission, malformed JSON) collapses to
+    ``None``, so an upstream-health check treats "no stamp" and "unreadable
+    stamp" alike. ``s3_client`` is injectable as in :func:`write_health`.
     """
     try:
         if s3_client is None:
@@ -554,9 +497,8 @@ def read_health(
         parsed: object = json.loads(obj["Body"].read())
     except Exception:
         return None
-    # Raw JSON read back from S3: shape not checked, as before. A stamp that
-    # is not a JSON object has no keys to read, and the caller treats it the
-    # same way it treats a missing stamp.
+    # Raw JSON read back from S3: the shape is not checked, and a stamp that is
+    # not a JSON object reads as a missing stamp.
     if not isinstance(parsed, dict):
         return None
     return cast("dict[str, object]", parsed)
@@ -573,9 +515,8 @@ def check_upstream_health(
 
     Returns ``{module: {"status": str, "age_hours": float, "stale": bool}}``.
     A module with no stamp is ``{"status": "unknown", "age_hours": -1,
-    "stale": True}``. ``age_hours`` is derived from ``last_success`` (nulled
-    on failed runs → treated as ``-1`` / stale). Ported from the copies'
-    ``check_upstream_health`` with the S3 client made injectable.
+    "stale": True}``. ``age_hours`` is derived from ``last_success``, which is
+    nulled on failed runs and so reads as ``-1`` / stale.
     """
     results: dict[str, _UpstreamHealth] = {}
     now = datetime.now(timezone.utc)

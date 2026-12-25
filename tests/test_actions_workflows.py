@@ -694,6 +694,13 @@ def test_today_stops_at_the_cutoff_and_such_a_run_is_not_cached(github, state):
     assert "from 35 so far" in later["today"].detail
 
 
+def test_a_job_that_ended_but_still_says_in_progress_closes_its_day(github, capsys):
+    github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 600), job(2, YESTERDAY, 60) | {"status": "in_progress"}])
+    assert measure()["day:2030-03-03"].state == "ok"
+    day = details(capsys)["days/2030-03-03.json"]
+    assert (day["total_minutes"], day["unfinished_jobs"]) == (11, 0)
+
+
 def test_a_settled_day_with_an_unfinished_job_gives_no_total(github, capsys):
     github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 600), job(2, YESTERDAY + timedelta(hours=23), None)])
     fact = measure()["day:2030-03-03"]
@@ -720,3 +727,47 @@ def test_a_queued_job_keeps_the_day_open_and_a_finished_one_that_never_started_c
         assert fact.detail == "2 minutes, cap 100"
     else:
         assert fact.detail.startswith("1 jobs not finished after the settle time; at least 2 minutes counted")
+
+
+def test_a_lower_bound_already_over_the_cap_is_over_and_the_day_is_not_stored(github, state, tmp_path):
+    # 110 minutes counted and one job unfinished: the day is at least 110 against a cap of 100
+    github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 6600), job(2, YESTERDAY + timedelta(hours=23), None)])
+    facts = measure(*state, "--repo-cap", "private-a=50", publish=True)
+    assert facts["day:2030-03-03"].state == "attention"
+    assert "at least 110 minutes counted, cap 100" in facts["day:2030-03-03"].detail
+    assert facts["repo:private-a"].state == "attention"
+    assert "at least 110 minutes" in facts["repo:private-a"].detail
+    assert not (tmp_path / "actions-workflows-day-2030-03-03.json").exists()
+    github.asked.clear()
+    measure(*state, publish=True)
+    assert [path for path in github.asked if "created=2030-03-03" in path]  # read again: not final
+
+
+def test_a_lower_bound_under_the_cap_stays_unknown(github):
+    github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 600), job(2, YESTERDAY + timedelta(hours=23), None)])
+    facts = measure("--repo-cap", "private-a=50")
+    assert facts["day:2030-03-03"].state == "unknown"
+    assert facts["repo:private-a"].state == "unknown"
+
+
+def test_today_not_fully_read_is_over_when_its_pace_already_is(github):
+    # 60 minutes counted in 12 hours is a pace of at least 120 a day against 100; internal-c is unread
+    github.run("private-a", NOW - timedelta(hours=1), [job(1, NOW - timedelta(hours=1), 3600)])
+    github.fail["internal-c"] = 500
+    fact = measure()["today"]
+    assert fact.state == "attention"
+    assert "on pace for at least 120" in fact.detail
+
+
+def test_today_not_fully_read_under_the_cap_stays_unknown(github):
+    github.run("private-a", NOW - timedelta(hours=1), [job(1, NOW - timedelta(hours=1), 600)])
+    github.fail["internal-c"] = 500
+    assert measure()["today"].state == "unknown"
+
+
+def test_a_day_with_an_unread_repository_is_over_when_the_rest_already_is(github):
+    github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 6600)])
+    github.fail["internal-c"] = 500
+    fact = measure()["day:2030-03-03"]
+    assert fact.state == "attention"
+    assert "at least 110 minutes counted" in fact.detail

@@ -124,16 +124,8 @@ class PhaseOutcome:
     detail: _JsonDict = field(default_factory=dict)
 
     @property
-    def is_success(self) -> bool:
-        return self.status is PhaseStatus.SUCCESS
-
-    @property
     def is_empty(self) -> bool:
         return self.status is PhaseStatus.EMPTY
-
-    @property
-    def is_failure(self) -> bool:
-        return self.status is PhaseStatus.FAILURE
 
     def to_dict(self) -> _JsonDict:
         """JSON-serializable record for structured logging / markers."""
@@ -347,7 +339,7 @@ class PhaseRegistry:
 
     def _client(self) -> _S3MarkerClient:
         if self._s3 is None:
-            self._s3 = boto3.client("s3")
+            self._s3 = boto3.client("s3")  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         return cast(_S3MarkerClient, self._s3)
 
     @property

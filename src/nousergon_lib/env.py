@@ -70,7 +70,6 @@ __all__ = [
     "load_registry",
     "validate_registry",
     "environment_names",
-    "current_name",
     "registry_path",
     "resolve",
     "isolation_errors",
@@ -259,12 +258,6 @@ def load_registry(path: str | os.PathLike[str] | None = None) -> _Registry:
 def environment_names(path: str | os.PathLike[str] | None = None) -> list[str]:
     """The declared environment names, in registry order."""
     return list(load_registry(path).environments)
-
-
-def current_name(path: str | os.PathLike[str] | None = None) -> str:
-    """``$NE_ENV`` if set, else the registry's ``default``."""
-    name = os.environ.get(ENV_VAR, "").strip()
-    return name or load_registry(path).default
 
 
 # ------------------------------------------------------------------ resolving

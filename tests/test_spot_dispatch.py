@@ -1,16 +1,16 @@
 """Unit tests for ``nousergon_lib.spot_dispatch``.
 
-Pins the contract for the shared dispatch primitives extracted (config#2106)
-from `scheduled-groom-dispatcher`/`ci-watch-dispatcher` (nousergon-data) — a
-third independent implementation (`sf-watch-spot-dispatcher`) is built
-against this module rather than duplicating it again.
+Pins the contract for the shared dispatch primitives extracted from
+`scheduled-groom-dispatcher`/`ci-watch-dispatcher` — a third implementation
+(`sf-watch-spot-dispatcher`) is built against this module rather than
+duplicating it again.
 
 These tests pin BEHAVIOR PARITY with the two pre-extraction implementations
 (spot-then-on-demand fallback on ``SpotCapacityExhausted``, best-effort
-never-raising terminate-on-failure) plus one deliberate DIVERGENCE
-(config#2267 site 1): the concurrency probe is no longer fail-open — a
-DescribeInstances failure raises ``SpotProbeError`` instead of returning
-``[]``, so a degraded EC2 API can never masquerade as "no duplicate box".
+never-raising terminate-on-failure) plus one deliberate DIVERGENCE: the
+concurrency probe is no longer fail-open — a DescribeInstances failure raises
+``SpotProbeError`` instead of returning ``[]``, so a degraded EC2 API can
+never masquerade as "no duplicate box".
 """
 
 from __future__ import annotations
@@ -72,9 +72,9 @@ class TestLaunchWithFallback:
 
     @mock.patch("nousergon_lib.spot_dispatch.ec2_spot")
     def test_extra_tags_threaded_through_to_ec2_spot_launch(self, mock_ec2_spot):
-        """config#2292 root fix: extra_tags rides straight through to
-        krepis.ec2_spot.launch so discriminator tags land atomically at
-        RunInstances time — no separate post-launch create_tags call."""
+        """extra_tags rides straight through to ec2_spot.launch so
+        discriminator tags land atomically at RunInstances time — no
+        separate post-launch create_tags call."""
         mock_ec2_spot.launch.return_value = "i-tagged"
 
         instance_id, market = spot_dispatch.launch_with_fallback(
@@ -85,8 +85,8 @@ class TestLaunchWithFallback:
 
         assert (instance_id, market) == ("i-tagged", "spot")
         _, kwargs = mock_ec2_spot.launch.call_args
-        # The caller's tags survive verbatim; launch provenance (I5727) is
-        # added alongside rather than replacing them.
+        # The caller's tags survive verbatim; launch provenance is added
+        # alongside rather than replacing them.
         assert kwargs["extra_tags"] == {
             "ci-watch-repo": "nousergon/krepis",
             "ci-watch-sha": "abc123",
@@ -96,10 +96,11 @@ class TestLaunchWithFallback:
 
     @mock.patch("nousergon_lib.spot_dispatch.ec2_spot")
     def test_provenance_is_tagged_even_with_no_caller_tags(self, mock_ec2_spot):
-        """I5727: every launch carries provenance, not only the ones that
-        escalate. A tag written only on failure cannot distinguish "spot
-        succeeded" from "this box predates the tagging", and absence would
-        then read as health."""
+        """Every launch carries provenance, not only the ones that escalate.
+
+        A tag written only on failure cannot distinguish "spot succeeded" from
+        "this box predates the tagging", and absence would then read as
+        health."""
         mock_ec2_spot.launch.return_value = "i-notags"
 
         spot_dispatch.launch_with_fallback(**_common_launch_kwargs())
@@ -156,14 +157,6 @@ class TestLaunchWithFallback:
         _, kwargs = mock_ec2_spot.launch.call_args
         assert kwargs["extra_tags"][spot_dispatch.LAUNCH_MARKET_TAG] == "on-demand"
 
-    def test_fallback_reasons_is_a_total_partition_of_launch_reasons(self):
-        """Consumers classify on these sets. A reason added to the module but
-        to neither set would be silently unclassifiable, so assert the
-        partition rather than trusting it."""
-        assert spot_dispatch.FALLBACK_REASONS < spot_dispatch.LAUNCH_REASONS
-        assert (spot_dispatch.LAUNCH_REASONS - spot_dispatch.FALLBACK_REASONS
-                == {spot_dispatch.REASON_SPOT_OK})
-
     @mock.patch("nousergon_lib.spot_dispatch.ec2_spot")
     def test_force_on_demand_skips_spot_attempt_entirely(self, mock_ec2_spot):
         mock_ec2_spot.launch.return_value = "i-ondemand789"
@@ -197,11 +190,11 @@ class TestLaunchWithFallback:
     def test_spot_quota_exceeded_falls_back_to_on_demand_no_rotation_and_pages(
         self, mock_ec2_spot, mock_alerts
     ):
-        """config#2698 acceptance criterion: stubbed RunInstances returning
-        MaxSpotInstanceCountExceeded (surfaced as SpotQuotaExceededError by
-        krepis.ec2_spot) => the launcher lands an on-demand instance, spot
-        was attempted exactly ONCE (no rotation — ec2_spot itself already
-        skips rotation on a quota error), and a warning-level page fires."""
+        """A stubbed RunInstances returning MaxSpotInstanceCountExceeded
+        (surfaced as SpotQuotaExceededError by ec2_spot) => the launcher lands
+        an on-demand instance, spot was attempted exactly ONCE (no rotation —
+        ec2_spot itself already skips rotation on a quota error), and a
+        warning-level page fires."""
         mock_ec2_spot.launch.side_effect = [
             SpotQuotaExceededError("MaxSpotInstanceCountExceeded (c5.large@subnet-aaa)"),
             "i-ondemand-quota",
@@ -328,9 +321,9 @@ class TestRunningInstanceIds:
 
     @mock.patch("nousergon_lib.spot_dispatch.boto3")
     def test_api_error_raises_spot_probe_error_not_empty_list(self, mock_boto3):
-        """config#2267 site 1: a failed probe must be LOUD — the old fail-open
-        `return []` silently vanished the duplicate-box guard on a degraded
-        EC2 API. Only a probe that actually RAN may return `[]`."""
+        """A failed probe must be LOUD — the old fail-open `return []`
+        silently vanished the duplicate-box guard on a degraded EC2 API. Only
+        a probe that actually RAN may return `[]`."""
         mock_ec2 = mock.MagicMock()
         mock_boto3.client.return_value = mock_ec2
         mock_ec2.describe_instances.side_effect = RuntimeError("AWS API hiccup")
@@ -370,10 +363,10 @@ class TestRunningInstanceIds:
 
 
 class TestTerminationImminent:
-    """The reclaim-aware leg of the concurrent guard (groom relaunch race,
-    2026-08-02). A spot-reclaimed instance is observably `running` to
-    describe-instances for ~2 min after the interruption notice — the guard
-    must see past that via the spot request's Status.Code."""
+    """The reclaim-aware leg of the concurrent guard. A spot-reclaimed
+    instance is observably `running` to describe-instances for ~2 min after
+    the interruption notice — the guard must see past that via the spot
+    request's Status.Code."""
 
     @mock.patch("nousergon_lib.spot_dispatch.boto3")
     def test_terminated_state_is_imminent(self, mock_boto3):
@@ -413,7 +406,7 @@ class TestTerminationImminent:
     def test_running_instance_with_marked_spot_request_is_imminent(self, mock_boto3):
         """The race case: instance still `running`, but the spot request already
         carries `marked-for-termination` from the 2-min notice window. This is
-        the exact signal State alone cannot see (2026-08-02 low-only reclaim)."""
+        the exact signal State alone cannot see."""
         mock_ec2 = mock.MagicMock()
         mock_boto3.client.return_value = mock_ec2
         mock_ec2.describe_instances.return_value = {"Reservations": [{"Instances": [
@@ -431,7 +424,7 @@ class TestTerminationImminent:
     @mock.patch("nousergon_lib.spot_dispatch.boto3")
     def test_running_instance_with_closed_spot_request_is_imminent(self, mock_boto3):
         """A closed/cancelled spot request means the instance is gone or going
-        regardless of the specific Status.Code (the live 2026-08-02 reclaim read
+        regardless of the specific Status.Code (a live reclaim can read
         State=closed, Status=instance-terminated-no-capacity)."""
         mock_ec2 = mock.MagicMock()
         mock_boto3.client.return_value = mock_ec2
@@ -508,7 +501,7 @@ class TestTerminateOnFailure:
 
     @mock.patch("nousergon_lib.spot_dispatch.boto3")
     def test_tags_the_termination_reason_before_terminating(self, mock_boto3):
-        """alpha-engine-config-I6199 — the reason must survive the terminate.
+        """The reason must survive the terminate.
 
         Order matters: create_tags on an already-terminating instance is not
         reliable, so the tag has to be written first.

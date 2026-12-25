@@ -151,7 +151,7 @@ _GUARD_CTX = "guard / merge-group required-check guard"
 
 
 def test_remote_reusable_call_resolves_to_caller_slash_called_job():
-    """Regression, 2026-09-30: `alpha-engine-config` ruleset 20141600 requires
+    """Regression: a ruleset named `alpha-engine-config` required
     `guard / merge-group required-check guard` and the guard reported its own
     context as `Produced by: UNKNOWN`, failing every PR on the repo."""
     wfs = {"guard.yml": _CALLER_REMOTE}
@@ -249,9 +249,9 @@ def test_active_merge_queue_is_detected_by_rule_type():
 
 
 def test_an_empty_ruleset_named_main_merge_queue_is_NOT_a_queue():
-    """The 2026-07-24 revert stripped the rule and left ~10 rulesets named
-    `main-merge-queue` with `rules: []`. Detecting by name would have read every
-    one of them as a live queue — exactly backwards for an auditor."""
+    """Detection is by rule type, never by name: rulesets named
+    `main-merge-queue` with `rules: []` are not queues, and reading them as one
+    would be exactly backwards for an auditor."""
     api = _api({
         _RULESET_LIST: [{"id": 2, "name": "main-merge-queue", "enforcement": "active"}],
         "/repos/o/r/rulesets/2": {"rules": []},
@@ -282,8 +282,8 @@ def test_required_contexts_unions_rulesets_and_classic_protection():
 
 
 def test_a_ruleset_only_repo_404s_on_classic_protection_and_still_reads():
-    """`nousergon-lib` was reported UNPROTECTED on 2026-07-28 by a sweep that
-    queried only the classic endpoint. A 404 there is 'ruleset-only', not
+    """A sweep that queried only the classic endpoint reports a ruleset-only
+    repo as UNPROTECTED. A 404 there is 'ruleset-only', not
     'no protection'."""
     api = _api({
         _RULESET_LIST: [{"id": 5, "name": "main-protection", "enforcement": "active"}],
@@ -293,8 +293,8 @@ def test_a_ruleset_only_repo_404s_on_classic_protection_and_still_reads():
             }}]
         },
         "/repos/o/r/branches/main/protection": RuntimeError("404 Branch not protected"),
-        # Recorded live from nousergon-lib 2026-10-27: a ruleset-only repo
-        # reads as `protected` with classic protection disabled.
+        # Recorded from a ruleset-only repo: it reads as `protected` with
+        # classic protection disabled.
         "/repos/o/r/branches/main": {"protected": True, "protection": {
             "enabled": False,
             "required_status_checks": {"checks": [], "contexts": [], "enforcement_level": "off"},
@@ -307,10 +307,10 @@ _EMPTY_RULESETS = {_RULESET_LIST: []}
 
 
 def test_classic_only_repo_403_on_protection_falls_back_to_the_branch_endpoint():
-    """`alpha-engine-config-I12731`: a non-admin token gets 403 on
-    `/protection`, and that used to read as "no required checks" — so the guard
-    passed vacuously on nousergon-data. The non-admin `/branches/main` carries
-    the same contexts (shape recorded live from nousergon-data 2026-10-27)."""
+    """A non-admin token gets 403 on `/protection`, and that used to read as
+    "no required checks" — so the guard passed vacuously on a repo it could not
+    measure. The non-admin `/branches/main` carries the same contexts (shape
+    recorded from the branch endpoint)."""
     api = _api({
         **_EMPTY_RULESETS,
         "/repos/o/r/branches/main/protection": RuntimeError(
@@ -391,7 +391,7 @@ def test_readable_admin_protection_does_not_consult_the_fallback():
 
 def test_an_unreadable_ruleset_list_raises_rather_than_reporting_clean():
     """The single most dangerous failure mode: an unreadable repo recorded as
-    compliant. `principles.md` §2.7 — no data is never rendered as green."""
+    compliant. No data is never rendered as green."""
     api = _api({_RULESET_LIST: RuntimeError("403 forbidden")})
     with pytest.raises(RuntimeError):
         mq.required_contexts("o/r", api=api)
@@ -404,7 +404,7 @@ def test_an_unreadable_ruleset_list_raises_rather_than_reporting_clean():
 
 @pytest.mark.parametrize("ctx", [
     "merge-group-required-check-guard",
-    # The shape alpha-engine-config actually emits, observed on config-PR5904:
+    # The shape a reusable-workflow call actually emits:
     # <job id> / <called workflow's job name>. It does NOT contain the slug, so a
     # literal substring test reports the guard as advisory on the one repo where
     # it is required.

@@ -52,7 +52,6 @@ from nousergon_lib.artifact_freshness import (
     build_dependency_graph,
     check_completeness,
     check_freshness,
-    check_workflow_freshness,
     cycle_completion,
     has_wildcard_segment,
     key_pattern,
@@ -2613,55 +2612,3 @@ class TestInertSlaMinutesValidator:
     def test_market_hours_daily_interval_also_refused(self):
         with pytest.raises(ValueError, match="inert"):
             _open_orders_spec(interval_minutes=1440, sla_minutes_after_cron=30)
-
-
-@pytest.mark.parametrize(
-    ("updated_at", "conclusion", "expected"),
-    [
-        ("2026-01-01T00:00:00Z", "success", "fresh"),
-        ("2025-12-31T23:59:59Z", "success", "stale"),
-        ("2025-12-31T23:59:59Z", "failure", "failing"),
-        ("invalid", "success", "unobserved"),
-        (None, "success", "unobserved"),
-    ],
-)
-def test_workflow_freshness_uses_latest_eligible_completed_run(updated_at, conclusion, expected):
-    def fetch(endpoint):
-        assert endpoint == "repos/example/project/actions/workflows/check.yml/runs?per_page=30"
-        return {"workflow_runs": [
-            {"status": "queued", "event": "schedule"},
-            {"status": "completed", "event": "workflow_dispatch", "conclusion": "failure"},
-            {"status": "completed", "event": "repository_dispatch",
-             "conclusion": conclusion, "updated_at": updated_at},
-            {"status": "completed", "event": "schedule", "conclusion": "success",
-             "updated_at": "2026-01-01T00:00:00Z"},
-        ]}
-
-    state, _ = check_workflow_freshness(
-        "example/project/check.yml", timedelta(hours=24),
-        now=datetime(2026, 1, 2, tzinfo=timezone.utc),
-        excluded_events=frozenset({"workflow_dispatch"}), fetch=fetch,
-    )
-    assert state == expected
-
-
-def test_manual_only_workflow_history_does_not_prove_cadence():
-    state, _ = check_workflow_freshness(
-        "example/project/check.yml", timedelta(hours=24),
-        now=datetime(2026, 1, 2, tzinfo=timezone.utc),
-        excluded_events=frozenset({"workflow_dispatch"}),
-        fetch=lambda _: {"workflow_runs": [{"status": "completed", "event": "workflow_dispatch"}]},
-    )
-    assert state == "unobserved"
-
-
-def test_workflow_freshness_reports_gh_read_errors(monkeypatch):
-    def unreadable(_):
-        raise RuntimeError("unauthorized")
-
-    monkeypatch.setattr("nousergon_lib.artifact_freshness.gh_json", unreadable)
-    state, _ = check_workflow_freshness(
-        "example/project/check.yml", timedelta(hours=24),
-        now=datetime(2026, 1, 2, tzinfo=timezone.utc),
-    )
-    assert state == "unobserved"

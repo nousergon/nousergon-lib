@@ -20,10 +20,6 @@ consumer.
   state to either an :class:`ArchivePageRef` deep-link OR a non-generic
   :class:`ArtifactReason` string (per ``feedback_no_silent_fails`` — no
   generic "no artifact" placeholders).
-- :func:`format_success_message` / :func:`format_failure_message` — verbatim
-  Python parity for the ``States.Format`` templates baked into the SF JSON.
-  Lets future non-SF consumers render byte-identical message bodies without
-  duplicating the template.
 
 **Why this lives in lib (not in alpha-engine-dashboard):** second adoption
 is anticipated — the same projection is the natural backing for a Slack
@@ -114,7 +110,6 @@ from .roles import (
     cadence_filter,
     classify,
 )
-from .templates import format_failure_message, format_success_message
 from .work import (
     UndeclaredPipeline,
     WorkOutcome,
@@ -183,8 +178,6 @@ __all__ = [
     "classify",
     "entered_states_from_history",
     "fingerprint",
-    "format_failure_message",
-    "format_success_message",
     "list_recent_pipeline_runs",
     "read_pipeline_state",
     "read_reliability_window",

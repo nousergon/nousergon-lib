@@ -1,72 +1,26 @@
 """The vCPU-runaway responder: decide, stop the off-policy instances, report.
 
-The action half of an account-wide vCPU-usage alarm. When the alarm enters
-``ALARM``, every running instance is sorted into one of three verdicts, and the
-stop candidates are STOPPED (never terminated), at most ``max_stops`` per run.
-Every invocation sends exactly one Telegram message and emits run counters.
+The action half of an account-wide vCPU alarm. On ``ALARM`` every running
+instance gets one of three verdicts: **PROTECTED** (id in
+``PROTECTED_INSTANCE_IDS`` or carrying the protect tag) first, then **STOP
+CANDIDATE** (type outside ``DECLARED_INSTANCE_TYPES``, or ``Name`` tag not
+starting with ``NAME_TAG_PREFIX``), then **ON POLICY**, reported so a
+legitimate burst is visible. The order is load-bearing: protection first is
+what keeps a long-lived off-type box running, and the deploy should back it
+with a ``StringNotEquals ec2:ResourceTag/<key>: <value>`` condition on
+``ec2:StopInstances``. The only mutation is a stop of at most ``max_stops``
+candidates, never a terminate; every invocation sends one Telegram message and
+emits run counters.
 
-THE DECISION, IN ORDER (protection is evaluated FIRST)
-------------------------------------------------------
-1. **PROTECTED**: the instance id is in ``PROTECTED_INSTANCE_IDS``, or it
-   carries the protect tag (``cost-responder=protect`` by default). Never a stop
-   candidate, whatever else is true.
-2. **STOP CANDIDATE**: its type is outside ``DECLARED_INSTANCE_TYPES``, OR its
-   ``Name`` tag does not start with ``NAME_TAG_PREFIX``.
-3. **ON POLICY**: otherwise. Left alone, and reported, so a legitimate burst is
-   visible rather than silently ignored or killed.
+A ``dry-run`` default, any unrecognised mode and a ``"drill": true`` event all
+make a full decision and message without mutating. ``DescribeInstances``
+failing is fatal, an unset ``METRIC_NAMESPACE`` raises after the stop and the
+page, and Telegram failing raises only after the stop is attempted and
+verified. Missing declarations fail closed: the run declines and reports.
 
-The order is load-bearing. A long-lived box whose type is in no declared
-allow-list is a stop candidate under rule 2 alone; rule 1 is what keeps it
-running. The deploy should back rule 1 in IAM with a
-``StringNotEquals ec2:ResourceTag/<key>: <value>`` condition on
-``ec2:StopInstances``, so the role cannot stop a tagged box even if this code is
-wrong.
-
-AUTHORITY
----------
-The only mutating call is ``ec2:StopInstances``. An instance that refuses the
-stop (a one-time spot request answers ``UnsupportedOperation``) is reported as
-needing a human, and is never escalated to terminate.
-
-MODES
------
-``VCPU_RESPONDER_MODE`` is ``dry-run`` (the code default: full decision, full
-message, no mutation) or ``enforce``. Any other value is treated as ``dry-run``
-and the message says so. ``VCPU_RESPONDER_ENABLED=false`` is the operator kill
-switch: the run declines and reports. An event carrying the exact literal
-``"drill": true`` forces that one invocation to ``dry-run`` whatever the
-environment says, prefixes the message ``DRILL — `` and echoes ``"drill": true``
-back, so a scheduled drill can exercise the real decision path against an
-``enforce`` deploy without stopping anything. ``is True``, not truthy: ``"true"``
-or ``1`` change nothing.
-
-FAILURE POSTURE
----------------
-Two failures are absorbed, both narrow and both reported:
-
-(a) a per-instance ``StopInstances`` failure, so one refusal does not cost the
-    other candidates their stop. Recorded on the message and as the
-    ``vcpu_responder_stop_failed`` counter.
-(b) a ``DescribeInstanceTypes`` failure, used only to render vCPU totals.
-    Rendered as ``vCPU unknown``, never as 0.
-
-Metric emission failing is logged and not fatal. An unset ``METRIC_NAMESPACE``
-raises ``ConfigIncomplete`` after the stop and the page. Everything else raises.
-``DescribeInstances`` failing is fatal: a partial instance list is a partial
-decision. Telegram failing raises ``PagingFailed``, but only AFTER the stop has
-been attempted and verified, so a paging outage is never the reason a runaway
-kept running.
-
-Missing declarations fail closed: an empty allow-list, protected set, Name-tag
-prefix or watched-alarm set, a max-stops bound below 1, or an empty protect tag
-key or value makes the run decline and report, never act.
-
-CONFIGURATION
--------------
-Every value comes from the environment (:meth:`Config.from_env`) or the event.
-Nothing account-, resource- or operator-specific is written here. The allow-list
-and the protected ids are derived at deploy time from the files that declare
-them by :mod:`nousergon_lib.vcpu_responder.declared_sources`.
+Every value comes from the environment (:meth:`Config.from_env`) or the event;
+the declarations are derived at deploy time by
+:mod:`nousergon_lib.vcpu_responder.declared_sources`.
 
 ======================== ===========================================================
 Variable                 Meaning
@@ -112,9 +66,8 @@ class PagingFailed(RuntimeError):
 
 
 class ConfigIncomplete(RuntimeError):
-    """A required non-decision setting is missing. Raised AFTER the stop and the page,
-    so the invocation errors (and the -errors alarm and the drill see it) without the
-    missing setting ever costing a stop."""
+    """A required non-decision setting is missing. Raised after the stop and the page, so
+    the invocation errors without the missing setting ever costing a stop."""
 
 
 # ── configuration ───────────────────────────────────────────────────────────
@@ -146,9 +99,8 @@ class Config:
     def from_env(cls, env: Mapping[str, str] | None = None) -> Config:
         """Read every setting from ``env`` (default ``os.environ``).
 
-        ``VCPU_RESPONDER_MAX_STOPS`` that is not an integer raises
-        ``ValueError``: a malformed blast-radius bound is a deploy defect, and
-        the invocation fails loudly rather than guessing a bound.
+        A ``VCPU_RESPONDER_MAX_STOPS`` that is not an integer raises
+        ``ValueError`` rather than guessing a bound.
         """
         e = os.environ if env is None else env
         return cls(
@@ -239,9 +191,8 @@ def classify(instance: Mapping[str, object], config: Config) -> Row:
     """One running instance -> a verdict and the reasons behind it.
 
     Pure: no AWS calls, no clock, no environment beyond ``config``. Reasons are
-    accumulated rather than short-circuited: an instance that is BOTH off-type
-    and unnamed says so, because the two have different remediations (declare
-    the type, or fix the launcher's tagging).
+    accumulated rather than short-circuited: an off-type instance with a bad
+    ``Name`` tag reports both, and they have different remediations.
     """
     iid = _str(instance.get("InstanceId"))
     itype = _str(instance.get("InstanceType"))
@@ -295,11 +246,9 @@ def _instances_of(page: Mapping[str, object]) -> list[Mapping[str, object]]:
 
 
 def describe_running(ec2: Ec2Client) -> list[Mapping[str, object]]:
-    """Every running instance, PAGINATED.
-
-    A single ``describe_instances`` page caps at 1,000 instances; on a runaway
-    that is precisely the population this responder exists for. Raises on
-    failure: a partial instance list is a partial decision.
+    """Every running instance, PAGINATED: one page caps at 1,000, precisely the
+    population a runaway creates. Raises on failure: a partial instance list is
+    a partial decision.
     """
     out: list[Mapping[str, object]] = []
     for page in ec2.get_paginator("describe_instances").paginate(
@@ -310,7 +259,8 @@ def describe_running(ec2: Ec2Client) -> list[Mapping[str, object]]:
 
 
 def vcpu_by_type(types: set[str], ec2: Ec2Client) -> dict[str, int]:
-    """vCPU count per instance type. Best effort; see FAILURE POSTURE (b)."""
+    """vCPU count per instance type. Best effort: a failure leaves the total
+    ``unknown``, never 0."""
     if not types:
         return {}
     out: dict[str, int] = {}
@@ -319,7 +269,7 @@ def vcpu_by_type(types: set[str], ec2: Ec2Client) -> dict[str, int]:
             specs = page.get("InstanceTypes")
             for spec in cast(list[Mapping[str, Mapping[str, int]]], specs if isinstance(specs, list) else []):
                 out[str(spec["InstanceType"])] = int(spec["VCpuInfo"]["DefaultVCpus"])
-    except Exception as exc:  # noqa: BLE001 — (b): a cosmetic total, never the decision
+    except Exception as exc:  # noqa: BLE001 — a cosmetic total, never the decision
         print(f"WARN: vcpu_responder_vcpu_lookup_failed {type(exc).__name__}")
     return out
 
@@ -347,15 +297,15 @@ def _error_code(exc: Exception) -> str:
 
 
 def stop_one(ec2: Ec2Client, iid: str, lifecycle: str) -> StopResult:
-    """Stop exactly one instance. Never raises; see FAILURE POSTURE (a).
+    """Stop exactly one instance. Never raises: one refusal must not cost the other
+    candidates their stop, so the code is returned and reported.
 
-    A refusal is reported by its error code only (never the service's message
-    text). An unstoppable instance needs a human and is NOT escalated to
-    terminate: that is outside this responder's authority.
+    A refusal is reported by its error code only, never the service's message
+    text.
     """
     try:
         ec2.stop_instances(InstanceIds=[iid])
-    except Exception as exc:  # noqa: BLE001 — (a)
+    except Exception as exc:  # noqa: BLE001 — a refusal is reported, not raised
         code = _error_code(exc)
         unstoppable = code in UNSTOPPABLE_CODES
         return {
@@ -405,9 +355,7 @@ def put_metrics(values: Mapping[str, float], config: Config, cloudwatch: object 
     """Emit the run's counters; return whether they were emitted.
 
     A transient failure is logged, never fatal: the Telegram message is the
-    primary surface and must not be lost to a metrics outage. An unset
-    ``METRIC_NAMESPACE`` emits nothing and returns False; :func:`respond` then
-    raises :class:`ConfigIncomplete` after the page.
+    primary surface and must not be lost to a metrics outage.
     """
     if not config.metric_namespace:
         print("ERROR: vcpu_responder_metrics_not_emitted METRIC_NAMESPACE is unset")
@@ -431,9 +379,8 @@ def send_telegram(text: str, config: Config, ssm: object | None = None) -> None:
     """Send exactly one message. RAISES ``PagingFailed`` on any failure.
 
     Every action must be announced, so an unannounced action surfaces as an
-    invocation error. Called LAST, after the stop and its verification. The
-    raised error carries the exception type only, never its text, which could
-    hold the request URL and therefore the bot token.
+    invocation error; the raised error carries the exception type only, as its
+    text could hold the request URL and therefore the bot token.
     """
     try:
         if not (config.telegram_token_param and config.telegram_chat_param):
@@ -555,11 +502,9 @@ def render(
 
 
 def parse_event(event: Mapping[str, object]) -> tuple[str, str, str]:
-    """(alarm name, state, reason) from an EventBridge alarm-state-change event.
-
-    Also accepts a bare ``{"alarmName": ..., "state": ...}`` so a smoke or drill
-    invocation exercises the real decision path. Anything unparseable yields
-    ``("(unknown)", "ALARM", ...)``, which the decline branch reports honestly.
+    """(alarm name, state, reason) from an EventBridge alarm-state-change event,
+    or a bare ``{"alarmName": ..., "state": ...}``. Unparseable input becomes
+    ``("(unknown)", "ALARM", ...)``, which the decline branch reports.
     """
     detail = event.get("detail")
     if isinstance(detail, Mapping) and detail:
@@ -643,17 +588,16 @@ def _declined_reason(state: str, alarm: str, config: Config) -> str | None:
     if not config.enabled:
         return "VCPU_RESPONDER_ENABLED=false (operator kill switch) — report only"
     if config.max_stops < 1 or not config.protect_tag_key or not config.protect_tag_value:
-        # Fail CLOSED: a bound below 1 is a deploy defect, and an empty protect
-        # tag key or value no longer matches the IAM condition that backs rule 1.
+        # Fail CLOSED: an empty protect tag key or value no longer matches the IAM
+        # condition that backs the protect rule.
         return (
             "VCPU_RESPONDER_MAX_STOPS is below 1, or PROTECT_TAG_KEY or PROTECT_TAG_VALUE is empty — "
             "refusing to act on a malformed bound or protect tag."
         )
     if not config.allowed_types or not config.protected_ids or not config.name_tag_prefix:
-        # Fail CLOSED. An empty allow-list or Name prefix changes which instances
-        # are candidates, and an empty protected set removes the long-lived
-        # boxes' first layer of protection. Each is a deploy defect, and none is
-        # a state in which stopping anything is defensible.
+        # Fail CLOSED: an empty allow-list or Name prefix changes which instances
+        # are candidates, and an empty protected set removes the long-lived boxes'
+        # first protection.
         return (
             "DECLARED_INSTANCE_TYPES, PROTECTED_INSTANCE_IDS or NAME_TAG_PREFIX is empty — "
             "the deploy did not inject the assembled declarations. Refusing to "
@@ -667,8 +611,8 @@ MetricsSink = Callable[[Mapping[str, float]], object]
 
 
 def _require_complete(config: Config) -> None:
-    """Called after the page: a missing namespace blinds the counter alarms, so the
-    invocation must error, but only once the stop and the message are done."""
+    """Called after the page: a run with no namespace must error, but only once the
+    stop and the message are done."""
     if not config.metric_namespace:
         raise ConfigIncomplete("METRIC_NAMESPACE is unset; this run's counters were not emitted")
 
@@ -690,8 +634,8 @@ def respond(
     if mode != config.mode:
         reason = f"{reason} [VCPU_RESPONDER_MODE={config.mode!r} unrecognised — treated as dry-run]"
 
-    # `is True` on purpose: only the exact literal boolean forces the override,
-    # so a drill can never be produced, or lost, by a malformed event.
+    # `is True` on purpose: only the exact literal forces the override, so a
+    # malformed event can neither force nor lose a drill.
     drill = event.get("drill") is True
     if drill:
         mode = "dry-run"
@@ -759,5 +703,5 @@ def respond(
 
 
 def handler(event: Mapping[str, object] | None, context: object = None) -> dict[str, object]:  # noqa: ARG001 — Lambda contract
-    """AWS Lambda entry point. Reads the configuration from the environment on every call."""
+    """AWS Lambda entry point: one invocation, configuration read from the environment."""
     return respond(event or {}, Config.from_env())

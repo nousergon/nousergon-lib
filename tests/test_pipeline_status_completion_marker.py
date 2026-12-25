@@ -1,8 +1,8 @@
-"""The completion marker's cycle block. ``alpha-engine-config-I8186``.
+"""The completion marker's cycle block.
 
-The ``LIVE_MARKER`` fixture is the verbatim body of
+The ``LIVE_MARKER`` fixture is the verbatim body of one such object,
 ``_sf_completion/ne-weekly-freshness-pipeline/2026-08-22.json``, read from S3
-on 2026-08-22 — including the ``States.Format`` double-encoding every object in
+— including the ``States.Format`` double-encoding every object in
 that prefix carries.
 """
 
@@ -30,7 +30,7 @@ from nousergon_lib.pipeline_status.work import classify_work
 PIPELINE = "ne-weekly-freshness-pipeline"
 SPINE = ("A", "B", "C")
 
-#: Verbatim, 2026-08-22.
+#: Verbatim body of a live marker.
 LIVE_MARKER = {
     "sf": "ne-weekly-freshness-pipeline",
     "execution_arn": (
@@ -142,7 +142,7 @@ def test_the_merged_marker_names_the_narrow_claim_the_sf_actually_made():
 
 
 def test_a_recovery_that_completed_the_cycle_is_completed_and_says_it_was_a_tail():
-    """The overcorrection I8186 forbids: a legitimate recovery is not a failure."""
+    """The overcorrection to avoid: a legitimate recovery is not a failure."""
     merged = merge_cycle_shape(LIVE_MARKER, _recovered_shape())
     assert merged["cycle_verdict"] == "completed"
     assert merged["cycle"]["is_recovery_tail"] is True

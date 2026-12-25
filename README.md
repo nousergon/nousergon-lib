@@ -28,11 +28,10 @@ A new version is released on almost every merge, so pin the one you tested. A mo
 | `flow_doctor` | Error reports through flow-doctor in `krepis.logging` |
 | `gates` | Validating a ladder document in `gates` |
 | `github_app` | `github_app`, `agent_pr`, `workflow_dispatch` |
-| `postgres` | `actions_billing`, `alerts_catalog`, `success_share` |
+| `postgres` | `actions_billing`, `alerts_catalog`, `issue_ledger`, `success_share` |
 | `pr-body` | Checking a body with `pr_rubric` |
 | `quant` | `quant.factor_risk` |
 | `quant-stats` | `quant.stats` |
-| `quant-xs` | `quant.factor_risk_xs` |
 | `rag` | `rag`; it also needs `pip install voyageai` |
 | `rag-parquet`, `rag-local-ann` | `rag.parquet_mirror`, `rag.local_ann` |
 | `repo-lines` | `repo_lines` |
@@ -92,7 +91,7 @@ print(add_trading_days(date(2026, 12, 24), 1))   # 2026-12-28
 
 All are under `nousergon_lib`. This list says what each is for. How to use one, its settings and its limits are in its docstring (`python -m pydoc nousergon_lib.run_check`); those marked † are also commands (`python -m nousergon_lib.<name> --help`).
 
-**Moved to krepis.** These names only re-export the public, MIT-licensed `krepis` package. New code imports `krepis.<name>`: `alerts`, `anthropic_payload`, `cost`, `dates`, `ec2_spot`, `email_sender`, `http_retry`, `locks`, `logging`, `metrics`, `secrets`, `ssm_dispatcher`, `ssm_log_capture`, `telegram`, `trading_calendar`, `yfinance_quiet`.
+**Moved to krepis.** These names only re-export the public, MIT-licensed `krepis` package. New code imports `krepis.<name>`: `alerts`, `cost`, `dates`, `ec2_spot`, `email_sender`, `http_retry`, `locks`, `logging`, `metrics`, `secrets`, `ssm_dispatcher`, `ssm_log_capture`, `telegram`, `trading_calendar`, `yfinance_quiet`.
 
 ### Scheduled jobs and monitoring
 
@@ -101,12 +100,14 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `component_registry` †: Read and check one YAML declaration per running component.
 - `console_metrics` †: Copy check results and component rows into Postgres for dashboards.
 - `alerts_catalog` †: Load the alert sorter's runs into Postgres as fault episodes and events, with console views.
+- `issue_ledger` †: Keep every started issue on one ledger in Postgres until it is done with proof or dropped with a reason.
 - `success_share` †: The share of each job's runs that finished correctly, reruns included.
 - `alert_delivery` †, `alert_transport_probe`: Prove that an alert sent from here arrives.
 - `agent_heartbeat`: Heartbeats and structured log lines for agents.
 - `box_units` †: The state, memory and CPU of a host's systemd units.
 - `preflight`: Check environment variables, S3 and ArcticDB before a job starts.
 - `artifact_freshness`: Find S3 files that are missing or late.
+- `pg_schema`: The SQL that makes a Postgres schema only when it is missing, for a login that may not make one.
 - `artifact_resolution`: Find the newest dated S3 file within a window.
 - `run_identity`, `run_manifest`: Run ids, and one record of what each run read, wrote and cost.
 - `phase_registry`: Run a long job in phases with checkpoints and time limits.
@@ -127,13 +128,14 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `host_files`: Check nginx and cloud-init files before they merge.
 - `release_channel` †, `release_follow` †: Publish a tested wheel as a release; open pull requests that move release pins.
 - `retired_uses` †: Find systemd units that still use a retired repository.
+- `security_findings` †: Report the open security findings: GitHub's three alert lists, container image scans (and start the next one), and host patch compliance.
 - `alarm_authorship`, `shell_contracts`, `shell_guards`, `systemd_install_guard`: Static checks on alarm, start-up and install scripts.
 
 ### Cost
 
 - `cost_gate`: Refuse a change that adds spend with no budget line (`nousergon-cost-gate`).
-- `costs`: Forecasts, a daily cost ledger, and a check of which IAM grants can spend. Commands: `costs.ledger` †, `costs.capability` †.
-- `spend`: Month-to-date spend per provider against a budget. Command: `spend.monitor` †.
+- `costs`: Forecasts, a daily cost ledger, a check of which IAM grants can spend, and a check of Neon usage and compute limits. Commands: `costs.ledger` †, `costs.capability` †, `costs.neon` †.
+- `spend`: Month-to-date spend per provider against a budget, and how long each prepaid credit lasts. Command: `spend.monitor` †.
 - `actions_billing` †: Daily GitHub Actions minutes against a cap.
 - `actions_workflows` †: Actions minutes of private repositories by repository and workflow, the settled day and today's pace against caps.
 
@@ -175,18 +177,17 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 
 - `testing`: Find new tests that run no new code, swallowed exceptions, and secrets read from the environment. Command: `testing.new_tests` †.
 - `pytest_time_shift`: Run a test suite as if it were some days later.
-- `dependency_index`: Which files a test module can read.
 - `registry_validation`: Commands that check pinned actions and registries.
 - `principles`: The rules that `principles_review` reads.
 - `scan_exclusions`, `yaml_cache`, `yaml_strict`, `config_refusal`: Folders to skip in a scan; YAML parsed once; YAML that refuses repeated keys; say why a config was refused, without quoting it.
 
 ### Made for Nous Ergon's own systems
 
-- `agent_schemas`, `pillars`, `contracts` †: Shapes of model output, stock scores and exchanged files.
+- `agent_schemas`, `contracts` †: Shapes of model output and exchanged files.
 - `signals`, `universe`, `decision_set`: Read the signals file; which tickers are in scope.
 - `config`: Find an experiment's config file.
 - `pipeline_status`, `rehearsal`, `health`: State of the pipelines, test runs, and module health files.
-- `collector_results`, `gate_alerts`, `flow_doctor_fleet`: Send collector and data-check failures to flow-doctor.
+- `collector_results`, `flow_doctor_fleet`: Send collector failures to flow-doctor.
 - `groom_eligibility`: Which issues an automated worker may take.
 
 ## GitHub App access

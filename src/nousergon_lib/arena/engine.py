@@ -73,10 +73,10 @@ is ``unservable`` and it fails loud; it is never an empty pass.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import combinations
-from typing import Any
+from typing import cast
 
 from .arms import ArmRegister
 from .confseq import DEFAULT_ALPHA, DEFAULT_OPT_N, ConfSeqBound, confidence_sequence
@@ -107,6 +107,9 @@ __all__ = [
     "BENCHMARK_POPULATION",
     "PROMOTE_AGAINST_INCUMBENT",
     "PROMOTE_AGAINST_EVERY_ARM",
+    "MULTIPLICITY_NONE",
+    "MULTIPLICITY_BONFERRONI",
+    "promotion_level",
     "SELECTION_SLOT_KINDS",
     "ARENA_CYCLE_SCHEMA_VERSION",
 ]
@@ -134,6 +137,16 @@ PROMOTE_AGAINST_INCUMBENT = "incumbent"
 #: other eligible challenger head to head, each pair on its own longest common
 #: window. See ``ArenaConfig.promote_against``.
 PROMOTE_AGAINST_EVERY_ARM = "every_arm"
+
+#: Each challenger's promotion sequence runs at the configured ``alpha``.
+#: Every slot's behaviour before ``ArenaConfig.multiplicity`` existed, and
+#: still the default.
+MULTIPLICITY_NONE = "none"
+
+#: Each challenger's promotion sequence runs at ``alpha`` divided by the
+#: number of challengers raced against the incumbent that cycle. See
+#: ``ArenaConfig.multiplicity``.
+MULTIPLICITY_BONFERRONI = "bonferroni"
 
 #: Slot kinds whose job is to beat the population they drew from, and which
 #: therefore may never be graded against SPY. Grading a selection stage
@@ -170,7 +183,7 @@ class TrainingStatus:
     ok: bool
     reason: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {"arm_id": self.arm_id, "ok": self.ok, "reason": self.reason}
 
 
@@ -190,7 +203,7 @@ def assert_training_integrity(
         raise TrainingIntegrityError(
             f"no training status reported for arm(s) {missing}; an unasserted fit is "
             "treated as a failed fit — the cycle does not run on inputs "
-            "nobody vouched for (Brian ruling 2026-08-29)"
+            "nobody vouched for"
         )
     failed = sorted(a for a in required_arms if not statuses[a].ok)
     if failed:
@@ -199,8 +212,7 @@ def assert_training_integrity(
             f"arm(s) not trained properly, so the whole cycle fails: {detail}. Arms "
             "in a slot share a training substrate, so a defect that spoils one "
             "arm's fit is evidence the cycle's inputs are compromised. This is "
-            "a TASK FAILURE, not a miss and not a degraded run "
-            "(Brian ruling 2026-08-29)."
+            "a TASK FAILURE, not a miss and not a degraded run."
         )
 
 
@@ -234,13 +246,13 @@ class ArenaConfig:
     #: alone. Previously declared a second time on the consumer side because
     #: this field did not exist here.
     promote_min_weeks: int = 4
-    #: Evidence bar for SERVING. The anytime-valid sequence is the policy
-    #: default (`champion-challenger-policy.md` §5.0): a lead promotes only
+    #: Evidence bar for SERVING. The anytime-valid sequence is the default:
+    #: a lead promotes only
     #: when the confidence sequence's lower bound clears zero. ``point``
     #: promotes the age-eligible challenger with the largest positive mean
     #: paired difference instead, and is a PER-SLOT DECLARED DELTA — never a
-    #: fleet default — recorded with its skipped-SOTA rationale: a paper
-    #: account re-deciding weekly makes a reversible false promotion cheaper
+    #: global default — recorded with its rationale: a paper account that
+    #: re-decides weekly makes a reversible false promotion cheaper
     #: than never promoting at all. The confidence sequence is still computed
     #: and emitted on every comparison under ``point``, so the evidence the
     #: sequence would have required stays on the record even when it did not
@@ -286,6 +298,20 @@ class ArenaConfig:
     #: the anytime-valid sequence across several simultaneous head-to-heads is
     #: a different multiplicity question, and no slot has declared it.
     promote_against: str = PROMOTE_AGAINST_INCUMBENT
+    #: The multiple-testing correction on the anytime-valid PROMOTION bar.
+    #: With K challengers raced against one incumbent, K sequences each at
+    #: ``alpha`` promote a challenger that does not truly lead with
+    #: probability up to K x ``alpha``, not ``alpha``. ``bonferroni`` runs
+    #: each at ``alpha / K``, which bounds that familywise rate at ``alpha``
+    #: whatever the dependence between arms, and keeps each sequence
+    #: anytime-valid (a union bound over K time-uniform events). Holm or a
+    #: closed procedure would be tighter, but their thresholds depend on the
+    #: other arms' ranks each week, which an anytime-valid sequence monitored
+    #: continuously cannot use without losing its guarantee. A deflated Sharpe
+    #: ratio does not apply: no Sharpe ratio is tested here. Declared only
+    #: with ``promote_evidence=anytime_valid``; under ``point`` no sequence
+    #: decides, so there is nothing to correct.
+    multiplicity: str = MULTIPLICITY_NONE
     #: Never retire below this many active arms. Two arms are the bare
     #: minimum for a comparison to exist at all; three leaves slack for one
     #: arm to miss a cycle or fail a serving precondition and still leave a
@@ -354,13 +380,25 @@ class ArenaConfig:
             raise ArenaConfigError(
                 f"slot {self.slot!r} declares promote_against="
                 f"{PROMOTE_AGAINST_EVERY_ARM!r} with promote_evidence="
-                f"{self.promote_evidence!r}. The every-arm rule (Brian ruling "
-                "2026-10-03, alpha-engine-config#11849) is defined on the point "
-                "estimate: a challenger must beat the incumbent and every other "
-                "eligible challenger head to head. Requiring the anytime-valid "
-                "sequence to support several simultaneous head-to-heads is a "
-                "different false-promotion question that no slot has been ruled "
-                "onto, so the combination is refused rather than guessed."
+                f"{self.promote_evidence!r}. The every-arm rule is defined on "
+                "the point estimate: a challenger must beat the incumbent and "
+                "every other eligible challenger head to head. Requiring the "
+                "anytime-valid sequence to support several simultaneous "
+                "head-to-heads is a different false-promotion question that no "
+                "slot has ruled on, so the combination is refused rather than "
+                "guessed."
+            )
+        if self.multiplicity not in (MULTIPLICITY_NONE, MULTIPLICITY_BONFERRONI):
+            raise ArenaConfigError(
+                f"multiplicity must be {MULTIPLICITY_NONE!r} or "
+                f"{MULTIPLICITY_BONFERRONI!r}; got {self.multiplicity!r}"
+            )
+        if self.multiplicity != MULTIPLICITY_NONE and self.promote_evidence != EVIDENCE_ANYTIME_VALID:
+            raise ArenaConfigError(
+                f"slot {self.slot!r} declares multiplicity={self.multiplicity!r} with "
+                f"promote_evidence={self.promote_evidence!r}. The correction divides the "
+                "level of the anytime-valid sequence; under the point estimate no sequence "
+                "decides, so the declaration would change nothing and read as a guard."
             )
         if (
             self.promote_statistic == STATISTIC_INFORMATION_RATIO
@@ -370,9 +408,9 @@ class ArenaConfig:
                 f"slot {self.slot!r} declares promote_statistic="
                 f"{STATISTIC_INFORMATION_RATIO!r} with promote_evidence="
                 f"{self.promote_evidence!r}. The anytime-valid sequence is a "
-                "bound on the MEAN of bounded per-date differences "
-                "(champion-challenger-policy.md §5.0); it says nothing about a "
-                "difference of two ratios, and applying it there would report a "
+                "bound on the MEAN of bounded per-date differences; it says "
+                "nothing about a difference of two ratios, and applying it "
+                "there would report a "
                 "coverage guarantee the construction does not have. A slot "
                 "ranking on the information ratio must declare "
                 f"promote_evidence={EVIDENCE_POINT!r}, whose bar is the point "
@@ -385,11 +423,10 @@ class ArenaConfig:
                 f"slot {self.slot!r} is a selection-stage slot ({self.slot_kind}) and must be graded "
                 f"against the POPULATION it selected from, not {self.benchmark!r}. Grading a "
                 "selection stage against SPY inverts wins and losses whenever "
-                "SPY trails the drawn-from population, which has happened at "
-                "140bp over 21 days."
+                "SPY trails the drawn-from population."
             )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         """The decision-governing knobs, for the cycle record.
 
         ``slot``, ``slot_kind`` and ``benchmark`` are deliberately omitted:
@@ -411,6 +448,7 @@ class ArenaConfig:
             "promote_evidence": self.promote_evidence,
             "promote_statistic": self.promote_statistic,
             "promote_against": self.promote_against,
+            "multiplicity": self.multiplicity,
             "min_active_arms": self.min_active_arms,
             "retired_trailing_cycles": self.retired_trailing_cycles,
             "retire_evidence": self.retire_evidence,
@@ -418,7 +456,7 @@ class ArenaConfig:
 
     @classmethod
     def from_dict(
-        cls, data: Mapping[str, Any], *, slot: str, slot_kind: str, benchmark: str
+        cls, data: Mapping[str, object], *, slot: str, slot_kind: str, benchmark: str
     ) -> ArenaConfig:
         """The inverse of :meth:`to_dict`.
 
@@ -438,18 +476,19 @@ class ArenaConfig:
         under; nothing it governs (ladder emission size) is read by a
         decision.
         """
+        numbers = cast("Mapping[str, float]", data)
         return cls(
             slot=slot,
             slot_kind=slot_kind,
             benchmark=benchmark,
-            alpha=float(data["alpha"]),
-            diff_clip=float(data["diff_clip"]),
+            alpha=float(numbers["alpha"]),
+            diff_clip=float(numbers["diff_clip"]),
             variance_mode=str(data["variance_mode"]),
-            opt_n=int(data["opt_n"]),
-            min_paired_dates=int(data["min_paired_dates"]),
-            cap=int(data["cap"]),
-            grace_weeks=int(data["grace_weeks"]),
-            promote_min_weeks=int(data["promote_min_weeks"]),
+            opt_n=int(numbers["opt_n"]),
+            min_paired_dates=int(numbers["min_paired_dates"]),
+            cap=int(numbers["cap"]),
+            grace_weeks=int(numbers["grace_weeks"]),
+            promote_min_weeks=int(numbers["promote_min_weeks"]),
             promote_evidence=str(data["promote_evidence"]),
             # `.get` with the pre-field default: a cycle recorded before
             # `promote_statistic` existed was decided on the mean paired
@@ -459,8 +498,11 @@ class ArenaConfig:
             # Same convention: a cycle recorded before `promote_against`
             # existed was decided against the incumbent alone.
             promote_against=str(data.get("promote_against", PROMOTE_AGAINST_INCUMBENT)),
-            min_active_arms=int(data["min_active_arms"]),
-            retired_trailing_cycles=int(data["retired_trailing_cycles"]),
+            # Same convention: a cycle recorded before `multiplicity` existed
+            # ran every sequence at the configured alpha.
+            multiplicity=str(data.get("multiplicity", MULTIPLICITY_NONE)),
+            min_active_arms=int(numbers["min_active_arms"]),
+            retired_trailing_cycles=int(numbers["retired_trailing_cycles"]),
             retire_evidence=str(data["retire_evidence"]),
         )
 
@@ -473,11 +515,11 @@ class ServingPrecondition:
     passed: bool
     reason: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {"name": self.name, "passed": self.passed, "reason": self.reason}
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ServingPrecondition:
+    def from_dict(cls, data: Mapping[str, object]) -> ServingPrecondition:
         """The inverse of :meth:`to_dict`. Every field is stored directly."""
         return cls(
             name=str(data["name"]),
@@ -505,7 +547,7 @@ class Comparison:
     def supported(self) -> bool:
         return self.bound is not None and self.bound.supported
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         payload = self.window.to_dict()
         payload.update(
             {
@@ -520,7 +562,7 @@ class Comparison:
         return payload
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> Comparison:
+    def from_dict(cls, data: Mapping[str, object]) -> Comparison:
         """The inverse of :meth:`to_dict`.
 
         ``window`` is reconstructed from the SAME dict: ``to_dict`` starts
@@ -537,7 +579,7 @@ class Comparison:
             challenger=str(data["challenger"]),
             incumbent=str(data["incumbent"]),
             window=PairedWindow.from_dict(data),
-            bound=ConfSeqBound.from_dict(bound) if bound is not None else None,
+            bound=ConfSeqBound.from_dict(cast("Mapping[str, object]", bound)) if bound is not None else None,
             status=str(data["status"]),
             reason=str(data.get("reason") or ""),
         )
@@ -565,7 +607,7 @@ class PointerDecision:
     #: challenger against another.
     rivals: tuple[PairVerdict, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "slot": self.slot,
             "as_of": self.as_of,
@@ -583,23 +625,31 @@ class PointerDecision:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> PointerDecision:
+    def from_dict(cls, data: Mapping[str, object]) -> PointerDecision:
         """The inverse of :meth:`to_dict`."""
         return cls(
             slot=str(data["slot"]),
             as_of=str(data["as_of"]),
-            incumbent=data.get("incumbent"),
-            champion=data.get("champion"),
+            incumbent=cast("str | None", data.get("incumbent")),
+            champion=cast("str | None", data.get("champion")),
             moved=bool(data["moved"]),
             status=str(data["status"]),
             reason=str(data.get("reason") or ""),
-            comparisons=tuple(Comparison.from_dict(c) for c in data.get("comparisons") or ()),
+            comparisons=tuple(
+                Comparison.from_dict(c)
+                for c in cast("Iterable[Mapping[str, object]]", data.get("comparisons") or ())
+            ),
             # `.get`: a decision recorded before `rivals` existed compared no
             # challenger against another, which is exactly the empty tuple.
-            rivals=tuple(PairVerdict.from_dict(v) for v in data.get("rivals") or ()),
+            rivals=tuple(
+                PairVerdict.from_dict(v)
+                for v in cast("Iterable[Mapping[str, object]]", data.get("rivals") or ())
+            ),
             ineligible={
                 str(arm): tuple(ServingPrecondition.from_dict(p) for p in checks)
-                for arm, checks in (data.get("ineligible") or {}).items()
+                for arm, checks in cast(
+                    "Mapping[object, Iterable[Mapping[str, object]]]", data.get("ineligible") or {}
+                ).items()
             },
         )
 
@@ -615,7 +665,7 @@ class RetirementVerdict:
     pairwise_losses: int
     is_champion: bool
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "arm_id": self.arm_id,
             "retire": self.retire,
@@ -626,14 +676,14 @@ class RetirementVerdict:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> RetirementVerdict:
+    def from_dict(cls, data: Mapping[str, object]) -> RetirementVerdict:
         """The inverse of :meth:`to_dict`. Every field is stored directly."""
         return cls(
             arm_id=str(data["arm_id"]),
             retire=bool(data["retire"]),
             reason=str(data.get("reason") or ""),
-            age_weeks=int(data["age_weeks"]),
-            pairwise_losses=int(data["pairwise_losses"]),
+            age_weeks=int(cast("int | float | str", data["age_weeks"])),
+            pairwise_losses=int(cast("int | float | str", data["pairwise_losses"])),
             is_champion=bool(data["is_champion"]),
         )
 
@@ -654,7 +704,7 @@ class ArmExclusion:
     created_date: str
     filed_date: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "arm_id": self.arm_id,
             "reason": self.reason,
@@ -663,7 +713,7 @@ class ArmExclusion:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ArmExclusion:
+    def from_dict(cls, data: Mapping[str, object]) -> ArmExclusion:
         """The inverse of :meth:`to_dict`. Every field is stored directly."""
         filed = data.get("filed_date")
         return cls(
@@ -717,7 +767,7 @@ class ArenaCycle:
     #: :func:`run_cycle` always sets it.
     not_yet_registered_arms: tuple[ArmExclusion, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "schema_version": self.schema_version,
             "slot": self.slot,
@@ -738,7 +788,7 @@ class ArenaCycle:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ArenaCycle:
+    def from_dict(cls, data: Mapping[str, object]) -> ArenaCycle:
         """The inverse of :meth:`to_dict` — the whole `arena_cycle` artifact.
 
         This is the entry point a consumer that only ever reads the artifact
@@ -755,30 +805,41 @@ class ArenaCycle:
         (see that method) and which this cycle's own decision never reads.
         """
         config = ArenaConfig.from_dict(
-            data["config"],
+            cast("Mapping[str, object]", data["config"]),
             slot=str(data["slot"]),
             slot_kind=str(data["slot_kind"]),
             benchmark=str(data["benchmark"]),
         )
         ranking = data.get("ranking")
         return cls(
-            schema_version=int(data["schema_version"]),
+            schema_version=int(cast("int | float | str", data["schema_version"])),
             slot=str(data["slot"]),
             slot_kind=str(data["slot_kind"]),
             benchmark=str(data["benchmark"]),
             as_of=str(data["as_of"]),
-            ladders=tuple(ScoreLadder.from_dict(d) for d in data.get("ladders") or ()),
-            ranking=PairwiseRanking.from_dict(ranking) if ranking is not None else None,
-            decision=PointerDecision.from_dict(data["decision"]),
-            retirements=tuple(
-                RetirementVerdict.from_dict(v) for v in data.get("retirements") or ()
+            ladders=tuple(
+                ScoreLadder.from_dict(d)
+                for d in cast("Iterable[Mapping[str, object]]", data.get("ladders") or ())
             ),
-            scored_arms=tuple(str(a) for a in data.get("scored_arms") or ()),
-            active_arms=tuple(str(a) for a in data.get("active_arms") or ()),
-            promotable_arms=tuple(str(a) for a in data.get("promotable_arms") or ()),
+            ranking=(
+                PairwiseRanking.from_dict(cast("Mapping[str, object]", ranking))
+                if ranking is not None
+                else None
+            ),
+            decision=PointerDecision.from_dict(cast("Mapping[str, object]", data["decision"])),
+            retirements=tuple(
+                RetirementVerdict.from_dict(v)
+                for v in cast("Iterable[Mapping[str, object]]", data.get("retirements") or ())
+            ),
+            scored_arms=tuple(str(a) for a in cast("Iterable[object]", data.get("scored_arms") or ())),
+            active_arms=tuple(str(a) for a in cast("Iterable[object]", data.get("active_arms") or ())),
+            promotable_arms=tuple(str(a) for a in cast("Iterable[object]", data.get("promotable_arms") or ())),
             config=config,
             not_yet_registered_arms=tuple(
-                ArmExclusion.from_dict(d) for d in data.get("not_yet_registered_arms") or ()
+                ArmExclusion.from_dict(d)
+                for d in cast(
+                    "Iterable[Mapping[str, object]]", data.get("not_yet_registered_arms") or ()
+                )
             ),
         )
 
@@ -877,6 +938,18 @@ def _fallback_rank_key(config: ArenaConfig, comparison: Comparison) -> float:
         value = promotion_statistic(config, comparison.window)
         return float("-inf") if value is None else value
     return comparison.bound.lower if comparison.bound else float("-inf")
+
+
+def promotion_level(config: ArenaConfig, n_challengers: int) -> float:
+    """The level each challenger's promotion sequence runs at, under ``config.multiplicity``.
+
+    ``n_challengers`` counts the challengers raced against the incumbent this
+    cycle, measurable or not: an arm whose window could not be formed was
+    still tried, and leaving it out would loosen the bar for the rest.
+    """
+    if config.multiplicity == MULTIPLICITY_BONFERRONI and n_challengers > 1:
+        return config.alpha / n_challengers
+    return config.alpha
 
 
 def _promotable(
@@ -1143,7 +1216,7 @@ def decide_pointer(
       ``comparisons`` with status ``measured`` and a reason naming the
       shortfall — a lead held back is a fact about this cycle, not an absence.
     - **Evidence**, per ``config.promote_evidence``: the anytime-valid
-      sequence's lower bound above zero (the policy default), or the largest
+      sequence's lower bound above zero (the default), or the largest
       positive mean paired difference (``point``, a per-slot declared delta).
       The bound is computed and emitted either way.
 
@@ -1202,13 +1275,14 @@ def decide_pointer(
             status="bootstrap",
             reason=(
                 "no eligible incumbent; bootstrap-promoted the highest Copeland "
-                "arm (champion-challenger-policy.md §9.1)"
+                "arm"
             ),
             comparisons=(),
             ineligible=ineligible,
         )
 
     comparisons: list[Comparison] = []
+    promotion_alpha = promotion_level(config, sum(arm != incumbent for arm in eligible_arms))
     for challenger in eligible_arms:
         if challenger == incumbent:
             continue
@@ -1231,7 +1305,7 @@ def decide_pointer(
             continue
         bound = confidence_sequence(
             window.diffs,
-            alpha=config.alpha,
+            alpha=promotion_alpha,
             clip=config.diff_clip,
             variance_mode=config.variance_mode,
             opt_n=config.opt_n,
@@ -1328,9 +1402,8 @@ def decide_pointer(
         else:
             reason = (
                 "slot contains only the incumbent and therefore has no challenger; "
-                "a slot with one arm produces zero comparisons "
-                "(champion-challenger-policy.md §9.2 requires the champion "
-                "still be scored)"
+                "a slot with one arm produces zero comparisons, and the "
+                "champion is still scored"
             )
         return PointerDecision(
             slot=config.slot,
@@ -1658,15 +1731,13 @@ def run_cycle(
         raise ValueError(
             f"no series supplied for arm(s) {missing}; every registered arm is scored "
             f"every cycle, and a retired arm keeps being scored for {config.retired_trailing_cycles} cycle(s) "
-            "so that 'we retired the wrong one' stays detectable "
-            "(champion-challenger-policy.md §3)"
+            "so that 'we retired the wrong one' stays detectable"
         )
     unregistered = sorted(supplied - set(register.all_arms()))
     if unregistered:
         raise ValueError(
             f"series supplied for unregistered arm(s) {unregistered}; writing shadow output "
-            "without a register row leaves the data to rot unnoticed "
-            "(champion-challenger-policy.md §3)"
+            "without a register row leaves the data to rot unnoticed"
         )
 
     if training is not None:

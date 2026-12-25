@@ -16,10 +16,10 @@ def _deterministic_secret_resolution(monkeypatch):
     """Force ``krepis.secrets.get_secret`` to resolve from ``os.environ``
     only, and clear its per-process cache before/after each test.
 
-    ``_github_auth_headers`` (alpha-engine-config-I7925) now resolves
-    ``GITHUB_TOKEN`` via ``get_secret`` instead of a literal
-    ``os.environ.get`` — that helper defaults to an SSM-first lookup with
-    a process-wide cache, both of which would make the many
+    ``_github_auth_headers`` now resolves ``GITHUB_TOKEN`` via ``get_secret``
+    instead of a literal ``os.environ.get`` — that helper defaults to an
+    SSM-first lookup with a process-wide cache, both of which would make the
+    many
     ``monkeypatch.setenv("GITHUB_TOKEN", ...)`` tests below flaky/order-
     dependent without this. Forcing the ``env`` source and clearing the
     cache keeps their existing behavior deterministic without weakening
@@ -112,64 +112,6 @@ def test_check_s3_bucket_failure_raises():
     with mock.patch("boto3.client", return_value=mock_client):
         with pytest.raises(RuntimeError, match="S3 bucket 'bkt' unreachable"):
             p.check_s3_bucket()
-
-
-# ── check_s3_key ─────────────────────────────────────────────────────────
-
-
-def test_check_s3_key_exists():
-    p = _Concrete("bkt")
-    mock_client = mock.Mock()
-    mock_client.head_object.return_value = {
-        "LastModified": datetime.now(timezone.utc),
-    }
-    with mock.patch("boto3.client", return_value=mock_client):
-        p.check_s3_key("some/key")
-
-
-def test_check_s3_key_missing_raises():
-    from botocore.exceptions import ClientError
-    p = _Concrete("bkt")
-    mock_client = mock.Mock()
-    mock_client.head_object.side_effect = ClientError(
-        {"Error": {"Code": "404", "Message": "Not Found"}}, "HeadObject"
-    )
-    with mock.patch("boto3.client", return_value=mock_client):
-        with pytest.raises(RuntimeError, match="does not exist"):
-            p.check_s3_key("some/key")
-
-
-def test_check_s3_key_stale_raises():
-    p = _Concrete("bkt")
-    mock_client = mock.Mock()
-    mock_client.head_object.return_value = {
-        "LastModified": datetime.now(timezone.utc) - timedelta(days=10),
-    }
-    with mock.patch("boto3.client", return_value=mock_client):
-        with pytest.raises(RuntimeError, match="10 days stale"):
-            p.check_s3_key("some/key", max_age_days=4)
-
-
-def test_check_s3_key_fresh_passes():
-    p = _Concrete("bkt")
-    mock_client = mock.Mock()
-    mock_client.head_object.return_value = {
-        "LastModified": datetime.now(timezone.utc) - timedelta(days=2),
-    }
-    with mock.patch("boto3.client", return_value=mock_client):
-        p.check_s3_key("some/key", max_age_days=4)
-
-
-def test_check_s3_key_non_404_error_raises_generic():
-    from botocore.exceptions import ClientError
-    p = _Concrete("bkt")
-    mock_client = mock.Mock()
-    mock_client.head_object.side_effect = ClientError(
-        {"Error": {"Code": "AccessDenied"}}, "HeadObject"
-    )
-    with mock.patch("boto3.client", return_value=mock_client):
-        with pytest.raises(RuntimeError, match="unreachable"):
-            p.check_s3_key("some/key")
 
 
 # ── check_ib_paper_account ───────────────────────────────────────────────
@@ -597,8 +539,7 @@ def test_check_deploy_drift_warns_and_passes_on_github_outage(tmp_path):
 # ── _fetch_origin_main_sha network-error coverage ─────────────────────────
 # Direct unit tests for the helper's except clause — the upstream tests
 # above all mock the helper, so a regression in its catch-tuple (e.g.
-# the 2026-05-07 weekday SF crash where TimeoutError leaked past
-# URLError) wouldn't surface there.
+# a TimeoutError leaking past URLError) wouldn't surface there.
 
 def test_fetch_origin_main_sha_returns_none_on_url_error():
     import urllib.error
@@ -613,11 +554,10 @@ def test_fetch_origin_main_sha_returns_none_on_url_error():
 
 def test_fetch_origin_main_sha_returns_none_on_read_timeout():
     """Regression: urlopen raises a bare TimeoutError on read-phase
-    timeouts (inside getresponse), not URLError. The 2026-05-07 weekday
-    SF DeployDriftCheck Lambda crashed because the previous catch tuple
-    only listed URLError/HTTPError. The helper is documented as
-    warn-and-continue on any GitHub-side error, so this must degrade
-    gracefully too."""
+    timeouts (inside getresponse), not URLError. A catch tuple that lists
+    only URLError/HTTPError lets it escape and crashes the check. The
+    helper is documented as warn-and-continue on any GitHub-side error,
+    so this must degrade gracefully too."""
     from nousergon_lib.preflight import _fetch_origin_main_sha
     with mock.patch(
         "urllib.request.urlopen",
@@ -683,9 +623,9 @@ def test_is_ancestor_none_on_url_error():
     """Compare-API unreachable → None (UNRESOLVED), never False.
 
     False means "GitHub answered, and base is not an ancestor". Returning
-    it for a transport failure is what produced the 2026-08-20 false halt:
-    the caller then raised a message asserting a non-ancestry that GitHub
-    had never stated. The caller still fails closed on None — but says so.
+    it for a transport failure produces a false halt: the caller then raises
+    a message asserting a non-ancestry that GitHub had never stated. The
+    caller still fails closed on None — but says so.
     """
     import urllib.error
 
@@ -715,8 +655,8 @@ def test_is_ancestor_none_on_json_parse_error():
 
 @pytest.mark.parametrize("code", [408, 425, 429, 500, 502, 503, 504])
 def test_is_ancestor_retries_transient_http_and_succeeds(code):
-    """The exact 2026-08-20 shape: one transient 5xx followed by a good
-    answer must resolve to the good answer, not to a drift halt."""
+    """One transient 5xx followed by a good answer must resolve to the good
+    answer, not to a drift halt."""
     from nousergon_lib.preflight import _is_ancestor
     slept = []
     with mock.patch(
@@ -761,8 +701,9 @@ def test_is_ancestor_false_and_no_retry_on_definitive_http_error(code):
 
 def test_github_get_json_sends_bearer_token_when_env_set(monkeypatch):
     """A token lifts the caller off the unauthenticated 60 req/hr ceiling —
-    a rate-limit 403/429 is one of the transports that produced the false
-    halt, so raising the ceiling where a token exists is part of the fix."""
+    a rate-limit 403/429 is one of the transports that can otherwise produce
+    a false halt, so raising the ceiling where a token exists is part of the
+    fix."""
     from nousergon_lib.preflight import github_get_json
     monkeypatch.setenv("GITHUB_TOKEN", "tok-123")
     with mock.patch(
@@ -806,13 +747,13 @@ def test_check_deploy_drift_unresolved_ancestry_raises_distinct_message(tmp_path
     assert "is not an ancestor" not in str(exc.value)
 
 
-# ── alpha-engine-config-I7924: a rejected credential must never halt ─────────
-# The 2026-08-21 preopen halt in one sentence: the predictor Lambda picked up
-# an expired GITHUB_TOKEN from the SSM-to-env builder, GitHub answered 401,
-# github_get_json called that a DEFINITIVE negative, check_deploy_drift omitted
-# sf_drift as unmeasured, and DeployDriftGate's fail-closed branch stopped the
-# trading day. Every repo read here is public, so the anonymous request that
-# had worked every prior morning was still available and was never tried.
+# ── A rejected credential must never halt ────────────────────────────────────
+# In one sentence: a preflight check picked up an expired GITHUB_TOKEN from the
+# SSM-to-env builder, GitHub answered 401, github_get_json called that a
+# DEFINITIVE negative, check_deploy_drift omitted the drift fact as unmeasured,
+# and DeployDriftGate's fail-closed branch stopped the trading day. Every repo
+# read here is public, so an anonymous request was still available and was
+# never tried.
 
 @pytest.mark.parametrize("code", [401, 403])
 def test_github_get_json_retries_unauthenticated_when_credential_rejected(
@@ -915,9 +856,8 @@ def test_github_get_json_stats_untouched_on_a_clean_authenticated_call(
 
 
 def test_fetch_origin_main_sha_survives_an_expired_token(monkeypatch):
-    """End-to-end shape of the 2026-08-21 halt, at the function the deploy-
-    drift probe actually calls: an expired token must not turn a resolvable
-    upstream SHA into None."""
+    """An expired credential must not turn a resolvable upstream SHA into
+    None, at the function the deploy-drift probe actually calls."""
     from nousergon_lib.preflight import _fetch_origin_main_sha
     monkeypatch.setenv("GITHUB_TOKEN", "expired-tok")
     stats: dict = {}
@@ -935,13 +875,12 @@ def test_fetch_origin_main_sha_survives_an_expired_token(monkeypatch):
     assert stats["github_credential_rejected"] is True
 
 
-# ── alpha-engine-config-I7925: a credential must be OFFERED, not FOUND ───────
-# The 2026-08-21 preopen halt happened because a token nobody passed to anything
-# was picked up out of the surrounding environment — an environment that had
-# held a dead value since 2026-06-03, in a Lambda whose own CI test forbids
-# reading it. Eleven Lambdas are in that state and none can be rotated, because
-# nothing writes those environments in the first place. Making the pickup
-# explicit fixes that at the boundary instead of chasing eleven environments.
+# ── A credential must be OFFERED, not FOUND ──────────────────────────────────
+# A credential picked up out of the surrounding environment is one nobody
+# passed to anything: it can be dead without any caller noticing, in a Lambda
+# whose own CI test forbids reading it, and it cannot be rotated by the code
+# that uses it. Making the pickup explicit fixes that at the boundary instead
+# of chasing environments.
 
 def test_ambient_token_is_ignored_by_default(monkeypatch):
     """The whole fix, in one assertion."""
@@ -968,9 +907,9 @@ def test_ambient_gh_token_is_also_ignored_by_default(monkeypatch):
 
 
 def test_a_dead_ambient_token_cannot_cost_a_single_request(monkeypatch):
-    """The 2026-08-21 shape, at the default: a dead ambient token must not even
-    produce the rejected FIRST attempt that the fallback then has to repair.
-    One request, no credential, right answer."""
+    """At the default: a dead ambient token must not even produce the rejected
+    FIRST attempt that the fallback then has to repair. One request, no
+    credential, right answer."""
     from nousergon_lib.preflight import _fetch_origin_main_sha
     monkeypatch.setenv("GITHUB_TOKEN", "expired-tok")
     with mock.patch(

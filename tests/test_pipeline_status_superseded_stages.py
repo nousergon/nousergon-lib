@@ -1,11 +1,12 @@
 """A spine stage that REPLACED earlier stages is not missing for an execution
-whose walk entered one of those predecessors (alpha-engine-config-I12271).
+whose walk entered one of those predecessors.
 
-Every grader judges an execution against today's spine. The I11269 decoupled
+Every grader judges an execution against today's spine. A decoupled
 data cutover replaced the v1 data legs with ``WaitForCollectionManifests``,
 so every execution of the pre-cutover definition read as short a stage that
-did not exist yet: the evaluator's 28-day substrate window graded its
-pre-cutover preopen cycles 2/19. ``SUPERSEDED_STAGES`` maps the successor to
+did not exist yet: a grader's 28-day window over earlier cycles judged
+pre-cutover runs against a stage they could never have entered.
+``SUPERSEDED_STAGES`` maps the successor to
 its predecessors; entering any predecessor is walk EVIDENCE of the old
 definition. A walk that entered neither is still short the successor —
 absence never excuses anything.
@@ -31,7 +32,7 @@ WEEKLY = "ne-weekly-freshness-pipeline"
 PREOPEN = "ne-preopen-trading-pipeline"
 SUCCESSOR = "WaitForCollectionManifests"
 
-#: The two entries this suite pins. Deleting them (Re-exam: 2026-11-02, once
+#: The two entries this suite pins. Deleting them (once
 #: no pre-cutover cycle can sit in a 28-day window) deletes these cases.
 EXPECTED = {
     WEEKLY: {SUCCESSOR: ("MorningEnrich", "DataPhase1")},
@@ -132,8 +133,8 @@ def test_a_walk_with_neither_predecessor_nor_successor_is_still_short(pipeline):
 
 @pytest.mark.parametrize("pipeline", sorted(EXPECTED))
 def test_a_predecessor_excuses_no_other_stage(pipeline):
-    # Skip stages another marker already excuses (weekly RAGIngestion /
-    # DataPhase2 are retiring), so the assertion isolates this mechanism.
+    # Skip stages another marker already excuses (the weekly pipeline's
+    # RAGIngestion / DataPhase2 are retiring), so the assertion isolates this mechanism.
     retiring = retiring_definition_stages_for(pipeline)
     other = next(
         s for s in PIPELINE_STAGE_ORDER[pipeline] if s != SUCCESSOR and s not in retiring

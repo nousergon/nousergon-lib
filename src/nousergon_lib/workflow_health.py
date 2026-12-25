@@ -18,6 +18,8 @@ The config file is YAML (:class:`Config`)::
       acme/widgets: {}
       acme/gadgets:
         known_failing: {nightly.yml: 2026-01-31}
+    unwatched:
+      acme/playground: experiment with no schedules worth grading
 
 Repositories are written ``owner/name``.
 ``known_failing`` maps a workflow's file name to the last UTC day on which its failure is
@@ -28,6 +30,14 @@ needs attention. An entry for a file that is not graded there makes the reposito
 no schedule could be graded, because it has none or all are new or disabled, is ``unknown``.
 Set ``scheduled: false`` for a repository without schedules to grade its default branch
 alone; without a decisive push run it is still ``unknown``, not ok.
+
+A repository that is created later and left out of the config would go unseen. ``unwatched``
+names the repositories that are left out on purpose, each with a reason. With it, even empty,
+each owner in ``repositories`` gets a measurement ``<owner>/*``: ``attention`` names every
+repository that GitHub lists, isn't archived and stands in neither mapping, and every
+``unwatched`` one that is gone or archived. It is ``unknown`` when the list can't be read.
+Case doesn't count. A private repository that the token can't see isn't in GitHub's list, nor is
+any private one of a personal account, so it isn't reported.
 
 A workflow is ok only while its newest successful scheduled run is young enough: it must have
 started at or after the last fire but one, not counting a fire so recent that its run may still
@@ -75,7 +85,7 @@ import os
 import sys
 import urllib.parse
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from itertools import groupby, islice
 from pathlib import Path
@@ -92,11 +102,13 @@ from pydantic import (
     StrictInt,
     StringConstraints,
     TypeAdapter,
+    ValidationInfo,
     field_validator,
 )
 
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import GitHubRateLimitFault, api_json
+from nousergon_lib.github_repos import list_owner_repos_archived_flags
 from nousergon_lib.run_check import CLOCK_SKEW, Measurement, run_check, store_rows
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -116,6 +128,7 @@ FAILED = frozenset({"failure", "timed_out", "startup_failure", "action_required"
 
 Get = Callable[[str], object]
 Count = Annotated[StrictInt, Field(ge=0)]
+RepositoryName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")]
 
 
 class Repository(BaseModel):
@@ -144,9 +157,32 @@ class Config(BaseModel):
     #: How often the caller really runs this, and how late a run may be before its record is stale.
     cadence_minutes: Annotated[int, Field(gt=0)]
     grace_minutes: Annotated[int, Field(gt=0)]
-    repositories: dict[
-        Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")], Repository
-    ] = Field(min_length=1)
+    repositories: dict[RepositoryName, Repository] = Field(min_length=1)
+    unwatched: dict[RepositoryName, str] = Field(default_factory=dict)
+
+    @field_validator("unwatched")
+    @classmethod
+    def _valid_unwatched(cls, value: dict[str, str], info: ValidationInfo) -> dict[str, str]:
+        repositories = cast("dict[str, Repository]", info.data.get("repositories", {}))
+        watched = {name.casefold() for name in repositories}
+        owners = {name.partition("/")[0].casefold() for name in repositories}
+        if any(not reason.strip() for reason in value.values()):
+            raise ValueError("an unwatched reason is blank")
+        if any(name.casefold() in watched for name in value):
+            raise ValueError("a repository is both watched and unwatched")
+        if any(name.partition("/")[0].casefold() not in owners for name in value):
+            raise ValueError("an unwatched owner is not in repositories")
+        return value
+
+    @property
+    def coverage_owners(self) -> list[str]:
+        """Owners to measure once each, preserving the first spelling and declaration order."""
+        owners: dict[str, str] = {}
+        if "unwatched" in self.model_fields_set:
+            for repo in self.repositories:
+                owner = repo.partition("/")[0]
+                owners.setdefault(owner.casefold(), owner)
+        return list(owners.values())
 
 
 class _Workflow(BaseModel):
@@ -552,14 +588,53 @@ def measure_repository(
     return measurement, [_row(repo, name, found) for name, found in results.items()]
 
 
+def measure_owner(
+    owner: str, watched: Sequence[str], unwatched: Mapping[str, str], read_list: Callable[[str], Mapping[str, bool]],
+    now: datetime, max_age: timedelta,
+) -> Measurement:
+    """Compare one owner's live inventory with declared coverage, using the shared GitHub reader."""
+    try:
+        listed = read_list(owner)
+        if not listed:
+            raise ValueError("GitHub lists no repositories for the owner")
+        live = {name.casefold(): name for name, archived in listed.items() if not archived}
+    except Exception as exc:  # noqa: BLE001 - a failed inventory must not hide repository measurements
+        return Measurement(
+            key=f"{owner}/*", state="unknown",
+            detail=f"the owner's repository list could not be read: {failure_location(exc)}",
+            observed_at=now, final_at=now, max_age=max_age)
+    excused = {name.casefold() for name in unwatched}
+    covered = {name.casefold() for name in watched} | excused
+    uncovered = sorted(name for folded, name in live.items() if folded not in covered)
+    stale = sorted(name for name in unwatched if name.casefold() not in live)
+    faults = [f"not covered by the config: {', '.join(uncovered)}"] if uncovered else []
+    if stale:
+        faults.append(f"unwatched entries not listed as live: {', '.join(stale)}")
+    return Measurement(
+        key=f"{owner}/*", state="attention" if faults else "ok",
+        detail="; ".join([*faults, f"{len(live)} non-archived repositories listed"]),
+        observed_at=now, final_at=now, max_age=max_age)
+
+
 def measure(config: Config, now: datetime, rows: list[Row]) -> Iterator[Measurement]:
-    """One measurement for each repository. The rows of those that could be read are added to ``rows``."""
+    """Measure repositories and enabled owner coverage; only repositories add workflow rows."""
     token = os.environ["GH_TOKEN"]
     for repo, settings in config.repositories.items():
         measurement, found = measure_repository(
             repo, settings, lambda path: api_json("GET", path, token)[0], now, timedelta(minutes=config.cadence_minutes))
         rows += found
         yield measurement
+
+    def rest_get(path: str, *, token: str) -> object:
+        return api_json("GET", path, token)[0]
+
+    for owner in config.coverage_owners:
+        unwatched = {name: reason for name, reason in config.unwatched.items()
+                     if name.partition("/")[0].casefold() == owner.casefold()}
+        yield measure_owner(
+            owner, list(config.repositories), unwatched,
+            lambda org: list_owner_repos_archived_flags(org, token, rest_fn=rest_get),
+            now, timedelta(minutes=config.cadence_minutes))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -581,7 +656,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     rows: list[Row] = []
     code = run_check(
         config.check_id, lambda: measure(config, now, rows), label="Scheduled workflow health",
-        expected=frozenset(config.repositories), bucket=config.bucket, cadence_minutes=config.cadence_minutes,
+        expected=frozenset(config.repositories) | frozenset(f"{owner}/*" for owner in config.coverage_owners),
+        bucket=config.bucket, cadence_minutes=config.cadence_minutes,
         grace_minutes=config.grace_minutes, publish=args.publish)
     if rows:  # without any, the old rows stay, and their time shows their age
         try:

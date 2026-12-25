@@ -1,16 +1,14 @@
 """The rolling-issue adapter: comment, create, rewrite a body — never close.
 
-Lifted from `crucible/crucible/tracker.py` on its second adoption
-(`shared-code-policy`, commissioned by `alpha-engine-config-I10951`). What
-moved is the WIRE: request construction, credential resolution, the
-find-or-create by title, and the three mutating calls. What did not move is
-any caller's vocabulary — the repository, the environment-variable names and
-the issue title are all constructor arguments or call arguments, so nothing
-here names crucible.
+Lifted from crucible. What moved is the WIRE: request construction, credential
+resolution, the find-or-create by title, and the three mutating calls. What did
+not move is any caller's vocabulary — the repository, the environment-variable
+names and the issue title are all constructor arguments or call arguments, so
+nothing here names one system.
 
 **It may comment, create, and rewrite a body. It may never close.** Closing
-or reopening an issue is a human's authority (`principles.md` §3.2). A
-machine comment is a RECORD, not a closure. The mutating requests this module
+or reopening an issue is a human's authority. A machine comment is a RECORD,
+not a closure. The mutating requests this module
 can construct are a ``POST`` to an issue's ``/comments``, a ``POST`` creating
 an issue, and a ``PATCH`` on ``/issues/{n}`` whose payload is the LITERAL
 ``{"body": ...}`` — never a caller-supplied dict, so it cannot carry
@@ -141,10 +139,9 @@ class TrackerConfig:
     #: The exact operator step that grants this adapter its credential, in the
     #: caller's own vocabulary (which stack, which role, which repo variable).
     #: Appended verbatim to every credential-absence message, because an
-    #: operator step recorded in an issue and nowhere else is
-    #: `alpha-engine-config-I1906` — closed as *fixed* on a PR whose command
-    #: was never run. Empty is legal and means the caller has nothing shorter
-    #: to say than the two variable names already in the message.
+    #: operator step recorded in an issue and nowhere else is a step nobody
+    #: runs. Empty is legal and means the caller has nothing shorter to say
+    #: than the two variable names already in the message.
     grant_hint: str = ""
 
 

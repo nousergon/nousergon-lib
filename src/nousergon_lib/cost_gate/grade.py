@@ -699,11 +699,6 @@ def added_with_lines(diff: str) -> list[tuple[str, int, str]]:
     return out
 
 
-def added_lines(diff: str) -> list[tuple[str, str]]:
-    """:func:`added_with_lines` without the line numbers."""
-    return [(path, text) for path, _, text in added_with_lines(diff)]
-
-
 def cron_interval_minutes(expr: str) -> int | None:
     """The SHORTEST gap between two firings of a 5-field Actions cron.
 
@@ -770,8 +765,7 @@ def _note_fallback(counts: Counts, path: str, reason: str) -> None:
 def _sdk_schedule_is_real(
     path: str,
     touched: set[int],
-    root_path: Path | None,
-    read_file: Callable[[str], str | None] | None,
+    read: Callable[[str], str | None],
 ) -> bool:
     """Whether the SDK-schedule pre-filter hit on ``path`` names a real call
     site the diff touched.
@@ -784,7 +778,7 @@ def _sdk_schedule_is_real(
     """
     if not path.endswith(".py"):
         return True
-    text = _read_head(path, root_path, read_file)
+    text = read(path)
     if text is None:
         return True
     try:
@@ -1070,6 +1064,165 @@ def _read_head(
     return None
 
 
+def _grade_resources(
+    path: str,
+    line: str,
+    resource_types: dict[str, str],
+    known: set[str],
+    found: dict[FindingKey, str],
+    counts: Counts,
+) -> None:
+    """Grade the CloudFormation resource TYPES one added line of a template
+    declares, against the published resource map: an unmapped type is a
+    finding, never a pass."""
+    for type_name in _RESOURCE_TYPE.findall(line):
+        counts["resources"] += 1
+        prefix = resource_types.get(type_name)
+        if prefix is None:
+            found[("resource", type_name, path)] = (
+                f"{path}: adds a `{type_name}` resource, and that type is "
+                f"not in the published resource map. UNMAPPED IS NOT FREE "
+                f"— map the type to the billing prefix of the service it "
+                f"bills to, and give that service a budget line if it has "
+                f"none."
+            )
+        elif prefix not in known:
+            found[("resource", type_name, path)] = (
+                f"{path}: adds a `{type_name}` resource, which bills to "
+                f"`{prefix}`, and `{prefix}` {_NO_LINE}."
+            )
+
+
+def _grade_clients(
+    path: str,
+    line: str,
+    known: set[str],
+    found: dict[FindingKey, str],
+    counts: Counts,
+) -> None:
+    """Grade the cloud SDK clients one added line constructs: a client for a
+    service with no budget line is a finding."""
+    for prefix in _CLIENT.findall(line):
+        counts["clients"] += 1
+        if prefix in known or prefix in _NOT_A_SERVICE:
+            continue
+        found[("client", prefix, path)] = (
+            f"{path}: constructs a `{prefix}` client, and `{prefix}` {_NO_LINE}."
+        )
+
+
+def _grade_actions(
+    path: str,
+    touched: set[int],
+    texts: list[str],
+    read: Callable[[str], str | None],
+    approval: Approval,
+    found: dict[FindingKey, str],
+    counts: Counts,
+) -> None:
+    """Grade the action class for one file: a JSON/YAML file structurally from
+    the head tree, falling back to the line-level scan and saying so when the
+    head file cannot be read or parsed."""
+    # -- the action class, per JSON/YAML file ----------------------------------
+    #
+    # Graded structurally: an `Action`/`NotAction` value the diff added is a
+    # finding on an unbudgeted prefix; nothing else in the document is, no
+    # matter what it looks like quoted. A file this cannot parse falls back to
+    # the line-level scan and says so — never silently, and never as a pass.
+    if _TEST.search(path) or _CAPTURE.search(path) or not _IAC_FILE.search(path):
+        return
+    text = read(path)
+    if text is None:
+        _note_fallback(
+            counts, path,
+            "head file could not be read (absent from `--root`, or no "
+            "`read_file` supplied)",
+        )
+        _grade_actions_by_line(path, texts, approval, found, counts)
+        return
+    try:
+        values = resource_map_mod.parse_action_values(text)
+    except resource_map_mod.ActionParseError as exc:
+        _note_fallback(counts, path, str(exc))
+        _grade_actions_by_line(path, texts, approval, found, counts)
+        return
+    _grade_actions_structurally(path, touched, values, approval, found, counts)
+
+
+def _grade_schedules(
+    path: str,
+    touched: set[int],
+    texts: list[str],
+    read: Callable[[str], str | None],
+    known: set[str],
+    resource_types: dict[str, str],
+    max_retries: int,
+    min_interval: int,
+    repo_visibility: str,
+    found: dict[FindingKey, str],
+    counts: Counts,
+) -> None:
+    """Grade the schedule class for one file: GitHub Actions crons by
+    frequency on private repos, CloudFormation schedules from the head tree,
+    and an SDK call site as ungraded rather than passed."""
+    # -- the schedule class, per file -----------------------------------------
+    if _TEST.search(path) or _PROSE.search(path):
+        return
+    if not any(_SCHEDULE.search(line) for line in texts):
+        return
+
+    if _WORKFLOW.search(path):
+        # Public-repo Actions minutes are free and unlimited. Grading them
+        # would be noise with no spend behind it, and noise is what gets a
+        # gate muted.
+        if repo_visibility == "public":
+            counts["schedules"] += sum(1 for line in texts if _GHA_CRON.match(line))
+            return
+        _grade_gha_crons(path, texts, min_interval, found, counts)
+        return
+
+    if not _IAC_FILE.search(path):
+        # A `.py` that CREATES a schedule does it through an SDK call. Its
+        # client is graded above; its cadence and retry bound are not
+        # readable from here, so the gate says so rather than passing it.
+        #
+        # A `.py` that merely NAMES `MaximumRetryAttempts` — this module's
+        # own source does, in a docstring — is prose. Counting that as an
+        # ungraded schedule would put a NOT GRADED line on most Python PRs,
+        # and a signal that fires on everything is read as firing on
+        # nothing.
+        #
+        # The pre-filter hit is confirmed against the head file's SYNTAX
+        # before it is reported: the same four tokens are ordinary text
+        # in any module that searches for them, this one included.
+        if any(_SDK_SCHEDULE.search(line) for line in texts) and _sdk_schedule_is_real(
+            path, touched, read
+        ):
+            _note_ungraded(
+                counts, "ungraded_schedules",
+                f"{path}: names an SDK schedule call site "
+                f"(`create_schedule`/`put_rule`/`put_targets`/`ScheduleExpression=`) "
+                f"whose cadence and retry bound cannot be read from Python source",
+            )
+        return
+
+    text = read(path)
+    if text is None:
+        # NOT a pass. The head file is how a schedule becomes gradeable at
+        # all, and a schedule this gate did not read must not print the
+        # same green zero as one it read and approved.
+        _note_ungraded(
+            counts, "ungraded_schedules",
+            f"{path}: head file could not be read (absent from `--root`, or no "
+            f"`read_file` supplied) — its schedule(s) could not be graded",
+        )
+        return
+
+    _grade_cfn_schedules(
+        path, touched, text, known, resource_types, max_retries, found, counts
+    )
+
+
 def findings(
     diff: str,
     doc: dict[str, object],
@@ -1103,6 +1256,10 @@ def findings(
     )
     root_path = Path(root) if root is not None else None
 
+    def read(path: str) -> str | None:
+        """The head-tree text for ``path``, from ``read_file`` or ``root_path``."""
+        return _read_head(path, root_path, read_file)
+
     found: dict[FindingKey, str] = {}
     counts: Counts = {
         "lines": 0, "schedules": 0, "resources": 0, "clients": 0, "actions": 0,
@@ -1132,32 +1289,11 @@ def findings(
         # really creates a resource does it through an SDK client, and the
         # CLIENT class grades that.
         if _IAC_FILE.search(path) and not (_TEST.search(path) or _PROSE.search(path)):
-            for type_name in _RESOURCE_TYPE.findall(line):
-                counts["resources"] += 1
-                prefix = resource_types.get(type_name)
-                if prefix is None:
-                    found[("resource", type_name, path)] = (
-                        f"{path}: adds a `{type_name}` resource, and that type is "
-                        f"not in the published resource map. UNMAPPED IS NOT FREE "
-                        f"— map the type to the billing prefix of the service it "
-                        f"bills to, and give that service a budget line if it has "
-                        f"none."
-                    )
-                elif prefix not in known:
-                    found[("resource", type_name, path)] = (
-                        f"{path}: adds a `{type_name}` resource, which bills to "
-                        f"`{prefix}`, and `{prefix}` {_NO_LINE}."
-                    )
+            _grade_resources(path, line, resource_types, known, found, counts)
 
         if _TEST.search(path):
             continue
-        for prefix in _CLIENT.findall(line):
-            counts["clients"] += 1
-            if prefix in known or prefix in _NOT_A_SERVICE:
-                continue
-            found[("client", prefix, path)] = (
-                f"{path}: constructs a `{prefix}` client, and `{prefix}` {_NO_LINE}."
-            )
+        _grade_clients(path, line, known, found, counts)
 
         if _CAPTURE.search(path):
             continue
@@ -1169,88 +1305,13 @@ def findings(
             continue
         _grade_actions_by_line(path, [line], approval, found, counts)
 
-    # -- the action class, per JSON/YAML file ----------------------------------
-    #
-    # Graded structurally: an `Action`/`NotAction` value the diff added is a
-    # finding on an unbudgeted prefix; nothing else in the document is, no
-    # matter what it looks like quoted. A file this cannot parse falls back to
-    # the line-level scan and says so — never silently, and never as a pass.
     for path, (touched, texts) in by_file.items():
-        if _TEST.search(path) or _CAPTURE.search(path) or not _IAC_FILE.search(path):
-            continue
-        text = _read_head(path, root_path, read_file)
-        if text is None:
-            _note_fallback(
-                counts, path,
-                "head file could not be read (absent from `--root`, or no "
-                "`read_file` supplied)",
-            )
-            _grade_actions_by_line(path, texts, approval, found, counts)
-            continue
-        try:
-            values = resource_map_mod.parse_action_values(text)
-        except resource_map_mod.ActionParseError as exc:
-            _note_fallback(counts, path, str(exc))
-            _grade_actions_by_line(path, texts, approval, found, counts)
-            continue
-        _grade_actions_structurally(path, touched, values, approval, found, counts)
+        _grade_actions(path, touched, texts, read, approval, found, counts)
 
-    # -- the schedule class, per file -----------------------------------------
     for path, (touched, texts) in by_file.items():
-        if _TEST.search(path) or _PROSE.search(path):
-            continue
-        if not any(_SCHEDULE.search(line) for line in texts):
-            continue
-
-        if _WORKFLOW.search(path):
-            # Public-repo Actions minutes are free and unlimited. Grading them
-            # would be noise with no spend behind it, and noise is what gets a
-            # gate muted.
-            if repo_visibility == "public":
-                counts["schedules"] += sum(1 for line in texts if _GHA_CRON.match(line))
-                continue
-            _grade_gha_crons(path, texts, min_interval, found, counts)
-            continue
-
-        if not _IAC_FILE.search(path):
-            # A `.py` that CREATES a schedule does it through an SDK call. Its
-            # client is graded above; its cadence and retry bound are not
-            # readable from here, so the gate says so rather than passing it.
-            #
-            # A `.py` that merely NAMES `MaximumRetryAttempts` — this module's
-            # own source does, in a docstring — is prose. Counting that as an
-            # ungraded schedule would put a NOT GRADED line on most Python PRs,
-            # and a signal that fires on everything is read as firing on
-            # nothing.
-            #
-            # The pre-filter hit is confirmed against the head file's SYNTAX
-            # before it is reported: the same four tokens are ordinary text
-            # in any module that searches for them, this one included.
-            if any(_SDK_SCHEDULE.search(line) for line in texts) and _sdk_schedule_is_real(
-                path, touched, root_path, read_file
-            ):
-                _note_ungraded(
-                    counts, "ungraded_schedules",
-                    f"{path}: names an SDK schedule call site "
-                    f"(`create_schedule`/`put_rule`/`put_targets`/`ScheduleExpression=`) "
-                    f"whose cadence and retry bound cannot be read from Python source",
-                )
-            continue
-
-        text = _read_head(path, root_path, read_file)
-        if text is None:
-            # NOT a pass. The head file is how a schedule becomes gradeable at
-            # all, and a schedule this gate did not read must not print the
-            # same green zero as one it read and approved.
-            _note_ungraded(
-                counts, "ungraded_schedules",
-                f"{path}: head file could not be read (absent from `--root`, or no "
-                f"`read_file` supplied) — its schedule(s) could not be graded",
-            )
-            continue
-
-        _grade_cfn_schedules(
-            path, touched, text, known, resource_types, max_retries, found, counts
+        _grade_schedules(
+            path, touched, texts, read, known, resource_types, max_retries,
+            min_interval, repo_visibility, found, counts,
         )
 
     return [found[k] for k in sorted(found)], counts
@@ -1381,13 +1442,3 @@ def git_diff(base: str, head: str, root: Path | str | None = None) -> str:
             "grade every change that landed on the base since the branch was cut."
         )
     return _git(["diff", "--unified=0", f"{mb}..{head}"], cwd=root).stdout
-
-
-def load_yaml_doc(path: Path | str, what: str) -> dict[str, object]:
-    """Read an alternate document. Raises rather than falling back to a packaged
-    copy: a caller silently graded against a document it did not name would be
-    both wrong and impossible to debug from the output."""
-    doc: object = yaml.safe_load(Path(path).read_text())
-    if not isinstance(doc, dict):
-        raise SsotError(f"--{what} {path} is not a mapping")
-    return cast("dict[str, object]", doc)

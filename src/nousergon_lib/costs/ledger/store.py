@@ -26,6 +26,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Protocol, cast
 
+from nousergon_lib.pg_schema import create_schema
+
 Values = tuple[object, ...]
 RowKey = tuple[object, object]
 
@@ -169,7 +171,7 @@ class Statements:
 
     @property
     def create_schema(self) -> str:
-        return f"CREATE SCHEMA IF NOT EXISTS {self.schema}"
+        return create_schema(self.schema)
 
     @property
     def create_cost(self) -> str:
@@ -302,7 +304,7 @@ class Statements:
 
     @property
     def create_console(self) -> str:
-        return f"CREATE SCHEMA IF NOT EXISTS {self.console}"
+        return create_schema(self.console)
 
     @property
     def view_marks(self) -> str:
@@ -372,6 +374,7 @@ class Statements:
         """Statements allowed by their exact text only: the schema changes (nullable columns, nothing
         dropped), the console's views and their lookups, and the two deletes of the console's tables."""
         return (
+            self.create_schema,
             *self.added_columns,
             self.present_columns,
             self.clear_lines,
@@ -389,8 +392,6 @@ class Statements:
         sql = re.sub(r"'[a-z_]*'", "''", query.lower()).strip()
         if re.search(r"[;\"$]|--|/\*|\b(drop|truncate|grant|revoke|alter|copy|call|execute|delete|returning)\b", sql):
             raise ValueError("statement outside the cost ledger fence")
-        if sql == self.create_schema.lower():
-            return
         if not re.match(r"^(create table if not exists|insert into|select)\s", sql):
             raise ValueError("unsupported cost ledger operation")
         refs = re.findall(r"\b(?:table if not exists|into|from|join)\s+([^\s(,]+)", sql)
@@ -474,6 +475,8 @@ class LedgerState:
     closed: dict[str, dict[str, dict[str, object]]] = field(default_factory=lambda: {})
     #: Each run's health line (checked_at, status, conditions as JSON) not yet in the health table.
     health: list[tuple[str, str, str]] = field(default_factory=lambda: [])
+    #: The (line_id, month) pairs whose over-budget page was delivered: one page per line per month.
+    budget_paged: list[tuple[str, str]] = field(default_factory=lambda: [])
 
     def note_health(self, doc: Mapping[str, object]) -> None:
         """Queue the run's health line for the next write, dropping any past the table's retention and
@@ -514,6 +517,8 @@ class LedgerState:
         window, since = body.get("window"), body.get("pending_since")
         closed = body.get("closed")
         health = body.get("health")
+        # Absent from a state file written before budget pages: nothing paged yet.
+        budget_paged = body.get("budget_paged")
         return cls(
             str(body["period"]),
             _decode(body["month"]),
@@ -525,6 +530,9 @@ class LedgerState:
             cast(dict[str, dict[str, dict[str, object]]], closed) if isinstance(closed, dict) else {},
             [(str(a), str(b), str(c)) for a, b, c in cast(list[list[object]], health)]
             if isinstance(health, list)
+            else [],
+            [(str(a), str(b)) for a, b in cast(list[list[object]], budget_paged)]
+            if isinstance(budget_paged, list)
             else [],
         )
 
@@ -541,6 +549,7 @@ class LedgerState:
             "pending_since": self.pending_since.isoformat() if self.pending_since is not None else None,
             "closed": self.closed,
             "health": [list(h) for h in self.health],
+            "budget_paged": [list(p) for p in self.budget_paged],
         }
         atomic_write(path, json.dumps(body))
 

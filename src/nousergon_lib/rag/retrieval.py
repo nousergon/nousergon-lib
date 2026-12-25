@@ -27,7 +27,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
-from typing import Any, Literal
+from typing import Literal, cast
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ class RetrievalResult:
         text: str | None = None,
         query: str | None = None,
         retrieved_at: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         """This chunk as a citable prompt source, for the ``llm_trace.v1`` record.
 
         Returns a plain dict in the shape ``krepis.llm_trace.SourceBlock.
@@ -107,7 +107,7 @@ class RetrievalResult:
                 "RetrievalResult.as_source: document_id is None — a cited "
                 "chunk must name its parent rag.documents row"
             )
-        retrieval: dict[str, Any] = {
+        retrieval: dict[str, object] = {
             "method": self.retrieval_method,
             "rank": rank,
             "score": self.similarity,
@@ -122,10 +122,12 @@ class RetrievalResult:
             ),
             "retrieved_at": retrieved_at,
         }
+        # A caller can build a result with a string or no date at all.
+        filed_date = cast("object", self.filed_date)
         filed = (
-            self.filed_date.isoformat()
-            if isinstance(self.filed_date, date) else (
-                str(self.filed_date) if self.filed_date is not None else None
+            filed_date.isoformat()
+            if isinstance(filed_date, date) else (
+                str(filed_date) if filed_date is not None else None
             )
         )
         return {
@@ -246,7 +248,7 @@ def retrieve(
     return results
 
 
-def _opt_str(value: Any) -> str | None:
+def _opt_str(value: object) -> str | None:
     """``str(value)`` for a UUID column, ``None`` kept as ``None``."""
     return None if value is None else str(value)
 
@@ -269,8 +271,8 @@ def _vector_search(
     where, params = _build_metadata_where(tickers, doc_types, min_date)
     # First param is the SELECT-clause vector for the similarity score; then any
     # metadata-filter params; then the ORDER BY vector + LIMIT.
-    select_params: list = [str(query_vec)]
-    order_params: list = [str(query_vec), top_k]
+    select_params: list[object] = [str(query_vec)]
+    order_params: list[object] = [str(query_vec), top_k]
     # S608 false positive: `where` is built by _build_metadata_where, which
     # only ever composes fixed column/operator strings ("d.ticker = ANY(%s)"
     # etc.) — every actual value flows through the %s placeholders passed to
@@ -353,9 +355,9 @@ def _keyword_search(
         where = f"{where} AND {fts_clause}"
     else:
         where = f"WHERE {fts_clause}"
-    rank_params: list = [query]   # ts_rank_cd query in SELECT
-    fts_params: list = [query]    # OR-tsquery in WHERE
-    order_params: list = [top_k]
+    rank_params: list[object] = [query]   # ts_rank_cd query in SELECT
+    fts_params: list[object] = [query]    # OR-tsquery in WHERE
+    order_params: list[object] = [top_k]
     # S608 false positive: same as _vector_search above — `where` and
     # `or_tsquery` are fixed SQL-fragment strings (column names, PG function
     # calls, %s placeholders), never user data. Actual values flow through
@@ -494,14 +496,14 @@ def _build_metadata_where(
     tickers: list[str] | None,
     doc_types: list[str] | None,
     min_date: date | None,
-) -> tuple[str, list]:
+) -> tuple[str, list[object]]:
     """Build the metadata pre-filter WHERE clause + param list.
 
     Returns ('', []) when no filters apply. Caller composes additional
     conditions (e.g. FTS @@) on top of the returned WHERE string.
     """
     conditions: list[str] = []
-    params: list = []
+    params: list[object] = []
     if tickers:
         conditions.append("d.ticker = ANY(%s)")
         params.append(tickers)
@@ -616,7 +618,9 @@ def ingest_document(
                 (doc_id, i, c["content"], c.get("section_label"), str(c["embedding"]))
                 for i, c in enumerate(chunks)
             ]
-            from psycopg2.extras import execute_batch
+            from psycopg2.extras import (
+                execute_batch,  # pyright: ignore[reportUnknownVariableType]  # psycopg2 ships no types for it
+            )
             execute_batch(
                 cur,
                 """INSERT INTO rag.chunks (document_id, chunk_index, content, section_label, embedding)

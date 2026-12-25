@@ -1,8 +1,7 @@
 """The tracker reads `crucible/tracker.py` carries that this adapter did not.
 
-`shared-code-policy` §3.1. The lift (`alpha-engine-config-I10951`) moved the
-WRITES — comment, create, rewrite a body. The fork also READS, and its two
-readers are opposites on purpose:
+The lift moved the WRITES — comment, create, rewrite a body. The fork also
+READS, and its two readers are opposites on purpose:
 
 * :meth:`Tracker.read_issue` never raises, because its caller renders one
   board row per issue and a board that died on one optional read tells nobody

@@ -16,7 +16,6 @@ from __future__ import annotations
 from nousergon_lib.cost_gate.grade import (
     MergeBaseUnreachable,
     SsotError,
-    added_lines,
     added_with_lines,
     approved_prefixes,
     cron_interval_minutes,
@@ -40,7 +39,6 @@ __all__ = [
     "MergeBaseUnreachable",
     "ResourceMapError",
     "SsotError",
-    "added_lines",
     "added_with_lines",
     "approved_prefixes",
     "cron_interval_minutes",

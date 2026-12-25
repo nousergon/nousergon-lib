@@ -1,9 +1,8 @@
 """Contract tests for the fleet's ``pipeline_role`` vocabulary.
 
-alpha-engine-config#5592. The vocabulary's whole job is to be TOTAL: a role
-minted by a producer that no consumer classifies fails silently (the walk
-skips it and an older run renders as current — alpha-engine-config#5590).
-These tests pin the properties consumers rely on.
+The vocabulary's whole job is to be TOTAL: a role minted by a producer that
+no consumer classifies fails silently — the walk skips it and an older run
+renders as current. These tests pin the properties consumers rely on.
 """
 
 from __future__ import annotations
@@ -123,11 +122,11 @@ class TestKnownProducerLiterals:
     @pytest.mark.parametrize(
         "role",
         [
-            "weekly",  # EventBridge alpha-engine-saturday input
-            "daily",  # EventBridge pre-open input
-            "eod",  # crucible-executor daemon.py
-            "exercise",  # nousergon-data step_function_eod.json
-            "watch-rerun",  # nousergon-data scripts/weekly_sf_rerun.py
+            "weekly",  # the weekly pipeline's scheduled input
+            "daily",  # pre-open scheduled input
+            "eod",  # end-of-day daemon
+            "exercise",  # data step-function definition
+            "watch-rerun",  # weekly step-function rerun script
             "recovery",  # operator/agent convention
             "smoke",
             "shell-run",

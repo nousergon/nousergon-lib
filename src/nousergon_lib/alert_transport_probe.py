@@ -399,7 +399,9 @@ def probe_arrival_by_counter(
                 "detail": (
                     f"{seen:.0f} successful invocation(s) of {rule_name} in the "
                     f"probe window (expected at least {expected}); COUNTER proof "
-                    f"only — see alpha-engine-config-I9334 for the exact-nonce gap"
+                    f"only — the counter cannot attribute an arrival to this "
+                    f"probe's nonce, so an exact proof needs an event rule, a "
+                    f"log group and a resource policy (probe_arrival_by_nonce)"
                 ),
             }
     return {
@@ -456,8 +458,8 @@ def probe_arrival_by_nonce(
                 "ok": False,
                 "detail": (
                     f"log group {log_group} does not exist — the EventBridge "
-                    f"rule + log group + resource policy for I9334 have not "
-                    f"been provisioned yet: {exc!r}"
+                    f"rule, the log group and the resource policy that permit "
+                    f"the exact-nonce proof have not been provisioned yet: {exc!r}"
                 ),
             }
         except Exception as exc:  # noqa: BLE001

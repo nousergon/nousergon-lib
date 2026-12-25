@@ -16,8 +16,6 @@ from pydantic import ValidationError
 from nousergon_lib.sources import (
     AnalystSnapshot,
     AnalystSource,
-    FilingDocument,
-    FilingSource,
     NewsArticle,
     NewsSource,
 )
@@ -117,33 +115,6 @@ class TestAnalystSnapshotShape:
             )
 
 
-# ── FilingDocument ─────────────────────────────────────────────────────
-
-
-class TestFilingDocumentShape:
-    def test_canonical_construction(self):
-        f = FilingDocument(
-            ticker="AAPL", form_type="10-K",
-            filed_date=_now(),
-            accession_number="0000320193-25-000001",
-            url="https://www.sec.gov/.../10-k.htm",
-            fetched_at=_now(),
-            body_excerpt="ITEM 1 BUSINESS...",
-        )
-        assert f.form_type == "10-K"
-        assert f.source == "edgar"  # default
-
-    def test_frozen(self):
-        f = FilingDocument(
-            ticker="X", form_type="8-K",
-            filed_date=_now(), accession_number="x",
-            url="https://x", fetched_at=_now(),
-            body_excerpt="x",
-        )
-        with pytest.raises(ValidationError):
-            f.ticker = "Y"  # type: ignore[misc]
-
-
 # ── Protocol structural subtyping ──────────────────────────────────────
 
 
@@ -162,29 +133,12 @@ class _AnalystAdapterImpl:
         return None
 
 
-class _FilingAdapterImpl:
-    name = "test_filing"
-
-    def fetch(
-        self,
-        tickers: list[str],
-        *,
-        form_types: list[str] | None = None,
-        days: int = 7,
-    ) -> list[FilingDocument]:
-        return []
-
-
 def test_news_protocol_structural_subtype():
     assert isinstance(_NewsAdapterImpl(), NewsSource)
 
 
 def test_analyst_protocol_structural_subtype():
     assert isinstance(_AnalystAdapterImpl(), AnalystSource)
-
-
-def test_filing_protocol_structural_subtype():
-    assert isinstance(_FilingAdapterImpl(), FilingSource)
 
 
 def test_class_missing_required_method_is_not_subtype():
@@ -212,8 +166,6 @@ def test_all_shapes_and_protocols_reexported_at_package_root():
     from nousergon_lib.sources import (  # noqa: F401
         AnalystSnapshot,
         AnalystSource,
-        FilingDocument,
-        FilingSource,
         NewsArticle,
         NewsSource,
     )

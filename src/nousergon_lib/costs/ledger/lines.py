@@ -37,7 +37,7 @@ def ts(v: object) -> datetime | None:
     if not isinstance(v, str) or not v:
         return None
     try:
-        t = datetime.fromisoformat(v.replace("Z", "+00:00"))
+        t = datetime.fromisoformat(v)
     except ValueError:
         return None
     return t if t.tzinfo is not None else None
@@ -184,6 +184,15 @@ def paid_series(daily: Mapping[date, float | None], spec: LineSpec) -> dict[date
 
 #: How far a month to date may fall below the last one before that day reads as unknown, not a refund.
 FALL_TOLERANCE_USD = 0.01
+#: The reconciliation's tolerance, ``max($1, 2%)`` (:mod:`.trust`). A month to date that falls further
+#: than this below the last good one is a bad source read, shown stale; a smaller fall (a refund, a
+#: balance-difference source revising down) is shown as read.
+RECON_MIN_USD = 1.0
+RECON_PCT = 0.02
+
+
+def tolerance_usd(reference: float) -> float:
+    return max(RECON_MIN_USD, RECON_PCT * abs(reference))
 
 
 def trend_daily(trend: Mapping[date, float | None]) -> dict[date, float | None]:
@@ -205,22 +214,61 @@ def trend_daily(trend: Mapping[date, float | None]) -> dict[date, float | None]:
     return out
 
 
+def fell_from(trend: Mapping[date, float | None], day: date) -> tuple[date, float] | None:
+    """The last good month to date before ``day``, as (day, value), when ``day``'s fell more than
+    :func:`tolerance_usd` of it below it: a bad source read, such as a provider meter dropping to 0
+    mid-month.
+
+    A day is good unless it fell more than that same tolerance below the good day before it, so a run
+    of downward revisions each within it (a refund, a balance-difference source) is a chain of good
+    days, each compared with the one before; an unknown day leaves nothing to compare with. ``None``
+    when ``day``'s month to date did not fall that far, or is unknown. :func:`trend_daily` keeps its
+    one-cent rule, for daily spend only.
+    """
+    before: tuple[date, float] | None = None
+    for d in sorted(trend):
+        if d >= day:
+            break
+        mtd = trend[d]
+        if mtd is None:
+            before = None
+        elif before is None or not _fell(mtd, before[1]):
+            before = (d, mtd)
+    now = trend.get(day)
+    if now is None or before is None or not _fell(now, before[1]):
+        return None
+    return before
+
+
+def _fell(mtd: float, good: float) -> bool:
+    """A month to date more than :func:`tolerance_usd` below the good one before it: a bad read."""
+    return mtd < good - tolerance_usd(good) - 1e-9
+
+
 def trend_line(line: Line, trend: Mapping[date, float | None], day: date, spec: LineSpec) -> Line:
     """A line known only by its month to date on each day it was read (other providers, meters).
 
     Each stored day is that day's last reading, so the day's spend is its month to date less the
     day before's. Today is partial, so the pace runs through yesterday. A first stored day after the
     1st holds every earlier day's spend too, so it counts in the month to date and never in the pace.
+
+    A month to date that fell below the last good one (:func:`fell_from`) is kept as read, so the
+    stored day records what the source said, but the forecast and the credit split work from the
+    last good month to date; the page shows that figure as stale (:func:`.page.page_rows`).
     """
     month = day.replace(day=1)
     full = {d: v for d, v in trend.items() if month <= d < day}
     full[day] = line.mtd_usd
+    good = fell_from(full, day)
+    mtd = line.mtd_usd
+    if good is not None:
+        mtd = full[day] = good[1]
     daily = trend_daily(full)
     first = min(daily)
     one_off: set[date] = {first} if first.day != 1 else set()
     through = day - timedelta(days=1) if day > month else None
-    forecast = line_forecast(daily, month, through, line.mtd_usd, spec, one_off=one_off)
-    split = credit_split(daily, spec, month, forecast, line.mtd_usd)
+    forecast = line_forecast(daily, month, through, mtd, spec, one_off=one_off)
+    split = credit_split(daily, spec, month, forecast, mtd)
     return Line(
         line.line_id,
         line.provider,

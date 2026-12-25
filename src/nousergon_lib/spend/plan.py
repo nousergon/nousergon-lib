@@ -1,12 +1,18 @@
-"""Read plan usage (Codex app-server or Claude measured snapshot) and publish one record and check.
+"""Read plan usage and publish one record and check.
 
-``python -m nousergon_lib.spend.plan --config FILE [--publish]`` makes no model call and reads no
-login or token for ``claude_plan``. Without ``--publish`` nothing is written.
+Sources: ``codex_plan`` (the Codex app-server), ``claude_plan`` (republishes a measured snapshot file and
+reads no login or token) and ``claude_oauth`` (reads the Claude plan's usage endpoint with a file-backed
+sign-in it refreshes; see :mod:`nousergon_lib.spend.claude_oauth`).
+
+``python -m nousergon_lib.spend.plan --config FILE [--publish]`` makes no model call. Without
+``--publish`` no record is written, and ``claude_oauth`` sends no refresh and writes nothing beside its
+sign-in file: it reads with the stored access token while that is still valid.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -14,6 +20,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -26,12 +33,16 @@ from botocore.exceptions import ClientError  # pyright: ignore[reportMissingType
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
-from nousergon_lib.spend.models import ClaudePlanSource, CodexPlanSource, PlanConfig
+from nousergon_lib.spend import claude_oauth
+from nousergon_lib.spend.models import ClaudeOAuthSource, ClaudePlanSource, CodexPlanSource, PlanConfig, SpendError
+from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
 _MAX_LINES = 64
 _MAX_LINE_BYTES = 65536
 _MAX_AGE = timedelta(hours=1)
+#: Time the server gets to end after its input closes, and again after each signal.
+STOP_SECONDS = 5.0
 
 
 class Weekly(TypedDict):
@@ -62,10 +73,6 @@ class _S3Object(TypedDict):
 
 class S3Reader(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> _S3Object: ...
-
-
-def _log(config: PlanConfig, step: str, run_id: str, **fields: object) -> None:
-    print(json.dumps({"component": config.check_id, "step": step, "run_id": run_id, **fields}), flush=True)
 
 
 def _code(exc: ClientError) -> str:
@@ -183,13 +190,32 @@ def read_windows(source: CodexPlanSource, now: datetime) -> list[dict[str, objec
         env=env,
     )
 
-    def kill() -> None:
+    def alive() -> bool:
+        _ = child.poll()  # an ended child counts as alive until it is reaped
         try:
-            os.killpg(child.pid, signal.SIGKILL)
+            os.killpg(child.pid, 0)
         except ProcessLookupError:
-            pass
+            return False
+        return True
 
-    timer = threading.Timer(source.timeout_seconds, kill)
+    def stop() -> None:
+        # The server ends by itself when its input closes. A signal can land while it saves a renewed sign-in,
+        # and then every program that shares the sign-in is logged out, so signals are only for one that hangs.
+        for number in (None, signal.SIGTERM, signal.SIGKILL):
+            with contextlib.suppress(OSError):
+                if number is not None:
+                    os.killpg(child.pid, number)
+                elif child.stdin is not None:
+                    child.stdin.close()
+            end = time.monotonic() + STOP_SECONDS
+            while alive():
+                if time.monotonic() >= end:
+                    break
+                time.sleep(0.05)
+            else:
+                return
+
+    timer = threading.Timer(source.timeout_seconds, stop)
     timer.start()
     try:
         stdin, stdout = child.stdin, child.stdout
@@ -210,10 +236,7 @@ def read_windows(source: CodexPlanSource, now: datetime) -> list[dict[str, objec
         bucket = _bucket_of(_read_reply(stdout, 2).get("result"))
     finally:
         timer.cancel()
-        kill()
-        child.wait()
-        if child.stdin is not None:
-            child.stdin.close()
+        stop()
         if child.stdout is not None:
             child.stdout.close()
     windows = [window for name in ("primary", "secondary") if (window := _window(name, bucket.get(name), now))]
@@ -285,10 +308,7 @@ def read_claude_snapshot(
         if not isinstance(item, dict):
             return None
         rows.append(cast(dict[str, object], item))
-    weekly_rows = [
-        r for r in rows
-        if isinstance(r.get("meter"), str) and cast(str, r["meter"]).endswith("-weekly")
-    ]
+    weekly_rows = [r for r in rows if isinstance(r.get("meter"), str) and cast(str, r["meter"]).endswith("-weekly")]
     if len(weekly_rows) != 1:
         return None
     row = weekly_rows[0]
@@ -326,8 +346,64 @@ def read_claude_snapshot(
     return record, generated_at
 
 
+def build_claude_record(
+    payload: dict[str, object], source: ClaudeOAuthSource, now: datetime, login: claude_oauth.LoginAge | None
+) -> PlanRecord | None:
+    """Build a record only for a measured, current seven-day window; the five-hour window rides in ``meter``."""
+    windows: list[dict[str, object]] = []
+    for name, minutes in (("seven_day", source.window_minutes), ("five_hour", 300)):
+        bucket = payload.get(name)
+        if not isinstance(bucket, dict):
+            continue
+        bucket = cast(dict[str, object], bucket)
+        used = _number(bucket.get("utilization"))
+        resets = _aware_iso(bucket.get("resets_at"))
+        windows.append(
+            {
+                "name": name,
+                "used_percent": used,
+                "window_minutes": float(minutes),
+                "resets_at": _utc(resets) if resets is not None else None,
+            }
+        )
+    weekly = next((window for window in windows if window["name"] == "seven_day"), None)
+    if weekly is None:
+        return None
+    used = _number(weekly["used_percent"])
+    resets = _aware_iso(weekly["resets_at"])
+    if used is None or resets is None or not 0 <= used <= 100 or resets <= now:
+        return None
+    week_start = resets - timedelta(minutes=source.window_minutes)
+    if week_start > now:
+        return None
+    meter: dict[str, object] = {
+        "source": "claude oauth/usage",
+        "scope": "account",
+        "model_calls": 0,
+        "confidence": "measured",
+        "observed_at": _utc(now),
+        "age_hours": 0,
+        "stale": False,
+        "windows": windows,
+        "login": None
+        if login is None
+        else {
+            "issued_at": _utc(login.issued_at),
+            "estimated": login.estimated,
+            "age_days": round((now - login.issued_at).total_seconds() / 86400, 3),
+        },
+    }
+    return {
+        "schema": "claude-usage/1",
+        "utc": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "weekly": {"used_percent": used, "resets_at": _utc(resets), "week_start": _utc(week_start)},
+        "reason": None,
+        "meter": meter,
+    }
+
+
 def _measurement(
-    key: str, state: Literal["ok", "unknown"], detail: str, now: datetime, *, max_age: timedelta = _MAX_AGE
+    key: str, state: Literal["ok", "attention", "unknown"], detail: str, now: datetime, *, max_age: timedelta = _MAX_AGE
 ) -> Measurement:
     return Measurement(key=key, state=state, detail=detail, observed_at=now, final_at=now, max_age=max_age)
 
@@ -346,30 +422,36 @@ def _write(config: PlanConfig, record: PlanRecord, run_id: str, now: datetime, s
         result = _measurement("record", "unknown", failure_location(exc), now)
     else:
         result = _measurement("record", "ok", "written", now)
-    _log(config, "write", run_id, state=result.state)
+    step_log(config.check_id, "write", run_id, state=result.state)
     return result
 
 
 def _measure_claude(
-    config: PlanConfig, source: ClaudePlanSource, now: datetime, run_id: str, *, publish: bool,
-    s3: S3 | None, s3_read: S3Reader | None,
+    config: PlanConfig,
+    source: ClaudePlanSource,
+    now: datetime,
+    run_id: str,
+    *,
+    publish: bool,
+    s3: S3 | None,
+    s3_read: S3Reader | None,
 ) -> list[Measurement]:
     try:
         loaded = read_claude_snapshot(source, now, s3=s3_read)
     except ClientError as exc:
         code = _code(exc)
-        _log(config, "read", run_id, state="unknown", error=f"S3 answered {code}")
+        step_log(config.check_id, "read", run_id, state="unknown", error=f"S3 answered {code}")
         return [
             _measurement("plan:claude", "unknown", f"not read (S3 answered {code})", now),
             _measurement("record", "ok", "nothing to write", now),
         ]
     except Exception as exc:  # noqa: BLE001 - never copy file or server text to the check or log
-        _log(config, "read", run_id, state="unknown", error=type(exc).__name__)
+        step_log(config.check_id, "read", run_id, state="unknown", error=type(exc).__name__)
         return [
             _measurement("plan:claude", "unknown", f"not read ({type(exc).__name__})", now),
             _measurement("record", "ok", "nothing to write", now),
         ]
-    _log(config, "read", run_id, state="ok" if loaded is not None else "unknown")
+    step_log(config.check_id, "read", run_id, state="ok" if loaded is not None else "unknown")
     if loaded is None:
         return [
             _measurement("plan:claude", "unknown", "no current measured weekly window", now),
@@ -392,6 +474,108 @@ def _measure_claude(
     return [plan, written]
 
 
+def _login_measurement(
+    source: ClaudeOAuthSource,
+    now: datetime,
+    login: claude_oauth.LoginAge | None,
+    failure: claude_oauth.SignInError | None,
+    warning: str | None,
+) -> Measurement:
+    """``attention`` when a person must sign in again soon or now; ``unknown`` when the sign-in cannot be judged."""
+    if failure is not None:
+        if failure.needs_person:
+            detail = str(failure)
+            if not detail.endswith("sign in again"):
+                detail = f"{detail}; sign in again"
+            return _measurement("login", "attention", detail, now)
+        return _measurement("login", "unknown", str(failure), now)
+    if warning is not None:
+        return _measurement("login", "attention", warning, now)
+    if login is None:
+        return _measurement("login", "unknown", "sign-in age not readable", now)
+    days = (now - login.issued_at).total_seconds() / 86400
+    age = f"{'at least ' if login.estimated else ''}{days:.1f} days old"
+    if days >= source.login_warn_days:
+        return _measurement(
+            "login",
+            "attention",
+            f"sign-in {age}, at or past {source.login_warn_days:g} days; sign in again, then set login_reset_at",
+            now,
+        )
+    return _measurement("login", "ok", f"sign-in {age}", now)
+
+
+def _measure_oauth(
+    config: PlanConfig,
+    source: ClaudeOAuthSource,
+    now: datetime,
+    run_id: str,
+    *,
+    publish: bool,
+    s3: S3 | None,
+    transport: claude_oauth.Transport,
+) -> list[Measurement]:
+    # A dry run reads the sign-in age without writing the sidecar, and sends no refresh.
+    login = claude_oauth.track_login(source, now, write=publish)
+    try:
+        usage = claude_oauth.read_usage(source, now, transport=transport, publish=publish)
+    except claude_oauth.SignInError as exc:
+        step_log(config.check_id, "read", run_id, state="unknown", error=f"sign-in {exc.kind}")
+        not_read = str(exc) if exc.kind == "dry_run" else f"not read (sign-in {exc.kind})"
+        return [
+            _measurement("plan:claude", "unknown", not_read, now),
+            _login_measurement(source, now, login, exc, None),
+            _measurement("record", "ok", "nothing to write", now),
+        ]
+    except SpendError as exc:
+        step_log(config.check_id, "read", run_id, state="unknown", error=str(exc))
+        return [
+            _measurement("plan:claude", "unknown", f"not read ({exc})", now),
+            _login_measurement(source, now, login, None, None),
+            _measurement("record", "ok", "nothing to write", now),
+        ]
+    except Exception as exc:  # noqa: BLE001 - never copy token, file or server text to the check or log
+        step_log(config.check_id, "read", run_id, state="unknown", error=type(exc).__name__)
+        return [
+            _measurement("plan:claude", "unknown", f"not read ({type(exc).__name__})", now),
+            _login_measurement(source, now, login, None, None),
+            _measurement("record", "ok", "nothing to write", now),
+        ]
+    signed_in = _login_measurement(source, now, login, None, usage.warning)
+    record = build_claude_record(usage.payload, source, now, login)
+    step_log(
+        config.check_id, "read", run_id, state="ok" if record is not None else "unknown", refreshed=usage.refreshed
+    )
+    if record is None:
+        return [
+            _measurement("plan:claude", "unknown", "no current weekly window", now),
+            signed_in,
+            _measurement("record", "ok", "nothing to write", now),
+        ]
+    weekly = record["weekly"]
+    plan = _measurement(
+        "plan:claude",
+        "ok",
+        f"{weekly['used_percent']:g}% of the weekly window used; resets {weekly['resets_at']}",
+        now,
+    )
+    written = (
+        _write(config, record, run_id, now, s3)
+        if publish
+        else _measurement("record", "ok", "dry run: not written", now)
+    )
+    return [plan, signed_in, written]
+
+
+def expected_keys(config: PlanConfig) -> tuple[str, ...]:
+    """The measurement keys a run of this config declares, fixed before it measures."""
+    if isinstance(config.source, CodexPlanSource):
+        return ("plan:codex", "record")
+    if isinstance(config.source, ClaudeOAuthSource):
+        return ("plan:claude", "login", "record")
+    return ("plan:claude", "record")
+
+
 def measure(
     config: PlanConfig,
     now: datetime,
@@ -401,20 +585,31 @@ def measure(
     read: Callable[[CodexPlanSource, datetime], list[dict[str, object]]] = read_windows,
     s3: S3 | None = None,
     s3_read: S3Reader | None = None,
+    transport: claude_oauth.Transport | None = None,
 ) -> list[Measurement]:
     """Read, validate, and optionally publish; missing data never replaces a good record."""
+    if isinstance(config.source, ClaudeOAuthSource):
+        return _measure_oauth(
+            config,
+            config.source,
+            now,
+            run_id,
+            publish=publish,
+            s3=s3,
+            transport=transport or claude_oauth.urllib_transport,
+        )
     if isinstance(config.source, ClaudePlanSource):
         return _measure_claude(config, config.source, now, run_id, publish=publish, s3=s3, s3_read=s3_read)
     try:
         windows = read(config.source, now)
         record = build_record(windows, config.source, now)
     except Exception as exc:  # noqa: BLE001 - never copy server text to the check or log
-        _log(config, "read", run_id, state="unknown", error=type(exc).__name__)
+        step_log(config.check_id, "read", run_id, state="unknown", error=type(exc).__name__)
         return [
             _measurement("plan:codex", "unknown", f"not read ({type(exc).__name__})", now),
             _measurement("record", "ok", "nothing to write", now),
         ]
-    _log(config, "read", run_id, state="ok" if record is not None else "unknown", windows=len(windows))
+    step_log(config.check_id, "read", run_id, state="ok" if record is not None else "unknown", windows=len(windows))
     if record is None:
         return [
             _measurement("plan:codex", "unknown", "no current weekly window", now),
@@ -443,18 +638,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = PlanConfig.model_validate(safe_load_unique(args.config.read_text(encoding="utf-8")))
     except Exception as exc:  # noqa: BLE001 - validation messages may contain input values
-        print(json.dumps({"step": "config", "error": config_refusal(exc, PlanConfig, CodexPlanSource, ClaudePlanSource)}), flush=True)
+        print(
+            json.dumps(
+                {
+                    "step": "config",
+                    "error": config_refusal(exc, PlanConfig, CodexPlanSource, ClaudePlanSource, ClaudeOAuthSource),
+                }
+            ),
+            flush=True,
+        )
         return 1
     now = datetime.now(timezone.utc)
     run_id = os.environ.get("INVOCATION_ID") or str(uuid4())
-    is_codex = isinstance(config.source, CodexPlanSource)
-    plan_key = "plan:codex" if is_codex else "plan:claude"
-    label = "Codex plan" if is_codex else "Claude plan"
+    label = "Codex plan" if isinstance(config.source, CodexPlanSource) else "Claude plan"
     return run_check(
         config.check_id,
         lambda: measure(config, now, run_id, publish=args.publish),
         label=label,
-        expected=(plan_key, "record"),
+        expected=expected_keys(config),
         bucket=config.checks_bucket,
         cadence_minutes=config.cadence_minutes,
         grace_minutes=config.grace_minutes,

@@ -27,6 +27,7 @@ from typing_extensions import Self
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
 MAX_AGE = timedelta(hours=1)
@@ -101,10 +102,6 @@ def _code(exc: ClientError) -> str:
     return cast("dict[str, dict[str, str]]", exc.response).get("Error", {}).get("Code", "an unnamed error")
 
 
-def _log(config: CoverageConfig, step: str, run_id: str, **fields: object) -> None:
-    print(json.dumps({"component": config.check_id, "step": step, "run_id": run_id, **fields}), flush=True)
-
-
 def _m(key: str, state: Literal["ok", "attention", "unknown"], detail: str, now: datetime) -> Measurement:
     return Measurement(key=key, state=state, detail=detail, observed_at=now, final_at=now, max_age=MAX_AGE)
 
@@ -118,18 +115,18 @@ def measure(
         discovered = frozenset(reader())
     except Exception as exc:  # noqa: BLE001 - report only safe code or failure location
         reason = f"SSM answered {_code(exc)}" if isinstance(exc, ClientError) else failure_location(exc)
-        _log(config, "list", run_id, state="unknown", error=reason)
+        step_log(config.check_id, "list", run_id, state="unknown", error=reason)
         return [_m("untracked", "unknown", reason, now), _m("stale", "unknown", reason, now)]
     if not discovered:
-        _log(config, "list", run_id, state="unknown", total=0)
+        step_log(config.check_id, "list", run_id, state="unknown", total=0)
         return [_m("untracked", "unknown", "no parameter names discovered", now),
                 _m("stale", "unknown", "no parameter names discovered", now)]
     declared = config.declared_names()
     creds = [n for n in discovered if is_credential_like(n)]
     untracked = sorted(n for n in creds if n not in declared)
     stale = sorted(n for n in declared if n not in discovered)
-    _log(config, "list", run_id, total=len(discovered), credentials=len(creds),
-         untracked=len(untracked), stale=len(stale))
+    step_log(config.check_id, "list", run_id, total=len(discovered), credentials=len(creds),
+             untracked=len(untracked), stale=len(stale))
     return [
         _m("untracked", "attention", f"{len(untracked)} untracked credential(s): {', '.join(untracked)}", now)
         if untracked else _m("untracked", "ok", f"all {len(creds)} credential-like parameter(s) across {len(discovered)} total are tracked", now),

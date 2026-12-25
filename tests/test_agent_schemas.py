@@ -543,28 +543,6 @@ class TestRubricEvalLLMOutput:
 
 
 class TestSchemaDispatch:
-    @pytest.mark.parametrize("agent_id,expected_name", [
-        ("sector_quant", "QuantAnalystOutput"),
-        ("sector_quant:technology", "QuantAnalystOutput"),
-        ("sector_qual:healthcare", "QualAnalystOutput"),
-        ("sector_peer_review:financials", "JointFinalizationOutput"),
-        ("macro_economist", "MacroEconomistRawOutput"),
-        ("ic_cio", "CIORawOutput"),
-        ("thesis_update:AAPL", "HeldThesisUpdateLLMOutput"),
-    ])
-    def test_resolve_known_agent_ids(self, agent_id, expected_name):
-        from nousergon_lib.agent_schemas import resolve_schema_for_agent
-
-        cls = resolve_schema_for_agent(agent_id)
-        assert cls is not None
-        assert cls.__name__ == expected_name
-
-    def test_unknown_agent_returns_none(self):
-        from nousergon_lib.agent_schemas import resolve_schema_for_agent
-
-        assert resolve_schema_for_agent("brand_new_agent") is None
-        assert resolve_schema_for_agent("") is None
-        assert resolve_schema_for_agent(None) is None  # type: ignore[arg-type]
 
     def test_dispatch_map_covers_six_canonical_families(self):
         from nousergon_lib.agent_schemas import SCHEMA_BY_AGENT_ID_BASE

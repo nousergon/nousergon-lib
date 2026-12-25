@@ -154,13 +154,6 @@ REASON_CAPACITY = "capacity_exhausted"  # every type×subnet pool refused spot
 REASON_QUOTA = "quota_exceeded"         # account-wide spot quota ceiling
 REASON_FORCED = "force_on_demand"       # a caller chose on-demand deliberately
 
-#: Every reason this module can emit. Consumers importing this get a total
-#: classifier rather than a hand-copied list that silently misses a new member —
-#: an unrecognised value must be surfaced, never bucketed into "other".
-LAUNCH_REASONS = frozenset(
-    {REASON_SPOT_OK, REASON_CAPACITY, REASON_QUOTA, REASON_FORCED}
-)
-
 #: The reasons that mean an escalation off spot actually happened. Deliberate
 #: (REASON_FORCED) and involuntary (capacity, quota) are BOTH escalations and
 #: both cost the on-demand premium — but they have different fixes, so the
@@ -406,6 +399,26 @@ _SPOT_RECLAIM_CODES = frozenset({
 })
 
 
+def _reclaimed_requests(ec2: _Ec2Client, request_ids: list[str]) -> set[str]:
+    """The spot request ids that are closed, cancelled or failed, or whose status
+    code is in ``_SPOT_RECLAIM_CODES``, read page by page."""
+    if not request_ids:
+        return set()
+    reclaimed: set[str] = set()
+    paginator = ec2.get_paginator("describe_spot_instance_requests")
+    for page in paginator.paginate(SpotInstanceRequestIds=request_ids):
+        for sir in page.get("SpotInstanceRequests", []):
+            rid = sir.get("SpotInstanceRequestId", "")
+            code = (sir.get("Status") or {}).get("Code", "")
+            # A closed/cancelled request means the instance is gone or going
+            # regardless of the specific code.
+            if sir.get("State") in ("closed", "cancelled", "failed"):
+                reclaimed.add(rid)
+            elif code in _SPOT_RECLAIM_CODES:
+                reclaimed.add(rid)
+    return reclaimed
+
+
 def termination_imminent(instance_ids: list[str], *, region: str) -> set[str]:
     """The subset of ``instance_ids`` already terminating or spot-reclaimed.
 
@@ -435,54 +448,27 @@ def termination_imminent(instance_ids: list[str], *, region: str) -> set[str]:
     try:
         ec2 = cast(_Ec2Client, boto3.client("ec2", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no stubs
         resp = ec2.describe_instances(InstanceIds=list(instance_ids))
-        ids_by_state: dict[str, str] = {}  # instance_id -> state
+        instances: list[tuple[str, str, str]] = []  # (instance_id, state, request_id)
         spot_request_ids: list[str] = []
         for reservation in resp.get("Reservations", []):
             for inst in reservation.get("Instances", []):
                 iid = inst.get("InstanceId", "")
                 state = inst.get("State", {}).get("Name", "")
-                ids_by_state[iid] = state
-                sir = inst.get("SpotInstanceRequestId")
+                sir = inst.get("SpotInstanceRequestId") or ""
+                instances.append((iid, state, sir))
                 if sir:
                     spot_request_ids.append(sir)
-        dying: set[str] = {
-            iid for iid, state in ids_by_state.items()
-            if state in _TERMINAL_OR_STOPPING
-        }
-        # For instances still pending/running, consult the spot request — the
-        # reclaim notice lands here before the state changes.
-        live_ids = {iid for iid, state in ids_by_state.items()
-                    if state in ("pending", "running")}
-        if spot_request_ids:
-            sir_to_state: dict[str, str] = {}
-            paginator = ec2.get_paginator("describe_spot_instance_requests")
-            for page in paginator.paginate(
-                    SpotInstanceRequestIds=spot_request_ids):
-                for sir in page.get("SpotInstanceRequests", []):
-                    code = (sir.get("Status") or {}).get("Code", "")
-                    sir_to_state[sir.get("SpotInstanceRequestId", "")] = code
-                    # A closed/cancelled request means the instance is gone or
-                    # going regardless of the specific code.
-                    if sir.get("State") in ("closed", "cancelled", "failed"):
-                        # Map back to the instance id below.
-                        sir_to_state[sir.get("SpotInstanceRequestId", "")] = "closed"
-            if sir_to_state:
-                # Re-walk the reservations to map spot-request-id -> instance-id
-                # (the request does not carry the instance id on every response
-                # shape, but the instance carries its request id).
-                inst_to_sir: dict[str, str] = {}
-                for reservation in resp.get("Reservations", []):
-                    for inst in reservation.get("Instances", []):
-                        iid = inst.get("InstanceId", "")
-                        sir = inst.get("SpotInstanceRequestId")
-                        if iid and sir:
-                            inst_to_sir[iid] = sir
-                for iid, sir in inst_to_sir.items():
-                    if iid not in live_ids:
-                        continue
-                    code = sir_to_state.get(sir, "")
-                    if code in _SPOT_RECLAIM_CODES or code == "closed":
-                        dying.add(iid)
+        reclaimed = _reclaimed_requests(ec2, spot_request_ids)
+        dying: set[str] = set()
+        for iid, state, sir in instances:
+            if state in _TERMINAL_OR_STOPPING:
+                dying.add(iid)
+            # For instances still pending/running, consult the spot request — the
+            # reclaim notice lands here before the state changes. An instance
+            # with no id or no request id reads as not reclaimed.
+            elif state in ("pending", "running"):
+                if iid and sir and sir in reclaimed:
+                    dying.add(iid)
         return dying
     except Exception as exc:  # noqa: BLE001 - fail-safe: empty set, never a duplicate
         logger.error(

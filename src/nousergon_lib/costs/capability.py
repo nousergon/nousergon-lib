@@ -701,22 +701,6 @@ class StaticIam:
         return [self._page]
 
 
-def user_actions_from_auth_details(auth_details: Mapping[str, object]) -> dict[str, list[str]]:
-    """Every user's granted patterns (own and group-inherited); an unresolvable one is ``UNRESOLVED:<source>``."""
-    return {p.name: [c.display() for c in p.capabilities()] + [f"UNRESOLVED:{u}" for u in p.unresolved]
-            for p in build_inventory(auth_details).values() if p.kind == "user"}
-
-
-def user_principals_from_auth_details(auth_details: Mapping[str, object]) -> dict[str, Principal]:
-    """Every user as a resolved Principal, grants keeping their provenance."""
-    return {p.name: p for p in build_inventory(auth_details).values() if p.kind == "user"}
-
-
-def role_statements_from_auth_details(auth_details: Mapping[str, object]) -> dict[str, list[Statement]]:
-    """Every non-service-linked role's ``Allow`` statements, inline and attached."""
-    return {p.name: p.statements() for p in build_inventory(auth_details).values() if p.kind == "role"}
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # GRADING
 # ─────────────────────────────────────────────────────────────────────────────
@@ -896,35 +880,24 @@ def _shown(items: list[str], limit: int = 6, sep: str = "; ") -> str:
     return sep.join(items[:limit]) + (f"{sep}+{len(items) - limit} more" if len(items) > limit else "")
 
 
-def grade_principal(ctx: _Ctx, kind: str, name: str, caps: list[Capability], *,
-                    principal: Principal | None = None,
-                    collect: _Collected | None = None) -> tuple[list[str], int]:
-    """Grade every capability one principal holds. Returns ``(findings, graded)``.
+def _expiry_note(entry: Declaration, today: date) -> str | None:
+    """The text about an expired declaration, or ``None`` while the declaration is in date."""
+    if entry.retire_by is not None and entry.retire_by < today:
+        return (f"declaration expired at retire_by {entry.retire_by} — "
+                f"re-rule or retire the principal (declared via "
+                f"{entry.tracked_in or 'no tracked_in'}).")
+    return None
 
-    Roles: each capability must map to an approved line or a free prefix within its declared
-    actions; a wildcard, an unknown prefix, a bare $0 line or an unresolvable policy needs a
-    declaration covering it. Users and groups: any spend-bearing capability also needs a current
-    declaration covering it. Every principal: each per-request biller must be controlled.
-    """
-    declared = ctx.config.capability_gate.declared_principals
-    entry = _find_declaration(declared, name)
-    findings: list[str] = []
-    who = name if kind == "role" else f"{kind} {name}"
-    graded = 0
 
-    scope: _Scope | None = None
-    expired_note: str | None = None
-    if entry is not None:
-        scope = declared_scope(entry)
-        if entry.retire_by is not None and entry.retire_by < ctx.today:
-            expired_note = (f"declaration expired at retire_by {entry.retire_by} — "
-                            f"re-rule or retire the principal (declared via "
-                            f"{entry.tracked_in or 'no tracked_in'}).")
-            scope = None
-
+def _sort_capabilities(ctx: _Ctx, kind: str, caps: list[Capability],
+                       scope: _Scope | None) -> tuple[list[str], dict[tuple[str, str], list[Capability]],
+                                                      dict[str, list[Capability]], int]:
+    """Sort every capability one principal holds into the findings it needs. Returns the uncovered
+    ones, those grouped by issue, those that are billed per request, and how many were graded."""
     uncovered: list[str] = []
     unbounded_via: dict[str, list[Capability]] = {}
     by_issue: dict[tuple[str, str], list[Capability]] = {}
+    graded = 0
 
     for cap in sorted(set(caps), key=lambda c: (c.display(), c.source)):
         graded += 1
@@ -953,6 +926,69 @@ def grade_principal(ctx: _Ctx, kind: str, name: str, caps: list[Capability], *,
             by_issue.setdefault(key, []).append(cap)
         else:
             uncovered.append(f"`{cap.display()}`{_source_label(cap)} [{label}]")
+    return uncovered, by_issue, unbounded_via, graded
+
+
+def _issue_finding(ctx: _Ctx, who: str, issue: str, prefix: str, group: list[Capability]) -> str:
+    """The finding for one issue a role's capabilities share: a wildcard, an unknown prefix or a
+    service without a budget."""
+    acts = ", ".join(sorted({c.display() + _source_label(c) for c in group}))
+    if issue == "wildcard":
+        return (f"{who}: {acts} is a WILDCARD grant — it covers every service, "
+                f"including ones with no budget line. Only a declaration whose "
+                f"scope_grants.actions names `*` approves it.")
+    if issue == "unknown":
+        return (f"{who}: {acts} — prefix `{prefix}` maps to NO budgeted service "
+                f"and is not declared free. Budget is $0, so this capability is "
+                f"unapproved. Add an iam_prefixes entry to a service line in "
+                f"the budget config, or declare `{prefix}` under "
+                f"capability_gate.free_prefixes with a reason.")
+    return (f"{who}: {acts} resolves to service `{ctx.mapping.get(prefix)}`, which has "
+            f"no positive budget and is not declared `zero_because: "
+            f"measured-zero`. $0 means unapproved.")
+
+
+def _uncovered_finding(who: str, uncovered: list[str], entry: Declaration | None,
+                       expired_note: str | None, scope: _Scope | None) -> str:
+    """The finding for a principal's capabilities that no declaration covers."""
+    shown = _shown(uncovered)
+    if entry is None:
+        return (f"{who}: holds a spend-bearing or wildcard IAM capability with "
+                f"no declaration in capability_gate.declared_principals — the budget "
+                f"owner has not approved this exposure: {shown}.")
+    if expired_note:
+        return f"{who}: {expired_note}"
+    if scope is None:
+        return (f"{who}: declared, but its declaration has no `scope_grants`, so "
+                f"what it approves cannot be graded against what it holds: {shown}.")
+    return (f"{who}: holds capability OUTSIDE its declared scope_grants — the "
+            f"declaration approves {scope.text()}, not: {shown}.")
+
+
+def grade_principal(ctx: _Ctx, kind: str, name: str, caps: list[Capability], *,
+                    principal: Principal | None = None,
+                    collect: _Collected | None = None) -> tuple[list[str], int]:
+    """Grade every capability one principal holds. Returns ``(findings, graded)``.
+
+    Roles: each capability must map to an approved line or a free prefix within its declared
+    actions; a wildcard, an unknown prefix, a bare $0 line or an unresolvable policy needs a
+    declaration covering it. Users and groups: any spend-bearing capability also needs a current
+    declaration covering it. Every principal: each per-request biller must be controlled.
+    """
+    declared = ctx.config.capability_gate.declared_principals
+    entry = _find_declaration(declared, name)
+    findings: list[str] = []
+    who = name if kind == "role" else f"{kind} {name}"
+
+    scope: _Scope | None = None
+    expired_note: str | None = None
+    if entry is not None:
+        scope = declared_scope(entry)
+        expired_note = _expiry_note(entry, ctx.today)
+        if expired_note is not None:
+            scope = None
+
+    uncovered, by_issue, unbounded_via, graded = _sort_capabilities(ctx, kind, caps, scope)
 
     unresolved = list(principal.unresolved) if principal is not None else []
     for src in unresolved:
@@ -966,52 +1002,14 @@ def grade_principal(ctx: _Ctx, kind: str, name: str, caps: list[Capability], *,
         )
 
     for (issue, prefix), group in sorted(by_issue.items()):
-        acts = ", ".join(sorted({c.display() + _source_label(c) for c in group}))
         if collect is not None and issue != "wildcard":
             # Aggregated by the caller: one policy on eight roles is one finding with eight holders.
             collect.setdefault((issue, prefix), []).append((who, group))
             continue
-        if issue == "wildcard":
-            findings.append(
-                f"{who}: {acts} is a WILDCARD grant — it covers every service, "
-                f"including ones with no budget line. Only a declaration whose "
-                f"scope_grants.actions names `*` approves it."
-            )
-        elif issue == "unknown":
-            findings.append(
-                f"{who}: {acts} — prefix `{prefix}` maps to NO budgeted service "
-                f"and is not declared free. Budget is $0, so this capability is "
-                f"unapproved. Add an iam_prefixes entry to a service line in "
-                f"the budget config, or declare `{prefix}` under "
-                f"capability_gate.free_prefixes with a reason."
-            )
-        else:
-            findings.append(
-                f"{who}: {acts} resolves to service `{ctx.mapping.get(prefix)}`, which has "
-                f"no positive budget and is not declared `zero_because: "
-                f"measured-zero`. $0 means unapproved."
-            )
+        findings.append(_issue_finding(ctx, who, issue, prefix, group))
 
     if uncovered:
-        shown = _shown(uncovered)
-        if entry is None:
-            findings.append(
-                f"{who}: holds a spend-bearing or wildcard IAM capability with "
-                f"no declaration in capability_gate.declared_principals — the budget "
-                f"owner has not approved this exposure: {shown}."
-            )
-        elif expired_note:
-            findings.append(f"{who}: {expired_note}")
-        elif scope is None:
-            findings.append(
-                f"{who}: declared, but its declaration has no `scope_grants`, so "
-                f"what it approves cannot be graded against what it holds: {shown}."
-            )
-        else:
-            findings.append(
-                f"{who}: holds capability OUTSIDE its declared scope_grants — the "
-                f"declaration approves {scope.text()}, not: {shown}."
-            )
+        findings.append(_uncovered_finding(who, uncovered, entry, expired_note, scope))
     elif expired_note and (by_issue or unresolved):
         findings.append(f"{who}: {expired_note}")
 

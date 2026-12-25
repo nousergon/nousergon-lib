@@ -1,4 +1,4 @@
-"""Unit tests for nousergon_lib.github_app (config-I2785).
+"""Unit tests for nousergon_lib.github_app.
 
 No network: the mint path is exercised against a mocked ``urlopen``; the
 JWT path is verified end-to-end with a real RSA keypair (PyJWT[crypto] is
@@ -84,7 +84,7 @@ def test_mint_installation_token_success(rsa_keys):
 def test_mint_narrows_permissions_in_the_request_body(rsa_keys):
     """GitHub only permits NARROWING at mint. Sending the permissions block is
     what lets a read-only consumer share a write-capable installation instead of
-    needing a second App (identity-access-policy.md §4 vs §7)."""
+    needing a second App."""
     pem, _ = rsa_keys
     with mock.patch.object(github_app.urllib.request, "urlopen", return_value=_mint_response()) as m:
         github_app.mint_installation_token(
@@ -108,7 +108,7 @@ def test_mint_without_permissions_sends_an_empty_body(rsa_keys):
 def test_mint_narrows_repositories_in_the_request_body(rsa_keys):
     """``repositories`` narrows along the axis orthogonal to ``permissions`` —
     the resulting token 404s on any repo the installation covers but that was
-    not named here (alpha-engine-config-I10117)."""
+    not named here."""
     pem, _ = rsa_keys
     with mock.patch.object(github_app.urllib.request, "urlopen", return_value=_mint_response()) as m:
         github_app.mint_installation_token(

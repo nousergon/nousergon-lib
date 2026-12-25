@@ -2,19 +2,17 @@
 image of ``test_pipeline_status_pending_definition.py`` for the REMOVE
 direction.
 
-alpha-engine-config-I11267. ``MorningEnrich`` / ``DataPhase1`` and their
-siblings across the three v1 SFs are being removed by the decoupled data
-cutover (``alpha-engine-config-I11269``, ``PR11263`` §6.2c), but
-``nousergon-data`` ``main`` still defines them until that PR merges (no
-earlier than 2026-09-23). Dropping their registry entries the moment removal
-is planned would redden ``crucible-dashboard``'s
-``test_every_substantive_state_has_registry_entry`` for the whole pre-cutover
-window. ``RETIRING_DEFINITION_STAGES`` keeps a retiring stage's registry
+``MorningEnrich`` / ``DataPhase1`` and their siblings across the three v1
+SFs are being removed by the decoupled data cutover, but the pipeline
+definitions still declare them until that removal merges. Dropping their
+registry entries the moment removal is planned would break the definition
+owner's ``test_every_substantive_state_has_registry_entry`` for the whole
+pre-cutover window. ``RETIRING_DEFINITION_STAGES`` keeps a retiring stage's registry
 entries in place while excluding it from the "a declared stage must exist in
 the definition" grading, so a definition that still has the state passes AND
 a definition that has dropped it also passes.
 
-These are mutation tests: each one simulates the mirror PR's view by patching
+These are mutation tests: each one simulates the other side's view by patching
 the registry and asserts the verdict that view must produce. A synthetic
 stage name is used throughout (mirroring the pending suite's ``NEW``) rather
 than a real retiring stage, so these tests exercise the mechanism
@@ -60,7 +58,7 @@ def old_stage_declared(monkeypatch):
 @pytest.fixture
 def old_stage_retiring(old_stage_declared, monkeypatch):
     retiring = {k: dict(v) for k, v in RETIRING_DEFINITION_STAGES.items()}
-    retiring[EOD][OLD] = "alpha-engine-config-I11267 (test fixture)"
+    retiring[EOD][OLD] = "test fixture"
     monkeypatch.setattr(registry, "RETIRING_DEFINITION_STAGES", retiring)
     return retiring
 
@@ -78,7 +76,7 @@ def test_every_pipeline_has_a_retiring_map_and_every_entry_names_a_spine_stage()
                 f"{pipeline}: retiring marker {stage!r} names no spine stage — a "
                 f"marker for nothing hides nothing and should be deleted"
             )
-            assert ref.strip(), f"{pipeline}:{stage} retiring marker must name its tracking issue"
+            assert ref.strip(), f"{pipeline}:{stage} retiring marker must name its tracking reference"
 
 
 def test_every_retiring_stage_still_has_a_registry_entry():
@@ -100,13 +98,13 @@ def test_unmarked_old_stage_is_undefined_against_a_definition_without_it(old_sta
 
 
 def test_definition_still_has_it_is_not_red_while_retiring(old_stage_retiring):
-    """Pre-cutover: the state is still live on nousergon-data main."""
+    """Pre-cutover: the state is still live in the pipeline definition."""
     assert undefined_spine_stages(EOD, _definition(with_old=True)) == ()
     assert stale_retiring_stages(EOD, _definition(with_old=True)) == ()
 
 
 def test_definition_dropped_it_is_not_red_while_retiring(old_stage_retiring):
-    """Post-cutover: the cutover PR removed the state from the ASL."""
+    """Post-cutover: the cutover change removed the state from the ASL."""
     assert undefined_spine_stages(EOD, _definition(with_old=False)) == ()
 
 
@@ -123,8 +121,8 @@ def test_a_misspelled_stage_is_still_undefined_while_another_is_retiring(old_sta
 
 def test_arn_and_bare_name_resolve_the_same_retiring_set(old_stage_retiring):
     arn = f"arn:aws:states:us-east-1:000000000000:stateMachine:{EOD}"
-    # EOD already carries real retiring entries (alpha-engine-config-I11267);
-    # the fixture adds OLD alongside them.
+    # EOD already carries real retiring entries; the fixture adds OLD
+    # alongside them.
     assert retiring_definition_stages_for(arn) == retiring_definition_stages_for(EOD)
     assert OLD in retiring_definition_stages_for(EOD)
 
@@ -178,7 +176,7 @@ def test_a_cycle_missing_an_unmarked_stage_is_not_complete(old_stage_declared):
     assert shape.stages_missing == (OLD,)
 
 
-# ── The decoupled data cutover's retirement, completed (alpha-engine-config-I11269) ──
+# ── The decoupled data cutover's retirement, completed ──
 
 _RETIRED_BY_THE_CUTOVER = {
     "ne-weekly-freshness-pipeline": ("MorningEnrich", "DataPhase1"),
@@ -190,9 +188,9 @@ _RETIRED_BY_THE_CUTOVER = {
     ),
 }
 
-#: Where the stage that replaced the retired legs lives now. The post-close
-#: run was split after the cutover (nousergon-data-PR1996): its
-#: WaitForCollectionManifests moved, unrenamed, to the reconcile machine.
+#: Where the stage that replaced the retired legs lives now. One pipeline was
+#: split after the cutover: its WaitForCollectionManifests moved, unrenamed,
+#: to the reconcile machine.
 _REPLACEMENT_HOME = {
     "ne-postclose-trading-pipeline": "ne-postclose-reconcile-pipeline",
 }
@@ -200,11 +198,11 @@ _REPLACEMENT_HOME = {
 
 @pytest.mark.parametrize("pipeline", sorted(_RETIRED_BY_THE_CUTOVER))
 def test_the_cutover_stages_left_the_spine_and_their_markers_with_them(pipeline):
-    """The lockstep release for the cutover PR: the retired stages are gone
+    """The lockstep release for the cutover: the retired stages are gone
     from the spine AND from the retiring map (a marker that outlives its state
-    fails nousergon-data's stale-retiring contract test), and the stage that
-    replaced them is no longer pending (a pending marker on a landed state
-    fails its stale-pending test)."""
+    fails the definition owner's stale-retiring contract test), and the stage
+    that replaced them is no longer pending (a pending marker on a landed
+    state fails its stale-pending test)."""
     spine = PIPELINE_STAGE_ORDER[pipeline]
     retired = _RETIRED_BY_THE_CUTOVER[pipeline]
     assert not set(retired) & set(spine), f"{pipeline}: {set(retired) & set(spine)}"
@@ -223,13 +221,13 @@ def test_the_cutover_stages_keep_their_registry_entries_for_history(pipeline):
         assert stage in STATE_TO_ARCHIVE_PAGE, f"{pipeline}:{stage}"
 
 
-# ── The v1 weekly data copies, retiring (alpha-engine-config-I12271) ──
+# ── The v1 weekly data copies, retiring ──
 
 WEEKLY = "ne-weekly-freshness-pipeline"
 
-#: The Saturday cadence has skipped these since nousergon-data-PR2025
-#: (alpha-engine-config-I11832): v2 ``ne-data-collection-weekly`` is the one
-#: writer of D15/D16/D46. They are still in ``step_function.json``.
+#: The Saturday cadence skips these two v1 data copies, because the v2
+#: ``ne-data-collection-weekly`` is the one writer of those datasets. They
+#: are still present in the pipeline definition.
 _V1_DATA_COPIES = ("RAGIngestion", "DataPhase2")
 
 
@@ -247,7 +245,7 @@ def _weekly_run(entered):
 
 
 def test_the_v1_weekly_data_copies_are_retiring_and_still_declared():
-    """Retiring, not removed: the states are still in nousergon-data's
+    """Retiring, not removed: the states are still in the pipeline
     definition, so they stay in the spine (its stale-retiring contract test
     is the trigger for the release that drops them) and keep their registry
     entries."""
@@ -256,21 +254,21 @@ def test_the_v1_weekly_data_copies_are_retiring_and_still_declared():
     for stage in _V1_DATA_COPIES:
         assert stage in spine, stage
         assert stage in retiring, stage
-        assert "I12271" in RETIRING_DEFINITION_STAGES[WEEKLY][stage]
+        assert RETIRING_DEFINITION_STAGES[WEEKLY][stage].strip()
         assert stage in STATE_TO_ARCHIVE_PAGE, stage
     # Nothing else in the weekly spine is excused this way.
     assert retiring == frozenset(_V1_DATA_COPIES)
 
 
 def test_a_definition_that_still_has_the_v1_copies_is_not_stale_or_undefined():
-    """nousergon-data main today: both states are still defined."""
+    """The definition today: both states are still defined."""
     names = set(PIPELINE_STAGE_ORDER[WEEKLY]) | {"MarkParityVerdictUnknownByCadence"}
     assert undefined_spine_stages(WEEKLY, names) == ()
     assert stale_retiring_stages(WEEKLY, names) == ()
 
 
 def test_a_definition_that_dropped_the_v1_copies_sees_the_markers_as_stale():
-    """I11832's follow-up removes the states; the owner's contract test must
+    """The follow-up change removes the states; the owner's contract test must
     then demand the release that drops them from the spine."""
     names = set(PIPELINE_STAGE_ORDER[WEEKLY]) - set(_V1_DATA_COPIES)
     assert undefined_spine_stages(WEEKLY, names) == ()
@@ -278,7 +276,7 @@ def test_a_definition_that_dropped_the_v1_copies_sees_the_markers_as_stale():
 
 
 def test_a_perfect_saturday_run_skipping_the_v1_copies_is_complete():
-    """The 2026-10-02 cycle graded not_clean missing exactly these two."""
+    """A run that skips exactly these two still counts as complete."""
     outcome = _weekly_run(_weekly_cadence_walk())
     assert not set(_V1_DATA_COPIES) & set(outcome.stages_missing)
     # Parity is NOT excused per execution (that is the cycle fold's job).
@@ -317,7 +315,7 @@ def test_the_retiring_markers_do_not_excuse_any_other_weekly_stage():
 
 
 def test_a_run_that_still_enters_the_v1_copies_counts_them_as_entered():
-    """The Friday shell run and run_weekly_offcycle.sh still run both stages."""
+    """An off-cycle operator run that still runs both v1 copies."""
     walk = list(PIPELINE_STAGE_ORDER[WEEKLY])
     outcome = _weekly_run(walk)
     assert outcome.verdict is WorkVerdict.COMPLETED

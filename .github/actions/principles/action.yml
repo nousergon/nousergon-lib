@@ -7,6 +7,9 @@ inputs:
   head:
     description: Full head commit SHA
     required: true
+  configuration:
+    description: Patterns of configuration files to scan for repeated blocks, for example `*.yaml *.tf !data/*`
+    default: ''
 runs:
   using: composite
   steps:
@@ -25,6 +28,7 @@ runs:
       env:
         PRINCIPLES_BASE: ${{ inputs.base }}
         PRINCIPLES_HEAD: ${{ inputs.head }}
+        PRINCIPLES_CONFIGURATION: ${{ inputs.configuration }}
         PRINCIPLES_ACTION_DIR: ${{ github.action_path }}
       run: |
         set -euo pipefail
@@ -46,4 +50,5 @@ runs:
         export PATH="$tools/venv/bin:$tools/node_modules/.bin:$PATH"
         export SEMGREP_LOG_FILE="$tools/semgrep.log" SEMGREP_SETTINGS_FILE="$tools/semgrep-settings.yml"
         "$tools/venv/bin/python" -I -m nousergon_lib.principles_review \
-          --references "$tools/references" --repo "$GITHUB_WORKSPACE" --base "$PRINCIPLES_BASE" --head "$PRINCIPLES_HEAD"
+          --references "$tools/references" --repo "$GITHUB_WORKSPACE" --base "$PRINCIPLES_BASE" --head "$PRINCIPLES_HEAD" \
+          --configuration "$PRINCIPLES_CONFIGURATION"

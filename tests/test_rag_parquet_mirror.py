@@ -1,4 +1,4 @@
-"""Tests for the S3 parquet batch-tier mirror (config#2958).
+"""Tests for the S3 parquet batch-tier mirror.
 
 Uses moto to stand in for S3 — no live bucket needed. Live Neon writes
 are out of scope here (matches test_rag.py's stated scope boundary).
@@ -17,12 +17,11 @@ from nousergon_lib.rag.parquet_mirror import DEFAULT_BUCKET
 
 BUCKET = DEFAULT_BUCKET
 
-# nousergon-lib-I265: mirror_document_to_parquet's except-Exception swallow
-# (parquet_mirror.py, deliberate — a mirror failure must never break an
-# already-durable Neon write) turns a missing [rag-parquet] extra into a
-# silent `None` return, which then reads as a broken mirror rather than an
-# absent dependency. Fail the collection loudly and explicitly instead of
-# letting that ambiguity reach an assertion.
+# mirror_document_to_parquet swallows every Exception on purpose — a mirror
+# failure must never break an already-durable Neon write — so a missing
+# [rag-parquet] extra would surface as a silent `None` return and read as a
+# broken mirror rather than an absent dependency. Fail the collection loudly
+# and explicitly instead of letting that ambiguity reach an assertion.
 pd = pytest.importorskip(
     "pandas",
     reason="requires the nousergon-lib[rag-parquet] extra (pandas)",

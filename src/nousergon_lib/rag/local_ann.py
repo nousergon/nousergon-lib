@@ -1,46 +1,105 @@
-"""Local (in-process) ANN index over the S3 parquet batch tier (config#2958).
+"""Batch reads of the S3 parquet tier.
 
 Pairs with :mod:`nousergon_lib.rag.parquet_mirror`: that module writes the
 corpus to S3 as partitioned parquet at ingest time; this module reads it
-back and builds an ephemeral HNSW index (hnswlib) on whatever box runs the
+back on whatever box runs the
 batch job (the canary/predictor spot box, an eval run, a backtest). No
 Neon connection is opened by either half — this is the "zero Neon egress
 for batch workloads" path the RAG storage-tiering design calls for.
 
 Batch jobs whose access pattern is a groupby/aggregate (e.g.
-``filing_change_detection``'s per-ticker centroid) don't need the ANN
-index at all — :func:`load_corpus_dataframe` alone (a plain pandas
-DataFrame) is enough; pandas groupby replaces the Neon-side ``AVG(...)
-GROUP BY``. The :class:`LocalANNIndex` is for consumers that need
-nearest-neighbor *search* (evals judging retrieval quality, backtests
-replaying historical retrieval) rather than aggregation.
-
-Not a replacement for Neon's pgvector HNSW index on the live retrieval
-path — this is a batch/offline structure, rebuilt per-run from whatever
-parquet partitions the caller selects, with no incremental-update or
-concurrent-write story. See parquet_mirror.py's module docstring for why
-that's an acceptable, deliberate scope boundary.
+``filing_change_detection``'s per-ticker centroid) need only
+:func:`load_corpus_dataframe` (a plain pandas DataFrame); pandas groupby
+replaces the Neon-side ``AVG(...) GROUP BY``.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from collections.abc import Sequence
 from datetime import date
-from typing import Any
+from typing import IO, TYPE_CHECKING, NotRequired, Protocol, TypedDict, Unpack, runtime_checkable
 
 from .parquet_mirror import DEFAULT_BUCKET, DEFAULT_PREFIX
 
+if TYPE_CHECKING:
+    from pandas import DataFrame  # pyright: ignore[reportMissingTypeStubs]  # pandas ships no stubs
+
 logger = logging.getLogger(__name__)
 
-EMBEDDING_DIM = 512  # must match rag.chunks.embedding vector(512) — voyage-3-lite
+
+class _ListedObject(TypedDict):
+    """One ``Contents`` entry of an S3 ``ListObjectsV2`` response; only ``Key`` is read."""
+
+    Key: str
+
+
+class _ListObjectsPage(TypedDict, total=False):
+    """The ``ListObjectsV2`` response fields read here; S3 omits each one when it does not apply."""
+
+    Contents: Sequence[_ListedObject]
+    IsTruncated: bool
+    NextContinuationToken: str
+
+
+class _ListObjectsRequest(TypedDict):
+    Bucket: str
+    Prefix: str
+    ContinuationToken: NotRequired[str]
+
+
+class _ObjectBody(Protocol):
+    """The streaming ``Body`` of an S3 ``GetObject`` response."""
+
+    def read(self) -> bytes: ...
+
+
+class _GetObjectOutput(TypedDict):
+    Body: _ObjectBody
+
+
+class _S3ListClient(Protocol):
+    """The one S3 call :func:`list_parquet_keys` makes (a boto3 S3 client satisfies it)."""
+
+    def list_objects_v2(self, **kwargs: Unpack[_ListObjectsRequest]) -> _ListObjectsPage: ...
+
+
+class _S3GetClient(Protocol):
+    """The one S3 call :func:`load_corpus_dataframe` makes (a boto3 S3 client satisfies it)."""
+
+    def get_object(self, *, Bucket: str, Key: str) -> _GetObjectOutput: ...
+
+
+@runtime_checkable
+class _S3ReadClient(_S3ListClient, _S3GetClient, Protocol):
+    """Both S3 calls; what the default boto3 S3 client is checked against."""
+
+
+class _Boto3(Protocol):
+    """The ``boto3`` module's client factory; boto3 ships no stubs, so the client it returns is untyped."""
+
+    def client(self, service_name: str, /) -> object: ...
+
+
+class _Pandas(Protocol):
+    """The two ``pandas`` functions :func:`load_corpus_dataframe` calls; pandas ships no stubs."""
+
+    def read_parquet(self, path: IO[bytes], *, engine: str) -> DataFrame: ...
+    def concat(self, objs: Sequence[DataFrame], *, ignore_index: bool) -> DataFrame: ...
+
+
+def _default_s3_client(boto3: _Boto3) -> _S3ReadClient:
+    client = boto3.client("s3")
+    if not isinstance(client, _S3ReadClient):
+        raise TypeError("boto3.client('s3') returned an object without list_objects_v2 and get_object")
+    return client
 
 
 def list_parquet_keys(
     *,
     doc_type: str | None = None,
     filed_date_gte: date | None = None,
-    s3_client: Any = None,
+    s3_client: _S3ListClient | None = None,
     bucket: str = DEFAULT_BUCKET,
     prefix: str = DEFAULT_PREFIX,
 ) -> list[str]:
@@ -53,15 +112,15 @@ def list_parquet_keys(
     corpus's key-count scale (~tens of thousands of objects, one LIST
     call per 1000 keys).
     """
-    import boto3
+    import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs and boto3-stubs is not a dependency
 
-    client = s3_client if s3_client is not None else boto3.client("s3")
+    client = s3_client if s3_client is not None else _default_s3_client(boto3)
     list_prefix = f"{prefix}/doc_type={doc_type}/" if doc_type else f"{prefix}/"
 
     keys: list[str] = []
-    continuation_token = None
+    continuation_token: str | None = None
     while True:
-        kwargs = {"Bucket": bucket, "Prefix": list_prefix}
+        kwargs: _ListObjectsRequest = {"Bucket": bucket, "Prefix": list_prefix}
         if continuation_token:
             kwargs["ContinuationToken"] = continuation_token
         resp = client.list_objects_v2(**kwargs)
@@ -88,17 +147,15 @@ def list_parquet_keys(
 def load_corpus_dataframe(
     keys: list[str],
     *,
-    s3_client: Any = None,
+    s3_client: _S3GetClient | None = None,
     bucket: str = DEFAULT_BUCKET,
-):
+) -> DataFrame:
     """Read and concatenate the given parquet mirror objects into one DataFrame.
 
     Empty ``keys`` returns an empty (but correctly-columned) DataFrame so
     callers can groupby/concat without a special-case branch.
     """
-    import io
-
-    import pandas as pd
+    import pandas as pd  # pyright: ignore[reportMissingTypeStubs]  # pandas ships no stubs and pandas-stubs is not a dependency
 
     columns = [
         "document_id", "ticker", "sector", "doc_type", "source",
@@ -111,58 +168,19 @@ def load_corpus_dataframe(
         # SequenceNotStr protocol on `.index()`'s parameter type (pyright).
         return pd.DataFrame(columns=pd.Index(columns))
 
-    import boto3
+    import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs and boto3-stubs is not a dependency
 
-    client = s3_client if s3_client is not None else boto3.client("s3")
+    client = s3_client if s3_client is not None else _default_s3_client(boto3)
 
-    frames = []
+    return _concat_parquet_objects(pd, client, bucket, keys)
+
+
+def _concat_parquet_objects(pandas: _Pandas, client: _S3GetClient, bucket: str, keys: list[str]) -> DataFrame:
+    import io
+
+    frames: list[DataFrame] = []
     for key in keys:
         obj = client.get_object(Bucket=bucket, Key=key)
-        frames.append(pd.read_parquet(io.BytesIO(obj["Body"].read()), engine="pyarrow"))
+        frames.append(pandas.read_parquet(io.BytesIO(obj["Body"].read()), engine="pyarrow"))
 
-    return pd.concat(frames, ignore_index=True)
-
-
-@dataclass
-class LocalANNIndex:
-    """A built HNSW index plus the row metadata it was built from.
-
-    ``index.knn_query(vector, k=k)`` returns hnswlib-internal integer
-    labels; use :meth:`query` instead, which resolves labels back to the
-    source DataFrame rows.
-    """
-
-    index: Any
-    rows: Any  # pandas.DataFrame, same row order as the labels used to build the index
-
-    def query(self, embedding, k: int = 10) -> list[dict]:
-        import numpy as np
-
-        labels, distances = self.index.knn_query(np.asarray(embedding, dtype=np.float32), k=k)
-        results = []
-        for label, distance in zip(labels[0], distances[0]):
-            row = self.rows.iloc[int(label)].to_dict()
-            row["cosine_similarity"] = 1.0 - float(distance)  # hnswlib "cosine" space returns 1 - cos_sim
-            results.append(row)
-        return results
-
-
-def build_local_ann_index(rows, *, ef_construction: int = 200, m: int = 16) -> LocalANNIndex:
-    """Build an in-memory cosine HNSW index over a corpus DataFrame's embeddings.
-
-    ``rows`` is typically the output of :func:`load_corpus_dataframe`. Its
-    ``embedding`` column entries must all be ``EMBEDDING_DIM``-length
-    sequences (as parquet stores them — see parquet_mirror.py).
-    """
-    import hnswlib
-    import numpy as np
-
-    n = len(rows)
-    index = hnswlib.Index(space="cosine", dim=EMBEDDING_DIM)
-    index.init_index(max_elements=max(n, 1), ef_construction=ef_construction, M=m)
-    if n:
-        vectors = np.stack(rows["embedding"].to_numpy()).astype(np.float32)
-        index.add_items(vectors, np.arange(n))
-        index.set_ef(max(ef_construction, 2 * m))
-
-    return LocalANNIndex(index=index, rows=rows.reset_index(drop=True))
+    return pandas.concat(frames, ignore_index=True)

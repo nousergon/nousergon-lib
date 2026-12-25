@@ -1,4 +1,4 @@
-"""Golden-fixture contract tests for ``data_run_manifest.v1`` (alpha-engine-config-I10773).
+"""Golden-fixture contract tests for ``data_run_manifest.v1``.
 
 ``tests/test_run_manifest.py`` asserts the record's *semantics* field by field.
 This module asserts its *bytes*: that the production writer path —
@@ -15,9 +15,8 @@ the status spelling, the timestamp format, the float rendering of
 — and every one of those passes a field-by-field test written after it.
 
 **Provenance of the fixtures** (``tests/fixtures/run_manifest/``). Each is a
-real manifest the collector wrote to
-``s3://example-research-bucket/data_collection/runs/`` (fetched read-only on
-2026-10-05), one per status:
+real manifest the collector wrote to a data bucket under
+``data_collection/runs/`` (fetched read-only on 2026-10-05), one per status:
 
 * ``ok_D24.json``             — ``D24/2026-10-01/01M3WS6S6SAFC863RKA7AV78QW.json``
 * ``not_applicable_D01.json`` — ``D01/2026-10-02/01M40XJVKT1V525TEZQVN3XVAK.json``

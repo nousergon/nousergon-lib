@@ -11,15 +11,19 @@ in seconds::
 A run creates each check that is missing and updates one that differs, on the project's one channel of the kind
 ``--channel``. It then sends a new check its first ping: the vendor never reports the silence of a check that was
 never pinged, so without it a job that never runs would alarm nobody. With it, that job alarms after its
-``timeout`` plus ``grace``. Sending the same body twice changes nothing.
+``timeout`` plus ``grace``. The vendor also takes a ping that the check then filters out, so the run reads the checks
+once more: one that isn't armed then is ``attention``. An update names only the settings that differ, and sending it
+twice changes nothing.
 
 It never deletes, pauses or resumes a check. One that the list lacks, one that exists twice and one that is
 paused are ``attention``, for a person to settle on the project's page. So is a list longer than
 ``--max-checks``, of which nothing is written. A check that is ``down`` is fine here, unless this run had to
 change its channel: the vendor alarms once, on the channel of that moment.
 
-Only checks with a ``timeout`` are supported: the vendor answers none for a check with a cron ``schedule``, so
-such a one stays ``attention``.
+Only checks with a ``timeout`` are supported. One that has a cron ``schedule`` when the run reads the checks is
+``attention`` and is not written, because the vendor drops the schedule when it gets a ``timeout``. The vendor has no
+conditional write. So a schedule that a person sets in the seconds between that read and the update is lost, but only
+if the check's timeout was wrong too: otherwise the update names no timeout.
 
 :func:`nousergon_lib.run_check.run_check` publishes the verdict. Without ``--publish`` only GET requests are sent.
 It needs the read-write key also for that: a read-only key is refused the channel list. The API does not say
@@ -104,6 +108,8 @@ class Project:
                       redirect=0, raise_on_status=False)
         self.session.mount("https://", HTTPAdapter(max_retries=again))
         self.key = {"X-Api-Key": key}
+        #: The slug of each check that got its first ping, by its ping URL, which no other check has.
+        self.pinged: dict[str, str] = {}
 
     def _call(self, method: str, url: str, headers: dict[str, str], body: dict[str, JsonValue] | None = None) -> bytes:
         # A redirect is not followed: requests would send the key on to the other host.
@@ -128,6 +134,7 @@ class Project:
         # The vendor answers 200 also for a ping that it dropped, with the reason after the OK.
         if self._call("POST", check.ping_url, {}).strip() != b"OK":
             raise ValueError("the first ping was not taken")
+        self.pinged[check.ping_url] = check.slug
 
 
 def _differs(want: dict[str, JsonValue], held: Held) -> list[str]:
@@ -139,11 +146,14 @@ def settle(project: Project, want: dict[str, JsonValue], held: list[Held], *, wr
     """Bring one check to its settings if ``write``, and say how it is now."""
     if len(held) > 1:
         return "attention", f"{len(held)} checks have this slug: delete all but one on the project's page"
-    did, waited, missed = "", bool(held) and held[0].status == "new", False
-    if write and (not held or _differs(want, held[0])):
-        did = "updated; " if held else "created; "
-        missed = bool(held) and held[0].status == "down" and "channels" in _differs(want, held[0])
-        held = [project.write(want)]
+    if held and (held[0].model_extra or {}).get("schedule"):
+        return "attention", "it has a cron schedule, which the list can't hold: give it a timeout on the project's page"
+    did, missed = "", False
+    if write and not held:
+        did, held = "created; ", [project.write(want)]
+    elif write and (wrong := _differs(want, held[0])):
+        did, missed = "updated; ", held[0].status == "down" and "channels" in wrong
+        held = [project.write({field: want[field] for field in ("slug", *wrong)})]
     if not held:
         return "attention", "the check does not exist, so nobody is told when the job stops"
     [now] = held
@@ -151,9 +161,7 @@ def settle(project: Project, want: dict[str, JsonValue], held: list[Held], *, wr
         return "attention", f"{did}the vendor holds another {', '.join(differs)}"
     if write and now.status == "new":
         project.ping(now)
-        if waited:  # the ping of the run that created it was not sent, or the check filters it out
-            return "attention", f"{did}it was never pinged until now: if the next run says so too, it refuses pings"
-        return "ok", f"{did}as declared, and armed with a first ping"
+        return "ok", f"{did}as declared, and sent its first ping"
     if now.status not in ARMED:
         why = {"new": "it was never pinged", "paused": "it is paused"}.get(now.status, "its status is unknown")
         return "attention", f"{did}{why}, so its silence alarms nobody"
@@ -185,6 +193,11 @@ def sync(project: Project, declared: Sequence[Declared], *, kind: str, most: int
             found[check.slug] = "unknown", _why(failure)
         print(json.dumps({"component": "healthchecks", "step": "settle", "check": check.slug,
                           "state": found[check.slug][0], "detail": found[check.slug][1]}), flush=True)
+    if project.pinged:
+        armed = {check.ping_url for check in project.checks() if check.status in ARMED}
+        for ping_url, slug in project.pinged.items():
+            if ping_url not in armed:
+                found[slug] = "attention", "its first ping did not arm it: look on the project's page for a filter that drops it"
     return found
 
 

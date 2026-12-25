@@ -1,4 +1,4 @@
-"""Golden corpus for the fleet-wide risk-ratio drift tests (config-I7597).
+"""Golden corpus for the fleet-wide risk-ratio drift tests.
 
 `riskstats.sharpe_ratio` / `sortino_ratio` / `downside_deviation` are the fleet's
 only implementation of these statistics. Consumers that cannot call them
@@ -11,11 +11,8 @@ n < 2), from values written out by hand from the definition rather than from a
 lib call. A library change that moves any of these numbers fails here first, and
 the consumer drift tests then say who else it moved.
 
-Keep `CORPUS` byte-identical to the copies in:
-  crucible-backtester/tests/test_riskstats_drift.py
-  crucible-predictor/tests/test_riskstats_drift.py
-  crucible-dashboard/tests/test_riskstats_drift.py
-  crucible-evaluator/tests/test_riskstats_drift.py
+Keep `CORPUS` byte-identical to the copies in the consumer drift tests (each
+Crucible consumer that keeps `tests/test_riskstats_drift.py`).
 """
 
 from __future__ import annotations
@@ -118,7 +115,7 @@ def test_degenerate_cases_are_undefined_not_zero() -> None:
 
 
 def test_retired_downside_denominator_is_rejected() -> None:
-    """The n_down convention cannot return by argument (config-I7618 #5).
+    """The n_down convention cannot return by argument.
 
     A source grep only guards the repo it runs in; this guards every caller in
     every repo, because the arithmetic is gone and the name raises.
@@ -135,10 +132,10 @@ def test_unknown_denominator_raises() -> None:
 
 
 def test_no_file_in_this_repo_asks_for_the_downside_denominator() -> None:
-    """config-I7618 deliverable 5, this repo's half.
+    """The in-repo half of the guard against the retired n_down convention.
 
-    Mirrors ``crucible-backtester``'s guard of the same name (PR #699), with one
-    difference: here NOTHING is exempt, tests included — which is why
+    It mirrors the same guard on the consumer side, with one difference: here
+    NOTHING is exempt, tests included — which is why
     ``test_retired_downside_denominator_is_rejected`` above spells the retired
     name in pieces. There is no longer any legitimate use of the literal
     anywhere in this repo, so the guard needs no carve-out, and the last place
@@ -167,7 +164,7 @@ def test_no_file_in_this_repo_asks_for_the_downside_denominator() -> None:
             if any(needle in line for needle in needles):
                 offenders.append(f"{path.relative_to(repo_root)}:{i}")
     assert not offenders, (
-        f'denominator="{retired}" is the retired n_down convention '
-        "config-I7271 ruled against and config-I7618/-I7638 removed. Use "
-        'denominator="full". Offenders: ' + ", ".join(offenders)
+        f'denominator="{retired}" is the retired n_down convention that was '
+        'ruled against and then removed. Use denominator="full". Offenders: '
+        + ", ".join(offenders)
     )

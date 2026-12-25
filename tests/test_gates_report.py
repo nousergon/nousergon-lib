@@ -105,9 +105,9 @@ def test_a_missing_key_reads_as_absent_and_names_the_key():
 
 
 def test_a_denied_read_is_a_third_fact_never_folded_into_absent():
-    # The live shape: GHA 33766008781, 2026-09-03T14:18Z, AccessDenied on an
-    # OPTIONAL artifact. S3 answers 403 for a MISSING key when the caller also
-    # lacks ListBucket, so absence is a listing, not a get.
+    # The shape a real 403 takes: AccessDenied on an OPTIONAL artifact. S3
+    # answers 403 for a MISSING key when the caller also lacks ListBucket, so
+    # absence is a listing, not a get.
     store = JsonStore({}, raises={"a/b.json": client_error("AccessDenied")})
     read = read_optional(store, "a/b.json")
     assert read.denied
@@ -323,13 +323,12 @@ class TestTheWireBodyFitsTheCap:
         assert wire_budget(severity=severity, source=source, max_chars=4096) == 4096 - prefix
 
     def test_the_crucible_measurement_reproduces(self):
-        # A 4117-character body POSTed at 4152 and was refused `400 message is
+        # A 4117-character body POSTed at 4152 was refused `400 message is
         # too long` — not an entity-parse error, so krepis' plain-text retry
         # never fired and the report was not delivered at all.
         #
-        # The prefix is 35 characters, not the 36-or-37 the prose around that
-        # incident has carried: 4117 + 35 = 4152, which is the number the wire
-        # actually showed. Pinned here as the arithmetic rather than as a
+        # The prefix is 35 characters: 4117 + 35 = 4152, which is the number the
+        # wire actually showed. Pinned here as the arithmetic rather than as a
         # remembered figure, which is the whole reason this budget is derived
         # from krepis' own formatter instead of restated as a literal.
         prefix = transport_prefix(severity="info", source="crucible-v2/report.morning")
@@ -415,8 +414,8 @@ def _capture(monkeypatch, result):
 
 
 def test_delivery_is_never_silent_and_never_deduped(monkeypatch):
-    # Brian ruling, alpha-engine-config-I9916: the first crucible delivery
-    # went out silent, the manifest read ok, and he never saw it.
+    # The first delivery went out silent, the manifest read ok, and nobody
+    # saw it.
     calls = _capture(monkeypatch, Result())
     deliver("body", severity="info", source="src", console_artifact="runs/x.txt")
     assert calls["silent"] is False
