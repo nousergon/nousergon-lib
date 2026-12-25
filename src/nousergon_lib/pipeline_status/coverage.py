@@ -97,7 +97,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from .cycle_shape import CycleShape, read_cycle_shape
 from .partition import partition_dates
@@ -108,6 +108,22 @@ else:  # pragma: no cover
     SFNClient = Any
 
 logger = logging.getLogger(__name__)
+
+
+class _Body(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _S3(Protocol):
+    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, _Body]: ...  # noqa: N803 - boto3's names
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803 - boto3's names
+    def list_objects_v2(
+        self, *, Bucket: str, Prefix: str, ContinuationToken: str = ...,  # noqa: N803 - boto3's names
+    ) -> Mapping[str, object]: ...
+
+
+class _CloudWatch(Protocol):
+    def put_metric_data(self, *, Namespace: str, MetricData: Sequence[Mapping[str, object]]) -> object: ...  # noqa: N803 - boto3's names
 
 __all__ = [
     "COVERED_STATUSES",
@@ -203,7 +219,7 @@ class StageRow:
     def is_finding(self) -> bool:
         return self.state is RowState.FINDING
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "stage": self.stage,
             "state": self.state.value,
@@ -494,7 +510,7 @@ class CoverageSweep:
             return head + extra + " — no finding"
         return head + extra + " — PAGES: " + " | ".join(self.alert_conditions)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "pipeline": self.pipeline,
             "run_date": self.run_date,
@@ -521,15 +537,15 @@ class CoverageSweep:
         }
 
 
-def _strs(value: Any) -> tuple[str, ...]:
+def _strs(value: object) -> tuple[str, ...]:
     if not isinstance(value, (list, tuple)):
         return ()
     out: list[str] = []
-    for item in value:
+    for item in cast("Sequence[object]", value):
         if isinstance(item, (list, tuple)) and item:
-            out.append(str(item[0]))
+            out.append(str(cast("Sequence[object]", item)[0]))
         else:
-            out.append(str(item))
+            out.append(str(cast(object, item)))
     return tuple(out)
 
 
@@ -537,8 +553,8 @@ def sweep_coverage(
     *,
     pipeline: str,
     run_date: str,
-    registry: Mapping[str, Any],
-    verdicts: Mapping[str, Mapping[str, Any]],
+    registry: Mapping[str, object],
+    verdicts: Mapping[str, Mapping[str, object]],
     entered_states: Iterable[str] | None,
     entered_reason: str = "",
     partitions_read: Sequence[str] | None = None,
@@ -576,7 +592,8 @@ def sweep_coverage(
     """
     now = now or datetime.now(timezone.utc)
     partitions = tuple(partitions_read) if partitions_read else (run_date,)
-    declared = [row for row in (registry.get("pipeline_stages") or []) if row.get("stage")]
+    stage_rows = cast("Sequence[Mapping[str, object]]", registry.get("pipeline_stages") or [])
+    declared = [row for row in stage_rows if row.get("stage")]
 
     if entered_states is None:
         entered: set[str] | None = None
@@ -734,13 +751,13 @@ def sweep_coverage(
 
 
 def _load_verdicts(
-    s3_client: Any,
+    s3_client: _S3,
     *,
     bucket: str,
     run_date: str,
     partitions: Sequence[str] | None = None,
     prefix: str = VERDICT_PREFIX,
-) -> dict[str, dict[str, Any]]:
+) -> dict[str, dict[str, object]]:
     """Read every verdict object under each ``<prefix>/<date>/`` partition.
 
     ``partitions`` is the ordered family list from
@@ -755,28 +772,28 @@ def _load_verdicts(
     indistinguishable from an absent one, and only the second is the
     ``I8152`` class.
     """
-    out: dict[str, dict[str, Any]] = {}
+    out: dict[str, dict[str, object]] = {}
     for partition in partitions or (run_date,):
         _load_verdicts_one(s3_client, bucket=bucket, date_key=partition, prefix=prefix, out=out)
     return out
 
 
 def _load_verdicts_one(
-    s3_client: Any,
+    s3_client: _S3,
     *,
     bucket: str,
     date_key: str,
     prefix: str,
-    out: dict[str, dict[str, Any]],
+    out: dict[str, dict[str, object]],
 ) -> None:
     token: str | None = None
     base = f"{prefix}/{date_key}/"
     while True:
-        kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": base}
+        kwargs: dict[str, str] = {"Bucket": bucket, "Prefix": base}
         if token:
             kwargs["ContinuationToken"] = token
         page = s3_client.list_objects_v2(**kwargs)
-        for obj in page.get("Contents") or []:
+        for obj in cast("Sequence[Mapping[str, object]]", page.get("Contents") or []):
             key = str(obj.get("Key") or "")
             if not key.endswith(".json"):
                 continue
@@ -789,7 +806,7 @@ def _load_verdicts_one(
                 continue
             try:
                 body = s3_client.get_object(Bucket=bucket, Key=key)["Body"].read()
-                parsed = json.loads(body)
+                parsed: object = json.loads(body)
                 if isinstance(parsed, str):  # defensively unwrap double-encoding
                     parsed = json.loads(parsed)
             except Exception as exc:  # noqa: BLE001 — recorded, never dropped
@@ -802,11 +819,10 @@ def _load_verdicts_one(
                 }
                 continue
             if isinstance(parsed, dict):
-                parsed["_partition_date"] = date_key
-                out[stage] = parsed
+                out[stage] = {**cast("dict[str, object]", parsed), "_partition_date": date_key}
         if not page.get("IsTruncated"):
             break
-        token = page.get("NextContinuationToken")
+        token = cast("str | None", page.get("NextContinuationToken"))
         if not token:
             break
 
@@ -817,9 +833,9 @@ def read_coverage_sweep(
     run_date: str,
     calendar_date: str | None = None,
     state_machine_arn: str | None = None,
-    registry: Mapping[str, Any] | None = None,
+    registry: Mapping[str, object] | None = None,
     bucket: str = "alpha-engine-research",
-    s3_client: Any = None,
+    s3_client: object = None,
     sfn_client: SFNClient | None = None,
     finding_threshold: int = DEFAULT_FINDING_THRESHOLD,
     observer_execution_arn: str | None = None,
@@ -866,10 +882,10 @@ def read_coverage_sweep(
     or the two surfaces will disagree about the same cycle.
     """
     if s3_client is None:  # pragma: no cover — production path
-        import boto3
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
         from krepis.aws_region import resolve_region
 
-        s3_client = boto3.client("s3", region_name=resolve_region())
+        s3_client = cast("_S3", boto3.client("s3", region_name=resolve_region()))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
 
     if registry is None:
         from krepis import stage_coverage as sc
@@ -878,7 +894,7 @@ def read_coverage_sweep(
 
     partitions = partition_dates(run_date, calendar_date)
     verdicts = _load_verdicts(
-        s3_client, bucket=bucket, run_date=run_date, partitions=partitions
+        cast("_S3", s3_client), bucket=bucket, run_date=run_date, partitions=partitions
     )
 
     cycle: CycleShape | None = None
@@ -943,8 +959,8 @@ def sweep_artifact_key(sweep: CoverageSweep, *, prefix: str = SWEEP_ARTIFACT_PRE
 def publish_sweep(
     sweep: CoverageSweep,
     *,
-    s3_client: Any = None,
-    cloudwatch_client: Any = None,
+    s3_client: object = None,
+    cloudwatch_client: object = None,
     bucket: str = "alpha-engine-research",
     prefix: str = SWEEP_ARTIFACT_PREFIX,
 ) -> None:
@@ -1002,14 +1018,14 @@ def publish_sweep(
                 {"MetricName": name, "Dimensions": dims, "Value": float(value), "Unit": "Count"}
             )
         try:
-            cloudwatch_client.put_metric_data(Namespace=METRIC_NAMESPACE, MetricData=data)
+            cast("_CloudWatch", cloudwatch_client).put_metric_data(Namespace=METRIC_NAMESPACE, MetricData=data)
         except Exception:  # noqa: BLE001 — fail-soft, recorded at ERROR
             logger.error("coverage sweep: FAILED to publish sweep metrics", exc_info=True)
 
     if s3_client is not None:
         key = sweep_artifact_key(sweep, prefix=prefix)
         try:
-            s3_client.put_object(
+            cast("_S3", s3_client).put_object(
                 Bucket=bucket,
                 Key=key,
                 Body=json.dumps(sweep.to_dict(), indent=2, default=str).encode(),
@@ -1133,11 +1149,11 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    import boto3
+    import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
     from krepis.aws_region import resolve_region
 
     region = resolve_region()
-    s3_client = boto3.client("s3", region_name=region)
+    s3_client = cast("_S3", boto3.client("s3", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
 
     registry = None
     if args.registry_path:
@@ -1173,7 +1189,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
         publish_sweep(
             sweep,
             s3_client=s3_client,
-            cloudwatch_client=boto3.client("cloudwatch", region_name=region),
+            cloudwatch_client=cast(object, boto3.client("cloudwatch", region_name=region)),  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
             bucket=args.bucket,
         )
 

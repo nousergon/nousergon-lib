@@ -116,21 +116,6 @@ GATE_DUE_LABEL = "gate-due"
 #: (``gate:decision``) is owned by a human again, marker or not.
 RULING_PENDING_LABEL = "ruling:pending-exec"
 
-#: Non-blocking informational label for expected-CI-red PRs.
-#: Applied by the end-of-SF sweep when every failing CI check
-#: is a known expected-failure (drift check, pre-existing broken test).
-#: Intentionally OUTSIDE the gate:* namespace -- gate means "blocking",
-#: ci:expected-red means "merge is fine despite the red."
-CI_EXPECTED_RED_LABEL = "ci:expected-red"
-
-#: CI check names (from gh pr checks --json name) that are expected to
-#: fail on PR branches for structural reasons. Updated when new drift
-#: guards or known-failing check patterns are added.
-_KNOWN_EXPECTED_RED_CHECKS: frozenset[str] = frozenset({
-    "iam-drift",
-    "drift-detection",
-})
-
 #: Tier order, cheapest first. Unlabeled issues default to "mid".
 TIERS = ("low", "mid", "high")
 
@@ -224,20 +209,6 @@ def is_actionable(labels: Iterable[str]) -> str | None:
     return tier
 
 
-def expected_red_labels_for_checks(failing_checks: Iterable[str]) -> list[str]:
-    """Return [CI_EXPECTED_RED_LABEL] if every failing check is
-    known-expected, or [] if any check is NOT known-expected
-    (genuine CI failure).
-    """
-    fail_set = set(failing_checks)
-    if not fail_set:
-        return []
-    unknown = fail_set - _KNOWN_EXPECTED_RED_CHECKS
-    if unknown:
-        return []
-    return [CI_EXPECTED_RED_LABEL]
-
-
 @dataclass(frozen=True)
 class SlotDecision:
     """Outcome of a slot's enumerate-then-decide."""
@@ -250,7 +221,7 @@ class SlotDecision:
                                  # never a vendor model id.
     reason: str                 # human-readable, rendered in the decision record
 
-    def as_record(self) -> dict:
+    def as_record(self) -> dict[str, object]:
         return {
             "launch": self.launch, "tiers": list(self.tiers),
             "issue_filter": self.issue_filter, "model_group": self.model_group,

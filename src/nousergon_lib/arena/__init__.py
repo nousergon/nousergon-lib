@@ -1,10 +1,8 @@
 """The champion/challenger arena — one scoring engine for every swappable slot.
 
-Normative source: ``nous-ergon-ops/policies/champion-challenger-policy.md``.
-This package is the fleet's single implementation of that policy's decision
+This package is the single implementation of the champion/challenger decision
 machinery, so the four slots — universe cut, selection producer, model (M),
-strategy (S) — consume one set of rules rather than four drifting copies
-(`shared-code-policy.md`).
+strategy (S) — consume one set of rules rather than four drifting copies.
 
 **What it does, in the order a cycle runs:**
 
@@ -13,7 +11,7 @@ strategy (S) — consume one set of rules rather than four drifting copies
    rule and refit cadence — and its id encodes its own spec hash, so a
    changed recipe is a NEW arm and cannot inherit a record. A scheduled
    refit is the arm doing its job: it is recorded, and it neither changes
-   the id nor resets the series (Brian rulings 2026-08-29).
+   the id nor resets the series.
 2. :mod:`~nousergon_lib.arena.ladder` — the per-arm score ladder: 1, 2, 3,
    … N-week scores, every rung recomputed every cycle. The track record.
 3. :mod:`~nousergon_lib.arena.window` — longest-common-window pairing. Two

@@ -97,8 +97,8 @@ def _candidate_paths(
 def _is_excluded(path: Path, exclude_suffixes: Sequence[str]) -> bool:
     """True if ``path`` ends with any excluded suffix (e.g. ``.example``).
 
-    The full name is matched, not ``Path.suffix``: ``config.example.yaml`` has
-    suffix ``.yaml`` but must still be excluded by a ``.example`` tail.
+    Only the end of the name counts: ``.example`` excludes ``risk.yaml.example``
+    but not ``config.example.yaml``.
     """
     name = path.name
     return any(name.endswith(suffix) for suffix in exclude_suffixes)

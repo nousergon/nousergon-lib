@@ -16,8 +16,9 @@ from __future__ import annotations
 CADENCE_ROLES = frozenset({"weekly", "daily", "eod"})
 
 # Ad-hoc executions that may COMPLETE a cadence cycle whose scheduled run
-# failed, so a consumer may let one clear a failed cadence verdict. ``watch-rerun``
-# re-submits a failed execution's own input, so it fits that verdict.
+# failed, so a consumer may let one clear a failed cadence verdict. The weekly
+# rerun script sets ``watch-rerun``; ``recovery`` is for any other recovery. A
+# rerun that re-submits a failed execution's own input keeps the role it had.
 RECOVERY_ROLES = frozenset({"watch-rerun", "recovery"})
 
 # Synthetic runs of a real pipeline for debugging. Never a member of

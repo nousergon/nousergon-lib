@@ -21,6 +21,15 @@ where the console's dashboards read them:
   gets its result from the ``rows.json`` of that check (:mod:`nousergon_lib.workflow_health`). It is stored under
   that check's id, a slash and the workflow's origin, which ``component`` then names in ``state_from``. A workflow
   that the check did not grade stays unknown. While that file is missing or can't be read, the last results stay and age.
+  With ``--units-check SUBSTRATE=CHECK_ID`` (repeatable), a systemd unit on a host of that substrate whose row names no
+  check gets its result from the ``units.json`` that :mod:`nousergon_lib.box_units` publishes under that check id, stored
+  under the check id, a slash and the unit (:func:`unit_results`). A timer's result is that of the service it starts,
+  and its time is the timer's last trigger, so a job that stopped weeks ago reads stale, never fresh; a timer that is
+  not active is an error. A running service is as of the snapshot. A unit that the snapshot can't tell is not graded:
+  its last shown result stays and ages. That is one absent from the snapshot, never run, with a value systemd did not
+  give, or behind a timer whose service has not run since the host restarted (``changed`` is null: systemd forgets the
+  last result at boot, while a persistent timer still gives its last trigger, so the pair would read ok after a failed
+  run).
 - ``metric_day``: one number per check, metric, subject and day, for the metrics a row declares under ``metrics``
   (``name``, ``block``, ``unit`` and, when the check measures several things, ``subject``: the row field that
   names each one, such as a repository). A number comes from a row with a ``day`` in the check's ``rows`` list,
@@ -65,7 +74,7 @@ import re
 import tempfile
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, NamedTuple, Protocol, cast
@@ -226,6 +235,29 @@ class _WorkflowDocument(BaseModel):
     rows: list[_WorkflowRow]
 
 
+class _UnitRow(BaseModel):
+    """The fields of one :mod:`nousergon_lib.box_units` row that a unit's result reads."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    unit: str
+    kind: str
+    active_state: str | None = None
+    result: str | None = None
+    started_by: list[str] | None = None
+    changed: AwareDatetime | None = None
+    last_trigger: AwareDatetime | None = None
+
+
+class _UnitsDocument(BaseModel):
+    """What box_units publishes: one snapshot of a host's units."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    generated_utc: AwareDatetime
+    rows: list[_UnitRow]
+
+
 class _ShownRow(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -257,6 +289,9 @@ class Component:
     alarms: tuple[str, ...] = ()
     #: The path of its file with the repository's name, for a GitHub Actions workflow that names no check.
     workflow: str | None = None
+    #: Its host's substrate and systemd unit, for a unit that names no check (``origin: systemd:<unit>``).
+    substrate: str = ""
+    unit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -335,6 +370,17 @@ def _cadence(row: Component_) -> int | None:
     return CALENDAR_MINUTES.get(row.cadence or "")
 
 
+def _pairs(given: Sequence[str]) -> dict[str, str]:
+    """``NAME=VALUE`` arguments as a mapping."""
+    return {name: value for name, _, value in (pair.partition("=") for pair in given)}
+
+
+def _systemd_unit(origin: str) -> str | None:
+    """The unit an ``origin`` names, or ``None`` when it names none."""
+    unit = origin.removeprefix("systemd:")
+    return unit if unit != origin and unit else None
+
+
 def components(
     loaded: Mapping[str, tuple[component_registry.Row, Path]], folders: Mapping[Path, str], products: Mapping[str, str]
 ) -> list[Component]:
@@ -369,7 +415,9 @@ def components(
         found.append(Component(component_id=component_id, product=products.get(key, key), owning_repo=repo,
                                lifecycle=row.lifecycle, cadence_minutes=_cadence(row), state_from=state_from,
                                metrics=metrics, alarms=tuple(row.alarms or ()),
-                               workflow=row.origin if row.substrate == "github-actions" and not row.state_from else None))
+                               workflow=row.origin if row.substrate == "github-actions" and not row.state_from else None,
+                               substrate=row.substrate,
+                               unit=_systemd_unit(row.origin) if not row.state_from and not row.alarms else None))
     if problems:
         raise component_registry.RegistryError(problems)
     return found
@@ -548,6 +596,60 @@ def read_workflows(s3: _S3, bucket: str, check_id: str, cadence_minutes: int | N
             for row in document.rows for key in [f"{check_id}/{row.origin}"]}
 
 
+def pointed_to_units(substrate: str, check_id: str, found: Sequence[Component], held: Collection[str]) -> list[Component]:
+    """``found``, with each unit on a ``substrate`` host that has no result of its own pointed to its row of
+    ``check_id``. Pure. As in :func:`pointed_to`, a component's own result wins whatever its age."""
+    return [replace(item, state_from=f"{check_id}/{item.unit}")
+            if item.unit and item.substrate == substrate and item.component_id not in held else item
+            for item in found]
+
+
+def _unit_result(key: str, unit: str, rows: Mapping[str, _UnitRow], taken: datetime) -> Result | None:
+    """The result of one unit in a snapshot taken at ``taken``, or ``None`` when it can't be told (module docstring)."""
+    row = rows.get(unit)
+    if row is None:
+        return None
+    if row.kind == "timer":
+        if row.active_state is None:
+            return None
+        if row.active_state != "active":
+            return Result(key, "error", f"{unit} is {row.active_state}, so it starts nothing", taken, None, None)
+        service = next((r for r in rows.values() if r.kind == "service" and unit in (r.started_by or [])), None)
+        if service is None or row.last_trigger is None or service.result is None or service.changed is None:
+            return None
+        failed = service.result != "success" or service.active_state == "failed"
+        return Result(key, "error" if failed else "ok", f"{service.unit} {service.result}, started by {unit}",
+                      row.last_trigger, None, None)
+    if row.active_state is None or row.result is None:
+        return None
+    if row.result != "success" or row.active_state == "failed":
+        return Result(key, "error", f"{unit} {row.active_state}, {row.result}", taken, None, None)
+    if row.active_state == "active":
+        return Result(key, "ok", f"{unit} running", taken, None, None)
+    if row.changed is None:
+        return None
+    return Result(key, "ok", f"{unit} {row.active_state}, {row.result}", row.changed, None, None)
+
+
+def unit_results(document: _UnitsDocument, check_id: str, keys: Collection[str]) -> dict[str, Result]:
+    """The result of each ``check_id/unit`` in ``keys`` that the snapshot can tell. Pure."""
+    rows = {row.unit: row for row in document.rows}
+    found: dict[str, Result] = {}
+    for key in keys:
+        result = _unit_result(key, key.removeprefix(f"{check_id}/"), rows, document.generated_utc)
+        if result is not None:
+            found[key] = result
+    return found
+
+
+def read_units(s3: _S3, bucket: str, check_id: str, keys: Collection[str]) -> dict[str, Result]:
+    """The result of each unit in ``keys`` from ``check_id``'s ``units.json``. Raises when it is missing or unreadable."""
+    raw = _get_json(s3, bucket, f"{CHECKS_PREFIX}{check_id}/units.json")
+    if raw is None:
+        raise FileNotFoundError(check_id)
+    return unit_results(_UnitsDocument.model_validate(raw), check_id, keys)
+
+
 def state(component: Component, result: Result | None, now: datetime) -> str:
     """The state ``component_now`` shows, by the same rule as its SQL: unknown, stale or the result's status."""
     if result is None:
@@ -647,6 +749,8 @@ class Options:
     check_id: str
     workflow_check: str | None
     publish: bool
+    #: Substrate to the box_units check of its host.
+    units_checks: Mapping[str, str] = field(default_factory=dict[str, str])
 
 
 @dataclass(frozen=True)
@@ -656,6 +760,7 @@ class _Read:
     components: list[Component]
     results: dict[str, Result]
     workflows: dict[str, Result]
+    units: dict[str, Result]
     metric_rows: list[MetricDay]
     unreadable: dict[str, str]
     shown: dict[str, Result]
@@ -696,8 +801,20 @@ def _read_all(options: Options, s3: _S3, client: Callable[[str], object], found:
             unreadable = {f"{check}/rows.json": type(exc).__name__, **unreadable}
             kept += sorted(keys)
         results = {**results, **workflows}
+    units: dict[str, Result] = {}
+    for substrate, check in sorted(options.units_checks.items()):
+        found = pointed_to_units(substrate, check, found, {*results, *unreadable})
+        keys = {item.state_from for item in found if item.state_from.startswith(f"{check}/")}
+        try:
+            told = read_units(s3, options.bucket, check, keys)
+        except (ClientError, FileNotFoundError, ValueError) as exc:
+            unreadable = {f"{check}/units.json": type(exc).__name__, **unreadable}
+            told = {}
+        units.update(told)
+        kept += sorted(keys - told.keys())
+    results = {**results, **units}
     shown = {**last_results(s3, options.bucket, options.check_id, set(kept) - results.keys()), **results}
-    return _Read(found, results, workflows, metric_rows, unreadable, shown)
+    return _Read(found, results, workflows, units, metric_rows, unreadable, shown)
 
 
 def measure(options: Options, now: datetime) -> list[Measurement]:
@@ -732,16 +849,18 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     try:
         read = _read_all(options, s3, lambda name: cast("object", boto3.client(name)), found, now)
         found = read.components
-        results, workflows, metric_rows, unreadable, shown = (
-            read.results, read.workflows, read.metric_rows, read.unreadable, read.shown)
+        results, workflows, units, metric_rows, unreadable, shown = (
+            read.results, read.workflows, read.units, read.metric_rows, read.unreadable, read.shown)
     except Exception as exc:  # noqa: BLE001 - listing or credentials failed for every check
         return [registry, stated("results", False, f"could not be read: {failure_location(exc)}"),
                 stated("store", False, "nothing written, because no result could be read")]
     states = [state(item, shown.get(item.state_from), now) for item in found]
     counts = ", ".join(f"{states.count(name)} {name}" for name in sorted(set(states)))
-    detail = f"{len(results) - len(workflows)} of {len(checks)} checks have a result"
+    detail = f"{len(results) - len(workflows) - len(units)} of {len(checks)} checks have a result"
     if options.workflow_check:
         detail += f", {len(workflows)} workflows have theirs from {options.workflow_check}"
+    if options.units_checks:
+        detail += f", {len(units)} units have theirs from {', '.join(sorted(options.units_checks.values()))}"
     detail += f"; components: {counts}"
     if unreadable:
         named = ", ".join(f"{check_id} ({why})" for check_id, why in sorted(unreadable.items()))
@@ -785,6 +904,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                             help="default %(default)s")
     _ = parser.add_argument("--workflow-check", type=argument_pattern(_SEGMENT, "a check id"), metavar="CHECK_ID",
                             help="the check whose rows give the state of workflows that publish none")
+    _ = parser.add_argument("--units-check", action="append", default=[], metavar="SUBSTRATE=CHECK_ID",
+                            type=argument_pattern(r"^[a-z0-9-]+=[A-Za-z0-9._-]+$", "SUBSTRATE=CHECK_ID"),
+                            help="the box_units check whose snapshot gives the state of that substrate's systemd units; "
+                                 "repeatable")
     _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
     _ = parser.add_argument("--grace-minutes", type=int, required=True, help="minutes a run may be late")
     _ = parser.add_argument("--publish", action="store_true", help="write and publish; only the scheduled unit does")
@@ -792,7 +915,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     options = Options(bucket=cast(str, args.bucket), registry_repo=cast(str, args.registry_repo),
                       product_map=cast("Path | None", args.product_map), schema=cast(str, args.schema),
                       check_id=cast(str, args.check_id), workflow_check=cast("str | None", args.workflow_check),
-                      publish=cast(bool, args.publish))
+                      publish=cast(bool, args.publish),
+                      units_checks=_pairs(cast("list[str]", args.units_check)))
     now = datetime.now(timezone.utc)
     return run_check(
         options.check_id, lambda: measure(options, now), label="Console tables", expected=EXPECTED,

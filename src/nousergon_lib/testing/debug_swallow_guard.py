@@ -33,7 +33,9 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import cast
 
 import yaml
 
@@ -95,16 +97,16 @@ def find_debug_only_swallows(
     }
 
 
-def load_allowlist(allowlist_path: Path) -> list[dict]:
+def load_allowlist(allowlist_path: Path) -> list[dict[str, object]]:
     """Load and shape-check a ``.debug-swallow-allowlist.yaml`` file
     (``schema_version: 1``, mirrors ``.provider-linkage-allowlist.yaml``)."""
-    doc = yaml.safe_load(allowlist_path.read_text(encoding="utf-8"))
+    doc = cast("dict[str, object]", yaml.safe_load(allowlist_path.read_text(encoding="utf-8")))
     assert doc.get("schema_version") == 1, "unrecognized allowlist schema_version"
-    return doc["entries"]
+    return cast("list[dict[str, object]]", doc["entries"])
 
 
 def check_against_allowlist(
-    live_sites: dict[str, set[int]], allowlist: list[dict]
+    live_sites: dict[str, set[int]], allowlist: Sequence[Mapping[str, object]]
 ) -> list[str]:
     """Diff ``live_sites`` (from :func:`find_debug_only_swallows`) against
     a loaded allowlist. Returns human-readable failure lines: an
@@ -117,12 +119,12 @@ def check_against_allowlist(
     allowed: set[tuple[str, int]] = set()
     expired: list[str] = []
     for entry in allowlist:
-        key = (entry["path"], entry["line"])
-        expires = dt.date.fromisoformat(entry["expires"])
+        path, line = cast("tuple[str, int]", (entry["path"], entry["line"]))
+        expires = dt.date.fromisoformat(cast(str, entry["expires"]))
         if expires < today:
-            expired.append(f"{entry['path']}:{entry['line']} expired {expires} — re-justify or remove")
+            expired.append(f"{path}:{line} expired {expires} — re-justify or remove")
             continue
-        allowed.add(key)
+        allowed.add((path, line))
 
     uncovered: list[str] = []
     for path, lines in live_sites.items():
@@ -137,10 +139,10 @@ def check_against_allowlist(
 
     stale: list[str] = []
     for entry in allowlist:
-        key = (entry["path"], entry["line"])
-        if entry["path"] not in live_sites or entry["line"] not in live_sites[entry["path"]]:
+        path, line = cast("tuple[str, int]", (entry["path"], entry["line"]))
+        if path not in live_sites or line not in live_sites[path]:
             stale.append(
-                f"{entry['path']}:{entry['line']} no longer matches a "
+                f"{path}:{line} no longer matches a "
                 "debug-only/pass swallow — remove the stale entry so the "
                 "allowance cannot quietly widen."
             )
@@ -148,7 +150,7 @@ def check_against_allowlist(
     return expired + uncovered + stale
 
 
-def check_allowlist_entries_self_contained(allowlist: list[dict]) -> list[str]:
+def check_allowlist_entries_self_contained(allowlist: Sequence[Mapping[str, object]]) -> list[str]:
     """Every entry must name a reason, an expiry, and a tracking issue — a
     swallow with no named recording surface is not a swallow, it is a
     deletion. Returns human-readable failure lines; empty means clean."""

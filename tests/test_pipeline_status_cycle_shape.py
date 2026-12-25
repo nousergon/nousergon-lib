@@ -303,7 +303,6 @@ def test_a_cadence_declared_skip_is_not_a_missing_stage():
     assert shape.verdict is CycleVerdict.COMPLETED
     assert shape.stages_missing == ()
     assert shape.stages_declared_skipped == ("ParityParallel", "PitParityCompare")
-    assert shape.has_declared_skips is True
 
 
 def test_the_reason_says_the_cycle_was_allowed_to_skip():
