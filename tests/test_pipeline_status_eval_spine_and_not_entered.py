@@ -15,20 +15,19 @@ Two structural blindnesses, both measured against the live
 ## The recorded shape this file replays
 
 ``tests/fixtures/sf_substatus/weekly_2026-08-15_scheduled.json`` is one
-recorded artifact — the 76 stage results of the 2026-08-15 scheduled
-execution, read with FULL pagination. Both this library and the definition
-owner assert against one artifact rather than against two inventions of the
-same week.
+recorded artifact — the 76 stage results of one scheduled execution, read
+with FULL pagination. Both this library and the definition owner assert
+against one artifact rather than against two inventions of the same week.
 
-**What that week was and was not.** 2026-08-15 **entered** ``EvalRollingMean``
-— the judge chain ran and returned ``Payload.status: OK`` over
-``agent_quality {status: ERROR, error: "'str' object has no attribute
-'isoformat'"}``. That is the sub-status swallow, fixed at its source in
-``crucible-research``; the spine cannot catch it and this file does not claim
-it can. The spine catches the OTHER shape — the eval chain never entered at
-all (a self-perpetuating skip ratchet, a branch that fails to enter, a cadence
-that silently drops it) — which today produces a ``completed`` cycle verdict
-with nothing anywhere saying otherwise. 2026-08-15 is therefore the POSITIVE
+**What that week was and was not.** The recorded week **entered**
+``EvalRollingMean`` — the judge chain ran and returned ``Payload.status: OK``
+over ``agent_quality {status: ERROR, error: "'str' object has no attribute
+'isoformat'"}``. That is the sub-status swallow, fixed at its source; the
+spine cannot catch it and this file does not claim it can. The spine catches
+the OTHER shape — the eval chain never entered at all (a self-perpetuating
+skip ratchet, a branch that fails to enter, a cadence that silently drops it)
+— which otherwise produces a ``completed`` cycle verdict with nothing
+anywhere saying otherwise. The recorded week is therefore the POSITIVE
 control here, and it is used as one.
 """
 
@@ -97,7 +96,7 @@ def _cycle(entered, *, spine=None, status=RunStatus.SUCCEEDED):
     )
 
 
-# ── Deliverable 2 — the spine declares the eval stage ────────────────────────
+# ── The spine declares the eval stage ────────────────────────────────────────
 
 
 def test_the_weekly_spine_declares_the_eval_judge_stage():
@@ -118,8 +117,8 @@ def test_the_spine_declares_the_convergence_state_and_not_the_forks():
       monthly-cadence FORK — declaring either makes every week on the other
       arm permanently ``incomplete``;
     - ``EvalJudgeProcess`` is skipped by two legitimate routes,
-      ``EvalJudgeEmptyPlan -> EvalRollingMean`` (a contract-declared
-      non-degraded outcome) and ``MarkEvalJudgeDegraded -> EvalRollingMean``;
+      ``EvalJudgeEmptyPlan -> EvalRollingMean`` (a non-degraded outcome the
+      contract allows) and ``MarkEvalJudgeDegraded -> EvalRollingMean``;
     - ``EvalRollingMean`` is entered by ALL THREE of those routes and by no
       skip route — ``CheckSkipEvalJudge``'s skip branch goes straight to
       ``CheckSkipRationaleClustering``, past it.
@@ -201,7 +200,7 @@ def test_a_deliberately_skipped_eval_stage_is_excluded_by_the_caller_not_here():
     assert EVAL_STAGE not in cycle.stage_spine
 
 
-# ── Deliverable 3 — not_entered becomes visible ──────────────────────────────
+# ── not_entered becomes visible ──────────────────────────────────────────────
 
 REGISTRY = {
     "pipeline_stages": [
@@ -247,11 +246,9 @@ def test_a_spine_stage_nobody_entered_is_not_entered_and_pages():
 def test_a_conditional_stage_nobody_entered_is_reported_and_does_not_page():
     """``EvalJudgeSubmitFirstSaturday`` is not entered on 11 weeks in 12.
 
-    Paging on every ``not_entered`` row would page on the monthly fork, the
-    parity branch and every degraded-path twin on every healthy run — the
-    chronic-false-positive class this fleet already carries an incident
-    register for. The spine is the discriminator: it is the declaration of
-    which stages' entry is what "the pipeline ran" MEANS.
+    enter on every healthy run — the chronic-false-positive class that a
+    red-alert channel cannot afford. The spine is the discriminator: it is the
+    declaration of which stages' entry is what "the pipeline ran" MEANS.
     """
     sweep = _sweep(["Scanner", EVAL_STAGE], verdicts={"Scanner": COVERED, EVAL_STAGE: COVERED})
 
