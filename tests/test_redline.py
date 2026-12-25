@@ -921,6 +921,11 @@ def test_a_word_in_a_name_a_description_or_a_dimension_is_not_a_red_line(path: s
      '      Resource = "arn:aws:states:r:1:stateMachine:p"', [1]),
     ("scripts/x.sh", "", "aws s3 rb s3://example --force", [4]),
     ("scripts/x.py", "", 'cur.execute("TRUNCATE TABLE runs")', [4]),
+    # A key named like prose that holds a call is code: the delete still counts.
+    ("scripts/x.py", "", "failure_reason = s3.delete_objects(Bucket=b, Delete=d)", [4]),
+    # A check's call whose name starts with the word still stops the run.
+    ("scripts/check_x.py", "    resp.raise_for_status()", "", [3]),
+    ("scripts/check_x.py", '    return refused("no scan")', "", [3]),
 ])
 def test_the_same_rules_still_catch_a_real_red_line(path: str, removed: str, added: str, expected: list[int]) -> None:
     assert lines(change(path, removed, added)) == expected

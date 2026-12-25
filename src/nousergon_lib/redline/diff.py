@@ -131,7 +131,11 @@ def code_lines(path: str, lines: Iterable[str]) -> list[str]:
 #: A line that sets a description or a reason: its value is prose that nothing runs, so the words in it
 #: (an ARN, "DeleteObjects") grant and delete nothing. system-ops#527 adopted an alarm whose text named
 #: DeleteObjects and read as red line 4.
-_PROSE = re.compile(r"""^\s*["']?\w*(?:description|reason|comment)["']?\s*[:=]""", re.IGNORECASE)
+#: The value must be the whole of a string literal (any value of such a key in YAML, which runs nothing), so
+#: `reason = s3.delete_objects(...)` in code still reads as the delete it is.
+_PROSE_KEY = r"""^\s*["']?\w*(?:description|reason|comment)["']?\s*"""
+_PROSE = re.compile(_PROSE_KEY + r"""[:=]\s*(?:"[^"]*"|'[^']*')\s*,?\s*$""", re.IGNORECASE)
+_PROSE_YAML = re.compile(_PROSE_KEY + ":", re.IGNORECASE)
 #: An alarm's metric dimensions name what it watches, never who may act on it: system-ops#606 adopted two
 #: alarms on a state machine's ARN and read as red line 1.
 _DIMENSIONS = re.compile(r"""^\s*["']?dimensions["']?\s*[:=]""", re.IGNORECASE)
@@ -139,7 +143,8 @@ _DIMENSIONS = re.compile(r"""^\s*["']?dimensions["']?\s*[:=]""", re.IGNORECASE)
 
 def acting_lines(path: str, lines: Iterable[str]) -> list[str]:
     """The code lines whose words can do something: not a description's prose."""
-    return [ln for ln in code_lines(path, lines) if not _PROSE.search(ln)]
+    prose = _PROSE_YAML if path.endswith((".yaml", ".yml")) else _PROSE
+    return [ln for ln in code_lines(path, lines) if not prose.search(ln)]
 
 
 _VERSIONISH = re.compile(r"\b[0-9a-f]{7,40}\b|\d+(?:\.\d+)*")
@@ -411,9 +416,11 @@ _EXEMPT_NAME = re.compile(r"allow-?list|exempt|grandfather|waiver|carve-?out", r
 CONFIG_SUFFIXES = (".json", ".yaml", ".yml", ".toml")
 _EXEMPT_LINE = re.compile(r"grandfather|exempt|allow-?list|carve-?out|waive|bypass", re.IGNORECASE)
 _CHECK_SCRIPT = re.compile(r"^(?:check|lint|gate|guard|verify|validate)[_-]|[_-](?:check|gate|guard|lint)\.py$")
-#: A statement that stops or refuses, by its word: `refused` or `raised_at` is a name, not a statement
-#: (nousergon-lib#910 renamed `_` to `standing` in `refused, unknown, attention, healthy, _ = _judge(...)`).
-_GUARD_STMT = re.compile(r"\b(?:(?:raise|sys\.exit|assert|fail|refuse)\b|return\s+(?:False|1)\b|exit\s+[1-9])")
+#: A statement that stops or refuses: the bare word, or a call whose name starts with it (`raise_for_status()`,
+#: `refused("why")`). A name that is only assigned or unpacked is not one (nousergon-lib#910 renamed `_` to
+#: `standing` in `refused, unknown, attention, healthy, _ = _judge(...)`).
+_GUARD_STMT = re.compile(
+    r"\b(?:raise|fail|refuse)(?:\b(?!\s*[,=)])|\w*\s*\()|\b(?:sys\.exit|assert)|\breturn\s+(?:False|1)\b|\bexit\s+[1-9]")
 _DELETE = re.compile(
     r"\bdelete-(?:bucket|objects?|table|stack|db-instance|db-cluster|secret|parameters?|function|role"
     r"|role-policy|policy|alarms|log-group|repository|snapshot|user|cluster|backup)\b|\bs3\s+(?:rm|rb)\b"
