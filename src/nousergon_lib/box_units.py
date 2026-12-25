@@ -22,6 +22,12 @@ finished unit that nothing refers to. A template itself (``name@.service``, ``na
 its instances are kept. ``LastTriggerUSec`` is systemd's microseconds field, written
 ``@<microseconds>``; the other timestamps are ``@<seconds>``.
 
+A second measurement, ``unit-secrets``, is ``attention`` when a unit holds a credential where others can read it:
+a value in ``Environment=`` (a key ending in TOKEN, SECRET, PASSWORD, API_KEY or PRIVATE_KEY with a literal value,
+or a URL with its password), which ``systemctl show`` prints to every local user, or an ``EnvironmentFile`` that
+other users can read. A path or an SSM name as the value is a pointer, not a secret. The values are compared in
+memory only; the finding names the unit and the kind.
+
 Command lines, environments and unit text are never printed or stored: one JSON line per
 step names only a count and a state.
 """
@@ -33,6 +39,9 @@ import importlib
 import json
 import math
 import os
+import re
+import shlex
+import stat
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
@@ -53,7 +62,16 @@ PROPERTIES = (
     "Id", "LoadState", "ActiveState", "SubState", "Result", "UnitFileState", "InvocationID", "TriggeredBy",
     "ActiveEnterTimestamp", "StateChangeTimestamp", "ExecMainStartTimestamp", "ExecMainExitTimestamp",
     "CPUUsageNSec", "MemoryCurrent", "TasksCurrent", "NRestarts", "ControlGroup", "LastTriggerUSec",
+    "Environment", "EnvironmentFiles",
 )
+#: The one property systemd writes once per value: ``EnvironmentFiles=<path> (ignore_errors=yes|no)``.
+REPEATED = frozenset({"EnvironmentFiles"})
+#: A key that names a credential, by its end only: ``GITHUB_TOKEN`` is one, ``GITHUB_TOKEN_FILE`` is a pointer.
+SECRET_KEY = re.compile(r"(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY)$", re.IGNORECASE)
+#: A URL that carries its own password: ``scheme://user:password@host``.
+URL_PASSWORD = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+#: A value that points at a secret rather than holding it: a path, or an SSM parameter name.
+POINTER = re.compile(r"^(?:/|\./|~/|ssm:|arn:)")
 #: What systemd and the kernel write for a value they do not give.
 MISSING = frozenset({"", "[not set]", "infinity", "18446744073709551615"})
 #: Properties whose ``@<n>`` is microseconds, as systemd's ``USec`` suffix says.
@@ -254,16 +272,71 @@ def _blocks(answer: str) -> list[dict[str, str]]:
                 current = {}
             continue
         key, separator, value = line.partition("=")
+        if key in REPEATED and key in current:
+            current[key] += "\n" + value
+            continue
         if not separator or key in current:
             raise ValueError("a property block is not readable")
         current[key] = value
     return blocks
 
 
-def read_units(config: Config, now: datetime) -> tuple[Document, Measurement]:
-    """One snapshot and its completeness verdict; a missing block never looks healthy."""
+def _secret_findings(values: Mapping[str, str]) -> tuple[list[str], bool]:
+    """What in one unit exposes a credential, by kind only, and whether every part could be read.
+
+    A value in ``Environment=`` is a finding whatever any file's mode: ``systemctl show`` prints it to every local
+    user. An environment file that others can read is one too. Values are compared here and never kept."""
+    found: list[str] = []
+    readable = True
+    try:
+        pairs = shlex.split(values.get("Environment", ""))
+    except ValueError:
+        pairs, readable = [], False
+    for pair in pairs:
+        key, _, value = pair.partition("=")
+        if URL_PASSWORD.search(value) or (SECRET_KEY.search(key) and value and not POINTER.match(value)):
+            found.append("credential in Environment=")
+            break
+    for line in values.get("EnvironmentFiles", "").splitlines():
+        path, _, flags = line.strip().partition(" (")
+        if not path:
+            continue
+        try:
+            mode = os.stat(path).st_mode
+        except FileNotFoundError:
+            readable = readable and "ignore_errors=yes" in flags  # an optional file that is absent is fine
+            continue
+        except OSError:
+            readable = False
+            continue
+        if mode & stat.S_IROTH:
+            found.append("environment file readable by other users")
+    return found, readable
+
+
+def _secrets_measurement(blocks: Mapping[str, Mapping[str, str]], complete: bool, now: datetime,
+                         max_age: timedelta) -> Measurement:
+    named: list[str] = []
+    readable = complete
+    for name, values in sorted(blocks.items()):
+        found, whole = _secret_findings(values)
+        readable = readable and whole
+        named += [f"{name}: {kind}" for kind in found]
+    if named:
+        state, detail = "attention", "; ".join(named)
+    elif readable:
+        state, detail = "ok", "no unit holds a credential"
+    else:
+        state, detail = "unknown", "a unit or one of its environment files could not be read"
+    return Measurement(key="unit-secrets", state=state, detail=detail, observed_at=now, max_age=max_age,
+                       final_at=now, condition="unit_secrets" if named else None)
+
+
+def read_units(config: Config, now: datetime) -> tuple[Document, Measurement, Measurement]:
+    """One snapshot, its completeness verdict and the credential verdict; a missing block never looks healthy."""
     host = _host()
     rows: list[Row] = []
+    by_id: dict[str, dict[str, str]] = {}
     complete = False
     detail = "no units found"
     try:
@@ -279,9 +352,10 @@ def read_units(config: Config, now: datetime) -> tuple[Document, Measurement]:
     except (CommandFailed, OSError, ValueError) as exc:
         detail = f"systemd could not be read: {failure_location(exc)}"
     document = Document(generated_utc=now.astimezone(timezone.utc).isoformat(), host=host, rows=rows)
+    max_age = timedelta(minutes=config.cadence_minutes)
     measured = Measurement(key="systemd-read", state="ok" if complete else "unknown", detail=detail,
-                           observed_at=now, max_age=timedelta(minutes=config.cadence_minutes), final_at=now)
-    return document, measured
+                           observed_at=now, max_age=max_age, final_at=now)
+    return document, measured, _secrets_measurement(by_id, complete, now, max_age)
 
 
 def _log(step: str, **fields: object) -> None:
@@ -291,8 +365,8 @@ def _log(step: str, **fields: object) -> None:
 
 def measure(config: Config, now: datetime, publish: bool) -> list[Measurement]:
     """Read once, log it, and publish the document with ``publish``; else print it."""
-    document, measured = read_units(config, now)
-    _log("read", state=measured.state, units=len(document.rows))
+    document, measured, secrets = read_units(config, now)
+    _log("read", state=measured.state, units=len(document.rows), unit_secrets=secrets.state)
     if publish:
         key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{config.check_id}/units.json", rehearsal.rehearsal_token())
         _ = cast("_S3", importlib.import_module("boto3").client("s3")).put_object(
@@ -300,7 +374,7 @@ def measure(config: Config, now: datetime, publish: bool) -> list[Measurement]:
         _log("published", units=len(document.rows))
     else:
         print(document.model_dump_json(), flush=True)
-    return [measured]
+    return [measured, secrets]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -318,7 +392,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
     publish = cast(bool, args.publish)
     return run_check(
-        config.check_id, lambda: measure(config, now, publish), label="Host units", expected=("systemd-read",),
+        config.check_id, lambda: measure(config, now, publish), label="Host units", expected=("systemd-read", "unit-secrets"),
         bucket=config.bucket, cadence_minutes=config.cadence_minutes, grace_minutes=config.grace_minutes,
         publish=publish,
     )

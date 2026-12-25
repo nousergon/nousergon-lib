@@ -84,7 +84,7 @@ def recorded(monkeypatch: pytest.MonkeyPatch, loaded: str, installed: str, shown
 def test_a_missing_value_is_null_and_never_zero(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
     calls = recorded(monkeypatch, "example-worker@one.service loaded active running\nexample-job.service loaded inactive dead",
                      "example-job.service static", RUNNING + "\n\n" + FINISHED)
-    document, measured = box_units.read_units(CONFIG, NOW)
+    document, measured, _ = box_units.read_units(CONFIG, NOW)
     assert measured.state == "ok"
     assert measured.detail == "2 units read"
     assert document.model_dump() == {
@@ -125,7 +125,7 @@ def test_a_unit_that_gave_no_answer_makes_the_record_unknown(
     host: None, monkeypatch: pytest.MonkeyPatch, loaded: str, shown: str
 ) -> None:
     calls = recorded(monkeypatch, loaded, "", shown)
-    _, measured = box_units.read_units(CONFIG, NOW)
+    _, measured, _ = box_units.read_units(CONFIG, NOW)
     assert measured.state == "unknown"
     status, _, findings = derive([measured], ("systemd-read",), NOW, NOW)
     assert status == "error"  # run_check represents an unknown measurement as an error record
@@ -139,7 +139,7 @@ def test_a_finished_unit_that_systemd_unloaded_is_still_listed_and_no_template_i
     calls = recorded(monkeypatch, "other-worker.service loaded active running\nexample-worker@.service loaded inactive dead",
                      "example-job.service static\nexample-worker@.service disabled\nexample-worker@.timer disabled\n"
                      "other-job.service enabled", FINISHED)
-    document, measured = box_units.read_units(CONFIG, NOW)
+    document, measured, _ = box_units.read_units(CONFIG, NOW)
     assert [row.unit for row in document.rows] == ["example-job.service"]
     assert measured.state == "ok"
     assert calls[-1][-2:] == ["--", "example-job.service"]
@@ -155,7 +155,7 @@ def test_component_failure_is_not_a_collector_finding_and_only_active_services_h
     shown = shown.replace("LastTriggerUSec=@0", "LastTriggerUSec=@1700000000500000")
     shown = shown.replace("Result=success", "Result=exit-code").replace("ControlGroup=/example.slice/worker", "ControlGroup=/gone")
     recorded(monkeypatch, name, "", shown)
-    document, measured = box_units.read_units(CONFIG, NOW)
+    document, measured, _ = box_units.read_units(CONFIG, NOW)
     row = document.rows[0]
     assert measured.state == "ok"
     assert row.kind == kind
@@ -168,7 +168,7 @@ def test_component_failure_is_not_a_collector_finding_and_only_active_services_h
 def test_a_timestamp_systemd_does_not_give_is_null(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
     shown = RUNNING.replace("LastTriggerUSec=@0", "LastTriggerUSec=@18446744073709551615")
     recorded(monkeypatch, "example-worker@one.service", "", shown)
-    document, measured = box_units.read_units(CONFIG, NOW)
+    document, measured, _ = box_units.read_units(CONFIG, NOW)
     assert measured.state == "ok"
     assert document.rows[0].last_trigger is None
 
@@ -180,7 +180,7 @@ def test_unavailable_counters_do_not_become_zero(
     shown = RUNNING.replace("CPUUsageNSec=20000000000", f"CPUUsageNSec={missing}")
     shown = shown.replace("NRestarts=0", f"NRestarts={missing}").replace("TasksCurrent=3", f"TasksCurrent={missing}")
     recorded(monkeypatch, "example-worker@one.service", "", shown)
-    document, _ = box_units.read_units(CONFIG, NOW)
+    document, _, _ = box_units.read_units(CONFIG, NOW)
     row = document.rows[0]
     assert (row.cpu_seconds, row.avg_cpu_share_pct, row.restarts, row.tasks) == (None, None, None, None)
 
@@ -194,7 +194,7 @@ def test_unavailable_host_values_are_null(host: None, monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(box_units.os, "getloadavg", unavailable)
     recorded(monkeypatch, "example-worker@one.service", "", RUNNING)
-    document, _ = box_units.read_units(CONFIG, NOW)
+    document, _, _ = box_units.read_units(CONFIG, NOW)
     assert document.host.model_dump() == {"vcpus": None, "load_1m": None, "mem_available_bytes": None}
     assert document.rows[0].avg_cpu_share_pct is None
 
@@ -209,7 +209,8 @@ def test_command_failure_is_unknown_without_command_output(
     measured = box_units.measure(CONFIG, NOW, False)
     assert measured[0].state == "unknown"
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert lines[0] == {"component": "box-units", "step": "read", "run_id": "example-run", "state": "unknown", "units": 0}
+    assert lines[0] == {"component": "box-units", "step": "read", "run_id": "example-run", "state": "unknown", "units": 0,
+                        "unit_secrets": "unknown"}
     assert lines[1]["rows"] == []
 
 
@@ -284,3 +285,52 @@ def test_cli_prints_record_and_publish_uses_rehearsal_namespace(
     output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [line["step"] for line in output] == ["read", "published", "check"]
     assert all(line["run_id"] == "example-run" for line in output[:2])
+
+
+SECRET = "hunter2-example-value"
+
+
+@pytest.mark.parametrize(("environment", "files", "state"), [
+    # A literal credential in Environment= is shown to every local user by systemctl show.
+    (f"GITHUB_TOKEN={SECRET} REGION=us-east-1", "", "attention"),
+    (f'"DATABASE_URL=postgresql://app:{SECRET}@db.example/app"', "", "attention"),
+    # A key that only ends near the word, a path and an SSM name are pointers, not secrets.
+    ("GITHUB_TOKEN_FILE=/run/box-secrets/GITHUB_TOKEN API_KEY=/alpha/example/key "
+     "HEALTHCHECKS_API_KEY=ssm:/example/key", "", "ok"),
+    ("", "{world} (ignore_errors=no)", "attention"),
+    ("", "{private} (ignore_errors=no)", "ok"),
+    ("", "{absent} (ignore_errors=yes)", "ok"),
+    ("", "{absent} (ignore_errors=no)", "unknown"),
+])
+def test_a_unit_that_shows_a_credential_to_other_users_is_a_finding_that_never_repeats_the_value(
+    host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    environment: str, files: str, state: str,
+) -> None:
+    world, private = tmp_path / "world.env", tmp_path / "private.env"
+    for path, mode in ((world, 0o644), (private, 0o600)):
+        path.write_text(f"TOKEN={SECRET}\n", encoding="utf-8")
+        path.chmod(mode)
+    listed = "\n".join(f"EnvironmentFiles={line}" for line in
+                       files.format(world=world, private=private, absent=tmp_path / "absent").splitlines())
+    shown = RUNNING + f"\nEnvironment={environment}" + (f"\n{listed}" if listed else "")
+    recorded(monkeypatch, "example-worker@one.service", "", shown)
+    document, measured, secrets = box_units.read_units(CONFIG, NOW)
+    assert measured.state == "ok"
+    assert secrets.state == state
+    if state == "attention":
+        assert secrets.detail.startswith("example-worker@one.service: ")
+        assert secrets.condition == "unit_secrets"
+    box_units.measure(CONFIG, NOW, publish=False)
+    assert SECRET not in secrets.detail + document.model_dump_json() + capsys.readouterr().out
+
+
+def test_two_environment_files_are_both_read(host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    first, second = tmp_path / "first.env", tmp_path / "second.env"
+    first.write_text("A=1\n", encoding="utf-8")
+    first.chmod(0o600)
+    second.write_text("B=2\n", encoding="utf-8")
+    second.chmod(0o644)
+    recorded(monkeypatch, "example-worker@one.service", "", RUNNING + f"\nEnvironmentFiles={first} (ignore_errors=no)"
+             f"\nEnvironmentFiles={second} (ignore_errors=no)")
+    _, measured, secrets = box_units.read_units(CONFIG, NOW)
+    assert (measured.state, secrets.state) == ("ok", "attention")
