@@ -1,5 +1,4 @@
-"""Tests for nousergon_lib/quant/transaction_cost.py — √-impact cost model +
-tradeability percentile."""
+"""Tests for nousergon_lib/quant/transaction_cost.py — √-impact cost model."""
 
 from __future__ import annotations
 

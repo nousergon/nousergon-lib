@@ -139,8 +139,9 @@ def test_transient_github_failure_retries_before_reporting_a_pin_unmeasured(
     delay = Mock()
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     monkeypatch.setattr("time.sleep", delay)
-    assert get_github_object("repos/example/action/commits/" + "a" * 40, None) == (200, {})
+    assert get_github_object("repos/example/action/commits/" + "a" * 40, "example-token") == (200, {})
     assert urlopen.call_count == 2
+    assert urlopen.call_args.args[0].get_header("Authorization") == "Bearer example-token"
     delay.assert_called_once_with(1)
 
 

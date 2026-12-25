@@ -25,7 +25,6 @@ dependencies = [
     # tests/test_krepis_reexport.py). New code imports krepis directly.
     # alpha-engine-config-I10141: krepis PR206 fixes the NYSE trading-day
     # guard (only guarded its future edge, so pre-2025 weekdays answered True).
-    # The reachability validator uses entry_transport, added in 0.59.116.
     # The spend monitor uses agent_slot.secret_files.ssm_secret, added in 0.59.167.
     # env reports a rejected registry through safe_errors, complete in 0.59.172.
     "krepis>=0.59.240",

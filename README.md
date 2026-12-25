@@ -25,7 +25,6 @@ A new version is released on almost every merge, so pin the one you tested. A mo
 | `console-metrics` | `console_metrics` |
 | `contracts` | `contracts` |
 | `costs-ledger` | `costs.ledger` |
-| `flow_doctor` | Error reports through flow-doctor in `krepis.logging` |
 | `gates` | Validating a ladder document in `gates` |
 | `github_app` | `github_app`, `agent_pr`, `workflow_dispatch` |
 | `postgres` | `actions_billing`, `alerts_catalog`, `issue_ledger`, `success_share` |

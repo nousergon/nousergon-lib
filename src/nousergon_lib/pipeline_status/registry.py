@@ -344,7 +344,7 @@ STATE_TO_ARCHIVE_PAGE: Final[dict[str, ArchivePageRef | ArtifactReason]] = {
     ),
     # alpha-engine-config-I7726 — the research module's §2.3a CORRECTNESS
     # VERDICT: a known-answer battery over the DEPLOYED instrument
-    # (crucible-research scoring/self_test.py -> nousergon_lib.quant.selftest).
+    # (crucible-research scoring/self_test.py).
     # The producer was always correct and NO LIVE TRIGGER REACHED IT — measured
     # 2026-08-19, research/{trading_day}/self_test.json had ZERO instances in
     # the bucket ever, since its registry row was created 2026-08-13. This state
