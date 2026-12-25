@@ -154,7 +154,15 @@ def test_a_top_up_is_not_negative_spend() -> None:
     assert burn_per_day(readings, 6.0) == pytest.approx(12.0)
 
 
-@pytest.mark.parametrize("answer", [(401, b""), (200, b"{}"), (200, b'{"stripe_balance": "x", "recent": 0}')])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (401, b""),
+        (200, b"{}"),
+        (200, b'{"stripe_balance": "x", "recent": 0, "suspended": false}'),
+        (200, b'{"stripe_balance": -50000, "recent": 0}'),
+    ],
+)
 def test_a_balance_never_read_is_unknown_not_healthy(world: World, answer: tuple[int, bytes]) -> None:
     world.checklist = answer
     status, findings = world.run(config(credit=CREDIT), NOW)
@@ -235,3 +243,45 @@ def test_a_recorded_credit_written_in_yaml_is_read_as_written() -> None:
     (credit,) = SpendConfig.model_validate(safe_load_unique(text)).balances
     assert credit.meter == "recorded_balance"
     assert credit.recorded_at == datetime(2031, 12, 12, 15, tzinfo=timezone.utc)
+
+
+def test_the_burn_history_survives_the_first_of_the_month(world: World) -> None:
+    """Each month has its own document: the 1st's run must still measure the burn from last month's readings."""
+    cfg = config(credit=CREDIT)
+    for at, cents in (
+        (datetime(2031, 12, 31, 18, tzinfo=timezone.utc), 5000),
+        (datetime(2031, 12, 31, 23, tzinfo=timezone.utc), 4500),
+        (datetime(2032, 1, 1, 5, tzinfo=timezone.utc), 4000),
+    ):
+        world.credit(cents)
+        _, findings = world.run(cfg, at)
+    assert "$40.00 left, about 1.8 days" in findings["balance:models-credit"]
+    january = json.loads(world.s3.get_object(Bucket="example-bucket", Key="spend/2032-01.json")["Body"].read())
+    assert len(january["balances"][0]["readings"]) == 3
+
+
+def test_a_record_written_with_an_offset_is_stated_in_utc(world: World) -> None:
+    status, findings = world.run(
+        config(recorded={**RECORDED, "recorded_at": "2031-12-12T17:00:00+02:00"}), NOW + 9 * 24 * HOUR
+    )
+    assert status == "error"
+    assert "recorded at 2031-12-12 15:00 UTC" in findings["balance:chat-credit"]
+
+
+def test_an_expired_credit_is_attention_with_nothing_left(world: World) -> None:
+    status, findings = world.run(config(recorded={**RECORDED, "expires_on": "2031-12-13"}), NOW)
+    assert status == "attention"
+    assert "expired on 2031-12-13, so nothing is left" in findings["balance:chat-credit"]
+
+
+def test_a_recorded_credit_with_no_burn_does_not_claim_a_measurement(world: World) -> None:
+    cfg = config(recorded={**RECORDED, "burn_usd_per_day": 0.0, "floor_usd": 50.0})
+    status, findings = world.run(cfg, NOW)
+    assert status == "attention"
+    assert "no burn is expected" in findings["balance:chat-credit"]
+    assert "nothing was spent" not in findings["balance:chat-credit"]
+
+
+def test_a_burn_window_shorter_than_the_unread_window_is_refused() -> None:
+    with pytest.raises(ValidationError, match="burn_days must cover max_unread_hours"):
+        config(credit={**CREDIT, "burn_days": 0.1})

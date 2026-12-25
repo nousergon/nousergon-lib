@@ -18,7 +18,7 @@ budget threshold, this stays ``attention`` until someone tops the credit up, bec
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from nousergon_lib.fleet_check_result import failure_location
@@ -68,14 +68,14 @@ def burn_per_day(readings: list[BalanceReading], min_hours: float) -> float | No
     return fallen / (span / DAY)
 
 
-def judge(usd: float, burn: float | None, source: BalanceSource) -> tuple[State, str]:
-    """The state and the words for what is left, at the burn."""
+def judge(usd: float, burn: float | None, source: BalanceSource, *, measured: bool = True) -> tuple[State, str]:
+    """The state and the words for what is left, at the burn. ``measured`` is false for a burn a person stated."""
     left = f"${usd:,.2f} left"
     if burn is None:
         detail = f"{left}; the burn is not measured yet"
         days = None
     elif burn <= 0:
-        detail, days = f"{left}; nothing was spent", None
+        detail, days = f"{left}; {'nothing was spent' if measured else 'no burn is expected'}", None
     else:
         days = max(usd, 0.0) / burn
         detail = f"{left}, about {days:.1f} days at ${burn:,.2f} a day"
@@ -114,17 +114,24 @@ def state_deepinfra(source: DeepInfraBalanceSource, row: BalanceRow | None, now:
 
 def state_recorded(source: RecordedBalanceSource, now: datetime) -> Measurement:
     key, age = f"balance:{source.line}", now - source.recorded_at
+    recorded = f"{source.recorded_at.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC"
     state: State
     if age > source.max_record_days * DAY or age < -timedelta(hours=1):
         state = "unknown"
         detail = (
-            f"the balance recorded at {source.recorded_at:%Y-%m-%d %H:%M} UTC is {age / DAY:.1f} days old. "
+            f"the balance recorded at {recorded} is {age / DAY:.1f} days old. "
             "Read it on the provider's page and record it again"
+        )
+    elif source.expires_on is not None and now.date() > source.expires_on:
+        state = "attention"
+        detail = (
+            f"the credit expired on {source.expires_on:%Y-%m-%d}, so nothing is left of it. "
+            "Top it up or remove it from the config"
         )
     else:
         usd = source.balance_usd - source.burn_usd_per_day * max(age / DAY, 0.0)
-        state, detail = judge(usd, source.burn_usd_per_day, source)
-        detail = f"about {detail} (estimated from the balance recorded at {source.recorded_at:%Y-%m-%d %H:%M} UTC)"
+        state, detail = judge(usd, source.burn_usd_per_day, source, measured=False)
+        detail = f"about {detail} (estimated from the balance recorded at {recorded})"
         if source.expires_on is not None and (source.expires_on - now.date()).days < source.warn_days:
             state = "attention"
             detail += f". The credit expires on {source.expires_on:%Y-%m-%d}"

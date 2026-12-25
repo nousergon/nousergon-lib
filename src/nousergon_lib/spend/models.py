@@ -63,6 +63,14 @@ class DeepInfraBalanceSource(_Balance):
     min_burn_hours: Annotated[float, Field(gt=0)]
     max_unread_hours: Annotated[float, Field(gt=0, le=72)]
 
+    @model_validator(mode="after")
+    def _readings_outlast_the_unread_window(self) -> Self:
+        # Readings older than burn_days are dropped, so a shorter window would make an unread balance unknown
+        # before max_unread_hours.
+        if self.burn_days * 24 < self.max_unread_hours:
+            raise ValueError("burn_days must cover max_unread_hours")
+        return self
+
 
 class RecordedBalanceSource(_Balance):
     """A prepaid credit no API key we hold can read, recorded by a person: the balance on the provider's page,

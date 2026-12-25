@@ -38,7 +38,7 @@ class _DeepInfraChecklist(_Answer):
     stripe_balance: float
     #: Cents used since the latest invoice, not yet taken from ``stripe_balance``.
     recent: float
-    suspended: bool = False
+    suspended: bool
 
 
 def _get(url: str, key: str, params: dict[str, str] | None = None) -> bytes:
