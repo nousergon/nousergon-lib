@@ -397,31 +397,42 @@ def test_a_change_to_a_workflow_goes_through_the_push(push):
     assert push.there("claude/fix") == ""
 
 
-def test_a_merge_takes_an_older_workflow_through_the_push(push, tmp_path, monkeypatch):
-    origin = tmp_path / "acme" / "app.git"
+def _merge_that_takes_back(origin: Path, file: str, monkeypatch) -> str:
+    """The branch ``fix``: a merge with the older text of a file that main has changed since. Main and this merge have
+    two merge bases, and the newest one still has the older text."""
 
-    def on_main(file: str, text: str) -> str:
-        (origin / file).parent.mkdir(parents=True, exist_ok=True)
-        (origin / file).write_text(text)
+    def commit(name: str, text: str) -> str:
+        (origin / name).parent.mkdir(parents=True, exist_ok=True)
+        (origin / name).write_text(text)
         _git(origin, "add", ".")
-        _git(origin, "commit", "-qm", "main")
+        _git(origin, "commit", "-qm", "work")
         return _git(origin, "rev-parse", "HEAD")
 
     _git(origin, "checkout", "-q", "main")
-    old = on_main(".github/workflows/ci.yml", "old\n")
-    new = on_main(".github/workflows/ci.yml", "new\n")
+    old, new = commit(file, "old: 1\n"), commit(file, "new: 1\n")
     _git(origin, "checkout", "-q", "-b", "side", old)
     monkeypatch.setenv("GIT_COMMITTER_DATE", "2099-01-01T00:00:00Z")  # Git names the newest merge base first
-    side = on_main("side", "x\n")
+    side = commit("side", "x\n")
     _git(origin, "checkout", "-q", "main")
     _git(origin, "merge", "-q", "--no-edit", "side")
+    _git(origin, "checkout", "-q", "-B", "fix", new)
+    _git(origin, "merge", "-q", "--no-commit", side)
+    _git(origin, "checkout", old, "--", file)
+    _git(origin, "commit", "-qm", "merge")
+    return _git(origin, "rev-parse", "HEAD")
+
+
+def test_a_merge_takes_an_older_workflow_through_the_push(push, tmp_path, monkeypatch):
+    _merge_that_takes_back(tmp_path / "acme" / "app.git", ".github/workflows/ci.yml", monkeypatch)
     _git(push.root, "fetch", "-q", "origin")
-    # Main and this merge have two merge bases, and the newest one has the old workflow.
-    _git(push.root, "checkout", "-q", "-B", "main", new)
-    _git(push.root, "merge", "-q", "--no-commit", side)
-    _git(push.root, "checkout", old, "--", ".github")
-    _git(push.root, "commit", "-qm", "merge")
-    assert push("claude/fix").get("reason") == "changes_a_workflow"
+    assert push("claude/fix", "origin/main..origin/fix").get("reason") == "changes_a_workflow"
+
+
+def test_a_merge_takes_an_older_limit_past_the_red_lines(case, tmp_path, monkeypatch):
+    case.head = _merge_that_takes_back(tmp_path / "acme" / "app.git", "limits.yaml", monkeypatch)
+    case.github = GitHub(case.head)
+    monkeypatch.setattr(agent_pr, "api_json", case.github)
+    assert case.run("merge").get("red_lines") == [2]
 
 
 @pytest.mark.parametrize(("what", "reason"), [("--all", "bundle_needs_one_branch"), ("lone", "no_history_with_main")])
