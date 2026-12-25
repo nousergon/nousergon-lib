@@ -230,7 +230,7 @@ def test_entered_states_from_raw_history_matches_the_captured_sequence():
 
 
 def test_a_truncated_history_would_have_reported_the_wrong_terminal():
-    """Why ``_paged_execution_history`` exists.
+    """Why ``paged_execution_history`` exists.
 
     The 2026-08-15 execution carries 6715 events; the first 1000-event page
     ends deep inside ``MorningEnrich``'s poll loop. Truncated, the terminal
@@ -247,75 +247,3 @@ def test_a_truncated_history_would_have_reported_the_wrong_terminal():
 # ── Cycle-level: the clean streak that reported health it did not have ───
 
 
-def test_clean_streak_no_longer_counts_run_day_gate_outs():
-    """The headline surface, on the real week.
-
-    Before the fix the two gate-outs of 08-20 and 08-21 each incremented the
-    clean streak, so the console reported a 2-cycle clean run in a week
-    whose only real scheduled execution failed after 3h53m.
-    """
-    from datetime import datetime, timezone
-
-    from nousergon_lib.pipeline_status import (
-        AttemptOutcome,
-        CycleReliability,
-        ReliabilityWindow,
-    )
-
-    def attempt(name: str, cycle_start: datetime) -> AttemptOutcome:
-        rec = load(name)
-        o = outcome_for(name)
-        return AttemptOutcome(
-            name=rec["name"],
-            execution_arn=rec["execution_arn"],
-            status=RunStatus(rec["status"]),
-            start_utc=cycle_start,
-            duration_sec=rec["duration_sec"],
-            failing_state="FailExecution" if rec["status"] == "FAILED" else None,
-            error=None,
-            depth_index=None,
-            depth_stage=None,
-            work=o,
-        )
-
-    d = lambda day: datetime(2026, 8, day, tzinfo=timezone.utc)  # noqa: E731
-    window = ReliabilityWindow(
-        cycles=[
-            CycleReliability(cycle_key="2026-08-15", attempts=[attempt(FAILED, d(15))]),
-            CycleReliability(cycle_key="2026-08-20", attempts=[attempt(GATEOUT_0820, d(20))]),
-            CycleReliability(cycle_key="2026-08-21", attempts=[attempt(GATEOUT_0821, d(21))]),
-        ]
-    )
-    assert window.cycles[1].skip_only and window.cycles[2].skip_only
-    assert not window.cycles[0].skip_only
-    # Skip-only cycles neither extend the streak nor break it; the last real
-    # cycle failed, so the streak is 0 — not the 2 the old predicate gave.
-    assert window.clean_streak == 0
-
-
-def test_a_vacuous_success_does_not_extend_the_clean_streak_either():
-    from datetime import datetime, timezone
-
-    from nousergon_lib.pipeline_status import (
-        AttemptOutcome,
-        CycleReliability,
-        ReliabilityWindow,
-    )
-
-    rec = load(VACUOUS)
-    a = AttemptOutcome(
-        name=rec["name"],
-        execution_arn=rec["execution_arn"],
-        status=RunStatus.SUCCEEDED,
-        start_utc=datetime(2026, 8, 16, tzinfo=timezone.utc),
-        duration_sec=rec["duration_sec"],
-        failing_state=None,
-        error=None,
-        depth_index=None,
-        depth_stage=None,
-        work=outcome_for(VACUOUS),
-    )
-    w = ReliabilityWindow(cycles=[CycleReliability(cycle_key="2026-08-16", attempts=[a])])
-    assert not a.succeeded, "SUCCEEDED with zero substantive stages is not a success"
-    assert not a.skipped, "it reached no DECLARED skip terminal — it is incomplete"
-    assert w.clean_streak == 0

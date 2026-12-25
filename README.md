@@ -151,7 +151,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 ### Language models and retrieval
 
 - `rag`: Store and search filings and transcripts in Postgres with pgvector.
-- `decision_capture`, `eval_artifacts`: Store an agent's decisions, and judgments about them, in S3.
+- `eval_artifacts`: The S3 keys of judgments about an agent's output.
 - `sft`: Records for fine-tuning data.
 
 ### Market data and statistics
@@ -171,7 +171,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 ### Made for Nous Ergon's own systems
 
 - `contracts` †: Shapes of exchanged files.
-- `universe`, `decision_set`: Which tickers are in scope.
+- `decision_set`: Which tickers are in scope.
 - `config`: Find an experiment's config file.
 - `pipeline_status`, `rehearsal`, `health`: State of the pipelines, test runs, and module health files.
 - `collector_results`: Log each failed collector as an error of its own.

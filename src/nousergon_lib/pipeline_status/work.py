@@ -77,10 +77,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 from .read import (
     RunStatus,
-    _paged_execution_history,  # pyright: ignore[reportPrivateUsage] -- shared pipeline-status helper
-    _parse_ts,  # pyright: ignore[reportPrivateUsage] -- shared pipeline-status helper
-    _raise_for_boto_error,  # pyright: ignore[reportPrivateUsage] -- shared pipeline-status helper
-    _sfn_client,  # pyright: ignore[reportPrivateUsage] -- shared pipeline-status helper
+    paged_execution_history,
+    parse_ts,
+    raise_for_boto_error,
+    sfn_client,
 )
 from .registry import (
     pending_definition_stages_for,
@@ -324,19 +324,19 @@ def read_work_outcome(
     Two API calls plus history pages: ``DescribeExecution`` for status and
     timings, ``GetExecutionHistory`` (paged) for the entered-state sequence.
     """
-    sfn = client or _sfn_client(execution_arn)
+    sfn = client or sfn_client(execution_arn)
     try:
         desc = sfn.describe_execution(executionArn=execution_arn)
     except Exception as exc:  # noqa: BLE001
-        _raise_for_boto_error(exc, "DescribeExecution")
+        raise_for_boto_error(exc, "DescribeExecution")
 
     sm_arn = str(desc.get("stateMachineArn") or "")
     sm_name = sm_arn.rsplit(":", 1)[-1] if sm_arn else execution_arn.split(":")[6]
-    start = _parse_ts(desc.get("startDate"))
-    stop = _parse_ts(desc.get("stopDate"))
+    start = parse_ts(desc.get("startDate"))
+    stop = parse_ts(desc.get("stopDate"))
     duration = (stop - start).total_seconds() if start and stop else None
 
-    events = _paged_execution_history(sfn, execution_arn)
+    events = paged_execution_history(sfn, execution_arn)
     return classify_work(
         state_machine_name=sm_name,
         status=RunStatus(str(desc.get("status"))),

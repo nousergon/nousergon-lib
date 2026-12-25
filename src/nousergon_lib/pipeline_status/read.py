@@ -1,14 +1,7 @@
-"""Project a Step Functions execution onto the :class:`PipelineRun` shape.
+"""Read one Step Functions execution: its client, its history, its role and the run date that names its cycle.
 
-Reads one execution — the latest by default, or one chosen by execution ARN
-or ``pipeline_role`` — and projects its status, timestamps, degradation flags
-and per-state rows onto the typed shapes a dashboard or CLI subscriber
-consumes.
-
-Every error path raises a subclass of :class:`PipelineStatusError` (access
-denied, throttled, no executions) so a caller can switch on the cause and pick
-its banner; an unknown boto3 error is re-raised as that base class rather than
-swallowed, so a failure always names a cause.
+Every error path raises a subclass of :class:`PipelineStatusError` (access denied, throttled, no executions), so a
+failure always names a cause. The projections of a run are in ``cycle_shape`` and ``work``.
 """
 
 from __future__ import annotations
@@ -17,25 +10,14 @@ import importlib
 import json
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import Enum
-from typing import TYPE_CHECKING, Annotated, NoReturn, Protocol, TypedDict, cast
-
-from pydantic import BaseModel, ConfigDict, Field
-
-from .registry import (
-    PIPELINE_LABELS,
-    WAIT_GROUPING,
-    ArchivePageRef,
-    ArtifactReason,
-    lookup_registry,
-)
+from typing import TYPE_CHECKING, NoReturn, Protocol, cast
 
 if TYPE_CHECKING:  # pragma: no cover — type-only import
     from mypy_boto3_stepfunctions.client import SFNClient
 
-    from .cycles import ReliabilityWindow
 
 logger = logging.getLogger(__name__)
 
@@ -43,10 +25,6 @@ logger = logging.getLogger(__name__)
 class _Boto3Module(Protocol):
     def client(self, service_name: str, *, region_name: str | None) -> object: ...
 
-
-# Failure-cause truncation — the limit the notifier Lambda uses too, so the
-# email, Telegram and page channels render identical cause snippets.
-_CAUSE_MAX_CHARS = 280
 
 # ``getExecutionHistory`` page size; 1000 is the API's MaxResults cap. A clean
 # run emits a few hundred events, so one page normally covers it.
@@ -74,32 +52,6 @@ class RunStatus(str, Enum):
     NOT_RUN = "NOT-RUN"
 
 
-class TaskStatus(str, Enum):
-    """Per-state status as projected from the execution history.
-
-    The API vocabulary plus ``SKIPPED`` (reached, but a Choice branched past it
-    without entering) and ``NOT_RUN`` (defined in the state machine but never
-    reached this run). Control flow is filtered out in
-    :func:`_materialize_tasks`, so the extras only apply to substantive states.
-    """
-
-    RUNNING = "RUNNING"
-    SUCCEEDED = "SUCCEEDED"
-    FAILED = "FAILED"
-    TIMED_OUT = "TIMED_OUT"
-    ABORTED = "ABORTED"
-    SKIPPED = "SKIPPED"
-    NOT_RUN = "NOT-RUN"
-
-
-class DegradationState(str, Enum):
-    """Aggregate confidence in the execution's degradation flags."""
-
-    DEGRADED = "degraded"
-    VERIFIED = "verified"
-    UNKNOWN = "unknown"
-
-
 # ── Exception types ───────────────────────────────────────────────────────
 
 
@@ -121,123 +73,8 @@ class SFNNoExecutions(PipelineStatusError):
     """The state machine has no executions at all, so there is nothing to show."""
 
 
-# ── Output shapes (Pydantic v2) ───────────────────────────────────────────
-
-
-# Unknown keys mean schema drift, which should fail loud rather than widen silently.
-_STRICT_CONFIG: ConfigDict = ConfigDict(extra="forbid", arbitrary_types_allowed=False)
-
-
-class TaskRow(BaseModel):
-    """One row on the per-pipeline state table."""
-
-    model_config = _STRICT_CONFIG
-
-    state_name: str
-    status: TaskStatus
-    start_utc: datetime | None = None
-    end_utc: datetime | None = None
-    duration_sec: float | None = None
-    # Either an ArchivePageRef (deep-link) or an ArtifactReason (why there is
-    # no link). None means the state name is not in the registry — a
-    # registry-drift signal, not a renderable placeholder.
-    #
-    # The discriminated union makes ``model_dump(mode="json")`` emit each
-    # variant's ``kind`` and ``model_validate`` route a dict back to its class;
-    # without it a JSON round-trip leaves a plain dict and ``isinstance``
-    # checks in the consumer misfire.
-    archive: Annotated[ArchivePageRef | ArtifactReason, Field(discriminator="kind")] | None = None
-    failure_cause: str | None = None  # populated only when status == FAILED
-
-
-class ExecutionDegradation(BaseModel):
-    """The five degradation flags persisted in a Step Functions output.
-
-    ``None`` means the flag was absent or not an explicit JSON boolean, so old
-    or malformed output is never mistaken for a verified run.
-    """
-
-    model_config = _STRICT_CONFIG
-
-    gate_degraded: bool | None = None
-    health_check_degraded: bool | None = None
-    report_card_degraded: bool | None = None
-    parity_degraded: bool | None = None
-    degraded_summary_degraded: bool | None = None
-
-    @property
-    def state(self) -> DegradationState:
-        """Degraded if any flag is true, verified only if all are false."""
-        flags = (
-            self.gate_degraded,
-            self.health_check_degraded,
-            self.report_card_degraded,
-            self.parity_degraded,
-            self.degraded_summary_degraded,
-        )
-        if any(flag is True for flag in flags):
-            return DegradationState.DEGRADED
-        if all(flag is False for flag in flags):
-            return DegradationState.VERIFIED
-        return DegradationState.UNKNOWN
-
-
-class PipelineRun(BaseModel):
-    """Top-level shape returned by :func:`read_pipeline_state`."""
-
-    model_config = _STRICT_CONFIG
-
-    state_machine_arn: str
-    pretty_label: str  # "Weekly Freshness SF" / "Pre-open Trading SF" / "Post-close Trading SF" — from registry
-    execution_arn: str | None = None  # None iff status == NOT_RUN
-    execution_name: str | None = None  # human-readable execution id
-    status: RunStatus
-    start_utc: datetime | None = None
-    end_utc: datetime | None = None
-    duration_sec: float | None = None
-    tasks: list[TaskRow] = Field(default_factory=list)
-    failing_state: str | None = None  # populated only when status == FAILED
-    failure_cause: str | None = None  # populated only when status == FAILED
-    # The ``pipeline_role`` on this execution's input JSON ("weekly", "daily",
-    # "smoke", "recovery", "backfill", ...). None when the input carries no
-    # such field. Exposed in the section header so the operator can tell the
-    # cadence run from a smoke or recovery overlay.
-    pipeline_role: str | None = None
-    degradation: ExecutionDegradation = Field(default_factory=ExecutionDegradation)
-
-
-class PipelineExecutionSummary(BaseModel):
-    """Lightweight per-execution summary for the operator's execution picker.
-
-    Returned by :func:`list_recent_pipeline_runs`; carries no per-state task
-    table. ``pipeline_role`` and ``run_date`` both come off the same
-    DescribeExecution response, so ``run_date`` costs no extra call.
-    """
-
-    model_config = _STRICT_CONFIG
-
-    execution_arn: str
-    name: str
-    status: RunStatus
-    start_utc: datetime
-    end_utc: datetime | None = None
-    duration_sec: float | None = None
-    pipeline_role: str | None = None
-    #: The trading day this execution ran for, per :func:`_extract_run_date`.
-    #:
-    #: Prefer this over ``start_utc`` when grouping executions into cycles: a
-    #: recovery rerun for one run date can start after midnight UTC, so a
-    #: start-date key splits that cycle in two.
-    run_date: str | None = None
-
 
 # ── Helpers ───────────────────────────────────────────────────────────────
-
-
-def _label_for_arn(state_machine_arn: str) -> str:
-    """Mirror sf-telegram-notifier's ``_label_for_arn`` semantics."""
-    sm_name = state_machine_arn.rsplit(":", 1)[-1] if state_machine_arn else ""
-    return PIPELINE_LABELS.get(sm_name, sm_name or "Unknown SF")
 
 
 def _region_from_arn(state_machine_arn: str) -> str | None:
@@ -258,7 +95,7 @@ def _region_from_arn(state_machine_arn: str) -> str | None:
     return parts[3]
 
 
-def _sfn_client(any_sfn_arn: str) -> SFNClient:
+def sfn_client(any_sfn_arn: str) -> SFNClient:
     """The one place the boto3 Step Functions client is built.
 
     The region comes from the ARN rather than the environment: every ARN
@@ -274,7 +111,7 @@ def _sfn_client(any_sfn_arn: str) -> SFNClient:
     )
 
 
-def _paged_execution_history(client: SFNClient, execution_arn: str) -> list[Mapping[str, object]]:
+def paged_execution_history(client: SFNClient, execution_arn: str) -> list[Mapping[str, object]]:
     """Every history event for one execution, following ``nextToken`` to the end.
 
     One page is not the history: a long run carries thousands of events, so a
@@ -300,34 +137,14 @@ def _paged_execution_history(client: SFNClient, execution_arn: str) -> list[Mapp
                     reverseOrder=False,
                 )
         except Exception as exc:  # noqa: BLE001 — narrow + re-raise typed
-            _raise_for_boto_error(exc, "GetExecutionHistory")
+            raise_for_boto_error(exc, "GetExecutionHistory")
         events.extend(resp.get("events") or [])
         token = resp.get("nextToken")
         if not token:
             return events
 
 
-def _failure_cause_from(describe_resp: Mapping[str, object]) -> str:
-    """Extract and truncate the failure cause from a DescribeExecution response.
-
-    The notifier Lambda joins error and cause the same way and truncates at the
-    same 280 characters, appending ``…``, so every channel renders the same
-    snippet.
-    """
-    error_value = describe_resp.get("error")
-    cause_value = describe_resp.get("cause")
-    error = error_value.strip() if isinstance(error_value, str) else ""
-    cause = cause_value.strip() if isinstance(cause_value, str) else ""
-    if error and cause:
-        snippet = f"{error}: {cause}"
-    else:
-        snippet = error or cause
-    if len(snippet) > _CAUSE_MAX_CHARS:
-        snippet = snippet[: _CAUSE_MAX_CHARS - 1] + "…"
-    return snippet
-
-
-def _parse_ts(value: object) -> datetime | None:
+def parse_ts(value: object) -> datetime | None:
     """Normalize boto3's datetimes to UTC.
 
     A naive value is taken as UTC; None passes through.
@@ -351,184 +168,10 @@ def _text(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
-class _TaskRecord(TypedDict):
-    start: datetime | None
-    end: datetime | None
-    status: TaskStatus
-    cause: str | None
-
-
-def _absorb_wait_companion(state_name: str) -> str:
-    """Return the parent state name if ``state_name`` is a Wait companion.
-
-    ``WaitForDataPhase1`` is rolled up into ``DataPhase1`` so a reader sees the
-    real duration instead of a sub-second state plus a long Wait.
-    :func:`_materialize_tasks` therefore measures parent-entered to
-    wait-exited.
-    """
-    return WAIT_GROUPING.get(state_name, state_name)
-
-
-def _failure_snippet(event: Mapping[str, object]) -> str:
-    """Build the truncation-identical failure snippet a TaskFailed event carries.
-
-    ``taskFailedEventDetails`` holds cause and error; they are joined and
-    shortened the way the notifier Lambda shortens a cause.
-    """
-    failure_details = _mapping(event.get("taskFailedEventDetails"))
-    cause = _text(failure_details.get("cause"))
-    error = _text(failure_details.get("error"))
-    snippet = f"{error}: {cause}" if (error and cause) else (error or cause)
-    if len(snippet) > _CAUSE_MAX_CHARS:
-        snippet = snippet[: _CAUSE_MAX_CHARS - 1] + "…"
-    return snippet
-
-
-def _task_row(state_name: str, rec: _TaskRecord) -> TaskRow | None:
-    """Project one accumulated record onto a TaskRow, or None when it is not a row.
-
-    A state outside the registry is control flow rather than a row, so it
-    yields None.
-    """
-    # States outside the registry are control flow, not rows.
-    archive_entry = lookup_registry(state_name)
-    if archive_entry is None:
-        return None
-
-    start = rec["start"]
-    end = rec["end"]
-    duration: float | None = None
-    if start is not None and end is not None:
-        duration = (end - start).total_seconds()
-
-    # If the state was entered but never exited, status is RUNNING.
-    status: TaskStatus = rec["status"]
-    if end is None and start is not None and status == TaskStatus.SUCCEEDED:
-        status = TaskStatus.RUNNING
-
-    return TaskRow(
-        state_name=state_name,
-        status=status,
-        start_utc=start,
-        end_utc=end,
-        duration_sec=duration,
-        archive=archive_entry,
-        failure_cause=rec["cause"],
-    )
-
-
-def _materialize_tasks(history_events: Sequence[Mapping[str, object]]) -> list[TaskRow]:
-    """Produce one TaskRow per substantive state in the execution history.
-
-    Wait companions are rolled into their parent, and only states in the
-    registry are rendered, which drops Choice/Pass control flow.
-    """
-    by_state: dict[str, _TaskRecord] = {}
-
-    for event in history_events:
-        etype = _text(event.get("type"))
-        details_key = None
-        if etype == "TaskStateEntered":
-            details_key = "stateEnteredEventDetails"
-        elif etype == "TaskStateExited":
-            details_key = "stateExitedEventDetails"
-        elif etype == "TaskFailed":
-            # TaskFailed carries cause and error; attach to the most recently
-            # entered state, which is the failing one because events arrive in
-            # chronological order.
-            snippet = _failure_snippet(event)
-            # Attach to the most-recent state that entered without exiting.
-            for _sn, rec in reversed(list(by_state.items())):
-                if rec.get("end") is None:
-                    rec["status"] = TaskStatus.FAILED
-                    rec["cause"] = snippet
-                    break
-            continue
-        else:
-            continue
-
-        details = _mapping(event.get(details_key))
-        state_name = _text(details.get("name"))
-        if not state_name:
-            continue
-
-        # Roll Wait companions into their parent.
-        parent_name = _absorb_wait_companion(state_name)
-
-        rec = by_state.setdefault(
-            parent_name,
-            {"start": None, "end": None, "status": TaskStatus.SUCCEEDED, "cause": None},
-        )
-
-        ts = _parse_ts(event.get("timestamp"))
-        if etype == "TaskStateEntered":
-            # The first entered event wins: the parent enters before its Wait
-            # companion.
-            if rec["start"] is None:
-                rec["start"] = ts
-        elif etype == "TaskStateExited":
-            # The last exited event wins: the Wait companion exits last.
-            rec["end"] = ts
-
-    rows: list[TaskRow] = []
-    for state_name, rec in by_state.items():
-        row = _task_row(state_name, rec)
-        if row is not None:
-            rows.append(row)
-    return rows
-
-
-def _last_entered_state(prior: Sequence[Mapping[str, object]]) -> tuple[bool, str | None]:
-    """Find the last ``TaskStateEntered`` event in ``prior``, walking backwards.
-
-    The first value says one was found; the second is its rolled-up name, or
-    None when that event carried no name.
-    """
-    for event in reversed(prior):
-        if event.get("type") == "TaskStateEntered":
-            name = _text(_mapping(event.get("stateEnteredEventDetails")).get("name"))
-            return True, _absorb_wait_companion(name) if name else None
-    return False, None
-
-
-def _failing_state_from_history(history_events: Sequence[Mapping[str, object]]) -> str | None:
-    """Identify the state that emitted TaskFailed (or ExecutionFailed) first."""
-    for event in history_events:
-        etype = _text(event.get("type"))
-        if etype == "TaskFailed":
-            # Walk backwards through prior events to find the most-recent
-            # TaskStateEntered without a matching TaskStateExited.
-            idx = history_events.index(event)
-            found, state = _last_entered_state(history_events[:idx])
-            if found:
-                return state
-        if etype == "ExecutionFailed":
-            cause_details = _mapping(event.get("executionFailedEventDetails"))
-            # ExecutionFailed doesn't directly carry state name; walk back.
-            idx = history_events.index(event)
-            found, state = _last_entered_state(history_events[:idx])
-            if found:
-                return state
-            # Fallback: synthesize from the cause if no entered event found.
-            error = cause_details.get("error")
-            return error if isinstance(error, str) and error else None
-    return None
-
-
 # ── Role-filter helpers (Option-D execution-picker substrate) ─────────────
 
 
-# Bounds the ListExecutions walk when a role filter is set: find the most
-# recent execution whose input.pipeline_role matches. 50 spans about six
-# months of weekly cadence even when every run in between is an overlay.
-_DEFAULT_ROLE_SEARCH_LIMIT = 50
-
-# ListExecutions page size, kept small so a search within the first few
-# executions costs one or two API calls.
-_LIST_EXECUTIONS_PAGE_SIZE = 25
-
-
-def _extract_pipeline_role(describe_resp: Mapping[str, object]) -> str | None:
+def extract_pipeline_role(describe_resp: Mapping[str, object]) -> str | None:
     """Parse ``input.pipeline_role`` from a DescribeExecution response.
 
     ``input`` is a JSON-encoded string. Cron-triggered and ad-hoc executions
@@ -553,341 +196,7 @@ def _extract_pipeline_role(describe_resp: Mapping[str, object]) -> str | None:
     return role if isinstance(role, str) and role else None
 
 
-def _extract_execution_degradation(
-    describe_resp: Mapping[str, object],
-) -> ExecutionDegradation:
-    """Parse degradation flags from this DescribeExecution response's output.
-
-    Step Functions returns ``output`` as a JSON string. Parsing is deliberately
-    fail-unknown: output can be absent for running executions, truncated or
-    malformed, and custom Mapping implementations can raise while being read.
-    """
-    try:
-        raw_output = describe_resp.get("output")
-        if not isinstance(raw_output, str):
-            return ExecutionDegradation()
-        parsed: object = json.loads(raw_output)
-        if not isinstance(parsed, Mapping):
-            return ExecutionDegradation()
-    except Exception as exc:  # noqa: BLE001 — unreadable output is unknown
-        logger.warning("Could not read SF execution output degradation flags: %s", exc)
-        return ExecutionDegradation()
-
-    output = cast(Mapping[str, object], parsed)
-    summary = output.get("degraded_summary")
-
-    def _boolean(value: object) -> bool | None:
-        return value if isinstance(value, bool) else None
-
-    return ExecutionDegradation(
-        gate_degraded=_boolean(output.get("gate_degraded")),
-        health_check_degraded=_boolean(output.get("health_check_degraded")),
-        report_card_degraded=_boolean(output.get("report_card_degraded")),
-        parity_degraded=_boolean(output.get("parity_degraded")),
-        degraded_summary_degraded=_boolean(
-            cast(Mapping[str, object], summary).get("degraded") if isinstance(summary, Mapping) else None
-        ),
-    )
-
-
-def _build_pipeline_run_from_execution_arn(
-    execution_arn: str,
-    state_machine_arn: str,
-    *,
-    client: SFNClient,
-) -> PipelineRun:
-    """Project a known execution ARN onto a typed :class:`PipelineRun`.
-
-    DescribeExecution, then the full history, then the task rows. Also used
-    directly when an operator picks one execution.
-    """
-    label = _label_for_arn(state_machine_arn)
-    # The ARN tail is ``execution:<sm-name>:<execution-name>``.
-    execution_name = execution_arn.rsplit(":", 1)[-1] if execution_arn else None
-
-    try:
-        describe_resp = client.describe_execution(executionArn=execution_arn)
-    except Exception as exc:  # noqa: BLE001 — narrow + re-raise
-        _raise_for_boto_error(exc, "DescribeExecution")
-
-    status_str = describe_resp.get("status", "RUNNING")
-    try:
-        run_status = RunStatus(status_str)
-    except ValueError as exc:
-        raise PipelineStatusError(f"Unknown SF execution status {status_str!r} from boto3 for {execution_arn}") from exc
-
-    start_utc = _parse_ts(describe_resp.get("startDate"))
-    end_utc = _parse_ts(describe_resp.get("stopDate"))
-    duration: float | None = None
-    if start_utc is not None and end_utc is not None:
-        duration = (end_utc - start_utc).total_seconds()
-
-    failure_cause = _failure_cause_from(describe_resp) if run_status == RunStatus.FAILED else None
-    pipeline_role = _extract_pipeline_role(describe_resp)
-    degradation = _extract_execution_degradation(describe_resp)
-
-    events = _paged_execution_history(client, execution_arn)
-    tasks = _materialize_tasks(events)
-    failing_state = _failing_state_from_history(events) if run_status == RunStatus.FAILED else None
-
-    return PipelineRun(
-        state_machine_arn=state_machine_arn,
-        pretty_label=label,
-        execution_arn=execution_arn,
-        execution_name=execution_name,
-        status=run_status,
-        start_utc=start_utc,
-        end_utc=end_utc,
-        duration_sec=duration,
-        tasks=tasks,
-        failing_state=failing_state,
-        failure_cause=failure_cause,
-        pipeline_role=pipeline_role,
-        degradation=degradation,
-    )
-
-
-def _find_execution_matching_role(
-    state_machine_arn: str,
-    role_filter: set[str],
-    *,
-    client: SFNClient,
-    search_limit: int,
-) -> tuple[str, str | None] | None:
-    """Find the first execution whose ``input.pipeline_role`` is in
-    ``role_filter``, inspecting at most ``search_limit`` executions.
-
-    Returns ``(execution_arn, role)``, or None when the walk is exhausted. One
-    DescribeExecution per execution inspected is the cost of filtering, bounded
-    by ``search_limit``.
-    """
-    inspected = 0
-    next_token: str | None = None
-    while inspected < search_limit:
-        try:
-            max_results = min(_LIST_EXECUTIONS_PAGE_SIZE, search_limit - inspected)
-            if next_token:
-                list_resp = client.list_executions(
-                    stateMachineArn=state_machine_arn,
-                    maxResults=max_results,
-                    nextToken=next_token,
-                )
-            else:
-                list_resp = client.list_executions(stateMachineArn=state_machine_arn, maxResults=max_results)
-        except Exception as exc:  # noqa: BLE001 — narrow + re-raise
-            _raise_for_boto_error(exc, "ListExecutions")
-
-        executions = list_resp.get("executions") or []
-        if not executions:
-            return None
-        for ex in executions:
-            inspected += 1
-            execution_arn = ex.get("executionArn")
-            if not execution_arn:
-                continue
-            try:
-                describe_resp = client.describe_execution(executionArn=execution_arn)
-            except Exception as exc:  # noqa: BLE001 — narrow + re-raise
-                _raise_for_boto_error(exc, "DescribeExecution")
-            role = _extract_pipeline_role(describe_resp)
-            if role is not None and role in role_filter:
-                return execution_arn, role
-
-        next_token = list_resp.get("nextToken")
-        if not next_token:
-            return None
-
-    return None
-
-
 # ── Public entry point ────────────────────────────────────────────────────
-
-
-def read_pipeline_state(
-    state_machine_arn: str,
-    *,
-    role_filter: set[str] | None = None,
-    search_limit: int = _DEFAULT_ROLE_SEARCH_LIMIT,
-    execution_arn: str | None = None,
-    client: SFNClient | None = None,
-) -> PipelineRun:
-    """Project the chosen execution of ``state_machine_arn`` onto a
-    :class:`PipelineRun`.
-
-    With neither ``role_filter`` nor ``execution_arn`` it returns the
-    most-recent execution.
-
-    ``execution_arn`` fetches that execution and skips ListExecutions.
-    ``role_filter`` walks ListExecutions until the most recent execution whose
-    ``input.pipeline_role`` is in the set, and raises
-    :class:`SFNNoExecutions` naming the filter when ``search_limit``
-    executions hold no match, so a caller can offer "recent executions"
-    instead.
-
-    Parameters
-    ----------
-    state_machine_arn:
-        Full SF ARN.
-    role_filter:
-        ``pipeline_role`` values to accept, e.g. ``{"weekly"}``. None accepts
-        any role and takes the most recent.
-    search_limit:
-        Bounds the role-filter walk. Ignored when ``role_filter`` is None.
-    execution_arn:
-        A specific execution to fetch. When set, ``role_filter`` and
-        ``search_limit`` are ignored.
-    client:
-        Injected boto3 ``stepfunctions`` client; built from the ARN when None.
-
-    Raises
-    ------
-    SFNAccessDenied
-        IAM denial on any of the three actions.
-    SFNThrottled
-        Rate-limit on any of the three.
-    SFNNoExecutions
-        The state machine has no executions, or no execution in the search
-        window matches ``role_filter``.
-    PipelineStatusError
-        Any other error.
-    """
-    if client is None:  # pragma: no cover — production path
-        client = _sfn_client(state_machine_arn)
-
-    # Path 1: explicit execution_arn — fetch directly.
-    if execution_arn is not None:
-        return _build_pipeline_run_from_execution_arn(execution_arn, state_machine_arn, client=client)
-
-    # Path 2: role_filter — walk ListExecutions until match.
-    if role_filter:
-        match = _find_execution_matching_role(state_machine_arn, role_filter, client=client, search_limit=search_limit)
-        if match is None:
-            raise SFNNoExecutions(
-                f"No execution with pipeline_role in {sorted(role_filter)!r} "
-                f"found within last {search_limit} executions of {state_machine_arn}."
-            )
-        matched_arn, _matched_role = match
-        return _build_pipeline_run_from_execution_arn(matched_arn, state_machine_arn, client=client)
-
-    # Default path: the most-recent execution, whatever its role.
-    try:
-        list_resp = client.list_executions(
-            stateMachineArn=state_machine_arn,
-            maxResults=1,
-        )
-    except Exception as exc:  # noqa: BLE001 — narrow + re-raise
-        _raise_for_boto_error(exc, "ListExecutions")
-
-    executions = list_resp.get("executions") or []
-    if not executions:
-        raise SFNNoExecutions(f"State machine {state_machine_arn} has no executions yet.")
-
-    latest = executions[0]
-    return _build_pipeline_run_from_execution_arn(latest.get("executionArn"), state_machine_arn, client=client)
-
-
-def list_recent_pipeline_runs(
-    state_machine_arn: str,
-    *,
-    limit: int = 10,
-    role_filter: set[str] | None = None,
-    client: SFNClient | None = None,
-) -> list[PipelineExecutionSummary]:
-    """Return lightweight summaries of the most-recent N executions.
-
-    Shows what has run on this state machine, most recent first, with each
-    ``pipeline_role`` so a smoke or recovery overlay is visible at a glance.
-
-    Each summary costs one DescribeExecution on top of the ListExecutions page,
-    so this is O(limit) calls; ``limit=10`` keeps a page render well inside the
-    rate limit on states:DescribeExecution.
-
-    Parameters
-    ----------
-    state_machine_arn:
-        Full SF ARN.
-    limit:
-        Maximum summaries to return.
-    role_filter:
-        When set, only executions with one of these ``pipeline_role`` values
-        are returned. Role-mismatched executions still count against a walk cap
-        of ``limit * 5``.
-    client:
-        Injected boto3 ``stepfunctions`` client; built from the ARN when None.
-    """
-    if client is None:  # pragma: no cover — production path
-        client = _sfn_client(state_machine_arn)
-
-    walk_cap = limit if role_filter is None else min(limit * 5, _DEFAULT_ROLE_SEARCH_LIMIT)
-    summaries: list[PipelineExecutionSummary] = []
-    inspected = 0
-    next_token: str | None = None
-
-    while len(summaries) < limit and inspected < walk_cap:
-        try:
-            max_results = min(_LIST_EXECUTIONS_PAGE_SIZE, walk_cap - inspected)
-            if next_token:
-                list_resp = client.list_executions(
-                    stateMachineArn=state_machine_arn,
-                    maxResults=max_results,
-                    nextToken=next_token,
-                )
-            else:
-                list_resp = client.list_executions(stateMachineArn=state_machine_arn, maxResults=max_results)
-        except Exception as exc:  # noqa: BLE001 — narrow + re-raise
-            _raise_for_boto_error(exc, "ListExecutions")
-
-        executions = list_resp.get("executions") or []
-        if not executions:
-            break
-        for ex in executions:
-            inspected += 1
-            execution_arn = ex.get("executionArn")
-            if not execution_arn:
-                continue
-            try:
-                describe_resp = client.describe_execution(executionArn=execution_arn)
-            except Exception as exc:  # noqa: BLE001 — narrow + re-raise
-                _raise_for_boto_error(exc, "DescribeExecution")
-            role = _extract_pipeline_role(describe_resp)
-            if role_filter is not None and role not in role_filter:
-                continue
-            status_str = describe_resp.get("status", "RUNNING")
-            try:
-                status = RunStatus(status_str)
-            except ValueError as exc:
-                raise PipelineStatusError(
-                    f"Unknown SF execution status {status_str!r} from boto3 for {execution_arn}"
-                ) from exc
-            start_utc = _parse_ts(describe_resp.get("startDate"))
-            end_utc = _parse_ts(describe_resp.get("stopDate"))
-            duration: float | None = None
-            if start_utc is not None and end_utc is not None:
-                duration = (end_utc - start_utc).total_seconds()
-            if start_utc is None:
-                # An execution without a start time is degenerate; skip
-                # rather than fail the whole list.
-                continue
-            summaries.append(
-                PipelineExecutionSummary(
-                    execution_arn=execution_arn,
-                    name=ex.get("name") or execution_arn.rsplit(":", 1)[-1],
-                    status=status,
-                    start_utc=start_utc,
-                    end_utc=end_utc,
-                    duration_sec=duration,
-                    pipeline_role=role,
-                    run_date=_extract_run_date(describe_resp),
-                )
-            )
-            if len(summaries) >= limit:
-                break
-
-        next_token = list_resp.get("nextToken")
-        if not next_token:
-            break
-
-    return summaries
 
 
 _ASSUMED_ROLE_RE = re.compile(r"assumed-role/([^/\s]+)/")
@@ -912,7 +221,7 @@ def _denied_role_hint(exc: Exception) -> str:
     return "the calling role (see the boto3 detail below for which one)"
 
 
-def _raise_for_boto_error(exc: Exception, action: str) -> NoReturn:
+def raise_for_boto_error(exc: Exception, action: str) -> NoReturn:
     """Translate a boto3 exception into a typed PipelineStatusError.
 
     Switches on ``ClientError.response["Error"]["Code"]``; any other code
@@ -943,7 +252,7 @@ def _raise_for_boto_error(exc: Exception, action: str) -> NoReturn:
 _RUN_DATE_IN_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
 
-def _extract_run_date(describe_resp: Mapping[str, object]) -> str | None:
+def extract_run_date(describe_resp: Mapping[str, object]) -> str | None:
     """The cycle key: ``input.run_date``, else the execution name, else
     ``startDate`` in UTC.
 
@@ -968,7 +277,7 @@ def _extract_run_date(describe_resp: Mapping[str, object]) -> str | None:
     explicit = _explicit_run_date(describe_resp)
     if explicit:
         return explicit
-    start = _parse_ts(describe_resp.get("startDate"))
+    start = parse_ts(describe_resp.get("startDate"))
     if start is not None:
         return start.astimezone(timezone.utc).date().isoformat()
     return None
@@ -977,7 +286,7 @@ def _extract_run_date(describe_resp: Mapping[str, object]) -> str | None:
 def _explicit_run_date(describe_resp: Mapping[str, object]) -> str | None:
     """The run date the execution declares: the input field, else its name.
 
-    Separate from :func:`_extract_run_date` so a caller can ask for the declared
+    Separate from :func:`extract_run_date` so a caller can ask for the declared
     date without the ``startDate`` fallback. The reliability window needs that
     distinction: an untagged execution that names its cycle belongs to the
     window, one identifiable only by when it started does not.
@@ -1000,113 +309,3 @@ def _explicit_run_date(describe_resp: Mapping[str, object]) -> str | None:
     return None
 
 
-def _entered_state_names(history_events: Sequence[Mapping[str, object]]) -> list[str]:
-    """Every Task state this execution ENTERED, completed or not.
-
-    Entered, not exited: a run that reached PredictorTraining and died inside
-    it got that far, and depth is about how far the pipeline got before
-    failing.
-    """
-    names: list[str] = []
-    for event in history_events:
-        if event.get("type") != "TaskStateEntered":
-            continue
-        name = _text(_mapping(event.get("taskStateEnteredEventDetails")).get("name"))
-        if name:
-            names.append(_absorb_wait_companion(name))
-    return names
-
-
-def read_reliability_window(
-    state_machine_arn: str,
-    *,
-    stage_order: Sequence[str],
-    max_cycles: int = 20,
-    scan_limit: int = 120,
-    client: SFNClient | None = None,
-) -> ReliabilityWindow:
-    """Cycle-level reliability for a Step Function — the progress surface.
-
-    Answers "are we making progress or looping", which no red/green surface
-    can: it groups executions into cycles by run date, counts
-    attempts-to-success, measures how deep each cycle got, and labels every
-    failure cause new or a repeat of an earlier cycle's.
-
-    ``scan_limit`` is deliberately larger than ``max_cycles``: a bad cycle
-    can carry a dozen or more attempts, so scanning only ``max_cycles``
-    executions would return two cycles and call it twenty.
-
-    Costs one ``ListExecutions`` page walk plus one ``DescribeExecution`` and
-    one ``GetExecutionHistory`` per execution scanned — O(scan_limit) calls,
-    which is why this belongs behind a cached console driver rather than on
-    every page render.
-    """
-    from .cycles import build_reliability_window
-
-    if client is None:  # pragma: no cover — production path
-        client = _sfn_client(state_machine_arn)
-
-    summaries = list_recent_pipeline_runs(state_machine_arn, limit=scan_limit, client=client)
-
-    # One describe + one history per execution, memoised so the three
-    # callables below do not each pay for their own round trip.
-    described: dict[str, Mapping[str, object]] = {}
-    histories: dict[str, list[Mapping[str, object]]] = {}
-
-    def _describe(arn: str) -> Mapping[str, object]:
-        if arn not in described:
-            try:
-                described[arn] = client.describe_execution(executionArn=arn)
-            except Exception as exc:  # noqa: BLE001 — narrow + re-raise
-                _raise_for_boto_error(exc, "DescribeExecution")
-        return described[arn]
-
-    def _history(arn: str) -> list[Mapping[str, object]]:
-        if arn not in histories:
-            histories[arn] = _paged_execution_history(client, arn)
-        return histories[arn]
-
-    def _failure_of(summary: PipelineExecutionSummary) -> tuple[str | None, str | None]:
-        events = _history(summary.execution_arn)
-        state = _failing_state_from_history(events)
-        error: str | None = None
-        for event in events:
-            details = _mapping(event.get("taskFailedEventDetails") or event.get("executionFailedEventDetails"))
-            event_error = details.get("error")
-            if isinstance(event_error, str) and event_error:
-                error = event_error
-                break
-        return state, error
-
-    def _cycle_key_of(summary: PipelineExecutionSummary) -> str | None:
-        """The cycle key, but only for executions that belong to a cycle.
-
-        Membership is checked by role, not left to missing metadata: since
-        every execution now resolves to a run date, an exercise or mid-week
-        smoke run would otherwise land in the week's cycle and inflate its
-        attempt count.
-
-        The rule is the one ``cycle_shape.CONTRIBUTING_ROLES`` states: cadence
-        runs are the cycle, recovery runs may complete it, exercise and ad-hoc
-        runs never do. An untagged execution counts only when it names an
-        explicit date; one identified only by its start time is not evidence of
-        cadence membership.
-        """
-        from .cycle_shape import CONTRIBUTING_ROLES
-
-        describe_resp = _describe(summary.execution_arn)
-        role = _extract_pipeline_role(describe_resp)
-        if role:
-            if role not in CONTRIBUTING_ROLES:
-                return None
-            return _extract_run_date(describe_resp)
-        return _explicit_run_date(describe_resp)
-
-    return build_reliability_window(
-        summaries,
-        cycle_key_of=_cycle_key_of,
-        failure_of=_failure_of,
-        entered_states_of=lambda s: _entered_state_names(_history(s.execution_arn)),
-        stage_order=stage_order,
-        max_cycles=max_cycles,
-    )

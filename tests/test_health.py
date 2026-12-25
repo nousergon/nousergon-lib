@@ -216,19 +216,6 @@ def test_health_keys_cover_the_five_modules():
     assert HEALTH_KEYS["research"] == "health/research.json"
 
 
-def test_registry_health_artifacts_match_health_keys_values():
-    from nousergon_lib.health import REGISTRY_HEALTH_ARTIFACTS
-
-    registry_values = set(REGISTRY_HEALTH_ARTIFACTS.values())
-    health_key_values = {
-        HEALTH_KEYS["data"],
-        HEALTH_KEYS["research"],
-        HEALTH_KEYS["predictor"],
-        HEALTH_KEYS["backtester"],
-    }
-    assert registry_values == health_key_values
-
-
 def test_health_key_falls_back_for_unknown_module():
     assert health_key("executor") == "health/executor.json"
     assert health_key("some_new_module") == "health/some_new_module.json"

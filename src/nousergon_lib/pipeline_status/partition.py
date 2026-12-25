@@ -102,7 +102,7 @@ def cycle_keys(run_date: str, calendar_date: str | None = None) -> tuple[str, ..
     This answers *which Step Functions executions ARE this cycle*, and the
     answer is permanently two-valued for a trading-day-keyed cycle:
 
-    ``nousergon_lib.pipeline_status.read._extract_run_date`` resolves an
+    ``nousergon_lib.pipeline_status.read.extract_run_date`` resolves an
     execution's cycle key from ``input.run_date`` → the execution name →
     ``startDate``. A scheduled weekly execution carries no ``run_date`` in its
     input and an opaque UUID name, so its key always falls through to
