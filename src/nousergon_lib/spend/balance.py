@@ -5,13 +5,16 @@ provider's refusal. So each configured balance is one ``balance:<line>`` measure
 check, beside its month-to-date lines, and it alerts through the same record and the same Healthchecks entry.
 
 ``attention`` while the account is suspended, while what is left is at or under ``floor_usd``, or while it lasts
-fewer than ``warn_days`` at the burn; for a recorded credit also from ``warn_days`` before it expires. Unlike a
-budget threshold, this stays ``attention`` until someone tops the credit up, because the condition stands.
+fewer than ``warn_days`` at the burn; for a recorded credit also from ``warn_days`` days before it expires, that
+day included. Unlike a budget threshold, this stays ``attention`` until someone tops the credit up, because the
+condition stands.
 
 * ``deepinfra_balance`` reads the account each run. The burn is how far the balance fell over the stored
-  readings of the last ``burn_days``, counting only falls, so a top-up is not negative spend. Until the
-  readings span ``min_burn_hours`` the burn is not known, and the detail says so. A balance that cannot be read
-  now is stated from its last good reading, so the check makes it unknown after ``max_unread_hours``.
+  readings of the last ``burn_days``, per day of the intervals in which it did not rise: an interval holding a
+  top-up says nothing about the spend in it, so it counts neither as negative spend nor as time without spend.
+  Until those intervals span ``min_burn_hours`` the burn is not known, and the detail says so. A burn still not
+  known after ``burn_days`` makes the line unknown, never ok. A balance that cannot be read now is stated from
+  its last good reading, so the check makes it unknown after ``max_unread_hours``.
 * ``recorded_balance`` is for a credit no key we hold can read. What is left now is the recorded balance less
   the recorded burn since it was read. It is ``unknown`` once the record is older than ``max_record_days``.
 """
@@ -52,19 +55,32 @@ def read_balance(
         kept.append(BalanceReading(at=now, usd=usd, suspended=suspended))
     except Exception as exc:  # noqa: BLE001 - one unreadable balance must not hide another line
         error = _reason(exc)
+    since = None
+    if burn_per_day(kept, source.min_burn_hours) is None:
+        since = (before.burn_unknown_since if before else None) or now
     return BalanceRow(
-        key=source.line, label=source.label, status="error" if error else "ok", error=error, readings=kept
+        key=source.line,
+        label=source.label,
+        status="error" if error else "ok",
+        error=error,
+        readings=kept,
+        burn_unknown_since=since,
     )
 
 
 def burn_per_day(readings: list[BalanceReading], min_hours: float) -> float | None:
-    """Dollars a day by which the balance fell over the readings. ``None`` while they span too little."""
-    if len(readings) < 2:
+    """Dollars a day by which the balance fell, over the intervals between readings in which it did not rise.
+
+    An interval with a net rise holds a top-up, and its own spend is not known, so neither its change nor its
+    length counts. ``None`` while the intervals that count span fewer than ``min_hours``.
+    """
+    fallen, span = 0.0, timedelta(0)
+    for old, new in zip(readings, readings[1:], strict=False):
+        if new.usd <= old.usd:
+            fallen += old.usd - new.usd
+            span += new.at - old.at
+    if span <= timedelta(0) or span < timedelta(hours=min_hours):
         return None
-    span = readings[-1].at - readings[0].at
-    if span < timedelta(hours=min_hours):
-        return None
-    fallen = sum(max(old.usd - new.usd, 0.0) for old, new in zip(readings, readings[1:], strict=False))
     return fallen / (span / DAY)
 
 
@@ -97,7 +113,15 @@ def state_deepinfra(source: DeepInfraBalanceSource, row: BalanceRow | None, now:
             max_age=timedelta(hours=source.max_unread_hours),
             final_at=now,
         )
-    state, detail = judge(last.usd, burn_per_day(row.readings if row else [], source.min_burn_hours), source)
+    burn = burn_per_day(row.readings if row else [], source.min_burn_hours)
+    state, detail = judge(last.usd, burn, source)
+    since = row.burn_unknown_since if row else None
+    if burn is None and state == "ok" and since is not None and now - since > source.burn_days * DAY:
+        state = "unknown"
+        detail = (
+            f"{detail}, and has not been since {since:%Y-%m-%d %H:%M} UTC. "
+            "The readings are too sparse to measure it: see why the balance is not read each run"
+        )
     if last.suspended:
         state, detail = "attention", f"DeepInfra has suspended the account; {detail}"
     if row and row.status == "error":
@@ -132,7 +156,7 @@ def state_recorded(source: RecordedBalanceSource, now: datetime) -> Measurement:
         usd = source.balance_usd - source.burn_usd_per_day * max(age / DAY, 0.0)
         state, detail = judge(usd, source.burn_usd_per_day, source, measured=False)
         detail = f"about {detail} (estimated from the balance recorded at {recorded})"
-        if source.expires_on is not None and (source.expires_on - now.date()).days < source.warn_days:
+        if source.expires_on is not None and (source.expires_on - now.date()).days <= source.warn_days:
             state = "attention"
             detail += f". The credit expires on {source.expires_on:%Y-%m-%d}"
     # Stated at the run's time: the record's own age is judged above, and fails closed to unknown.

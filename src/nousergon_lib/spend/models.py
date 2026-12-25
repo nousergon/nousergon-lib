@@ -20,12 +20,16 @@ class _Model(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
 
+Line = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]*$")]
+ParameterName = Annotated[str, Field(pattern=r"^(/[A-Za-z0-9_.-]+)+$")]
+
+
 class DeepInfraSource(_Model):
     """A spend line metered by DeepInfra's billing API."""
 
     meter: Literal["deepinfra"]
     #: The document's row key, and ``line:<line>`` in the check.
-    line: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]*$")]
+    line: Line
     label: Annotated[str, Field(min_length=1)]
     budget_usd: Positive
     #: Percentages of the budget. Each is reported once a month, when month-to-date spend passes it.
@@ -33,11 +37,7 @@ class DeepInfraSource(_Model):
     #: While a line cannot be read, its last good reading stands for this long. Then it is unknown.
     max_unread_hours: Annotated[float, Field(gt=0, le=72)]
     #: Full name of the SSM parameter that holds the API key. The key needs the billing:read scope.
-    secret: Annotated[str, Field(pattern=r"^(/[A-Za-z0-9_.-]+)+$")]
-
-
-Line = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]*$")]
-ParameterName = Annotated[str, Field(pattern=r"^(/[A-Za-z0-9_.-]+)+$")]
+    secret: ParameterName
 
 
 class _Balance(_Model):
@@ -59,7 +59,9 @@ class DeepInfraBalanceSource(_Balance):
     secret: ParameterName
     #: The burn is measured over this many days of stored readings.
     burn_days: Annotated[float, Field(gt=0, le=14)]
-    #: Until the readings span this many hours the burn is not known, and only the floor and a suspension count.
+    #: Until the readings span this many hours of spending the burn is not known, and only the floor and a
+    #: suspension count. At most half of ``burn_days``, so a missed or late run cannot keep the burn unknown.
+    #: A burn still unknown after ``burn_days`` makes the line unknown.
     min_burn_hours: Annotated[float, Field(gt=0)]
     max_unread_hours: Annotated[float, Field(gt=0, le=72)]
 
@@ -69,6 +71,8 @@ class DeepInfraBalanceSource(_Balance):
         # before max_unread_hours.
         if self.burn_days * 24 < self.max_unread_hours:
             raise ValueError("burn_days must cover max_unread_hours")
+        if self.min_burn_hours > self.burn_days * 12:
+            raise ValueError("min_burn_hours must be at most half of burn_days")
         return self
 
 
@@ -83,7 +87,7 @@ class RecordedBalanceSource(_Balance):
     recorded_at: Annotated[AwareDatetime, Field(strict=False)]
     burn_usd_per_day: Usd
     max_record_days: Annotated[float, Field(gt=0, le=31)]
-    #: The day the credit expires, if it does. Attention ``warn_days`` before it.
+    #: The day the credit expires, if it does. Attention from ``warn_days`` days before it, that day included.
     expires_on: Annotated[date | None, Field(strict=False)] = None
 
 
@@ -187,6 +191,8 @@ class BalanceRow(_Model):
     status: Literal["ok", "error"]
     error: str | None
     readings: list[BalanceReading]
+    #: Since when the burn could not be measured from the readings; ``None`` while it can.
+    burn_unknown_since: AwareDatetime | None = None
 
 
 class Document(_Model):

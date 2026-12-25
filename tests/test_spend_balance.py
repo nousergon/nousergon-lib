@@ -14,9 +14,9 @@ from pydantic import ValidationError
 
 from nousergon_lib.run_check import derive
 from nousergon_lib.spend import monitor
-from nousergon_lib.spend.balance import burn_per_day
+from nousergon_lib.spend.balance import burn_per_day, state_recorded
 from nousergon_lib.spend.meters import DEEPINFRA_CHECKLIST_URL
-from nousergon_lib.spend.models import BalanceReading, SpendConfig
+from nousergon_lib.spend.models import BalanceReading, RecordedBalanceSource, SpendConfig
 from nousergon_lib.spend.store import DocumentStore
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -74,13 +74,14 @@ class World:
         self.s3 = boto3.client("s3", "us-east-1")
         self.s3.create_bucket(Bucket="example-bucket")
         self.checklist: tuple[int, bytes] = (500, b"")
+        self.cents_spent = 100
 
     def send(self, _session: requests.Session, request: requests.PreparedRequest, **_: object) -> requests.Response:
         response = requests.Response()
         if (request.url or "").startswith(DEEPINFRA_CHECKLIST_URL):
             response.status_code, response._content = self.checklist
         else:
-            month = {"period": "2031.12", "total_cost": 100, "items": []}
+            month = {"period": "2031.12", "total_cost": self.cents_spent, "items": []}
             response.status_code, response._content = 200, json.dumps({"months": [month]}).encode()
         return response
 
@@ -146,12 +147,47 @@ def test_a_suspended_account_is_attention_whatever_its_balance(world: World) -> 
     assert "suspended" in findings["balance:models-credit"]
 
 
+def readings(*points: tuple[float, float]) -> list[BalanceReading]:
+    return [BalanceReading(at=NOW + hours * HOUR, usd=usd, suspended=False) for hours, usd in points]
+
+
 def test_a_top_up_is_not_negative_spend() -> None:
-    readings = [
-        BalanceReading(at=NOW + hours * HOUR, usd=usd, suspended=False)
-        for hours, usd in ((0, 10.0), (12, 4.0), (13, 104.0), (24, 98.0))
-    ]
-    assert burn_per_day(readings, 6.0) == pytest.approx(12.0)
+    # 6 fell in 12 hours and 6 in 11; the hour of the top-up says nothing about the spend.
+    assert burn_per_day(readings((0, 10.0), (12, 4.0), (13, 104.0), (24, 98.0)), 6.0) == pytest.approx(12 / 23 * 24)
+
+
+def test_spend_in_the_interval_of_a_top_up_does_not_dilute_the_burn() -> None:
+    """Counting the top-up's 12 hours as time without spend would make a 6-a-day burn look like 4."""
+    assert burn_per_day(readings((0, 50.0), (12, 47.0), (24, 141.0), (36, 138.0)), 6.0) == pytest.approx(6.0)
+
+
+def test_a_gap_in_the_readings_counts_its_whole_length() -> None:
+    """Missed runs: the fall across the gap is spread over the gap, not over one cadence."""
+    assert burn_per_day(readings((0, 50.0), (1, 49.0), (11, 39.0), (12, 38.0)), 6.0) == pytest.approx(24.0)
+
+
+def test_a_gap_that_holds_a_top_up_does_not_count_toward_a_measured_burn() -> None:
+    assert burn_per_day(readings((0, 50.0), (1, 49.0), (11, 139.0)), 6.0) is None
+    assert burn_per_day(readings((0, 50.0), (1, 49.0), (11, 139.0), (17, 133.0)), 6.0) == pytest.approx(24.0)
+
+
+def test_a_burn_that_stays_unknown_past_its_window_is_unknown_not_ok(world: World) -> None:
+    """Readings too sparse to measure a burn must not leave a draining credit reading ok for good."""
+    cfg = config(credit={**CREDIT, "burn_days": 1.0, "min_burn_hours": 12.0})
+    world.credit(50000)
+    assert world.run(cfg, NOW) == ("ok", {})  # a first reading: the burn is not known yet, and that is fine
+    world.credit(None)
+    for hours in range(1, 25):  # the key is refused for a day, so that first reading leaves the window
+        world.run(cfg, NOW + hours * HOUR)
+    world.credit(49000)
+    status, findings = world.run(cfg, NOW + 25 * HOUR)
+    assert status == "error"
+    assert (
+        "the burn is not measured yet, and has not been since 2031-12-14 15:00 UTC" in findings["balance:models-credit"]
+    )
+    for hours in range(26, 38):  # read each hour again: after 12 hours of readings the burn is measured
+        status, findings = world.run(cfg, NOW + hours * HOUR)
+    assert (status, findings) == ("ok", {})
 
 
 @pytest.mark.parametrize(
@@ -205,6 +241,64 @@ def test_a_credit_about_to_expire_is_attention_even_when_full(world: World) -> N
     assert status == "attention"
     assert "expires on 2031-12-16" in findings["balance:chat-credit"]
     assert config(recorded={**RECORDED, "expires_on": date(2032, 1, 30).isoformat()}).balances
+
+
+@pytest.mark.parametrize(
+    ("warn_days", "expires_on"),
+    [(1.0, "2031-12-15"), (3.0, "2031-12-17")],
+    ids=["warn_days 1, the day before", "exactly warn_days left"],
+)
+def test_a_credit_expiring_exactly_warn_days_from_now_is_attention(warn_days: float, expires_on: str) -> None:
+    """A strict comparison would warn a day late, and with warn_days 1 only on the day it expires."""
+    source = RecordedBalanceSource.model_validate(
+        {**RECORDED, "warn_days": warn_days, "burn_usd_per_day": 0.0, "expires_on": expires_on}, strict=False
+    )
+    measurement = state_recorded(source, NOW)
+    assert measurement.state == "attention"
+    assert f"expires on {expires_on}" in measurement.detail
+
+
+def test_a_credit_expiring_after_warn_days_is_ok() -> None:
+    source = RecordedBalanceSource.model_validate(
+        {**RECORDED, "burn_usd_per_day": 0.0, "expires_on": "2031-12-18"}, strict=False
+    )
+    assert state_recorded(source, NOW).state == "ok"
+
+
+@pytest.mark.parametrize("min_burn_hours", [168.0, 84.5, 200.0])
+def test_a_burn_that_could_never_be_measured_is_refused(min_burn_hours: float) -> None:
+    """At the whole window or more, readings never span it (and a late run breaks equality), so the burn would
+    never be known and only the floor would ever warn."""
+    with pytest.raises(ValidationError, match="min_burn_hours must be at most half of burn_days"):
+        config(credit={**CREDIT, "min_burn_hours": min_burn_hours})
+
+
+def test_a_burn_measured_over_half_its_window_is_accepted() -> None:
+    assert config(credit={**CREDIT, "min_burn_hours": 84.0}).balances
+
+
+def test_a_balance_and_a_budget_line_may_share_a_name(world: World) -> None:
+    """The two are different measurements: neither may hide the other."""
+    world.cents_spent = 1700
+    world.credit(400)
+    status, findings = world.run(config(credit={**CREDIT, "line": "models"}), NOW)
+    assert status == "attention"
+    assert "It passed 80%" in findings["line:models"]
+    assert "$4.00 left" in findings["balance:models"]
+
+
+def test_a_config_written_before_balances_existed_still_loads() -> None:
+    cfg = SpendConfig.model_validate(
+        {
+            "check_id": "example-spend",
+            "checks_bucket": "example-bucket",
+            "cadence_minutes": 60,
+            "grace_minutes": 30,
+            "document": "s3://example-bucket/spend/",
+            "sources": [LINE],
+        }
+    )
+    assert cfg.balances == []
 
 
 def test_a_balance_configured_twice_is_refused() -> None:
