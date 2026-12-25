@@ -42,7 +42,6 @@ from krepis.router import group_for_tier
 # ── Label semantics (mirrors groom_driver.py — contract-tested both sides) ──
 
 LOW_LABEL = "complexity:low"
-MID_LABEL = "complexity:mid"
 HIGH_LABEL = "complexity:high"
 ULTRA_LABEL = "complexity:ultra"
 

@@ -6,7 +6,7 @@ from nousergon_lib.quant.attractiveness import (
     DEFAULT_PILLAR_WEIGHTS,
     PILLAR_ORDER,
     attractiveness_from_factor_profiles,
-    compute_cross_sectional_attractiveness,
+    compute_cross_sectional_attractiveness_with_coverage,
     normalize_pillar_weights,
 )
 
@@ -72,13 +72,13 @@ def test_missing_pillars_renormalize_weights():
         "AAPL": {p: 80.0 if p == "quality" else None for p in PILLAR_ORDER},
         "MSFT": {p: 40.0 if p == "quality" else None for p in PILLAR_ORDER},
     }
-    out = compute_cross_sectional_attractiveness(pillar_scores, DEFAULT_PILLAR_WEIGHTS)
+    out, _ = compute_cross_sectional_attractiveness_with_coverage(pillar_scores, DEFAULT_PILLAR_WEIGHTS)
     assert out["AAPL"]["attractiveness_score"] == 100.0
     assert out["MSFT"]["attractiveness_score"] == 50.0
 
 
 def test_no_usable_pillars_returns_null_score():
-    out = compute_cross_sectional_attractiveness(
+    out, _ = compute_cross_sectional_attractiveness_with_coverage(
         {"ZZZ": dict.fromkeys(PILLAR_ORDER)},
         DEFAULT_PILLAR_WEIGHTS,
     )
@@ -127,7 +127,7 @@ def test_undefined_pillar_is_dropped_from_the_blend_not_voted_as_zero():
     """A degenerate pillar must EXCLUDE itself from the weighted blend and let
     the surviving weights renormalize — not cast a fabricated 0.0 vote that
     drags the blend toward neutral."""
-    out = compute_cross_sectional_attractiveness(
+    out, _ = compute_cross_sectional_attractiveness_with_coverage(
         _degenerate_pillar_scores(), DEFAULT_PILLAR_WEIGHTS
     )
     # `value` contributed nothing at all — no contribution term, and named as
@@ -151,7 +151,7 @@ def test_a_wholly_undefined_ticker_is_excluded_from_the_ranking():
         t: {"quality": 50.0, **{p: None for p in PILLAR_ORDER if p != "quality"}}
         for t in ("AAA", "BBB", "CCC")
     }
-    out = compute_cross_sectional_attractiveness(scores, DEFAULT_PILLAR_WEIGHTS)
+    out, _ = compute_cross_sectional_attractiveness_with_coverage(scores, DEFAULT_PILLAR_WEIGHTS)
     for ticker in scores:
         assert out[ticker]["attractiveness_raw"] is None
         # The terminal percentile IS the ranking. An excluded name gets no
@@ -164,10 +164,6 @@ def test_the_excluded_count_is_published_even_when_it_is_zero():
     """An exclusion nobody can see is the same failure as a fabricated zero
     (principles.md 2.7). The coverage report is emitted UNCONDITIONALLY — a
     healthy run publishes an explicit zero, never silence."""
-    from nousergon_lib.quant.attractiveness import (
-        compute_cross_sectional_attractiveness_with_coverage,
-    )
-
     # Healthy cross-section: nothing excluded, and the count still appears.
     _, coverage = compute_cross_sectional_attractiveness_with_coverage(
         {t: dict(zip(PILLAR_ORDER, [float(10 + i * 7)] * len(PILLAR_ORDER)))
@@ -199,18 +195,3 @@ def test_the_excluded_count_is_published_even_when_it_is_zero():
     assert coverage["n_excluded_undefined"] == 2
     assert coverage["excluded_tickers"] == ["AAA", "BBB"]
     assert coverage["n_scored"] == 0
-
-
-def test_the_plain_entrypoint_stays_a_thin_wrapper_over_the_coverage_one():
-    """One implementation, two renderings — the count can never disagree with
-    the scores it describes."""
-    from nousergon_lib.quant.attractiveness import (
-        compute_cross_sectional_attractiveness_with_coverage,
-    )
-
-    scores = _degenerate_pillar_scores()
-    plain = compute_cross_sectional_attractiveness(scores, DEFAULT_PILLAR_WEIGHTS)
-    detailed, _ = compute_cross_sectional_attractiveness_with_coverage(
-        scores, DEFAULT_PILLAR_WEIGHTS
-    )
-    assert plain == detailed

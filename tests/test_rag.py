@@ -42,7 +42,6 @@ def test_top_level_imports_resolve():
         embed_texts,
         get_connection,
         ingest_document,
-        is_available,
         retrieve,
     )
 
@@ -51,7 +50,6 @@ def test_top_level_imports_resolve():
     for name, obj in [
         ("coerce_embedding", coerce_embedding),
         ("get_connection", get_connection),
-        ("is_available", is_available),
         ("embed_texts", embed_texts),
         ("retrieve", retrieve),
         ("ingest_document", ingest_document),
@@ -194,17 +192,6 @@ def test_document_exists_accepts_external_id():
 
     assert "external_id" in inspect.signature(document_exists).parameters
     assert "external_id" in inspect.signature(ingest_document).parameters
-
-
-def test_is_available_safe_when_db_unreachable(monkeypatch):
-    """is_available() must never raise — it's a probe, not an assertion."""
-    from nousergon_lib.rag import is_available
-
-    # Force RAG_DATABASE_URL to a guaranteed-unreachable target. The probe
-    # should swallow the connection error and return False.
-    monkeypatch.setenv("RAG_DATABASE_URL", "postgresql://nope:nope@localhost:1/nope")
-    result = is_available()
-    assert result is False
 
 
 def test_no_bare_rag_imports_in_lib():

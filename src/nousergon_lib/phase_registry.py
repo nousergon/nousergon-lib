@@ -2,31 +2,25 @@
 nousergon_lib.phase_registry — reusable phase-execution framework for the
 Saturday/weekday spot pipelines.
 
-Shared phase markers, per-phase watchdogs, three-way outcomes and
-artifact-validated checkpoints prevent orchestration implementations drifting.
+Shared phase markers, per-phase watchdogs and artifact-validated checkpoints
+prevent orchestration implementations drifting.
 
-The two backtester couplings are generalized for cross-repo use:
-
-* **Marker key prefix** is injectable — ``PhaseRegistry(marker_prefix=...)``
-  writes ``{marker_prefix}/{date}/.phases/{phase}.json`` (backtester passes
-  ``"backtest"`` to keep its existing S3 keys; data/predictor pass their own).
-* **Hard-caps file** — ``load_phase_hard_caps(path)`` resolves ``path`` as given
-  (absolute or CWD-relative); no repo-root ``__file__`` magic.
+The marker key prefix is injectable — ``PhaseRegistry(marker_prefix=...)``
+writes ``{marker_prefix}/{date}/.phases/{phase}.json`` (backtester passes
+``"backtest"`` to keep its existing S3 keys; data/predictor pass their own).
 
 The structured ``PHASE_START``/``PHASE_END`` log lines are unchanged, so existing
 CloudWatch/SSM greps on the ``PHASE_START ``/``PHASE_END `` prefix keep working;
 the logger NAME is configurable so a consumer can preserve its own logging
 config (the backtester passes ``"backtest.phase"``).
 
-Public surface: ``PhaseStatus``, ``PhaseOutcome``, ``PhaseRegistry``,
-``PhaseContext``, ``PhaseTimeoutError``, ``phase``, ``load_phase_hard_caps``,
+Public surface: ``PhaseRegistry``, ``PhaseContext``, ``PhaseTimeoutError``, ``phase``,
 ``MARKER_SCHEMA_VERSION``, ``REHEARSAL_EXECUTION_PREFIX``.
 """
 
 from __future__ import annotations
 
 import _thread
-import enum
 import faulthandler
 import json
 import logging
@@ -36,13 +30,10 @@ import threading
 import time
 from collections.abc import Generator, Iterable, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Callable, Protocol, TypeAlias, cast
 
 import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-import yaml
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
 
 from nousergon_lib import rehearsal
@@ -79,66 +70,6 @@ def _client_error_code(exc: ClientError) -> str:
 DEFAULT_PHASE_LOGGER = "nousergon_lib.phase"
 
 MARKER_SCHEMA_VERSION = 1
-
-
-# ── Phase outcome taxonomy (3-way: SUCCESS | EMPTY | FAILURE) ────────────────
-#
-# Binary ok/fail is WRONG because it forces the EMPTY case into a harmful
-# answer (treat-as-success silently drops a result; treat-as-failure kills the
-# whole pipeline when a gate merely did its job).
-#
-#   SUCCESS — produced its declared admissible result.
-#   EMPTY   — ran correctly, produced NO admissible result (e.g. all combos
-#             gated out). A first-class FINDING, surfaced LOUDLY so a suspicious
-#             degeneracy is never silent, but downstream no-ops gracefully.
-#   FAILURE — an infra/contract break (absent input, exception, contract
-#             violation). Fatal, fail-loud.
-
-
-class PhaseStatus(enum.Enum):
-    """3-way phase outcome."""
-
-    SUCCESS = "success"
-    EMPTY = "empty"
-    FAILURE = "failure"
-
-
-@dataclass
-class PhaseOutcome:
-    """Structured result of running (or classifying) a pipeline stage.
-
-    ``status`` is the load-bearing field; the rest are observability so a
-    degenerate run is legible at a glance. ``reason`` is the human/log message;
-    ``degeneracy_reason`` names *why* an EMPTY produced nothing;
-    ``n_inputs``/``n_admissible`` quantify the gating; ``artifacts_written``
-    records what hit S3.
-    """
-
-    status: PhaseStatus
-    phase: str
-    reason: str = ""
-    n_inputs: int | None = None
-    n_admissible: int | None = None
-    degeneracy_reason: str | None = None
-    artifacts_written: list[str] = field(default_factory=list)
-    detail: _JsonDict = field(default_factory=dict)
-
-    @property
-    def is_empty(self) -> bool:
-        return self.status is PhaseStatus.EMPTY
-
-    def to_dict(self) -> _JsonDict:
-        """JSON-serializable record for structured logging / markers."""
-        return {
-            "status": self.status.value,
-            "phase": self.phase,
-            "reason": self.reason,
-            "n_inputs": self.n_inputs,
-            "n_admissible": self.n_admissible,
-            "degeneracy_reason": self.degeneracy_reason,
-            "artifacts_written": list(self.artifacts_written),
-            "detail": dict(self.detail),
-        }
 
 
 # ── Phase markers ────────────────────────────────────────────────────────────
@@ -643,52 +574,3 @@ class PhaseContext:
         if not isinstance(s3_key, str) or not s3_key:  # pyright: ignore[reportUnnecessaryIsInstance]  # runtime guard: untyped callers pass anything
             raise ValueError(f"record_artifact: expected non-empty str, got {s3_key!r}")
         self._artifact_keys.add(s3_key)
-
-
-def load_phase_hard_caps(
-    path: str | Path,
-    *,
-    caps_key: str = "full_run_hard_caps_seconds",
-) -> dict[str, float]:
-    """Load per-phase hard caps (seconds) from the ``caps_key`` block of a YAML
-    file. Returns an empty dict if the file or block is absent (watchdog stays
-    off — no behavior change).
-
-    ``path`` is resolved as given (absolute, or relative to the current working
-    directory) — the caller owns path resolution (no repo-root assumption), so
-    the same loader works from any consuming repo. Keyed by phase name; values
-    are floats. Non-numeric entries are dropped with a loud log.
-    """
-    p = Path(path)
-    if not p.exists():
-        logger.info("phase hard-caps file not found at %s — no phase watchdogs", p)
-        return {}
-    try:
-        with open(p) as f:
-            # Not shape-checked: a non-mapping top level raises at ``.get`` below, as before.
-            data = cast("dict[str, object]", yaml.safe_load(f) or {})
-    except Exception as exc:
-        logger.warning(
-            "phase hard-caps file at %s failed to parse: %s — no phase watchdogs",
-            p, exc,
-        )
-        return {}
-    caps_raw: object = data.get(caps_key) or {}
-    if not isinstance(caps_raw, dict):
-        logger.warning(
-            "phase hard-caps: %s is not a dict (got %s) — no phase watchdogs",
-            caps_key, type(caps_raw).__name__,
-        )
-        return {}
-    caps = cast("dict[object, object]", caps_raw)
-    out: dict[str, float] = {}
-    for name, cap in caps.items():
-        try:
-            # float() raising TypeError/ValueError on a non-numeric cap is the check.
-            out[str(name)] = float(cast("str | float", cap))
-        except (TypeError, ValueError):
-            logger.warning(
-                "phase hard-caps: phase %r has non-numeric cap %r — skipping",
-                name, cap,
-            )
-    return out

@@ -329,11 +329,6 @@ class Environment:
         if route not in self._spec.trader.routing_allowed:
             raise RoutingNotAllowedError(f"environment {self.name!r} does not allow order route {route!r}")
 
-    def schedule_et(self, role: str) -> tuple[str, str]:
-        """``(days, "HH:MM")`` in America/New_York for a declared schedule."""
-        s = _lookup("schedule", self._spec.schedules_et, role, self.name)
-        return s.days, s.time_et
-
     def roles(self, section: str) -> list[str]:
         """Declared role names of one section (``buckets``, ``stacks``, ...)."""
         mapping = getattr(self._spec, section, None)

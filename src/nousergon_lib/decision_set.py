@@ -27,7 +27,7 @@ The funnel was never a funnel. This module makes it one, by construction:
 
     attractiveness rank over the full board
       → top ``ATTRACTIVENESS_FEED_TOP_N`` (60)   the feed / evidence set
-        → top ``PREDICTOR_CUT_TOP_N`` (20)       the scored set
+        → top 20 (the predictor's cut)           the scored set
 
 ``assert_cut_nests`` is the invariant that catches that. It reads the
 membership artifact alone — no ranking re-derivation, no producer knowledge.
@@ -53,7 +53,6 @@ from typing import cast
 
 __all__ = [
     "ATTRACTIVENESS_FEED_TOP_N",
-    "PREDICTOR_CUT_TOP_N",
     "FEED_CUT_NAME",
     "DecisionSetContractError",
     "predictor_cut_name",
@@ -72,7 +71,6 @@ win must not be confounded between selection rule and breadth), and to Think
 Tank's ``thinktank/run.py::GAP_FILL_TOP_N``.
 """
 
-PREDICTOR_CUT_TOP_N = 20
 """Width of the cut actually scored by the predictor — the head of the feed
 set. Count-matched to Think Tank's ``CHALLENGER_TOP_N`` so champion and
 challenger submit at equal breadth."""

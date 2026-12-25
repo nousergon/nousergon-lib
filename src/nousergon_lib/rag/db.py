@@ -8,7 +8,6 @@ Requires: RAG_DATABASE_URL environment variable (Neon pooled connection string).
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Protocol, cast
@@ -20,23 +19,13 @@ from pgvector.psycopg2 import register_vector
 
 if TYPE_CHECKING:  # pragma: no cover
     from numpy.typing import NDArray
-    from psycopg2.extensions import connection, cursor
-
-logger = logging.getLogger(__name__)
+    from psycopg2.extensions import connection
 
 
 class _ToNumpy(Protocol):
     """A ``pgvector.Vector`` (or anything else exposing ``to_numpy``)."""
 
     def to_numpy(self) -> object: ...
-
-
-class _ExecuteBatch(Protocol):
-    """``psycopg2.extras.execute_batch``, whose bundled stub leaves every parameter untyped."""
-
-    def __call__(
-        self, cur: cursor, sql: str, argslist: Sequence[Sequence[object]], page_size: int = 100
-    ) -> None: ...
 
 
 def coerce_embedding(value: object) -> NDArray[np.float32]:
@@ -138,28 +127,3 @@ def execute_query(sql: str, params: Sequence[object] = ()) -> list[dict[str, obj
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(sql, params)
             return [dict(row) for row in cur.fetchall()]
-
-
-def execute_batch(sql: str, params_list: Sequence[Sequence[object]]) -> None:
-    """Execute a batch of INSERT statements efficiently."""
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cast(_ExecuteBatch, psycopg2.extras.execute_batch)(cur, sql, params_list, page_size=100)
-
-
-def is_available() -> bool:
-    """Check if the RAG database is reachable. Never raises.
-
-    Currently has zero callers in the ingestion pipeline, which calls
-    ``get_connection()`` directly and hard-fails on connect errors (correct
-    behavior while the system is unstable). Kept in the module in case
-    retrieval-side consumers want a non-raising probe.
-    """
-    try:
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1")
-        return True
-    except Exception as e:
-        logger.warning("RAG database unavailable: %s", e)
-        return False

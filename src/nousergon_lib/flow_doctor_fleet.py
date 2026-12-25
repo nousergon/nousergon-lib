@@ -87,13 +87,6 @@ _FLEET_TELEGRAM_TOPIC_SPECS: Mapping[FleetTelegramTopic, FleetTelegramTopicSpec]
     ),
 }
 
-# Executor daemon: error mirror + trade fills + ops degradation.
-EXECUTOR_FLOW_DOCTOR_TELEGRAM_TOPICS: tuple[FleetTelegramTopic, ...] = (
-    FleetTelegramTopic.CRITICAL,
-    FleetTelegramTopic.OPS_HEALTH,
-    FleetTelegramTopic.TRADES,
-)
-
 # External observers / SF notifiers (T2): pipeline milestones + critical mirror.
 PIPELINE_OBSERVER_TELEGRAM_TOPICS: tuple[FleetTelegramTopic, ...] = (
     FleetTelegramTopic.CRITICAL,
@@ -157,28 +150,12 @@ def fleet_telegram_notifier_dicts(
     ]
 
 
-def fleet_telegram_ssm_params() -> dict[str, str]:
-    """Map env var → SSM parameter path for ops seeding (values NOT in git)."""
-    return {
-        spec.thread_id_env: spec.ssm_param
-        for spec in _FLEET_TELEGRAM_TOPIC_SPECS.values()
-    }
-
-
-def trade_alert_dedup_key(action: str, ticker: str, shares: int, price: float) -> str:
-    """Stable dedup key for a single fill notification (same fill, one ping)."""
-    return f"executor:trade:{action}:{ticker}:{shares}:{price:.4f}"
-
-
 __all__ = [
-    "EXECUTOR_FLOW_DOCTOR_TELEGRAM_TOPICS",
     "PIPELINE_OBSERVER_TELEGRAM_TOPICS",
     "FleetTelegramTopic",
     "FleetTelegramTopicSpec",
     "fleet_telegram_notifier_dict",
     "fleet_telegram_notifier_dicts",
-    "fleet_telegram_ssm_params",
     "fleet_telegram_thread_id_env",
     "fleet_telegram_topic_spec",
-    "trade_alert_dedup_key",
 ]

@@ -8,33 +8,21 @@ import tempfile
 import pytest
 
 from nousergon_lib.flow_doctor_fleet import (
-    EXECUTOR_FLOW_DOCTOR_TELEGRAM_TOPICS,
     FleetTelegramTopic,
     fleet_telegram_notifier_dicts,
-    fleet_telegram_ssm_params,
-    trade_alert_dedup_key,
+    fleet_telegram_thread_id_env,
 )
+
+TOPICS = (FleetTelegramTopic.CRITICAL, FleetTelegramTopic.OPS_HEALTH, FleetTelegramTopic.TRADES)
 
 
 def test_fleet_topic_specs_cover_all_enum_members():
-    assert len(fleet_telegram_ssm_params()) == len(FleetTelegramTopic)
     for topic in FleetTelegramTopic:
-        env = f"FLOW_DOCTOR_TELEGRAM_THREAD_{topic.value.upper()}"
-        assert env in fleet_telegram_ssm_params()
-
-
-def test_executor_profile_has_critical_ops_health_and_trades():
-    assert EXECUTOR_FLOW_DOCTOR_TELEGRAM_TOPICS == (
-        FleetTelegramTopic.CRITICAL,
-        FleetTelegramTopic.OPS_HEALTH,
-        FleetTelegramTopic.TRADES,
-    )
+        assert fleet_telegram_thread_id_env(topic) == f"FLOW_DOCTOR_TELEGRAM_THREAD_{topic.value.upper()}"
 
 
 def test_notifier_dicts_use_env_thread_ids_and_severity_gates():
-    critical, ops, trades = fleet_telegram_notifier_dicts(
-        EXECUTOR_FLOW_DOCTOR_TELEGRAM_TOPICS
-    )
+    critical, ops, trades = fleet_telegram_notifier_dicts(TOPICS)
     assert critical["message_thread_id"] == "${FLOW_DOCTOR_TELEGRAM_THREAD_CRITICAL}"
     assert critical["notify_on"] == ["critical"]
     assert ops["notify_on"] == ["error", "warning"]
@@ -56,9 +44,7 @@ def test_flow_doctor_from_config_accepts_fleet_telegram_notifiers():
             fd = flow_doctor.FlowDoctor.from_config(
                 flow_name="fleet-test",
                 store={"type": "sqlite", "path": f.name},
-                notify=fleet_telegram_notifier_dicts(
-                    EXECUTOR_FLOW_DOCTOR_TELEGRAM_TOPICS
-                ),
+                notify=fleet_telegram_notifier_dicts(TOPICS),
             )
         finally:
             for key in (
@@ -76,9 +62,3 @@ def test_flow_doctor_from_config_accepts_fleet_telegram_notifiers():
         n.message_thread_id for n in fd._notifiers if n.message_thread_id is not None
     )
     assert thread_ids == [1, 2, 3]
-
-
-def test_trade_alert_dedup_key_is_stable():
-    assert trade_alert_dedup_key("BUY", "AAPL", 10, 150.0) == (
-        "executor:trade:BUY:AAPL:10:150.0000"
-    )

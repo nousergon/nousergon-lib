@@ -3,21 +3,11 @@
 Validates:
 - ``fallback_research_date_keys`` — weekday skipping, sentinel
   fallback, malformed date handling, configurable max_weekdays.
-- ``try_read_s3_json`` — happy path, NoSuchKey, AccessDenied,
-  malformed JSON, auth errors that must propagate.
 """
 from __future__ import annotations
 
-import json
-
-import boto3
-import pytest
-from botocore.exceptions import ClientError
-from moto import mock_aws
-
 from nousergon_lib.signals import (
     fallback_research_date_keys,
-    try_read_s3_json,
 )
 
 # ── fallback_research_date_keys ──────────────────────────────────────
@@ -66,74 +56,3 @@ class TestFallbackResearchDateKeys:
     def test_empty_date_str_falls_back_to_sentinel(self):
         keys = fallback_research_date_keys("")
         assert keys == ["signals/latest.json"]
-
-
-# ── try_read_s3_json ────────────────────────────────────────────────
-
-
-@pytest.fixture
-def s3():
-    with mock_aws():
-        conn = boto3.client("s3", region_name="us-east-1")
-        conn.create_bucket(Bucket="test-bucket")
-        yield conn
-
-
-class TestTryReadS3Json:
-
-    def test_reads_existing_json(self, s3):
-        s3.put_object(Bucket="test-bucket", Key="signals/2026-07-20/signals.json",
-                      Body=json.dumps({"market_regime": "bullish"}))
-        result = try_read_s3_json(s3, "test-bucket", "signals/2026-07-20/signals.json")
-        assert result == {"market_regime": "bullish"}
-
-    def test_returns_none_on_no_such_key(self, s3):
-        result = try_read_s3_json(s3, "test-bucket", "signals/nonexistent/signals.json")
-        assert result is None
-
-    def test_returns_none_on_access_denied(self, s3):
-        """Simulate AccessDenied via a key that exists but with a
-        different credential — moto doesn't enforce real IAM, so we
-        mock the ClientError directly in a unit context.
-        """
-        # We can't easily make moto return 403, so verify the code-path
-        # by checking the Python exception handling logic.
-
-        class MockClient:
-            def get_object(self, Bucket, Key):
-                raise ClientError(
-                    {"Error": {"Code": "AccessDenied", "Message": "Access Denied"}},
-                    "GetObject",
-                )
-
-        result = try_read_s3_json(MockClient(), "b", "k")
-        assert result is None
-
-    def test_returns_none_on_malformed_body(self, s3):
-        s3.put_object(Bucket="test-bucket", Key="signals/bad.json",
-                      Body=b"not json")
-        result = try_read_s3_json(s3, "test-bucket", "signals/bad.json")
-        assert result is None
-
-    def test_raises_on_credential_error(self):
-        """A ClientError with a code other than the expected miss codes
-        must propagate — we never silently eat an auth infrastructure
-        failure.
-        """
-        from botocore.exceptions import ClientError
-
-        class MockClient:
-            def get_object(self, Bucket, Key):
-                raise ClientError(
-                    {"Error": {"Code": "ExpiredToken", "Message": "Token expired"}},
-                    "GetObject",
-                )
-
-        with pytest.raises(ClientError):
-            try_read_s3_json(MockClient(), "b", "k")
-
-    def test_empty_body_returns_none(self, s3):
-        s3.put_object(Bucket="test-bucket", Key="empty/signals.json",
-                      Body=b"")
-        result = try_read_s3_json(s3, "test-bucket", "empty/signals.json")
-        assert result is None

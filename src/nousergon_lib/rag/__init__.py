@@ -32,7 +32,7 @@ try:
 except ImportError:
     pass  # python-dotenv not installed (e.g. Lambda) — env vars set externally
 
-from .db import coerce_embedding, get_connection, is_available
+from .db import coerce_embedding, get_connection
 from .embeddings import embed_texts
 from .retrieval import (
     document_exists,
@@ -49,7 +49,6 @@ from .retrieval import (
 __all__ = [
     "coerce_embedding",
     "get_connection",
-    "is_available",
     "embed_texts",
     "retrieve",
     "ingest_document",

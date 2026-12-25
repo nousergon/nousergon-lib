@@ -171,7 +171,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 
 ### Made for Nous Ergon's own systems
 
-- `agent_schemas`, `contracts` †: Shapes of model output and exchanged files.
+- `contracts` †: Shapes of exchanged files.
 - `signals`, `universe`, `decision_set`: Read the signals file; which tickers are in scope.
 - `config`: Find an experiment's config file.
 - `pipeline_status`, `rehearsal`, `health`: State of the pipelines, test runs, and module health files.

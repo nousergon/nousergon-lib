@@ -95,8 +95,8 @@ MACRO_LIB = "macro"
 
 # Preliminary/intraday values library. Physically SEPARATE from ``universe``
 # so a "published"/"final" price read never touches intraday rows. Producers
-# (intraday/preliminary collectors) write here directly via
-# ``open_preliminary_lib``; nothing in the settled read path opens it.
+# (intraday/preliminary collectors) write here directly; nothing in the
+# settled read path opens it.
 PRELIMINARY_LIB = "preliminary"
 
 # Point-in-time constituent membership map, written weekly by the
@@ -300,33 +300,6 @@ def open_macro_lib(
     except Exception as exc:
         raise RuntimeError(
             f"ArcticDB {MACRO_LIB!r} library open failed on bucket "
-            f"{bucket!r} (uri={arctic_uri(bucket, region=region)}): {exc}"
-        ) from exc
-
-
-def open_preliminary_lib(
-    bucket: str, *, region: str | None = None, create_if_missing: bool = False
-) -> Library:
-    """Open the ``preliminary`` library on ``bucket``.
-
-    Structurally separate from :data:`UNIVERSE_LIB`: the physical-library
-    split that lets intraday/preliminary values exist without any risk of
-    a "final report" consumer accidentally reading them. Producers writing
-    intraday/preliminary ticks call this directly; nothing that reads for a
-    published artifact should.
-
-    Raises ``RuntimeError`` on any library-open failure, matching
-    :func:`open_universe_lib` / :func:`open_macro_lib`.
-
-    ``create_if_missing`` defaults to ``False`` (read-only-by-default
-    convention); a producer that bootstraps a fresh bucket passes ``True``.
-    """
-    arctic = open_arctic(bucket, region=region)
-    try:
-        return arctic.get_library(PRELIMINARY_LIB, create_if_missing=create_if_missing)
-    except Exception as exc:
-        raise RuntimeError(
-            f"ArcticDB {PRELIMINARY_LIB!r} library open failed on bucket "
             f"{bucket!r} (uri={arctic_uri(bucket, region=region)}): {exc}"
         ) from exc
 

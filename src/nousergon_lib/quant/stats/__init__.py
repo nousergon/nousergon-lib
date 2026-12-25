@@ -2,7 +2,7 @@
 
 Install ``nousergon-lib[quant-stats]``.
 
-  - ``dsr``               — Probabilistic and Deflated Sharpe (López de Prado)
+  - ``dsr``               — Probabilistic Sharpe (López de Prado)
 """
 
 from __future__ import annotations

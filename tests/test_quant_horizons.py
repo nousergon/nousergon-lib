@@ -88,7 +88,6 @@ class TestAbsorbedBacktesterConstants:
         # _SKILL_TARGET = {"beat_spy_5d": "return_5d", "beat_spy_21d": "log_alpha_21d"}
         assert DEFAULT_POLICY.skill_target_column(5) == "return_5d"
         assert DEFAULT_POLICY.skill_target_column(21) == "log_alpha_21d"
-        assert horizons.skill_target_column(21) == "log_alpha_21d"
 
 
 class TestPrimaryGuardrails:

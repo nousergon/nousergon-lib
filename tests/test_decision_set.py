@@ -10,7 +10,6 @@ import pytest
 from nousergon_lib.decision_set import (
     ATTRACTIVENESS_FEED_TOP_N,
     FEED_CUT_NAME,
-    PREDICTOR_CUT_TOP_N,
     DecisionSetContractError,
     assert_cut_nests,
     cut_tickers,
@@ -38,11 +37,6 @@ def _membership(**cuts) -> dict:
 def test_feed_cut_name_is_derived_from_the_width_not_a_second_literal():
     assert FEED_CUT_NAME == f"attractiveness_top_{ATTRACTIVENESS_FEED_TOP_N}"
     assert FEED_CUT_NAME == "attractiveness_top_60"
-
-
-def test_predictor_cut_is_narrower_than_the_feed_set():
-    # The funnel only means something if the head is strictly smaller.
-    assert PREDICTOR_CUT_TOP_N < ATTRACTIVENESS_FEED_TOP_N
 
 
 # ── predictor_cut_name ───────────────────────────────────────────────

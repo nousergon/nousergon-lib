@@ -35,15 +35,13 @@ BLEND teacher versions.
 
 **Public surface:** :data:`SFT_SCHEMA_VERSION`, :class:`SftRecord`,
 :class:`SftProvenance`, :func:`build_record`, :func:`content_hash`,
-:func:`record_content_hash`, :func:`dedup`,
-:func:`to_json_bytes`, :func:`to_jsonl_bytes`.
+:func:`to_json_bytes`.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable, Sequence
 from typing import Literal, TypeAlias, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -69,10 +67,7 @@ __all__ = [
     "SftRecord",
     "build_record",
     "content_hash",
-    "record_content_hash",
-    "dedup",
     "to_json_bytes",
-    "to_jsonl_bytes",
 ]
 
 
@@ -189,35 +184,6 @@ def build_record(
     return cast(JsonObject, record.model_dump())
 
 
-def record_content_hash(rec: JsonObject) -> str:
-    """The record's dedup key — the stored ``provenance.content_hash`` (v3) if
-    present, else computed from ``input_messages`` (v1/v2 back-compat)."""
-    prov = rec.get("provenance")
-    if isinstance(prov, dict):
-        stored_hash = prov.get("content_hash")
-        if isinstance(stored_hash, str) and stored_hash:
-            return stored_hash
-    return content_hash(rec.get("input_messages"))
-
-
-def dedup(records: Iterable[JsonObject]) -> list[JsonObject]:
-    """Collapse records sharing a ``content_hash`` to one, keeping the EARLIEST
-    (min ``captured_at``) — so a REPLAY mint never displaces the original LIVE
-    trace of the same teacher call. Output is ordered by ``captured_at``.
-    """
-    by_hash: dict[str, JsonObject] = {}
-    for rec in records:
-        h = record_content_hash(rec)
-        prior = by_hash.get(h)
-        if prior is None or _captured(rec) < _captured(prior):
-            by_hash[h] = rec
-    return sorted(by_hash.values(), key=_captured)
-
-
-def _captured(rec: JsonObject) -> str:
-    return str(rec.get("captured_at") or rec.get("timestamp") or "")
-
-
 def _as_dict(record: SftRecord | JsonObject) -> JsonObject:
     return cast(JsonObject, record.model_dump()) if isinstance(record, SftRecord) else record
 
@@ -225,8 +191,3 @@ def _as_dict(record: SftRecord | JsonObject) -> JsonObject:
 def to_json_bytes(record: SftRecord | JsonObject) -> bytes:
     """Serialize one record to a single JSON object (object-per-call layout)."""
     return json.dumps(_as_dict(record), default=str).encode("utf-8")
-
-
-def to_jsonl_bytes(records: Sequence[SftRecord | JsonObject]) -> bytes:
-    """Serialize many records to newline-delimited JSON (JSONL-per-run layout)."""
-    return "\n".join(json.dumps(_as_dict(r), default=str) for r in records).encode("utf-8")
