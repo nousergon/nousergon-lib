@@ -107,6 +107,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `box_units` †: The state, memory and CPU of a host's systemd units.
 - `preflight`: Check environment variables, S3 and ArcticDB before a job starts.
 - `artifact_freshness`: Find S3 files that are missing or late.
+- `pg_schema`: The SQL that makes a Postgres schema only when it is missing, for a login that may not make one.
 - `artifact_resolution`: Find the newest dated S3 file within a window.
 - `run_identity`, `run_manifest`: Run ids, and one record of what each run read, wrote and cost.
 - `phase_registry`: Run a long job in phases with checkpoints and time limits.

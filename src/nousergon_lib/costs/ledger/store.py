@@ -26,6 +26,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Protocol, cast
 
+from nousergon_lib.pg_schema import create_schema
+
 Values = tuple[object, ...]
 RowKey = tuple[object, object]
 
@@ -169,7 +171,7 @@ class Statements:
 
     @property
     def create_schema(self) -> str:
-        return f"CREATE SCHEMA IF NOT EXISTS {self.schema}"
+        return create_schema(self.schema)
 
     @property
     def create_cost(self) -> str:
@@ -302,7 +304,7 @@ class Statements:
 
     @property
     def create_console(self) -> str:
-        return f"CREATE SCHEMA IF NOT EXISTS {self.console}"
+        return create_schema(self.console)
 
     @property
     def view_marks(self) -> str:
@@ -372,6 +374,7 @@ class Statements:
         """Statements allowed by their exact text only: the schema changes (nullable columns, nothing
         dropped), the console's views and their lookups, and the two deletes of the console's tables."""
         return (
+            self.create_schema,
             *self.added_columns,
             self.present_columns,
             self.clear_lines,
@@ -389,8 +392,6 @@ class Statements:
         sql = re.sub(r"'[a-z_]*'", "''", query.lower()).strip()
         if re.search(r"[;\"$]|--|/\*|\b(drop|truncate|grant|revoke|alter|copy|call|execute|delete|returning)\b", sql):
             raise ValueError("statement outside the cost ledger fence")
-        if sql == self.create_schema.lower():
-            return
         if not re.match(r"^(create table if not exists|insert into|select)\s", sql):
             raise ValueError("unsupported cost ledger operation")
         refs = re.findall(r"\b(?:table if not exists|into|from|join)\s+([^\s(,]+)", sql)

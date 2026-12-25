@@ -39,6 +39,7 @@ from nousergon_lib.costs.ledger.store import (
 )
 from nousergon_lib.costs.ledger.usage import Reading, collect_usage, usage_row, usage_rows, usage_values
 from nousergon_lib.costs.ledger.window import write_window
+from nousergon_lib.pg_schema import create_schema
 
 UTC = timezone.utc
 FIXTURES = Path(__file__).parent / "fixtures" / "cost_ledger"
@@ -1266,7 +1267,7 @@ def test_unchanged_views_are_not_made_again_and_every_run_keeps_a_health_line(
     later = run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))
     assert (later["postgres"], later["console"]) == ("unchanged", "written")
     assert len(db.health) == 3
-    assert not any(q.startswith(("CREATE OR REPLACE VIEW", "COMMENT", "CREATE SCHEMA")) for q in db.sql)
+    assert not any(q.startswith(("CREATE OR REPLACE VIEW", "COMMENT", "DO $$ BEGIN")) for q in db.sql)
     assert not any(q.startswith("ALTER") or "information_schema" in q for q in db.sql)
 
 
@@ -1339,6 +1340,7 @@ def test_the_fence_admits_the_console_statements_by_exact_text_only() -> None:
         "CREATE OR REPLACE VIEW console.other AS SELECT line_id FROM example.cost_line_day_shadow",
         "COMMENT ON VIEW console.cost_day IS 'x'",
         "CREATE SCHEMA IF NOT EXISTS other",
+        create_schema("other"),
         "DROP VIEW console.cost_day",
     ):
         with pytest.raises(ValueError):
