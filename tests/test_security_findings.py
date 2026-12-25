@@ -141,16 +141,15 @@ def test_each_source_is_routed_apart_through_its_condition() -> None:
                          "condition": "security_patch"}]
 
 
-def test_a_configured_host_without_a_patch_scan_makes_patch_unknown_not_clean() -> None:
-    config = CONFIG.model_copy(update={"hosts": ["i-0", "i-gone"]})
-    patch = by_key(sf.measure(config, NOW, CLEAN_GITHUB, Ecr({"app": complete()}), Ssm(PATCHED)))["patch"]
-    assert patch.state == "unknown" and "i-gone: no patch scan since" in patch.detail
-
-
-def test_a_patch_scan_older_than_the_cadence_is_unknown_not_a_current_clean_result() -> None:
-    stale = Ssm([{**PATCHED[0], "OperationEndTime": NOW - timedelta(days=8)}])
-    patch = by_key(sf.measure(CONFIG, NOW, CLEAN_GITHUB, Ecr({"app": complete()}), stale))["patch"]
-    assert patch.state == "unknown" and "i-0: no patch scan since" in patch.detail
+def test_a_host_without_a_current_clean_patch_scan_is_not_scanned_and_old_findings_still_count() -> None:
+    config = CONFIG.model_copy(update={"hosts": ["i-0", "i-old", "i-known", "i-none"]})
+    old = NOW - timedelta(days=8)
+    ssm = Ssm([PATCHED[0], {**PATCHED[0], "InstanceId": "i-old", "OperationEndTime": old},
+               {**PATCHED[0], "InstanceId": "i-known", "MissingCount": 2, "OperationEndTime": old}])
+    patch = by_key(sf.measure(config, NOW, CLEAN_GITHUB, Ecr({"app": complete()}), ssm))["patch"]
+    assert patch.state == "attention" and "i-0" not in patch.detail
+    assert "i-old (1 not scanned)" in patch.detail and "i-none (1 not scanned)" in patch.detail
+    assert "i-known (2 missing)" in patch.detail
 
 
 def test_a_clean_image_scan_older_than_the_cadence_is_not_scanned_but_its_findings_still_count() -> None:
