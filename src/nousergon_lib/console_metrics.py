@@ -649,6 +649,57 @@ class Options:
     publish: bool
 
 
+@dataclass(frozen=True)
+class _Read:
+    """What one read of the results found: the checks, their results, their metric rows and what is shown."""
+
+    components: list[Component]
+    results: dict[str, Result]
+    workflows: dict[str, Result]
+    metric_rows: list[MetricDay]
+    unreadable: dict[str, str]
+    shown: dict[str, Result]
+
+
+class _Stated:
+    """States a key of the run's verdict, for the one run ``run_id`` observed at ``now``."""
+
+    def __init__(self, options: Options, run_id: str, now: datetime) -> None:
+        self._options = options
+        self._run_id = run_id
+        self._now = now
+
+    def __call__(self, key: str, ok: bool, detail: str) -> Measurement:
+        step_log(self._options.check_id, key, self._run_id, state="ok" if ok else "unknown", detail=detail)
+        return Measurement(key=key, state="ok" if ok else "unknown", detail=detail, observed_at=self._now,
+                           max_age=MAX_AGE, final_at=self._now)
+
+
+def _read_all(options: Options, s3: _S3, client: Callable[[str], object], found: list[Component], now: datetime) -> _Read:
+    """Read every check's result, the alarms, the workflows and what the last ``rows.json`` shows.
+
+    Its errors pass through to :func:`measure`, which reports no result as read.
+    """
+    results, metric_rows, unreadable = read_results(s3, options.bucket, found)
+    if any(item.alarms for item in found):
+        alarmed, unread = read_alarms(lambda: cast("_CloudWatch", client("cloudwatch")), found, now)
+        results, unreadable = {**results, **alarmed}, {**unreadable, **unread}
+    workflows: dict[str, Result] = {}
+    kept = list(unreadable)
+    if check := options.workflow_check:
+        found = pointed_to(check, found, {*results, *unreadable})
+        keys = {item.state_from for item in found if item.state_from.startswith(f"{check}/")}
+        try:
+            graded = read_workflows(s3, options.bucket, check, results[check].cadence_minutes if check in results else None)
+            workflows = {key: graded[key] for key in keys & graded.keys()}
+        except (ClientError, FileNotFoundError, ValueError) as exc:
+            unreadable = {f"{check}/rows.json": type(exc).__name__, **unreadable}
+            kept += sorted(keys)
+        results = {**results, **workflows}
+    shown = {**last_results(s3, options.bucket, options.check_id, set(kept) - results.keys()), **results}
+    return _Read(found, results, workflows, metric_rows, unreadable, shown)
+
+
 def measure(options: Options, now: datetime) -> list[Measurement]:
     """Read the registry and the results, write them, and state each expected key."""
     run_id = uuid4().hex
@@ -656,11 +707,7 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     database_url = required_env("DATABASE_URL") if options.publish else ""
     boto3 = importlib.import_module("boto3")
     s3 = cast("_S3", boto3.client("s3"))
-
-    def stated(key: str, ok: bool, detail: str) -> Measurement:
-        step_log(options.check_id, key, run_id, state="ok" if ok else "unknown", detail=detail)
-        return Measurement(key=key, state="ok" if ok else "unknown", detail=detail, observed_at=now, max_age=MAX_AGE,
-                           final_at=now)
+    stated = _Stated(options, run_id, now)
 
     found: list[Component] | None = None
     commit = ""
@@ -683,23 +730,10 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     registry = stated("registry", True,
                       f"{len(found)} components at {commit[:12]}, {with_metrics} with metrics, {len(checks)} checks to read")
     try:
-        results, metric_rows, unreadable = read_results(s3, options.bucket, found)
-        if any(item.alarms for item in found):
-            alarmed, unread = read_alarms(lambda: cast("_CloudWatch", boto3.client("cloudwatch")), found, now)
-            results, unreadable = {**results, **alarmed}, {**unreadable, **unread}
-        workflows: dict[str, Result] = {}
-        kept = list(unreadable)
-        if check := options.workflow_check:
-            found = pointed_to(check, found, {*results, *unreadable})
-            keys = {item.state_from for item in found if item.state_from.startswith(f"{check}/")}
-            try:
-                graded = read_workflows(s3, options.bucket, check, results[check].cadence_minutes if check in results else None)
-                workflows = {key: graded[key] for key in keys & graded.keys()}
-            except (ClientError, FileNotFoundError, ValueError) as exc:
-                unreadable = {f"{check}/rows.json": type(exc).__name__, **unreadable}
-                kept += sorted(keys)
-            results = {**results, **workflows}
-        shown = {**last_results(s3, options.bucket, options.check_id, set(kept) - results.keys()), **results}
+        read = _read_all(options, s3, lambda name: cast("object", boto3.client(name)), found, now)
+        found = read.components
+        results, workflows, metric_rows, unreadable, shown = (
+            read.results, read.workflows, read.metric_rows, read.unreadable, read.shown)
     except Exception as exc:  # noqa: BLE001 - listing or credentials failed for every check
         return [registry, stated("results", False, f"could not be read: {failure_location(exc)}"),
                 stated("store", False, "nothing written, because no result could be read")]
