@@ -152,16 +152,6 @@ SOURCE_TIER_COL: str = "source_tier"
 VALID_DATE_COL: str = "valid_date"
 KNOWLEDGE_TIME_COL: str = "knowledge_time"
 
-# Ordered list of the bitemporal columns, appended (in this order) after
-# the provenance/feature columns in the canonical layout.
-BITEMPORAL_COLS: tuple[str, ...] = (
-    SETTLED_COL,
-    AS_OF_COL,
-    SOURCE_TIER_COL,
-    VALID_DATE_COL,
-    KNOWLEDGE_TIME_COL,
-)
-
 # Point-in-time constituent membership map, written weekly by the
 # constituents producer to the SAME bucket that backs ArcticDB, as a plain S3
 # JSON object (NOT an ArcticDB symbol). The document shape is::

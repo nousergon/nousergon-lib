@@ -94,33 +94,6 @@ class BasePreflight:
                 f"Pre-flight: S3 bucket {self.bucket!r} unreachable: {exc}"
             ) from exc
 
-    def check_s3_key(self, key: str, max_age_days: int | None = None) -> None:
-        """Raise if ``s3://{bucket}/{key}`` is missing or older than ``max_age_days``.
-
-        ``max_age_days=None`` disables the freshness check — existence only.
-        """
-        import boto3
-        from botocore.exceptions import ClientError
-        try:
-            head = boto3.client("s3").head_object(Bucket=self.bucket, Key=key)
-        except ClientError as exc:
-            err_code = exc.response.get("Error", {}).get("Code")
-            if err_code in ("404", "NoSuchKey"):
-                raise RuntimeError(
-                    f"Pre-flight: S3 key s3://{self.bucket}/{key} does not exist"
-                ) from exc
-            raise RuntimeError(
-                f"Pre-flight: S3 key s3://{self.bucket}/{key} unreachable: {exc}"
-            ) from exc
-        if max_age_days is not None:
-            last_modified = head["LastModified"]
-            age_days = (datetime.now(timezone.utc) - last_modified).days
-            if age_days > max_age_days:
-                raise RuntimeError(
-                    f"Pre-flight: S3 key s3://{self.bucket}/{key} is "
-                    f"{age_days} days stale (threshold {max_age_days})"
-                )
-
     def check_arcticdb_fresh(
         self,
         library: str,

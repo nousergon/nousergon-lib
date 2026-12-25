@@ -124,16 +124,8 @@ class PhaseOutcome:
     detail: _JsonDict = field(default_factory=dict)
 
     @property
-    def is_success(self) -> bool:
-        return self.status is PhaseStatus.SUCCESS
-
-    @property
     def is_empty(self) -> bool:
         return self.status is PhaseStatus.EMPTY
-
-    @property
-    def is_failure(self) -> bool:
-        return self.status is PhaseStatus.FAILURE
 
     def to_dict(self) -> _JsonDict:
         """JSON-serializable record for structured logging / markers."""

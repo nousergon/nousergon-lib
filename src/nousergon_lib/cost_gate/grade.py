@@ -1381,13 +1381,3 @@ def git_diff(base: str, head: str, root: Path | str | None = None) -> str:
             "grade every change that landed on the base since the branch was cut."
         )
     return _git(["diff", "--unified=0", f"{mb}..{head}"], cwd=root).stdout
-
-
-def load_yaml_doc(path: Path | str, what: str) -> dict[str, object]:
-    """Read an alternate document. Raises rather than falling back to a packaged
-    copy: a caller silently graded against a document it did not name would be
-    both wrong and impossible to debug from the output."""
-    doc: object = yaml.safe_load(Path(path).read_text())
-    if not isinstance(doc, dict):
-        raise SsotError(f"--{what} {path} is not a mapping")
-    return cast("dict[str, object]", doc)

@@ -53,7 +53,6 @@ defect in a caller of this module.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 
 # Returns within ~1e-12 of each other are treated as equal for the linking-limit
@@ -147,65 +146,6 @@ def brinson_fachler(
         interaction=sum(a.interaction for a in per_group),
         portfolio_return=r_p_total,
         benchmark_return=r_b_total,
-    )
-
-
-def _carino_coefficient(r_p: float, r_b: float) -> float:
-    """Cariño linking coefficient ``(ln(1+r_p) − ln(1+r_b)) / (r_p − r_b)``.
-
-    At ``r_p == r_b`` this is the L'Hôpital limit ``1 / (1 + r)``. Requires
-    ``1 + r > 0`` for both (a ≤ −100% period return has no log).
-    """
-    if 1.0 + r_p <= 0.0 or 1.0 + r_b <= 0.0:
-        raise ValueError("Cariño linking requires period returns > -100%")
-    if abs(r_p - r_b) < _EPS:
-        return 1.0 / (1.0 + r_b)
-    return (math.log(1.0 + r_p) - math.log(1.0 + r_b)) / (r_p - r_b)
-
-
-def link_periods(periods: list[BrinsonResult]) -> BrinsonResult:
-    """Cariño-link a sequence of single-period attributions into one result.
-
-    Each period's effects are scaled by ``k_t / k`` so the linked per-group and
-    total effects sum exactly to the **geometric** cumulative active return
-    ``(∏(1+r_p,t) − 1) − (∏(1+r_b,t) − 1)``. Group identities are matched by name
-    across periods (a group absent in a period contributes 0 that period).
-
-    Single period → returned unchanged. Empty → an all-zero result. Raises
-    ``ValueError`` if any period return is ≤ −100% (no log).
-    """
-    if not periods:
-        return BrinsonResult()
-    if len(periods) == 1:
-        return periods[0]
-
-    cum_p = math.prod(1.0 + p.portfolio_return for p in periods) - 1.0
-    cum_b = math.prod(1.0 + p.benchmark_return for p in periods) - 1.0
-    k_overall = _carino_coefficient(cum_p, cum_b)
-
-    # Accumulate scaled effects per group and for the totals.
-    alloc: dict[str, float] = {}
-    select: dict[str, float] = {}
-    interact: dict[str, float] = {}
-    for p in periods:
-        k_t = _carino_coefficient(p.portfolio_return, p.benchmark_return)
-        scale = k_t / k_overall
-        for ga in p.groups:
-            alloc[ga.group] = alloc.get(ga.group, 0.0) + ga.allocation * scale
-            select[ga.group] = select.get(ga.group, 0.0) + ga.selection * scale
-            interact[ga.group] = interact.get(ga.group, 0.0) + ga.interaction * scale
-
-    per_group = [
-        GroupAttribution(g, alloc.get(g, 0.0), select.get(g, 0.0), interact.get(g, 0.0))
-        for g in sorted(alloc.keys() | select.keys() | interact.keys())
-    ]
-    return BrinsonResult(
-        groups=per_group,
-        allocation=sum(a.allocation for a in per_group),
-        selection=sum(a.selection for a in per_group),
-        interaction=sum(a.interaction for a in per_group),
-        portfolio_return=cum_p,
-        benchmark_return=cum_b,
     )
 
 

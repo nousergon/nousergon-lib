@@ -39,7 +39,6 @@ Design:
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TypedDict
 
@@ -124,21 +123,6 @@ class TransactionCostModel:
         bps = self.half_spread_bps + impact_bps + self.commission_bps
         return max(bps, self.min_cost_bps)
 
-    def round_trip_bps(
-        self,
-        notional: float,
-        adv_dollar: float | None,
-        *,
-        sigma: float | None = None,
-        ref_sigma: float | None = None,
-    ) -> float:
-        """Round-trip (enter + exit) cost in bps at a reference ``notional`` —
-        the headline ``expected_cost_bps`` for a tradeability score. A buy then
-        a sell is two same-side applications, so this is ``2 × per_side_bps``."""
-        return 2.0 * self.per_side_bps(
-            notional, adv_dollar, sigma=sigma, ref_sigma=ref_sigma
-        )
-
     def cost_for_turnover(
         self,
         turnover_notional: float,
@@ -159,33 +143,3 @@ class TransactionCostModel:
             * self.per_side_bps(notional, adv_dollar, sigma=sigma, ref_sigma=ref_sigma)
             / 1e4
         )
-
-
-def tradeability_percentiles(
-    cost_bps_by_name: Mapping[str, float | None],
-) -> dict[str, float | None]:
-    """Map per-name expected cost (bps) → a 0-100 cross-sectional tradeability
-    score where **lower cost ⇒ HIGHER score** (100 = the cheapest/most tradeable
-    name in the cross-section). Uses average-rank percentile (ties share their
-    mean rank), matching pandas ``rank(pct=True)*100`` on ``-cost``.
-
-    Names with a ``None`` cost (e.g. no price/ADV coverage) get a ``None`` score
-    — a coverage gap, never a fabricated rank — and are excluded from the ranked
-    population so they do not distort the live names' percentiles.
-    """
-    import bisect
-
-    ranked = {k: float(v) for k, v in cost_bps_by_name.items() if v is not None}
-    out: dict[str, float | None] = dict.fromkeys(cost_bps_by_name)
-    if not ranked:
-        return out
-    # Rank on -cost so cheapest → highest percentile.
-    arr = sorted(-c for c in ranked.values())
-    n = len(arr)
-    for k, c in ranked.items():
-        x = -c
-        lo = bisect.bisect_left(arr, x)
-        hi = bisect.bisect_right(arr, x)
-        avg_rank = (lo + 1 + hi) / 2.0  # 1-indexed average rank
-        out[k] = round(avg_rank / n * 100, 2)
-    return out

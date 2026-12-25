@@ -154,13 +154,6 @@ REASON_CAPACITY = "capacity_exhausted"  # every type×subnet pool refused spot
 REASON_QUOTA = "quota_exceeded"         # account-wide spot quota ceiling
 REASON_FORCED = "force_on_demand"       # a caller chose on-demand deliberately
 
-#: Every reason this module can emit. Consumers importing this get a total
-#: classifier rather than a hand-copied list that silently misses a new member —
-#: an unrecognised value must be surfaced, never bucketed into "other".
-LAUNCH_REASONS = frozenset(
-    {REASON_SPOT_OK, REASON_CAPACITY, REASON_QUOTA, REASON_FORCED}
-)
-
 #: The reasons that mean an escalation off spot actually happened. Deliberate
 #: (REASON_FORCED) and involuntary (capacity, quota) are BOTH escalations and
 #: both cost the on-demand premium — but they have different fixes, so the
