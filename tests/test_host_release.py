@@ -207,6 +207,9 @@ class Host:
         #: The worker's `ExecReload` hangs: its reload job stays; `took` whether it read the release first.
         self.hung: bool = False
         self.took = False
+        #: The worker's `ExecReload` is slow: it takes the release at once, and its job ends after this
+        #: many job queries, each of which takes `job_seconds` of the deployer's clock.
+        self.slow, self.job_seconds = 0, 0.0
         #: Releases whose health report exits 1 printing nothing, so it names no release.
         self.silent: set[str] = set()
         #: The deployer's monotonic clock, advanced by its sleeps and by each probe's `probe_seconds`.
@@ -338,6 +341,14 @@ class Host:
             deploy.write_units(Path(argv[-1]), self.shipped())
         elif argv[0] == "in-use":
             return "".join(f"{path}\n" for path in self.using)
+        elif line == f"systemctl reload --no-block {self.worker}" and self.slow:
+            self.systemd.jobs[self.worker] = "7"  # running; the client has returned
+            self.running = os.path.realpath(self.root / "current/config/config.yaml")
+        elif "--property=Job" in argv and argv[2] == self.worker and self.worker in self.systemd.jobs:
+            self.now += self.job_seconds
+            self.slow = max(self.slow - 1, 0)
+            if not self.slow and not self.hung:
+                del self.systemd.jobs[self.worker]
         elif line == f"systemctl reload --no-block {self.worker}" and self.hung:
             self.systemd.jobs[self.worker] = "7"  # queued; the client has returned
             if self.took:
@@ -1031,6 +1042,35 @@ def test_a_reload_job_that_outlives_its_client_is_rolled_back_by_a_real_restart(
     assert host.running == origin and host.record() is None
     host.commit, host.hung = "c" * 40, False  # the next reload-only release runs a fresh ExecReload
     assert (*host.deploy(), reloads(host)) == ("ok", "0", "c" * 40, 1)
+
+
+def test_a_reload_job_still_running_when_the_report_names_the_candidate_is_polled_until_it_finishes(
+    tmp_path: Path,
+) -> None:
+    """`systemctl reload --no-block` returns before its job ends, so a slow but healthy `ExecReload`
+    still held a job when the report first named the candidate, and the release was rolled back and
+    held instead of being polled until the job ended inside the deadline."""
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()
+    host.commit, host.slow, start = "b" * 40, 3, host.now
+    assert (*host.deploy(), reloads(host)) == ("ok", "0", "b" * 40, 1)
+    assert not host.held("b" * 40) and host.worker not in host.systemd.jobs and host.record() is None
+    assert host.now - start == 3 * deploy.RELOAD_POLL_SECONDS  # polled while the job ran, then confirmed
+
+
+def test_the_reload_job_query_is_bounded_by_the_deadline(tmp_path: Path) -> None:
+    """The job query ran unbounded after the deadline check, so a slow `systemctl show` could pass
+    the deadline and still confirm the reload. It is killed at the deadline like every other
+    command of the wait, and an answer that arrives after it confirms nothing."""
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()
+    host.commit, host.slow, host.job_seconds = "b" * 40, 1, 31.0
+    status, _, current = host.deploy()
+    assert (status, current, host.held("b" * 40), reloads(host)) == ("error", "a" * 40, True, 1)
+    job = f"systemctl show {host.worker} --property=Job --value"
+    assert f"timeout --kill-after=10 20 {job}" in host.calls
 
 
 def test_the_reload_check_and_the_in_use_command_are_bounded(tmp_path: Path) -> None:

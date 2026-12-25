@@ -949,19 +949,20 @@ class Deployer:
         left = seconds - RELOAD_KILL_GRACE_SECONDS
         return self.run(["timeout", f"--kill-after={RELOAD_KILL_GRACE_SECONDS}", str(max(left, 1)), *argv])
 
-    def job(self, unit: str) -> str | None:
-        """The id of the job systemd holds for `unit` (queued or running), or None."""
-        found = self.run(["systemctl", "show", unit, "--property=Job", "--value"]).strip()
+    def job(self, unit: str, run: Run | None = None) -> str | None:
+        """The id of the job systemd holds for `unit` (queued or running), or None; asked through
+        `run`, a bounded runner where a deadline applies, else `self.run`."""
+        found = (run or self.run)(["systemctl", "show", unit, "--property=Job", "--value"]).strip()
         return None if found in ("", "0") else found
 
     def reload(self, release: Path) -> list[str]:
         """Reload `release`'s workers, then wait until the health report names `release`'s
-        configuration, looking every `RELOAD_POLL_SECONDS`. The reload job is queued (`--no-block`), so
-        `timeout` bounds only the client: a confirmation counts only once no worker still holds a job,
-        and a job left past the deadline makes the rollback restart that worker (`down`, `restart`).
-        One monotonic deadline, `Reload.seconds`
-        from the first reload, bounds the whole wait, and each reload and probe command is killed at
-        it (`timeout`), so a hung `ExecReload` or report cannot outlast it. Where the configuration
+        configuration and no worker still holds a job, looking every `RELOAD_POLL_SECONDS`. The reload
+        job is queued (`--no-block`), so `timeout` bounds only the client: a job still running when the
+        report names the release is waited for, and a job left past the deadline makes the rollback
+        restart that worker (`down`, `restart`). One monotonic deadline, `Reload.seconds` from the
+        first reload, bounds the whole wait, and each reload, probe and job query is killed at it
+        (`timeout`), so a hung `ExecReload`, report or `systemctl show` cannot outlast it. Where the configuration
         declares each one that was reloaded."""
         units, pin = self.units(release), self.pin(release)
         workers, limit = (units.workers if units else ()), (pin.reload.seconds if pin.reload else 0)
@@ -983,11 +984,11 @@ class Deployer:
                 raise
             except BaseException as failure:  # A product CLI can exit from inside its probe.
                 seen = failure.config if isinstance(failure, ProbeFailed) else None
+            # A job still running, even after the report names the release, is waited for, not failed.
+            busy = seen == self.config(release) and any(self.job(worker, bounded) for worker in workers)
             if self.clock() > deadline:  # a confirmation that arrives late is no confirmation
                 raise Unproven(f"the reload was not confirmed in {limit}s")
-            if seen == self.config(release):
-                if busy := [number for number, worker in enumerate(workers) if self.job(worker)]:
-                    raise Unproven(f"workers[{busy[0]}]'s reload job is still running after it took the release")
+            if seen == self.config(release) and not busy:
                 self.log("reload", "confirmed", release=release.name, seconds=round(limit - deadline + self.clock(), 1))
                 return [f"workers[{number}]" for number in range(len(workers))]
             if self.clock() + RELOAD_POLL_SECONDS >= deadline:
