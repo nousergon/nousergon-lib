@@ -68,5 +68,17 @@ def test_open_preliminary_lib_is_a_distinct_library_from_universe(tmp_path, monk
 # ── write_correction: versioned correction records ──────────────────────────
 
 
+# ── bitemporal column constants ──────────────────────────────────────────────
+
+
+def test_the_stored_bitemporal_column_names_do_not_change():
+    """Stored tables and other repositories read these names."""
+    assert ae_arctic.SETTLED_COL == "settled"
+    assert ae_arctic.AS_OF_COL == "as_of"
+    assert ae_arctic.SOURCE_TIER_COL == "source_tier"
+    assert ae_arctic.VALID_DATE_COL == "valid_date"
+    assert ae_arctic.KNOWLEDGE_TIME_COL == "knowledge_time"
+
+
 def test_preliminary_lib_name_is_distinct_and_not_in_universe_or_macro():
     assert ae_arctic.PRELIMINARY_LIB not in (ae_arctic.UNIVERSE_LIB, ae_arctic.MACRO_LIB)
