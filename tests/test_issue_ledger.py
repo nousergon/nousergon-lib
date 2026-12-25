@@ -360,6 +360,10 @@ def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, l
     items = [world.add("plans", number) for number in range(3, 7)]
     for item in items:
         item["parent_issue_url"] = "https://api.github.com/repos/example/plans/issues/9"
+    # Talk before the close is no proof.
+    world.say(items[2], f"Is {merged['html_url']} related?")
+    world.now += timedelta(minutes=10)
+    for item in items:
         world.close(item)
     cited, open_pull, silent, reopened = items
     world.say(cited, "Done: live since a#1.")
