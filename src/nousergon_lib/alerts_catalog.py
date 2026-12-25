@@ -39,7 +39,7 @@ Once its record is stored, a run replaces ``ops/checks/<check id>/rows.json`` wi
 ``fault_open``, oldest first, for a reader of S3 records that cannot reach Postgres. Its ``generated_utc`` and this
 check's record say how current it is: a run that could not read the faults leaves the old file, and ``freshness``
 unknown beside it. ``recent.json`` beside it has every fault that opened or closed in the last 24 hours, also one that
-is over again, newest first, with ``closed_at`` and ``close_reason``: what happened overnight.
+is over again, the last opened first, with ``closed_at`` and ``close_reason``: what happened overnight.
 
 ``python -m nousergon_lib.alerts_catalog --help`` lists the arguments. With ``--publish`` it reads ``DATABASE_URL``
 and writes; without it nothing is read from or written to the database, and the runs it would load are printed.
