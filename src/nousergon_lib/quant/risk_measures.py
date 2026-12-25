@@ -12,8 +12,6 @@ from __future__ import annotations
 
 import math
 
-_TRADING_DAYS = 252
-
 
 def historical_var(returns: list[float], *, confidence: float = 0.95) -> float | None:
     """Empirical 1-period VaR — the ``1−c`` loss quantile as a positive fraction.
