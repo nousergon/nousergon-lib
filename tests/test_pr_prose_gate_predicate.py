@@ -1,8 +1,9 @@
-"""Tests for the `pr-prose-gate-guard` predicate (alpha-engine-config-I8683).
+"""Tests for the `pr-prose-gate-guard` predicate.
 
-The guard exists because ``crucible-predictor-PR328`` merged on 2026-08-26
-while its body said "Do not merge". Every case below is written against that
-measurement or against the false positives the conjunction has to avoid.
+The guard exists because a pull request merged while its body said "Do not
+merge". Every case below is written against that measurement or against the
+false positives the conjunction has to avoid, such as ordinary prose that merely
+mentions a draft.
 """
 
 from __future__ import annotations
@@ -32,7 +33,8 @@ def _load():
 gate = _load()
 
 
-# The verbatim opening of crucible-predictor-PR328's body.
+# The verbatim opening of the body of the pull request that merged anyway. The
+# case name below still marks which pull request that was.
 PR328_BODY = (
     "> **DRAFT — validated on synthetic data; the closes-#1524 real-cohort "
     "run is DATA-GATED.** Everything here (estimator + kill-gate machinery "
@@ -89,7 +91,8 @@ class TestTheConjunction:
         """Deliberate, and stated: the check cannot tell a quotation from an
         instruction, so a PR whose body says 'do not merge' for ANY reason
         must carry a label. This is the conservative direction — the cost is
-        one label, the cost of the other direction is PR328."""
+        one label, the cost of the other direction is a body that says one
+        thing while the merge goes through."""
         passes, _ = gate.evaluate(
             "Postmortem: the body said 'do not merge' and nothing enforced it.",
             [], is_draft=False,
