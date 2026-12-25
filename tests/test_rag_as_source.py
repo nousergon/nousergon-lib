@@ -1,5 +1,5 @@
 """``RetrievalResult.as_source()`` — a retrieved chunk as a citable prompt
-source for the ``llm_trace.v1`` record (alpha-engine-config-I12312).
+source for the ``llm_trace.v1`` record.
 
 The dict must be accepted by ``krepis.llm_trace.SourceBlock.from_mapping``
 without this library importing krepis, and must carry the chunk id, the
@@ -24,9 +24,9 @@ from nousergon_lib.rag.retrieval import (
     retrieve,
 )
 
-# The exact key set ``krepis.llm_trace.SourceBlock.from_mapping`` accepts
-# (krepis PR 247). An unknown key raises there, so the dict must stay inside
-# it; ``test_from_mapping_accepts_it`` checks the real thing once a krepis
+# The exact key set ``krepis.llm_trace.SourceBlock.from_mapping`` accepts.
+# An unknown key raises there, so the dict must stay inside it;
+# ``test_from_mapping_accepts_it`` checks the real thing once a krepis
 # carrying ``llm_trace`` is installed.
 FROM_MAPPING_KEYS = {
     "cid", "kind", "source_id", "text", "document_id", "uri",
@@ -83,7 +83,7 @@ class TestAsSource:
 
     def test_text_override_is_what_gets_hashed(self) -> None:
         # The caller injects a truncated excerpt; the source must carry the
-        # injected text, not the longer original.
+        # injected text, not the original.
         r = _hybrid_result(content="x" * 3000)
         assert r.as_source("c1", text=r.content[:1500])["text"] == "x" * 1500
 
@@ -115,16 +115,16 @@ class TestAsSource:
 
     @pytest.mark.parametrize("missing", [None, ""])
     def test_missing_document_id_raises(self, missing) -> None:
-        # alpha-engine-config-I12680: both ids, or a loud failure. A chunk
-        # whose parent document is unknown cannot be joined back to
-        # rag.documents, so it is not citable.
+        # Both ids, or a loud failure. A chunk whose parent document is
+        # unknown cannot be joined back to rag.documents, so it is not
+        # citable.
         with pytest.raises(ValueError, match="document_id"):
             _hybrid_result(document_id=missing).as_source("c1")
 
     def test_from_mapping_accepts_it(self) -> None:
         llm_trace = pytest.importorskip(
             "krepis.llm_trace",
-            reason="needs a krepis release carrying llm_trace (krepis PR 247)",
+            reason="needs a krepis release carrying llm_trace",
         )
         block = llm_trace.SourceBlock.from_mapping(
             _hybrid_result().as_source("c1", rank=1)

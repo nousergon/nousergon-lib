@@ -1,5 +1,5 @@
 """A slot declares WHICH statistic the pointer ranks on
-(``ArenaConfig.promote_statistic``, alpha-engine-config-I11403).
+(``ArenaConfig.promote_statistic``).
 
 Before this the engine ranked on ``window.mean_diff``, unconditionally. That is
 correct for a slot whose arms are count-matched and WRONG for one whose arms
@@ -8,19 +8,17 @@ whenever a ranking carries any signal, so a raw mean hands the narrowest arm a
 win it did not earn. The information ratio prices that concentration
 (IR ~= IC x sqrt(breadth)).
 
-crucible-research's `research` slot is the first consumer: it runs
-`attractiveness_60` against `attractiveness_20` on the SAME ranking precisely to
-measure what depth costs, which only means anything if the comparison is not
-already decided by breadth.
+A slot that runs a shallow and a deep arm on the SAME ranking is the case this
+exists for: it measures what depth costs, which only means anything if the
+comparison is not already decided by breadth.
 
 WHY IR IS CONFINED TO ``promote_evidence="point"``. The anytime-valid sequence
-is a bound on the MEAN of bounded per-date differences
-(champion-challenger-policy.md §5.0). It says nothing about a difference of two
-ratios, and applying it there would report a coverage guarantee the
-construction does not have. The config REFUSES the combination rather than
-quietly producing a bound nobody should trust; the sequence is still computed
-and emitted on ``mean_diff`` for every comparison, so the evidence it would
-have required stays on the record.
+is a bound on the MEAN of bounded per-date differences. It says nothing about a
+difference of two ratios, and applying it there would report a coverage
+guarantee the construction does not have. The config REFUSES the combination
+rather than quietly producing a bound nobody should trust; the sequence is
+still computed and emitted on ``mean_diff`` for every comparison, so the
+evidence it would have required stays on the record.
 """
 
 from __future__ import annotations
@@ -121,7 +119,7 @@ class TestTheInformationRatio:
 
     def test_both_statistics_are_emitted_on_every_window(self):
         """The statistic that did NOT decide stays on the record beside the one
-        that did — §11: the artifact must explain the decision without a reader
+        that did — the artifact must explain the decision without a reader
         re-deriving the alternative."""
         d = _window([0.02, 0.04, 0.06], [0.01, 0.02, 0.01]).to_dict()
         assert d["mean_diff"] is not None

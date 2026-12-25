@@ -331,8 +331,7 @@ def test_an_unchanged_rerun_writes_nothing(s3: S3) -> None:
 def old_job_report(
     status: str = "PRELIMINARY", aws_usd: float = 36.4, sent: object = None, export_total: float | None = None
 ) -> dict[str, object]:
-    """The old job's shape (alpha-engine-config scripts/monthly_budget_review.py): invoice-based AWS fields,
-    its Telegram record, and no export revision."""
+    """The old job's shape: invoice-based AWS fields, its Telegram record, and no export revision."""
     return {
         "schema_version": 1,
         "month": "2026-02",
@@ -503,8 +502,7 @@ def test_a_run_that_died_after_the_report_writes_only_the_rest_next_time(s3: S3)
 def test_a_report_another_writer_put_over_is_restored_on_the_next_run(s3: S3) -> None:
     close(s3)
     ours = {k: s3.objects[(BUCKET, f"{OUT}{k}")][0] for k in ("2026-02.json", "2026-02.md", "latest.json")}
-    # The old job's shape (alpha-engine-config scripts/monthly_budget_review.py): invoice-based AWS fields,
-    # its Telegram record, and no export revision.
+    # The old job's shape: invoice-based AWS fields, its Telegram record, and no export revision.
     sent = {"sent_at": "2026-03-03T13:30:05+00:00", "status": "PRELIMINARY", "total_usd": 61.0, "aws_usd": 36.4}
     old_job = {
         "schema_version": 1,

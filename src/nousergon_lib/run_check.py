@@ -90,6 +90,9 @@ class Measurement(BaseModel):
     #: The measured figure for the day of the run, or ``None``. It is published in the record's day
     #: row only when the measurement is accepted with state ``ok`` or ``attention``.
     value: float | None = None
+    #: For an ``attention``: the short name of what was found, such as ``security_dependabot``. It is published on
+    #: the finding, so that whatever routes alerts can route this one apart from the check's other findings.
+    condition: str | None = Field(default=None, min_length=1)
 
     @field_validator("value")
     @classmethod
@@ -166,8 +169,10 @@ def derive(
     that key is named, so an operator knows which one to look at: it is text from the check's own
     configuration. Any other refused item is given by its position. An undeclared key and a refused
     item's detail are never repeated. The detail of every other measurement is published as the check wrote it.
+    An accepted ``attention`` with a ``condition`` publishes it on its finding.
     """
-    refused, unknown, attention, healthy, _ = _judge(measured, expected, started, ended)
+    refused, unknown, attention, healthy, standing = _judge(measured, expected, started, ended)
+    conditions = {item.key: item.condition for item in standing if item.state == "attention" and item.condition}
     declared = frozenset(expected)
     problems = refused + unknown + attention
     status = STATUS_ERROR if refused or unknown else STATUS_ATTENTION if attention else STATUS_OK
@@ -175,7 +180,10 @@ def derive(
     summary = f"{len(healthy)} of {len(declared)} ok. {details}"
     if len(summary) > SUMMARY_LIMIT:
         summary = summary[: SUMMARY_LIMIT - 1] + "\u2026"
-    return status, summary, [{"key": key, "detail": detail} for key, detail in problems]
+    return status, summary, [
+        {"key": key, "detail": detail, **({"condition": conditions[key]} if key in conditions else {})}
+        for key, detail in problems
+    ]
 
 
 def day_row(
@@ -287,6 +295,9 @@ def run_check(
     ``attention`` that was. ``error``, a failed publish and a dry run exit 1. Anything but 0 fails the
     unit that runs the check, and its failure hook tells someone. The record is a display for the
     console, not the alarm: this function does not page.
+
+    A unit may list :data:`ATTENTION_EXIT` in ``SuccessExitStatus=``, so that it fails only when the check
+    broke. Then a reader of the records, such as the alert sorter, has to send what the check found.
 
     ``expected`` comes from the caller's declared configuration and is fixed before measuring. The
     record is stale after ``valid_until``: the start plus ``cadence_minutes`` plus ``grace_minutes``.

@@ -46,14 +46,11 @@ from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.spend.meters import Secret, deepinfra
 from nousergon_lib.spend.models import DeepInfraSource, Document, LastRead, Row, SpendConfig, SpendError
 from nousergon_lib.spend.store import DocumentStore
+from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
 #: A run that takes longer than this has not shown that its document is current.
 MAX_AGE = timedelta(hours=1)
-
-
-def _log(config: SpendConfig, step: str, run_id: str, **fields: object) -> None:
-    print(json.dumps({"component": config.check_id, "step": step, "run_id": run_id, **fields}), flush=True)
 
 
 def _reason(exc: Exception) -> str:
@@ -129,12 +126,12 @@ def measure(
     for source in config.sources:
         row = read_line(source, before.get(source.line), now, secret)
         rows.append(row)
-        _log(config, "read", run_id, line=row.key, mtd_cost_usd=row.mtd_cost_usd, error=row.error)
+        step_log(config.check_id, "read", run_id, line=row.key, mtd_cost_usd=row.mtd_cost_usd, error=row.error)
     document = Document(period=_period(now), as_of=now, check_id=config.check_id, run_id=run_id, providers=rows)
     if publish and not unread:
         try:
             store.save(document)
-            _log(config, "store", run_id, lines=len(rows))
+            step_log(config.check_id, "store", run_id, lines=len(rows))
         except Exception as exc:  # noqa: BLE001 - stated below, beside what the lines say
             unwritten = f"the document may not have been written: {_reason(exc)}"
     problem = unread or unwritten
@@ -177,7 +174,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     def published() -> None:
         if mark_reported is not None:
             mark_reported()
-            _log(config, "reported", run_id)
+            step_log(config.check_id, "reported", run_id)
 
     return run_check(
         config.check_id, measured, label="Spend",

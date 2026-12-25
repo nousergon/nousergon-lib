@@ -1,11 +1,10 @@
 """The action-pin guard must name the wrong-type SHA, not just reject it.
 
-Every bad pin this guard exists for was a **real object in the correct repo**
-(``crucible-predictor`` PR #433, 2026-07-31): five blob SHAs read out of
-``GET /contents/{path}``'s ``.sha``, and one annotated-tag-object SHA. A guard
-that says "does not resolve" sends the next person back to the same endpoint
-that produced the value. The failure-message assertions below are therefore
-load-bearing, not cosmetic.
+Every bad pin this guard exists for was a **real object in the correct repo**:
+five blob SHAs read out of ``GET /contents/{path}``'s ``.sha``, and one
+annotated-tag-object SHA. A guard that says "does not resolve" sends the next
+person back to the same endpoint that produced the value. The failure-message
+assertions below are therefore load-bearing, not cosmetic.
 
 The other half is the fail-loud contract. A transport fault must surface as
 exit 2 with nothing claimed, never as a clean run -- an unreachable API is the

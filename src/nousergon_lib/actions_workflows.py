@@ -264,6 +264,11 @@ class Job(_Strict):
     runner_name: str | None = None
     runner_group_name: str | None = None
 
+    @property
+    def finished(self) -> bool:
+        """Has an end. GitHub can leave ``status`` at ``in_progress`` for good on a job that ended (seen 2026-12-23)."""
+        return self.status == "completed" or self.completed_at is not None
+
 
 class JobsPage(_Strict):
     total_count: int
@@ -373,12 +378,11 @@ def job_minutes(job: Job, window: Window) -> int | None:
     """
     if is_self_hosted(job):
         return 0
-    finished = job.status == "completed"
-    if not finished and window.settled:
+    if not job.finished and window.settled:
         return None
     if job.started_at is None:
         return 0
-    if not finished:
+    if not job.finished:
         ended = window.now
     elif job.completed_at is None:
         raise ValueError("a completed job that started has no end")
@@ -446,7 +450,7 @@ def list_jobs(get: Get, owner: str, repo: str, run_id: int) -> list[Job]:
 def done_by(job: Job, cutoff: datetime) -> bool:
     """Whether the job is self-hosted, or completed at or before ``cutoff``. Pure."""
     return is_self_hosted(job) or (
-        job.status == "completed" and (job.completed_at is None or job.completed_at <= cutoff)
+        job.finished and (job.completed_at is None or job.completed_at <= cutoff)
     )
 
 

@@ -1,7 +1,6 @@
 """A week nobody judged must not read green — the spine and the sweep halves.
 
-``alpha-engine-config-I10199`` deliverables 2 and 3. Two structural
-blindnesses, both measured 2026-09-08 against the live
+Two structural blindnesses, both measured against the live
 ``ne-weekly-freshness-pipeline``:
 
 1. ``PIPELINE_STAGE_ORDER["ne-weekly-freshness-pipeline"]`` declared **no**
@@ -15,25 +14,22 @@ blindnesses, both measured 2026-09-08 against the live
 
 ## The recorded shape this file replays
 
-``tests/fixtures/sf_substatus/weekly_2026-08-15_scheduled.json`` is the SAME
-artifact ``nous-ergon-ops-PR1119`` froze for clause
-``SFP-2.3b-stage-status-is-the-worst-substatus`` — the 76 stage results of the
-2026-08-15 scheduled execution
-(``54acfc69-3bbf-10bd-8238-2859fede685b_f1036888-ffe2-528a-a421-327ccd785a8c``),
-read with FULL pagination. Both repos assert against one artifact rather than
-against two inventions of the same week.
+``tests/fixtures/sf_substatus/weekly_2026-08-15_scheduled.json`` is one
+recorded artifact — the 76 stage results of the 2026-08-15 scheduled
+execution, read with FULL pagination. Both this library and the definition
+owner assert against one artifact rather than against two inventions of the
+same week.
 
 **What that week was and was not.** 2026-08-15 **entered** ``EvalRollingMean``
 — the judge chain ran and returned ``Payload.status: OK`` over
 ``agent_quality {status: ERROR, error: "'str' object has no attribute
 'isoformat'"}``. That is the sub-status swallow, fixed at its source in
-``crucible-research`` and given its clause by ``nous-ergon-ops-PR1119``; the
-spine cannot catch it and this file does not claim it can. The spine catches
-the OTHER shape — the eval chain never entered at all (the self-perpetuating
-skip ratchet of ``alpha-engine-config-I10199`` deliverable 1, a branch that
-fails to enter, a cadence that silently drops it) — which today produces a
-``completed`` cycle verdict with nothing anywhere saying otherwise. 2026-08-15
-is therefore the POSITIVE control here, and it is used as one.
+``crucible-research``; the spine cannot catch it and this file does not claim
+it can. The spine catches the OTHER shape — the eval chain never entered at
+all (a self-perpetuating skip ratchet, a branch that fails to enter, a cadence
+that silently drops it) — which today produces a ``completed`` cycle verdict
+with nothing anywhere saying otherwise. 2026-08-15 is therefore the POSITIVE
+control here, and it is used as one.
 """
 
 from __future__ import annotations
@@ -115,8 +111,8 @@ def test_the_weekly_spine_declares_the_eval_judge_stage():
 def test_the_spine_declares_the_convergence_state_and_not_the_forks():
     """Which name, and why only that one.
 
-    Walked from the live ``nousergon-data/infrastructure/step_function.json``
-    on 2026-09-08 (the eval chain is branch 0 of ``ResearchPredictorParallel``):
+    Walked from the live step-function definition (the eval chain is branch 0
+    of ``ResearchPredictorParallel``):
 
     - ``EvalJudgeSubmitWeekly`` / ``EvalJudgeSubmitFirstSaturday`` are a
       monthly-cadence FORK — declaring either makes every week on the other
@@ -140,7 +136,7 @@ def test_the_spine_declares_the_convergence_state_and_not_the_forks():
     }
     assert forks.isdisjoint(spine), (
         "a conditional or degraded-path state on the spine makes the cycle "
-        "permanently incomplete — the alpha-engine-config-I10175 failure"
+        "permanently incomplete"
     )
 
 
@@ -159,10 +155,9 @@ def test_the_recorded_2026_08_15_execution_did_enter_the_eval_stage(recorded_sta
 
     2026-08-15 produced zero eval artifacts, and this test asserts the spine
     would NOT have caught it: the chain entered. That week's defect was the
-    swallowed ``agent_quality`` sub-status (``nous-ergon-ops-PR1119``
-    ``SFP-2.3b``, repaired at source in ``crucible-research``). Deleting this
-    test to make the spine look like the fix for 2026-08-15 would be the
-    overclaim it exists to prevent.
+    swallowed ``agent_quality`` sub-status, repaired at source in
+    ``crucible-research``. Deleting this test to make the spine look like the
+    fix for 2026-08-15 would be the overclaim it exists to prevent.
     """
     assert EVAL_STAGE in recorded_states
     cycle = _cycle(recorded_states)
@@ -192,13 +187,13 @@ def test_a_judged_week_with_every_other_stage_is_completed(recorded_states):
 
 
 def test_a_deliberately_skipped_eval_stage_is_excluded_by_the_caller_not_here():
-    """``nousergon-lib-PR392``'s seam is what makes a real skip expressible.
+    """The seam here is what makes a real skip expressible.
 
     A cadence-declared or operator-declared skip of the judge is legitimate.
     The caller — which alone can read ``run_scope.json`` — drops the stage
     from the spine it passes, and the cycle reads ``completed`` rather than
-    being permanently ``incomplete`` for as long as the flag holds
-    (``alpha-engine-config-I10175``). This module never infers that itself.
+    being permanently ``incomplete`` for as long as the flag holds. This
+    module never infers that itself.
     """
     reduced = tuple(s for s in stage_order_for(WEEKLY) if s != EVAL_STAGE)
     cycle = _cycle(reduced, spine=reduced)
@@ -268,9 +263,9 @@ def test_a_conditional_stage_nobody_entered_is_reported_and_does_not_page():
 
 
 def test_a_declared_skip_and_a_stage_nobody_ran_are_different_numbers():
-    """``alpha-engine-config-I10175``'s carve-out, kept distinguishable.
+    """A deliberate skip is a DECLARATION by the caller, kept distinguishable.
 
-    A deliberate skip is a DECLARATION by the caller. It must never land in
+    It must never land in
     the same count as a stage nobody ran, or the exclusion mechanism becomes
     a way to make a real absence quiet.
     """
@@ -349,8 +344,8 @@ def test_a_deferred_sweep_withholds_the_not_entered_datapoints():
     """Mirrors ``StageCoverageSweepAbsent``: a zero on an unestablished sweep
     renders green, and a stage that has not been entered YET is not a stage
     that was never entered. ``StageCoverageSweepDeferred`` carries the fact,
-    and ``StageCoverageSweepRan`` separates it from a dead reader
-    (``principles.md`` 2.7 — no data is never green)."""
+    and ``StageCoverageSweepRan`` separates it from a dead reader (no data is
+    never green)."""
     metrics = _metrics(_sweep(["Scanner"], status=RunStatus.RUNNING))
     assert "StageCoverageSweepNotEntered" not in metrics
     assert "StageCoverageSweepSpineNotEntered" not in metrics
