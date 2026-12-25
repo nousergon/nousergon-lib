@@ -1,17 +1,17 @@
 """`notify-ci-failure.yml` must follow the fleet runner switch, for private callers only.
 
-alpha-engine-config-I11697: the reusable notifier hardcoded `ubuntu-latest`,
-so a `CI_RUNNER_MODE=codebuild` flip moved every private caller's own jobs and
-left this one on the hosted allowance. Measured 2026-10-31 it was the largest
-single cause of unreachable jobs in alpha-engine-config and nous-ergon-ops.
+The reusable notifier used to hardcode `ubuntu-latest`, so a
+`CI_RUNNER_MODE=codebuild` flip moved every private caller's own jobs and left
+this one on the hosted allowance, which made its alerts the largest single
+cause of unreachable jobs.
 
 Two ways to get the fix wrong, both pinned here:
-  * route PUBLIC callers (crucible-*, nousergon-data, krepis, this repo) to
+  * route PUBLIC callers (this repo and the other public repositories) to
     CodeBuild: they have no runner there, and `vars` resolves in the caller's
     context, so the org-level flip reaches them too. Their failure alert would
     queue forever;
   * land on CodeBuild with `actions/setup-python`, which has no amzn2023/arm64
-    build (alpha-engine-config-I7846), so the fallback alert dies there.
+    build, so the fallback alert dies there.
 
 The `runs-on` expression is evaluated by translating GitHub's `&&`/`||`
 (value-returning, like Python's `and`/`or`) into Python, so the cases below
@@ -124,7 +124,7 @@ def test_codebuild_lane_installs_python_and_later_steps_use_it():
 
 
 def test_nothing_can_silence_the_red_main_alert():
-    """The alert once stayed silent whenever a hand-off to another repository was accepted, with nobody listening."""
+    """The alert must never be skipped on a condition, or nobody hears about a red main."""
     alert = [s for s in _job()["steps"] if "krepis.alerts publish" in s.get("run", "")]
     assert len(alert) == 1, alert
     assert "if" not in alert[0], alert[0]

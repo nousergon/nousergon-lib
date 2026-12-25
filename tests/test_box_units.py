@@ -17,7 +17,6 @@ from nousergon_lib.run_check import derive
 NOW = datetime.fromtimestamp(1700000100, timezone.utc)
 CONFIG = box_units.Config(check_id="example-units", bucket="example-bucket", cadence_minutes=5,
                           grace_minutes=2, unit_prefixes=["example-"])
-# systemd writes the other timestamps as @<seconds> and LastTriggerUSec as @<microseconds>.
 RUNNING = """Id=example-worker@one.service
 LoadState=loaded
 ActiveState=active
@@ -34,8 +33,7 @@ CPUUsageNSec=20000000000
 MemoryCurrent=4096
 TasksCurrent=3
 NRestarts=0
-ControlGroup=/example.slice/worker
-LastTriggerUSec=@0"""
+ControlGroup=/example.slice/worker"""
 FINISHED = """Id=example-job.service
 LoadState=loaded
 ActiveState=inactive
@@ -52,8 +50,11 @@ CPUUsageNSec=1000000000
 MemoryCurrent=[not set]
 TasksCurrent=18446744073709551615
 NRestarts=0
-ControlGroup=
-LastTriggerUSec="""
+ControlGroup="""
+
+# What systemd 252 prints: microseconds, and null for a timer that never started its unit.
+TIMERS = """[{"next":null,"left":null,"last":1700000000500000,"passed":1,"unit":"example-clock.timer","activates":"example-clock.service"},
+{"next":1700000200000000,"left":1,"last":null,"passed":null,"unit":"example-new.timer","activates":"example-new.service"}]"""
 
 
 @pytest.fixture
@@ -75,7 +76,7 @@ def recorded(monkeypatch: pytest.MonkeyPatch, loaded: str, installed: str, shown
 
     def run(argv: Sequence[str]) -> str:
         calls.append(list(argv))
-        return {"list-units": loaded, "list-unit-files": installed, "show": shown}[argv[1]]
+        return {"list-units": loaded, "list-unit-files": installed, "show": shown, "list-timers": TIMERS}[argv[1]]
 
     monkeypatch.setattr(box_units, "run_command", run)
     return calls
@@ -151,8 +152,6 @@ def test_component_failure_is_not_a_collector_finding_and_only_active_services_h
 ) -> None:
     name = f"example-clock.{kind}"
     shown = RUNNING.replace("example-worker@one.service", name).replace("ActiveState=active", f"ActiveState={active}")
-    # A real systemd answer: LastTriggerUSec is microseconds since the epoch (1700000000.5 s).
-    shown = shown.replace("LastTriggerUSec=@0", "LastTriggerUSec=@1700000000500000")
     shown = shown.replace("Result=success", "Result=exit-code").replace("ControlGroup=/example.slice/worker", "ControlGroup=/gone")
     recorded(monkeypatch, name, "", shown)
     document, measured, _ = box_units.read_units(CONFIG, NOW)
@@ -160,14 +159,13 @@ def test_component_failure_is_not_a_collector_finding_and_only_active_services_h
     assert measured.state == "ok"
     assert row.kind == kind
     assert row.avg_cpu_share_pct is None
-    assert row.last_trigger == "2023-11-14T22:13:20.500000+00:00"
+    assert row.last_trigger == ("2023-11-14T22:13:20.500000+00:00" if kind == "timer" else None)
     assert row.memory_peak_bytes is None
     assert row.result == "exit-code"
 
 
-def test_a_timestamp_systemd_does_not_give_is_null(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    shown = RUNNING.replace("LastTriggerUSec=@0", "LastTriggerUSec=@18446744073709551615")
-    recorded(monkeypatch, "example-worker@one.service", "", shown)
+def test_a_timer_that_never_started_its_unit_has_no_last_trigger(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    recorded(monkeypatch, "example-new.timer", "", RUNNING.replace("example-worker@one.service", "example-new.timer"))
     document, measured, _ = box_units.read_units(CONFIG, NOW)
     assert measured.state == "ok"
     assert document.rows[0].last_trigger is None

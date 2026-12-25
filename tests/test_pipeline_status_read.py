@@ -6,8 +6,8 @@ code path:
 - Happy path — SUCCEEDED execution with a representative substantive-state
   set materializes into the expected TaskRow list (filter + Wait-grouping
   applied; durations measured parent_entry → wait_exit).
-- FAILED execution — failure_cause extraction matches sf-telegram-notifier
-  byte-for-byte; failing_state populated.
+- FAILED execution — failure_cause extraction matches the notifier's
+  formatting byte-for-byte; failing_state populated.
 - RUNNING execution — no end_utc; tasks with no exit event get TaskStatus.RUNNING.
 - Exception paths — AccessDenied / Throttling / no-executions all raise
   typed exceptions.
@@ -230,10 +230,9 @@ def test_materialize_tasks_absorbs_wait_companion_into_parent() -> None:
 
 
 def test_materialize_tasks_self_mapped_spine_wait_stage_renders_as_one_row() -> None:
-    """alpha-engine-config-I11267: ``WaitForCollectionManifests`` is a spine
-    Task re-entered once per poll iteration, mapped to ITSELF in WAIT_GROUPING.
-    The roll-up must be the identity: one row, under its own name, spanning
-    first entered -> last exited."""
+    """A spine wait stage polled in a loop: ``WaitForCollectionManifests`` is
+    mapped to ITSELF in WAIT_GROUPING. The roll-up must be the identity: one
+    row, under its own name, spanning first entered -> last exited."""
     t0 = datetime(2026, 5, 24, 9, 0, tzinfo=timezone.utc)
     t1 = datetime(2026, 5, 24, 9, 0, 2, tzinfo=timezone.utc)
     t2 = datetime(2026, 5, 24, 9, 5, 2, tzinfo=timezone.utc)
@@ -410,11 +409,12 @@ def test_read_pipeline_state_history_access_denied_raises_typed() -> None:
 
 
 def test_access_denied_names_the_actual_denied_role_not_a_hardcoded_one() -> None:
-    """alpha-engine-config-I8080: the remedy text used to hardcode "the
-    dashboard EC2 role" regardless of which role was actually denied — on
-    2026-08-21 the real denied principal was ``example-evaluator-role``,
-    and the message sent the reader to the wrong role every time it fired.
-    The remedy must name whatever role IAM's own error text names.
+    """The remedy text must never hardcode one role.
+
+    The remedy text used to name one fixed role regardless of which role was
+    actually denied, and the message sent the reader to the wrong role every
+    time it fired. The remedy must name whatever role IAM's own error text
+    names.
     """
     denied_message = (
         "User: arn:aws:sts::123456789012:assumed-role/example-evaluator-role/"
@@ -593,7 +593,8 @@ def test_task_row_archive_round_trips_through_json_for_artifact_reason() -> None
     )
     assert isinstance(round_tripped_task.archive, ArtifactReason), (
         "TaskRow.archive must reconstruct as ArtifactReason on JSON "
-        "round-trip — same regression class as the ArchivePageRef test."
+        "round-trip — same regression class as the ArchivePageRef test, where "
+        "a flattened dict fell through to the registry-drift sentinel."
     )
     assert "Terminal success" in round_tripped_task.archive.reason
 
@@ -911,9 +912,8 @@ def test_list_recent_pipeline_runs_carries_run_date() -> None:
     """The TRADING DAY, off the same DescribeExecution response as the role.
 
     A consumer grouping executions into cycles must key on this and not on
-    `start_utc.date()`: measured 2026-08-15, the weekly pipeline's recovery
-    reruns for run_date 2026-08-15 started 20:21 US/Pacific, which is
-    2026-08-16 in UTC. A start-date key splits that cycle in two and the half
+    `start_utc.date()`: a recovery rerun for one run_date can start after
+    midnight UTC. A start-date key splits that cycle in two and the half
     holding the recovery run reads as a standalone success.
     """
     arns = [EXECUTION_ARN + f"-{i}" for i in range(2)]
@@ -928,19 +928,19 @@ def test_list_recent_pipeline_runs_carries_run_date() -> None:
 
 
 def test_list_recent_pipeline_runs_falls_back_to_the_start_date() -> None:
-    """The third source (alpha-engine-config-I8216).
+    """The third source: the start date.
 
     CHANGED FIXTURE — this test previously asserted `run_date is None` for an
     execution whose input omits the field, under the heading "never a guess
-    from start_utc". That reading was measured wrong on 2026-08-22: EVERY
-    scheduled weekly execution omits the field and has an opaque UUID name,
-    because the state machine's own `InitializeInput` stamps run_date from
-    `$$.Execution.StartTime`. Deriving from startDate is not a guess — it is
-    the identical derivation on the identical field, reproducing the key the
-    execution itself used. What the old assertion protected (an exercise or
-    smoke run must not join a cadence cycle) is now enforced explicitly by
-    role, in `read_reliability_window._cycle_key_of`, rather than by the
-    accident of missing metadata.
+    from start_utc". That reading is wrong: EVERY scheduled weekly execution
+    omits the field and has an opaque UUID name, because the state machine's
+    own `InitializeInput` stamps run_date from `$$.Execution.StartTime`.
+    Deriving from startDate is not a guess — it is the identical derivation on
+    the identical field, reproducing the key the execution itself used. What
+    the old assertion protected (an exercise or smoke run must not join a
+    cadence cycle) is now enforced explicitly by role, in
+    `read_reliability_window._cycle_key_of`, rather than by the accident of
+    missing metadata.
     """
     arn = EXECUTION_ARN + "-x"
     resp = _make_describe_response(role="smoke")
@@ -971,12 +971,12 @@ def test_list_recent_pipeline_runs_run_date_none_only_without_a_start_date() -> 
 
 
 def test_extract_run_date_derives_the_scheduled_weekly_cycle_key() -> None:
-    """The closes-when case from alpha-engine-config-I8216, verbatim.
+    """The closes-when case, verbatim.
 
     A DescribeExecution response with `input='{"pipeline_role":"weekly"}'`,
     an opaque name, and `startDate=2026-08-22T02:00:49Z` must resolve to
-    2026-08-22 — the execution that did 14 of 16 stages and was dropped from
-    its own cycle.
+    2026-08-22 — the execution that ran most of its spine and was dropped
+    from its own cycle.
     """
     from nousergon_lib.pipeline_status.read import _extract_run_date
 
@@ -1009,12 +1009,11 @@ def test_extract_run_date_normalises_to_utc_before_taking_the_date() -> None:
 
 
 def test_list_recent_pipeline_runs_input_run_date_wins_over_the_name() -> None:
-    """The 2026-08-15/16 case, exactly.
+    """The input run_date wins over the date in the name.
 
-    `watch-rerun-2026-08-16-4` is NAMED for the date it ran ON and carries in
-    its input the date it ran FOR. Keyed on the name — or on start_utc — that
-    execution lands in its own cycle, with no failed scheduled run beside it.
-    The input must win.
+    This execution is NAMED for the date it ran ON and carries in its input
+    the date it ran FOR. Keyed on the name — or on start_utc — it lands in its
+    own cycle, with no failed scheduled run beside it. The input must win.
     """
     arn = EXECUTION_ARN + "-rerun"
     resp = _make_describe_response(role="watch-rerun")
@@ -1046,9 +1045,9 @@ def test_list_recent_pipeline_runs_falls_back_to_a_date_in_the_name() -> None:
 def test_list_recent_pipeline_runs_degenerate_input_falls_through_to_start_date() -> None:
     """Malformed JSON, a non-dict body, a non-string or empty run_date — each
     degrades this one SOURCE rather than failing the listing, and resolution
-    continues to the name and then to startDate (I8216). Previously these
-    cases asserted None; the fixture changed because the fall-through gained
-    a third source, not because the degradation handling changed."""
+    continues to the name and then to startDate. Previously these cases
+    asserted None; the fixture changed because the fall-through gained a third
+    source, not because the degradation handling changed."""
     cases = ['not json', '["a"]', '{"run_date": 20260524}', '{"run_date": ""}']
     for i, raw in enumerate(cases):
         arn = EXECUTION_ARN + f"-deg{i}"

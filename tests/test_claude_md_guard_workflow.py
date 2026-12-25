@@ -1,11 +1,10 @@
-"""The agent-instruction guard checks BOTH names and the gitignore (alpha-engine-config-I8049).
+"""The agent-instruction guard checks BOTH names and the gitignore.
 
 `.github/workflows/claude-md-guard.yml` is the reusable check public repos
 call to keep agent-instruction files out of git. It used to assert only
-`git ls-files | grep -qx CLAUDE.md`. Since 2026-07-23, though, `AGENTS.md`
-is the canonical file and `CLAUDE.md` a symlink to it, so the guard watched
-the pointer and missed the content. On 2026-08-21 `telos` and
-`nousergon-docs` gitignored `CLAUDE.md` and not `AGENTS.md`.
+`git ls-files | grep -qx CLAUDE.md`. `AGENTS.md` is now the canonical file and
+`CLAUDE.md` a symlink to it, so the guard watched the pointer and missed the
+content: a repo that gitignored `CLAUDE.md` and not `AGENTS.md` passed.
 
 These tests run the workflow step's own `run:` script, read out of the YAML
 so the test cannot drift from what CI executes, in throwaway git repos.
@@ -81,7 +80,7 @@ def test_a_tracked_file_fails(tmp_path, name):
 
 
 def test_the_measured_case_claude_ignored_agents_not_fails(tmp_path):
-    """telos and nousergon-docs, 2026-08-21."""
+    """Only `CLAUDE.md` gitignored, `AGENTS.md` tracked by omission."""
     proc = _run(_repo(tmp_path, gitignore="CLAUDE.md\n"))
     assert proc.returncode == 1
     assert "::error::AGENTS.md is not gitignored" in proc.stdout

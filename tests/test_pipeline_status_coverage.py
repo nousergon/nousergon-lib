@@ -1,12 +1,12 @@
 """The coverage sweep, replayed against the 2026-08-22 weekly run.
 
-``alpha-engine-config-I8154``. Every fixture under
-``tests/fixtures/coverage_sweep_260822/`` is a capture of live state taken
-2026-08-22, verbatim except that deployment identifiers are invented — the registry's ``pipeline_stages`` section, the verdict
-objects the run itself wrote to ``s3://example-research-bucket/_stage_coverage/``,
-and the entered-state union of the cycle's four contributing executions read
-from ``GetExecutionHistory``. No outcome here is invented, so a test that passes
-is a claim about a real run rather than about a mock.
+Every fixture under ``tests/fixtures/coverage_sweep_260822/`` is a capture of
+live state taken 2026-08-22, verbatim except that deployment identifiers are
+invented — the registry's ``pipeline_stages`` section, the verdict objects the
+run itself wrote to ``s3://example-research-bucket/_stage_coverage/``, and the
+entered-state union of the cycle's four contributing executions read from
+``GetExecutionHistory``. No outcome here is invented, so a test that passes is a
+claim about a real run rather than about a mock.
 """
 
 from __future__ import annotations
@@ -50,8 +50,8 @@ def entered() -> list[str]:
 def verdicts_unified() -> dict[str, Any]:
     """Every verdict the 2026-08-22 cycle wrote, keyed by stage.
 
-    What the surface looks like once ``alpha-engine-config-I8155`` (krepis
-    PR 180) has landed and one execution's verdicts share one prefix.
+    What the surface looks like once the fix has landed and one execution's
+    verdicts share one prefix.
     """
     return json.loads((FIXTURES / "verdicts_unified.json").read_text())
 
@@ -80,9 +80,8 @@ def _sweep(registry, verdicts, entered, **kw) -> CoverageSweep:
 def test_a_missing_verdict_pages_and_names_the_stage(registry, verdicts_unified, entered):
     """A stage that produced a MISSING verdict pages, by name.
 
-    This is the class that ran unread on 2026-08-22: ``Backtester`` (8 of 14
-    declared artifacts absent), ``Scanner`` (1) and ``RegimeSubstrate`` (1,
-    on two consecutive runs) all reported ``is_finding: true`` and nothing
+    This is the class that runs unread: ``Backtester``, ``Scanner`` and
+    ``RegimeSubstrate`` all reported ``is_finding: true`` and nothing
     anywhere paged.
     """
     sweep = _sweep(registry, verdicts_unified, entered)
@@ -98,11 +97,9 @@ def test_a_missing_verdict_pages_and_names_the_stage(registry, verdicts_unified,
 def test_a_stage_with_no_verdict_at_all_pages_as_absent(registry, verdicts_unified, entered):
     """``ReportCard`` entered, wrote nothing, and recorded no verdict.
 
-    The ``alpha-engine-config-I8152`` class: four stages were denied
-    ``s3:PutObject`` on the verdict prefix and recorded nothing for eight
-    days while their CloudWatch datapoints published normally. Three of the
-    four were repaired on 2026-08-22 and appear in the fixture; ``ReportCard``
-    was not, so it is the live instance this test pins.
+    A stage denied ``s3:PutObject`` on the verdict prefix records nothing
+    while its CloudWatch datapoints publish normally, and ``ReportCard`` is
+    the instance this test pins.
     """
     sweep = _sweep(registry, verdicts_unified, entered)
     absent = {r.stage for r in sweep.rows if r.state is RowState.ABSENT}
@@ -138,7 +135,7 @@ def test_stages_the_run_never_entered_are_not_counted_absent(registry, verdicts_
 
     Reporting the eleven parity/judge stages a normal Saturday does not reach
     as coverage failures is the noise that trains a reader to ignore the
-    surface — the outcome ``alpha-engine-config-I7180`` was filed about.
+    surface.
     """
     sweep = _sweep(registry, verdicts_unified, entered)
     not_entered = {r.stage for r in sweep.rows if r.state is RowState.NOT_ENTERED}
@@ -152,7 +149,7 @@ def test_an_unreadable_denominator_pages_rather_than_passing(registry, verdicts_
     """No entered set ⇒ ``declared_only`` ⇒ the sweep pages about itself.
 
     A coverage reader that cannot establish its own denominator is
-    unobserved, not healthy (``observability-policy.md`` §9).
+    unobserved, not healthy.
     """
     sweep = sweep_coverage(
         pipeline=PIPELINE,
@@ -172,12 +169,12 @@ def test_an_unreadable_denominator_pages_rather_than_passing(registry, verdicts_
 def test_the_split_prefix_defect_is_visible_as_absence(registry, verdicts_as_recorded, entered):
     """Replaying only ``_stage_coverage/2026-08-22/`` reports 28 absent.
 
-    ``alpha-engine-config-I8155``: one execution's verdicts landed under TWO
-    date prefixes. Read at the run's own prefix, 28 stages that DID record a
-    verdict are indistinguishable from stages that recorded nothing — which
-    is precisely why the sweep's denominator is only trustworthy once
-    krepis PR 180 has merged. The sweep is correct here; the surface it reads
-    is not, and it says so loudly rather than reporting a smaller world.
+    One execution's verdicts landed under TWO date prefixes. Read at the
+    run's own prefix, 28 stages that DID record a verdict are
+    indistinguishable from stages that recorded nothing, so the sweep's
+    denominator is only trustworthy once the prefixes are unified. The sweep
+    is correct here; the surface it reads is not, and it says so loudly
+    rather than reporting a smaller world.
     """
     sweep = _sweep(registry, verdicts_as_recorded, entered)
     assert sweep.absent == 28
@@ -199,9 +196,9 @@ def test_covered_no_output_is_a_pass_by_positive_declaration(registry, verdicts_
 def test_a_non_finding_stale_is_never_counted_covered(registry, verdicts_unified, entered):
     """``ReplayConcordance`` refreshed NOTHING and reported ``is_finding: false``.
 
-    Until ``alpha-engine-config-I8166`` promotes a wholly-stale verdict to a
-    finding, the sweep must still refuse to call it covered: not-covered and
-    not-declared-a-finding is an absence of evidence, never a pass.
+    Until a wholly-stale verdict is promoted to a finding, the sweep must
+    still refuse to call it covered: not-covered, undeclared is an absence of
+    evidence, never a pass.
     """
     sweep = _sweep(registry, verdicts_unified, entered)
     row = next(r for r in sweep.rows if r.stage == "ReplayConcordance")

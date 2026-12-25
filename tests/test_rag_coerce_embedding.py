@@ -1,13 +1,11 @@
 """Tests for ``nousergon_lib.rag.coerce_embedding`` — the pgvector
-representation-normalization chokepoint (config#2221).
+representation-normalization chokepoint.
 
-Lifts the guarantee that used to live at a single call site
-(``alpha-engine-data/rag/pipelines/filing_change_detection.py::_embedding_to_f32``,
-shipped in nousergon-data PR #747 as the call-site fix for the 2026-07-11
-weekly-freshness break) up to the owned ``nousergon_lib.rag`` chokepoint, so
-ANY consumer that reads a ``vector`` column normalizes identically and no
-future consumer doing the natural ``np.array(...)`` can reintroduce the
-``TypeError: float() ... not 'Vector'`` crash.
+The guarantee lives at the owned ``nousergon_lib.rag`` chokepoint rather
+than at a single call site, so ANY consumer that reads a ``vector`` column
+normalizes identically and no future consumer doing the natural
+``np.array(...)`` can reintroduce the ``TypeError: float() ... not 'Vector'``
+crash.
 
 pgvector's read representation is build-dependent — ndarray / list / naked
 ``pgvector.Vector`` / raw string — so this pins that ALL of them normalize to a
@@ -25,8 +23,8 @@ from nousergon_lib.rag import coerce_embedding
 class _VectorLike:
     """Mimics ``pgvector.Vector``: exposes ``.to_numpy()`` and, crucially,
     NO ``__array__``/``__len__``/``__iter__`` — so a naive
-    ``np.array(obj, dtype=np.float32)`` raises exactly as prod did on the
-    weekly data spot (2026-07-11)."""
+    ``np.array(obj, dtype=np.float32)`` raises exactly as the real
+    pgvector object does."""
 
     def __init__(self, values):
         self._values = list(values)
@@ -90,7 +88,7 @@ def test_bytes_fails_loud():
 
 def test_real_pgvector_vector_if_available():
     # When pgvector is installed (it is via the [rag] extra), lock the exact
-    # prod type, not just the stub.
+    # library type, not just the stub.
     pgvector = pytest.importorskip("pgvector")
     Vector = pgvector.Vector
     out = coerce_embedding(Vector([4.0, 5.0, 6.0]))
