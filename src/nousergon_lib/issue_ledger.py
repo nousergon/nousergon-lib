@@ -5,7 +5,8 @@ reports to it, so a worker that stops can't lose an issue.
 
 **What enters.** An issue with a start label, an assignee, a pull request that names it with a closing keyword or on a
 ``Tracker:`` line, or a claim in a work queue (``claims``). An open pull request that names no open issue enters by
-itself. The authors in ``ignored_authors`` are left out. The first run takes every open issue whose history holds such
+itself. A closed sub-issue of an issue of ``track_repository`` that nothing started enters with its close, so that its
+proof is looked for too. The authors in ``ignored_authors`` are left out. The first run takes every open issue whose history holds such
 a start; an issue that closed before that run stays out.
 
 **Where an item stands** is worked out from its whole GitHub history on every run, so a missed event repairs itself:
@@ -15,7 +16,8 @@ open                ``in progress`` while someone holds it and its issue or pull
                     otherwise ``waiting`` for a new owner. A comment line ``Waiting for: <what> until <YYYY-MM-DD>``
                     (the date may be left out) makes it wait for that, until a newer start.
 closed, with proof  ``done``: a merged pull request names it with a closing keyword; or a closing comment links a
-                    merged pull request that names it, or a run record (``run_records``)
+                    merged pull request that names it, or a run record (``run_records``); for a sub-issue of an issue of
+                    ``track_repository``, any merged pull request, as a public one can't name a private issue
 closed as not       ``dropped``: the reason is what whoever closed it wrote just before, as GitHub's "Close with
 planned             comment" does; or a comment line ``Dropped: <why>``, then or later
 closed, neither     ``waiting`` for proof
@@ -396,9 +398,29 @@ def starts(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | No
         found.append(Event("ledger", started, None))
     if claim:
         found.append(Event(f"claim:{claim.owner}@{claim.since.isoformat()}", claim.since, claim.owner))
+    if not found and item.closed and _on_plan(item, settings):
+        found.append(Event(f"{item.id}:closed", item.closed, item.closed_by))
     if not found and (item.assignees or item.labels & set(settings.start_labels)):
         found.append(Event(f"{item.id}:created", item.created, next(iter(item.assignees), item.author)))
     return sorted(found, key=lambda event: (event.at, event.id))
+
+
+def _on_plan(item: Thing, settings: Settings) -> bool:
+    """Whether it is a sub-issue of an issue of the track repository."""
+    return bool(item.parent) and item.parent.repo.partition("/")[2] == settings.track_repository
+
+
+def _cited(item: Thing, past: History, settings: Settings) -> frozenset[Key]:
+    """What the comments that closed the item point to as its proof. On the plan, ``name#1`` does as well as a link."""
+    return frozenset(
+        key for comment in _closing_words(item, past)
+        for key in (_keys(_ANY.finditer(comment.body), item.key.repo) if _on_plan(item, settings)
+                    else [Key(m[1].lower(), int(m[2])) for m in _PULL.finditer(comment.body)]))
+
+
+def _closing_words(item: Thing, past: History) -> list[Comment]:
+    since = cast("datetime", item.closed) - BEFORE_CLOSE
+    return [comment for comment in past.comments[past.before_reopened:] if comment.at >= since]
 
 
 def _closed(item: Thing, past: History, pulls: Sequence[Thing], settings: Settings) -> Stand:
@@ -406,13 +428,12 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], settings: Settin
     event_id = past.others[-1].id if past.others else f"{item.id}:closed"
     if item.repo_name == settings.track_repository and item.open_sub_issues:
         return Stand(WAITING, at, event_id, SUB_ISSUES, item.closed_by)
-    words = [comment for comment in past.comments[past.before_reopened:] if comment.at >= at - BEFORE_CLOSE]
-    linked = {Key(m[1].lower(), int(m[2])) for comment in words for m in _PULL.finditer(comment.body)}
+    words, cited = _closing_words(item, past), _cited(item, past, settings)
     if item.is_pull and item.merged:
         return Stand(DONE, at, event_id, owner=item.author, evidence=item.url)
     for pull in pulls:
         news = past.reopened is None or (pull.closed is not None and pull.closed > past.reopened)
-        if pull.merged and ((news and item.key in pull.closes) or pull.key in linked):
+        if pull.merged and ((news and item.key in pull.closes) or pull.key in cited):
             return Stand(DONE, at, event_id, owner=pull.author, evidence=pull.url)
     for comment in words:
         for pattern in settings.run_records:
@@ -575,9 +596,7 @@ def read_lists(github: GitHub, repos: Sequence[str], since: datetime | None, set
 def _track(item: Thing, settings: Settings) -> str | None:
     if item.repo_name == settings.track_repository and item.sub_issues:
         return str(item.key)
-    if item.parent and item.parent.repo.partition("/")[2] == settings.track_repository:
-        return str(item.parent)
-    return None
+    return str(item.parent) if _on_plan(item, settings) else None
 
 
 def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], since: datetime | None,
@@ -649,8 +668,10 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         others = {Key(m[1].lower(), int(m[2])) for comment in past.comments for m in _PULL.finditer(comment.body)}
         if row:
             others |= {Key(f"{settings.org.lower()}/{name}", int(number)) for name, number in (one.split("#") for one in row.pulls)}
-        for key in others - set(naming):
-            if ours(key) and (found := reading.things.get(key) or github.one(key)) and item.key in found.names:
+        proof = _cited(item, past, settings) if item.closed and _on_plan(item, settings) else frozenset[Key]()
+        for key in (others | proof) - set(naming):
+            if ours(key) and (found := reading.things.get(key) or github.one(key)) and (
+                    item.key in found.names or (key in proof and found.merged)):
                 naming[key] = found
         named = sorted((pull for pull in naming.values() if pull.author not in settings.ignored_authors
                         and ours(pull.key)), key=lambda pull: pull.created)

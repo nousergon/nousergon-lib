@@ -350,3 +350,31 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
          "due": None, "milestone": None}]
     ledger.run(hours=24 * 7)
     assert [row["track"] for row in world.plans[-1] if row["table"] == "track"] == ["plans#1"]
+
+
+def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, ledger: Ledger) -> None:
+    ledger.run()
+    world.now += timedelta(hours=1)
+    merged, unmerged = world.add("a", 1, body="Tracker: none", pull=True), world.add("a", 2, body="Tracker: none", pull=True)
+    world.close(merged, merged=True)
+    items = [world.add("plans", number) for number in range(3, 7)]
+    for item in items:
+        item["parent_issue_url"] = "https://api.github.com/repos/example/plans/issues/9"
+        world.close(item)
+    cited, open_pull, silent, reopened = items
+    world.say(cited, "Done: live since a#1.")
+    world.say(open_pull, "Done with a#2.")
+    world.say(reopened, "Done with a#1.")
+    ledger.run()
+    evidence = merged["html_url"]
+    assert ledger.items() == {
+        "a#1": ("done", None, evidence), "a#2": ("in progress", None, unmerged["html_url"]),
+        "plans#3": ("done", None, evidence), "plans#4": ("waiting", "proof", None),
+        "plans#5": ("waiting", "proof", None), "plans#6": ("done", None, evidence)}
+    # The proof may come later, and a reopened item needs a new one.
+    world.say(silent, f"Merged in {evidence}")
+    reopened.update(state="open", closed_at=None, closed_by=None)
+    world.event(reopened, "reopened")
+    assert ledger.run()["books"].state == "ok"
+    assert ledger.items()["plans#5"] == ("done", None, evidence)
+    assert ledger.items()["plans#6"] == ("waiting", "a new owner", None)
