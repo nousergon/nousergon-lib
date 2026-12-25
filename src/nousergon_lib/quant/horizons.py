@@ -43,9 +43,9 @@ chokepoint for it is right.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import SupportsInt, cast
 
 __all__ = [
     "PRIMARY_HORIZON",
@@ -211,7 +211,7 @@ class HorizonPolicy:
         (= the primary horizon's ``beat_spy`` column)."""
         return outcome_columns(self.primary_horizon).beat_spy
 
-    def require_primary_present(self, resolved_horizons: Any) -> None:
+    def require_primary_present(self, resolved_horizons: Iterable[SupportsInt | str]) -> None:
         """Fail-loud if the canonical primary horizon is absent from a produced/
         resolved horizon set. Diagnostic absence is tolerated (graceful-empty);
         only the primary raises :class:`PrimaryHorizonMissing`.
@@ -225,7 +225,7 @@ class HorizonPolicy:
             )
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> HorizonPolicy:
+    def from_mapping(cls, data: Mapping[str, object]) -> HorizonPolicy:
         """Build a policy from a config mapping (the ratified YAML shape)::
 
             primary_horizon: 21
@@ -249,19 +249,22 @@ class HorizonPolicy:
         if label_data is None:
             label = LabelDefinition()
         else:
-            label_unknown = set(label_data) - {"domain", "relative_to", "neutralization"}
+            label_fields = cast("Mapping[str, str]", label_data)
+            label_unknown = set(label_fields) - {"domain", "relative_to", "neutralization"}
             if label_unknown:
                 raise ValueError(
                     f"unknown label_definition key(s): {sorted(label_unknown)}"
                 )
-            label = LabelDefinition(**label_data)
+            label = LabelDefinition(**label_fields)
         return cls(
-            primary_horizon=int(data.get("primary_horizon", PRIMARY_HORIZON)),
-            diagnostic_horizons=tuple(data.get("diagnostic_horizons", DIAGNOSTIC_HORIZONS)),
+            primary_horizon=int(cast("int | str", data.get("primary_horizon", PRIMARY_HORIZON))),
+            diagnostic_horizons=tuple(
+                cast("Iterable[int]", data.get("diagnostic_horizons", DIAGNOSTIC_HORIZONS))
+            ),
             label=label,
         )
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(self) -> dict[str, object]:
         """Round-trippable with :meth:`from_mapping`."""
         return {
             "primary_horizon": self.primary_horizon,
@@ -269,7 +272,7 @@ class HorizonPolicy:
             "label_definition": self.label.as_dict(),
         }
 
-    def with_overrides(self, **kwargs: Any) -> HorizonPolicy:
+    def with_overrides(self, **kwargs: object) -> HorizonPolicy:
         """Return a copy with fields replaced (re-runs validation)."""
         return replace(self, **kwargs)
 

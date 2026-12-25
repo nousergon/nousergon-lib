@@ -30,8 +30,8 @@ from nousergon_lib.fleet_check_result import (
     STATUS_ATTENTION,
     STATUS_ERROR,
     STATUS_OK,
-    build,  # pyright: ignore[reportUnknownVariableType]  # its findings are bare dicts
-    emit,  # pyright: ignore[reportUnknownVariableType]  # takes a bare dict
+    build,
+    emit,
     failure_location,
 )
 
@@ -335,7 +335,7 @@ def run_check(
                 status, summary = STATUS_ERROR, f"The check failed before it could measure: {failure_location(exc)}"
                 findings = [{"key": "check-failed", "detail": summary}]
             count = len(findings)
-            envelope: dict[str, object] = build(  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict
+            envelope: dict[str, object] = build(
                 check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
                 grace_minutes=grace_minutes, findings=findings, now=started,
             )

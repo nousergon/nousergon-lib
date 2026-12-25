@@ -250,7 +250,7 @@ class SlotDecision:
                                  # never a vendor model id.
     reason: str                 # human-readable, rendered in the decision record
 
-    def as_record(self) -> dict:
+    def as_record(self) -> dict[str, object]:
         return {
             "launch": self.launch, "tiers": list(self.tiers),
             "issue_filter": self.issue_filter, "model_group": self.model_group,

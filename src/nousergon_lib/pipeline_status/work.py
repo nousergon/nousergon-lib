@@ -72,14 +72,15 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from functools import partial
+from typing import TYPE_CHECKING, Any, cast
 
 from .read import (
     RunStatus,
-    _paged_execution_history,
-    _parse_ts,
-    _raise_for_boto_error,
-    _sfn_client,
+    _paged_execution_history,  # pyright: ignore[reportPrivateUsage] -- shared pipeline-status helper
+    _parse_ts,  # pyright: ignore[reportPrivateUsage] -- shared pipeline-status helper
+    _raise_for_boto_error,  # pyright: ignore[reportPrivateUsage] -- shared pipeline-status helper
+    _sfn_client,  # pyright: ignore[reportPrivateUsage] -- shared pipeline-status helper
 )
 from .registry import (
     pending_definition_stages_for,
@@ -190,7 +191,7 @@ class WorkOutcome:
             + (f", missing {', '.join(self.stages_missing)}" if self.stages_missing else "")
         )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         """Primitive projection — for JSON emission and cached surfaces."""
         return {
             "verdict": self.verdict.value,
@@ -211,7 +212,7 @@ class WorkOutcome:
         }
 
 
-def entered_states_from_history(history_events: Sequence[Mapping[str, Any]]) -> list[str]:
+def entered_states_from_history(history_events: Sequence[Mapping[str, object]]) -> list[str]:
     """Ordered, de-duplicated state names this execution entered.
 
     Consecutive duplicates are collapsed (a poll loop re-enters its Wait
@@ -220,7 +221,7 @@ def entered_states_from_history(history_events: Sequence[Mapping[str, Any]]) -> 
     """
     names: list[str] = []
     for event in history_events:
-        details = event.get("stateEnteredEventDetails")
+        details = cast("Mapping[str, object] | None", event.get("stateEnteredEventDetails"))
         if not details:
             continue
         name = details.get("name")
@@ -280,36 +281,37 @@ def classify_work(
         if s not in entered and s not in pending and s not in retiring and s not in served
     )
 
-    common = {
-        "state_machine_name": state_machine_name,
-        "status": status,
-        "terminal_state": terminal,
-        "duration_sec": duration_sec,
-        "execution_arn": execution_arn,
-        "execution_name": execution_name,
-        "stages_entered": hit,
-        "stages_missing": missing,
-        "stage_spine": spine,
-    }
+    outcome = partial(
+        WorkOutcome,
+        state_machine_name=state_machine_name,
+        status=status,
+        terminal_state=terminal,
+        duration_sec=duration_sec,
+        execution_arn=execution_arn,
+        execution_name=execution_name,
+        stages_entered=hit,
+        stages_missing=missing,
+        stage_spine=spine,
+    )
 
     if status is RunStatus.RUNNING:
-        return WorkOutcome(verdict=WorkVerdict.IN_FLIGHT, reason="still_running", **common)
+        return outcome(verdict=WorkVerdict.IN_FLIGHT, reason="still_running")
 
     if status in _FAILED_STATUSES:
-        return WorkOutcome(verdict=WorkVerdict.INCOMPLETE, reason="execution_failed", **common)
+        return outcome(verdict=WorkVerdict.INCOMPLETE, reason="execution_failed")
 
     # SUCCEEDED (or NOT_RUN, which has no states and no spine coverage).
     if terminal is not None and terminal in skips:
-        return WorkOutcome(verdict=WorkVerdict.SKIPPED, reason="declared_skip", **common)
+        return outcome(verdict=WorkVerdict.SKIPPED, reason="declared_skip")
     if not hit:
         # Succeeded without touching one declared stage and without a
         # declared skip terminal. This is the shape of watch-rerun-2026-08-16-4,
         # which even wrote a completion marker — so an artifact-freshness
         # detector reading that marker sees a clean cycle too.
-        return WorkOutcome(verdict=WorkVerdict.INCOMPLETE, reason="vacuous_success", **common)
+        return outcome(verdict=WorkVerdict.INCOMPLETE, reason="vacuous_success")
     if missing:
-        return WorkOutcome(verdict=WorkVerdict.INCOMPLETE, reason="partial_success", **common)
-    return WorkOutcome(verdict=WorkVerdict.COMPLETED, reason="full_run", **common)
+        return outcome(verdict=WorkVerdict.INCOMPLETE, reason="partial_success")
+    return outcome(verdict=WorkVerdict.COMPLETED, reason="full_run")
 
 
 def read_work_outcome(

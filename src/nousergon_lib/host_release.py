@@ -57,7 +57,7 @@ from typing_extensions import Required
 
 from nousergon_lib.fleet_check_result import (
     RESEARCH_BUCKET,
-    emit_result,  # pyright: ignore[reportUnknownVariableType] -- only typed envelope fields are supplied.
+    emit_result,
     failure_location,
     key_for,
 )

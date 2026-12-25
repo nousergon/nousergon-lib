@@ -347,7 +347,7 @@ class PhaseRegistry:
 
     def _client(self) -> _S3MarkerClient:
         if self._s3 is None:
-            self._s3 = boto3.client("s3")
+            self._s3 = boto3.client("s3")  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         return cast(_S3MarkerClient, self._s3)
 
     @property

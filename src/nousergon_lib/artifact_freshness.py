@@ -1826,7 +1826,7 @@ def check_freshness(
     spec: ArtifactSpec,
     now: datetime,
     *,
-    list_cache: dict | None = None,
+    list_cache: _ListCache | None = None,
 ) -> CheckResult:
     """Probe ``spec`` and return the classified outcome.
 
@@ -1841,7 +1841,7 @@ def check_freshness(
     See :func:`_check_freshness_impl` for the substrate probe this wraps.
     """
     result = _check_freshness_impl(
-        s3_client, spec, now, list_cache=cast("_ListCache | None", list_cache),
+        s3_client, spec, now, list_cache=list_cache,
     )
     return apply_local_deadline(spec, result, now)
 
