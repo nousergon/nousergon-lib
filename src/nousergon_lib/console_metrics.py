@@ -84,6 +84,7 @@ from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.repo_lines import fetch, newest
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, run_check, store_rows
+from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
 #: A read that takes longer than this grades old figures.
@@ -637,10 +638,6 @@ def store(database_url: str, schema: str, rows: Tables) -> bool:
     return runs
 
 
-def _log(check_id: str, step: str, run_id: str, **fields: object) -> None:
-    print(json.dumps({"component": check_id, "step": step, "run_id": run_id, **fields}), flush=True)
-
-
 @dataclass(frozen=True)
 class Options:
     bucket: str
@@ -661,7 +658,7 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     s3 = cast("_S3", boto3.client("s3"))
 
     def stated(key: str, ok: bool, detail: str) -> Measurement:
-        _log(options.check_id, key, run_id, state="ok" if ok else "unknown", detail=detail)
+        step_log(options.check_id, key, run_id, state="ok" if ok else "unknown", detail=detail)
         return Measurement(key=key, state="ok" if ok else "unknown", detail=detail, observed_at=now, max_age=MAX_AGE,
                            final_at=now)
 
@@ -670,7 +667,7 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     try:
         found, commit = read_registry(options.registry_repo, token, options.product_map)
         detail = ""
-        _log(options.check_id, "fetch", run_id, repo=options.registry_repo, commit=commit)
+        step_log(options.check_id, "fetch", run_id, repo=options.registry_repo, commit=commit)
     except component_registry.RegistryError as exc:
         detail = f"{len(exc.problems)} faults, the first: {exc.problems[0]}"
     except Unreadable as exc:
