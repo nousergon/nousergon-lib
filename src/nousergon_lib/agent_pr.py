@@ -48,7 +48,7 @@ from typing import Literal, cast
 
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
-from nousergon_lib.merge_policy import complexity_of, review_required, reviewed_at
+from nousergon_lib.merge_policy import complexity_of, may_judge, review_required, reviewed_at
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
@@ -167,12 +167,6 @@ def _comments(repo: Repository, pull: int) -> list[tuple[str, str]]:
                 out.append((str(user.get("login")), str(row.get("body"))))
         path = _next(link)
     return out
-
-
-def _may_judge(repo: Repository, login: str) -> bool:
-    """Whether this person can write to the repository. A comment's ``author_association`` can't say it: GitHub
-    shows a member whose membership is private as an outsider to a token that may not list members."""
-    return _obj(repo.repo(f"collaborators/{login}/permission")).get("permission") in ("admin", "write")
 
 
 def _check_runs(repo: Repository, sha: str) -> Iterable[Json]:
@@ -337,7 +331,7 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
     log.step("red-line")
     if review_required(complexity, red_line=False):
-        if not reviewed_at(head, _comments(repo, args.pull), partial(_may_judge, repo)):
+        if not reviewed_at(head, _comments(repo, args.pull), partial(may_judge, repo.repo)):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))
