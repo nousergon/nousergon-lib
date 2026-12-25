@@ -23,6 +23,10 @@ def _vote(state: str, commit: str, login: str | None = OWNER) -> dict[str, Any]:
     return {"user": login and {"login": login}, "state": state, "commit_id": commit}
 
 
+def _said(body: str, login: str | None = OWNER, app: object = None, edited: str = "T1") -> dict[str, Any]:
+    return {"user": login and {"login": login}, "body": body, "created_at": "T1", "updated_at": edited, "performed_via_github_app": app}
+
+
 class GitHub:
     """A clone with pull requests 1 (ordinary) and 2 (a red line), and what GitHub says about them."""
 
@@ -37,9 +41,9 @@ class GitHub:
         for number, path in ((1, "a.py"), (2, "gate/b.py")):
             _git(self.root, "checkout", "-q", "--detach", self.base)
             self.heads[number] = self.commit(f"pr {number}", path, "x = 1\n")
-        self.author = BOT
         self.labels = ["complexity:low"]
         self.reviews: list[dict[str, Any]] = []
+        self.comments: list[dict[str, Any]] = []
         self.event = root / "event.json"
         for name, value in (("GITHUB_TOKEN", "t"), ("GITHUB_REPOSITORY", "o/r"),
                             ("GITHUB_WORKSPACE", str(self.root)), ("GITHUB_EVENT_PATH", str(self.event))):
@@ -59,7 +63,7 @@ class GitHub:
         return _git(self.root, "rev-parse", "HEAD")
 
     def pull(self, number: int) -> dict[str, Any]:
-        return {"number": number, "state": "open", "user": {"login": self.author},
+        return {"number": number, "state": "open",
                 "labels": [{"name": name} for name in self.labels],
                 "base": {"ref": "main", "sha": self.base}, "head": {"ref": "x", "sha": self.heads[number]}}
 
@@ -69,10 +73,11 @@ class GitHub:
         kind, key, *rest = path.split("/")
         if kind == "commits":
             return [self.pull(n) for n, head in self.heads.items() if head == key], ""
-        if rest == ["reviews"]:
+        if rest:
+            rows = {"reviews": self.reviews, "comments": self.comments}[rest[0]]
             page = int(query.rsplit("=", 1)[1])
-            more = f'<https://api.github.com/x?page={page + 1}>; rel="next"' if page < len(self.reviews) else ""
-            return self.reviews[page - 1:page], more
+            more = f'<https://api.github.com/x?page={page + 1}>; rel="next"' if page < len(rows) else ""
+            return rows[page - 1:page], more
         return self.pull(int(key)), ""
 
     def tested(self, event: dict[str, Any], sha: str) -> None:
@@ -108,10 +113,18 @@ def test_a_red_line_waits_for_the_owner_and_an_ordinary_change_does_not(
     github.pull_request(2)
     assert _run(capsys) == (1, [(2, "needs_approval")])
     assert _run(capsys, "--report") == (0, [(2, "needs_approval")])
-    github.reviews = [_vote("COMMENTED", github.heads[2], None), _vote("APPROVED", github.heads[2])]
+    github.reviews = [_vote("APPROVED", github.heads[2])]
+    assert _run(capsys) == (1, [(2, "needs_approval")])
+    github.comments = [_said("Reads well.", None), _said(f"approve {github.heads[2]}\n")]
     assert _run(capsys) == (0, [(2, "approved")])
-    github.author = OWNER
-    assert _run(capsys) == (1, [(2, "wrong_author")])
+
+
+@pytest.mark.parametrize("comment", [
+    _said("approve old"), _said("approve head", BOT), _said("approve head", app={"slug": "agent"}), _said("approve head", edited="T2"),
+    _said("Do not approve head"), _said("approve head once the tests pass"),
+])
+def test_words_that_the_owner_did_not_write_for_this_head_approve_it(comment: dict[str, Any]) -> None:
+    assert not approval.said_yes([approval.Comment.model_validate(comment)], "head", OWNER)
 
 
 @pytest.mark.parametrize(("votes", "expected"), [
@@ -122,7 +135,7 @@ def test_a_red_line_waits_for_the_owner_and_an_ordinary_change_does_not(
     ([("APPROVED", "head", OWNER), ("CHANGES_REQUESTED", "head", OWNER)], False),
     ([("APPROVED", "head", OWNER), ("DISMISSED", "head", OWNER)], False),
 ])
-def test_only_the_owners_last_vote_on_this_head_approves(votes: list[tuple[str, str, str]], expected: bool) -> None:
+def test_only_the_reviewers_last_vote_on_this_head_approves(votes: list[tuple[str, str, str]], expected: bool) -> None:
     reviews = [approval.Review.model_validate(_vote(*vote)) for vote in votes]
     assert approval.approved(reviews, "head", OWNER) is expected
 
@@ -142,10 +155,11 @@ def test_a_change_lands_without_the_review_it_needs(github: GitHub, capsys: pyte
 
 
 def test_a_red_line_lands_with_only_one_of_its_two_votes(github: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
-    owner, judge = (_vote("APPROVED", github.heads[2], who) for who in (OWNER, "judge[bot]"))
+    owner, judge = _said(f"approve {github.heads[2]}"), _vote("APPROVED", github.heads[2], "judge[bot]")
     github.pull_request(2)
-    for votes, expected in (([], "needs_review"), ([owner], "needs_review"), ([judge], "needs_approval"), ([owner, judge], "approved")):
-        github.reviews = votes
+    for said, votes, expected in (([], [], "needs_review"), ([owner], [], "needs_review"), ([], [judge], "needs_approval"),
+                                  ([owner], [judge], "approved")):
+        github.comments, github.reviews = said, votes
         assert _run(capsys, "--reviewer", "judge[bot]") == (int(expected != "approved"), [(2, expected)])
 
 
@@ -178,7 +192,7 @@ def test_an_unclassifiable_change_is_a_red_line_that_the_owner_can_still_approve
     github.heads[3] = github.commit("pr 3", path, text)
     github.pull_request(3)
     assert _run(capsys) == (1, [(3, "needs_approval")])
-    github.reviews = [_vote("APPROVED", github.heads[3])]
+    github.comments = [_said(f"approve {github.heads[3]}")]
     assert _run(capsys) == (0, [(3, "approved")])
 
 
