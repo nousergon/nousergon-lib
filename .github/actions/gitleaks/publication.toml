@@ -1,0 +1,47 @@
+title = "What a public repository may not hold"
+
+# A line that is right although it matches ends in `gitleaks:allow`, with the reason beside it.
+
+# Everything is private that is not listed under `allowlists` below. Add a new public repository there.
+[[rules]]
+id = "private-reference"
+description = "An issue or pull request that a reader of this repository can't open"
+# Another owner's `owner/name#12` doesn't match. A single word before `#` is ordinary text (`queue#12`), so only the
+# short names that we use for private repositories count there.
+regex = '''(?:^|[^\w./-]|github\.com/(?:repos/)?)(nousergon/[\w.-]+?|[a-z][a-z0-9]*(?:-[a-z0-9]+)+|aec|config|ops|strategy)(?:#|/(?:issues|pull|pulls)/)\d+\b'''
+secretGroup = 1
+
+[[rules]]
+id = "private-tracker-reference"
+description = "An issue or pull request, written as <repository>-I12 or <repository>-PR12, that a reader can't open"
+regex = '''(?:^|[^\w.-])([a-z][a-z0-9]*(?:-[a-z0-9]+)*)-(?:I|PR)\d+\b'''
+secretGroup = 1
+
+[[allowlists]]
+targetRules = ["private-reference", "private-tracker-reference"]
+regexes = [
+    '''^(?:nousergon/)?(?:\.github|agens|alert-sorter|crucible(?:-(?:backtester|dashboard|evaluator|executor|predictor|research|trader))?|evidence-review|flow-doctor|krepis|metron|mnemon|morning-signal|ne-console|nousergon-(?:auth|console|data|docs|groomer|lib)|oiax|praxis|scannerctl|shipru|symposion|telos|template-(?:rust|typescript)|vires)$''',
+    '''^(?:nousergon/)?(?:example|old|other|some)-''',
+]
+
+[[rules]]
+id = "aws-account-id"
+description = "An AWS account id; in a test, write 123456789012 or one digit twelve times"
+# Any number of twelve digits that stands alone, whatever is around it. Not in a path or after a decimal point.
+regex = '''(?:^|[^A-Za-z0-9./]|://)(\d{12})(?:[^A-Za-z0-9]|$)'''
+secretGroup = 1
+[[rules.allowlists]]
+regexes = [
+    # AWS's own examples, and invented ones in use
+    '''^(?:123456789012|210987654321|987654321098|111122223333|444455556666|777788889999|0{12}|1{12}|2{12}|3{12}|4{12}|5{12}|6{12}|7{12}|8{12}|9{12})$''',
+    # A time as YYYYMMDDhhmm, an amount in whole millions, and the end of an invented UUID
+    '''^20\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d$''',
+    '''^(?:\d{6}0{6}|0{6}\d{6})$''',
+]
+
+[[rules]]
+id = "ec2-instance-id"
+description = "An EC2 instance id; in a test, write one that starts with i-0123456789abcdef"
+regex = '''\bi-[0-9a-f]{17}\b'''
+[[rules.allowlists]]
+regexes = ['''^i-0123456789abcdef''']

@@ -471,7 +471,7 @@ def findings(result: _Result) -> list[dict[str, str]]:
 def emit(result: _Result, status: str, summary: str, config: ProbeConfig) -> None:
     """Publish the shared check envelope while preserving the verdict on transport failure."""
     try:
-        fleet_check_result.emit_result(  # pyright: ignore[reportUnknownMemberType]  # shared API uses unparameterized findings
+        fleet_check_result.emit_result(
             check_id=CHECK_ID,
             label=CHECK_LABEL,
             status=status,

@@ -1,4 +1,4 @@
-"""Performance attribution — Brinson-Fachler decomposition + Cariño linking.
+"""Performance attribution — Brinson-Fachler decomposition, by group and by security.
 
 Pure stdlib, data-source-agnostic (takes plain group weight/return dicts, not a
 broker client), so it's unit-testable in isolation and reusable unchanged across
@@ -18,14 +18,8 @@ decompose the active return ``R_p − R_b`` into:
 
 The three effects summed over all groups equal the arithmetic active return.
 
-**Multi-period (Cariño linking).** Arithmetic single-period effects don't simply
-add across periods because returns compound geometrically. Cariño (1999) scales
-each period's effects by ``k_t / k`` so the linked effects sum *exactly* to the
-geometric cumulative active return — the institutional standard for chaining a
-Brinson attribution through time.
-
 **Security-level (name-level) attribution.** The Brinson decomposition above
-groups by sector/GICS group. ``active_weights``, ``security_contributions``,
+groups by sector/GICS group. ``security_contributions``,
 ``reconcile`` and ``top_drivers`` below do the same active-return explanation
 at the individual-security level — "which *names*, not which sectors, drove
 the active return" — using the simpler contribution identity (no
@@ -53,11 +47,9 @@ defect in a caller of this module.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 
-# Returns within ~1e-12 of each other are treated as equal for the linking-limit
-# branches (where the divided-difference coefficient hits its L'Hôpital limit).
+# Weights and active weights within this of zero count as zero.
 _EPS = 1e-12
 
 
@@ -77,10 +69,9 @@ class GroupAttribution:
 
 @dataclass(frozen=True)
 class BrinsonResult:
-    """A single- or linked-period attribution: per-group effects + totals.
+    """One period's attribution: per-group effects + totals.
 
-    ``portfolio_return`` / ``benchmark_return`` are the (cumulative, for a linked
-    result) totals; ``active_return`` is their difference and equals
+    ``portfolio_return`` / ``benchmark_return`` are the totals; ``active_return`` is their difference and equals
     ``total_effect`` up to floating-point error.
     """
 
@@ -150,65 +141,6 @@ def brinson_fachler(
     )
 
 
-def _carino_coefficient(r_p: float, r_b: float) -> float:
-    """Cariño linking coefficient ``(ln(1+r_p) − ln(1+r_b)) / (r_p − r_b)``.
-
-    At ``r_p == r_b`` this is the L'Hôpital limit ``1 / (1 + r)``. Requires
-    ``1 + r > 0`` for both (a ≤ −100% period return has no log).
-    """
-    if 1.0 + r_p <= 0.0 or 1.0 + r_b <= 0.0:
-        raise ValueError("Cariño linking requires period returns > -100%")
-    if abs(r_p - r_b) < _EPS:
-        return 1.0 / (1.0 + r_b)
-    return (math.log(1.0 + r_p) - math.log(1.0 + r_b)) / (r_p - r_b)
-
-
-def link_periods(periods: list[BrinsonResult]) -> BrinsonResult:
-    """Cariño-link a sequence of single-period attributions into one result.
-
-    Each period's effects are scaled by ``k_t / k`` so the linked per-group and
-    total effects sum exactly to the **geometric** cumulative active return
-    ``(∏(1+r_p,t) − 1) − (∏(1+r_b,t) − 1)``. Group identities are matched by name
-    across periods (a group absent in a period contributes 0 that period).
-
-    Single period → returned unchanged. Empty → an all-zero result. Raises
-    ``ValueError`` if any period return is ≤ −100% (no log).
-    """
-    if not periods:
-        return BrinsonResult()
-    if len(periods) == 1:
-        return periods[0]
-
-    cum_p = math.prod(1.0 + p.portfolio_return for p in periods) - 1.0
-    cum_b = math.prod(1.0 + p.benchmark_return for p in periods) - 1.0
-    k_overall = _carino_coefficient(cum_p, cum_b)
-
-    # Accumulate scaled effects per group and for the totals.
-    alloc: dict[str, float] = {}
-    select: dict[str, float] = {}
-    interact: dict[str, float] = {}
-    for p in periods:
-        k_t = _carino_coefficient(p.portfolio_return, p.benchmark_return)
-        scale = k_t / k_overall
-        for ga in p.groups:
-            alloc[ga.group] = alloc.get(ga.group, 0.0) + ga.allocation * scale
-            select[ga.group] = select.get(ga.group, 0.0) + ga.selection * scale
-            interact[ga.group] = interact.get(ga.group, 0.0) + ga.interaction * scale
-
-    per_group = [
-        GroupAttribution(g, alloc.get(g, 0.0), select.get(g, 0.0), interact.get(g, 0.0))
-        for g in sorted(alloc.keys() | select.keys() | interact.keys())
-    ]
-    return BrinsonResult(
-        groups=per_group,
-        allocation=sum(a.allocation for a in per_group),
-        selection=sum(a.selection for a in per_group),
-        interaction=sum(a.interaction for a in per_group),
-        portfolio_return=cum_p,
-        benchmark_return=cum_b,
-    )
-
-
 # --------------------------------------------------------------------------
 # Security-level (name-level) attribution.
 # --------------------------------------------------------------------------
@@ -265,21 +197,6 @@ class SecurityContributionResult:
 
     contributions: list[SecurityContribution] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
-
-
-def active_weights(
-    port_weights: dict[str, float],
-    bench_weights: dict[str, float],
-) -> dict[str, float]:
-    """Per-symbol active weight ``w_p − w_b`` over the union of symbols.
-
-    Weights are fractions (see module docstring). A symbol absent from
-    either map is treated as 0.0 weight on that side — e.g. a symbol only in
-    ``bench_weights`` gets a negative active weight (fully underweight), and
-    vice versa.
-    """
-    symbols = set(port_weights) | set(bench_weights)
-    return {s: port_weights.get(s, 0.0) - bench_weights.get(s, 0.0) for s in symbols}
 
 
 def security_contributions(

@@ -34,7 +34,7 @@ _DEFAULT_CACHE_MAXSIZE = 1024
 
 
 class RerankCache:
-    """Process-local LRU cache for rerank scores keyed by ``(query, chunk_id)``.
+    """Process-local LRU cache for rerank scores keyed by the query and the result's ``_document_id``.
 
     ``maxsize`` caps memory, evicting in insertion order. The lifetime is the
     container; nothing persists across invocations.
@@ -45,12 +45,9 @@ class RerankCache:
         self._maxsize = maxsize
 
     @staticmethod
-    def make_key(query: str, chunk_id: str | None) -> str:
-        # chunk_id is None for results that carry no primary key back from the
-        # retriever; the placeholder keeps the key stable per pair.
-        suffix = chunk_id if chunk_id is not None else "no_chunk_id"
+    def make_key(query: str, document_id: str) -> str:
         digest = hashlib.sha256(query.encode("utf-8")).hexdigest()[:16]
-        return f"{digest}:{suffix}"
+        return f"{digest}:{document_id}"
 
     def get(self, key: str) -> float | None:
         if key not in self._store:
@@ -97,6 +94,14 @@ class Reranker(Protocol):
 
 class _CrossEncoderModel(Protocol):
     def predict(self, sentences: list[list[str]]) -> Iterable[SupportsFloat]: ...
+
+
+def _document_id(result: RetrievalResult) -> str:
+    """The chunk id, or the hash of the text for a result without one, so that
+    two such results never share a cached score."""
+    if result.chunk_id is not None:
+        return result.chunk_id
+    return hashlib.sha256(result.content.encode("utf-8")).hexdigest()
 
 
 @dataclass
@@ -149,7 +154,7 @@ class CrossEncoderReranker:
         uncached_pairs: list[tuple[int, str]] = []
         scores: list[float | None] = [None] * len(candidates)
         for idx, cand in enumerate(candidates):
-            key = self.cache.make_key(query, cand.chunk_id)
+            key = self.cache.make_key(query, _document_id(cand))
             cached = self.cache.get(key)
             if cached is not None:
                 scores[idx] = cached
@@ -167,7 +172,7 @@ class CrossEncoderReranker:
             for (idx, _content), score in zip(uncached_pairs, fresh_scores):
                 scores[idx] = score
                 self.cache.put(
-                    self.cache.make_key(query, candidates[idx].chunk_id),
+                    self.cache.make_key(query, _document_id(candidates[idx])),
                     score,
                 )
 

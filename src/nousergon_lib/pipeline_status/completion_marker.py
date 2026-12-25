@@ -72,15 +72,23 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Protocol, cast
 
 from .cycle_shape import CycleShape
 
 logger = logging.getLogger(__name__)
 
+
+class _Body(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _S3(Protocol):
+    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, _Body]: ...  # noqa: N803 - boto3's names
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803 - boto3's names
+
 __all__ = [
-    "CLAIM_CYCLE_VERDICT",
     "CLAIM_SF_EXECUTION_TERMINAL",
     "MARKER_PREFIX",
     "VERDICT_UNKNOWN",
@@ -98,10 +106,6 @@ MARKER_PREFIX = "_sf_completion"
 #: reached a real terminal. Narrower than the file's name, and now said so.
 CLAIM_SF_EXECUTION_TERMINAL = "sf_execution_terminal"
 
-#: The claim the augmented marker makes: the cycle's shape has been read and
-#: is recorded in the ``cycle`` block.
-CLAIM_CYCLE_VERDICT = "cycle_verdict"
-
 #: What a marker with no cycle block resolves to. Never ``completed``.
 VERDICT_UNKNOWN = "unknown"
 
@@ -111,7 +115,7 @@ def marker_key(pipeline: str, run_date: str, *, prefix: str = MARKER_PREFIX) -> 
     return f"{prefix}/{pipeline}/{run_date}.json"
 
 
-def decode_marker(body: bytes | str) -> tuple[dict[str, Any], int]:
+def decode_marker(body: bytes | str) -> tuple[dict[str, object], int]:
     """Return ``(marker, levels_unwrapped)``.
 
     Two levels, because ``States.Format`` writes a JSON string literal whose
@@ -119,7 +123,7 @@ def decode_marker(body: bytes | str) -> tuple[dict[str, Any], int]:
     unreadable marker is UNREADABLE, and an empty dict would resolve to
     "no verdict recorded", which reads the same as a run that never wrote one.
     """
-    parsed: Any = json.loads(body)
+    parsed: object = json.loads(body)
     levels = 1
     if isinstance(parsed, str):
         parsed = json.loads(parsed)
@@ -129,10 +133,10 @@ def decode_marker(body: bytes | str) -> tuple[dict[str, Any], int]:
             f"completion marker decoded to {type(parsed).__name__}, not an object "
             f"(after {levels} json.loads) — the object is malformed"
         )
-    return parsed, levels
+    return cast("dict[str, object]", parsed), levels
 
 
-def read_marker(s3_client: Any, *, bucket: str, key: str) -> dict[str, Any] | None:
+def read_marker(s3_client: object, *, bucket: str, key: str) -> dict[str, object] | None:
     """Return the decoded marker, or ``None`` if it does not exist.
 
     Only a genuine 404 returns ``None``. Any other failure raises: a denial
@@ -140,12 +144,12 @@ def read_marker(s3_client: Any, *, bucket: str, key: str) -> dict[str, Any] | No
     manufactured from a denial.
     """
     try:
-        body = s3_client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        body = cast("_S3", s3_client).get_object(Bucket=bucket, Key=key)["Body"].read()
     except Exception as exc:  # noqa: BLE001 — classified, then re-raised
         code = ""
         response = getattr(exc, "response", None)
         if isinstance(response, dict):
-            code = str((response.get("Error") or {}).get("Code", ""))
+            code = str((cast("Mapping[str, Mapping[str, object]]", response).get("Error") or {}).get("Code", ""))
         if code in {"404", "NoSuchKey", "NotFound"}:
             return None
         raise
@@ -155,7 +159,7 @@ def read_marker(s3_client: Any, *, bucket: str, key: str) -> dict[str, Any] | No
     return marker
 
 
-def merge_cycle_shape(marker: dict[str, Any], shape: CycleShape) -> dict[str, Any]:
+def merge_cycle_shape(marker: Mapping[str, object], shape: CycleShape) -> dict[str, object]:
     """Return a copy of ``marker`` carrying the cycle's real shape. Pure.
 
     Every field the state machine wrote is preserved untouched — a consumer
@@ -175,7 +179,7 @@ def merge_cycle_shape(marker: dict[str, Any], shape: CycleShape) -> dict[str, An
     return merged
 
 
-def marker_verdict(marker: dict[str, Any] | None) -> str:
+def marker_verdict(marker: Mapping[str, object] | None) -> str:
     """The ONE reader every consumer of this prefix should use.
 
     Returns the cycle verdict, or :data:`VERDICT_UNKNOWN` for an absent marker
@@ -197,11 +201,11 @@ def marker_verdict(marker: dict[str, Any] | None) -> str:
 def augment_marker(
     shape: CycleShape,
     *,
-    s3_client: Any,
+    s3_client: object,
     bucket: str = "alpha-engine-research",
     prefix: str = MARKER_PREFIX,
     also_dates: Sequence[str] | None = None,
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     """Merge the cycle shape into the marker in place. Never raises.
 
     Returns the merged marker, or ``None`` when there was no marker to
@@ -231,11 +235,11 @@ def augment_marker(
 def _augment_one(
     shape: CycleShape,
     *,
-    s3_client: Any,
+    s3_client: object,
     bucket: str,
     prefix: str,
     run_date: str,
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     key = marker_key(shape.pipeline, run_date, prefix=prefix)
     try:
         marker = read_marker(s3_client, bucket=bucket, key=key)
@@ -258,7 +262,7 @@ def _augment_one(
 
     merged = merge_cycle_shape(marker, shape)
     try:
-        s3_client.put_object(
+        cast("_S3", s3_client).put_object(
             Bucket=bucket,
             Key=key,
             Body=json.dumps(merged, indent=2, default=str).encode(),

@@ -18,7 +18,7 @@ canonical **v2** envelope they converge on.
 
 **Scope boundary:** each producer serializes its own message objects (LangChain
 ``message_to_dict`` vs the Anthropic SDK) into the ``input_messages`` /
-``output_message`` dicts — this module owns the ENVELOPE schema + the S3 write,
+``output_message`` dicts — this module owns the ENVELOPE schema,
 NOT the message serialization. Producer-specific dimensions (research frame dims:
 ``run_id``/``agent_id``/``node_name``/prompt provenance; metron:
 ``tenant_id``/``portfolio_id``/``source``/``posture``) live in the free-form
@@ -31,14 +31,12 @@ naturally-accrued LIVE ones, and a stable ``content_hash`` over the model INPUT
 so live/replay duplicates of the same teacher call collapse cleanly. Teacher
 segregation keys off the envelope ``model`` field (the dated teacher version,
 e.g. ``claude-haiku-4-5-20251001``) — a distillation corpus must never silently
-BLEND teacher versions (:func:`assert_single_teacher`).
+BLEND teacher versions.
 
 **Public surface:** :data:`SFT_SCHEMA_VERSION`, :class:`SftRecord`,
 :class:`SftProvenance`, :func:`build_record`, :func:`content_hash`,
-:func:`record_source`, :func:`record_content_hash`, :func:`dedup`,
-:func:`segregate_by_teacher`, :func:`assert_single_teacher`,
-:func:`to_json_bytes`, :func:`to_jsonl_bytes`, :func:`write_object`,
-:func:`write_jsonl`.
+:func:`record_content_hash`, :func:`dedup`,
+:func:`to_json_bytes`, :func:`to_jsonl_bytes`.
 """
 
 from __future__ import annotations
@@ -46,7 +44,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable, Sequence
-from typing import Literal, Protocol, TypeAlias, TypeGuard, cast
+from typing import Literal, TypeAlias, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing_extensions import TypeAliasType
@@ -64,9 +62,6 @@ JsonValue = TypeAliasType("JsonValue", JsonScalar | list["JsonValue"] | dict[str
 JsonObject: TypeAlias = dict[str, JsonValue]
 
 
-class _S3Client(Protocol):
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...
-
 __all__ = [
     "SFT_SCHEMA_VERSION",
     "Source",
@@ -74,15 +69,10 @@ __all__ = [
     "SftRecord",
     "build_record",
     "content_hash",
-    "record_source",
     "record_content_hash",
     "dedup",
-    "segregate_by_teacher",
-    "assert_single_teacher",
     "to_json_bytes",
     "to_jsonl_bytes",
-    "write_object",
-    "write_jsonl",
 ]
 
 
@@ -199,31 +189,6 @@ def build_record(
     return cast(JsonObject, record.model_dump())
 
 
-def _is_source(value: JsonValue) -> TypeGuard[Source]:
-    return isinstance(value, str) and value in ("live", "replay", "synthetic")
-
-
-def record_source(rec: JsonObject) -> Source:
-    """Canonical ``source`` extraction for a raw record dict (v1/v2/v3-tolerant).
-
-    Prefers the typed ``provenance.source`` (v3); tolerates a legacy top-level or
-    ``meta`` ``source`` ONLY if it is a valid :data:`Source` literal; otherwise
-    defaults to ``"live"`` (naturally-accrued). A stray non-Source ``meta.source``
-    (e.g. a producer-specific data-source string) is ignored, never misclassified.
-    """
-    prov = rec.get("provenance")
-    if isinstance(prov, dict):
-        source = prov.get("source")
-        if _is_source(source):
-            return source
-    meta = rec.get("meta")
-    meta_source = meta.get("source") if isinstance(meta, dict) else None
-    for candidate in (rec.get("source"), meta_source):
-        if _is_source(candidate):
-            return candidate
-    return "live"
-
-
 def record_content_hash(rec: JsonObject) -> str:
     """The record's dedup key — the stored ``provenance.content_hash`` (v3) if
     present, else computed from ``input_messages`` (v1/v2 back-compat)."""
@@ -249,34 +214,6 @@ def dedup(records: Iterable[JsonObject]) -> list[JsonObject]:
     return sorted(by_hash.values(), key=_captured)
 
 
-def segregate_by_teacher(records: Iterable[JsonObject]) -> dict[str, list[JsonObject]]:
-    """Group records by teacher (the envelope ``model`` field). A distillation set
-    must be built per-teacher-version — never blended (see :func:`assert_single_teacher`).
-    """
-    groups: dict[str, list[JsonObject]] = {}
-    for rec in records:
-        model = rec.get("model")
-        groups.setdefault(model if isinstance(model, str) and model else "unknown", []).append(rec)
-    return groups
-
-
-def assert_single_teacher(records: Iterable[JsonObject]) -> str:
-    """Guard: raise ``ValueError`` if ``records`` mix >1 teacher (``model``) version.
-
-    A silent blend of two teachers' behavior is a corpus-integrity defect — a
-    distillation run must opt into a single teacher. Returns the sole teacher on
-    success (``"unknown"`` if every record lacks ``model``).
-    """
-    teachers = sorted(segregate_by_teacher(records).keys())
-    if len(teachers) > 1:
-        raise ValueError(
-            "SFT corpus blends multiple teacher versions "
-            f"({', '.join(teachers)}) — segregate by teacher before training/eval; "
-            "old traces are a DIFFERENT teacher's behavior."
-        )
-    return teachers[0] if teachers else "unknown"
-
-
 def _captured(rec: JsonObject) -> str:
     return str(rec.get("captured_at") or rec.get("timestamp") or "")
 
@@ -293,42 +230,3 @@ def to_json_bytes(record: SftRecord | JsonObject) -> bytes:
 def to_jsonl_bytes(records: Sequence[SftRecord | JsonObject]) -> bytes:
     """Serialize many records to newline-delimited JSON (JSONL-per-run layout)."""
     return "\n".join(json.dumps(_as_dict(r), default=str) for r in records).encode("utf-8")
-
-
-def write_object(
-    record: SftRecord | JsonObject,
-    *,
-    bucket: str,
-    key: str,
-    s3_client: _S3Client | None = None,
-) -> None:
-    """PUT one record as a JSON object at ``s3://bucket/key`` (metron layout).
-
-    ``s3_client`` is injectable for tests; constructed lazily otherwise.
-    """
-    if s3_client is None:
-        import boto3  # pyright: ignore[reportMissingTypeStubs] -- boto3 has no bundled typing
-
-        s3_client = cast(
-            _S3Client,
-            boto3.client("s3"),  # pyright: ignore[reportUnknownMemberType] -- boto3 is untyped without optional stubs
-        )
-    s3_client.put_object(Bucket=bucket, Key=key, Body=to_json_bytes(record), ContentType="application/json")
-
-
-def write_jsonl(
-    records: Sequence[SftRecord | JsonObject],
-    *,
-    bucket: str,
-    key: str,
-    s3_client: _S3Client | None = None,
-) -> None:
-    """PUT many records as one JSONL object at ``s3://bucket/key`` (research layout)."""
-    if s3_client is None:
-        import boto3  # pyright: ignore[reportMissingTypeStubs] -- boto3 has no bundled typing
-
-        s3_client = cast(
-            _S3Client,
-            boto3.client("s3"),  # pyright: ignore[reportUnknownMemberType] -- boto3 is untyped without optional stubs
-        )
-    s3_client.put_object(Bucket=bucket, Key=key, Body=to_jsonl_bytes(records), ContentType="application/json")

@@ -13,7 +13,6 @@ from nousergon_lib.decision_set import (
     PREDICTOR_CUT_TOP_N,
     DecisionSetContractError,
     assert_cut_nests,
-    attractiveness_cut_name,
     cut_tickers,
     predictor_cut_name,
 )
@@ -44,11 +43,6 @@ def test_feed_cut_name_is_derived_from_the_width_not_a_second_literal():
 def test_predictor_cut_is_narrower_than_the_feed_set():
     # The funnel only means something if the head is strictly smaller.
     assert PREDICTOR_CUT_TOP_N < ATTRACTIVENESS_FEED_TOP_N
-
-
-def test_attractiveness_cut_name_matches_the_producer_naming():
-    assert attractiveness_cut_name(20) == "attractiveness_top_20"
-    assert attractiveness_cut_name(60) == FEED_CUT_NAME
 
 
 # ── predictor_cut_name ───────────────────────────────────────────────

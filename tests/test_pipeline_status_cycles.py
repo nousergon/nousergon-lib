@@ -1,13 +1,12 @@
-"""Cycle-level reliability projection (alpha-engine-config-I6919).
+"""Cycle-level reliability projection.
 
-The question these tests hold: *"we have spent so many tokens on fixing the
-weekly sf and it's unclear whether we are actually making progress. how can I
-tell?"* — Brian, 2026-08-11. Red/green cannot answer it. Attempts-to-success,
-stage depth, and new-vs-repeat causes can.
+These tests hold one question: *is a repeatedly repaired weekly pipeline
+actually making progress, or only burning effort?* A pass/fail verdict cannot
+say. Attempts-to-success, stage depth, and new-vs-repeat causes can.
 
-The last test replays the real `ne-weekly-freshness-pipeline` history for
-2026-07-25 → 08-11 and asserts the shape that had to be reconstructed by hand
-to answer him: four consecutive first-attempt successes, then a regression.
+The last test replays a `ne-weekly-freshness-pipeline` history and asserts the
+shape that had to be reconstructed by hand to answer it: four consecutive
+first-attempt successes, then a regression.
 """
 
 from __future__ import annotations
@@ -114,7 +113,7 @@ def test_an_unfinished_first_attempt_has_no_verdict_rather_than_a_failing_one():
 
 
 def test_dying_later_registers_as_deeper():
-    """13m at MorningEnrich then 3h34m at PredictorTraining — measured 08-10/11."""
+    """Dying at the first stage and dying four stages in are different depths."""
     w = _window(
         [
             ("a", RunStatus.FAILED, "c1", 0, "MorningEnrich", "E", ["MorningEnrich"]),
@@ -190,7 +189,6 @@ def test_peeling_the_onion_reads_as_progress_not_looping():
     )
     assert all(not c.repeat_causes for c in w.cycles)
     assert w.looping is False
-    assert [d for _, d in w.depth_trend] == [0, 1, 3]
 
 
 def test_undiagnosable_failures_are_counted_not_folded_into_the_verdict():
@@ -202,7 +200,6 @@ def test_undiagnosable_failures_are_counted_not_folded_into_the_verdict():
     )
     assert w.unresolved_attempts == 2
     assert w.looping is False, "two unknown causes are not one cause recurring"
-    assert w.cause_frequency() == {}
 
 
 def test_looping_is_none_when_nothing_has_settled():
@@ -271,13 +268,13 @@ def test_an_execution_with_no_cycle_key_is_dropped_not_given_its_own():
 
 
 def test_the_2026_08_weekly_history_renders_the_story_that_took_a_day_to_find():
-    """Replays `ne-weekly-freshness-pipeline`, 2026-07-25 → 08-11.
+    """Replays a `ne-weekly-freshness-pipeline` history, cycle by cycle.
 
     Attempt counts measured from `aws stepfunctions list-executions`. The
     shape this asserts is exactly what had to be reconstructed by hand to
     answer "are we making progress": a long bad stretch, four consecutive
     first-attempt successes, then a regression coincident with the
-    2026-08-09 per-stage spot cutover.
+    per-stage spot cutover.
     """
     # (cycle_key, attempts, first_attempt_succeeded, any_success)
     history = [
@@ -323,7 +320,7 @@ def test_the_2026_08_weekly_history_renders_the_story_that_took_a_day_to_find():
         assert by_key[key].first_attempt_succeeded is True, key
         assert by_key[key].attempts_to_success == 1, key
 
-    # The regression that followed the 08-09 cutover.
+    # The regression that followed the cutover.
     assert by_key["2026-08-10"].first_attempt_succeeded is False
     assert by_key["2026-08-10"].attempts_to_success is None
     assert by_key["2026-08-10"].attempt_count == 5
@@ -331,10 +328,10 @@ def test_the_2026_08_weekly_history_renders_the_story_that_took_a_day_to_find():
     # The streak is 0 as of the last cycle, and WAS 4 one cycle earlier.
     assert w.clean_streak == 0
     # Re-projected without the regression cycle. `entered_states_of` must
-    # keep using each attempt's own state list: alpha-engine-config-I8045
-    # made "succeeded" mean "entered the whole declared spine", so a stub
-    # returning one stage for every attempt would report the four clean
-    # cycles as partial — the same blindness, inverted.
+    # keep using each attempt's own state list: "succeeded" means "entered
+    # the whole declared spine", so a stub returning one stage for every
+    # attempt would report the four clean cycles as partial — the same
+    # blindness, inverted.
     earlier_specs = [s for s in specs if s[2] != "2026-08-10"]
     earlier_by_name = {s[0]: s for s in earlier_specs}
     earlier = build_reliability_window(
@@ -346,8 +343,8 @@ def test_the_2026_08_weekly_history_renders_the_story_that_took_a_day_to_find():
     )
     assert earlier.clean_streak == 4
 
-    # Worst cycle by operator cost is 07-26 at 16 attempts — the number that
-    # makes the improvement legible.
+    # Worst cycle by operator cost is the 07-26 one at 16 attempts — the
+    # number that makes the improvement legible.
     assert max(w.cycles, key=lambda c: c.attempt_count).cycle_key == "2026-07-26"
 
 
@@ -408,8 +405,8 @@ def _make_client():
             {"type": "TaskFailed", "taskFailedEventDetails": {"error": "States.TaskFailed"}},
         ],
         # A SUCCEEDED rerun must enter the whole declared spine to count as
-        # one (I8045) — a rerun that succeeded two stages in did not recover
-        # the cycle, and before I8045 it read as if it had.
+        # one — a rerun that succeeded two stages in did not recover the
+        # cycle, and before this rule it read as if it had.
         "watch-rerun-2026-08-10-1": [_entered(name) for name in _STAGES],
     }
     return _FakeSFN(executions, inputs, histories)
@@ -454,7 +451,7 @@ def test_run_date_is_read_from_the_input_before_the_name():
 _D10 = datetime(2026, 8, 10, 2, 0, tzinfo=timezone.utc)
 
 
-# ── I8216: the scheduled run rejoins its own cycle, and role membership
+# ── The scheduled run rejoins its own cycle, and role membership
 #    stops being an accident of missing metadata ──────────────────────────────
 
 
@@ -476,7 +473,7 @@ def _make_client_with(rows):
 
 
 def test_a_scheduled_execution_with_no_run_date_joins_its_cycle():
-    """alpha-engine-config-I8216, the whole point.
+    """The whole point of the third date source.
 
     An opaque-named `pipeline_role: weekly` execution carries run_date in its
     STATE, not its input — before the third source it was dropped, so the
@@ -508,9 +505,9 @@ def test_a_scheduled_execution_with_no_run_date_joins_its_cycle():
 def test_an_exercise_run_never_joins_a_cadence_cycle():
     """The roles.py invariant, now enforced by DECLARATION not by accident.
 
-    Before I8216 an exercise run fell out of the window because it carried no
-    resolvable date. Once every execution resolves to one, only the explicit
-    role filter keeps a Tuesday debugging run out of the week's cycle.
+    An exercise run must never mark a cadence cycle recovered. Once every
+    execution resolves to a date, only the explicit role filter keeps a
+    Tuesday debugging run out of the week's cycle.
     """
     from nousergon_lib.pipeline_status import read_reliability_window
 

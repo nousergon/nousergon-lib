@@ -5,6 +5,19 @@ the library version it already pins:
 
     workflow-health-semantics --workflow-dir .github/workflows
 
+A declaration is a set of keys in the workflow's top-level ``env:`` block::
+
+    WORKFLOW_HEALTH_SEMANTICS: finding-surface
+    WORKFLOW_HEALTH_FINDING_STEPS: |               # one step name per line
+      Compare the live alarms with the files
+    WORKFLOW_HEALTH_FINDING_ISSUE: <tracking issue>
+    WORKFLOW_HEALTH_FINDING_REASON: <why a non-zero exit is the finding>
+    WORKFLOW_HEALTH_NOT_A_FINDING: |               # continue-on-error steps that are not findings
+      Set up credentials
+
+``operator-gated`` takes ``WORKFLOW_HEALTH_GATE_STEPS``, ``WORKFLOW_HEALTH_GATE_ISSUE`` and
+``WORKFLOW_HEALTH_GATE_REASON`` instead.
+
 Dependencies stay at **yaml and the standard library**: a guard job that
 installs only ``pyyaml`` can run this file by path.
 """

@@ -24,14 +24,35 @@ import time
 import urllib.error
 import urllib.request
 import warnings
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 if TYPE_CHECKING:  # pragma: no cover
-    import pandas as pd
+    import pandas as pd  # pyright: ignore[reportMissingTypeStubs]  # pandas-stubs is not a dependency
 
 log = logging.getLogger(__name__)
+
+
+def _last_day(df: pd.DataFrame) -> date:
+    """Return the label of the last row of ``df`` as a UTC date.
+
+    The caller has checked that the frame is not empty.
+    """
+    import pandas as pd  # pyright: ignore[reportMissingTypeStubs]  # pandas-stubs is not a dependency
+
+    # df.index[-1]'s static type is a broad Index.__getitem__ overload union
+    # (pyright can't narrow the scalar element type from an unstubbed index);
+    # pd.Timestamp(...) does the actual runtime coercion/validation regardless
+    # of the input's concrete type. The caller's df.empty check guarantees a
+    # real index label here, so pd.Timestamp's NaT branch (its ctor stub's
+    # fallback for None/unparseable input) can never actually fire — cast it
+    # away.
+    last_ts = cast("pd.Timestamp", pd.Timestamp(cast("pd.Timestamp", df.index[-1])))
+    if last_ts.tzinfo is not None:
+        last_ts = last_ts.tz_convert("UTC").tz_localize(None)
+    return last_ts.date()
 
 
 class _HTTPResponse(Protocol):
@@ -40,6 +61,11 @@ class _HTTPResponse(Protocol):
     def __enter__(self) -> _HTTPResponse: ...
 
     def __exit__(self, *exc: object) -> None: ...
+
+
+class _S3(Protocol):
+    def head_bucket(self, *, Bucket: str) -> object: ...  # noqa: N803 - boto3's names
+
 
 # Default location for the deploy-time GIT_SHA stamp inside a Lambda
 # image. Stamped by deploy.sh via ``--build-arg GIT_SHA=…`` then COPYed
@@ -86,40 +112,14 @@ class BasePreflight:
 
     def check_s3_bucket(self) -> None:
         """Raise if the configured bucket is not reachable (auth, network, or missing)."""
-        import boto3
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+
         try:
-            boto3.client("s3").head_bucket(Bucket=self.bucket)
+            cast("_S3", boto3.client("s3")).head_bucket(Bucket=self.bucket)  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         except Exception as exc:
             raise RuntimeError(
                 f"Pre-flight: S3 bucket {self.bucket!r} unreachable: {exc}"
             ) from exc
-
-    def check_s3_key(self, key: str, max_age_days: int | None = None) -> None:
-        """Raise if ``s3://{bucket}/{key}`` is missing or older than ``max_age_days``.
-
-        ``max_age_days=None`` disables the freshness check — existence only.
-        """
-        import boto3
-        from botocore.exceptions import ClientError
-        try:
-            head = boto3.client("s3").head_object(Bucket=self.bucket, Key=key)
-        except ClientError as exc:
-            err_code = exc.response.get("Error", {}).get("Code")
-            if err_code in ("404", "NoSuchKey"):
-                raise RuntimeError(
-                    f"Pre-flight: S3 key s3://{self.bucket}/{key} does not exist"
-                ) from exc
-            raise RuntimeError(
-                f"Pre-flight: S3 key s3://{self.bucket}/{key} unreachable: {exc}"
-            ) from exc
-        if max_age_days is not None:
-            last_modified = head["LastModified"]
-            age_days = (datetime.now(timezone.utc) - last_modified).days
-            if age_days > max_age_days:
-                raise RuntimeError(
-                    f"Pre-flight: S3 key s3://{self.bucket}/{key} is "
-                    f"{age_days} days stale (threshold {max_age_days})"
-                )
 
     def check_arcticdb_fresh(
         self,
@@ -134,37 +134,10 @@ class BasePreflight:
         Requires the ``arcticdb`` optional extra
         (``nousergon-lib[arcticdb]``).
         """
-        from nousergon_lib.arcticdb import arctic_uri, configure_arcticdb_io_threads
-
-        configure_arcticdb_io_threads()
-        try:
-            import arcticdb as adb
-            import pandas as pd
-        except ImportError as exc:
-            raise RuntimeError(
-                "Pre-flight: arcticdb not importable — install "
-                "nousergon-lib[arcticdb] or add arcticdb to the deploy image: "
-                f"{exc}"
-            ) from exc
-
-        uri = arctic_uri(self.bucket, region=self.region)
-        try:
-            lib = adb.Arctic(uri).get_library(library)
-        except Exception as exc:
-            raise RuntimeError(
-                f"Pre-flight: ArcticDB library {library!r} unreachable "
-                f"at {uri}: {exc}"
-            ) from exc
+        lib = self._arcticdb_library(library)
 
         try:
-            # ArcticDB's VersionedItem.data is typed as a broad
-            # NormalizableType union (DataFrame/Series/ndarray/ExpressionNode
-            # /LazyDataFrame/etc, since ArcticDB symbols can hold any
-            # normalizable type, and lib.read() without a lazy query builder
-            # never returns the Lazy* variants); this method reads a price
-            # DataFrame by contract, so the cast trusts that over the
-            # unstubbed union.
-            df = cast("pd.DataFrame", lib.read(symbol).data)
+            df = cast("pd.DataFrame", lib.read(symbol).data)  # arcticdb ships no stubs
         except Exception as exc:
             raise RuntimeError(
                 f"Pre-flight: ArcticDB {library}/{symbol} read failed: {exc}"
@@ -175,25 +148,46 @@ class BasePreflight:
                 f"Pre-flight: ArcticDB {library}/{symbol} is empty"
             )
 
-        # df.index[-1]'s static type is a broad Index.__getitem__ overload
-        # union (pyright can't narrow the scalar element type from an
-        # unstubbed index); pd.Timestamp(...) does the actual runtime
-        # coercion/validation regardless of the input's concrete type. The
-        # df.empty check above guarantees a real index label here, so
-        # pd.Timestamp's NaT branch (its ctor stub's fallback for
-        # None/unparseable input) can never actually fire — cast it away.
-        last_ts = cast("pd.Timestamp", pd.Timestamp(cast(Any, df.index[-1])))
-        # Normalize to tz-naive date for comparison against today's UTC date.
-        if last_ts.tzinfo is not None:
-            last_ts = last_ts.tz_convert("UTC").tz_localize(None)
-        today = pd.Timestamp(datetime.now(timezone.utc).date())
-        age_days = (today - last_ts.normalize()).days
+        last_date = _last_day(df)
+        age_days = (datetime.now(timezone.utc).date() - last_date).days
         if age_days > max_stale_days:
             raise RuntimeError(
                 f"Pre-flight: ArcticDB {library}/{symbol} last date "
-                f"{last_ts.date()} is {age_days} days stale "
+                f"{last_date} is {age_days} days stale "
                 f"(threshold {max_stale_days})"
             )
+
+    def _arcticdb_library(self, library: str) -> Any:  # pyright: ignore[reportExplicitAny]
+        """Open ``library`` on the configured ArcticDB backend and return it.
+
+        Requires the ``arcticdb`` optional extra
+        (``nousergon-lib[arcticdb]``).
+
+        Raises:
+            RuntimeError: If arcticdb is unimportable or the library is
+                unreachable.
+        """
+        from nousergon_lib.arcticdb import arctic_uri, configure_arcticdb_io_threads
+
+        configure_arcticdb_io_threads()
+        try:
+            import arcticdb as adb  # pyright: ignore[reportMissingTypeStubs]  # arcticdb ships no stubs
+            import pandas  # noqa: F401  # pyright: ignore[reportUnusedImport, reportMissingTypeStubs]  # loaded only when a check runs
+        except ImportError as exc:
+            raise RuntimeError(
+                "Pre-flight: arcticdb not importable — install "
+                "nousergon-lib[arcticdb] or add arcticdb to the deploy image: "
+                f"{exc}"
+            ) from exc
+
+        uri = arctic_uri(self.bucket, region=self.region)
+        try:
+            return adb.Arctic(uri).get_library(library)  # pyright: ignore[reportUnknownMemberType]  # arcticdb ships no stubs
+        except Exception as exc:
+            raise RuntimeError(
+                f"Pre-flight: ArcticDB library {library!r} unreachable "
+                f"at {uri}: {exc}"
+            ) from exc
 
     def check_arcticdb_universe_fresh(
         self,
@@ -261,29 +255,9 @@ class BasePreflight:
         )
 
         from concurrent.futures import ThreadPoolExecutor
-        from datetime import date, timedelta
+        from datetime import timedelta
 
-        from nousergon_lib.arcticdb import arctic_uri, configure_arcticdb_io_threads
-
-        configure_arcticdb_io_threads()
-        try:
-            import arcticdb as adb
-            import pandas as pd
-        except ImportError as exc:
-            raise RuntimeError(
-                "Pre-flight: arcticdb not importable — install "
-                "nousergon-lib[arcticdb] or add arcticdb to the deploy image: "
-                f"{exc}"
-            ) from exc
-
-        uri = arctic_uri(self.bucket, region=self.region)
-        try:
-            lib = adb.Arctic(uri).get_library(library)
-        except Exception as exc:
-            raise RuntimeError(
-                f"Pre-flight: ArcticDB library {library!r} unreachable "
-                f"at {uri}: {exc}"
-            ) from exc
+        lib = self._arcticdb_library(library)
 
         symbols = list(lib.list_symbols())
         if not symbols:
@@ -298,20 +272,14 @@ class BasePreflight:
 
         def _last_date_for(sym: str) -> tuple[str, date | None, str | None]:
             try:
-                # See the analogous cast on check_arcticdb_universe_fresh
-                # above: VersionedItem.data's declared type is a broad
+                # See the analogous cast in check_arcticdb_fresh above:
+                # VersionedItem.data's declared type is a broad
                 # NormalizableType union; this reads a price DataFrame by
                 # contract.
-                df = cast("pd.DataFrame", lib.tail(sym, n=1).data)
+                df = cast("pd.DataFrame", lib.tail(sym, n=1).data)  # arcticdb ships no stubs
                 if df.empty:
                     return sym, None, "empty frame"
-                # See the analogous cast + comment above: the df.empty
-                # check guarantees a real index label, so NaT can't
-                # actually fire.
-                last_ts = cast("pd.Timestamp", pd.Timestamp(cast(Any, df.index[-1])))
-                if last_ts.tzinfo is not None:
-                    last_ts = last_ts.tz_convert("UTC").tz_localize(None)
-                return sym, last_ts.date(), None
+                return sym, _last_day(df), None
             except Exception as exc:  # pragma: no cover — covered via mock
                 return sym, None, str(exc)
 
@@ -495,7 +463,7 @@ def _fetch_origin_main_sha(
     branch: str = "main",
     timeout: float = 5.0,
     *,
-    stats: dict[str, Any] | None = None,
+    stats: dict[str, object] | None = None,
     allow_ambient_auth: bool = False,
 ) -> str | None:
     """Fetch HEAD SHA of ``branch`` for ``repo`` via GitHub REST API.
@@ -521,7 +489,7 @@ def _fetch_origin_main_sha(
             repo, branch, definitive,
         )
         return None
-    return payload.get("commit", {}).get("sha")
+    return cast("dict[str, dict[str, str]]", payload).get("commit", {}).get("sha")
 
 
 #: HTTP statuses that mean "GitHub could not answer *right now*" as opposed to
@@ -603,10 +571,10 @@ def github_get_json(
     *,
     timeout: float = 5.0,
     attempts: int = 3,
-    sleep: Any = None,
-    stats: dict[str, Any] | None = None,
+    sleep: Callable[[float], object] | None = None,
+    stats: dict[str, object] | None = None,
     allow_ambient_auth: bool = False,
-) -> tuple[dict[str, Any] | None, bool]:
+) -> tuple[dict[str, object] | None, bool]:
     """GET *url* from the GitHub REST API, retrying transient failures.
 
     Returns ``(payload, definitive)``:
@@ -660,7 +628,7 @@ def github_get_json(
             # caller here also builds the URL from a hardcoded https:// base.
             req = urllib.request.Request(url, headers=headers)  # noqa: S310
             with _safe_urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read()), True
+                return cast("dict[str, object]", json.loads(resp.read())), True
         except urllib.error.HTTPError as exc:
             last_exc = exc
             if exc.code in _GITHUB_CREDENTIAL_HTTP_STATUSES:
@@ -674,7 +642,7 @@ def github_get_json(
                         "GitHub API %s -> HTTP %s with GITHUB_TOKEN/GH_TOKEN "
                         "present: the credential was REJECTED. Retrying "
                         "unauthenticated (public repo). Rotate or remove the "
-                        "token — alpha-engine-config-I7924.",
+                        "token.",
                         url, exc.code,
                     )
                     if stats is not None:
@@ -711,7 +679,7 @@ def github_get_json(
 
 
 def _is_ancestor(
-    repo: str, base: str, head: str, timeout: float = 5.0, *, sleep: Any = None,
+    repo: str, base: str, head: str, timeout: float = 5.0, *, sleep: Callable[[float], object] | None = None,
     allow_ambient_auth: bool = False,
 ) -> bool | None:
     """Return whether ``base`` is an ancestor of (or equal to) ``head``.

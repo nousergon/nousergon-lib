@@ -37,8 +37,9 @@ from nousergon_lib.costs.ledger.store import (
     Statements,
     atomic_write,
 )
-from nousergon_lib.costs.ledger.usage import Reading, collect_usage, usage_row, usage_rows, usage_values
+from nousergon_lib.costs.ledger.usage import Reading, collect_usage, plan_rows, usage_row, usage_rows, usage_values
 from nousergon_lib.costs.ledger.window import write_window
+from nousergon_lib.pg_schema import create_schema
 
 UTC = timezone.utc
 FIXTURES = Path(__file__).parent / "fixtures" / "cost_ledger"
@@ -621,10 +622,12 @@ def test_meter_only_config_produces_rows_from_the_meters(world: tuple[FakeS3, Fa
     assert rows["alpha"]["meter_pct"] == 42.0
 
 
-def weekly_window_record(pct: float | None = 61.0, at: datetime = IN_WINDOW, **meter: object) -> dict[str, object]:
-    """The Codex plan meter's record (nousergon_lib.spend.plan, schema codex-usage/1)."""
+def weekly_window_record(
+    pct: float | None = 61.0, at: datetime = IN_WINDOW, schema: str = "codex-usage/1", **meter: object
+) -> dict[str, object]:
+    """A plan meter's weekly-window record (nousergon_lib.spend.plan: codex-usage/1 or claude-usage/1)."""
     return {
-        "schema": "codex-usage/1",
+        "schema": schema,
         "utc": at.isoformat(),
         "reason": None,
         "meter": {"observed_at": at.isoformat(), "confidence": "measured", "stale": False, **meter},
@@ -645,6 +648,26 @@ def test_a_weekly_window_record_is_a_meter_reading(world: tuple[FakeS3, FakeDb, 
         ("alpha", 42.0, 95.0),
         ("beta", 61.0, 95.0),
     ]
+
+
+def test_the_claude_meters_weekly_window_record_is_a_meter_reading(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    """The Claude plan meter writes claude-usage/1; read as unknown, its model's chart gets no reading."""
+    s3, db, tmp = world
+    s3.add(BUCKET, "alpha.json", weekly_window_record(37.0, schema="claude-usage/1"))
+    lg = ledger(tmp, s3, db, usage=meter_only_spec("alpha"))
+    assert [(r.model, r.meter_pct, r.backstop_pct) for r in usage_readings(lg)] == [("alpha", 37.0, 95.0)]
+    assert plan_rows(weekly_window_record(37.0, schema="claude-usage/1"))["rows"] == [
+        {"weekly_pct": 37.0, "weekly_resets_at": "2026-03-21T00:00:00+00:00", "stale": False}
+    ]
+
+
+def test_an_unknown_weekly_window_schema_passes_through_unchanged(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    """A schema the ledger does not know is never read as a weekly window, so it gives no reading."""
+    record = weekly_window_record(schema="other-usage/1")
+    assert plan_rows(record) is record
+    s3, db, tmp = world
+    s3.add(BUCKET, "alpha.json", record)
+    assert usage_readings(ledger(tmp, s3, db, usage=meter_only_spec("alpha"))) == []
 
 
 @pytest.mark.parametrize(
@@ -1266,7 +1289,7 @@ def test_unchanged_views_are_not_made_again_and_every_run_keeps_a_health_line(
     later = run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))
     assert (later["postgres"], later["console"]) == ("unchanged", "written")
     assert len(db.health) == 3
-    assert not any(q.startswith(("CREATE OR REPLACE VIEW", "COMMENT", "CREATE SCHEMA")) for q in db.sql)
+    assert not any(q.startswith(("CREATE OR REPLACE VIEW", "COMMENT", "DO $$ BEGIN")) for q in db.sql)
     assert not any(q.startswith("ALTER") or "information_schema" in q for q in db.sql)
 
 
@@ -1339,6 +1362,7 @@ def test_the_fence_admits_the_console_statements_by_exact_text_only() -> None:
         "CREATE OR REPLACE VIEW console.other AS SELECT line_id FROM example.cost_line_day_shadow",
         "COMMENT ON VIEW console.cost_day IS 'x'",
         "CREATE SCHEMA IF NOT EXISTS other",
+        create_schema("other"),
         "DROP VIEW console.cost_day",
     ):
         with pytest.raises(ValueError):

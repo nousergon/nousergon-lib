@@ -1,12 +1,11 @@
 """`ArenaCycle.from_dict` and the sibling `from_dict`s — the inverse of `to_dict`.
 
-Normative source: `alpha-engine-config-I10679`. `crucible.promote` is moving
-from RECOMPUTING the arena cycle to READING the one `experiment.grade`
-already wrote and validated (`crucible/arena_io.py::read_arena_cycle`). That
-requires every dataclass `ArenaCycle.to_dict()` reaches to have a real
-inverse — a crucible-side reconstruction would be the second copy of the
-library's own shape that drifts (repo AGENTS.md, "the arena is called, never
-re-implemented").
+`crucible.promote` reads the arena cycle that `experiment.grade` already wrote
+and validated (`crucible/arena_io.py::read_arena_cycle`) instead of
+recomputing it. That requires every dataclass `ArenaCycle.to_dict()` reaches
+to have a real inverse — a crucible-side reconstruction would be the second
+copy of the library's own shape that drifts (the arena is called, never
+re-implemented).
 
 Every test below constructs a REAL cycle through `run_cycle` — never a
 hand-built dict — round-trips it through `to_dict()` / `from_dict()` /
@@ -73,9 +72,9 @@ def test_a_decided_cycle_round_trips_exactly_through_to_dict_and_from_dict():
 
 
 def test_a_bootstrap_cycle_with_no_incumbent_round_trips_exactly():
-    """§9.1's cold-start path takes a different branch in `decide_pointer`
-    (empty `comparisons`, `status="bootstrap"`) — a real, distinct shape from
-    the decided path above, and it must round-trip too."""
+    """The cold-start path with no incumbent takes a different branch in
+    `decide_pointer` (empty `comparisons`, `status="bootstrap"`) — a real,
+    distinct shape from the decided path above, and it must round-trip too."""
     config, reg, ids, series = _fixture_register_and_series()
     cycle = run_cycle(
         config=config, as_of=AS_OF, register=reg, series_by_arm=series, incumbent=None
@@ -111,7 +110,7 @@ def test_an_unservable_cycle_with_a_failed_precondition_round_trips_exactly():
 
 
 def test_a_cycle_serialised_to_real_json_and_back_still_round_trips():
-    """The artifact this deliverable exists for is JSON on the wire
+    """The artifact this contract exists for is JSON on the wire
     (`crucible.arena_io.write_arena_cycle`/`read_arena_cycle`), not a Python
     dict handed in-process — a fixture over real `json.dumps`/`json.loads`
     is what `read_arena_cycle`'s caller actually gets."""

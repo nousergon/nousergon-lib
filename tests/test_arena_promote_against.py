@@ -1,6 +1,6 @@
 """``ArenaConfig.promote_against`` — who a promotable challenger must beat.
 
-Brian's ruling of 2026-10-03 (`alpha-engine-config#11849`), verbatim:
+The rule, stated as the decision it records:
 
     "All arms should be compared each week, performance tracked, and if after
     minimum two weeks an arm outperforms the champion and all other
@@ -62,7 +62,7 @@ def _config(**kw):
 
 
 def _cross_window_fixture():
-    """The case the ruling exists for.
+    """The case the rule exists for.
 
     ``b`` registered two weeks after ``a``. Against the incumbent, ``b``'s lead
     (+0.035 over its 2 weeks) is LARGER than ``a``'s (+0.030 over 4 weeks) —
@@ -92,9 +92,9 @@ def test_an_unknown_rule_is_refused():
 
 
 def test_every_arm_with_the_anytime_valid_sequence_is_refused():
-    """The ruling is defined on the point estimate. The anytime-valid version
+    """The rule is defined on the point estimate. The anytime-valid version
     across several simultaneous head-to-heads is a different false-promotion
-    question no slot has been ruled onto, so it is refused, not guessed."""
+    question no slot declares, so it is refused, not guessed."""
     with pytest.raises(ArenaConfigError, match="every_arm"):
         _config(promote_evidence=EVIDENCE_ANYTIME_VALID)
 
@@ -108,7 +108,7 @@ def test_the_rule_in_force_is_emitted_and_reconstructed():
 
 
 def test_a_config_recorded_before_the_field_existed_reads_as_incumbent():
-    """§2.1: a cycle written before `promote_against` existed was decided
+    """A cycle written before `promote_against` existed was decided
     against the incumbent alone, and must be reconstructed that way."""
     payload = _config().to_dict()
     del payload["promote_against"]
@@ -122,7 +122,7 @@ def test_a_config_recorded_before_the_field_existed_reads_as_incumbent():
 
 
 def test_incumbent_mode_picks_the_bigger_lead_on_a_different_window():
-    """Pins TODAY's `point` behaviour, which the ruling changes: leads on two
+    """Pins TODAY's `point` behaviour, which the rule changes: leads on two
     different windows are compared as if they were one, so ``b`` wins although
     ``a`` beats it on every week the two share."""
     decision = decide_pointer(
@@ -145,7 +145,7 @@ def test_every_arm_promotes_the_arm_that_beats_the_champion_and_every_other_chal
 
 
 def test_the_head_to_head_is_on_the_pair_s_own_common_window():
-    """"Otherwise we compare the common window of weeks for each arm": the
+    """The pair is compared on the common window of weeks: the
     a-vs-b verdict rests on the two weeks both produced, never on a's four."""
     decision = decide_pointer(_config(), AS_OF, "inc", _cross_window_fixture())
     (verdict,) = decision.rivals
@@ -157,7 +157,7 @@ def test_the_head_to_head_is_on_the_pair_s_own_common_window():
 
 
 def test_every_pair_of_challengers_is_compared_and_carries_its_bound():
-    """"All arms should be compared each week, performance tracked." Every
+    """All arms are compared each week and their performance tracked. Every
     head-to-head is on the record with its confidence sequence, which is
     computed although it does not decide."""
     series = {
@@ -251,7 +251,7 @@ def test_a_rival_with_no_shared_window_does_not_block():
 
 
 def test_the_age_bar_still_binds_the_candidate_against_the_incumbent():
-    """"After minimum two weeks": the promoted arm's paired window with the
+    """After a minimum of two weeks, the promoted arm's paired window with the
     incumbent must reach `promote_min_weeks`, however far ahead it is."""
     series = {
         "inc": _weekly("inc", [0.0, 0.0, 0.0]),

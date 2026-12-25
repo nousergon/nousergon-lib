@@ -1,13 +1,10 @@
-"""Tests for nousergon_lib/quant/attribution.py — Brinson-Fachler + Cariño linking."""
+"""Tests for nousergon_lib/quant/attribution.py — Brinson-Fachler."""
 
-import math
 
 import pytest
 
 from nousergon_lib.quant.attribution import (
-    BrinsonResult,
     brinson_fachler,
-    link_periods,
 )
 
 
@@ -66,69 +63,3 @@ class TestBrinsonFachler:
         res = brinson_fachler(dict(w), dict(r), dict(w), dict(r))
         assert res.active_return == pytest.approx(0.0)
         assert res.total_effect == pytest.approx(0.0)
-
-
-class TestCarinoLinking:
-    def _period(self, wp, rp, wb, rb):
-        return brinson_fachler(wp, rp, wb, rb)
-
-    def test_empty_is_zero_result(self):
-        res = link_periods([])
-        assert isinstance(res, BrinsonResult)
-        assert res.active_return == pytest.approx(0.0)
-        assert res.groups == []
-
-    def test_single_period_unchanged(self):
-        p = self._period({"A": 0.6, "B": 0.4}, {"A": 0.1, "B": 0.05}, {"A": 0.5, "B": 0.5}, {"A": 0.08, "B": 0.06})
-        assert link_periods([p]) is p
-
-    def test_linked_effects_sum_to_geometric_active_return(self):
-        # The Cariño guarantee: linked total effect == cumulative geometric
-        # active return, NOT the naive arithmetic sum of period active returns.
-        p1 = self._period({"A": 0.6, "B": 0.4}, {"A": 0.10, "B": 0.05}, {"A": 0.5, "B": 0.5}, {"A": 0.08, "B": 0.06})
-        p2 = self._period({"A": 0.6, "B": 0.4}, {"A": 0.04, "B": 0.07}, {"A": 0.5, "B": 0.5}, {"A": 0.05, "B": 0.05})
-        linked = link_periods([p1, p2])
-        cum_p = (1 + p1.portfolio_return) * (1 + p2.portfolio_return) - 1
-        cum_b = (1 + p1.benchmark_return) * (1 + p2.benchmark_return) - 1
-        assert linked.portfolio_return == pytest.approx(cum_p)
-        assert linked.benchmark_return == pytest.approx(cum_b)
-        assert linked.total_effect == pytest.approx(cum_p - cum_b)
-        # Per-group totals still reconcile to the overall total.
-        assert sum(g.total for g in linked.groups) == pytest.approx(linked.total_effect)
-
-    def test_linking_differs_from_naive_sum(self):
-        p1 = self._period({"A": 1.0}, {"A": 0.20}, {"A": 1.0}, {"A": 0.10})
-        p2 = self._period({"A": 1.0}, {"A": 0.20}, {"A": 1.0}, {"A": 0.10})
-        linked = link_periods([p1, p2])
-        naive = p1.total_effect + p2.total_effect  # 0.10 + 0.10 = 0.20
-        geometric = (1.2 * 1.2 - 1) - (1.1 * 1.1 - 1)  # 0.44 − 0.21 = 0.23
-        assert linked.total_effect == pytest.approx(geometric)
-        assert linked.total_effect != pytest.approx(naive)
-
-    def test_equal_returns_period_uses_limit_no_crash(self):
-        # A period where r_p == r_b exercises the L'Hôpital limit branch.
-        p1 = self._period({"A": 0.5, "B": 0.5}, {"A": 0.05, "B": 0.05}, {"A": 0.5, "B": 0.5}, {"A": 0.05, "B": 0.05})
-        p2 = self._period({"A": 0.6, "B": 0.4}, {"A": 0.10, "B": 0.02}, {"A": 0.5, "B": 0.5}, {"A": 0.08, "B": 0.03})
-        linked = link_periods([p1, p2])
-        cum_p = (1 + p1.portfolio_return) * (1 + p2.portfolio_return) - 1
-        cum_b = (1 + p1.benchmark_return) * (1 + p2.benchmark_return) - 1
-        assert linked.total_effect == pytest.approx(cum_p - cum_b)
-
-    def test_total_loss_period_raises(self):
-        bad = BrinsonResult(portfolio_return=-1.0, benchmark_return=0.0)
-        ok = BrinsonResult(portfolio_return=0.05, benchmark_return=0.03)
-        with pytest.raises(ValueError, match="100%"):
-            link_periods([bad, ok])
-
-    def test_carino_coefficient_matches_closed_form(self):
-        # Spot-check the linked total against a hand-computed Cariño chain.
-        p1 = self._period({"A": 1.0}, {"A": 0.10}, {"A": 1.0}, {"A": 0.05})
-        p2 = self._period({"A": 1.0}, {"A": -0.05}, {"A": 1.0}, {"A": 0.00})
-        linked = link_periods([p1, p2])
-        cum_p = 1.10 * 0.95 - 1
-        cum_b = 1.05 * 1.00 - 1
-        assert linked.total_effect == pytest.approx(cum_p - cum_b)
-        # Sanity: the linking coefficient identity Σ ln-ratios holds.
-        expected_log = math.log(1 + cum_p) - math.log(1 + cum_b)
-        actual_log = (math.log(1.10) - math.log(1.05)) + (math.log(0.95) - math.log(1.00))
-        assert actual_log == pytest.approx(expected_log)
