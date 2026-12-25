@@ -246,11 +246,13 @@ def test_change_is_not_judged_by_the_rules_it_brings_along(case):
     (["complexity:mid"], [("robot[bot]", "PASS at head {head}")]),
     (["complexity:mid"], [("owner", "Waits for PASS at head {head}")]),
     (["complexity:mid"], [("owner edited", "PASS at head {head}")]),
+    (["complexity:mid"], [("owner by-app", "PASS at head {head}")]),
 ])
 def test_a_change_merges_without_the_review_it_needs(case, labels, said):
     case.github.pull["labels"] = [{"name": label} for label in labels]
     case.github.comments = [{"user": _user(who.split()[0]), "body": text.format(head=case.head, old="0" * 40),
-                             "created_at": "T1", "updated_at": "T2" if "edited" in who else "T1"} for who, text in said]
+                             "created_at": "T1", "updated_at": "T2" if "edited" in who else "T1",
+                             "performed_via_github_app": {"slug": "agent"} if "by-app" in who else None} for who, text in said]
     assert case.run("merge")["reason"] == "review_missing"
     assert case.github.writes == []
 
