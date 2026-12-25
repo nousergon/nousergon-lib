@@ -34,13 +34,18 @@ its moves and that row in one transaction, or nothing, so the next run reads the
 that the opening balance is incomplete. The console reads the views ``issue_item``, ``issue_day`` and ``issue_pass`` in
 its own schema by name and column.
 
+**The plan.** ``rows.json``, next to the check's verdict, has one row for each track (an issue of ``track_repository``
+with a label ``track:<name>`` that is open or closed within ``PLAN_KEEPS``) and one for each of its sub-issues, in the
+track's order, with the ledger's state of it. A sub-issue that is not on the ledger is ``not started``,
+or ``waiting`` for proof if it was closed.
+
 **The books.** The measurement ``books`` is ``attention`` and names the items when a move does not start where the last
 one ended, or an item disagrees with GitHub. The other measurements carry the day's figures. A run that can't read
 everything fails and writes nothing.
 
 It reads ``GITHUB_TOKEN`` (read access to issues, pull requests and metadata) and, with ``--publish``,
-``DATABASE_URL``. Without ``--publish`` it reads GitHub as a first run would and only prints the counts. It calls no
-model and writes nothing on GitHub. Needs the ``[postgres]`` extra.
+``DATABASE_URL``. Without ``--publish`` it reads GitHub as a first run would and only prints the counts and the plan. It calls
+no model and writes nothing on GitHub. Needs the ``[postgres]`` extra.
 """
 
 from __future__ import annotations
@@ -64,7 +69,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from nousergon_lib.github_http import api_json, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
 from nousergon_lib.required_env import required_env
-from nousergon_lib.run_check import Measurement, add_arguments, run_check
+from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
 from nousergon_lib.yaml_strict import load_private
 
 if TYPE_CHECKING:
@@ -84,6 +89,9 @@ OVERLAP = timedelta(minutes=10)
 BEFORE_CLOSE = timedelta(hours=1)
 #: The comment with which someone closes an item comes at most this long before the close.
 WITH_CLOSE = timedelta(minutes=5)
+TRACK_LABEL = "track:"
+#: A closed track stays on the plan this long.
+PLAN_KEEPS = timedelta(days=7)
 #: GitHub allows 900 reads a minute; four at a time stay below it.
 READERS = 4
 #: Items named in the verdict; the log has all of them.
@@ -233,6 +241,10 @@ class Thing:
     id: str
     key: Key
     url: str
+    title: str
+    milestone: str | None
+    #: The day that its milestone is due, as YYYY-MM-DD.
+    due: str | None
     is_pull: bool
     is_open: bool
     not_planned: bool
@@ -245,8 +257,8 @@ class Thing:
     labels: frozenset[str]
     assignees: tuple[str, ...]
     parent: Key | None
-    #: Whether it has sub-issues, and whether one is open.
-    sub_issues: bool
+    #: How many sub-issues it has, and whether one is open.
+    sub_issues: int
     open_sub_issues: bool
     #: For a pull request: the issues it names with a closing keyword, and those plus the ones on its Tracker line.
     closes: frozenset[Key]
@@ -270,18 +282,22 @@ def thing(payload: Json) -> Thing:
     tracked = _keys(_ANY.finditer(tracker if pull else ""), repo)
     children = _json(payload.get("sub_issues_summary"))
     total, completed = cast("int", children.get("total", 0)), cast("int", children.get("completed", 0))
+    milestone = _json(payload.get("milestone"))
     parent = re.search(r"/repos/([^/]+/[^/]+)/issues/(\d+)$", cast("str | None", payload.get("parent_issue_url")) or "")
     created = cast("datetime", _time(payload["created_at"]))
     return Thing(
         id=cast("str", payload["node_id"]), key=Key(repo, cast("int", payload["number"])),
-        url=cast("str", payload["html_url"]), is_pull=bool(pull), is_open=payload["state"] == "open",
+        url=cast("str", payload["html_url"]), title=cast("str", payload["title"]),
+        milestone=cast("str | None", milestone.get("title")),
+        due=(cast("str | None", milestone.get("due_on")) or "")[:10] or None,
+        is_pull=bool(pull), is_open=payload["state"] == "open",
         not_planned=payload.get("state_reason") in ("not_planned", "duplicate"), author=_login(payload.get("user")) or "",
         created=created, updated=_time(payload["updated_at"]) or created, closed=_time(payload.get("closed_at")),
         closed_by=_login(payload.get("closed_by")), merged=bool(_json(pull).get("merged_at")),
         labels=frozenset(cast("str", _json(label)["name"]) for label in cast("list[object]", payload.get("labels", []))),
         assignees=tuple(login for one in cast("list[object]", payload.get("assignees") or []) if (login := _login(one))),
         parent=Key(parent[1].lower(), int(parent[2])) if parent else None,
-        sub_issues=total > 0, open_sub_issues=total > completed, closes=closes, names=closes | tracked)
+        sub_issues=total, open_sub_issues=total > completed, closes=closes, names=closes | tracked)
 
 
 @dataclass(frozen=True)
@@ -653,6 +669,48 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
     return reading, [move for made in pool.map(look, items) for move in made]
 
 
+def read_tracks(github: GitHub, reading: Reading, settings: Settings, now: datetime,
+                pool: ThreadPoolExecutor) -> list[tuple[Thing, list[Thing]]]:
+    """The tracks of the plan, each with its sub-issues in their order. The run's lists already hold the open tracks."""
+    since = now - PLAN_KEEPS
+    closed = github.pages(f"/repos/{settings.org}/{settings.track_repository}/issues?state=closed&sort=updated&direction=desc"
+                          + f"&per_page=100&since={since.strftime('%Y-%m-%dT%H:%M:%SZ')}")
+    found = {one.key: one for one in [*reading.things.values(), *map(thing, closed)]
+             if one.repo_name == settings.track_repository and not one.is_pull
+             and any(label.startswith(TRACK_LABEL) for label in one.labels)
+             and (one.closed is None or one.closed >= since)}
+    tracks = [found[key] for key in sorted(found)]
+
+    def children(track: Thing) -> list[Thing]:
+        items = [thing(one) for one in github.pages(
+            f"/repos/{track.key.repo}/issues/{track.key.number}/sub_issues?per_page=100")]
+        if len(items) < track.sub_issues:  # GitHub leaves out what the token may not see
+            raise ValueError(f"{track.key} has {track.sub_issues} sub-issues and {len(items)} can be read")
+        return items
+
+    return list(zip(tracks, pool.map(children, tracks), strict=True))
+
+
+def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row]) -> list[dict[str, object]]:
+    """The rows of the console's plan page, which reads them by name."""
+    places = {row.key: row for row in rows.values()}
+    made: list[dict[str, object]] = []
+    for track, items in tracks:
+        made.append({"table": "track", "track": str(track.key), "title": track.title, "url": track.url,
+                     "state": "open" if track.is_open else "closed", "due": track.due, "milestone": track.milestone})
+        for order, item in enumerate(items, 1):
+            row = rows.get(item.id) or places.get(item.key)
+            # Closed and never on the ledger: nothing proves the work, and it must not be offered as the next item.
+            state, waits_for = ((row.state, row.waits_for) if row else ("not started", None) if item.is_open
+                                else (DROPPED, None) if item.not_planned else (WAITING, "proof: it was closed without the ledger"))
+            made.append({
+                "table": "item", "track": str(track.key), "item": str(item.key), "title": item.title, "url": item.url,
+                "order": order, "state": state, "waits_for": waits_for,
+                "owner": row.owner if row else None, "until": row.until.isoformat() if row and row.until else None,
+                "moved_at": (row.at if row else item.closed or item.created).astimezone(timezone.utc).isoformat()})
+    return made
+
+
 def disagreements(reading: Reading, rows: Mapping[str, Row], settings: Settings) -> list[str]:
     """The items on which the ledger and GitHub's lists differ, each with how."""
     wrong: list[str] = []
@@ -721,7 +779,8 @@ def figures(rows: Mapping[str, Row], now: datetime) -> dict[str, float]:
             "proven_percent": round(100 * states[DONE] / ended, 1) if ended else 100}
 
 
-def measure(settings: Settings, check_id: str, console_schema: str, publish: bool, now: datetime) -> list[Measurement]:
+def measure(settings: Settings, check_id: str, console_schema: str, bucket: str, publish: bool,
+            now: datetime) -> list[Measurement]:
     token, run_id = required_env("GITHUB_TOKEN"), uuid4().hex
     covered = [cast("str", repo["full_name"]) for repo in org_repos(settings.org, token)
                if not repo.get("archived") and cast("str", repo["name"]) not in settings.left_out]
@@ -744,6 +803,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, publish: boo
     # The database is not connected while GitHub is read, which takes minutes on the first run.
     with ThreadPoolExecutor(READERS) as pool:
         reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool)
+        tracks = read_tracks(github, reading, settings, now, pool)
     broken: list[str] = []
     if connect:
         with closing(connect()) as conn, conn, conn.cursor() as cursor:
@@ -757,7 +817,9 @@ def measure(settings: Settings, check_id: str, console_schema: str, publish: boo
     counts = figures(rows, now)
     print(json.dumps({"component": check_id, "step": "pass", "run_id": run_id, "first": since is None,
                       "repositories": len(covered), "reads": github.reads, "moves": len(made), **counts,
+                      "tracks": len(tracks), "track_items": sum(len(items) for _, items in tracks),
                       "wrong": wrong}), flush=True)
+    store_rows(check_id, plan(tracks, rows), bucket=bucket, now=now, publish=publish)
     detail = f"does not balance: {', '.join(wrong[:NAMED])}" + (f" and {len(wrong) - NAMED} more" if len(wrong) > NAMED else "")
     ended = datetime.now(timezone.utc)
     return [
@@ -782,10 +844,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         # The file is private: say where it is wrong, not what it holds.
         places = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['type']}" for error in exc.errors())
         parser.error(f"the settings are not valid: {places}")
-    now = datetime.now(timezone.utc)
+    now, bucket = datetime.now(timezone.utc), cast("str", args.bucket)
     return run_check(
-        check_id, lambda: measure(settings, check_id, cast("str", args.console_schema), publish, now),
-        label="Ledger of started issues", expected=EXPECTED, bucket=cast("str", args.bucket),
+        check_id, lambda: measure(settings, check_id, cast("str", args.console_schema), bucket, publish, now),
+        label="Ledger of started issues", expected=EXPECTED, bucket=bucket,
         cadence_minutes=cast("int", args.cadence_minutes), grace_minutes=cast("int", args.grace_minutes), publish=publish)
 
 

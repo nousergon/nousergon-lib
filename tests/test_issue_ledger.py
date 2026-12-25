@@ -38,10 +38,12 @@ class World:
         self.moved: dict[tuple[str, int], tuple[str, int]] = {}
         self.broken = ""
         self.asked: list[str] = []
+        self.children: dict[int, list[dict[str, Any]]] = {}
+        self.plans: list[list[dict[str, Any]]] = []
 
     def add(self, repo: str, number: int, *, body: str = "", pull: bool = False) -> dict[str, Any]:
         item = {
-            "node_id": f"{'PR' if pull else 'I'}_{repo}{number}", "number": number, "state": "open", "state_reason": None,
+            "node_id": f"{'PR' if pull else 'I'}_{repo}{number}", "number": number, "title": f"{repo} {number}", "milestone": None, "state": "open", "state_reason": None,
             "repository_url": f"https://api.github.com/repos/example/{repo}", "body": body, "user": {"login": "ann"},
             "html_url": f"https://github.com/example/{repo}/{'pull' if pull else 'issues'}/{number}", "labels": [],
             "created_at": iso(self.now), "updated_at": iso(self.now), "closed_at": None, "closed_by": None, "assignees": [],
@@ -80,9 +82,11 @@ class World:
         if timeline := re.search(r"/repos/example/(\w+)/issues/(\d+)/timeline", path):
             return self.events[self.items[timeline[1], int(timeline[2])]["node_id"]], ""
         repo = path.split("/")[3]
-        since = re.search(r"since=(\S+)", path)
+        since = re.search(r"since=([^\s&]+)", path)
         found = [item for (name, _), item in self.items.items() if name == repo
-                 and ("state=all" in path or item["state"] == "open") and (not since or item["updated_at"] >= since[1])]
+                 and ("state=all" in path or f"state={item['state']}" in path) and (not since or item["updated_at"] >= since[1])]
+        if children := re.search(r"/repos/example/plans/issues/(\d+)/sub_issues", path):
+            found = self.children.get(int(children[1]), [])
         first, page = path.endswith("page=2"), found[1:] if path.endswith("page=2") else found[:1]
         return page, "" if first or len(found) < 2 else f'<{path}&page=2>; rel="next"'
 
@@ -103,7 +107,7 @@ class Ledger:
     def run(self, hours: float = 1) -> dict[str, Measurement]:
         """A pass, ``hours`` after whatever happened last."""
         self.world.now += timedelta(hours=hours)
-        return {one.key: one for one in issue_ledger.measure(SETTINGS, "issue-ledger", "console", True, self.world.now)}
+        return {one.key: one for one in issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", True, self.world.now)}
 
     def ask(self, query: str) -> list[tuple[Any, ...]]:
         with closing(psycopg2.connect(self.url)) as conn, conn, conn.cursor() as cursor:
@@ -120,6 +124,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     world = World()
     monkeypatch.setattr(issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
+    monkeypatch.setattr(issue_ledger, "store_rows", lambda _id, rows, **_: world.plans.append(rows))
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
         {"full_name": f"example/{name}", "name": name, "archived": name == "past"} for name in ("a", "b", "plans", "old", "past")])
     return world
@@ -298,3 +303,50 @@ def test_a_pull_request_ends_issues_that_it_did_not_finish(world: World, ledger:
     assert ledger.items() == {
         "a#1": ("done", None, pull["html_url"]), "a#2": ("waiting", "a new owner", None),
         "a#3": ("waiting", "a new owner", None), "a#6": ("done", None, alone["html_url"])}
+
+
+def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(world: World, ledger: Ledger) -> None:
+    ledger.run()
+    assert world.plans == [[]]
+    track, old, held, idle = world.add("plans", 1), world.add("plans", 2), world.add("b", 1), world.add("a", 1)
+    track["milestone"] = {"title": "Week 1", "due_on": "2027-01-07T08:00:00Z"}
+    for item in (track, old):
+        world.label(item, "track:console")
+    world.close(old)
+    world.label(held, "started")
+    world.now += timedelta(hours=1)
+    world.say(held, "Waiting for: the vendor until 2027-02-28")
+    skipped, unproven = world.add("a", 2), world.add("a", 3)
+    for item in (skipped, unproven):
+        world.close(item)
+    skipped["state_reason"] = "not_planned"
+    world.children[1] = [held, idle, skipped, unproven]
+    track["sub_issues_summary"] = {"total": 5, "completed": 2}
+    with pytest.raises(ValueError, match="5 sub-issues and 4"):
+        ledger.run()
+    track["sub_issues_summary"]["total"] = 4
+    world.broken = "sub_issues?per_page=100&page=2"
+    with pytest.raises(urllib.error.HTTPError):
+        ledger.run()
+    assert (len(world.plans), ledger.items()) == (1, {})
+    world.broken = ""
+    ledger.run(hours=24)
+    # By now the closed track is no longer among the changes since the last run.
+    ledger.run()
+    item = {"table": "item", "track": "plans#1"}
+    assert world.plans[-1] == [
+        {"table": "track", "track": "plans#1", "title": "plans 1", "url": track["html_url"], "state": "open",
+         "due": "2027-01-07", "milestone": "Week 1"},
+        {**item, "item": "b#1", "title": "b 1", "url": held["html_url"], "order": 1, "state": "waiting",
+         "waits_for": "the vendor", "owner": "bob", "until": "2027-02-28", "moved_at": "2026-12-01T14:00:00+00:00"},
+        {**item, "item": "a#1", "title": "a 1", "url": idle["html_url"], "order": 2, "state": "not started",
+         "waits_for": None, "owner": None, "until": None, "moved_at": "2026-12-01T13:00:00+00:00"},
+        {**item, "item": "a#2", "title": "a 2", "url": skipped["html_url"], "order": 3, "state": "dropped",
+         "waits_for": None, "owner": None, "until": None, "moved_at": "2026-12-01T14:00:00+00:00"},
+        {**item, "item": "a#3", "title": "a 3", "url": unproven["html_url"], "order": 4, "state": "waiting",
+         "waits_for": "proof: it was closed without the ledger", "owner": None, "until": None,
+         "moved_at": "2026-12-01T14:00:00+00:00"},
+        {"table": "track", "track": "plans#2", "title": "plans 2", "url": old["html_url"], "state": "closed",
+         "due": None, "milestone": None}]
+    ledger.run(hours=24 * 7)
+    assert [row["track"] for row in world.plans[-1] if row["table"] == "track"] == ["plans#1"]
