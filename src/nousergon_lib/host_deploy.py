@@ -190,7 +190,8 @@ class Health(_Section):
     seconds: float = Field(default=120, gt=0, le=900)
     #: How long after a release goes live two unhealthy runs in a row bring the release before it back
     #: (`host_release.Watch`). Not for a product whose release changes its database: the older release may not
-    #: read what the newer one left. Without it an unhealthy release stays and is only reported.
+    #: read what the newer one left. Without it an unhealthy release stays and is only reported. It takes more
+    #: than two intervals of the deploy timer to have an effect.
     watch_seconds: float = Field(default=0, ge=0, le=86400)
     #: Each must exit 0. A run with nothing else to do starts them without the deploy lock (`deploy_idle`).
     commands: tuple[Argv, ...] = ()

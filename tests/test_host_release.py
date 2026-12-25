@@ -458,8 +458,8 @@ def test_a_release_that_goes_bad_after_it_went_live_stays_live(tmp_path: Path) -
     host.bad = {host.commit}
     assert host.published() == ["error"]  # not in a row
     assert (host.root / "current").resolve().name == host.commit
-    status, summary = host.deployer().deploy()
-    assert (status, summary) == ("error", "bbbbbbbbbbbb went bad after its activation (health: health: slots unstarted); aaaaaaaaaaaa is back")
+    with pytest.raises(deploy.Unproven, match=r"^b{12} went bad after its activation \(.*\); a{12} is back$"):
+        _ = host.deployer().deploy()
     assert (host.root / "current").resolve().name == "a" * 40
     assert host.running == str(host.root / "releases" / ("a" * 40) / "config/config.yaml")
     assert host.held(host.commit)
@@ -478,6 +478,59 @@ def test_an_older_release_comes_back_onto_a_changed_database(
     monkeypatch.setattr(deploy.time, "time", lambda: now + later)
     assert [host.published() for _ in range(3)] == [["error"]] * 3
     assert (host.root / "current").resolve().name == host.commit
+
+
+def test_a_fix_gives_way_to_the_broken_release_it_replaced(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.installs = replace(host.installs, watch_seconds=3600)
+    assert host.published() == ["ok"]
+    host.bad = {host.commit}
+    assert host.published() == ["error"]
+    host.commit = "b" * 40
+    assert host.published() == ["ok"]
+    host.bad = {"a" * 40, "b" * 40}  # what both need is away
+    assert [host.published() for _ in range(3)] == [["error"]] * 3
+    host.bad = {"a" * 40}
+    assert host.published() == ["ok"]
+    assert (host.root / "current").resolve().name == host.commit
+
+
+def test_a_rollback_to_a_staged_release_uninstalls_the_product(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = Host(tmp_path)
+    load = host.load_pin
+    monkeypatch.setattr(
+        host, "load_pin", lambda path: replace(load(path), watch_seconds=3600, staged="a" * 40 in str(path) or host.commit == "a" * 40)
+    )
+    probe = host.probe
+    monkeypatch.setattr(
+        host,
+        "probe",
+        lambda current, run: (
+            deploy.HealthObservation(None, str(current.resolve() / "config/config.yaml"))
+            if current.resolve().name == "a" * 40
+            else probe(current, run)
+        ),
+    )
+    assert host.published() == ["ok"]
+    host.commit = "b" * 40
+    assert host.published() == ["ok"]
+    host.bad = {host.commit}
+    assert [host.published() for _ in range(3)] == [["error"]] * 3
+    assert (host.root / "current").resolve().name == host.commit
+
+
+def test_a_refused_newer_head_changes_what_the_watch_counts(tmp_path: Path) -> None:
+    host = _upgraded(tmp_path, 3600)
+    assert host.published() == ["error"]
+    host.commit, host.bad = "c" * 40, {"c" * 40}
+    assert [host.published() for _ in range(2)] == [["error"]] * 2  # c fails and is held; b is healthy
+    host.bad = {"b" * 40, "c" * 40}
+    assert host.published() == ["error"]
+    assert (host.root / "current").resolve().name == "b" * 40
+    assert host.published() == ["error"]
+    assert (host.root / "current").resolve().name == "a" * 40
 
 
 def test_a_fault_of_the_host_holds_the_release_that_was_watched(tmp_path: Path) -> None:

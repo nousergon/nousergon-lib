@@ -21,7 +21,7 @@ waits as `stuck` or, when a release proven live minutes earlier now fails the sa
 `host_fault`, and alarms on its own until it is resolved, superseded by a newer head or set aside.
 
 A release that goes bad after it was proven is watched for the time its configuration names
-(`Watch`): when two runs in a row find it unproven, the release before it comes back, and the bad
+(`Watch`): when two runs in a row find it unhealthy, the release before it comes back, and the bad
 one is held, as after a failed activation.
 
 The deployer never replaces a unit that it did not make, wherever systemd loads it from: it changes
@@ -73,7 +73,7 @@ PREPARE_SECONDS: Final = 600
 #: Counted attempts an open record gets to restore its origin before it waits as stuck or
 #: host_fault. A backstop: a normal rollback finishes on its first.
 ROLLBACK_LIMIT: Final = 3
-#: Runs in a row that must find a watched release unproven before it is rolled back.
+#: Runs in a row that must find a watched release unhealthy before it is rolled back.
 WATCH_LIMIT: Final = 2
 #: The longest an operator may let an admission check run before activation; timeout(1) then exits 124.
 PREFLIGHT_SECONDS_MAX: Final = 600
@@ -611,12 +611,12 @@ class Activation:
 
 @dataclass(frozen=True)
 class Watch:
-    """What an activation that was proven leaves behind, until `until`: the release that one replaced,
-    whether that one was live before (see `Activation`), and how many runs in a row found the new one unproven."""
+    """What an activation that was proven leaves behind, until `until`: the release that one replaced, and how
+    many runs in a row found the new one unhealthy. Only a release that was live, and that installs units, is worth
+    going back to: there is no watch after a fix of a broken release, a first install or a staged release."""
 
     release: str
     origin: str
-    origin_live_before: bool | None
     until: float
     failed: int = 0
 
@@ -632,6 +632,11 @@ class Watch:
         except (FileNotFoundError, ValueError):
             return None
         return watch if watch.release == release.name and time.time() < watch.until else None
+
+    @classmethod
+    def passed(cls, root: Path, release: Path) -> None:
+        if (watch := cls.read(root, release)) and watch.failed:
+            replace(watch, failed=0).write(root)
 
     def write(self, root: Path) -> None:
         write_record(self.path(root), json.dumps(asdict(self), sort_keys=True))
@@ -1336,15 +1341,7 @@ class Deployer:
                 return "error", f"{head[:12]} failed activation" + (
                     unsettled(left, problem) if left else f" and is held: {problem}"
                 )
-        try:
-            problem = self.tend(release)
-        except Unproven as red:
-            if not (back := self.watched(release, reason(red))):
-                raise
-            return "error", f"{head[:12]} went bad after its activation ({reason(red)}){back}"
-        if (watch := Watch.read(root, release)) and watch.failed:
-            replace(watch, failed=0).write(root)
-        if problem:
+        if problem := self.tend(release):
             left = unsettled(Activation.read(root), problem) or f": {problem}"
             return "error", f"{head[:12]} could not be reinstalled{left}"
         self.prune()
@@ -1375,7 +1372,8 @@ class Deployer:
     def tend(self, release: Path) -> str | None:
         """Prove the current release live and still installed as it was when it was proven. One that
         is not converges again; that, or a worker that restarted since the last run in the same
-        boot, is a `problem` to publish even though the host is now well. Why a repair failed, if one did."""
+        boot, is a `problem` to publish even though the host is now well. Why a repair failed, if one did.
+        One that is installed as proven but unhealthy raises, and counts for its `Watch`."""
         root, proven, live = self.spec.root, Proof.read(self.spec.root), False
         try:
             seen = self.observe(release)
@@ -1387,7 +1385,16 @@ class Deployer:
             self.log("units", "drifted", release=release.name, reason=found)
             write_record(self.problem, f"{release.name[:12]} reinstalled after {found}")
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            return self.begin(Activation(release, release, linked(root / "previous"), now, origin_live_before=live))
+            if not (failed := self.begin(
+                Activation(release, release, linked(root / "previous"), now, origin_live_before=live)
+            )):
+                Watch.passed(root, release)
+            return failed
+        except Unproven as red:
+            if back := self.watched(release, reason(red)):
+                raise Unproven(f"{release.name[:12]} went bad after its activation ({reason(red)}){back}") from red
+            raise
+        Watch.passed(root, release)
         if seen.boot == proven.boot and seen.invocations != proven.invocations:
             workers = self.pin(release).units.workers
             units = [
@@ -1400,7 +1407,7 @@ class Deployer:
         return None
 
     def watched(self, release: Path, red: str) -> str | None:
-        """Count a run that found a watched release unproven, and at `WATCH_LIMIT` bring the one before it back.
+        """Count a run that found a watched release unhealthy, and at `WATCH_LIMIT` bring the one before it back.
         What came of that, None when the release stays."""
         root = self.spec.root
         if not (watch := Watch.read(root, release)):
@@ -1412,7 +1419,7 @@ class Deployer:
             return None
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         problem = self.begin(Activation(release, root / "releases" / watch.origin, None, now, phase="rolling_back",
-                                        origin_live_before=watch.origin_live_before))
+                                        origin_live_before=True))
         Watch.path(root).unlink()
         left = Activation.read(root)
         return unsettled(left, problem) if left else f"; {watch.origin[:12]} is back"
@@ -1459,8 +1466,10 @@ class Deployer:
                 record.write(root)
                 self.log("activation", "rolling_back", release=release.name)
             else:
-                if record.origin and (seconds := self.pin(release).watch_seconds):
-                    Watch(release.name, record.origin.name, record.origin_live_before, time.time() + seconds).write(root)
+                Watch.path(root).unlink(missing_ok=True)
+                seconds = self.pin(release).watch_seconds
+                if seconds and record.origin and record.origin_live_before and self.units(record.origin):
+                    Watch(release.name, record.origin.name, time.time() + seconds).write(root)
                 Activation.close(root)
                 self.log("activate", "ok", release=release.name)
                 return None
