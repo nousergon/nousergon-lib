@@ -25,8 +25,11 @@ where the console's dashboards read them:
   check gets its result from the ``units.json`` that :mod:`nousergon_lib.box_units` publishes under that check id, stored
   under the check id, a slash and the unit (:func:`unit_results`). A timer's result is that of the service it starts,
   and its time is the timer's last trigger, so a job that stopped weeks ago reads stale, never fresh; a timer that is
-  not active is an error. A running service is as of the snapshot. A unit absent from the snapshot, never run, or with a
-  value systemd did not give stays unknown.
+  not active is an error. A running service is as of the snapshot. A unit that the snapshot can't tell is not graded:
+  its last shown result stays and ages. That is one absent from the snapshot, never run, with a value systemd did not
+  give, or behind a timer whose service has not run since the host restarted (``changed`` is null: systemd forgets the
+  last result at boot, while a persistent timer still gives its last trigger, so the pair would read ok after a failed
+  run).
 - ``metric_day``: one number per check, metric, subject and day, for the metrics a row declares under ``metrics``
   (``name``, ``block``, ``unit`` and, when the check measures several things, ``subject``: the row field that
   names each one, such as a repository). A number comes from a row with a ``day`` in the check's ``rows`` list,
@@ -612,7 +615,7 @@ def _unit_result(key: str, unit: str, rows: Mapping[str, _UnitRow], taken: datet
         if row.active_state != "active":
             return Result(key, "error", f"{unit} is {row.active_state}, so it starts nothing", taken, None, None)
         service = next((r for r in rows.values() if r.kind == "service" and unit in (r.started_by or [])), None)
-        if service is None or row.last_trigger is None or service.result is None:
+        if service is None or row.last_trigger is None or service.result is None or service.changed is None:
             return None
         failed = service.result != "success" or service.active_state == "failed"
         return Result(key, "error" if failed else "ok", f"{service.unit} {service.result}, started by {unit}",
@@ -803,10 +806,12 @@ def _read_all(options: Options, s3: _S3, client: Callable[[str], object], found:
         found = pointed_to_units(substrate, check, found, {*results, *unreadable})
         keys = {item.state_from for item in found if item.state_from.startswith(f"{check}/")}
         try:
-            units.update(read_units(s3, options.bucket, check, keys))
+            told = read_units(s3, options.bucket, check, keys)
         except (ClientError, FileNotFoundError, ValueError) as exc:
             unreadable = {f"{check}/units.json": type(exc).__name__, **unreadable}
-            kept += sorted(keys)
+            told = {}
+        units.update(told)
+        kept += sorted(keys - told.keys())
     results = {**results, **units}
     shown = {**last_results(s3, options.bucket, options.check_id, set(kept) - results.keys()), **results}
     return _Read(found, results, workflows, units, metric_rows, unreadable, shown)

@@ -264,7 +264,8 @@ def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(
 def _units(taken: datetime, *units: dict[str, object]) -> dict[str, object]:
     return {"generated_utc": taken.isoformat(), "host": {"vcpus": 2, "load_1m": None, "mem_available_bytes": None},
             "rows": [{"kind": str(u["unit"]).rsplit(".", 1)[1], "active_state": "inactive", "result": "success",
-                      "started_by": None, "changed": None, "last_trigger": None, **u} for u in units]}
+                      "started_by": None, "changed": (taken - timedelta(hours=1)).isoformat(), "last_trigger": None,
+                      **u} for u in units]}
 
 
 @mock_aws
@@ -292,13 +293,20 @@ def test_a_trading_box_unit_reads_its_own_run_and_never_fresh_from_a_stopped_tim
         {"unit": "gateway.service", "active_state": "active"},
         {"unit": "alert.service", "changed": (NOW - timedelta(hours=1)).isoformat()},
         {"unit": "own.timer", "active_state": "inactive"},
+        # The box restarted since yesterday's failed run: systemd forgot the result, the persistent timer did not.
+        {"unit": "restarted.timer", "active_state": "active", "last_trigger": (NOW - timedelta(hours=20)).isoformat()},
+        {"unit": "restarted.service", "started_by": ["restarted.timer"], "changed": None},
     )).encode())
+    client.put_object(Bucket=BUCKET, Key="ops/checks/console-metrics/rows.json", Body=json.dumps({"rows": [
+        {"check_id": f"trading-box-units/{unit}", "status": "error", "summary": "failed yesterday",
+         "ran_at": (NOW - timedelta(hours=20)).isoformat(), "cadence_minutes": None, "run_id": None}
+        for unit in ("restarted.timer", "absent.timer")]}).encode())
     client.put_object(Bucket=BUCKET, Key="ops/checks/own/latest.json", Body=json.dumps({
         "check_id": "own", "status": "ok", "summary": "its own", "ran_at": week_ago.isoformat()}).encode())
     box = "substrate: ec2-always-on\nowning_repo: example\nlifecycle: in-service\n"
     found = rows(tmp_path, {
         **{f"{n}.yaml": f"component_id: {n}\n{box}origin: systemd:{n}.timer\ncadence_minutes: 1440\n"
-           for n in ("daily", "stale", "stopped", "broken", "never", "absent", "own")},
+           for n in ("daily", "stale", "stopped", "broken", "never", "absent", "own", "restarted")},
         "gateway.yaml": f"component_id: gateway\n{box}origin: systemd:gateway.service\ncadence: event_driven\n",
         "alert.yaml": f"component_id: alert\n{box}origin: systemd:alert.service\ncadence: event_driven\n",
         "shared.yaml": "component_id: shared\nsubstrate: shared-box\nowning_repo: example\nlifecycle: in-service\n"
@@ -311,7 +319,9 @@ def test_a_trading_box_unit_reads_its_own_run_and_never_fresh_from_a_stopped_tim
               for item in read.components}
     assert states == {
         "daily": "ok", "stale": "stale", "stopped": "error", "broken": "error", "never": "unknown",
-        "absent": "unknown", "gateway": "ok", "alert": "ok",
+        "absent": "error",  # the snapshot can't tell, so its last shown result stays and ages
+        "restarted": "error",  # not "ok" from a forgotten result after a restart
+        "gateway": "ok", "alert": "ok",
         "own": "stale",  # its own result wins, though the snapshot would call its timer stopped
         "shared": "unknown",  # another substrate: the trading box's snapshot does not speak for it
     }
