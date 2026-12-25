@@ -161,7 +161,7 @@ def test_finished_and_dropped_issues_leave_the_books_out_of_balance(world: World
     world.close(unproven)
     world.close(untouched)
     second = ledger.run()
-    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories")
+    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 14 requests")
     assert ledger.items() == {
         "a#1": ("done", None, pull["html_url"]), "a#2": ("done", None, "https://runs.example/42"),
         "a#3": ("done", None, praxis["html_url"]), "a#4": ("dropped", None, f"{dropped['html_url']}#said"),
@@ -228,6 +228,42 @@ def test_an_item_freezes_when_github_no_longer_shows_its_start(world: World, led
                                   "b#1": ("waiting", "the vendor", f"{other['html_url']}#said")}
     assert ledger.ask("SELECT until::text FROM console.issue_item WHERE waits_for = 'the vendor' ORDER BY repo") == [(None,), ("2027-02-28",)]
     assert ledger.ask("SELECT max(seq) FROM nousergon.issue_move") == [(3,)]
+
+
+def test_waiting_items_that_nobody_touches_use_up_githubs_hourly_limit(world: World, ledger: Ledger) -> None:
+    owned, unowned, unproven = world.add("a", 1), world.add("a", 2), world.add("a", 3)
+    child = world.add("plans", 2)
+    for item in (owned, unowned, unproven, child):
+        world.label(item, "started")
+    world.label(unowned, "started", on=False)
+    ledger.run()
+    world.close(unproven)
+    ledger.run()
+
+    def read() -> set[str]:
+        """The items whose history a pass reads."""
+        world.asked.clear()
+        assert ledger.run()["books"].state == "ok"
+        return {"/".join(path.split("/")[3:6:2]) for path in world.asked if "/timeline" in path}
+
+    assert read() == {"a/1", "plans/2"}
+    # What GitHub's own time of the last change doesn't show: a pull request that names it, a claim, a new parent.
+    pull = world.add("b", 1, body=f"Closes {unowned['html_url']}", pull=True)
+    assert read() == {"a/1", "a/2", "plans/2"}
+    assert ledger.items()["a#2"] == ("in progress", None, pull["html_url"])
+    world.close(pull, merged=True)
+    assert "a/2" in read()
+    assert ledger.items()["a#2"] == ("waiting", "a new owner", None)
+    unowned["parent_issue_url"] = "https://api.github.com/repos/example/plans/issues/2"
+    assert "a/2" in read()
+    assert "a/2" not in read()
+    ledger.ask("INSERT INTO public.claimed VALUES ('example/a', 2, now()) RETURNING 1")
+    assert "a/2" in read()
+    ledger.ask("DELETE FROM public.claimed RETURNING 1")
+    # The first pass of a day repairs what the others can't see.
+    world.now = world.now.replace(hour=23, minute=5)
+    assert {"a/1", "a/2", "a/3", "plans/2"} <= read()
+    assert "a/3" not in read()
 
 
 def test_a_moved_or_deleted_issue_vanishes(world: World, ledger: Ledger) -> None:
