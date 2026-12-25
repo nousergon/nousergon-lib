@@ -1,12 +1,12 @@
 """Every re-export shim wrapping a krepis CLI must delegate under `python -m`.
 
-Bug class (config#1646, 2026-07-03): the ``nousergon_lib.<name>`` shims rebind
-``sys.modules[__name__]`` to their krepis target. Under ``python -m`` (runpy)
-the shim itself runs as ``__main__`` — the krepis target is imported under its
-own name, so ITS ``if __name__ == "__main__"`` guard never fires, and without
-a guard in the shim the process exits 0 having executed nothing. The weekly
-SF wrapped all 11 EC2 workloads in ``python -m nousergon_lib.ssm_log_capture
-run …`` and ran ZERO of them while reporting SUCCESS.
+Bug class: the ``nousergon_lib.<name>`` shims rebind ``sys.modules[__name__]``
+to their krepis target. Under ``python -m`` (runpy) the shim itself runs as
+``__main__`` — the krepis target is imported under its own name, so ITS
+``if __name__ == "__main__"`` guard never fires, and without a guard in the
+shim the process exits 0 having executed nothing. A scheduled pipeline once
+wrapped its EC2 workloads in ``python -m nousergon_lib.ssm_log_capture run …``
+and ran none of them while reporting success.
 
 These tests enumerate the shims dynamically (any future shim is covered) and
 prove, via subprocess, that ``python -m nousergon_lib.<name>`` reaches the
@@ -71,14 +71,14 @@ def test_shim_delegates_main_under_dash_m(shim, target):
         f"`python -m {shim} --help` produced no usage text "
         f"(stdout={proc.stdout!r}) — the shim is not delegating to "
         f"{target}.main(); add the `if __name__ == '__main__'` guard "
-        "(config#1646 silent-no-op bug class)."
+        "(the silent-no-op bug class)."
     )
 
 
 def test_ssm_log_capture_shim_executes_inner_command(tmp_path):
     """End-to-end: the SF's exact invocation shape must run the inner cmd."""
     log = tmp_path / "wrapper.log"
-    sentinel = "SENTINEL_SHIM_DELEGATION_1646"
+    sentinel = "SENTINEL_SHIM_DELEGATION"
     proc = subprocess.run(
         [
             sys.executable,
@@ -90,7 +90,7 @@ def test_ssm_log_capture_shim_executes_inner_command(tmp_path):
             "--log",
             str(log),
             "--correlation-id",
-            "shim-delegation-test-1646",
+            "shim-delegation-test",
             "--",
             sys.executable,
             "-c",

@@ -1,8 +1,9 @@
-"""Egress regression guard — CI-enforced mechanical check (config#2958 deliverable 3).
+"""Egress regression guard — CI-enforced mechanical check.
 
-The 2026-07-16 Neon quota exhaustion's proximate cause was a single SQL
+An embedding read of the whole corpus, amplified by a replay of it, once
+exhausted the vector store's quota. The proximate cause was a single SQL
 fragment (``SELECT c.embedding FROM rag.chunks``) running a full-corpus
-vector read amplified by per-PR canary replays. The fix for that specific
+vector read, replayed by a canary in CI. The fix for that specific
 site is centroid pushdown (``AVG(c.embedding)``, server-side) — but prose
 docstring conventions don't prevent the same class of unbounded embedding
 read from being re-introduced in a new module or a refactor.
@@ -14,10 +15,9 @@ lacks a safe wrapper — aggregators (AVG, VAR_SAMP, COUNT, ...), the pgvector
 ``<=>`` cosine-distance operator, or ``IS [NOT] NULL`` in a WHERE clause.
 
 A line that ships a raw 512-dim vector across the wire to a single caller
-(even one consumer) could, if replayed across every canary push the way the
-``synchronize`` trigger amplified the old query, re-exhaust the quota. This
-test makes that pattern structurally impossible to reintroduce without
-failing CI.
+(even one consumer) could, if replayed as often as a canary replays a test
+run, re-exhaust the quota. This test makes that pattern structurally
+impossible to reintroduce without failing CI.
 
 The whitelist is deliberately narrow — false positives (a line that looks
 dangerous but isn't) should be *suppressed by adding it to the list*, not
@@ -25,10 +25,9 @@ by widening the regex. The list is checked at runtime: a safe line that
 was dropped from the source (refactored away) yields a CI failure so the
 stale entry is removed immediately rather than silently rotting.
 
-See nousergon-data's ``tests/test_rag_egress_regression_guard.py`` for the
-identical guard on the ingestion/consumer side. The two guards cover the
-SQL sites in the library (retrieval path) and the data pipelines (ingest
-+ batch-read path) respectively.
+An identical guard on the ingestion and consumer side covers the data
+pipelines' SQL sites; this one covers the library's retrieval path, so the
+two together cover ingest, batch read and retrieval.
 """
 
 from __future__ import annotations
@@ -58,8 +57,8 @@ _SQL_KEYWORDS_RE = re.compile(
 )
 
 # Match ``<word>.embedding`` (e.g. ``c.embedding``, ``chunks.embedding``,
-# ``rag.chunks.embedding``, ``f.embedding``) — the pattern the 2026-07-16
-# whale query used and this guard exists to prevent.
+# ``rag.chunks.embedding``, ``f.embedding``) — the pattern the full-corpus
+# read used and this guard exists to prevent.
 _EMBEDDING_COLUMN_RE = re.compile(r"\b\w+\.embedding\b")
 
 # Safe wrappers: the embedding column IS referenced — but it sits inside an
@@ -129,7 +128,7 @@ def _offending_lines(file_path: Path) -> list[tuple[int, str]]:
 # Rationale for each entry is recorded as a comment. Entries without a comment
 # are a CI-policing gap — don't add one without writing *why* it's safe.
 _KNOWN_SAFE: list[tuple[str, int, str]] = [
-    # No entries needed as of 2026-07-24 — every ``.embedding`` reference
+    # No entries needed — every ``.embedding`` reference
     # under src/nousergon_lib/rag/ is either inside a safe wrapper
     # (AVG / <=> / IS NULL), inside a comment or docstring, or an import
     # of the ``embeddings`` submodule. The regex correctly passes them all.
@@ -184,7 +183,7 @@ def test_no_unbounded_embedding_selects_in_rag():
         "without wrapping it in AVG(), VAR_SAMP(), the ``<=>`` operator, "
         "or ``IS [NOT] NULL`` — the three patterns proven not to ship raw "
         "512-dim vectors to the client.\n"
-        "The 2026-07-16 Neon quota exhaustion was this exact pattern "
+        "The quota exhaustion behind this guard was this exact pattern "
         "(``SELECT c.embedding FROM rag.chunks``) amplified by per-PR "
         "canary replays.\n"
         "\n"
