@@ -26,9 +26,18 @@ Usage::
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import date as _date
 from datetime import timedelta as _td
-from typing import Any
+from typing import Protocol, cast
+
+
+class _Body(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _S3(Protocol):
+    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, _Body]: ...  # noqa: N803 - boto3's names
 
 
 def fallback_research_date_keys(
@@ -78,10 +87,10 @@ def fallback_research_date_keys(
 
 
 def try_read_s3_json(
-    s3_client: Any,
+    s3_client: object,
     bucket: str,
     key: str,
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     """Read a single S3 JSON object, returning ``None`` on a resolvable miss.
 
     This is deliberately forgiving on transient errors (permission,
@@ -107,16 +116,16 @@ def try_read_s3_json(
         is denied, the body is not valid JSON, or any non-terminal
         ``ClientError`` is hit.
     """
-    from botocore.exceptions import ClientError
+    from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
 
     try:
-        obj = s3_client.get_object(Bucket=bucket, Key=key)
+        obj = cast("_S3", s3_client).get_object(Bucket=bucket, Key=key)
         body = obj["Body"].read()
         if not body:
             return None
-        return json.loads(body.decode("utf-8"))
+        return cast("dict[str, object]", json.loads(body.decode("utf-8")))
     except ClientError as e:
-        code = e.response.get("Error", {}).get("Code", "")
+        code = cast("Mapping[str, Mapping[str, object]]", e.response).get("Error", {}).get("Code", "")
         # "NoSuchKey", "AccessDenied", 403, 404 — these are expected for
         # a key that simply doesn't exist or isn't readable.
         if code in ("NoSuchKey", "AccessDenied", "403", "404"):
@@ -124,34 +133,3 @@ def try_read_s3_json(
         raise
     except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
         return None
-
-
-def load_json_with_fallback(
-    s3_client: Any,
-    bucket: str,
-    keys: list[str],
-) -> dict[str, Any] | None:
-    """Walk a priority-ordered list of S3 keys, returning the first payload found.
-
-    Parameters
-    ----------
-    s3_client:
-        A ``boto3.client("s3")`` instance.
-    bucket:
-        S3 bucket name.
-    keys:
-        Priority-ordered S3 key list — the first one that resolves to a
-        non-empty JSON dict is returned.  Typically produced by
-        :func:`fallback_research_date_keys`.
-
-    Returns
-    -------
-    dict or None
-        The first non-empty payload in *keys*, or ``None`` if none
-        resolved.
-    """
-    for key in keys:
-        payload = try_read_s3_json(s3_client, bucket, key)
-        if payload:
-            return payload
-    return None

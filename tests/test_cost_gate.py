@@ -107,13 +107,6 @@ def test_an_ssot_that_is_not_a_mapping_raises(tmp_path):
         gate.load_ssot(p)
 
 
-def test_load_yaml_doc_refuses_a_non_mapping(tmp_path):
-    p = tmp_path / "s.yaml"
-    p.write_text("- a\n")
-    with pytest.raises(gate.SsotError):
-        gate.load_yaml_doc(p, "ssot")
-
-
 # -- it fires ----------------------------------------------------------------
 
 

@@ -66,7 +66,6 @@ This module supplies the checks; callers supply the registry and route alerts.
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -86,8 +85,6 @@ from krepis.trading_calendar import (
     previous_trading_day,
     subtract_trading_days,
 )
-
-from nousergon_lib.github_repos import gh_json
 
 # ── Cadence symbols ──────────────────────────────────────────────────────────
 # The registry uses a closed set of cadence symbols
@@ -153,61 +150,6 @@ def _sf_anchor_utc(local_time: dt_time, on_date: date) -> datetime:
     return datetime.combine(
         on_date, local_time, tzinfo=_SF_ANCHOR_ZONE,
     ).astimezone(timezone.utc)
-
-WorkflowFreshnessState = Literal["fresh", "stale", "failing", "unobserved"]
-
-
-def check_workflow_freshness(
-    workflow: str,
-    max_age: timedelta,
-    *,
-    now: datetime,
-    excluded_events: frozenset[str] = frozenset(),
-    fetch: Callable[[str], object] | None = None,
-) -> tuple[WorkflowFreshnessState, str]:
-    """Grade the newest eligible completed run of an owner/repo/workflow.
-
-    Uses the unfiltered GitHub Actions REST listing so queued runs and a lagging
-    server-side completion index cannot hide recent completions. Scan up to
-    ten completed runs from the first page, newest first.
-    """
-    parts = workflow.split("/")
-    if len(parts) != 3 or not all(parts):
-        return "unobserved", f"expected owner/repo/workflow, got {workflow!r}"
-    endpoint = f"repos/{parts[0]}/{parts[1]}/actions/workflows/{parts[2]}/runs?per_page=30"
-    try:
-        document = fetch(endpoint) if fetch else gh_json(["api", endpoint])
-    except (OSError, RuntimeError, json.JSONDecodeError):
-        return "unobserved", f"could not read runs for {workflow}"
-    if not isinstance(document, dict):
-        return "unobserved", f"no workflow run listing for {workflow}"
-    runs = cast("Mapping[str, object]", document).get("workflow_runs")
-    if not isinstance(runs, list):
-        return "unobserved", f"no workflow run listing for {workflow}"
-    run_mappings = (
-        cast("Mapping[str, object]", run) for run in cast("list[object]", runs)
-        if isinstance(run, dict)
-    )
-    completed = [run for run in run_mappings if run.get("status") == "completed"][:10]
-    run = next((run for run in completed if str(run.get("event")) not in excluded_events), None)
-    if run is None:
-        return "unobserved", f"{workflow} has no eligible completed run"
-    updated_at = run.get("updated_at")
-    if not isinstance(updated_at, str):
-        return "unobserved", f"{workflow} latest eligible run has no updated_at"
-    try:
-        updated = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
-    except ValueError:
-        return "unobserved", f"{workflow} has invalid updated_at={updated_at!r}"
-    age = _utc(now) - _utc(updated)
-    detail = f"{workflow} latest {run.get('event')}-triggered run ({age.total_seconds() / 3600:.1f}h old)"
-    conclusion = run.get("conclusion")
-    if conclusion != "success":
-        return "failing", f"{detail} concluded {conclusion!r}"
-    if age > max_age:
-        return "stale", f"{detail} exceeds max age of {max_age.total_seconds() / 3600:g}h"
-    return "fresh", f"{detail} succeeded"
-
 
 CheckState = Literal["fresh", "stale", "missing", "probe_failed", "grace_period"]
 
@@ -1826,7 +1768,7 @@ def check_freshness(
     spec: ArtifactSpec,
     now: datetime,
     *,
-    list_cache: dict | None = None,
+    list_cache: _ListCache | None = None,
 ) -> CheckResult:
     """Probe ``spec`` and return the classified outcome.
 
@@ -1841,7 +1783,7 @@ def check_freshness(
     See :func:`_check_freshness_impl` for the substrate probe this wraps.
     """
     result = _check_freshness_impl(
-        s3_client, spec, now, list_cache=cast("_ListCache | None", list_cache),
+        s3_client, spec, now, list_cache=list_cache,
     )
     return apply_local_deadline(spec, result, now)
 
@@ -2590,6 +2532,51 @@ def build_dependency_graph(specs: Iterable[ArtifactSpec]) -> DependencyGraph:
     )
 
 
+def _valid_trigger(trigger: object) -> bool:
+    """True when ``trigger`` is a ``surface:target`` text, or a list of them.
+
+    Accepts one text or a list of texts, each shaped ``surface:target`` with
+    today's rules for ``events``, ``scheduler`` and ``gha``; an empty list is valid.
+    """
+    triggers = [trigger] if isinstance(trigger, str) else trigger
+    if not isinstance(triggers, list):
+        return False
+    return all(
+        isinstance(value, str) and _valid_trigger_text(value)
+        for value in cast(list[object], triggers)
+    )
+
+
+def _valid_trigger_text(value: str) -> bool:
+    """One ``producer_trigger`` entry: ``surface:target`` per the surface's shape rules."""
+    surface, separator, target = value.partition(":")
+    parts = target.split("/")
+    return bool(
+        separator
+        and surface in {"events", "scheduler", "gha"}
+        and target.strip()
+        and not (surface == "gha" and (len(parts) != 3 or not all(parts)))
+        and not (surface == "scheduler" and (len(parts) not in (1, 2) or not all(parts)))
+    )
+
+
+def _artifact_spec(merged: Mapping[object, object], declared: Collection[str]) -> ArtifactSpec:
+    """Build one :class:`ArtifactSpec` from a merged registry row.
+
+    Converts ``created_at`` and the list fields, and lets the dataclass raise on
+    anything it rejects; :func:`registry_problems` catches what it raises.
+    """
+    values = {key: merged[key] for key in declared if key in merged}
+    if isinstance(values.get("created_at"), str):
+        values["created_at"] = date.fromisoformat(cast(str, values["created_at"]))
+    for key in ("active_hours_utc", "produces", "depends_on"):
+        value = values.get(key)
+        if isinstance(value, list):
+            values[key] = tuple(cast(list[object], value))
+    # The dataclass validates dynamically loaded YAML field values.
+    return ArtifactSpec(**cast(dict[str, Any], values))  # pyright: ignore[reportExplicitAny]
+
+
 def registry_problems(document: object, extra_keys: Collection[str] = ()) -> list[str]:
     """Validate registry shape, rows and lineage, collecting independent failures."""
     if not isinstance(document, Mapping):
@@ -2621,38 +2608,10 @@ def registry_problems(document: object, extra_keys: Collection[str] = ()) -> lis
         name = row.get("artifact_id", f"row {index}")
         merged = dict(defaults) | dict(row)
         problems.extend(f"{name}: unknown key {key!r}" for key in merged if key not in allowed)
-        if "producer_trigger" in merged:
-            trigger = merged["producer_trigger"]
-            triggers = [trigger] if isinstance(trigger, str) else trigger
-            valid = isinstance(triggers, list)
-            if isinstance(triggers, list):
-                for value in cast(list[object], triggers):
-                    if not isinstance(value, str):
-                        valid = False
-                        break
-                    surface, separator, target = value.partition(":")
-                    parts = target.split("/")
-                    if (
-                        not separator
-                        or surface not in {"events", "scheduler", "gha"}
-                        or not target.strip()
-                        or (surface == "gha" and (len(parts) != 3 or not all(parts)))
-                        or (surface == "scheduler" and (len(parts) not in (1, 2) or not all(parts)))
-                    ):
-                        valid = False
-                        break
-            if not valid:
-                problems.append(f"{name}: malformed producer_trigger")
+        if "producer_trigger" in merged and not _valid_trigger(merged["producer_trigger"]):
+            problems.append(f"{name}: malformed producer_trigger")
         try:
-            values = {key: merged[key] for key in declared if key in merged}
-            if isinstance(values.get("created_at"), str):
-                values["created_at"] = date.fromisoformat(cast(str, values["created_at"]))
-            for key in ("active_hours_utc", "produces", "depends_on"):
-                value = values.get(key)
-                if isinstance(value, list):
-                    values[key] = tuple(cast(list[object], value))
-            # The dataclass validates dynamically loaded YAML field values.
-            specs.append(ArtifactSpec(**cast(dict[str, Any], values)))  # pyright: ignore[reportExplicitAny]
+            specs.append(_artifact_spec(merged, declared))
         except (ValueError, TypeError, KeyError) as exc:
             problems.append(f"{name}: {exc}")
     if len(specs) == len(rows):

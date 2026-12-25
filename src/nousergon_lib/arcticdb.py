@@ -34,8 +34,13 @@ from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:  # pragma: no cover
-    import pandas as pd
-    from arcticdb.version_store.library import LazyDataFrame, Library, ReadRequest, VersionedItem
+    import pandas as pd  # pyright: ignore[reportMissingTypeStubs]  # pandas ships no stubs and pandas-stubs is not a dependency
+    from arcticdb.version_store.library import (  # pyright: ignore[reportMissingTypeStubs]  # arcticdb ships no stubs
+        LazyDataFrame,
+        Library,
+        ReadRequest,
+        VersionedItem,
+    )
     from pandas._libs.tslibs.nattype import NaTType
 
 
@@ -151,16 +156,6 @@ AS_OF_COL: str = "as_of"
 SOURCE_TIER_COL: str = "source_tier"
 VALID_DATE_COL: str = "valid_date"
 KNOWLEDGE_TIME_COL: str = "knowledge_time"
-
-# Ordered list of the bitemporal columns, appended (in this order) after
-# the provenance/feature columns in the canonical layout.
-BITEMPORAL_COLS: tuple[str, ...] = (
-    SETTLED_COL,
-    AS_OF_COL,
-    SOURCE_TIER_COL,
-    VALID_DATE_COL,
-    KNOWLEDGE_TIME_COL,
-)
 
 # Point-in-time constituent membership map, written weekly by the
 # constituents producer to the SAME bucket that backs ArcticDB, as a plain S3
@@ -298,7 +293,7 @@ def _import_arcticdb() -> _ArcticModule:
     """Lazy import helper with a uniform error message."""
     configure_arcticdb_io_threads()
     try:
-        import arcticdb as adb
+        import arcticdb as adb  # pyright: ignore[reportMissingTypeStubs]  # arcticdb ships no stubs
     except ImportError as exc:
         raise RuntimeError(
             "arcticdb is not importable — install "
@@ -536,7 +531,7 @@ def write_correction(
     prune the ``universe`` library" as an operational invariant the
     correction-audit-trail feature depends on.
     """
-    import pandas as pd
+    import pandas as pd  # pyright: ignore[reportMissingTypeStubs]  # pandas ships no stubs and pandas-stubs is not a dependency
 
     ts = correction_time if correction_time is not None else pd.Timestamp.now(tz="UTC")
     metadata = {
@@ -568,7 +563,7 @@ def _load_constituent_membership(
     """
     if s3_client is None:
         try:
-            import boto3
+            import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs; boto3-stubs is not a dependency
         except ImportError as exc:  # pragma: no cover - boto3 is a core dep
             raise RuntimeError(
                 f"boto3 is required to read {HISTORICAL_CONSTITUENTS_KEY}: {exc}"
@@ -781,7 +776,7 @@ def _load_arctic_frames(
     smaller than one chunk is still a single ``read_batch`` and does not
     collect.
     """
-    import pandas as pd  # lazy: only needed with the [arcticdb] extra
+    import pandas as pd  # pyright: ignore[reportMissingTypeStubs]  # no stubs; lazy: only needed with the [arcticdb] extra
 
     symbols = sorted(set(symbols))
     if not symbols:

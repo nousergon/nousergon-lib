@@ -175,7 +175,7 @@ def _rows(value: object) -> list[Json]:
 def _when(value: object) -> datetime:
     if not isinstance(value, str):
         raise Failed("answer_malformed")
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return datetime.fromisoformat(value)
 
 
 def sha256(data: bytes) -> str:
