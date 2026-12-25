@@ -1,6 +1,7 @@
 """Writes the start files of a test server into the folder $1. The caller's checkout is the working directory; $2 is its
 settings file and $3 the products to install: folders with commas, `all`, or `changed` for those whose config.yaml differs
 from the first parent of this commit."""
+
 import base64
 import hashlib
 import json
@@ -31,7 +32,9 @@ tree = out.parent / "test-server-tree"
 run("git", "clone", "-q", ".", tree)
 server = tree / settings["server"]
 
-listed = [pathlib.PurePath(p).parent.as_posix() for p in yaml.safe_load((server / "products.yaml").read_text())["products"]]
+listed = [
+    pathlib.PurePath(p).parent.as_posix() for p in yaml.safe_load((server / "products.yaml").read_text())["products"]
+]
 products = sys.argv[3]
 if products == "changed":
     changed = set(run("git", "diff", "--name-only", "HEAD^1").split())
@@ -69,7 +72,9 @@ git("bundle", "create", "-q", out / "source.bundle", "HEAD", "main")
 start = (server / "user-data.yaml").read_text()
 for name, value in {
     "base64encode(config)": base64.b64encode(text.encode()).decode(),
-    "lock_url": deploy["release_url_template"].replace("{version}", release["version"]).replace("{asset}", deploy["lock_asset"]),
+    "lock_url": deploy["release_url_template"]
+    .replace("{version}", release["version"])
+    .replace("{asset}", deploy["lock_asset"]),
     "lock_sha256": release["lock_sha256"],
 }.items():
     start = start.replace("${" + name + "}", value)
@@ -81,8 +86,25 @@ data["output"] = {"all": ">> /var/log/cloud-init-output.log"}
 
 # The server asks its own public names, and must get itself with a certificate that it trusts.
 names = settings.get("hostnames", [])
-run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30", "-subj", "/CN=test-server", "-addext",
-    "subjectAltName=" + ",".join(f"DNS:{n}" for n in [*names, "localhost"]), "-keyout", out / "key", "-out", out / "crt", stderr=subprocess.DEVNULL)
+run(
+    "openssl",
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-nodes",
+    "-days",
+    "30",
+    "-subj",
+    "/CN=test-server",
+    "-addext",
+    "subjectAltName=" + ",".join(f"DNS:{n}" for n in [*names, "localhost"]),
+    "-keyout",
+    out / "key",
+    "-out",
+    out / "crt",
+    stderr=subprocess.DEVNULL,
+)
 (out / "hosts").write_text("".join(f"127.0.0.1 {n}\n" for n in names))
 (out / "certificates").write_text("".join(f"{c}\n" for c in settings.get("certificates", [])))
 key, crt = (out / "key").read_text(), (out / "crt").read_text()
@@ -105,9 +127,15 @@ for name in sorted(found):
     for ending, value in settings["parameters"].get("values", {}).items():
         if name.endswith(ending):
             parameters[name] = made_up.get(value, value)
-objects = [[bucket, prefix + file.name, file.read_text()] for bucket, folders in settings.get("buckets", {}).items()
-           for prefix, pattern in (folders or {}).items() for file in sorted(tree.glob(pattern))]
-(out / "seed.json").write_text(json.dumps({"parameters": parameters, "buckets": list(settings.get("buckets", {})), "objects": objects}))
+objects = [
+    [bucket, prefix + file.name, file.read_text()]
+    for bucket, folders in settings.get("buckets", {}).items()
+    for prefix, pattern in (folders or {}).items()
+    for file in sorted(tree.glob(pattern))
+]
+(out / "seed.json").write_text(
+    json.dumps({"parameters": parameters, "buckets": list(settings.get("buckets", {})), "objects": objects})
+)
 for file in ("stand-ins.sh", "seed.py", "check.sh", "why.py"):
     shutil.copy(HERE / file, out)
 shutil.rmtree(tree)
