@@ -40,6 +40,7 @@ from nousergon_lib import github_http, github_repos
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
 #: Every shape the gate is invoked in: the console entry, the `python -m` form, an in-tree
@@ -84,10 +85,6 @@ class CoverageConfig(BaseModel):
     grace_minutes: int = Field(gt=0)
     org: str = Field(pattern=r"^[A-Za-z0-9_.-]+$")
     exempt: dict[str, Exemption] = Field(default_factory=dict)
-
-
-def _log(config: CoverageConfig, step: str, run_id: str, **fields: object) -> None:
-    print(json.dumps({"component": config.check_id, "step": step, "run_id": run_id, **fields}), flush=True)
 
 
 #: A workflow file parsed by PyYAML. `_document` is the one place PyYAML's `Any`
@@ -270,7 +267,7 @@ def measure(
         if repo.get("archived") is True:
             continue
         live[full_name] = repo
-    _log(config, "list", run_id, repositories=len(live))
+    step_log(config.check_id, "list", run_id, repositories=len(live))
 
     uncovered: list[tuple[str, str]] = []
     unreadable: list[str] = []
@@ -282,16 +279,16 @@ def measure(
             folder = get(f"/repos/{full_name}/contents/.github/workflows")
             why = _verdict(folder, get, full_name)
         except Exception as exc:  # noqa: BLE001 - the location is logged, never the text
-            _log(config, "read", run_id, repository=full_name, status="unreadable",
-                 location=failure_location(exc))
+            step_log(config.check_id, "read", run_id, repository=full_name, status="unreadable",
+                     location=failure_location(exc))
             unreadable.append(full_name)
             continue
         if why is None:
             covered.append(full_name)
-            _log(config, "classify", run_id, repository=full_name, verdict="covered")
+            step_log(config.check_id, "classify", run_id, repository=full_name, verdict="covered")
         else:
             uncovered.append((full_name, why))
-            _log(config, "classify", run_id, repository=full_name, verdict=why)
+            step_log(config.check_id, "classify", run_id, repository=full_name, verdict=why)
 
     if unreadable:
         parts = [f"unreadable: {', '.join(sorted(unreadable))}"]
@@ -327,8 +324,8 @@ def measure(
             folder = get(f"/repos/{name}/contents/.github/workflows")
             why = _verdict(folder, get, name)
         except Exception as exc:  # noqa: BLE001 - the location is logged, never the text
-            _log(config, "read", run_id, repository=name, status="unreadable",
-                 location=failure_location(exc))
+            step_log(config.check_id, "read", run_id, repository=name, status="unreadable",
+                     location=failure_location(exc))
             continue
         if why is None:
             cases.append(f"{name}: exempt repository now runs a blocking gate; remove the exemption")
@@ -374,7 +371,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     now = datetime.now(timezone.utc)
     run_id = os.environ.get("INVOCATION_ID") or str(uuid4())
-    _log(config, "config", run_id, org=config.org, exemptions=len(config.exempt))
+    step_log(config.check_id, "config", run_id, org=config.org, exemptions=len(config.exempt))
 
     def measuring() -> list[Measurement]:
         # Inside the callable passed to `run_check`: a failure here is reported by

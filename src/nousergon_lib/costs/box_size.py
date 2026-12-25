@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
 TYPE_PATTERN = r"^[a-z][a-z0-9-]*\.[a-z0-9]+$"
@@ -44,10 +45,6 @@ class BoxSizeConfig(BaseModel):
     instance_type: Annotated[str, Field(pattern=TYPE_PATTERN)]
     next_review: date
     reason: Annotated[str, Field(pattern=r"\S")]
-
-
-def _log(config: BoxSizeConfig, step: str, run_id: str, **fields: object) -> None:
-    print(json.dumps({"component": config.check_id, "step": step, "run_id": run_id, **fields}), flush=True)
 
 
 def live_type() -> str:
@@ -83,7 +80,7 @@ def measure(config: BoxSizeConfig, now: datetime, run_id: str) -> list[Measureme
     except Exception as exc:  # noqa: BLE001 - unreadable metadata is unknown, without exception text
         state, detail = "unknown", type(exc).__name__
     size = Measurement(key="type", state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now)
-    _log(config, "type", run_id, state=size.state, detail=size.detail)
+    step_log(config.check_id, "type", run_id, state=size.state, detail=size.detail)
     overdue = now.astimezone(timezone.utc).date() > config.next_review
     review = Measurement(
         key="review", state="attention" if overdue else "ok",
@@ -91,7 +88,7 @@ def measure(config: BoxSizeConfig, now: datetime, run_id: str) -> list[Measureme
                 if overdue else f"the size review is due on {config.next_review}"),
         observed_at=now, max_age=MAX_AGE, final_at=now,
     )
-    _log(config, "review", run_id, state=review.state, detail=review.detail)
+    step_log(config.check_id, "review", run_id, state=review.state, detail=review.detail)
     return [size, review]
 
 
@@ -106,14 +103,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - parser messages can expose config values
         print(json.dumps({"step": "config", "run_id": run_id, "error": config_refusal(exc, BoxSizeConfig)}), flush=True)
         return 1
-    _log(config, "config", run_id, status="ok")
+    step_log(config.check_id, "config", run_id, status="ok")
     now = datetime.now(timezone.utc)
     code = run_check(
         config.check_id, lambda: measure(config, now, run_id), label="Box size", expected=EXPECTED,
         bucket=config.checks_bucket, cadence_minutes=config.cadence_minutes,
         grace_minutes=config.grace_minutes, publish=args.publish,
     )
-    _log(config, "complete", run_id, exit_code=code)
+    step_log(config.check_id, "complete", run_id, exit_code=code)
     return code
 
 
