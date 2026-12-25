@@ -132,10 +132,11 @@ def code_lines(path: str, lines: Iterable[str]) -> list[str]:
 #: (an ARN, "DeleteObjects") grant and delete nothing. system-ops#527 adopted an alarm whose text named
 #: DeleteObjects and read as red line 4.
 #: The value must be the whole of a string literal (any value of such a key in YAML, which runs nothing), so
-#: `reason = s3.delete_objects(...)` in code still reads as the delete it is.
+#: `reason = s3.delete_objects(...)` in code still reads as the delete it is. A value with a command substitution
+#: (`$(...)` or a backtick) is never prose: a shell runs it inside double quotes, and in a workflow's `run:` block.
 _PROSE_KEY = r"""^\s*["']?\w*(?:description|reason|comment)["']?\s*"""
-_PROSE = re.compile(_PROSE_KEY + r"""[:=]\s*(?:"[^"]*"|'[^']*')\s*,?\s*$""", re.IGNORECASE)
-_PROSE_YAML = re.compile(_PROSE_KEY + ":", re.IGNORECASE)
+_PROSE = re.compile(_PROSE_KEY + r"""[:=]\s*(?:"[^"$`]*"|'[^']*')\s*,?\s*$""", re.IGNORECASE)
+_PROSE_YAML = re.compile(_PROSE_KEY + r":(?!.*(?:\$\(|`))", re.IGNORECASE)
 #: An alarm's metric dimensions name what it watches, never who may act on it: system-ops#606 adopted two
 #: alarms on a state machine's ARN and read as red line 1.
 _DIMENSIONS = re.compile(r"""^\s*["']?dimensions["']?\s*[:=]""", re.IGNORECASE)
@@ -416,11 +417,15 @@ _EXEMPT_NAME = re.compile(r"allow-?list|exempt|grandfather|waiver|carve-?out", r
 CONFIG_SUFFIXES = (".json", ".yaml", ".yml", ".toml")
 _EXEMPT_LINE = re.compile(r"grandfather|exempt|allow-?list|carve-?out|waive|bypass", re.IGNORECASE)
 _CHECK_SCRIPT = re.compile(r"^(?:check|lint|gate|guard|verify|validate)[_-]|[_-](?:check|gate|guard|lint)\.py$")
-#: A statement that stops or refuses: the bare word, or a call whose name starts with it (`raise_for_status()`,
-#: `refused("why")`). A name that is only assigned or unpacked is not one (nousergon-lib#910 renamed `_` to
-#: `standing` in `refused, unknown, attention, healthy, _ = _judge(...)`).
-_GUARD_STMT = re.compile(
-    r"\b(?:raise|fail|refuse)(?:\b(?!\s*[,=)])|\w*\s*\()|\b(?:sys\.exit|assert)|\breturn\s+(?:False|1)\b|\bexit\s+[1-9]")
+_GUARD_STMT = re.compile(r"\b(?:raise|sys\.exit|assert|return\s+(?:False|1)\b|exit\s+[1-9]|fail|refuse)")
+#: The names an unpacking assigns to (`refused, unknown, _ = judge(...)`): naming a result stops nothing, so a
+#: line whose only guard word is there is no guard (nousergon-lib#910 renamed `_` to `standing` in one). Every
+#: other use of the word still counts: a call, a method on it (`refused.append(...)`), a single assignment.
+_UNPACK_TARGETS = re.compile(r"^\s*\w+(?:\s*,\s*\w+)+\s*=(?!=)")
+
+
+def _guards(line: str) -> bool:
+    return bool(_GUARD_STMT.search(_UNPACK_TARGETS.sub("", line)))
 _DELETE = re.compile(
     r"\bdelete-(?:bucket|objects?|table|stack|db-instance|db-cluster|secret|parameters?|function|role"
     r"|role-policy|policy|alarms|log-group|repository|snapshot|user|cluster|backup)\b|\bs3\s+(?:rm|rb)\b"
@@ -895,7 +900,7 @@ def _trading(c: Change, scope: Scope) -> list[Finding]:
 
 
 def _check_script(c: Change, scope: Scope) -> list[Finding]:
-    gone = [r.strip() for r in _removed_code(c) if _GUARD_STMT.search(r)] if c.status != "removed" else []
+    gone = [r.strip() for r in _removed_code(c) if _guards(r)] if c.status != "removed" else []
     return [Finding(3, c.path, "check-statement-removed", gone[0])] if gone else []
 
 

@@ -926,6 +926,13 @@ def test_a_word_in_a_name_a_description_or_a_dimension_is_not_a_red_line(path: s
     # A check's call whose name starts with the word still stops the run.
     ("scripts/check_x.py", "    resp.raise_for_status()", "", [3]),
     ("scripts/check_x.py", '    return refused("no scan")', "", [3]),
+    # Recording a refusal or a failure is part of the check, and so is setting its flag.
+    ("src/x/run_check.py", '        refused.append((key, "read too long ago"))', "", [3]),
+    ("scripts/check_x.py", "    failures.append(name)", "", [3]),
+    ("scripts/check_x.py", "    failed = True", "", [3]),
+    # A shell runs a command substitution inside double quotes, and a workflow's run block runs its lines.
+    ("scripts/x.sh", "", 'reason="$(aws s3 rb s3://example --force)"', [4]),
+    (".github/workflows/x.yml", "", "          comment: `aws s3 rb s3://example --force`", [4]),
 ])
 def test_the_same_rules_still_catch_a_real_red_line(path: str, removed: str, added: str, expected: list[int]) -> None:
     assert lines(change(path, removed, added)) == expected
