@@ -394,28 +394,12 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
     units) are read from that release's copy of the file, never from the running one. A `candidate`
     refuses to deploy a release with commands that change something outside this host."""
     name = block.source.config.name
-    releases, adopted = block.root / "releases", set[str]()
 
     def release_block(release: Path) -> Deploy:
-        """An installed release's own section. Every release this deployer installs passed its loader
-        first, so one installed here that does not (a release of the deployer it replaced, which a
-        cutover's open record may name as the one to restore) is read with the running section:
-        restoring needs only its unit names and health report, filled with its own paths. Never a
-        fetched candidate: that is refused by its own section."""
-        try:
-            return load(release / "config" / name, other_release=True)
-        except Refused:
-            if release.parent.resolve() != releases.resolve():
-                raise
-            if release.name not in adopted:
-                adopted.add(release.name)
-                step = {"product": block.product, "step": "release section", "release": release.name}
-                print(json.dumps({**step, "outcome": "unreadable: read with the running section"}), flush=True)
-            return block
+        return load(release / "config" / name, other_release=True)
 
     def load_pin(config: Path) -> ReleasePin:
-        installed = config.parent.parent.parent.resolve() == releases.resolve()
-        stated = release_block(config.parent.parent) if installed else load(config, other_release=True)
+        stated = load(config, other_release=True)
         argv, timeout = stated.preflight, stated.preflight_timeout_seconds
         # Only a release's own copy is ever admitted, and `{release}` is the folder above its config.
         values = {"release": config.parent.parent, "config": config}

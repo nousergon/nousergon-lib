@@ -81,6 +81,8 @@ SPENT: Final[frozenset[Phase]] = frozenset({"stuck", "host_fault"})
 #: when the release says they can take it in place (`ReleasePin.reload`), a restore or reinstall
 #: restarts them only when they are down, and a spent record never.
 Restart = Literal["always", "reload", "if_down", "never"]
+#: How long `timeout` waits after its TERM before it kills a reload's command; inside the deadline.
+RELOAD_KILL_GRACE_SECONDS: Final = 10
 #: How often a reload's confirmation is looked for.
 RELOAD_POLL_SECONDS: Final = 5.0
 FindingCode = Literal[
@@ -601,9 +603,10 @@ class Activation:
             data = cast(dict[str, object], data)
             if frozenset(data) == PRAXIS_RECORD:
                 # Written by Praxis's own deployer, which this one replaced (praxis/src/praxis/deploy.py
-                # before host_deploy); a host stopped mid-activation in the cutover holds one. The same
-                # fields under its names, and the same `.held` marker: read as a record written before
-                # the bound. Deleted with that marker's migration, once no Praxis host predates the cutover.
+                # before host_deploy); a host stopped mid-activation in the cutover holds one, which only
+                # `Deployer.settle_replaced` acts on and never rewrites. The same fields under its names,
+                # and the same `.held` marker. Deleted with that marker's migration, once no Praxis host
+                # predates the cutover.
                 data = {
                     "target": data["to"],
                     "origin": data["from"],
@@ -627,6 +630,14 @@ class Activation:
             return None
         except ValueError:
             raise Refused("activation.json is unreadable; run deploy --set-aside, then deploy again") from None
+
+    @classmethod
+    def replaced(cls, root: Path) -> bool:
+        """Whether the open record is the replaced deployer's (`PRAXIS_RECORD`): read, never rewritten."""
+        with suppress(OSError, ValueError):
+            data = cast(object, json.loads(cls.path(root).read_bytes()))
+            return isinstance(data, dict) and frozenset(cast(dict[str, object], data)) == PRAXIS_RECORD
+        return False
 
     def write(self, root: Path) -> None:
         write_record(self.path(root), self.text())
@@ -943,10 +954,11 @@ class Deployer:
         deadline = self.clock() + limit
 
         def bounded(argv: Sequence[str]) -> str:
-            left = math.ceil(deadline - self.clock())
+            # Truncated, and the kill grace inside it: a killed command still ends by the deadline.
+            left = math.floor(deadline - self.clock()) - RELOAD_KILL_GRACE_SECONDS
             if left <= 0:
                 raise Unproven(f"the reload was not confirmed in {limit}s")
-            return self.run(["timeout", "--kill-after=10", str(left), *argv])
+            return self.run(["timeout", f"--kill-after={RELOAD_KILL_GRACE_SECONDS}", str(left), *argv])
 
         for worker in workers:
             _ = bounded(["systemctl", "reload", worker])
@@ -957,6 +969,8 @@ class Deployer:
                 raise
             except BaseException as failure:  # A product CLI can exit from inside its probe.
                 seen = failure.config if isinstance(failure, ProbeFailed) else None
+            if self.clock() > deadline:  # a confirmation that arrives late is no confirmation
+                raise Unproven(f"the reload was not confirmed in {limit}s")
             if seen == self.config(release):
                 self.log("reload", "confirmed", release=release.name, seconds=round(limit - deadline + self.clock(), 1))
                 return [f"workers[{number}]" for number in range(len(workers))]
@@ -1364,6 +1378,10 @@ class Deployer:
         head = self.fetch()
         root = self.spec.root
         problem, unfinished = None, Activation.read(root)
+        if unfinished and Activation.replaced(root):
+            if problem := self.settle_replaced(unfinished):
+                return "error", f"the replaced deployer's activation of {unfinished.target.name[:12]}: {problem}"
+            unfinished = None
         self.refuse_foreign(linked(root / "current"), *((unfinished.target, unfinished.origin) if unfinished else ()))
         if unfinished:
             self.log(
@@ -1486,6 +1504,46 @@ class Deployer:
         if replaces is not None:
             self.log("activation", "superseded", **{"from": replaces.target.name, "by": record.target.name})
         return self.settle(record, reload=reload)
+
+    def settle_replaced(self, record: Activation) -> str | None:
+        """Carry an open record of the deployer this one replaced (`Activation.replaced`); None when its
+        target is proven and the record closed. Which deployer runs is chosen by `current`, since the
+        unit links lead through it, so the record stays in that deployer's format and every step is
+        one it also takes, in its order: either deployer can finish it after a stop at any point.
+
+        Only while `current` names the target (its units run this deployer) does this one act: it
+        finishes the activation forward, and a target that fails, or that deployer already held, is
+        handed back. The handover is that deployer's own rollback without its restore: the
+        target's `.held` marker first, then `previous`, then `current` last, then a daemon reload, so
+        the next timer run is the replaced deployer's, which restarts and proves its release and
+        closes the record. Its release's configuration is never read here. A record with no origin
+        has no deployer to hand back to and stays open for an operator."""
+        root, target, origin = self.spec.root, record.target, record.origin
+        if linked(root / "current") != target.resolve():
+            self.log("activation", "left to the replaced deployer", release=target.name)
+            return "open; current names the replaced deployer's release, whose next run settles it"
+        problem = "held by the replaced deployer"
+        if not (target / ".held").exists():
+            try:
+                point(root / "previous", origin)
+                self.converge(target, "always")
+                self.prove(target)
+            except Exception as failure:  # the one boundary: any failure is handed back
+                problem = reason(failure)
+                self.log("activate", "failed", release=target.name, reason=problem)
+            else:
+                Activation.close(root)
+                self.log("activate", "ok", release=target.name, record="replaced deployer's")
+                return None
+        if origin is None:
+            return f"{problem}; no release to hand back to"
+        (target / ".held").touch()
+        sync(target)
+        point(root / "previous", record.prior)
+        point(root / "current", origin)
+        _ = self.run(["systemctl", "daemon-reload"])
+        self.log("activation", "handed back", release=target.name, restoring=origin.name, reason=problem)
+        return f"{problem}; handed back to the replaced deployer, whose next run restores {origin.name[:12]}"
 
     def settle(self, record: Activation, *, resumed: bool = False, reload: bool = False) -> str | None:
         """Carry an open record to a consistent host; None when its target is active, else why not: link
