@@ -9,13 +9,16 @@ The check states, for each project the config declares (``<id>`` is the Neon pro
 
 * ``<id>:compute``, ``<id>:transfer``, ``<id>:storage``: the period's usage against the project's line.
   ``attention`` at ``alert_at_percent`` of the line or more. Compute (CU-hours) and public transfer come
-  from consumption history v2, Neon's billing source, and from the project's counters when v2 has no row.
+  from consumption history v2, Neon's billing source, for the project's latest billing period. When v2
+  has no row, compute comes from the project's counter and transfer is ``unknown``, because that counter
+  includes private transfer. A metric v2 leaves out, or a period begun before this month, is ``unknown``.
   Storage is the project's ``synthetic_storage_size``, a level that does not reset with the period.
 * ``<id>:awake``, for a project with ``awake_max_percent``: the share of wall time the project's
   compute was awake, from ``active_time_seconds`` between two daily snapshots taken
   ``cadence_minutes`` apart (plus or minus ``grace_minutes``). ``attention`` when each of the last
   ``awake_days`` daily shares is above the percent. Across a billing-period start the counters restart,
-  so that day's share is read from the period start. ``unknown`` when a missing day could change the
+  so the hours before the reset are unread and that day's share is a range; the range decides only when
+  all of it is on one side of the percent. ``unknown`` when a missing day could change the
   answer, and always when today's reading is frozen: ``active_time_seconds``, ``compute_time_seconds`` and
   ``data_transfer_bytes`` all equal to the day before's, in the same period, although an endpoint was
   ``active`` at the day before's check. A frozen counter would read as 0% awake. Flat counters with no
