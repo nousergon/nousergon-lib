@@ -12,9 +12,11 @@ whole minute. Who may ask is the operator's AWS setup: a role that may invoke th
         open --repo NAME --head BRANCH --title TITLE --body-file FILE
     nousergon-agent-pr-call --function NAME --region REGION --role ROLE merge --repo NAME --pull N --head SHA
 
-``AGENT_PR_ALIASES`` limits callers to some of the commands: a JSON object that gives each alias of the function the
-commands it answers, for example ``{"leads": ["push", "open"]}``. AWS decides who may call which alias, so a caller that
-may invoke only ``NAME:leads`` can't merge. An alias that it doesn't name answers nothing. The function's own name answers all.
+``AGENT_PR_ALIASES`` limits callers: a JSON object that gives each alias of the function the commands it answers and how
+the branches it may push or open begin, for example ``{"leads": {"commands": ["push", "open"], "branches":
+["codex/lead-"]}}``. AWS decides who may call which alias, so a caller that may invoke only ``NAME:leads`` can't merge
+or write another agent's branch. Callers of one alias share its branches: whoever starts several agents behind it gives
+each its own. An alias that it doesn't name answers nothing. The function's own name answers all.
 
 It prints the last step's JSON line as :mod:`~nousergon_lib.agent_pr` wrote it, and exits 0 when its ``outcome`` is ``ok``.
 The call names the session that asks (``--asked-by``), and every step's log line repeats it as ``actor``: what the caller
@@ -36,7 +38,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated, Literal, Protocol, cast
 
-from pydantic import Base64Bytes, BaseModel, ConfigDict, Field
+from pydantic import Base64Bytes, BaseModel, ConfigDict, Field, TypeAdapter
 
 from nousergon_lib import agent_pr
 
@@ -90,18 +92,29 @@ class _Context(Protocol):
     invoked_function_arn: str
 
 
-def _answers(function_arn: str, action: str) -> bool:
+class _Limit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    commands: list[str]
+    branches: list[str]
+
+
+def _answers(function_arn: str, asked: Push | Open | Merge) -> bool:
     alias = function_arn.split(":")[7:]
-    limits = cast("dict[str, list[str]]", json.loads(os.environ.get("AGENT_PR_ALIASES", "{}")))
-    return alias in ([], ["$LATEST"]) or action in limits.get(alias[0], [])
+    if alias in ([], ["$LATEST"]):
+        return True
+    limits = TypeAdapter(dict[str, _Limit]).validate_json(os.environ.get("AGENT_PR_ALIASES", "{}"))
+    limit = limits.get(alias[0])
+    return limit is not None and asked.action in limit.commands and (
+        isinstance(asked, Merge) or asked.head.startswith(tuple(limit.branches)))
 
 
 def handler(event: Json, context: _Context) -> Json:
     """Do what the event asks and return the last step's record."""
     asked = _Request.model_validate({"request": event}).request
-    if not _answers(context.invoked_function_arn, asked.action):
+    if not _answers(context.invoked_function_arn, asked):
         last: Json = {"component": agent_pr.COMPONENT, "run_id": context.aws_request_id, "step": "stopped", "command": asked.action,
-                      "outcome": "refused", "reason": "action_not_for_this_caller"}
+                      "outcome": "refused", "reason": "not_for_this_caller"}
         print(json.dumps(last), flush=True)
         return last
     # The run and the asker that every step's log line names.

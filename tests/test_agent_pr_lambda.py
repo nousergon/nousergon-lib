@@ -72,11 +72,20 @@ def test_a_value_cannot_become_another_option(asked):
 
 @pytest.mark.parametrize(("alias", "answered"), [("leads", ["push", "open"]), ("other", []), ("$LATEST", ["push", "open", "merge"])])
 def test_a_caller_that_may_only_push_and_open_merges(asked, monkeypatch, alias, answered):
-    monkeypatch.setenv("AGENT_PR_ALIASES", '{"leads": ["push", "open"]}')
+    monkeypatch.setenv("AGENT_PR_ALIASES", '{"leads": {"commands": ["push", "open"], "branches": ["claude/", "fix"]}}')
     context = SimpleNamespace(**{**vars(CONTEXT), "invoked_function_arn": f"{CONTEXT.invoked_function_arn}:{alias}"})
     said = {event["action"]: agent_pr_lambda.handler(event, context) for event in (PUSH, OPEN, MERGE)}
     assert [action for action, last in said.items() if last["outcome"] == "ok"] == answered
-    assert all(last == asked.last or last["reason"] == "action_not_for_this_caller" for last in said.values())
+    assert all(last == asked.last or last["reason"] == "not_for_this_caller" for last in said.values())
+
+
+@pytest.mark.parametrize("event", ["push", "open"])
+def test_a_lead_writes_the_branch_of_another_agent(asked, monkeypatch, event):
+    monkeypatch.setenv("AGENT_PR_ALIASES", '{"leads": {"commands": ["push", "open"], "branches": ["claude/lead-"]}}')
+    context = SimpleNamespace(**{**vars(CONTEXT), "invoked_function_arn": f"{CONTEXT.invoked_function_arn}:leads"})
+    sent = {"push": PUSH, "open": OPEN}[event]
+    assert agent_pr_lambda.handler({**sent, "head": "claude/lead-1/fix"}, context)["outcome"] == "ok"
+    assert agent_pr_lambda.handler({**sent, "head": "claude/session"}, context)["reason"] == "not_for_this_caller"
 
 
 @pytest.mark.parametrize(
