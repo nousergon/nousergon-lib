@@ -73,14 +73,6 @@ entries:
     expires: 2027-01-31
     tracking: alpha-engine-config-I15056
 
-  - path: .openrouter-allowlist.yaml
-    pattern: openrouter:base_url
-    reason: >-
-      The predecessor guard's own baseline file, whose `reason` prose names
-      the strings it clears.
-    expires: 2027-01-31
-    tracking: alpha-engine-config-I15056
-
   # -- a secret-scanner's name list --
 
   - path: tests/test_secret_scan.py
