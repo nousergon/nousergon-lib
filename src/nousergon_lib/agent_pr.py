@@ -116,10 +116,14 @@ class Repository:
 # ── open ─────────────────────────────────────────────────────────────────────
 
 
+def _is_topic_branch(head: str) -> bool:
+    return head != BASE and ".." not in head and bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}", head))
+
+
 def open_refusal(head: str, title: str, body: str) -> list[str]:
     """Why this pull request may not be opened; empty when it may. The same check runs before the dispatch."""
     out: list[str] = []
-    if head == BASE or ".." in head or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}", head):
+    if not _is_topic_branch(head):
         out.append("head is not a topic branch name")
     if not title.strip() or "\n" in title:
         out.append("title is empty or longer than one line")
@@ -129,7 +133,7 @@ def open_refusal(head: str, title: str, body: str) -> list[str]:
 
 
 class Clone:
-    """A bare repository for one request, with the token in no argument and in no file."""
+    """A repository without files for one request, with the token in no argument and in no file."""
 
     def __init__(self, root: Path, repo: Repository) -> None:
         self.root = root
@@ -142,6 +146,16 @@ class Clone:
     def git(self, *args: str, login: bool = False) -> str:
         return subprocess.run([*git_command(self.root), *args], env={**os.environ, **(self.auth if login else {})},
                               check=True, capture_output=True, text=True, timeout=600).stdout.strip()
+
+    def merged(self, base: str, head: str) -> str:
+        """The tree that merging ``head`` into ``base`` gives. Unlike a diff from one merge base, it also shows what
+        a merge commit inside ``head`` took back. A conflict (exit 1) leaves its marks in the tree."""
+        try:
+            return self.git("merge-tree", "--write-tree", base, head).split("\n", 1)[0]
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 1:
+                return str(exc.stdout).split("\n", 1)[0]
+            raise
 
     def says(self, *args: str) -> bool:
         """Git's answer to a yes or no question."""
@@ -159,9 +173,10 @@ def push_branch(repo: Repository, *, branch: str, bundle: Path) -> Json:
     ref = f"refs/heads/{branch}"
     with tempfile.TemporaryDirectory() as directory:
         clone = Clone(Path(directory), repo)
-        if not branch.startswith(AGENT_BRANCHES) or not clone.says("check-ref-format", ref):
+        if not (branch.startswith(AGENT_BRANCHES) and _is_topic_branch(branch) and clone.says("check-ref-format", ref)):
             raise Stopped("refused", "not_an_agent_branch", prefixes=AGENT_BRANCHES)
-        there = clone.git("ls-remote", clone.url, ref, login=True)
+        # `ls-remote` also lists a branch whose name only ends in this one.
+        there = f"\t{ref}\n" in clone.git("ls-remote", clone.url, ref, login=True) + "\n"
         clone.git("fetch", "--quiet", "--no-tags", clone.url, f"refs/heads/{BASE}:refs/heads/base",
                   *([f"{ref}:refs/heads/there"] if there else []), login=True)
         try:
@@ -171,19 +186,22 @@ def push_branch(repo: Repository, *, branch: str, bundle: Path) -> Json:
                 raise Stopped("refused", "bundle_needs_one_branch")
             clone.git("update-ref", "refs/heads/sent", sent[0])
             clone.git("rev-list", "--objects", "--quiet", "sent", "--not", "base", *(["there"] if there else []))
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, UnicodeDecodeError):
             # Not a bundle, a broken object, or commits on top of one that GitHub doesn't have.
             raise Stopped("refused", "bundle_unreadable") from None
         if there and not clone.says("merge-base", "--is-ancestor", "there", "sent"):
             raise Stopped("refused", "branch_has_other_commits")
         if not clone.says("merge-base", "base", "sent"):
             raise Stopped("refused", "no_history_with_main")
-        if not clone.says("diff", "--quiet", "--no-renames", "base...sent", "--", ".github/workflows"):
+        if not clone.says("diff", "--quiet", "--no-renames", "base", clone.merged("base", "sent"), "--",
+                          ".github/workflows"):
             raise Stopped("refused", "changes_a_workflow")
         try:
             clone.git("push", "--quiet", clone.url, f"refs/heads/sent:{ref}", login=True)
-        except subprocess.CalledProcessError:
-            raise Stopped("refused", "push_refused_by_github") from None
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 1:  # a rule of GitHub's, or another push that came first
+                raise Stopped("refused", "push_refused_by_github") from None
+            raise Stopped("failed", "push_failed") from None
         return {"sha": sent[0], "new_branch": not there}
 
 

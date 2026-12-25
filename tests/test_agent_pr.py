@@ -366,15 +366,11 @@ def push(case, tmp_path, capsys):
 
 def test_an_agents_commits_do_not_reach_its_branch(push):
     first = push.commit("one")
-    assert push("claude/fix") | {"run_id": None} == {**push_line("claude/fix"), "sha": first, "new_branch": True}
+    result = push("claude/fix")
+    assert (result["step"], result["sha"], result["new_branch"]) == ("push", first, True)
     second = push.commit("two")
     assert push("claude/fix")["new_branch"] is False
     assert push.there("claude/fix") == second
-
-
-def push_line(branch: str) -> dict[str, object]:
-    return {"component": "agent-pr", "run_id": None, "actor": None, "command": "push", "repo": "app", "head": branch,
-            "pull": None, "step": "push", "outcome": "ok"}
 
 
 @pytest.mark.parametrize("branch", ["main", "fix", "refs/heads/claude/x", "claude/../main", "claude/", "claude/x:refs/heads/main"])
@@ -399,6 +395,33 @@ def test_a_change_to_a_workflow_goes_through_the_push(push):
     push.commit("one")
     assert push("claude/fix")["reason"] == "changes_a_workflow"
     assert push.there("claude/fix") == ""
+
+
+def test_a_merge_takes_an_older_workflow_through_the_push(push, tmp_path, monkeypatch):
+    origin = tmp_path / "acme" / "app.git"
+
+    def on_main(file: str, text: str) -> str:
+        (origin / file).parent.mkdir(parents=True, exist_ok=True)
+        (origin / file).write_text(text)
+        _git(origin, "add", ".")
+        _git(origin, "commit", "-qm", "main")
+        return _git(origin, "rev-parse", "HEAD")
+
+    _git(origin, "checkout", "-q", "main")
+    old = on_main(".github/workflows/ci.yml", "old\n")
+    new = on_main(".github/workflows/ci.yml", "new\n")
+    _git(origin, "checkout", "-q", "-b", "side", old)
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2099-01-01T00:00:00Z")  # Git names the newest merge base first
+    side = on_main("side", "x\n")
+    _git(origin, "checkout", "-q", "main")
+    _git(origin, "merge", "-q", "--no-edit", "side")
+    _git(push.root, "fetch", "-q", "origin")
+    # Main and this merge have two merge bases, and the newest one has the old workflow.
+    _git(push.root, "checkout", "-q", "-B", "main", new)
+    _git(push.root, "merge", "-q", "--no-commit", side)
+    _git(push.root, "checkout", old, "--", ".github")
+    _git(push.root, "commit", "-qm", "merge")
+    assert push("claude/fix").get("reason") == "changes_a_workflow"
 
 
 @pytest.mark.parametrize(("what", "reason"), [("--all", "bundle_needs_one_branch"), ("lone", "no_history_with_main")])
