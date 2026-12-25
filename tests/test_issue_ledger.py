@@ -362,9 +362,9 @@ def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, l
     world.label(world.add("plans", 9), "track:console")
     world.add("plans", 10)
     items = [world.add("plans", number) for number in range(3, 7)]
-    asked, other = world.add("plans", 7), world.add("plans", 8)
+    asked, other, unwanted = world.add("plans", 7), world.add("plans", 8), world.add("plans", 11)
     asked["labels"] = [{"name": "asked"}]
-    for item in [*items, asked, other]:
+    for item in [*items, asked, other, unwanted]:
         item["parent_issue_url"] = f"https://api.github.com/repos/example/plans/issues/{10 if item is other else 9}"
     # Talk before the close is no proof.
     world.say(items[2], f"Is {merged['html_url']} related?")
@@ -375,6 +375,9 @@ def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, l
     world.say(cited, "Done: live since a#1.")
     world.say(open_pull, "Done with a#2.")
     world.say(reopened, "Done with a#1.")
+    # Nothing started it and it was dropped, so there is nothing to prove.
+    world.close(unwanted)
+    unwanted["state_reason"] = "not_planned"
     # Its parent is no track, so it stays off the ledger.
     world.say(other, "Done with a#1.")
     ledger.run()
@@ -384,6 +387,9 @@ def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, l
         "plans#3": ("done", None, evidence), "plans#4": ("waiting", "proof", None),
         "plans#5": ("waiting", "proof", None), "plans#6": ("done", None, evidence),
         "plans#7": ("waiting", "proof", None)}
+    # A proof that is older than the item's close doesn't start it.
+    assert ledger.ask("SELECT at FROM nousergon.issue_move WHERE repo LIKE '%/plans' AND number = 3 AND seq = 1") == [
+        (datetime(2026, 12, 1, 14, 10, tzinfo=timezone.utc),)]
     # An item with a start label started when it was made, not when it was closed.
     assert ledger.ask("SELECT at FROM nousergon.issue_move WHERE number = 7 AND seq = 1") == [
         (datetime(2026, 12, 1, 14, tzinfo=timezone.utc),)]

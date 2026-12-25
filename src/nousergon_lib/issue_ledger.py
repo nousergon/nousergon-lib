@@ -6,7 +6,7 @@ reports to it, so a worker that stops can't lose an issue.
 **What enters.** An issue with a start label, an assignee, a pull request that names it with a closing keyword or on a
 ``Tracker:`` line, or a claim in a work queue (``claims``). An open pull request that names no open issue enters by
 itself. A closed sub-issue of a track (an issue of ``track_repository`` with a label ``track:<name>``) that nothing
-started enters with its close, so that its proof is looked for too. The authors in ``ignored_authors`` are left out.
+started enters with its close, unless it was closed as not planned, so that its proof is looked for too. The authors in ``ignored_authors`` are left out.
 The first run takes every open issue whose history holds such a start; an issue that closed before that run stays out.
 
 **Where an item stands** is worked out from its whole GitHub history on every run, so a missed event repairs itself:
@@ -404,7 +404,7 @@ def starts(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | No
         found.append(Event(f"claim:{claim.owner}@{claim.since.isoformat()}", claim.since, claim.owner))
     if not found and (item.assignees or item.labels & set(settings.start_labels)):
         found.append(Event(f"{item.id}:created", item.created, next(iter(item.assignees), item.author)))
-    if not found and item.closed and planned:
+    if not found and item.closed and planned and not item.not_planned:
         found.append(Event(f"{item.id}:closed", item.closed, item.closed_by))
     return sorted(found, key=lambda event: (event.at, event.id))
 
@@ -423,19 +423,21 @@ def _cited(item: Thing, past: History) -> frozenset[Key]:
                      for key in _keys(_ANY.finditer(comment.body), item.key.repo))
 
 
-def _closed(item: Thing, past: History, pulls: Sequence[Thing], cited: frozenset[Key], settings: Settings) -> Stand:
+def _closed(item: Thing, past: History, pulls: Sequence[Thing], proofs: Sequence[Thing], settings: Settings) -> Stand:
     at = cast("datetime", item.closed)
     event_id = past.others[-1].id if past.others else f"{item.id}:closed"
     if item.repo_name == settings.track_repository and item.open_sub_issues:
         return Stand(WAITING, at, event_id, SUB_ISSUES, item.closed_by)
     words = [comment for comment in past.comments[past.before_reopened:] if comment.at >= at - BEFORE_CLOSE]
-    linked = cited | {Key(m[1].lower(), int(m[2])) for comment in words for m in _PULL.finditer(comment.body)}
+    linked = {Key(m[1].lower(), int(m[2])) for comment in words for m in _PULL.finditer(comment.body)}
     if item.is_pull and item.merged:
         return Stand(DONE, at, event_id, owner=item.author, evidence=item.url)
     for pull in pulls:
         news = past.reopened is None or (pull.closed is not None and pull.closed > past.reopened)
         if pull.merged and ((news and item.key in pull.closes) or pull.key in linked):
             return Stand(DONE, at, event_id, owner=pull.author, evidence=pull.url)
+    if proofs:
+        return Stand(DONE, at, event_id, owner=proofs[0].author, evidence=proofs[0].url)
     for comment in words:
         for pattern in settings.run_records:
             if record := pattern.search(comment.body):
@@ -450,11 +452,11 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], cited: frozenset
 
 
 def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | None, begun: Sequence[Event],
-          cited: frozenset[Key], settings: Settings, now: datetime) -> Stand:
-    """Where an item is now. ``pulls`` are the pull requests that name it or that ``cited`` holds as proof, ``begun`` its
-    starts: at least one."""
+          proofs: Sequence[Thing], settings: Settings, now: datetime) -> Stand:
+    """Where an item is now. ``pulls`` are the pull requests that name it, ``proofs`` the merged ones that a closing
+    comment gives as its proof, ``begun`` its starts: at least one."""
     if not item.is_open:
-        return _closed(item, past, pulls, cited, settings)
+        return _closed(item, past, pulls, proofs, settings)
     live = [pull for pull in pulls if pull.is_open]
     holder = (claim.owner if claim else None) or next(iter(item.assignees), None) or (live[-1].author if live else None)
     held = item.is_pull or holder is not None or bool(item.labels & set(settings.holding_labels))
@@ -675,11 +677,12 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         parent = item.parent if item.closed and _track(item, settings) else None
         track = (reading.things.get(parent) or github.one(parent)) if parent else None
         planned = track is not None and _is_track(track, settings)
-        cited = _cited(item, past) if planned else frozenset[Key]()
-        for key in (others | cited) - set(naming):
-            if ours(key) and (found := reading.things.get(key) or github.one(key)) and (
-                    item.key in found.names or (key in cited and found.merged)):
+        for key in others - set(naming):
+            if ours(key) and (found := reading.things.get(key) or github.one(key)) and item.key in found.names:
                 naming[key] = found
+        # Kept apart from the pull requests that name the item: a proof doesn't start it.
+        proofs = [found for key in sorted(_cited(item, past) if planned else ())
+                  if ours(key) and (found := reading.things.get(key) or github.one(key)) and found.merged]
         named = sorted((pull for pull in naming.values() if pull.author not in settings.ignored_authors
                         and ours(pull.key)), key=lambda pull: pull.created)
         claim = claimed.get(item.key)
@@ -690,7 +693,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             issue = next(reading.things[key] for key in sorted(item.names) if key in reading.things)
             to = Stand(DROPPED, now, f"{issue.id}:named", owner=item.author, evidence=issue.url)
         else:
-            to = stand(item, past, named, claim, begun, cited, settings, now)
+            to = stand(item, past, named, claim, begun, proofs, settings, now)
         return moves(row, item_id, item.key, item.kind, _track(item, settings),
                      tuple(sorted(str(pull.key) for pull in named)), begun[0], to)
 
