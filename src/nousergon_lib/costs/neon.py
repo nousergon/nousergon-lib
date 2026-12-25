@@ -653,6 +653,107 @@ def _read_previous(s3: S3Client, config: NeonConfig, day: date) -> _Previous | N
         return None
 
 
+class _State(Protocol):
+    """Adds one measurement to the run's result."""
+
+    def __call__(self, key: str, st: State, detail: str, value: float | None = None) -> None: ...
+
+
+def _grade_plan(api: Api, config: NeonConfig, state: _State) -> str | None:
+    """Grade the organisation's plan against the declared one, and return it, or None when it could not be read."""
+    try:
+        plan = _Org.model_validate_json(api.get(f"/organizations/{config.org_id}")).plan
+        if plan is None:
+            raise NeonError("the organisation's answer names no plan")
+        state(
+            "plan",
+            "ok" if plan == config.plan else "attention",
+            f"plan {plan}"
+            + (
+                ""
+                if plan == config.plan
+                else f", declared {config.plan}: a plan change moves "
+                "every price and limit. Confirm it and update the config"
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001
+        plan = None
+        state("plan", "unknown", f"the plan could not be read: {_reason(exc)}")
+    return plan
+
+
+def _grade_project(
+    pid: str,
+    spec: ProjectSpec,
+    config: NeonConfig,
+    now: datetime,
+    state: _State,
+    s3: S3Client,
+    *,
+    discovered: Sequence[str],
+    failures: Mapping[str, str],
+    readings: Mapping[str, Reading],
+    stored: dict[date, _Previous | None],
+    shares: dict[str, Share | None],
+    frozen: dict[str, str | None],
+) -> None:
+    """Grade one declared project. One that was read also gets its entry in ``shares`` and ``frozen``. ``stored``
+    holds the snapshots read so far, so that no day is read twice."""
+    keys = [f"{pid}:{axis}" for axis in AXES] + [f"{pid}:quota", f"{pid}:max_cu"]
+    keys += [f"{pid}:awake"] if spec.awake_max_percent is not None else []
+    name = f"{spec.label} ({pid})"
+    if pid not in discovered:
+        for key in keys:
+            state(key, "attention", f"{name} is declared but not in the organisation: remove it from the config")
+        return
+    if pid in failures:
+        for key in keys:
+            state(key, "unknown", f"{name} could not be read: {failures[pid]}")
+        return
+    reading = readings[pid]
+    lines = {"compute": spec.compute_cu_hours, "transfer": spec.transfer_gb, "storage": spec.storage_gb}
+    for axis in AXES:
+        try:
+            st, detail = grade_axis(axis, reading, lines[axis], config)
+        except NeonError as exc:
+            st, detail = "unknown", str(exc)
+        state(f"{pid}:{axis}", st, f"{name}: {detail}")
+    for key, grade in (("quota", grade_quota), ("max_cu", grade_max_cu)):
+        st, detail = grade(spec, reading)
+        state(f"{pid}:{key}", st, f"{name}: {detail}")
+    today = now.astimezone(timezone.utc).date()
+    days = [today - timedelta(days=back) for back in range(config.awake_days, 0, -1)]
+    for day in days:
+        if day not in stored:
+            stored[day] = _read_previous(s3, config, day)
+    frozen[pid] = frozen_since(stored[days[-1]], pid, days[-1], reading, now)
+    current = None
+    if reading.project.active_time_seconds is not None and frozen[pid] is None:
+        current = AwakeReading(at=now, period=reading.period_start(now), seconds=reading.project.active_time_seconds)
+    chain = [awake_from(stored[day], pid, day) for day in days] + [current]
+    daily = [awake_share(before, after, config) for before, after in zip(chain[:-1], chain[1:])]
+    shares[pid] = daily[-1]
+    if spec.awake_max_percent is not None:
+        st, detail = grade_awake(spec.awake_max_percent, daily)
+        if frozen[pid] is not None:  # a frozen day must never pass on the strength of an earlier one
+            st = "unknown"
+            detail += f"; the counters are unchanged since {frozen[pid]}: Neon's reading is frozen"
+        today_share = exact(daily[-1])
+        state(f"{pid}:awake", st, f"{name}: {detail}", None if today_share is None else round(100 * today_share, 2))
+
+
+def _publish_snapshot(s3: S3Client, config: NeonConfig, snapshot: Mapping[str, object], today: date) -> None:
+    """Write the snapshot under the day's key and under ``latest``."""
+    body = json.dumps(snapshot, indent=2).encode()
+    for day in (today.isoformat(), "latest"):
+        s3.put_object(
+            Bucket=config.snapshot_bucket,
+            Key=config.snapshot_key.format(day=day),
+            Body=body,
+            ContentType="application/json",
+        )
+
+
 def measure(
     config: NeonConfig, now: datetime, run_id: str, *, secret: Callable[[str], str], s3: S3Client, publish: bool
 ) -> list[Measurement]:
@@ -674,24 +775,7 @@ def measure(
             state(key, "unknown", why)
         return out
 
-    try:
-        plan = _Org.model_validate_json(api.get(f"/organizations/{config.org_id}")).plan
-        if plan is None:
-            raise NeonError("the organisation's answer names no plan")
-        state(
-            "plan",
-            "ok" if plan == config.plan else "attention",
-            f"plan {plan}"
-            + (
-                ""
-                if plan == config.plan
-                else f", declared {config.plan}: a plan change moves "
-                "every price and limit. Confirm it and update the config"
-            ),
-        )
-    except Exception as exc:  # noqa: BLE001
-        plan = None
-        state("plan", "unknown", f"the plan could not be read: {_reason(exc)}")
+    plan = _grade_plan(api, config, state)
 
     try:
         usage = consumption(api, config.org_id, now)
@@ -722,48 +806,20 @@ def measure(
     shares: dict[str, Share | None] = {}
     frozen: dict[str, str | None] = {}
     for pid, spec in config.projects.items():
-        keys = [f"{pid}:{axis}" for axis in AXES] + [f"{pid}:quota", f"{pid}:max_cu"]
-        keys += [f"{pid}:awake"] if spec.awake_max_percent is not None else []
-        name = f"{spec.label} ({pid})"
-        if pid not in discovered:
-            for key in keys:
-                state(key, "attention", f"{name} is declared but not in the organisation: remove it from the config")
-            continue
-        if pid in failures:
-            for key in keys:
-                state(key, "unknown", f"{name} could not be read: {failures[pid]}")
-            continue
-        reading = readings[pid]
-        lines = {"compute": spec.compute_cu_hours, "transfer": spec.transfer_gb, "storage": spec.storage_gb}
-        for axis in AXES:
-            try:
-                st, detail = grade_axis(axis, reading, lines[axis], config)
-            except NeonError as exc:
-                st, detail = "unknown", str(exc)
-            state(f"{pid}:{axis}", st, f"{name}: {detail}")
-        for key, grade in (("quota", grade_quota), ("max_cu", grade_max_cu)):
-            st, detail = grade(spec, reading)
-            state(f"{pid}:{key}", st, f"{name}: {detail}")
-        days = [today - timedelta(days=back) for back in range(config.awake_days, 0, -1)]
-        for day in days:
-            if day not in stored:
-                stored[day] = _read_previous(s3, config, day)
-        frozen[pid] = frozen_since(stored[days[-1]], pid, days[-1], reading, now)
-        current = None
-        if reading.project.active_time_seconds is not None and frozen[pid] is None:
-            current = AwakeReading(
-                at=now, period=reading.period_start(now), seconds=reading.project.active_time_seconds
-            )
-        chain = [awake_from(stored[day], pid, day) for day in days] + [current]
-        daily = [awake_share(before, after, config) for before, after in zip(chain[:-1], chain[1:])]
-        shares[pid] = daily[-1]
-        if spec.awake_max_percent is not None:
-            st, detail = grade_awake(spec.awake_max_percent, daily)
-            if frozen[pid] is not None:  # a frozen day must never pass on the strength of an earlier one
-                st = "unknown"
-                detail += f"; the counters are unchanged since {frozen[pid]}: Neon's reading is frozen"
-            today_share = exact(daily[-1])
-            state(f"{pid}:awake", st, f"{name}: {detail}", None if today_share is None else round(100 * today_share, 2))
+        _grade_project(
+            pid,
+            spec,
+            config,
+            now,
+            state,
+            s3,
+            discovered=discovered,
+            failures=failures,
+            readings=readings,
+            stored=stored,
+            shares=shares,
+            frozen=frozen,
+        )
 
     projects = {
         pid: _snapshot_entry(reading, config.projects.get(pid), now, config, shares.get(pid), frozen.get(pid))
@@ -788,14 +844,7 @@ def measure(
     written = "complete; a dry run does not write it"
     if publish:
         try:
-            body = json.dumps(snapshot, indent=2).encode()
-            for day in (today.isoformat(), "latest"):
-                s3.put_object(
-                    Bucket=config.snapshot_bucket,
-                    Key=config.snapshot_key.format(day=day),
-                    Body=body,
-                    ContentType="application/json",
-                )
+            _publish_snapshot(s3, config, snapshot, today)
             written = "written"
         except Exception as exc:  # noqa: BLE001
             state("snapshot", "unknown", f"may not have been written: {_reason(exc)}")
