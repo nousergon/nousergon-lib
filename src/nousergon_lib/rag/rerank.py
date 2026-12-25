@@ -34,7 +34,7 @@ _DEFAULT_CACHE_MAXSIZE = 1024
 
 
 class RerankCache:
-    """Process-local LRU cache for rerank scores keyed by ``(query, chunk_id)``.
+    """Process-local LRU cache for rerank scores keyed by the query and the result's ``_document_id``.
 
     ``maxsize`` caps memory, evicting in insertion order. The lifetime is the
     container; nothing persists across invocations.
