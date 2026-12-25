@@ -1,16 +1,23 @@
-"""Open and merge an agent's pull request as the operator's GitHub App, never as the person it runs for.
+"""Push an agent's branch, and open and merge its pull request, as the operator's GitHub App, never as the person it
+runs for.
 
-Two commands run where the App's credentials are, inside the operator's own workflow::
+The commands run where the App's credentials are, inside the operator's own workflow or function::
 
+    nousergon-agent-pr push  --config APP.yaml --repo NAME --head BRANCH --bundle FILE
     nousergon-agent-pr open  --config APP.yaml --repo NAME --head BRANCH --title TITLE --body-file FILE [--draft]
     nousergon-agent-pr merge --config APP.yaml --repo NAME --pull N --head SHA
 
-``--config`` is the ``github_app`` file :class:`~nousergon_lib.github_app.CredentialConfig` reads. Its ``open``
-and ``merge`` modes say which repositories each command may act on and with which permissions; the token is
+``--config`` is the ``github_app`` file :class:`~nousergon_lib.github_app.CredentialConfig` reads. Its ``push``,
+``open`` and ``merge`` modes say which repositories each command may act on and with which permissions; the token is
 minted for that one repository. What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
 shared rules and the repository's own file on ``main``, as the pull request check reads them. Whether it needs
 a review is :func:`~nousergon_lib.merge_policy.review_required`; the verdict is a comment on the pull request whose
-first line is ``PASS at head SHA``.
+first line is ``PASS at head SHA``, by a person who can write to the repository or by an App that the operator names in
+``AGENT_PR_REVIEWERS`` (its logins, with a space between).
+
+``push`` takes the commits as a Git bundle that holds one branch (``git bundle create FILE origin/main..BRANCH``), so
+the agent needs no login. It only adds commits: to a new branch that shares its history with ``main``, or on top of what
+the branch has. It takes no branch outside :data:`AGENT_BRANCHES`, so never ``main``, and no change to a workflow.
 
 ``merge`` lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
 head moved, a check is not green, the pull request is a draft, the change is on a red line or cannot be
@@ -42,7 +49,6 @@ import time
 import urllib.error
 import zipfile
 from collections.abc import Iterable, Sequence
-from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 
@@ -55,6 +61,8 @@ from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
 
 COMPONENT = "agent-pr"
 BASE = "main"
+#: The branches that ``push`` may write, by the family that wrote the change: a reviewer comes from another one.
+AGENT_BRANCHES = ("claude/", "codex/", "deepseek/")
 GITHUB = "https://github.com"
 GREEN = frozenset({"success", "neutral", "skipped"})
 POLL_SECONDS = 5
@@ -108,16 +116,94 @@ class Repository:
 # ── open ─────────────────────────────────────────────────────────────────────
 
 
+def _is_topic_branch(head: str) -> bool:
+    return head != BASE and ".." not in head and bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}", head))
+
+
 def open_refusal(head: str, title: str, body: str) -> list[str]:
     """Why this pull request may not be opened; empty when it may. The same check runs before the dispatch."""
     out: list[str] = []
-    if head == BASE or ".." in head or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}", head):
+    if not _is_topic_branch(head):
         out.append("head is not a topic branch name")
     if not title.strip() or "\n" in title:
         out.append("title is empty or longer than one line")
     if not body.strip():
         out.append("body is empty")
     return out
+
+
+class Clone:
+    """A repository without files for one request, with the token in no argument and in no file."""
+
+    def __init__(self, root: Path, repo: Repository) -> None:
+        self.root = root
+        self.url = f"{GITHUB}/{repo.full_name}.git"
+        basic = base64.b64encode(f"x-access-token:{repo.token}".encode()).decode()
+        self.auth = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{GITHUB}/.extraHeader",
+                     "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}", "GIT_TERMINAL_PROMPT": "0"}
+        self.git("init", "--quiet")
+
+    def git(self, *args: str, login: bool = False) -> str:
+        return subprocess.run([*git_command(self.root), *args], env={**os.environ, **(self.auth if login else {})},
+                              check=True, capture_output=True, text=True, timeout=600).stdout.strip()
+
+    def merged(self, base: str, head: str) -> str:
+        """The tree that merging ``head`` into ``base`` gives. Unlike a diff from one merge base, it also shows what
+        a merge commit inside ``head`` took back. A conflict (exit 1) is refused: Git's tree then holds only one side
+        of it, so it can hide what ``head`` changes."""
+        try:
+            return self.git("merge-tree", "--write-tree", base, head)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 1:
+                raise Stopped("refused", "conflicts_with_main") from None
+            raise
+
+    def says(self, *args: str) -> bool:
+        """Git's answer to a yes or no question."""
+        try:
+            self.git(*args)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 1:
+                return False
+            raise
+        return True
+
+
+def push_branch(repo: Repository, *, branch: str, bundle: Path) -> Json:
+    """Add the bundle's commits to ``branch``."""
+    ref = f"refs/heads/{branch}"
+    with tempfile.TemporaryDirectory() as directory:
+        clone = Clone(Path(directory), repo)
+        if not (branch.startswith(AGENT_BRANCHES) and _is_topic_branch(branch) and clone.says("check-ref-format", ref)):
+            raise Stopped("refused", "not_an_agent_branch", prefixes=AGENT_BRANCHES)
+        # `ls-remote` also lists a branch whose name only ends in this one.
+        there = f"\t{ref}\n" in clone.git("ls-remote", clone.url, ref, login=True) + "\n"
+        clone.git("fetch", "--quiet", "--no-tags", clone.url, f"refs/heads/{BASE}:refs/heads/base",
+                  *([f"{ref}:refs/heads/there"] if there else []), login=True)
+        try:
+            # The names in a bundle are the caller's text, so only the commit is used.
+            sent = [line.split(" ", 1)[0] for line in clone.git("bundle", "unbundle", str(bundle.absolute())).splitlines()]
+            if len(sent) != 1:
+                raise Stopped("refused", "bundle_needs_one_branch")
+            clone.git("update-ref", "refs/heads/sent", sent[0])
+            clone.git("rev-list", "--objects", "--quiet", "sent", "--not", "base", *(["there"] if there else []))
+        except (subprocess.CalledProcessError, UnicodeDecodeError):
+            # Not a bundle, a broken object, or commits on top of one that GitHub doesn't have.
+            raise Stopped("refused", "bundle_unreadable") from None
+        if there and not clone.says("merge-base", "--is-ancestor", "there", "sent"):
+            raise Stopped("refused", "branch_has_other_commits")
+        if not clone.says("merge-base", "base", "sent"):
+            raise Stopped("refused", "no_history_with_main")
+        if not clone.says("diff", "--quiet", "--no-renames", "base", clone.merged("base", "sent"), "--",
+                          ".github/workflows"):
+            raise Stopped("refused", "changes_a_workflow")
+        try:
+            clone.git("push", "--quiet", clone.url, f"refs/heads/sent:{ref}", login=True)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 1:  # a rule of GitHub's, or another push that came first
+                raise Stopped("refused", "push_refused_by_github") from None
+            raise Stopped("failed", "push_failed") from None
+        return {"sha": sent[0], "new_branch": not there}
 
 
 def open_pull(repo: Repository, *, head: str, title: str, body: str, draft: bool) -> Json:
@@ -154,16 +240,18 @@ def _pages(repo: Repository, path: str, field: str) -> Iterable[Json]:
         path = _next(link)
 
 
-def _comments(repo: Repository, pull: int) -> list[tuple[str, str]]:
-    """Every comment a person wrote on the pull request, oldest first: login and text. An App's is left out, so the
-    App that opened a change can't pass it."""
+def _comments(repo: Repository, pull: int, reviewers: Sequence[str]) -> list[tuple[str, str]]:
+    """Every comment of a person or of one of the ``reviewers`` on the pull request, oldest first: login and text.
+    Another App's is left out, and so are an edited one and one that an App
+    wrote with a person's login: somebody else may have written the words."""
     out: list[tuple[str, str]] = []
     path = f"/repos/{repo.full_name}/issues/{pull}/comments?per_page=100"
     while path:
         page, link = repo.call("GET", path)
         for row in _rows(page):
             user = _obj(row.get("user") or {})
-            if user.get("type") == "User":
+            own = user.get("type") == "User" and row.get("performed_via_github_app") is None
+            if (own or user.get("login") in reviewers) and row.get("updated_at") == row.get("created_at"):
                 out.append((str(user.get("login")), str(row.get("body"))))
         path = _next(link)
     return out
@@ -200,20 +288,12 @@ def not_green(runs: Iterable[Json], statuses: Iterable[Json], required: Iterable
 
 def red_lines(repo: Repository, *, head: str, body: str) -> list[int]:
     """The red lines of what the merge would change on ``main``, with every one its author declared."""
-    basic = base64.b64encode(f"x-access-token:{repo.token}".encode()).decode()
-    auth = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{GITHUB}/.extraHeader",
-            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}", "GIT_TERMINAL_PROMPT": "0"}
     with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-
-        def git(*args: str, env: dict[str, str] | None = None) -> str:
-            return subprocess.run([*git_command(root), *args], env={**os.environ, **(env or {})}, check=True,
-                                  capture_output=True, text=True, timeout=600).stdout.strip()
-
-        git("init", "--quiet")
-        git("fetch", "--quiet", "--no-tags", f"{GITHUB}/{repo.full_name}.git",
-            f"{head}:refs/heads/head", f"refs/heads/{BASE}:refs/heads/base", env=auth)
-        found = classify_change(root, repo.name, "base", head, policy_at(root, "base"))
+        clone = Clone(Path(directory), repo)
+        clone.git("fetch", "--quiet", "--no-tags", clone.url,
+                  f"{head}:refs/heads/head", f"refs/heads/{BASE}:refs/heads/base", login=True)
+        found = classify_change(clone.root, repo.name, "base", head, policy_at(clone.root, "base"),
+                                tested=clone.merged("base", head))
         return sorted({*lines_of(found), *declared(body)})
 
 
@@ -293,6 +373,13 @@ def _open(args: argparse.Namespace, log: Log) -> None:
     log.step("open", **open_pull(repo, head=args.head, title=args.title, body=body, draft=args.draft))
 
 
+def _push(args: argparse.Namespace, log: Log) -> None:
+    config = CredentialConfig.load(args.config)
+    repo = Repository(config.owner, args.repo, mode_token(config, "push", args.repo))
+    log.step("token")
+    log.step("push", **push_branch(repo, branch=args.head, bundle=Path(args.bundle)))
+
+
 def _ask_operator(repo: Repository, pull: int, log: Log) -> None:
     """Label the pull request as the operator's ask. A failure is logged and never changes the refusal."""
     try:
@@ -331,7 +418,12 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
     log.step("red-line")
     if review_required(complexity, red_line=False):
-        if not reviewed_at(head, _comments(repo, args.pull), partial(may_judge, repo.repo)):
+        reviewers = os.environ.get("AGENT_PR_REVIEWERS", "").split()
+
+        def judge(who: str) -> bool:
+            return who in reviewers or may_judge(repo.repo, who)
+
+        if not reviewed_at(head, _comments(repo, args.pull, reviewers), judge):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))
@@ -396,6 +488,11 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     request.add_argument("--workflow", default=os.environ.get("AGENT_PR_WORKFLOW"),
                          required="AGENT_PR_WORKFLOW" not in os.environ, metavar="OWNER/REPO/FILE.yml")
     asked = request.add_subparsers(dest="action", required=True)
+    pushing = commands.add_parser("push", help="add an agent's commits to its branch")
+    pushing.add_argument("--bundle", required=True, help="a Git bundle that holds one branch")
+    pushing.add_argument("--repo", required=True, help="repository name, without its owner")
+    pushing.add_argument("--head", required=True, help="the branch")
+    pushing.add_argument("--config", required=True)
     for group in (commands, asked):
         opening = group.add_parser("open", help="open a pull request from a pushed branch into main")
         opening.add_argument("--title", required=True)
@@ -419,7 +516,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = _request(args)
             print(json.dumps(result))
             return 0 if result.get("outcome") == "ok" else 1
-        (_open if args.command == "open" else _merge)(args, log)
+        {"push": _push, "open": _open, "merge": _merge}[args.command](args, log)
         return 0
     except Stopped as exc:
         log.step("stopped", outcome=exc.outcome, reason=exc.reason, **exc.fields)
