@@ -193,6 +193,14 @@ class Host:
         self.fail_once: set[str] = set()
         self.stopped = False
         self.unhealthy = False
+        #: The worker ignores `systemctl reload`: its health report keeps naming the release it started on.
+        self.deaf = False
+        #: Releases whose health report exits 1 printing nothing, so it names no release.
+        self.silent: set[str] = set()
+        #: The deployer's monotonic clock, advanced by its sleeps and by each probe's `probe_seconds`.
+        self.now, self.probe_seconds = 0.0, 0.0
+        #: What the product's `in_use` command prints: release directories a reloaded worker still reads.
+        self.using: list[str] = []
         #: One-shot raw reports of the readiness probe, by the release it is asked about.
         self.report_once: dict[str, str] = {}
         #: Releases whose readiness probe reports not ready, as a product's probe does.
@@ -228,6 +236,9 @@ class Host:
 
     def load_pin(self, path: Path) -> deploy.ReleasePin:
         pin = json.loads(path.read_text())
+        if reload := pin.pop("reload", None):
+            in_use = tuple(reload["in_use"]) if "in_use" in reload else None
+            pin["reload"] = deploy.Reload(tuple(reload["check"]), reload["seconds"], in_use)
         if preflight := pin.pop("preflight", None):
             pin["preflight"] = deploy.Preflight(tuple(preflight["argv"]), preflight["timeout_seconds"])
         units = deploy.Units((self.worker,), (self.timer, self.beat_timer))
@@ -284,6 +295,8 @@ class Host:
         if any(word in line for word in self.fail):
             raise CommandFailed(1)
         answer = ""
+        if argv[:2] == ["timeout", "--kill-after=10"] and (argv[3] == "systemctl" or "health" in argv):
+            return self.run(argv[3:])  # a reload's command, bounded by its deadline
         if argv[0] == "systemctl":
             answer = self.systemd(*argv[1:])
         if argv[0] == "systemd-analyze":
@@ -309,6 +322,10 @@ class Host:
             deploy.write_record(prepared, "done")
         elif "--render" in argv:
             deploy.write_units(Path(argv[-1]), self.shipped())
+        elif argv[0] == "in-use":
+            return "".join(f"{path}\n" for path in self.using)
+        elif line == f"systemctl reload --no-block {self.worker}" and not self.deaf:
+            self.running = os.path.realpath(self.root / "current/config/config.yaml")
         elif line == f"systemctl restart {self.worker}":
             self.running = os.path.realpath(self.root / "current/config/config.yaml")
         elif self.stopped and "--property=ActiveState" in argv and argv[2] == self.worker:
@@ -321,7 +338,10 @@ class Host:
                 "InvocationID=", f"InvocationID={main}-"
             )
         elif "health" in argv:
+            self.now += self.probe_seconds
             asked = Path(os.path.realpath(argv[argv.index("--config") + 1])).parent.parent.name
+            if asked in self.silent:
+                raise CommandFailed(1)
             if (report := self.report_once.pop(asked, None)) is not None:
                 return report
             state = self.health(ready="--ready" in argv)
@@ -347,8 +367,16 @@ class Host:
 
     def deployer(self) -> deploy.Deployer:
         return deploy.Deployer(
-            self.config, run=self.run, units_dir=self.units_dir, sleep=lambda _: None, fetch_url=self.fetch_url
+            self.config,
+            run=self.run,
+            units_dir=self.units_dir,
+            sleep=self.advance,
+            fetch_url=self.fetch_url,
+            clock=lambda: self.now,
         )
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
     def deploy(self) -> tuple[str, str, str | None]:
         """The envelope status, worker restart count, and release current names."""
@@ -427,6 +455,37 @@ def test_an_unchanged_head_with_a_stopped_or_stalled_worker_reports_failure_not_
     assert host.published() == ["error"]
     host.stopped, host.unhealthy = False, True  # active and live, but its slot's worker is gone
     assert host.published() == ["error"]
+
+
+@pytest.mark.parametrize("state", ["inactive", "failed"])
+def test_a_worker_a_dependency_stop_left_down_is_started_on_an_unchanged_release(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], state: str
+) -> None:
+    """A `Requires=` dependency's stop or restart stops the worker, and `Restart=` never undoes a stop
+    job. With nothing to activate, the run that finds it down starts it, says so, and reports the repair;
+    the next run is ok. Before, the stopped worker was only Unproven and every run failed without
+    starting it."""
+    host = Host(tmp_path)
+    assert host.deploy()[0] == "ok"
+    _ = host.systemd("stop", host.worker)
+    if state == "failed":
+        host.systemd.states[host.worker] = "failed"
+        start = host.systemd.start
+
+        def started(unit: str) -> None:  # a start leaves the failed state, as systemd's does
+            host.systemd.states.pop(unit, None)
+            start(unit)
+
+        host.systemd.start = started
+    _ = capsys.readouterr()
+    host.calls.clear()
+    assert host.published() == ["error"]  # the repair is reported once
+    assert f"systemctl restart {host.worker}" in host.calls
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    said = next(line for line in logged if line.get("step") == "worker")
+    assert (said["outcome"], said["action"], said["reason"]) == ("stopped", "starting it", f"workers[0] is {state}")
+    assert host.published() == ["ok"]
+    assert host.record() is None
 
 
 def test_a_fresh_host_with_no_completed_pass_deploys_while_progress_health_still_fails(tmp_path: Path) -> None:
@@ -625,6 +684,224 @@ def test_a_run_that_recovers_an_open_activation_still_deploys_the_newer_desired_
         assert fake.published() == ["error"]
 
 
+class ReplacedDeployer:
+    """Praxis's own deployer before host_deploy (nousergon/praxis ed435b0, src/praxis/deploy.py:
+    `Activation`, `deploy`, `settle`, `restore`, `activate`, `live`, `health`), as far as the cutover
+    and a record it finds open go: its steps, in its order, on its own release's units and
+    virtualenv, and its proof: the worker active, the report naming its main process and the
+    release, and the same main process across the health window."""
+
+    def __init__(self, host: Host, legacy: Path, target: Path) -> None:
+        self.host, self.legacy, self.target = host, legacy, target
+
+    def cutover(self) -> None:
+        """Its `deploy` of a new pin: the write-ahead record, then `settle`."""
+        record = {
+            "from": str(self.legacy),
+            "to": str(self.target),
+            "previous": None,
+            "started_at": "2026-12-31T00:00:00Z",
+        }
+        _ = deploy.Activation.path(self.host.root).write_text(json.dumps(record))
+        self.settle()
+
+    def settle(self) -> None:
+        root = self.host.root
+        data = json.loads(deploy.Activation.path(root).read_text())
+        target, origin = Path(data["to"]), Path(data["from"])
+        prior = None if data["previous"] is None else Path(data["previous"])
+        if not (target / ".held").exists():
+            try:
+                deploy.point(root / "previous", origin)
+                deploy.point(root / "current", target)
+                self.activate(target)
+                self.health(target)
+            except (CommandFailed, deploy.Refused, OSError):
+                pass
+            else:
+                deploy.Activation.close(root)
+                return
+        errors = 0
+        for step in (
+            lambda: (target / ".held").touch(),
+            lambda: deploy.point(root / "previous", prior),
+            lambda: deploy.point(root / "current", origin),
+            lambda: self.activate(origin),
+            lambda: self.health(origin),
+        ):
+            try:
+                step()
+            except (CommandFailed, deploy.Refused, OSError):
+                errors += 1
+        if not errors:
+            deploy.Activation.close(root)
+
+    def activate(self, release: Path) -> None:
+        host = self.host
+        for unit in sorted(p.name for p in (release / "systemd").iterdir()):
+            deploy.point(host.units_dir / unit, host.root / "current" / "systemd" / unit)
+        _ = host.run(["systemctl", "daemon-reload"])
+        _ = host.run(["systemctl", "enable", host.worker, host.timer, host.beat_timer])
+        _ = host.run(["systemctl", "restart", host.worker])
+        _ = host.run(["systemctl", "start", host.timer, host.beat_timer])
+
+    def live(self, release: Path) -> str:
+        host = self.host
+        shown = host.run(["systemctl", "show", host.worker, "--property=ActiveState", "--property=MainPID"])
+        state = dict(line.split("=", 1) for line in shown.splitlines())
+        if state.get("ActiveState") != "active":
+            raise CommandFailed(3)
+        observed = host.probe(host.root / "current", host.run)
+        if observed.pid != state.get("MainPID"):
+            raise CommandFailed(1)  # health is for another generation
+        if observed.config != str(release.resolve() / "config" / "config.yaml"):
+            raise CommandFailed(1)  # StaleRelease
+        return state["MainPID"]
+
+    def health(self, release: Path) -> None:
+        first = self.live(release)  # the window's sleeps are the fake host's, which take no time
+        if self.live(release) != first:
+            raise CommandFailed(1)
+
+
+def cutover_stopped_at(place: Path, stop_at: int, *, target_proves: bool, reboot: bool) -> bool:
+    """One cutover stopped at its `stop_at`-th write, then the next scheduled runs; whether it stopped.
+    A run is the deploy unit systemd has loaded (at its last daemon reload or `enable`, or at the
+    `reboot`), started as systemd would: its program through `current` as it is now, in that unit's
+    sandbox. Both units run the one command Praxis's own deployer's unit ran, and on the target that
+    command's `deploy` entry runs this deployer. The replaced deployer fails in a sandbox that does
+    not let it write its checkout; this release's unit lets it (`-` path) and reloads systemd after
+    every run, whatever its end (`ExecStopPost`), so its own definition never outlives a handover."""
+    point, close, touch = deploy.point, deploy.Activation.close, Path.touch
+    place.mkdir()
+    host = Host(place)
+    command = f"{host.root}/current/venv/bin/{host.product} --config {host.root}/current/config/config.yaml deploy"
+    checkout = place / "config-checkout"  # where the replaced deployer fetched
+    host.unit_content[host.deploy_unit] = (
+        f"[Service]\nExecStart={command}\nExecStopPost=-/usr/bin/systemctl daemon-reload\n"
+        f"ReadWritePaths={host.root} -{checkout}\n"
+    )
+    _ = host.deploy()  # the cutover release this deployer would build: its section, its units
+    target = host.root / "releases" / host.commit
+    legacy = host.root / "releases" / ("d" * 64)  # content-addressed by the replaced deployer
+    (legacy / "config").mkdir(parents=True)
+    _ = (legacy / "config/config.yaml").write_text("deploy: {release: {version: '0.9'}}\n")  # not a pin here
+    (legacy / "systemd").mkdir()
+    for name, text in host.unit_content.items():
+        _ = (legacy / "systemd" / name).write_text(text.replace("[Service]\n", "[Service]\n# legacy\n"))
+    legacy_unit = f"[Service]\n# legacy\nExecStart={command}\nReadWritePaths={host.root} {checkout}\n"
+    _ = (legacy / "systemd" / host.deploy_unit).write_text(legacy_unit)
+    (legacy / "venv/bin").mkdir(parents=True)
+    deploy.point(host.root / "current", legacy)
+    deploy.point(host.root / "previous", None)
+    _ = host.run(["systemctl", "restart", host.worker])  # the legacy release is what runs
+    if not target_proves:
+        host.bad = {host.commit}
+    old = ReplacedDeployer(host, legacy, target)
+
+    def on_disk() -> str:
+        """The deploy unit a daemon reload would load now: the file the link leads to."""
+        return (host.units_dir / host.deploy_unit).read_text()
+
+    def setting(unit: str, name: str) -> str:
+        return next((line.split("=", 1)[1] for line in unit.splitlines() if line.startswith(f"{name}=")), "")
+
+    def started(unit: str) -> Path | None:
+        """The release whose deployer a run of the loaded unit starts."""
+        loaded = setting(unit, "ExecStart")
+        program = Path(loaded.split()[0])
+        if program.is_relative_to(host.root / "current"):
+            release = deploy.linked(host.root / "current")
+            # The legacy virtualenv has no `nousergon_lib.host_deploy`: run there, it starts nothing.
+            return None if "nousergon_lib.host_deploy" in loaded and release == legacy.resolve() else release
+        return program.parents[2]
+
+    loaded = [on_disk()]
+    writes, fired = [0], [False]
+
+    def write() -> None:
+        if not fired[0]:
+            writes[0] += 1
+            if writes[0] > stop_at:
+                fired[0] = True
+                raise Killed
+
+    def counted_point(link: Path, to: Path | None) -> None:
+        point(link, to)
+        write()
+
+    def counted_close(root: Path) -> None:
+        close(root)
+        write()
+
+    def counted_touch(path: Path, *args: Any, **kwargs: Any) -> None:
+        touch(path, *args, **kwargs)
+        if path.name == ".held":
+            write()
+
+    plain_run = host.run
+
+    def counted_run(argv: Sequence[str]) -> str:
+        out = plain_run(argv)
+        if argv[:2] in (["systemctl", "daemon-reload"], ["systemctl", "enable"]):  # enable reloads too
+            loaded[0] = on_disk()
+        if argv[0] == "systemctl" and argv[1] in {"restart", "daemon-reload", "enable", "start", "reload"}:
+            write()
+        return out
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(deploy, "point", counted_point)
+        patch.setattr(deploy.Activation, "close", staticmethod(counted_close))
+        patch.setattr(Path, "touch", counted_touch)
+        patch.setattr(host, "run", counted_run)
+        with suppress(Killed):
+            old.cutover()
+        if reboot:
+            loaded[0] = on_disk()
+        for _ in range(6):
+            path = deploy.Activation.path(host.root)
+            if not path.exists():
+                break
+            assert set(json.loads(path.read_text())) == deploy.PRAXIS_RECORD
+            unit = loaded[0]  # the unit systemd has loaded, not what `current` selects
+            release = started(unit)
+            writable = {path.lstrip("-") for path in setting(unit, "ReadWritePaths").split()}
+            with suppress(Killed):
+                if release == legacy.resolve() and str(checkout) in writable:
+                    old.settle()
+                elif release == target.resolve():
+                    _ = host.deploy()  # the target's `deploy` entry is this deployer
+                elif release != legacy.resolve():
+                    pytest.fail(f"stranded at {stop_at}: the loaded command starts {release}")
+            if setting(unit, "ExecStopPost") == "-/usr/bin/systemctl daemon-reload":
+                loaded[0] = on_disk()
+    assert not deploy.Activation.path(host.root).exists(), stop_at
+    ends_on = target if target_proves else legacy
+    assert deploy.linked(host.root / "current") == ends_on.resolve(), stop_at
+    assert host.running == str(ends_on.resolve() / "config/config.yaml"), stop_at
+    assert (target / ".held").exists() is not target_proves, stop_at
+    return fired[0]
+
+
+@pytest.mark.parametrize("reboot", [False, True], ids=["systemd stays up", "host reboots"])
+@pytest.mark.parametrize("target_proves", [True, False], ids=["cutover release proves", "cutover release fails"])
+def test_a_cutover_stopped_after_any_write_is_finished_by_the_deploy_command_systemd_runs_next(
+    tmp_path: Path, target_proves: bool, reboot: bool
+) -> None:
+    """Praxis's own deployer installs the release whose units run this one. This one once rewrote
+    that deployer's record in its own format and then moved `current` back, and systemd, still up,
+    could keep either deploy unit loaded after `current` moved. Stopped after each write of the
+    cutover, of the forward finish and of the handover, the next scheduled runs, each the command
+    systemd has loaded (or, after a reboot, the one the links lead to), finish it: the record never
+    leaves the replaced deployer's format, this deployer never reads the legacy release's
+    configuration, and the host ends on the proven target or on the legacy release restarted and
+    the target held."""
+    stop_at = 0
+    while cutover_stopped_at(tmp_path / str(stop_at), stop_at, target_proves=target_proves, reboot=reboot):
+        stop_at += 1
+    assert stop_at > 8  # every write of the cutover and of its finish was a stop point
+
+
 def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -652,6 +929,112 @@ def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
     assert fake.held("c" * 40)
     assert not deploy.Activation.path(fake.root).exists()
     assert fake.deploy() == ("error", "0", "b" * 40)
+
+
+RELOAD = {"reload": {"check": ["reload-check", "--running", "{origin}"], "seconds": 30}}
+
+
+def reloads(host: Host) -> int:
+    """Worker reloads in the last run."""
+    return sum(line == f"systemctl reload --no-block {host.worker}" for line in host.calls)
+
+
+def test_a_release_the_workers_can_take_in_place_is_reloaded_and_confirmed_not_restarted(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()  # a first install has nothing running to reload
+    host.commit = "b" * 40
+    assert host.deploy() == ("ok", "0", "b" * 40)
+    assert reloads(host) == 1
+    assert f"reload-check --running {tmp_path}/{host.product}/releases/{'a' * 40}/config/config.yaml" in host.calls
+    assert host.record() is None and host.running == host.deployer().config(host.root / "current")
+
+
+def test_a_reload_a_worker_took_but_never_confirmed_is_rolled_back_by_restarting_that_worker(
+    tmp_path: Path,
+) -> None:
+    """The worker takes the candidate, but its report names no release until the deadline: the
+    rollback must restart it onto the origin, not leave it running the held candidate."""
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()
+    origin = host.deployer().config(host.root / "current")
+    host.commit, host.silent = "b" * 40, {"b" * 40}
+    status, restarts, current = host.deploy()
+    assert (status, current, host.held("b" * 40), reloads(host)) == ("error", "a" * 40, True, 1)
+    assert restarts == "1" and host.running == origin and host.record() is None
+
+
+def test_a_reload_gives_up_at_its_deadline_in_elapsed_time_and_bounds_each_command_by_it(tmp_path: Path) -> None:
+    """The bound counted five-second sleeps, so a probe that took 20 s each stretched a 30 s
+    reload to minutes, and a hung reload or report command had no bound at all. Each command's
+    `timeout` is the time left, truncated, less the kill grace, so even a killed one ends by it."""
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()
+    host.commit, host.deaf, host.probe_seconds = "b" * 40, True, 20.0
+    status, _, current = host.deploy()
+    assert (status, current) == ("error", "a" * 40)
+    asked = [line for line in host.calls if line.startswith("timeout --kill-after=10 ")]
+    assert asked[0] == f"timeout --kill-after=10 20 systemctl reload --no-block {host.worker}"
+    assert len([line for line in asked if "health" in line]) == 1  # 20 s, then 5 s left: under the grace
+
+
+def test_a_confirmation_that_arrives_after_the_deadline_is_rolled_back(tmp_path: Path) -> None:
+    """A report naming the release was accepted however late the probe that read it returned."""
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()
+    host.commit, host.probe_seconds = "b" * 40, 31.0
+    status, _, current = host.deploy()
+    assert (status, current, host.held("b" * 40), reloads(host)) == ("error", "a" * 40, True, 1)
+    assert host.running == host.deployer().config(host.root / "current")
+
+
+def test_a_release_whose_reload_check_refuses_the_running_configuration_is_restarted(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()
+    host.commit = "b" * 40
+    host.fail_once = {"reload-check"}
+    assert (*host.deploy(), reloads(host)) == ("ok", "1", "b" * 40, 0)
+
+
+@pytest.mark.parametrize("change", ["virtualenv", "units", "no reload declared"])
+def test_a_release_the_workers_cannot_take_in_place_is_restarted_not_reloaded(tmp_path: Path, change: str) -> None:
+    host = Host(tmp_path)
+    host.pin_extra = RELOAD
+    _ = host.deploy()
+    host.commit = "b" * 40
+    if change == "virtualenv":
+        host.lock = b"lock-2"
+    elif change == "units":
+        host.unit_content = {**host.unit_content, host.worker: host.unit_content[host.worker] + "# changed\n"}
+    else:
+        host.pin_extra = {}
+    assert (*host.deploy(), reloads(host)) == ("ok", "1", "b" * 40, 0)
+    assert not any("reload-check" in line for line in host.calls) or change == "units"
+
+
+def test_prune_keeps_a_release_a_reloaded_worker_still_reads_and_every_release_when_it_cannot_tell(
+    tmp_path: Path,
+) -> None:
+    host = Host(tmp_path)
+    host.pin_extra = {"reload": {**RELOAD["reload"], "in_use": ["in-use"]}}
+    _ = host.deploy()
+    first = host.root / "releases" / ("a" * 40)
+    host.using = [str(first), "/elsewhere/releases/x"]  # a path outside the releases is never a release
+    for commit in ("b", "c"):
+        host.commit = commit * 40
+        assert host.deploy()[0] == "ok"
+    assert first.exists()
+    host.using, host.fail_once = [], {"in-use"}
+    host.commit = "d" * 40
+    assert host.deploy()[0] == "ok"
+    assert first.exists() and (host.root / "releases" / ("b" * 40)).exists()
+    host.commit = "e" * 40
+    assert host.deploy()[0] == "ok"
+    assert sorted(p.name for p in (host.root / "releases").iterdir()) == ["d" * 40, "e" * 40]
 
 
 def test_a_new_lock_builds_its_own_venv_and_prunes_to_current_and_previous(tmp_path: Path) -> None:

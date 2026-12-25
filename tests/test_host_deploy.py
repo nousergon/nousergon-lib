@@ -294,6 +294,13 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         ({"preflight": [], "preflight_timeout_seconds": 30}, "deploy.preflight: "),
         ({"preflight": ["admit"], "preflight_timeout_seconds": 0}, "deploy.preflight_timeout_seconds: "),
         ({"preflight": ["admit"], "preflight_timeout_seconds": 601}, "deploy.preflight_timeout_seconds: "),
+        ({"reload": {"check": [], "seconds": 30}}, "deploy.reload.check: "),
+        ({"reload": {"check": ["may"], "seconds": 3601}}, "deploy.reload.seconds: "),
+        ({"reload": {"check": ["may"], "seconds": 29}}, "deploy.reload.seconds: "),
+        (
+            {"reload": {"check": ["may"]}, "workers": [], "enable": [TIMER], "health": {"seconds": 1}},
+            "reload requires health.report",
+        ),
     ],
 )
 def test_a_section_that_would_fail_during_activation_is_refused_by_check(
@@ -480,13 +487,7 @@ def test_a_units_folder_with_anything_but_supported_unit_files_is_refused_by_che
     assert "is not a unit file" in refused(config, capsys)
 
 
-OWN_DEPLOY = {"release": {"version": "2.0", "lock_sha256": hashlib.sha256(LOCK).hexdigest()}, "unknown_here": 1}
 OWN_CHECK = {
-    "own_deployer": {
-        "package": "own",
-        "lock_path": "own/host.lock",
-        "render": ["{release}/venv/bin/own", "render", "{units}"],
-    },
     "commands": [["{release}/venv/bin/own", "check", "{config}", "{repository}/own/config.yaml"]],
     "expected_units": True,
 }
@@ -520,7 +521,8 @@ server {
 
 
 class Repository:
-    """A Git repository with a product of this module's, one that deploys itself and one that waits for a release."""
+    """A Git repository with a product that installs units/, a staged one that renders its units and one that waits
+    for a release."""
 
     def __init__(self, host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.host, self.root = host, tmp_path / "repository"
@@ -535,7 +537,15 @@ class Repository:
             },
         )
         _ = host.write(self.root / "example")
-        self.put("own/config.yaml", {"deploy": OWN_DEPLOY})
+        own = host.block | {
+            "product": "own",
+            "package": "own",
+            "release": {"version": "2.0", "lock_sha256": hashlib.sha256(LOCK).hexdigest(), "staged": True},
+            "source": {"repository": "example/host-config", "config": "own/config.yaml"},
+            "lock_path": "own/host.lock",
+            "render": ["{release}/venv/bin/own", "render", "{units}"],
+        }
+        self.put("own/config.yaml", {"deploy": own})
         self.put("own/check.yaml", OWN_CHECK)
         self.put("own/host.lock", LOCK.decode())
         self.put("own/expected-units/own.service", "# written by hand\n[Service]\n")
@@ -695,13 +705,13 @@ def test_since_an_unknown_commit_fails(repository: Repository) -> None:
     assert repository.check("--since", "0" * 40) == 1
 
 
-def _write_deploy_service(repository: Repository, home: str, protect: str) -> None:
+def _write_deploy_service(repository: Repository, home: str, protect: str, *, product_entry: bool = False) -> None:
     host = repository.host
     host.block["home"] = home
     config = host.root / "current/config/config.yaml"
+    program = f"{host.root}/current/venv/bin/example" if product_entry else "/usr/bin/python3 -I -m nousergon_lib.host_deploy"
     host.unit_content["example-deploy.service"] = (
-        "[Service]\nType=oneshot\n"
-        f"ExecStart=/usr/bin/python3 -I -m nousergon_lib.host_deploy --config {config} deploy\n{protect}"
+        f"[Service]\nType=oneshot\nExecStart={program} --config {config} deploy\n{protect}"
     )
     _ = host.write(repository.root / "example")
 
@@ -715,8 +725,9 @@ def test_a_home_that_the_deploy_unit_hides_is_refused(
     home: str,
     value: str,
 ) -> None:
-    _write_deploy_service(repository, home, f"ProtectHome={value}\n")
-    assert repository.check() == 1
+    for product_entry in (False, True):  # the product's own entry was not seen as the deployer
+        _write_deploy_service(repository, home, f"ProtectHome={value}\n", product_entry=product_entry)
+        assert repository.check() == 1
     output = capsys.readouterr().err
     assert home in output and "the deploy unit hides this home from its own commands" in output
 
@@ -1066,3 +1077,19 @@ def test_deploy_set_aside_moves_an_unreadable_record_aside_under_the_lock(host: 
     _ = record.write_text("{")
     assert host_deploy.main(["--config", str(config), "deploy", "--set-aside"]) == 0
     assert not record.exists() and [path.read_text() for path in host.root.glob("activation.json.aside-*")] == ["{"]
+
+
+def test_a_declared_reload_reaches_the_deployer_with_the_release_filled_and_the_origin_left_for_it(
+    host: Host, tmp_path: Path
+) -> None:
+    host.block["reload"] = {
+        "check": ["{release}/venv/bin/example", "may-reload", "{origin}"],
+        "in_use": ["{release}/venv/bin/example", "in-use"],
+    }
+    pin = host_deploy.spec(host_deploy.load(host.write(tmp_path / "bootstrap"))).load_pin(
+        host.write(tmp_path / "release" / "config")
+    )
+    release = tmp_path / "release"
+    assert pin.reload == host_release.Reload(
+        (f"{release}/venv/bin/example", "may-reload", "{origin}"), 300, (f"{release}/venv/bin/example", "in-use")
+    )
