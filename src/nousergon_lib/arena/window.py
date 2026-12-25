@@ -1,13 +1,9 @@
 """Longest-common-window pairing — the ONLY basis on which two arms are compared.
 
-**Why this exists.** ``champion-challenger-policy.md`` §4 has required
-"same cohort dates … the intersection is reported alongside the metric"
-since 2026-07-28, and the requirement was being violated in production.
-Measured 2026-08-29: an incumbent scored over **2** dates successfully
-defended against a challenger rejected for having **4** — two arms judged
-on bases 3.6x apart, on windows that barely overlapped. A comparison
-between an arm's good month and another's bad quarter is not a comparison,
-and nothing in the fleet was enforcing that.
+**Why this exists.** Two arms must be compared on the same cohort dates, and
+the intersection must be reported alongside the metric. Comparing an arm's
+good month with another's bad quarter is not a comparison, and without a
+single rule nothing enforces it.
 
 This module makes the rule mechanical: two arms are compared ONLY over the
 set of dates on which **both** produced output, paired per date. Every
@@ -18,12 +14,12 @@ therefore cannot see un-paired data even by accident.
 **Failure is loud.** An empty or too-short intersection produces a
 :class:`PairedWindow` with ``n_dates`` below the caller's floor and an
 ``unmeasurable_reason`` string. It never renders as a pass, a tie, or a
-zero — §7.2's dominant bug class is "a well-formed artifact containing
+zero — the dominant bug class is "a well-formed artifact containing
 nothing", and an empty comparison is exactly that shape.
 
 **A miss is data.** :class:`ArmSeries` carries ``misses`` — dates on which
 the arm was expected to produce output and did not — separately from
-``scores``. §3 requires that silent absence and a genuine zero never render
+``scores``. Silent absence and a genuine zero must never render
 identically, so absence gets its own field rather than being represented as
 a zero score or by omission from an expectation set.
 """
@@ -92,8 +88,8 @@ def _normalize_lineage(
     Deterministic ordering is what makes two runs of the same cycle produce
     byte-identical artifacts. A dimension mapped to no values is refused
     rather than emitted: "this arm declared `feature_version` and it took no
-    value" is a well-formed record of nothing, which is the §7.2 shape — a
-    slot with no provenance to report omits the dimension.
+    value" is a well-formed record of nothing — a slot with no provenance to
+    report omits the dimension.
     """
     if not lineage:
         return {}
@@ -132,7 +128,7 @@ class ArmSeries:
 
     ``misses`` holds dates on which this arm was expected to produce and did
     not. They are excluded from every window — a miss is not a zero — but
-    they are carried so the artifact can report them (§3).
+    they are carried so the artifact can report them.
 
     ``lineage`` is the **slot's own** provenance for this series, and the
     engine never reads it. It maps a dimension name the slot chooses — the
@@ -145,8 +141,8 @@ class ArmSeries:
     **Why it is an opaque map and not a ``feature_version`` field.** This
     engine scores four slot kinds and only one of them reads a feature layer
     at all. A ``feature_version`` on a slot-agnostic contract would make the
-    engine know about a specific consumer, which `principles.md` §2.8
-    forbids: address the capability class — "a slot has provenance" — not
+    engine know about a specific consumer, which is forbidden: address the
+    capability class — "a slot has provenance" — not
     the consumer. Nothing in this package inspects a key or a value.
 
     It records WHICH values, not which date took which. The per-date
@@ -177,7 +173,7 @@ class ArmSeries:
             if value != value:  # NaN
                 raise ValueError(
                     f"arm {self.arm_id}: NaN score on {key}; a missing score is a MISS, "
-                    "not a NaN (champion-challenger-policy.md §3)"
+                    "not a NaN"
                 )
 
     @property
@@ -407,15 +403,14 @@ def pair_on_common_window(
 
     Returns an unmeasurable :class:`PairedWindow` — never raises — when the
     intersection is smaller than ``min_dates``, carrying the reason so the
-    caller can record ``unmeasurable`` per §7.2.
+    caller can record ``unmeasurable``.
     """
     if min_dates < 1:
         raise ValueError(f"min_dates must be >= 1; got {min_dates}")
     if series_a.arm_id == series_b.arm_id:
         raise ValueError(
             f"cannot pair arm {series_a.arm_id} against itself — an arm compared to itself is "
-            "the promotion-gate defect of 2026-08-28 "
-            "(champion-challenger-policy.md §4)"
+            "not a comparison"
         )
 
     common = sorted(series_a.dates & series_b.dates)

@@ -1,12 +1,11 @@
 """Anytime-valid confidence sequences — the evidence bar that replaces minimum-week gates.
 
-**The problem this removes.** The fleet looks at every slot once a week and
-promotes on what it sees. A fixed-sample test at a nominal 5% is valid for
-ONE look; taken 52 times a year the family-wise false-promotion rate drifts
-toward ~40%. The fleet's defence was the opposite error — ``thin_evidence``
-floors and minimum-week gates, which do not control error at all and which
-deadlocked every promotion in the fleet (exactly one predictor challenger
-has ever won a promotion, 2026-07-17).
+**The problem this removes.** Each slot is looked at once a week and promoted
+on what is seen. A fixed-sample test at a nominal 5% is valid for ONE look;
+taken 52 times a year the family-wise false-promotion rate drifts toward
+~40%. The defence was the opposite error — ``thin_evidence`` floors and
+minimum-week gates, which do not control error at all and which deadlocked
+every promotion in practice.
 
 A **confidence sequence** is a sequence of intervals ``CI_t`` satisfying
 ``P(∃t: μ ∉ CI_t) ≤ α`` — coverage holds *uniformly over time*, so it may be
@@ -39,8 +38,7 @@ time-uniform — so it is opt-in and the returned bound says which was used.
 
 Nothing here is a multiple-comparison correction across ARMS. Multiplicity
 across arms stays where it already is: DSR deflated for ``n_trials`` and
-CSCV-PBO (``nousergon_lib.quant.stats.dsr`` / ``.pbo``,
-champion-challenger-policy.md §5.1).
+CSCV-PBO (``nousergon_lib.quant.stats.dsr`` / ``.pbo``).
 """
 
 from __future__ import annotations
@@ -157,14 +155,14 @@ def confidence_sequence(
     ``diffs`` are the per-date paired differences from
     :func:`nousergon_lib.arena.window.pair_on_common_window`. Raises on an
     empty input — an unmeasurable comparison is the CALLER's ``unmeasurable``
-    status with a reason (§7.2), never a silently wide interval that reads
-    as a legitimate "not supported".
+    status with a reason, never a silently wide interval that reads as a
+    legitimate "not supported".
     """
     n = len(diffs)
     if n == 0:
         raise ValueError(
             "confidence_sequence on an empty window; the caller must record "
-            "`unmeasurable` with a reason (champion-challenger-policy.md §7.2)"
+            "`unmeasurable` with a reason"
         )
     if not 0.0 < alpha < 1.0:
         raise ValueError(f"alpha must be in (0, 1); got {alpha!r}")

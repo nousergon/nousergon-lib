@@ -190,7 +190,7 @@ def assert_training_integrity(
         raise TrainingIntegrityError(
             f"no training status reported for arm(s) {missing}; an unasserted fit is "
             "treated as a failed fit — the cycle does not run on inputs "
-            "nobody vouched for (Brian ruling 2026-08-29)"
+            "nobody vouched for"
         )
     failed = sorted(a for a in required_arms if not statuses[a].ok)
     if failed:
@@ -199,8 +199,7 @@ def assert_training_integrity(
             f"arm(s) not trained properly, so the whole cycle fails: {detail}. Arms "
             "in a slot share a training substrate, so a defect that spoils one "
             "arm's fit is evidence the cycle's inputs are compromised. This is "
-            "a TASK FAILURE, not a miss and not a degraded run "
-            "(Brian ruling 2026-08-29)."
+            "a TASK FAILURE, not a miss and not a degraded run."
         )
 
 
@@ -234,13 +233,13 @@ class ArenaConfig:
     #: alone. Previously declared a second time on the consumer side because
     #: this field did not exist here.
     promote_min_weeks: int = 4
-    #: Evidence bar for SERVING. The anytime-valid sequence is the policy
-    #: default (`champion-challenger-policy.md` §5.0): a lead promotes only
+    #: Evidence bar for SERVING. The anytime-valid sequence is the default:
+    #: a lead promotes only
     #: when the confidence sequence's lower bound clears zero. ``point``
     #: promotes the age-eligible challenger with the largest positive mean
     #: paired difference instead, and is a PER-SLOT DECLARED DELTA — never a
-    #: fleet default — recorded with its skipped-SOTA rationale: a paper
-    #: account re-deciding weekly makes a reversible false promotion cheaper
+    #: global default — recorded with its rationale: a paper account that
+    #: re-decides weekly makes a reversible false promotion cheaper
     #: than never promoting at all. The confidence sequence is still computed
     #: and emitted on every comparison under ``point``, so the evidence the
     #: sequence would have required stays on the record even when it did not
@@ -354,13 +353,13 @@ class ArenaConfig:
             raise ArenaConfigError(
                 f"slot {self.slot!r} declares promote_against="
                 f"{PROMOTE_AGAINST_EVERY_ARM!r} with promote_evidence="
-                f"{self.promote_evidence!r}. The every-arm rule (Brian ruling "
-                "2026-10-03, alpha-engine-config#11849) is defined on the point "
-                "estimate: a challenger must beat the incumbent and every other "
-                "eligible challenger head to head. Requiring the anytime-valid "
-                "sequence to support several simultaneous head-to-heads is a "
-                "different false-promotion question that no slot has been ruled "
-                "onto, so the combination is refused rather than guessed."
+                f"{self.promote_evidence!r}. The every-arm rule is defined on "
+                "the point estimate: a challenger must beat the incumbent and "
+                "every other eligible challenger head to head. Requiring the "
+                "anytime-valid sequence to support several simultaneous "
+                "head-to-heads is a different false-promotion question that no "
+                "slot has ruled on, so the combination is refused rather than "
+                "guessed."
             )
         if (
             self.promote_statistic == STATISTIC_INFORMATION_RATIO
@@ -370,9 +369,9 @@ class ArenaConfig:
                 f"slot {self.slot!r} declares promote_statistic="
                 f"{STATISTIC_INFORMATION_RATIO!r} with promote_evidence="
                 f"{self.promote_evidence!r}. The anytime-valid sequence is a "
-                "bound on the MEAN of bounded per-date differences "
-                "(champion-challenger-policy.md §5.0); it says nothing about a "
-                "difference of two ratios, and applying it there would report a "
+                "bound on the MEAN of bounded per-date differences; it says "
+                "nothing about a difference of two ratios, and applying it "
+                "there would report a "
                 "coverage guarantee the construction does not have. A slot "
                 "ranking on the information ratio must declare "
                 f"promote_evidence={EVIDENCE_POINT!r}, whose bar is the point "
@@ -385,8 +384,7 @@ class ArenaConfig:
                 f"slot {self.slot!r} is a selection-stage slot ({self.slot_kind}) and must be graded "
                 f"against the POPULATION it selected from, not {self.benchmark!r}. Grading a "
                 "selection stage against SPY inverts wins and losses whenever "
-                "SPY trails the drawn-from population, which has happened at "
-                "140bp over 21 days."
+                "SPY trails the drawn-from population."
             )
 
     def to_dict(self) -> dict[str, object]:
@@ -1163,7 +1161,7 @@ def decide_pointer(
       ``comparisons`` with status ``measured`` and a reason naming the
       shortfall — a lead held back is a fact about this cycle, not an absence.
     - **Evidence**, per ``config.promote_evidence``: the anytime-valid
-      sequence's lower bound above zero (the policy default), or the largest
+      sequence's lower bound above zero (the default), or the largest
       positive mean paired difference (``point``, a per-slot declared delta).
       The bound is computed and emitted either way.
 
@@ -1222,7 +1220,7 @@ def decide_pointer(
             status="bootstrap",
             reason=(
                 "no eligible incumbent; bootstrap-promoted the highest Copeland "
-                "arm (champion-challenger-policy.md §9.1)"
+                "arm"
             ),
             comparisons=(),
             ineligible=ineligible,
@@ -1348,9 +1346,8 @@ def decide_pointer(
         else:
             reason = (
                 "slot contains only the incumbent and therefore has no challenger; "
-                "a slot with one arm produces zero comparisons "
-                "(champion-challenger-policy.md §9.2 requires the champion "
-                "still be scored)"
+                "a slot with one arm produces zero comparisons, and the "
+                "champion is still scored"
             )
         return PointerDecision(
             slot=config.slot,
@@ -1678,15 +1675,13 @@ def run_cycle(
         raise ValueError(
             f"no series supplied for arm(s) {missing}; every registered arm is scored "
             f"every cycle, and a retired arm keeps being scored for {config.retired_trailing_cycles} cycle(s) "
-            "so that 'we retired the wrong one' stays detectable "
-            "(champion-challenger-policy.md §3)"
+            "so that 'we retired the wrong one' stays detectable"
         )
     unregistered = sorted(supplied - set(register.all_arms()))
     if unregistered:
         raise ValueError(
             f"series supplied for unregistered arm(s) {unregistered}; writing shadow output "
-            "without a register row leaves the data to rot unnoticed "
-            "(champion-challenger-policy.md §3)"
+            "without a register row leaves the data to rot unnoticed"
         )
 
     if training is not None:
