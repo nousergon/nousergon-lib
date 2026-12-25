@@ -945,7 +945,8 @@ class Deployer:
 
     def reload(self, release: Path) -> list[str]:
         """Reload `release`'s workers, then wait until the health report names `release`'s
-        configuration, looking every `RELOAD_POLL_SECONDS`. One monotonic deadline, `Reload.seconds`
+        configuration, looking every `RELOAD_POLL_SECONDS`. The reload job is queued (`--no-block`), so
+        an `ExecReload` that hangs is bounded by that wait too, and a rollback's restart replaces it. One monotonic deadline, `Reload.seconds`
         from the first reload, bounds the whole wait, and each reload and probe command is killed at
         it (`timeout`), so a hung `ExecReload` or report cannot outlast it. Where the configuration
         declares each one that was reloaded."""
@@ -960,8 +961,8 @@ class Deployer:
                 raise Unproven(f"the reload was not confirmed in {limit}s")
             return self.run(["timeout", f"--kill-after={RELOAD_KILL_GRACE_SECONDS}", str(left), *argv])
 
-        for worker in workers:
-            _ = bounded(["systemctl", "reload", worker])
+        for worker in workers:  # queued, not awaited: the job itself is bounded by the wait below
+            _ = bounded(["systemctl", "reload", "--no-block", worker])
         while True:
             try:
                 seen = self.spec.health_probe(self.spec.root / "current", bounded).config
@@ -1516,7 +1517,9 @@ class Deployer:
         handed back. The handover is that deployer's own rollback without its restore: the
         target's `.held` marker first, then `previous`, then `current` last, then a daemon reload, so
         the next timer run is the replaced deployer's, which restarts and proves its release and
-        closes the record. Its release's configuration is never read here. A record with no origin
+        closes the record. That holds whichever deploy unit systemd still has loaded only because
+        both units run one command through `current` (Praxis: `praxis deploy`), so the deployer that
+        starts is always the one of the release `current` names. Its release's configuration is never read here. A record with no origin
         has no deployer to hand back to and stays open for an operator."""
         root, target, origin = self.spec.root, record.target, record.origin
         if linked(root / "current") != target.resolve():

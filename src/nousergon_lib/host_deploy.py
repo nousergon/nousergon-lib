@@ -197,7 +197,9 @@ class ReloadSection(_Section):
     #: release's configuration file.
     check: Annotated[Argv, Field(min_length=1)]
     #: How long the health report may take to name this release after `systemctl reload`.
-    seconds: int = Field(default=300, ge=1, le=3600)
+    #: At least two commands (the reload and one probe a poll later), each with a second inside the
+    #: kill grace: 2 x (10 + 1) + 5 = 27, rounded up to 30.
+    seconds: int = Field(default=300, ge=30, le=3600)
     #: Prints the release directories the running workers still read, one per line; prune keeps them.
     in_use: Argv | None = Field(default=None, min_length=1)
 

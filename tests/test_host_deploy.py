@@ -296,6 +296,7 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         ({"preflight": ["admit"], "preflight_timeout_seconds": 601}, "deploy.preflight_timeout_seconds: "),
         ({"reload": {"check": [], "seconds": 30}}, "deploy.reload.check: "),
         ({"reload": {"check": ["may"], "seconds": 3601}}, "deploy.reload.seconds: "),
+        ({"reload": {"check": ["may"], "seconds": 29}}, "deploy.reload.seconds: "),
         (
             {"reload": {"check": ["may"]}, "workers": [], "enable": [TIMER], "health": {"seconds": 1}},
             "reload requires health.report",
