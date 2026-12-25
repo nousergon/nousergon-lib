@@ -75,7 +75,7 @@ def test_public_language_type_accepts_each_supported_language() -> None:
     assert [find_imperative_alarm_calls("", language) for language in languages] == [[], [], []]
 
 
-# --- Cases the existing consumer guards exercise (nous-ergon-ops / nousergon-data) ---
+# --- Cases the existing consumer guards exercise ---
 
 
 def test_consumer_fixture_shell_line_continuation_is_a_call() -> None:
