@@ -298,7 +298,7 @@ def thing(payload: Json) -> Thing:
     children = _json(payload.get("sub_issues_summary"))
     total, completed = cast("int", children.get("total", 0)), cast("int", children.get("completed", 0))
     milestone = _json(payload.get("milestone"))
-    automatic = bool(payload.get("performed_via_github_app")) or _json(payload.get("user")).get("type") == "Bot"
+    bot = _json(payload.get("user")).get("type") == "Bot"
     parent = re.search(r"/repos/([^/]+/[^/]+)/issues/(\d+)$", cast("str | None", payload.get("parent_issue_url")) or "")
     created = cast("datetime", _time(payload["created_at"]))
     return Thing(
@@ -308,7 +308,8 @@ def thing(payload: Json) -> Thing:
         due=(cast("str | None", milestone.get("due_on")) or "")[:10] or None,
         is_pull=bool(pull), is_open=payload["state"] == "open",
         not_planned=payload.get("state_reason") in ("not_planned", "duplicate"), author=_login(payload.get("user")) or "",
-        ours=automatic or payload.get("author_association") in MEMBERS, automatic=automatic,
+        ours=bot or payload.get("author_association") in MEMBERS,
+        automatic=bot or bool(payload.get("performed_via_github_app")),
         created=created, updated=_time(payload["updated_at"]) or created, closed=_time(payload.get("closed_at")),
         closed_by=_login(payload.get("closed_by")), merged=bool(_json(pull).get("merged_at")),
         labels=frozenset(cast("str", _json(label)["name"]) for label in cast("list[object]", payload.get("labels", []))),

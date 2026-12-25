@@ -56,6 +56,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(issue_expiry.issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_expiry.issue_ledger, "safe_urlopen", world.urlopen)
     world.label(world.add("plans", 99), "track:other")
+    under(world.add("a", 99), "plans", 99)
     return world
 
 
@@ -65,7 +66,7 @@ def run(world: World, monkeypatch: pytest.MonkeyPatch) -> Run:
 
 
 def is_open(world: World, repo: str = "a") -> list[int]:
-    return [number for (name, number), item in world.items.items() if name == repo and item["state"] == "open"]
+    return [number for (name, number), item in world.items.items() if name == repo and item["state"] == "open" and number != 99]
 
 
 def under(item: dict[str, Any], repo: str, number: int) -> None:
@@ -77,7 +78,6 @@ def test_an_issue_that_somebody_will_finish_is_closed(world: World, run: Run) ->
     world.label(track, "track:console")
     items = {name: world.add("a", number) for number, name in enumerate(
         ("orphan", "item", "deeper", "assigned", "decision", "queued", "pulled", "waits", "due", "parent", "child", "outside"), 1)}
-    world.children[1] = [items["item"]]
     track["sub_issues_summary"]["total"] = 1
     under(items["item"], "plans", 1)
     under(items["deeper"], "a", 2)
@@ -89,14 +89,14 @@ def test_an_issue_that_somebody_will_finish_is_closed(world: World, run: Run) ->
     items["due"]["milestone"] = {"title": "Next", "due_on": "2026-12-17T08:00:00Z"}
     under(items["child"], "a", 10)
     items["child"]["assignees"] = [{"login": "ann"}]
-    items["outside"]["author_association"] = "NONE"
+    items["outside"].update(author_association="NONE", performed_via_github_app={"slug": "agent"})
     _ = world.add("b", 1)
     assert run(13)["expired"].value == 0
-    assert {row["number"]: row["closes_on"] for row in run.rows} == {1: "2026-12-15", 8: "2026-12-15", 12: None}
+    assert {row["number"]: row["closes_on"] for row in run.rows} == {1: "2026-12-15", 12: None}
     assert run(14, publish=False)["expired"].value == 0
     assert run.written == []
     found = run(14)
-    assert (found["expired"].value, found["open"].value, found["closed"].value, found["without_home"].value) == (1, 14, 1, 1)
+    assert (found["expired"].value, found["open"].value, found["closed"].value, found["without_home"].value) == (1, 15, 1, 1)
     assert is_open(world) == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20]
     # The dates have passed: the promise of a date holds only until then.
     _ = run(16)
@@ -105,10 +105,20 @@ def test_an_issue_that_somebody_will_finish_is_closed(world: World, run: Run) ->
     assert (is_open(world), is_open(world, "b")) == ([2, 3, 4, 5, 6, 7, 10, 11, 12, 20], [1])
 
 
-def test_every_planned_issue_closes_after_the_track_label_was_renamed(world: World, run: Run) -> None:
-    _ = world.add("a", 1)
-    world.items.pop(("plans", 99))
-    with pytest.raises(ValueError, match="no track"):
+def test_every_planned_issue_closes_after_a_track_lost_its_label(world: World, run: Run) -> None:
+    track, item, below = world.add("plans", 1), world.add("a", 1), world.add("a", 2)
+    track["sub_issues_summary"]["total"] = 1
+    under(item, "plans", 1)
+    under(below, "a", 1)
+    _ = run(20)
+    assert (is_open(world), is_open(world, "plans")) == ([1, 2], [1])
+
+
+def test_every_planned_issue_closes_when_github_no_longer_shows_the_parents(world: World, run: Run) -> None:
+    for number in (1, 99):
+        world.items.pop(("a", number), None)
+        _ = world.add("a", number)
+    with pytest.raises(ValueError, match="no open issue belongs to a track"):
         _ = run(20)
     assert is_open(world) == [1]
 
@@ -131,6 +141,17 @@ def test_an_agents_new_issue_waits_two_weeks_without_a_home(world: World, run: R
     assert sum(path.endswith("/2/comments") for _, path in run.written) == 2
 
 
+def test_an_old_issue_that_was_brought_back_has_one_day(world: World, run: Run) -> None:
+    item = world.add("a", 1)
+    item["performed_via_github_app"] = {"slug": "agent"}
+    world.now = T0 + timedelta(days=12)
+    world.event(item, "reopened")
+    _ = run(25.9)
+    assert is_open(world) == [1]
+    _ = run(26)
+    assert is_open(world) == []
+
+
 def test_one_run_closes_everything_after_a_wrong_setting(world: World, run: Run) -> None:
     for number in (1, 2, 3):
         _ = world.add("a", number)
@@ -142,14 +163,14 @@ def test_one_run_closes_everything_after_a_wrong_setting(world: World, run: Run)
 
 def test_an_issue_that_someone_just_took_is_closed(world: World, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
     item = world.add("a", 1)
-    lists = issue_expiry.issue_ledger.read_tracks
+    lists = issue_expiry.homes
 
     def take(*args: Any) -> Any:
         world.now += timedelta(minutes=1)
         item["updated_at"] = iso(world.now)
         return lists(*args)
 
-    monkeypatch.setattr(issue_expiry.issue_ledger, "read_tracks", take)
+    monkeypatch.setattr(issue_expiry, "homes", take)
     # The lists hold a copy from before the change.
     monkeypatch.setattr(issue_expiry.issue_ledger, "api_json", lambda *args: (
         [dict(one) for one in world.api(*args)[0]] if "timeline" not in args[1] else world.api(*args)[0], world.api(*args)[1]))

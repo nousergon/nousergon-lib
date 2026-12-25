@@ -5,7 +5,8 @@
 
 An issue has a **home** when one of these holds for it, or for an issue in the same family (its parents and sub-issues):
 
-* a track holds it: it is a track (see :mod:`nousergon_lib.issue_ledger`) or a sub-issue of one;
+* the plan holds it: it is a track (see :mod:`nousergon_lib.issue_ledger`), or an issue of the track repository that has
+  sub-issues, or a sub-issue of any issue there. So a track that loses its label keeps its items;
 * someone is assigned;
 * its repository is one of ``kept_repositories``;
 * it has one of ``kept_labels``, or one of the labels that a work queue takes from its repository (``queues``);
@@ -13,9 +14,10 @@ An issue has a **home** when one of these holds for it, or for an issue in the s
 * it has a date that has not passed: its milestone's, or that of its last comment line
   ``Waiting for: <what> until <YYYY-MM-DD>``.
 
-A family without a home closes when the last of its issues is due. An issue is due, and closes as "not planned" once it has been open for ``days``, with a comment that says how to bring
-it back and the label ``label``. When ``new_since`` is set, one that an app or a bot opened from that day on has only
-``new_days`` to get a home. A reopened issue gets the same time again. An issue by someone outside the organization is never closed here.
+A family without a home closes when the last of its issues is due: as "not planned", with a comment that says how to
+bring it back and the label ``label``. An issue is due once it has been open for ``days``. When ``new_since`` is set, one
+that an app or a bot opened from that day on has only ``new_days`` to get a home. A reopened issue gets the same time
+again. An issue by a person outside the organization is never closed here; a bot is an App that the organization installed.
 
 Each run writes ``rows.json`` next to the check's verdict: one row for each issue without a home, with the day on which
 it is due. The measurement ``expired`` is ``attention`` when a run stopped at ``most`` closes; the next run goes on.
@@ -86,14 +88,20 @@ def root(things: Mapping[Key, Thing], key: Key) -> Key:
     return key
 
 
-def homes(reading: Reading, on_track: frozenset[Key], ledger: issue_ledger.Settings, settings: Settings, today: date) -> set[Key]:
+def planned(one: Thing, ledger: issue_ledger.Settings) -> bool:
+    """Whether it is a sub-issue of an issue in the track repository."""
+    return one.parent is not None and one.parent.repo.partition("/")[2] == ledger.track_repository
+
+
+def homes(reading: Reading, ledger: issue_ledger.Settings, settings: Settings, today: date) -> set[Key]:
     """The open issues that have a home, by what GitHub's lists say."""
     things = reading.things
 
     def held(one: Thing) -> bool:
         due = issue_ledger.as_date(one.due)
         return bool(
-            one.key in on_track or one.parent in on_track or issue_ledger.is_track(one, ledger) or one.assignees
+            planned(one, ledger) or issue_ledger.is_track(one, ledger) or one.assignees
+            or (one.repo_name == ledger.track_repository and one.sub_issues)
             or one.repo_name in settings.kept_repositories
             or one.labels & (settings.kept_labels | settings.queues.get(one.repo_name, frozenset()))
             or (due and due >= today)
@@ -104,9 +112,9 @@ def homes(reading: Reading, on_track: frozenset[Key], ledger: issue_ledger.Setti
     return {one.key for one in issues if root(things, one.key) in families}
 
 
-def closes_at(one: Thing, opened: datetime, settings: Settings) -> datetime:
-    new = one.automatic and settings.new_since is not None and opened.date() >= settings.new_since
-    return opened + DAY * (settings.new_days if new else settings.days)
+def closes_at(one: Thing, reopened: datetime | None, settings: Settings) -> datetime:
+    new = one.automatic and settings.new_since is not None and one.created.date() >= settings.new_since
+    return (reopened or one.created) + DAY * (settings.new_days if new else settings.days)
 
 
 def _row(one: Thing, due: datetime | None) -> dict[str, object]:
@@ -115,34 +123,32 @@ def _row(one: Thing, due: datetime | None) -> dict[str, object]:
 
 
 def expire(github: GitHub, reading: Reading, homeless: Sequence[Thing], ledger: issue_ledger.Settings, settings: Settings,
-           write: Write | None, now: datetime, run_id: str) -> tuple[list[dict[str, object]], int, bool]:
+           write: Write | None, now: datetime, run_id: str, pool: ThreadPoolExecutor) -> tuple[list[dict[str, object]], int, bool]:
     """Close what is due. Gives the rows of the issues that stay without a home, how many closed, and whether it
     stopped at the limit. Without ``write`` everything stays."""
-    rows = [_row(one, None) for one in homeless if not one.ours]
+    def read(one: Thing) -> tuple[Key, issue_ledger.History]:
+        return one.key, issue_ledger.history(github.pages(
+            f"/repos/{one.key.repo}/issues/{one.key.number}/timeline?per_page=100"), ledger)
+
+    # Every history is read before the first close. It has the comments, the reopening and more pull requests.
+    past = dict(pool.map(read, homeless))
     families: dict[Key, list[Thing]] = {}
     for one in sorted(homeless, key=lambda one: (one.created, one.key)):
-        if one.ours:
-            families.setdefault(root(reading.things, one.key), []).append(one)
+        families.setdefault(root(reading.things, one.key), []).append(one)
+    rows: list[dict[str, object]] = []
     closed = 0
     stopped = False
     for family in families.values():
-        due = {one.key: closes_at(one, one.created, settings) for one in family}
-        if max(due.values()) > now:
-            rows += [_row(one, due[one.key]) for one in family]
+        if any(_held(past[one.key], now.date()) for one in family):
             continue
-        # Only a family that is due needs its history, which has the comments, the reopening and more pull requests.
-        past = {one.key: issue_ledger.history(github.pages(
-            f"/repos/{one.key.repo}/issues/{one.key.number}/timeline?per_page=100"), ledger) for one in family}
-        if any(_held(one, now.date()) for one in past.values()):
-            continue
-        due |= {one.key: closes_at(one, back, settings) for one in family if (back := past[one.key].reopened)}
-        if write is None or max(due.values()) > now:
-            rows += [_row(one, due[one.key]) for one in family]
+        due = {one.key: closes_at(one, past[one.key].reopened, settings) for one in family if one.ours}
+        if write is None or max(due.values(), default=now) > now:
+            rows += [_row(one, due.get(one.key)) for one in family]
             continue
         for one in family:
-            if closed >= settings.most:
-                stopped = True
-                rows.append(_row(one, due[one.key]))
+            if not one.ours or closed >= settings.most:
+                stopped = stopped or one.ours
+                rows.append(_row(one, due.get(one.key)))
                 continue
             latest = github.one(one.key)
             if latest is None or latest.updated > one.updated or not latest.is_open:
@@ -186,14 +192,13 @@ def measure(settings: Settings, ledger: issue_ledger.Settings, check_id: str, bu
     since = now - DAY
     with ThreadPoolExecutor(issue_ledger.READERS) as pool:
         reading = issue_ledger.read_lists(github, repos, since, ledger, pool)
-        tracks = issue_ledger.read_tracks(github, ledger, now, pool)
-    if not tracks:  # a renamed label or repository, not a plan without tracks: every planned issue would lose its home
-        raise ValueError("no track was found, so nothing can be said to be without one")
-    on_track = frozenset(item.key for track, items in tracks for item in (track, *items))
-    issues = [one for one in reading.things.values() if not one.is_pull]
-    safe = homes(reading, on_track, ledger, settings, now.date())
-    homeless = [one for one in issues if one.is_open and one.key not in safe]
-    rows, expired, stopped = expire(github, reading, homeless, ledger, settings, write if publish else None, now, run_id)
+        issues = [one for one in reading.things.values() if not one.is_pull]
+        if not any(one.is_open and planned(one, ledger) for one in issues):
+            # A renamed track repository or a parent that GitHub no longer shows: every planned issue would lose its home.
+            raise ValueError("no open issue belongs to a track, so nothing can be said to be without one")
+        safe = homes(reading, ledger, settings, now.date())
+        homeless = [one for one in issues if one.is_open and one.key not in safe]
+        rows, expired, stopped = expire(github, reading, homeless, ledger, settings, write if publish else None, now, run_id, pool)
     counts = {"open": sum(one.is_open for one in issues) - expired,
               "opened": sum(one.created >= since for one in issues),
               "closed": sum(one.closed is not None and one.closed >= since for one in issues) + expired,

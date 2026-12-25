@@ -27,7 +27,7 @@ A new version is released on almost every merge, so pin the one you tested. A mo
 | `costs-ledger` | `costs.ledger` |
 | `flow_doctor` | Error reports through flow-doctor in `krepis.logging` |
 | `gates` | Validating a ladder document in `gates` |
-| `github_app` | `github_app`, `agent_pr`, `workflow_dispatch` |
+| `github_app` | `github_app`, `agent_pr`, `issue_expiry`, `workflow_dispatch` |
 | `postgres` | `actions_billing`, `alerts_catalog`, `issue_ledger`, `success_share` |
 | `pr-body` | Checking a body with `pr_rubric` |
 | `quant` | `quant.factor_risk` |
