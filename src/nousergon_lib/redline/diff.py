@@ -239,63 +239,9 @@ TRADING_KEY = re.compile(r"position_?siz|sizing|leverage|kelly|notional|stop_?lo
                          r"|risk_?(limit|per_trade|budget)|max_?position|order_?(size|qty)", re.IGNORECASE)
 
 
-#: What a JSON Schema calls the bounds of a field.
-_BOUNDS = frozenset({"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength", "minItems",
-                     "maxItems", "minProperties", "maxProperties"})
-
-
-def _keeps_bounds(old: object, new: object) -> bool:
-    """Whether every field that a JSON Schema still takes keeps its bounds. A field that went is no loss if its object
-    is closed, because the value is refused now: praxis#219 removed a whole setting. A field that keeps its ``$ref`` is
-    judged where the definition stands, so a definition that went counts as lost bounds."""
-    if isinstance(old, list) and isinstance(new, list):
-        ours, theirs = cast("list[object]", old), cast("list[object]", new)
-        return len(ours) == len(theirs) and all(map(_keeps_bounds, ours, theirs))
-    if not isinstance(old, dict) or not isinstance(new, dict):
-        return old == new or not isinstance(old, (dict, list))
-    was, now = cast("dict[str, object]", old), cast("dict[str, object]", new)
-    closed = now.get("additionalProperties") is False and "patternProperties" not in now
-    for key, value in was.items():
-        left = now.get(key)
-        if (key in _BOUNDS or key == "$ref") and value != left:
-            return False
-        if isinstance(value, dict) and (key in ("$defs", "definitions") or key == "properties" and closed):
-            fields, kept = cast("dict[str, object]", value), cast("dict[str, object]", left) if isinstance(left, dict) else {}
-            if key != "properties" and not fields.keys() <= kept.keys():
-                return False
-            if not all(_keeps_bounds(fields[name], kept[name]) for name in fields if name in kept):
-                return False
-        elif not _keeps_bounds(cast(object, value), cast(object, left)):
-            return False
-    return True
-
-
-def _schema_keeps_bounds(c: Change) -> bool:
-    if not c.path.endswith(".json"):
-        return False
-    texts = c.text("old") or "", c.text("new") or ""
-    try:
-        old, new = map(json.loads, texts)
-    except ValueError:
-        return False
-    if not isinstance(old, dict) or not isinstance(new, dict) or "properties" not in old or "properties" not in new:
-        return False
-    was, now = cast("dict[str, object]", old), cast("dict[str, object]", new)
-    for key in ("$defs", "definitions"):  # one that went together with every use this file made of it is no loss
-        before, after = was.get(key), now.get(key)
-        if isinstance(before, dict):
-            left = cast("dict[str, object]", after) if isinstance(after, dict) else {}
-            went = {name for name in cast("dict[str, object]", before) if name not in left
-                    and [bool(re.search(rf"#/{re.escape(key)}/{re.escape(name)}[\"/]", text)) for text in texts] == [True, False]}
-            was[key] = {name: value for name, value in cast("dict[str, object]", before).items() if name not in went}
-    return _keeps_bounds(was, now)
-
-
 def _kv_findings(c: Change) -> list[Finding]:
     out: list[Finding] = []
     old, new = pairs(c.path, c.removed), pairs(c.path, c.added)
-    if _schema_keeps_bounds(c):
-        old, new = ({key: value for key, value in side.items() if key not in _BOUNDS} for side in (old, new))
     for key in sorted(set(old) | set(new)):
         before, after = old.get(key), new.get(key)
         if before == after:
@@ -516,7 +462,7 @@ _PYTEST_PACE = re.compile(r"('[^']*'|\"[^\"]*\")| (?:(?:-n|--numprocesses|--dist
 
 def _command(line: str) -> str:
     said = _PIN.sub("N", re.sub(r"\s+", " ", re.sub(r"\s#\s.*$", "", line)).strip())
-    return _PYTEST_PACE.sub(lambda found: found[1] or "", said) if re.fullmatch(r"(?:python3? -m )?pytest\b[^;&|<>()`$]*", said) else said
+    return _PYTEST_PACE.sub(lambda found: found[1] or "", said) if re.fullmatch(r"(?:python3? -m )?pytest\b[^;&|<>()`$\\]*", said) else said
 
 
 def _is_guard(key: str, value: str, labels: list[str]) -> bool:

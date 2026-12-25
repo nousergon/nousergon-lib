@@ -943,24 +943,3 @@ def test_a_word_in_a_name_a_description_or_a_dimension_is_not_a_red_line(path: s
 ])
 def test_the_same_rules_still_catch_a_real_red_line(path: str, removed: str, added: str, expected: list[int]) -> None:
     assert lines(change(path, removed, added)) == expected
-
-
-_CLOSED = {"additionalProperties": False}
-_SIZE = {"$defs": {"Size": {"type": "integer", "maximum": 9}}}
-
-
-@pytest.mark.parametrize(("new", "expected"), [
-    ({**_CLOSED, "properties": {"port": {"minimum": 1}}}, []),  # praxis#219: the setting went, and its bound with it
-    ({"properties": {"port": {"minimum": 1}}}, [3]),  # an open object takes the value still
-    ({**_CLOSED, "patternProperties": {"s": {}}, "properties": {"port": {"minimum": 1}}}, [3]),
-    ({**_CLOSED, "properties": {"port": {"minimum": 1}, "size": {"type": "integer"}}}, [3]),
-    ({**_CLOSED, "$defs": {"Size": {"maximum": 90}}, "properties": {"port": {"minimum": 1}, "size": {"$ref": "#/$defs/Size"}}}, [3]),
-    ({**_CLOSED, "$defs": {"Size": {"type": "integer"}}, "properties": {"port": {"minimum": 1}}}, [3]),  # another file may use it
-    ({**_CLOSED, **_SIZE, "properties": {"port": {}}}, [3]),
-    ({**_CLOSED, "properties": {"port": {"minimum": 1}, "size": {"$ref": "#/$defs/Size"}}}, [3]),  # still named
-])
-def test_a_field_of_a_schema_loses_its_bound(new: dict[str, Any], expected: list[int]) -> None:
-    old = {**_CLOSED, **_SIZE, "properties": {"port": {"minimum": 1}, "size": {"$ref": "#/$defs/Size"}}}
-    texts = {side: json.dumps(schema, indent=2) + "\n" for side, schema in (("old", old), ("new", new))}
-    patch = "".join(list(unified_diff(texts["old"].splitlines(True), texts["new"].splitlines(True)))[2:])
-    assert lines(rl.Change("src/x/config.schema.json", "modified", patch, read=lambda side: texts[side])) == expected
