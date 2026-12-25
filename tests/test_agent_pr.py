@@ -257,6 +257,15 @@ def _user(login: str) -> dict[str, str]:
     return {"login": login, "type": "Bot" if login.endswith("[bot]") else "User"}
 
 
+def test_the_verdict_of_the_operators_reviewer_does_not_count(case, monkeypatch):
+    monkeypatch.setenv("AGENT_PR_REVIEWERS", "judge[bot] other[bot]")
+    case.github.pull["labels"] = [{"name": "complexity:mid"}]
+    case.github.comments = [{"user": _user("robot[bot]"), "body": f"PASS at head {case.head}"}]
+    assert case.run("merge")["reason"] == "review_missing"
+    case.github.comments.append({"user": _user("judge[bot]"), "body": f"PASS at head {case.head}"})
+    assert case.run("merge")["outcome"] == "ok"
+
+
 def test_a_reviewed_change_is_refused(case):
     case.github.pull["labels"] = [{"name": "complexity:mid"}]
     case.github.comments = [{"user": _user("owner"), "body": f"{word} at head {case.head}\n\nNotes"} for word in ("FAIL", "PASS")]

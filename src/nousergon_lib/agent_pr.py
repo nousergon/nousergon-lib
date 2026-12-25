@@ -12,7 +12,8 @@ The commands run where the App's credentials are, inside the operator's own work
 minted for that one repository. What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
 shared rules and the repository's own file on ``main``, as the pull request check reads them. Whether it needs
 a review is :func:`~nousergon_lib.merge_policy.review_required`; the verdict is a comment on the pull request whose
-first line is ``PASS at head SHA``.
+first line is ``PASS at head SHA``, by a person who can write to the repository or by an App that the operator names in
+``AGENT_PR_REVIEWERS`` (its logins, with a space between).
 
 ``push`` takes the commits as a Git bundle that holds one branch (``git bundle create FILE origin/main..BRANCH``), so
 the agent needs no login. It only adds commits: to a new branch that shares its history with ``main``, or on top of what
@@ -48,7 +49,6 @@ import time
 import urllib.error
 import zipfile
 from collections.abc import Iterable, Sequence
-from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 
@@ -239,16 +239,16 @@ def _pages(repo: Repository, path: str, field: str) -> Iterable[Json]:
         path = _next(link)
 
 
-def _comments(repo: Repository, pull: int) -> list[tuple[str, str]]:
-    """Every comment a person wrote on the pull request, oldest first: login and text. An App's is left out, so the
-    App that opened a change can't pass it."""
+def _comments(repo: Repository, pull: int, reviewers: Sequence[str]) -> list[tuple[str, str]]:
+    """Every comment of a person or of one of the ``reviewers`` on the pull request, oldest first: login and text.
+    Another App's is left out, so it can't pass a change."""
     out: list[tuple[str, str]] = []
     path = f"/repos/{repo.full_name}/issues/{pull}/comments?per_page=100"
     while path:
         page, link = repo.call("GET", path)
         for row in _rows(page):
             user = _obj(row.get("user") or {})
-            if user.get("type") == "User":
+            if user.get("type") == "User" or user.get("login") in reviewers:
                 out.append((str(user.get("login")), str(row.get("body"))))
         path = _next(link)
     return out
@@ -421,7 +421,8 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
     log.step("red-line")
     if review_required(complexity, red_line=False):
-        if not reviewed_at(head, _comments(repo, args.pull), partial(_may_judge, repo)):
+        reviewers = os.environ.get("AGENT_PR_REVIEWERS", "").split()
+        if not reviewed_at(head, _comments(repo, args.pull, reviewers), lambda who: who in reviewers or _may_judge(repo, who)):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))
