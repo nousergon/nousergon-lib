@@ -369,6 +369,54 @@ def _absorb_wait_companion(state_name: str) -> str:
     return WAIT_GROUPING.get(state_name, state_name)
 
 
+def _failure_snippet(event: Mapping[str, object]) -> str:
+    """Build the truncation-identical failure snippet a TaskFailed event carries.
+
+    ``taskFailedEventDetails`` holds cause and error; they are joined and
+    shortened the way the notifier Lambda shortens a cause.
+    """
+    failure_details = _mapping(event.get("taskFailedEventDetails"))
+    cause = _text(failure_details.get("cause"))
+    error = _text(failure_details.get("error"))
+    snippet = f"{error}: {cause}" if (error and cause) else (error or cause)
+    if len(snippet) > _CAUSE_MAX_CHARS:
+        snippet = snippet[: _CAUSE_MAX_CHARS - 1] + "…"
+    return snippet
+
+
+def _task_row(state_name: str, rec: _TaskRecord) -> TaskRow | None:
+    """Project one accumulated record onto a TaskRow, or None when it is not a row.
+
+    A state outside the registry is control flow rather than a row, so it
+    yields None.
+    """
+    # States outside the registry are control flow, not rows.
+    archive_entry = lookup_registry(state_name)
+    if archive_entry is None:
+        return None
+
+    start = rec["start"]
+    end = rec["end"]
+    duration: float | None = None
+    if start is not None and end is not None:
+        duration = (end - start).total_seconds()
+
+    # If the state was entered but never exited, status is RUNNING.
+    status: TaskStatus = rec["status"]
+    if end is None and start is not None and status == TaskStatus.SUCCEEDED:
+        status = TaskStatus.RUNNING
+
+    return TaskRow(
+        state_name=state_name,
+        status=status,
+        start_utc=start,
+        end_utc=end,
+        duration_sec=duration,
+        archive=archive_entry,
+        failure_cause=rec["cause"],
+    )
+
+
 def _materialize_tasks(history_events: Sequence[Mapping[str, object]]) -> list[TaskRow]:
     """Produce one TaskRow per substantive state in the execution history.
 
@@ -388,12 +436,7 @@ def _materialize_tasks(history_events: Sequence[Mapping[str, object]]) -> list[T
             # TaskFailed carries cause and error; attach to the most recently
             # entered state, which is the failing one because events arrive in
             # chronological order.
-            failure_details = _mapping(event.get("taskFailedEventDetails"))
-            cause = _text(failure_details.get("cause"))
-            error = _text(failure_details.get("error"))
-            snippet = f"{error}: {cause}" if (error and cause) else (error or cause)
-            if len(snippet) > _CAUSE_MAX_CHARS:
-                snippet = snippet[: _CAUSE_MAX_CHARS - 1] + "…"
+            snippet = _failure_snippet(event)
             # Attach to the most-recent state that entered without exiting.
             for _sn, rec in reversed(list(by_state.items())):
                 if rec.get("end") is None:
@@ -429,34 +472,23 @@ def _materialize_tasks(history_events: Sequence[Mapping[str, object]]) -> list[T
 
     rows: list[TaskRow] = []
     for state_name, rec in by_state.items():
-        # States outside the registry are control flow, not rows.
-        archive_entry = lookup_registry(state_name)
-        if archive_entry is None:
-            continue
-
-        start = rec["start"]
-        end = rec["end"]
-        duration: float | None = None
-        if start is not None and end is not None:
-            duration = (end - start).total_seconds()
-
-        # If the state was entered but never exited, status is RUNNING.
-        status: TaskStatus = rec["status"]
-        if end is None and start is not None and status == TaskStatus.SUCCEEDED:
-            status = TaskStatus.RUNNING
-
-        rows.append(
-            TaskRow(
-                state_name=state_name,
-                status=status,
-                start_utc=start,
-                end_utc=end,
-                duration_sec=duration,
-                archive=archive_entry,
-                failure_cause=rec["cause"],
-            )
-        )
+        row = _task_row(state_name, rec)
+        if row is not None:
+            rows.append(row)
     return rows
+
+
+def _last_entered_state(prior: Sequence[Mapping[str, object]]) -> tuple[bool, str | None]:
+    """Find the last ``TaskStateEntered`` event in ``prior``, walking backwards.
+
+    The first value says one was found; the second is its rolled-up name, or
+    None when that event carried no name.
+    """
+    for event in reversed(prior):
+        if event.get("type") == "TaskStateEntered":
+            name = _text(_mapping(event.get("stateEnteredEventDetails")).get("name"))
+            return True, _absorb_wait_companion(name) if name else None
+    return False, None
 
 
 def _failing_state_from_history(history_events: Sequence[Mapping[str, object]]) -> str | None:
@@ -467,18 +499,16 @@ def _failing_state_from_history(history_events: Sequence[Mapping[str, object]]) 
             # Walk backwards through prior events to find the most-recent
             # TaskStateEntered without a matching TaskStateExited.
             idx = history_events.index(event)
-            for prior in reversed(history_events[:idx]):
-                if prior.get("type") == "TaskStateEntered":
-                    name = _text(_mapping(prior.get("stateEnteredEventDetails")).get("name"))
-                    return _absorb_wait_companion(name) if name else None
+            found, state = _last_entered_state(history_events[:idx])
+            if found:
+                return state
         if etype == "ExecutionFailed":
             cause_details = _mapping(event.get("executionFailedEventDetails"))
             # ExecutionFailed doesn't directly carry state name; walk back.
             idx = history_events.index(event)
-            for prior in reversed(history_events[:idx]):
-                if prior.get("type") == "TaskStateEntered":
-                    name = _text(_mapping(prior.get("stateEnteredEventDetails")).get("name"))
-                    return _absorb_wait_companion(name) if name else None
+            found, state = _last_entered_state(history_events[:idx])
+            if found:
+                return state
             # Fallback: synthesize from the cause if no entered event found.
             error = cause_details.get("error")
             return error if isinstance(error, str) and error else None
