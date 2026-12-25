@@ -205,7 +205,7 @@ def test_deploy_unit_writes_units_that_keep_deploying_the_product(
     live = host.root / "current"
     assert (f"ExecStart={live}/venv/bin/python -I -m nousergon_lib.host_deploy"
             f" --config {live}/config/config.yaml deploy") in service
-    assert {f"ReadWritePaths={host.root} /etc/systemd/system", "SuccessExitStatus=75", "MemoryMax=1G"} <= {*service}
+    assert {f"ReadWritePaths={host.root} /etc/systemd/system", "SuccessExitStatus=75", "MemoryMax=1G", "ProtectHome=no"} <= {*service}  # its home is /root
 
     _ = capsys.readouterr()
     host.unit_content[TIMER] = "[Timer]\nOnBootSec=1\n[Install]\nWantedBy=timers.target\n"

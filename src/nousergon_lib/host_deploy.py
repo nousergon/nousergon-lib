@@ -213,6 +213,12 @@ class LockSource(_Section):
         return self
 
 
+def _in_home_folder(path: Path) -> bool:
+    """Whether systemd's `ProtectHome=yes` hides `path`."""
+    plain = Path(posixpath.normpath(str(path)))
+    return any(plain.is_relative_to(folder) for folder in ("/home", "/root", "/run/user"))
+
+
 Bytes = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*[KMG]$")]
 
 
@@ -231,6 +237,7 @@ class DeployUnit(_Section):
                 product=block.product, python=current / "venv/bin/python", root=block.root,
                 config=current / "config" / block.source.config.name,
                 memory_high=self.memory_high, memory_max=self.memory_max,
+                protect_home="no" if _in_home_folder(block.home) or _in_home_folder(block.root) else "yes",
             ),
             "timer": DEPLOY_TIMER.format(product=block.product, minutes=self.every_minutes),
         }
@@ -258,7 +265,7 @@ CacheDirectory=%N
 Environment=HOME=%C/%N TMPDIR=/var/tmp
 NoNewPrivileges=yes
 PrivateTmp=yes
-ProtectHome=yes
+ProtectHome={protect_home}
 ProtectSystem=strict
 ReadWritePaths={root} /etc/systemd/system
 MemoryHigh={memory_high}
@@ -507,7 +514,7 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
 
     def render_units(release: Path, directory: Path, run: Run) -> None:
         stated = release_block(release)
-        if stated.render:
+        if stated.render is not None:
             refuse_two_sources(release / "config", stated)
             _ = run(_filled(filled(stated.render, release), {"units": directory}))
             if stated.deploy_unit:
@@ -596,7 +603,8 @@ def reported_release(stdout: str) -> str | None:
 
 def refuse_two_sources(folder: Path, block: Deploy) -> None:
     static = (folder / "units").is_dir()
-    if static and block.render or not (static or block.render or block.deploy_unit):
+    rendered = block.render is not None
+    if static and rendered or not (static or rendered or block.deploy_unit):
         raise Refused("a deploy section takes exactly one unit source: units/ or render")
 
 
@@ -783,7 +791,7 @@ class _UvDeployer(Deployer):
 
 
 def check(config: Path, block: Deploy) -> None:
-    if block.render:
+    if block.render is not None:
         return refuse_two_sources(config.parent, block)
     with tempfile.TemporaryDirectory() as directory:
         static_units(config.parent, block, units := Path(directory) / "units")
@@ -1017,8 +1025,7 @@ def _check_product(
 
 
 def _check_deploy_home(block: Deploy, units: Mapping[str, list[str]]) -> None:
-    home = Path(posixpath.normpath(str(block.home)))
-    if not any(home.is_relative_to(parent) for parent in ("/home", "/root", "/run/user")):
+    if not _in_home_folder(block.home):
         return
     config = str(block.root / "current/config" / block.source.config.name)
     for unit, lines in units.items():
