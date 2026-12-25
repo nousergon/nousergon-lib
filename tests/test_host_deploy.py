@@ -1019,6 +1019,21 @@ def test_a_live_product_is_not_taken_off_by_a_staged_pin(
     assert repository.check() == 0
 
 
+def test_a_product_without_an_alarm_of_its_own_is_checked_against_the_shared_one(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A shared alarm that watches no product's metric would page for nobody."""
+    (repository.root / "example/deploy-alarm.json").unlink()
+    settings = yaml.safe_load((repository.root / "repository.yaml").read_text())
+    repository.put("repository.yaml", settings | {"deploy_alarm": "alarms/deploy.json"})
+    repository.put("alarms/deploy.json", json.dumps(ALARM).replace("example_deploy", "{product}_deploy"))
+    assert repository.check() == 0
+    repository.put("alarms/deploy.json", json.dumps(ALARM).replace("example_deploy", "other_deploy"))
+    _ = capsys.readouterr()
+    assert repository.check() == 1
+    assert "example: deploy-alarm.json exited 1" in capsys.readouterr().err
+
+
 def test_a_lock_that_is_not_the_pinned_one_is_never_installed(repository: Repository) -> None:
     repository.put("own/host.lock", "other")
     _ = (repository.root / "example/host.lock").write_text("other")

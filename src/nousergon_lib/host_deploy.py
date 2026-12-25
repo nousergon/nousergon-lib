@@ -47,7 +47,8 @@ Sections of the file other than `deploy` belong to the product and are not read.
 `--config SETTINGS check-repository` checks a configuration repository whole, before a merge:
 `RepositorySettings` is its settings file, at the root. It builds each product as its host will, in a
 temporary directory and from the tracked files: lock, digest, install, render, `check`, deploy alarm.
-A product has its alarm, in `deploy-alarm.json`, exactly when it is not staged.
+A product that is not staged has an alarm: its own `deploy-alarm.json`, or else the settings' `deploy_alarm`,
+one file with `{product}` in it. What creates the alarms must choose the same way.
 A product is a folder with a `config.yaml`, so that name is kept for products. What its deploy
 section doesn't say is in `check.yaml` beside it (`ProductCheck`). `prepare` and `qualify` need the
 host and are not run. The host's sites and first-boot file are given to the programs that read them
@@ -355,6 +356,8 @@ class RepositorySettings(_Section):
     artifact_registry: Path | None = None
     #: Operator-owned keys such as recovery or remediation.
     artifact_registry_extra_keys: tuple[str, ...] = ()
+    #: The alarm of every product without one of its own.
+    deploy_alarm: Path | None = None
     #: The host's nginx sites, loaded together in this order, and its cloud-config files (`host_files`). A pattern may
     #: match nothing yet.
     nginx_sites: tuple[str, ...] = ()
@@ -852,7 +855,8 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         if since is not None:
             diff = run_command(["git", "-C", str(repository), "diff", "--name-only", "--no-renames", "-z", since, "--"])
             changed = [name for name in diff.split("\0") if name]
-            due = reached(changed, folders, repository, settings.reaches_every_product)
+            every = (*settings.reaches_every_product, *([str(settings.deploy_alarm)] if settings.deploy_alarm else []))
+            due = reached(changed, folders, repository, every)
             skipped = [folder for folder in folders if folder not in due]
             folders = [folder for folder in folders if folder in due]
 
@@ -866,6 +870,7 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                     retired=settings.retired_repositories,
                     allowed=_covering_key(str(folder), settings.retired_uses) is not None,
                     found=product_uses,
+                    shared_alarm=settings.deploy_alarm,
                 )
             except Exception as failure:  # the other products are still checked
                 return failure
@@ -923,6 +928,7 @@ def _check_product(
     retired: Sequence[str] = (),
     allowed: bool = False,
     found: set[str] | None = None,
+    shared_alarm: Path | None = None,
 ) -> list[str] | None:
     """The names of the units that the product at `<root>/source/<file>` renders; None when it is staged
     and waits for its first release. Raises when anything is wrong."""
@@ -978,7 +984,10 @@ def _check_product(
         host_deploy = [python, "-I", "-m", "nousergon_lib.host_deploy", "--config", str(values["config"])]
         checks["host_deploy check"] = [*host_deploy, "check"]
         if not release.staged:
-            checks["deploy-alarm.json"] = [*host_deploy, "contract", "--alarm", str(built / "config/deploy-alarm.json")]
+            alarm = built / "config/deploy-alarm.json"
+            if shared_alarm and not alarm.exists():
+                _ = alarm.write_text((source / shared_alarm).read_text().replace("{product}", block.product))
+            checks["deploy-alarm.json"] = [*host_deploy, "contract", "--alarm", str(alarm)]
     for place, argv in checks.items():
         try:
             _ = run(argv)
