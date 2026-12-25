@@ -266,3 +266,19 @@ entries:
       not serve this path.
     expires: 2027-02-28
     tracking: alpha-engine-config-I9263
+
+  - path: src/nousergon_lib/spend/claude_oauth.py
+    pattern: anthropic:base_url
+    reason: >-
+      The Claude plan meter's sign-in refresh and plan-usage endpoints. They
+      return the subscription's usage windows; no model is called or selected,
+      and the router does not serve these paths.
+    expires: 2027-02-28
+
+  - path: tests/test_spend_plan_claude_oauth.py
+    pattern: anthropic:base_url
+    reason: >-
+      Tests of the endpoint allow-list in spend/claude_oauth.py: the same two
+      URLs, and look-alikes that must be refused. Nothing here sends a request
+      to a provider.
+    expires: 2027-02-28

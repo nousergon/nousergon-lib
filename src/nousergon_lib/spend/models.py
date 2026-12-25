@@ -138,6 +138,32 @@ class ClaudePlanSource(_Model):
     max_age_minutes: Annotated[int, Field(gt=0)]
 
 
+class ClaudeOAuthSource(_Model):
+    """Read a Claude plan's usage windows with a file-backed sign-in, without a model call.
+
+    The source refreshes the sign-in when its access token nears expiry. The refresh token rotates on
+    every refresh, so give one host's sign-in to exactly one home; see :mod:`nousergon_lib.spend.claude_oauth`.
+    """
+
+    meter: Literal["claude_oauth"]
+    #: The sign-in's home. The credential file is ``<home>/.claude/.credentials.json``; its lock, refresh
+    #: backoff and login-age files sit beside it. Only the account that runs the check should read it.
+    home: Annotated[str, Field(pattern=r"^/")]
+    #: The OAuth client id the sign-in was made with. The refresh sends it; it is an identifier, not a secret.
+    client_id: Annotated[str, Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")]
+    #: Length of the window published as ``weekly``.
+    window_minutes: Annotated[int, Field(gt=0)]
+    #: At this sign-in age the ``login`` measurement asks for a new sign-in.
+    login_warn_days: Annotated[float, Field(gt=0, le=365, allow_inf_nan=False)]
+    #: Bound on each HTTP request, and on the wait for the sign-in lock.
+    timeout_seconds: Annotated[float, Field(gt=0, le=60, allow_inf_nan=False)]
+    #: When a person last signed in (``claude auth login``), set by that person after signing in. The
+    #: credential file carries nothing that tells a new sign-in from a refresh, since both rotate the refresh
+    #: token, so the sign-in age only ever restarts from this field. Once set and not in the future it is the
+    #: sign-in date, whatever the sidecar says; until it is set, the oldest known age stands.
+    login_reset_at: AwareDatetime | None = None
+
+
 class PlanConfig(_Model):
     """One plan usage record and its fleet check, separate from dollar spend."""
 
@@ -146,7 +172,7 @@ class PlanConfig(_Model):
     cadence_minutes: Annotated[int, Field(gt=0)]
     grace_minutes: Annotated[int, Field(gt=0)]
     record: Annotated[str, Field(pattern=r"^s3://[^/]+/.+\.json$")]
-    source: Annotated[CodexPlanSource | ClaudePlanSource, Field(discriminator="meter")]
+    source: Annotated[CodexPlanSource | ClaudePlanSource | ClaudeOAuthSource, Field(discriminator="meter")]
 
 
 class LastRead(_Model):
