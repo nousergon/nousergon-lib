@@ -94,12 +94,15 @@ from nousergon_lib.github_http import api_json
 from nousergon_lib.github_repos import org_repos
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
+from nousergon_lib.step_log import step_log
 
 if TYPE_CHECKING:
     from psycopg2.extensions import cursor as Cursor
 
 TOKEN_ENV = "GITHUB_BILLING_TOKEN"  # noqa: S105 - an env var NAME, not a secret
 DATABASE_URL_ENV = "DATABASE_URL"
+#: The module's fixed name in each log line.
+COMPONENT = "actions-billing"
 
 #: The two forms GitHub documents for a line's date.
 USAGE_DATE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?")
@@ -402,10 +405,6 @@ def store(
     return refused
 
 
-def _log(step: str, run_id: str, **fields: object) -> None:
-    print(json.dumps({"component": "actions-billing", "step": step, "run_id": run_id, **fields}), flush=True)
-
-
 def _final_at(day: date, settle_hours: int) -> datetime:
     return datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(days=1, hours=settle_hours)
 
@@ -442,14 +441,14 @@ def measure(args: argparse.Namespace, run_id: str, now: datetime) -> list[Measur
         for day, usage in days.items():
             bill(day, usage, snapshots)
         grades = {day: grade_day(days.get(day, DayUsage()), cap) for day in window}
-        _log("read", run_id, repositories=len(current.repositories),
-             days={str(day): value for day, (value, _) in grades.items()})
+        step_log(COMPONENT, "read", run_id, repositories=len(current.repositories),
+                 days={str(day): value for day, (value, _) in grades.items()})
         if args.publish:
             reports = {day: (sum(days[day].minutes.values()), day_report(day, days[day], cap))
                        for day in window if grades[day][0] != "unknown"}
             refused = store(database_url, reports, run_id, observed_at)
             publish_rows(database_url, args.bucket, args.check_id, now)
-            _log("store", run_id, stored=len(reports) - len(refused), refused=[str(day) for day in refused])
+            step_log(COMPONENT, "store", run_id, stored=len(reports) - len(refused), refused=[str(day) for day in refused])
             for day, why in refused.items():
                 grades[day] = "unknown", f"not stored, {why}; {grades[day][1]}"
     return [

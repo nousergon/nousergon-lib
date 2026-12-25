@@ -81,12 +81,15 @@ from nousergon_lib.github_http import api_json
 from nousergon_lib.required_env import required_env
 from nousergon_lib.retired_uses import Unit, from_release, loaded_units
 from nousergon_lib.run_check import ATTENTION_EXIT, Measurement, run_check
+from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
 if TYPE_CHECKING:
     from psycopg2.extensions import cursor
 
 DAY = timedelta(days=1)
+#: The module's fixed name in each log line.
+COMPONENT = "success-share"
 #: A run that takes longer than this grades old figures.
 MAX_AGE = timedelta(hours=1)
 #: The last start before the days that are counted must lie in the day read before them. For a longer
@@ -625,10 +628,6 @@ def store(database_url: str, read: Mapping[str, tuple[str, Days]], components: S
     return rows
 
 
-def _log(step: str, run_id: str, **fields: object) -> None:
-    print(json.dumps({"component": "success-share", "step": step, "run_id": run_id, **fields}), flush=True)
-
-
 def undeclared(config: Config, units: Iterable[Unit], now: datetime) -> Measurement:
     """The timers a release installed that the config does not declare, and the excuses that excuse nothing.
 
@@ -665,7 +664,7 @@ def measure(config: Config, days: int, publish: bool, now: datetime) -> list[Mea
             read[name] = _read(component, end - days * DAY, end, now)
         except Exception as exc:  # noqa: BLE001 - reported as unknown, so one bad source stays in its own component
             failed[name] = failure_location(exc)
-    _log("read", run_id, read=len(read), failed=failed)
+    step_log(COMPONENT, "read", run_id, read=len(read), failed=failed)
     names = list(config.components)
     rows = (store(required_env("DATABASE_URL"), read, names) if publish
             else {name: merge({}, *read[name]) if name in read else {} for name in names})
@@ -692,7 +691,7 @@ def measure(config: Config, days: int, publish: bool, now: datetime) -> list[Mea
         _ = cast("_S3", importlib.import_module("boto3").client("s3")).put_object(
             Bucket=config.bucket, Key=f"{CHECKS_PREFIX}{config.check_id}/components.json",
             Body=json.dumps(body).encode(), ContentType="application/json")
-    _log("graded", run_id, stored=publish, states=Counter(str(row["state"]) for row in table))
+    step_log(COMPONENT, "graded", run_id, stored=publish, states=Counter(str(row["state"]) for row in table))
     return measured
 
 

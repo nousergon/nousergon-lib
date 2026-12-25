@@ -3,7 +3,8 @@
     python -m nousergon_lib.box_units --config FILE [--publish]
 
 Every systemd unit whose name starts with one of the configured prefixes is read in one
-``systemctl show``, with its state, memory and CPU, and printed as one document. A value
+``systemctl show``, with its state, memory and CPU, and each timer's last start in one
+``systemctl list-timers``, and printed as one document. A value
 that systemd or the kernel does not give is ``null``, never 0. A unit in a failed state is
 a row, not a finding: each component has its own alarm. Missing source data makes the
 single ``systemd-read`` measurement ``unknown``, never healthy, and
@@ -19,8 +20,8 @@ The config file is YAML (:class:`Config`)::
 
 Names come from both ``list-units`` and ``list-unit-files`` because systemd unloads a
 finished unit that nothing refers to. A template itself (``name@.service``, ``name@.timer``) is left out;
-its instances are kept. ``LastTriggerUSec`` is systemd's microseconds field, written
-``@<microseconds>``; the other timestamps are ``@<seconds>``.
+its instances are kept. ``show`` writes its timestamps as ``@<seconds>``, but not a timer's last start, which
+stays a local date whatever ``--timestamp`` says. So that one comes from ``list-timers``, in microseconds.
 
 Command lines, environments and unit text are never printed or stored: one JSON line per
 step names only a count and a state.
@@ -40,7 +41,7 @@ from pathlib import Path
 from typing import Annotated, Literal, Protocol, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
 from nousergon_lib import rehearsal
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
@@ -48,11 +49,11 @@ from nousergon_lib.host_release import CommandFailed, run_command, template
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
 
-#: The properties read for every unit, in one call. ``LastTriggerUSec`` is in microseconds.
+#: The properties read for every unit, in one call.
 PROPERTIES = (
     "Id", "LoadState", "ActiveState", "SubState", "Result", "UnitFileState", "InvocationID", "TriggeredBy",
     "ActiveEnterTimestamp", "StateChangeTimestamp", "ExecMainStartTimestamp", "ExecMainExitTimestamp",
-    "CPUUsageNSec", "MemoryCurrent", "TasksCurrent", "NRestarts", "ControlGroup", "LastTriggerUSec",
+    "CPUUsageNSec", "MemoryCurrent", "TasksCurrent", "NRestarts", "ControlGroup",
 )
 #: What systemd and the kernel write for a value they do not give.
 MISSING = frozenset({"", "[not set]", "infinity", "18446744073709551615"})
@@ -61,6 +62,18 @@ MEMINFO = Path("/proc/meminfo")
 Kind = Literal["service", "timer", "slice"]
 Nonempty = Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
 USEC = 1_000_000
+
+
+class _Timer(BaseModel):
+    """What ``systemctl list-timers`` says of one timer; ``last`` is in microseconds, null or 0 before its first start."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    unit: str
+    last: int | None = None
+
+
+_TIMERS = TypeAdapter(list[_Timer])
 
 
 class Config(BaseModel):
@@ -142,8 +155,8 @@ def _number(text: str | None) -> int | None:
     return number if number >= 0 else None
 
 
-def _timestamp(text: str | None, *, usec: bool = False) -> datetime | None:
-    """A ``@<n>`` timestamp, in seconds, or in microseconds with ``usec``: ``@0`` is missing."""
+def _timestamp(text: str | None) -> datetime | None:
+    """A ``@<seconds>`` timestamp; ``@0`` is missing."""
     value = _value(text)
     if value is None or not value.startswith("@"):
         return None
@@ -151,7 +164,7 @@ def _timestamp(text: str | None, *, usec: bool = False) -> datetime | None:
         count = float(value[1:])
         if not math.isfinite(count) or count <= 0:
             return None
-        return datetime.fromtimestamp(count / USEC if usec else count, timezone.utc)
+        return datetime.fromtimestamp(count, timezone.utc)
     except (ValueError, OverflowError, OSError):
         return None
 
@@ -192,7 +205,7 @@ def _host() -> Host:
                 mem_available_bytes=available)
 
 
-def _row(name: str, values: Mapping[str, str], now: datetime, cpus: int | None) -> Row:
+def _row(name: str, values: Mapping[str, str], now: datetime, cpus: int | None, last_trigger: datetime | None) -> Row:
     since = _timestamp(values.get("ActiveEnterTimestamp"))
     start = _timestamp(values.get("ExecMainStartTimestamp"))
     end = _timestamp(values.get("ExecMainExitTimestamp"))
@@ -214,7 +227,7 @@ def _row(name: str, values: Mapping[str, str], now: datetime, cpus: int | None) 
         enabled_state=_value(values.get("UnitFileState")), started_by=triggered.split() if triggered else None,
         invocation_id=_value(values.get("InvocationID")), since=_iso(since),
         changed=_iso(_timestamp(values.get("StateChangeTimestamp"))),
-        last_trigger=_iso(_timestamp(values.get("LastTriggerUSec"), usec=True)),
+        last_trigger=_iso(last_trigger),
         cpu_seconds=cpu, avg_cpu_share_pct=share,
         last_run_seconds=ran.total_seconds() if ran is not None else None,
         memory_current_bytes=_number(values.get("MemoryCurrent")),
@@ -239,6 +252,12 @@ def _names(prefixes: Sequence[str]) -> list[str]:
             if name.startswith(wanted) and name.endswith((".service", ".timer", ".slice")) and "@." not in name:
                 found.add(name)
     return sorted(found)
+
+
+def _last_triggers() -> dict[str, datetime]:
+    """When each timer that has started its unit last did so, by name."""
+    listed = _TIMERS.validate_json(run_command(["systemctl", "list-timers", "--all", "--output=json"]))
+    return {timer.unit: datetime.fromtimestamp(timer.last / USEC, timezone.utc) for timer in listed if timer.last}
 
 
 def _blocks(answer: str) -> list[dict[str, str]]:
@@ -271,7 +290,8 @@ def read_units(config: Config, now: datetime) -> tuple[Document, Measurement]:
                                   "--property=" + ",".join(PROPERTIES), "--", *names])
             blocks = _blocks(answer)
             by_id = {block["Id"]: block for block in blocks if _value(block.get("Id")) is not None}
-            rows = [_row(name, by_id[name], now, host.vcpus) for name in names if name in by_id]
+            triggers = _last_triggers() if any(name.endswith(".timer") for name in names) else {}
+            rows = [_row(name, by_id[name], now, host.vcpus, triggers.get(name)) for name in names if name in by_id]
             complete = len(blocks) == len(by_id) == len(names) and set(by_id) == set(names)
             detail = f"{len(rows)} units read" if complete else "systemd did not answer every unit"
     except (CommandFailed, OSError, ValueError) as exc:
