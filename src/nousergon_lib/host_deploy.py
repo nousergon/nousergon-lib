@@ -188,6 +188,10 @@ class Health(_Section):
     """What proves a release live, beyond what `host_release.Deployer.observe` proves of its units."""
 
     seconds: float = Field(default=120, gt=0, le=900)
+    #: How long after a release goes live two unhealthy runs in a row bring the release before it back
+    #: (`host_release.Watch`). Not for a product whose release changes its database: the older release may not
+    #: read what the newer one left. Without it an unhealthy release stays and is only reported.
+    watch_seconds: float = Field(default=0, ge=0, le=86400)
     #: Each must exit 0. A run with nothing else to do starts them without the deploy lock (`deploy_idle`).
     commands: tuple[Argv, ...] = ()
     #: Prints JSON with the `pid` that is ready and the configuration path (`release`) it started
@@ -503,6 +507,7 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
             group=stated.group,
             home=stated.home,
             health_seconds=stated.health.seconds,
+            watch_seconds=stated.health.watch_seconds,
             package=stated.package,
             lock_asset=stated.lock_asset,
             release_url_template=stated.release_url_template,

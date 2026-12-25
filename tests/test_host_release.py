@@ -439,6 +439,57 @@ def test_a_fresh_host_with_no_completed_pass_deploys_while_progress_health_still
     assert (progress["healthy"], progress["passed"]) == (False, False)
 
 
+def _upgraded(tmp_path: Path, watch_seconds: float) -> Host:
+    host = Host(tmp_path)
+    host.installs = replace(host.installs, watch_seconds=watch_seconds)
+    assert host.published() == ["ok"]
+    host.commit = "b" * 40
+    assert host.published() == ["ok"]
+    host.bad = {host.commit}
+    return host
+
+
+def test_a_release_that_goes_bad_after_it_went_live_stays_live(tmp_path: Path) -> None:
+    host = _upgraded(tmp_path, 3600)
+    assert host.published() == ["error"]
+    assert (host.root / "current").resolve().name == host.commit  # one red run can be the host's
+    host.bad = set()
+    assert host.published() == ["ok"]
+    host.bad = {host.commit}
+    assert host.published() == ["error"]  # not in a row
+    assert (host.root / "current").resolve().name == host.commit
+    status, summary = host.deployer().deploy()
+    assert (status, summary) == ("error", "bbbbbbbbbbbb went bad after its activation (health: health: slots unstarted); aaaaaaaaaaaa is back")
+    assert (host.root / "current").resolve().name == "a" * 40
+    assert host.running == str(host.root / "releases" / ("a" * 40) / "config/config.yaml")
+    assert host.held(host.commit)
+    host.bad = set()
+    assert host.published() == ["error"]  # held until a newer head
+    host.commit = "c" * 40
+    assert host.published() == ["ok"]
+
+
+@pytest.mark.parametrize(("watch_seconds", "later"), [(0, 0), (3600, 3601)], ids=["not watched", "after the watch"])
+def test_an_older_release_comes_back_onto_a_changed_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, watch_seconds: float, later: float
+) -> None:
+    host = _upgraded(tmp_path, watch_seconds)
+    now = deploy.time.time()
+    monkeypatch.setattr(deploy.time, "time", lambda: now + later)
+    assert [host.published() for _ in range(3)] == [["error"]] * 3
+    assert (host.root / "current").resolve().name == host.commit
+
+
+def test_a_fault_of_the_host_holds_the_release_that_was_watched(tmp_path: Path) -> None:
+    host = _upgraded(tmp_path, 3600)
+    host.bad = {"a" * 40, "b" * 40}
+    for _ in range(LIMIT + 2):
+        assert host.published() == ["error"]
+    record = deploy.Activation.read(host.root)
+    assert record and record.phase == "host_fault"
+    assert not host.held(host.commit)
+
+
 def test_of_two_concurrent_deploys_exactly_one_activates_and_the_other_exits_busy(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
