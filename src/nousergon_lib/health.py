@@ -265,7 +265,7 @@ def verify_fresh_s3(
             logger.warning(
                 "verify_fresh_s3: deliverable %r claims produced=True but "
                 "s3://%s/%s is absent — downgrading to produced=False "
-                "(config#3153 artifact-verified marker).",
+                "(artifact-verified marker).",
                 deliverable.name, bucket, deliverable.artifact_key,
             )
             return replace(
@@ -291,7 +291,7 @@ def verify_fresh_s3(
             logger.warning(
                 "verify_fresh_s3: deliverable %r claims produced=True but "
                 "s3://%s/%s was last modified %s (before this run's %s cutoff) "
-                "— downgrading to produced=False (config#3153).",
+                "— downgrading to produced=False.",
                 deliverable.name, bucket, deliverable.artifact_key, last_modified, cutoff,
             )
             return replace(
