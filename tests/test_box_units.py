@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -348,3 +349,25 @@ def test_two_environment_files_are_both_read(host: None, monkeypatch: pytest.Mon
              f"\nEnvironmentFiles={second} (ignore_errors=no)")
     _, measured, secrets = box_units.read_units(CONFIG, NOW)
     assert (measured.state, secrets.state) == ("ok", "attention")
+
+
+@pytest.mark.parametrize(("euid", "state"), [(1000, "ok"), (0, "unknown")])
+def test_a_file_behind_a_directory_closed_to_others_is_not_unknown_for_an_unprivileged_check(
+    host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, euid: int, state: str,
+) -> None:
+    """2026-12-25: the box's secrets directory is 0500 root, so a DynamicUser check got EACCES from stat on every run.
+    Unprivileged, the check is one of the other users, so what it cannot reach no other user can read; as root it can
+    reach everything, so the same refusal stays unknown."""
+    hidden = tmp_path / "box-secrets" / "env"
+    real_stat = os.stat
+
+    def refused(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if str(path) == str(hidden):
+            raise PermissionError(13, "Permission denied")
+        return real_stat(path, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(box_units.os, "stat", refused)
+    monkeypatch.setattr(box_units.os, "geteuid", lambda: euid)
+    recorded(monkeypatch, "example-worker@one.service", "", RUNNING + f"\nEnvironmentFiles={hidden} (ignore_errors=no)")
+    _, measured, secrets = box_units.read_units(CONFIG, NOW)
+    assert (measured.state, secrets.state) == ("ok", state)

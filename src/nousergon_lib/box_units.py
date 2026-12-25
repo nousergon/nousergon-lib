@@ -30,8 +30,10 @@ other users can read. A literal credential is a URL with its password, or a valu
 (ending in TOKEN, SECRET, SECRET_KEY, ACCESS_KEY, API_KEY, PRIVATE_KEY, PASSWORD, PASSWD, PASS or DSN) that is not a
 pointer. A pointer is a path, an SSM or ARN name or a reference (``$VAR``, a ``%`` specifier). A key whose value is
 the bare name of a credential that the job looks up (``EXAMPLE_CREDENTIAL_SECRET=ROUTER_CONSUMER_X``) is listed in
-``pointer_keys``: no rule tells such a name from a password in capitals, so the config says which keys hold names. A file that others can read but holds no literal credential
-is fine; one that cannot be read leaves the measurement unknown. The values are compared in memory only; the
+``pointer_keys``: no rule tells such a name from a password in capitals, so the config says which keys hold names.
+A file that others can read but holds no literal credential is fine; one that cannot be read leaves the measurement
+unknown. Run unprivileged, the check is itself one of the other users, so a file it cannot reach at all, behind a
+directory closed to others, is one no other user can read either. The values are compared in memory only; the
 finding names the unit and the kind.
 
 Command lines, environments and unit text are never printed or stored: one JSON line per
@@ -346,6 +348,11 @@ def _secret_findings(values: Mapping[str, str], pointer_keys: frozenset[str]) ->
             mode = os.stat(path).st_mode
         except FileNotFoundError:
             readable = readable and "ignore_errors=yes" in flags  # an optional file that is absent is fine
+            continue
+        except PermissionError:
+            # Run unprivileged, as a systemd DynamicUser is, this check is one of the other users: a file it cannot
+            # even reach (a 0500 root directory on the way) is one no other user can read either.
+            readable = readable and os.geteuid() != 0
             continue
         except OSError:
             readable = False
