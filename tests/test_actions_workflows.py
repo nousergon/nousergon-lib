@@ -694,6 +694,13 @@ def test_today_stops_at_the_cutoff_and_such_a_run_is_not_cached(github, state):
     assert "from 35 so far" in later["today"].detail
 
 
+def test_a_job_that_ended_but_still_says_in_progress_closes_its_day(github, capsys):
+    github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 600), job(2, YESTERDAY, 60) | {"status": "in_progress"}])
+    assert measure()["day:2030-03-03"].state == "ok"
+    day = details(capsys)["days/2030-03-03.json"]
+    assert (day["total_minutes"], day["unfinished_jobs"]) == (11, 0)
+
+
 def test_a_settled_day_with_an_unfinished_job_gives_no_total(github, capsys):
     github.run("private-a", YESTERDAY, [job(1, YESTERDAY, 600), job(2, YESTERDAY + timedelta(hours=23), None)])
     fact = measure()["day:2030-03-03"]
