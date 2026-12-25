@@ -198,7 +198,7 @@ import sys
 import tempfile
 import tomllib
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -1165,7 +1165,7 @@ except ImportError:  # pragma: no cover - Python < 3.11
 _MIN_LITERAL = 3
 
 
-def _seq_literals(seq) -> frozenset[str] | None:
+def _seq_literals(seq: Iterable[tuple[object, object]]) -> frozenset[str] | None:
     """Strings at least one of which every match of parsed ``seq`` contains,
     or ``None`` when none can be named. Exact by construction: only items
     every match must pass through are used (top-level LITERAL runs, a BRANCH
