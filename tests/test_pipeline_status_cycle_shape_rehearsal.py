@@ -255,11 +255,10 @@ def test_the_prefix_matches_the_phase_registry_literal():
     assert REHEARSAL_EXECUTION_PREFIX == PHASE_PREFIX
 
 
-# ── alpha-engine-config-I9051: the launch-time skip set is on the record ─────
+# ── The launch-time skip set is on the record ────────────────────────────────
 
-#: The flags ``watch-rerun-2026-08-22-3`` was launched with, as named in
-#: alpha-engine-config-I9051 (``describe-execution`` 2026-08-28 counted 23 and
-#: the issue names 22 of them, so only those 22 are used here).
+#: The flags such a rerun is launched with. Only the skip flags the launcher
+#: actually threads into the execution input are used here.
 _RERUN_SKIPS_20260822 = (
     "skip_aggregate_costs",
     "skip_backtester",

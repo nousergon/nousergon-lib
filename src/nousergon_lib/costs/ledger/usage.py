@@ -65,6 +65,31 @@ def readings_from(record: Mapping[str, object], models: Mapping[str, str]) -> li
     return out
 
 
+#: The weekly-window record :mod:`nousergon_lib.spend.plan` writes (the Codex plan meter).
+WEEKLY_WINDOW_SCHEMA = "codex-usage/1"
+
+
+def plan_rows(plan: Mapping[str, object]) -> Mapping[str, object]:
+    """The record in the plan meters' ``generated_at``/``rows`` shape. Pure.
+
+    A ``codex-usage/1`` record states one weekly window: its ``meter.observed_at`` (or ``utc``) is when
+    it was read, ``weekly.used_percent`` and ``weekly.resets_at`` are the reading, and a meter that is
+    stale or not ``measured`` gives a stale row, never a reading. Any other record is returned as it is."""
+    if plan.get("schema") != WEEKLY_WINDOW_SCHEMA:
+        return plan
+    meter = plan.get("meter")
+    empty: Mapping[str, object] = {}
+    m = cast(Mapping[str, object], meter) if isinstance(meter, Mapping) else empty
+    weekly = plan.get("weekly")
+    w = cast(Mapping[str, object], weekly) if isinstance(weekly, Mapping) else None
+    row: Row = {
+        "weekly_pct": w.get("used_percent") if w is not None else None,
+        "weekly_resets_at": w.get("resets_at") if w is not None else None,
+        "stale": bool(m.get("stale")) or m.get("confidence") != "measured",
+    }
+    return {"generated_at": m.get("observed_at") or plan.get("utc"), "rows": [row] if w is not None else []}
+
+
 def live_pct(plan: Mapping[str, object] | None, now: datetime) -> tuple[float, datetime, datetime] | None:
     """The meter record's newest reading: (``used_percent``, read at, week resets at).
 
@@ -73,6 +98,7 @@ def live_pct(plan: Mapping[str, object] | None, now: datetime) -> tuple[float, d
     week it states gives ``None``, so stale data never reaches the page as a reading."""
     if plan is None:
         return None
+    plan = plan_rows(plan)
     at = ts(plan.get("generated_at"))
     if at is None or plan.get("stale"):
         return None

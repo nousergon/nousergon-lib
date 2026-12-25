@@ -1,11 +1,10 @@
 """The protections `crucible/morning.py` carries that this package did not.
 
-`shared-code-policy` §3.1: a fork is closed only onto a destination that is
-already a SUPERSET of it. These are the guards enumerated on the fork before
-the migration (`alpha-engine-config-I10953`), each asserted here so the
-migration lands on a library that is at least as strong — and so a later
-simplification of any of them fails a test that names the incident rather than
-reading as tidying.
+A fork is closed only onto a destination that is already a SUPERSET of it.
+These are the guards enumerated on the fork before the migration, each asserted
+here so the migration lands on a library that is at least as strong — and so a
+later simplification of any of them fails a test rather than reading as
+tidying.
 
 Each test names the fork behaviour it is importing, not just the API.
 """
@@ -33,7 +32,7 @@ def _board(rows):
 
 
 # ---------------------------------------------------------------------------
-# moved_since: a schedule phase is not a move (alpha-engine-config-I10872)
+# moved_since: a schedule phase is not a move
 
 
 def _running_either_side(before, after):
@@ -44,8 +43,8 @@ def _running_either_side(before, after):
 
 
 def test_a_row_transient_in_either_reading_is_deferred_not_counted_as_a_move():
-    """I10872: 30 RUNNING rows were counted as having moved. Correct, and news
-    about nothing."""
+    """A row still starting or arming has not moved. Correct, and news about
+    nothing."""
     previous = _board([{"id": "a", "state": "UNMET", "component_state": "RUNNING"}])
     current = _board([{"id": "a", "state": "MET", "component_state": "IDLE"}])
     result = moved_since(
@@ -137,7 +136,7 @@ def test_a_deferred_count_over_an_unreadable_previous_is_None_never_zero():
 def test_every_stale_branch_opens_with_the_callers_prefix(generated_at):
     """A live surface's first line is recognised by its first word; changing it
     as a side effect of consolidating two implementations is the un-shipped
-    behaviour `shared-code-policy` §3.1 is about."""
+    behaviour the superset rule is about."""
     line = staleness(
         generated_at=generated_at,
         now=NOW,

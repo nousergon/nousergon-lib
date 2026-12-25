@@ -621,6 +621,51 @@ def test_meter_only_config_produces_rows_from_the_meters(world: tuple[FakeS3, Fa
     assert rows["alpha"]["meter_pct"] == 42.0
 
 
+def weekly_window_record(pct: float | None = 61.0, at: datetime = IN_WINDOW, **meter: object) -> dict[str, object]:
+    """The Codex plan meter's record (nousergon_lib.spend.plan, schema codex-usage/1)."""
+    return {
+        "schema": "codex-usage/1",
+        "utc": at.isoformat(),
+        "reason": None,
+        "meter": {"observed_at": at.isoformat(), "confidence": "measured", "stale": False, **meter},
+        "weekly": {
+            "used_percent": pct,
+            "resets_at": "2026-03-21T00:00:00+00:00",
+            "week_start": "2026-03-14T00:00:00+00:00",
+        },
+    }
+
+
+def test_a_weekly_window_record_is_a_meter_reading(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    s3.add(BUCKET, "alpha.json", plan_record(42.0))
+    s3.add(BUCKET, "beta.json", weekly_window_record(61.0))
+    lg = ledger(tmp, s3, db, usage=meter_only_spec("alpha", "beta"))
+    assert [(r.model, r.meter_pct, r.backstop_pct) for r in usage_readings(lg)] == [
+        ("alpha", 42.0, 95.0),
+        ("beta", 61.0, 95.0),
+    ]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        weekly_window_record(at=IN_WINDOW - timedelta(hours=3)),
+        weekly_window_record(pct=None),
+        weekly_window_record(stale=True),
+        weekly_window_record(confidence="estimated"),
+        {**weekly_window_record(), "weekly": None},
+    ],
+)
+def test_a_stale_weekly_window_record_never_becomes_a_reading(
+    world: tuple[FakeS3, FakeDb, Path], record: dict[str, object]
+) -> None:
+    s3, db, tmp = world
+    s3.add(BUCKET, "beta.json", record)
+    lg = ledger(tmp, s3, db, usage=meter_only_spec("beta"))
+    assert usage_readings(lg) == []
+
+
 @pytest.mark.parametrize(
     "record",
     [
