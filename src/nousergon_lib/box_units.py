@@ -32,8 +32,8 @@ pointer. A pointer is a path, an SSM or ARN name or a reference (``$VAR``, a ``%
 the bare name of a credential that the job looks up (``EXAMPLE_CREDENTIAL_SECRET=ROUTER_CONSUMER_X``) is listed in
 ``pointer_keys``: no rule tells such a name from a password in capitals, so the config says which keys hold names.
 A file that others can read but holds no literal credential is fine; one that cannot be read leaves the measurement
-unknown. Run unprivileged, the check is itself one of the other users, so a file it cannot reach at all, behind a
-directory closed to others, is one no other user can read either. The values are compared in memory only; the
+unknown, unless the check, run unprivileged, cannot reach it because a directory on its way belongs to root, gives
+no search to its group or others and carries no ACL: no user but root reaches that file. The values are compared in memory only; the
 finding names the unit and the kind.
 
 Command lines, environments and unit text are never printed or stored: one JSON line per
@@ -43,6 +43,7 @@ step names only a count and a state.
 from __future__ import annotations
 
 import argparse
+import errno
 import importlib
 import json
 import math
@@ -328,6 +329,34 @@ def _file_holds_credential(path: str, pointer_keys: frozenset[str]) -> bool:
         for pair in shlex.split(line.strip().removeprefix("export "))[:1]), pointer_keys)
 
 
+def _behind_root_only_directory(path: str) -> bool:
+    """Whether a file this process may not reach sits behind a directory that only root can search.
+
+    The directory that refused is the first ancestor of the file's real path whose child cannot be read: it must
+    belong to root, give no search to its group or to others, and carry no ACL. Then no user but root reaches the file,
+    whatever its own mode. Anything else, such as a group that may search it, leaves the file unmeasured."""
+    real = Path(os.path.realpath(path))
+    for directory, child in zip(real.parents[::-1], [*real.parents[::-1][1:], real]):
+        try:
+            _ = os.stat(child)
+        except PermissionError:
+            try:
+                status = os.stat(directory)
+            except OSError:
+                return False
+            try:
+                _ = os.getxattr(directory, "system.posix_acl_access")
+            except OSError as exc:
+                if exc.errno != errno.ENODATA:
+                    return False  # the ACL can't be read
+            else:
+                return False  # it carries an ACL
+            return status.st_uid == 0 and not status.st_mode & (stat.S_IXGRP | stat.S_IXOTH)
+        except OSError:
+            return False
+    return False
+
+
 def _secret_findings(values: Mapping[str, str], pointer_keys: frozenset[str]) -> tuple[list[str], bool]:
     """What in one unit exposes a credential, by kind only, and whether every part could be read.
 
@@ -350,9 +379,7 @@ def _secret_findings(values: Mapping[str, str], pointer_keys: frozenset[str]) ->
             readable = readable and "ignore_errors=yes" in flags  # an optional file that is absent is fine
             continue
         except PermissionError:
-            # Run unprivileged, as a systemd DynamicUser is, this check is one of the other users: a file it cannot
-            # even reach (a 0500 root directory on the way) is one no other user can read either.
-            readable = readable and os.geteuid() != 0
+            readable = readable and _behind_root_only_directory(path)
             continue
         except OSError:
             readable = False
