@@ -36,7 +36,9 @@ or over 1,000 is split in half, again and again, down to one second. A sequence 
 only when every page reports the same ``total_count`` and the items received are exactly that many;
 the items are then counted once each by id, as a re-run can list a job again. Anything else, an HTTP
 or network failure, or an answer of the wrong shape makes that repository's figures **unknown**,
-never zero, and with it the window's total. Unknown never grades ``ok``.
+never zero, and with it the window's total. Unknown never grades ``ok``. What was counted is still a
+lower bound: a day, a repository or today's pace whose counted minutes are already over the cap grades
+``attention``, as no unread minute can bring it back under. Such a day is not stored as final.
 
 **Completeness.** The count of private and internal repositories listed is compared with the
 organization's own count of private repositories (``total_private_repos``, else
@@ -58,13 +60,14 @@ This module declares what must be measured and measures it; the verdict, the rec
 status come from :func:`nousergon_lib.run_check.run_check`. The keys:
 
 * ``day:DATE``, the settled day: its total minutes against ``--daily-cap``. ``attention`` over it,
-  else ``ok``; ``unknown`` if any repository is, if repositories are hidden, or while a job is unfinished.
+  else ``ok``. If any repository is unknown, repositories are hidden, or a job is unfinished, it is
+  ``attention`` when the minutes counted are already over the cap, else ``unknown``.
 * ``today``: today's minutes so far times ``1440 / minutes elapsed in the UTC day``, against the cap,
   ``attention`` when that projection is over it. In the first hour nothing is projected: ``ok`` with
   the minutes so far, saying so, unless they are already over the cap.
 * ``repo:NAME`` for each ``--repo-cap NAME=N``: that repository's settled-day minutes against ``N``.
   ``unknown`` when it is not a non-public repository of the organization that the token can see, was
-  not measured that day, or has a job unfinished.
+  not measured that day, or has a job unfinished while its minutes counted are not over ``N``.
 
 The record's day row holds ``today``: the minutes so far today. It is left out when the run started
 on a later UTC day than the one measured. The full figures are in two detail documents,
@@ -567,12 +570,18 @@ def _notes(figures: WindowFigures) -> str:
     return "".join(f"; {note}" for note in notes)
 
 
+def _bound(at_least: float, cap: float) -> State:
+    """The state of a figure known only from below: over the cap is over, anything else unknown. Pure."""
+    return "attention" if at_least > cap else "unknown"
+
+
 def grade_day(figures: WindowFigures, cap: int, usd_per_minute: float | None) -> tuple[State, str]:
-    """The settled day against the cap. Pure."""
+    """The settled day against the cap. Pure. A day not fully read is unknown, unless what was counted is
+    already over the cap: a lower bound past the cap is over, whatever the rest holds."""
     if not figures.complete:
-        return "unknown", f"{_unknown_text(figures)}, cap {cap:,}"
+        return _bound(figures.minutes, cap), f"{_unknown_text(figures)}, cap {cap:,}"
     if figures.unfinished:
-        return "unknown", (
+        return _bound(figures.minutes, cap), (
             f"{figures.unfinished} jobs not finished after the settle time; "
             f"at least {figures.minutes:,} minutes counted, cap {cap:,}"
         )
@@ -589,9 +598,12 @@ def projection(minutes: int, window: Window) -> float | None:
 
 
 def grade_today(figures: WindowFigures, window: Window, cap: int, usd_per_minute: float | None) -> tuple[State, str]:
-    """Today's pace against the cap. Pure."""
+    """Today's pace against the cap. Pure. Not fully read, it is unknown unless the minutes counted so far,
+    or their pace, are already over the cap."""
     if not figures.complete:
-        return "unknown", f"{_unknown_text(figures)} so far, cap {cap:,}"
+        pace = projection(figures.minutes, window)
+        text = f"{_unknown_text(figures)} so far" + ("" if pace is None else f", on pace for at least {pace:,.0f}")
+        return _bound(max(pace or 0.0, figures.minutes), cap), f"{text}, cap {cap:,}"
     so_far = figures.minutes
     projected = projection(so_far, window)
     if projected is None:
@@ -618,7 +630,10 @@ def grade_repo(
         return "unknown", "not measured that day: it was not then a private repository the token could see"
     one = figures.repos[found]
     if one.unfinished_jobs:
-        return "unknown", f"{one.unfinished_jobs} jobs not finished after the settle time, cap {cap:,}"
+        return _bound(one.minutes, cap), (
+            f"{one.unfinished_jobs} jobs not finished after the settle time; "
+            f"at least {_money(one.minutes, usd_per_minute)}, cap {cap:,}"
+        )
     return ("attention" if one.minutes > cap else "ok"), f"{_money(one.minutes, usd_per_minute)}, cap {cap:,}"
 
 
@@ -630,7 +645,7 @@ def detail(
     def usd(minutes: float | None) -> float | None:
         return None if minutes is None or usd_per_minute is None else round(minutes * usd_per_minute, 2)
 
-    # A settled day with a job still unfinished is graded unknown, so its total is not given either.
+    # A settled day with a job still unfinished is not final (unknown, or over on a lower bound), so it has no total.
     complete = figures.complete and not (window.settled and figures.unfinished)
     total = figures.minutes if complete else None
     workflows = [
@@ -889,7 +904,8 @@ def measure(args: argparse.Namespace, now: datetime, alerts: AlertsModule | None
         publish=args.publish,
     )
     if args.publish and state_dir is not None:
-        keep = settled if stored is None and day_state != "unknown" else None
+        # Only a day read in full is final: one graded over on a lower bound is read again next run.
+        keep = settled if stored is None and settled.complete and not settled.unfinished else None
         save_state(state_dir, check_id, cache, day.start.date(), keep, today.start.date())
     if today_state == "attention" and alerts is not None and args.publish and state_dir is not None:
         outcome = page_once(alerts, state_dir / f"{check_id}-pages.json", today.start.date(), today_text, check_id)
