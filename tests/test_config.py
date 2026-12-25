@@ -1,6 +1,6 @@
 """Tests for ``nousergon_lib.config.resolve_experiment_config`` — the canonical
-experiment-package-first config resolver lifted from the five inline copies
-(alpha-engine-config#1157).
+experiment-package-first config resolver, one copy in place of the inline
+copies each module used to carry.
 
 The search-order consensus under test (per config root, then repo-local):
 
@@ -8,9 +8,9 @@ The search-order consensus under test (per config root, then repo-local):
   2. ``<root>/<subdir>/<file>``                      (legacy top-level)
   3. repo-local fallback(s)
 
-config roots = ``~/alpha-engine-config`` then ``<repo_root>/../alpha-engine-config``
-(+ ``$GITHUB_WORKSPACE/alpha-engine-config`` when opted in). ``exp`` defaults to
-``$ALPHA_ENGINE_EXPERIMENT_ID`` or ``reference``.
+config roots = ``$NOUSERGON_CONFIG_ROOT`` when set, else the home config-repo
+checkout then the one beside the repo (+ ``$GITHUB_WORKSPACE``'s copy when
+opted in). ``exp`` defaults to ``$ALPHA_ENGINE_EXPERIMENT_ID`` or ``reference``.
 """
 
 from __future__ import annotations
