@@ -20,8 +20,13 @@ file with any other meter on the host that follows the same protocol:
 * **A dry run sends no refresh and writes nothing.** Without ``publish`` the read uses the stored access
   token if it still works and otherwise reports that a refresh is needed; it takes no lock and writes no file.
 * **A login-age sidecar.** ``.credentials.login-meta.json`` records when the sign-in behind the token
-  was made. The credential file carries no issue time, so a credential file changed by anything but a
-  refresh is taken as a new sign-in, dated by its modification time.
+  was made. Nothing in the credential file tells a new sign-in from a refresh (both rotate the refresh
+  token, and Claude Code refreshes the shared file without touching the sidecar), so a changed file never
+  restarts the age. The age restarts only from ``login_reset_at`` in the config, which the person who signed
+  in sets. Until then the oldest known age stands, so the warning can come early but never late.
+* **No signal splits a refresh from its save.** From the refresh request until its answer is saved,
+  SIGTERM, SIGINT and SIGHUP are held and delivered afterwards. An exception in the save, including an
+  interrupt, tries the save once more and, failing that, marks the spent token before it propagates.
 
 It reaches exactly two endpoints, both account calls that spend no plan quota: the usage read and the
 token refresh. :func:`check_endpoint_allowed` refuses every other Anthropic or Claude URL before a byte
@@ -36,7 +41,9 @@ import json
 import logging
 import math
 import os
+import signal
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -46,6 +53,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from types import FrameType
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
@@ -433,15 +441,15 @@ def _post_refresh(
         answer = _object(json.loads(reply.body))
     except ValueError:
         answer = {}
-    if not isinstance(answer.get("access_token"), str) or not answer["access_token"]:
-        raise _RefreshFailed("failed", "refresh failed (no access_token or expires_in in the answer)", None)
+    access = answer.get("access_token")
     expires_in = _number(answer.get("expires_in"))
-    if expires_in is None or not 0 < expires_in <= _MAX_EXPIRES_IN_SECONDS:
+    has_access = isinstance(access, str) and bool(access)
+    if not has_access or expires_in is None or not 0 < expires_in <= _MAX_EXPIRES_IN_SECONDS:
         # The server may already have rotated the refresh token: hand it back so it is saved, not lost.
         rotated = answer.get("refresh_token")
         summary = (
             "refresh failed (no access_token or expires_in in the answer)"
-            if expires_in is None
+            if not has_access or expires_in is None
             else "refresh failed (expires_in out of range)"
         )
         raise _RefreshFailed(
@@ -449,23 +457,20 @@ def _post_refresh(
             summary,
             None,
             rotated=rotated if isinstance(rotated, str) and rotated else None,
-            access=cast(str, answer["access_token"]),
+            access=access if isinstance(access, str) and access else None,
         )
     return answer
 
 
-def _record_refresh_mtime(credentials: Path, prior_mtime_ns: int) -> None:
-    """After a refresh rewrote the file, remember the mtime it left, so a later different mtime means a new sign-in.
+def _record_refresh_mtime(credentials: Path) -> None:
+    """After a refresh rewrote the file, record the mtime it left in the sidecar, and nothing else.
 
-    If the sidecar does not hold ``prior_mtime_ns``, a sign-in replaced the file before this refresh: record it
-    as a new sign-in first, or overwriting the mtime would erase the only evidence of it.
+    This module does not read the mtime as a sign-in. An existing meter on the same host does, so keeping it
+    current stops that meter from taking this refresh for a new sign-in and restarting the age.
     """
     meta = _read_json(login_meta_path(credentials))
     if not meta:
         return  # No sidecar yet: track_login records the first sighting.
-    if meta.get("cred_mtime_ns") != prior_mtime_ns:
-        issued = datetime.fromtimestamp(prior_mtime_ns / 1e9, timezone.utc)
-        meta: dict[str, object] = {"issued_at": issued.isoformat(), "estimated": False, "alerted_at": None}
     meta["cred_mtime_ns"] = credentials.stat().st_mtime_ns
     write_atomically(login_meta_path(credentials), meta)
 
@@ -479,7 +484,7 @@ def _save_failed(backoff: dict[str, object], mtime_ns: int) -> bool:
     return backoff.get("needs_sign_in") is True and backoff.get("cred_mtime_ns") == mtime_ns
 
 
-def _after_save(credentials: Path, prior_mtime_ns: int, *, clear_backoff: bool = True) -> None:
+def _after_save(credentials: Path, *, clear_backoff: bool = True) -> None:
     """Upkeep once the rotated sign-in is saved. None of it may fail the read: the sign-in is already safe."""
     try:
         _fsync_dir(credentials.parent)
@@ -491,7 +496,7 @@ def _after_save(credentials: Path, prior_mtime_ns: int, *, clear_backoff: bool =
         except OSError as exc:
             _log.warning("refresh backoff not cleared after a refresh (%s)", type(exc).__name__)
     try:
-        _record_refresh_mtime(credentials, prior_mtime_ns)
+        _record_refresh_mtime(credentials)
     except Exception as exc:  # noqa: BLE001 - log only the type; the next run's track_login re-dates the sign-in
         _log.warning("login-age sidecar not updated after a refresh (%s)", type(exc).__name__)
 
@@ -590,6 +595,66 @@ def _refresh_locked(
         if usable:
             return False, message
         raise SignInError("failed", message) from None
+    with _signals_held():
+        return _send_and_save(
+            source, now, credentials, transport, data, oauth, refresh_token, scopes, usable, prior_failures, fd, tmp
+        )
+
+
+#: Held from a refresh request until its answer is saved: each is how a supervisor or a person stops the meter.
+_HELD_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+@contextmanager
+def _signals_held() -> Generator[None]:
+    """Hold SIGTERM, SIGINT and SIGHUP until the block ends, then deliver each one that came, once.
+
+    The refresh token is spent the moment the server accepts the refresh, so a stop between that and the
+    save would lose the only copy of the new one. Handlers can be swapped only on the main thread, and only
+    for signals whose handler Python set; elsewhere the block runs unprotected and the save's own
+    ``BaseException`` handling is the guard.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    arrived: list[int] = []
+
+    def hold(signum: int, _frame: FrameType | None) -> None:
+        if signum not in arrived:
+            arrived.append(signum)
+
+    previous: dict[int, Callable[[int, FrameType | None], object] | int] = {}
+    for held in _HELD_SIGNALS:
+        handler = signal.getsignal(held)
+        if handler is None:
+            continue
+        previous[held] = handler
+        signal.signal(held, hold)
+    try:
+        yield
+    finally:
+        for held, handler in previous.items():
+            signal.signal(held, handler)
+        for signum in arrived:
+            signal.raise_signal(signum)
+
+
+def _send_and_save(
+    source: ClaudeOAuthSource,
+    now: datetime,
+    credentials: Path,
+    transport: Transport,
+    data: dict[str, object],
+    oauth: dict[str, object],
+    refresh_token: str,
+    scopes: list[str],
+    usable: bool,
+    prior_failures: int,
+    fd: int,
+    tmp: str,
+) -> tuple[bool, str | None]:
+    """Send the refresh and save what it returns. The caller holds the lock and the stop signals."""
+    prior_mtime_ns = credentials.stat().st_mtime_ns
     try:
         answer = _post_refresh(refresh_token, scopes, source.client_id, now, source.timeout_seconds, transport)
     except _RefreshFailed as exc:
@@ -598,12 +663,12 @@ def _refresh_locked(
             # Never throw a rotated refresh token away: save it already expired, so the next refresh sends it.
             kept = {
                 **oauth,
-                "accessToken": exc.access,
+                "accessToken": exc.access if exc.access is not None else oauth.get("accessToken"),
                 "refreshToken": exc.rotated,
                 "expiresAt": int(now.timestamp() * 1000),
             }
             _save_refreshed(fd, tmp, credentials, {**data, "claudeAiOauth": kept}, prior_mtime_ns, now)
-            _after_save(credentials, prior_mtime_ns, clear_backoff=False)
+            _after_save(credentials, clear_backoff=False)
             saved = True
         else:
             _discard_temp(fd, tmp)
@@ -617,13 +682,12 @@ def _refresh_locked(
             "last_error": exc.summary,
         }
         message = f"{exc.summary}; failure {failures}, next attempt after {_stamp(next_at)}"
+        try:
+            write_atomically(backoff_path(credentials), backoff_record)
+        except Exception as backoff_exc:  # noqa: BLE001 - keep the refresh's own outcome; log only the type
+            _log.warning("refresh backoff not written (%s)", type(backoff_exc).__name__)
         if saved:
-            try:
-                write_atomically(backoff_path(credentials), backoff_record)
-            except Exception as backoff_exc:  # noqa: BLE001 - the new token is saved; log only the type
-                _log.warning("refresh backoff not written (%s)", type(backoff_exc).__name__)
             return True, message
-        write_atomically(backoff_path(credentials), backoff_record)
         if usable:
             return False, message
         raise SignInError(exc.kind, message) from None
@@ -642,68 +706,109 @@ def _refresh_locked(
     if isinstance(granted, str) and granted.strip():
         oauth["scopes"] = granted.split()
     _save_refreshed(fd, tmp, credentials, {**data, "claudeAiOauth": oauth}, prior_mtime_ns, now)
-    _after_save(credentials, prior_mtime_ns)
+    _after_save(credentials)
     return True, None
 
 
 def _save_refreshed(
     fd: int, tmp: str, credentials: Path, data: Mapping[str, object], prior_mtime_ns: int, now: datetime
 ) -> None:
-    """Save a sign-in the server already rotated. If that fails, mark the spent token so no process resends it."""
+    """Save a sign-in the server already rotated: the old refresh token is spent, so this is the only copy.
+
+    On any failure, an interrupt included, it tries once more with a new temporary file; if that fails too,
+    it marks the spent token so no process resends it. An interrupt is re-raised after either, saved or not.
+    """
     try:
         _finish_write(fd, tmp, credentials, data)
-    except Exception as exc:  # noqa: BLE001 - the refresh token is spent; any failure here needs a new sign-in
-        message = f"refresh succeeded but the sign-in could not be saved ({type(exc).__name__}); sign in again"
-        try:
-            write_atomically(
-                backoff_path(credentials),
-                {
-                    "needs_sign_in": True,
-                    "cred_mtime_ns": prior_mtime_ns,
-                    "last_attempt_at": now.isoformat(),
-                    "last_error": message,
-                },
-            )
-        except Exception as marker_exc:  # noqa: BLE001 - log only the type
-            _log.warning("could not mark the spent refresh token (%s)", type(marker_exc).__name__)
-        raise SignInError("refused", message) from None
-
-
-def _current_login_meta(credentials: Path, now: datetime, *, write: bool) -> dict[str, object]:
-    mtime_ns = credentials.stat().st_mtime_ns
-    meta: dict[str, object] = _read_json(login_meta_path(credentials))
-    if not meta.get("issued_at"):
-        meta = {"issued_at": now.isoformat(), "estimated": True, "cred_mtime_ns": mtime_ns, "alerted_at": None}
-    elif meta.get("cred_mtime_ns") != mtime_ns:
-        issued = datetime.fromtimestamp(mtime_ns / 1e9, timezone.utc)
-        meta = {"issued_at": issued.isoformat(), "estimated": False, "cred_mtime_ns": mtime_ns, "alerted_at": None}
+        return
+    except BaseException as exc:  # noqa: BLE001 - an interrupt here would otherwise lose the rotated token
+        first = exc
+    try:
+        again_fd, again_tmp = _open_temp(credentials.parent)
+        _finish_write(again_fd, again_tmp, credentials, data)
+    except BaseException as again_exc:  # noqa: BLE001 - fall through to the marker; the first failure is reported
+        _log.warning("second save of the rotated sign-in failed (%s)", type(again_exc).__name__)
     else:
-        return meta
-    if write:
-        write_atomically(login_meta_path(credentials), meta)
-    return meta
+        if not isinstance(first, Exception):
+            raise first
+        return
+    message = f"refresh succeeded but the sign-in could not be saved ({type(first).__name__}); sign in again"
+    try:
+        write_atomically(
+            backoff_path(credentials),
+            {
+                "needs_sign_in": True,
+                "cred_mtime_ns": prior_mtime_ns,
+                "last_attempt_at": now.isoformat(),
+                "last_error": message,
+            },
+        )
+    except BaseException as marker_exc:  # noqa: BLE001 - log only the type; the first failure still propagates
+        _log.warning("could not mark the spent refresh token (%s)", type(marker_exc).__name__)
+    if not isinstance(first, Exception):
+        raise first
+    raise SignInError("refused", message) from None
+
+
+def _next_login_meta(
+    meta: dict[str, object], mtime_ns: int, now: datetime, reset_at: datetime | None
+) -> dict[str, object] | None:
+    """The sidecar as it should now read, or ``None`` when it already does.
+
+    The rule fails toward an early warning. A changed credential file is not taken as a new sign-in,
+    because a refresh (ours, or Claude Code's on the shared file) changes it the same way. Only
+    ``reset_at`` (the config's ``login_reset_at``, set by the person who signed in) restarts the age: it
+    replaces a first-sighting estimate, or an older recorded sign-in, once it is not in the future.
+    """
+    issued = _aware(meta.get("issued_at"))
+    if issued is None:
+        return {"issued_at": now.isoformat(), "estimated": True, "cred_mtime_ns": mtime_ns, "alerted_at": None}
+    if reset_at is not None and reset_at <= now and (issued < reset_at or meta.get("estimated") is True):
+        if issued != reset_at or meta.get("estimated") is not False:
+            return {
+                "issued_at": reset_at.isoformat(),
+                "estimated": False,
+                "cred_mtime_ns": mtime_ns,
+                "alerted_at": None,
+            }
+    if meta.get("cred_mtime_ns") != mtime_ns:
+        return {**meta, "cred_mtime_ns": mtime_ns}  # keeps issued_at and alerted_at as they are
+    return None
 
 
 def track_login(source: ClaudeOAuthSource, now: datetime, *, write: bool = True) -> LoginAge | None:
-    """Read and keep current the login-age sidecar, under the sign-in lock.
+    """Read the login-age sidecar and keep it current; see :func:`_next_login_meta` for the rule.
 
-    With no sidecar, the first sighting is recorded and marked estimated. A credential file whose mtime
-    is not the one a refresh left was replaced by a sign-in, dated by that mtime. Returns ``None`` when
-    there is no sign-in file or the sidecar cannot be read or written. It never changes ``alerted_at``
-    except to clear it for a new sign-in, so another meter's once-per-sign-in notice keeps working.
-    With ``write`` false it works out the same answer but takes no lock and writes nothing.
+    With no sidecar, the first sighting is recorded and marked estimated. It takes the sign-in lock only
+    when the sidecar must change, and does not wait for it: if the lock is busy, or the write fails, it
+    returns the age it worked out and the next run saves it. Returns ``None`` when there is no sign-in
+    file or it cannot be read. It never changes ``alerted_at`` except to clear it when ``login_reset_at``
+    restarts the age, so another meter's once-per-sign-in notice keeps working. With ``write`` false it
+    takes no lock and writes nothing.
     """
     credentials = credentials_path(source.home)
     if not credentials.exists():
         return None
+    reset_at = source.login_reset_at
     try:
-        if write:
-            with sign_in_lock(credentials, _lock_wait_seconds(source.timeout_seconds)):
-                meta = _current_login_meta(credentials, now, write=True)
-        else:
-            meta = _current_login_meta(credentials, now, write=False)
-    except (OSError, SignInError):
+        meta = _read_json(login_meta_path(credentials))
+        update = _next_login_meta(meta, credentials.stat().st_mtime_ns, now, reset_at)
+    except OSError:
         return None
+    if update is not None:
+        meta = update
+        if write:
+            try:
+                with sign_in_lock(credentials, 0):
+                    current = _read_json(login_meta_path(credentials))
+                    again = _next_login_meta(current, credentials.stat().st_mtime_ns, now, reset_at)
+                    if again is not None:
+                        write_atomically(login_meta_path(credentials), again)
+                    meta = again or current
+            except SignInError:
+                pass  # another process holds the lock; the age worked out above stands for this run
+            except OSError as exc:
+                _log.warning("login-age sidecar not written (%s)", type(exc).__name__)
     issued_at = _aware(meta.get("issued_at"))
     if issued_at is None:
         return None

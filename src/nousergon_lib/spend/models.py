@@ -93,6 +93,10 @@ class ClaudeOAuthSource(_Model):
     login_warn_days: Annotated[float, Field(gt=0, le=365, allow_inf_nan=False)]
     #: Bound on each HTTP request, and on the wait for the sign-in lock.
     timeout_seconds: Annotated[float, Field(gt=0, le=60, allow_inf_nan=False)]
+    #: When a person last signed in (``claude auth login``), set by that person after signing in. The
+    #: credential file carries nothing that tells a new sign-in from a refresh, since both rotate the refresh
+    #: token, so the sign-in age only ever restarts from this field: until it is set, the oldest known age stands.
+    login_reset_at: AwareDatetime | None = None
 
 
 class PlanConfig(_Model):

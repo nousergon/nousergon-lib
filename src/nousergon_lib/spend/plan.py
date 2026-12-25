@@ -497,7 +497,10 @@ def _login_measurement(
     age = f"{'at least ' if login.estimated else ''}{days:.1f} days old"
     if days >= source.login_warn_days:
         return _measurement(
-            "login", "attention", f"sign-in {age}, at or past {source.login_warn_days:g} days; sign in again", now
+            "login",
+            "attention",
+            f"sign-in {age}, at or past {source.login_warn_days:g} days; sign in again, then set login_reset_at",
+            now,
         )
     return _measurement("login", "ok", f"sign-in {age}", now)
 

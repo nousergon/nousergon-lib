@@ -12,6 +12,7 @@ import http.client
 import http.server
 import json
 import os
+import signal
 import stat
 import threading
 import time
@@ -33,6 +34,7 @@ from nousergon_lib.spend import claude_oauth, plan
 from nousergon_lib.spend.claude_oauth import Reply
 from nousergon_lib.spend.models import ClaudeOAuthSource, PlanConfig
 from nousergon_lib.spend.plan import measure
+from nousergon_lib.yaml_strict import safe_load_unique
 
 NOW = datetime(2031, 1, 1, 12, tzinfo=timezone.utc)
 WEEK = 10080
@@ -118,7 +120,13 @@ def token_reply(*, rotate: bool = True, expires_in: int = 28800, scope: str | No
     return Reply(status=200, body=json.dumps(answer).encode())
 
 
-def source(home: Path, *, timeout_seconds: float = 0.5, login_warn_days: float = 25) -> ClaudeOAuthSource:
+def source(
+    home: Path,
+    *,
+    timeout_seconds: float = 0.5,
+    login_warn_days: float = 25,
+    login_reset_at: datetime | None = None,
+) -> ClaudeOAuthSource:
     return ClaudeOAuthSource(
         meter="claude_oauth",
         home=str(home),
@@ -126,6 +134,7 @@ def source(home: Path, *, timeout_seconds: float = 0.5, login_warn_days: float =
         window_minutes=WEEK,
         login_warn_days=login_warn_days,
         timeout_seconds=timeout_seconds,
+        login_reset_at=login_reset_at,
     )
 
 
@@ -485,7 +494,7 @@ def test_network_failure_publishes_only_the_exception_type(home: Path) -> None:
     assert_no_secret(*(m.detail for m in measured))
 
 
-def test_login_age_warns_at_the_configured_age_and_a_new_sign_in_resets_it(home: Path) -> None:
+def test_login_age_survives_a_changed_credential_file_and_restarts_only_from_login_reset_at(home: Path) -> None:
     path = write_sign_in(home)
     meta_path = claude_oauth.login_meta_path(path)
     claude_oauth.write_atomically(
@@ -497,20 +506,69 @@ def test_login_age_warns_at_the_configured_age_and_a_new_sign_in_resets_it(home:
             "alerted_at": "2031-01-01T00:00:00+00:00",
         },
     )
+    old_age = "sign-in 26.0 days old, at or past 25 days; sign in again, then set login_reset_at"
     measured = run(home, FakeTransport(usage=[usage_reply()]))
     assert measured["login"].state == "attention"
-    assert measured["login"].detail == "sign-in 26.0 days old, at or past 25 days; sign in again"
+    assert measured["login"].detail == old_age
     # Another meter's once-per-sign-in notice flag is left alone.
     assert json.loads(meta_path.read_text(encoding="utf-8"))["alerted_at"] == "2031-01-01T00:00:00+00:00"
 
-    write_sign_in(home)  # a person signed in again
+    # Claude Code refreshes the shared file (new tokens, new mtime) without touching the sidecar. That is
+    # indistinguishable from a new sign-in, so the age stands and the warning is not postponed.
+    write_sign_in(home, access=NEW_ACCESS, refresh=NEW_REFRESH)
     os.utime(path, ns=(path.stat().st_atime_ns, int((NOW - timedelta(hours=1)).timestamp() * 1e9)))
     measured = run(home, FakeTransport(usage=[usage_reply()]))
+    assert measured["login"].detail == old_age
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["issued_at"] == (NOW - timedelta(days=26)).isoformat()
+    assert meta["cred_mtime_ns"] == path.stat().st_mtime_ns  # kept current for a meter that reads it
+
+    # A login_reset_at still in the future is not applied yet.
+    measured = run(home, FakeTransport(usage=[usage_reply()]), login_reset_at=NOW + timedelta(hours=1))
+    assert measured["login"].detail == old_age
+
+    # The person who signed in sets login_reset_at: the age restarts from it.
+    measured = run(home, FakeTransport(usage=[usage_reply()]), login_reset_at=NOW - timedelta(hours=1))
     assert measured["login"].state == "ok"
     assert measured["login"].detail == "sign-in 0.0 days old"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     assert meta["estimated"] is False and meta["alerted_at"] is None
     assert meta["issued_at"] == (NOW - timedelta(hours=1)).isoformat()
+
+
+def test_login_reset_at_replaces_a_first_sighting_estimate_even_when_earlier(home: Path) -> None:
+    write_sign_in(home)
+    claude_oauth.track_login(source(home), NOW)  # first sighting: estimated, NOW
+    age = claude_oauth.track_login(source(home, login_reset_at=NOW - timedelta(days=20)), NOW)
+    assert age == claude_oauth.LoginAge(issued_at=NOW - timedelta(days=20), estimated=False)
+
+
+def test_login_reset_at_loads_from_the_yaml_config(home: Path) -> None:
+    raw = config(home).model_dump()
+    raw["source"]["login_reset_at"] = "RESET-AT"
+    text = yaml.safe_dump(raw).replace("RESET-AT", "2031-01-01T11:00:00Z")  # an unquoted YAML timestamp
+    loaded = PlanConfig.model_validate(safe_load_unique(text))
+    assert isinstance(loaded.source, ClaudeOAuthSource)
+    assert loaded.source.login_reset_at == NOW - timedelta(hours=1)
+
+
+def test_track_login_does_not_wait_for_a_busy_lock_and_returns_the_worked_out_age(home: Path) -> None:
+    path = write_sign_in(home)
+    with open(claude_oauth.lock_path(path), "ab") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        started = time.monotonic()
+        age = claude_oauth.track_login(source(home, timeout_seconds=5), NOW)
+        assert time.monotonic() - started < 1
+    assert age == claude_oauth.LoginAge(issued_at=NOW, estimated=True)
+    assert not claude_oauth.login_meta_path(path).exists()
+
+
+def test_a_sidecar_that_needs_no_change_takes_no_lock(home: Path) -> None:
+    path = write_sign_in(home)
+    claude_oauth.track_login(source(home), NOW)
+    claude_oauth.lock_path(path).unlink()
+    assert claude_oauth.track_login(source(home), NOW) is not None
+    assert not claude_oauth.lock_path(path).exists()
 
 
 def test_only_the_usage_read_and_token_refresh_are_reachable() -> None:
@@ -840,3 +898,111 @@ def test_a_message_that_already_asks_for_a_sign_in_is_not_repeated(home: Path) -
     write_sign_in(home, expires_in=timedelta(minutes=1), refresh=None)
     measured = run(home, FakeTransport())
     assert measured["login"].detail == "the sign-in holds no refresh token; sign in again"
+
+
+def refuse_replace_into(monkeypatch: pytest.MonkeyPatch, target: Path, error: BaseException, times: int) -> None:
+    """Make the next ``times`` renames onto ``target`` raise ``error``; other renames go through."""
+    real_replace = os.replace
+    left = [times]
+
+    def replace(src: Any, dst: Any) -> None:
+        if Path(dst) == target and left[0] > 0:
+            left[0] -= 1
+            raise error
+        real_replace(src, dst)
+
+    monkeypatch.setattr(claude_oauth.os, "replace", replace)
+
+
+def test_interrupt_in_the_save_after_a_200_retries_the_save_then_re_raises(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = write_sign_in(home, expires_in=-timedelta(minutes=1))
+    refuse_replace_into(monkeypatch, path, KeyboardInterrupt(), times=1)
+    transport = FakeTransport(token=[token_reply()])
+    with pytest.raises(KeyboardInterrupt):
+        claude_oauth.refresh_if_needed(source(home), NOW, transport=transport)
+    assert len(transport.posts()) == 1
+    assert json.loads(path.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"] == NEW_REFRESH
+    assert not claude_oauth.backoff_path(path).exists()
+    assert list(path.parent.glob(".credentials.*.tmp")) == []
+
+
+def test_interrupt_on_every_save_after_a_200_marks_the_spent_token_then_re_raises(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = write_sign_in(home, expires_in=-timedelta(minutes=1))
+    before = path.read_bytes()
+    refuse_replace_into(monkeypatch, path, KeyboardInterrupt(), times=2)
+    transport = FakeTransport(token=[token_reply()])
+    with pytest.raises(KeyboardInterrupt):
+        claude_oauth.refresh_if_needed(source(home), NOW, transport=transport)
+    assert path.read_bytes() == before
+    marker = json.loads(claude_oauth.backoff_path(path).read_text(encoding="utf-8"))
+    assert marker["needs_sign_in"] is True
+    assert (
+        marker["last_error"]
+        == "refresh succeeded but the sign-in could not be saved (KeyboardInterrupt); sign in again"
+    )
+
+    again = FakeTransport(token=[token_reply()])
+    measured = run(home, again)
+    assert again.posts() == []  # the spent refresh token is never sent a second time
+    assert measured["login"].state == "attention"
+
+
+def test_sigterm_during_the_refresh_is_held_until_the_rotated_token_is_saved(home: Path) -> None:
+    path = write_sign_in(home, expires_in=-timedelta(minutes=1))
+    seen: list[str] = []
+
+    def on_term(_signum: int, _frame: object) -> None:
+        seen.append(json.loads(path.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"])
+
+    class StoppedMidRefresh(FakeTransport):
+        def __call__(self, request: urllib.request.Request, timeout: float) -> Reply:
+            if request.full_url == claude_oauth.TOKEN_URL:
+                signal.raise_signal(signal.SIGTERM)  # systemd stops the meter while the refresh is in flight
+                assert seen == []
+            return super().__call__(request, timeout)
+
+    previous = signal.signal(signal.SIGTERM, on_term)
+    try:
+        refreshed = claude_oauth.refresh_if_needed(
+            source(home), NOW, transport=StoppedMidRefresh(token=[token_reply()])
+        )
+        assert signal.getsignal(signal.SIGTERM) is on_term  # the meter's own handler is back
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert refreshed == (True, None)
+    assert seen == [NEW_REFRESH]  # delivered once, after the save
+
+
+def test_200_with_a_rotated_token_but_no_access_token_still_saves_the_rotated_token(home: Path) -> None:
+    path = write_sign_in(home, expires_in=-timedelta(minutes=1))
+    answer = Reply(status=200, body=json.dumps({"refresh_token": NEW_REFRESH, "expires_in": 28800}).encode())
+    transport = FakeTransport(usage=[Reply(status=401, body=b"")], token=[answer])
+    measured = run(home, transport)
+    assert len(transport.posts()) == 1
+    oauth = json.loads(path.read_text(encoding="utf-8"))["claudeAiOauth"]
+    assert oauth["refreshToken"] == NEW_REFRESH and oauth["accessToken"] == ACCESS
+    assert oauth["expiresAt"] == int(NOW.timestamp() * 1000)
+    backoff = json.loads(claude_oauth.backoff_path(path).read_text(encoding="utf-8"))
+    assert backoff["failures"] == 1
+    assert measured["plan:claude"].state == "unknown"
+
+    later = NOW + timedelta(minutes=6)
+    after = FakeTransport(usage=[usage_reply()], token=[token_reply()])
+    measure(config(home), later, "run-2", publish=True, s3=FakeS3(), transport=after)
+    (post,) = after.posts()
+    assert post["body"]["refresh_token"] == NEW_REFRESH
+
+
+def test_a_backoff_that_cannot_be_written_keeps_the_refused_sign_in_at_attention(
+    home: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = write_sign_in(home, expires_in=-timedelta(minutes=1))
+    refuse_replace_into(monkeypatch, claude_oauth.backoff_path(path), OSError("read-only"), times=1)
+    measured = run(home, FakeTransport(token=[Reply(status=400, body=b"")]))
+    assert measured["plan:claude"].detail == "not read (sign-in refused)"
+    assert measured["login"].state == "attention"
+    assert "refresh backoff not written (OSError)" in caplog.text
