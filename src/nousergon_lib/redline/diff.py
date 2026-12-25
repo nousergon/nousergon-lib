@@ -247,7 +247,7 @@ _BOUNDS = frozenset({"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum
 def _keeps_bounds(old: object, new: object) -> bool:
     """Whether every field that a JSON Schema still takes keeps its bounds. A field that went is no loss if its object
     is closed, because the value is refused now: praxis#219 removed a whole setting. A field that keeps its ``$ref`` is
-    judged where the definition stands, so one that is gone was used by nothing that stayed."""
+    judged where the definition stands, so a definition that went counts as lost bounds."""
     if isinstance(old, list) and isinstance(new, list):
         ours, theirs = cast("list[object]", old), cast("list[object]", new)
         return len(ours) == len(theirs) and all(map(_keeps_bounds, ours, theirs))
@@ -261,6 +261,8 @@ def _keeps_bounds(old: object, new: object) -> bool:
             return False
         if isinstance(value, dict) and (key in ("$defs", "definitions") or key == "properties" and closed):
             fields, kept = cast("dict[str, object]", value), cast("dict[str, object]", left) if isinstance(left, dict) else {}
+            if key != "properties" and not fields.keys() <= kept.keys():
+                return False
             if not all(_keeps_bounds(fields[name], kept[name]) for name in fields if name in kept):
                 return False
         elif not _keeps_bounds(cast(object, value), cast(object, left)):
@@ -271,13 +273,22 @@ def _keeps_bounds(old: object, new: object) -> bool:
 def _schema_keeps_bounds(c: Change) -> bool:
     if not c.path.endswith(".json"):
         return False
+    texts = c.text("old") or "", c.text("new") or ""
     try:
-        old, new = json.loads(c.text("old") or ""), json.loads(c.text("new") or "")
+        old, new = map(json.loads, texts)
     except ValueError:
         return False
     if not isinstance(old, dict) or not isinstance(new, dict) or "properties" not in old or "properties" not in new:
         return False
-    return _keeps_bounds(cast(object, old), cast(object, new))
+    was, now = cast("dict[str, object]", old), cast("dict[str, object]", new)
+    for key in ("$defs", "definitions"):  # one that went together with every use this file made of it is no loss
+        before, after = was.get(key), now.get(key)
+        if isinstance(before, dict):
+            left = cast("dict[str, object]", after) if isinstance(after, dict) else {}
+            went = {name for name in cast("dict[str, object]", before) if name not in left
+                    and [bool(re.search(rf"#/{re.escape(key)}/{re.escape(name)}[\"/]", text)) for text in texts] == [True, False]}
+            was[key] = {name: value for name, value in cast("dict[str, object]", before).items() if name not in went}
+    return _keeps_bounds(was, now)
 
 
 def _kv_findings(c: Change) -> list[Finding]:
@@ -499,12 +510,13 @@ _INERT = re.compile(
 #: A pinned commit or a dotted version. A bare number stays: `exit 0` is not `exit 1`.
 _PIN = re.compile(r"\b[0-9a-f]{7,40}\b|\b\d+(?:\.\d+)+")
 #: Options of pytest that change its speed or its report, and never which tests run or whether they fail.
-_PYTEST_PACE = re.compile(r" (?:(?:-n|--numprocesses|--dist)[ =]\w+|--durations=\d+|--color=\w+|-v+|-q+)(?= |$)")
+#: Quoted text stays as it is.
+_PYTEST_PACE = re.compile(r"('[^']*'|\"[^\"]*\")| (?:(?:-n|--numprocesses|--dist)[ =]\w+|--durations=\d+|--color=\w+|-v+|-q+)(?= |$)")
 
 
 def _command(line: str) -> str:
     said = _PIN.sub("N", re.sub(r"\s+", " ", re.sub(r"\s#\s.*$", "", line)).strip())
-    return _PYTEST_PACE.sub("", said) if re.fullmatch(r"(?:python3? -m )?pytest\b[^;&|<>()`$]*", said) else said
+    return _PYTEST_PACE.sub(lambda found: found[1] or "", said) if re.fullmatch(r"(?:python3? -m )?pytest\b[^;&|<>()`$]*", said) else said
 
 
 def _is_guard(key: str, value: str, labels: list[str]) -> bool:

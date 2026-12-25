@@ -370,6 +370,7 @@ def _workflow_edit(old: str, new: str) -> list[str]:
     ("    timeout-minutes: 20\n", ""),
     ("pytest -q -m 'not slow'", "pytest -q -n auto -m 'not slow' --ignore tests/x"),
     ("pytest -q -m 'not slow'", "pytest -q -n auto -m 'not slow and not db'"),
+    ("pytest -q -m 'not slow'", "pytest -q -m 'not -v slow'"),
 ])
 def test_a_workflow_that_starts_waits_or_checks_less_is_red_line_3(old: str, new: str) -> None:
     assert _workflow_edit(old, new) == ["workflow-check-removed"]
@@ -956,6 +957,7 @@ _SIZE = {"$defs": {"Size": {"type": "integer", "maximum": 9}}}
     ({**_CLOSED, "$defs": {"Size": {"maximum": 90}}, "properties": {"port": {"minimum": 1}, "size": {"$ref": "#/$defs/Size"}}}, [3]),
     ({**_CLOSED, "$defs": {"Size": {"type": "integer"}}, "properties": {"port": {"minimum": 1}}}, [3]),  # another file may use it
     ({**_CLOSED, **_SIZE, "properties": {"port": {}}}, [3]),
+    ({**_CLOSED, "properties": {"port": {"minimum": 1}, "size": {"$ref": "#/$defs/Size"}}}, [3]),  # still named
 ])
 def test_a_field_of_a_schema_loses_its_bound(new: dict[str, Any], expected: list[int]) -> None:
     old = {**_CLOSED, **_SIZE, "properties": {"port": {"minimum": 1}, "size": {"$ref": "#/$defs/Size"}}}
