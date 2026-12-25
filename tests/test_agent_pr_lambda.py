@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import boto3
@@ -15,7 +16,8 @@ from nousergon_lib import agent_pr, agent_pr_lambda
 
 MERGE = {"action": "merge", "repo": "app", "pull": 7, "head": "a" * 40}
 OPEN = {"action": "open", "repo": "app", "head": "fix", "title": "Fix it", "body": "Why.\n", "draft": True}
-CONTEXT = SimpleNamespace(aws_request_id="request-1", client_context=None)
+PUSH = {"action": "push", "repo": "app", "head": "claude/fix", "bundle": base64.b64encode(b"\x00commits").decode()}
+CONTEXT = SimpleNamespace(aws_request_id="request-1", client_context=None, invoked_function_arn="arn:aws:lambda:r:1:function:ask")
 
 
 @pytest.fixture
@@ -27,7 +29,8 @@ def asked(monkeypatch):
 
     def main(argv):
         seen.args = agent_pr._arguments(argv)
-        seen.body = open(seen.args.body_file).read() if argv[0] == "open" else None
+        seen.body = (Path(seen.args.body_file).read_text() if argv[0] == "open"
+                     else Path(seen.args.bundle).read_bytes() if argv[0] == "push" else None)
         print('{"step": "token", "outcome": "ok"}')
         print(json.dumps(seen.last))
         return 0
@@ -41,6 +44,8 @@ def test_the_request_reaches_the_command_whole(asked):
     assert (asked.args.command, asked.args.repo, asked.args.pull, asked.args.head) == ("merge", "app", 7, "a" * 40)
     agent_pr_lambda.handler(OPEN, CONTEXT)
     assert (asked.args.head, asked.args.title, asked.body, asked.args.draft) == ("fix", "Fix it", "Why.\n", True)
+    agent_pr_lambda.handler(PUSH, CONTEXT)
+    assert (asked.args.command, asked.args.head, asked.body) == ("push", "claude/fix", b"\x00commits")
 
 
 @pytest.mark.parametrize("event", [{**MERGE, "config": "other.yaml"}, {**MERGE, "action": "request"}, {"action": "merge"}, {}])
@@ -55,7 +60,7 @@ def test_an_event_that_is_no_request_reaches_nothing(asked, event):
 )
 def test_every_log_line_can_name_who_asked(asked, monkeypatch, sent, logged):
     monkeypatch.setenv("GITHUB_ACTOR", "the asker before")
-    context = SimpleNamespace(aws_request_id="request-2", client_context=sent and SimpleNamespace(**sent))
+    context = SimpleNamespace(**{**vars(CONTEXT), "aws_request_id": "request-2", "client_context": sent and SimpleNamespace(**sent)})
     agent_pr_lambda.handler(MERGE, context)
     assert agent_pr.Log().run == {"component": "agent-pr", "run_id": "request-2", "actor": logged}
 
@@ -63,6 +68,15 @@ def test_every_log_line_can_name_who_asked(asked, monkeypatch, sent, logged):
 def test_a_value_cannot_become_another_option(asked):
     agent_pr_lambda.handler({**OPEN, "head": "--config=other.yaml", "title": "--draft"}, CONTEXT)
     assert (asked.args.config, asked.args.head, asked.args.title) == ("app.yaml", "--config=other.yaml", "--draft")
+
+
+@pytest.mark.parametrize(("alias", "answered"), [("leads", ["push", "open"]), ("other", []), ("$LATEST", ["push", "open", "merge"])])
+def test_a_caller_that_may_only_push_and_open_merges(asked, monkeypatch, alias, answered):
+    monkeypatch.setenv("AGENT_PR_ALIASES", '{"leads": ["push", "open"]}')
+    context = SimpleNamespace(**{**vars(CONTEXT), "invoked_function_arn": f"{CONTEXT.invoked_function_arn}:{alias}"})
+    said = {event["action"]: agent_pr_lambda.handler(event, context) for event in (PUSH, OPEN, MERGE)}
+    assert [action for action, last in said.items() if last["outcome"] == "ok"] == answered
+    assert all(last == asked.last or last["reason"] == "action_not_for_this_caller" for last in said.values())
 
 
 @pytest.mark.parametrize(
@@ -120,4 +134,8 @@ def test_a_caller_hears_how_it_ended(monkeypatch, capsys, tmp_path, answer, code
     assert json.loads(capsys.readouterr().out) == printed
     assert [(call["FunctionName"], json.loads(call["Payload"])) for call in calls] == [("ask", OPEN)]
     assert json.loads(base64.b64decode(calls[0]["ClientContext"])) == {"custom": {"asked_by": "cse_1"}}
+    (tmp_path / "sent").write_bytes(b"\x00commits")
+    assert agent_pr_lambda.main([*where, "push", "--repo=app", "--head=claude/fix", f"--bundle={tmp_path}/sent"]) == code
+    assert json.loads(calls[1]["Payload"]) == PUSH
+    del as_role[1:]
     assert as_role == ["arn:aws:iam::123:role/asker" if role else None]
