@@ -790,14 +790,50 @@ def test_a_cut_off_refresh_answer_is_a_failed_refresh_with_a_backoff(home: Path)
 
 
 @pytest.mark.parametrize("expires_in", [0, -1, 366 * 86400 + 1])
-def test_refresh_answer_with_an_expiry_out_of_range_is_a_failed_refresh(home: Path, expires_in: int) -> None:
+def test_expiry_out_of_range_without_a_rotated_token_is_a_failed_refresh(home: Path, expires_in: int) -> None:
     path = write_sign_in(home, expires_in=-timedelta(minutes=1))
     before = path.read_bytes()
-    measured = run(home, FakeTransport(token=[token_reply(expires_in=expires_in)]))
+    measured = run(home, FakeTransport(token=[token_reply(rotate=False, expires_in=expires_in)]))
     assert measured["plan:claude"].detail == "not read (sign-in failed)"
     assert path.read_bytes() == before
     backoff = json.loads(claude_oauth.backoff_path(path).read_text(encoding="utf-8"))
     assert backoff["failures"] == 1 and backoff["last_error"] == "refresh failed (expires_in out of range)"
+
+
+@pytest.mark.parametrize("expires_in", [0, -1, 366 * 86400 + 1])
+def test_expiry_out_of_range_still_saves_the_rotated_token_and_the_next_refresh_sends_it(
+    home: Path, expires_in: int
+) -> None:
+    path = write_sign_in(home, expires_in=-timedelta(minutes=1))
+    transport = FakeTransport(usage=[usage_reply()], token=[token_reply(expires_in=expires_in)])
+    measured = run(home, transport)
+    assert len(transport.posts()) == 1
+    oauth = json.loads(path.read_text(encoding="utf-8"))["claudeAiOauth"]
+    assert oauth["refreshToken"] == NEW_REFRESH  # a rotated token is never thrown away
+    assert oauth["accessToken"] == NEW_ACCESS
+    assert oauth["expiresAt"] == int(NOW.timestamp() * 1000)  # saved already expired, so the next run refreshes
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    backoff = json.loads(claude_oauth.backoff_path(path).read_text(encoding="utf-8"))
+    assert backoff["failures"] == 1 and backoff["last_error"] == "refresh failed (expires_in out of range)"
+    assert measured["plan:claude"].state == "ok"
+    assert transport.gets()[0]["headers"]["authorization"] == f"Bearer {NEW_ACCESS}"
+    assert measured["login"].state == "attention"
+    assert measured["login"].detail.startswith("refresh failed (expires_in out of range); failure 1")
+    assert_no_secret(json.dumps(backoff), *(m.detail for m in measured.values()))
+
+    during = FakeTransport(usage=[usage_reply()], token=[token_reply()])
+    measure(config(home), NOW + timedelta(minutes=1), "run-2", publish=True, s3=FakeS3(), transport=during)
+    assert during.posts() == []  # the backoff holds
+
+    later = NOW + timedelta(minutes=6)
+    after = FakeTransport(usage=[usage_reply()], token=[token_reply()])
+    measured_after = {
+        m.key: m for m in measure(config(home), later, "run-3", publish=True, s3=FakeS3(), transport=after)
+    }
+    (post,) = after.posts()
+    assert post["body"]["refresh_token"] == NEW_REFRESH
+    assert measured_after["plan:claude"].state == "ok"
+    assert not claude_oauth.backoff_path(path).exists()
 
 
 def test_a_message_that_already_asks_for_a_sign_in_is_not_repeated(home: Path) -> None:

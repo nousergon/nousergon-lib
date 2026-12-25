@@ -74,7 +74,8 @@ _MAX_BODY_BYTES = 1 << 20
 _LOCK_POLL_SECONDS = 0.2
 #: Added to twice the HTTP timeout to bound a lock wait, so a waiter outlasts a holder's whole refresh.
 _LOCK_MARGIN_SECONDS = 1.0
-#: The longest ``expires_in`` a refresh answer may carry; anything else is a failed refresh.
+#: The longest ``expires_in`` a refresh answer may carry; anything else is a failed refresh (a rotated
+#: refresh token in that answer is still saved, already expired, so it is never thrown away).
 _MAX_EXPIRES_IN_SECONDS = 366 * 86400
 _SAVE_FAILED_MESSAGE = "an earlier refresh's rotated sign-in could not be saved; sign in again"
 _DRY_RUN_REFRESH = "dry run: refresh needed, not sent"
@@ -382,11 +383,23 @@ def _aware(raw: object) -> datetime | None:
 
 
 class _RefreshFailed(Exception):
-    def __init__(self, kind: Literal["refused", "failed"], summary: str, retry_after: float | None) -> None:
+    """A refresh that did not give a usable sign-in. ``rotated`` holds a new refresh token the answer carried anyway."""
+
+    def __init__(
+        self,
+        kind: Literal["refused", "failed"],
+        summary: str,
+        retry_after: float | None,
+        *,
+        rotated: str | None = None,
+        access: str | None = None,
+    ) -> None:
         super().__init__(summary)
         self.kind: Literal["refused", "failed"] = kind
         self.summary = summary
         self.retry_after = retry_after
+        self.rotated = rotated
+        self.access = access
 
 
 def _post_refresh(
@@ -423,10 +436,21 @@ def _post_refresh(
     if not isinstance(answer.get("access_token"), str) or not answer["access_token"]:
         raise _RefreshFailed("failed", "refresh failed (no access_token or expires_in in the answer)", None)
     expires_in = _number(answer.get("expires_in"))
-    if expires_in is None:
-        raise _RefreshFailed("failed", "refresh failed (no access_token or expires_in in the answer)", None)
-    if not 0 < expires_in <= _MAX_EXPIRES_IN_SECONDS:
-        raise _RefreshFailed("failed", "refresh failed (expires_in out of range)", None)
+    if expires_in is None or not 0 < expires_in <= _MAX_EXPIRES_IN_SECONDS:
+        # The server may already have rotated the refresh token: hand it back so it is saved, not lost.
+        rotated = answer.get("refresh_token")
+        summary = (
+            "refresh failed (no access_token or expires_in in the answer)"
+            if expires_in is None
+            else "refresh failed (expires_in out of range)"
+        )
+        raise _RefreshFailed(
+            "failed",
+            summary,
+            None,
+            rotated=rotated if isinstance(rotated, str) and rotated else None,
+            access=cast(str, answer["access_token"]),
+        )
     return answer
 
 
@@ -455,16 +479,17 @@ def _save_failed(backoff: dict[str, object], mtime_ns: int) -> bool:
     return backoff.get("needs_sign_in") is True and backoff.get("cred_mtime_ns") == mtime_ns
 
 
-def _after_save(credentials: Path, prior_mtime_ns: int) -> None:
+def _after_save(credentials: Path, prior_mtime_ns: int, *, clear_backoff: bool = True) -> None:
     """Upkeep once the rotated sign-in is saved. None of it may fail the read: the sign-in is already safe."""
     try:
         _fsync_dir(credentials.parent)
     except OSError as exc:
         _log.warning("sign-in directory not synced after a refresh (%s)", type(exc).__name__)
-    try:
-        backoff_path(credentials).unlink(missing_ok=True)
-    except OSError as exc:
-        _log.warning("refresh backoff not cleared after a refresh (%s)", type(exc).__name__)
+    if clear_backoff:
+        try:
+            backoff_path(credentials).unlink(missing_ok=True)
+        except OSError as exc:
+            _log.warning("refresh backoff not cleared after a refresh (%s)", type(exc).__name__)
     try:
         _record_refresh_mtime(credentials, prior_mtime_ns)
     except Exception as exc:  # noqa: BLE001 - log only the type; the next run's track_login re-dates the sign-in
@@ -568,20 +593,37 @@ def _refresh_locked(
     try:
         answer = _post_refresh(refresh_token, scopes, source.client_id, now, source.timeout_seconds, transport)
     except _RefreshFailed as exc:
-        _discard_temp(fd, tmp)
+        saved = False
+        if exc.rotated is not None:
+            # Never throw a rotated refresh token away: save it already expired, so the next refresh sends it.
+            kept = {
+                **oauth,
+                "accessToken": exc.access,
+                "refreshToken": exc.rotated,
+                "expiresAt": int(now.timestamp() * 1000),
+            }
+            _save_refreshed(fd, tmp, credentials, {**data, "claudeAiOauth": kept}, prior_mtime_ns, now)
+            _after_save(credentials, prior_mtime_ns, clear_backoff=False)
+            saved = True
+        else:
+            _discard_temp(fd, tmp)
         failures = max(prior_failures, 0) + 1
         next_at = now + timedelta(seconds=backoff_seconds(failures, exc.retry_after))
-        write_atomically(
-            backoff_path(credentials),
-            {
-                "failures": failures,
-                "next_attempt_at": next_at.isoformat(),
-                "last_attempt_at": now.isoformat(),
-                "retry_after": exc.retry_after,
-                "last_error": exc.summary,
-            },
-        )
+        backoff_record: dict[str, object] = {
+            "failures": failures,
+            "next_attempt_at": next_at.isoformat(),
+            "last_attempt_at": now.isoformat(),
+            "retry_after": exc.retry_after,
+            "last_error": exc.summary,
+        }
         message = f"{exc.summary}; failure {failures}, next attempt after {_stamp(next_at)}"
+        if saved:
+            try:
+                write_atomically(backoff_path(credentials), backoff_record)
+            except Exception as backoff_exc:  # noqa: BLE001 - the new token is saved; log only the type
+                _log.warning("refresh backoff not written (%s)", type(backoff_exc).__name__)
+            return True, message
+        write_atomically(backoff_path(credentials), backoff_record)
         if usable:
             return False, message
         raise SignInError(exc.kind, message) from None
@@ -599,8 +641,17 @@ def _refresh_locked(
     granted = answer.get("scope")
     if isinstance(granted, str) and granted.strip():
         oauth["scopes"] = granted.split()
+    _save_refreshed(fd, tmp, credentials, {**data, "claudeAiOauth": oauth}, prior_mtime_ns, now)
+    _after_save(credentials, prior_mtime_ns)
+    return True, None
+
+
+def _save_refreshed(
+    fd: int, tmp: str, credentials: Path, data: Mapping[str, object], prior_mtime_ns: int, now: datetime
+) -> None:
+    """Save a sign-in the server already rotated. If that fails, mark the spent token so no process resends it."""
     try:
-        _finish_write(fd, tmp, credentials, {**data, "claudeAiOauth": oauth})
+        _finish_write(fd, tmp, credentials, data)
     except Exception as exc:  # noqa: BLE001 - the refresh token is spent; any failure here needs a new sign-in
         message = f"refresh succeeded but the sign-in could not be saved ({type(exc).__name__}); sign in again"
         try:
@@ -616,8 +667,6 @@ def _refresh_locked(
         except Exception as marker_exc:  # noqa: BLE001 - log only the type
             _log.warning("could not mark the spent refresh token (%s)", type(marker_exc).__name__)
         raise SignInError("refused", message) from None
-    _after_save(credentials, prior_mtime_ns)
-    return True, None
 
 
 def _current_login_meta(credentials: Path, now: datetime, *, write: bool) -> dict[str, object]:
