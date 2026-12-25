@@ -359,24 +359,34 @@ def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, l
     world.now += timedelta(hours=1)
     merged, unmerged = world.add("a", 1, body="Tracker: none", pull=True), world.add("a", 2, body="Tracker: none", pull=True)
     world.close(merged, merged=True)
+    world.label(world.add("plans", 9), "track:console")
+    world.add("plans", 10)
     items = [world.add("plans", number) for number in range(3, 7)]
-    for item in items:
-        item["parent_issue_url"] = "https://api.github.com/repos/example/plans/issues/9"
+    asked, other = world.add("plans", 7), world.add("plans", 8)
+    asked["labels"] = [{"name": "asked"}]
+    for item in [*items, asked, other]:
+        item["parent_issue_url"] = f"https://api.github.com/repos/example/plans/issues/{10 if item is other else 9}"
     # Talk before the close is no proof.
     world.say(items[2], f"Is {merged['html_url']} related?")
     world.now += timedelta(minutes=10)
-    for item in items:
+    for item in [*items, asked, other]:
         world.close(item)
     cited, open_pull, silent, reopened = items
     world.say(cited, "Done: live since a#1.")
     world.say(open_pull, "Done with a#2.")
     world.say(reopened, "Done with a#1.")
+    # Its parent is no track, so it stays off the ledger.
+    world.say(other, "Done with a#1.")
     ledger.run()
     evidence = merged["html_url"]
     assert ledger.items() == {
         "a#1": ("done", None, evidence), "a#2": ("in progress", None, unmerged["html_url"]),
         "plans#3": ("done", None, evidence), "plans#4": ("waiting", "proof", None),
-        "plans#5": ("waiting", "proof", None), "plans#6": ("done", None, evidence)}
+        "plans#5": ("waiting", "proof", None), "plans#6": ("done", None, evidence),
+        "plans#7": ("waiting", "proof", None)}
+    # An item with a start label started when it was made, not when it was closed.
+    assert ledger.ask("SELECT at FROM nousergon.issue_move WHERE number = 7 AND seq = 1") == [
+        (datetime(2026, 12, 1, 14, tzinfo=timezone.utc),)]
     # The proof may come later, and a reopened item needs a new one.
     world.say(silent, f"Merged in {evidence}")
     reopened.update(state="open", closed_at=None, closed_by=None)
