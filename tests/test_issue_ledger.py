@@ -21,7 +21,8 @@ from nousergon_lib.run_check import Measurement
 T0 = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 SETTINGS = issue_ledger.Settings.model_validate({
     "org": "example", "start_labels": ["started", "asked"], "holding_labels": ["started"], "track_repository": "plans",
-    "claims": ["SELECT repo, number, 'queue', since FROM public.claimed"], "run_records": [r"https://runs\.example/\d+"], "quiet_hours": 24, "left_out": {"old": "archived soon"}})
+    "claims": ["SELECT repo, number, 'queue', since FROM public.claimed"], "run_records": [r"https://runs\.example/\d+"], "quiet_hours": 24, "left_out": {"old": "archived soon"},
+    "ignored_authors": ["helper"]})
 
 
 def iso(at: datetime) -> str:
@@ -310,6 +311,7 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
     assert world.plans == [[]]
     track, old, held, idle = world.add("plans", 1), world.add("plans", 2), world.add("b", 1), world.add("a", 1)
     track["milestone"] = {"title": "Week 1", "due_on": "2027-01-07T08:00:00Z"}
+    track["user"] = {"login": "helper"}
     for item in (track, old):
         world.label(item, "track:console")
     world.close(old)

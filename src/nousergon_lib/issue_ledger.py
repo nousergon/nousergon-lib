@@ -39,8 +39,9 @@ its own schema by name and column.
 
 **The plan.** ``rows.json``, next to the check's verdict, has one row for each track (an issue of ``track_repository``
 with a label ``track:<name>`` that is open or closed within ``PLAN_KEEPS``) and one for each of its sub-issues, in the
-track's order, with the ledger's state of it. A sub-issue that is not on the ledger is ``not started``,
-or ``waiting`` for proof if it was closed.
+track's order, with the ledger's state of it. A sub-issue that is not on the ledger is ``not started``;
+if it was closed it is ``dropped`` when GitHub says "not planned", and else ``waiting`` for proof. Every author's track
+counts, also one in ``ignored_authors``.
 
 **The books.** The measurement ``books`` is ``attention`` and names the items when a move does not start where the last
 one ended, or an item disagrees with GitHub. The other measurements carry the day's figures. A run that can't read
@@ -689,15 +690,17 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
     return reading, [move for made in pool.map(look, items) for move in made]
 
 
-def read_tracks(github: GitHub, reading: Reading, settings: Settings, now: datetime,
+def read_tracks(github: GitHub, settings: Settings, now: datetime,
                 pool: ThreadPoolExecutor) -> list[tuple[Thing, list[Thing]]]:
-    """The tracks of the plan, each with its sub-issues in their order. The run's lists already hold the open tracks."""
+    """The tracks of the plan, each with its sub-issues in their order.
+
+    It reads the track repository itself: the run's lists leave out authors and repositories that the plan must show.
+    """
     since = now - PLAN_KEEPS
-    closed = github.pages(f"/repos/{settings.org}/{settings.track_repository}/issues?state=closed&sort=updated&direction=desc"
-                          + f"&per_page=100&since={since.strftime('%Y-%m-%dT%H:%M:%SZ')}")
-    found = {one.key: one for one in [*reading.things.values(), *map(thing, closed)]
-             if one.repo_name == settings.track_repository and not one.is_pull
-             and any(label.startswith(TRACK_LABEL) for label in one.labels)
+    path = f"/repos/{settings.org}/{settings.track_repository}/issues?sort=updated&direction=desc&per_page=100&state="
+    found = {one.key: one for query in ("open", f"closed&since={since.strftime('%Y-%m-%dT%H:%M:%SZ')}")
+             for one in map(thing, github.pages(path + query))
+             if not one.is_pull and any(label.startswith(TRACK_LABEL) for label in one.labels)
              and (one.closed is None or one.closed >= since)}
     tracks = [found[key] for key in sorted(found)]
 
@@ -823,7 +826,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     # The database is not connected while GitHub is read, which takes minutes on the first run.
     with ThreadPoolExecutor(READERS) as pool:
         reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool)
-        tracks = read_tracks(github, reading, settings, now, pool)
+        tracks = read_tracks(github, settings, now, pool)
     broken: list[str] = []
     if connect:
         with closing(connect()) as conn, conn, conn.cursor() as cursor:
