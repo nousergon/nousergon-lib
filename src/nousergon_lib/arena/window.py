@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from typing import cast
 
 __all__ = [
@@ -45,9 +46,7 @@ __all__ = [
 _DAYS_PER_WEEK = 7
 
 
-def _as_date(value: str):
-    from datetime import date
-
+def _as_date(value: str) -> date:
     parts = value.split("-")
     if len(parts) != 3:
         raise ValueError(

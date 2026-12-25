@@ -121,6 +121,21 @@ class TransactionCostModel:
         bps = self.half_spread_bps + impact_bps + self.commission_bps
         return max(bps, self.min_cost_bps)
 
+    def round_trip_bps(
+        self,
+        notional: float,
+        adv_dollar: float | None,
+        *,
+        sigma: float | None = None,
+        ref_sigma: float | None = None,
+    ) -> float:
+        """Round-trip (enter + exit) cost in bps at a reference ``notional`` —
+        the headline ``expected_cost_bps`` for a tradeability score. A buy then
+        a sell is two same-side applications, so this is ``2 × per_side_bps``."""
+        return 2.0 * self.per_side_bps(
+            notional, adv_dollar, sigma=sigma, ref_sigma=ref_sigma
+        )
+
     def cost_for_turnover(
         self,
         turnover_notional: float,

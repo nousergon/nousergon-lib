@@ -49,8 +49,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-# Returns within ~1e-12 of each other are treated as equal for the linking-limit
-# branches (where the divided-difference coefficient hits its L'Hôpital limit).
+# Weights and active weights within this of zero count as zero.
 _EPS = 1e-12
 
 
@@ -70,10 +69,9 @@ class GroupAttribution:
 
 @dataclass(frozen=True)
 class BrinsonResult:
-    """A single- or linked-period attribution: per-group effects + totals.
+    """One period's attribution: per-group effects + totals.
 
-    ``portfolio_return`` / ``benchmark_return`` are the (cumulative, for a linked
-    result) totals; ``active_return`` is their difference and equals
+    ``portfolio_return`` / ``benchmark_return`` are the totals; ``active_return`` is their difference and equals
     ``total_effect`` up to floating-point error.
     """
 
