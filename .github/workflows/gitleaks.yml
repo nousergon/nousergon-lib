@@ -5,6 +5,8 @@ name: Gitleaks scan
 # header). All scan behavior lives there; edit it, not this file.
 
 on:
+  # `publication` judges the lines that a pull request adds.
+  pull_request:
   push:
     branches: [main]
   schedule:
@@ -21,3 +23,5 @@ permissions:
 jobs:
   gitleaks:
     uses: ./.github/workflows/gitleaks-scan.yml
+    with:
+      publication: true
