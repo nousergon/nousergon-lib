@@ -2,7 +2,7 @@
 
 ``nousergon_lib.http_retry`` is now an alias for :mod:`krepis.http_retry`. Importing it
 rebinds this module object to the krepis one, so the full public surface
-(including private helpers such as flow-doctor secret seeding) resolves
+(private helpers included) resolves
 unchanged. New code should import from ``krepis.http_retry`` directly.
 """
 

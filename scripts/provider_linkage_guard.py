@@ -139,11 +139,10 @@ never silently re-grandfather. An entry that no longer matches anything also
 fails: a stale entry is undetected drift in the other direction, hiding that
 a linkage was actually removed and letting the allowance quietly widen.
 
-Router-owned config is NOT exempted by path. The egress proxy's route table
-naming a provider host as an upstream, and a LangChain client bound to
-``krepis.router.resolve_group_spec()``'s returned base URL, are both
-legitimate -- and both get an allowlist entry with a reason and an expiry, so
-a change to either is still visible in a diff. A path-based exemption would
+Router-owned config is NOT exempted by path. A LangChain client bound to
+``krepis.router.resolve_group_spec()``'s returned base URL is legitimate -- and
+gets an allowlist entry with a reason and an expiry, so
+a change to it is still visible in a diff. A path-based exemption would
 have hidden precisely the call sites this guard exists for.
 
 **``krepis`` is excluded fleet-wide** -- it is the router's own repo and
@@ -199,7 +198,7 @@ import sys
 import tempfile
 import tomllib
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -1166,7 +1165,7 @@ except ImportError:  # pragma: no cover - Python < 3.11
 _MIN_LITERAL = 3
 
 
-def _seq_literals(seq) -> frozenset[str] | None:
+def _seq_literals(seq: Iterable[tuple[object, object]]) -> frozenset[str] | None:
     """Strings at least one of which every match of parsed ``seq`` contains,
     or ``None`` when none can be named. Exact by construction: only items
     every match must pass through are used (top-level LITERAL runs, a BRANCH

@@ -1,4 +1,4 @@
-"""Surface collector-style error dicts to Flow Doctor.
+"""Log each failed collector as an error of its own.
 
 Many Alpha Engine orchestrators (alpha-engine-data weekly_collector, the
 predictor training pipeline stages, research per-team collectors) catch
@@ -7,17 +7,12 @@ exceptions and convert them into a return-dict of the form::
     {"status": "error", "error": "<message>"}
 
 The orchestrator aggregates per-collector dicts into a final results
-structure and continues running the remaining collectors. Without an
-explicit ``logger.error()`` call, the underlying error never reaches
-Flow Doctor's logging-handler-based capture path — the alert pipeline
-only sees the orchestrator's generic "non-ok status" summary line, which
-dedups all partial runs together and contains none of the real error
-text needed for LLM diagnosis or actionable GitHub issues.
+structure and continues running the remaining collectors. Its one "non-ok
+status" summary line then hides which collectors failed and why.
 
-:func:`report_collector_errors` walks the collectors dict and emits one
-``logger.error()`` per error-status entry. Each emitted record carries
-the collector name + original error message, producing distinct dedup
-signatures and rich diagnose context.
+:func:`report_collector_errors` emits one ``logger.error()`` per
+error-status entry, with the collector's name and its error message, so
+each failure is its own log record and its own alert.
 
 Typical usage in an orchestrator's finalize step::
 
@@ -28,7 +23,6 @@ Typical usage in an orchestrator's finalize step::
     # write manifest, return results, etc.
 
 Idempotent — safe to call multiple times in the same process.
-Flow Doctor's per-yaml dedup window suppresses repeat alerts.
 """
 
 from __future__ import annotations
@@ -49,9 +43,7 @@ def report_collector_errors(
         with status ``"error"`` also typically carry an ``"error"``
         key with the message string.
     :param logger: Logger to emit through. Defaults to
-        ``logging.getLogger(__name__)`` (which routes to the root
-        logger's handlers — including FlowDoctorHandler when
-        ``setup_logging(flow_doctor_yaml=...)`` has been called).
+        ``logging.getLogger(__name__)``.
     :return: Number of error entries logged.
 
     Non-mapping values, missing ``status`` keys, and any non-error

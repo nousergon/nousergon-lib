@@ -2,9 +2,9 @@
 Unit tests for :mod:`nousergon_lib.phase_registry` — the phase-execution
 framework lifted from alpha-engine-backtester (L4528).
 
-Covers the outcome taxonomy, the marker read/write contract, the should_run
-decision matrix (incl. L4524 artifact-validated checkpoints), the injectable
-``marker_prefix`` (the key cross-repo generalization), and ``load_phase_hard_caps``.
+Covers the marker read/write contract, the should_run
+decision matrix (incl. L4524 artifact-validated checkpoints) and the injectable
+``marker_prefix`` (the key cross-repo generalization).
 S3 is stubbed with a minimal in-memory fake so the tests run offline.
 """
 
@@ -17,11 +17,8 @@ from botocore.exceptions import ClientError
 
 from nousergon_lib.phase_registry import (
     PhaseContext,
-    PhaseOutcome,
     PhaseRegistry,
-    PhaseStatus,
     _marker_key,
-    load_phase_hard_caps,
     phase,
 )
 
@@ -81,17 +78,6 @@ def _reg(s3, **kw):
     }
     defaults.update(kw)
     return PhaseRegistry(**defaults)
-
-
-# ── Outcome taxonomy ────────────────────────────────────────────────────────
-
-
-def test_phase_outcome_status_helpers_and_serialization():
-    o = PhaseOutcome(status=PhaseStatus.EMPTY, phase="param_sweep", reason="no combo")
-    assert o.is_empty
-    d = o.to_dict()
-    assert d["status"] == "empty" and d["phase"] == "param_sweep"
-    json.dumps(d)  # must be serializable
 
 
 # ── Marker key prefix is injectable (the cross-repo generalization) ─────────
@@ -249,32 +235,6 @@ def test_simple_phase_logs_start_end(caplog):
     msgs = [r.getMessage() for r in caplog.records]
     assert any("PHASE_START name=ingest" in m for m in msgs)
     assert any("PHASE_END name=ingest" in m and "status=ok" in m for m in msgs)
-
-
-# ── load_phase_hard_caps (path-agnostic) ────────────────────────────────────
-
-
-def test_load_hard_caps_reads_block(tmp_path):
-    p = tmp_path / "caps.yaml"
-    p.write_text("full_run_hard_caps_seconds:\n  simulate: 120\n  param_sweep: 300.5\n")
-    caps = load_phase_hard_caps(p)
-    assert caps == {"simulate": 120.0, "param_sweep": 300.5}
-
-
-def test_load_hard_caps_missing_file_returns_empty(tmp_path):
-    assert load_phase_hard_caps(tmp_path / "nope.yaml") == {}
-
-
-def test_load_hard_caps_drops_non_numeric(tmp_path):
-    p = tmp_path / "caps.yaml"
-    p.write_text("full_run_hard_caps_seconds:\n  good: 5\n  bad: not_a_number\n")
-    assert load_phase_hard_caps(p) == {"good": 5.0}
-
-
-def test_load_hard_caps_custom_key(tmp_path):
-    p = tmp_path / "caps.yaml"
-    p.write_text("smoke_caps:\n  smoke: 30\n")
-    assert load_phase_hard_caps(p, caps_key="smoke_caps") == {"smoke": 30.0}
 
 
 # ── Rehearsal marker namespace (alpha-engine-config-I11660) ─────────────────

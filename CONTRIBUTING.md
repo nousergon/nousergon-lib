@@ -30,7 +30,7 @@ issue before any code is written.
 Run the commands its install and pytest steps use:
 
 ```bash
-pip install -e ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-xs,quant-stats,contracts,github-app]" pytest-cov
+pip install -e ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-stats,contracts,github-app]" pytest-cov
 python -m pytest -q -n auto --cov --cov-report=term-missing
 ```
 

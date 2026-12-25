@@ -135,33 +135,11 @@ def normalize_pillar_weights(raw: dict[str, float] | None) -> dict[str, float]:
     return {p: round(w / total, 6) for p, w in parsed.items()}
 
 
-def compute_cross_sectional_attractiveness(
-    pillar_scores_by_ticker: dict[str, dict[str, float | None]],
-    pillar_weights: dict[str, float],
-) -> dict[str, AttractivenessRecord]:
-    """Blend sector-neutral pillar percentiles into cross-sectional attractiveness scores.
-
-    Returns ``{ticker: {attractiveness_raw, attractiveness_score,
-    pillar_contributions, undefined_pillars}}``.
-
-    Thin wrapper over :func:`compute_cross_sectional_attractiveness_with_coverage`
-    for callers that do not publish the coverage report. ONE implementation, two
-    renderings — the excluded count can never disagree with the scores it
-    describes. Prefer the coverage variant on any path that writes an artifact
-    or renders a surface: an exclusion nobody can see is the same failure as a
-    fabricated ``0.0`` — a fabricated value would rank excluded names against
-    measured ones.
-    """
-    return compute_cross_sectional_attractiveness_with_coverage(
-        pillar_scores_by_ticker, pillar_weights
-    )[0]
-
-
 def compute_cross_sectional_attractiveness_with_coverage(
     pillar_scores_by_ticker: dict[str, dict[str, float | None]],
     pillar_weights: dict[str, float],
 ) -> tuple[dict[str, AttractivenessRecord], AttractivenessCoverage]:
-    """As :func:`compute_cross_sectional_attractiveness`, plus the coverage report.
+    """The cross-sectional attractiveness scores, plus the coverage report.
 
     Returns ``(scores, coverage)``. ``coverage`` is emitted UNCONDITIONALLY —
     a healthy cross-section publishes an explicit zero rather than nothing, so

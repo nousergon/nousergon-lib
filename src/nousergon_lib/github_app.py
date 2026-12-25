@@ -34,7 +34,7 @@ import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, ClassVar, Literal, NoReturn, TextIO
+from typing import Annotated, ClassVar, Literal, NoReturn, Protocol, TextIO, TypedDict, cast
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
@@ -271,6 +271,18 @@ class _TokenResponse(BaseModel):
     expires_at: AwareDatetime | None = None  # ISO-8601 with a zone; anything else is malformed
 
 
+class _Parameter(TypedDict):
+    Value: str
+
+
+class _ParameterAnswer(TypedDict):
+    Parameter: _Parameter
+
+
+class _Ssm(Protocol):
+    def get_parameter(self, *, Name: str, WithDecryption: bool) -> _ParameterAnswer: ...  # noqa: N803 - boto3's names
+
+
 def _read_credential(name: str, ssm_prefix: str, region: str | None) -> str:
     """Env override first (local dev / groom harness), then SSM full path."""
     import os
@@ -279,12 +291,15 @@ def _read_credential(name: str, ssm_prefix: str, region: str | None) -> str:
     if env_name and os.environ.get(env_name, "").strip():
         return os.environ[env_name].strip()
     try:
-        import boto3
-        from botocore.exceptions import BotoCoreError, ClientError
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+        from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]
+            BotoCoreError,
+            ClientError,
+        )
     except ImportError as exc:  # pragma: no cover — boto3 is a core lib dep
         raise GitHubAppTokenError(f"boto3 unavailable for SSM read: {exc}") from exc
     try:
-        ssm = boto3.client("ssm", region_name=region) if region else boto3.client("ssm")
+        ssm = cast("_Ssm", boto3.client("ssm", region_name=region))  # pyright: ignore[reportUnknownMemberType]
         resp = ssm.get_parameter(Name=f"{ssm_prefix}{name}", WithDecryption=True)
         value = resp["Parameter"]["Value"].strip()
     except (BotoCoreError, ClientError) as exc:

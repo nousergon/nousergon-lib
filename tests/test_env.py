@@ -79,7 +79,6 @@ def test_derived_values_compose_from_declared_parts():
     assert e.topic_arn("pages") == f"arn:aws:sns:{e.region}:{e.account}:{e.topic('pages')}"
     assert e.s3_uri("crucible") == f"s3://{e.bucket('crucible')}/crucible"
     assert e.universe_uri == f"s3://{e.bucket('research')}/universe/latest.json"
-    assert e.schedule_et("weekly") == ("SAT", "07:00")
     assert e.neon_branch == "main"
     assert e.llm_cap_usd == 5.0
     assert e.universe_scope == "full"
@@ -134,7 +133,7 @@ def test_ne_env_selects_the_environment(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "accessor", ["bucket", "stack", "topic", "topic_arn", "instance", "ssm_prefix", "s3_uri", "schedule_et"]
+    "accessor", ["bucket", "stack", "topic", "topic_arn", "instance", "ssm_prefix", "s3_uri"]
 )
 def test_unknown_role_raises(accessor):
     e = env.resolve()

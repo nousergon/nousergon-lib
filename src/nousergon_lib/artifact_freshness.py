@@ -23,13 +23,11 @@ This module supplies the checks; callers supply the registry and route alerts.
   consuming the result and routing to :func:`nousergon_lib.alerts.publish`.
   ``list_cache`` is an optional per-run dict that lets one sweep LIST each
   ``(bucket, prefix)`` once instead of once per spec. It must not outlive a sweep.
-- :func:`resolve_dedup_key` — pure ``(spec, now) → str`` producing the
-  stable per-cycle dedup key used by ``alerts.publish``.
 - :func:`resolve_current_cycle` — pure helper exposing the
   ``(cycle_start_utc, cycle_window_label)`` for testability.
 - :data:`WILDCARD_SEGMENT`, :func:`validate_key_template`,
   :func:`has_wildcard_segment`, :func:`key_pattern`,
-  :func:`matches_key_template`, :func:`listable_prefix`, :func:`key_suffix`
+  :func:`listable_prefix`, :func:`key_suffix`
   — the ``s3_key_template`` grammar and its resolver, public so the
   stage-output sweep and the registry validator resolve the SAME shapes
   instead of each re-deriving them.
@@ -60,7 +58,7 @@ This module supplies the checks; callers supply the registry and route alerts.
 **Composes with:**
 
 - :func:`nousergon_lib.alerts.publish` — the alert chokepoint the
-  Lambda calls with ``dedup_key=resolve_dedup_key(spec, now)``.
+  Lambda calls.
 - :mod:`nousergon_lib.trading_calendar` — NYSE-holiday substrate.
 """
 
@@ -68,7 +66,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from dataclasses import replace as dc_replace
 from datetime import date, datetime, timedelta, timezone
@@ -90,8 +88,7 @@ from krepis.trading_calendar import (
 # The registry uses a closed set of cadence symbols
 # rather than free-form cron strings. The symbols encode the cron
 # expression AND the calendar-awareness rule. New symbols added here
-# require both a cycle-resolution rule in ``resolve_current_cycle`` and
-# a window-label rule in ``resolve_dedup_key``.
+# require a cycle-resolution rule in ``resolve_current_cycle``.
 CadenceSymbol = Literal[
     "saturday_sf", "sunday_sf", "weekday_sf", "eod_sf", "continuous", "event_driven"
 ]
@@ -152,22 +149,6 @@ def _sf_anchor_utc(local_time: dt_time, on_date: date) -> datetime:
     ).astimezone(timezone.utc)
 
 CheckState = Literal["fresh", "stale", "missing", "probe_failed", "grace_period"]
-
-# ── Completeness predicates ────────────────────────────────────
-# Freshness (above) answers "does a recent instance exist?" — it says nothing
-# about whether that instance's CONTENT is complete: a producer can write a
-# well-formed, freshly-timestamped artifact that is
-# nonetheless a partial/empty write (a truncated backfill, a universe pass
-# that silently dropped tickers). Completeness is a SEPARATE, OPT-IN check —
-# most rows have no sensible cheap content predicate and stay freshness-only.
-CompletenessKind = Literal["json_count_field", "csv_row_count", "parquet_row_count"]
-
-COMPLETENESS_KINDS: Final[frozenset[str]] = frozenset(
-    {"json_count_field", "csv_row_count", "parquet_row_count"}
-)
-
-CompletenessState = Literal["complete", "incomplete", "probe_failed"]
-
 
 # ── Run-calendar symbols ─────────────────────────────────────────────────────
 # The producer's actual run calendar — the single source of truth for a
@@ -397,64 +378,6 @@ def apply_local_deadline(
 
 
 @dataclass(frozen=True)
-class CompletenessCheck:
-    """Optional per-row content predicate, evaluated only when
-    ``check_freshness`` already returned ``state="fresh"`` (a stale/missing
-    artifact is not also probed for completeness — that would just be a
-    confusing second symptom of the same root cause).
-
-    Attributes:
-        kind: Predicate shape — one of :data:`COMPLETENESS_KINDS`.
-            ``json_count_field``: the object is JSON; ``field`` names a
-            top-level key holding an int (e.g. an artifact's own
-            self-reported ``n_predictions``) OR a list — either an int
-            value or ``len()`` of a list value satisfies the check.
-            ``csv_row_count``: the object is CSV; count of data rows
-            (header excluded).
-            ``parquet_row_count``: the object is Parquet; row count via
-            the file's own metadata (no full materialization needed).
-        field: Required for ``json_count_field`` — the top-level key to
-            read. ``None`` for the other kinds (row count is intrinsic).
-        min_count: Inclusive floor. ``observed_count < min_count`` ⇒
-            ``state="incomplete"``.
-    """
-
-    kind: CompletenessKind
-    min_count: int
-    field: str | None = None
-
-    def __post_init__(self) -> None:
-        if self.kind not in COMPLETENESS_KINDS:
-            raise ValueError(
-                f"CompletenessCheck.kind={self.kind!r} not in "
-                f"{sorted(COMPLETENESS_KINDS)}"
-            )
-        if self.kind == "json_count_field" and not self.field:
-            raise ValueError("json_count_field requires a non-empty `field`")
-        if self.min_count < 0:
-            raise ValueError(f"min_count must be >= 0, got {self.min_count}")
-
-
-@dataclass(frozen=True)
-class CompletenessResult:
-    """One ``check_completeness`` outcome.
-
-    Attributes:
-        state: ``complete`` (observed >= min_count), ``incomplete``
-            (observed < min_count — the row is fresh but the write was
-            partial), or ``probe_failed`` (GET/parse error — the check
-            itself is blind, distinct from a genuine incompleteness).
-        observed_count: Parsed count, or ``None`` on ``probe_failed``.
-        reason: Human-readable diagnostic; routed into the alert body
-            alongside the freshness reason.
-    """
-
-    state: CompletenessState
-    observed_count: int | None = None
-    reason: str = ""
-
-
-@dataclass(frozen=True)
 class ArtifactSpec:
     """One row of the ``ARTIFACT_REGISTRY.yaml`` registry.
 
@@ -518,13 +441,8 @@ class ArtifactSpec:
             ``depends_on``. Default ``()`` (declared none).
         depends_on: Optional lineage edges — the ``artifact_id``s this
             artifact's producer READS to produce it (artifact → upstream
-            artifact). Turns the flat registry into a DAG so
-            :func:`localize_root_causes` can walk a downstream miss back to
-            the first missing upstream (the actual failed stage) and
-            :func:`leaf_alert_decisions` can suppress the blocked-downstream
-            cascade. An empty ``depends_on`` marks a DAG *root* — a miss
-            there is its own root cause and pages as it does today, so
-            unedged specs are behaviour-preserving. Default ``()``.
+            artifact). Turns the flat registry into a DAG.
+            An empty ``depends_on`` marks a DAG *root*. Default ``()``.
         liveness_via: REQUIRED for ``cadence="event_driven"``, forbidden
             otherwise. The ``artifact_id`` of the independent, separately
             freshness-monitored proxy that carries this row's
@@ -536,10 +454,6 @@ class ArtifactSpec:
             enforces that the target exists and is NOT itself
             ``event_driven`` (liveness cannot chain into another
             never-paging row). ``None`` for every non-event-driven cadence.
-        completeness: Optional content predicate, evaluated
-            only on a ``state="fresh"`` freshness result — a cheap defense
-            against a well-timestamped but partial/empty write. ``None``
-            (the default) means freshness-only, matching every existing row.
         absence_expected: REQUIRES ``cadence="event_driven"`` + a
             ``liveness_via`` anchor. Declares that this key is written only
             when some condition fires (e.g. a violation) — never-written is
@@ -581,7 +495,6 @@ class ArtifactSpec:
     produces: tuple[str, ...] = ()
     depends_on: tuple[str, ...] = ()
     liveness_via: str | None = None
-    completeness: CompletenessCheck | None = None
     absence_expected: bool = False
     deadline_local: str | None = None
 
@@ -848,9 +761,7 @@ class CheckResult:
         observed_key: The key of the freshest matching instance actually
             found, or ``""`` when none was (``missing`` / ``probe_failed`` /
             a short-circuit). Always a real S3 key when non-empty, so a
-            second, heavier probe (``check_completeness``) can read the same
-            object the freshness verdict was taken over instead of
-            re-deriving one from the template.
+            caller can read the object that the verdict was taken over.
         recovery_substituted: ``True`` when the canonical key was
             missing / stale but the recovery key was fresh (i.e. the
             recovery-SF-substitution semantic kicked in).
@@ -1004,7 +915,7 @@ def resolve_current_cycle(
     if spec.cadence == "event_driven":
         # Event-driven rows have no cron schedule — their absence is correct
         # and they never self-page (see check_freshness step 0). This label
-        # is only consumed by resolve_dedup_key / canonical_key reporting, so
+        # is only consumed by canonical_key reporting, so
         # a stable per-UTC-day window suffices to collapse enrichment retries.
         day = now_utc.date()
         tick = datetime(
@@ -1052,19 +963,6 @@ def _format_key(template: str, cycle_label: str, cycle_tick: datetime) -> str:
 # ── Dedup-key resolution ────────────────────────────────────────────────────
 
 
-def resolve_dedup_key(spec: ArtifactSpec, now: datetime) -> str:
-    """Return the stable per-cycle dedup key for
-    :func:`nousergon_lib.alerts.publish`.
-
-    Shape: ``freshness_{artifact_id}_{cycle_window_label}``. Same
-    label across all probes within the cycle collapses 4× / hour
-    retries (sub-15min cron granularity) to at most one alert per
-    cycle per artifact.
-    """
-    _, label = resolve_current_cycle(spec, now)
-    return f"freshness_{spec.artifact_id}_{label}"
-
-
 # ── Probe helpers ───────────────────────────────────────────────────────────
 
 
@@ -1086,20 +984,6 @@ class _S3Probe(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]: ...
 
     def get_paginator(self, operation_name: str, /) -> _Paginator: ...
-
-
-class _Readable(Protocol):
-    def read(self) -> bytes: ...
-
-
-class _ParquetMetadata(Protocol):
-    @property
-    def num_rows(self) -> int: ...
-
-
-class _ParquetFileLike(Protocol):
-    @property
-    def metadata(self) -> _ParquetMetadata: ...
 
 
 #: One ``_list_prefix`` outcome: ``(objects, probe_error)``.
@@ -1312,11 +1196,6 @@ def key_pattern(template: str) -> re.Pattern[str]:
     return re.compile("".join(out) + r"\Z")
 
 
-def matches_key_template(key: str, template: str) -> bool:
-    """True when ``key`` is an instance of the wildcard ``template``."""
-    return key_pattern(template).match(key) is not None
-
-
 def _is_templated(template: str) -> bool:
     """True when the key carries a per-cycle ``{...}`` placeholder or the
     producer-chosen ``*`` segment — i.e. when the probe must LIST the prefix
@@ -1352,7 +1231,7 @@ def key_suffix(template: str) -> str:
     Empty string when the placeholder is terminal (rare).
 
     For a wildcard template this suffix is only a LIST-side coarse filter;
-    the authoritative test is :func:`matches_key_template`.
+    the authoritative test is :func:`key_pattern`.
     """
     if "}" in template:
         return template.rsplit("}", 1)[-1]
@@ -1820,8 +1699,7 @@ def _check_freshness_impl(
     Pure with respect to side effects beyond the ``s3_client.head_object``
     call (no logging, no alerting, no DDB / S3 marker writes). The
     Lambda is responsible for routing the result to
-    :func:`nousergon_lib.alerts.publish` with
-    ``dedup_key=resolve_dedup_key(spec, now)``.
+    :func:`nousergon_lib.alerts.publish`.
 
     Freshness is judged by the RECENCY of the most recent existing
     instance — NOT by whether an artifact exists under one exact
@@ -2042,118 +1920,6 @@ def _check_freshness_impl(
     )
 
 
-def check_completeness(
-    s3_client: Any,  # pyright: ignore[reportExplicitAny]  # boto3 client (no stubs); Any keeps callers' untyped clients unflagged
-    spec: ArtifactSpec,
-    canonical_key: str,
-) -> CompletenessResult:
-    """Evaluate ``spec.completeness`` against the object at ``canonical_key``.
-
-    Callers GET the object exactly once here — this is deliberately a
-    SECOND, heavier probe layered on top of ``check_freshness``'s HEAD/LIST,
-    so it is only ever invoked when the caller has already established
-    ``state="fresh"`` (checking completeness of a stale/missing artifact is
-    a symptom of the same root cause, not new information) AND
-    ``spec.completeness is not None`` (most rows have no cheap content
-    predicate and stay freshness-only). ``canonical_key`` is the freshness
-    result's own resolved key (``CheckResult.canonical_key``), so the two
-    probes never race against different objects.
-
-    Pure w.r.t. side effects beyond the injected ``s3_client.get_object``
-    call — no logging, no alerting; the caller routes ``CompletenessResult``
-    the same way it routes ``CheckResult``.
-    """
-    if spec.completeness is None:
-        raise ValueError(
-            "check_completeness called on a spec with no completeness predicate"
-        )
-    if has_wildcard_segment(canonical_key):
-        # A wildcard PATTERN is not a key. GET-ing it would 404 and this
-        # function would report probe_failed with an error that reads like an
-        # S3 problem. Callers pass ``CheckResult.observed_key`` — the instance
-        # the freshness verdict was actually taken over.
-        raise ValueError(
-            f"check_completeness called with the wildcard PATTERN "
-            f"{canonical_key!r} rather than a resolved key — pass "
-            f"CheckResult.observed_key, which names the instance the "
-            f"freshness verdict was taken over"
-        )
-    check = spec.completeness
-    try:
-        body = cast(
-            _Readable,
-            cast(_S3Probe, s3_client).get_object(Bucket=spec.s3_bucket, Key=canonical_key)["Body"],
-        ).read()
-    except Exception as err:  # noqa: BLE001 — duck-typed boto error classification
-        return CompletenessResult(
-            state="probe_failed",
-            reason=f"GET {canonical_key} failed: {err!r}",
-        )
-
-    try:
-        observed = _observed_count(check, body)
-    except Exception as err:  # noqa: BLE001 — malformed content is a probe failure,
-        # not "incomplete": incomplete means "parsed fine, count too low".
-        return CompletenessResult(
-            state="probe_failed",
-            reason=(
-                f"could not evaluate {check.kind} predicate on "
-                f"{canonical_key}: {type(err).__name__}: {err}"
-            ),
-        )
-
-    if observed < check.min_count:
-        return CompletenessResult(
-            state="incomplete",
-            observed_count=observed,
-            reason=(
-                f"{canonical_key}: {check.kind} observed={observed} "
-                f"< min_count={check.min_count}"
-            ),
-        )
-    return CompletenessResult(
-        state="complete",
-        observed_count=observed,
-        reason=f"{canonical_key}: {check.kind} observed={observed} >= "
-        f"min_count={check.min_count}",
-    )
-
-
-def _observed_count(check: CompletenessCheck, body: bytes) -> int:
-    """Parse ``body`` per ``check.kind`` and return the observed count.
-
-    Raises on malformed content (JSON/CSV/Parquet parse errors, a missing
-    ``json_count_field`` key, or a field whose value is neither an int nor
-    a list) — the caller classifies any raise as ``probe_failed``.
-    """
-    if check.kind == "json_count_field":
-        import json as _json
-
-        data = _json.loads(body)
-        value: object = data[check.field]  # KeyError -> probe_failed, by design
-        if isinstance(value, list):
-            return len(cast("list[object]", value))
-        # int() raising on a non-numeric value is the probe_failed path.
-        return int(cast("int | str", value))
-
-    if check.kind == "csv_row_count":
-        import csv as _csv
-        import io as _io
-
-        reader = _csv.reader(_io.StringIO(body.decode("utf-8")))
-        rows = list(reader)
-        return max(0, len(rows) - 1)  # exclude header
-
-    if check.kind == "parquet_row_count":
-        import io as _io
-
-        import pyarrow.parquet as _pq  # pyright: ignore[reportMissingTypeStubs]  # pyarrow ships no stubs
-
-        return cast(_ParquetFileLike, _pq.ParquetFile(_io.BytesIO(body))).metadata.num_rows
-
-    raise ValueError(f"unhandled CompletenessCheck.kind={check.kind!r}")
-
-
 # ── Internals ───────────────────────────────────────────────────────────────
 
 
@@ -2333,47 +2099,10 @@ def cycle_completion(
     )
 
 
-# ── Dependency DAG + root-cause localization (Phase 2) ────────────────────────
-#
-# The freshness substrate above judges each artifact *independently*. That is
-# correct for freshness but wrong for *alerting*: on a recovery-stitched cycle a
-# single upstream miss (say DataPhase1) makes every downstream artifact that
-# reads it also read "missing", so the operator gets a cascade of alerts whose
-# real root is one stage. Two symptoms this closes:
-#
-#   1. Root-cause localization — page the *first missing upstream* (the actual
-#      failed stage), not the downstream deliverables it starved.
-#   2. Leaf-only / healed-downstream suppression — if the terminal deliverable
-#      landed anyway (a recovery run produced it directly), the intermediate
-#      upstream miss is moot and must NOT fire.
+# ── Dependency DAG ────────────────────────────────────────────────────────────
 #
 # The unit is `depends_on` (artifact → the upstream artifacts its producer
-# reads). An artifact with no `depends_on` is a DAG *root*: its miss is its own
-# root cause and pages exactly as it does today, so the flat (unedged) registry
-# is behaviour-preserving — edges only ever *suppress* redundant pages, never
-# add new ones.
-
-# A delivered artifact — neither pages nor blocks its downstream. `grace_period`
-# is suppressed-by-design (newly onboarded producer), counted satisfied here
-# exactly as `cycle_completion` does.
-_SATISFIED_STATES: Final[frozenset[str]] = frozenset({"fresh", "grace_period"})
-# A *confirmed* delivery gap — the only state that can explain (block) a
-# downstream artifact's own miss. `probe_failed` is deliberately excluded: an
-# unconfirmable upstream must not suppress a real downstream miss (mirrors
-# cycle_completion's "a real gap outranks an unconfirmable probe").
-_GAP_STATES: Final[frozenset[str]] = frozenset({"missing", "stale"})
-
-# Per-artifact routing verdict.
-#   ``ok``       — satisfied (fresh / grace_period); never pages.
-#   ``failed``   — a confirmed gap (missing/stale) at a DAG root-of-gap position
-#                  (its own producer is at fault). Pages iff *consequential*.
-#   ``blocked``  — a gap / probe_failed explained by a confirmed upstream gap
-#                  (not its own fault); the upstream root pages, this stays
-#                  silent.
-#   ``degraded`` — probe_failed at a root-of-gap position (the monitor could not
-#                  confirm). Preserves today's page-on-probe_failed, iff
-#                  consequential.
-ArtifactClass = Literal["ok", "failed", "blocked", "degraded"]
+# reads). An artifact with no `depends_on` is a DAG *root*.
 
 
 @dataclass(frozen=True)
@@ -2397,60 +2126,6 @@ class DependencyGraph:
     dependents: dict[str, tuple[str, ...]]
     roots: tuple[str, ...]
     leaves: tuple[str, ...]
-
-    def upstream(self, artifact_id: str) -> tuple[str, ...]:
-        """Direct upstream ids ``artifact_id``'s producer reads."""
-        return self.depends_on.get(artifact_id, ())
-
-    def downstream(self, artifact_id: str) -> tuple[str, ...]:
-        """Direct downstream ids that read ``artifact_id``."""
-        return self.dependents.get(artifact_id, ())
-
-    def reachable_leaves(self, artifact_id: str) -> tuple[str, ...]:
-        """Terminal deliverables reachable downstream of ``artifact_id``.
-
-        A node with no dependents is itself a leaf ⇒ ``(artifact_id,)``.
-        Cycle-safe via a visited set (the graph is acyclic by
-        construction, but the guard keeps a hand-built graph from looping).
-        """
-        seen: set[str] = set()
-        out: list[str] = []
-        stack = [artifact_id]
-        while stack:
-            node = stack.pop()
-            if node in seen:
-                continue
-            seen.add(node)
-            kids = self.dependents.get(node, ())
-            if not kids:
-                out.append(node)
-            else:
-                stack.extend(kids)
-        return tuple(out)
-
-
-@dataclass(frozen=True)
-class AlertDecision:
-    """Whether (and why) one artifact should page, after DAG resolution.
-
-    Attributes:
-        artifact_id: The artifact this verdict is for.
-        classification: :data:`ArtifactClass` — ``ok`` / ``failed`` /
-            ``blocked`` / ``degraded``.
-        should_page: Whether the Lambda should route an alert. ``False``
-            for satisfied, blocked-by-upstream, and healed-downstream nodes.
-        root_cause_ids: The upstream root(s) explaining this node's gap —
-            ``(artifact_id,)`` when the node is itself the root, the
-            confirmed-gap ancestors otherwise (a diamond can have several).
-            ``()`` for ``ok``.
-        reason: Human-readable diagnostic routed into the alert body.
-    """
-
-    artifact_id: str
-    classification: ArtifactClass
-    should_page: bool
-    root_cause_ids: tuple[str, ...] = ()
-    reason: str = ""
 
 
 def build_dependency_graph(specs: Iterable[ArtifactSpec]) -> DependencyGraph:
@@ -2645,157 +2320,3 @@ def _raise_on_cycle(depends_on: dict[str, tuple[str, ...]]) -> None:
     for aid in depends_on:
         if colour[aid] == WHITE:
             visit(aid, [])
-
-
-def leaf_alert_decisions(
-    spec_results: Iterable[tuple[ArtifactSpec, CheckResult]],
-    *,
-    graph: DependencyGraph | None = None,
-) -> dict[str, AlertDecision]:
-    """Resolve per-artifact freshness results into DAG-aware page decisions.
-
-    Given the same ``(spec, CheckResult)`` pairs the Lambda already computes,
-    return one :class:`AlertDecision` per artifact so the Lambda can route
-    **leaf-only, root-cause-localized** alerts instead of one page per
-    independently-missing artifact.
-
-    An artifact pages iff ALL of:
-
-    1. it has a gap of its own — ``state`` ∈ {missing, stale, probe_failed}
-       (i.e. not satisfied); AND
-    2. it is the *root* of that gap — no direct upstream is a confirmed gap
-       (missing/stale); a node blocked by a confirmed upstream gap stays
-       silent and points at that upstream; AND
-    3. the gap is *consequential* — at least one terminal deliverable
-       reachable downstream did not land. If every downstream leaf is
-       satisfied (a recovery run produced it directly), the upstream miss was
-       healed and must not fire.
-
-    Unedged specs (no ``depends_on`` and no dependents) are simultaneously
-    root and leaf, so this reduces to "page a confirmed/unconfirmable miss" —
-    exactly today's behaviour. Edges only suppress redundant pages.
-
-    Pure: consumes already-computed :class:`CheckResult` rows and performs no
-    I/O. Builds the graph from ``specs`` when ``graph`` is not supplied.
-    """
-    pairs = list(spec_results)
-    if graph is None:
-        graph = build_dependency_graph(s for s, _ in pairs)
-    state_by_id = {s.artifact_id: r.state for s, r in pairs}
-    severity_by_id = {s.artifact_id: s.severity for s, _ in pairs}
-
-    def is_confirmed_gap(aid: str) -> bool:
-        return state_by_id.get(aid) in _GAP_STATES
-
-    def blocking_upstreams(aid: str) -> list[str]:
-        return [u for u in graph.upstream(aid) if is_confirmed_gap(u)]
-
-    decisions: dict[str, AlertDecision] = {}
-    for aid, state in state_by_id.items():
-        if state in _SATISFIED_STATES:
-            decisions[aid] = AlertDecision(aid, "ok", False, (), reason=f"{state}")
-            continue
-
-        blockers = blocking_upstreams(aid)
-        if blockers:
-            roots = _root_causes(aid, graph, is_confirmed_gap)
-            decisions[aid] = AlertDecision(
-                aid,
-                "blocked",
-                should_page=False,
-                root_cause_ids=roots,
-                reason=(
-                    f"{state}: blocked on upstream gap "
-                    f"{sorted(roots) or sorted(blockers)} — suppressed "
-                    f"(root pages)"
-                ),
-            )
-            continue
-
-        # Root of its own gap. Does it actually cost a deliverable?
-        leaves = graph.reachable_leaves(aid)
-        consequential = any(
-            state_by_id.get(leaf) not in _SATISFIED_STATES for leaf in leaves
-        )
-        classification: ArtifactClass = (
-            "degraded" if state == "probe_failed" else "failed"
-        )
-        if not consequential:
-            landed = [leaf for leaf in leaves if state_by_id.get(leaf) in _SATISFIED_STATES]
-            decisions[aid] = AlertDecision(
-                aid,
-                classification,
-                should_page=False,
-                root_cause_ids=(aid,),
-                reason=(
-                    f"{state}: healed downstream — deliverable(s) "
-                    f"{sorted(landed)} landed; suppressed"
-                ),
-            )
-            continue
-
-        lost = [leaf for leaf in leaves if state_by_id.get(leaf) not in _SATISFIED_STATES]
-        note = (
-            "root-cause miss"
-            if classification == "failed"
-            else "unconfirmable probe"
-        )
-        decisions[aid] = AlertDecision(
-            aid,
-            classification,
-            should_page=True,
-            root_cause_ids=(aid,),
-            reason=(
-                f"{state}: {note} (severity={severity_by_id.get(aid)}); "
-                f"starves deliverable(s) {sorted(lost)}"
-                if lost != [aid]
-                else f"{state}: {note} (severity={severity_by_id.get(aid)})"
-            ),
-        )
-    return decisions
-
-
-def _root_causes(
-    artifact_id: str,
-    graph: DependencyGraph,
-    is_confirmed_gap: Callable[[str], bool],
-) -> tuple[str, ...]:
-    """Walk ``depends_on`` up from ``artifact_id`` to the confirmed-gap root(s).
-
-    A root cause is a confirmed-gap ancestor that is *itself* not blocked by a
-    further confirmed-gap upstream — i.e. the first missing stage on each
-    branch. Diamonds can yield several. Cycle-safe via a visited set.
-    """
-    seen: set[str] = set()
-    roots: list[str] = []
-    stack = [u for u in graph.upstream(artifact_id) if is_confirmed_gap(u)]
-    while stack:
-        node = stack.pop()
-        if node in seen:
-            continue
-        seen.add(node)
-        deeper = [u for u in graph.upstream(node) if is_confirmed_gap(u)]
-        if deeper:
-            stack.extend(deeper)
-        else:
-            roots.append(node)
-    return tuple(sorted(set(roots)))
-
-
-def localize_root_causes(
-    spec_results: Iterable[tuple[ArtifactSpec, CheckResult]],
-    *,
-    graph: DependencyGraph | None = None,
-) -> dict[str, tuple[str, ...]]:
-    """Map each *gapped* artifact_id → its upstream confirmed-gap root(s).
-
-    A thin projection of :func:`leaf_alert_decisions` for callers that only
-    want localization (e.g. a report surface): satisfied artifacts are
-    omitted; a root-of-gap artifact maps to ``(itself,)``; a blocked
-    downstream maps to the upstream root(s) that explain it.
-    """
-    return {
-        aid: d.root_cause_ids
-        for aid, d in leaf_alert_decisions(spec_results, graph=graph).items()
-        if d.classification != "ok"
-    }

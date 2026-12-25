@@ -117,9 +117,7 @@ class _Writer:
             raise
 
 
-# Not ``nousergon_lib.artifact_resolution.get_json``: it logs the exception's text with the bucket and key,
-# which the ledger never prints (it reports a failure by type only), and it returns a JSON array as if it
-# were an object. These two keep its rule otherwise: only NoSuchKey or 404 is "missing", anything else raises.
+# Only NoSuchKey or 404 is "missing"; anything else raises. The exception's text names the bucket and key, so it is never printed.
 def _code(exc: BaseException) -> object:
     """The AWS error code of a botocore ClientError, else ``None``."""
     response = getattr(exc, "response", None)

@@ -58,11 +58,11 @@ from nousergon_lib.rehearsal import REHEARSAL_EXECUTION_PREFIX as rehearsal_exec
 from .partition import cycle_keys
 from .read import (
     RunStatus,
-    _extract_pipeline_role,  # pyright: ignore[reportPrivateUsage] -- shared pipeline-status helper
-    _paged_execution_history,  # pyright: ignore[reportPrivateUsage] -- shared pipeline-status helper
-    _parse_ts,  # pyright: ignore[reportPrivateUsage] -- shared pipeline-status helper
-    _raise_for_boto_error,  # pyright: ignore[reportPrivateUsage] -- shared pipeline-status helper
-    _sfn_client,  # pyright: ignore[reportPrivateUsage] -- shared pipeline-status helper
+    extract_pipeline_role,
+    paged_execution_history,
+    parse_ts,
+    raise_for_boto_error,
+    sfn_client,
 )
 from .registry import (
     declared_skip_stages_for,
@@ -185,17 +185,17 @@ DEFAULT_LOOKBACK_DAYS: int = 14
 
 
 def cycle_key_for(describe_resp: Mapping[str, object]) -> str | None:
-    """The cycle key of one execution — delegates to :func:`~.read._extract_run_date`.
+    """The cycle key of one execution — delegates to :func:`~.read.extract_run_date`.
 
     THIS IS A THIN ALIAS AND MUST STAY ONE. The three-source resolution
     (``input.run_date`` → execution name → ``startDate`` normalised to UTC)
-    lives in ``read._extract_run_date`` and nowhere else. Two resolvers for one
+    lives in ``read.extract_run_date`` and nowhere else. Two resolvers for one
     key is how the cycle surface and the reliability window start disagreeing
     about which executions belong to which cycle.
     """
-    from .read import _extract_run_date  # pyright: ignore[reportPrivateUsage] -- canonical resolver
+    from .read import extract_run_date
 
-    return _extract_run_date(describe_resp)
+    return extract_run_date(describe_resp)
 
 
 class CycleVerdict(str, Enum):
@@ -591,7 +591,7 @@ def read_cycle_shape(
 
     Walks ``ListExecutions`` newest-first up to ``walk_cap``, keeping the
     executions whose ``run_date`` (input field, else execution name, else
-    ``startDate`` in UTC — the three sources :func:`~.read._extract_run_date`
+    ``startDate`` in UTC — the three sources :func:`~.read.extract_run_date`
     resolves) is one of this cycle's keys.
 
     ``calendar_date`` is the execution's own wall-clock day, and on a
@@ -620,7 +620,7 @@ def read_cycle_shape(
     denial.
     """
     if client is None:  # pragma: no cover — production path
-        client = _sfn_client(state_machine_arn)
+        client = sfn_client(state_machine_arn)
 
     pipeline = state_machine_arn.rsplit(":", 1)[-1]
     keys = set(cycle_keys(run_date, calendar_date))
@@ -644,7 +644,7 @@ def read_cycle_shape(
         try:
             page = client.list_executions(**kwargs)
         except Exception as exc:  # noqa: BLE001 — narrowed + re-raised
-            _raise_for_boto_error(exc, "ListExecutions")
+            raise_for_boto_error(exc, "ListExecutions")
 
         rows = page.get("executions") or []
         if not rows:
@@ -656,7 +656,7 @@ def read_cycle_shape(
             if not arn:
                 continue
             if floor is not None:
-                started = _parse_ts(row.get("startDate"))
+                started = parse_ts(row.get("startDate"))
                 if started is not None and started < floor:
                     # Newest-first ordering: everything from here back is
                     # older still, so the cycle's contributor set is CLOSED.
@@ -666,7 +666,7 @@ def read_cycle_shape(
             try:
                 desc = client.describe_execution(executionArn=arn)
             except Exception as exc:  # noqa: BLE001
-                _raise_for_boto_error(exc, "DescribeExecution")
+                raise_for_boto_error(exc, "DescribeExecution")
             if cycle_key_for(desc) not in keys:
                 continue
             if arn != observer and is_rehearsal_execution(desc):
@@ -676,9 +676,9 @@ def read_cycle_shape(
                 rehearsals.append(str(desc.get("name") or arn.rsplit(":", 1)[-1]))
                 continue
 
-            start = _parse_ts(desc.get("startDate"))
-            stop = _parse_ts(desc.get("stopDate"))
-            events = _paged_execution_history(client, arn)
+            start = parse_ts(desc.get("startDate"))
+            stop = parse_ts(desc.get("stopDate"))
+            events = paged_execution_history(client, arn)
             states = entered_states_from_history(events)
             outcome = classify_work(
                 state_machine_name=pipeline,
@@ -689,7 +689,7 @@ def read_cycle_shape(
                 execution_name=str(desc.get("name") or "") or None,
                 stage_spine=stage_spine,
             )
-            collected.append((outcome, _extract_pipeline_role(desc), states))
+            collected.append((outcome, extract_pipeline_role(desc), states))
             skips_by_arn[arn] = declared_skips_from_input(cast("Mapping[str, object]", desc))
 
         if before_floor:

@@ -34,32 +34,6 @@ def _deterministic_secret_resolution(monkeypatch):
     _secrets.clear_cache()
 
 
-def test_top_level_imports_resolve():
-    """All advertised re-exports should be importable from the top level."""
-    from nousergon_lib.rag import (
-        coerce_embedding,
-        document_exists,
-        embed_texts,
-        get_connection,
-        ingest_document,
-        is_available,
-        retrieve,
-    )
-
-    # Verify the re-exports are callables (or at minimum, attributes — we
-    # don't invoke them here because that requires a live database)
-    for name, obj in [
-        ("coerce_embedding", coerce_embedding),
-        ("get_connection", get_connection),
-        ("is_available", is_available),
-        ("embed_texts", embed_texts),
-        ("retrieve", retrieve),
-        ("ingest_document", ingest_document),
-        ("document_exists", document_exists),
-    ]:
-        assert callable(obj), f"{name} should be callable"
-
-
 def test_submodules_importable():
     """Each submodule of nousergon_lib.rag should import cleanly."""
     for sub in ("db", "embeddings", "retrieval"):
@@ -194,17 +168,6 @@ def test_document_exists_accepts_external_id():
 
     assert "external_id" in inspect.signature(document_exists).parameters
     assert "external_id" in inspect.signature(ingest_document).parameters
-
-
-def test_is_available_safe_when_db_unreachable(monkeypatch):
-    """is_available() must never raise — it's a probe, not an assertion."""
-    from nousergon_lib.rag import is_available
-
-    # Force RAG_DATABASE_URL to a guaranteed-unreachable target. The probe
-    # should swallow the connection error and return False.
-    monkeypatch.setenv("RAG_DATABASE_URL", "postgresql://nope:nope@localhost:1/nope")
-    result = is_available()
-    assert result is False
 
 
 def test_no_bare_rag_imports_in_lib():

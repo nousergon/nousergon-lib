@@ -23,6 +23,16 @@ TODAY = date(2030, 4, 15)
 ARN = "arn:aws:ec2:us-east-1:000000000000:"
 
 
+def user_findings(config, users, *, today):
+    """Grade each user's capabilities, given as an inventory principal or bare action names."""
+    ctx, out = mod._ctx(config, today), []
+    for name, held in users.items():
+        principal = held if isinstance(held, mod.Principal) else None
+        caps = principal.capabilities() if principal else mod._caps_from(held)[0]
+        out += mod.grade_principal(ctx, "user", name, caps, principal=principal)[0]
+    return out
+
+
 def config_dict(**overrides: object) -> dict:
     base: dict = {
         "check_id": "example-capability",
@@ -167,7 +177,7 @@ def test_an_exempt_role_is_not_flagged_for_the_breaker_not_naming_it():
 
 
 def test_a_user_with_a_denied_biller_and_no_standing_deny_is_flagged():
-    findings = mod.evaluate_declared_principals(cfg(), {"example-readonly-user": ["ce:GetCostAndUsage"]},
+    findings = user_findings(cfg(), {"example-readonly-user": ["ce:GetCostAndUsage"]},
                                                 today=TODAY)
     assert any("ROLES only" in f for f in findings)
 
@@ -191,7 +201,7 @@ def test_a_conditional_deny_is_not_a_standing_deny():
     deny = {"Effect": "Deny", "Action": "ce:*", "Resource": "*",
             "Condition": {"StringEquals": {"aws:RequestedRegion": "xx-nowhere-1"}}}
     inv = mod.build_inventory(_auth(users=[_user("example-readonly-user", [_allow("ce:GetCostAndUsage"), deny])]))
-    findings = mod.evaluate_declared_principals(cfg(), {"example-readonly-user": inv["user:example-readonly-user"]},
+    findings = user_findings(cfg(), {"example-readonly-user": inv["user:example-readonly-user"]},
                                                 today=TODAY)
     assert any("ce:GetCostAndUsage" in f and "ROLES only" in f for f in findings)
 
@@ -283,7 +293,7 @@ def test_a_bare_star_action_on_a_role_is_a_wildcard_finding():
 
 def test_notaction_does_not_disappear_from_a_user():
     auth = _auth(users=[_user("new-user", [{"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}])])
-    findings = mod.evaluate_declared_principals(cfg(), {"new-user": mod.build_inventory(auth)["user:new-user"]}, today=TODAY)
+    findings = user_findings(cfg(), {"new-user": mod.build_inventory(auth)["user:new-user"]}, today=TODAY)
     text = "\n".join(findings)
     assert "new-user" in text and "NotAction" in text and "[wildcard]" in text
     assert "ce:GetCostAndUsage" in text  # the complement includes the per-request biller
@@ -457,29 +467,29 @@ def test_a_declared_user_within_scope_and_behind_its_standing_deny_passes():
 def test_a_declared_user_gaining_a_policy_outside_its_scope_is_flagged():
     admin = {"PolicyName": "AdministratorAccess", "PolicyArn": "arn:aws:iam::aws:policy/AdministratorAccess"}
     inv = mod.build_inventory(_auth(users=[_readonly_user([admin])], policies=[_readonly_policy()]))
-    findings = mod.evaluate_declared_principals(cfg(), {"example-readonly-user": inv["user:example-readonly-user"]},
+    findings = user_findings(cfg(), {"example-readonly-user": inv["user:example-readonly-user"]},
                                                 today=TODAY)
     assert any("OUTSIDE its declared scope_grants" in f and "managed:AdministratorAccess" in f for f in findings)
 
 
 def test_a_declared_user_with_an_unknown_prefix_outside_its_scope_is_flagged():
-    findings = mod.evaluate_declared_principals(cfg(), {"example-readonly-user": ["braket:CreateQuantumTask"]},
+    findings = user_findings(cfg(), {"example-readonly-user": ["braket:CreateQuantumTask"]},
                                                 today=TODAY)
     assert any("braket:CreateQuantumTask" in f and "OUTSIDE its declared scope_grants" in f for f in findings)
 
 
 def test_an_undeclared_user_with_an_unknown_prefix_is_flagged():
-    findings = mod.evaluate_declared_principals(cfg(), {"new-user": ["braket:CreateQuantumTask"]}, today=TODAY)
+    findings = user_findings(cfg(), {"new-user": ["braket:CreateQuantumTask"]}, today=TODAY)
     assert findings and "new-user" in findings[0] and "no declaration" in findings[0]
 
 
 def test_a_user_on_a_free_prefix_needs_no_declaration():
-    assert mod.evaluate_declared_principals(cfg(), {"bystander": ["sts:GetCallerIdentity"]}, today=TODAY) == []
+    assert user_findings(cfg(), {"bystander": ["sts:GetCallerIdentity"]}, today=TODAY) == []
 
 
 def test_many_uncovered_grants_are_shortened():
     actions = [f"s3:Get{n}" for n in range(8)]
-    findings = mod.evaluate_declared_principals(cfg(), {"new-user": actions}, today=TODAY)
+    findings = user_findings(cfg(), {"new-user": actions}, today=TODAY)
     assert findings[0].endswith("; +2 more.")
 
 
@@ -496,7 +506,7 @@ def test_a_declaration_naming_a_policy_or_action_no_longer_held_is_stale():
 
 def test_a_prose_only_declaration_cannot_be_graded():
     config = cfg(capability_gate=gate(declared_principals={"u": {"scope": "read-only things"}}))
-    findings = mod.evaluate_declared_principals(config, {"u": ["s3:GetObject"]}, today=TODAY)
+    findings = user_findings(config, {"u": ["s3:GetObject"]}, today=TODAY)
     assert any("no `scope_grants`" in f for f in findings)
     report = mod.grade_inventory(config, {}, today=TODAY)
     assert any("declared principal u: `scope` is prose only" in f for f in report.findings)
@@ -510,7 +520,7 @@ def test_a_prose_only_declaration_cannot_be_graded():
 def test_a_declaration_expires_at_its_retire_by(retire_by, today, expired):
     entry = {"scope": "*", "tracked_in": "example-tracker-2", **({"retire_by": retire_by} if retire_by else {})}
     config = cfg(capability_gate=gate(declared_principals={"admin": entry}))
-    findings = mod.evaluate_declared_principals(config, {"admin": ["*"]}, today=today)
+    findings = user_findings(config, {"admin": ["*"]}, today=today)
     assert bool(findings) is expired
     if expired:
         assert "expired at retire_by 2030-04-01" in findings[0] and "example-tracker-2" in findings[0]

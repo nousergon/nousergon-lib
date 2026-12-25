@@ -2,8 +2,7 @@
 
 Install ``nousergon-lib[quant-stats]``.
 
-  - ``dsr``               — Probabilistic and Deflated Sharpe (López de Prado)
-  - ``trial_accumulator`` — how many trials were run, the count that ``dsr`` corrects for
+  - ``dsr``               — Probabilistic Sharpe (López de Prado)
 """
 
 from __future__ import annotations

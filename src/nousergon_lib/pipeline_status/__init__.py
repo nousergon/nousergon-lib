@@ -1,31 +1,8 @@
-"""Pipeline-status projection of the three Alpha Engine Step Functions.
+"""What a run of the Step Functions pipelines did.
 
-Substrate for the pipeline-reporting-revamp arc (ROADMAP L3050, plan doc
-``alpha-engine-docs/private/pipeline-reporting-revamp-260524.md``). Projects
-``states:DescribeExecution`` + ``states:GetExecutionHistory`` onto a typed
-:class:`PipelineRun` so the dashboard page 25 (and any future Slack/CLI
-subscriber) renders SF state without rebuilding the projection logic per
-consumer.
-
-**Public surface:**
-
-- :func:`build_reliability_window` — CYCLE-level projection: attempts per
-  cycle, attempts-to-success, stage depth reached, and whether each failure
-  cause is new or a repeat of an earlier cycle's (alpha-engine-config-I6919).
-  Answers "are we making progress or looping", which red/green cannot.
-- :func:`read_pipeline_state` — projection entry point. Returns a
-  :class:`PipelineRun` for the most-recent execution of the given SF ARN.
-- :class:`PipelineRun` / :class:`TaskRow` / :class:`RunStatus` — typed shape.
-- :data:`STATE_TO_ARCHIVE_PAGE` — registry mapping every substantive Task
-  state to either an :class:`ArchivePageRef` deep-link OR a non-generic
-  :class:`ArtifactReason` string (per ``feedback_no_silent_fails`` — no
-  generic "no artifact" placeholders).
-
-**Why this lives in lib (not in alpha-engine-dashboard):** second adoption
-is anticipated — the same projection is the natural backing for a Slack
-subscriber + a CLI ``ae pipeline status`` command. Per the SOTA / institutional
-sub-sub-rule in ``~/Development/CLAUDE.md`` item 9, the lift goes upstream
-on first build, not after the second consumer arrives.
+- :mod:`.registry`: which stages each pipeline has, in order, and where each stage's output is.
+- :mod:`.cycle_shape` and :mod:`.completion_marker`: did a whole cycle complete, over all of its executions?
+- :mod:`.work` and :mod:`.coverage`: did an execution do its work, and did each stage leave its output?
 """
 
 from __future__ import annotations
@@ -56,30 +33,15 @@ from .cycle_shape import (
     build_cycle_shape,
     read_cycle_shape,
 )
-from .cycles import (
-    AttemptOutcome,
-    CycleReliability,
-    ReliabilityWindow,
-    build_reliability_window,
-    fingerprint,
-)
 from .read import (
-    PipelineExecutionSummary,
-    PipelineRun,
     RunStatus,
     SFNAccessDenied,
     SFNNoExecutions,
     SFNThrottled,
-    TaskRow,
-    TaskStatus,
-    list_recent_pipeline_runs,
-    read_pipeline_state,
-    read_reliability_window,
 )
 from .registry import (
     CADENCE_SKIP_MARKER_STAGES,
     PENDING_DEFINITION_STAGES,
-    PIPELINE_LABELS,
     PIPELINE_STAGE_ORDER,
     RETIRING_DEFINITION_STAGES,
     SKIP_TERMINALS,
@@ -141,16 +103,13 @@ __all__ = [
     "read_cycle_shape",
     "render_rows",
     "sweep_coverage",
-    "AttemptOutcome",
     "ALL_ROLES",
     "ArchivePageRef",
     "ArtifactReason",
     "CADENCE_ROLES",
-    "CycleReliability",
     "EXERCISE_ROLES",
     "CADENCE_SKIP_MARKER_STAGES",
     "PENDING_DEFINITION_STAGES",
-    "PIPELINE_LABELS",
     "PIPELINE_STAGE_ORDER",
     "RETIRING_DEFINITION_STAGES",
     "SUPERSEDED_STAGES",
@@ -158,29 +117,19 @@ __all__ = [
     "UndeclaredPipeline",
     "WorkOutcome",
     "WorkVerdict",
-    "PipelineExecutionSummary",
-    "PipelineRun",
     "RECOVERY_ROLES",
-    "ReliabilityWindow",
     "RunStatus",
     "SFNAccessDenied",
     "SFNNoExecutions",
     "SFNThrottled",
     "STATE_TO_ARCHIVE_PAGE",
     "SUBSTANTIVE_RESOURCES",
-    "TaskRow",
-    "TaskStatus",
     "VACUITY_SPINE",
     "WAIT_GROUPING",
-    "build_reliability_window",
     "cadence_filter",
     "classify_work",
     "classify",
     "entered_states_from_history",
-    "fingerprint",
-    "list_recent_pipeline_runs",
-    "read_pipeline_state",
-    "read_reliability_window",
     "read_work_outcome",
     "declared_skip_stages_for",
     "pending_definition_stages_for",

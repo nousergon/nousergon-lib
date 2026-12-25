@@ -1,12 +1,4 @@
-"""RAG submodule — semantic retrieval over SEC filings, earnings transcripts, and theses.
-
-Shared library code used by both alpha-engine-research (retrieval consumer:
-qual analyst tools) and alpha-engine-data (ingestion producer: weekly Saturday
-RAGIngestion step). Previously duplicated across both repos with drift; moved
-here in nousergon-lib v0.3.0 as the single source of truth.
-
-Top-level imports re-export the most common surface so consumers can write
-``from nousergon_lib.rag import retrieve`` without reaching into submodules.
+"""Store SEC filings, earnings transcripts and theses with their embeddings.
 
 Install the ``[rag]`` extra, and ``voyageai``, which no extra contains:
 
@@ -32,26 +24,19 @@ try:
 except ImportError:
     pass  # python-dotenv not installed (e.g. Lambda) — env vars set externally
 
-from .db import coerce_embedding, get_connection, is_available
+from .db import coerce_embedding, get_connection
 from .embeddings import embed_texts
 from .retrieval import (
     document_exists,
     ingest_document,
-    retrieve,
 )
 
-# parquet_mirror / local_ann are NOT re-exported at top level (unlike the
-# rest of this list) — they pull pandas/pyarrow ([rag-parquet] /
-# [rag-local-ann] extras) which most `from nousergon_lib.rag import ...`
-# callers (the live-retrieval path) don't need. Import the submodules
-# directly: `from nousergon_lib.rag import parquet_mirror, local_ann`.
+# parquet_mirror and local_ann need pandas and pyarrow ([rag-parquet], [rag-local-ann]), so import them directly.
 
 __all__ = [
     "coerce_embedding",
     "get_connection",
-    "is_available",
     "embed_texts",
-    "retrieve",
     "ingest_document",
     "document_exists",
 ]

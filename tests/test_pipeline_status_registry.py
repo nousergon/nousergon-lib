@@ -36,18 +36,6 @@ def test_state_to_archive_page_entries_are_non_empty() -> None:
             pytest.fail(f"Registry entry for {name!r} is wrong type: {type(entry)}")
 
 
-def test_pipeline_labels_match_sf_telegram_notifier() -> None:
-    """Pretty labels are kept verbatim with the notifier's label table.
-    The two MUST agree so Telegram + email + page channels render the same
-    label."""
-    assert registry.PIPELINE_LABELS == {
-        "ne-weekly-freshness-pipeline": "Weekly Freshness SF",
-        "ne-preopen-trading-pipeline": "Pre-open Trading SF",
-        "ne-postclose-trading-pipeline": "Post-close Trading SF",
-        "ne-postclose-reconcile-pipeline": "Post-close Reconcile SF",
-    }
-
-
 def test_wait_grouping_parents_are_in_registry() -> None:
     """Every Wait-grouping target (the parent state name) MUST exist in the
     registry — otherwise the wait companion gets absorbed into a parent
@@ -168,19 +156,6 @@ def test_registry_covers_known_eod_substantive_states() -> None:
     assert not missing, f"EOD substantive states missing from registry: {missing}"
 
 
-def test_lookup_registry_returns_none_for_unknown_state() -> None:
-    """``lookup_registry`` MUST return None for unknown states — the
-    dashboard treats None as a CI-time registry-drift signal, NOT as a
-    renderable placeholder."""
-    assert registry.lookup_registry("NoSuchState") is None
-
-
-def test_lookup_registry_returns_entry_for_known_state() -> None:
-    entry = registry.lookup_registry("Research")
-    assert isinstance(entry, registry.ArchivePageRef)
-    assert entry.page == "host_research_signals?tab=Briefing+Archive"
-
-
 def test_archive_page_ref_is_frozen() -> None:
     """ArchivePageRef + ArtifactReason are frozen Pydantic models —
     mutation is forbidden so consumers can rely on registry stability
@@ -285,20 +260,3 @@ def test_vacuity_spine_for_accepts_arn_or_name_and_is_empty_when_undeclared() ->
     assert registry.vacuity_spine_for("") == ()
 
 
-def test_vacuity_spine_is_exported_from_the_package() -> None:
-    import nousergon_lib.pipeline_status as ps
-    assert ps.vacuity_spine_for is registry.vacuity_spine_for
-    assert "VACUITY_SPINE" in ps.__all__ and "vacuity_spine_for" in ps.__all__
-
-
-def test_director_sub_status_degraded_is_registered_as_an_artifact_reason() -> None:
-    """The non-fatal Director degraded SNS notice persists no artifact, so it
-    is an ArtifactReason (like PublishAggregateCostsDegraded), not a page ref."""
-    entry = registry.lookup_registry("PublishDirectorSubStatusDegraded")
-    assert isinstance(entry, registry.ArtifactReason)
-    assert "Director" in entry.reason
-    assert "No persisted artifact" in entry.reason
-    assert isinstance(
-        registry.lookup_registry("PublishAggregateCostsDegraded"),
-        registry.ArtifactReason,
-    )

@@ -26,7 +26,7 @@ dialects). It fails on any of:
   added / dropped field fails validation, not silently passes through);
 - a ``content_hash`` algorithm divergence on a fixed input — the two must
   produce byte-identical dedup keys so a krepis-captured LIVE trace and a
-  fleet REPLAY of the same call collapse under ``nousergon_lib.sft.dedup``.
+  fleet REPLAY of the same call count as one.
 """
 
 from __future__ import annotations
@@ -105,7 +105,7 @@ def test_krepis_built_record_validates_against_nousergon_lib_schema():
 def test_content_hash_parity_on_fixed_input():
     """Both algorithms must produce a byte-identical dedup key on the SAME
     input so a krepis-captured LIVE trace and a fleet REPLAY mint of the
-    same teacher call collapse under ``nousergon_lib.sft.dedup``."""
+    same teacher call count as one."""
     fixed_input_messages = [
         {"role": "system", "content": "You are a judge."},
         {"role": "user", "content": "héllo — score this"},

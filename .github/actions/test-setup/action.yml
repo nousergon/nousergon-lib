@@ -11,12 +11,11 @@ runs:
         cache-dependency-path: pyproject.toml
 
     - name: Install package + dev + transitive extras
-      # Every extra that a test module imports. Without one of them, its tests skip or fail to load. The rerank
-      # and flow_doctor extras stay out: their tests replace the model and the client.
+      # Every extra that a test module imports. Without one of them, its tests skip or fail to load.
       shell: bash
       run: |
         python -m pip install --upgrade pip
-        pip install -e ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-xs,quant-stats,contracts,github-app]" pytest-cov
+        pip install -e ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-stats,contracts,github-app]" pytest-cov
 
     # tests/test_principles_review.py runs the real clone detector, at the version the action pins.
     - name: Install jscpd

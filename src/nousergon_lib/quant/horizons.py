@@ -58,7 +58,6 @@ __all__ = [
     "outcome_columns",
     "is_primary",
     "all_horizons",
-    "skill_target_column",
 ]
 
 # ── Canonical defaults (the ratified HorizonPolicy) ───────────────────────────
@@ -279,8 +278,3 @@ def is_primary(horizon_days: int) -> bool:
 def all_horizons() -> tuple[int, ...]:
     """Primary + diagnostic horizons under the default policy (primary first)."""
     return DEFAULT_POLICY.all_horizons
-
-
-def skill_target_column(horizon_days: int) -> str:
-    """Continuous fit-target column for ``horizon_days`` under the default policy."""
-    return DEFAULT_POLICY.skill_target_column(horizon_days)
