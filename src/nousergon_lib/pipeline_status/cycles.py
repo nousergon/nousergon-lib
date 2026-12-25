@@ -1,44 +1,28 @@
 """Cycle-level reliability projection — is the pipeline getting better?
 
-`read.py` projects ONE execution. This module projects a *cycle*: a
-scheduled run plus every operator rerun chasing the same run date, which is
-the unit an operator actually experiences and the unit
-`sf-pipeline-policy.md` §1 states its revisit trigger in ("any run requiring
->1 operator rerun to reach a complete terminal state").
+`read.py` projects ONE execution. This module projects a *cycle*: a scheduled
+run plus every operator rerun chasing the same run date, which is the unit an
+operator actually experiences.
 
-**Why this exists** (alpha-engine-config-I6919). Asked on 2026-08-11 whether
-the weekly-SF work was making progress or looping, nobody could answer from
-a surface — it took a session of hand-reading `list-executions` over 26 days.
-The reconstruction showed 16 attempts on 07-26 falling to first-attempt
-success on four consecutive cycles (08-04 … 08-08), then a regression on
-08-10 coincident with the per-stage spot cutover. That is a legible story and
-none of it was visible; every cycle rendered as a red alert of equal weight.
-
-## The three signals, and why red/green is none of them
+Three signals, none of which red/green carries:
 
 1. **Attempts-to-success.** A cycle that succeeds on rerun 6 and one that
-   succeeds first try both read "SUCCEEDED" in every existing surface. The
-   difference between them is the entire question.
-2. **Stage depth.** Within a bad stretch, a run dying LATER than the last one
-   is progress — each fix reveals the next defect. Measured 2026-08-10/11:
-   13m, 13m, 3m, 7m (all at MorningEnrich) then 3h34m (at PredictorTraining).
-   Five red alerts; four fixes landed.
-3. **Whether the causes are NEW.** This is the one that answers "are we
-   looping". A cycle whose failures are all first-seen fingerprints is the
-   onion being peeled. A cycle repeating a fingerprint from an earlier cycle
-   is a regression or an incomplete fix, and it is the only one of the three
-   that distinguishes progress from motion.
+   succeeds first try both read "SUCCEEDED" everywhere else; the difference is
+   the whole question.
+2. **Stage depth.** Inside a bad stretch, a run dying LATER is progress —
+   each fix reveals the next defect.
+3. **Whether the causes are NEW.** Failures that are all first-seen
+   fingerprints are the onion being peeled; a fingerprint repeated from an
+   earlier cycle is a regression or an incomplete fix, and only this signal
+   tells progress from motion.
 
-## The honesty rule this module is built around
-
-An attempt whose failing state cannot be determined gets a fingerprint that
-is **unique to that attempt** and is excluded from repeat detection. The
-tempting alternative — one shared `UNKNOWN` bucket — would make two
-unrelated undiagnosable failures look like the same cause recurring, which
-manufactures exactly the "we are looping" verdict this module exists to
-establish honestly. `principles.md` §2.7: *no data* is never rendered as a
-finding. :attr:`CycleReliability.unresolved_attempts` reports how many, so
-the absence is visible rather than inferred.
+An attempt whose failing state cannot be determined gets a fingerprint unique
+to that attempt and is kept out of repeat detection: one shared ``UNKNOWN``
+bucket would make two unrelated undiagnosable failures look like the same
+cause recurring, manufacturing the "we are looping" verdict this module exists
+to establish honestly. *No data* is never rendered as a finding.
+:attr:`CycleReliability.unresolved_attempts` reports how many, so the absence
+is visible rather than inferred.
 """
 
 from __future__ import annotations
@@ -59,30 +43,26 @@ __all__ = [
 ]
 
 
-# Statuses that end an attempt without success. RUNNING is deliberately not
-# here: an in-flight attempt is neither a failure nor a success, and folding
-# it into either is how a cycle currently mid-recovery reads as settled.
+# Statuses that end an attempt without success. RUNNING is not one: an
+# in-flight attempt is neither a failure nor a success, and folding it into
+# either makes a cycle mid-recovery read as settled.
 _FAILED_STATUSES = frozenset({RunStatus.FAILED, RunStatus.TIMED_OUT, RunStatus.ABORTED})
 
 
 def fingerprint(failing_state: str | None, error: str | None, *, attempt_id: str) -> str:
     """Stable identity for a failure cause, or a unique token when unknown.
 
-    ``(failing_state, error)`` is the coarsest pair that separates the
-    defects seen in practice: `MorningEnrich`/`States.TaskFailed` and
-    `PredictorTraining`/`States.TaskFailed` are different work, and
-    `Scanner`/`Sandbox.Timedout` and `Scanner`/`States.Runtime` are different
-    bugs in the same stage.
+    ``(failing_state, error)`` is the coarsest pair that separates real
+    defects: different stages or different error kinds are different work and
+    different bugs, while the same pair is the same cause.
 
-    It is deliberately NOT the error *message*. Messages carry instance ids,
-    timestamps and byte counts, so message-level fingerprints never repeat —
-    which would report perfect progress forever, the failure mode inverse to
-    the one this guards.
+    It is deliberately NOT the error *message*: messages carry instance ids,
+    timestamps and byte counts, so they never repeat and would report perfect
+    progress forever.
 
-    When the failing state cannot be determined, the fingerprint folds in
-    ``attempt_id`` and is therefore unique. Such an attempt can never match
-    an earlier one, so it is counted as unresolved rather than silently
-    joining a shared UNKNOWN bucket and inventing a recurrence.
+    With no failing state the fingerprint folds in ``attempt_id`` and is
+    unique, so the attempt cannot match an earlier one and is counted as
+    unresolved rather than joining a shared bucket.
     """
     if not failing_state:
         return f"unresolved:{attempt_id}"
@@ -101,25 +81,21 @@ class AttemptOutcome:
     failing_state: str | None
     error: str | None
     #: Index of the deepest declared stage this attempt reached, or None when
-    #: the stage order does not name any state it entered. Higher is further.
+    #: the stage order names no state it entered. Higher is further.
     depth_index: int | None
     depth_stage: str | None
     #: The three-way work verdict for this attempt. Never None once
-    #: :func:`build_reliability_window` builds it — the parameter carries a
-    #: default only so directly-constructed test fixtures stay short.
+    #: :func:`build_reliability_window` builds it — the default only keeps
+    #: directly-constructed test fixtures short.
     work: WorkOutcome | None = None
 
     @property
     def succeeded(self) -> bool:
         """Did the work, not merely reported SUCCEEDED.
 
-        alpha-engine-config-I8045: on ``ne-weekly-freshness-pipeline`` the
-        scheduled cron fires THU-SAT and two of three firings terminate
-        SUCCEEDED in ~3 seconds at ``WeeklyRunDaySkip`` having entered no
-        substantive stage. Under the old ``status == SUCCEEDED`` reading,
-        every one of those incremented :attr:`ReliabilityWindow.clean_streak`
-        and reported a healthy weekly pipeline in a window where not one
-        full weekly graph completed.
+        A scheduled gate-out terminates SUCCEEDED in seconds having entered no
+        substantive stage; counting those as successes hides a window in which
+        no full graph completed.
         """
         if self.work is not None:
             return self.work.did_work
@@ -170,7 +146,7 @@ class CycleReliability:
         do nothing. Surfaces render it as SKIPPED and rate calculations leave
         it out of the denominator — counting it as a success inflates the
         rate, counting it as a failure pages through working-as-designed
-        behaviour, and both were live before I8045.
+        behaviour.
         """
         return bool(self.attempts) and all(a.skipped for a in self.attempts)
 
@@ -182,9 +158,9 @@ class CycleReliability:
     def first_attempt_succeeded(self) -> bool | None:
         """None when the first attempt is still running — not False.
 
-        The distinction matters on the surface: a cycle whose first attempt
-        has not finished has no first-attempt verdict yet, and rendering it
-        as a failure is the same error as rendering absence as green.
+        A cycle whose first attempt has not finished has no first-attempt
+        verdict yet, and rendering it as a failure is the same error as
+        rendering absence as green.
         """
         first = self.first_attempt
         if first is None or first.status == RunStatus.RUNNING:
@@ -256,8 +232,7 @@ class ReliabilityWindow:
     def clean_streak(self) -> int:
         """Trailing settled cycles that succeeded on the first attempt.
 
-        The headline. On 2026-08-08 this was 4 and nothing rendered it; on
-        2026-08-10 it went to 0 and nothing rendered that either.
+        The headline number: it is what says the pipeline is getting better.
         """
         streak = 0
         for cycle in reversed(self.cycles):
@@ -279,8 +254,8 @@ class ReliabilityWindow:
 
         None when there is no settled cycle to judge — never False. "We have
         not seen a cycle finish" and "the last cycle introduced only new
-        causes" are different states, and collapsing them answers Brian's
-        question with a confidence the data does not support.
+        causes" are different states, and collapsing them answers with a
+        confidence the data does not support.
         """
         for cycle in reversed(self.cycles):
             if cycle.settled and cycle.attempts and not cycle.skip_only:
@@ -341,10 +316,10 @@ def build_reliability_window(
     meaningful against a stable ordering.
 
     ``stage_order`` may be empty, in which case the spine is taken from
-    :data:`registry.PIPELINE_STAGE_ORDER`. If neither declares one,
-    :class:`work.UndeclaredPipeline` is raised rather than a window built on
-    a status-only notion of success — a pipeline nobody has declared a spine
-    for cannot be reported clean (alpha-engine-config-I8045).
+    :data:`registry.PIPELINE_STAGE_ORDER`. If that declares none either,
+    :class:`work.UndeclaredPipeline` is raised rather than a window built on a
+    status-only notion of success: a pipeline with no declared spine cannot be
+    reported clean.
     """
     ordered = sorted(summaries, key=lambda s: s.start_utc)
 
