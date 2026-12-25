@@ -368,7 +368,7 @@ def staleness(
     if generated_at is None or not str(generated_at).strip():
         return f"{prefix}: {label} carries no generated_at, so the age of every reading below is unknown."
     try:
-        generated = dt.datetime.fromisoformat(str(generated_at).replace("Z", "+00:00"))
+        generated = dt.datetime.fromisoformat(str(generated_at))
     except ValueError:
         return (
             f"{prefix}: {label} generated_at={generated_at!r} is not a timestamp, so the "

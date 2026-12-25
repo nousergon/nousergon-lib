@@ -495,7 +495,7 @@ def decide(
 
 
 def decision_key(cfg: Settings, rec: Json, suffix: str = "") -> str:
-    ts = datetime.fromisoformat(str(rec["decided_at"]).replace("Z", "+00:00"))
+    ts = datetime.fromisoformat(str(rec["decided_at"]))
     verdict = str(rec["verdict"]).lower()
     return (
         f"{cfg.decision_prefix}{ts.date().isoformat()}/{ts.strftime('%H%M%S')}Z-"

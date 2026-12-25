@@ -37,7 +37,7 @@ def ts(v: object) -> datetime | None:
     if not isinstance(v, str) or not v:
         return None
     try:
-        t = datetime.fromisoformat(v.replace("Z", "+00:00"))
+        t = datetime.fromisoformat(v)
     except ValueError:
         return None
     return t if t.tzinfo is not None else None
