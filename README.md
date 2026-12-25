@@ -27,7 +27,7 @@ A new version is released on almost every merge, so pin the one you tested. A mo
 | `costs-ledger` | `costs.ledger` |
 | `flow_doctor` | Error reports through flow-doctor in `krepis.logging` |
 | `gates` | Validating a ladder document in `gates` |
-| `github_app` | `github_app`, `agent_pr`, `workflow_dispatch` |
+| `github_app` | `github_app`, `agent_pr`, `issue_expiry`, `workflow_dispatch` |
 | `postgres` | `actions_billing`, `alerts_catalog`, `issue_ledger`, `success_share` |
 | `pr-body` | Checking a body with `pr_rubric` |
 | `quant` | `quant.factor_risk` |
@@ -100,6 +100,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `component_registry` †: Read and check one YAML declaration per running component.
 - `console_metrics` †: Copy check results and component rows into Postgres for dashboards.
 - `alerts_catalog` †: Load the alert sorter's runs into Postgres as fault episodes and events, with console views.
+- `issue_expiry` †: Close the open issues that nobody will finish, so that every open issue is one that somebody will.
 - `issue_ledger` †: Keep every started issue on one ledger in Postgres until it is done with proof or dropped with a reason.
 - `success_share` †: The share of each job's runs that finished correctly, reruns included.
 - `alert_delivery` †, `alert_transport_probe`: Prove that an alert sent from here arrives.
@@ -142,7 +143,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 ### GitHub and pull requests
 
 - `github_http`, `github_repos`: GitHub REST calls with retries; organisation-wide lists that are never silently cut.
-- `github_app`, `agent_pr` †: Short-lived App tokens; open and merge pull requests as the App (see below).
+- `github_app`, `agent_pr` †: Short-lived App tokens; push an agent's branch, open and merge pull requests as the App (see below).
 - `redline`, `merge_policy`, `review_policy`: Which changes need the owner's approval (`nousergon-redline`), and who reviews; `review_policy` is an old name.
 - `merge_queue`: Which workflows are ready for a merge queue.
 - `issue_sync`: Keep one open issue per failing subject.
@@ -192,7 +193,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 
 ## GitHub App access
 
-`git-credential-github-app` gives Git a short-lived App token, and `nousergon-agent-pr` opens and merges pull requests as the App. Both need the `github_app` extra and one YAML file, where each mode lists its permissions and repositories; `nousergon-agent-pr` uses the modes `open` and `merge`. `ssm_prefix` names the AWS SSM parameters `github_app_id`, `github_app_installation_id` and `github_app_private_key`:
+`git-credential-github-app` gives Git a short-lived App token, and `nousergon-agent-pr` pushes an agent's branch, opens and merges pull requests as the App. Both need the `github_app` extra and one YAML file, where each mode lists its permissions and repositories; `nousergon-agent-pr` uses the modes `push`, `open` and `merge`. `ssm_prefix` names the AWS SSM parameters `github_app_id`, `github_app_installation_id` and `github_app_private_key`:
 
 ```yaml
 github_app:
@@ -211,7 +212,7 @@ git-credential-github-app --config /path/app.yaml --mode push token widgets   # 
 A repository outside the mode gets no token and exit status 1. Each request logs one line to stderr with its `outcome` and `reason`, never the token.
 `nousergon-agent-pr request` takes its workflow from `--workflow` or `AGENT_PR_WORKFLOW`.
 
-`nousergon_lib.agent_pr_lambda` runs the same two commands as an AWS Lambda, and `nousergon-agent-pr-call` asks it. Use it where a workflow run is billed.
+`nousergon_lib.agent_pr_lambda` runs the same commands as an AWS Lambda, and `nousergon-agent-pr-call` asks it. Use it where a workflow run is billed.
 
 ## OpenTofu module
 

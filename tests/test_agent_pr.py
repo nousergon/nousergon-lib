@@ -24,6 +24,7 @@ github_app:
   owner: acme
   ssm_prefix: /example/
   modes:
+    push: {permissions: {contents: write}, repositories: [app]}
     open: {permissions: {pull_requests: write}, repositories: [app]}
     merge: {permissions: {contents: write}, repositories: [app]}
 """
@@ -244,16 +245,29 @@ def test_change_is_not_judged_by_the_rules_it_brings_along(case):
     (["complexity:mid"], [("outsider", "PASS at head {head}")]),
     (["complexity:mid"], [("robot[bot]", "PASS at head {head}")]),
     (["complexity:mid"], [("owner", "Waits for PASS at head {head}")]),
+    (["complexity:mid"], [("owner edited", "PASS at head {head}")]),
+    (["complexity:mid"], [("owner by-app", "PASS at head {head}")]),
 ])
 def test_a_change_merges_without_the_review_it_needs(case, labels, said):
     case.github.pull["labels"] = [{"name": label} for label in labels]
-    case.github.comments = [{"user": _user(who), "body": text.format(head=case.head, old="0" * 40)} for who, text in said]
+    case.github.comments = [{"user": _user(who.split()[0]), "body": text.format(head=case.head, old="0" * 40),
+                             "created_at": "T1", "updated_at": "T2" if "edited" in who else "T1",
+                             "performed_via_github_app": {"slug": "agent"} if "by-app" in who else None} for who, text in said]
     assert case.run("merge")["reason"] == "review_missing"
     assert case.github.writes == []
 
 
 def _user(login: str) -> dict[str, str]:
     return {"login": login, "type": "Bot" if login.endswith("[bot]") else "User"}
+
+
+def test_the_verdict_of_the_operators_reviewer_does_not_count(case, monkeypatch):
+    monkeypatch.setenv("AGENT_PR_REVIEWERS", "judge[bot] other[bot]")
+    case.github.pull["labels"] = [{"name": "complexity:mid"}]
+    case.github.comments = [{"user": _user("robot[bot]"), "body": f"PASS at head {case.head}"}]
+    assert case.run("merge")["reason"] == "review_missing"
+    case.github.comments.append({"user": _user("judge[bot]"), "body": f"PASS at head {case.head}"})
+    assert case.run("merge")["outcome"] == "ok"
 
 
 def test_a_reviewed_change_is_refused(case):
@@ -321,3 +335,163 @@ def test_session_is_told_why_nothing_was_merged(monkeypatch, capsys, last, concl
     result = json.loads(capsys.readouterr().out)
     assert (result["reason"], result["run"]) == (reason, "run-url")
     assert sent["inputs"] == {"action": "merge", "repo": "app", "head": "abc", "pull": "7"}
+
+
+@pytest.fixture
+def push(case, tmp_path, capsys, monkeypatch):
+    """An agent's own clone. ``push(branch)`` sends its commits; ``push.commit(file)`` adds one."""
+    work = tmp_path / "work"
+    origin = tmp_path / "acme" / "app.git"
+    work.mkdir()
+    monkeypatch.chdir(tmp_path)
+    _git(work, "clone", "-q", "-b", "main", str(origin), ".")
+
+    class Push:
+        root = work
+
+        def commit(self, file: str, text: str = "x\n") -> str:
+            (work / file).parent.mkdir(parents=True, exist_ok=True)
+            (work / file).write_text(text)
+            _git(work, "add", ".")
+            _git(work, "commit", "-qm", "work")
+            return _git(work, "rev-parse", "HEAD")
+
+        def __call__(self, branch: str, what: str = "origin/main..main") -> dict[str, object]:
+            _git(work, "bundle", "create", "-q", str(tmp_path / "sent"), *what.split())
+            return case.run("push", head=branch, bundle="sent")
+
+        def there(self, branch: str) -> str:
+            return _git(origin, "for-each-ref", "--format=%(objectname)", f"refs/heads/{branch}")
+
+    # ``run`` gives open's arguments by default.
+    plain = case.run
+
+    def run(command: str, **extra: str) -> dict[str, object]:
+        if command != "push":
+            return plain(command, **extra)
+        code = agent_pr.main(["push", f"--config={tmp_path}/app.yaml", "--repo=app", *(f"--{k}={v}" for k, v in extra.items())])
+        last = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert (code == 0) == (last["outcome"] == "ok")
+        return last
+
+    case.run = run
+    return Push()
+
+
+def test_an_agents_commits_do_not_reach_its_branch(push):
+    first = push.commit("one")
+    result = push("claude/fix")
+    assert (result["step"], result["sha"], result["new_branch"]) == ("push", first, True)
+    second = push.commit("two")
+    assert push("claude/fix")["new_branch"] is False
+    assert push.there("claude/fix") == second
+
+
+@pytest.mark.parametrize("branch", ["main", "fix", "refs/heads/claude/x", "claude/../main", "claude/", "claude/x:refs/heads/main"])
+def test_an_agent_writes_main_or_a_branch_that_is_not_an_agents(push, branch):
+    push.commit("one")
+    before = push.there("")
+    assert push(branch)["reason"] == "not_an_agent_branch"
+    assert push.there("") == before
+
+
+def test_a_push_throws_away_commits_that_the_branch_has(push):
+    first = push.commit("one")
+    push("claude/fix")
+    _git(push.root, "reset", "-q", "--hard", "origin/main")
+    push.commit("other")
+    assert push("claude/fix")["reason"] == "branch_has_other_commits"
+    assert push.there("claude/fix") == first
+
+
+def test_a_change_to_a_workflow_goes_through_the_push(push):
+    push.commit(".github/workflows/ci.yml")
+    push.commit("one")
+    assert push("claude/fix")["reason"] == "changes_a_workflow"
+    assert push.there("claude/fix") == ""
+
+
+def _merge_that_takes_back(origin: Path, file: str, monkeypatch) -> str:
+    """The branch ``fix``: a merge with the older text of a file that main has changed since. Main and this merge have
+    two merge bases, and the newest one still has the older text."""
+
+    def commit(name: str, text: str) -> str:
+        (origin / name).parent.mkdir(parents=True, exist_ok=True)
+        (origin / name).write_text(text)
+        _git(origin, "add", ".")
+        _git(origin, "commit", "-qm", "work")
+        return _git(origin, "rev-parse", "HEAD")
+
+    _git(origin, "checkout", "-q", "main")
+    old, new = commit(file, "old: 1\n"), commit(file, "new: 1\n")
+    _git(origin, "checkout", "-q", "-b", "side", old)
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2099-01-01T00:00:00Z")  # Git names the newest merge base first
+    side = commit("side", "x\n")
+    _git(origin, "checkout", "-q", "main")
+    _git(origin, "merge", "-q", "--no-edit", "side")
+    _git(origin, "checkout", "-q", "-B", "fix", new)
+    _git(origin, "merge", "-q", "--no-commit", side)
+    _git(origin, "checkout", old, "--", file)
+    _git(origin, "commit", "-qm", "merge")
+    return _git(origin, "rev-parse", "HEAD")
+
+
+def test_a_merge_takes_an_older_workflow_through_the_push(push, tmp_path, monkeypatch):
+    _merge_that_takes_back(tmp_path / "acme" / "app.git", ".github/workflows/ci.yml", monkeypatch)
+    _git(push.root, "fetch", "-q", "origin")
+    assert push("claude/fix", "origin/main..origin/fix").get("reason") == "changes_a_workflow"
+
+
+def test_a_deleted_workflow_hides_behind_a_conflict_with_main(push, tmp_path):
+    origin, file = tmp_path / "acme" / "app.git", ".github/workflows/ci.yml"
+    _git(origin, "checkout", "-q", "main")
+    (origin / file).parent.mkdir(parents=True)
+    for text in ("one\n", "two\n"):
+        (origin / file).write_text(text)
+        _git(origin, "add", ".")
+        _git(origin, "commit", "-qm", "work")
+    _git(push.root, "fetch", "-q", "origin")
+    _git(push.root, "reset", "-q", "--hard", "origin/main~1")
+    _git(push.root, "rm", "-q", file)
+    _git(push.root, "commit", "-qm", "delete")
+    assert push("claude/fix")["reason"] == "conflicts_with_main"
+    assert push.there("claude/fix") == ""
+
+
+def test_a_merge_takes_an_older_limit_past_the_red_lines(case, tmp_path, monkeypatch):
+    case.head = _merge_that_takes_back(tmp_path / "acme" / "app.git", "limits.yaml", monkeypatch)
+    case.github = GitHub(case.head)
+    monkeypatch.setattr(agent_pr, "api_json", case.github)
+    assert case.run("merge").get("red_lines") == [2]
+
+
+@pytest.mark.parametrize(("what", "reason"), [("--all", "bundle_needs_one_branch"), ("lone", "no_history_with_main")])
+def test_a_bundle_brings_more_than_the_agents_work(push, what, reason):
+    push.commit("one")
+    _git(push.root, "checkout", "-q", "--orphan", "lone")
+    _git(push.root, "commit", "-qm", "lone")
+    assert push("claude/fix", what)["reason"] == reason
+    assert push.there("claude/fix") == ""
+
+
+def test_a_file_that_is_no_bundle_raises_the_functions_alarm(case, push, tmp_path):
+    (tmp_path / "sent").write_text("no bundle")
+    assert case.run("push", head="claude/fix", bundle=str(tmp_path / "sent"))["reason"] == "bundle_unreadable"
+
+
+def test_the_name_of_a_branch_in_a_bundle_runs_as_a_command(case, push, tmp_path):
+    tip = push.commit("one")
+    _git(push.root, "bundle", "create", "-q", str(tmp_path / "made"), "origin/main..main")
+    named = (tmp_path / "made").read_bytes().replace(b"refs/heads/main", f"--upload-pack=touch {tmp_path}/ran".encode(), 1)
+    (tmp_path / "sent").write_bytes(named)
+    result = case.run("push", head="claude/fix", bundle=str(tmp_path / "sent"))
+    assert not (tmp_path / "ran").exists()
+    assert (result.get("sha"), push.there("claude/fix")) in ((tip, tip), (None, ""))
+
+
+def test_a_rule_of_github_raises_the_functions_alarm(case, push, tmp_path):
+    hook = tmp_path / "acme" / "app.git" / ".git" / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    push.commit("one")
+    assert push("claude/fix")["reason"] == "push_refused_by_github"
