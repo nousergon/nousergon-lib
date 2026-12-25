@@ -1,22 +1,16 @@
 """Shared ``os.environ.get(SECRET)`` regression scanner.
 
-Lifted out of ``crucible-predictor/tests/test_no_secret_environ_reads.py``
-and its ``nousergon-data`` twin (alpha-engine-config-I7925 deliverable 2).
-
-Both repos' original tests only ``rglob``'d their own repo tree. That left
-a first-party *dependency* — ``nousergon_lib.preflight._github_auth_headers()``
-reading ``GITHUB_TOKEN`` from ``site-packages`` — invisible to the invariant
-the tests exist to enforce (alpha-engine-config-I7924/I7925: the read used a
-credential dead since 2026-06-03 and halted preopen trading). A repo-scoped
-scan cannot see a surface the failure actually used, so this module scans
-BOTH a repo's own tree and its installed first-party packages, resolved via
-``importlib.util.find_spec`` rather than a hardcoded site-packages path (so
-it works under any venv layout: editable installs, wheels, CI runners).
+A test that only walks its own repo tree cannot see a secret read that a
+first-party *dependency* makes from ``site-packages``, and that read is what
+the invariant exists to catch: a dead credential halts preopen trading. So
+this module scans BOTH a repo's own tree and its installed first-party
+packages, resolved via ``importlib.util.find_spec`` rather than a hardcoded
+site-packages path (so it works under any venv layout: editable installs,
+wheels, CI runners).
 
 Consumers (a repo's own ``test_no_secret_environ_reads.py``, and this
-library's own suite) import :func:`scan_tree` for the existing repo-tree
-check and :func:`scan_installed_packages` for the new dependency check —
-see ``crucible-predictor``/``nousergon-data`` for the call-site shape.
+library's own suite) import :func:`scan_tree` for the repo-tree check and
+:func:`scan_installed_packages` for the dependency check.
 """
 
 from __future__ import annotations
@@ -109,8 +103,8 @@ def resolve_installed_package_root(package_name: str) -> Path | None:
     wheel, or any CI runner's venv layout. Returns ``None`` when the
     package is not importable in the current environment; callers MUST
     surface that visibly (e.g. ``pytest.skip``) rather than treat it as
-    a pass — the fail-loud rule (`~/Development/CLAUDE.md`) forbids a
-    swallow that renders "not installed" indistinguishable from "clean".
+    a pass — a swallow that renders "not installed" indistinguishable from
+    "clean" defeats the check.
     """
     try:
         spec = importlib.util.find_spec(package_name)
