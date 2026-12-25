@@ -691,13 +691,13 @@ def test_since_an_unknown_commit_fails(repository: Repository) -> None:
     assert repository.check("--since", "0" * 40) == 1
 
 
-def _write_deploy_service(repository: Repository, home: str, protect: str) -> None:
+def _write_deploy_service(repository: Repository, home: str, protect: str, *, product_entry: bool = False) -> None:
     host = repository.host
     host.block["home"] = home
     config = host.root / "current/config/config.yaml"
+    program = f"{host.root}/current/venv/bin/example" if product_entry else "/usr/bin/python3 -I -m nousergon_lib.host_deploy"
     host.unit_content["example-deploy.service"] = (
-        "[Service]\nType=oneshot\n"
-        f"ExecStart=/usr/bin/python3 -I -m nousergon_lib.host_deploy --config {config} deploy\n{protect}"
+        f"[Service]\nType=oneshot\nExecStart={program} --config {config} deploy\n{protect}"
     )
     _ = host.write(repository.root / "example")
 
@@ -711,8 +711,9 @@ def test_a_home_that_the_deploy_unit_hides_is_refused(
     home: str,
     value: str,
 ) -> None:
-    _write_deploy_service(repository, home, f"ProtectHome={value}\n")
-    assert repository.check() == 1
+    for product_entry in (False, True):  # the product's own entry was not seen as the deployer
+        _write_deploy_service(repository, home, f"ProtectHome={value}\n", product_entry=product_entry)
+        assert repository.check() == 1
     output = capsys.readouterr().err
     assert home in output and "the deploy unit hides this home from its own commands" in output
 

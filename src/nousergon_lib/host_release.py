@@ -706,7 +706,6 @@ class Deployer:
     clock: Callable[[], float] = time.monotonic
     fetch_url: Callable[[str], bytes] = download
     boot_id: Path = Path("/proc/sys/kernel/random/boot_id")
-    #: Where the workers' processes are read from (`in_use`).
     #: The running release's credential helper lives next to the interpreter.
     bin: Path = field(default_factory=lambda: Path(sys.executable).parent)
     #: Raises and clears the alert of one failure class; None sends none. It never stops a run.

@@ -766,15 +766,21 @@ class ReplacedDeployer:
 
 def cutover_stopped_at(place: Path, stop_at: int, *, target_proves: bool, reboot: bool) -> bool:
     """One cutover stopped at its `stop_at`-th write, then the next scheduled runs; whether it stopped.
-    A run is the deploy command systemd has loaded (at its last daemon reload or `enable`, or at the
-    `reboot`), started as systemd would: its program through `current` as it is now. Both units run
-    the one command Praxis's own deployer's unit ran, and on the target that command's `deploy` entry
-    runs this deployer."""
+    A run is the deploy unit systemd has loaded (at its last daemon reload or `enable`, or at the
+    `reboot`), started as systemd would: its program through `current` as it is now, in that unit's
+    sandbox. Both units run the one command Praxis's own deployer's unit ran, and on the target that
+    command's `deploy` entry runs this deployer. The replaced deployer fails in a sandbox that does
+    not let it write its checkout; this release's unit lets it (`-` path) and reloads systemd after
+    every run, whatever its end (`ExecStopPost`), so its own definition never outlives a handover."""
     point, close, touch = deploy.point, deploy.Activation.close, Path.touch
     place.mkdir()
     host = Host(place)
     command = f"{host.root}/current/venv/bin/{host.product} --config {host.root}/current/config/config.yaml deploy"
-    host.unit_content[host.deploy_unit] = f"[Service]\nExecStart={command}\n"
+    checkout = place / "config-checkout"  # where the replaced deployer fetched
+    host.unit_content[host.deploy_unit] = (
+        f"[Service]\nExecStart={command}\nExecStopPost=-/usr/bin/systemctl daemon-reload\n"
+        f"ReadWritePaths={host.root} -{checkout}\n"
+    )
     _ = host.deploy()  # the cutover release this deployer would build: its section, its units
     target = host.root / "releases" / host.commit
     legacy = host.root / "releases" / ("d" * 64)  # content-addressed by the replaced deployer
@@ -783,6 +789,8 @@ def cutover_stopped_at(place: Path, stop_at: int, *, target_proves: bool, reboot
     (legacy / "systemd").mkdir()
     for name, text in host.unit_content.items():
         _ = (legacy / "systemd" / name).write_text(text.replace("[Service]\n", "[Service]\n# legacy\n"))
+    legacy_unit = f"[Service]\n# legacy\nExecStart={command}\nReadWritePaths={host.root} {checkout}\n"
+    _ = (legacy / "systemd" / host.deploy_unit).write_text(legacy_unit)
     (legacy / "venv/bin").mkdir(parents=True)
     deploy.point(host.root / "current", legacy)
     deploy.point(host.root / "previous", None)
@@ -792,12 +800,15 @@ def cutover_stopped_at(place: Path, stop_at: int, *, target_proves: bool, reboot
     old = ReplacedDeployer(host, legacy, target)
 
     def on_disk() -> str:
-        """The deploy command a daemon reload would load now, from the unit file the link leads to."""
-        text = (host.units_dir / host.deploy_unit).read_text()
-        return next(line for line in text.splitlines() if line.startswith("ExecStart=")).removeprefix("ExecStart=")
+        """The deploy unit a daemon reload would load now: the file the link leads to."""
+        return (host.units_dir / host.deploy_unit).read_text()
 
-    def started(loaded: str) -> Path | None:
-        """The release whose deployer a run of the loaded command starts."""
+    def setting(unit: str, name: str) -> str:
+        return next((line.split("=", 1)[1] for line in unit.splitlines() if line.startswith(f"{name}=")), "")
+
+    def started(unit: str) -> Path | None:
+        """The release whose deployer a run of the loaded unit starts."""
+        loaded = setting(unit, "ExecStart")
         program = Path(loaded.split()[0])
         if program.is_relative_to(host.root / "current"):
             release = deploy.linked(host.root / "current")
@@ -852,14 +863,18 @@ def cutover_stopped_at(place: Path, stop_at: int, *, target_proves: bool, reboot
             if not path.exists():
                 break
             assert set(json.loads(path.read_text())) == deploy.PRAXIS_RECORD
-            release = started(loaded[0])  # the command systemd has loaded, not what `current` selects
+            unit = loaded[0]  # the unit systemd has loaded, not what `current` selects
+            release = started(unit)
+            writable = {path.lstrip("-") for path in setting(unit, "ReadWritePaths").split()}
             with suppress(Killed):
-                if release == legacy.resolve():
+                if release == legacy.resolve() and str(checkout) in writable:
                     old.settle()
                 elif release == target.resolve():
                     _ = host.deploy()  # the target's `deploy` entry is this deployer
-                else:
+                elif release != legacy.resolve():
                     pytest.fail(f"stranded at {stop_at}: the loaded command starts {release}")
+            if setting(unit, "ExecStopPost") == "-/usr/bin/systemctl daemon-reload":
+                loaded[0] = on_disk()
     assert not deploy.Activation.path(host.root).exists(), stop_at
     ends_on = target if target_proves else legacy
     assert deploy.linked(host.root / "current") == ends_on.resolve(), stop_at

@@ -945,14 +945,13 @@ def _check_deploy_home(block: Deploy, units: Mapping[str, list[str]]) -> None:
         if protect not in {"yes", "true", "on", "1", "tmpfs"}:
             continue
         for command in starts:
-            if "nousergon_lib.host_deploy" not in command:
-                continue
+            # Any program that deploys this configuration: `python -m nousergon_lib.host_deploy` or a
+            # product's own entry that runs it (Praxis: `praxis --config <file> deploy`).
             argv = shlex.split(command)
-            if "-m" not in argv:
-                continue
-            args = argv[argv.index("-m") + 1:]
-            if (args[:4] == ["nousergon_lib.host_deploy", "--config", config, "deploy"]
-                    or args[:3] == ["nousergon_lib.host_deploy", f"--config={config}", "deploy"]):
+            if any(
+                argv[at : at + 3] == ["--config", config, "deploy"] or argv[at : at + 2] == [f"--config={config}", "deploy"]
+                for at in range(len(argv))
+            ):
                 raise Refused(f"{block.product}: {block.home}: the deploy unit hides this home from its own commands")
 
 
