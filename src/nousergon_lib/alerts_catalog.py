@@ -38,7 +38,8 @@ or a rejected row.
 Once its record is stored, a run replaces ``ops/checks/<check id>/rows.json`` with every open fault, the columns of
 ``fault_open``, oldest first, for a reader of S3 records that cannot reach Postgres. Its ``generated_utc`` and this
 check's record say how current it is: a run that could not read the faults leaves the old file, and ``freshness``
-unknown beside it.
+unknown beside it. ``recent.json`` beside it has every fault that opened or closed in the last 24 hours, also one that
+is over again, newest first, with ``closed_at`` and ``close_reason``: what happened overnight.
 
 ``python -m nousergon_lib.alerts_catalog --help`` lists the arguments. With ``--publish`` it reads ``DATABASE_URL``
 and writes; without it nothing is read from or written to the database, and the runs it would load are printed.
@@ -273,6 +274,8 @@ RETAIN = "DELETE FROM alerts.event WHERE seen_at < now() - interval '90 days'"
 #: Postgres. The columns are the view's, oldest first.
 OPEN_ROWS = """SELECT component, condition, treatment, opened_at, last_seen_at, age_hours, event_count, wait_until, work_link
 FROM {schema}.fault_open ORDER BY opened_at, component, condition"""
+RECENT_ROWS = """SELECT component, condition, treatment, opened_at, last_seen_at, event_count, work_link, closed_at, close_reason
+FROM alerts.fault WHERE greatest(opened_at, closed_at) >= now() - interval '24 hours' ORDER BY opened_at DESC, component, condition"""
 NEWEST = "SELECT floor(extract(epoch FROM now() - max(run::timestamptz)) / 60)::bigint FROM alerts.load"
 
 
@@ -353,10 +356,10 @@ def newest_age_minutes(conn: Connection) -> int | None:
         return cast("tuple[int | None]", cursor.fetchone())[0]
 
 
-def open_faults(conn: Connection, console_schema: str) -> list[dict[str, object]]:
-    """Every open fault as the console's ``fault_open`` view shows it, with times as ISO 8601 text."""
+def fault_rows(conn: Connection, query: str) -> list[dict[str, object]]:
+    """The rows of :data:`OPEN_ROWS` or :data:`RECENT_ROWS`, with times as ISO 8601 text."""
     with conn, conn.cursor() as cursor:
-        cursor.execute(OPEN_ROWS.format(schema=console_schema))
+        cursor.execute(query)
         names = [column[0] for column in cast("Sequence[Sequence[str]]", cursor.description)]
         rows = cast("list[tuple[object, ...]]", cursor.fetchall())
     return [{name: _plain(value) for name, value in zip(names, row, strict=True)} for row in rows]
@@ -435,10 +438,10 @@ class Options:
     publish: bool
 
 
-def measure(options: Options, now: datetime, faults: list[list[dict[str, object]]] | None = None) -> list[Measurement]:
+def measure(options: Options, now: datetime, faults: dict[str, list[dict[str, object]]] | None = None) -> list[Measurement]:
     """Load each whole run of yesterday and today, then state the two expected keys.
 
-    With ``faults``, the open faults are read once the runs are loaded and appended to it, for ``rows.json``. A read
+    With ``faults``, the open and the recent faults are read once the runs are loaded and put in it by file name. A read
     that fails leaves it empty and makes ``freshness`` unknown, so no empty table stands in for one not read.
     """
     run_id = uuid4().hex
@@ -506,7 +509,8 @@ def measure(options: Options, now: datetime, faults: list[list[dict[str, object]
         try:
             age = newest_age_minutes(conn)
             if faults is not None and age is not None:
-                faults.append(open_faults(conn, options.console_schema))
+                faults["rows"] = fault_rows(conn, OPEN_ROWS.format(schema=options.console_schema))
+                faults["recent"] = fault_rows(conn, RECENT_ROWS)
         except psycopg2.Error as exc:
             return [measured, stated("freshness", "unknown", f"not read: {reason(exc)}")]
     step_log(options.check_id, "freshness", run_id, newest_run_age_minutes=age)
@@ -538,12 +542,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                       stale_after_minutes=cast(int, args.stale_after_minutes),
                       console_schema=cast(str, args.console_schema), publish=cast(bool, args.publish))
     now = datetime.now(timezone.utc)
-    faults: list[list[dict[str, object]]] = []
+    faults: dict[str, list[dict[str, object]]] = {}
 
     def publish_faults() -> None:
-        if not faults:  # not read: the record says why; an old rows.json ages out beside it
-            return
-        store_rows(options.check_id, faults[0], bucket=options.bucket, now=now, publish=True)
+        for name, rows in faults.items():  # none when not read: the record says why; an old file ages out beside it
+            store_rows(options.check_id, rows, bucket=options.bucket, now=now, publish=True, name=name)
 
     code = run_check(
         options.check_id, lambda: measure(options, now, faults), label="Alert catalog load", expected=EXPECTED,

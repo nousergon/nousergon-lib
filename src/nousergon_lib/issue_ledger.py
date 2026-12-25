@@ -45,6 +45,9 @@ its own schema by name and column.
 that is not on the ledger is ``not started``; if it was closed it is ``dropped`` when GitHub says "not planned", and
 else ``waiting`` for proof. Every author's track counts, also one in ``ignored_authors``.
 
+**What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
+the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
+
 **The books.** The measurement ``books`` is ``attention`` and names the items when a move does not start where the last
 one ended, or an item disagrees with GitHub. The other measurements carry the day's figures. A run that can't read
 everything fails and writes nothing.
@@ -60,6 +63,7 @@ import argparse
 import json
 import re
 import urllib.error
+import urllib.parse
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -536,6 +540,9 @@ class GitHub:
         while path:
             page, link = self._read(path)
             self.reads += 1
+            if isinstance(page, dict):  # a search, and all of it
+                found = cast("Json", page)
+                page = found.get("items") if found.get("incomplete_results") is False else None
             if not isinstance(page, list):
                 raise TypeError("GitHub answered a list request with something else")
             yield from cast("list[Json]", page)
@@ -739,6 +746,18 @@ def read_tracks(github: GitHub, settings: Settings, now: datetime,
     return list(zip(tracks, pool.map(children, tracks), strict=True))
 
 
+def merged(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, object]]:
+    """Every pull request merged in the 24 hours before ``now``, newest first."""
+    since = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    query = urllib.parse.quote(f"org:{settings.org} is:pr merged:>={since}")
+    rows: dict[str, dict[str, object]] = {}
+    for item in github.pages(f"/search/issues?q={query}&sort=created&per_page=100"):
+        one = thing(item)
+        rows[one.url] = {"repo": one.key.repo, "number": one.key.number, "title": one.title, "url": one.url,
+                         "author": one.author, "merged_at": _json(item["pull_request"])["merged_at"]}
+    return sorted(rows.values(), key=lambda row: str(row["merged_at"]), reverse=True)
+
+
 def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row]) -> list[dict[str, object]]:
     """The rows of the console's plan page, which reads them by name."""
     places = {row.key: row for row in rows.values()}
@@ -852,6 +871,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     with ThreadPoolExecutor(READERS) as pool:
         reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool)
         tracks = read_tracks(github, settings, now, pool)
+    landed = merged(github, settings, now)
     broken: list[str] = []
     if connect:
         with closing(connect()) as conn, conn, conn.cursor() as cursor:
@@ -866,8 +886,10 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     print(json.dumps({"component": check_id, "step": "pass", "run_id": run_id, "first": since is None,
                       "repositories": len(covered), "reads": github.reads, "moves": len(made), **counts,
                       "tracks": len(tracks), "track_items": sum(len(items) for _, items in tracks),
+                      "merged": len(landed),
                       "wrong": wrong}), flush=True)
     store_rows(check_id, plan(tracks, rows), bucket=bucket, now=now, publish=publish)
+    store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
     detail = f"does not balance: {', '.join(wrong[:NAMED])}" + (f" and {len(wrong) - NAMED} more" if len(wrong) > NAMED else "")
     ended = datetime.now(timezone.utc)
     return [
