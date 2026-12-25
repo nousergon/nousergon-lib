@@ -170,6 +170,11 @@ def _removed_code(c: Change) -> Iterator[str]:
     return _not_readded(code_lines(c.path, c.removed), Counter(map(_norm, code_lines(c.path, c.added))), _norm)
 
 
+def _called_at(line: str) -> str:
+    """A line without the name that keeps its answer: the call behind it is the same (krepis#608)."""
+    return re.sub(r"^\s*(?:(?:\w+\s*=|return)\s*(?:await\s+)?)?", "", line).strip()
+
+
 def is_test(path: str) -> bool:
     p = PurePosixPath(path)
     return "tests" in p.parts or p.name.startswith("test_") or p.name.endswith("_test.py") or p.name == "conftest.py"
@@ -239,9 +244,51 @@ TRADING_KEY = re.compile(r"position_?siz|sizing|leverage|kelly|notional|stop_?lo
                          r"|risk_?(limit|per_trade|budget)|max_?position|order_?(size|qty)", re.IGNORECASE)
 
 
+#: What a JSON Schema calls the bounds of a field.
+_BOUNDS = frozenset({"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength", "minItems",
+                     "maxItems", "minProperties", "maxProperties"})
+
+
+def _bounds(node: object, field: str = "") -> Iterator[tuple[str, str, object]]:
+    """Every bound of a schema with the field that it holds."""
+    if isinstance(node, list):
+        for item in cast("list[object]", node):
+            yield from _bounds(item, field)
+    if not isinstance(node, dict):
+        return
+    for key, value in cast("dict[str, object]", node).items():
+        if key in ("properties", "$defs", "definitions") and isinstance(value, dict):
+            named = cast("dict[str, object]", value)
+            for name in named:
+                yield from _bounds(named[name], name)
+        elif key in _BOUNDS and not isinstance(value, dict):
+            yield field, key, value
+        else:
+            yield from _bounds(cast(object, value), field)
+
+
+def _bounds_that_went(c: Change) -> set[str] | None:
+    """The bounds that a JSON Schema lost only together with their field, so that nothing goes unbounded: praxis#219
+    and #237 removed a whole setting. None: no schema on both sides."""
+    if not c.path.endswith(".json"):
+        return None
+    try:
+        old, new = json.loads(c.text("old") or ""), json.loads(c.text("new") or "")
+    except ValueError:
+        return None
+    if not isinstance(old, dict) or not isinstance(new, dict) or "properties" not in old or "properties" not in new:
+        return None
+    names = {"", *re.findall(r'"([^"]+)":', json.dumps(new))}
+    now = Counter(_bounds(cast(object, new)))
+    lost = [(field, key) for (field, key, _), n in (Counter(_bounds(cast(object, old))) - now).items() for _ in range(n)]
+    return {*_BOUNDS} - {key for field, key in lost if field in names}
+
+
 def _kv_findings(c: Change) -> list[Finding]:
     out: list[Finding] = []
     old, new = pairs(c.path, c.removed), pairs(c.path, c.added)
+    for key in _bounds_that_went(c) or ():
+        _ = old.pop(key, None), new.pop(key, None)
     for key in sorted(set(old) | set(new)):
         before, after = old.get(key), new.get(key)
         if before == after:
@@ -455,10 +502,17 @@ _INERT = re.compile(
     r"|for\s+\w+\s+in\s+(?:\$\(seq\b[^()]*\)|[\d\s]+)\s*(?:;\s*do)?|do|done|then|fi|esac|\{|\})")
 #: A pinned commit or a dotted version. A bare number stays: `exit 0` is not `exit 1`.
 _PIN = re.compile(r"\b[0-9a-f]{7,40}\b|\b\d+(?:\.\d+)+")
+#: Options of pytest that change its speed or its report, and never which tests run or whether they fail.
+_PYTEST_PACE = re.compile(r" (?:(?:-n|--numprocesses|--dist)[ =]\w+|--durations=\d+|--color=\w+|-v+|-q+)(?= |$)")
 
 
 def _command(line: str) -> str:
-    return _PIN.sub("N", re.sub(r"\s+", " ", re.sub(r"\s#\s.*$", "", line)).strip())
+    said = _PIN.sub("N", re.sub(r"\s+", " ", re.sub(r"\s#\s.*$", "", line)).strip())
+    return _PYTEST_PACE.sub("", said) if re.match(r"(?:python3? -m )?pytest\b", said) else said
+
+
+#: A command tried again: it ends the loop when it passes, and the last try ends the step.
+_RETRY = re.compile(r"for (\w+) in (?:\d+ )*(\d+); do\n(.+) && break\n\[ \"\$\1\" (?:=|-eq) \2 \] && exit 1\n")
 
 
 def _is_guard(key: str, value: str, labels: list[str]) -> bool:
@@ -538,7 +592,8 @@ def _steps(job: _Node) -> list[_Node]:
 def _commands(step: _Node) -> list[str]:
     """A step's shell commands, one for each line; a line that ends in a backslash joins the next."""
     joined = re.sub(r"\\\n\s*", " ", _text(step, "run"))
-    return [ln.strip() for ln in joined.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    said = [ln.strip() for ln in joined.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    return _RETRY.sub(r"\3\n", "\n".join(said) + "\n").splitlines()
 
 
 def _action(node: _Node) -> str:
@@ -557,7 +612,7 @@ def _label(step: _Node) -> str:
 
 def _program(step: _Node) -> str:
     """The first words of a step's script: what it runs, before its arguments."""
-    return " ".join(" ".join(_commands(step)[:1]).split()[:3])
+    return " ".join(_command(" ".join(_commands(step)[:1])).split()[:3])
 
 
 def _inert(step: _Node) -> bool:
@@ -1049,7 +1104,8 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
         added = code_lines(c.path, c.added)
         loosens = _loosening(c, added)
         if not is_test(c.path):
-            dels = [a.strip() for a in acting_lines(c.path, c.added) if _DELETE.search(a)]
+            dels = [a.strip() for a in _not_readded(
+                acting_lines(c.path, c.added), Counter(map(_called_at, c.removed)), _called_at, consume=True) if _DELETE.search(a)]
             if dels:
                 out.append(Finding(4, c.path, "irreversible-delete", dels[0]))
             iam_calls = [a.strip() for a in added if re.search(r"\baws\s+iam\s+(?:put|attach|create|update-assume)", a)]
