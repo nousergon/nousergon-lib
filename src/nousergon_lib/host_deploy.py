@@ -305,15 +305,33 @@ class RepositorySettings(_Section):
     #: Tracked files or folders, relative to the root, allowed to name retired repositories, with reasons.
     retired_uses: dict[str, Annotated[str, StringConstraints(min_length=1)]] = {}
     #: `fnmatch` patterns of the files below the root whose change reaches every product, such as the one that pins
-    #: the checker itself. A file at the root always does.
+    #: the checker itself. A file at the root always does. Of a product's configuration only its `deploy.release` does.
     reaches_every_product: tuple[str, ...] = ()
 
 
-def reached(changed: Sequence[str], folders: Sequence[Path], repository: Path, every: Sequence[str]) -> set[Path]:
+def _release_moved(name: str, repository: Path, since: str) -> bool:
+    """Whether the change since then moves the release that this product configuration pins, or it is no such file."""
+    try:
+        before = run_command(["git", "-C", str(repository), "show", f"{since}:{name}"])
+        pins = [
+            cast(Mapping[str, Mapping[str, object]], safe_load_unique(text))["deploy"]["release"]
+            for text in (before, (repository / name).read_text(encoding="utf-8"))
+        ]
+    except (CommandFailed, OSError, KeyError, TypeError, yaml.YAMLError):
+        return True
+    return pins[0] != pins[1]
+
+
+def reached(
+    changed: Sequence[str], folders: Sequence[Path], repository: Path, since: str, every: Sequence[str]
+) -> set[Path]:
     """The product folders whose check can read a changed file: their own, one that their `check.yaml` names
-    after `{repository}/`, and all of them for a file at the root or one that `every` matches."""
-    if any("/" not in name or any(fnmatch.fnmatchcase(name, kind) for kind in every) for name in changed):
-        return set(folders)
+    after `{repository}/`, and all of them for a file at the root or one that `every` matches. A configuration
+    that `every` matches is there for the release it pins; the rest of it is its own product's."""
+    for name in changed:
+        shared = any(fnmatch.fnmatchcase(name, kind) for kind in every)
+        if "/" not in name or (shared and _release_moved(name, repository, since)):
+            return set(folders)
     found: set[Path] = set()
     for folder in folders:
         beside = repository / folder / "check.yaml"
@@ -786,7 +804,7 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         if since is not None:
             diff = run_command(["git", "-C", str(repository), "diff", "--name-only", "--no-renames", "-z", since, "--"])
             changed = [name for name in diff.split("\0") if name]
-            due = reached(changed, folders, repository, settings.reaches_every_product)
+            due = reached(changed, folders, repository, since, settings.reaches_every_product)
             skipped = [folder for folder in folders if folder not in due]
             folders = [folder for folder in folders if folder in due]
 
