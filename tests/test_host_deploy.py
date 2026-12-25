@@ -647,30 +647,33 @@ def test_two_products_that_bring_the_same_unit_are_refused(
 
 
 @pytest.mark.parametrize(
-    ("changed", "built"),
+    ("changed", "added", "built"),
     [
-        ("notes/a.yaml", []),
-        ("own/extra.yaml", ["own"]),
-        ("own-sibling/a.yaml", []),
-        ("example/config.yaml", ["example", "own"]),  # own's check.yaml names {repository}/example/config.yaml
-        ("example/new.yaml", ["example"]),
-        ("root.yaml", ["example", "own", "waiting"]),
-        ("shared/pin.yaml", ["example", "own", "waiting"]),
+        ("notes/a.yaml", "y: 1\n", []),
+        ("own/extra.yaml", "y: 1\n", ["own"]),
+        ("own-sibling/a.yaml", "y: 1\n", []),
+        ("example/config.yaml", "y: 1\n", ["example", "own"]),  # own's check.yaml names {repository}/example/config.yaml
+        ("example/new.yaml", "y: 1\n", ["example"]),
+        ("root.yaml", "y: 1\n", ["example", "own", "waiting"]),
+        ("shared/new.yaml", "y: 1\n", ["example", "own", "waiting"]),
+        ("shared/pin.yaml", "y: 1\n", []),  # the release it pins stays the same
+        ("shared/pin.yaml", "    lock_sha256: b\n", ["example", "own", "waiting"]),
     ],
 )
 def test_since_builds_every_product_that_the_change_reaches_and_no_other(
-    repository: Repository, capsys: pytest.CaptureFixture[str], changed: str, built: list[str]
+    repository: Repository, capsys: pytest.CaptureFixture[str], changed: str, added: str, built: list[str]
 ) -> None:
     settings = {"allowed_files": ["*"], "refusal": "configuration only", "reaches_every_product": ["shared/*"],
                 "retired_repositories": ["old-home"], "retired_uses": {"example": "its unit names it"}}
     repository.put("repository.yaml", settings)
+    repository.put("shared/pin.yaml", "deploy:\n  release:\n    version: a\n")
     command = ["{release}/venv/bin/own", "check", "{repository}/example/config.yaml"]
     repository.put("own/check.yaml", {**OWN_CHECK, "commands": [command]})
     repository.put("example/config.yaml", (repository.root / "example/config.yaml").read_text() + "x: old-home\n")
     assert repository.check() == 0
     _ = repository.git("commit", "--quiet", "-m", "base")
     before = (repository.root / changed).read_text() if (repository.root / changed).exists() else ""
-    repository.put(changed, before + "y: 1\n")
+    repository.put(changed, before + added)
     _ = capsys.readouterr()
     assert repository.check("--since", "HEAD") == 0
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
