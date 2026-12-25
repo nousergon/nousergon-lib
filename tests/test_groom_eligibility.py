@@ -8,13 +8,11 @@ from krepis.router import TIER_GROUPS, group_for_tier
 from nousergon_lib import groom_eligibility
 from nousergon_lib.groom_eligibility import (
     BUNDLED_FILTERS,
-    CI_EXPECTED_RED_LABEL,
     GATE_SOFT_EXCLUDE_LABELS,
     RULING_PENDING_LABEL,
     TIERS,
     VALID_ISSUE_FILTERS,
     decide_slot,
-    expected_red_labels_for_checks,
     filter_for_tiers,
     filter_tiers,
     is_actionable,
@@ -301,21 +299,6 @@ class TestFreshSkipRetired:
         assert not hasattr(ge, "FRESH_SKIP_HOURS")
 
 
-class TestCiExpectedRed:
-    def test_expected_check_returns_label(self):
-        result = expected_red_labels_for_checks(["iam-drift"])
-        assert result == [CI_EXPECTED_RED_LABEL]
-
-    def test_unknown_check_returns_empty(self):
-        result = expected_red_labels_for_checks(["iam-drift", "ci.yml"])
-        assert result == []
-
-    def test_empty_input_returns_empty(self):
-        result = expected_red_labels_for_checks([])
-        assert result == []
-
-    def test_label_outside_gate_namespace(self):
-        assert not CI_EXPECTED_RED_LABEL.startswith("gate:")
 
 
 # -- incident records are never work items (nous-ergon-ops-I127 / config-I5222) --

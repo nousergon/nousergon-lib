@@ -646,16 +646,3 @@ for replay concordance.
 QuantAcceptanceVerdict and MacroCriticOutput are intentionally NOT in
 this map — they're side-LLM utility calls inside larger agents, not
 the agent's final output."""
-
-
-def resolve_schema_for_agent(agent_id: str) -> type[BaseModel] | None:
-    """Look up the LLM-output schema for an ``agent_id``. Returns None
-    when the agent_id family doesn't have a registered schema (matches
-    the ``evals.judge.resolve_rubric_for_agent`` pattern).
-
-    The agent_id may be plain (``"macro_economist"``) or namespaced
-    (``"sector_quant:technology"``, ``"thesis_update:AAPL"``). The
-    colon namespace separator is the existing capture convention.
-    """
-    base_id = (agent_id or "").split(":", 1)[0]
-    return SCHEMA_BY_AGENT_ID_BASE.get(base_id)

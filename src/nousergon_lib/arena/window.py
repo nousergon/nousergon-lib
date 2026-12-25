@@ -30,9 +30,10 @@ a zero score or by omission from an expectation set.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from datetime import date
+from typing import cast
 
 __all__ = [
     "ArmSeries",
@@ -45,9 +46,7 @@ __all__ = [
 _DAYS_PER_WEEK = 7
 
 
-def _as_date(value: str):
-    from datetime import date
-
+def _as_date(value: str) -> date:
     parts = value.split("-")
     if len(parts) != 3:
         raise ValueError(
@@ -86,7 +85,7 @@ def elapsed_weeks(start_date: str, end_date: str) -> int:
 
 
 def _normalize_lineage(
-    arm_id: str, lineage: Mapping[Any, Any] | None
+    arm_id: str, lineage: Mapping[str, Iterable[object]] | None
 ) -> dict[str, tuple[str, ...]]:
     """Sort and de-duplicate each dimension's values; refuse an empty claim.
 
@@ -99,7 +98,7 @@ def _normalize_lineage(
     if not lineage:
         return {}
     normalized: dict[str, tuple[str, ...]] = {}
-    for dimension, values in lineage.items():
+    for dimension, values in cast("Mapping[object, object]", lineage).items():
         if not isinstance(dimension, str) or not dimension:
             raise ValueError(
                 f"arm {arm_id}: lineage dimension names must be non-empty strings; "
@@ -111,7 +110,7 @@ def _normalize_lineage(
                 "bare string — a single version is a one-element sequence, and accepting "
                 "the string would silently record it as its own characters"
             )
-        collected = sorted({str(v) for v in values})
+        collected = sorted({str(v) for v in cast("Iterable[object]", values)})
         if not collected or any(not v for v in collected):
             raise ValueError(
                 f"arm {arm_id}: lineage[{dimension!r}] must carry at least one non-empty "
@@ -160,7 +159,9 @@ class ArmSeries:
     arm_id: str
     scores: Mapping[str, float]
     misses: frozenset[str] = field(default_factory=frozenset)
-    lineage: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    lineage: Mapping[str, tuple[str, ...]] = field(
+        default_factory=dict[str, tuple[str, ...]]
+    )
 
     def __post_init__(self) -> None:
         if not self.arm_id:
@@ -301,7 +302,7 @@ class PairedWindow:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> PairedWindow:
+    def from_dict(cls, data: Mapping[str, object]) -> PairedWindow:
         """The inverse of :meth:`to_dict` — for a READER, not a re-scorer.
 
         ``to_dict`` never serialises the per-date ``dates``/``diffs``/
@@ -346,9 +347,10 @@ class PairedWindow:
         # The stored ratios, restored verbatim. They cannot be recomputed here
         # — `to_dict` emits no per-date scores — and a reader reconstructing a
         # cycle must get back the number that DECIDED the pointer.
-        ir_a = data.get("information_ratio_a")
-        ir_b = data.get("information_ratio_b")
-        n_dates = int(data["n_dates"])
+        numbers = cast("Mapping[str, float | None]", data)
+        ir_a = numbers.get("information_ratio_a")
+        ir_b = numbers.get("information_ratio_b")
+        n_dates = int(cast("int | float | str", data["n_dates"]))
         start_date = data.get("start_date")
         end_date = data.get("end_date")
         if n_dates <= 0 or start_date is None or end_date is None:
@@ -357,7 +359,7 @@ class PairedWindow:
             dates = (str(start_date),)
         else:
             dates = (str(start_date),) + (str(start_date),) * (n_dates - 2) + (str(end_date),)
-        mean_diff = data.get("mean_diff")
+        mean_diff = numbers.get("mean_diff")
         diffs = (float(mean_diff),) if mean_diff is not None else ()
         return cls(
             arm_a=str(data["arm_a"]),

@@ -129,37 +129,11 @@ class AnalystSnapshot(BaseModel):
     num_analysts: int | None = Field(
         default=None, description="Number of contributing analysts."
     )
-    rating_changes_30d: tuple[dict, ...] = Field(
+    rating_changes_30d: tuple[dict[object, object], ...] = Field(
         default_factory=tuple,
         description="Recent upgrades/downgrades. Each entry: "
                     "{analyst, firm, action, prior_rating, new_rating, "
                     "date}. Used by downstream NLP/event-flag extraction.",
-    )
-
-
-class FilingDocument(BaseModel):
-    """One filing document. Filings substrate (PR B). Pinned here so
-    PR α can reference the shape from Protocols without forward refs."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    ticker: str
-    form_type: str = Field(
-        description="'10-K' | '10-Q' | '8-K' | '14A' | 'DEF' | 'S-1' | "
-                    "'S-4' | '13D' | '13G' | '13F' | 'Form 4' | etc."
-    )
-    filed_date: datetime
-    accession_number: str = Field(
-        description="EDGAR accession (e.g. '0000320193-25-000001'). "
-                    "Canonical key for filing dedup + RAG idempotency check."
-    )
-    title: str | None = None
-    url: str
-    source: str = "edgar"
-    fetched_at: datetime
-    body_excerpt: str = Field(
-        description="Lead snippet. Full body goes to the RAG corpus, "
-                    "chunked at ingest time."
     )
 
 
@@ -204,23 +178,3 @@ class AnalystSource(Protocol):
     name: str
 
     def fetch(self, ticker: str) -> AnalystSnapshot | None: ...
-
-
-@runtime_checkable
-class FilingSource(Protocol):
-    """Filings adapter contract. PR B.
-
-    ``form_types`` filter is advisory — adapters that don't support
-    form-type pre-filtering at the vendor layer return all forms and
-    let downstream filter.
-    """
-
-    name: str
-
-    def fetch(
-        self,
-        tickers: list[str],
-        *,
-        form_types: list[str] | None = None,
-        days: int = 7,
-    ) -> list[FilingDocument]: ...

@@ -283,7 +283,7 @@ def test_a_bare_star_action_on_a_role_is_a_wildcard_finding():
 
 def test_notaction_does_not_disappear_from_a_user():
     auth = _auth(users=[_user("new-user", [{"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}])])
-    findings = mod.evaluate_declared_principals(cfg(), mod.user_principals_from_auth_details(auth), today=TODAY)
+    findings = mod.evaluate_declared_principals(cfg(), {"new-user": mod.build_inventory(auth)["user:new-user"]}, today=TODAY)
     text = "\n".join(findings)
     assert "new-user" in text and "NotAction" in text and "[wildcard]" in text
     assert "ce:GetCostAndUsage" in text  # the complement includes the per-request biller
@@ -405,13 +405,13 @@ def test_group_admin_policy_resolves_onto_a_member_user():
                  groups=[{"GroupName": "system-admins", "GroupPolicyList": [],
                           "AttachedManagedPolicies": [{"PolicyName": "AdministratorAccess",
                                                        "PolicyArn": "arn:aws:iam::aws:policy/AdministratorAccess"}]}])
-    assert mod.user_actions_from_auth_details(auth) == {"admin": ["*"]}
+    assert [c.display() for c in mod.build_inventory(auth)["user:admin"].capabilities()] == ["*"]
 
 
 def test_service_linked_roles_are_excluded_entirely():
     auth = _auth(roles=[_role("AWSServiceRoleForExample", [_allow("ec2:RunInstances")],
                               path="/aws-service-role/example.amazonaws.com/")])
-    assert mod.role_statements_from_auth_details(auth) == {}
+    assert mod.build_inventory(auth) == {}
 
 
 def test_fetch_is_paginated_and_asks_for_managed_documents():

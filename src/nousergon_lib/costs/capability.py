@@ -701,22 +701,6 @@ class StaticIam:
         return [self._page]
 
 
-def user_actions_from_auth_details(auth_details: Mapping[str, object]) -> dict[str, list[str]]:
-    """Every user's granted patterns (own and group-inherited); an unresolvable one is ``UNRESOLVED:<source>``."""
-    return {p.name: [c.display() for c in p.capabilities()] + [f"UNRESOLVED:{u}" for u in p.unresolved]
-            for p in build_inventory(auth_details).values() if p.kind == "user"}
-
-
-def user_principals_from_auth_details(auth_details: Mapping[str, object]) -> dict[str, Principal]:
-    """Every user as a resolved Principal, grants keeping their provenance."""
-    return {p.name: p for p in build_inventory(auth_details).values() if p.kind == "user"}
-
-
-def role_statements_from_auth_details(auth_details: Mapping[str, object]) -> dict[str, list[Statement]]:
-    """Every non-service-linked role's ``Allow`` statements, inline and attached."""
-    return {p.name: p.statements() for p in build_inventory(auth_details).values() if p.kind == "role"}
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # GRADING
 # ─────────────────────────────────────────────────────────────────────────────

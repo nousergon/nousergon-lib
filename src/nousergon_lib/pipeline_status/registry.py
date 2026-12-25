@@ -28,9 +28,9 @@ how the two stay in sync without a runtime coupling.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Annotated, Final, Literal, Union
+from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 # ── Substantive-state filtering (§3.2 of the plan doc) ────────────────────
 
@@ -240,17 +240,6 @@ class ArtifactReason(BaseModel):
 
     kind: Literal["artifact_reason"] = "artifact_reason"
     reason: str
-
-
-# Discriminated union for :class:`TaskRow.archive` — Pydantic V2 routes
-# dict input to the right variant via the ``kind`` tag, so
-# ``model_dump(mode="json")`` → ``model_validate`` round-trips reconstruct
-# the typed instance (instead of leaving the dict raw, which the page-25
-# ``isinstance`` checks would mis-classify as registry drift).
-RegistryEntry = Annotated[
-    Union[ArchivePageRef, ArtifactReason],
-    Field(discriminator="kind"),
-]
 
 
 # ── The registry ──────────────────────────────────────────────────────────

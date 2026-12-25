@@ -54,12 +54,8 @@ nousergon-agent-pr-call = "nousergon_lib.agent_pr_lambda:main"
 nousergon-release-channel = "nousergon_lib.release_channel:main"
 
 [project.optional-dependencies]
-# ArcticDB 6.x round-trips pandas 3's datetime64[us] indexes as
-# datetime64[ns], so the bitemporal dtype-preservation checks fail even though
-# the values are unchanged (alpha-engine-config#11020). Keep pandas on the
-# 2.x line verified by tests/test_arcticdb_bitemporal.py. The normal CI extras
-# install resolves the newest admitted 2.x release and runs that file, so a
-# separate maximum-version job would duplicate the existing coverage.
+# ArcticDB 6.x round-trips pandas 3's datetime64[us] indexes as datetime64[ns]: the values
+# are unchanged, the dtype is not (alpha-engine-config#11020). Keep pandas on the 2.x line.
 # arcticdb below 7: 7.0.0 (2026-11-23) no longer names StreamDescriptorMismatch
 # in the static-schema DataError that daily_append keys on (alpha-engine-config-I14262).
 arcticdb = ["arcticdb>=6.11,<7", "pandas>=2.0,<3"]
@@ -116,17 +112,11 @@ rag-parquet = [
     "pandas>=2.0",
     "pyarrow>=14.0",
 ]
-# In-process HNSW batch index over the parquet mirror
-# (nousergon_lib.rag.local_ann, config#2958). Needs [rag-parquet]'s
-# pandas/pyarrow (reads the mirror back) plus hnswlib for the index itself.
-# hnswlib's pre-compiled wheel can SIGILL on some CI runners (see
-# tests/test_rag_local_ann.py's subprocess-probe comment) — that's a runtime
-# concern for the test suite, not a reason to leave the extra undeclared.
+# Batch reads of the parquet mirror (nousergon_lib.rag.local_ann, config#2958). Needs [rag-parquet]'s
+# pandas/pyarrow.
 rag-local-ann = [
     "pandas>=2.0",
     "pyarrow>=14.0",
-    "hnswlib>=0.8",
-    "numpy>=1.24",
 ]
 # Cross-encoder rerank dependency. Pulls torch + transformers + the
 # ~600MB BAAI bge-reranker-v2-m3 model on first use. Kept as a
@@ -151,6 +141,7 @@ dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "pytest-xdist>=3.8",
+    "pytest-impacted>=0.47.3",
     "moto>=5.0",
     "hypothesis>=6.0",
     "pygount>=3.2,<4",
@@ -207,6 +198,19 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "--disable-socket --allow-hosts=127.0.0.1,::1 --allow-unix-socket"
 markers = ["regression(what): kept for a failure it caught; nousergon_lib.testing.new_tests only counts it"]
+# For `pytest --impacted`, which runs the test files that import what changed, directly or through other modules. A pull
+# request runs those; the merge queue and main run every test. Locally: `pytest -n auto --impacted --impacted-git-mode=unstaged`.
+impacted_module = "src/nousergon_lib"
+impacted_tests_dir = "tests"
+impacted_git_mode = "branch"
+impacted_base_branch = "origin/main"
+# Read by tests, but by path, so no import shows which tests: a change to one runs them all.
+impacted_invalidate_all = [
+    ".github/**", "scripts/**", "tofu/**", "locks/**", "tests/fixtures/**", "redline-policy.yaml", ".*.yaml",
+    "src/**/*.json", "src/**/*.yaml", "src/**/*.sql", "src/**/*.txt", "src/**/*.md",
+]
+# Run as a program by one test file.
+impacted_map = ["tests/release_channel_fake.py=tests/test_release_channel.py"]
 
 [tool.coverage.run]
 source = ["src"]

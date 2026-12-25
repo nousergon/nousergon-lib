@@ -19,7 +19,7 @@ or the environment.
 
 Batch jobs can read a parquet copy of the corpus on S3 instead of the database:
 :mod:`.parquet_mirror` (``[rag-parquet]``) writes it and :mod:`.local_ann` (``[rag-local-ann]``)
-reads and searches it.
+reads it.
 """
 
 # Auto-load .env so RAG_DATABASE_URL and VOYAGE_API_KEY are available
@@ -41,7 +41,7 @@ from .retrieval import (
 )
 
 # parquet_mirror / local_ann are NOT re-exported at top level (unlike the
-# rest of this list) — they pull pandas/pyarrow/hnswlib ([rag-parquet] /
+# rest of this list) — they pull pandas/pyarrow ([rag-parquet] /
 # [rag-local-ann] extras) which most `from nousergon_lib.rag import ...`
 # callers (the live-retrieval path) don't need. Import the submodules
 # directly: `from nousergon_lib.rag import parquet_mirror, local_ann`.

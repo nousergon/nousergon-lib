@@ -52,9 +52,9 @@ from __future__ import annotations
 import hashlib
 import json
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import cast
 
 from .window import elapsed_weeks as _elapsed_weeks
 
@@ -94,17 +94,17 @@ class ImmutableArmError(Exception):
     """
 
 
-def _canonical(spec: Mapping[str, Any]) -> str:
+def _canonical(spec: Mapping[str, object]) -> str:
     return json.dumps(spec, sort_keys=True, separators=(",", ":"), default=str)
 
 
-def spec_hash(spec: Mapping[str, Any]) -> str:
+def spec_hash(spec: Mapping[str, object]) -> str:
     """Stable hash of an arm spec. Key order and whitespace are irrelevant."""
     digest = hashlib.sha256(_canonical(spec).encode("utf-8")).hexdigest()
     return digest[:_SPEC_HASH_CHARS]
 
 
-def derive_arm_id(slot: str, name: str, spec: Mapping[str, Any]) -> str:
+def derive_arm_id(slot: str, name: str, spec: Mapping[str, object]) -> str:
     """``{slot}:{name}:{spec_hash}`` — a changed spec cannot reuse an id.
 
     This is the mechanical half of the immutability rule. A caller who
@@ -152,7 +152,7 @@ class ArmRecord:
                 "MUST produce a new arm id"
             )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "arm_id": self.arm_id,
             "slot": self.slot,
@@ -196,8 +196,8 @@ class ArmEvent:
                 f"event arm_id {self.arm_id!r} disagrees with its record's {self.record.arm_id!r}"
             )
 
-    def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
             "kind": self.kind,
             "arm_id": self.arm_id,
             "date": self.date,
@@ -349,17 +349,22 @@ class ArmRegister:
         return states
 
     @classmethod
-    def from_dicts(cls, payload: Iterable[Mapping[str, Any]]) -> ArmRegister:
+    def from_dicts(cls, payload: Iterable[Mapping[str, object]]) -> ArmRegister:
         events: list[ArmEvent] = []
         for item in payload:
             record_payload = item.get("record")
-            record = ArmRecord(**dict(record_payload)) if record_payload else None
+            # The register's own rows: the constructor refuses a missing or unknown field.
+            record = (
+                cast("Callable[..., ArmRecord]", ArmRecord)(**dict(cast("Mapping[str, object]", record_payload)))
+                if record_payload
+                else None
+            )
             events.append(
                 ArmEvent(
-                    kind=item["kind"],
-                    arm_id=item["arm_id"],
-                    date=item["date"],
-                    reason=item.get("reason", ""),
+                    kind=cast("str", item["kind"]),
+                    arm_id=cast("str", item["arm_id"]),
+                    date=cast("str", item["date"]),
+                    reason=cast("str", item.get("reason", "")),
                     record=record,
                 )
             )
@@ -439,7 +444,7 @@ class ArmRegister:
         self,
         slot: str,
         name: str,
-        spec: Mapping[str, Any],
+        spec: Mapping[str, object],
         created_date: str,
         supersedes: str | None = None,
         bootstrap: bool = False,
@@ -485,7 +490,7 @@ class ArmRegister:
                 stacklevel=2,
             )
             filed_on = created_date
-        elif not isinstance(filed_on, str) or not filed_on.strip():
+        elif not isinstance(cast("object", filed_on), str) or not filed_on.strip():
             raise ValueError(
                 f"filed_on must be a non-empty ISO-8601 trading day; got {filed_on!r}"
             )
@@ -544,5 +549,5 @@ class ArmRegister:
         event = ArmEvent(kind=EVENT_RETIRED, arm_id=arm_id, date=retired_date, reason=reason)
         return ArmRegister(self._events + (event,))
 
-    def to_dicts(self) -> list[dict[str, Any]]:
+    def to_dicts(self) -> list[dict[str, object]]:
         return [event.to_dict() for event in self._events]

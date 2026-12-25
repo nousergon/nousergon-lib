@@ -30,8 +30,8 @@ from nousergon_lib.fleet_check_result import (
     STATUS_ATTENTION,
     STATUS_ERROR,
     STATUS_OK,
-    build,  # pyright: ignore[reportUnknownVariableType]  # its findings are bare dicts
-    emit,  # pyright: ignore[reportUnknownVariableType]  # takes a bare dict
+    build,
+    emit,
     failure_location,
 )
 
@@ -288,6 +288,9 @@ def run_check(
     unit that runs the check, and its failure hook tells someone. The record is a display for the
     console, not the alarm: this function does not page.
 
+    A unit may list :data:`ATTENTION_EXIT` in ``SuccessExitStatus=``, so that it fails only when the check
+    broke. Then a reader of the records, such as the alert sorter, has to send what the check found.
+
     ``expected`` comes from the caller's declared configuration and is fixed before measuring. The
     record is stale after ``valid_until``: the start plus ``cadence_minutes`` plus ``grace_minutes``.
 
@@ -335,7 +338,7 @@ def run_check(
                 status, summary = STATUS_ERROR, f"The check failed before it could measure: {failure_location(exc)}"
                 findings = [{"key": "check-failed", "detail": summary}]
             count = len(findings)
-            envelope: dict[str, object] = build(  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict
+            envelope: dict[str, object] = build(
                 check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
                 grace_minutes=grace_minutes, findings=findings, now=started,
             )

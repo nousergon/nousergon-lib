@@ -27,11 +27,15 @@ jobs:
       COVERAGE_CORE: sysmon
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 2  # HEAD^1 of a pull request's test merge is the base that --impacted compares with
 
       - uses: ./.github/actions/test-setup
 
+      # A pull request runs the tests that its change can reach. The merge queue runs them all, with the coverage floor,
+      # before anything reaches main.
       - name: Run pytest
-        run: python -m pytest -q -n auto --cov --cov-report=term-missing
+        run: python -m pytest -q -n auto ${{ github.event_name == 'pull_request' && '--impacted --impacted-base-branch=HEAD^1' || '--cov --cov-report=term-missing' }}
 
       # The scanner's own Semgrep, in a venv away from the package's dependencies. The second run is the same
       # code behind a byte-order mark and with a match statement, which Semgrep reads with another parser.
@@ -172,7 +176,16 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 2
+      - name: Does the change reach these tests
+        id: reach
+        if: github.event_name == 'pull_request'
+        run: |
+          pipx run --spec pytest-impacted==0.47.3 impacted-tests --base-branch=HEAD^1 > "$RUNNER_TEMP/impacted"
+          grep '^/.*/live_' "$RUNNER_TEMP/impacted" || echo "skip=true" >> "$GITHUB_OUTPUT"
       - name: Boot Amazon Linux 2023
+        if: steps.reach.outputs.skip != 'true'
         run: |
           set -euo pipefail
           docker run --detach --name host --privileged --env container=docker --tmpfs /run \
@@ -183,9 +196,10 @@ jobs:
           docker exec host systemctl --version
           docker exec host python3.12 -m pip install --quiet --editable ".[dev]"
       - name: Read a real journal
+        if: steps.reach.outputs.skip != 'true'
         run: docker exec host env SUCCESS_SHARE_LIVE=1 python3.12 -m pytest -q --durations=3 tests/live_success_share.py
       - name: Deploy a fixture product
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.reach.outputs.skip != 'true' }}
         run: docker exec host env HOST_RELEASE_LIVE=1 python3.12 -m pytest -q --durations=5 tests/live_host_release.py
 
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default

@@ -1,7 +1,7 @@
 name: New-test coverage
 
-# Lists the new tests that run no new code: a question for the author, never a gate. It records which test ran which
-# line, which takes three times as long as the tests alone, so it has a run of its own.
+# Lists the new tests that run no new code: a question for the author, never a gate. It runs the old tests and
+# then the new ones, so it is not part of the job that a pull request waits for.
 
 on:
   pull_request:
@@ -25,11 +25,9 @@ jobs:
         with:
           fetch-depth: 2  # HEAD^1 of a pull request's test merge is the base the report compares with
       - uses: ./.github/actions/test-setup
-      # Not `new_tests --run`: its COVERAGE_FILE reaches the tests that run coverage in a child process, which erase it.
-      - name: Run pytest with contexts
-        env:
-          COVERAGE_CORE: ctrace  # the default core cannot record contexts
-        run: python -m pytest -q -n auto --cov --cov-context=test --cov-report=
-      - name: Report
+      - name: Run the old tests, then the new ones, and compare
         shell: bash  # with pipefail, so a crash shows
-        run: python -m nousergon_lib.testing.new_tests --data .coverage --base HEAD^1 | tee -a "${GITHUB_STEP_SUMMARY}"
+        env:
+          PYTEST_ADDOPTS: -n auto
+          COVERAGE_CORE: sysmon  # the fast one; the run of the new tests sets its own
+        run: python -m nousergon_lib.testing.new_tests --run --base HEAD^1 | tee -a "${GITHUB_STEP_SUMMARY}"

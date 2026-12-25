@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__ = ["LADDER_KEY", "gate_key", "gate_prefix", "ladder_key"]
+__all__ = ["LADDER_KEY", "gate_key", "gate_prefix"]
 
 #: Where the ladder is filed, relative to the gate root. ONE well-known object,
 #: rewritten by every reader, because a console renders current state and never
@@ -39,8 +39,3 @@ def gate_prefix(gate: str) -> str:
             "rather than as the caller's own bug."
         )
     return f"gates/{gate}/"
-
-
-def ladder_key() -> str:
-    """:data:`LADDER_KEY`, as a call so a caller never inlines the literal."""
-    return LADDER_KEY

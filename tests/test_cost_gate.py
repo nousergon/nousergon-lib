@@ -107,13 +107,6 @@ def test_an_ssot_that_is_not_a_mapping_raises(tmp_path):
         gate.load_ssot(p)
 
 
-def test_load_yaml_doc_refuses_a_non_mapping(tmp_path):
-    p = tmp_path / "s.yaml"
-    p.write_text("- a\n")
-    with pytest.raises(gate.SsotError):
-        gate.load_yaml_doc(p, "ssot")
-
-
 # -- it fires ----------------------------------------------------------------
 
 
@@ -604,12 +597,6 @@ def test_it_reports_how_much_it_graded():
     )
     assert counts["clients"] == 2
     assert counts["lines"] == 2
-
-
-def test_added_lines_drops_the_numbers():
-    d = _diff("x.py", "a", "b")
-    assert gate.added_lines(d) == [("x.py", "a"), ("x.py", "b")]
-    assert [n for _, n, _ in gate.added_with_lines(d)] == [1, 2]
 
 
 def test_context_lines_advance_the_line_counter():

@@ -73,11 +73,13 @@ import json
 import logging
 import os
 import traceback
+from collections.abc import Mapping, Sequence
 
 # `datetime.UTC` is 3.11+, and this package declares requires-python >=3.9.
 # The alpha-engine-config original could use it because that repo runs 3.12
 # only; the lib's CI matrix starts at 3.9, which is where it broke on the lift.
 from datetime import datetime, timedelta, timezone
+from typing import Protocol, cast
 
 from nousergon_lib import rehearsal
 
@@ -93,6 +95,10 @@ STATUS_ERROR = "error"
 _VALID = (STATUS_OK, STATUS_ATTENTION, STATUS_ERROR)
 
 
+class _S3(Protocol):
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803 - boto3's names
+
+
 def build(
     *,
     check_id: str,
@@ -100,11 +106,11 @@ def build(
     status: str,
     summary: str,
     cadence_minutes: int | None,
-    findings: list[dict] | None = None,
+    findings: Sequence[Mapping[str, object]] | None = None,
     deep_link: str | None = None,
     now: datetime | None = None,
     grace_minutes: int | None = None,
-) -> dict:
+) -> dict[str, object]:
     """The envelope. Pure — every producer's tests assert against this.
 
     `cadence_minutes=None` is the honest declaration for an EVENT-DRIVEN
@@ -178,7 +184,7 @@ def _running_under_test() -> bool:
                 or os.environ.get("UNITTEST_CURRENT_TEST"))
 
 
-def emit(envelope: dict, *, dry_run: bool = False, bucket: str | None = None) -> str | None:
+def emit(envelope: Mapping[str, object], *, dry_run: bool = False, bucket: str | None = None) -> str | None:
     """Publish an envelope. Returns the s3:// URI, or None if nothing was
     written. ``bucket`` is the operator's target, when the caller supplies one.
 
@@ -211,7 +217,7 @@ def emit(envelope: dict, *, dry_run: bool = False, bucket: str | None = None) ->
     # `ops/checks/` listing the console and the freshness monitor enumerate.
     # `rehearsal-2026-10-16-2` overwrote ops/checks/ae-research-self-test.
     key = rehearsal.namespaced_key(
-        key_for(envelope["check_id"]), rehearsal.rehearsal_token()
+        key_for(cast(str, envelope["check_id"])), rehearsal.rehearsal_token()
     )
     bucket = bucket or RESEARCH_BUCKET
     uri = f"s3://{bucket}/{key}"
@@ -225,8 +231,8 @@ def emit(envelope: dict, *, dry_run: bool = False, bucket: str | None = None) ->
             "the thing under test.", uri, key, ALLOW_TEST_WRITES_ENV)
         return None
     try:
-        import boto3
-        boto3.client("s3").put_object(
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+        cast("_S3", boto3.client("s3")).put_object(  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
             Bucket=bucket, Key=key,
             Body=json.dumps(envelope, indent=2).encode(),
             ContentType="application/json",
@@ -252,7 +258,7 @@ def emit_result(
     status: str,
     summary: str,
     cadence_minutes: int | None,
-    findings: list[dict] | None = None,
+    findings: Sequence[Mapping[str, object]] | None = None,
     deep_link: str | None = None,
     dry_run: bool = False,
     now: datetime | None = None,

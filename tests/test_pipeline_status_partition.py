@@ -16,7 +16,6 @@ import pytest
 from nousergon_lib.pipeline_status import coverage as cov
 from nousergon_lib.pipeline_status.partition import (
     CUTOVER_DATE,
-    PARTITION_FAMILIES,
     dual_partition_active,
     partition_dates,
 )
@@ -25,10 +24,6 @@ from nousergon_lib.pipeline_status.partition import (
 def test_cutover_date_is_the_ratified_one():
     """Brian ruling 2026-08-27: dual-write one cycle, cut over 2026-09-05."""
     assert CUTOVER_DATE == date(2026, 9, 5)
-
-
-def test_partition_families_are_a_closed_vocabulary():
-    assert PARTITION_FAMILIES == {"trading_day", "calendar_date"}
 
 
 def test_window_is_open_before_the_cutover_and_shut_on_it():

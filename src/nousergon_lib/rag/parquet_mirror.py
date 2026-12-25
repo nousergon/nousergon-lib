@@ -100,7 +100,11 @@ def mirror_document_to_parquet(
         import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs; boto3-stubs is not a dependency
         import pandas as pd  # pyright: ignore[reportMissingTypeStubs]  # pandas ships no stubs and pandas-stubs is not a dependency
 
-        client = s3_client if s3_client is not None else boto3.client("s3")
+        client = (
+            s3_client
+            if s3_client is not None
+            else cast(_S3PutClient, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
+        )
 
         rows = [
             {
@@ -126,8 +130,7 @@ def mirror_document_to_parquet(
         df.to_parquet(buf, engine="pyarrow", index=False)
 
         key = parquet_mirror_key(doc_type, filed_date, document_id, prefix=prefix)
-        # boto3 ships no stubs, so the default client is untyped; name its one call.
-        cast(_S3PutClient, client).put_object(
+        client.put_object(
             Bucket=bucket,
             Key=key,
             Body=buf.getvalue(),

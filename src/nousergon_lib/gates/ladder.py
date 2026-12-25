@@ -20,11 +20,15 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Callable, cast
 
 from nousergon_lib.gates.keys import gate_prefix
 from nousergon_lib.gates.result import GateResult, gate_state_for
 from nousergon_lib.gates.store import GateStore, list_store_keys
+
+if TYPE_CHECKING:
+    from jsonschema.protocols import Validator
+    from pydantic import JsonValue
 
 __all__ = [
     "LADDER_CONSOLE_STATE",
@@ -168,7 +172,7 @@ class PhaseRow:
     read_on: str | None
     blocked_by: str | None
 
-    def to_dict(self, generated_utc: str) -> dict[str, Any]:
+    def to_dict(self, generated_utc: str) -> dict[str, object]:
         return {
             "decision_id": self.phase.tracker,
             "phase": self.phase.id,
@@ -224,8 +228,8 @@ class Ladder:
     def unmeasured(self) -> int:
         return sum(1 for r in self.rows if r.gate_state == "UNMEASURED")
 
-    def to_dict(self) -> dict[str, Any]:
-        document: dict[str, Any] = {
+    def to_dict(self) -> dict[str, object]:
+        document: dict[str, object] = {
             "schema_version": LADDER_SCHEMA_VERSION,
             "trading_day": self.trading_day.isoformat(),
             "generated_utc": self.generated_utc,
@@ -385,7 +389,7 @@ LADDER_SCHEMA_PATH = Path(__file__).parent / "schemas" / "phase_ladder.v1.json"
 
 
 @lru_cache(maxsize=1)
-def ladder_schema() -> dict[str, Any]:
+def ladder_schema() -> dict[str, object]:
     """The ``phase_ladder.v1`` JSON Schema, loaded once.
 
     A missing schema is a broken build, not a degraded read: it ships inside the
@@ -396,11 +400,11 @@ def ladder_schema() -> dict[str, Any]:
             f"phase ladder schema missing at {LADDER_SCHEMA_PATH}. It ships inside the package; a missing "
             "schema means a broken build."
         )
-    return json.loads(LADDER_SCHEMA_PATH.read_text(encoding="utf-8"))
+    return cast("dict[str, object]", json.loads(LADDER_SCHEMA_PATH.read_text(encoding="utf-8")))
 
 
 @lru_cache(maxsize=1)
-def _ladder_validator() -> Any:
+def _ladder_validator() -> Validator:
     try:
         from jsonschema import Draft202012Validator
     except ImportError as exc:  # pragma: no cover - exercised by the extras matrix
@@ -415,13 +419,13 @@ def _ladder_validator() -> Any:
     return Draft202012Validator(schema)
 
 
-def validate_ladder_document(document: dict[str, Any]) -> None:
+def validate_ladder_document(document: dict[str, object]) -> None:
     """Refuse a ladder document that does not conform to ``phase_ladder.v1``.
 
     Producer-side validation: a malformed ladder is refused before it reaches
     the store, not discovered by whatever reads it next.
     """
-    errors = sorted(_ladder_validator().iter_errors(document), key=lambda e: list(e.path))
+    errors = sorted(_ladder_validator().iter_errors(cast("dict[str, JsonValue]", document)), key=lambda e: list(e.path))
     if errors:
         detail = "\n".join("  - {}: {}".format("/".join(str(p) for p in e.path) or "<root>", e.message) for e in errors)
         raise ValueError(f"ladder document does not conform to {LADDER_SCHEMA_VERSION}:\n{detail}")

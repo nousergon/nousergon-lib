@@ -130,7 +130,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 ### Cost
 
 - `cost_gate`: Refuse a change that adds spend with no budget line (`nousergon-cost-gate`).
-- `costs`: Forecasts, a daily cost ledger, and a check of which IAM grants can spend. Commands: `costs.ledger` †, `costs.capability` †.
+- `costs`: Forecasts, a daily cost ledger, a check of which IAM grants can spend, and a check of Neon usage and compute limits. Commands: `costs.ledger` †, `costs.capability` †, `costs.neon` †.
 - `spend`: Month-to-date spend per provider against a budget. Command: `spend.monitor` †.
 - `actions_billing` †: Daily GitHub Actions minutes against a cap.
 - `actions_workflows` †: Actions minutes of private repositories by repository and workflow, the settled day and today's pace against caps.
@@ -175,7 +175,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `signals`, `universe`, `decision_set`: Read the signals file; which tickers are in scope.
 - `config`: Find an experiment's config file.
 - `pipeline_status`, `rehearsal`, `health`: State of the pipelines, test runs, and module health files.
-- `collector_results`, `gate_alerts`, `flow_doctor_fleet`: Send collector and data-check failures to flow-doctor.
+- `collector_results`, `flow_doctor_fleet`: Send collector failures to flow-doctor.
 - `groom_eligibility`: Which issues an automated worker may take.
 
 ## GitHub App access
