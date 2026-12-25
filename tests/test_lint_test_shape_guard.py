@@ -1,10 +1,9 @@
 """The test-shape guard, and proof it fails when the fix is reverted.
 
-`overseer-policy.md` #13: a guard is not a guard until it has been observed
-failing. The reverted-tree cases below reconstruct the exact `krepis` shape
-(alpha-engine-config-I10005: four `def test_*` written after a `return`
-inside a helper, `tests/test_router.py`, fixed by `krepis` PR203) and assert
-the checker rejects it.
+A guard is not a guard until it has been observed failing. The reverted-tree
+cases below reconstruct the exact `krepis` shape (four `def test_*` written
+after a `return` inside a helper, in `tests/test_router.py`, since fixed) and
+assert the checker rejects it.
 
 Most cases call ``main()`` in-process so the checker's own lines are measured
 by coverage; one case shells out, because the CLI exit-code contract is what
@@ -70,8 +69,8 @@ def test_scanning_nothing_is_an_error_not_a_pass(tmp_path):
 
 
 def test_rejects_the_krepis_shape_test_after_return(tmp_path, capsys):
-    """The exact I10005 defect: `def test_*` written after a `return`,
-    inside a helper function, in `tests/test_router.py`."""
+    """The exact defect: `def test_*` written after a `return`, inside a
+    helper function, in `tests/test_router.py`."""
     _write(
         tmp_path,
         "tests/test_router.py",
@@ -85,7 +84,7 @@ def test_rejects_the_krepis_shape_test_after_return(tmp_path, capsys):
         "    def test_per_provider_fallback_is_degraded(self):\n"
         "        assert True\n",
     )
-    assert _rc(tmp_path) == 1, "the guard PASSED on the shape that caused I10005"
+    assert _rc(tmp_path) == 1, "the guard PASSED on the shape it exists to reject"
     err = capsys.readouterr().err
     assert "pytest will not collect this" in err
     assert "test_litellm_proxy_route_is_never_degraded_at_resolve_time" in err
@@ -151,10 +150,8 @@ def test_accepts_test_class_method(tmp_path):
 def test_accepts_unittest_testcase_class_not_named_test_star(tmp_path):
     """pytest collects ANY unittest.TestCase subclass regardless of its
     name -- the `Test*` prefix is a pytest-native heuristic, not a unittest
-    rule. Reproduces nousergon-data
-    tests/test_sf_pipeline_status_console_link_wiring.py's
-    `PipelineStatusConsoleLinkWiringTest(unittest.TestCase)`, which a first
-    revision of this guard false-flagged."""
+    rule. Reproduces a first revision of this guard, which false-flagged a
+    `...Test(unittest.TestCase)` class in a sibling repository."""
     _write(
         tmp_path,
         "tests/test_unittest_style.py",
