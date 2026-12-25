@@ -10,7 +10,6 @@ import io
 import json
 import subprocess
 import urllib.error
-import zipfile
 from pathlib import Path
 
 import pytest
@@ -292,32 +291,3 @@ def test_provider_error_text_and_token_stay_out_of_the_log(case):
 def test_bad_input_opens_nothing(case, extra):
     assert case.run("open", **extra)["reason"] == "input"
     assert case.github.writes == []
-
-
-@pytest.mark.parametrize(("last", "conclusion", "reason"), [
-    ('"step": "stopped", "outcome": "refused", "reason": "head_moved"', "failure", "head_moved"),
-    ('"step": "token", "outcome": "ok"', "cancelled", "run_stopped_early"),
-])
-def test_session_is_told_why_nothing_was_merged(monkeypatch, capsys, last, conclusion, reason):
-    """A run cut off between two steps ends its log with an ok step: that is not a merge."""
-    archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w") as logs:  # as GitHub sends them: a folder, an unrelated log, color codes
-        logs.writestr("run/system.txt", "2026-01-01T00:00:00Z ready\n")
-        logs.writestr("0_run.txt", f'2026-01-01T00:00:00Z {{"component": "agent-pr", "step": "token", "outcome": "ok"}}\n'
-                                   f'2026-01-01T00:00:00Z {{"component": "agent-pr", {last}}}\n'
-                                   "2026-01-01T00:00:01Z \x1b[36;1mcleanup\x1b[0m\n")
-    sent = {}
-
-    def gh(path, body=None):
-        if body is not None:
-            sent.update(body)
-            return '{"workflow_run_id": 5, "html_url": "run-url"}'
-        return {"repos/acme/ops/actions/runs/5": json.dumps({"status": "completed", "conclusion": conclusion}),
-                "repos/acme/ops/actions/runs/5/logs": archive.getvalue()}[path]
-
-    monkeypatch.setattr(agent_pr, "_gh", gh)
-    monkeypatch.setattr(agent_pr, "POLL_SECONDS", 0)
-    assert agent_pr.main(["request", "--workflow=acme/ops/agent-pr.yml", "merge", "--repo=app", "--pull=7", "--head=abc"]) == 1
-    result = json.loads(capsys.readouterr().out)
-    assert (result["reason"], result["run"]) == (reason, "run-url")
-    assert sent["inputs"] == {"action": "merge", "repo": "app", "head": "abc", "pull": "7"}

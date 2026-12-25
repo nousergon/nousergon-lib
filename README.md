@@ -209,7 +209,6 @@ git-credential-github-app --config /path/app.yaml --mode push token widgets   # 
 ```
 
 A repository outside the mode gets no token and exit status 1. Each request logs one line to stderr with its `outcome` and `reason`, never the token.
-`nousergon-agent-pr request` takes its workflow from `--workflow` or `AGENT_PR_WORKFLOW`.
 
 `nousergon_lib.agent_pr_lambda` runs the same two commands as an AWS Lambda, and `nousergon-agent-pr-call` asks it. Use it where a workflow run is billed.
 

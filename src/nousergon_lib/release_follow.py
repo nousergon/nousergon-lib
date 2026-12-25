@@ -17,7 +17,7 @@ home, the same one the deployer reads:
 When the pin is behind, the release line (``version`` and ``lock_sha256``; every other key kept) and, for a
 ``lock_path``, the lock are committed to ``release-follow/<product>`` from ``GITHUB_SHA`` through the REST git
 data API, and the operator's agent-pr function (:mod:`nousergon_lib.agent_pr_lambda`) or workflow
-(:mod:`nousergon_lib.agent_pr`) is asked to open the pull request.
+(:mod:`nousergon_lib.agent_pr_lambda`) is asked to open the pull request.
 Each product has that one branch and at most one open pull request. One whose checks are green stands until it is
 merged: by a person or, for a file the settings list under ``merge``, by the next run, which asks the same workflow
 to merge that exact commit. One that isn't green an hour after it was opened gives way to a new pull request,
@@ -52,7 +52,7 @@ from typing import Annotated, Final, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from nousergon_lib import agent_pr, agent_pr_lambda, host_deploy
+from nousergon_lib import agent_pr_lambda, host_deploy
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import api_json
 from nousergon_lib.host_release import Refused, download, release_asset_url
@@ -107,9 +107,8 @@ class Settings(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    #: What opens and merges pull requests as the GitHub App: the agent-pr function, or the workflow ``OWNER/REPO/FILE.yml``.
-    agent_pr_function: Function | None = None
-    agent_pr_workflow: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.ya?ml$")] | None = None
+    #: The agent-pr function, which opens and merges pull requests as the GitHub App.
+    agent_pr_function: Function
     #: Hours after the first newer release was published that a pin may still be behind before the run fails.
     max_behind_hours: Annotated[float, Field(gt=0)] = 24
     #: Configuration files, relative to the repository root, whose `deploy.release` line may move.
@@ -118,9 +117,7 @@ class Settings(BaseModel):
     merge: tuple[str, ...] = ()
 
     @model_validator(mode="after")
-    def _one_opener_and_merge_is_followed(self) -> Settings:
-        if (self.agent_pr_function is None) == (self.agent_pr_workflow is None):
-            raise ValueError("name either agent_pr_function or agent_pr_workflow")
+    def _merge_is_followed(self) -> Settings:
         if not set(self.merge) <= set(self.follow):
             raise ValueError("merge names a file that follow does not")
         return self
@@ -459,9 +456,8 @@ class Follower:
 def ask(settings: Settings, repository: str, action: str, *request: str) -> bool:
     """Ask for one action as the GitHub App and wait for the answer. A merge that is not green or on a red line is refused."""
     given = [action, "--repo", repository.split("/")[1], *request]
-    if (function := settings.agent_pr_function) is not None:
-        return agent_pr_lambda.main(["--function", function.name, "--region", function.region, *given]) == 0
-    return agent_pr.main(["request", "--workflow", str(settings.agent_pr_workflow), *given]) == 0
+    function = settings.agent_pr_function
+    return agent_pr_lambda.main(["--function", function.name, "--region", function.region, *given]) == 0
 
 
 def request_open(settings: Settings, repository: str) -> OpenPull:
