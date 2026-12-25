@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import stat
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -348,3 +351,39 @@ def test_two_environment_files_are_both_read(host: None, monkeypatch: pytest.Mon
              f"\nEnvironmentFiles={second} (ignore_errors=no)")
     _, measured, secrets = box_units.read_units(CONFIG, NOW)
     assert (measured.state, secrets.state) == ("ok", "attention")
+
+
+
+@pytest.mark.parametrize(("uid", "mode", "acl", "state"), [
+    (0, 0o500, False, "ok"),  # the box's secrets directory: only root reaches what is inside
+    (0, 0o750, False, "unknown"),  # its group may search it, so a world-readable file there is readable by them
+    (1000, 0o700, False, "unknown"),  # another user owns it
+    (0, 0o500, True, "unknown"),  # an ACL may let someone else in
+])
+def test_a_file_this_check_cannot_reach_is_healthy_only_behind_a_directory_only_root_can_search(
+    host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, uid: int, mode: int, acl: bool, state: str,
+) -> None:
+    """2026-12-25: the box's secrets directory is 0500 root, so the DynamicUser check got EACCES on every run and the
+    measurement was unknown. A refusal proves only what this process can't reach, so only a directory that no user but
+    root can search makes the file safe; any other refusal stays unknown."""
+    closed = tmp_path / "box-secrets"
+    hidden = closed / "env"
+    real_stat = os.stat
+
+    def refused(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if str(path) == str(hidden):
+            raise PermissionError(13, "Permission denied")
+        if str(path) == str(closed):
+            return os.stat_result((stat.S_IFDIR | mode, 0, 0, 2, uid, 0, 0, 0, 0, 0))
+        return real_stat(path, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    def xattr(path: object, name: str) -> bytes:
+        if acl:
+            return b"acl"
+        raise OSError(errno.ENODATA, "No data available")
+
+    monkeypatch.setattr(box_units.os, "stat", refused)
+    monkeypatch.setattr(box_units.os, "getxattr", xattr)
+    recorded(monkeypatch, "example-worker@one.service", "", RUNNING + f"\nEnvironmentFiles={hidden} (ignore_errors=no)")
+    _, measured, secrets = box_units.read_units(CONFIG, NOW)
+    assert (measured.state, secrets.state) == ("ok", state)
