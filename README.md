@@ -142,7 +142,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 ### GitHub and pull requests
 
 - `github_http`, `github_repos`: GitHub REST calls with retries; organisation-wide lists that are never silently cut.
-- `github_app`, `agent_pr` †: Short-lived App tokens; open and merge pull requests as the App (see below).
+- `github_app`, `agent_pr` †: Short-lived App tokens; push an agent's branch, open and merge pull requests as the App (see below).
 - `redline`, `merge_policy`, `review_policy`: Which changes need the owner's approval (`nousergon-redline`), and who reviews; `review_policy` is an old name.
 - `merge_queue`: Which workflows are ready for a merge queue.
 - `issue_sync`: Keep one open issue per failing subject.
@@ -192,7 +192,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 
 ## GitHub App access
 
-`git-credential-github-app` gives Git a short-lived App token, and `nousergon-agent-pr` opens and merges pull requests as the App. Both need the `github_app` extra and one YAML file, where each mode lists its permissions and repositories; `nousergon-agent-pr` uses the modes `open` and `merge`. `ssm_prefix` names the AWS SSM parameters `github_app_id`, `github_app_installation_id` and `github_app_private_key`:
+`git-credential-github-app` gives Git a short-lived App token, and `nousergon-agent-pr` pushes an agent's branch, opens and merges pull requests as the App. Both need the `github_app` extra and one YAML file, where each mode lists its permissions and repositories; `nousergon-agent-pr` uses the modes `push`, `open` and `merge`. `ssm_prefix` names the AWS SSM parameters `github_app_id`, `github_app_installation_id` and `github_app_private_key`:
 
 ```yaml
 github_app:
@@ -210,7 +210,7 @@ git-credential-github-app --config /path/app.yaml --mode push token widgets   # 
 
 A repository outside the mode gets no token and exit status 1. Each request logs one line to stderr with its `outcome` and `reason`, never the token.
 
-`nousergon_lib.agent_pr_lambda` runs the same two commands as an AWS Lambda, and `nousergon-agent-pr-call` asks it. Use it where a workflow run is billed.
+`nousergon_lib.agent_pr_lambda` runs the same commands as an AWS Lambda, and `nousergon-agent-pr-call` asks it. Use it where a workflow run is billed.
 
 ## OpenTofu module
 
