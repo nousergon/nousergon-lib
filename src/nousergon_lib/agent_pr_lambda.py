@@ -129,15 +129,16 @@ def _answers(function_arn: str, asked: Push | Open | Merge | Review) -> bool:
 def handler(event: Json, context: _Context) -> Json:
     """Do what the event asks and return the last step's record."""
     asked = _Request.model_validate({"request": event}).request
+    said = context.client_context.custom if context.client_context else None
+    actor = (said or {}).get("asked_by", "unnamed")
     if not _answers(context.invoked_function_arn, asked):
-        last: Json = {"component": agent_pr.COMPONENT, "run_id": context.aws_request_id, "step": "stopped", "command": asked.action,
-                      "outcome": "refused", "reason": "not_for_this_caller"}
+        last: Json = {"component": agent_pr.COMPONENT, "run_id": context.aws_request_id, "actor": actor, "step": "stopped",
+                      "command": asked.action, "repo": asked.repo, "head": asked.head, "outcome": "refused", "reason": "not_for_this_caller"}
         print(json.dumps(last), flush=True)
         return last
     # The run and the asker that every step's log line names.
     os.environ["GITHUB_RUN_ID"] = context.aws_request_id
-    said = context.client_context.custom if context.client_context else None
-    os.environ["GITHUB_ACTOR"] = (said or {}).get("asked_by", "unnamed")
+    os.environ["GITHUB_ACTOR"] = actor
     argv = [asked.action, f"--config={os.environ['AGENT_PR_CONFIG']}", f"--repo={asked.repo}", f"--head={asked.head}"]
     out = io.StringIO()
     with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out):
