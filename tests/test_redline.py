@@ -954,7 +954,7 @@ _SIZE = {"$defs": {"Size": {"type": "integer", "maximum": 9}}}
     ({**_CLOSED, "patternProperties": {"s": {}}, "properties": {"port": {"minimum": 1}}}, [3]),
     ({**_CLOSED, "properties": {"port": {"minimum": 1}, "size": {"type": "integer"}}}, [3]),
     ({**_CLOSED, "$defs": {"Size": {"maximum": 90}}, "properties": {"port": {"minimum": 1}, "size": {"$ref": "#/$defs/Size"}}}, [3]),
-    ({**_CLOSED, "properties": {"port": {"minimum": 1}, "size": {"type": "integer", "maximum": 9}}}, []),
+    ({**_CLOSED, "$defs": {"Size": {"type": "integer"}}, "properties": {"port": {"minimum": 1}}}, [3]),  # another file may use it
     ({**_CLOSED, **_SIZE, "properties": {"port": {}}}, [3]),
 ])
 def test_a_field_of_a_schema_loses_its_bound(new: dict[str, Any], expected: list[int]) -> None:

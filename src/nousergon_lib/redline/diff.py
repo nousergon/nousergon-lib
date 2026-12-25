@@ -244,41 +244,26 @@ _BOUNDS = frozenset({"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum
                      "maxItems", "minProperties", "maxProperties"})
 
 
-def _in_place(node: dict[str, object], root: dict[str, object]) -> dict[str, object]:
-    """A schema with the definition that its ``$ref`` names written into it."""
-    found: object = root
-    for part in str(node.get("$ref", "#")).split("/")[1:]:
-        found = found.get(part) if isinstance(found, dict) else None  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
-    return {**(cast("dict[str, object]", found) if "$ref" in node and isinstance(found, dict) else {}), **node}
-
-
-def _keeps_bounds(old: object, new: object, roots: tuple[dict[str, object], dict[str, object]],
-                  seen: tuple[tuple[object, object], ...] = ()) -> bool:
+def _keeps_bounds(old: object, new: object) -> bool:
     """Whether every field that a JSON Schema still takes keeps its bounds. A field that went is no loss if its object
-    is closed, because the value is refused now: praxis#219 and #237 removed a whole setting."""
+    is closed, because the value is refused now: praxis#219 removed a whole setting. A field that keeps its ``$ref`` is
+    judged where the definition stands, so one that is gone was used by nothing that stayed."""
     if isinstance(old, list) and isinstance(new, list):
         ours, theirs = cast("list[object]", old), cast("list[object]", new)
-        return len(ours) == len(theirs) and all(_keeps_bounds(a, b, roots, seen) for a, b in zip(ours, theirs, strict=True))
+        return len(ours) == len(theirs) and all(map(_keeps_bounds, ours, theirs))
     if not isinstance(old, dict) or not isinstance(new, dict):
         return old == new or not isinstance(old, (dict, list))
     was, now = cast("dict[str, object]", old), cast("dict[str, object]", new)
-    pair = (was.get("$ref"), now.get("$ref"))
-    if pair != (None, None):
-        if pair in seen:
-            return True  # a definition that holds itself: compared further up
-        seen = (*seen, pair)
-    was, now = _in_place(was, roots[0]), _in_place(now, roots[1])
     closed = now.get("additionalProperties") is False and "patternProperties" not in now
     for key, value in was.items():
         left = now.get(key)
-        if key in _BOUNDS and value != left:
+        if (key in _BOUNDS or key == "$ref") and value != left:
             return False
-        if key == "$defs":
-            continue  # each one is read where a field refers to it
-        if isinstance(value, dict) and isinstance(left, dict) and key == "properties" and closed:
-            fields = cast("dict[str, object]", value)
-            value = {name: fields[name] for name in fields if name in left}
-        if not _keeps_bounds(cast(object, value), cast(object, left), roots, seen):
+        if isinstance(value, dict) and (key in ("$defs", "definitions") or key == "properties" and closed):
+            fields, kept = cast("dict[str, object]", value), cast("dict[str, object]", left) if isinstance(left, dict) else {}
+            if not all(_keeps_bounds(fields[name], kept[name]) for name in fields if name in kept):
+                return False
+        elif not _keeps_bounds(cast(object, value), cast(object, left)):
             return False
     return True
 
@@ -292,8 +277,7 @@ def _schema_keeps_bounds(c: Change) -> bool:
         return False
     if not isinstance(old, dict) or not isinstance(new, dict) or "properties" not in old or "properties" not in new:
         return False
-    roots = cast("dict[str, object]", old), cast("dict[str, object]", new)
-    return _keeps_bounds(*roots, roots)
+    return _keeps_bounds(cast(object, old), cast(object, new))
 
 
 def _kv_findings(c: Change) -> list[Finding]:
