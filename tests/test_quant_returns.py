@@ -75,6 +75,14 @@ class TestXirr:
         flows = [CashFlow(date(2025, 1, 1), -100.0), CashFlow(date(2026, 1, 1), 0.0001)]
         assert xirr(flows, max_iter=0) is None
 
+    def test_a_slope_too_large_for_a_float_goes_to_the_fallback(self):
+        flows = [CashFlow(date(2041, 1, 1), -1e8), CashFlow(date(2054, 1, 1), -1e7), CashFlow(date(2077, 1, 1), 1e4)]
+        assert xirr(flows) == pytest.approx(-0.26467, abs=1e-5)
+
+    def test_a_fallback_that_leaves_the_range_of_a_float_is_none(self):
+        flows = [CashFlow(date(2006, 1, 1), 1e5), CashFlow(date(2039, 1, 1), 1e7), CashFlow(date(2090, 1, 1), -1.0)]
+        assert xirr(flows) is None
+
 
 class TestTimeWeightedReturn:
     def test_no_flows_is_simple_return(self):
@@ -155,3 +163,4 @@ class TestCumulativeAndAnnualize:
     def test_annualize_none_on_bad_inputs(self):
         assert annualize(0.2, 0) is None
         assert annualize(-1.5, 365) is None  # worse than -100% can't annualize
+        assert annualize(9.0, 1) is None  # too large for a float

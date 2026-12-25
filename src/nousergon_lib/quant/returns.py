@@ -51,6 +51,10 @@ class ValuationPoint:
     flow: float = 0.0
 
 
+#: What a power of a rate raises when the result leaves the range of a float.
+_TOO_EXTREME = (OverflowError, ZeroDivisionError)
+
+
 def _year_fraction(d0: date, d1: date) -> float:
     """Actual/365 year fraction between two dates."""
     return (d1 - d0).days / _DAYS_PER_YEAR
@@ -101,11 +105,11 @@ def xirr(
     for _ in range(max_iter):
         try:
             value = _npv(rate, flows, t0)
-        except (OverflowError, ZeroDivisionError):
+            deriv = _npv_derivative(rate, flows, t0)
+        except _TOO_EXTREME:
             break
         if abs(value) < tol:
             return rate
-        deriv = _npv_derivative(rate, flows, t0)
         if deriv == 0.0:
             break
         new_rate = rate - value / deriv
@@ -115,10 +119,17 @@ def xirr(
             return new_rate
         rate = new_rate
 
+    try:
+        return _bisect(flows, t0, tol)
+    except _TOO_EXTREME:
+        return None
+
+
+def _bisect(flows: list[CashFlow], t0: date, tol: float) -> float | None:
     lo, hi = -0.9999, 100.0
     f_lo = _npv(lo, flows, t0)
     f_hi = _npv(hi, flows, t0)
-    if f_lo * f_hi > 0:
+    if not f_lo * f_hi <= 0:  # the same sign, or no number at all
         return None
     for _ in range(200):
         mid = (lo + hi) / 2.0
@@ -126,7 +137,7 @@ def xirr(
         if abs(f_mid) < tol:
             return mid
         if f_lo * f_mid < 0:
-            hi, f_hi = mid, f_mid
+            hi = mid
         else:
             lo, f_lo = mid, f_mid
     return (lo + hi) / 2.0
@@ -174,11 +185,15 @@ def annualize(total_return: float, days: float) -> float | None:
     """Annualize a cumulative ``total_return`` observed over ``days`` (actual/365).
 
     ``(1 + total_return) ** (365/days) - 1``. None if ``days <= 0`` or the base
-    is non-positive, since a return of -100% or worse cannot be annualized.
+    is non-positive, since a return of -100% or worse cannot be annualized, or if
+    the result is too large for a float.
     """
     if days <= 0:
         return None
     base = 1.0 + total_return
     if base <= 0:
         return None
-    return base ** (_DAYS_PER_YEAR / days) - 1.0
+    try:
+        return base ** (_DAYS_PER_YEAR / days) - 1.0
+    except OverflowError:
+        return None
