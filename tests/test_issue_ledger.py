@@ -377,10 +377,10 @@ def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, l
     for name in ("dropped", "unwanted"):
         items[name]["state_reason"] = "not_planned"
     evidence, wrong = merged["html_url"], older["html_url"]
-    world.say(items["proven"], f"It took a while.\n\nProof: {evidence}, which replaces {wrong}")
+    world.say(items["proven"], f"It took a while.\n\n- **Proof:** {evidence}, which replaces {wrong}")
     world.say(items["landed"], f"Landed by Praxis: {evidence} merged into main.")
-    world.say(items["open"], f"Proof: {unmerged['html_url']}")
-    world.say(items["mentioned"], f"Still no proof: {evidence} covers only half.")
+    world.say(items["open"], f"**Proof:** {unmerged['html_url']}")
+    world.say(items["mentioned"], f"Proof: none yet, {evidence} covers only half.")
     world.say(items["dropped"], f"Dropped: replaced.\nProof: {evidence}")
     world.say(items["other"], f"Proof: {evidence}")
     ledger.run()
@@ -397,7 +397,7 @@ def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, l
         11: closed, 15: made}
     # Later talk, or a track without its label, changes nothing; a proof may come later; a reopened item needs a new one.
     track["labels"] = []
-    world.say(items["proven"], f"{wrong} broke this for an hour.")
+    world.say(items["proven"], f"{wrong} broke this for an hour, see https://runs.example/9.")
     world.say(items["mentioned"], f"Proof: {evidence}")
     items["landed"].update(state="open", closed_at=None, closed_by=None)
     world.event(items["landed"], "reopened")

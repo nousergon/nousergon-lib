@@ -225,7 +225,7 @@ _PULL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b")
 _WAITS = re.compile(r"^[ \t]*Waiting for:[ \t]*(?P<what>.*?\S)(?:[ \t]+until[ \t]+(?P<until>\d{4}-\d\d-\d\d)\.?)?[ \t\r]*$",
                     re.IGNORECASE | re.MULTILINE)
 #: The proof that whoever closed the item gives in words. A public pull request can't name a private issue.
-_PROOF = re.compile(r"^[ \t]*(?:Proof|Landed by \w+):.*?" + _PULL.pattern, re.IGNORECASE | re.MULTILINE)
+_PROOF = re.compile(r"^[^\w\n]*(?:Proof|Landed by \w+)[^\w\n]*:[^\w\n]*" + _PULL.pattern, re.IGNORECASE | re.MULTILINE)
 _DROPPED = re.compile(r"^[ \t]*Dropped:[ \t]*\S", re.IGNORECASE | re.MULTILINE)
 
 
@@ -431,12 +431,12 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], proof: Thing | N
         news = past.reopened is None or (pull.closed is not None and pull.closed > past.reopened)
         if pull.merged and ((news and item.key in pull.closes) or pull.key in linked):
             return Stand(DONE, at, event_id, owner=pull.author, evidence=pull.url)
+    if proof and not item.not_planned:
+        return Stand(DONE, at, event_id, owner=proof.author, evidence=proof.url)
     for comment in words:
         for pattern in settings.run_records:
             if record := pattern.search(comment.body):
                 return Stand(DONE, at, event_id, owner=item.closed_by, evidence=record[0])
-    if proof and not item.not_planned:
-        return Stand(DONE, at, event_id, owner=proof.author, evidence=proof.url)
     if item.not_planned or item.is_pull:
         given = [comment for comment in words if _DROPPED.search(comment.body)] or [
             comment for comment in past.comments[past.before_reopened:past.before_closed]
@@ -673,7 +673,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             if ours(key) and (found := reading.things.get(key) or github.one(key)) and item.key in found.names:
                 naming[key] = found
         # Kept apart from the pull requests that name the item: a proof doesn't start it.
-        proof = next((found for key in (_proofs(past) if item.closed else ()) if ours(key)
+        proof = next((found for key in (_proofs(past) if item.closed and not item.is_pull else ()) if ours(key)
                       and (found := reading.things.get(key) or github.one(key)) and found.merged), None)
         named = sorted((pull for pull in naming.values() if pull.author not in settings.ignored_authors
                         and ours(pull.key)), key=lambda pull: pull.created)
