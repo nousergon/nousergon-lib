@@ -458,11 +458,13 @@ _PIN = re.compile(r"\b[0-9a-f]{7,40}\b|\b\d+(?:\.\d+)+")
 #: Options of pytest that change its speed or its report, and never which tests run or whether they fail.
 #: Quoted text stays as it is.
 _PYTEST_PACE = re.compile(r"('[^']*'|\"[^\"]*\")| (?:(?:-n|--numprocesses|--dist)[ =]\w+|--durations=\d+|--color=\w+|-v+|-q+)(?= |$)")
+#: One plain call of pytest with its quotes closed: no pipe, variable, substitution or escape.
+_PYTEST = re.compile(r"(?:python3? -m )?pytest\b(?:[^'\";&|<>()`$\\]|'[^']*'|\"[^\"`$\\]*\")*")
 
 
 def _command(line: str) -> str:
     said = _PIN.sub("N", re.sub(r"\s+", " ", re.sub(r"\s#\s.*$", "", line)).strip())
-    return _PYTEST_PACE.sub(lambda found: found[1] or "", said) if re.fullmatch(r"(?:python3? -m )?pytest\b[^;&|<>()`$\\]*", said) else said
+    return _PYTEST_PACE.sub(lambda found: found[1] or "", said) if _PYTEST.fullmatch(said) else said
 
 
 def _is_guard(key: str, value: str, labels: list[str]) -> bool:
