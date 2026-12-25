@@ -5,8 +5,8 @@ reads no login or token) and ``claude_oauth`` (reads the Claude plan's usage end
 sign-in it refreshes; see :mod:`nousergon_lib.spend.claude_oauth`).
 
 ``python -m nousergon_lib.spend.plan --config FILE [--publish]`` makes no model call. Without
-``--publish`` no record is written; ``claude_oauth`` may still refresh its sign-in, which is the sign-in
-file's own upkeep.
+``--publish`` no record is written, and ``claude_oauth`` sends no refresh and writes nothing beside its
+sign-in file: it reads with the stored access token while that is still valid.
 """
 
 from __future__ import annotations
@@ -484,7 +484,10 @@ def _login_measurement(
     """``attention`` when a person must sign in again soon or now; ``unknown`` when the sign-in cannot be judged."""
     if failure is not None:
         if failure.needs_person:
-            return _measurement("login", "attention", f"{failure}; sign in again", now)
+            detail = str(failure)
+            if not detail.endswith("sign in again"):
+                detail = f"{detail}; sign in again"
+            return _measurement("login", "attention", detail, now)
         return _measurement("login", "unknown", str(failure), now)
     if warning is not None:
         return _measurement("login", "attention", warning, now)
@@ -509,13 +512,15 @@ def _measure_oauth(
     s3: S3 | None,
     transport: claude_oauth.Transport,
 ) -> list[Measurement]:
-    login = claude_oauth.track_login(source, now)
+    # A dry run reads the sign-in age without writing the sidecar, and sends no refresh.
+    login = claude_oauth.track_login(source, now, write=publish)
     try:
-        usage = claude_oauth.read_usage(source, now, transport=transport)
+        usage = claude_oauth.read_usage(source, now, transport=transport, publish=publish)
     except claude_oauth.SignInError as exc:
         step_log(config.check_id, "read", run_id, state="unknown", error=f"sign-in {exc.kind}")
+        not_read = str(exc) if exc.kind == "dry_run" else f"not read (sign-in {exc.kind})"
         return [
-            _measurement("plan:claude", "unknown", f"not read (sign-in {exc.kind})", now),
+            _measurement("plan:claude", "unknown", not_read, now),
             _login_measurement(source, now, login, exc, None),
             _measurement("record", "ok", "nothing to write", now),
         ]

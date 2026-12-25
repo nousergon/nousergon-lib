@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import fcntl
+import http.client
 import http.server
 import json
 import os
@@ -157,8 +158,10 @@ def write_sign_in(
     return path
 
 
-def run(home: Path, transport: FakeTransport, *, s3: FakeS3 | None = None, **kwargs: Any) -> dict[str, Any]:
-    measured = measure(config(home, **kwargs), NOW, "run-1", publish=True, s3=s3 or FakeS3(), transport=transport)
+def run(
+    home: Path, transport: FakeTransport, *, s3: FakeS3 | None = None, publish: bool = True, **kwargs: Any
+) -> dict[str, Any]:
+    measured = measure(config(home, **kwargs), NOW, "run-1", publish=publish, s3=s3 or FakeS3(), transport=transport)
     return {m.key: m for m in measured}
 
 
@@ -349,8 +352,8 @@ def test_401_after_another_process_refreshed_uses_its_token_and_sends_no_refresh
     assert json.loads(path.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"] == NEW_REFRESH
 
 
-def test_lock_held_by_another_process_is_unknown_and_sends_nothing(home: Path) -> None:
-    path = write_sign_in(home, expires_in=timedelta(minutes=1))
+def test_lock_held_by_another_process_with_an_expired_token_is_unknown_and_sends_nothing(home: Path) -> None:
+    path = write_sign_in(home, expires_in=-timedelta(minutes=1))
     before = path.read_bytes()
     transport = FakeTransport(usage=[usage_reply()], token=[token_reply()])
     with open(claude_oauth.lock_path(path), "ab") as held:
@@ -361,6 +364,32 @@ def test_lock_held_by_another_process_is_unknown_and_sends_nothing(home: Path) -
     assert measured["login"].state == "unknown"
     assert measured["login"].detail == "the sign-in lock is held by another process"
     assert path.read_bytes() == before
+
+
+def test_lock_held_while_the_token_still_works_reads_with_it_and_sends_no_refresh(home: Path) -> None:
+    path = write_sign_in(home, expires_in=timedelta(minutes=10))  # inside the refresh margin, not yet expired
+    before = path.read_bytes()
+    transport = FakeTransport(usage=[usage_reply()], token=[token_reply()])
+    with open(claude_oauth.lock_path(path), "ab") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        measured = run(home, transport, timeout_seconds=0.1)
+    assert transport.posts() == []
+    assert measured["plan:claude"].state == "ok"
+    assert transport.gets()[0]["headers"]["authorization"] == f"Bearer {ACCESS}"
+    assert path.read_bytes() == before
+
+
+def test_a_current_token_is_read_without_taking_the_lock(home: Path) -> None:
+    path = write_sign_in(home)
+    claude_oauth.track_login(source(home), NOW)
+    claude_oauth.lock_path(path).unlink()
+    assert claude_oauth.refresh_if_needed(source(home), NOW, transport=FakeTransport()) == (False, None)
+    assert not claude_oauth.lock_path(path).exists()
+
+
+def test_lock_wait_outlasts_a_holder_s_refresh_round_trip() -> None:
+    timeout = 7.0
+    assert claude_oauth._lock_wait_seconds(timeout) > 2 * timeout  # pyright: ignore[reportPrivateUsage]
 
 
 def test_two_meters_racing_the_refresh_send_the_refresh_token_once(home: Path) -> None:
@@ -624,3 +653,154 @@ def test_cli_publishes_record_and_check_with_the_login_measurement(
         )
         assert check["status"] == "ok"
         assert_no_secret(json.dumps(check), json.dumps(record))
+
+
+def files_under(home: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(home)): p.read_bytes() for p in sorted(home.rglob("*")) if p.is_file()}
+
+
+def test_dry_run_near_expiry_sends_no_refresh_and_leaves_every_file_byte_identical(home: Path) -> None:
+    write_sign_in(home, expires_in=timedelta(minutes=10))
+    before = files_under(home)
+    transport = FakeTransport(usage=[usage_reply()], token=[token_reply()])
+    s3 = FakeS3()
+    measured = run(home, transport, s3=s3, publish=False)
+    assert transport.posts() == []
+    assert transport.gets()[0]["headers"]["authorization"] == f"Bearer {ACCESS}"
+    assert measured["plan:claude"].state == "ok"
+    assert measured["login"].detail == "sign-in at least 0.0 days old"  # worked out, not written
+    assert measured["record"].detail == "dry run: not written" and s3.puts == []
+    assert files_under(home) == before  # no refresh, no lock file, no sidecar
+
+
+def test_dry_run_with_an_expired_token_reports_the_refresh_it_did_not_send(home: Path) -> None:
+    write_sign_in(home, expires_in=-timedelta(minutes=1))
+    before = files_under(home)
+    transport = FakeTransport(token=[token_reply()])
+    measured = run(home, transport, publish=False)
+    assert transport.requests == []
+    assert measured["plan:claude"].state == "unknown"
+    assert measured["plan:claude"].detail == "dry run: refresh needed, not sent"
+    assert measured["login"].state == "unknown"
+    assert files_under(home) == before
+
+
+def test_dry_run_401_is_reported_without_forcing_a_refresh(home: Path) -> None:
+    write_sign_in(home)
+    before = files_under(home)
+    transport = FakeTransport(usage=[Reply(status=401, body=b"")], token=[token_reply()])
+    measured = run(home, transport, publish=False)
+    assert transport.posts() == [] and len(transport.gets()) == 1
+    assert measured["plan:claude"].detail == "dry run: the usage read refused the access token; refresh not sent"
+    assert measured["login"].state == "unknown"
+    assert files_under(home) == before
+
+
+def test_save_failure_after_a_successful_refresh_never_resends_the_spent_token(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = write_sign_in(home, expires_in=timedelta(minutes=1))
+    before = path.read_bytes()
+    real_replace = os.replace
+
+    def refuse_credentials(src: Any, dst: Any) -> None:
+        if Path(dst) == path:
+            raise OSError("disk full")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(claude_oauth.os, "replace", refuse_credentials)
+    transport = FakeTransport(usage=[usage_reply()], token=[token_reply()])
+    measured = run(home, transport)
+    assert len(transport.posts()) == 1
+    assert measured["plan:claude"].detail == "not read (sign-in refused)"
+    assert measured["login"].state == "attention"
+    assert measured["login"].detail == "refresh succeeded but the sign-in could not be saved (OSError); sign in again"
+    assert path.read_bytes() == before
+    assert list(path.parent.glob(".credentials.*.tmp")) == []
+    marker = json.loads(claude_oauth.backoff_path(path).read_text(encoding="utf-8"))
+    assert marker["needs_sign_in"] is True and marker["cred_mtime_ns"] == path.stat().st_mtime_ns
+    assert_no_secret(json.dumps(marker), *(m.detail for m in measured.values()))
+
+    monkeypatch.setattr(claude_oauth.os, "replace", real_replace)
+    again = FakeTransport(usage=[usage_reply()], token=[token_reply()])
+    measured = run(home, again)
+    assert again.posts() == []  # the spent refresh token is never sent a second time
+    assert measured["login"].state == "attention"
+    assert measured["login"].detail.endswith("sign in again")
+
+    write_sign_in(home, access=NEW_ACCESS, refresh=NEW_REFRESH)  # a person signs in again
+    os.utime(path, ns=(path.stat().st_atime_ns, int((NOW - timedelta(hours=1)).timestamp() * 1e9)))
+    fresh = FakeTransport(usage=[usage_reply()])
+    measured = run(home, fresh)
+    assert measured["plan:claude"].state == "ok" and measured["login"].state == "ok"
+
+
+def test_unwritable_sign_in_directory_stops_the_refresh_before_it_is_sent(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = write_sign_in(home, expires_in=-timedelta(minutes=1))
+    before = path.read_bytes()
+
+    def refuse(*_args: Any, **_kwargs: Any) -> tuple[int, str]:
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(claude_oauth.tempfile, "mkstemp", refuse)
+    transport = FakeTransport(token=[token_reply()])
+    measured = run(home, transport)
+    assert transport.posts() == []
+    assert measured["plan:claude"].detail == "not read (sign-in failed)"
+    assert measured["login"].detail == "refresh not sent: the sign-in directory is not writable (PermissionError)"
+    assert path.read_bytes() == before
+
+
+def test_sidecar_write_failure_after_a_refresh_does_not_fail_the_read(
+    home: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = write_sign_in(home, expires_in=timedelta(minutes=1))
+    claude_oauth.track_login(source(home), NOW)
+    meta_path = claude_oauth.login_meta_path(path)
+    real_replace = os.replace
+
+    def refuse_sidecar(src: Any, dst: Any) -> None:
+        if Path(dst) == meta_path:
+            raise OSError("read-only sidecar")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(claude_oauth.os, "replace", refuse_sidecar)
+    transport = FakeTransport(usage=[usage_reply()], token=[token_reply()])
+    measured = run(home, transport)
+    assert measured["plan:claude"].state == "ok"
+    assert json.loads(path.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"] == NEW_REFRESH
+    assert "login-age sidecar not updated after a refresh (OSError)" in caplog.text
+    assert_no_secret(caplog.text)
+
+
+def test_a_cut_off_refresh_answer_is_a_failed_refresh_with_a_backoff(home: Path) -> None:
+    path = write_sign_in(home, expires_in=-timedelta(minutes=1))
+
+    def cut_off(request: urllib.request.Request, timeout: float) -> Reply:
+        raise http.client.IncompleteRead(SERVER_TEXT.encode())
+
+    measured = measure(config(home), NOW, "run-1", publish=True, s3=FakeS3(), transport=cut_off)
+    by_key = {m.key: m for m in measured}
+    assert by_key["plan:claude"].detail == "not read (sign-in failed)"
+    backoff = json.loads(claude_oauth.backoff_path(path).read_text(encoding="utf-8"))
+    assert backoff["failures"] == 1 and backoff["last_error"] == "refresh failed (IncompleteRead)"
+    assert_no_secret(json.dumps(backoff), *(m.detail for m in measured))
+
+
+@pytest.mark.parametrize("expires_in", [0, -1, 366 * 86400 + 1])
+def test_refresh_answer_with_an_expiry_out_of_range_is_a_failed_refresh(home: Path, expires_in: int) -> None:
+    path = write_sign_in(home, expires_in=-timedelta(minutes=1))
+    before = path.read_bytes()
+    measured = run(home, FakeTransport(token=[token_reply(expires_in=expires_in)]))
+    assert measured["plan:claude"].detail == "not read (sign-in failed)"
+    assert path.read_bytes() == before
+    backoff = json.loads(claude_oauth.backoff_path(path).read_text(encoding="utf-8"))
+    assert backoff["failures"] == 1 and backoff["last_error"] == "refresh failed (expires_in out of range)"
+
+
+def test_a_message_that_already_asks_for_a_sign_in_is_not_repeated(home: Path) -> None:
+    write_sign_in(home, expires_in=timedelta(minutes=1), refresh=None)
+    measured = run(home, FakeTransport())
+    assert measured["login"].detail == "the sign-in holds no refresh token; sign in again"

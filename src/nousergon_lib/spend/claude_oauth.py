@@ -7,12 +7,18 @@ file with any other meter on the host that follows the same protocol:
 * **One refresher at a time.** The refresh token rotates on every refresh, and a refresh token sent
   twice signs the host out. Every refresh happens under an exclusive ``flock`` on ``.credentials.lock``
   beside the file, and re-reads the file and the backoff under it, so a process that waited sees the
-  winner's token and does not send the old refresh token again.
+  winner's token and does not send the old refresh token again. The lock is taken only when a refresh
+  is due, so a busy lock never stops a read whose access token still works.
 * **A shared backoff.** A failed refresh writes ``.credentials.refresh-backoff.json``; until its
   ``next_attempt_at`` no process on the host sends the refresh token again. The wait doubles from five
   minutes to an hour, or follows the server's ``Retry-After`` up to six hours.
 * **Atomic, private writes.** The credential file is replaced in one rename, mode 0600 from creation,
-  because it holds the only copy of a rotated refresh token.
+  because it holds the only copy of a rotated refresh token. Its temporary file is made before the refresh
+  is sent, so a directory it cannot write to stops the refresh before the old token is spent. If the save
+  still fails after the refresh succeeded, the backoff file is marked so no process sends the spent token
+  again, and the sign-in is reported as needing a person.
+* **A dry run sends no refresh and writes nothing.** Without ``publish`` the read uses the stored access
+  token if it still works and otherwise reports that a refresh is needed; it takes no lock and writes no file.
 * **A login-age sidecar.** ``.credentials.login-meta.json`` records when the sign-in behind the token
   was made. The credential file carries no issue time, so a credential file changed by anything but a
   refresh is taken as a new sign-in, dated by its modification time.
@@ -27,6 +33,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import math
 import os
 import tempfile
@@ -65,11 +72,19 @@ USAGE_BETA = "oauth-2025-04-20"
 
 _MAX_BODY_BYTES = 1 << 20
 _LOCK_POLL_SECONDS = 0.2
+#: Added to twice the HTTP timeout to bound a lock wait, so a waiter outlasts a holder's whole refresh.
+_LOCK_MARGIN_SECONDS = 1.0
+#: The longest ``expires_in`` a refresh answer may carry; anything else is a failed refresh.
+_MAX_EXPIRES_IN_SECONDS = 366 * 86400
+_SAVE_FAILED_MESSAGE = "an earlier refresh's rotated sign-in could not be saved; sign in again"
+_DRY_RUN_REFRESH = "dry run: refresh needed, not sent"
+_DRY_RUN_REJECTED = "dry run: the usage read refused the access token; refresh not sent"
+_log = logging.getLogger(__name__)
 #: HTTP statuses from the token endpoint that mean the refresh token itself was refused.
 _REFUSED = frozenset({400, 401, 403})
 
 SignInKind = Literal[
-    "missing", "unreadable", "no_refresh_token", "lock_busy", "deferred", "refused", "failed", "rejected"
+    "missing", "unreadable", "no_refresh_token", "lock_busy", "deferred", "refused", "failed", "rejected", "dry_run"
 ]
 
 
@@ -207,27 +222,66 @@ def _read_json(path: Path) -> dict[str, object]:
         return {}
 
 
-def write_atomically(path: Path, data: Mapping[str, object]) -> None:
-    """Replace ``path`` in one rename, mode 0600 from creation; a crash leaves the previous file whole."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".credentials.", suffix=".tmp")
+def _unlink_quietly(path: str) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def _open_temp(directory: Path) -> tuple[int, str]:
+    """A new private temporary file in ``directory``: mode 0600 before a byte is written."""
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".credentials.", suffix=".tmp")
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    except BaseException:
+        os.close(fd)
+        _unlink_quietly(tmp)
+        raise
+    return fd, tmp
+
+
+def _discard_temp(fd: int, tmp: str) -> None:
+    os.close(fd)
+    _unlink_quietly(tmp)
+
+
+def _finish_write(fd: int, tmp: str, path: Path, data: Mapping[str, object]) -> None:
+    """Write ``data`` to the open temporary file and rename it over ``path``; on failure ``path`` is untouched."""
+    try:
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        _discard_temp(fd, tmp)
+        raise
+    try:
+        with handle:
             json.dump(data, handle)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
     except BaseException:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
+        _unlink_quietly(tmp)
         raise
-    directory = os.open(path.parent, os.O_RDONLY)
+
+
+def _fsync_dir(directory: Path) -> None:
+    handle = os.open(directory, os.O_RDONLY)
     try:
-        os.fsync(directory)
+        os.fsync(handle)
     finally:
-        os.close(directory)
+        os.close(handle)
+
+
+def write_atomically(path: Path, data: Mapping[str, object]) -> None:
+    """Replace ``path`` in one rename, mode 0600 from creation; a crash leaves the previous file whole."""
+    fd, tmp = _open_temp(path.parent)
+    _finish_write(fd, tmp, path, data)
+    _fsync_dir(path.parent)
+
+
+def _lock_wait_seconds(timeout: float) -> float:
+    """Longer than a holder's refresh round trip plus its writes, so a waiter does not give up on a live winner."""
+    return 2 * timeout + _LOCK_MARGIN_SECONDS
 
 
 @contextmanager
@@ -355,7 +409,9 @@ def _post_refresh(
     )
     try:
         reply = _send(transport, request, timeout)
-    except OSError as exc:
+    except ForbiddenEndpointError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - any transport failure is a failed refresh, so the backoff is written
         raise _RefreshFailed("failed", f"refresh failed ({type(exc).__name__})", None) from None
     if reply.status != 200:
         kind: Literal["refused", "failed"] = "refused" if reply.status in _REFUSED else "failed"
@@ -364,12 +420,13 @@ def _post_refresh(
         answer = _object(json.loads(reply.body))
     except ValueError:
         answer = {}
-    if (
-        not isinstance(answer.get("access_token"), str)
-        or not answer["access_token"]
-        or _number(answer.get("expires_in")) is None
-    ):
+    if not isinstance(answer.get("access_token"), str) or not answer["access_token"]:
         raise _RefreshFailed("failed", "refresh failed (no access_token or expires_in in the answer)", None)
+    expires_in = _number(answer.get("expires_in"))
+    if expires_in is None:
+        raise _RefreshFailed("failed", "refresh failed (no access_token or expires_in in the answer)", None)
+    if not 0 < expires_in <= _MAX_EXPIRES_IN_SECONDS:
+        raise _RefreshFailed("failed", "refresh failed (expires_in out of range)", None)
     return answer
 
 
@@ -389,6 +446,31 @@ def _record_refresh_mtime(credentials: Path, prior_mtime_ns: int) -> None:
     write_atomically(login_meta_path(credentials), meta)
 
 
+def _save_failed(backoff: dict[str, object], mtime_ns: int) -> bool:
+    """True when ``backoff`` marks a refresh whose rotated sign-in could not be saved over this very file.
+
+    The marker names the credential file's mtime when the save failed; a file changed since (a new sign-in,
+    or another client's refresh) holds a token that was not spent, so the marker no longer applies.
+    """
+    return backoff.get("needs_sign_in") is True and backoff.get("cred_mtime_ns") == mtime_ns
+
+
+def _after_save(credentials: Path, prior_mtime_ns: int) -> None:
+    """Upkeep once the rotated sign-in is saved. None of it may fail the read: the sign-in is already safe."""
+    try:
+        _fsync_dir(credentials.parent)
+    except OSError as exc:
+        _log.warning("sign-in directory not synced after a refresh (%s)", type(exc).__name__)
+    try:
+        backoff_path(credentials).unlink(missing_ok=True)
+    except OSError as exc:
+        _log.warning("refresh backoff not cleared after a refresh (%s)", type(exc).__name__)
+    try:
+        _record_refresh_mtime(credentials, prior_mtime_ns)
+    except Exception as exc:  # noqa: BLE001 - log only the type; the next run's track_login re-dates the sign-in
+        _log.warning("login-age sidecar not updated after a refresh (%s)", type(exc).__name__)
+
+
 def refresh_if_needed(
     source: ClaudeOAuthSource,
     now: datetime,
@@ -398,110 +480,179 @@ def refresh_if_needed(
 ) -> tuple[bool, str | None]:
     """Refresh the sign-in when its access token nears expiry, under the host's sign-in lock.
 
-    With ``rejected_token`` (the token the usage read just refused), refresh even if the expiry says it
-    is current, unless the file already holds another token: then someone else refreshed, and that one
-    is used. Returns ``(refreshed, warning)``: a warning when the refresh failed or is deferred but the
-    access token still works. Raises :class:`SignInError` when the access token is not usable and it
-    could not refresh. A failure never clears or rewrites the stored sign-in.
+    The file is first read without the lock; the lock is taken only when a refresh is due, and if it stays
+    busy while the access token still works, the read goes on with that token. With ``rejected_token`` (the
+    token the usage read just refused), refresh even if the expiry says it is current, unless the file
+    already holds another token: then someone else refreshed, and that one is used. Returns
+    ``(refreshed, warning)``: a warning when the refresh failed or is deferred but the access token still
+    works. Raises :class:`SignInError` when the access token is not usable and it could not refresh. A
+    failure never clears or rewrites the stored sign-in.
     """
     credentials = credentials_path(source.home)
     if not credentials.exists():
         raise SignInError("missing", "no sign-in file")
-    with sign_in_lock(credentials, source.timeout_seconds):
-        prior_mtime_ns = credentials.stat().st_mtime_ns
-        data, oauth = _load_credentials(credentials)
-        force = rejected_token is not None and oauth.get("accessToken") == rejected_token
-        if rejected_token is not None and not force:
+    _, oauth = _load_credentials(credentials)
+    if rejected_token is not None:
+        if oauth.get("accessToken") != rejected_token:
             return False, None
-        if not force and not needs_refresh(oauth, now):
-            return False, None
-        refresh_token = oauth.get("refreshToken")
-        if not isinstance(refresh_token, str) or not refresh_token:
-            raise SignInError("no_refresh_token", "the sign-in holds no refresh token; sign in again")
-        usable = not force and _still_valid(oauth, now)
-
-        backoff = _read_json(backoff_path(credentials))
-        next_at = _aware(backoff.get("next_attempt_at"))
-        raw_failures = backoff.get("failures")
-        prior_failures = raw_failures if isinstance(raw_failures, int) and not isinstance(raw_failures, bool) else 0
-        if next_at is not None and now < next_at:
-            deferred = f"refresh deferred until {_stamp(next_at)} after {max(prior_failures, 1)} failed attempt(s)"
-            if usable:
-                return False, deferred
-            raise SignInError("deferred", deferred)
-
-        raw_scopes = oauth.get("scopes")
-        scopes = (
-            [scope for scope in cast(list[object], raw_scopes) if isinstance(scope, str)]
-            if isinstance(raw_scopes, list)
-            else []
-        ) or list(DEFAULT_SCOPES)
+    elif not needs_refresh(oauth, now):
         try:
-            answer = _post_refresh(refresh_token, scopes, source.client_id, now, source.timeout_seconds, transport)
-        except _RefreshFailed as exc:
-            failures = max(prior_failures, 0) + 1
-            next_at = now + timedelta(seconds=backoff_seconds(failures, exc.retry_after))
+            mtime_ns = credentials.stat().st_mtime_ns
+        except OSError:
+            return False, None
+        return False, _SAVE_FAILED_MESSAGE if _save_failed(_read_json(backoff_path(credentials)), mtime_ns) else None
+    try:
+        with sign_in_lock(credentials, _lock_wait_seconds(source.timeout_seconds)):
+            return _refresh_locked(source, now, credentials, transport, rejected_token)
+    except SignInError as exc:
+        if exc.kind != "lock_busy" or rejected_token is not None:
+            raise
+        # Another process holds the lock, most likely refreshing. Its token, or the current one, may still work.
+        if _still_valid(_load_credentials(credentials)[1], now):
+            return False, None
+        raise
+
+
+def _refresh_locked(
+    source: ClaudeOAuthSource,
+    now: datetime,
+    credentials: Path,
+    transport: Transport,
+    rejected_token: str | None,
+) -> tuple[bool, str | None]:
+    """The refresh itself; the caller holds the sign-in lock, so the file and backoff read here are current."""
+    prior_mtime_ns = credentials.stat().st_mtime_ns
+    data, oauth = _load_credentials(credentials)
+    force = rejected_token is not None and oauth.get("accessToken") == rejected_token
+    if rejected_token is not None and not force:
+        return False, None
+    usable = not force and _still_valid(oauth, now)
+
+    backoff = _read_json(backoff_path(credentials))
+    if backoff.get("needs_sign_in") is True:
+        if _save_failed(backoff, prior_mtime_ns):
+            # The stored refresh token was spent by a refresh whose answer could not be saved. Never resend it.
+            if usable:
+                return False, _SAVE_FAILED_MESSAGE
+            raise SignInError("refused", _SAVE_FAILED_MESSAGE)
+        backoff = {}
+    if not force and not needs_refresh(oauth, now):
+        return False, None
+    refresh_token = oauth.get("refreshToken")
+    if not isinstance(refresh_token, str) or not refresh_token:
+        raise SignInError("no_refresh_token", "the sign-in holds no refresh token; sign in again")
+
+    next_at = _aware(backoff.get("next_attempt_at"))
+    raw_failures = backoff.get("failures")
+    prior_failures = raw_failures if isinstance(raw_failures, int) and not isinstance(raw_failures, bool) else 0
+    if next_at is not None and now < next_at:
+        deferred = f"refresh deferred until {_stamp(next_at)} after {max(prior_failures, 1)} failed attempt(s)"
+        if usable:
+            return False, deferred
+        raise SignInError("deferred", deferred)
+
+    raw_scopes = oauth.get("scopes")
+    scopes = (
+        [scope for scope in cast(list[object], raw_scopes) if isinstance(scope, str)]
+        if isinstance(raw_scopes, list)
+        else []
+    ) or list(DEFAULT_SCOPES)
+    # Make the replacement file before the refresh token is spent: a directory that cannot take it stops here.
+    try:
+        fd, tmp = _open_temp(credentials.parent)
+    except OSError as exc:
+        message = f"refresh not sent: the sign-in directory is not writable ({type(exc).__name__})"
+        if usable:
+            return False, message
+        raise SignInError("failed", message) from None
+    try:
+        answer = _post_refresh(refresh_token, scopes, source.client_id, now, source.timeout_seconds, transport)
+    except _RefreshFailed as exc:
+        _discard_temp(fd, tmp)
+        failures = max(prior_failures, 0) + 1
+        next_at = now + timedelta(seconds=backoff_seconds(failures, exc.retry_after))
+        write_atomically(
+            backoff_path(credentials),
+            {
+                "failures": failures,
+                "next_attempt_at": next_at.isoformat(),
+                "last_attempt_at": now.isoformat(),
+                "retry_after": exc.retry_after,
+                "last_error": exc.summary,
+            },
+        )
+        message = f"{exc.summary}; failure {failures}, next attempt after {_stamp(next_at)}"
+        if usable:
+            return False, message
+        raise SignInError(exc.kind, message) from None
+    except BaseException:
+        _discard_temp(fd, tmp)
+        raise
+    expires_in = cast(float, _number(answer["expires_in"]))
+    rotated = answer.get("refresh_token")
+    oauth = {
+        **oauth,
+        "accessToken": answer["access_token"],
+        "refreshToken": rotated if isinstance(rotated, str) and rotated else refresh_token,
+        "expiresAt": int(now.timestamp() * 1000 + expires_in * 1000),
+    }
+    granted = answer.get("scope")
+    if isinstance(granted, str) and granted.strip():
+        oauth["scopes"] = granted.split()
+    try:
+        _finish_write(fd, tmp, credentials, {**data, "claudeAiOauth": oauth})
+    except Exception as exc:  # noqa: BLE001 - the refresh token is spent; any failure here needs a new sign-in
+        message = f"refresh succeeded but the sign-in could not be saved ({type(exc).__name__}); sign in again"
+        try:
             write_atomically(
                 backoff_path(credentials),
                 {
-                    "failures": failures,
-                    "next_attempt_at": next_at.isoformat(),
+                    "needs_sign_in": True,
+                    "cred_mtime_ns": prior_mtime_ns,
                     "last_attempt_at": now.isoformat(),
-                    "retry_after": exc.retry_after,
-                    "last_error": exc.summary,
+                    "last_error": message,
                 },
             )
-            message = f"{exc.summary}; failure {failures}, next attempt after {_stamp(next_at)}"
-            if usable:
-                return False, message
-            raise SignInError(exc.kind, message) from None
-        try:
-            backoff_path(credentials).unlink()
-        except FileNotFoundError:
-            pass
-        expires_in = cast(float, _number(answer["expires_in"]))
-        rotated = answer.get("refresh_token")
-        oauth = {
-            **oauth,
-            "accessToken": answer["access_token"],
-            "refreshToken": rotated if isinstance(rotated, str) and rotated else refresh_token,
-            "expiresAt": int(now.timestamp() * 1000 + expires_in * 1000),
-        }
-        granted = answer.get("scope")
-        if isinstance(granted, str) and granted.strip():
-            oauth["scopes"] = granted.split()
-        write_atomically(credentials, {**data, "claudeAiOauth": oauth})
-        _record_refresh_mtime(credentials, prior_mtime_ns)
-        return True, None
+        except Exception as marker_exc:  # noqa: BLE001 - log only the type
+            _log.warning("could not mark the spent refresh token (%s)", type(marker_exc).__name__)
+        raise SignInError("refused", message) from None
+    _after_save(credentials, prior_mtime_ns)
+    return True, None
 
 
-def track_login(source: ClaudeOAuthSource, now: datetime) -> LoginAge | None:
+def _current_login_meta(credentials: Path, now: datetime, *, write: bool) -> dict[str, object]:
+    mtime_ns = credentials.stat().st_mtime_ns
+    meta: dict[str, object] = _read_json(login_meta_path(credentials))
+    if not meta.get("issued_at"):
+        meta = {"issued_at": now.isoformat(), "estimated": True, "cred_mtime_ns": mtime_ns, "alerted_at": None}
+    elif meta.get("cred_mtime_ns") != mtime_ns:
+        issued = datetime.fromtimestamp(mtime_ns / 1e9, timezone.utc)
+        meta = {"issued_at": issued.isoformat(), "estimated": False, "cred_mtime_ns": mtime_ns, "alerted_at": None}
+    else:
+        return meta
+    if write:
+        write_atomically(login_meta_path(credentials), meta)
+    return meta
+
+
+def track_login(source: ClaudeOAuthSource, now: datetime, *, write: bool = True) -> LoginAge | None:
     """Read and keep current the login-age sidecar, under the sign-in lock.
 
     With no sidecar, the first sighting is recorded and marked estimated. A credential file whose mtime
     is not the one a refresh left was replaced by a sign-in, dated by that mtime. Returns ``None`` when
     there is no sign-in file or the sidecar cannot be read or written. It never changes ``alerted_at``
     except to clear it for a new sign-in, so another meter's once-per-sign-in notice keeps working.
+    With ``write`` false it works out the same answer but takes no lock and writes nothing.
     """
     credentials = credentials_path(source.home)
     if not credentials.exists():
         return None
     try:
-        with sign_in_lock(credentials, source.timeout_seconds):
-            mtime_ns = credentials.stat().st_mtime_ns
-            meta = _read_json(login_meta_path(credentials))
-            if not meta.get("issued_at"):
-                meta = {"issued_at": now.isoformat(), "estimated": True, "cred_mtime_ns": mtime_ns, "alerted_at": None}
-                write_atomically(login_meta_path(credentials), meta)
-            elif meta.get("cred_mtime_ns") != mtime_ns:
-                issued = datetime.fromtimestamp(mtime_ns / 1e9, timezone.utc)
-                meta = {
-                    "issued_at": issued.isoformat(),
-                    "estimated": False,
-                    "cred_mtime_ns": mtime_ns,
-                    "alerted_at": None,
-                }
-                write_atomically(login_meta_path(credentials), meta)
+        if write:
+            with sign_in_lock(credentials, _lock_wait_seconds(source.timeout_seconds)):
+                meta = _current_login_meta(credentials, now, write=True)
+        else:
+            meta = _current_login_meta(credentials, now, write=False)
     except (OSError, SignInError):
         return None
     issued_at = _aware(meta.get("issued_at"))
@@ -518,12 +669,57 @@ def _get_usage(token: str, timeout: float, transport: Transport) -> Reply:
     return _send(transport, request, timeout)
 
 
-def read_usage(source: ClaudeOAuthSource, now: datetime, *, transport: Transport = urllib_transport) -> Usage:
+def _parse_usage(reply: Reply, *, refreshed: bool, warning: str | None) -> Usage:
+    if reply.status != 200:
+        raise UsageReadError(f"usage read answered HTTP {reply.status}")
+    try:
+        payload = json.loads(reply.body)
+    except ValueError:
+        raise UsageReadError("usage read answered something other than JSON") from None
+    if not isinstance(payload, dict):
+        raise UsageReadError("usage read answered something other than an object")
+    return Usage(payload=cast(dict[str, object], payload), refreshed=refreshed, warning=warning)
+
+
+def _read_usage_dry(source: ClaudeOAuthSource, now: datetime, transport: Transport) -> Usage:
+    """Read with the stored access token only: no refresh is sent, no lock is taken, and no file is written."""
+    credentials = credentials_path(source.home)
+    if not credentials.exists():
+        raise SignInError("missing", "no sign-in file")
+    _, oauth = _load_credentials(credentials)
+    try:
+        spent = _save_failed(_read_json(backoff_path(credentials)), credentials.stat().st_mtime_ns)
+    except OSError:
+        spent = False
+    warning = _SAVE_FAILED_MESSAGE if spent else None
+    if not _still_valid(oauth, now):
+        if spent:
+            raise SignInError("refused", _SAVE_FAILED_MESSAGE)
+        raise SignInError("dry_run", _DRY_RUN_REFRESH)
+    token = cast(str, oauth["accessToken"])
+    reply = _get_usage(token, source.timeout_seconds, transport)
+    if reply.status == 401:
+        retry = access_token(credentials)  # another process may have refreshed meanwhile; its token costs nothing
+        if retry == token:
+            raise SignInError("dry_run", _DRY_RUN_REJECTED)
+        reply = _get_usage(retry, source.timeout_seconds, transport)
+        if reply.status == 401:
+            raise SignInError("dry_run", _DRY_RUN_REJECTED)
+    return _parse_usage(reply, refreshed=False, warning=warning)
+
+
+def read_usage(
+    source: ClaudeOAuthSource, now: datetime, *, transport: Transport = urllib_transport, publish: bool = True
+) -> Usage:
     """Refresh if needed, read the usage document, and on a 401 refresh once and read once more, never a loop.
 
+    With ``publish`` false (a dry run) it sends no refresh and writes nothing: it reads with the stored
+    access token while that is still valid, and otherwise raises :class:`SignInError` of kind ``dry_run``.
     Raises :class:`SignInError` for a sign-in that cannot be used, :class:`UsageReadError` for any other
     answer than a JSON object with status 200, and ``OSError`` when nothing answered.
     """
+    if not publish:
+        return _read_usage_dry(source, now, transport)
     refreshed, warning = refresh_if_needed(source, now, transport=transport)
     credentials = credentials_path(source.home)
     token = access_token(credentials)
@@ -537,12 +733,4 @@ def read_usage(source: ClaudeOAuthSource, now: datetime, *, transport: Transport
         reply = _get_usage(retry, source.timeout_seconds, transport)
         if reply.status == 401:
             raise SignInError("rejected", "the usage read refused the refreshed access token; sign in again")
-    if reply.status != 200:
-        raise UsageReadError(f"usage read answered HTTP {reply.status}")
-    try:
-        payload = json.loads(reply.body)
-    except ValueError:
-        raise UsageReadError("usage read answered something other than JSON") from None
-    if not isinstance(payload, dict):
-        raise UsageReadError("usage read answered something other than an object")
-    return Usage(payload=cast(dict[str, object], payload), refreshed=refreshed, warning=warning)
+    return _parse_usage(reply, refreshed=refreshed, warning=warning)
