@@ -16,10 +16,10 @@ home, the same one the deployer reads:
 
 When the pin is behind, the release line (``version`` and ``lock_sha256``; every other key kept) and, for a
 ``lock_path``, the lock are committed to ``release-follow/<product>`` from ``GITHUB_SHA`` through the REST git
-data API, and the operator's agent-pr function (:mod:`nousergon_lib.agent_pr_lambda`) or workflow
-(:mod:`nousergon_lib.agent_pr_lambda`) is asked to open the pull request.
+data API, and the operator's agent-pr function (:mod:`nousergon_lib.agent_pr_lambda`) is asked to open
+the pull request.
 Each product has that one branch and at most one open pull request. One whose checks are green stands until it is
-merged: by a person or, for a file the settings list under ``merge``, by the next run, which asks the same workflow
+merged: by a person or, for a file the settings list under ``merge``, by the next run, which asks the same function
 to merge that exact commit. One that isn't green an hour after it was opened gives way to a new pull request,
 whatever the reason: a failure that passes the next time, a base that moved, checks that never started. It is never
 updated in place, because GitHub holds back the checks of a push made with a workflow's own token until a person
