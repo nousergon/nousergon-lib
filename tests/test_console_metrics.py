@@ -66,33 +66,6 @@ def test_an_unreadable_registry_file_writes_a_partial_component_table(
     assert "unclosed" not in capsys.readouterr().out
 
 
-@mock_aws
-def test_one_unreadable_check_does_not_stop_the_others_being_written(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    client = boto3.client("s3", region_name="us-east-1")
-    client.create_bucket(Bucket=BUCKET)
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    monkeypatch.setenv("GITHUB_TOKEN", "t")
-    monkeypatch.setenv("DATABASE_URL", "postgresql://example")
-    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
-    found = rows(tmp_path, {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
-                                      "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n"})
-    written: list[list[str]] = []
-
-    def stored(_url: str, _schema: str, _rows: object, kept: list[str]) -> bool:
-        written.append(kept)
-        return True
-
-    monkeypatch.setattr(console_metrics, "read_registry", lambda *_args: (found, "0" * 40))
-    monkeypatch.setattr(console_metrics, "read_results", lambda *_args: ({}, [], {"a": "ValidationError"}))
-    monkeypatch.setattr(console_metrics, "store", stored)
-    code = console_metrics.main(["--bucket", BUCKET, "--registry-repo", "example/registry", "--cadence-minutes", "60",
-                                 "--grace-minutes", "30", "--publish"])
-    assert code == 1
-    assert written == [["a"]]
-
-
 def test_a_component_without_a_result_reads_as_healthy(tmp_path: Path) -> None:
     found = rows(tmp_path, {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
                                       "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n"})
@@ -149,24 +122,6 @@ def test_a_check_that_could_not_be_read_keeps_no_result_from_an_earlier_run(serv
         assert cursor.fetchall() == [("a", "ok"), ("b", "unknown")]
 
 
-def test_an_unreadable_check_keeps_its_last_result(server: str, tmp_path: Path) -> None:
-    found = rows(tmp_path, {
-        "a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\nsubstrate: shared-box\n"
-                  "origin: systemd:x\ncadence_minutes: 60\n",
-        "b.yaml": "component_id: b\nowning_repo: example\nlifecycle: in-service\nsubstrate: shared-box\n"
-                  "origin: systemd:y\ncadence_minutes: 60\n",
-    })
-    now = datetime.now(timezone.utc)
-    both = {name: Result(name, "ok", "fine", now, 60, None) for name in ("a", "b")}
-    _ = console_metrics.store(server, "console", console_metrics.tables(found, both, [], now))
-    _ = console_metrics.store(server, "console", console_metrics.tables(found, {"a": both["a"]}, [], now), ["b"])
-    import psycopg2
-
-    with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
-        cursor.execute("SELECT component_id, state FROM console.component_now ORDER BY 1")
-        assert cursor.fetchall() == [("a", "ok"), ("b", "ok")]
-
-
 @mock_aws
 def test_a_component_known_only_by_its_alarms_reads_unknown_or_healthier_than_the_worst(tmp_path: Path) -> None:
     cloudwatch = boto3.client("cloudwatch", region_name="us-east-1")
@@ -203,6 +158,7 @@ def test_the_home_page_rows_are_written_when_the_database_write_fails(
     monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.setenv("DATABASE_URL", "postgresql://example")
     monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    client.put_object(Bucket=BUCKET, Key="ops/checks/health/rows.json", Body=b"not JSON")  # leaves only workflows unread
     found = rows(tmp_path, {"a.yaml": "component_id: a\nowning_repo: example\nlifecycle: in-service\n"
                                       "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 60\n",
                             "b.yaml": "component_id: b\nowning_repo: example\nlifecycle: in-service\n"
@@ -218,7 +174,7 @@ def test_the_home_page_rows_are_written_when_the_database_write_fails(
     monkeypatch.setattr(console_metrics, "read_results", lambda *_args: ({"a": result}, [], {}))
     monkeypatch.setattr(console_metrics, "store", refused)
     _ = console_metrics.main(["--bucket", BUCKET, "--registry-repo", "example/registry", "--cadence-minutes", "60",
-                              "--grace-minutes", "30", "--publish"])
+                              "--grace-minutes", "30", "--workflow-check", "health", "--publish"])
     keys = [item["Key"] for item in client.list_objects_v2(Bucket=BUCKET)["Contents"]]
     key = next(name for name in keys if name.endswith("console-metrics/rows.json"))
     written = json.loads(client.get_object(Bucket=BUCKET, Key=key)["Body"].read())["rows"]
@@ -227,3 +183,79 @@ def test_the_home_page_rows_are_written_when_the_database_write_fails(
     assert by_id["b"]["state"] == "unknown" and by_id["b"]["ran_at"] is None
     assert by_id["a"]["summary"] == "fine"
     assert (by_id["c"]["state"], by_id["c"]["summary"]) == ("unknown", "loud: not read")
+
+
+@mock_aws
+def test_a_failed_release_workflow_reads_unknown_or_hides_behind_an_old_record(
+    server: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket=BUCKET)
+    now = datetime.now(timezone.utc)
+
+    def put(key: str, body: object) -> None:
+        client.put_object(Bucket=BUCKET, Key=f"ops/checks/{key}.json", Body=json.dumps(body).encode())
+
+    def record(check_id: str, hours: int) -> dict[str, object]:
+        return {"check_id": check_id, "status": "ok", "summary": "its own", "cadence_minutes": 1440,
+                "ran_at": (now - timedelta(hours=hours)).isoformat()}
+
+    def graded(hours: int, *names: str) -> dict[str, object]:
+        return {"generated_utc": (now - timedelta(hours=hours)).isoformat(), "rows": [
+            {"origin": f"example/.github/workflows/{name}.yml", "state": "attention", "detail": "red"} for name in names]}
+
+    found = rows(tmp_path, {f"{name}.yaml": f"component_id: {name}\nowning_repo: example\nlifecycle: in-service\n{more}"
+                            for name, more in {
+        **{name: f"substrate: github-actions\norigin: example/.github/workflows/{name}.yml\ncadence_minutes: 60\n"
+           for name in ("release", "own", "ungraded")},
+        "bound": "substrate: github-actions\norigin: example/.github/workflows/bound.yml\ncadence_minutes: 60\n"
+                 "state_from: health\n",
+        "health": "substrate: shared-box\norigin: systemd:x\ncadence_minutes: 1440\n"}.items()})
+
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    monkeypatch.setenv("DATABASE_URL", server)
+    monkeypatch.setattr(console_metrics, "read_registry", lambda *_args: (found, "c" * 40))
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    options = console_metrics.Options(BUCKET, "example/registry", None, "console", "console-metrics", "health", True)
+
+    def shown(read: str = "ok") -> dict[str, str]:
+        verdict = {item.key: item for item in console_metrics.measure(options, now)}
+        assert verdict["results"].state == read and "wrote 5 components" in verdict["store"].detail, verdict
+        import psycopg2
+
+        with closing(psycopg2.connect(server)) as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT component_id, state, summary, ran_at FROM console.component_now")
+            table = {name: more for name, *more in cursor.fetchall()}
+        page = json.loads(client.get_object(Bucket=BUCKET, Key="ops/checks/console-metrics/rows.json")["Body"].read())["rows"]
+        assert table == {row["component_id"]: [row["state"], row["summary"], row["ran_at"] and datetime.fromisoformat(row["ran_at"])]
+                         for row in page}, "the home page and the database say the same"
+        return {name: more[0] for name, more in table.items()}
+
+    put("health/latest", record("health", 10))
+    assert shown("unknown")["release"] == "unknown", "a file that isn't there was not read"
+    put("health/rows", graded(48, "release"))
+    assert shown()["release"] == "stale"
+    # Hourly itself, but graded once a day: ten hours is not late.
+    put("health/rows", graded(10, "release", "own", "bound"))
+    assert shown() == {"release": "attention", "own": "attention", "ungraded": "unknown", "bound": "ok", "health": "ok"}
+    # Its own record wins, though it is older than what the check says.
+    put("own/latest", record("own", 20))
+    assert shown()["own"] == "ok"
+    put("health/rows", {"rows": []})
+    assert shown("unknown")["release"] == "attention", "the last result stays while the file can't be read"
+    client.put_object(Bucket=BUCKET, Key="ops/checks/own/latest.json", Body=b"not JSON")
+    assert shown("unknown") == {"release": "attention", "own": "ok", "ungraded": "unknown", "bound": "ok", "health": "ok"}
+    # The home page changed and the database missed it, once with a new result and once without the old one, and then
+    # the source can't be read: neither may leave the database with what the page no longer shows.
+    for key, body, name, state in (("own/latest", {**record("own", 1), "status": "error", "run_id": "r9"}, "own", "error"),
+                                   ("health/rows", graded(1, "ungraded"), "release", "unknown")):
+        put(key, body)
+        monkeypatch.setenv("DATABASE_URL", "postgresql://127.0.0.1:1/none")
+        assert {item.key: item.state for item in console_metrics.measure(options, now)}["store"] == "unknown"
+        monkeypatch.setenv("DATABASE_URL", server)
+        client.put_object(Bucket=BUCKET, Key=f"ops/checks/{key}.json", Body=b"not JSON")
+        assert shown("unknown")[name] == state
+    put("own/latest", record("own", 5))
+    assert shown("unknown")["own"] == "ok", "a file that went back in time counts on both"
+    client.put_object(Bucket=BUCKET, Key="ops/checks/console-metrics/rows.json", Body=b"not JSON")
+    assert {item.key: item.state for item in console_metrics.measure(options, now)}["store"] == "unknown"
