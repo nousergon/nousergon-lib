@@ -18,7 +18,7 @@ sha256sum --check --strict sums
 qemu-img create -q -f qcow2 -F qcow2 -b "$image" disk.qcow2 "${DISK}G"
 
 # The wait and the check go in as vendor data, so the caller's user data stays the text that a real server gets.
-printf 'instance-id: i-00000000000000000\nlocal-hostname: test-machine\n' > seed/meta-data
+printf 'instance-id: test-machine\nlocal-hostname: test-machine\n' > seed/meta-data
 cat > seed/vendor-data <<EOF
 #cloud-config
 bootcmd:
