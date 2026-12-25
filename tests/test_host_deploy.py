@@ -121,6 +121,25 @@ def test_a_product_deploys_from_its_section_and_static_units_alone(host: Host, t
     assert any(call.startswith("setpriv ") and call.endswith(own_check) for call in host.calls)
 
 
+def test_a_product_that_states_only_its_limits_gets_a_deploy_unit_that_works(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A wrong path in the generated unit would leave the product without a deployer after its first deploy."""
+    host.block["unit"] = {"memory_high": "384M", "memory_max": "512M"}
+    both = host.write(tmp_path / "both")
+    assert refused(both, capsys) == "deploy.unit: the product brings its own deploy service too"
+    for own in ("example-deploy.service", TIMER):
+        del host.unit_content[own]
+    config = host.write(tmp_path / "bootstrap")
+    assert host_deploy.main(["--config", str(config), "check"]) == 0
+    assert host.deploy(host_deploy.load(config)) == "ok"
+    service = (host.units / "example-deploy.service").read_text()
+    started = f"{host.root}/current/venv/bin/python -I -m nousergon_lib.host_deploy --config {host.root}/current/config/config.yaml deploy"
+    assert f"ExecStart={started}\n" in service and f"ReadWritePaths={host.root} /etc/systemd/system\n" in service
+    assert "MemoryHigh=384M\nMemoryMax=512M\n" in service
+    assert "OnUnitInactiveSec=30min\n" in (host.units / TIMER).read_text() and TIMER in host.systemd.active
+
+
 def test_a_running_deployer_moves_to_a_release_whose_worker_and_keys_it_does_not_know(
     host: Host, tmp_path: Path
 ) -> None:
@@ -1012,6 +1031,21 @@ def test_a_live_product_is_not_taken_off_by_a_staged_pin(
     (repository.root / "example/deploy-alarm.json").unlink()
     _ = capsys.readouterr()
     assert repository.check() == 0
+
+
+def test_a_product_without_an_alarm_of_its_own_is_checked_against_the_shared_one(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A shared alarm that watches no product's metric would page for nobody."""
+    (repository.root / "example/deploy-alarm.json").unlink()
+    settings = yaml.safe_load((repository.root / "repository.yaml").read_text())
+    repository.put("repository.yaml", settings | {"deploy_alarm": "alarms/deploy.json"})
+    repository.put("alarms/deploy.json", json.dumps(ALARM).replace("example_deploy", "{product}_deploy"))
+    assert repository.check() == 0
+    repository.put("alarms/deploy.json", json.dumps(ALARM).replace("example_deploy", "other_deploy"))
+    _ = capsys.readouterr()
+    assert repository.check() == 1
+    assert "example: deploy-alarm.json exited 1" in capsys.readouterr().err
 
 
 def test_a_lock_that_is_not_the_pinned_one_is_never_installed(repository: Repository) -> None:

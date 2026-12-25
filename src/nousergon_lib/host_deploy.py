@@ -18,6 +18,10 @@ runs earlier, as root, to finish the virtualenv (for example to generate code in
 `{venv}`, its path, is replaced, a command may be repeated, and one that outlasts
 `host_release.PREPARE_SECONDS` exits 124.
 
+`unit` makes this module write `<product>-deploy.service` and `<product>-deploy.timer` (`deploy_units`), for
+a product that does not bring its own; `enable` still names the timer. The release that is live when a
+product first uses this key must have a version that knows it: an older one finds no timer and refuses.
+
 `qualify_changes` says how many commands at the end of `qualify` change something outside this host,
 such as a database migration.
 
@@ -43,7 +47,8 @@ Sections of the file other than `deploy` belong to the product and are not read.
 `--config SETTINGS check-repository` checks a configuration repository whole, before a merge:
 `RepositorySettings` is its settings file, at the root. It builds each product as its host will, in a
 temporary directory and from the tracked files: lock, digest, install, render, `check`, deploy alarm.
-A product has its alarm, in `deploy-alarm.json`, exactly when it is not staged.
+A product that is not staged has an alarm: its own `deploy-alarm.json`, or else the settings' `deploy_alarm`,
+one file with `{product}` in it. What creates the alarms must choose the same way.
 A product is a folder with a `config.yaml`, so that name is kept for products. What its deploy
 section doesn't say is in `check.yaml` beside it (`ProductCheck`). `prepare` and `qualify` need the
 host and are not run. The host's sites and first-boot file are given to the programs that read them
@@ -206,6 +211,14 @@ class ReloadSection(_Section):
     in_use: Argv | None = Field(default=None, min_length=1)
 
 
+class DeployUnit(_Section):
+    """What differs between the deploy units of two products."""
+
+    memory_high: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*[MG]$")]
+    memory_max: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*[MG]$")]
+    every_minutes: int = Field(default=30, ge=1, le=60)
+
+
 class LockSource(_Section):
     """Where a release's hash lock is: an asset it publishes, or a file of the configuration repository."""
 
@@ -241,6 +254,7 @@ class Deploy(LockSource):
     enable: tuple[str, ...] = ()
     prepare: tuple[Argv, ...] = ()
     render: Argv | None = None
+    unit: DeployUnit | None = None
     qualify: tuple[Argv, ...] = ()
     #: How many commands at the end of `qualify` change something outside this host. A rehearsal
     #: leaves them out. A count, not a second list: a running deployer too old to know this key
@@ -296,6 +310,8 @@ class RepositorySettings(_Section):
     artifact_registry: Path | None = None
     #: Operator-owned keys such as recovery or remediation.
     artifact_registry_extra_keys: tuple[str, ...] = ()
+    #: The alarm of every product without one of its own.
+    deploy_alarm: Path | None = None
     #: The host's nginx sites, loaded together in this order, and its cloud-config files (`host_files`). A pattern may
     #: match nothing yet.
     nginx_sites: tuple[str, ...] = ()
@@ -454,11 +470,12 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
         return _filled(argv, {"release": release, "config": release / "config" / name})
 
     def render_units(release: Path, directory: Path, run: Run) -> None:
-        render = release_block(release).render
-        if static := static_units(release / "config", render):
+        stated = release_block(release)
+        if static := static_units(release / "config", stated.render):
             _ = shutil.copytree(static, directory)
         else:
-            _ = run(_filled(filled(render or (), release), {"units": directory}))
+            _ = run(_filled(filled(stated.render or (), release), {"units": directory}))
+        add_deploy_units(stated, directory)
 
     def qualify_argv(release: Path, rehearsal: bool) -> Sequence[Sequence[str]]:
         own = [
@@ -545,6 +562,55 @@ def static_units(folder: Path, render: Argv | None) -> Path | None:
     if (render is None) != units.is_dir():
         raise Refused("a deploy section takes exactly one unit source: units/ or render")
     return units if render is None else None
+
+
+#: `/tmp` is memory on some hosts and counts as the unit's, so a build uses `/var/tmp`. 75: another deploy holds
+#: the lock. The last command logs the peak memory, which the unit's limits are set from.
+DEPLOY_SERVICE = """[Unit]
+Description=Bring {product} to the state of its configuration repository
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={root}/current/venv/bin/python -I -m nousergon_lib.host_deploy --config {root}/current/config/{config} deploy
+SuccessExitStatus=75
+CacheDirectory=%N
+Environment=HOME=%C/%N TMPDIR=/var/tmp
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths={root} /etc/systemd/system
+MemoryHigh={high}
+MemoryMax={max}
+ExecStopPost=-/bin/sh -c 'echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup)/memory.peak")"'
+TimeoutStartSec=2h
+"""
+DEPLOY_TIMER = """[Unit]
+Description=Bring {product} to the state of its configuration repository
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec={every}min
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def add_deploy_units(block: Deploy, folder: Path) -> None:
+    """Write the product's deploy service and timer into `folder`, if the section has `unit`."""
+    if block.unit is None:
+        return
+    values = {"product": block.product, "root": block.root, "config": block.source.config.name,
+              "high": block.unit.memory_high, "max": block.unit.memory_max, "every": block.unit.every_minutes}
+    for kind, text in (("service", DEPLOY_SERVICE), ("timer", DEPLOY_TIMER)):
+        file = folder / f"{block.product}-deploy.{kind}"
+        if file.exists():
+            raise Refused(f"deploy.unit: the product brings its own deploy {kind} too")
+        _ = file.write_text(text.format_map(values), encoding="utf-8")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -721,7 +787,10 @@ class _UvDeployer(Deployer):
 
 def check(config: Path, block: Deploy) -> None:
     if units := static_units(config.parent, block.render):
-        Units(block.workers, block.enable).check(units, staged=block.release.staged)
+        with tempfile.TemporaryDirectory(prefix="units-") as temporary:
+            whole = shutil.copytree(units, Path(temporary) / "units")
+            add_deploy_units(block, whole)
+            Units(block.workers, block.enable).check(whole, staged=block.release.staged)
 
 
 def app_signing_works() -> None:
@@ -804,7 +873,8 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         if since is not None:
             diff = run_command(["git", "-C", str(repository), "diff", "--name-only", "--no-renames", "-z", since, "--"])
             changed = [name for name in diff.split("\0") if name]
-            due = reached(changed, folders, repository, since, settings.reaches_every_product)
+            every = (*settings.reaches_every_product, *([str(settings.deploy_alarm)] if settings.deploy_alarm else []))
+            due = reached(changed, folders, repository, since, every)
             skipped = [folder for folder in folders if folder not in due]
             folders = [folder for folder in folders if folder in due]
 
@@ -818,6 +888,7 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                     retired=settings.retired_repositories,
                     allowed=_covering_key(str(folder), settings.retired_uses) is not None,
                     found=product_uses,
+                    shared_alarm=settings.deploy_alarm,
                 )
             except Exception as failure:  # the other products are still checked
                 return failure
@@ -875,6 +946,7 @@ def _check_product(
     retired: Sequence[str] = (),
     allowed: bool = False,
     found: set[str] | None = None,
+    shared_alarm: Path | None = None,
 ) -> list[str] | None:
     """The names of the units that the product at `<root>/source/<file>` renders; None when it is staged
     and waits for its first release. Raises when anything is wrong."""
@@ -925,7 +997,10 @@ def _check_product(
     host_deploy = [python, "-I", "-m", "nousergon_lib.host_deploy", "--config", str(values["config"])]
     checks["host_deploy check"] = [*host_deploy, "check"]
     if not release.staged:
-        checks["deploy-alarm.json"] = [*host_deploy, "contract", "--alarm", str(built / "config/deploy-alarm.json")]
+        alarm = built / "config/deploy-alarm.json"
+        if shared_alarm and not alarm.exists():
+            _ = alarm.write_text((source / shared_alarm).read_text().replace("{product}", block.product))
+        checks["deploy-alarm.json"] = [*host_deploy, "contract", "--alarm", str(alarm)]
     for place, argv in checks.items():
         try:
             _ = run(argv)
