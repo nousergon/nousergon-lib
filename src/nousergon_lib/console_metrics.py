@@ -77,6 +77,7 @@ from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from nousergon_lib import component_registry
+from nousergon_lib.argument_pattern import argument_pattern
 from nousergon_lib.component_registry import Component as Component_
 from nousergon_lib.component_registry import Metric
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
@@ -739,28 +740,19 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     return [*measured, stated("store", True, written)]
 
 
-def _pattern(pattern: str, what: str) -> Callable[[str], str]:
-    def checked(text: str) -> str:
-        if not re.fullmatch(pattern, text):
-            raise argparse.ArgumentTypeError(f"not {what}")
-        return text
-
-    return checked
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.console_metrics", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("--bucket", required=True, help="S3 bucket of the check results")
     _ = parser.add_argument("--registry-repo", required=True, metavar="OWNER/NAME",
-                            type=_pattern(r"[A-Za-z0-9_.-]+/(?!\.{1,2}\Z)[A-Za-z0-9_.-]+", "OWNER/NAME"),
+                            type=argument_pattern(r"[A-Za-z0-9_.-]+/(?!\.{1,2}\Z)[A-Za-z0-9_.-]+", "OWNER/NAME"),
                             help="GitHub repository whose observability.d folders hold the registry")
     _ = parser.add_argument("--product-map", type=Path, help="YAML file of registry folder name to product name")
-    _ = parser.add_argument("--schema", default="console", type=_pattern(r"[a-z_][a-z0-9_]*", "a schema name"),
+    _ = parser.add_argument("--schema", default="console", type=argument_pattern(r"[a-z_][a-z0-9_]*", "a schema name"),
                             help="Postgres schema of the tables; default %(default)s")
-    _ = parser.add_argument("--check-id", default="console-metrics", type=_pattern(_SEGMENT, "a check id"),
+    _ = parser.add_argument("--check-id", default="console-metrics", type=argument_pattern(_SEGMENT, "a check id"),
                             help="default %(default)s")
-    _ = parser.add_argument("--workflow-check", type=_pattern(_SEGMENT, "a check id"), metavar="CHECK_ID",
+    _ = parser.add_argument("--workflow-check", type=argument_pattern(_SEGMENT, "a check id"), metavar="CHECK_ID",
                             help="the check whose rows give the state of workflows that publish none")
     _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
     _ = parser.add_argument("--grace-minutes", type=int, required=True, help="minutes a run may be late")

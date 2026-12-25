@@ -46,9 +46,7 @@ import argparse
 import importlib
 import io
 import json
-import os
-import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -60,6 +58,8 @@ from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # 
     ClientError,
 )
 
+from nousergon_lib.argument_pattern import argument_pattern
+from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, run_check
 
 if TYPE_CHECKING:
@@ -396,13 +396,6 @@ def run_folders(s3: _S3, bucket: str, prefix: str, now: datetime) -> tuple[list[
     return found, failed
 
 
-def _env(name: str) -> str:
-    value = os.environ.get(name, "")
-    if not value:
-        raise RuntimeError(f"{name} is not set")
-    return value
-
-
 def _log(check_id: str, step: str, run_id: str, **fields: object) -> None:
     print(json.dumps({"component": check_id, "step": step, "run_id": run_id, **fields}), flush=True)
 
@@ -420,7 +413,7 @@ class Options:
 def measure(options: Options, now: datetime) -> list[Measurement]:
     """Load each whole run of yesterday and today, then state the two expected keys."""
     run_id = uuid4().hex
-    database_url = _env("DATABASE_URL") if options.publish else ""
+    database_url = required_env("DATABASE_URL") if options.publish else ""
     s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
 
     def stated(key: str, state: Literal["ok", "attention", "unknown"], detail: str) -> Measurement:
@@ -494,24 +487,15 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     return [measured, stated("freshness", "ok", f"the newest run loaded is {age} minutes old")]
 
 
-def _pattern(pattern: str, what: str) -> Callable[[str], str]:
-    def checked(text: str) -> str:
-        if not re.fullmatch(pattern, text):
-            raise argparse.ArgumentTypeError(f"not {what}")
-        return text
-
-    return checked
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.alerts_catalog", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("--bucket", required=True, help="S3 bucket of the catalog runs and of the check record")
-    _ = parser.add_argument("--prefix", required=True, type=_pattern(r"([A-Za-z0-9._=-]+/)+", "a prefix ending in /"),
+    _ = parser.add_argument("--prefix", required=True, type=argument_pattern(r"([A-Za-z0-9._=-]+/)+", "a prefix ending in /"),
                             help="key prefix that holds the dt=<day>/ folders, ending in /")
-    _ = parser.add_argument("--check-id", default="alerts-catalog-load", type=_pattern(_SEGMENT, "a check id"),
+    _ = parser.add_argument("--check-id", default="alerts-catalog-load", type=argument_pattern(_SEGMENT, "a check id"),
                             help="default %(default)s")
-    _ = parser.add_argument("--console-schema", default="console", type=_pattern(r"[a-z_][a-z0-9_]*", "a schema name"),
+    _ = parser.add_argument("--console-schema", default="console", type=argument_pattern(r"[a-z_][a-z0-9_]*", "a schema name"),
                             help="Postgres schema of the console's two views; default %(default)s")
     _ = parser.add_argument("--stale-after-minutes", type=int, default=180,
                             help="the newest loaded run may be this old; default %(default)s")
