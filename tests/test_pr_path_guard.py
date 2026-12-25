@@ -169,6 +169,16 @@ class TestDarkIsRed:
         assert _kinds(g.check(wf, {})) == [("bad.yml", "unparseable"), ("ci.yml:test", "unlisted")]
 
 
+def test_the_assert_helper_lists_every_finding(tmp_path):
+    wf = _tree(tmp_path, ci__yml=_wf("pull_request", _job("a"), _job("b")))
+    with pytest.raises(AssertionError) as info:
+        g.assert_no_live_state_on_pr_path(wf, {})
+    text = str(info.value)
+    assert "2 live-state-on-PR-path finding(s)" in text
+    assert "ci.yml:a" in text and "ci.yml:b" in text
+    g.assert_no_live_state_on_pr_path(wf, {"ci.yml:a": "x", "ci.yml:b": "y"})
+
+
 def test_the_module_imports_nothing_beyond_the_standard_library_and_yaml():
     """Kept adoptable by any repo that can install pyyaml."""
     tree = ast.parse(Path(g.__file__).read_text(encoding="utf-8"))

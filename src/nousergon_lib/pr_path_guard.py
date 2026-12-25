@@ -40,11 +40,12 @@ What this module does decide, structurally:
   bare ``on`` as the boolean True, and a guard that missed that would read
   every workflow as trigger-free and pass them all.
 
-Consumers call :func:`check` from one test, with their own allowlist::
+Consumers call :func:`check` (or :func:`assert_no_live_state_on_pr_path`)
+from one test, with their own allowlist::
 
     PR_REACHABLE_JOBS = {"ci.yml:test": "lint + unit tests over the checkout; no credential"}
     def test_no_live_state_job_runs_on_the_pull_request_path():
-        assert check(WORKFLOW_DIR, PR_REACHABLE_JOBS) == []
+        assert_no_live_state_on_pr_path(WORKFLOW_DIR, PR_REACHABLE_JOBS)
 
 Or, with no Python dependency at all, a repo calls the reusable
 ``.github/workflows/pr-path-guard.yml`` and keeps its allowlist in
@@ -253,6 +254,19 @@ def check(
     for key in sorted(reusable_keys - set(pr_reachable)):
         findings.append(Finding(key, "stale-entry", "is in `reusable` but not in the allowlist"))
     return findings
+
+
+def assert_no_live_state_on_pr_path(
+    workflow_dir: Path,
+    pr_reachable: Mapping[str, str],
+    reusable: Iterable[str] = (),
+) -> None:
+    """:func:`check`, raising ``AssertionError`` that lists every finding."""
+    findings = check(workflow_dir, pr_reachable, reusable)
+    if findings:
+        raise AssertionError(
+            f"{len(findings)} live-state-on-PR-path finding(s):\n" + "\n".join(f"  {f}" for f in findings)
+        )
 
 
 #: The allowlist file a repo keeps at its root when it uses the reusable workflow.

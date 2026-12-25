@@ -46,9 +46,20 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 __all__ = [
+    "DEFAULT_SCORE_CEILING",
+    "DEFAULT_SCORE_FLOOR",
     "rank_by_alpha",
     "rank_to_score",
 ]
+
+#: The score band the selection-producer slot maps rank onto. Declared here
+#: because both consumers must agree on it for their scores to be comparable,
+#: but every call site takes them as arguments — the executor reads them from
+#: its own ``risk.yaml`` (``champion_score_floor`` /
+#: ``champion_score_ceiling``), and a library constant must never be the thing
+#: that silently overrides an operator's configured value.
+DEFAULT_SCORE_FLOOR = 60.0
+DEFAULT_SCORE_CEILING = 95.0
 
 
 def rank_to_score(rank_fraction: float, floor: float, ceiling: float) -> float:
