@@ -65,6 +65,7 @@ from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # 
 )
 
 from nousergon_lib.argument_pattern import argument_pattern
+from nousergon_lib.pg_schema import create_schema
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import ATTENTION_EXIT, Measurement, run_check, store_rows
 from nousergon_lib.step_log import step_log
@@ -82,7 +83,7 @@ COMPLETE = "complete"
 FILES = {"faults.ndjson": "staged_fault", "events.ndjson": "staged_event", "run.json": "staged_run"}
 _SEGMENT = r"^[A-Za-z0-9._-]+$"
 
-DDL = """CREATE SCHEMA IF NOT EXISTS alerts;
+DDL = create_schema("alerts") + """;
 CREATE TABLE IF NOT EXISTS alerts.fault (
   fault_id     bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   component    text        NOT NULL,
@@ -306,7 +307,7 @@ def load_run(conn: Connection, run: str, files: Mapping[str, bytes], console_sch
         cursor.execute("SET LOCAL statement_timeout = '300s'")
         cursor.execute(DDL)
         schema = sql.Identifier(console_schema)
-        cursor.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
+        cursor.execute(create_schema(console_schema))
         cursor.execute(sql.SQL(VIEWS).format(schema=schema))
         cursor.execute(LOADED, (run,))
         if cast("tuple[bool]", cursor.fetchone())[0]:

@@ -63,6 +63,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from nousergon_lib.github_http import api_json, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
+from nousergon_lib.pg_schema import create_schema
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check
 from nousergon_lib.yaml_strict import load_private
@@ -90,7 +91,7 @@ READERS = 4
 NAMED = 10
 MEMBERS = frozenset({"OWNER", "MEMBER"})
 
-DDL = """CREATE SCHEMA IF NOT EXISTS nousergon;
+DDL = create_schema("nousergon") + """;
 CREATE TABLE IF NOT EXISTS nousergon.issue_move (
   -- GitHub's permanent id of the issue or pull request.
   item       text        NOT NULL,
@@ -698,7 +699,7 @@ def prepare(cursor: Cursor, console_schema: str) -> None:
     cursor.execute("SET LOCAL statement_timeout = '60s'")
     cursor.execute(DDL)
     schema = sql.Identifier(console_schema)
-    cursor.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
+    cursor.execute(create_schema(console_schema))
     cursor.execute(sql.SQL(VIEWS).format(schema=schema))
 
 
