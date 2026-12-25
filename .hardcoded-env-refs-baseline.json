@@ -20,9 +20,6 @@
     "src/nousergon_lib/decision_capture.py": {
       "bucket": 1
     },
-    "src/nousergon_lib/dispatch_lease.py": {
-      "bucket": 1
-    },
     "src/nousergon_lib/eval_artifacts.py": {
       "bucket": 2
     },

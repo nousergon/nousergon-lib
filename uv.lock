@@ -754,22 +754,6 @@ wheels = [
 ]
 
 [[package]]
-name = "flow-doctor"
-version = "0.16.4"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pydantic" },
-    { name = "pydantic-settings" },
-    { name = "python-dotenv" },
-    { name = "pyyaml" },
-    { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/35/33/d5724d5f3f319e9076a0132fce136bdb5a03c14d7fb0f9473a8a4c4a5f8d/flow_doctor-0.16.4.tar.gz", hash = "sha256:1030c57d2617c8f3ee0f8f14593afc34f08099d7a8f50342c05f2262cab0da98", size = 265705, upload-time = "2026-09-10T03:49:53.408Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/ff/9d/685e6e3af8fd3da296309dfb519509668844866827dccfffe13511df4591/flow_doctor-0.16.4-py3-none-any.whl", hash = "sha256:5f27e6e105b23a9cf828be14daafb2ac47a014acd04170cf380180aaf2197bdb", size = 168451, upload-time = "2026-09-10T03:49:51.865Z" },
-]
-
-[[package]]
 name = "fsspec"
 version = "2026.7.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1207,11 +1191,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/ff/70/d35176ceba8b025e2cb53033da0ab1e331daf3081a33bf03a93f73005e40/krepis-0.59.243-py3-none-any.whl", hash = "sha256:b5ee273406b15520dd2a9c336e6be4efe5ff708737be378f5fe48a17f88eebfa", size = 660112, upload-time = "2026-12-24T15:20:24.122Z" },
 ]
 
-[package.optional-dependencies]
-flow-doctor = [
-    { name = "flow-doctor" },
-]
-
 [[package]]
 name = "markdown-it-py"
 version = "4.4.0"
@@ -1521,9 +1500,6 @@ dev = [
     { name = "pytest-xdist" },
     { name = "semgrep" },
 ]
-flow-doctor = [
-    { name = "krepis", extra = ["flow-doctor"] },
-]
 gates = [
     { name = "jsonschema" },
 ]
@@ -1582,7 +1558,6 @@ requires-dist = [
     { name = "jsonschema", marker = "extra == 'contracts'", specifier = ">=4.21" },
     { name = "jsonschema", marker = "extra == 'gates'", specifier = ">=4.21" },
     { name = "krepis", specifier = ">=0.59.240" },
-    { name = "krepis", extras = ["flow-doctor"], marker = "extra == 'flow-doctor'" },
     { name = "markdown-it-py", marker = "extra == 'pr-body'", specifier = ">=3.0" },
     { name = "moto", marker = "extra == 'dev'", specifier = ">=5.0" },
     { name = "mypy-boto3-stepfunctions", marker = "extra == 'type-check'", specifier = ">=1.43" },
@@ -1621,7 +1596,7 @@ requires-dist = [
     { name = "sentence-transformers", marker = "extra == 'rerank'", specifier = ">=5.6.0" },
     { name = "typing-extensions", specifier = ">=4.4" },
 ]
-provides-extras = ["arcticdb", "quant", "series-contract", "quant-stats", "flow-doctor", "github-app", "contracts", "gates", "postgres", "costs-ledger", "repo-lines", "console-metrics", "rag", "rag-parquet", "rag-local-ann", "rerank", "artifact-completeness-parquet", "pr-body", "dev", "type-check"]
+provides-extras = ["arcticdb", "quant", "series-contract", "quant-stats", "github-app", "contracts", "gates", "postgres", "costs-ledger", "repo-lines", "console-metrics", "rag", "rag-parquet", "rag-local-ann", "rerank", "artifact-completeness-parquet", "pr-body", "dev", "type-check"]
 
 [[package]]
 name = "numpy"

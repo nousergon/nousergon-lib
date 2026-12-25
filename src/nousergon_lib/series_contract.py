@@ -53,21 +53,11 @@ substrate instead of re-deriving calendar/vol logic per repo.
 :func:`validate_series` runs all six and returns a
 :class:`SeriesContractReport`; :func:`quarantine_decision` reduces a
 report to the caller's action (promote vs. quarantine) plus the alarm
-text to route through the existing flow-doctor convention (see below).
+text for the caller's alarm (see below).
 
-**Alarming.** This module is pure — no logging, no network calls, no
-flow-doctor coupling — mirroring :mod:`nousergon_lib.artifact_freshness`'s
-"pure probe, caller alerts" split. Consumers already running inside a
-flow-doctor-initialized entrypoint (``setup_logging(...,
-flow_doctor_yaml=...)`` at module import time — see
-``nousergon-data/weekly_collector.py``) alarm by calling
-``logger.error(...)`` with :attr:`SeriesContractReport.summary`; flow-
-doctor's ERROR-level log handler captures it automatically and fans out
-per the entrypoint's ``flow-doctor.yaml`` (email / GitHub issue / S3
-changelog / Telegram via :mod:`nousergon_lib.flow_doctor_fleet`). Contexts
-without an initialized singleton (a Lambda) should call
-``notify_via_flow_doctor`` / the ``flow_doctor_fleet`` helpers directly.
-This module does not duplicate either path.
+**Alarming.** This module is pure: no logging and no network calls, like
+:mod:`nousergon_lib.artifact_freshness`. The caller alarms, with
+:attr:`SeriesContractReport.summary` as the text.
 
 **Quarantine.** A gate failure means: do not promote the datum into the
 settled store. :func:`quarantine_decision` is the pure reducer callers use
@@ -327,9 +317,7 @@ class QuarantineDecision:
             requirement for every gate failure.
         blocking_gates / warning_gates: Gate names partitioned by the
             effective severity used for this decision.
-        message: Alarm text ready to pass to ``logger.error(...)`` (or
-            ``notify_via_flow_doctor``) in a flow-doctor-initialized
-            context.
+        message: Alarm text for the caller to send.
     """
 
     quarantine: bool

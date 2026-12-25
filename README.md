@@ -91,7 +91,7 @@ print(add_trading_days(date(2026, 12, 24), 1))   # 2026-12-28
 
 All are under `nousergon_lib`. This list says what each is for. How to use one, its settings and its limits are in its docstring (`python -m pydoc nousergon_lib.run_check`); those marked † are also commands (`python -m nousergon_lib.<name> --help`).
 
-**Moved to krepis.** These names only re-export the public, MIT-licensed `krepis` package. New code imports `krepis.<name>`: `alerts`, `cost`, `dates`, `ec2_spot`, `email_sender`, `http_retry`, `locks`, `logging`, `metrics`, `secrets`, `ssm_dispatcher`, `ssm_log_capture`, `telegram`, `trading_calendar`, `yfinance_quiet`.
+**Moved to krepis.** These names only re-export the public, MIT-licensed `krepis` package. New code imports `krepis.<name>`: `alerts`, `dates`, `ec2_spot`, `email_sender`, `http_retry`, `locks`, `logging`, `secrets`, `ssm_log_capture`, `telegram`, `trading_calendar`, `yfinance_quiet`.
 
 ### Scheduled jobs and monitoring
 
@@ -118,7 +118,6 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 
 - `env` †: Look up accounts, buckets and other resources by role, per environment.
 - `spot_dispatch`: Start EC2 spot instances from a Lambda, falling back to on-demand.
-- `dispatch_lease`: Let only one run of a job hold its lane, with a lease in S3.
 - `vcpu_responder`: Lambda that stops unexpected EC2 instances when a vCPU alarm fires.
 - `sf_recovery`: Lambda that restarts a failed Step Functions run after a fix.
 - `host_deploy` †, `host_release`: Install hash-locked releases on a systemd host, and roll back.
@@ -172,11 +171,10 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 ### Made for Nous Ergon's own systems
 
 - `contracts` †: Shapes of exchanged files.
-- `signals`, `universe`, `decision_set`: Read the signals file; which tickers are in scope.
+- `universe`, `decision_set`: Which tickers are in scope.
 - `config`: Find an experiment's config file.
 - `pipeline_status`, `rehearsal`, `health`: State of the pipelines, test runs, and module health files.
-- `collector_results`, `flow_doctor_fleet`: Send collector failures to flow-doctor.
-- `groom_eligibility`: Which issues an automated worker may take.
+- `collector_results`: Log each failed collector as an error of its own.
 
 ## GitHub App access
 

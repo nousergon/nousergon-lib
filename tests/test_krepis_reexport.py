@@ -4,7 +4,7 @@ back-compat import surface.
 The generic, edge-free primitives moved to the MIT ``krepis`` package. Each
 ``nousergon_lib.<module>`` is now a re-export shim that rebinds itself to
 ``krepis.<module>`` via ``sys.modules``, so the *entire* public surface
-(including private helpers like the flow-doctor secret-seeding chokepoint)
+(private helpers included)
 resolves unchanged through the legacy path. This test pins that invariant so
 a downstream ``from nousergon_lib.X import ...`` consumer is never silently
 broken by the relocation.
@@ -20,16 +20,13 @@ RELOCATED = [
     "trading_calendar",
     "http_retry",
     "ec2_spot",
-    "ssm_dispatcher",
     "ssm_log_capture",
-    "metrics",
     "locks",
     "telegram",
     "email_sender",
     "logging",
     "alerts",
     "dates",
-    "cost",
     "yfinance_quiet",
 ]
 
@@ -42,12 +39,6 @@ def test_legacy_path_is_the_krepis_module(mod):
     assert legacy is relocated, (
         f"nousergon_lib.{mod} must re-export krepis.{mod} (same module object)"
     )
-
-
-def test_flow_doctor_seed_helper_resolves_via_legacy_path():
-    """The private flow-doctor secret-seeding chokepoint must stay importable
-    from the legacy path — every deployed repo seeds secrets through it."""
-    from nousergon_lib.logging import _seed_flow_doctor_secrets  # noqa: F401
 
 
 def test_model_metadata_is_the_shared_krepis_object():

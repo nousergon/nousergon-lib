@@ -12,7 +12,7 @@ runs:
 
     - name: Install package + dev + transitive extras
       # Every extra that a test module imports. Without one of them, its tests skip or fail to load. The rerank
-      # and flow_doctor extras stay out: their tests replace the model and the client.
+      # extra stays out: its tests replace the model.
       shell: bash
       run: |
         python -m pip install --upgrade pip

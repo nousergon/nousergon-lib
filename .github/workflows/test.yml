@@ -81,10 +81,8 @@ jobs:
         # Same extras as the pytest job (see its install-step comment for
         # the per-extra rationale) plus [type-check] — the mypy-boto3-stepfunctions
         # stub-only package pipeline_status/read.py's TYPE_CHECKING import
-        # needs to resolve SFNClient. [rerank]/[flow_doctor] stay excluded
-        # (heavy torch/transformers + flow-doctor glue, deferred at runtime
-        # and unresolved-import-ignored in the two call sites that touch
-        # them — see rag/rerank.py). ruff's version is also in
+        # needs to resolve SFNClient. [rerank] stays out: torch and transformers
+        # are heavy, and rag/rerank.py imports them at run time. ruff's version is also in
         # .pre-commit-config.yaml. uv is pinned because a lock written by one uv
         # can need rewriting by another.
         run: |
