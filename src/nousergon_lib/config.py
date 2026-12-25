@@ -2,14 +2,10 @@
 config.py — canonical experiment-package-first config resolution.
 
 The experiment-package-first config-resolution pattern is mirrored
-**inline** across several entrypoints:
-
-  - research ``config.py::_find_config``
-  - data     ``weekly_collector.py::load_config`` +
-             ``features/feature_engineer.py``
-  - crucible-executor   ``executor/config_loader.py``
-  - crucible-backtester ``pipeline_common.py::load_config``
-  - crucible-predictor  ``config.py`` (reads ``ALPHA_ENGINE_EXPERIMENT_ID``)
+**inline** across several entrypoints (a research loader, a data
+collector and its feature engineer, and the executor, backtester and
+predictor config loaders), each naming the same environment variables
+and layout:
 
 Every copy resolves a config file by searching, in order:
 
@@ -31,9 +27,7 @@ directory raises ``FileNotFoundError`` naming the variable, so a typo stops the
 service instead of running it on old settings. When it is unset or empty, the
 roots are the two clones above.
 
-Origin: experiment "beliefs" load from the experiment package ahead of the
-legacy top-level location, which is retained as a fallback through the
-transition.
+Experiment settings load from the experiment package ahead of the legacy top-level location, which is kept as a fallback.
 
 This module is the single source of truth those inline copies can adopt.
 It is IO-agnostic: it returns *paths*, not parsed config. Each consumer keeps
