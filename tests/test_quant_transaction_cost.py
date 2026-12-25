@@ -64,6 +64,14 @@ class TestSigmaScaling:
             assert m.per_side_bps(100_000, 10_000_000, sigma=sigma, ref_sigma=0.3) == pytest.approx(base)
 
 
+class TestRoundTrip:
+    def test_round_trip_is_two_sides(self):
+        m = TransactionCostModel()
+        ps = m.per_side_bps(100_000, 10_000_000, sigma=0.4, ref_sigma=0.3)
+        rt = m.round_trip_bps(100_000, 10_000_000, sigma=0.4, ref_sigma=0.3)
+        assert rt == pytest.approx(2 * ps)
+
+
 class TestFromConfig:
     def test_defaults_when_absent(self):
         m = TransactionCostModel.from_config(None)
