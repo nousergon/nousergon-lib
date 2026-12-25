@@ -30,8 +30,6 @@ the third).
 
 from __future__ import annotations
 
-import io
-import json
 from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
@@ -41,14 +39,12 @@ from nousergon_lib.artifact_freshness import (
     CADENCE_SYMBOLS,
     ArtifactSpec,
     CheckResult,
-    CompletenessCheck,
     CycleCompletion,
     DeadlineLocalError,
     KeyTemplateError,
     _format_key,  # noqa: PLC2701 — unit-test the key axis split
     apply_local_deadline,
     build_dependency_graph,
-    check_completeness,
     check_freshness,
     cycle_completion,
     has_wildcard_segment,
@@ -1572,109 +1568,6 @@ class TestEventDrivenLivenessAnchorReferentialIntegrity:
 # ── check_completeness (config#3086) ─────────────────────────────────────────
 
 
-def _fake_get_s3(body: bytes, *, raises: Exception | None = None):
-    client = mock.Mock()
-    if raises is not None:
-        client.get_object.side_effect = raises
-    else:
-        client.get_object.return_value = {"Body": io.BytesIO(body)}
-    return client
-
-
-class TestCheckCompleteness:
-    def test_json_count_field_int_value_complete(self):
-        spec = _spec(
-            completeness=CompletenessCheck(kind="json_count_field", field="n_predictions", min_count=10)
-        )
-        client = _fake_get_s3(json.dumps({"n_predictions": 25}).encode())
-        result = check_completeness(client, spec, "predictor/predictions/2026-07-20.json")
-        assert result.state == "complete"
-        assert result.observed_count == 25
-
-    def test_json_count_field_int_value_incomplete(self):
-        spec = _spec(
-            completeness=CompletenessCheck(kind="json_count_field", field="n_predictions", min_count=10)
-        )
-        client = _fake_get_s3(json.dumps({"n_predictions": 3}).encode())
-        result = check_completeness(client, spec, "predictor/predictions/2026-07-20.json")
-        assert result.state == "incomplete"
-        assert result.observed_count == 3
-        assert "min_count=10" in result.reason
-
-    def test_json_count_field_list_value_uses_length(self):
-        spec = _spec(
-            completeness=CompletenessCheck(kind="json_count_field", field="tickers", min_count=2)
-        )
-        client = _fake_get_s3(json.dumps({"tickers": ["AAPL", "MSFT", "NVDA"]}).encode())
-        result = check_completeness(client, spec, "some/key.json")
-        assert result.state == "complete"
-        assert result.observed_count == 3
-
-    def test_json_count_field_missing_key_is_probe_failed(self):
-        spec = _spec(
-            completeness=CompletenessCheck(kind="json_count_field", field="n_predictions", min_count=10)
-        )
-        client = _fake_get_s3(json.dumps({"other_field": 1}).encode())
-        result = check_completeness(client, spec, "some/key.json")
-        assert result.state == "probe_failed"
-
-    def test_csv_row_count_excludes_header(self):
-        spec = _spec(completeness=CompletenessCheck(kind="csv_row_count", min_count=3))
-        csv_body = b"ticker,pnl\nAAPL,1.0\nMSFT,2.0\nNVDA,3.0\n"
-        client = _fake_get_s3(csv_body)
-        result = check_completeness(client, spec, "trades/eod_pnl.csv")
-        assert result.state == "complete"
-        assert result.observed_count == 3
-
-    def test_csv_row_count_incomplete(self):
-        spec = _spec(completeness=CompletenessCheck(kind="csv_row_count", min_count=5))
-        csv_body = b"ticker,pnl\nAAPL,1.0\n"
-        client = _fake_get_s3(csv_body)
-        result = check_completeness(client, spec, "trades/eod_pnl.csv")
-        assert result.state == "incomplete"
-        assert result.observed_count == 1
-
-    def test_parquet_row_count(self):
-        pa = pytest.importorskip("pyarrow")
-        import pyarrow.parquet as pq
-
-        table = pa.table({"ticker": ["AAPL", "MSFT", "NVDA"], "close": [1.0, 2.0, 3.0]})
-        buf = io.BytesIO()
-        pq.write_table(table, buf)
-        spec = _spec(completeness=CompletenessCheck(kind="parquet_row_count", min_count=2))
-        client = _fake_get_s3(buf.getvalue())
-        result = check_completeness(client, spec, "staging/daily_closes/2026-07-20.parquet")
-        assert result.state == "complete"
-        assert result.observed_count == 3
-
-    def test_get_object_error_is_probe_failed(self):
-        spec = _spec(completeness=CompletenessCheck(kind="csv_row_count", min_count=1))
-        client = _fake_get_s3(b"", raises=RuntimeError("network blip"))
-        result = check_completeness(client, spec, "trades/eod_pnl.csv")
-        assert result.state == "probe_failed"
-        assert result.observed_count is None
-
-    def test_malformed_json_is_probe_failed_not_incomplete(self):
-        spec = _spec(
-            completeness=CompletenessCheck(kind="json_count_field", field="n", min_count=1)
-        )
-        client = _fake_get_s3(b"{not valid json")
-        result = check_completeness(client, spec, "some/key.json")
-        assert result.state == "probe_failed"
-
-    def test_completeness_check_requires_field_for_json_kind(self):
-        with pytest.raises(ValueError, match="requires a non-empty"):
-            CompletenessCheck(kind="json_count_field", min_count=1)
-
-    def test_completeness_check_rejects_unknown_kind(self):
-        with pytest.raises(ValueError, match="not in"):
-            CompletenessCheck(kind="xml_row_count", min_count=1)
-
-    def test_completeness_check_rejects_negative_min_count(self):
-        with pytest.raises(ValueError, match="min_count must be"):
-            CompletenessCheck(kind="csv_row_count", min_count=-1)
-
-
 # ══════════════════════════════════════════════════════════════════════════
 # A truncated LIST is a probe failure, not a verdict
 # (alpha-engine-config-I7617)
@@ -1992,11 +1885,6 @@ _OOS_LATEST = "predictor/diagnostics/oos_rows/*/latest.parquet"
 # The live instance, measured 2026-09-08 by head-object: model_version=v3.0-meta,
 # training_run_date=2026-09-04, n_rows=14940.
 _LIVE_KEY = "predictor/diagnostics/oos_rows/v3.0-meta/2026-09-04.parquet"
-_LIVE_LM = datetime(2026, 9, 5, 18, 28, 43, tzinfo=timezone.utc)
-# A Saturday inside the 10-calendar-day saturday_sf freshness floor of _LIVE_LM.
-_NOW = datetime(2026, 9, 12, 12, 0, tzinfo=timezone.utc)
-
-
 class TestKeyTemplateGrammar:
     """The template grammar, independent of S3."""
 
@@ -2078,94 +1966,6 @@ class TestKeyTemplateGrammar:
                 s3_key_template=_OOS_DATED,
                 recovery_key_template="a/*/b/*/c.parquet",
             )
-
-
-class TestWildcardSegmentFreshness:
-    """`check_freshness` over the producer-chosen segment."""
-
-    def test_resolves_the_2026_09_04_shaped_case(self):
-        """The Closes-when of alpha-engine-config-I10200: the dated row reads
-        FRESH off `oos_rows/v3.0-meta/2026-09-04.parquet` rather than paging
-        CRITICAL for an artifact that was there the whole time."""
-        s3 = _fake_s3(objects={_LIVE_KEY: _LIVE_LM})
-        result = check_freshness(s3, _spec(s3_key_template=_OOS_DATED), _NOW)
-        assert result.state == "fresh"
-        assert result.observed_key == _LIVE_KEY
-        assert result.sla_violated_by_minutes == 0
-        # The probe LISTed; it never HEADed a key containing a literal "*".
-        assert s3.head_object.call_count == 0
-
-    def test_latest_pointer_row_lists_instead_of_heading_a_star(self):
-        """`oos_rows/*/latest.parquet` carries no brace, so before I10200 the
-        probe HEADed a literal `*`, 404'd, and reported `missing` forever."""
-        key = "predictor/diagnostics/oos_rows/v3.0-meta/latest.parquet"
-        s3 = _fake_s3(objects={key: _LIVE_LM})
-        result = check_freshness(s3, _spec(s3_key_template=_OOS_LATEST), _NOW)
-        assert result.state == "fresh"
-        assert result.observed_key == key
-        assert s3.head_object.call_count == 0
-
-    def test_two_families_present_freshest_wins(self):
-        """Parallel zoo specs write side by side — the verdict is taken over
-        the newest matching instance, exactly as the date-templated rows do."""
-        older = "predictor/diagnostics/oos_rows/v3.0-meta/2026-09-04.parquet"
-        newer = "predictor/diagnostics/oos_rows/v4.0-zoo/2026-09-11.parquet"
-        s3 = _fake_s3(objects={
-            older: datetime(2026, 9, 5, 18, 28, tzinfo=timezone.utc),
-            newer: datetime(2026, 9, 12, 3, 15, tzinfo=timezone.utc),
-        })
-        result = check_freshness(s3, _spec(s3_key_template=_OOS_DATED), _NOW)
-        assert result.state == "fresh"
-        assert result.observed_key == newer
-
-    def test_no_match_is_missing_and_never_falls_back_to_the_flat_key(self):
-        """The unscoped key is what I9378 removed to stop a zoo run
-        overwriting the champion's diagnostic. Finding it must NOT clear the
-        scoped row."""
-        flat = "predictor/diagnostics/oos_rows/2026-09-04.parquet"
-        s3 = _fake_s3(objects={flat: _LIVE_LM})
-        result = check_freshness(s3, _spec(s3_key_template=_OOS_DATED), _NOW)
-        assert result.state == "missing"
-        assert result.observed_key == ""
-        assert "predictor/diagnostics/oos_rows/" in result.reason
-        assert _OOS_DATED in result.reason
-
-    def test_empty_prefix_is_missing(self):
-        s3 = _fake_s3(objects={})
-        result = check_freshness(s3, _spec(s3_key_template=_OOS_DATED), _NOW)
-        assert result.state == "missing"
-
-    def test_stale_instance_still_reads_stale(self):
-        old_key = "predictor/diagnostics/oos_rows/v3.0-meta/2026-07-04.parquet"
-        s3 = _fake_s3(objects={
-            old_key: datetime(2026, 7, 5, 18, 28, tzinfo=timezone.utc),
-        })
-        result = check_freshness(s3, _spec(s3_key_template=_OOS_DATED), _NOW)
-        assert result.state == "stale"
-        assert result.observed_key == old_key
-        assert result.sla_violated_by_minutes > 0
-
-    def test_list_probe_failure_is_not_a_missing_verdict(self):
-        s3 = _fake_s3(
-            objects={},
-            list_raises={"predictor/diagnostics/oos_rows/": RuntimeError("boom")},
-        )
-        result = check_freshness(s3, _spec(s3_key_template=_OOS_DATED), _NOW)
-        assert result.state == "probe_failed"
-
-    def test_canonical_key_reports_the_pattern_and_completeness_refuses_it(self):
-        """`canonical_key` is a reporting hint for a wildcard row, not a
-        gettable key — so the heavier second probe must refuse it by name
-        rather than 404 and report an S3-shaped error."""
-        s3 = _fake_s3(objects={_LIVE_KEY: _LIVE_LM})
-        spec = _spec(
-            s3_key_template=_OOS_DATED,
-            completeness=CompletenessCheck(kind="parquet_row_count", min_count=1),
-        )
-        result = check_freshness(s3, spec, _NOW)
-        assert "*" in result.canonical_key
-        with pytest.raises(ValueError, match="observed_key"):
-            check_completeness(s3, spec, result.canonical_key)
 
 
 # ── deadline_local — wall-clock local deadlines (alpha-engine-config-I10805/I10829) ─

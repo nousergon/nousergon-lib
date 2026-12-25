@@ -34,30 +34,6 @@ def _deterministic_secret_resolution(monkeypatch):
     _secrets.clear_cache()
 
 
-def test_top_level_imports_resolve():
-    """All advertised re-exports should be importable from the top level."""
-    from nousergon_lib.rag import (
-        coerce_embedding,
-        document_exists,
-        embed_texts,
-        get_connection,
-        ingest_document,
-        retrieve,
-    )
-
-    # Verify the re-exports are callables (or at minimum, attributes — we
-    # don't invoke them here because that requires a live database)
-    for name, obj in [
-        ("coerce_embedding", coerce_embedding),
-        ("get_connection", get_connection),
-        ("embed_texts", embed_texts),
-        ("retrieve", retrieve),
-        ("ingest_document", ingest_document),
-        ("document_exists", document_exists),
-    ]:
-        assert callable(obj), f"{name} should be callable"
-
-
 def test_submodules_importable():
     """Each submodule of nousergon_lib.rag should import cleanly."""
     for sub in ("db", "embeddings", "retrieval"):

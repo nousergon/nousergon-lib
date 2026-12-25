@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/github/license/nousergon/nousergon-lib)](LICENSE)
 [![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/nousergon/nousergon-lib/badges/coverage.json)](https://github.com/nousergon/nousergon-lib/actions/workflows/test.yml)
 
-`nousergon-lib` is a Python library of shared building blocks: checks for scheduled jobs, AWS and GitHub automation, cost control, document retrieval, and portfolio and signal statistics.
+`nousergon-lib` is a Python library of shared building blocks: checks for scheduled jobs, AWS and GitHub automation, cost control, document storage, and portfolio and signal statistics.
 [Nous Ergon](https://nousergon.ai) built it for its own research and trading systems, so some modules assume that system's file layout; those are listed last.
 
 ## Install
@@ -34,7 +34,6 @@ A new version is released on almost every merge, so pin the one you tested. A mo
 | `rag` | `rag`; it also needs `pip install voyageai` |
 | `rag-parquet`, `rag-local-ann` | `rag.parquet_mirror`, `rag.local_ann` |
 | `repo-lines` | `repo_lines` |
-| `rerank` | `rag.rerank`; installs torch and downloads a model of about 600 MB |
 | `series-contract` | `series_contract` |
 | `dev`, `type-check` | Working on this package |
 
@@ -148,9 +147,9 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `principles_review` †: Run review tools on a change and report only new findings.
 - `repo_lines` †: Count lines per repository.
 
-### Language models and retrieval
+### Language models and documents
 
-- `rag`: Store and search filings and transcripts in Postgres with pgvector.
+- `rag`: Store filings and transcripts in Postgres with pgvector.
 - `eval_artifacts`: The S3 keys of judgments about an agent's output.
 - `sft`: Records for fine-tuning data.
 

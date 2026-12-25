@@ -11,8 +11,7 @@ runs:
         cache-dependency-path: pyproject.toml
 
     - name: Install package + dev + transitive extras
-      # Every extra that a test module imports. Without one of them, its tests skip or fail to load. The rerank
-      # extra stays out: its tests replace the model.
+      # Every extra that a test module imports. Without one of them, its tests skip or fail to load.
       shell: bash
       run: |
         python -m pip install --upgrade pip

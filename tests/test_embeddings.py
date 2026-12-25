@@ -59,16 +59,6 @@ def test_embed_texts_empty_input_makes_no_call(fake_client: _FakeClient) -> None
     assert fake_client.calls == []
 
 
-def test_embed_query_uses_query_input_type_and_unwraps(fake_client: _FakeClient) -> None:
-    assert embeddings.embed_query("hello") == [5.0]
-    assert fake_client.calls == [(["hello"], "voyage-3-lite", "query")]
-
-
-def test_embed_query_passes_model_through(fake_client: _FakeClient) -> None:
-    embeddings.embed_query("hi", model="example-model")
-    assert fake_client.calls[0][1] == "example-model"
-
-
 def test_client_error_propagates_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
     class _Boom:
         def embed(self, texts: list[str], *, model: str, input_type: str) -> _Result:

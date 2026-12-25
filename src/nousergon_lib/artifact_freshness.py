@@ -150,22 +150,6 @@ def _sf_anchor_utc(local_time: dt_time, on_date: date) -> datetime:
 
 CheckState = Literal["fresh", "stale", "missing", "probe_failed", "grace_period"]
 
-# ── Completeness predicates ────────────────────────────────────
-# Freshness (above) answers "does a recent instance exist?" — it says nothing
-# about whether that instance's CONTENT is complete: a producer can write a
-# well-formed, freshly-timestamped artifact that is
-# nonetheless a partial/empty write (a truncated backfill, a universe pass
-# that silently dropped tickers). Completeness is a SEPARATE, OPT-IN check —
-# most rows have no sensible cheap content predicate and stay freshness-only.
-CompletenessKind = Literal["json_count_field", "csv_row_count", "parquet_row_count"]
-
-COMPLETENESS_KINDS: Final[frozenset[str]] = frozenset(
-    {"json_count_field", "csv_row_count", "parquet_row_count"}
-)
-
-CompletenessState = Literal["complete", "incomplete", "probe_failed"]
-
-
 # ── Run-calendar symbols ─────────────────────────────────────────────────────
 # The producer's actual run calendar — the single source of truth for a
 # ``continuous`` artifact's calendar-awareness, defaulting new specs to trading
@@ -394,64 +378,6 @@ def apply_local_deadline(
 
 
 @dataclass(frozen=True)
-class CompletenessCheck:
-    """Optional per-row content predicate, evaluated only when
-    ``check_freshness`` already returned ``state="fresh"`` (a stale/missing
-    artifact is not also probed for completeness — that would just be a
-    confusing second symptom of the same root cause).
-
-    Attributes:
-        kind: Predicate shape — one of :data:`COMPLETENESS_KINDS`.
-            ``json_count_field``: the object is JSON; ``field`` names a
-            top-level key holding an int (e.g. an artifact's own
-            self-reported ``n_predictions``) OR a list — either an int
-            value or ``len()`` of a list value satisfies the check.
-            ``csv_row_count``: the object is CSV; count of data rows
-            (header excluded).
-            ``parquet_row_count``: the object is Parquet; row count via
-            the file's own metadata (no full materialization needed).
-        field: Required for ``json_count_field`` — the top-level key to
-            read. ``None`` for the other kinds (row count is intrinsic).
-        min_count: Inclusive floor. ``observed_count < min_count`` ⇒
-            ``state="incomplete"``.
-    """
-
-    kind: CompletenessKind
-    min_count: int
-    field: str | None = None
-
-    def __post_init__(self) -> None:
-        if self.kind not in COMPLETENESS_KINDS:
-            raise ValueError(
-                f"CompletenessCheck.kind={self.kind!r} not in "
-                f"{sorted(COMPLETENESS_KINDS)}"
-            )
-        if self.kind == "json_count_field" and not self.field:
-            raise ValueError("json_count_field requires a non-empty `field`")
-        if self.min_count < 0:
-            raise ValueError(f"min_count must be >= 0, got {self.min_count}")
-
-
-@dataclass(frozen=True)
-class CompletenessResult:
-    """One ``check_completeness`` outcome.
-
-    Attributes:
-        state: ``complete`` (observed >= min_count), ``incomplete``
-            (observed < min_count — the row is fresh but the write was
-            partial), or ``probe_failed`` (GET/parse error — the check
-            itself is blind, distinct from a genuine incompleteness).
-        observed_count: Parsed count, or ``None`` on ``probe_failed``.
-        reason: Human-readable diagnostic; routed into the alert body
-            alongside the freshness reason.
-    """
-
-    state: CompletenessState
-    observed_count: int | None = None
-    reason: str = ""
-
-
-@dataclass(frozen=True)
 class ArtifactSpec:
     """One row of the ``ARTIFACT_REGISTRY.yaml`` registry.
 
@@ -528,10 +454,6 @@ class ArtifactSpec:
             enforces that the target exists and is NOT itself
             ``event_driven`` (liveness cannot chain into another
             never-paging row). ``None`` for every non-event-driven cadence.
-        completeness: Optional content predicate, evaluated
-            only on a ``state="fresh"`` freshness result — a cheap defense
-            against a well-timestamped but partial/empty write. ``None``
-            (the default) means freshness-only, matching every existing row.
         absence_expected: REQUIRES ``cadence="event_driven"`` + a
             ``liveness_via`` anchor. Declares that this key is written only
             when some condition fires (e.g. a violation) — never-written is
@@ -573,7 +495,6 @@ class ArtifactSpec:
     produces: tuple[str, ...] = ()
     depends_on: tuple[str, ...] = ()
     liveness_via: str | None = None
-    completeness: CompletenessCheck | None = None
     absence_expected: bool = False
     deadline_local: str | None = None
 
@@ -840,9 +761,7 @@ class CheckResult:
         observed_key: The key of the freshest matching instance actually
             found, or ``""`` when none was (``missing`` / ``probe_failed`` /
             a short-circuit). Always a real S3 key when non-empty, so a
-            second, heavier probe (``check_completeness``) can read the same
-            object the freshness verdict was taken over instead of
-            re-deriving one from the template.
+            caller can read the object that the verdict was taken over.
         recovery_substituted: ``True`` when the canonical key was
             missing / stale but the recovery key was fresh (i.e. the
             recovery-SF-substitution semantic kicked in).
@@ -1065,20 +984,6 @@ class _S3Probe(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]: ...
 
     def get_paginator(self, operation_name: str, /) -> _Paginator: ...
-
-
-class _Readable(Protocol):
-    def read(self) -> bytes: ...
-
-
-class _ParquetMetadata(Protocol):
-    @property
-    def num_rows(self) -> int: ...
-
-
-class _ParquetFileLike(Protocol):
-    @property
-    def metadata(self) -> _ParquetMetadata: ...
 
 
 #: One ``_list_prefix`` outcome: ``(objects, probe_error)``.
@@ -2013,118 +1918,6 @@ def _check_freshness_impl(
         ),
         canonical_key=expected_key,
     )
-
-
-def check_completeness(
-    s3_client: Any,  # pyright: ignore[reportExplicitAny]  # boto3 client (no stubs); Any keeps callers' untyped clients unflagged
-    spec: ArtifactSpec,
-    canonical_key: str,
-) -> CompletenessResult:
-    """Evaluate ``spec.completeness`` against the object at ``canonical_key``.
-
-    Callers GET the object exactly once here — this is deliberately a
-    SECOND, heavier probe layered on top of ``check_freshness``'s HEAD/LIST,
-    so it is only ever invoked when the caller has already established
-    ``state="fresh"`` (checking completeness of a stale/missing artifact is
-    a symptom of the same root cause, not new information) AND
-    ``spec.completeness is not None`` (most rows have no cheap content
-    predicate and stay freshness-only). ``canonical_key`` is the freshness
-    result's own resolved key (``CheckResult.canonical_key``), so the two
-    probes never race against different objects.
-
-    Pure w.r.t. side effects beyond the injected ``s3_client.get_object``
-    call — no logging, no alerting; the caller routes ``CompletenessResult``
-    the same way it routes ``CheckResult``.
-    """
-    if spec.completeness is None:
-        raise ValueError(
-            "check_completeness called on a spec with no completeness predicate"
-        )
-    if has_wildcard_segment(canonical_key):
-        # A wildcard PATTERN is not a key. GET-ing it would 404 and this
-        # function would report probe_failed with an error that reads like an
-        # S3 problem. Callers pass ``CheckResult.observed_key`` — the instance
-        # the freshness verdict was actually taken over.
-        raise ValueError(
-            f"check_completeness called with the wildcard PATTERN "
-            f"{canonical_key!r} rather than a resolved key — pass "
-            f"CheckResult.observed_key, which names the instance the "
-            f"freshness verdict was taken over"
-        )
-    check = spec.completeness
-    try:
-        body = cast(
-            _Readable,
-            cast(_S3Probe, s3_client).get_object(Bucket=spec.s3_bucket, Key=canonical_key)["Body"],
-        ).read()
-    except Exception as err:  # noqa: BLE001 — duck-typed boto error classification
-        return CompletenessResult(
-            state="probe_failed",
-            reason=f"GET {canonical_key} failed: {err!r}",
-        )
-
-    try:
-        observed = _observed_count(check, body)
-    except Exception as err:  # noqa: BLE001 — malformed content is a probe failure,
-        # not "incomplete": incomplete means "parsed fine, count too low".
-        return CompletenessResult(
-            state="probe_failed",
-            reason=(
-                f"could not evaluate {check.kind} predicate on "
-                f"{canonical_key}: {type(err).__name__}: {err}"
-            ),
-        )
-
-    if observed < check.min_count:
-        return CompletenessResult(
-            state="incomplete",
-            observed_count=observed,
-            reason=(
-                f"{canonical_key}: {check.kind} observed={observed} "
-                f"< min_count={check.min_count}"
-            ),
-        )
-    return CompletenessResult(
-        state="complete",
-        observed_count=observed,
-        reason=f"{canonical_key}: {check.kind} observed={observed} >= "
-        f"min_count={check.min_count}",
-    )
-
-
-def _observed_count(check: CompletenessCheck, body: bytes) -> int:
-    """Parse ``body`` per ``check.kind`` and return the observed count.
-
-    Raises on malformed content (JSON/CSV/Parquet parse errors, a missing
-    ``json_count_field`` key, or a field whose value is neither an int nor
-    a list) — the caller classifies any raise as ``probe_failed``.
-    """
-    if check.kind == "json_count_field":
-        import json as _json
-
-        data = _json.loads(body)
-        value: object = data[check.field]  # KeyError -> probe_failed, by design
-        if isinstance(value, list):
-            return len(cast("list[object]", value))
-        # int() raising on a non-numeric value is the probe_failed path.
-        return int(cast("int | str", value))
-
-    if check.kind == "csv_row_count":
-        import csv as _csv
-        import io as _io
-
-        reader = _csv.reader(_io.StringIO(body.decode("utf-8")))
-        rows = list(reader)
-        return max(0, len(rows) - 1)  # exclude header
-
-    if check.kind == "parquet_row_count":
-        import io as _io
-
-        import pyarrow.parquet as _pq  # pyright: ignore[reportMissingTypeStubs]  # pyarrow ships no stubs
-
-        return cast(_ParquetFileLike, _pq.ParquetFile(_io.BytesIO(body))).metadata.num_rows
-
-    raise ValueError(f"unhandled CompletenessCheck.kind={check.kind!r}")
 
 
 # ── Internals ───────────────────────────────────────────────────────────────

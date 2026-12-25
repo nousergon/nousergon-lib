@@ -110,22 +110,6 @@ rag-local-ann = [
     "pandas>=2.0",
     "pyarrow>=14.0",
 ]
-# Cross-encoder rerank dependency. Pulls torch + transformers + the
-# ~600MB BAAI bge-reranker-v2-m3 model on first use. Kept as a
-# separate extra so vector/hybrid-only consumers don't pay the install
-# cost.
-#
-# Every release below 5.6.0 is vulnerable (GHSA: a local model bypasses trust_remote_code).
-rerank = [
-    "sentence-transformers>=5.6.0",
-]
-# Parquet row-count completeness predicate (nousergon_lib.artifact_freshness
-# .check_completeness, config#3086, CompletenessCheck.kind="parquet_row_count").
-# Only the Parquet footer metadata is read (ParquetFile(...).metadata.num_rows
-# — no column materialization), but that still needs pyarrow importable.
-# Kept as its own extra so json_count_field/csv_row_count-only consumers of
-# check_completeness don't pull it.
-artifact-completeness-parquet = ["pyarrow>=14.0"]
 # The rubric check (nousergon_lib.pr_rubric) finds its block with a CommonMark parser.
 pr-body = ["markdown-it-py>=3.0"]
 dev = [
