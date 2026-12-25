@@ -1,6 +1,5 @@
-"""Tests for ``nousergon_lib.testing.debug_swallow_guard``
-(alpha-engine-config-I10226 — lift of ``crucible-executor``'s
-``tests/test_no_debug_only_swallows.py``, alpha-engine-config-I10031).
+"""Tests for ``nousergon_lib.testing.debug_swallow_guard`` — one copy of the
+guard, in place of the per-repo version it was lifted from.
 """
 
 from __future__ import annotations

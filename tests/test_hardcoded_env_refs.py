@@ -1,4 +1,4 @@
-"""Tests for scripts/hardcoded_env_refs.py (plan S-04, alpha-engine-config-I12492).
+"""Tests for scripts/hardcoded_env_refs.py.
 
 The guard is shrink-only: a count that rises is ``new``, a baseline entry that
 no longer reproduces is ``stale``, and ``--update`` can only lower the ceiling.

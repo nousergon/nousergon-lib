@@ -1,17 +1,11 @@
-"""Risk-adjusted performance statistics — descriptive measures of a return series.
+"""Risk-adjusted performance statistics for a periodic return series, stdlib only.
 
-Pure stdlib, data-source-agnostic. These *describe* the risk/return character of
-a return stream (no advice). Conventions follow standard institutional practice:
-periodic returns in, annualized risk-adjusted ratios out.
+These describe a return stream; they give no advice. Returns go in and
+annualized ratios come out, at ``periods_per_year`` periods a year.
 
-This module is the fleet's ONLY implementation of these statistics. A consumer
-that needs a variant takes it as an argument here — ``periods_per_year`` for a
-non-daily or non-annualized space — rather than re-deriving the arithmetic
-locally: independent copies hand-aligned to agree today are copies that drift
-tomorrow, and two functions computing "the same" statistic differently is how a
-1.83x Sortino error survives in production. Consumers that genuinely cannot call
-in (a vectorized 2-D kernel) carry a drift test against
-``tests/test_quant_riskstats_drift_corpus.py``'s CORPUS instead.
+This is the fleet's only implementation of these statistics. A consumer that
+needs a variant takes it as an argument here rather than re-deriving the
+arithmetic, so two copies cannot drift apart.
 """
 
 from __future__ import annotations
@@ -22,7 +16,7 @@ _TRADING_DAYS = 252
 
 
 def volatility(returns: list[float], *, periods_per_year: int = _TRADING_DAYS) -> float | None:
-    """Annualized volatility (sample stdev of periodic returns × √periods).
+    """Annualized volatility: sample stdev of periodic returns × √``periods_per_year``.
 
     None if fewer than two observations.
     """
@@ -41,8 +35,9 @@ def sharpe_ratio(
 ) -> float | None:
     """Annualized Sharpe ratio.
 
-    ``risk_free_rate`` is an annual rate; it's de-annualized to per-period before
-    computing excess returns. None if < 2 obs or zero volatility.
+    ``risk_free_rate`` is an annual rate; it is divided by ``periods_per_year``
+    before computing excess returns. None if fewer than two observations or zero
+    volatility.
     """
     if len(returns) < 2:
         return None
@@ -58,13 +53,9 @@ def sharpe_ratio(
 
 _FULL = "full"
 
-# The retired non-standard variant. Kept as a named constant ONLY so the
-# rejection below can name it: the RMS of below-target shortfalls over the
-# ``n_down`` below-target observations rather than over all n. It is larger than
-# the fleet convention by sqrt(n / n_down) and so systematically UNDERSTATES the
-# resulting Sortino, by an amount that varies with how many losing periods the
-# series happens to contain. The arithmetic is gone from this module and passing
-# the name now RAISES, so the convention cannot return by argument.
+# The rejected variant: the RMS of below-target shortfalls divided by the
+# below-target count instead of by all n, which understates the Sortino ratio by
+# sqrt(n / n_down). Its arithmetic is gone; passing the name raises.
 _RETIRED_DOWNSIDE = "downside"
 
 
@@ -74,36 +65,26 @@ def downside_deviation(
     target: float = 0.0,
     denominator: str = _FULL,
 ) -> float | None:
-    """Per-period downside deviation — the Sortino denominator, on its own.
+    """Per-period downside deviation: the Sortino denominator.
 
-    This is the single implementation of the downside-deviation maths for the
-    whole fleet. It is deliberately NOT annualized: annualization belongs to the
-    ratio (see :func:`sortino_ratio`), and several consumers work in a space
-    where a trading-day scale does not apply at all (per-date cross-sectional
-    IC, per-pick log alpha).
+    Not annualized; annualization belongs to the ratio (see
+    :func:`sortino_ratio`).
 
-    ``target`` is a **per-period** target expressed in the same units as
-    ``returns`` (0.0 = the standard MAR-of-zero). It is not de-annualized —
-    contrast :func:`sortino_ratio`'s ``risk_free_rate``, which is annual.
+    ``target`` is a per-period target in the same units as ``returns``, not
+    de-annualized — contrast :func:`sortino_ratio`'s ``risk_free_rate``.
 
-    ``denominator`` accepts exactly one value, ``"full"`` — the fleet
-    convention: the RMS of ``min(0, r - target)`` over **all n** observations,
-    above-target observations contributing an explicit zero. This is Sortino
-    (1991) / Satchell's definition.
+    ``denominator`` accepts only ``"full"``: the RMS of ``min(0, r - target)``
+    over all n observations, above-target ones contributing zero.
 
-    The parameter survives its own single value on purpose. ``"downside"`` (the
-    ``n_down`` denominator) was a live convention at four fleet call sites until
-    recently; naming it here and REJECTING it makes a reintroduction a loud
-    failure at every call site in every repo at once, which no per-repo source
-    grep can promise. Removing the parameter outright is tracked separately and
-    waits until no consumer passes it at all.
+    The parameter keeps a single legal value on purpose: naming ``"downside"``
+    and rejecting it makes a reintroduction fail loudly at every call site.
+    Removing the parameter waits until no caller passes it.
 
     Returns
     -------
     float | None
-        ``None`` if fewer than two observations; ``0.0`` when no observation is
-        below target (the sum of shortfalls is genuinely zero — a measured zero,
-        not an undefined one). Callers forming a RATIO out of this must still
+        ``None`` if fewer than two observations; ``0.0`` when nothing is below
+        target (a measured zero). A caller forming a ratio out of this must
         treat ``0.0`` as undefined; :func:`sortino_ratio` does.
 
     Raises
@@ -115,9 +96,7 @@ def downside_deviation(
         raise ValueError(
             f"denominator={_RETIRED_DOWNSIDE!r} is retired: it divides the sum of "
             "squared shortfalls by the below-target count, which understates "
-            "Sortino by sqrt(n / n_down). alpha-engine-config-I7271 pinned the "
-            "full-sample denominator for the whole fleet and -I7618/-I7638 "
-            f"converted the last call sites; pass {_FULL!r}."
+            f"Sortino by sqrt(n / n_down); pass {_FULL!r}."
         )
     if denominator != _FULL:
         raise ValueError(f"denominator must be {_FULL!r}, got {denominator!r}")
@@ -134,14 +113,14 @@ def sortino_ratio(
     periods_per_year: int = _TRADING_DAYS,
     denominator: str = _FULL,
 ) -> float | None:
-    """Annualized Sortino ratio — Sharpe but penalizing only downside deviation.
+    """Annualized Sortino ratio: Sharpe, penalizing only downside deviation.
 
-    Downside deviation is taken against the (de-annualized) risk-free target and
-    computed by :func:`downside_deviation`; ``denominator`` is passed straight
-    through and ``"full"`` is its only legal value — see that function.
+    Downside deviation runs against the de-annualized risk-free target and comes
+    from :func:`downside_deviation`; ``denominator`` is passed through, and
+    ``"full"`` is its only legal value.
 
-    None if < 2 obs or there is no downside deviation (a zero denominator makes
-    the ratio undefined, never infinite).
+    None if fewer than two observations or the downside deviation is zero (the
+    ratio is then undefined, never infinite).
     """
     if len(returns) < 2:
         return None
@@ -155,11 +134,11 @@ def sortino_ratio(
 
 
 def max_drawdown(values: list[float]) -> float | None:
-    """Maximum peak-to-trough decline of a value/level series, as a negative fraction.
+    """Maximum peak-to-trough decline of a value series, as a negative fraction.
 
-    Walks the running peak; returns the most negative ``(value/peak - 1)``
-    (e.g. ``-0.25`` = a 25% drawdown). 0.0 for a monotonically non-decreasing
-    series. None if fewer than two points or a non-positive peak is encountered.
+    The most negative ``(value/peak - 1)`` of the running peak; ``-0.25`` is a
+    25% drawdown, and a monotonically non-decreasing series gives 0.0. None if
+    fewer than two values or a non-positive peak is met.
     """
     if len(values) < 2:
         return None

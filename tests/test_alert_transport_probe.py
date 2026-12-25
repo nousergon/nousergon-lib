@@ -1,10 +1,8 @@
-"""Tests for the shared alert-transport liveness probe (alpha-engine-config-I9335/I9334).
+"""Tests for the shared alert-transport liveness probe.
 
-Lifted from `claude-code-config/laptop-checks/alert_transport_liveness.py`
-(claude-code-config-PR218, alpha-engine-config-I9209) on its second adoption —
-`shared-code-policy.md` §2. The laptop script becomes a thin wrapper around
-these functions; the assertions here are the ones every future substrate
-wrapper (GHA, Lambda, EC2) depends on.
+One copy in place of the per-substrate scripts, so each substrate's wrapper is
+thin: the assertions here are the ones every substrate wrapper (GHA, Lambda,
+EC2) depends on.
 """
 
 from __future__ import annotations
@@ -132,7 +130,7 @@ def test_probe_arrival_by_nonce_finds_exact_match():
         "events": [{"message": "nonce=abc123"}]
     }
     finding = atp.probe_arrival_by_nonce(
-        session, log_group="/alpha-engine/x", nonce="abc123",
+        session, log_group="/example/x", nonce="abc123",
         window_start=datetime.now(timezone.utc), timeout_s=1, poll_s=0,
     )
     assert finding["ok"] is True
@@ -148,7 +146,7 @@ def test_probe_arrival_by_nonce_missing_log_group_names_the_gap():
     session.client.return_value.exceptions.ResourceNotFoundException = _ResourceNotFound
     session.client.return_value.filter_log_events.side_effect = _ResourceNotFound("no group")
     finding = atp.probe_arrival_by_nonce(
-        session, log_group="/alpha-engine/missing", nonce="n",
+        session, log_group="/example/missing", nonce="n",
         window_start=datetime.now(timezone.utc), timeout_s=1, poll_s=0,
     )
     assert finding["ok"] is False
@@ -161,7 +159,7 @@ def test_probe_arrival_by_nonce_no_match_within_timeout(monkeypatch):
     session.client.return_value.filter_log_events.return_value = {"events": []}
     monkeypatch.setattr(atp.time, "sleep", lambda s: None)
     finding = atp.probe_arrival_by_nonce(
-        session, log_group="/alpha-engine/x", nonce="n",
+        session, log_group="/example/x", nonce="n",
         window_start=datetime.now(timezone.utc), timeout_s=0.01, poll_s=0,
     )
     assert finding["ok"] is False

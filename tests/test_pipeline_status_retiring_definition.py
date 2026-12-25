@@ -2,12 +2,11 @@
 image of ``test_pipeline_status_pending_definition.py`` for the REMOVE
 direction.
 
-alpha-engine-config-I11267. ``MorningEnrich`` / ``DataPhase1`` and their
-siblings across the three v1 SFs are being removed by the decoupled data
-cutover (``alpha-engine-config-I11269``, ``PR11263`` §6.2c), but
-``nousergon-data`` ``main`` still defines them until that PR merges (no
-earlier than 2026-09-23). Dropping their registry entries the moment removal
-is planned would redden ``crucible-dashboard``'s
+``MorningEnrich`` / ``DataPhase1`` and their siblings across the three v1
+SFs are being removed by the decoupled data cutover, but the pipeline
+definitions still declare them until that removal merges. Dropping their
+registry entries the moment removal is planned would redden
+``crucible-dashboard``'s
 ``test_every_substantive_state_has_registry_entry`` for the whole pre-cutover
 window. ``RETIRING_DEFINITION_STAGES`` keeps a retiring stage's registry
 entries in place while excluding it from the "a declared stage must exist in
@@ -60,7 +59,7 @@ def old_stage_declared(monkeypatch):
 @pytest.fixture
 def old_stage_retiring(old_stage_declared, monkeypatch):
     retiring = {k: dict(v) for k, v in RETIRING_DEFINITION_STAGES.items()}
-    retiring[EOD][OLD] = "alpha-engine-config-I11267 (test fixture)"
+    retiring[EOD][OLD] = "test fixture"
     monkeypatch.setattr(registry, "RETIRING_DEFINITION_STAGES", retiring)
     return retiring
 
@@ -123,8 +122,8 @@ def test_a_misspelled_stage_is_still_undefined_while_another_is_retiring(old_sta
 
 def test_arn_and_bare_name_resolve_the_same_retiring_set(old_stage_retiring):
     arn = f"arn:aws:states:us-east-1:000000000000:stateMachine:{EOD}"
-    # EOD already carries real retiring entries (alpha-engine-config-I11267);
-    # the fixture adds OLD alongside them.
+    # EOD already carries real retiring entries; the fixture adds OLD
+    # alongside them.
     assert retiring_definition_stages_for(arn) == retiring_definition_stages_for(EOD)
     assert OLD in retiring_definition_stages_for(EOD)
 
@@ -178,7 +177,7 @@ def test_a_cycle_missing_an_unmarked_stage_is_not_complete(old_stage_declared):
     assert shape.stages_missing == (OLD,)
 
 
-# ── The decoupled data cutover's retirement, completed (alpha-engine-config-I11269) ──
+# ── The decoupled data cutover's retirement, completed ──
 
 _RETIRED_BY_THE_CUTOVER = {
     "ne-weekly-freshness-pipeline": ("MorningEnrich", "DataPhase1"),
@@ -190,9 +189,9 @@ _RETIRED_BY_THE_CUTOVER = {
     ),
 }
 
-#: Where the stage that replaced the retired legs lives now. The post-close
-#: run was split after the cutover (nousergon-data-PR1996): its
-#: WaitForCollectionManifests moved, unrenamed, to the reconcile machine.
+#: Where the stage that replaced the retired legs lives now. One pipeline was
+#: split after the cutover: its WaitForCollectionManifests moved, unrenamed,
+#: to the reconcile machine.
 _REPLACEMENT_HOME = {
     "ne-postclose-trading-pipeline": "ne-postclose-reconcile-pipeline",
 }
@@ -223,13 +222,13 @@ def test_the_cutover_stages_keep_their_registry_entries_for_history(pipeline):
         assert stage in STATE_TO_ARCHIVE_PAGE, f"{pipeline}:{stage}"
 
 
-# ── The v1 weekly data copies, retiring (alpha-engine-config-I12271) ──
+# ── The v1 weekly data copies, retiring ──
 
 WEEKLY = "ne-weekly-freshness-pipeline"
 
-#: The Saturday cadence has skipped these since nousergon-data-PR2025
-#: (alpha-engine-config-I11832): v2 ``ne-data-collection-weekly`` is the one
-#: writer of D15/D16/D46. They are still in ``step_function.json``.
+#: The Saturday cadence skips these two v1 data copies, because the v2
+#: ``ne-data-collection-weekly`` is the one writer of D15/D16/D46. They are
+#: still in ``step_function.json``.
 _V1_DATA_COPIES = ("RAGIngestion", "DataPhase2")
 
 
@@ -256,7 +255,7 @@ def test_the_v1_weekly_data_copies_are_retiring_and_still_declared():
     for stage in _V1_DATA_COPIES:
         assert stage in spine, stage
         assert stage in retiring, stage
-        assert "I12271" in RETIRING_DEFINITION_STAGES[WEEKLY][stage]
+        assert RETIRING_DEFINITION_STAGES[WEEKLY][stage].strip()
         assert stage in STATE_TO_ARCHIVE_PAGE, stage
     # Nothing else in the weekly spine is excused this way.
     assert retiring == frozenset(_V1_DATA_COPIES)
@@ -270,7 +269,7 @@ def test_a_definition_that_still_has_the_v1_copies_is_not_stale_or_undefined():
 
 
 def test_a_definition_that_dropped_the_v1_copies_sees_the_markers_as_stale():
-    """I11832's follow-up removes the states; the owner's contract test must
+    """The follow-up change removes the states; the owner's contract test must
     then demand the release that drops them from the spine."""
     names = set(PIPELINE_STAGE_ORDER[WEEKLY]) - set(_V1_DATA_COPIES)
     assert undefined_spine_stages(WEEKLY, names) == ()
@@ -278,7 +277,7 @@ def test_a_definition_that_dropped_the_v1_copies_sees_the_markers_as_stale():
 
 
 def test_a_perfect_saturday_run_skipping_the_v1_copies_is_complete():
-    """The 2026-10-02 cycle graded not_clean missing exactly these two."""
+    """A run that skips exactly these two still counts as complete."""
     outcome = _weekly_run(_weekly_cadence_walk())
     assert not set(_V1_DATA_COPIES) & set(outcome.stages_missing)
     # Parity is NOT excused per execution (that is the cycle fold's job).

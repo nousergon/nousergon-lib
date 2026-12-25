@@ -214,6 +214,12 @@ class LockSource(_Section):
         return self
 
 
+def _in_home_folder(path: Path) -> bool:
+    """Whether systemd's `ProtectHome=yes` hides `path`."""
+    plain = Path(posixpath.normpath(str(path)))
+    return any(plain.is_relative_to(folder) for folder in ("/home", "/root", "/run/user"))
+
+
 Bytes = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*[KMG]$")]
 
 
@@ -232,6 +238,7 @@ class DeployUnit(_Section):
                 product=block.product, python=current / "venv/bin/python", root=block.root,
                 config=current / "config" / block.source.config.name,
                 memory_high=self.memory_high, memory_max=self.memory_max,
+                protect_home="no" if _in_home_folder(block.home) or _in_home_folder(block.root) else "yes",
             ),
             "timer": DEPLOY_TIMER.format(product=block.product, minutes=self.every_minutes),
         }
@@ -259,7 +266,7 @@ CacheDirectory=%N
 Environment=HOME=%C/%N TMPDIR=/var/tmp
 NoNewPrivileges=yes
 PrivateTmp=yes
-ProtectHome=yes
+ProtectHome={protect_home}
 ProtectSystem=strict
 ReadWritePaths={root} /etc/systemd/system
 MemoryHigh={memory_high}
@@ -367,15 +374,33 @@ class RepositorySettings(_Section):
     #: Tracked files or folders, relative to the root, allowed to name retired repositories, with reasons.
     retired_uses: dict[str, Annotated[str, StringConstraints(min_length=1)]] = {}
     #: `fnmatch` patterns of the files below the root whose change reaches every product, such as the one that pins
-    #: the checker itself. A file at the root always does.
+    #: the checker itself. A file at the root always does. Of a product's configuration only its `deploy.release` does.
     reaches_every_product: tuple[str, ...] = ()
 
 
-def reached(changed: Sequence[str], folders: Sequence[Path], repository: Path, every: Sequence[str]) -> set[Path]:
+def _release_moved(name: str, repository: Path, since: str) -> bool:
+    """Whether the change since then moves the release that this product configuration pins, or it is no such file."""
+    try:
+        before = run_command(["git", "-C", str(repository), "show", f"{since}:{name}"])
+        pins = [
+            cast(Mapping[str, Mapping[str, object]], safe_load_unique(text))["deploy"]["release"]
+            for text in (before, (repository / name).read_text(encoding="utf-8"))
+        ]
+    except (CommandFailed, OSError, KeyError, TypeError, yaml.YAMLError):
+        return True
+    return pins[0] != pins[1]
+
+
+def reached(
+    changed: Sequence[str], folders: Sequence[Path], repository: Path, since: str, every: Sequence[str]
+) -> set[Path]:
     """The product folders whose check can read a changed file: their own, one that their `check.yaml` names
-    after `{repository}/`, and all of them for a file at the root or one that `every` matches."""
-    if any("/" not in name or any(fnmatch.fnmatchcase(name, kind) for kind in every) for name in changed):
-        return set(folders)
+    after `{repository}/`, and all of them for a file at the root or one that `every` matches. A configuration
+    that `every` matches is there for the release it pins; the rest of it is its own product's."""
+    for name in changed:
+        shared = any(fnmatch.fnmatchcase(name, kind) for kind in every)
+        if "/" not in name or (shared and _release_moved(name, repository, since)):
+            return set(folders)
     found: set[Path] = set()
     for folder in folders:
         beside = repository / folder / "check.yaml"
@@ -492,7 +517,7 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
 
     def render_units(release: Path, directory: Path, run: Run) -> None:
         stated = release_block(release)
-        if stated.render:
+        if stated.render is not None:
             refuse_two_sources(release / "config", stated)
             _ = run(_filled(filled(stated.render, release), {"units": directory}))
             if stated.deploy_unit:
@@ -581,7 +606,8 @@ def reported_release(stdout: str) -> str | None:
 
 def refuse_two_sources(folder: Path, block: Deploy) -> None:
     static = (folder / "units").is_dir()
-    if static and block.render or not (static or block.render or block.deploy_unit):
+    rendered = block.render is not None
+    if static and rendered or not (static or rendered or block.deploy_unit):
         raise Refused("a deploy section takes exactly one unit source: units/ or render")
 
 
@@ -768,7 +794,7 @@ class _UvDeployer(Deployer):
 
 
 def check(config: Path, block: Deploy) -> None:
-    if block.render:
+    if block.render is not None:
         return refuse_two_sources(config.parent, block)
     with tempfile.TemporaryDirectory() as directory:
         static_units(config.parent, block, units := Path(directory) / "units")
@@ -856,7 +882,7 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             diff = run_command(["git", "-C", str(repository), "diff", "--name-only", "--no-renames", "-z", since, "--"])
             changed = [name for name in diff.split("\0") if name]
             every = (*settings.reaches_every_product, *([str(settings.deploy_alarm)] if settings.deploy_alarm else []))
-            due = reached(changed, folders, repository, every)
+            due = reached(changed, folders, repository, since, every)
             skipped = [folder for folder in folders if folder not in due]
             folders = [folder for folder in folders if folder in due]
 
@@ -1008,8 +1034,7 @@ def _check_product(
 
 
 def _check_deploy_home(block: Deploy, units: Mapping[str, list[str]]) -> None:
-    home = Path(posixpath.normpath(str(block.home)))
-    if not any(home.is_relative_to(parent) for parent in ("/home", "/root", "/run/user")):
+    if not _in_home_folder(block.home):
         return
     config = str(block.root / "current/config" / block.source.config.name)
     for unit, lines in units.items():

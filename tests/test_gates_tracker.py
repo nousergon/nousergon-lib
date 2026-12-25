@@ -350,7 +350,7 @@ def test_an_undelivered_headline_is_still_a_failure_after_a_good_post(monkeypatc
 
 
 # --------------------------------------------------------------------------
-# labels at creation, and dedup across closed issues (alpha-engine-config-I13712)
+# labels at creation, and dedup across closed issues
 
 
 def test_labels_ride_the_create_payload_only_when_given(monkeypatch):

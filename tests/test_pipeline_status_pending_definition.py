@@ -1,11 +1,10 @@
 """A spine stage declared ahead of its definition tolerates EITHER merge order.
 
-alpha-engine-config-I10762. ``LaunchEdgarPitFundamentalsDailySpot`` entered
-:data:`PIPELINE_STAGE_ORDER` (nousergon-lib-PR410) before any definition had
-it, and two PRs deadlocked: crucible-dashboard-PR860 (library pin bump) read
-``nousergon-data`` ``main`` and found no such state; nousergon-data-PR1702 (the
-state) ran the dashboard's tests on the dashboard's OLD pin. Each was red on
-the other's ``main``.
+A spine stage can enter :data:`PIPELINE_STAGE_ORDER` here before any
+definition has it. Two pull requests then deadlock: the consumer's pin bump
+reads the data repository's ``main`` and finds no such state, while the pull
+request that adds the state runs the consumer's tests on the consumer's OLD
+pin. Each is red on the other's ``main``.
 
 These are mutation tests: each one simulates the mirror PR's view by patching
 the registry and asserts the verdict that view must produce.
@@ -44,15 +43,15 @@ def new_stage_declared(monkeypatch):
 @pytest.fixture
 def new_stage_pending(new_stage_declared, monkeypatch):
     pending = {k: dict(v) for k, v in PENDING_DEFINITION_STAGES.items()}
-    pending[EOD][NEW] = "alpha-engine-config-I10762 (test fixture)"
+    pending[EOD][NEW] = "a tracking reference (test fixture)"
     monkeypatch.setattr(registry, "PENDING_DEFINITION_STAGES", pending)
     return pending
 
 
 def _definition(*, with_new: bool) -> set[str]:
-    # Subtract any REAL pending stages (alpha-engine-config-I11267 added
-    # WaitForCollectionManifests to EOD's own pending map) — this helper
-    # models "the live definition", which by construction does not yet
+    # Subtract any REAL pending stages (the live registry marks
+    # WaitForCollectionManifests as pending in EOD's own pending map) — this
+    # helper models "the live definition", which by construction does not yet
     # contain a stage the library declares ahead of its own definition.
     states = (set(PIPELINE_STAGE_ORDER[EOD]) | {"MarketHoursBlocked"}) - pending_definition_stages_for(EOD)
     return states | {NEW} if with_new else states
@@ -75,13 +74,13 @@ def test_unmarked_new_stage_is_undefined_against_a_definition_without_it(new_sta
 
 
 def test_consumer_first_order_is_not_red_when_the_stage_is_pending(new_stage_pending):
-    """Mirror of crucible-dashboard-PR860: pin bumped, definition not yet on main."""
+    """Mirror of the consumer side: pin bumped, definition not yet on main."""
     assert undefined_spine_stages(EOD, _definition(with_new=False)) == ()
     assert stale_pending_stages(EOD, _definition(with_new=False)) == ()
 
 
 def test_definition_first_order_is_not_red_for_a_consumer(new_stage_pending):
-    """Mirror of nousergon-data-PR1702 seen from a consumer on the pending pin."""
+    """Mirror of the definition side, seen from a consumer on the pending pin."""
     assert undefined_spine_stages(EOD, _definition(with_new=True)) == ()
 
 
@@ -98,7 +97,7 @@ def test_a_misspelled_stage_is_still_undefined_while_another_is_pending(new_stag
 
 def test_arn_and_bare_name_resolve_the_same_pending_set(new_stage_pending):
     arn = f"arn:aws:states:us-east-1:000000000000:stateMachine:{EOD}"
-    # >=, not ==: alpha-engine-config-I11267 declared a real pending entry
+    # >=, not ==: the registry declares a real pending entry
     # (WaitForCollectionManifests) for this pipeline too, alongside the
     # fixture's synthetic NEW.
     assert pending_definition_stages_for(arn) == pending_definition_stages_for(EOD)
@@ -156,10 +155,10 @@ def test_a_cycle_missing_an_unmarked_stage_is_not_complete(new_stage_declared):
     assert shape.stages_missing == (NEW,)
 
 
-# ── A spine stage named ``WaitFor*`` (alpha-engine-config-I11267 / I11269) ───
+# ── A spine stage named ``WaitFor*`` ─────────────────────────────────────────
 #
 # Every consumer's name-keyed guard (``test_wait_companions_in_json_are_in_
-# wait_grouping`` in crucible-dashboard and nousergon-data) requires EVERY
+# wait_grouping`` in the dashboard and data repositories) requires EVERY
 # ``WaitFor*`` state in a definition to have a WAIT_GROUPING row. A spine stage
 # that happens to carry that prefix (``WaitForCollectionManifests``, the
 # collection-readiness probe Task) therefore needs a row too — and the row has
@@ -178,7 +177,7 @@ def _wait_named_spine_stages() -> set[tuple[str, str]]:
 def test_there_is_a_wait_named_spine_stage_to_check():
     """Non-vacuity: the guard below must have something to grade. (The
     post-close WaitForCollectionManifests moved to the reconcile machine with
-    the post-close split, nousergon-data-PR1996.)"""
+    the post-close split.)"""
     assert ("ne-postclose-reconcile-pipeline", "WaitForCollectionManifests") in (
         _wait_named_spine_stages()
     )

@@ -470,13 +470,12 @@ class _BatchReads:
     """``read_batch`` expressed in terms of a stub's own ``read``.
 
     The production core issues ``lib.read_batch`` once per chunk of
-    ``READ_BATCH_CHUNK_SIZE`` (alpha-engine-config-I7812), so every stub
-    library here must serve that API or it would be testing a code path that
-    no longer exists. A fixture smaller than one chunk is still one call.
-    Real ArcticDB RETURNS a ``DataError`` for a failed symbol rather than
-    raising, and returns results in request order — both reproduced
-    faithfully, since a stub that raised instead would let a "failed symbol
-    treated as a frame" regression through.
+    ``READ_BATCH_CHUNK_SIZE``, so every stub library here must serve that API
+    or it would be testing a code path that no longer exists. A fixture
+    smaller than one chunk is still one call. Real ArcticDB RETURNS a
+    ``DataError`` for a failed symbol rather than raising, and returns results
+    in request order — both reproduced faithfully, since a stub that raised
+    instead would let a "failed symbol treated as a frame" regression through.
     """
 
     def read_batch(self, requests):
@@ -714,16 +713,17 @@ def test_load_macro_series_shares_normalization_with_universe(monkeypatch):
     assert df["Close"].tolist() == [1.0, 99.0]  # keep="last" then sort
 
 
-# ── one batch read, not N per-symbol reads (alpha-engine-config-I7812) ────────
+# ── one batch read, not N per-symbol reads ───────────────────────────────────
 
 
 def test_universe_read_issues_exactly_one_batch_call(monkeypatch):
-    """The whole point of I7812: 905 symbols cost ONE round of batched IO.
+    """The whole point of the batched read: a large universe costs ONE round
+    of IO.
 
     Pinned as a call COUNT because the regression this guards is invisible in
     the returned data — a per-symbol loop returns byte-identical frames and
-    simply takes 5.4x longer (462.5s -> 85.6s measured live 2026-08-20 over
-    the 905-symbol universe library). Nothing about the result would fail.
+    simply takes several times longer over a large universe library. Nothing
+    about the result would fail.
     """
     pd = pytest.importorskip("pandas")
     idx = pd.date_range("2025-01-01", periods=3, freq="D")
