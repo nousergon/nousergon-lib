@@ -633,11 +633,6 @@ class Watch:
             return None
         return watch if watch.release == release.name and time.time() < watch.until else None
 
-    @classmethod
-    def passed(cls, root: Path, release: Path) -> None:
-        if (watch := cls.read(root, release)) and watch.failed:
-            replace(watch, failed=0).write(root)
-
     def write(self, root: Path) -> None:
         write_record(self.path(root), json.dumps(asdict(self), sort_keys=True))
 
@@ -1286,6 +1281,7 @@ class Deployer:
                 self.report(left)
 
     def reconcile(self) -> tuple[str, str]:
+        self.watch()
         head = self.fetch()
         root = self.spec.root
         problem, unfinished = None, Activation.read(root)
@@ -1372,8 +1368,7 @@ class Deployer:
     def tend(self, release: Path) -> str | None:
         """Prove the current release live and still installed as it was when it was proven. One that
         is not converges again; that, or a worker that restarted since the last run in the same
-        boot, is a `problem` to publish even though the host is now well. Why a repair failed, if one did.
-        One that is installed as proven but unhealthy raises, and counts for its `Watch`."""
+        boot, is a `problem` to publish even though the host is now well. Why a repair failed, if one did."""
         root, proven, live = self.spec.root, Proof.read(self.spec.root), False
         try:
             seen = self.observe(release)
@@ -1385,16 +1380,7 @@ class Deployer:
             self.log("units", "drifted", release=release.name, reason=found)
             write_record(self.problem, f"{release.name[:12]} reinstalled after {found}")
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            if not (failed := self.begin(
-                Activation(release, release, linked(root / "previous"), now, origin_live_before=live)
-            )):
-                Watch.passed(root, release)
-            return failed
-        except Unproven as red:
-            if back := self.watched(release, reason(red)):
-                raise Unproven(f"{release.name[:12]} went bad after its activation ({reason(red)}){back}") from red
-            raise
-        Watch.passed(root, release)
+            return self.begin(Activation(release, release, linked(root / "previous"), now, origin_live_before=live))
         if seen.boot == proven.boot and seen.invocations != proven.invocations:
             workers = self.pin(release).units.workers
             units = [
@@ -1406,23 +1392,35 @@ class Deployer:
             seen.write(root)
         return None
 
-    def watched(self, release: Path, red: str) -> str | None:
-        """Count a run that found a watched release unhealthy, and at `WATCH_LIMIT` bring the one before it back.
-        What came of that, None when the release stays."""
-        root = self.spec.root
-        if not (watch := Watch.read(root, release)):
-            return None
+    def watch(self) -> None:
+        """Look at a watched release before anything else, because a run may end at any later step: count that it is
+        unhealthy, and at `WATCH_LIMIT` bring the one before it back. The run then goes on to the head as always."""
+        root, release = self.spec.root, linked(self.spec.root / "current")
+        if not release or not (watch := Watch.read(root, release)) or Activation.read(root):
+            return
+        origin = root / "releases" / watch.origin
+        self.refuse_foreign(release, origin)
+        try:
+            _ = self.observe(release)
+        except Drift:  # `tend` repairs it
+            return
+        except Unproven as failure:
+            red = reason(failure)
+        else:
+            if watch.failed:
+                replace(watch, failed=0).write(root)
+            return
         watch = replace(watch, failed=watch.failed + 1)
         watch.write(root)
         self.log("watch", "failed", release=release.name, failed=watch.failed, limit=WATCH_LIMIT, reason=red)
-        if watch.failed < WATCH_LIMIT:
-            return None
+        if watch.failed < WATCH_LIMIT or self.held(origin):
+            return
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        problem = self.begin(Activation(release, root / "releases" / watch.origin, None, now, phase="rolling_back",
-                                        origin_live_before=True))
+        failed = self.begin(Activation(release, origin, None, now, phase="rolling_back", origin_live_before=True))
         Watch.path(root).unlink()
         left = Activation.read(root)
-        return unsettled(left, problem) if left else f"; {watch.origin[:12]} is back"
+        back = unsettled(left, failed) if left else f"; {origin.name[:12]} is back"
+        write_record(self.problem, f"{release.name[:12]} went bad after its activation ({red}){back}")
 
     def begin(self, record: Activation, replaces: Activation | None = None) -> str | None:
         if replaces is not None:

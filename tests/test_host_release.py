@@ -449,7 +449,7 @@ def _upgraded(tmp_path: Path, watch_seconds: float) -> Host:
     return host
 
 
-def test_a_release_that_goes_bad_after_it_went_live_stays_live(tmp_path: Path) -> None:
+def test_a_release_that_goes_bad_in_two_runs_in_a_row_is_replaced_by_the_one_before_it_and_held(tmp_path: Path) -> None:
     host = _upgraded(tmp_path, 3600)
     assert host.published() == ["error"]
     assert (host.root / "current").resolve().name == host.commit  # one red run can be the host's
@@ -458,8 +458,7 @@ def test_a_release_that_goes_bad_after_it_went_live_stays_live(tmp_path: Path) -
     host.bad = {host.commit}
     assert host.published() == ["error"]  # not in a row
     assert (host.root / "current").resolve().name == host.commit
-    with pytest.raises(deploy.Unproven, match=r"^b{12} went bad after its activation \(.*\); a{12} is back$"):
-        _ = host.deployer().deploy()
+    assert host.published() == ["error"]
     assert (host.root / "current").resolve().name == "a" * 40
     assert host.running == str(host.root / "releases" / ("a" * 40) / "config/config.yaml")
     assert host.held(host.commit)
@@ -470,7 +469,7 @@ def test_a_release_that_goes_bad_after_it_went_live_stays_live(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(("watch_seconds", "later"), [(0, 0), (3600, 3601)], ids=["not watched", "after the watch"])
-def test_an_older_release_comes_back_onto_a_changed_database(
+def test_a_release_without_an_open_watch_is_never_rolled_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, watch_seconds: float, later: float
 ) -> None:
     host = _upgraded(tmp_path, watch_seconds)
@@ -480,7 +479,7 @@ def test_an_older_release_comes_back_onto_a_changed_database(
     assert (host.root / "current").resolve().name == host.commit
 
 
-def test_a_fix_gives_way_to_the_broken_release_it_replaced(tmp_path: Path) -> None:
+def test_a_fix_is_never_rolled_back_to_the_broken_release_it_replaced(tmp_path: Path) -> None:
     host = Host(tmp_path)
     host.installs = replace(host.installs, watch_seconds=3600)
     assert host.published() == ["ok"]
@@ -495,7 +494,7 @@ def test_a_fix_gives_way_to_the_broken_release_it_replaced(tmp_path: Path) -> No
     assert (host.root / "current").resolve().name == host.commit
 
 
-def test_a_rollback_to_a_staged_release_uninstalls_the_product(
+def test_a_release_is_never_rolled_back_to_a_staged_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = Host(tmp_path)
@@ -521,7 +520,7 @@ def test_a_rollback_to_a_staged_release_uninstalls_the_product(
     assert (host.root / "current").resolve().name == host.commit
 
 
-def test_a_refused_newer_head_changes_what_the_watch_counts(tmp_path: Path) -> None:
+def test_a_held_newer_head_does_not_change_what_the_watch_counts(tmp_path: Path) -> None:
     host = _upgraded(tmp_path, 3600)
     assert host.published() == ["error"]
     host.commit, host.bad = "c" * 40, {"c" * 40}
@@ -533,7 +532,32 @@ def test_a_refused_newer_head_changes_what_the_watch_counts(tmp_path: Path) -> N
     assert (host.root / "current").resolve().name == "a" * 40
 
 
-def test_a_fault_of_the_host_holds_the_release_that_was_watched(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stopped_at", ["fetch", "qualify", "admitted"])
+def test_a_run_that_ends_before_the_installed_release_is_proven_still_watches_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped_at: str
+) -> None:
+    host = _upgraded(tmp_path, 3600)
+    host.commit = "c" * 40
+
+    def stop(*_: object, **__: object) -> bool:
+        raise deploy.Refused(stopped_at)
+
+    monkeypatch.setattr(deploy.Deployer, stopped_at, stop)
+    assert [host.published() for _ in range(2)] == [["error"]] * 2
+    assert (host.root / "current").resolve().name == "a" * 40
+
+
+def test_the_newer_head_is_deployed_by_the_run_that_rolls_back(tmp_path: Path) -> None:
+    host = _upgraded(tmp_path, 3600)
+    assert host.published() == ["error"]
+    host.commit = "c" * 40
+    assert host.published() == ["error"]  # c runs, and what happened to b is reported once
+    assert (host.root / "current").resolve().name == "c" * 40
+    assert host.held("b" * 40)
+    assert host.published() == ["ok"]
+
+
+def test_a_watched_release_is_not_held_when_the_older_one_fails_too(tmp_path: Path) -> None:
     host = _upgraded(tmp_path, 3600)
     host.bad = {"a" * 40, "b" * 40}
     for _ in range(LIMIT + 2):
