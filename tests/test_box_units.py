@@ -297,7 +297,13 @@ SECRET = "hunter2-example-value"
     # A key that only ends near the word, a path and an SSM name are pointers, not secrets.
     ("GITHUB_TOKEN_FILE=/run/box-secrets/GITHUB_TOKEN API_KEY=/alpha/example/key "
      "HEALTHCHECKS_API_KEY=ssm:/example/key", "", "ok"),
+    # A credential's bare name, which the job looks up, and a reference are pointers too.
+    ("ROUTER_CREDENTIAL_SECRET=ROUTER_CONSUMER_EXAMPLE DB_PASS=$DB_PASS", "", "ok"),
+    (f"SENTRY_DSN={SECRET}", "", "attention"),
+    (f'"BROKER_URL=amqp://:{SECRET}@mq.example/"', "", "attention"),
     ("", "{world} (ignore_errors=no)", "attention"),
+    # A file others can read that holds settings and credential names only is fine.
+    ("", "{names} (ignore_errors=no)", "ok"),
     ("", "{private} (ignore_errors=no)", "ok"),
     ("", "{absent} (ignore_errors=yes)", "ok"),
     ("", "{absent} (ignore_errors=no)", "unknown"),
@@ -306,12 +312,14 @@ def test_a_unit_that_shows_a_credential_to_other_users_is_a_finding_that_never_r
     host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
     environment: str, files: str, state: str,
 ) -> None:
-    world, private = tmp_path / "world.env", tmp_path / "private.env"
+    world, private, names = tmp_path / "world.env", tmp_path / "private.env", tmp_path / "names.env"
     for path, mode in ((world, 0o644), (private, 0o600)):
-        path.write_text(f"TOKEN={SECRET}\n", encoding="utf-8")
+        path.write_text(f"# settings\nREGION=us-east-1\nTOKEN={SECRET}\n", encoding="utf-8")
         path.chmod(mode)
-    listed = "\n".join(f"EnvironmentFiles={line}" for line in
-                       files.format(world=world, private=private, absent=tmp_path / "absent").splitlines())
+    names.write_text("# settings\nREGION=us-east-1\nAPI_TOKEN=ROUTER_CONSUMER_EXAMPLE\n", encoding="utf-8")
+    names.chmod(0o644)
+    listed = "\n".join(f"EnvironmentFiles={line}" for line in files.format(
+        world=world, private=private, names=names, absent=tmp_path / "absent").splitlines())
     shown = RUNNING + f"\nEnvironment={environment}" + (f"\n{listed}" if listed else "")
     recorded(monkeypatch, "example-worker@one.service", "", shown)
     document, measured, secrets = box_units.read_units(CONFIG, NOW)
@@ -328,7 +336,7 @@ def test_two_environment_files_are_both_read(host: None, monkeypatch: pytest.Mon
     first, second = tmp_path / "first.env", tmp_path / "second.env"
     first.write_text("A=1\n", encoding="utf-8")
     first.chmod(0o600)
-    second.write_text("B=2\n", encoding="utf-8")
+    second.write_text(f"B_TOKEN={SECRET}\n", encoding="utf-8")
     second.chmod(0o644)
     recorded(monkeypatch, "example-worker@one.service", "", RUNNING + f"\nEnvironmentFiles={first} (ignore_errors=no)"
              f"\nEnvironmentFiles={second} (ignore_errors=no)")

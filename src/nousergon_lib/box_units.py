@@ -22,11 +22,14 @@ finished unit that nothing refers to. A template itself (``name@.service``, ``na
 its instances are kept. ``LastTriggerUSec`` is systemd's microseconds field, written
 ``@<microseconds>``; the other timestamps are ``@<seconds>``.
 
-A second measurement, ``unit-secrets``, is ``attention`` when a unit holds a credential where others can read it:
-a value in ``Environment=`` (a key ending in TOKEN, SECRET, PASSWORD, API_KEY or PRIVATE_KEY with a literal value,
-or a URL with its password), which ``systemctl show`` prints to every local user, or an ``EnvironmentFile`` that
-other users can read. A path or an SSM name as the value is a pointer, not a secret. The values are compared in
-memory only; the finding names the unit and the kind.
+A second measurement, ``unit-secrets``, is ``attention`` when a unit holds a literal credential where others can
+read it: in ``Environment=``, which ``systemctl show`` prints to every local user, or in an ``EnvironmentFile`` that
+other users can read. A literal credential is a URL with its password, or a value under a key that names one
+(ending in TOKEN, SECRET, SECRET_KEY, ACCESS_KEY, API_KEY, PRIVATE_KEY, PASSWORD, PASSWD, PASS or DSN) that is not a
+pointer. A pointer is a path, an SSM or ARN name, a credential's bare name (``ROUTER_CONSUMER_X``, which the job
+looks up) or a reference (``$VAR``, a ``%`` specifier). A file that others can read but holds no literal credential
+is fine; one that cannot be read leaves the measurement unknown. The values are compared in memory only; the
+finding names the unit and the kind.
 
 Command lines, environments and unit text are never printed or stored: one JSON line per
 step names only a count and a state.
@@ -43,7 +46,7 @@ import re
 import shlex
 import stat
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal, Protocol, cast
@@ -67,11 +70,13 @@ PROPERTIES = (
 #: The one property systemd writes once per value: ``EnvironmentFiles=<path> (ignore_errors=yes|no)``.
 REPEATED = frozenset({"EnvironmentFiles"})
 #: A key that names a credential, by its end only: ``GITHUB_TOKEN`` is one, ``GITHUB_TOKEN_FILE`` is a pointer.
-SECRET_KEY = re.compile(r"(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY)$", re.IGNORECASE)
-#: A URL that carries its own password: ``scheme://user:password@host``.
-URL_PASSWORD = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
-#: A value that points at a secret rather than holding it: a path, or an SSM parameter name.
-POINTER = re.compile(r"^(?:/|\./|~/|ssm:|arn:)")
+SECRET_KEY = re.compile(r"(?:TOKEN|SECRET|SECRET_KEY|ACCESS_KEY|API_KEY|PRIVATE_KEY|PASSWORD|PASSWD|PASS|DSN)$",
+                        re.IGNORECASE)
+#: A URL that carries its own password: ``scheme://user:password@host``, the user possibly empty.
+URL_PASSWORD = re.compile(r"://[^/\s:@]*:[^\s@]+@")
+#: A value that points at a secret rather than holding it: a path, an SSM or ARN name, a credential's bare name in
+#: capitals, or a variable or systemd specifier reference.
+POINTER = re.compile(r"^(?:/|\./|~/|ssm:|arn:|[A-Z][A-Z0-9_]*$|\$\{?\w+\}?$|%[a-zA-Z]$)")
 #: What systemd and the kernel write for a value they do not give.
 MISSING = frozenset({"", "[not set]", "infinity", "18446744073709551615"})
 #: Properties whose ``@<n>`` is microseconds, as systemd's ``USec`` suffix says.
@@ -281,22 +286,35 @@ def _blocks(answer: str) -> list[dict[str, str]]:
     return blocks
 
 
-def _secret_findings(values: Mapping[str, str]) -> tuple[list[str], bool]:
-    """What in one unit exposes a credential, by kind only, and whether every part could be read.
-
-    A value in ``Environment=`` is a finding whatever any file's mode: ``systemctl show`` prints it to every local
-    user. An environment file that others can read is one too. Values are compared here and never kept."""
-    found: list[str] = []
-    readable = True
-    try:
-        pairs = shlex.split(values.get("Environment", ""))
-    except ValueError:
-        pairs, readable = [], False
+def _holds_credential(pairs: Iterable[str]) -> bool:
+    """Whether any ``KEY=value`` holds a literal credential. The values are compared here and never kept."""
     for pair in pairs:
         key, _, value = pair.partition("=")
         if URL_PASSWORD.search(value) or (SECRET_KEY.search(key) and value and not POINTER.match(value)):
+            return True
+    return False
+
+
+def _file_holds_credential(path: str) -> bool:
+    """Whether an environment file holds a literal credential, read as systemd reads one: ``KEY=value`` lines."""
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    return _holds_credential(
+        pair for line in lines if line.strip() and not line.lstrip().startswith(("#", ";"))
+        for pair in shlex.split(line.strip().removeprefix("export "))[:1])
+
+
+def _secret_findings(values: Mapping[str, str]) -> tuple[list[str], bool]:
+    """What in one unit exposes a credential, by kind only, and whether every part could be read.
+
+    A literal credential in ``Environment=`` is a finding whatever any file's mode: ``systemctl show`` prints it to
+    every local user. One in an environment file that others can read is one too."""
+    found: list[str] = []
+    readable = True
+    try:
+        if _holds_credential(shlex.split(values.get("Environment", ""))):
             found.append("credential in Environment=")
-            break
+    except ValueError:
+        readable = False
     for line in values.get("EnvironmentFiles", "").splitlines():
         path, _, flags = line.strip().partition(" (")
         if not path:
@@ -309,8 +327,13 @@ def _secret_findings(values: Mapping[str, str]) -> tuple[list[str], bool]:
         except OSError:
             readable = False
             continue
-        if mode & stat.S_IROTH:
-            found.append("environment file readable by other users")
+        if not mode & stat.S_IROTH:
+            continue
+        try:
+            if _file_holds_credential(path):
+                found.append("credential in an environment file readable by other users")
+        except (OSError, UnicodeDecodeError, ValueError):
+            readable = False
     return found, readable
 
 
