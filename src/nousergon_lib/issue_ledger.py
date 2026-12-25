@@ -10,7 +10,9 @@ started enters with its close, so that its proof is looked for too; one closed a
 ``ignored_authors`` are left out. The first run takes every open issue whose history holds such a start; an issue that
 closed before that run stays out.
 
-**Where an item stands** is worked out from its whole GitHub history on every run, so a missed event repairs itself:
+**Where an item stands** is worked out from its whole GitHub history, so a missed event repairs itself. A run reads the
+history of each item that is in progress or that something touched since the last run. The first run of each UTC day
+reads every item, also the waiting ones that nothing touched:
 
 ==================  ============================================================================================
 open                ``in progress`` while someone holds it and its issue or pull request changed within ``quiet_hours``;
@@ -617,8 +619,25 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
                 reading.add(one)
         return found
 
+    # GitHub counts every request against one hourly limit, which this shares with others.
+    daily = since is None or (since + OVERLAP).date() != now.date()
+
+    def untouched(row: Row, one: Thing | None) -> bool:
+        """Whether a waiting item can only stand where it stood: it, its pull requests and its claim are as they were."""
+        if daily or since is None or row.state != WAITING or row.waits_for == SUB_ISSUES or row.key in claimed or any(
+                pull.updated >= since for pull in reading.naming.get(row.key, {}).values()):
+            return False
+        closed = row.waits_for in NOT_OPEN
+        if one is None:  # in no list, as expected of one that was closed or gone before the last run
+            return closed
+        return (one.updated < since and one.is_open is not closed
+                and (one.id, one.key, _track(one, settings)) == (row.item, row.key, row.track))
+
+    settled = {row.item for row in rows.values()
+               if untouched(row, reading.ids.get(row.item) or reading.things.get(row.key))}
     # Items on the ledger, found by id, by place, or by asking GitHub, which follows a move to another repository.
-    homeless = {row.item: row.key for row in rows.values() if row.state not in ENDED and row.item not in reading.ids}
+    homeless = {row.item: row.key for row in rows.values()
+                if row.state not in ENDED and row.item not in reading.ids and row.item not in settled}
     asked = fetch(homeless.values())
     items: dict[str, Thing | None] = {}
     for row in rows.values():
@@ -694,7 +713,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         return moves(row, item_id, item.key, item.kind, _track(item, settings),
                      tuple(sorted(str(pull.key) for pull in named)), begun[0], to)
 
-    return reading, [move for made in pool.map(look, items) for move in made]
+    return reading, [move for made in pool.map(look, [item for item in items if item not in settled]) for move in made]
 
 
 def read_tracks(github: GitHub, settings: Settings, now: datetime,
@@ -853,7 +872,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     ended = datetime.now(timezone.utc)
     return [
         Measurement(key="books", state="attention" if wrong else "ok",
-                    detail=detail if wrong else f"{len(rows)} items agree with GitHub in {len(covered)} repositories",
+                    detail=detail if wrong else f"{len(rows)} items agree with GitHub in {len(covered)} repositories, "
+                           f"{github.reads} requests",
                     observed_at=ended, max_age=MAX_AGE, final_at=now),
         *(Measurement(key=key, state="ok", detail=f"{value:g}", value=value, observed_at=ended, max_age=MAX_AGE, final_at=now)
           for key, value in counts.items())]
