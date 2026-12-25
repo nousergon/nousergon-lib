@@ -129,8 +129,7 @@ class TransactionCostModel:
         sigma: float | None = None,
         ref_sigma: float | None = None,
     ) -> float:
-        """Round-trip (enter + exit) cost in bps at a reference ``notional`` —
-        the headline ``expected_cost_bps`` for a tradeability score. A buy then
+        """Round-trip (enter + exit) cost in bps at a reference ``notional``. A buy then
         a sell is two same-side applications, so this is ``2 × per_side_bps``."""
         return 2.0 * self.per_side_bps(
             notional, adv_dollar, sigma=sigma, ref_sigma=ref_sigma

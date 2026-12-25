@@ -116,14 +116,6 @@ GATE_DUE_LABEL = "gate-due"
 #: (``gate:decision``) is owned by a human again, marker or not.
 RULING_PENDING_LABEL = "ruling:pending-exec"
 
-#: CI check names (from gh pr checks --json name) that are expected to
-#: fail on PR branches for structural reasons. Updated when new drift
-#: guards or known-failing check patterns are added.
-_KNOWN_EXPECTED_RED_CHECKS: frozenset[str] = frozenset({
-    "iam-drift",
-    "drift-detection",
-})
-
 #: Tier order, cheapest first. Unlabeled issues default to "mid".
 TIERS = ("low", "mid", "high")
 

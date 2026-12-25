@@ -1,4 +1,4 @@
-"""Tests for nousergon_lib/quant/attribution.py — Brinson-Fachler + Cariño linking."""
+"""Tests for nousergon_lib/quant/attribution.py — Brinson-Fachler."""
 
 
 import pytest
@@ -63,8 +63,3 @@ class TestBrinsonFachler:
         res = brinson_fachler(dict(w), dict(r), dict(w), dict(r))
         assert res.active_return == pytest.approx(0.0)
         assert res.total_effect == pytest.approx(0.0)
-
-
-class TestCarinoLinking:
-    def _period(self, wp, rp, wb, rb):
-        return brinson_fachler(wp, rp, wb, rb)
