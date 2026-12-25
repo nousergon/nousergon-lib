@@ -219,8 +219,12 @@ class Place:
 
 
 def _python_sources(root: Path, required: Optional[set[str]] = None) -> Iterator[tuple[str, str]]:
-    """Each readable Python file's path and text, as jscpd must see it. An unreadable required file is an error."""
-    for name in _python_files(root):
+    return _texts(root, _python_files(root), required)
+
+
+def _texts(root: Path, names: Iterable[str], required: Optional[set[str]]) -> Iterator[tuple[str, str]]:
+    """Each readable file's path and text, as jscpd must see it. An unreadable required file is an error."""
+    for name in names:
         data = (root / name).read_bytes()
         problem = f"over the {_MAX_BYTES} byte scan limit" if len(data) > _MAX_BYTES else ""
         text = ""
@@ -327,30 +331,33 @@ def _configuration(names: Iterable[str], patterns: Sequence[str]) -> list[str]:
 
 
 def _repeated(
-    tree: Path, patterns: Sequence[str], limits: Mapping[str, int], scratch: Path
+    tree: Path, patterns: Sequence[str], limits: Mapping[str, int], scratch: Path, required: set[str]
 ) -> dict[tuple[str, int], tuple[str, str]]:
     """Each configuration line, by file and number, inside a block that the tree holds twice: its text and the
-    file of another copy. Only the chosen files are copied, so the tree cannot configure jscpd."""
-    names = _configuration(_files(tree), patterns)
+    file of another copy. Blank lines are left out, so they count toward no size. Only the chosen files are
+    copied, so the tree cannot configure jscpd."""
+    sources = [
+        (name, [(number, line.strip()) for number, line in enumerate(text.split("\n"), 1) if line.strip()], text)
+        for name, text in _texts(tree, _configuration(_files(tree), patterns), required)
+    ]
     report_path = scratch / "jscpd-report.json"
     report_path.unlink(missing_ok=True)
-    texts = [(tree / name).read_text(encoding="utf-8", errors="replace").replace("jscpd:", "jscpd_") for name in names]
     options = f"--reporters json --silent --absolute --no-gitignore --mode weak --max-size {2 * _MAX_BYTES}".split()
     sizes = ["--min-lines", str(limits["minLines"]), "--min-tokens", str(limits["minTokens"])]
     with TemporaryDirectory(prefix="jscpd-", dir=scratch) as temporary:
         root = Path(temporary).resolve()
-        for number, (name, text) in enumerate(zip(names, texts)):
-            (root / f"{number:09}.{_FORMATS[PurePosixPath(name).suffix[1:]]}").write_text(text, encoding="utf-8")
+        for number, (name, _, text) in enumerate(sources):
+            filled = "".join(f"{line}\n" for line in text.split("\n") if line.strip())
+            (root / f"{number:09}.{_FORMATS[PurePosixPath(name).suffix[1:]]}").write_text(filled, encoding="utf-8")
         formats = ["--formats-exts", "ini:ini;hcl:hcl;yaml:yaml;json:json"]
         _run(["jscpd", *options, *sizes, *formats, "--output", str(scratch), str(root)], scratch)
     held: dict[tuple[str, int], tuple[str, str]] = {}
     for clone in json.loads(report_path.read_text(encoding="utf-8"))["duplicates"]:
         sides = [(int(Path(side["name"]).stem), side) for side in (clone["firstFile"], clone["secondFile"])]
         for (number, side), (other, _) in (sides, sides[::-1]):
-            for line in range(side["start"], side["end"] + 1):
-                text = texts[number].split("\n")[line - 1].strip()
-                if text:
-                    held.setdefault((names[number], line), (text, names[other]))
+            name, lines, _ = sources[number]
+            for line, text in lines[side["start"] - 1 : side["end"]]:
+                held.setdefault((name, line), (text, sources[other][0]))
     return held
 
 
@@ -490,7 +497,7 @@ def compare(
         minimum = int(str(jscpd["minLines"]))
         findings = [row for row in _new_duplicates(before, after, allowed, minimum) if row.file in changed_set]
         if configuration and repeats:
-            old, new = (_repeated(tree, configuration, repeats, scratch) for tree, _ in trees)
+            old, new = (_repeated(tree, configuration, repeats, scratch, needed) for tree, needed in trees)
             findings.extend(row for row in _new_repeats(old, new, repeats["minLines"]) if row.file in changed_set)
         findings.extend(_new(*(_semgrep(tree, rules, scratch, required) for tree, required in trees)))
         # The action installs actionlint only for a change that adds or edits a workflow, so a deleted one is not read.
@@ -603,7 +610,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             vulture_exclude=config["vulture"].get("exclude", ()),
             vulture_report=config["vulture"].get("report"),
             configuration=args.configuration.split(),
-            repeats=config["repeats"],
+            repeats=config["repeats"] if args.configuration.strip() else None,
         )
 
     if args.repo is None:
