@@ -916,6 +916,9 @@ def test_a_word_in_a_name_a_description_or_a_dimension_is_not_a_red_line(path: s
     ("scripts/check_x.sh", '  fail "missing"', "", [3]),
     ("infrastructure/x.tf", "", '      Resource = "arn:aws:s3:::example/*"', [1]),
     ("infrastructure/x.tf", "", '  description = "x"\n  policy = jsonencode({ Effect = "Allow" })', [1]),
+    # The Cut fat thread's case: the same ARN is no grant as a dimension, and still one in a policy of the same file.
+    ("infrastructure/x.tf", "", '  dimensions = { StateMachineArn = "arn:aws:states:r:1:stateMachine:p" }\n'
+     '      Resource = "arn:aws:states:r:1:stateMachine:p"', [1]),
     ("scripts/x.sh", "", "aws s3 rb s3://example --force", [4]),
     ("scripts/x.py", "", 'cur.execute("TRUNCATE TABLE runs")', [4]),
 ])
