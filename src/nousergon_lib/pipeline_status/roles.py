@@ -1,22 +1,21 @@
 """The ``pipeline_role`` vocabulary — one classification, fleet-wide.
 
 Every Step Functions execution in the fleet carries a ``pipeline_role`` on
-its input JSON (the "Option-D taxonomy", 2026-05-25). Consumers resolve
-"what is this pipeline's current state" by filtering executions to a set of
-roles: the cadence run, plus whatever overlays may legitimately stand in for
-it. That filter is the reason this module exists.
+its input JSON. Consumers resolve "what is this pipeline's current state"
+by filtering executions to a set of roles: the cadence run, plus whatever
+overlays may legitimately stand in for it. That filter is the reason this
+module exists.
 
-**The failure this closes** (alpha-engine-config#5590, 2026-07-29): roles are
-minted in PRODUCER repos (``nousergon-data``'s SF JSONs, ``crucible-executor``'s
-daemon, EventBridge inputs) and were allow-listed by hand in CONSUMER repos.
-An unknown role does not raise anywhere — the newest-first role walk simply
-skips it — so adding ``exercise`` to the post-close SF left the dashboard's
-weekly row reporting a FAILED execution from four days earlier while an
-exercise run was live. Silent, and indistinguishable from a healthy read.
+**The failure this closes.** Roles are minted in PRODUCER repos (the state
+machine JSONs and daemon inputs that launch each execution) and were
+allow-listed by hand in CONSUMER repos. An unknown role does not raise
+anywhere — the newest-first role walk simply skips it — so adding an
+``exercise`` run to a pipeline left the dashboard's weekly row reporting a
+FAILED execution from four days earlier while the exercise run was live.
+Silent, and indistinguishable from a healthy read.
 
 With the vocabulary here, a producer repo's contract test fails at MINT
-time (see ``nousergon-data/tests/test_pipeline_role_vocabulary.py``) and
-consumers import these sets instead of re-declaring them.
+time and consumers import these sets instead of re-declaring them.
 
 **The buckets, and why the split is load-bearing:**
 
@@ -27,12 +26,11 @@ consumers import these sets instead of re-declaring them.
     after its scheduled run failed. A consumer may let one of these clear a
     failed cadence verdict.
 ``EXERCISE_ROLES``
-    Synthetic runs of a real pipeline for iteration/debugging — currently
-    the post-close-chained daily exercise run (alpha-engine-config#5489).
+    Synthetic runs of a real pipeline for iteration/debugging.
     **Never a member of RECOVERY_ROLES**, and the separation is a binding
     invariant, not a taste call: an exercise run is not the cycle's
-    deliverable, so letting a Tuesday exercise SUCCESS mark the week's
-    cadence COMPLETE would hide a failed Saturday belief refresh behind a
+    deliverable, so letting a mid-week exercise SUCCESS mark the week's
+    cadence COMPLETE would hide a failed weekend belief refresh behind a
     green dot. Exercise runs get their own surface.
 ``ADHOC_ROLES``
     Everything operator-initiated that must never displace a cadence
@@ -42,23 +40,23 @@ An execution with NO role is legitimate and common (untagged manual runs) —
 absence is not a vocabulary violation. Only a non-empty role outside
 :data:`ALL_ROLES` is.
 
-**Not modelled here:** the Saturday-SF-watch dispatcher's "fast-path rerun"
-is NOT its own role — it re-submits the failed execution's own input
-verbatim, so it carries whatever cadence role was already there and is
-identified by its execution-name prefix instead.
+**Not modelled here:** a watch dispatcher's "fast-path rerun" is NOT its own
+role — it re-submits the failed execution's own input verbatim, so it
+carries whatever cadence role was already there and is identified by its
+execution-name prefix instead.
 """
 
 from __future__ import annotations
 
-# Cron-triggered cadence runs: ne-weekly-freshness (weekly),
-# ne-preopen-trading (daily), ne-postclose-trading and
-# ne-postclose-reconcile (both eod — the reconcile machine is started with
-# pipeline_role "eod" by nousergon-data's alpha-engine-eod-backstop).
+# Cron-triggered cadence runs: one weekly pipeline and the daily and
+# end-of-day trading pipelines. A reconcile machine is started with
+# pipeline_role "eod" by the same end-of-day backstop that starts the
+# post-close trading machine.
 CADENCE_ROLES = frozenset({"weekly", "daily", "eod"})
 
 # Overlays that may complete a cadence cycle after its scheduled run failed.
-# ``watch-rerun`` is nousergon-data ``scripts/weekly_sf_rerun.py``'s emitted
-# role; ``recovery`` is the general operator/agent convention.
+# ``watch-rerun`` is emitted by the weekly rerun script; ``recovery`` is the
+# general operator/agent convention.
 RECOVERY_ROLES = frozenset({"watch-rerun", "recovery"})
 
 # Synthetic exercise runs — real pipeline, real writes, but a debugging

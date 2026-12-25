@@ -62,16 +62,14 @@ class _Boto3Module(Protocol):
     def client(self, service_name: str, *, region_name: str | None) -> object: ...
 
 
-# Failure-cause truncation — kept verbatim with sf-telegram-notifier
-# (alpha-engine-data/infrastructure/lambdas/sf-telegram-notifier/index.py
-# line 69) so the email + Telegram + page channels render byte-identical
-# cause snippets.
+# Failure-cause truncation — the same limit the notifier Lambda uses, so
+# the email + Telegram + page channels render byte-identical cause snippets.
 _CAUSE_MAX_CHARS = 280
 
 # Bounds the ``getExecutionHistory`` page size. The Weekly Freshness SF emits
-# ~600-800 history events on a clean run; the page-25 SLA is one round-trip
-# per poll, so we want enough headroom not to paginate but not so much we
-# load 100k events for a one-state-failed execution. 1000 is what
+# ~600-800 history events on a clean run; the page runs one round-trip per
+# poll, so we want enough headroom not to paginate but not so much we load
+# 100k events for a one-state-failed execution. 1000 is what
 # states:GetExecutionHistory's MaxResults caps at anyway.
 _HISTORY_PAGE_SIZE = 1000
 
@@ -280,12 +278,11 @@ class PipelineExecutionSummary(BaseModel):
     #: only when the response carries none of the three.
     #:
     #: Prefer this over ``start_utc`` whenever executions are grouped into
-    #: cycles. Measured 2026-08-15: the weekly pipeline's recovery reruns for
-    #: run_date 2026-08-15 started at 20:21 US/Pacific — 2026-08-16 in UTC — so
-    #: a start-date key splits that cycle in two and the half holding the
-    #: recovery run reads as a standalone success. The INPUT wins over the
-    #: name for exactly that case: ``watch-rerun-2026-08-16-4`` is named for
-    #: the date it ran ON and carries the date it ran FOR.
+    #: cycles. The weekly pipeline's recovery reruns for one run date can
+    #: start after midnight UTC, so a start-date key splits that cycle in two
+    #: and the half holding the recovery run reads as a standalone success.
+    #: The INPUT wins over the name for exactly that case: an execution can
+    #: be named for the date it ran ON while carrying the date it ran FOR.
     run_date: str | None = None
 
 
@@ -343,14 +340,11 @@ def _sfn_client(any_sfn_arn: str) -> SFNClient:
 def _paged_execution_history(client: SFNClient, execution_arn: str) -> list[Mapping[str, object]]:
     """Every history event for one execution, following ``nextToken`` to the end.
 
-    A single 1000-event page is not the history — measured 2026-08-21, the
-    scheduled ``ne-weekly-freshness-pipeline`` run of 2026-08-15 carries
-    **6715** events, so the first page ends a quarter of the way through
-    ``MorningEnrich``'s poll loop. Reading only that page understates the
-    set of states entered and names the wrong terminal state, which is the
-    same blindness alpha-engine-config-I8045 is closing at the verdict
-    layer: a real run whose history is truncated reads as a run that did
-    nothing.
+    A single 1000-event page is not the history — a scheduled weekly run of a
+    long pipeline carries thousands of events, so the first page can end a
+    quarter of the way through a state's poll loop. Reading only that page
+    understates the set of states entered and names the wrong terminal state:
+    a real run whose history is truncated reads as a run that did nothing.
 
     There is no partial-read mode. A caller that cannot afford the pages
     must not be making a claim about what the execution did.
@@ -383,9 +377,9 @@ def _paged_execution_history(client: SFNClient, execution_arn: str) -> list[Mapp
 def _failure_cause_from(describe_resp: Mapping[str, object]) -> str:
     """Extract + truncate the failure cause from DescribeExecution response.
 
-    Mirrors sf-telegram-notifier's ``_failure_cause_from`` (lines 125-136)
-    BYTE-FOR-BYTE so the email body + Telegram message + page cell all
-    render the same snippet. Truncation policy: 280 chars max, ``…``
+    The notifier Lambda builds the snippet the same way — same error/cause
+    join, same truncation — so the email body + Telegram message + page cell
+    all render the same snippet. Truncation policy: 280 chars max, ``…``
     appended on overflow.
     """
     error_value = describe_resp.get("error")
@@ -1008,9 +1002,9 @@ def _denied_role_hint(exc: Exception) -> str:
     IAM's own error text always names the calling principal — this repo
     should never hardcode a guess at which role that is (a hardcoded
     "dashboard EC2 role" sent every reader to the wrong role when the
-    denied principal was actually ``example-evaluator-role``;
-    alpha-engine-config-I8080). Falls back to a role-agnostic instruction
-    when the message shape doesn't match (e.g. a mocked/synthetic error).
+    denied principal was actually a different one). Falls back to a
+    role-agnostic instruction when the message shape doesn't match (e.g. a
+    mocked/synthetic error).
     """
     text = str(exc)
     m = _ASSUMED_ROLE_RE.search(text) or _IAM_ROLE_RE.search(text)
@@ -1046,7 +1040,7 @@ def _raise_for_boto_error(exc: Exception, action: str) -> NoReturn:
     ) from exc
 
 
-# ── Cycle-level reliability (alpha-engine-config-I6919) ───────────────────
+# ── Cycle-level reliability ───────────────────────────────────────────────
 
 
 _RUN_DATE_IN_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})")
@@ -1062,8 +1056,7 @@ def _extract_run_date(describe_resp: Mapping[str, object]) -> str | None:
     "no cycle" and destroy the attempts-per-cycle count, which is the whole
     metric.
 
-    **The third source, and why it is not a guess** (``alpha-engine-config-I8216``).
-    Measured 2026-08-22 against ``ne-weekly-freshness-pipeline``: every
+    **The third source, and why it is not a guess.** Every
     ``pipeline_role: weekly`` execution carries ``run_date: None`` in its input
     and an opaque UUID name, because EventBridge passes no ``run_date`` — the
     state machine's own ``InitializeInput`` Pass state stamps it, from
@@ -1073,17 +1066,16 @@ def _extract_run_date(describe_resp: Mapping[str, object]) -> str | None:
 
     So the value exists in the execution's STATE, not in its input or name, and
     a two-source reader returns None for exactly the executions that ARE the
-    cadence. On 2026-08-22 that made the cycle read as three ``watch-rerun``
-    executions at 1/16 spine stages and hid the 02:00 scheduled run that
-    reached 14/16.
+    cadence, so a cycle reads as a handful of ``watch-rerun`` executions at a
+    shallow depth while the scheduled run that went deepest is hidden.
 
     Deriving it from ``startDate`` is the IDENTICAL derivation the state
     machine performs on the IDENTICAL field, so it reproduces the value the
     execution itself used as its artifact key. ``startDate`` is normalised to
     UTC first, because ``States.StringSplit`` on ``$$.Execution.StartTime``
     splits a UTC ISO string — a local-time conversion produces an off-by-one on
-    the 02:00 UTC scheduled runs specifically, which are the exact executions
-    this recovers.
+    the scheduled runs that start near midnight UTC specifically, which are the
+    exact executions this recovers.
 
     Returns None only when the response carries no ``startDate`` either — a
     ``ListExecutions``/``DescribeExecution`` response always does, so in
@@ -1152,14 +1144,14 @@ def read_reliability_window(
 ) -> ReliabilityWindow:
     """Cycle-level reliability for a Step Function — the progress surface.
 
-    Answers "are we making progress or looping" (alpha-engine-config-I6919),
-    which no red/green surface can: it groups executions into cycles by run
-    date, counts attempts-to-success, measures how deep each cycle got, and
-    labels every failure cause new or a repeat of an earlier cycle's.
+    Answers "are we making progress or looping", which no red/green surface
+    can: it groups executions into cycles by run date, counts
+    attempts-to-success, measures how deep each cycle got, and labels every
+    failure cause new or a repeat of an earlier cycle's.
 
     ``scan_limit`` is deliberately larger than ``max_cycles``: a bad cycle
-    can carry 16 attempts (measured 2026-07-26), so scanning only
-    ``max_cycles`` executions would return two cycles and call it twenty.
+    can carry a dozen or more attempts, so scanning only ``max_cycles``
+    executions would return two cycles and call it twenty.
 
     Costs one ``ListExecutions`` page walk plus one ``DescribeExecution`` and
     one ``GetExecutionHistory`` per execution scanned — O(scan_limit) calls,
@@ -1206,15 +1198,15 @@ def read_reliability_window(
     def _cycle_key_of(summary: PipelineExecutionSummary) -> str | None:
         """The cycle key, but only for executions that BELONG to a cycle.
 
-        Role filtering is explicit here for a reason
-        (``alpha-engine-config-I8216``). Before ``_extract_run_date`` learned
-        its third source, an exercise or smoke run was excluded from the
-        window by ACCIDENT — it carried no ``run_date`` and no date in its
-        name, so it resolved to None and was dropped. That is the
-        ``roles.py`` invariant being enforced by missing metadata rather than
-        by the declaration, and the moment every execution resolves to a key
-        the accident stops protecting it: a Tuesday exercise run would land
-        in the week's cycle and inflate its attempt count.
+        Role filtering is explicit here for a reason. Before
+        ``_extract_run_date`` learned its third source, an exercise or smoke
+        run was excluded from the window by ACCIDENT — it carried no
+        ``run_date`` and no date in its name, so it resolved to None and was
+        dropped. That is the ``roles.py`` invariant being enforced by missing
+        metadata rather than by the declaration, and the moment every
+        execution resolves to a key the accident stops protecting it: a
+        mid-week exercise run would land in the week's cycle and inflate its
+        attempt count.
 
         The membership rule is the one ``cycle_shape.CONTRIBUTING_ROLES``
         already states — cadence runs ARE the cycle, recovery runs may
