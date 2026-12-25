@@ -1,13 +1,12 @@
-"""GuardStaging — observe-then-enforce (sf-pipeline-policy.md §7a).
+"""GuardStaging — observe-then-enforce.
 
-The rule exists because of the 2026-08-17 EOD gap: a correct zero-variance
-guard merged at 18:59 UTC, ran for the first time anywhere on the 20:00 UTC
-production EOD, and cost the day its ArcticDB append and its reconcile. Not
-because the predicate was wrong — because its blast radius had never been
-observed.
+The rule exists because a correct zero-variance guard merged and ran for the
+first time anywhere on a production EOD, and cost the day its ArcticDB append
+and its reconcile. Not because the predicate was wrong — because its blast
+radius had never been observed.
 
-These tests pin the three obligations of §7a, and in particular the two that
-are easy to lose: the promotion criterion (a guard parked in observe mode
+These tests pin the three obligations of the rule, and in particular the two
+that are easy to lose: the promotion criterion (a guard parked in observe mode
 forever is the same defect one direction over) and the loudness (a verdict
 nobody reads is a suppression, not an observation).
 """
@@ -62,7 +61,7 @@ class TestObserveDoesNotHalt:
 
 
 class TestObservingIsLoud:
-    """§7a obligation 3. An observe-mode guard that logged at INFO, or not at
+    """The third obligation. An observe-mode guard that logged at INFO, or not at
     all, would be indistinguishable from a guard that never fired — and the
     observation period would produce no evidence for the promotion decision it
     exists to inform."""

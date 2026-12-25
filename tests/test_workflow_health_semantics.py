@@ -1,13 +1,12 @@
-"""The CI guard runs with yaml and NOTHING else (alpha-engine-config-I9169).
+"""The CI guard runs with yaml and NOTHING else.
 
-Lifted from `alpha-engine-config/scripts/` (alpha-engine-config-I9707).
-`alpha-engine-config`'s `test_check_scheduled_workflow_health.py` exercises the
-same parser through the reconciler. These tests pin the two properties that
-only matter about the STANDALONE module: that it imports nothing from this
-package or its heavier dependencies (the first version of this guard died in
-CI on `ModuleNotFoundError: nousergon_lib`, because the PR-validator job had no
-reason to install it), and that its CLI exits non-zero on a broken
-declaration.
+`test_check_scheduled_workflow_health.py` in the reconciler's own repo
+exercises the same parser through the reconciler. These tests pin the two
+properties that only matter about the STANDALONE module: that it imports
+nothing from this package or its heavier dependencies (the first version of
+this guard died in CI on `ModuleNotFoundError: nousergon_lib`, because the
+PR-validator job had no reason to install it), and that its CLI exits
+non-zero on a broken declaration.
 """
 
 from __future__ import annotations
@@ -39,7 +38,7 @@ def _wf(tmp_path: Path, *, declared_step: str = _STEP,
         "  WORKFLOW_HEALTH_SEMANTICS: finding-surface\n"
         "  WORKFLOW_HEALTH_FINDING_STEPS: |\n"
         f"    {declared_step}\n"
-        "  WORKFLOW_HEALTH_FINDING_ISSUE: alpha-engine-config-I8064\n"
+        "  WORKFLOW_HEALTH_FINDING_ISSUE: <tracking issue>\n"
         "  WORKFLOW_HEALTH_FINDING_REASON: drift found\n"
         "jobs:\n"
         "  main:\n"
@@ -94,7 +93,7 @@ def test_cli_refuses_a_workflow_dir_that_is_not_a_directory(tmp_path):
         whs.main(["--workflow-dir", str(tmp_path / "nope")])
 
 
-# -- The reverse direction (alpha-engine-config-I9702) ------------------------
+# -- The reverse direction ----------------------------------------------------
 
 
 def _surface(steps, *, declared, exempt=None):
@@ -105,7 +104,7 @@ def _surface(steps, *, declared, exempt=None):
     declaration = {
         whs.SEMANTICS_KEY: whs.SEMANTICS_FINDING_SURFACE,
         whs.FINDING_STEPS_KEY: "\n".join(declared),
-        whs.FINDING_ISSUE_KEY: "alpha-engine-config-I1",
+        whs.FINDING_ISSUE_KEY: "tracking-issue-1",
         whs.FINDING_REASON_KEY: "because",
     }
     if exempt is not None:
@@ -126,8 +125,7 @@ def _surface(steps, *, declared, exempt=None):
 def test_a_tolerated_step_that_is_not_declared_is_an_error():
     """The defect this check exists for: ADDING a checker, not renaming one.
 
-    `Lambda timeout drift (codified table vs live)` was added to
-    nousergon-data's sf-arn-drift-check.yml on 2026-09-01 with an id, wired
+    A checker step was added to a drift-check workflow with an id, wired
     into the terminal gate, and left undeclared. CI was green, and its red
     would have been graded as a broken check rather than as the finding it is.
     """
@@ -167,13 +165,13 @@ def test_a_step_without_continue_on_error_needs_no_declaration():
     assert decl is not None
 
 
-# -- operator-gated semantics (alpha-engine-config-I9874) --------------------
+# -- operator-gated semantics --------------------------------------------------
 
 _GATE_STEP = "Live template matches main"
 
 
 def _gated_wf(tmp_path: Path, *, declared_step: str = _GATE_STEP,
-              real_step: str = _GATE_STEP, issue="alpha-engine-config-I9874",
+              real_step: str = _GATE_STEP, issue="tracking-issue-1",
               reason="operator apply gate") -> Path:
     lines = [
         "name: crucible v2 stack",
@@ -198,7 +196,7 @@ def _gated_wf(tmp_path: Path, *, declared_step: str = _GATE_STEP,
 def test_an_operator_gated_workflow_is_discovered_from_its_own_file(tmp_path):
     (decl,) = whs.declared_operator_gated(_gated_wf(tmp_path)).values()
     assert decl.steps == (_GATE_STEP,)
-    assert decl.issue == "alpha-engine-config-I9874"
+    assert decl.issue == "tracking-issue-1"
     assert decl.reason == "operator apply gate"
 
 

@@ -20,8 +20,6 @@ Two independent assertions, because each catches what the other cannot:
 Service names such as "Amazon EC2 Container Registry (ECR)" are the cloud
 vendor's own public product names and carry digits, which is why the byte
 check hunts dollar-shaped amounts and identifiers rather than digits.
-
-Refs alpha-engine-config-I11228.
 """
 
 from __future__ import annotations
@@ -106,7 +104,8 @@ def test_every_data_file_is_on_the_closed_list_the_wheel_ships():
 
 
 def test_no_shipped_file_holds_an_account_id_an_arn_or_an_instance_id():
-    """A deployment's registry was once published this way. A bare bucket or stack name has no shape, so none is found."""
+    """An identifier published this way reaches everyone who installs the package.
+    A bare bucket or stack name has no shape, so none is found."""
     for path in _shipped():
         text = path.read_text()
         assert not _ACCOUNT_ID.search(text), f"{path}: 12-digit account id"
@@ -131,16 +130,16 @@ def test_the_budget_document_keys_are_a_closed_set():
     for provider in doc["providers"].values():
         assert set(provider) == {"services"}
         for name, row in provider["services"].items():
-            # `approved` (alpha-engine-config-I11674) is a BOOLEAN approval-state
-            # discriminator — approved spend or measured-zero, computed
-            # elsewhere — and carries no amount. Anything but a bool is a leak shape.
+            # `approved` is a BOOLEAN approval-state discriminator — approved spend
+            # or measured-zero, computed elsewhere — and carries no amount.
+            # Anything but a bool is a leak shape.
             assert "iam_prefixes" in row and set(row) <= {"iam_prefixes", "approved"}, name
             assert all(isinstance(p, str) for p in row["iam_prefixes"]), name
             if "approved" in row:
                 assert isinstance(row["approved"], bool), name
     assert "free_prefixes" in doc["capability_gate"]
     assert set(doc["capability_gate"]) <= {"free_prefixes", "free_actions"}
-    # `free_actions` (I11674): IAM action names only, and only for a prefix that
+    # `free_actions` holds IAM action names only, and only for a prefix that
     # is declared free — never prose, never an amount.
     for prefix, actions in (doc["capability_gate"].get("free_actions") or {}).items():
         assert prefix in doc["capability_gate"]["free_prefixes"], prefix

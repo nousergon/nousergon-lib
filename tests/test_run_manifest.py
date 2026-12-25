@@ -1,4 +1,4 @@
-"""`nousergon_lib.run_manifest` — the data-collection run record (I10773).
+"""`nousergon_lib.run_manifest` — the data-collection run record.
 
 The tests that matter here are the ones about the FAILURE path: a record that
 only appears when the run succeeded is worse than no record at all, because it
@@ -51,7 +51,7 @@ def _run(fn, sink, **kw):
         sink=sink,
         trigger=kw.pop("trigger", "scheduled"),
         trading_day=kw.pop("trading_day", DAY),
-        log_location=kw.pop("log_location", "/alpha-engine/data-spot:stream-1"),
+        log_location=kw.pop("log_location", "data-spot:stream-1"),
         code_sha=kw.pop("code_sha", SHA),
         **kw,
     )
@@ -85,8 +85,8 @@ def test_success_writes_one_conforming_manifest():
 
 
 def test_a_dying_run_writes_failed_with_its_cause_and_reraises():
-    """`observability-policy` §3.1: the failure path writes the same telemetry
-    as the success path, minus the completion claim."""
+    """The failure path writes the same telemetry as the success path, minus
+    the completion claim."""
     sink = RecordingSink()
 
     def body(ctx: UnitRun):
@@ -170,9 +170,9 @@ def test_not_applicable_reason_must_come_from_the_closed_list():
     ],
 )
 def test_each_new_not_applicable_reason_round_trips_against_the_contract(reason, detail):
-    """I10831 deliverable 1: a manifest built with EITHER new reason validates
-    against `data_run_manifest.v1` — the reason list and the schema cannot
-    drift into two ideas of `closed` for these either."""
+    """A manifest built with EITHER newer reason validates against
+    `data_run_manifest.v1` — the reason list and the schema cannot drift into
+    two ideas of `closed` for these either."""
     sink = RecordingSink()
 
     def body(ctx: UnitRun):
@@ -196,7 +196,7 @@ def test_no_third_success_state_is_representable():
     assert contracts.conformance_errors("data_run_manifest", manifest) != []
 
 
-# ── a long reason keeps its tail, not just its head (I11358) ─────────────
+# ── a long reason keeps its tail, not just its head ───────────────────────
 
 
 def test_an_undersized_reason_is_returned_byte_identical():
@@ -217,10 +217,9 @@ def test_an_undersized_reason_is_returned_byte_identical():
 
 
 def test_a_6000_char_reason_keeps_its_tail_where_the_failing_date_lives():
-    """The 2026-09-21 defect this closes: a window scan's failing entry is the
-    LAST thing the exception message says, and a head-only cut at 2000 chars
-    dropped it silently. The tail must survive, and the manifest must say it
-    was cut."""
+    """A window scan's failing entry is the LAST thing the exception message
+    says, and a head-only cut at 2000 chars would drop it silently. The tail
+    must survive, and the manifest must say it was cut."""
     sink = RecordingSink()
     tail = "FAILING_DATE=2026-09-21 status=short_fetch_guard_refused".rjust(200, "-")
     body_text = ("2026-09-08 ok, " * 400)[: 6000 - len(tail)]
@@ -393,9 +392,9 @@ def test_numeric_stack_compute_details_serialize_and_validate(monkeypatch):
     assert contracts.conformance_errors("data_run_manifest", manifest) == []
 
 
-def test_not_applicable_reasons_carries_the_i10831_members():
-    """A closed list that lacks the word forces the wrong one (I10831 finding
-    1): `disabled_by_declaration` (an operator/config decision) and
+def test_not_applicable_reasons_carries_the_newer_members():
+    """A closed list that lacks the word forces the wrong one:
+    `disabled_by_declaration` (an operator/config decision) and
     `outside_session_window` (a clock fact) are distinct from the
     `no_new_data_declared` catch-all and from each other."""
     assert {"disabled_by_declaration", "outside_session_window"} <= NOT_APPLICABLE_REASONS
@@ -407,7 +406,7 @@ def test_not_applicable_reasons_carries_the_i10831_members():
     }
 
 
-# ── per-output version capture (alpha-engine-config-I10892) ───────────────
+# ── per-output version capture ────────────────────────────────────────────
 
 
 class _ClientError(Exception):
@@ -536,7 +535,7 @@ def test_a_sink_without_head_records_not_captured():
     assert contracts.conformance_errors("data_run_manifest", manifest) == []
 
 
-def test_a_pre_i10892_manifest_with_null_etag_and_no_version_fields_still_validates():
+def test_a_manifest_written_before_version_capture_with_null_etag_still_validates():
     sink = RecordingSink()
     _run(lambda ctx: None, sink)
     manifest = dict(sink.writes[0][1])

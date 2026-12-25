@@ -1,5 +1,4 @@
-"""Tests for the hybrid-retrieval primitive (PR 2 of 5 in the
-BM25 + vector arc).
+"""Tests for the hybrid-retrieval primitive (the BM25 + vector arc).
 
 Three layers exercised:
 
@@ -186,9 +185,8 @@ class TestRetrieveDispatch:
             retrieve("query", method="hybrid", vector_weight=-0.1)
 
     def test_default_method_is_vector_for_back_compat(self) -> None:
-        # PR 2 keeps default = "vector" so existing callers (qual_tools.py)
-        # see no behavior change. PR 3 explicitly opts qual_tools into
-        # method="hybrid".
+        # The default stays "vector" so existing callers see no behavior
+        # change; a caller opts into method="hybrid" explicitly.
         with patch("nousergon_lib.rag.retrieval._vector_search") as v_mock, \
              patch("nousergon_lib.rag.retrieval._keyword_search") as k_mock:
             v_mock.return_value = []

@@ -1,4 +1,4 @@
-"""Tests for the install-start-dependency parser (alpha-engine-config-I9099).
+"""Tests for the install-start-dependency parser.
 
 Each case is either a real defect this parser was written for or a real shape in
 the fleet's installers that must NOT be flagged — a guard that fires on correct
@@ -132,7 +132,7 @@ def test_the_escape_hatch_lives_in_the_unit(tmp_path):
 
 
 def test_a_redirection_is_not_a_unit_name(tmp_path):
-    """`crucible-dashboard-PR792` reported `>/dev/null.service` and `2>.service`.
+    """A timer armed with a redirection is still read as one unit name.
 
     `_START_RE` stops at the `&` of `2>&1`, so a naive split hands `>/dev/null`
     and `2>` to the normaliser. They can never match a real unit and so change
@@ -148,7 +148,8 @@ def test_a_redirection_is_not_a_unit_name(tmp_path):
 
 
 def test_a_full_line_comment_is_not_an_execution(tmp_path):
-    """The real line from `nousergon-data/infrastructure/install-metron-intraday.sh`.
+    """A full-line comment that mentions `systemctl enable --now` is not an
+    execution.
 
     A parser that reads it as an execution path reports a unit named `without`.
     """
@@ -190,7 +191,8 @@ def test_an_echoed_systemctl_is_printed_guidance(tmp_path):
 
 
 def test_a_variable_unit_name_is_skipped_and_the_gap_is_real(tmp_path):
-    """`nous-ergon-ops`'s `install-box-config.sh` arms timers through `$_timer`.
+    """An installer that arms timers through a shell variable is skipped, and
+    that gap is real.
 
     Skipping is deliberate — the alternative is inventing a unit name — and it
     is a named scope gap, not an oversight. Pinned so a future change that
