@@ -1,10 +1,8 @@
 """The system-agnostic core of a daily accountability report.
 
-Lifted from `crucible/crucible/morning.py` on its second adoption
-(`shared-code-policy`, commissioned by `alpha-engine-config-I10951`), so a
-second system — the data collector in `nousergon-data` — can publish a daily
-report without a second copy of the defect classes crucible already paid for
-in incidents.
+Lifted from `crucible`, so a second system — a data collector in another
+repository — can publish a daily report without a second copy of the defect
+classes crucible already paid for in incidents.
 
 What moved is the part that is TRUE OF ANY daily report that reads artifacts
 it does not own and pushes a pointer at an operator: the staleness headline,
@@ -19,11 +17,11 @@ The reasoning in the docstrings below is the original's, kept in meaning
 rather than in words, because it is the part that was paid for in outages
 rather than in design:
 
-* **Absent and DENIED are different facts.** The first live crucible run
-  (GHA 33766008781, 2026-09-03T14:18Z) died `AccessDenied` reading an
-  OPTIONAL artifact, and S3 answers 403 for a MISSING key when the caller
-  also lacks `s3:ListBucket` on the prefix. Rendering a denial as absence
-  hides an IAM gap behind a normal-looking report.
+* **Absent and DENIED are different facts.** One early live run died
+  `AccessDenied` reading an OPTIONAL artifact, and S3 answers 403 for a
+  MISSING key when the caller also lacks `s3:ListBucket` on the prefix.
+  Rendering a denial as absence hides an IAM gap behind a normal-looking
+  report.
 * **The wire budget is spent on the wire body, and the body is not what a
   caller hands over.** `krepis.alerts.publish` prepends
   ``[SEV] source: `` and the transport truncates on ``len()`` BEFORE
@@ -31,9 +29,9 @@ rather than in design:
   POSTed at 4152 and was refused ``400 message is too long``, which is not
   an entity-parse error, so krepis' plain-text retry never fired and the
   report was not delivered at all. Over budget RAISES; it never truncates.
-* **Delivery is not silent** (Brian ruling, `alpha-engine-config-I9916`).
-  The first crucible delivery went out ``silent=True``, the manifest read
-  ``ok``, and he never saw it. A report the recipient does not see is the
+* **Delivery is not silent.** A delivery sent ``silent=True`` alongside the
+  day's other alerts is not shown to the recipient, and the manifest read
+  ``ok`` while they never saw it. A report the recipient does not see is the
   accountability gap the job exists to close, one layer down.
 * **Withheld, never silently dropped.** A clause removed by a caller's
   policy is REPLACED by a marker counting it, so a reader can see that the
@@ -219,9 +217,9 @@ class Read:
     Three outcomes because absent and denied are different facts about an
     artifact this job does not own and cannot write. Reporting a denied read
     as absent hides an IAM gap behind a normal-looking report, and it is
-    exactly what happened live on 2026-09-03 before the fix this lift carries
-    — S3 returns 403 for a missing key when the caller also lacks
-    ``s3:ListBucket`` on the prefix, so absence is a LISTING, not a get.
+    exactly what happened live before the fix this lift carries — S3 returns
+    403 for a missing key when the caller also lacks ``s3:ListBucket`` on the
+    prefix, so absence is a LISTING, not a get.
     """
 
     document: JSONDocument | None
@@ -364,8 +362,8 @@ def staleness(
     not a constant because a caller migrating onto this function has a live
     surface whose first line an operator already recognises, and changing that
     word as a side effect of consolidating two implementations is exactly the
-    un-shipped behaviour `shared-code-policy` §3.1 is about. It is the ALARM,
-    not a label: a caller may spell it for its own artifact, never soften it.
+    un-shipped behaviour this lift exists to avoid. It is the ALARM, not a
+    label: a caller may spell it for its own artifact, never soften it.
     """
     if generated_at is None or not str(generated_at).strip():
         return f"{prefix}: {label} carries no generated_at, so the age of every reading below is unknown."
@@ -466,11 +464,11 @@ def moved_since(
     reports rows present in both would be silent about it.
 
     **``defer`` separates a state change from a schedule phase.**
-    `alpha-engine-config-I10872`: a blind state diff counted 30 component rows
-    that were RUNNING at one render as having "moved" against a board rendered
-    after the work finished — a number that is arithmetically correct and
-    reads as news when none of it is. A caller passes the predicate for its
-    own vocabulary (crucible's is
+    A blind state diff counted 30 component rows that were RUNNING at one
+    render as having "moved" against a board rendered after the work
+    finished — a number that is arithmetically correct and reads as news when
+    none of it is. A caller passes the predicate for its own vocabulary
+    (crucible's is
     ``crucible.console.classify.not_yet_due`` over ``component_state``), and
     the rows it names go to :attr:`MovedResult.deferred` instead of being
     counted as moves. They are RENDERED, separately and with their count — a
@@ -710,10 +708,10 @@ def deliver(
     routing one through the page path is how a page channel becomes the
     channel someone mutes.
 
-    **It notifies** (Brian ruling, `alpha-engine-config-I9916`). The first
-    crucible delivery went out ``silent=True`` into the operator chat under
-    the day's CI-failure alerts; the manifest read ``ok`` and Brian said he
-    had not received it. One push per day is the accepted cost.
+    **It notifies.** A delivery sent ``silent=True`` into the operator chat
+    under the day's CI-failure alerts is not shown to the recipient; the
+    manifest read ``ok`` and the report went unread. One push per day is the
+    accepted cost.
 
     **No dedup key.** `krepis.alerts.publish` suppresses a repeat within its
     window, and this message is SUPPOSED to arrive every day even when it is
