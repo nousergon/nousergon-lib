@@ -355,13 +355,15 @@ def test_two_environment_files_are_both_read(host: None, monkeypatch: pytest.Mon
 
 
 @pytest.mark.parametrize(("uid", "mode", "acl", "state"), [
-    (0, 0o500, False, "ok"),  # the box's secrets directory: only root reaches what is inside
-    (0, 0o750, False, "unknown"),  # its group may search it, so a world-readable file there is readable by them
-    (1000, 0o700, False, "unknown"),  # another user owns it
-    (0, 0o500, True, "unknown"),  # an ACL may let someone else in
+    (0, 0o500, errno.ENODATA, "ok"),  # the box's secrets directory: only root reaches what is inside
+    (0, 0o500, errno.EOPNOTSUPP, "ok"),  # the same on ramfs, which holds no ACL at all
+    (0, 0o750, errno.ENODATA, "unknown"),  # its group may search it, so a world-readable file there is readable by them
+    (1000, 0o700, errno.ENODATA, "unknown"),  # another user owns it
+    (0, 0o500, None, "unknown"),  # an ACL may let someone else in
+    (0, 0o500, errno.EIO, "unknown"),  # whether it has one can't be read
 ])
 def test_a_file_this_check_cannot_reach_is_healthy_only_behind_a_directory_only_root_can_search(
-    host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, uid: int, mode: int, acl: bool, state: str,
+    host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, uid: int, mode: int, acl: int | None, state: str,
 ) -> None:
     """2026-12-25: the box's secrets directory is 0500 root, so the DynamicUser check got EACCES on every run and the
     measurement was unknown. A refusal proves only what this process can't reach, so only a directory that no user but
@@ -378,12 +380,14 @@ def test_a_file_this_check_cannot_reach_is_healthy_only_behind_a_directory_only_
         return real_stat(path, *args, **kwargs)  # pyright: ignore[reportArgumentType]
 
     def xattr(path: object, name: str) -> bytes:
-        if acl:
+        if acl is None:
             return b"acl"
-        raise OSError(errno.ENODATA, "No data available")
+        raise OSError(acl, os.strerror(acl))
 
     monkeypatch.setattr(box_units.os, "stat", refused)
     monkeypatch.setattr(box_units.os, "getxattr", xattr)
     recorded(monkeypatch, "example-worker@one.service", "", RUNNING + f"\nEnvironmentFiles={hidden} (ignore_errors=no)")
     _, measured, secrets = box_units.read_units(CONFIG, NOW)
     assert (measured.state, secrets.state) == ("ok", state)
+    if state == "unknown":  # the record names the unit to look at, so nobody has to rerun the check to find it
+        assert secrets.detail == "not read in full: example-worker@one.service"
