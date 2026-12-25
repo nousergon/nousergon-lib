@@ -67,15 +67,18 @@ def readings_from(record: Mapping[str, object], models: Mapping[str, str]) -> li
 
 #: The weekly-window record :mod:`nousergon_lib.spend.plan` writes (the Codex plan meter).
 WEEKLY_WINDOW_SCHEMA = "codex-usage/1"
+#: Every weekly-window record :mod:`nousergon_lib.spend.plan` writes: the Codex and Claude plan meters
+#: write the same fields under their own schema names.
+WEEKLY_WINDOW_SCHEMAS = frozenset({WEEKLY_WINDOW_SCHEMA, "claude-usage/1"})
 
 
 def plan_rows(plan: Mapping[str, object]) -> Mapping[str, object]:
     """The record in the plan meters' ``generated_at``/``rows`` shape. Pure.
 
-    A ``codex-usage/1`` record states one weekly window: its ``meter.observed_at`` (or ``utc``) is when
+    A ``codex-usage/1`` or ``claude-usage/1`` record states one weekly window: its ``meter.observed_at`` (or ``utc``) is when
     it was read, ``weekly.used_percent`` and ``weekly.resets_at`` are the reading, and a meter that is
     stale or not ``measured`` gives a stale row, never a reading. Any other record is returned as it is."""
-    if plan.get("schema") != WEEKLY_WINDOW_SCHEMA:
+    if plan.get("schema") not in WEEKLY_WINDOW_SCHEMAS:
         return plan
     meter = plan.get("meter")
     empty: Mapping[str, object] = {}
