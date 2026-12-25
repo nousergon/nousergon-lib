@@ -5,6 +5,9 @@ jscpd:
   minLines: 12
   minTokens: 100
   mode: weak
+# Blocks of configuration that a repository holds twice (--configuration). On 267 changes of a repository that holds
+# only configuration, this size reports 20, nearly all real copies; 35 tokens reports 32.
+repeats: {minLines: 8, minTokens: 50}
 vulture:
   min_confidence: 80
   exclude: ['*/tests/*', '*/test/*', '*/test_*.py', '*/*_test.py', '*/conftest.py']

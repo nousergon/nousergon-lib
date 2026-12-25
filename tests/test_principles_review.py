@@ -730,3 +730,31 @@ def test_git_mode_fails_on_new_duplicate_in_commit_even_with_clean_working_copy(
 def test_git_mode_passes_clean_diff_even_with_duplicate_in_working_copy(git_scan, capsys):
     assert git_scan("changed = True\n", block("duplicated")) == 0
     assert json.loads(capsys.readouterr().out) == []
+
+
+UNIT = "[Service]\n" + "".join(f"Setting{n}=value {n}\n" for n in range(12))
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "found"),
+    [
+        ({"a.service": UNIT}, {"a.service": UNIT, "b/b.service": UNIT}, ["b/b.service"]),
+        ({"a.service": UNIT, "b/b.service": UNIT}, {"a.service": UNIT, "b/b.service": UNIT + "User=x\n"}, []),
+        ({"a.service": UNIT, "b/b.service": UNIT}, {"a.service": UNIT, "c/c.service": UNIT}, []),  # a moved copy
+        ({"a.service": UNIT, "b/b.service": UNIT}, dict.fromkeys(("a.service", "b/b.service", "c.service"), UNIT), ["c.service"]),
+        ({"a.service": UNIT}, {"a.service": UNIT, "data/b.service": UNIT}, []),  # left out by its pattern
+        ({"a.service": UNIT}, {"a.service": UNIT, "b.service": UNIT[:90]}, []),  # too short to be worth one home
+    ],
+)
+def test_a_new_copy_of_a_configuration_block_is_reported_and_an_old_one_is_not(
+    package_scan, tmp_path, before, after, found
+):
+    trees = [tmp_path / "configuration" / side for side in ("base", "head")]
+    for tree, files in zip(trees, (before, after)):
+        for name, text in files.items():
+            (tree / name).parent.mkdir(parents=True, exist_ok=True)
+            (tree / name).write_text(text, encoding="utf-8")
+    (scratch := tmp_path / "scratch").mkdir()
+    held = [principles_review._repeated(t, ["*.service", "!data/*"], CONFIG["repeats"], scratch) for t in trees]
+    rows = [row for row in principles_review._new_repeats(*held, CONFIG["repeats"]["minLines"]) if after[row.file] != before.get(row.file)]
+    assert [row.file for row in rows] == found
