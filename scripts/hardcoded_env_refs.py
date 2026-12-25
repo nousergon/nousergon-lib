@@ -1,61 +1,25 @@
 #!/usr/bin/env python3
-"""Shrink-only guard against hard-coded environment references (plan S-04).
+"""Shrink-only guard against hard-coded environment references.
 
-Clause ``ENV-NO-LITERALS`` of ``nous-ergon-ops`` ``policies/delivery-policy.md``:
-code, workflows and infrastructure files resolve every account and bucket
-through one resolver (``nousergon_lib.env``) and name none directly. A literal
-production account number or bucket name is what stops the same code from
-running in staging (epic ``alpha-engine-config-I12488``), so each one is a
-defect to be retired. Tracker: ``alpha-engine-config-I12492``; the flip to
-enforcing is ``alpha-engine-config-I12504`` (S-16).
+Code, workflows and infrastructure files must resolve every account and bucket
+through ``nousergon_lib.env`` and name none directly: a literal production
+account number or bucket name is what stops the same code from running in
+staging, so each one is a defect to be retired. Stdlib only, no install.
 
-WHAT IT COUNTS
---------------
-Per tracked file, the occurrences of two KINDS of literal:
+Two kinds of literal are counted per tracked file: ``account``, the production
+AWS account number, and ``bucket``, the production bucket names. Only
+executable code and infrastructure files are scanned (by extension, or a
+shebang on an extensionless file); docs, changelogs and history are exempt
+through the extension list and ``EXEMPT_DIRS`` / ``EXEMPT_STEMS``, and Git
+history is never read -- the scan surface is ``git ls-files``. The registry the
+literals belong in is exempt by path; a public repository ships no copy of it.
 
-* ``account`` -- the production AWS account number;
-* ``bucket``  -- the production bucket names (research, crucible v2).
-
-Only executable code and infrastructure files are scanned (by extension, or a
-shebang on an extensionless file). Docs, changelogs and history are exempt:
-``*.md``/``*.txt`` and friends never match the extension list, and the
-``EXEMPT_DIRS`` / ``EXEMPT_STEMS`` below cover doc trees, changelog
-fragments and audit evidence. Git history is never read -- the scan surface is
-``git ls-files``. The private registry the literals belong in
-(``governance/environments.yaml``) is exempt by path; a public repository ships
-no copy of it.
-
-SHRINK-ONLY
------------
-Each repo commits ``.hardcoded-env-refs-baseline.json``: the per-file counts
-measured when it adopted the guard. That file is a CEILING:
-
-* a file whose count goes UP (or a new file with any hit) is a ``new`` finding;
-* a baseline entry that no longer reproduces -- the file's count went DOWN or
-  the file is gone -- is a ``stale`` finding, so the fix that removes a literal
-  also lowers the ceiling (``--update``), and the list only ever shrinks.
-
-``--update`` only ever LOWERS the baseline: it drops entries that shrank and
-never adds or raises one. There is deliberately no flag that raises a ceiling;
-a reviewer sees any hand edit that does.
-
-A repo with no baseline file is treated as having a ceiling of zero.
-
-OBSERVE, THEN ENFORCE
----------------------
-``--mode observe`` (the default) reports every finding -- stdout, GitHub
-``::warning`` annotations and the job summary -- and exits 0. ``--mode
-enforce`` reports identically and exits 1 on any finding. S-16
-(``alpha-engine-config-I12504``) flips the call sites once the v2 baselines
-reach zero. Nothing else differs between the modes (the ``guard_mode.py``
-convention: observation and enforcement report identically).
-
-COST
-----
-Stdlib only, no install. One ``git ls-files`` plus a regex pass over the
-matching files: about a second on the largest fleet repo. Consumers run it as
-one step inside an existing CI job (no new workflow), fetching this file the
-same way ``provider-linkage-guard.yml`` fetches its script.
+Each repo commits a baseline of the per-file counts it started with, and that
+baseline is a ceiling: a count that goes up (or a new file with any hit) is a
+``new`` finding, and an entry that no longer reproduces is ``stale``, so
+``--update`` lowers it and never adds or raises one. ``--mode observe`` (the
+default) reports and exits 0; ``--mode enforce`` reports identically and exits
+1 on any finding.
 
 Usage::
 
@@ -155,8 +119,8 @@ EXEMPT_DIRS = frozenset(
 #: changelog.yml`` is a workflow, not a changelog.
 EXEMPT_STEMS = frozenset({"CHANGELOG", "HISTORY", "CHANGES"})
 
-#: The one place the literals BELONG (ENV-REGISTRY), plus this guard's own
-#: files (they must name what they look for).
+#: The one place the literals BELONG, plus this guard's own files (they must
+#: name what they look for).
 EXEMPT_PATHS = frozenset(
     {
         "governance/environments.yaml",
@@ -379,7 +343,7 @@ def report(repo: Path, current: Counts, new: list[dict], stale: list[dict], mode
             f"run --update to lower {BASELINE_NAME} (shrink-only)"
         )
     if mode == "observe" and (new or stale):
-        lines.append(f"observe mode: reporting only; enforcement is {ENFORCE_TRACKER} (S-16).")
+        lines.append(f"observe mode: reporting only; enforcement is {ENFORCE_TRACKER}.")
     return lines
 
 
