@@ -1,6 +1,5 @@
 """Writes the start files of a test server into the folder $1. The caller's checkout is the working directory; $2 is its
-settings file and $3 the products to install: folders with commas, `all`, or `changed` for those whose config.yaml differs
-from the first parent of this commit."""
+settings file and $3 the products to install: folders with commas, or `all`."""
 
 import base64
 import hashlib
@@ -36,12 +35,9 @@ listed = [
     pathlib.PurePath(p).parent.as_posix() for p in yaml.safe_load((server / "products.yaml").read_text())["products"]
 ]
 products = sys.argv[3]
-if products == "changed":
-    changed = set(run("git", "diff", "--name-only", "HEAD^1").split())
-    products = ",".join(p for p in listed if f"{p}/config.yaml" in changed)
-elif products != "all" and (unknown := set(products.split(",")) - set(listed)):
+if products != "all" and (unknown := set(products.split(",")) - set(listed)):
     sys.exit(f"not in products.yaml: {', '.join(sorted(unknown))}")
-print("products to install:", products or "none, only the server itself")
+print("products to install:", products)
 (out / "products").write_text(products + "\n")
 
 # What has no stand-in is left out of the tree under test, as the settings say and why.

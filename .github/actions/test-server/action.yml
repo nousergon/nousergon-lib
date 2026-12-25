@@ -8,8 +8,8 @@ inputs:
     description: The settings file of the test. `server` is the folder of the server. `parameters` names the prefixes of the parameters that get a made-up value, with `values` by ending (`database`, `certificate`, `key`, or a literal). `buckets` maps each bucket to prefixes and the files put there. `hostnames` are the server's own names, `certificates` the paths without ending where it expects one. `leave_out` maps a config file to the keys that have no stand-in.
     required: true
   products:
-    description: Folders with commas, `all`, or `changed` for those whose config.yaml differs from this commit's first parent, which the checkout must hold
-    default: changed
+    description: Folders with commas, or `all` for the server's own list
+    default: all
   memory_mib:
     description: Memory of the machine
     default: "4096"
