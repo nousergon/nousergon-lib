@@ -60,13 +60,14 @@ This module declares what must be measured and measures it; the verdict, the rec
 status come from :func:`nousergon_lib.run_check.run_check`. The keys:
 
 * ``day:DATE``, the settled day: its total minutes against ``--daily-cap``. ``attention`` over it,
-  else ``ok``; ``unknown`` if any repository is, if repositories are hidden, or while a job is unfinished.
+  else ``ok``. If any repository is unknown, repositories are hidden, or a job is unfinished, it is
+  ``attention`` when the minutes counted are already over the cap, else ``unknown``.
 * ``today``: today's minutes so far times ``1440 / minutes elapsed in the UTC day``, against the cap,
   ``attention`` when that projection is over it. In the first hour nothing is projected: ``ok`` with
   the minutes so far, saying so, unless they are already over the cap.
 * ``repo:NAME`` for each ``--repo-cap NAME=N``: that repository's settled-day minutes against ``N``.
   ``unknown`` when it is not a non-public repository of the organization that the token can see, was
-  not measured that day, or has a job unfinished.
+  not measured that day, or has a job unfinished while its minutes counted are not over ``N``.
 
 The record's day row holds ``today``: the minutes so far today. It is left out when the run started
 on a later UTC day than the one measured. The full figures are in two detail documents,
@@ -644,7 +645,7 @@ def detail(
     def usd(minutes: float | None) -> float | None:
         return None if minutes is None or usd_per_minute is None else round(minutes * usd_per_minute, 2)
 
-    # A settled day with a job still unfinished is graded unknown, so its total is not given either.
+    # A settled day with a job still unfinished is not final (unknown, or over on a lower bound), so it has no total.
     complete = figures.complete and not (window.settled and figures.unfinished)
     total = figures.minutes if complete else None
     workflows = [
