@@ -170,11 +170,6 @@ def _removed_code(c: Change) -> Iterator[str]:
     return _not_readded(code_lines(c.path, c.removed), Counter(map(_norm, code_lines(c.path, c.added))), _norm)
 
 
-def _called_at(line: str) -> str:
-    """A line without the name that keeps its answer: the call behind it is the same (krepis#608)."""
-    return re.sub(r"^\s*(?:(?:\w+\s*=|return)\s*(?:await\s+)?)?", "", line).strip()
-
-
 def is_test(path: str) -> bool:
     p = PurePosixPath(path)
     return "tests" in p.parts or p.name.startswith("test_") or p.name.endswith("_test.py") or p.name == "conftest.py"
@@ -249,46 +244,63 @@ _BOUNDS = frozenset({"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum
                      "maxItems", "minProperties", "maxProperties"})
 
 
-def _bounds(node: object, field: str = "") -> Iterator[tuple[str, str, object]]:
-    """Every bound of a schema with the field that it holds."""
-    if isinstance(node, list):
-        for item in cast("list[object]", node):
-            yield from _bounds(item, field)
-    if not isinstance(node, dict):
-        return
-    for key, value in cast("dict[str, object]", node).items():
-        if key in ("properties", "$defs", "definitions") and isinstance(value, dict):
-            named = cast("dict[str, object]", value)
-            for name in named:
-                yield from _bounds(named[name], name)
-        elif key in _BOUNDS and not isinstance(value, dict):
-            yield field, key, value
-        else:
-            yield from _bounds(cast(object, value), field)
+def _in_place(node: dict[str, object], root: dict[str, object]) -> dict[str, object]:
+    """A schema with the definition that its ``$ref`` names written into it."""
+    found: object = root
+    for part in str(node.get("$ref", "#")).split("/")[1:]:
+        found = found.get(part) if isinstance(found, dict) else None  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+    return {**(cast("dict[str, object]", found) if "$ref" in node and isinstance(found, dict) else {}), **node}
 
 
-def _bounds_that_went(c: Change) -> set[str] | None:
-    """The bounds that a JSON Schema lost only together with their field, so that nothing goes unbounded: praxis#219
-    and #237 removed a whole setting. None: no schema on both sides."""
+def _keeps_bounds(old: object, new: object, roots: tuple[dict[str, object], dict[str, object]],
+                  seen: tuple[tuple[object, object], ...] = ()) -> bool:
+    """Whether every field that a JSON Schema still takes keeps its bounds. A field that went is no loss if its object
+    is closed, because the value is refused now: praxis#219 and #237 removed a whole setting."""
+    if isinstance(old, list) and isinstance(new, list):
+        ours, theirs = cast("list[object]", old), cast("list[object]", new)
+        return len(ours) == len(theirs) and all(_keeps_bounds(a, b, roots, seen) for a, b in zip(ours, theirs, strict=True))
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return old == new or not isinstance(old, (dict, list))
+    was, now = cast("dict[str, object]", old), cast("dict[str, object]", new)
+    pair = (was.get("$ref"), now.get("$ref"))
+    if pair != (None, None):
+        if pair in seen:
+            return True  # a definition that holds itself: compared further up
+        seen = (*seen, pair)
+    was, now = _in_place(was, roots[0]), _in_place(now, roots[1])
+    closed = now.get("additionalProperties") is False and "patternProperties" not in now
+    for key, value in was.items():
+        left = now.get(key)
+        if key in _BOUNDS and value != left:
+            return False
+        if key == "$defs":
+            continue  # each one is read where a field refers to it
+        if isinstance(value, dict) and isinstance(left, dict) and key == "properties" and closed:
+            fields = cast("dict[str, object]", value)
+            value = {name: fields[name] for name in fields if name in left}
+        if not _keeps_bounds(cast(object, value), cast(object, left), roots, seen):
+            return False
+    return True
+
+
+def _schema_keeps_bounds(c: Change) -> bool:
     if not c.path.endswith(".json"):
-        return None
+        return False
     try:
         old, new = json.loads(c.text("old") or ""), json.loads(c.text("new") or "")
     except ValueError:
-        return None
+        return False
     if not isinstance(old, dict) or not isinstance(new, dict) or "properties" not in old or "properties" not in new:
-        return None
-    names = {"", *re.findall(r'"([^"]+)":', json.dumps(new))}
-    now = Counter(_bounds(cast(object, new)))
-    lost = [(field, key) for (field, key, _), n in (Counter(_bounds(cast(object, old))) - now).items() for _ in range(n)]
-    return {*_BOUNDS} - {key for field, key in lost if field in names}
+        return False
+    roots = cast("dict[str, object]", old), cast("dict[str, object]", new)
+    return _keeps_bounds(*roots, roots)
 
 
 def _kv_findings(c: Change) -> list[Finding]:
     out: list[Finding] = []
     old, new = pairs(c.path, c.removed), pairs(c.path, c.added)
-    for key in _bounds_that_went(c) or ():
-        _ = old.pop(key, None), new.pop(key, None)
+    if _schema_keeps_bounds(c):
+        old, new = ({key: value for key, value in side.items() if key not in _BOUNDS} for side in (old, new))
     for key in sorted(set(old) | set(new)):
         before, after = old.get(key), new.get(key)
         if before == after:
@@ -508,11 +520,7 @@ _PYTEST_PACE = re.compile(r" (?:(?:-n|--numprocesses|--dist)[ =]\w+|--durations=
 
 def _command(line: str) -> str:
     said = _PIN.sub("N", re.sub(r"\s+", " ", re.sub(r"\s#\s.*$", "", line)).strip())
-    return _PYTEST_PACE.sub("", said) if re.match(r"(?:python3? -m )?pytest\b", said) else said
-
-
-#: A command tried again: it ends the loop when it passes, and the last try ends the step.
-_RETRY = re.compile(r"for (\w+) in (?:\d+ )*(\d+); do\n(.+) && break\n\[ \"\$\1\" (?:=|-eq) \2 \] && exit 1\n")
+    return _PYTEST_PACE.sub("", said) if re.fullmatch(r"(?:python3? -m )?pytest\b[^;&|<>()`$]*", said) else said
 
 
 def _is_guard(key: str, value: str, labels: list[str]) -> bool:
@@ -592,8 +600,7 @@ def _steps(job: _Node) -> list[_Node]:
 def _commands(step: _Node) -> list[str]:
     """A step's shell commands, one for each line; a line that ends in a backslash joins the next."""
     joined = re.sub(r"\\\n\s*", " ", _text(step, "run"))
-    said = [ln.strip() for ln in joined.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    return _RETRY.sub(r"\3\n", "\n".join(said) + "\n").splitlines()
+    return [ln.strip() for ln in joined.splitlines() if ln.strip() and not ln.strip().startswith("#")]
 
 
 def _action(node: _Node) -> str:
@@ -1104,8 +1111,7 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
         added = code_lines(c.path, c.added)
         loosens = _loosening(c, added)
         if not is_test(c.path):
-            dels = [a.strip() for a in _not_readded(
-                acting_lines(c.path, c.added), Counter(map(_called_at, c.removed)), _called_at, consume=True) if _DELETE.search(a)]
+            dels = [a.strip() for a in acting_lines(c.path, c.added) if _DELETE.search(a)]
             if dels:
                 out.append(Finding(4, c.path, "irreversible-delete", dels[0]))
             iam_calls = [a.strip() for a in added if re.search(r"\baws\s+iam\s+(?:put|attach|create|update-assume)", a)]

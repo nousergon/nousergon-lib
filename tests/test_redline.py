@@ -307,16 +307,6 @@ jobs:
 """
 
 
-_RETRY = """\
-      - run: |
-          for try in 1 2 3; do
-            npm ci && break
-            [ "$try" = 3 ] && exit 1
-            sleep 60
-          done
-"""
-
-
 def _workflow_rules(new: str) -> list[str]:
     texts = {"old": _WORKFLOW, "new": new}
     patch = "".join(list(unified_diff(texts["old"].splitlines(True), texts["new"].splitlines(True)))[2:])
@@ -380,9 +370,6 @@ def _workflow_edit(old: str, new: str) -> list[str]:
     ("    timeout-minutes: 20\n", ""),
     ("pytest -q -m 'not slow'", "pytest -q -n auto -m 'not slow' --ignore tests/x"),
     ("pytest -q -m 'not slow'", "pytest -q -n auto -m 'not slow and not db'"),
-    # A command tried again whose last try no longer stops the step.
-    ("      - run: npm ci\n", _RETRY.replace(" = 3 ", " = 4 ")),
-    ("      - run: npm ci\n", _RETRY.replace("exit 1", "echo 1")),
 ])
 def test_a_workflow_that_starts_waits_or_checks_less_is_red_line_3(old: str, new: str) -> None:
     assert _workflow_edit(old, new) == ["workflow-check-removed"]
@@ -405,7 +392,6 @@ def test_a_workflow_that_starts_waits_or_checks_less_is_red_line_3(old: str, new
     ("        continue-on-error: true\n", ""),
     ("    timeout-minutes: 20\n", "    timeout-minutes: 30\n"),
     ("pytest -q -m 'not slow'", "pytest -v -n auto --durations=5 -m 'not slow'"),  # praxis#214
-    ("      - run: npm ci\n", _RETRY),  # praxis#241
     ("      - run: npm ci\n", "      - run: npm ci\n      - run: pytest\n        if: matrix.python == '3.13'\n"),
 ])
 def test_a_workflow_edit_that_loses_no_check_is_ordinary(old: str, new: str) -> None:
@@ -921,8 +907,6 @@ def test_parity_refuses_an_installed_version_other_than_the_pin(capsys: pytest.C
     # system-ops#527: an alarm's description names DeleteObjects, and deletes nothing.
     ("infrastructure/x.tf", "", '  alarm_description   = "Find the principal in CloudTrail (DeleteObject/DeleteObjects, key arcticdb/)."'),
     ("infrastructure/alarms/x.json", "", '  "AlarmDescription": "Fires when the stack arn:aws:cloudformation:x DeleteStack ran",'),
-    # krepis#608: a delete that was there before now keeps its answer.
-    ("src/x/spot.py", "            s3.delete_objects(", "            resp = s3.delete_objects("),
     # nousergon-lib#887: a trigger that refuses TRUNCATE names it as an event, and truncates nothing.
     ("src/x/ledger.py", "", "CREATE OR REPLACE TRIGGER only_added BEFORE UPDATE OR DELETE OR TRUNCATE ON nousergon.moves"),
 ])
@@ -941,9 +925,8 @@ def test_a_word_in_a_name_a_description_or_a_dimension_is_not_a_red_line(path: s
      '      Resource = "arn:aws:states:r:1:stateMachine:p"', [1]),
     ("scripts/x.sh", "", "aws s3 rb s3://example --force", [4]),
     ("scripts/x.py", "", 'cur.execute("TRUNCATE TABLE runs")', [4]),
-    # The same call on another bucket, or once more, is a new delete.
-    ("src/x/spot.py", "    s3.delete_objects(Bucket=a)", "    resp = s3.delete_objects(Bucket=b)", [4]),
-    ("src/x/spot.py", "    s3.delete_objects(Bucket=a)", "    s3.delete_objects(Bucket=a)\n    return s3.delete_objects(Bucket=a)", [4]),
+    # The same delete without the condition around it is a new one.
+    ("src/x/purge.py", "    if apply:\n        s3.delete_objects(Bucket=a)", "    s3.delete_objects(Bucket=a)", [4]),
     # A key named like prose that holds a call is code: the delete still counts.
     ("scripts/x.py", "", "failure_reason = s3.delete_objects(Bucket=b, Delete=d)", [4]),
     # A check's call whose name starts with the word still stops the run.
@@ -961,15 +944,21 @@ def test_the_same_rules_still_catch_a_real_red_line(path: str, removed: str, add
     assert lines(change(path, removed, added)) == expected
 
 
+_CLOSED = {"additionalProperties": False}
+_SIZE = {"$defs": {"Size": {"type": "integer", "maximum": 9}}}
+
+
 @pytest.mark.parametrize(("new", "expected"), [
-    ({"port": {"minimum": 1}}, []),  # praxis#219: the setting went, and its bound with it
-    ({"port": {"minimum": 1}, "size": {}}, [3]),
-    ({"port": {"minimum": 1}, "size": {"maximum": 90}}, [3]),
-    ({"port": {"minimum": 1}, "group": {"properties": {"size": {}}}}, [3]),  # moved, and unbounded there
-    ({"size": {"maximum": 9}}, []),
+    ({**_CLOSED, "properties": {"port": {"minimum": 1}}}, []),  # praxis#219: the setting went, and its bound with it
+    ({"properties": {"port": {"minimum": 1}}}, [3]),  # an open object takes the value still
+    ({**_CLOSED, "patternProperties": {"s": {}}, "properties": {"port": {"minimum": 1}}}, [3]),
+    ({**_CLOSED, "properties": {"port": {"minimum": 1}, "size": {"type": "integer"}}}, [3]),
+    ({**_CLOSED, "$defs": {"Size": {"maximum": 90}}, "properties": {"port": {"minimum": 1}, "size": {"$ref": "#/$defs/Size"}}}, [3]),
+    ({**_CLOSED, "properties": {"port": {"minimum": 1}, "size": {"type": "integer", "maximum": 9}}}, []),
+    ({**_CLOSED, **_SIZE, "properties": {"port": {}}}, [3]),
 ])
 def test_a_field_of_a_schema_loses_its_bound(new: dict[str, Any], expected: list[int]) -> None:
-    old = {"port": {"minimum": 1}, "size": {"maximum": 9}}
-    texts = {side: json.dumps({"properties": fields}, indent=2) + "\n" for side, fields in (("old", old), ("new", new))}
+    old = {**_CLOSED, **_SIZE, "properties": {"port": {"minimum": 1}, "size": {"$ref": "#/$defs/Size"}}}
+    texts = {side: json.dumps(schema, indent=2) + "\n" for side, schema in (("old", old), ("new", new))}
     patch = "".join(list(unified_diff(texts["old"].splitlines(True), texts["new"].splitlines(True)))[2:])
     assert lines(rl.Change("src/x/config.schema.json", "modified", patch, read=lambda side: texts[side])) == expected
