@@ -7,6 +7,7 @@ login or token for ``claude_plan``. Without ``--publish`` nothing is written.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -14,6 +15,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,6 +34,8 @@ from nousergon_lib.yaml_strict import safe_load_unique
 _MAX_LINES = 64
 _MAX_LINE_BYTES = 65536
 _MAX_AGE = timedelta(hours=1)
+#: Time the server gets to end after its input closes, and again after each signal.
+STOP_SECONDS = 5.0
 
 
 class Weekly(TypedDict):
@@ -183,13 +187,32 @@ def read_windows(source: CodexPlanSource, now: datetime) -> list[dict[str, objec
         env=env,
     )
 
-    def kill() -> None:
+    def alive() -> bool:
+        _ = child.poll()  # an ended child counts as alive until it is reaped
         try:
-            os.killpg(child.pid, signal.SIGKILL)
+            os.killpg(child.pid, 0)
         except ProcessLookupError:
-            pass
+            return False
+        return True
 
-    timer = threading.Timer(source.timeout_seconds, kill)
+    def stop() -> None:
+        # The server ends by itself when its input closes. A signal can land while it saves a renewed sign-in,
+        # and then every program that shares the sign-in is logged out, so signals are only for one that hangs.
+        for number in (None, signal.SIGTERM, signal.SIGKILL):
+            with contextlib.suppress(OSError):
+                if number is not None:
+                    os.killpg(child.pid, number)
+                elif child.stdin is not None:
+                    child.stdin.close()
+            end = time.monotonic() + STOP_SECONDS
+            while alive():
+                if time.monotonic() >= end:
+                    break
+                time.sleep(0.05)
+            else:
+                return
+
+    timer = threading.Timer(source.timeout_seconds, stop)
     timer.start()
     try:
         stdin, stdout = child.stdin, child.stdout
@@ -210,10 +233,7 @@ def read_windows(source: CodexPlanSource, now: datetime) -> list[dict[str, objec
         bucket = _bucket_of(_read_reply(stdout, 2).get("result"))
     finally:
         timer.cancel()
-        kill()
-        child.wait()
-        if child.stdin is not None:
-            child.stdin.close()
+        stop()
         if child.stdout is not None:
             child.stdout.close()
     windows = [window for name in ("primary", "secondary") if (window := _window(name, bucket.get(name), now))]
