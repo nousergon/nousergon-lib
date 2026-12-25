@@ -83,6 +83,8 @@ URL_PASSWORD = re.compile(r"://[^/\s:@]*:[^\s@]+@")
 #: A value that points at a secret rather than holding it: a path, an SSM or ARN name, or a variable or systemd
 #: specifier reference. A bare name in capitals is not one: ``GITHUB_TOKEN=ABC123DEF`` is a literal token.
 POINTER = re.compile(r"^(?:/|\./|~/|ssm:|arn:|\$\{?\w+\}?$|%[a-zA-Z]$)")
+#: What reading a directory's access ACL raises when it has none: none is set, or its filesystem (ramfs) holds none.
+NO_ACL = frozenset({errno.ENODATA, errno.EOPNOTSUPP, errno.ENOTSUP})
 #: What systemd and the kernel write for a value they do not give.
 MISSING = frozenset({"", "[not set]", "infinity", "18446744073709551615"})
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -347,7 +349,7 @@ def _behind_root_only_directory(path: str) -> bool:
             try:
                 _ = os.getxattr(directory, "system.posix_acl_access")
             except OSError as exc:
-                if exc.errno != errno.ENODATA:
+                if exc.errno not in NO_ACL:
                     return False  # the ACL can't be read
             else:
                 return False  # it carries an ACL
@@ -397,17 +399,19 @@ def _secret_findings(values: Mapping[str, str], pointer_keys: frozenset[str]) ->
 def _secrets_measurement(blocks: Mapping[str, Mapping[str, str]], complete: bool, now: datetime,
                          max_age: timedelta, pointer_keys: frozenset[str]) -> Measurement:
     named: list[str] = []
-    readable = complete
+    unread: list[str] = []
     for name, values in sorted(blocks.items()):
         found, whole = _secret_findings(values, pointer_keys)
-        readable = readable and whole
+        unread += [] if whole else [name]
         named += [f"{name}: {kind}" for kind in found]
     if named:
         state, detail = "attention", "; ".join(named)
-    elif readable:
+    elif complete and not unread:
         state, detail = "ok", "no unit holds a credential"
+    elif unread:
+        state, detail = "unknown", "not read in full: " + ", ".join(unread)
     else:
-        state, detail = "unknown", "a unit or one of its environment files could not be read"
+        state, detail = "unknown", "systemd could not be read"
     return Measurement(key="unit-secrets", state=state, detail=detail, observed_at=now, max_age=max_age,
                        final_at=now, condition="unit_secrets" if named else None)
 
