@@ -99,7 +99,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `fleet_check_result`: The record that every check publishes.
 - `component_registry` †: Read and check one YAML declaration per running component.
 - `console_metrics` †: Copy check results and component rows into Postgres for dashboards.
-- `table_copy` †: Copy one Postgres schema into a SQLite file each hour, for an agent that writes its own SQL.
+- `table_copy` †: Copy one Postgres schema into a SQLite file on S3, for an agent that writes its own SQL.
 - `alerts_catalog` †: Load the alert sorter's runs into Postgres as fault episodes and events, with console views.
 - `issue_ledger` †: Keep every started issue on one ledger in Postgres until it is done with proof or dropped with a reason.
 - `success_share` †: The share of each job's runs that finished correctly, reruns included.
