@@ -642,7 +642,7 @@ def github_get_json(
                         "GitHub API %s -> HTTP %s with GITHUB_TOKEN/GH_TOKEN "
                         "present: the credential was REJECTED. Retrying "
                         "unauthenticated (public repo). Rotate or remove the "
-                        "token — alpha-engine-config-I7924.",
+                        "token.",
                         url, exc.code,
                     )
                     if stats is not None:

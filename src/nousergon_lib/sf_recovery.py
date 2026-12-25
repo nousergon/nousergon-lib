@@ -264,7 +264,9 @@ def input_refusals(run_input: Json | None, failed_run_date: str) -> list[str]:
         return ["input must be a JSON object (or a JSON string encoding one)."]
     out: list[str] = []
     if "market_hours_override" in run_input:
-        out.append("input carries market_hours_override; that crossing stays a human act (sf-pipeline-policy §3).")
+        out.append(
+            "input carries market_hours_override; crossing the market-hours gate by that override stays a human act."
+        )
     rd = run_input.get("run_date")
     if rd is not None and rd != failed_run_date:
         out.append("input run_date differs from the failed run's run_date.")
