@@ -156,7 +156,7 @@ def _construct_intrinsic(loader: yaml.Loader, tag_suffix: str, node: yaml.Node) 
     return Intrinsic(tag_suffix, value)
 
 
-CfnLoader.add_multi_constructor("!", _construct_intrinsic)
+CfnLoader.add_multi_constructor("!", _construct_intrinsic)  # pyright: ignore[reportUnknownMemberType]  # PyYAML ships no stubs
 
 
 class CfnResource:
@@ -220,7 +220,7 @@ def parse_cfn_resources(text: str) -> list[CfnResource]:
     # `compose` is parsed a second time rather than shared with `load`: PyYAML
     # exposes no supported way to keep marks off a constructed object, and the
     # templates involved are tens of kilobytes. Correctness over one parse.
-    root: yaml.Node | None = yaml.compose(text, Loader=CfnLoader)
+    root = cast("yaml.Node | None", yaml.compose(text, Loader=CfnLoader))  # pyright: ignore[reportUnknownMemberType]  # PyYAML ships no stubs
     spans: dict[str, tuple[int, int]] = {}
     if isinstance(root, yaml.MappingNode):
         for key_node, value_node in root.value:
@@ -431,7 +431,7 @@ def parse_action_values(text: str) -> list[ActionValue]:
     gap.
     """
     try:
-        root: yaml.Node | None = yaml.compose(text, Loader=CfnLoader)
+        root = cast("yaml.Node | None", yaml.compose(text, Loader=CfnLoader))  # pyright: ignore[reportUnknownMemberType]  # PyYAML ships no stubs
     except yaml.YAMLError as exc:
         raise ActionParseError(f"could not parse structurally: {exc}") from exc
     out: list[ActionValue] = []

@@ -73,10 +73,10 @@ is ``unservable`` and it fails loud; it is never an empty pass.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import combinations
-from typing import Any
+from typing import cast
 
 from .arms import ArmRegister
 from .confseq import DEFAULT_ALPHA, DEFAULT_OPT_N, ConfSeqBound, confidence_sequence
@@ -170,7 +170,7 @@ class TrainingStatus:
     ok: bool
     reason: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {"arm_id": self.arm_id, "ok": self.ok, "reason": self.reason}
 
 
@@ -389,7 +389,7 @@ class ArenaConfig:
                 "140bp over 21 days."
             )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         """The decision-governing knobs, for the cycle record.
 
         ``slot``, ``slot_kind`` and ``benchmark`` are deliberately omitted:
@@ -418,7 +418,7 @@ class ArenaConfig:
 
     @classmethod
     def from_dict(
-        cls, data: Mapping[str, Any], *, slot: str, slot_kind: str, benchmark: str
+        cls, data: Mapping[str, object], *, slot: str, slot_kind: str, benchmark: str
     ) -> ArenaConfig:
         """The inverse of :meth:`to_dict`.
 
@@ -438,18 +438,19 @@ class ArenaConfig:
         under; nothing it governs (ladder emission size) is read by a
         decision.
         """
+        numbers = cast("Mapping[str, float]", data)
         return cls(
             slot=slot,
             slot_kind=slot_kind,
             benchmark=benchmark,
-            alpha=float(data["alpha"]),
-            diff_clip=float(data["diff_clip"]),
+            alpha=float(numbers["alpha"]),
+            diff_clip=float(numbers["diff_clip"]),
             variance_mode=str(data["variance_mode"]),
-            opt_n=int(data["opt_n"]),
-            min_paired_dates=int(data["min_paired_dates"]),
-            cap=int(data["cap"]),
-            grace_weeks=int(data["grace_weeks"]),
-            promote_min_weeks=int(data["promote_min_weeks"]),
+            opt_n=int(numbers["opt_n"]),
+            min_paired_dates=int(numbers["min_paired_dates"]),
+            cap=int(numbers["cap"]),
+            grace_weeks=int(numbers["grace_weeks"]),
+            promote_min_weeks=int(numbers["promote_min_weeks"]),
             promote_evidence=str(data["promote_evidence"]),
             # `.get` with the pre-field default: a cycle recorded before
             # `promote_statistic` existed was decided on the mean paired
@@ -459,8 +460,8 @@ class ArenaConfig:
             # Same convention: a cycle recorded before `promote_against`
             # existed was decided against the incumbent alone.
             promote_against=str(data.get("promote_against", PROMOTE_AGAINST_INCUMBENT)),
-            min_active_arms=int(data["min_active_arms"]),
-            retired_trailing_cycles=int(data["retired_trailing_cycles"]),
+            min_active_arms=int(numbers["min_active_arms"]),
+            retired_trailing_cycles=int(numbers["retired_trailing_cycles"]),
             retire_evidence=str(data["retire_evidence"]),
         )
 
@@ -473,11 +474,11 @@ class ServingPrecondition:
     passed: bool
     reason: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {"name": self.name, "passed": self.passed, "reason": self.reason}
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ServingPrecondition:
+    def from_dict(cls, data: Mapping[str, object]) -> ServingPrecondition:
         """The inverse of :meth:`to_dict`. Every field is stored directly."""
         return cls(
             name=str(data["name"]),
@@ -505,7 +506,7 @@ class Comparison:
     def supported(self) -> bool:
         return self.bound is not None and self.bound.supported
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         payload = self.window.to_dict()
         payload.update(
             {
@@ -520,7 +521,7 @@ class Comparison:
         return payload
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> Comparison:
+    def from_dict(cls, data: Mapping[str, object]) -> Comparison:
         """The inverse of :meth:`to_dict`.
 
         ``window`` is reconstructed from the SAME dict: ``to_dict`` starts
@@ -537,7 +538,7 @@ class Comparison:
             challenger=str(data["challenger"]),
             incumbent=str(data["incumbent"]),
             window=PairedWindow.from_dict(data),
-            bound=ConfSeqBound.from_dict(bound) if bound is not None else None,
+            bound=ConfSeqBound.from_dict(cast("Mapping[str, object]", bound)) if bound is not None else None,
             status=str(data["status"]),
             reason=str(data.get("reason") or ""),
         )
@@ -565,7 +566,7 @@ class PointerDecision:
     #: challenger against another.
     rivals: tuple[PairVerdict, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "slot": self.slot,
             "as_of": self.as_of,
@@ -583,23 +584,31 @@ class PointerDecision:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> PointerDecision:
+    def from_dict(cls, data: Mapping[str, object]) -> PointerDecision:
         """The inverse of :meth:`to_dict`."""
         return cls(
             slot=str(data["slot"]),
             as_of=str(data["as_of"]),
-            incumbent=data.get("incumbent"),
-            champion=data.get("champion"),
+            incumbent=cast("str | None", data.get("incumbent")),
+            champion=cast("str | None", data.get("champion")),
             moved=bool(data["moved"]),
             status=str(data["status"]),
             reason=str(data.get("reason") or ""),
-            comparisons=tuple(Comparison.from_dict(c) for c in data.get("comparisons") or ()),
+            comparisons=tuple(
+                Comparison.from_dict(c)
+                for c in cast("Iterable[Mapping[str, object]]", data.get("comparisons") or ())
+            ),
             # `.get`: a decision recorded before `rivals` existed compared no
             # challenger against another, which is exactly the empty tuple.
-            rivals=tuple(PairVerdict.from_dict(v) for v in data.get("rivals") or ()),
+            rivals=tuple(
+                PairVerdict.from_dict(v)
+                for v in cast("Iterable[Mapping[str, object]]", data.get("rivals") or ())
+            ),
             ineligible={
                 str(arm): tuple(ServingPrecondition.from_dict(p) for p in checks)
-                for arm, checks in (data.get("ineligible") or {}).items()
+                for arm, checks in cast(
+                    "Mapping[object, Iterable[Mapping[str, object]]]", data.get("ineligible") or {}
+                ).items()
             },
         )
 
@@ -615,7 +624,7 @@ class RetirementVerdict:
     pairwise_losses: int
     is_champion: bool
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "arm_id": self.arm_id,
             "retire": self.retire,
@@ -626,14 +635,14 @@ class RetirementVerdict:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> RetirementVerdict:
+    def from_dict(cls, data: Mapping[str, object]) -> RetirementVerdict:
         """The inverse of :meth:`to_dict`. Every field is stored directly."""
         return cls(
             arm_id=str(data["arm_id"]),
             retire=bool(data["retire"]),
             reason=str(data.get("reason") or ""),
-            age_weeks=int(data["age_weeks"]),
-            pairwise_losses=int(data["pairwise_losses"]),
+            age_weeks=int(cast("int | float | str", data["age_weeks"])),
+            pairwise_losses=int(cast("int | float | str", data["pairwise_losses"])),
             is_champion=bool(data["is_champion"]),
         )
 
@@ -654,7 +663,7 @@ class ArmExclusion:
     created_date: str
     filed_date: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "arm_id": self.arm_id,
             "reason": self.reason,
@@ -663,7 +672,7 @@ class ArmExclusion:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ArmExclusion:
+    def from_dict(cls, data: Mapping[str, object]) -> ArmExclusion:
         """The inverse of :meth:`to_dict`. Every field is stored directly."""
         filed = data.get("filed_date")
         return cls(
@@ -717,7 +726,7 @@ class ArenaCycle:
     #: :func:`run_cycle` always sets it.
     not_yet_registered_arms: tuple[ArmExclusion, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "schema_version": self.schema_version,
             "slot": self.slot,
@@ -738,7 +747,7 @@ class ArenaCycle:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ArenaCycle:
+    def from_dict(cls, data: Mapping[str, object]) -> ArenaCycle:
         """The inverse of :meth:`to_dict` — the whole `arena_cycle` artifact.
 
         This is the entry point a consumer that only ever reads the artifact
@@ -755,30 +764,41 @@ class ArenaCycle:
         (see that method) and which this cycle's own decision never reads.
         """
         config = ArenaConfig.from_dict(
-            data["config"],
+            cast("Mapping[str, object]", data["config"]),
             slot=str(data["slot"]),
             slot_kind=str(data["slot_kind"]),
             benchmark=str(data["benchmark"]),
         )
         ranking = data.get("ranking")
         return cls(
-            schema_version=int(data["schema_version"]),
+            schema_version=int(cast("int | float | str", data["schema_version"])),
             slot=str(data["slot"]),
             slot_kind=str(data["slot_kind"]),
             benchmark=str(data["benchmark"]),
             as_of=str(data["as_of"]),
-            ladders=tuple(ScoreLadder.from_dict(d) for d in data.get("ladders") or ()),
-            ranking=PairwiseRanking.from_dict(ranking) if ranking is not None else None,
-            decision=PointerDecision.from_dict(data["decision"]),
-            retirements=tuple(
-                RetirementVerdict.from_dict(v) for v in data.get("retirements") or ()
+            ladders=tuple(
+                ScoreLadder.from_dict(d)
+                for d in cast("Iterable[Mapping[str, object]]", data.get("ladders") or ())
             ),
-            scored_arms=tuple(str(a) for a in data.get("scored_arms") or ()),
-            active_arms=tuple(str(a) for a in data.get("active_arms") or ()),
-            promotable_arms=tuple(str(a) for a in data.get("promotable_arms") or ()),
+            ranking=(
+                PairwiseRanking.from_dict(cast("Mapping[str, object]", ranking))
+                if ranking is not None
+                else None
+            ),
+            decision=PointerDecision.from_dict(cast("Mapping[str, object]", data["decision"])),
+            retirements=tuple(
+                RetirementVerdict.from_dict(v)
+                for v in cast("Iterable[Mapping[str, object]]", data.get("retirements") or ())
+            ),
+            scored_arms=tuple(str(a) for a in cast("Iterable[object]", data.get("scored_arms") or ())),
+            active_arms=tuple(str(a) for a in cast("Iterable[object]", data.get("active_arms") or ())),
+            promotable_arms=tuple(str(a) for a in cast("Iterable[object]", data.get("promotable_arms") or ())),
             config=config,
             not_yet_registered_arms=tuple(
-                ArmExclusion.from_dict(d) for d in data.get("not_yet_registered_arms") or ()
+                ArmExclusion.from_dict(d)
+                for d in cast(
+                    "Iterable[Mapping[str, object]]", data.get("not_yet_registered_arms") or ()
+                )
             ),
         )
 

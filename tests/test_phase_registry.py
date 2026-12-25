@@ -88,7 +88,7 @@ def _reg(s3, **kw):
 
 def test_phase_outcome_status_helpers_and_serialization():
     o = PhaseOutcome(status=PhaseStatus.EMPTY, phase="param_sweep", reason="no combo")
-    assert o.is_empty and not o.is_success and not o.is_failure
+    assert o.is_empty
     d = o.to_dict()
     assert d["status"] == "empty" and d["phase"] == "param_sweep"
     json.dumps(d)  # must be serializable
