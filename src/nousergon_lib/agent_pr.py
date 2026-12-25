@@ -252,14 +252,16 @@ def _pages(repo: Repository, path: str, field: str) -> Iterable[Json]:
 
 def _comments(repo: Repository, pull: int, reviewers: Sequence[str]) -> list[tuple[str, str]]:
     """Every comment of a person or of one of the ``reviewers`` on the pull request, oldest first: login and text.
-    Another App's is left out, so it can't pass a change, and so is an edited one: GitHub still shows its first author."""
+    Another App's is left out, and so are an edited one and one that an App
+    wrote with a person's login: somebody else may have written the words."""
     out: list[tuple[str, str]] = []
     path = f"/repos/{repo.full_name}/issues/{pull}/comments?per_page=100"
     while path:
         page, link = repo.call("GET", path)
         for row in _rows(page):
             user = _obj(row.get("user") or {})
-            if (user.get("type") == "User" or user.get("login") in reviewers) and row.get("updated_at") == row.get("created_at"):
+            own = user.get("type") == "User" and row.get("performed_via_github_app") is None
+            if (own or user.get("login") in reviewers) and row.get("updated_at") == row.get("created_at"):
                 out.append((str(user.get("login")), str(row.get("body"))))
         path = _next(link)
     return out
