@@ -153,8 +153,8 @@ def write_sign_in(
     }
     if refresh is not None:
         oauth["refreshToken"] = refresh
-    path.write_text(json.dumps({"claudeAiOauth": oauth, "otherClient": {"kept": True}}), encoding="utf-8")
-    path.chmod(0o600)
+    # Through the module's own 0600 writer, as the meter itself stores the sign-in.
+    claude_oauth.write_atomically(path, {"claudeAiOauth": oauth, "otherClient": {"kept": True}})
     return path
 
 
@@ -631,7 +631,7 @@ def test_cli_publishes_record_and_check_with_the_login_measurement(
     path = write_sign_in(home)
     oauth = json.loads(path.read_text(encoding="utf-8"))
     oauth["claudeAiOauth"]["expiresAt"] = int((now + timedelta(hours=6)).timestamp() * 1000)
-    path.write_text(json.dumps(oauth), encoding="utf-8")
+    claude_oauth.write_atomically(path, oauth)
     payload = {"seven_day": {"utilization": 30.0, "resets_at": (now + timedelta(days=2)).isoformat()}}
     transport = FakeTransport(usage=[Reply(status=200, body=json.dumps(payload).encode())] * 2)
     monkeypatch.setattr(claude_oauth, "urllib_transport", transport)
