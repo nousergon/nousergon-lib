@@ -141,9 +141,11 @@ def expire(github: GitHub, reading: Reading, homeless: Sequence[Thing], ledger: 
         latest = github.one(one.key)
         if latest is None or latest.updated > one.updated or not latest.is_open:
             continue  # someone touched it since the lists were read: the next run looks again
-        text = (f"Dropped: not now. Nobody took this issue in {(now - (past.reopened or one.created)).days} days: it has no track, "
-                "assignee, open pull request or planned date. It stays searchable. To bring it back, reopen it and give it "
-                "one of these the same day, for example by making it a sub-issue of a track.")
+        age = (now - (past.reopened or one.created)).days
+        text = (f"Dropped: not now. After {age} day{'' if age == 1 else 's'} nobody has this issue. Missing, and one is enough: "
+                "a track that it is a sub-issue of, an assignee, an open pull request that names it, or a comment line "
+                "`Waiting for: <what> until <YYYY-MM-DD>`. It stays searchable. To bring it back, reopen it and add one the "
+                "same day, and say in its text when it is done.")
         path = f"/repos/{one.key.repo}/issues/{one.key.number}"
         if not any(comment.body.startswith("Dropped: not now.") for comment in past.comments[past.before_reopened:]):
             _ = write(one.repo_name, "POST", f"{path}/comments", {"body": text})
