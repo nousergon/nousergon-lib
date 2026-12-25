@@ -78,7 +78,8 @@ def plan_rows(plan: Mapping[str, object]) -> Mapping[str, object]:
     if plan.get("schema") != WEEKLY_WINDOW_SCHEMA:
         return plan
     meter = plan.get("meter")
-    m = cast(Mapping[str, object], meter) if isinstance(meter, Mapping) else {}
+    empty: Mapping[str, object] = {}
+    m = cast(Mapping[str, object], meter) if isinstance(meter, Mapping) else empty
     weekly = plan.get("weekly")
     w = cast(Mapping[str, object], weekly) if isinstance(weekly, Mapping) else None
     row: Row = {
