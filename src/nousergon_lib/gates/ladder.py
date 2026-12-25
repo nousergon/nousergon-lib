@@ -1,11 +1,9 @@
 """The phase ladder — one durable row per phase.
 
 Without a ladder, "which phase is this on, and is its gate met" is published
-only as prose in issue comments, written by hand. On one issue the phase-1
-reading moved 18/24 -> 19/23 -> 21/23 across three comments, one of them
-explicitly correcting another, and phase 1 was CLOSED while phase 0's gate had
-never been read at all. Three defects, one cause: the number that says whether
-a phase is done had no surface of its own.
+only as prose in issue comments, written by hand: the number that says whether
+a phase is done had no surface of its own, so a closed phase could sit above an
+earlier one whose gate had never been read.
 
 The ladder is that surface. It is a PROJECTION over gate readings already in
 the store plus the registered clause lists — it runs nothing, and it invents no
@@ -60,10 +58,9 @@ LADDER_SCHEMA_VERSION = "phase_ladder.v1"
 LADDER_STATES: tuple[str, ...] = ("MET", "UNMET", "UNMEASURED", "UNMEASURABLE", "OUT_OF_ORDER")
 
 #: How a ladder state renders on the fleet console, in that surface's own
-#: vocabulary. ``UNMEASURED`` maps to ``UNREPORTED`` and therefore counts
-#: against the transparency gap whose objective is zero — a phase nobody can
-#: read is unobserved, not healthy. ``UNMEASURABLE`` and ``OUT_OF_ORDER`` both
-#: map to ``FAILED``: one is an access fault, the other an invariant breach, but
+#: vocabulary. ``UNMEASURED`` maps to ``UNREPORTED``, so a phase nobody can read
+#: is unobserved, not healthy. ``UNMEASURABLE`` and ``OUT_OF_ORDER`` both map to
+#: ``FAILED``: one is an access fault, the other an invariant breach, but
 #: neither is a slow phase or a plain shortfall.
 LADDER_CONSOLE_STATE: dict[str, str] = {
     "MET": "HEALTHY",
@@ -78,9 +75,8 @@ def _check_ladder_console_coverage(states: Iterable[str], console_map: dict[str,
     """Refuse a ladder state with no declared console rendering.
 
     A plain function, not a module-level ``assert``: ``assert`` is compiled out
-    under ``python -O`` — the one guard construct guaranteed absent in an
-    optimized interpreter, and this is the guard that stops a ladder state
-    reaching a console surface with no declared rendering.
+    under ``python -O``, and this guard stops a ladder state reaching a console
+    surface with no declared rendering.
     """
     gap = set(states) - set(console_map)
     if gap:
@@ -111,12 +107,11 @@ class Phase:
 
     @classmethod
     def on_alpha_engine_config(cls, *, id: str, number: int, title: str, issue: int, gate: str | None = None) -> Phase:
-        """A rung tracked on the alpha-engine tracker, whatever repository the
-        code lands in.
+        """A rung on the alpha-engine tracker, whatever repository its code is in.
 
-        The ref is ``alpha-engine-config-I<N>`` — deliberately the SAME
-        identifier a console `git-host` adapter mints for the issue, so the two
-        claims merge into one row instead of rendering the phase twice.
+        The ref is the identifier that a console `git-host` adapter gives the
+        same issue, so the two claims merge into one row instead of rendering
+        the phase twice.
         """
         return cls(
             id=id,
@@ -132,14 +127,12 @@ def last_read(store: GateStore, gate: str) -> tuple[str | None, bool]:
     """The most recent day a reading of ``gate`` was filed for, and whether the
     listing itself could not be read.
 
-    ``(None, False)`` when the gate has never been read — the field a row
-    publishes as "when was this last measured", so a row that cannot answer it
-    says so rather than borrowing the ladder's own generation time. A freshly
-    written ladder full of never-measured phases would otherwise look entirely
-    fresh.
+    ``(None, False)`` when the gate has never been read: a row that cannot
+    answer it says so rather than borrowing the ladder's own generation time,
+    which would make a ladder full of never-measured phases look fresh.
 
-    ``(None, True)`` is a THIRD, different answer: the listing failed. A bare
-    list call here would raise straight out of :func:`build_ladder`, defeating
+    ``(None, True)`` is a THIRD, different answer: the listing failed. Caught
+    here so it does not raise straight out of :func:`build_ladder` and defeat
     the per-clause containment everywhere else.
     """
     listed = list_store_keys(store, gate_prefix(gate))
@@ -189,8 +182,7 @@ class PhaseRow:
             "clauses_total": self.clauses_total,
             "clauses_unmeasurable": self.clauses_unmeasurable,
             # `null`, never 0.0, when nothing was measured. Zero is a
-            # measurement; absence is not, and rendering one as the other is
-            # the whole defect this ladder exists to remove.
+            # measurement; absence is not.
             "met_ratio": self.met_ratio,
             "read_on": self.read_on,
             "blocked_by": self.blocked_by,
@@ -212,7 +204,7 @@ class Ladder:
     def current_phase(self) -> str:
         """The lowest phase whose gate is not met — where the ladder actually is.
 
-        Not "the highest phase with work in it". A phase whose gate has never
+        Not "the highest phase with work in it": a phase whose gate has never
         been read is not behind us, and this is the field that says so.
         """
         for row in self.rows:
@@ -309,9 +301,8 @@ def build_ladder(
         read_on, read_on_access_problem = last_read(store, phase.gate)
         if total == 0:
             # A gate with no clauses measured nothing. `met` would be vacuously
-            # true and `met_ratio` is already None here — both are the shape
-            # that lets a phase close unmeasured, so the ladder refuses to call
-            # it a reading.
+            # true, the same shape that lets a phase close unmeasured, so the
+            # ladder refuses to call it a reading.
             graded.append(
                 (
                     phase,
@@ -332,17 +323,17 @@ def build_ladder(
             detail = "{}; unmeasurable: {}".format(detail, ", ".join(sorted(unmeasurable_names)[:12]))
         if unmet:
             detail = "{}; holding: {}".format(detail, ", ".join(sorted(unmet)[:12]))
-        # The coverage line travels with the row. Without it a phase whose gate
-        # grades a SUBSET of its deliverables renders MET with nothing saying so
-        # — partial coverage reported as complete.
+        # The coverage line travels with the row: without it a phase whose gate
+        # grades a SUBSET of its deliverables renders MET with nothing saying
+        # so — partial coverage reported as complete.
         if reading.coverage:
             detail = f"{detail}; {reading.coverage}"
         if read_on_access_problem:
             detail = f"{detail}; could not determine when gate {phase.gate} was last read (store access failure)"
         # `UNMEASURABLE` outranks `MET`/`UNMET`: a phase with one unreadable
-        # clause, or whose own read-history listing failed, rendering as plain
-        # `UNMET` with a specific ratio is indistinguishable from "we checked
-        # and it fell short".
+        # clause, or whose read-history listing failed, rendering as plain
+        # `UNMET` with a ratio is indistinguishable from "we checked and it
+        # fell short".
         state = "UNMEASURABLE" if read_on_access_problem else gate_state_for(reading)
         graded.append((phase, state, detail, met, total, unmeasurable_count, reading.met_ratio, read_on))
 

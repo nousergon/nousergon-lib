@@ -1,61 +1,14 @@
 #!/usr/bin/env python3
-"""Shrink-only guard against hard-coded environment references (plan S-04).
+"""Shrink-only guard against hard-coded environment references.
 
-Clause ``ENV-NO-LITERALS`` of ``nous-ergon-ops`` ``policies/delivery-policy.md``:
-code, workflows and infrastructure files resolve every account and bucket
-through one resolver (``nousergon_lib.env``) and name none directly. A literal
-production account number or bucket name is what stops the same code from
-running in staging (epic ``alpha-engine-config-I12488``), so each one is a
-defect to be retired. Tracker: ``alpha-engine-config-I12492``; the flip to
-enforcing is ``alpha-engine-config-I12504`` (S-16).
+Code, workflows and infrastructure files resolve every account and bucket through ``nousergon_lib.env``: a literal
+production account number or bucket name stops the same code from running in staging. This counts such literals per
+tracked file. ``.hardcoded-env-refs-baseline.json`` holds the counts from the repository's first run as a ceiling
+(no file means zero): a count above it is a ``new`` finding, and one below it is ``stale`` until ``--update`` lowers
+the ceiling. No flag raises it, so a raise is a hand edit that a reviewer sees.
 
-WHAT IT COUNTS
---------------
-Per tracked file, the occurrences of two KINDS of literal:
-
-* ``account`` -- the production AWS account number;
-* ``bucket``  -- the production bucket names (research, crucible v2).
-
-Only executable code and infrastructure files are scanned (by extension, or a
-shebang on an extensionless file). Docs, changelogs and history are exempt:
-``*.md``/``*.txt`` and friends never match the extension list, and the
-``EXEMPT_DIRS`` / ``EXEMPT_STEMS`` below cover doc trees, changelog
-fragments and audit evidence. Git history is never read -- the scan surface is
-``git ls-files``. The private registry the literals belong in
-(``governance/environments.yaml``) is exempt by path; a public repository ships
-no copy of it.
-
-SHRINK-ONLY
------------
-Each repo commits ``.hardcoded-env-refs-baseline.json``: the per-file counts
-measured when it adopted the guard. That file is a CEILING:
-
-* a file whose count goes UP (or a new file with any hit) is a ``new`` finding;
-* a baseline entry that no longer reproduces -- the file's count went DOWN or
-  the file is gone -- is a ``stale`` finding, so the fix that removes a literal
-  also lowers the ceiling (``--update``), and the list only ever shrinks.
-
-``--update`` only ever LOWERS the baseline: it drops entries that shrank and
-never adds or raises one. There is deliberately no flag that raises a ceiling;
-a reviewer sees any hand edit that does.
-
-A repo with no baseline file is treated as having a ceiling of zero.
-
-OBSERVE, THEN ENFORCE
----------------------
-``--mode observe`` (the default) reports every finding -- stdout, GitHub
-``::warning`` annotations and the job summary -- and exits 0. ``--mode
-enforce`` reports identically and exits 1 on any finding. S-16
-(``alpha-engine-config-I12504``) flips the call sites once the v2 baselines
-reach zero. Nothing else differs between the modes (the ``guard_mode.py``
-convention: observation and enforcement report identically).
-
-COST
-----
-Stdlib only, no install. One ``git ls-files`` plus a regex pass over the
-matching files: about a second on the largest fleet repo. Consumers run it as
-one step inside an existing CI job (no new workflow), fetching this file the
-same way ``provider-linkage-guard.yml`` fetches its script.
+``--mode observe`` (the default) reports findings and exits 0; ``--mode enforce`` reports the same and exits 1 on any.
+It needs only the standard library, so a consumer can fetch this one file and run it as a step of an existing CI job.
 
 Usage::
 
@@ -82,9 +35,8 @@ ENFORCE_TRACKER = "alpha-engine-config-I12504"
 BASELINE_NAME = ".hardcoded-env-refs-baseline.json"
 SCHEMA_VERSION = 1
 
-#: The production literals. Kept in one table so a new bucket is a row, not a
-#: code change. Boundaries stop ``alpha-engine-research-foo`` (a different
-#: bucket) and a longer digit run from matching.
+#: The production literals. The boundaries stop a longer bucket name (a
+#: different bucket) and a longer digit run from matching.
 PATTERNS: dict[str, re.Pattern[str]] = {
     "account": re.compile(r"(?<!\d)711398986525(?!\d)"),
     "bucket": re.compile(r"(?<![\w-])alpha-engine-(?:research|crucible-v2)(?![\w-])"),
@@ -155,8 +107,8 @@ EXEMPT_DIRS = frozenset(
 #: changelog.yml`` is a workflow, not a changelog.
 EXEMPT_STEMS = frozenset({"CHANGELOG", "HISTORY", "CHANGES"})
 
-#: The one place the literals BELONG (ENV-REGISTRY), plus this guard's own
-#: files (they must name what they look for).
+#: The registry where the literals BELONG, plus this guard's own files (they
+#: must name what they look for).
 EXEMPT_PATHS = frozenset(
     {
         "governance/environments.yaml",
