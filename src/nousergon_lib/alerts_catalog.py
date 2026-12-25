@@ -46,9 +46,7 @@ import argparse
 import importlib
 import io
 import json
-import os
-import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -60,7 +58,10 @@ from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # 
     ClientError,
 )
 
+from nousergon_lib.argument_pattern import argument_pattern
+from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.step_log import step_log
 
 if TYPE_CHECKING:
     from psycopg2.extensions import connection as Connection  # noqa: N812 - the driver's own class name
@@ -396,17 +397,6 @@ def run_folders(s3: _S3, bucket: str, prefix: str, now: datetime) -> tuple[list[
     return found, failed
 
 
-def _env(name: str) -> str:
-    value = os.environ.get(name, "")
-    if not value:
-        raise RuntimeError(f"{name} is not set")
-    return value
-
-
-def _log(check_id: str, step: str, run_id: str, **fields: object) -> None:
-    print(json.dumps({"component": check_id, "step": step, "run_id": run_id, **fields}), flush=True)
-
-
 @dataclass(frozen=True)
 class Options:
     bucket: str
@@ -420,17 +410,17 @@ class Options:
 def measure(options: Options, now: datetime) -> list[Measurement]:
     """Load each whole run of yesterday and today, then state the two expected keys."""
     run_id = uuid4().hex
-    database_url = _env("DATABASE_URL") if options.publish else ""
+    database_url = required_env("DATABASE_URL") if options.publish else ""
     s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
 
     def stated(key: str, state: Literal["ok", "attention", "unknown"], detail: str) -> Measurement:
-        _log(options.check_id, key, run_id, state=state, detail=detail)
+        step_log(options.check_id, key, run_id, state=state, detail=detail)
         return Measurement(key=key, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now)
 
     folders, unlisted = run_folders(s3, options.bucket, options.prefix, now)
     failed = [f"day {day} ({why})" for day, why in unlisted.items()]
     for day, why in unlisted.items():
-        _log(options.check_id, "list", run_id, day=day, outcome="failed", reason=why)
+        step_log(options.check_id, "list", run_id, day=day, outcome="failed", reason=why)
     runs = [(folder.rstrip("/").rpartition("/")[2], folder) for folder in folders]
     if not options.publish:
         print(json.dumps({"would_read": [run for run, _ in runs]}, indent=1), flush=True)
@@ -442,7 +432,7 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
         conn = psycopg2.connect(database_url, connect_timeout=30, application_name=options.check_id)
     except psycopg2.Error as exc:
         why = reason(exc)
-        _log(options.check_id, "connect", run_id, outcome="failed", reason=why)
+        step_log(options.check_id, "connect", run_id, outcome="failed", reason=why)
         return [stated("runs", "unknown", f"{len(runs)} run folders not loaded: {why}"),
                 stated("freshness", "unknown", f"not read: {why}")]
     with closing(conn):
@@ -452,7 +442,7 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
             done_before = loaded_runs(conn)
         except psycopg2.Error as exc:
             why = reason(exc)
-            _log(options.check_id, "connect", run_id, outcome="failed", reason=why)
+            step_log(options.check_id, "connect", run_id, outcome="failed", reason=why)
             return [stated("runs", "unknown", f"{len(runs)} run folders not loaded: {why}"),
                     stated("freshness", "unknown", f"not read: {why}")]
         loaded = incomplete = 0
@@ -463,19 +453,19 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
             try:
                 if f"{folder}{COMPLETE}" not in _list(s3, options.bucket, folder)[0]:
                     incomplete += 1
-                    _log(options.check_id, "load", run_id, run=run, outcome="skipped", reason="incomplete upload")
+                    step_log(options.check_id, "load", run_id, run=run, outcome="skipped", reason="incomplete upload")
                     continue
                 files = {name: s3.get_object(Bucket=options.bucket, Key=f"{folder}{name}")["Body"].read()
                          for name in FILES}
                 done = load_run(conn, run, files, options.console_schema)
             except Exception as exc:  # noqa: BLE001 - one run that fails does not stop the next
                 failed.append(f"{run} ({reason(exc)})")
-                _log(options.check_id, "load", run_id, run=run, outcome="failed", reason=reason(exc))
+                step_log(options.check_id, "load", run_id, run=run, outcome="failed", reason=reason(exc))
                 continue
             loaded += done.outcome == "loaded"
             skipped += done.outcome == "skipped"
-            _log(options.check_id, "load", run_id, run=run, outcome=done.outcome,
-                 **({"reason": done.reason} if done.reason else {}), **(done.counts or {}))
+            step_log(options.check_id, "load", run_id, run=run, outcome=done.outcome,
+                     **({"reason": done.reason} if done.reason else {}), **(done.counts or {}))
         detail = f"{loaded} loaded, {skipped} already loaded, {incomplete} incomplete skipped"
         if failed:
             measured = stated("runs", "unknown", f"{len(failed)} failed: {', '.join(failed)}; {detail}")
@@ -485,7 +475,7 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
             age = newest_age_minutes(conn)
         except psycopg2.Error as exc:
             return [measured, stated("freshness", "unknown", f"not read: {reason(exc)}")]
-    _log(options.check_id, "freshness", run_id, newest_run_age_minutes=age)
+    step_log(options.check_id, "freshness", run_id, newest_run_age_minutes=age)
     if age is None:
         return [measured, stated("freshness", "unknown", "alerts.load has no row")]
     if age > options.stale_after_minutes:
@@ -494,24 +484,15 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     return [measured, stated("freshness", "ok", f"the newest run loaded is {age} minutes old")]
 
 
-def _pattern(pattern: str, what: str) -> Callable[[str], str]:
-    def checked(text: str) -> str:
-        if not re.fullmatch(pattern, text):
-            raise argparse.ArgumentTypeError(f"not {what}")
-        return text
-
-    return checked
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.alerts_catalog", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("--bucket", required=True, help="S3 bucket of the catalog runs and of the check record")
-    _ = parser.add_argument("--prefix", required=True, type=_pattern(r"([A-Za-z0-9._=-]+/)+", "a prefix ending in /"),
+    _ = parser.add_argument("--prefix", required=True, type=argument_pattern(r"([A-Za-z0-9._=-]+/)+", "a prefix ending in /"),
                             help="key prefix that holds the dt=<day>/ folders, ending in /")
-    _ = parser.add_argument("--check-id", default="alerts-catalog-load", type=_pattern(_SEGMENT, "a check id"),
+    _ = parser.add_argument("--check-id", default="alerts-catalog-load", type=argument_pattern(_SEGMENT, "a check id"),
                             help="default %(default)s")
-    _ = parser.add_argument("--console-schema", default="console", type=_pattern(r"[a-z_][a-z0-9_]*", "a schema name"),
+    _ = parser.add_argument("--console-schema", default="console", type=argument_pattern(r"[a-z_][a-z0-9_]*", "a schema name"),
                             help="Postgres schema of the console's two views; default %(default)s")
     _ = parser.add_argument("--stale-after-minutes", type=int, default=180,
                             help="the newest loaded run may be this old; default %(default)s")

@@ -33,18 +33,18 @@ overlap the ledger's, and every write outside it is refused before any request.
 from __future__ import annotations
 
 import hashlib
-import importlib
+import importlib  # noqa: F401  # pyright: ignore[reportUnusedImport] - tests patch this import hook
 import io
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from math import fsum
-from typing import Protocol, TypedDict, cast
+from typing import TypedDict, cast
 
 from nousergon_lib.costs import CENT
 from nousergon_lib.costs.ledger.config import SHADOW_PREFIX, LedgerConfig, ReviewSpec
-from nousergon_lib.costs.ledger.cur import Body, CurExport, S3Client
+from nousergon_lib.costs.ledger.cur import Body, CurExport, S3Client, parquet_reader
 
 UTC = timezone.utc
 SCHEMA_VERSION = 1
@@ -74,20 +74,6 @@ class OutsideReviewPrefix(ValueError):
 
 class NotReviewable(ValueError):
     """The month just closed has no record, or one without the ledger's month-end lines."""
-
-
-class _Table(Protocol):
-    def to_pylist(self) -> list[dict[str, object]]: ...
-
-
-class _Schema(Protocol):
-    @property
-    def names(self) -> list[str]: ...
-
-
-class _Parquet(Protocol):
-    def read_table(self, source: io.BytesIO, *, columns: list[str]) -> _Table: ...
-    def read_schema(self, where: io.BytesIO) -> _Schema: ...
 
 
 # ── where it reads and writes ──────────────────────────────────────────────
@@ -263,7 +249,7 @@ def finality(s3: S3Client, export: CurExport, month: date, revision: str) -> tup
     """FINAL only when every row of every export file carries an invoice id. The files must be the
     record's ``revision``, so the totals and the finality come from one export; each listed version is
     read ``IfMatch`` its ETag, so a file replaced mid-read fails the run."""
-    parquet = cast(_Parquet, importlib.import_module("pyarrow.parquet"))
+    parquet = parquet_reader()
     objects = export.objects(s3, month)
     if export_revision(objects) != revision:
         raise ExportMoved("the export changed after its closed record was published")

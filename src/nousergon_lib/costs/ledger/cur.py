@@ -43,18 +43,23 @@ class S3Client(Protocol):
     def get_paginator(self, operation_name: str) -> Paginator: ...
 
 
-class _Table(Protocol):
+class Table(Protocol):
     def to_pylist(self) -> list[Row]: ...
 
 
-class _Schema(Protocol):
+class Schema(Protocol):
     @property
     def names(self) -> list[str]: ...
 
 
-class _Parquet(Protocol):
-    def read_table(self, source: io.BytesIO, *, columns: list[str]) -> _Table: ...
-    def read_schema(self, where: io.BytesIO) -> _Schema: ...
+class Parquet(Protocol):
+    def read_table(self, source: io.BytesIO, *, columns: list[str]) -> Table: ...
+    def read_schema(self, where: io.BytesIO) -> Schema: ...
+
+
+def parquet_reader() -> Parquet:
+    """pyarrow's parquet module, described by :class:`Parquet`, imported when called."""
+    return cast(Parquet, importlib.import_module("pyarrow.parquet"))
 
 
 #: The CUR 2.0 columns ``normalize_cur_row`` reads. Only these are decoded; one a file lacks is left out.
@@ -140,7 +145,7 @@ class CurExport:
         self, s3: S3Client, month: date, objects: Sequence[Mapping[str, object]], *, closed: bool = False
     ) -> tuple[BillingPeriod, int]:
         """Read each listed version (``IfMatch`` its ETag, so a file replaced mid-read fails the run)."""
-        parquet = cast(_Parquet, importlib.import_module("pyarrow.parquet"))
+        parquet = parquet_reader()
         lines: list[CostLine] = []
         for obj in sorted(objects, key=lambda item: str(item["Key"])):
             data = s3.get_object(Bucket=self.bucket, Key=obj["Key"], IfMatch=obj["ETag"])

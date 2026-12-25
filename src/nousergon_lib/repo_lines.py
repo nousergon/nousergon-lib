@@ -57,6 +57,7 @@ from nousergon_lib.github_http import GITHUB_API, api_json, safe_urlopen
 from nousergon_lib.github_repos import list_org_repos_archived_flags
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
+from nousergon_lib.step_log import step_log
 
 #: Days in the published document.
 HISTORY_DAYS = 90
@@ -64,6 +65,8 @@ HISTORY_DAYS = 90
 CHANGE_DAYS = (1, 7, 30)
 #: A run that takes longer than this grades old figures.
 MAX_AGE = timedelta(hours=2)
+#: The module's fixed name in each log line.
+COMPONENT = "repo-lines"
 
 #: Pygount's names for languages that hold data or configuration, before any ``+`` for an embedded one.
 CONFIG = frozenset({"ApacheConf", "Desktop file", "INI", "JSON", "JSON5", "Nginx configuration file", "Properties",
@@ -329,10 +332,6 @@ def store(database_url: str, today: date, repos: Sequence[str], found: Mapping[t
     ]
 
 
-def _log(step: str, run_id: str, **fields: object) -> None:
-    print(json.dumps({"component": "repo-lines", "step": step, "run_id": run_id, **fields}), flush=True)
-
-
 def missing_days(org: str, token: str, now: datetime, heads: Mapping[str, _Commit], rows: Sequence[Mapping[str, object]],
                  run_id: str, cached: dict[tuple[str, str], Lines]) -> dict[tuple[date, str], Lines]:
     """Count each repository as it was on the days a change needs and the table lacks."""
@@ -347,7 +346,7 @@ def missing_days(org: str, token: str, now: datetime, heads: Mapping[str, _Commi
             for day, commit in commits_at(org, repo, token, head, moments).items():
                 found[day, repo] = figures(org, repo, commit, token, cached)
         except NotCounted as exc:
-            _log("earlier-days", run_id, repo=repo, state="unknown", detail=str(exc))
+            step_log(COMPONENT, "earlier-days", run_id, repo=repo, state="unknown", detail=str(exc))
     return found
 
 
@@ -372,7 +371,7 @@ def measure(org: str, repos: Sequence[str], bucket: str, check_id: str, publish:
             state, detail = "ok", f"{lines.code:,} code, {lines.config:,} config, {lines.docs:,} docs"
         except NotCounted as exc:
             state, detail = "unknown", str(exc)
-        _log("count", run_id, repo=repo, state=state, detail=detail, counted=counted)
+        step_log(COMPONENT, "count", run_id, repo=repo, state=state, detail=detail, counted=counted)
         measured.append(Measurement(key=f"repo:{repo}", state=state, detail=detail, observed_at=now,
                                     max_age=MAX_AGE, final_at=now))
     if publish:
@@ -380,8 +379,8 @@ def measure(org: str, repos: Sequence[str], bucket: str, check_id: str, publish:
         earlier = missing_days(org, token, now, heads, rows, run_id, cached)
         rows = store(database_url, now.date(), repos, earlier, now, run_id)
         store_rows(check_id, rows, bucket=bucket, now=now, publish=True)
-        _log("store", run_id, stored=len(found), earlier=len(earlier), published=len(rows),
-             reused=len(found) + len(earlier) - (len(cached) - previously_known))
+        step_log(COMPONENT, "store", run_id, stored=len(found), earlier=len(earlier), published=len(rows),
+                 reused=len(found) + len(earlier) - (len(cached) - previously_known))
     return measured
 
 
@@ -390,7 +389,7 @@ def active_repos(org: str) -> tuple[str, ...]:
     try:
         flags = list_org_repos_archived_flags(org, required_env("GITHUB_TOKEN"))
     except (OSError, http.client.HTTPException, RuntimeError, ValueError) as exc:
-        _log("list", "", state="unknown", detail=type(exc).__name__)
+        step_log(COMPONENT, "list", "", state="unknown", detail=type(exc).__name__)
         return ()
     return tuple(sorted(name.partition("/")[2] for name, archived in flags.items() if not archived))
 

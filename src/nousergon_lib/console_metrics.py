@@ -11,12 +11,16 @@ where the console's dashboards read them:
 - ``check_result``: the newest ``latest.json`` that :func:`nousergon_lib.run_check.run_check` published for each
   check a component reports through. A component reports through its own id unless its row names another check
   under ``state_from``, as an event-driven component does when a scheduled check tests it. A check with no file
-  has no row, which the console shows as unknown, never as healthy. An older file never replaces a newer row.
+  has no row, which the console shows as unknown, never as healthy. The table is replaced in each run.
   A row that names CloudWatch ``alarms`` instead of a check gets its result from them, under its own id and as of
   this read: the worst state counts, ``ALARM`` before not enough data before ``OK``. An alarm that could not
   be read, or does not exist, shows as unknown and the run's verdict names it.
-  A check whose file cannot be read keeps its last row, which ages to stale, and the run's verdict names it; the
-  other checks are still written.
+  A check whose file cannot be read keeps its last result, here and in this job's own ``rows.json``, which ages to
+  stale, and the run's verdict names it; the other checks are still written.
+  With ``--workflow-check``, a GitHub Actions workflow that publishes no check of its own, and whose row names none,
+  gets its result from the ``rows.json`` of that check (:mod:`nousergon_lib.workflow_health`). It is stored under
+  that check's id, a slash and the workflow's origin, which ``component`` then names in ``state_from``. A workflow
+  that the check did not grade stays unknown. While that file is missing or can't be read, the last results stay and age.
 - ``metric_day``: one number per check, metric, subject and day, for the metrics a row declares under ``metrics``
   (``name``, ``block``, ``unit`` and, when the check measures several things, ``subject``: the row field that
   names each one, such as a repository). A number comes from a row with a ``day`` in the check's ``rows`` list,
@@ -24,8 +28,8 @@ where the console's dashboards read them:
   the check ran. The newest read of a day wins, so a check states a day figure, never a count per run.
 
 The view ``component_now`` joins each component to its check's result and says its state: ``unknown`` with no
-result, ``stale`` when a scheduled component's result is older than its cadence times 1.5 plus two hours, and
-otherwise the result's own status. An event-driven component is never stale. A cadence given as a calendar
+result, ``stale`` when a scheduled component's result is older than its cadence, or the check's if that is longer,
+times 1.5 plus two hours, and otherwise the result's own status. An event-driven component is never stale. A cadence given as a calendar
 symbol counts as the longest ordinary gap it allows: a week for Saturday, three days, a weekend, for a trading day.
 
 The console's dashboards read the views ``component_now``, ``metric_day_product``, ``metric_latest`` and
@@ -59,9 +63,9 @@ import json
 import math
 import re
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, NamedTuple, Protocol, cast
@@ -73,12 +77,14 @@ from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from nousergon_lib import component_registry
+from nousergon_lib.argument_pattern import argument_pattern
 from nousergon_lib.component_registry import Component as Component_
 from nousergon_lib.component_registry import Metric
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.repo_lines import fetch, newest
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, run_check, store_rows
+from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
 #: A read that takes longer than this grades old figures.
@@ -128,7 +134,7 @@ SELECT c.component_id, c.product, c.owning_repo, c.lifecycle, c.cadence_minutes,
     CASE
         WHEN r.check_id IS NULL THEN 'unknown'
         WHEN c.cadence_minutes IS NOT NULL
-            AND r.ran_at < now() - (c.cadence_minutes * %s + %s) * interval '1 minute' THEN 'stale'
+            AND r.ran_at < now() - (greatest(c.cadence_minutes, r.cadence_minutes) * %s + %s) * interval '1 minute' THEN 'stale'
         ELSE r.status
     END AS state,
     now() - r.ran_at AS age, r.status AS result_status, r.summary, r.ran_at, r.run_id
@@ -170,16 +176,11 @@ UPSERT_COMPONENT = """INSERT INTO component (component_id, product, owning_repo,
         lifecycle = excluded.lifecycle, cadence_minutes = excluded.cadence_minutes, state_from = excluded.state_from,
         declared_metrics = excluded.declared_metrics, loaded_at = excluded.loaded_at"""
 DELETE_GONE = "DELETE FROM component WHERE component_id <> ALL(%s)"
-#: A check with no result this run, because its file is missing or it is no longer declared, keeps no result:
-#: an old one would show its last state as current until it aged to stale. A check whose file could not be read is
-#: kept: its last result ages to stale on the page while the run's verdict names it.
-DELETE_UNREAD = "DELETE FROM check_result WHERE check_id <> ALL(%s)"
-UPSERT_RESULT = """INSERT INTO check_result (check_id, status, summary, ran_at, cadence_minutes, run_id, loaded_at)
-    VALUES (%s, %s, %s, %s, %s, %s, %s)
-    ON CONFLICT (check_id) DO UPDATE SET status = excluded.status, summary = excluded.summary,
-        ran_at = excluded.ran_at, cadence_minutes = excluded.cadence_minutes, run_id = excluded.run_id,
-        loaded_at = excluded.loaded_at
-    WHERE excluded.ran_at >= check_result.ran_at"""
+#: The table is what this run wrote to ``rows.json``, no more and no less, so that a run after a failed write leaves
+#: nothing behind that the home page doesn't show. What an unread check keeps is decided once, in ``last_results``.
+DELETE_RESULTS = "DELETE FROM check_result"
+INSERT_RESULT = """INSERT INTO check_result (check_id, status, summary, ran_at, cadence_minutes, run_id, loaded_at)
+    VALUES (%s, %s, %s, %s, %s, %s, %s)"""
 UPSERT_METRIC = """INSERT INTO metric_day (check_id, metric, subject, day, value, unit, block, run_id, loaded_at)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
     ON CONFLICT (check_id, metric, subject, day) DO UPDATE SET value = excluded.value, unit = excluded.unit,
@@ -208,6 +209,42 @@ class _RowsDocument(BaseModel):
     rows: list[object]
 
 
+class _WorkflowRow(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    origin: str
+    state: Literal["ok", "attention", "error"]
+    detail: str
+
+
+class _WorkflowDocument(BaseModel):
+    """What workflow_health stores: the state of each workflow file that it graded."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    generated_utc: AwareDatetime
+    rows: list[_WorkflowRow]
+
+
+class _ShownRow(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    check_id: str = ""
+    status: str | None = None
+    summary: str | None = None
+    ran_at: AwareDatetime | None = None
+    cadence_minutes: int | None = None
+    run_id: str | None = None
+
+
+class _ShownDocument(BaseModel):
+    """What :func:`component_rows` stored on an earlier run."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    rows: list[_ShownRow]
+
+
 @dataclass(frozen=True)
 class Component:
     component_id: str
@@ -218,6 +255,8 @@ class Component:
     state_from: str
     metrics: tuple[Metric, ...]
     alarms: tuple[str, ...] = ()
+    #: The path of its file with the repository's name, for a GitHub Actions workflow that names no check.
+    workflow: str | None = None
 
 
 @dataclass(frozen=True)
@@ -329,7 +368,8 @@ def components(
         key = folder or repo
         found.append(Component(component_id=component_id, product=products.get(key, key), owning_repo=repo,
                                lifecycle=row.lifecycle, cadence_minutes=_cadence(row), state_from=state_from,
-                               metrics=metrics, alarms=tuple(row.alarms or ())))
+                               metrics=metrics, alarms=tuple(row.alarms or ()),
+                               workflow=row.origin if row.substrate == "github-actions" and not row.state_from else None))
     if problems:
         raise component_registry.RegistryError(problems)
     return found
@@ -488,12 +528,32 @@ def read_alarms(
     return results, unread
 
 
+def pointed_to(check_id: str, found: Sequence[Component], held: Collection[str]) -> list[Component]:
+    """``found``, with each workflow that has no result of its own pointed to its row of ``check_id``. Pure.
+
+    ``held`` names the checks that have a result, or have one that could not be read. A key of its own per workflow
+    keeps the two sources apart: a component's own result, once there is one, wins whatever its age.
+    """
+    return [replace(item, state_from=f"{check_id}/{item.workflow}") if item.workflow and item.component_id not in held else item
+            for item in found]
+
+
+def read_workflows(s3: _S3, bucket: str, check_id: str, cadence_minutes: int | None) -> dict[str, Result]:
+    """The result of each workflow that ``check_id`` graded. Raises when its document is missing or can't be read."""
+    raw = _get_json(s3, bucket, f"{CHECKS_PREFIX}{check_id}/rows.json")
+    if raw is None:
+        raise FileNotFoundError(check_id)
+    document = _WorkflowDocument.model_validate(raw)
+    return {key: Result(key, row.state, row.detail, document.generated_utc, cadence_minutes, None)
+            for row in document.rows for key in [f"{check_id}/{row.origin}"]}
+
+
 def state(component: Component, result: Result | None, now: datetime) -> str:
     """The state ``component_now`` shows, by the same rule as its SQL: unknown, stale or the result's status."""
     if result is None:
         return "unknown"
     if component.cadence_minutes is not None and now - result.ran_at > timedelta(
-        minutes=component.cadence_minutes * STALE_FACTOR + STALE_SLACK_MINUTES
+        minutes=max(component.cadence_minutes, result.cadence_minutes or 0) * STALE_FACTOR + STALE_SLACK_MINUTES
     ):
         return "stale"
     return result.status
@@ -506,8 +566,26 @@ def component_rows(found: Sequence[Component], results: Mapping[str, Result], st
         result = results.get(item.state_from)
         rows.append({"component_id": item.component_id, "product": item.product, "owning_repo": item.owning_repo,
                      "lifecycle": item.lifecycle, "state": shown, "summary": result.summary if result else None,
-                     "ran_at": result.ran_at.isoformat() if result else None})
+                     "ran_at": result.ran_at.isoformat() if result else None, "check_id": item.state_from,
+                     "status": result.status if result else None, "cadence_minutes": result.cadence_minutes if result else None,
+                     "run_id": result.run_id if result else None})
     return rows
+
+
+def last_results(s3: _S3, bucket: str, check_id: str, wanted: Collection[str]) -> dict[str, Result]:
+    """The results named in ``wanted`` that the last ``rows.json`` of this job shows.
+
+    That file is the only place a result is kept from: the database is replaced by what the file shows, in every run,
+    which also repairs a database that missed a write.
+
+    A missing file has none. One that can't be read raises, so that the run doesn't replace it with less.
+    """
+    raw = _get_json(s3, bucket, f"{CHECKS_PREFIX}{check_id}/rows.json") if wanted else None
+    if raw is None:
+        return {}
+    return {row.check_id: Result(row.check_id, row.status, row.summary, row.ran_at, row.cadence_minutes, row.run_id)
+            for row in _ShownDocument.model_validate(raw).rows
+            if row.check_id in wanted and row.status is not None and row.summary is not None and row.ran_at is not None}
 
 
 def tables(found: Sequence[Component], results: Mapping[str, Result], metric_rows: Sequence[MetricDay],
@@ -531,10 +609,8 @@ def tables(found: Sequence[Component], results: Mapping[str, Result], metric_row
     )
 
 
-def store(database_url: str, schema: str, rows: Tables, kept: Sequence[str] = ()) -> bool:
+def store(database_url: str, schema: str, rows: Tables) -> bool:
     """Write the three tables and the views in one connection and one transaction.
-
-    ``kept`` names checks whose files could not be read this run: their last result stays.
 
     ``run_success_7d`` reads ``component_run_day``, which success_share creates. Until it exists that view is not
     made and this returns ``False``; everything else is still written.
@@ -556,14 +632,10 @@ def store(database_url: str, schema: str, rows: Tables, kept: Sequence[str] = ()
             cursor.execute(RUN_VIEW)
         cursor.executemany(UPSERT_COMPONENT, rows.component)
         cursor.execute(DELETE_GONE, ([row[0] for row in rows.component],))
-        cursor.executemany(UPSERT_RESULT, rows.check_result)
-        cursor.execute(DELETE_UNREAD, ([row[0] for row in rows.check_result] + list(kept),))
+        cursor.execute(DELETE_RESULTS)
+        cursor.executemany(INSERT_RESULT, rows.check_result)
         cursor.executemany(UPSERT_METRIC, rows.metric_day)
     return runs
-
-
-def _log(check_id: str, step: str, run_id: str, **fields: object) -> None:
-    print(json.dumps({"component": check_id, "step": step, "run_id": run_id, **fields}), flush=True)
 
 
 @dataclass(frozen=True)
@@ -573,7 +645,59 @@ class Options:
     product_map: Path | None
     schema: str
     check_id: str
+    workflow_check: str | None
     publish: bool
+
+
+@dataclass(frozen=True)
+class _Read:
+    """What one read of the results found: the checks, their results, their metric rows and what is shown."""
+
+    components: list[Component]
+    results: dict[str, Result]
+    workflows: dict[str, Result]
+    metric_rows: list[MetricDay]
+    unreadable: dict[str, str]
+    shown: dict[str, Result]
+
+
+class _Stated:
+    """States a key of the run's verdict, for the one run ``run_id`` observed at ``now``."""
+
+    def __init__(self, options: Options, run_id: str, now: datetime) -> None:
+        self._options = options
+        self._run_id = run_id
+        self._now = now
+
+    def __call__(self, key: str, ok: bool, detail: str) -> Measurement:
+        step_log(self._options.check_id, key, self._run_id, state="ok" if ok else "unknown", detail=detail)
+        return Measurement(key=key, state="ok" if ok else "unknown", detail=detail, observed_at=self._now,
+                           max_age=MAX_AGE, final_at=self._now)
+
+
+def _read_all(options: Options, s3: _S3, client: Callable[[str], object], found: list[Component], now: datetime) -> _Read:
+    """Read every check's result, the alarms, the workflows and what the last ``rows.json`` shows.
+
+    Its errors pass through to :func:`measure`, which reports no result as read.
+    """
+    results, metric_rows, unreadable = read_results(s3, options.bucket, found)
+    if any(item.alarms for item in found):
+        alarmed, unread = read_alarms(lambda: cast("_CloudWatch", client("cloudwatch")), found, now)
+        results, unreadable = {**results, **alarmed}, {**unreadable, **unread}
+    workflows: dict[str, Result] = {}
+    kept = list(unreadable)
+    if check := options.workflow_check:
+        found = pointed_to(check, found, {*results, *unreadable})
+        keys = {item.state_from for item in found if item.state_from.startswith(f"{check}/")}
+        try:
+            graded = read_workflows(s3, options.bucket, check, results[check].cadence_minutes if check in results else None)
+            workflows = {key: graded[key] for key in keys & graded.keys()}
+        except (ClientError, FileNotFoundError, ValueError) as exc:
+            unreadable = {f"{check}/rows.json": type(exc).__name__, **unreadable}
+            kept += sorted(keys)
+        results = {**results, **workflows}
+    shown = {**last_results(s3, options.bucket, options.check_id, set(kept) - results.keys()), **results}
+    return _Read(found, results, workflows, metric_rows, unreadable, shown)
 
 
 def measure(options: Options, now: datetime) -> list[Measurement]:
@@ -583,18 +707,14 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     database_url = required_env("DATABASE_URL") if options.publish else ""
     boto3 = importlib.import_module("boto3")
     s3 = cast("_S3", boto3.client("s3"))
-
-    def stated(key: str, ok: bool, detail: str) -> Measurement:
-        _log(options.check_id, key, run_id, state="ok" if ok else "unknown", detail=detail)
-        return Measurement(key=key, state="ok" if ok else "unknown", detail=detail, observed_at=now, max_age=MAX_AGE,
-                           final_at=now)
+    stated = _Stated(options, run_id, now)
 
     found: list[Component] | None = None
     commit = ""
     try:
         found, commit = read_registry(options.registry_repo, token, options.product_map)
         detail = ""
-        _log(options.check_id, "fetch", run_id, repo=options.registry_repo, commit=commit)
+        step_log(options.check_id, "fetch", run_id, repo=options.registry_repo, commit=commit)
     except component_registry.RegistryError as exc:
         detail = f"{len(exc.problems)} faults, the first: {exc.problems[0]}"
     except Unreadable as exc:
@@ -610,24 +730,27 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
     registry = stated("registry", True,
                       f"{len(found)} components at {commit[:12]}, {with_metrics} with metrics, {len(checks)} checks to read")
     try:
-        results, metric_rows, unreadable = read_results(s3, options.bucket, found)
-        if any(item.alarms for item in found):
-            alarmed, unread = read_alarms(lambda: cast("_CloudWatch", boto3.client("cloudwatch")), found, now)
-            results, unreadable = {**results, **alarmed}, {**unreadable, **unread}
+        read = _read_all(options, s3, lambda name: cast("object", boto3.client(name)), found, now)
+        found = read.components
+        results, workflows, metric_rows, unreadable, shown = (
+            read.results, read.workflows, read.metric_rows, read.unreadable, read.shown)
     except Exception as exc:  # noqa: BLE001 - listing or credentials failed for every check
         return [registry, stated("results", False, f"could not be read: {failure_location(exc)}"),
                 stated("store", False, "nothing written, because no result could be read")]
-    states = [state(item, results.get(item.state_from), now) for item in found]
+    states = [state(item, shown.get(item.state_from), now) for item in found]
     counts = ", ".join(f"{states.count(name)} {name}" for name in sorted(set(states)))
-    detail = f"{len(results)} of {len(checks)} checks have a result; components: {counts}"
+    detail = f"{len(results) - len(workflows)} of {len(checks)} checks have a result"
+    if options.workflow_check:
+        detail += f", {len(workflows)} workflows have theirs from {options.workflow_check}"
+    detail += f"; components: {counts}"
     if unreadable:
         named = ", ".join(f"{check_id} ({why})" for check_id, why in sorted(unreadable.items()))
         detail = f"{len(unreadable)} checks could not be read: {named}. {detail}"
     measured = [registry, stated("results", not unreadable, detail)]
-    rows = tables(found, results, metric_rows, now)
+    rows = tables(found, shown, metric_rows, now)
     try:
         # Before the database: the home page reads this file, and must not wait on, or wake, the database.
-        store_rows(options.check_id, component_rows(found, results, states), bucket=options.bucket, now=now,
+        store_rows(options.check_id, component_rows(found, shown, states), bucket=options.bucket, now=now,
                    publish=options.publish)
     except Exception as exc:  # noqa: BLE001 - the page keeps the old file, which ages; the verdict says why
         return [*measured, stated("store", False, f"nothing written: rows.json could not be written: {failure_location(exc)}")]
@@ -635,27 +758,17 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
         print(json.dumps({"metric_rows": len(rows.metric_day)}), flush=True)
         return [*measured, stated("store", True, "nothing written: a dry run")]
     try:
-        runs = store(database_url, options.schema, rows, list(unreadable))
+        runs = store(database_url, options.schema, rows)
     except Exception as exc:  # noqa: BLE001 - the transaction rolled back, so nothing was written
         return [*measured, stated("store", False, f"nothing written: {failure_location(exc)}")]
     written = (f"wrote {len(rows.component)} components, {len(rows.check_result)} results and "
                f"{len(rows.metric_day)} metric rows")
-    kept = [check_id for check_id in unreadable if check_id not in results]
-    if kept:
+    if again := shown.keys() - results.keys():
         # One producer's bad file must not freeze every other check's page; it keeps its last result.
-        written += f", and kept the last result of {len(kept)} checks that could not be read"
+        written += f", {len(again)} of them the last result of a check that could not be read"
     if not runs:
         return [*measured, stated("store", False, f"{written}; run_success_7d not made: component_run_day is missing")]
     return [*measured, stated("store", True, written)]
-
-
-def _pattern(pattern: str, what: str) -> Callable[[str], str]:
-    def checked(text: str) -> str:
-        if not re.fullmatch(pattern, text):
-            raise argparse.ArgumentTypeError(f"not {what}")
-        return text
-
-    return checked
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -663,20 +776,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("--bucket", required=True, help="S3 bucket of the check results")
     _ = parser.add_argument("--registry-repo", required=True, metavar="OWNER/NAME",
-                            type=_pattern(r"[A-Za-z0-9_.-]+/(?!\.{1,2}\Z)[A-Za-z0-9_.-]+", "OWNER/NAME"),
+                            type=argument_pattern(r"[A-Za-z0-9_.-]+/(?!\.{1,2}\Z)[A-Za-z0-9_.-]+", "OWNER/NAME"),
                             help="GitHub repository whose observability.d folders hold the registry")
     _ = parser.add_argument("--product-map", type=Path, help="YAML file of registry folder name to product name")
-    _ = parser.add_argument("--schema", default="console", type=_pattern(r"[a-z_][a-z0-9_]*", "a schema name"),
+    _ = parser.add_argument("--schema", default="console", type=argument_pattern(r"[a-z_][a-z0-9_]*", "a schema name"),
                             help="Postgres schema of the tables; default %(default)s")
-    _ = parser.add_argument("--check-id", default="console-metrics", type=_pattern(_SEGMENT, "a check id"),
+    _ = parser.add_argument("--check-id", default="console-metrics", type=argument_pattern(_SEGMENT, "a check id"),
                             help="default %(default)s")
+    _ = parser.add_argument("--workflow-check", type=argument_pattern(_SEGMENT, "a check id"), metavar="CHECK_ID",
+                            help="the check whose rows give the state of workflows that publish none")
     _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
     _ = parser.add_argument("--grace-minutes", type=int, required=True, help="minutes a run may be late")
     _ = parser.add_argument("--publish", action="store_true", help="write and publish; only the scheduled unit does")
     args = parser.parse_args(argv)
     options = Options(bucket=cast(str, args.bucket), registry_repo=cast(str, args.registry_repo),
                       product_map=cast("Path | None", args.product_map), schema=cast(str, args.schema),
-                      check_id=cast(str, args.check_id), publish=cast(bool, args.publish))
+                      check_id=cast(str, args.check_id), workflow_check=cast("str | None", args.workflow_check),
+                      publish=cast(bool, args.publish))
     now = datetime.now(timezone.utc)
     return run_check(
         options.check_id, lambda: measure(options, now), label="Console tables", expected=EXPECTED,

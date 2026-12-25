@@ -124,6 +124,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `host_files`: Check nginx and cloud-init files before they merge.
 - `release_channel` †, `release_follow` †: Publish a tested wheel as a release; open pull requests that move release pins.
 - `retired_uses` †: Find systemd units that still use a retired repository.
+- `security_findings` †: Report the open security findings: GitHub's three alert lists, container image scans (and start the next one), and host patch compliance.
 - `alarm_authorship`, `shell_contracts`, `shell_guards`, `systemd_install_guard`: Static checks on alarm, start-up and install scripts.
 
 ### Cost
