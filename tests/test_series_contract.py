@@ -1,6 +1,6 @@
 """
-Unit tests for ``nousergon_lib.series_contract`` (alpha-engine-config#2456,
-the L2 per-series data-contract validation gates).
+Unit tests for ``nousergon_lib.series_contract`` (the L2 per-series
+data-contract validation gates).
 
 Covers the six gates individually plus the ``validate_series`` /
 ``quarantine_decision`` orchestration:
@@ -162,7 +162,7 @@ class TestCheckStaleness:
         assert not result.ok
 
 
-# ── Gate 4: continuity (calendar-aware, the config#1276 gap check) ─────────
+# ── Gate 4: continuity (calendar-aware gap check) ──────────────────────────
 
 
 class TestCheckContinuity:
@@ -189,8 +189,7 @@ class TestCheckContinuity:
 
     def test_genuine_missing_trading_day_is_flagged(self):
         # Same window as above, but ALSO drops Wed 2026-07-01 — a real
-        # trading day with no holiday excuse. This is the shape of the
-        # 2026-06-24 gap referenced in the parent epic.
+        # trading day with no holiday excuse.
         dates = [
             "2026-06-30",  # Tue
             # Wed 2026-07-01 MISSING — genuine gap, no holiday excuse

@@ -2,10 +2,10 @@
 
 `.github/workflows/config-counterpart-guard.yml` used to read only
 `github.head_ref`, which is empty on a `merge_group` event, so every
-merge-queue entry failed the required check (alpha-engine-config-I12754).
-nousergon-lib#512 resolves the queued PR's number from
-`merge_group.head_ref`, reads its head branch through the pulls API, and asks
-the same `git ls-remote` question, failing closed on any parse or API error.
+merge-queue entry failed the required check. The workflow now resolves the
+queued PR's number from `merge_group.head_ref`, reads its head branch through
+the pulls API, and asks the same `git ls-remote` question, failing closed on
+any parse or API error.
 
 These tests run the workflow step's own `run:` script, read out of the YAML
 so they cannot drift from what CI executes, with `gh` and `git` stubbed on
@@ -135,7 +135,7 @@ def test_the_check_context_and_permissions_are_unchanged_for_sha_pinned_callers(
     assert list(wf["jobs"]) == ["check"]
     assert wf["jobs"]["check"]["name"] == "config-counterpart-merged"
     # A callee that asks for more than its caller grants fails at startup, and
-    # crucible-research calls this with `permissions: {}`.
+    # a caller with no extra grants invokes this with `permissions: {}`.
     assert "permissions" not in wf
     assert "permissions" not in wf["jobs"]["check"]
 
@@ -183,7 +183,7 @@ def test_fork_pr_without_the_config_token_is_the_documented_degrade(tmp_path):
 
 
 def test_merge_group_with_a_same_named_config_branch_fails(tmp_path):
-    """The issue's proof: fails with a counterpart branch..."""
+    """Fails when a counterpart branch with the same name exists..."""
     proc, gh, git = _run(
         tmp_path, event="merge_group", queue_ref=QUEUE_REF, pr_branch="feat-x", config_branches=("feat-x",)
     )
@@ -195,7 +195,7 @@ def test_merge_group_with_a_same_named_config_branch_fails(tmp_path):
 
 
 def test_merge_group_without_a_counterpart_passes(tmp_path):
-    """...and passes with none."""
+    """...and passes when there is none."""
     proc, gh, git = _run(tmp_path, event="merge_group", queue_ref=QUEUE_REF, pr_branch="feat-x")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "OK to merge" in proc.stdout

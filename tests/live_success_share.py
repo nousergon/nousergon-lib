@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from nousergon_lib import success_share
+from nousergon_lib import box_units, success_share
 
 #: While it exists, the starts that depend on it are refused.
 BROKEN = Path("/run/share-broken")
@@ -129,6 +129,18 @@ def test_the_journal_says_how_each_kind_of_run_ended():
     assert [run.outcome for run in runs("finds")] == ["bad"]  # only a declared run_check gets this reading
     assert [(run.outcome, run.exit_status) for run in runs("breaks", check=True)] == [("bad", "1")]
     assert [run.outcome for run in runs("cleanup", check=True)] == ["good"]
+
+
+def test_box_units_reads_when_a_timer_last_started_its_service():
+    """It read a property that systemd writes as a date, so on every host the field was empty."""
+    config = box_units.Config(check_id="live", bucket="example-bucket", cadence_minutes=5, grace_minutes=5,
+                              unit_prefixes=["share-good", "share-calendar"])
+    now = datetime.now(timezone.utc)
+    document, measured = box_units.read_units(config, now)
+    last = {row.unit: row.last_trigger for row in document.rows if row.kind == "timer"}
+    assert measured.state == "ok"
+    assert last["share-calendar.timer"] is None  # not started yet
+    assert timedelta(0) < now - datetime.fromisoformat(str(last["share-good.timer"])) < timedelta(minutes=10)
 
 
 def test_a_start_refused_by_a_dependency_or_a_condition_does_not_change_the_run_before_it():
