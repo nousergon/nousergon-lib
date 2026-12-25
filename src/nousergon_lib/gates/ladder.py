@@ -58,8 +58,9 @@ LADDER_SCHEMA_VERSION = "phase_ladder.v1"
 LADDER_STATES: tuple[str, ...] = ("MET", "UNMET", "UNMEASURED", "UNMEASURABLE", "OUT_OF_ORDER")
 
 #: How a ladder state renders on the fleet console, in that surface's own
-#: vocabulary. ``UNMEASURED`` maps to ``UNREPORTED``, so a phase nobody can read
-#: is unobserved, not healthy. ``UNMEASURABLE`` and ``OUT_OF_ORDER`` both map to
+#: vocabulary. ``UNMEASURED`` maps to ``UNREPORTED``, which counts against the
+#: transparency gap whose objective is zero: a phase nobody can read is
+#: unobserved, not healthy. ``UNMEASURABLE`` and ``OUT_OF_ORDER`` both map to
 #: ``FAILED``: one is an access fault, the other an invariant breach, but
 #: neither is a slow phase or a plain shortfall.
 LADDER_CONSOLE_STATE: dict[str, str] = {
@@ -131,8 +132,8 @@ def last_read(store: GateStore, gate: str) -> tuple[str | None, bool]:
     answer it says so rather than borrowing the ladder's own generation time,
     which would make a ladder full of never-measured phases look fresh.
 
-    ``(None, True)`` is a THIRD, different answer: the listing failed. Caught
-    here so it does not raise straight out of :func:`build_ladder` and defeat
+    ``(None, True)`` is a THIRD, different answer: the listing failed. A bare
+    list call here would raise straight out of :func:`build_ladder` and defeat
     the per-clause containment everywhere else.
     """
     listed = list_store_keys(store, gate_prefix(gate))

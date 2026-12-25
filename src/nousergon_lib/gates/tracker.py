@@ -16,9 +16,9 @@ to whichever one a race or a manual duplicate left behind is a full update
 nobody can find from the headline that links it.
 
 **The credential is operator-granted and its absence is never green:** without
-one, every call raises :class:`TrackerError` and names both variables, so a
-report cannot skip its tracker post while its manifest reads ``ok``. Only
-:meth:`Tracker.read_issue` returns the problem instead.
+one, every request but :meth:`Tracker.read_issue`, which returns the problem,
+raises :class:`TrackerError` and names both variables, so a report cannot
+silently skip its tracker post while its manifest reads ``ok``.
 """
 
 from __future__ import annotations
@@ -122,7 +122,8 @@ class TrackerConfig:
 
     The variable NAMES are configuration, not constants: two systems use this
     adapter against the same tracker repository with different credentials, and
-    a shared variable name would let one system's grant serve the other's job.
+    a shared variable name would let one system's grant silently serve the
+    other's job.
     """
 
     repo: str

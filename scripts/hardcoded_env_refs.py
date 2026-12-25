@@ -3,12 +3,14 @@
 
 Code, workflows and infrastructure files resolve every account and bucket through ``nousergon_lib.env``: a literal
 production account number or bucket name stops the same code from running in staging. This counts such literals per
-tracked file. ``.hardcoded-env-refs-baseline.json`` holds the counts from the repository's first run as a ceiling
-(no file means zero): a count above it is a ``new`` finding, and one below it is ``stale`` until ``--update`` lowers
-the ceiling. No flag raises it, so a raise is a hand edit that a reviewer sees.
+file that ``git ls-files`` names. ``.hardcoded-env-refs-baseline.json`` holds the counts from the repository's first
+run as a ceiling (no file means zero): a count above it is a ``new`` finding, and one below it is ``stale`` until
+``--update`` lowers the ceiling. After that first run no flag raises a count or adds a file, so a raise is a hand
+edit that a reviewer sees.
 
-``--mode observe`` (the default) reports findings and exits 0; ``--mode enforce`` reports the same and exits 1 on any.
-It needs only the standard library, so a consumer can fetch this one file and run it as a step of an existing CI job.
+``--mode observe`` (the default) reports findings and exits 0; ``--mode enforce``, for a repository whose baseline is
+empty, reports the same and exits 1 on any. It needs only git and the standard library, so a consumer can fetch this
+one file and run it as a step of an existing CI job.
 
 Usage::
 
