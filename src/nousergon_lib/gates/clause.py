@@ -1,10 +1,5 @@
 """The clause state machine: MET, UNMET, UNMEASURABLE — and containment.
 
-Lifted from `crucible/crucible/gate.py` on its second adoption
-(`shared-code-policy`; `data_collection_plan_260914.md` §4.1, item P-02). The
-reasoning below is the original's, kept verbatim in meaning because it is the
-part that was paid for in incidents rather than in design.
-
 **A clause is met, unmet, or UNMEASURABLE, and UNMEASURABLE is never met.**
 ``unmeasurable`` is a fact about OUR READING, never about the system being
 graded, and it renders distinctly rather than being folded into "unmet" so an
@@ -49,19 +44,18 @@ class Clause:
     unmeasurable: bool = False
     #: The first day on which THIS clause could next read MET, derived by the
     #: clause itself and never restated by a caller. ``None`` on every MET
-    #: clause (nothing to wait for) and on every clause whose requirement
-    #: carries no calendar floor. A date here is a statement about WHEN, never
-    #: a softened statement about WHETHER.
+    #: clause and on every clause whose requirement carries no calendar floor.
+    #: A date here is a statement about WHEN, never a softened statement about
+    #: WHETHER.
     earliest_satisfiable: dt.date | None = None
     #: The phase by whose exit this clause must read MET. Free-form so an
     #: adopter names its own ladder's rungs; the ladder validates the set.
     phase: str | None = None
-    #: Where the reading came from — the registry file, the descriptor, the
-    #: adapter. `console-policy` §5.1's fourth field ("source"); ``evidence``
-    #: carries the keys, this carries who read them.
+    #: Who read the evidence: the registry file, the descriptor, the adapter.
+    #: ``evidence`` carries the keys; this carries the reader.
     source: str | None = None
     #: When the evidence itself was stamped, as the evidence stamped it — not
-    #: the moment of the read. `console-policy` §5.1's third field.
+    #: the moment of the read.
     as_of: str | None = None
 
     def to_dict(self) -> dict[str, object]:
@@ -85,9 +79,8 @@ class Clause:
 
 
 #: The rank a clause's member status is reduced under. HIGHER IS WORSE.
-#: ``UNMEASURABLE`` ranks worse than ``UNMET`` for the same reason every
-#: ``N/A-*`` status ranks worse than ``RED`` — "we could not read this" must
-#: never render better than "we read it and it said no".
+#: ``UNMEASURABLE`` ranks worse than ``UNMET`` because "we could not read this"
+#: must never render better than "we read it and it said no".
 CLAUSE_MEMBER_RANK: dict[str, int] = {"MET": 0, "UNMET": 1, "UNMEASURABLE": 2}
 
 
@@ -145,7 +138,7 @@ class ClauseMisconfiguredError(ValueError):
     in kind — the only place such a call can come from is a clause assembler,
     never an operator, a box, or a credential. Rendering it as UNMEASURABLE
     would put a bug in our own clause list behind a message that reads like an
-    AWS problem, and it would render that way forever.
+    environment problem, and it would render that way forever.
     """
 
 
@@ -154,14 +147,11 @@ def contained(fn: Callable[_P, Clause]) -> Callable[_P, Clause]:
 
     **No gate clause may raise into its caller.** A clause is one reading among
     hundreds; a reading that could not be taken is that clause's UNMEASURABLE,
-    never the death of the whole ladder. Measured in crucible on 2026-09-09: one
-    clause gained a call whose CLIENT CONSTRUCTION raised ``NoRegionError``
-    outside the try block the read itself had, and every arc failed at the stage
-    that renders the ladder. One unguarded line in one clause darkened every
-    phase gate in the system and turned a gate READ into a system FAILURE.
-
-    Guarding each clause individually is what failed there; so the containment
-    lives HERE and a clause author cannot forget it.
+    never the death of the whole ladder. A clause may raise outside the try
+    block guarding the read itself — a client constructed a line earlier — and
+    one such line would darken every phase gate in the system, turning a gate
+    READ into a system FAILURE. So the containment lives HERE and a clause
+    author cannot forget it.
 
     **This is a deliberate swallow**, so, explicitly: the failure mode swallowed
     is "a clause raised instead of returning a reading"; the primary deliverable
