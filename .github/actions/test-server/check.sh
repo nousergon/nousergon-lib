@@ -5,6 +5,8 @@
 set -a; . /etc/test-server.env; set +a
 lib() { HOME=/root TMPDIR=/var/tmp "$root/current/venv/bin/python" -I "$@"; }
 bad=0
+# A service that is still starting is not a fault. One failed unit makes this say no as well, so the checks below decide.
+timeout 10m systemctl is-system-running --wait > /dev/null || true
 if systemctl start "$server-apply.service"; then
   echo "ok      the server itself"
 else
