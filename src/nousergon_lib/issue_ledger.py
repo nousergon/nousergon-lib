@@ -736,9 +736,10 @@ def _counts(items: Sequence[Thing], rows: Mapping[str, Row], now: datetime) -> d
     the open ones whose text says no finish line."""
     week = now - timedelta(days=7)
     alive = [item for item in items if item.is_open]
+    places = {row.key: row for row in rows.values()}
     return {"open": len(alive), "opened_7d": sum(item.created >= week for item in items),
             "closed_7d": sum(item.closed is not None and item.closed >= week for item in items),
-            "overdue": sum(bool((row := rows.get(item.id)) and row.until and row.until < now.date()) for item in alive),
+            "overdue": sum(bool((row := rows.get(item.id) or places.get(item.key)) and row.until and row.until < now.date()) for item in alive),
             "no_finish_line": sum(not item.finish_line for item in alive)}
 
 

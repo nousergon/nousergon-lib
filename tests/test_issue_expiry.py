@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -153,3 +154,29 @@ def test_an_issue_that_someone_just_took_is_closed(world: World, run: Run, monke
     monkeypatch.setattr(issue_expiry.issue_ledger, "api_json", lambda *args: (
         [dict(one) for one in world.api(*args)[0]] if "timeline" not in args[1] else world.api(*args)[0], world.api(*args)[1]))
     assert (run(15)["expired"].value, is_open(world)) == (0, [1])
+
+
+def test_an_issue_closes_hours_after_it_was_opened_because_midnight_passed(world: World, run: Run) -> None:
+    world.now = T0 + timedelta(days=10, hours=11, minutes=30)
+    world.add("a", 1)["performed_via_github_app"] = {"slug": "agent"}
+    _ = run(11)
+    assert is_open(world) == [1]
+    _ = run(11.5)
+    assert is_open(world) == []
+
+
+def test_the_parent_of_an_issue_that_waits_is_closed(world: World, run: Run) -> None:
+    _, child = world.add("a", 1), world.add("a", 2)
+    under(child, "a", 1)
+    world.say(child, "Waiting for: the vendor until 2026-12-20")
+    _ = run(15)
+    assert is_open(world) == [1, 2]
+
+
+def test_a_value_of_a_private_file_reaches_the_log(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "wrong.yaml").write_text("days: private-value\n")
+    with pytest.raises(SystemExit):
+        _ = issue_expiry.main(["--config", str(tmp_path / "wrong.yaml"), "--ledger", str(tmp_path / "none.yaml"),
+                               "--bucket", "b", "--cadence-minutes", "1", "--grace-minutes", "1"])
+    said = capsys.readouterr().err
+    assert ("days: int_parsing" in said, "private-value" in said) == (True, False)

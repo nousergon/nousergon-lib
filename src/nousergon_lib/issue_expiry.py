@@ -13,12 +13,12 @@ An issue has a **home** when one of these holds for it, or for an issue in the s
 * it has a date that has not passed: its milestone's, or that of its last comment line
   ``Waiting for: <what> until <YYYY-MM-DD>``.
 
-An issue without a home closes as "not planned" once it has been open for ``days``, with a comment that says how to bring
+A family without a home closes when the last of its issues is due. An issue is due, and closes as "not planned" once it has been open for ``days``, with a comment that says how to bring
 it back and the label ``label``. When ``new_since`` is set, one that an app or a bot opened from that day on has only
 ``new_days`` to get a home. A reopened issue gets the same time again. An issue by someone outside the organization is never closed here.
 
 Each run writes ``rows.json`` next to the check's verdict: one row for each issue without a home, with the day on which
-it closes. The measurement ``expired`` is ``attention`` when a run stopped at ``most`` closes; the next run goes on.
+it is due. The measurement ``expired`` is ``attention`` when a run stopped at ``most`` closes; the next run goes on.
 The other measurements count the open issues, those opened and closed in the last day, and those without a home.
 
 It reads with ``GITHUB_TOKEN``. Without ``--publish`` it closes nothing and prints the rows. With it, it writes with the
@@ -43,6 +43,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from nousergon_lib import issue_ledger
+from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.github_app import installation_token
 from nousergon_lib.github_http import api_json
 from nousergon_lib.github_repos import org_repos
@@ -76,16 +77,18 @@ class Settings(BaseModel):
     most: int = Field(gt=0)
 
 
+def root(things: Mapping[Key, Thing], key: Key) -> Key:
+    """The highest issue of the family that GitHub's lists hold."""
+    seen = {key}
+    while (one := things.get(key)) and one.parent and one.parent not in seen:
+        key = one.parent
+        seen.add(key)
+    return key
+
+
 def homes(reading: Reading, on_track: frozenset[Key], ledger: issue_ledger.Settings, settings: Settings, today: date) -> set[Key]:
     """The open issues that have a home, by what GitHub's lists say."""
     things = reading.things
-
-    def root(key: Key) -> Key:
-        seen = {key}
-        while (one := things.get(key)) and one.parent and one.parent not in seen:
-            key = one.parent
-            seen.add(key)
-        return key
 
     def held(one: Thing) -> bool:
         due = issue_ledger.as_date(one.due)
@@ -97,63 +100,76 @@ def homes(reading: Reading, on_track: frozenset[Key], ledger: issue_ledger.Setti
             or any(pull.is_open for pull in reading.naming.get(one.key, {}).values()))
 
     issues = [one for one in things.values() if one.is_open and not one.is_pull]
-    families = {root(one.key) for one in issues if held(one)}
-    return {one.key for one in issues if root(one.key) in families}
+    families = {root(things, one.key) for one in issues if held(one)}
+    return {one.key for one in issues if root(things, one.key) in families}
 
 
-def closes_on(one: Thing, opened: datetime, settings: Settings) -> date:
+def closes_at(one: Thing, opened: datetime, settings: Settings) -> datetime:
     new = one.automatic and settings.new_since is not None and opened.date() >= settings.new_since
-    return (opened + DAY * (settings.new_days if new else settings.days)).date()
+    return opened + DAY * (settings.new_days if new else settings.days)
 
 
-def _row(one: Thing, day: date | None) -> dict[str, object]:
+def _row(one: Thing, due: datetime | None) -> dict[str, object]:
     return {"repo": one.key.repo, "number": one.key.number, "title": one.title, "url": one.url,
-            "opened": one.created.isoformat(), "closes_on": day.isoformat() if day else None}
+            "opened": one.created.isoformat(), "closes_on": due.date().isoformat() if due else None}
 
 
 def expire(github: GitHub, reading: Reading, homeless: Sequence[Thing], ledger: issue_ledger.Settings, settings: Settings,
            write: Write | None, now: datetime, run_id: str) -> tuple[list[dict[str, object]], int, bool]:
     """Close what is due. Gives the rows of the issues that stay without a home, how many closed, and whether it
     stopped at the limit. Without ``write`` everything stays."""
-    rows: list[dict[str, object]] = []
+    rows = [_row(one, None) for one in homeless if not one.ours]
+    families: dict[Key, list[Thing]] = {}
+    for one in sorted(homeless, key=lambda one: (one.created, one.key)):
+        if one.ours:
+            families.setdefault(root(reading.things, one.key), []).append(one)
     closed = 0
     stopped = False
-    for one in sorted(homeless, key=lambda one: (one.created, one.key)):
-        if not one.ours:
-            rows.append(_row(one, None))
+    for family in families.values():
+        due = {one.key: closes_at(one, one.created, settings) for one in family}
+        if max(due.values()) > now:
+            rows += [_row(one, due[one.key]) for one in family]
             continue
-        day = closes_on(one, one.created, settings)
-        if day > now.date():
-            rows.append(_row(one, day))
+        # Only a family that is due needs its history, which has the comments, the reopening and more pull requests.
+        past = {one.key: issue_ledger.history(github.pages(
+            f"/repos/{one.key.repo}/issues/{one.key.number}/timeline?per_page=100"), ledger) for one in family}
+        if any(_held(one, now.date()) for one in past.values()):
             continue
-        # Only an issue that is due needs its history, which has the comments, the reopening and more pull requests.
-        past = issue_ledger.history(github.pages(f"/repos/{one.key.repo}/issues/{one.key.number}/timeline?per_page=100"), ledger)
-        waits = next((found for comment in reversed(past.comments) if (found := issue_ledger.WAITS.search(comment.body))), None)
-        until = issue_ledger.as_date(waits["until"]) if waits else None
-        if (until and until >= now.date()) or any(pull.is_open for pull in past.pulls):
+        due |= {one.key: closes_at(one, back, settings) for one in family if (back := past[one.key].reopened)}
+        if write is None or max(due.values()) > now:
+            rows += [_row(one, due[one.key]) for one in family]
             continue
-        if past.reopened and (day := closes_on(one, past.reopened, settings)) > now.date():
-            rows.append(_row(one, day))
-            continue
-        if write is None or (stopped := closed >= settings.most):
-            rows.append(_row(one, day))
-            continue
-        latest = github.one(one.key)
-        if latest is None or latest.updated > one.updated or not latest.is_open:
-            continue  # someone touched it since the lists were read: the next run looks again
-        age = (now - (past.reopened or one.created)).days
-        text = (f"Dropped: not now. After {age} day{'' if age == 1 else 's'} nobody has this issue. Missing, and one is enough: "
-                "a track that it is a sub-issue of, an assignee, an open pull request that names it, or a comment line "
-                "`Waiting for: <what> until <YYYY-MM-DD>`. It stays searchable. To bring it back, reopen it and add one the "
-                "same day, and say in its text when it is done.")
-        path = f"/repos/{one.key.repo}/issues/{one.key.number}"
-        if not any(comment.body.startswith("Dropped: not now.") for comment in past.comments[past.before_reopened:]):
-            _ = write(one.repo_name, "POST", f"{path}/comments", {"body": text})
-        _ = write(one.repo_name, "POST", f"{path}/labels", {"labels": [settings.label]})
-        _ = write(one.repo_name, "PATCH", path, {"state": "closed", "state_reason": "not_planned"})
-        closed += 1
-        print(json.dumps({"component": "issue-expiry", "step": "close", "run_id": run_id, "issue": str(one.key)}), flush=True)
+        for one in family:
+            if closed >= settings.most:
+                stopped = True
+                rows.append(_row(one, due[one.key]))
+                continue
+            latest = github.one(one.key)
+            if latest is None or latest.updated > one.updated or not latest.is_open:
+                continue  # someone touched it since the lists were read: the next run looks again
+            _close(one, past[one.key], settings.label, write, now)
+            closed += 1
+            print(json.dumps({"component": "issue-expiry", "step": "close", "run_id": run_id, "issue": str(one.key)}), flush=True)
     return rows, closed, stopped
+
+
+def _held(past: issue_ledger.History, today: date) -> bool:
+    waits = next((found for comment in reversed(past.comments) if (found := issue_ledger.WAITS.search(comment.body))), None)
+    until = issue_ledger.as_date(waits["until"]) if waits else None
+    return bool(until and until >= today) or any(pull.is_open for pull in past.pulls)
+
+
+def _close(one: Thing, past: issue_ledger.History, label: str, write: Write, now: datetime) -> None:
+    age = (now - (past.reopened or one.created)).days
+    text = (f"Dropped: not now. After {age} day{'' if age == 1 else 's'} nobody has this issue. Missing, and one is enough: "
+            "a track that it is a sub-issue of, an assignee, an open pull request that names it, or a comment line "
+            "`Waiting for: <what> until <YYYY-MM-DD>`. It stays searchable. To bring it back, reopen it and add one the "
+            "same day, and say in its text when it is done.")
+    path = f"/repos/{one.key.repo}/issues/{one.key.number}"
+    if not any(comment.body.startswith("Dropped: not now.") for comment in past.comments[past.before_reopened:]):
+        _ = write(one.repo_name, "POST", f"{path}/comments", {"body": text})
+    _ = write(one.repo_name, "POST", f"{path}/labels", {"labels": [label]})
+    _ = write(one.repo_name, "PATCH", path, {"state": "closed", "state_reason": "not_planned"})
 
 
 def _app_write(repo: str, method: str, path: str, body: Mapping[str, object]) -> object:
@@ -201,8 +217,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--config", type=Path, required=True, help="the settings: see class Settings")
     _ = parser.add_argument("--ledger", type=Path, required=True, help="the settings of nousergon_lib.issue_ledger")
     args = parser.parse_args(argv)
-    settings = Settings.model_validate(load_private(cast("Path", args.config)))
-    ledger = issue_ledger.Settings.model_validate(load_private(cast("Path", args.ledger)))
+    try:
+        settings = Settings.model_validate(load_private(cast("Path", args.config)))
+        ledger = issue_ledger.Settings.model_validate(load_private(cast("Path", args.ledger)))
+    except Exception as exc:  # noqa: BLE001 - the message can quote a value of a private file
+        parser.error(f"the settings are not valid: {config_refusal(exc, Settings, issue_ledger.Settings)}")
     check_id, bucket, publish = cast("str", args.check_id), cast("str", args.bucket), cast("bool", args.publish)
     now = datetime.now(timezone.utc)
     return run_check(check_id, lambda: measure(settings, ledger, check_id, bucket, publish, now), label="Issues without a home",
