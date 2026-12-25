@@ -288,6 +288,9 @@ def run_check(
     unit that runs the check, and its failure hook tells someone. The record is a display for the
     console, not the alarm: this function does not page.
 
+    A unit may list :data:`ATTENTION_EXIT` in ``SuccessExitStatus=``, so that it fails only when the check
+    broke. Then a reader of the records, such as the alert sorter, has to send what the check found.
+
     ``expected`` comes from the caller's declared configuration and is fixed before measuring. The
     record is stale after ``valid_until``: the start plus ``cadence_minutes`` plus ``grace_minutes``.
 
