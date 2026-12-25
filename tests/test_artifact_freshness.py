@@ -20,7 +20,6 @@ Tests cover the five branches of :func:`check_freshness`:
 Plus the pure-helper layer:
 
   - :func:`resolve_current_cycle` per cadence symbol.
-  - :func:`resolve_dedup_key` stability + uniqueness.
   - :class:`ArtifactSpec` validation surface.
 
 See ``[[feedback_no_silent_fails]]`` + the alpha-engine SOTA
@@ -45,7 +44,6 @@ from nousergon_lib.artifact_freshness import (
     CompletenessCheck,
     CycleCompletion,
     DeadlineLocalError,
-    DependencyGraph,
     KeyTemplateError,
     _format_key,  # noqa: PLC2701 — unit-test the key axis split
     apply_local_deadline,
@@ -56,14 +54,10 @@ from nousergon_lib.artifact_freshness import (
     has_wildcard_segment,
     key_pattern,
     key_suffix,
-    leaf_alert_decisions,
     listable_prefix,
-    localize_root_causes,
-    matches_key_template,
     parse_deadline_local,
     registry_problems,
     resolve_current_cycle,
-    resolve_dedup_key,
     resolve_local_deadline_utc,
     validate_key_template,
 )
@@ -448,32 +442,6 @@ class TestFormatKeyTradingDayAxis:
             tick,
         )
         assert key == "signals/2026-08-21/signals.json"
-
-
-# ── resolve_dedup_key ───────────────────────────────────────────────────────
-
-
-class TestResolveDedupKey:
-
-    def test_shape_is_freshness_prefix(self):
-        now = datetime(2026, 5, 30, 18, 0, tzinfo=timezone.utc)
-        key = resolve_dedup_key(_spec(), now)
-        assert key.startswith("freshness_test_artifact_")
-        assert key == "freshness_test_artifact_2026-W22"
-
-    def test_same_cycle_same_key(self):
-        # Both Sat 2026-05-30 18:00 and Sun 2026-05-31 04:00 are in W22.
-        now1 = datetime(2026, 5, 30, 18, 0, tzinfo=timezone.utc)
-        now2 = datetime(2026, 5, 31, 4, 0, tzinfo=timezone.utc)
-        assert resolve_dedup_key(_spec(), now1) == \
-            resolve_dedup_key(_spec(), now2)
-
-    def test_different_cycles_different_keys(self):
-        # 5/30 (W22) vs 6/6 (W23).
-        now1 = datetime(2026, 5, 30, 18, 0, tzinfo=timezone.utc)
-        now2 = datetime(2026, 6, 6, 18, 0, tzinfo=timezone.utc)
-        assert resolve_dedup_key(_spec(), now1) != \
-            resolve_dedup_key(_spec(), now2)
 
 
 # ── check_freshness — grace period ──────────────────────────────────────────
@@ -1049,7 +1017,6 @@ class TestContinuousActiveWindow:
         assert "non-trading day" in result.reason
 
 
-
 class TestActiveWindowLeadingEdge:
     """config-I8681 — the window-OPENING half of the same structural false
     positive ``TestContinuousActiveWindow`` covers the off-window half of.
@@ -1371,11 +1338,6 @@ def _node(artifact_id: str, *, depends_on=(), severity="critical") -> ArtifactSp
     return _spec(artifact_id=artifact_id, severity=severity, depends_on=depends_on)
 
 
-def _pairs(states: dict) -> list:
-    """Build ``(spec, CheckResult)`` pairs from ``{spec: state}``."""
-    return [(spec, _res(state)) for spec, state in states.items()]
-
-
 class TestArtifactSpecLineageValidation:
     def test_lists_coerced_to_tuples(self):
         s = _spec(produces=["x", "y"], depends_on=["a", "b"])
@@ -1409,28 +1371,6 @@ class TestBuildDependencyGraph:
         g = build_dependency_graph(specs)
         assert g.roots == ("a",)
         assert g.leaves == ("c",)
-        assert g.upstream("c") == ("b",)
-        assert g.downstream("a") == ("b",)
-
-    def test_reachable_leaves_walks_transitively(self):
-        specs = [_node("a"), _node("b", depends_on=["a"]), _node("c", depends_on=["b"])]
-        g = build_dependency_graph(specs)
-        assert g.reachable_leaves("a") == ("c",)
-
-    def test_reachable_leaves_of_a_leaf_is_itself(self):
-        g = build_dependency_graph([_node("solo")])
-        assert g.reachable_leaves("solo") == ("solo",)
-
-    def test_diamond_reachable_leaves(self):
-        specs = [
-            _node("a"),
-            _node("b", depends_on=["a"]),
-            _node("c", depends_on=["a"]),
-            _node("d", depends_on=["b", "c"]),
-        ]
-        g = build_dependency_graph(specs)
-        assert g.reachable_leaves("a") == ("d",)
-        assert set(g.downstream("a")) == {"b", "c"}
 
     def test_dangling_edge_raises(self):
         with pytest.raises(ValueError, match="unknown artifact 'ghost'"):
@@ -1574,13 +1514,6 @@ class TestEventDrivenCheckFreshness:
         result = check_freshness(s3, proxy, now)
         assert result.state == "stale"
 
-    def test_event_driven_dedup_key_is_stable_per_day(self):
-        spec = _event_spec()
-        now = datetime(2026, 7, 4, 3, 0, tzinfo=timezone.utc)
-        later = datetime(2026, 7, 4, 21, 0, tzinfo=timezone.utc)
-        assert resolve_dedup_key(spec, now) == resolve_dedup_key(spec, later)
-        assert "2026-07-04" in resolve_dedup_key(spec, now)
-
     def test_event_driven_counts_as_satisfied_in_cycle_completion(self):
         # An event_driven required member must not drag a cycle to
         # 'incomplete' just because it correctly declined to write.
@@ -1634,109 +1567,6 @@ class TestEventDrivenLivenessAnchorReferentialIntegrity:
         ]
         with pytest.raises(ValueError, match="itself event_driven"):
             build_dependency_graph(specs)
-
-
-class TestLeafAlertDecisions:
-    def test_linear_chain_pages_only_root(self):
-        a, b, c = _node("a"), _node("b", depends_on=["a"]), _node("c", depends_on=["b"])
-        d = leaf_alert_decisions(_pairs({a: "missing", b: "missing", c: "missing"}))
-        assert d["a"].should_page and d["a"].classification == "failed"
-        assert not d["b"].should_page and d["b"].classification == "blocked"
-        assert not d["c"].should_page and d["c"].classification == "blocked"
-        assert d["c"].root_cause_ids == ("a",)
-
-    def test_gap_below_a_fresh_root_pages_the_broken_stage(self):
-        a, b, c = _node("a"), _node("b", depends_on=["a"]), _node("c", depends_on=["b"])
-        d = leaf_alert_decisions(_pairs({a: "fresh", b: "missing", c: "missing"}))
-        assert not d["a"].should_page
-        assert d["b"].should_page and d["b"].classification == "failed"
-        assert not d["c"].should_page and d["c"].root_cause_ids == ("b",)
-
-    def test_healed_downstream_suppresses_upstream_miss(self):
-        # Recovery produced the leaf directly ⇒ the upstream miss is moot.
-        a, b, c = _node("a"), _node("b", depends_on=["a"]), _node("c", depends_on=["b"])
-        d = leaf_alert_decisions(_pairs({a: "missing", b: "missing", c: "fresh"}))
-        assert not d["a"].should_page and "healed" in d["a"].reason
-        assert not d["b"].should_page
-        assert not d["c"].should_page and d["c"].classification == "ok"
-
-    def test_partial_diamond_root_still_pages_when_one_leaf_lost(self):
-        a = _node("a")
-        b = _node("b", depends_on=["a"])  # leaf, missing
-        c = _node("c", depends_on=["a"])  # leaf, fresh (recovered)
-        d = leaf_alert_decisions(_pairs({a: "missing", b: "missing", c: "fresh"}))
-        assert d["a"].should_page  # b never landed ⇒ a's failure is real
-        assert not d["b"].should_page and d["b"].root_cause_ids == ("a",)
-        assert not d["c"].should_page
-
-    def test_unedged_spec_behaviour_preserved(self):
-        # No edges ⇒ root+leaf ⇒ a confirmed miss pages exactly as today.
-        a = _node("a")
-        d = leaf_alert_decisions(_pairs({a: "missing"}))
-        assert d["a"].should_page and d["a"].classification == "failed"
-
-    def test_stale_counts_as_gap(self):
-        a, b = _node("a"), _node("b", depends_on=["a"])
-        d = leaf_alert_decisions(_pairs({a: "stale", b: "missing"}))
-        assert d["a"].should_page
-        assert not d["b"].should_page and d["b"].root_cause_ids == ("a",)
-
-    def test_probe_failed_upstream_does_not_suppress_downstream_miss(self):
-        # An unconfirmable upstream must NOT block a real downstream miss.
-        a, b = _node("a"), _node("b", depends_on=["a"])
-        d = leaf_alert_decisions(_pairs({a: "probe_failed", b: "missing"}))
-        assert d["b"].should_page and d["b"].classification == "failed"
-        assert d["a"].should_page and d["a"].classification == "degraded"
-
-    def test_probe_failed_root_pages_as_degraded(self):
-        a = _node("a")
-        d = leaf_alert_decisions(_pairs({a: "probe_failed"}))
-        assert d["a"].should_page and d["a"].classification == "degraded"
-
-    def test_probe_failed_blocked_by_confirmed_upstream_gap(self):
-        a, b = _node("a"), _node("b", depends_on=["a"])
-        d = leaf_alert_decisions(_pairs({a: "missing", b: "probe_failed"}))
-        assert d["a"].should_page
-        assert not d["b"].should_page and d["b"].classification == "blocked"
-
-    def test_grace_period_counts_as_satisfied(self):
-        a, b = _node("a"), _node("b", depends_on=["a"])
-        d = leaf_alert_decisions(_pairs({a: "grace_period", b: "missing"}))
-        assert not d["a"].should_page and d["a"].classification == "ok"
-        # b's upstream is satisfied (grace) ⇒ b is its own root failure.
-        assert d["b"].should_page and d["b"].classification == "failed"
-
-    def test_diamond_two_roots_localized(self):
-        # d depends on two independently-broken roots.
-        a = _node("a")
-        b = _node("b")
-        d_ = _node("d", depends_on=["a", "b"])
-        out = leaf_alert_decisions(_pairs({a: "missing", b: "missing", d_: "missing"}))
-        assert out["a"].should_page and out["b"].should_page
-        assert not out["d"].should_page
-        assert out["d"].root_cause_ids == ("a", "b")
-
-    def test_accepts_prebuilt_graph(self):
-        a, b = _node("a"), _node("b", depends_on=["a"])
-        g = build_dependency_graph([a, b])
-        assert isinstance(g, DependencyGraph)
-        d = leaf_alert_decisions(_pairs({a: "missing", b: "missing"}), graph=g)
-        assert d["a"].should_page and not d["b"].should_page
-
-
-class TestLocalizeRootCauses:
-    def test_projection_omits_satisfied_and_maps_gaps(self):
-        a, b, c = _node("a"), _node("b", depends_on=["a"]), _node("c", depends_on=["b"])
-        rc = localize_root_causes(_pairs({a: "missing", b: "missing", c: "missing"}))
-        assert rc == {"a": ("a",), "b": ("a",), "c": ("a",)}
-
-    def test_healed_root_still_localizes_but_does_not_page(self):
-        a, b = _node("a"), _node("b", depends_on=["a"])
-        # a healed (b fresh) ⇒ a omitted only if satisfied; a is 'failed' class
-        # (suppressed), so it still appears in the localization map.
-        rc = localize_root_causes(_pairs({a: "missing", b: "fresh"}))
-        assert "b" not in rc  # satisfied leaf omitted
-        assert rc["a"] == ("a",)
 
 
 # ── check_completeness (config#3086) ─────────────────────────────────────────
@@ -2193,30 +2023,22 @@ class TestKeyTemplateGrammar:
         assert key_suffix(_OOS_LATEST) == "/latest.parquet"
 
     def test_dated_pattern_matches_the_live_key(self):
-        assert matches_key_template(_LIVE_KEY, _OOS_DATED)
+        assert key_pattern(_OOS_DATED).match(_LIVE_KEY)
 
     def test_dated_pattern_does_not_claim_the_latest_pointer(self):
         """`{date}` narrows to an ISO date, so the dated row cannot take
         `latest.parquet` as its freshest instance — the two rows are separate
         registry entries with separate verdicts."""
         latest = "predictor/diagnostics/oos_rows/v3.0-meta/latest.parquet"
-        assert not matches_key_template(latest, _OOS_DATED)
-        assert matches_key_template(latest, _OOS_LATEST)
+        assert not key_pattern(_OOS_DATED).match(latest)
+        assert key_pattern(_OOS_LATEST).match(latest)
 
     def test_wildcard_matches_exactly_one_segment(self):
-        assert not matches_key_template(
-            "predictor/diagnostics/oos_rows/v3.0/meta/2026-09-04.parquet",
-            _OOS_DATED,
-        )
-        assert not matches_key_template(
-            "predictor/diagnostics/oos_rows/2026-09-04.parquet", _OOS_DATED,
-        )
+        assert not key_pattern(_OOS_DATED).match("predictor/diagnostics/oos_rows/v3.0/meta/2026-09-04.parquet")
+        assert not key_pattern(_OOS_DATED).match("predictor/diagnostics/oos_rows/2026-09-04.parquet")
 
     def test_pattern_does_not_reach_a_sibling_diagnostic(self):
-        assert not matches_key_template(
-            "predictor/diagnostics/xsec_sd/v3.0-meta/2026-09-04.parquet",
-            _OOS_DATED,
-        )
+        assert not key_pattern(_OOS_DATED).match("predictor/diagnostics/xsec_sd/v3.0-meta/2026-09-04.parquet")
 
     @pytest.mark.parametrize(
         "template",

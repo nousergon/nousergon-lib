@@ -89,8 +89,6 @@ from .ranking import (
     rank_pairwise,
 )
 from .selection import (
-    DEFAULT_SCORE_CEILING,
-    DEFAULT_SCORE_FLOOR,
     rank_by_alpha,
     rank_to_score,
 )
@@ -115,8 +113,6 @@ __all__ = [
     "ArmState",
     "Comparison",
     "ConfSeqBound",
-    "DEFAULT_SCORE_CEILING",
-    "DEFAULT_SCORE_FLOOR",
     "EVIDENCE_ANYTIME_VALID",
     "EVIDENCE_POINT",
     "promotion_statistic",

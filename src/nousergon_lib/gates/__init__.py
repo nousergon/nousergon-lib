@@ -58,7 +58,7 @@ from nousergon_lib.gates.faults import (
     FAULT_OUTCOME_INDUCED,
     fault_excused_run_ids,
 )
-from nousergon_lib.gates.keys import LADDER_KEY, gate_key, gate_prefix, ladder_key
+from nousergon_lib.gates.keys import LADDER_KEY, gate_key, gate_prefix
 from nousergon_lib.gates.ladder import (
     LADDER_CONSOLE_STATE,
     LADDER_SCHEMA_PATH,
@@ -109,7 +109,6 @@ __all__ = [
     "gate_key",
     "gate_prefix",
     "gate_state_for",
-    "ladder_key",
     "ladder_payload",
     "ladder_schema",
     "last_read",

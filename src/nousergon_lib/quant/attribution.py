@@ -19,7 +19,7 @@ decompose the active return ``R_p − R_b`` into:
 The three effects summed over all groups equal the arithmetic active return.
 
 **Security-level (name-level) attribution.** The Brinson decomposition above
-groups by sector/GICS group. ``active_weights``, ``security_contributions``,
+groups by sector/GICS group. ``security_contributions``,
 ``reconcile`` and ``top_drivers`` below do the same active-return explanation
 at the individual-security level — "which *names*, not which sectors, drove
 the active return" — using the simpler contribution identity (no
@@ -199,21 +199,6 @@ class SecurityContributionResult:
 
     contributions: list[SecurityContribution] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
-
-
-def active_weights(
-    port_weights: dict[str, float],
-    bench_weights: dict[str, float],
-) -> dict[str, float]:
-    """Per-symbol active weight ``w_p − w_b`` over the union of symbols.
-
-    Weights are fractions (see module docstring). A symbol absent from
-    either map is treated as 0.0 weight on that side — e.g. a symbol only in
-    ``bench_weights`` gets a negative active weight (fully underweight), and
-    vice versa.
-    """
-    symbols = set(port_weights) | set(bench_weights)
-    return {s: port_weights.get(s, 0.0) - bench_weights.get(s, 0.0) for s in symbols}
 
 
 def security_contributions(

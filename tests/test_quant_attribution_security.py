@@ -1,35 +1,15 @@
 """Tests for security-level (name-level) attribution in
-nousergon_lib/quant/attribution.py — active_weights, security_contributions,
+nousergon_lib/quant/attribution.py — security_contributions,
 reconcile, top_drivers.
 """
 
 import pytest
 
 from nousergon_lib.quant.attribution import (
-    active_weights,
     reconcile,
     security_contributions,
     top_drivers,
 )
-
-
-class TestActiveWeights:
-    def test_union_of_symbols(self):
-        wp = {"AAPL": 0.10, "MSFT": 0.05}
-        wb = {"AAPL": 0.08, "GOOG": 0.03}
-        aw = active_weights(wp, wb)
-        assert aw == {
-            "AAPL": pytest.approx(0.02),
-            "MSFT": pytest.approx(0.05),  # absent from bench -> treated as 0.0
-            "GOOG": pytest.approx(-0.03),  # absent from port -> treated as 0.0
-        }
-
-    def test_empty_inputs(self):
-        assert active_weights({}, {}) == {}
-
-    def test_identical_weights_zero_active(self):
-        w = {"AAPL": 0.10, "MSFT": 0.20}
-        assert active_weights(dict(w), dict(w)) == {"AAPL": pytest.approx(0.0), "MSFT": pytest.approx(0.0)}
 
 
 class TestSecurityContributions:
