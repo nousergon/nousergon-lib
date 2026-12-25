@@ -583,6 +583,10 @@ def test_only_the_usage_read_and_token_refresh_are_reachable() -> None:
         "https://API.Anthropic.com/v1/complete",
         "http://api.anthropic.com/api/oauth/usage",
         "https://platform.claude.com/v1/oauth/authorize",
+        "https://api.anthropic.com./v1/messages",
+        "https://api.anthropic.com./api/oauth/usage",
+        "https://API.ANTHROPIC.COM../v1/messages",
+        "https://platform.claude.com./v1/oauth/token",
     ):
         with pytest.raises(claude_oauth.ForbiddenEndpointError):
             claude_oauth.check_endpoint_allowed(url)
@@ -1006,3 +1010,87 @@ def test_a_backoff_that_cannot_be_written_keeps_the_refused_sign_in_at_attention
     assert measured["plan:claude"].detail == "not read (sign-in refused)"
     assert measured["login"].state == "attention"
     assert "refresh backoff not written (OSError)" in caplog.text
+
+
+def write_meta(path: Path, *, issued_at: datetime, estimated: bool = False, alerted_at: str | None = None) -> Path:
+    meta_path = claude_oauth.login_meta_path(path)
+    claude_oauth.write_atomically(
+        meta_path,
+        {
+            "issued_at": issued_at.isoformat(),
+            "estimated": estimated,
+            "cred_mtime_ns": path.stat().st_mtime_ns,
+            "alerted_at": alerted_at,
+        },
+    )
+    return meta_path
+
+
+def test_login_reset_at_moved_earlier_takes_effect(home: Path) -> None:
+    path = write_sign_in(home)
+    meta_path = write_meta(path, issued_at=NOW - timedelta(hours=1), alerted_at="2031-01-01T00:00:00+00:00")
+    measured = run(home, FakeTransport(usage=[usage_reply()]), login_reset_at=NOW - timedelta(days=26))
+    assert measured["login"].state == "attention"
+    assert measured["login"].detail.startswith("sign-in 26.0 days old")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["issued_at"] == (NOW - timedelta(days=26)).isoformat() and meta["alerted_at"] is None
+
+
+def test_a_sidecar_advanced_by_another_meter_is_overridden_by_login_reset_at(home: Path) -> None:
+    path = write_sign_in(home)
+    reset_at = NOW - timedelta(days=26)
+    meta_path = write_meta(path, issued_at=reset_at, alerted_at="2031-01-01T00:00:00+00:00")
+    # The other meter takes a refresh for a new sign-in and moves the shared sidecar forward.
+    write_sign_in(home, access=NEW_ACCESS, refresh=NEW_REFRESH)
+    write_meta(path, issued_at=NOW - timedelta(minutes=5), alerted_at=None)
+    measured = run(home, FakeTransport(usage=[usage_reply()]), login_reset_at=reset_at)
+    assert measured["login"].state == "attention"
+    assert json.loads(meta_path.read_text(encoding="utf-8"))["issued_at"] == reset_at.isoformat()
+
+
+def test_alerted_at_is_kept_when_login_reset_at_leaves_the_date_unchanged(home: Path) -> None:
+    path = write_sign_in(home)
+    reset_at = NOW - timedelta(days=2)
+    meta_path = write_meta(path, issued_at=reset_at, alerted_at="2031-01-01T00:00:00+00:00")
+    write_sign_in(home, access=NEW_ACCESS, refresh=NEW_REFRESH)  # a refresh moves the mtime only
+    os.utime(path, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns + 10**9))
+    run(home, FakeTransport(usage=[usage_reply()]), login_reset_at=reset_at)
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["issued_at"] == reset_at.isoformat()
+    assert meta["alerted_at"] == "2031-01-01T00:00:00+00:00"
+    assert meta["cred_mtime_ns"] == path.stat().st_mtime_ns
+
+
+def test_login_reset_at_applies_on_the_first_run_with_no_sidecar_and_in_a_dry_run(home: Path) -> None:
+    path = write_sign_in(home)
+    reset_at = NOW - timedelta(days=26)
+    before = files_under(home)
+    measured = run(home, FakeTransport(usage=[usage_reply()]), publish=False, login_reset_at=reset_at)
+    assert measured["login"].state == "attention"
+    assert measured["login"].detail.startswith("sign-in 26.0 days old")  # not "at least": a person's date
+    assert files_under(home) == before  # the dry run worked it out and wrote nothing
+
+    measured = run(home, FakeTransport(usage=[usage_reply()]), login_reset_at=reset_at)
+    assert measured["login"].detail.startswith("sign-in 26.0 days old")
+    meta = json.loads(claude_oauth.login_meta_path(path).read_text(encoding="utf-8"))
+    assert meta["issued_at"] == reset_at.isoformat() and meta["estimated"] is False
+
+
+def test_a_number_too_large_for_a_float_is_no_number() -> None:
+    assert claude_oauth._number(10**400) is None  # pyright: ignore[reportPrivateUsage]
+    assert claude_oauth._expires_at({"expiresAt": 10**400}) is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_expires_in_overflow_after_a_200_still_saves_the_rotated_token(home: Path) -> None:
+    path = write_sign_in(home, expires_in=-timedelta(minutes=1))
+    huge = "1" + "0" * 400  # a JSON integer that json.loads keeps and float() cannot hold
+    body = f'{{"access_token": "{NEW_ACCESS}", "refresh_token": "{NEW_REFRESH}", "expires_in": {huge}}}'.encode()
+    transport = FakeTransport(usage=[usage_reply()], token=[Reply(status=200, body=body)])
+    measured = run(home, transport)
+    assert len(transport.posts()) == 1
+    oauth = json.loads(path.read_text(encoding="utf-8"))["claudeAiOauth"]
+    assert oauth["refreshToken"] == NEW_REFRESH and oauth["expiresAt"] == int(NOW.timestamp() * 1000)
+    backoff = json.loads(claude_oauth.backoff_path(path).read_text(encoding="utf-8"))
+    assert backoff["failures"] == 1
+    assert backoff["last_error"] == "refresh failed (no access_token or expires_in in the answer)"
+    assert measured["plan:claude"].state == "ok" and measured["login"].state == "attention"

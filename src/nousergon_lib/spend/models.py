@@ -95,7 +95,8 @@ class ClaudeOAuthSource(_Model):
     timeout_seconds: Annotated[float, Field(gt=0, le=60, allow_inf_nan=False)]
     #: When a person last signed in (``claude auth login``), set by that person after signing in. The
     #: credential file carries nothing that tells a new sign-in from a refresh, since both rotate the refresh
-    #: token, so the sign-in age only ever restarts from this field: until it is set, the oldest known age stands.
+    #: token, so the sign-in age only ever restarts from this field. Once set and not in the future it is the
+    #: sign-in date, whatever the sidecar says; until it is set, the oldest known age stands.
     login_reset_at: AwareDatetime | None = None
 
 

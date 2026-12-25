@@ -23,7 +23,8 @@ file with any other meter on the host that follows the same protocol:
   was made. Nothing in the credential file tells a new sign-in from a refresh (both rotate the refresh
   token, and Claude Code refreshes the shared file without touching the sidecar), so a changed file never
   restarts the age. The age restarts only from ``login_reset_at`` in the config, which the person who signed
-  in sets. Until then the oldest known age stands, so the warning can come early but never late.
+  in sets, and once set it overrides whatever the sidecar says. Without it the oldest known age stands,
+  so the warning can come early but never late.
 * **No signal splits a refresh from its save.** From the refresh request until its answer is saved,
   SIGTERM, SIGINT and SIGHUP are held and delivered afterwards. An exception in the save, including an
   interrupt, tries the save once more and, failing that, marks the spent token before it propagates.
@@ -168,13 +169,15 @@ def login_meta_path(credentials: Path) -> Path:
 def check_endpoint_allowed(url: str) -> None:
     """Raise unless ``url`` is outside Anthropic and Claude hosts or exactly one of the two allowed endpoints.
 
-    A query string or fragment does not widen the allowlist.
+    A query string or fragment does not widen the allowlist, and neither does a trailing dot on the host:
+    a host with one is the same host, so it is matched as an Anthropic host and then refused.
     """
     parts = urlsplit(url)
-    host = (parts.hostname or "").lower()
+    raw_host = (parts.hostname or "").lower()
+    host = raw_host.rstrip(".")
     if not any(host == suffix or host.endswith("." + suffix) for suffix in _ANTHROPIC_HOST_SUFFIXES):
         return
-    if parts.query or parts.fragment or f"{parts.scheme}://{host}{parts.path}" not in ALLOWED_URLS:
+    if raw_host != host or parts.query or parts.fragment or f"{parts.scheme}://{host}{parts.path}" not in ALLOWED_URLS:
         raise ForbiddenEndpointError("refusing an Anthropic URL that is not the usage read or the token refresh")
 
 
@@ -219,7 +222,10 @@ def _object(value: object) -> dict[str, object]:
 def _number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
     return number if math.isfinite(number) else None
 
 
@@ -755,22 +761,25 @@ def _next_login_meta(
 ) -> dict[str, object] | None:
     """The sidecar as it should now read, or ``None`` when it already does.
 
-    The rule fails toward an early warning. A changed credential file is not taken as a new sign-in,
-    because a refresh (ours, or Claude Code's on the shared file) changes it the same way. Only
-    ``reset_at`` (the config's ``login_reset_at``, set by the person who signed in) restarts the age: it
-    replaces a first-sighting estimate, or an older recorded sign-in, once it is not in the future.
+    A changed credential file is not taken as a new sign-in, because a refresh (ours, or Claude Code's on
+    the shared file) changes it the same way. ``reset_at`` (the config's ``login_reset_at``, set by the
+    person who signed in) is the authority once it is not in the future: whenever the sidecar says
+    anything else, earlier, later or nothing, it is set to ``reset_at``, so a correction to an earlier time
+    and a sidecar another meter advanced are both overridden. ``alerted_at`` is cleared only when the date
+    actually changes. Without ``reset_at`` the oldest known age stands, so the warning can come early but
+    never late.
     """
     issued = _aware(meta.get("issued_at"))
-    if issued is None:
-        return {"issued_at": now.isoformat(), "estimated": True, "cred_mtime_ns": mtime_ns, "alerted_at": None}
-    if reset_at is not None and reset_at <= now and (issued < reset_at or meta.get("estimated") is True):
+    if reset_at is not None and reset_at <= now:
         if issued != reset_at or meta.get("estimated") is not False:
             return {
                 "issued_at": reset_at.isoformat(),
                 "estimated": False,
                 "cred_mtime_ns": mtime_ns,
-                "alerted_at": None,
+                "alerted_at": None if issued != reset_at else meta.get("alerted_at"),
             }
+    elif issued is None:
+        return {"issued_at": now.isoformat(), "estimated": True, "cred_mtime_ns": mtime_ns, "alerted_at": None}
     if meta.get("cred_mtime_ns") != mtime_ns:
         return {**meta, "cred_mtime_ns": mtime_ns}  # keeps issued_at and alerted_at as they are
     return None
@@ -783,7 +792,7 @@ def track_login(source: ClaudeOAuthSource, now: datetime, *, write: bool = True)
     when the sidecar must change, and does not wait for it: if the lock is busy, or the write fails, it
     returns the age it worked out and the next run saves it. Returns ``None`` when there is no sign-in
     file or it cannot be read. It never changes ``alerted_at`` except to clear it when ``login_reset_at``
-    restarts the age, so another meter's once-per-sign-in notice keeps working. With ``write`` false it
+    changes the date, so another meter's once-per-sign-in notice keeps working. With ``write`` false it
     takes no lock and writes nothing.
     """
     credentials = credentials_path(source.home)
