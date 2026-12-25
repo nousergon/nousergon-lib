@@ -1,11 +1,11 @@
 """The phase ladder — one durable row per phase.
 
-Until this existed in crucible, "which phase is this on, and is its gate met"
-was published only as prose in issue comments, written by hand. On one issue
-the phase-1 reading moved 18/24 -> 19/23 -> 21/23 across three comments, one of
-them explicitly correcting another, and phase 1 was CLOSED while phase 0's gate
-had never been read at all. Three defects, one cause: the number that says
-whether a phase is done had no surface of its own.
+Without a ladder, "which phase is this on, and is its gate met" is published
+only as prose in issue comments, written by hand. On one issue the phase-1
+reading moved 18/24 -> 19/23 -> 21/23 across three comments, one of them
+explicitly correcting another, and phase 1 was CLOSED while phase 0's gate had
+never been read at all. Three defects, one cause: the number that says whether
+a phase is done had no surface of its own.
 
 The ladder is that surface. It is a PROJECTION over gate readings already in
 the store plus the registered clause lists — it runs nothing, and it invents no
@@ -59,8 +59,8 @@ LADDER_SCHEMA_VERSION = "phase_ladder.v1"
 #:                           phase's gate is not met.
 LADDER_STATES: tuple[str, ...] = ("MET", "UNMET", "UNMEASURED", "UNMEASURABLE", "OUT_OF_ORDER")
 
-#: How a ladder state renders on the fleet console, in `observability-policy`
-#: §8.3's vocabulary. ``UNMEASURED`` maps to ``UNREPORTED`` and therefore counts
+#: How a ladder state renders on the fleet console, in that surface's own
+#: vocabulary. ``UNMEASURED`` maps to ``UNREPORTED`` and therefore counts
 #: against the transparency gap whose objective is zero — a phase nobody can
 #: read is unobserved, not healthy. ``UNMEASURABLE`` and ``OUT_OF_ORDER`` both
 #: map to ``FAILED``: one is an access fault, the other an invariant breach, but
@@ -100,8 +100,8 @@ class Phase:
     id: str
     number: int
     title: str
-    #: The tracker ref, e.g. ``alpha-engine-config-I10748``. Supplied rather
-    #: than derived: the engine has two adopters and must not hard-code one
+    #: The tracker ref, e.g. ``<tracker>-I<issue>``. Supplied rather than
+    #: derived: the engine has two adopters and must not hard-code one
     #: tracker repository.
     tracker: str
     tracker_url: str
@@ -111,12 +111,12 @@ class Phase:
 
     @classmethod
     def on_alpha_engine_config(cls, *, id: str, number: int, title: str, issue: int, gate: str | None = None) -> Phase:
-        """A rung tracked on ``nousergon/alpha-engine-config``.
+        """A rung tracked on the alpha-engine tracker, whatever repository the
+        code lands in.
 
-        The alpha-engine ecosystem files to that tracker whatever repo the code
-        lands in, so the ref is ``alpha-engine-config-I<N>`` — deliberately the
-        SAME identifier a console `git-host` adapter mints for the issue, so the
-        two claims merge into one row instead of rendering the phase twice.
+        The ref is ``alpha-engine-config-I<N>`` — deliberately the SAME
+        identifier a console `git-host` adapter mints for the issue, so the two
+        claims merge into one row instead of rendering the phase twice.
         """
         return cls(
             id=id,
@@ -190,7 +190,7 @@ class PhaseRow:
             "clauses_unmeasurable": self.clauses_unmeasurable,
             # `null`, never 0.0, when nothing was measured. Zero is a
             # measurement; absence is not, and rendering one as the other is
-            # the whole defect (principle 7).
+            # the whole defect this ladder exists to remove.
             "met_ratio": self.met_ratio,
             "read_on": self.read_on,
             "blocked_by": self.blocked_by,
