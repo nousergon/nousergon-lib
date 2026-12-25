@@ -1,11 +1,8 @@
-"""Finding-surface semantics, declared by a workflow in its own file
-(alpha-engine-config-I9169).
+"""Finding-surface semantics, declared by a workflow in its own file.
 
-Lifted out of ``alpha-engine-config/scripts/`` into this library
-(alpha-engine-config-I9707), so that every repo which carries a declaration
-runs the SAME validator as a pull-request check, from the library version it
-already pins, instead of a copy per repo or a cross-checkout of a private
-repo:
+Lives in this library so that every repo which carries a declaration runs the
+SAME validator as a pull-request check, from the library version it already
+pins, instead of a copy per repo or a cross-checkout of another repo:
 
     workflow-health-semantics --workflow-dir .github/workflows
 
@@ -50,7 +47,7 @@ logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------
-# DECLARED FINDING SURFACES (alpha-engine-config-I9553, I9169)
+# DECLARED FINDING SURFACES
 # --------------------------------------------------------------------------
 # A workflow whose CONTRACT is "exit non-zero when it finds something" (an
 # alarm-drift comparator, a latched-alarm flagger, a registry completeness
@@ -59,18 +56,19 @@ logger = logging.getLogger(__name__)
 # it is doing its job. Grading purely on run CONCLUSION cannot tell "found
 # something" apart from "cannot run", which is why REPORTING_FINDINGS exists.
 #
-# WHERE THE DECLARATION LIVES, AND WHY IT MOVED (alpha-engine-config-I9169)
-# ------------------------------------------------------------------------
-# I9553 shipped this as a hand-maintained dict keyed by (repo, workflow) in
-# THIS file. That is a second inventory of the covered repos' workflows, and
-# this module's own docstring forbids exactly that shape: "coverage is
+# WHERE THE DECLARATION LIVES, AND WHY
+# ------------------------------------
+# The declaration was first kept as a hand-maintained dict keyed by
+# (repo, workflow) in THIS file. That is a second inventory of the covered
+# repos' workflows, and this module's own docstring forbids exactly that
+# shape: "coverage is
 # derived from a registry, never hand-listed ... a hand-maintained allowlist
 # drifts and its drift is invisible because the missing rows produce no
 # signal" (observability-policy.md 2.2). A mute list is the worst possible
 # thing to keep in a second inventory: when it drifts, it drifts toward
 # silence.
 #
-# So the declaration now lives in the WORKFLOW FILE ITSELF, co-located with
+# So the declaration lives in the WORKFLOW FILE ITSELF, co-located with
 # the steps it describes, and is discovered by the same read that already
 # parses every workflow for its `schedule:` trigger. In the workflow's
 # top-level environment block:
@@ -78,26 +76,25 @@ logger = logging.getLogger(__name__)
 #     WORKFLOW_HEALTH_SEMANTICS: finding-surface
 #     WORKFLOW_HEALTH_FINDING_STEPS: |
 #       Flag alarms latched in ALARM more than 7 days
-#     WORKFLOW_HEALTH_FINDING_ISSUE: alpha-engine-config-I8063
+#     WORKFLOW_HEALTH_FINDING_ISSUE: <tracking issue>
 #     WORKFLOW_HEALTH_FINDING_REASON: >-
 #       Exits 1 whenever an alarm has been latched in ALARM for more than
 #       7 days - the non-zero exit IS the latched-alarm finding.
 #
 # Consequences that are the point rather than side effects:
-#   - Deleting the workflow deletes its declaration. The I9553 registry could
-#     outlive the file it muted; this cannot.
+#   - Deleting the workflow deletes its declaration. A separate registry of
+#     covered workflows could outlive the file it muted; this cannot.
 #   - Renaming a step is caught by `declared_finding_surfaces(strict=True)`,
 #     which reads the step names out of the SAME file - a check with no
 #     second list to agree with.
-#   - A repo owns the semantics of its own workflows. `nous-ergon-ops` no
-#     longer needs a pull request against `alpha-engine-config` to declare
-#     that one of its detectors reports findings.
-#   - STEPS IS A LIST. `iam-drift-check.yml` has two finding steps ("Fail on
+#   - A repo owns the semantics of its own workflows: it declares that one of
+#     its detectors reports findings in its own workflow file, with no pull
+#     request against another repo.
+#   - STEPS IS A LIST. One workflow can have two finding steps ("Fail on
 #     real IAM drift (CONTENT/COVERAGE)" and "Scan the complete roster for
-#     scheduled human identities"), measured 2026-08-31 across its five most
-#     recent failing runs on `main`. The single-`step` field of the I9553
-#     registry could not express it, so that workflow could not be declared
-#     at all without muting one of its two real finding steps.
+#     scheduled human identities"). A single-`step` field could not express
+#     it, so such a workflow could not be declared at all without muting one
+#     of its two real finding steps.
 
 #: The only legal values of `WORKFLOW_HEALTH_SEMANTICS`. A closed vocabulary,
 #: because a typo (`finding_surface`, `findings-surface`) must fail loudly
@@ -105,7 +102,7 @@ logger = logging.getLogger(__name__)
 #: would have declared the semantics and got the old behaviour with no signal.
 SEMANTICS_EXECUTION_HEALTH = "execution-health"
 SEMANTICS_FINDING_SURFACE = "finding-surface"
-#: alpha-engine-config-I9874. A workflow implementing pull-request-policy.md
+#: A workflow implementing pull-request-policy.md
 #: §4.2 form 3 - an operator-gated post-merge security boundary, e.g.
 #: `crucible-v2-stack-apply.yml` - whose contract is "stay RED until a human
 #: runs the command this merge printed". See the OPERATOR-GATED SEMANTICS
@@ -119,7 +116,7 @@ SEMANTICS_KEY = "WORKFLOW_HEALTH_SEMANTICS"
 FINDING_STEPS_KEY = "WORKFLOW_HEALTH_FINDING_STEPS"
 FINDING_ISSUE_KEY = "WORKFLOW_HEALTH_FINDING_ISSUE"
 FINDING_REASON_KEY = "WORKFLOW_HEALTH_FINDING_REASON"
-#: operator-gated declaration keys (I9874) - deliberately separate names
+#: operator-gated declaration keys - deliberately separate names
 #: from the FINDING_* keys above, even though the shape (steps/issue/reason)
 #: is the same: the two semantics answer different questions ("did this find
 #: something" vs "is this waiting on an operator") and a workflow declaring
@@ -147,7 +144,7 @@ class FindingSurface:
 @dataclass(frozen=True)
 class OperatorGated:
     """One workflow's declared operator-gated (§4.2 form 3) semantics, read
-    from its own file (alpha-engine-config-I9874).
+    from its own file.
 
     ``steps`` are the step(s) whose failure IS the "waiting on the operator"
     signal - e.g. crucible-v2-stack-apply.yml's ``Live template matches
@@ -270,18 +267,17 @@ def _parse_declaration(
             f"revoked credential")
     step_names = _workflow_step_names(doc)
 
-    # ── THE REVERSE DIRECTION (alpha-engine-config-I9702) ────────────────────
+    # ── THE REVERSE DIRECTION ────────────────────────────────────────────────
     # The check below asserts declared -> exists: a declared step must be a
     # real step, which catches a RENAME. It did not assert exists -> declared,
     # so ADDING a checker step and forgetting to declare it passed silently —
     # and its red would then be graded as a broken check rather than as the
     # finding it is.
     #
-    # Measured 2026-09-01, on this very guard: `Lambda timeout drift (codified
-    # table vs live)` was added to nousergon-data's sf-arn-drift-check.yml,
-    # given an id, wired into the terminal gate, and left undeclared. CI was
-    # green. The asymmetry is the same one that arc found everywhere else: a
-    # guard that checks one direction reads as coverage for both.
+    # This is a real failure that shipped green: a checker step was added to
+    # a drift-check workflow, given an id, wired into the terminal gate, and
+    # left undeclared. A guard that checks one direction reads as coverage
+    # for both.
     #
     # The population is the `continue-on-error` steps, because in a finding
     # surface that flag IS the statement "a non-zero exit here is a finding,
@@ -329,21 +325,20 @@ def _parse_declaration(
 
 
 # --------------------------------------------------------------------------
-# OPERATOR-GATED SEMANTICS (alpha-engine-config-I9874)
-# --------------------------------------------------------------------------
+# OPERATOR-GATED SEMANTICS
+# ------------------------
 # pull-request-policy.md §4.2 sanctions exactly one manual post-merge step -
 # form 3, an operator-gated security boundary - and it requires BOTH halves:
 # the merge emits the exact command, AND a detector stays RED until that
 # command runs. `scheduled-workflow-health` graded that detector on plain
-# execution health and filed it `chronic` (alpha-engine-config-I9856):
-# measured 2026-09-02 on `crucible-v2-stack-apply.yml`, 9 of 12 graded runs
-# failed, every one of them in the job "the stack is applied and matches
-# main (RED until the command runs)" - the detector working exactly as
-# designed. The longer a form-3 detector correctly holds the line, the worse
-# its old grade got: a control penalised in proportion to how well it works.
+# execution health and filed it `chronic`: every failing run was a run that
+# failed in the job "the stack is applied and matches main (RED until the
+# command runs)" - the detector working exactly as designed. The longer a
+# form-3 detector correctly holds the line, the worse its old grade got: a
+# control penalised in proportion to how well it works.
 #
 # The declaration follows the exact shape and placement FindingSurface
-# already proved out (I9169): in the workflow's own top-level `env:` block,
+# already proved out: in the workflow's own top-level `env:` block,
 # discovered by the same read, so a repo owns the semantics of its own
 # workflow and deleting the file deletes the declaration.
 #
@@ -351,13 +346,13 @@ def _parse_declaration(
 #       WORKFLOW_HEALTH_SEMANTICS: operator-gated
 #       WORKFLOW_HEALTH_GATE_STEPS: |
 #         Live template matches main
-#       WORKFLOW_HEALTH_GATE_ISSUE: alpha-engine-config-I9874
+#       WORKFLOW_HEALTH_GATE_ISSUE: <tracking issue>
 #       WORKFLOW_HEALTH_GATE_REASON: >-
 #         pull-request-policy.md §4.2 form 3 - stays red until the operator
 #         runs the apply command this merge printed.
 #
 # WHAT THE DECLARATION CHANGES, AND WHAT IT NEVER CAN
-# -----------------------------------------------------
+# ----------------------------------------------------
 # A form-3 detector is graded HEALTHY only when BOTH hold, checked in
 # `check_scheduled_workflow_health._reclassify_operator_gated`:
 #   (a) it has gone green at least once in the grading window - proving the
@@ -370,9 +365,9 @@ def _parse_declaration(
 # (a) is the load-bearing property. A workflow that has NEVER gone green,
 # even under this declaration, keeps its original ungraded status - loud,
 # unmuted, exactly as before. Dropping that check would turn the
-# declaration into a suppression, which AGENTS.md rule 4 forbids by name:
-# "Fail loud and fast. No silent swallows." A control nobody has ever seen
-# clear is never "expected", whatever it declares about itself.
+# declaration into a suppression: "Fail loud and fast. No silent swallows."
+# A control nobody has ever seen clear is never "expected", whatever it
+# declares about itself.
 def _parse_operator_gate_declaration(
     name: str, doc: dict[str, object],
 ) -> tuple[OperatorGated | None, list[str]]:
@@ -513,7 +508,7 @@ def declared_finding_surfaces(
       (c) the recording surface is the ERROR log line plus the un-muted row
           itself, which stays on the console and in the artifact.
 
-    Raising here instead would take down grading for all 27 workflows in a
+    Raising here instead would take down grading for every workflow in a
     repo because one of them was renamed - collateral silence, in a script
     whose whole purpose is to notice silence.
     """
