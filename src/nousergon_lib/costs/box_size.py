@@ -1,8 +1,8 @@
 """Compare EC2's live size with its record, check the UTC size-review date, and note how full the root disk is.
 
 Run with ``--config FILE [--publish]``. AWS IMDSv2 supplies the live type;
-``run_check`` owns verdicts, freshness and publishing. The companion system-ops
-lib-monitors timer owns scheduling and alarms. ``disk_used_percent`` records one
+``run_check`` owns verdicts, freshness and publishing. The companion monitoring
+timer owns scheduling and alarms. ``disk_used_percent`` records one
 figure a day, so that a page can show when the disk fills; the host's own disk
 alarm judges it.
 """
