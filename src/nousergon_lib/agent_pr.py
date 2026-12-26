@@ -23,8 +23,8 @@ the agent needs no login. It only adds commits: to a new branch that shares its 
 the branch has. It takes no branch outside :data:`AGENT_BRANCHES`, so never ``main``, and no change to a workflow.
 
 ``merge`` lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
-head moved, a check is not green, the pull request is a draft, the change is on a red line or cannot be
-classified, or the review it needs has not passed this commit. It never approves, and never asks GitHub to bypass a rule.
+head moved, a check is not green, the pull request is a draft, the change is on a red line, its own ``Merge:`` line
+leaves it to a person, it cannot be classified, or the review it needs has not passed this commit. It never approves, and never asks GitHub to bypass a rule.
 
 ``review`` writes GitHub's own review of exactly that commit, so a later commit needs a new one. It refuses when the
 reviewer is of the model family that wrote the change (:func:`~nousergon_lib.merge_policy.reviewers`). Give it an App of

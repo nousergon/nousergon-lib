@@ -14,7 +14,8 @@ per pull request: its number and head, the ``result`` and the findings.
 - ``needs_approval``: a red line without that. A new commit needs a new approval.
 - ``unreadable``: the event or GitHub's answer could not be read, so nobody knows whether it was approved.
 
-A change is a red line also when its rules or its content can't be read, so the owner can still let it in.
+A change is a red line also when its rules or its content can't be read, so the owner can still let it in, and when
+the pull request's own text says so (:func:`~nousergon_lib.redline.declared`).
 
 Exit 0 when every result is ``ordinary``, ``reviewed`` or ``approved``, else 1. ``--report`` prints the same and always
 exits 0: use it to see what the check would stop.
@@ -42,6 +43,7 @@ from pydantic import BaseModel, StringConstraints, TypeAdapter
 from nousergon_lib.github_http import api_json
 from nousergon_lib.merge_policy import complexity_of, review_required
 from nousergon_lib.principles_review import git_command
+from nousergon_lib.redline.diff import declared
 from nousergon_lib.redline.git import classify_change
 from nousergon_lib.redline.policy import policy_at
 
@@ -85,6 +87,7 @@ class Pull(BaseModel):
     number: int
     state: str
     labels: list[_Label]
+    body: str | None
     base: _Ref
     head: _Ref
 
@@ -202,6 +205,7 @@ def judge(pull: Tested, get: Get, root: Path, repo: str, approver: str, reviewer
     if now.head.sha != pull.head:
         raise ValueError("the pull request has moved on from the tested head")
     found = _findings(root, repo.rsplit("/", 1)[-1], pull)
+    found += [f"red line {line}: the pull request's own text says so" for line in sorted(declared(now.body or ""))]
     needs = reviewer is not None and review_required(complexity_of(label.name for label in now.labels), red_line=bool(found))
     if reviewer is not None and needs and not approved(reviews_of(get, repo, pull.number), pull.head, reviewer):
         return "needs_review", found

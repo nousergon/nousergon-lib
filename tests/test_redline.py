@@ -570,6 +570,23 @@ def test_a_red_line_trailer_always_counts_and_a_bare_one_is_red_line_3() -> None
     assert lines(declared={2}) == [2]
 
 
+@pytest.mark.parametrize(("line", "expected"), [
+    ("Merge: owner, red line 1 (three keys for the 2 routers) · Operator: none", {1}),
+    ("Merge: Alex red lines 1 and 3 · Operator: apply it on Monday 12-28", {1, 3}),
+    ("**Merge:** Alex (the choice is theirs)", {3}),
+    ("+ Merge: owner, red line 1", {1}),
+    ("2. `Merge:` owner, red line 2", {2}),
+    ("Merge:", {3}),
+    ("Merge: auto · Operator: none", set()),
+    ("Merge: auto after a review, no red line 1 or 3", set()),
+    ("Merge: agent, on green checks", set()),
+    ("Merge: `auto`, or `owner, red line N (which)` when the change", set()),
+    ("Merge pull request #12 from acme/x", set()),
+])
+def test_a_change_that_says_a_person_merges_it_is_merged_without_one(line: str, expected: set[int]) -> None:
+    assert rl.declared(f"feat: x\n\nTracker: N/A\n{line}\n") == expected
+
+
 def test_policy_reads_ruleset_contexts_and_refuses_unknown_and_repeated_keys(tmp_path: Path) -> None:
     assert POLICY.required_contexts == ["required / merge check"]
     bad = tmp_path / "p.yaml"

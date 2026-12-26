@@ -24,7 +24,7 @@ Tracker: the issue, such as `Closes #12`, or N/A.
 Deploy-mechanism: the workflow that puts the change live on merge, or N/A.
 Merge: `auto`, or `owner, red line N (which)` when the change
   1 widens access · 2 changes trading risk limits or sizing · 3 weakens a safety guard · 4 deletes data for good · 5 raises a budget.
-  The owner must approve such a change.
+  The owner must approve such a change. The merge bot refuses every line that doesn't start with `auto` or `agent`.
 Operator: `none`, or `pre-merge` or `post-merge` and the exact command that the owner has to run.
 
 Rubric: only a pull request that an AI agent wrote needs it. `python -m nousergon_lib.pr_rubric --blank` prints the block;

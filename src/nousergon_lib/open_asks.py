@@ -53,6 +53,7 @@ from nousergon_lib.gates import closes_when
 from nousergon_lib.gates.clause import CLAUSE_MEMBER_RANK, ClauseMisconfiguredError, clause_member_status
 from nousergon_lib.github_http import api_json
 from nousergon_lib.issue_expiry import app_write
+from nousergon_lib.redline import left_to_a_person
 from nousergon_lib.run_check import Measurement, run_check, store_rows
 
 #: A reading is of the run that took it.
@@ -120,9 +121,9 @@ def open_pulls(owner: str, labels: Sequence[str], token: str) -> list[tuple[str,
 
 def pull_row(repo: str, pull: _Issue) -> Row:
     """A pull request's row: it waits for the owner's approval, for the red line its ``Merge:`` line names."""
-    merge = re.search(r"^Merge:[^\S\n]*(.+)$", pull.body or "", re.MULTILINE)
+    said = left_to_a_person(pull.body or "")
     return Row(repo=repo, number=pull.number, kind="pull", title=pull.title, outcome="APPROVAL",
-               reason=merge.group(1).strip()[:200] if merge else "", clauses=[], due=None)
+               reason=said[0][:200] if said else "", clauses=[], due=None)
 
 
 def grade(repo: str, issue: _Issue, token: str, aws: _Boto3, bucket: str, now: datetime) -> Row:

@@ -42,6 +42,7 @@ class GitHub:
             _git(self.root, "checkout", "-q", "--detach", self.base)
             self.heads[number] = self.commit(f"pr {number}", path, "x = 1\n")
         self.labels = ["complexity:low"]
+        self.body: str | None = None
         self.reviews: list[dict[str, Any]] = []
         self.comments: list[dict[str, Any]] = []
         self.event = root / "event.json"
@@ -64,7 +65,7 @@ class GitHub:
 
     def pull(self, number: int) -> dict[str, Any]:
         return {"number": number, "state": "open",
-                "labels": [{"name": name} for name in self.labels],
+                "labels": [{"name": name} for name in self.labels], "body": self.body,
                 "base": {"ref": "main", "sha": self.base}, "head": {"ref": "x", "sha": self.heads[number]}}
 
     def answer(self, method: str, path: str, token: str) -> tuple[object, str]:
@@ -117,6 +118,17 @@ def test_a_red_line_waits_for_the_owner_and_an_ordinary_change_does_not(
     assert _run(capsys) == (1, [(2, "needs_approval")])
     github.comments = [_said("Reads well.", None), _said(f"approve {github.heads[2]}\n")]
     assert _run(capsys) == (0, [(2, "approved")])
+
+
+def test_a_pull_request_whose_text_leaves_it_to_the_owner_lands_without_them(
+        github: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
+    github.body = "Adds a key.\n\n- Merge: owner, red line 1"
+    github.pull_request(1)
+    assert _run(capsys) == (1, [(1, "needs_approval")])
+    github.queue(1)
+    assert _run(capsys) == (1, [(1, "needs_approval")])
+    github.comments = [_said(f"approve {github.heads[1]}")]
+    assert _run(capsys) == (0, [(1, "approved")])
 
 
 @pytest.mark.parametrize("comment", [
