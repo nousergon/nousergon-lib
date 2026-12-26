@@ -20,6 +20,11 @@ worker only when it is down, and only for `ROLLBACK_LIMIT` counted attempts. The
 waits as `stuck` or, when a release proven live minutes earlier now fails the same check,
 `host_fault`, and alarms on its own until it is resolved, superseded by a newer head or set aside.
 
+A release that goes bad after it was proven is watched for the time its configuration names
+(`Watch`): when two runs in a row end with its workers or its health
+bad, the release before it comes back, and the bad
+one is held, as after a failed activation.
+
 The deployer never replaces a unit that it did not make, wherever systemd loads it from: it changes
 nothing, and the run says which unit to move away (it is in one of the directories that
 `systemd-analyze unit-paths` prints). So a product whose units another deployer
@@ -70,6 +75,8 @@ PREPARE_SECONDS: Final = 600
 #: Counted attempts an open record gets to restore its origin before it waits as stuck or
 #: host_fault. A backstop: a normal rollback finishes on its first.
 ROLLBACK_LIMIT: Final = 3
+#: Runs in a row that must end with a watched release unhealthy before it is rolled back.
+WATCH_LIMIT: Final = 2
 #: The longest an operator may let an admission check run before activation; timeout(1) then exits 124.
 PREFLIGHT_SECONDS_MAX: Final = 600
 #: A failed command's stdout is kept up to this size, unlogged, for a product probe to read.
@@ -247,6 +254,8 @@ class ReleasePin:
     group: str
     home: Path
     health_seconds: float
+    #: How long after its activation the release is watched (`Watch`); 0: it is only reported.
+    watch_seconds: float = 0
     package: str = ""
     lock_asset: str = ""
     release_url_template: str = GITHUB_RELEASE_URL_TEMPLATE
@@ -649,6 +658,34 @@ class Activation:
     def close(cls, root: Path) -> None:
         cls.path(root).unlink()
         sync(root)
+
+
+@dataclass(frozen=True)
+class Watch:
+    """What an activation that was proven leaves behind, until `until`: the release that one replaced, and how
+    many runs in a row ended with the new one unhealthy. Only a release that was live, and that installs units, is worth
+    going back to: there is no watch after a fix of a broken release, a first install or a staged release."""
+
+    release: str
+    origin: str
+    until: float
+    failed: int = 0
+
+    @staticmethod
+    def path(root: Path) -> Path:
+        return root / "watch.json"
+
+    @classmethod
+    def read(cls, root: Path, release: Path) -> Watch | None:
+        """The watch on `release`, if one is open. Without a file that reads, nothing is rolled back."""
+        try:
+            watch = TypeAdapter(cls).validate_json(cls.path(root).read_bytes())
+        except (FileNotFoundError, ValueError):
+            return None
+        return watch if watch.release == release.name and time.time() < watch.until else None
+
+    def write(self, root: Path) -> None:
+        write_record(self.path(root), json.dumps(asdict(self), sort_keys=True))
 
 
 #: The record's fields that bound it; a record with none of them was written before they existed.
@@ -1386,8 +1423,16 @@ class Deployer:
         left a problem to report. A record still open at the end is reported."""
         self.findings.clear()
         try:
-            self.deliver_clears()
-            return self.reconcile()
+            try:
+                self.deliver_clears()
+                outcome = self.reconcile()
+            except (Exception, SystemExit) as failure:
+                if red := self.watch():
+                    return "error", f"{reason(failure)}; {red}"
+                raise
+            if red := self.watch():
+                return "error", red if outcome[0] == "ok" else f"{outcome[1]}; {red}"
+            return outcome
         finally:
             try:
                 left = Activation.read(self.spec.root)
@@ -1516,6 +1561,59 @@ class Deployer:
             seen.write(root)
         return None
 
+    def watch(self) -> str | None:
+        """The last step of a run, however the rest of it ended: is a watched release (`Watch`) well now? Its workers
+        and its health say so, never an activation record: a stopped worker is started here first, because something
+        else may have stopped it, and only one that does not come up counts. At `WATCH_LIMIT` the release before it
+        comes back. What a counted run found; None when it did not count."""
+        root, release = self.spec.root, linked(self.spec.root / "current")
+        if not release or not (watch := Watch.read(root, release)) or Activation.replaced(root):
+            return None
+        bad: Unproven | None = None
+        try:
+            try:
+                _ = self.observe(release)
+            except Stopped as stopped:
+                self.refuse_foreign(release)
+                write_record(self.problem, f"{release.name[:12]} started again after {reason(stopped)}")
+                try:
+                    self.restart(release, "if_down")
+                except CommandFailed as failure:
+                    raise Unproven(f"its worker does not start: {reason(failure)}") from None
+                self.prove(release)
+        except Drift:
+            pass  # its files or timers are not as installed: that says nothing of the release
+        except Unproven as failure:  # systemd itself not answering is no fault of the release: that ends the run
+            bad = failure
+        if bad is None:
+            if watch.failed:
+                replace(watch, failed=0).write(root)
+            return None
+        red = f"{release.name[:12]} is unhealthy after its activation ({reason(bad)})"
+        watch = replace(watch, failed=watch.failed + 1)
+        watch.write(root)
+        self.log("watch", "failed", release=release.name, failed=watch.failed, limit=WATCH_LIMIT, reason=red)
+        origin = root / "releases" / watch.origin
+        barred = self.held(origin) or self.deferred(origin).exists() or not origin.is_dir()
+        if watch.failed < WATCH_LIMIT or barred:
+            return red
+        self.refuse_foreign(origin)
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        back = Activation(release, origin, None, now, phase="rolling_back", origin_live_before=True)
+        failed = self.begin(back, replaces=Activation.read(root))
+        Watch.path(root).unlink()
+        left = Activation.read(root)
+        return red + (unsettled(left, failed) if left else f"; {origin.name[:12]} is back")
+
+    def watchable(self, record: Activation) -> bool:
+        """Whether the release that this proven activation replaced is worth going back to. Never fails: the
+        activation has succeeded, and an older release whose configuration no longer reads is just not watched."""
+        if not record.origin or not record.origin_live_before or record.superseded:
+            return False  # `superseded`: it was seen live before an earlier activation, not before this one
+        with suppress(Exception):
+            return bool(self.units(record.origin) and self.units(record.target))
+        return False
+
     def begin(self, record: Activation, replaces: Activation | None = None, *, reload: bool = False) -> str | None:
         if replaces is not None:
             self.cleared(replaces)  # queued before the write, and sent until it is delivered
@@ -1600,6 +1698,10 @@ class Deployer:
                 record.write(root)
                 self.log("activation", "rolling_back", release=release.name)
             else:
+                Watch.path(root).unlink(missing_ok=True)
+                seconds = self.pin(release).watch_seconds
+                if seconds and record.origin and self.watchable(record):
+                    Watch(release.name, record.origin.name, time.time() + seconds).write(root)
                 Activation.close(root)
                 self.log("activate", "ok", release=release.name)
                 return None

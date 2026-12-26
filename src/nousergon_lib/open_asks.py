@@ -1,4 +1,4 @@
-"""Which open asks have met their own closing condition?
+"""Close the open asks that have met their own closing condition, and list the others.
 
     python -m nousergon_lib.open_asks --repo OWNER/NAME [--repo OWNER/NAME] --label LABEL [--label LABEL]
         --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]
@@ -7,22 +7,26 @@ An ask is an open issue with one of the labels. Its ``Closes-when:`` line is par
 :mod:`nousergon_lib.gates.closes_when`, and every ask gets one row in ``ops/checks/<check id>/rows.json``::
 
     {"generated_utc": "...", "rows": [{"repo": "acme/widgets", "number": 7, "title": "...", "outcome": "UNMET",
-     "reason": "", "clauses": [...]}]}
+     "reason": "", "clauses": [...], "due": "2026-01-31"}]}
 
 ============== ==================================================================
-MET            every condition holds, so the ask can be closed
+MET            every condition holds. The run closes the ask, so it has no row; without ``--publish`` it has
 UNMET          a condition was read and does not hold yet
 UNMEASURABLE   a condition could not be read; its clause says why
 NO_LINE        the issue has no ``Closes-when:`` line
-BAD_LINE       it has one that can't be parsed; ``reason`` says why
+BAD_LINE       this line or ``Due:`` can't be parsed; ``reason`` says why
 ============== ==================================================================
 
-This closes nothing and writes nothing to GitHub. The rows are replaced only when every repository was read,
-so a failed run never makes an ask disappear. :func:`nousergon_lib.run_check.run_check` publishes the verdict:
+``due`` is the day of the ask's line ``Due: YYYY-MM-DD``, or null: a reader need not show the ask before it.
+
+An ask is closed as completed, with a comment that says what was measured, by the GitHub App of
+:func:`nousergon_lib.issue_expiry.app_write`. A person who reopens it changes its line, or the next run closes it again.
+The rows are replaced only when every repository was read and written, so a failed run never makes an ask disappear.
+:func:`nousergon_lib.run_check.run_check` publishes the verdict:
 a repository is ``unknown`` when its asks can't be listed, or when no condition of any ask in it could be read.
 A single ask that is NO_LINE, BAD_LINE or UNMEASURABLE is a fault of that ask: its row says so, the run does not fail.
 
-The token comes from ``GITHUB_TOKEN``. Without ``--publish`` the rows and the record are printed.
+It reads with ``GITHUB_TOKEN``. Without ``--publish`` it closes nothing, and the rows and the record are printed.
 """
 
 from __future__ import annotations
@@ -34,7 +38,7 @@ import os
 import re
 from collections import Counter
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Protocol, TypedDict, cast
 from urllib.parse import quote
 
@@ -44,11 +48,13 @@ from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.gates import closes_when
 from nousergon_lib.gates.clause import CLAUSE_MEMBER_RANK, ClauseMisconfiguredError, clause_member_status
 from nousergon_lib.github_http import api_json
+from nousergon_lib.issue_expiry import app_write
 from nousergon_lib.run_check import Measurement, run_check, store_rows
 
 #: A reading is of the run that took it.
 MAX_AGE = timedelta(hours=2)
 PAGE = 100
+DUE = re.compile(r"^Due:[ \t]*(?P<day>[^\r\n]*)", re.MULTILINE)
 
 
 class _Issue(BaseModel):
@@ -69,6 +75,7 @@ class Row(TypedDict):
     outcome: str
     reason: str
     clauses: list[dict[str, object]]
+    due: str | None
 
 
 def open_asks(repo: str, labels: Sequence[str], token: str) -> list[_Issue]:
@@ -89,7 +96,12 @@ def open_asks(repo: str, labels: Sequence[str], token: str) -> list[_Issue]:
 
 def grade(repo: str, issue: _Issue, token: str, aws: _Boto3, bucket: str, now: datetime) -> Row:
     """One ask's row: the worst of its conditions."""
-    row = Row(repo=repo, number=issue.number, title=issue.title, outcome="NO_LINE", reason="", clauses=[])
+    row = Row(repo=repo, number=issue.number, title=issue.title, outcome="NO_LINE", reason="", clauses=[], due=None)
+    if line := DUE.search(issue.body or ""):
+        try:
+            row["due"] = date.fromisoformat(line["day"].strip()).isoformat()
+        except ValueError:
+            return {**row, "outcome": "BAD_LINE", "reason": "its Due: line is not a day such as 2026-01-31"}
     try:
         clauses = closes_when.parse(issue.body or "")
     except ClauseMisconfiguredError as exc:  # its text is about the line in the issue
@@ -104,9 +116,21 @@ def grade(repo: str, issue: _Issue, token: str, aws: _Boto3, bucket: str, now: d
     return {**row, "outcome": outcome, "clauses": [clause.to_dict() for clause in read]}
 
 
+def close(row: Row, check_id: str) -> None:
+    seen = "\n".join(f"- `{clause['name']}`: {clause['detail']}" for clause in row["clauses"])
+    path = f"/repos/{row['repo']}/issues/{row['number']}"
+    repo = row["repo"].partition("/")[2]
+    text = ("Done: the condition in the `Closes-when:` line holds.\n\n"
+            f"{seen}\n\nTo keep it open, change that line and reopen it.")
+    _ = app_write(repo, "POST", f"{path}/comments", {"body": text})
+    _ = app_write(repo, "PATCH", path, {"state": "closed", "state_reason": "completed"})
+    print(json.dumps({"component": check_id, "step": "close", "repo": row["repo"], "issue": row["number"]}), flush=True)
+
+
 def measure(repos: Sequence[str], labels: Sequence[str], bucket: str, check_id: str, publish: bool,
             now: datetime) -> list[Measurement]:
-    """Grade every ask, replace the rows if every repository was read, then state one key per repository."""
+    """Grade every ask and close those that are met, replace the rows if no repository failed, then state one key per
+    repository."""
     token, aws = os.environ["GITHUB_TOKEN"], cast("_Boto3", importlib.import_module("boto3"))
     rows: list[Row] = []
     measured: list[Measurement] = []
@@ -114,7 +138,10 @@ def measure(repos: Sequence[str], labels: Sequence[str], bucket: str, check_id: 
     for repo in repos:
         try:
             graded = [grade(repo, issue, token, aws, bucket, now) for issue in open_asks(repo, labels, token)]
-            rows += graded
+            met = [row for row in graded if publish and row["outcome"] == "MET"]
+            for row in met:
+                close(row, check_id)
+            rows += [row for row in graded if row not in met]
             counts = Counter(row["outcome"] for row in graded)
             conditions = [clause for row in graded for clause in row["clauses"]]
             state = "unknown" if conditions and all(clause["unmeasurable"] for clause in conditions) else "ok"
@@ -143,7 +170,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--check-id", default="open-asks", help="default %(default)s")
     _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
     _ = parser.add_argument("--grace-minutes", type=int, required=True, help="minutes a run may be late")
-    _ = parser.add_argument("--publish", action="store_true", help="store and publish; only the scheduled unit does")
+    _ = parser.add_argument("--publish", action="store_true", help="close, store and publish; only the scheduled unit does")
     args = parser.parse_args(argv)
     repos = tuple(dict.fromkeys(cast("list[str]", args.repo)))
     bucket, check_id, publish = cast(str, args.bucket), cast(str, args.check_id), cast(bool, args.publish)

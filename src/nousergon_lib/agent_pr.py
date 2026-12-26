@@ -63,7 +63,7 @@ from typing import Literal, cast, get_args
 
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
-from nousergon_lib.merge_policy import Family, complexity_of, review_required, reviewed_at, reviewers
+from nousergon_lib.merge_policy import Family, complexity_of, may_judge, review_required, reviewed_at, reviewers
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
@@ -270,12 +270,6 @@ def _verdicts(repo: Repository, pull: int, reviewers: Sequence[str]) -> list[tup
                 out.append((str(row.get("created_at")), str(user.get("login")), str(row.get("body"))))
         path = _next(link)
     return [(login, text) for _, login, text in sorted(out, key=lambda said: said[0])]
-
-
-def _may_judge(repo: Repository, login: str) -> bool:
-    """Whether this person can write to the repository. A comment's ``author_association`` can't say it: GitHub
-    shows a member whose membership is private as an outsider to a token that may not list members."""
-    return _obj(repo.repo(f"collaborators/{login}/permission")).get("permission") in ("admin", "write")
 
 
 def _check_runs(repo: Repository, sha: str) -> Iterable[Json]:
@@ -492,7 +486,7 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     log.step("red-line")
     if review_required(complexity, red_line=False):
         apps = os.environ.get("AGENT_PR_REVIEWERS", "").split()
-        if not reviewed_at(head, _verdicts(repo, args.pull, apps), lambda who: who in apps or _may_judge(repo, who)):
+        if not reviewed_at(head, _verdicts(repo, args.pull, apps), lambda who: who in apps or may_judge(repo.repo, who)):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))
