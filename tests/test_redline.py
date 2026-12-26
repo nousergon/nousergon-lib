@@ -953,3 +953,86 @@ def test_a_word_in_a_name_a_description_or_a_dimension_is_not_a_red_line(path: s
 ])
 def test_the_same_rules_still_catch_a_real_red_line(path: str, removed: str, added: str, expected: list[int]) -> None:
     assert lines(change(path, removed, added)) == expected
+
+
+BASE_SETTINGS = "a:\n  secrets:\n    APP_KEY: /shop/app/APP_KEY\nb: {memory: 1}\n"
+
+
+def _named(path: str, old: str, new: str, **policy: Any) -> list[str]:
+    c = rl.Change(path, "modified" if old else "added", "@@ -1 +1 @@\n",
+                  read=lambda side: (old if side == "old" else new) or None)
+    rules = rl.RedLinePolicy(schema_version=1, **policy)
+    return [f.detail for f in rl.classify("app", [c], rules) if f.rule == "secret-named" and f.line == 1]
+
+
+@pytest.mark.parametrize(("path", "old", "new"), [
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS.replace("{memory: 1}", "{leads: {secrets: {APP_KEY: /shop/app/APP_KEY}}}")),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "    x: 1\nup: {eu: {address: https://eu.example/v1, key: /shop/llm/EU_API_KEY}}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS.replace("/shop/app/APP_KEY", "/shop/admin/APP_KEY")),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "job: {dsn_parameter: /shop/db/reader}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "deploy: {credentials: {ssm_prefix: /shop/writer/}}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "router: {credential_secret: CONSUMER_SHOP}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "run: {key_env: {ROUTER_KEY: CONSUMER_SHOP}}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "c: {secrets: [SLACK_TOKEN]}\n"),
+    ("a.yaml", "x: {ssm_prefix: /app/reader/}\n", "x: {ssm_prefix: /app/writer/}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "key: /data/shop/API_KEY\n"),
+    ("a.yaml", "", BASE_SETTINGS),
+    ("a.yaml", "a: {{ x }}\n", "a: {{ x }}\nkey: /shop/app/APP_KEY\n"),
+    ("s.json", '{"parameters": {}}', '{"parameters": {"DB": "/shop/db/url"}}'),
+    ("s.toml", 'a = 1\n', 'a = 1\n[secrets]\nAPP_KEY = "/shop/app/APP_KEY"\n'),
+    ("a.yaml", "a: 1\n---\nb: !x 1\n", "a: 1\n---\nb: !x 1\nc: {secrets: [SLACK_TOKEN]}\n"),
+    ("a.yaml", "readers:\n- {name: x, parameter: /shop/app/K}\n", "readers:\n- {name: x, parameter: /shop/app/K}\n- {name: y, parameter: /shop/app/K}\n"),
+    ("app/.env", "A=1\n", "A=1\nFLEX=/shop/flex_token\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nExecStart=/opt/run $SECRETS -- /opt/app\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nEnvironment=ROUTER_CREDENTIAL_SECRET=CONSUMER_SHOP\n"),
+    ("u/a.service", "[Service]\nExecStart=/bin/sh -c 'x \"$u\"'\n", "[Service]\nExecStart=/bin/sh -c 'x \"$u\" \"$(cat DNS_TOKEN)\"'\n"),
+    ("tmpfiles.conf", "d /etc/app\n", "d /etc/app\nL+ /etc/app/db - - - - /run/box-secrets/db\n"),
+    ("app.conf", "A=1\n", "A=1\nSECRETS=TOKEN=/shop/flex_token ID=/shop/flex_id\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nLoadCredential=token:/run/box/TOKEN\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nEnvironmentFile=/etc/monitors/env\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nExecStart=/bin/sh -c 'K=$(aws ssm get-parameter --name /shop/api_key) run'\n"),
+])
+def test_a_service_is_given_a_secret_without_the_owner(path: str, old: str, new: str) -> None:
+    assert _named(path, old, new)
+
+
+@pytest.mark.parametrize(("path", "old", "new"), [
+    ("a.yaml", BASE_SETTINGS, "# reads /shop/app/OTHER_KEY\n" + BASE_SETTINGS.replace("memory: 1", "memory: 2")),
+    ("a.yaml", BASE_SETTINGS, "b: {memory: 1}\na: {secrets: {APP_KEY: /shop/app/APP_KEY}}\n"),
+    ("a.yaml", BASE_SETTINGS, "b: {memory: 1}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "log: /var/log/app.log\nurl: https://x.example/a/APP_KEY\ntokens_in: 5\nkey: name\n"),
+    ("a.yaml", "a: 1\n", "sort_key: PRICE_DATE\ntoken_metric: TOTAL_TOKENS\ns3: {key: DAILY}\ndescription: GET /oauth/v1/token\n"),
+    ("a.yaml", "name: x\nsecrets: {A: /shop/a}\n", "name: y\nsecrets: {A: /shop/a}\n"),
+    ("nginx.conf", "server {}\n", "server {\n  location /oauth/v1/token { return 404; }\n}\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nEnvironment=MAX_TOKENS=4000\nEnvironment=MODE=FAST\nRestart=on-failure\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nEnvironmentFile=/opt/a/current/config/a.conf\nExecStart=/opt/a/run\n"),
+])
+def test_a_settings_change_that_gives_no_secret_is_held(path: str, old: str, new: str) -> None:
+    assert _named(path, old, new) == []
+
+
+@pytest.mark.parametrize(("path", "new"), [
+    ("u/a.service", "[Service]\nSetCredential=pin:hunter2\n"),
+    ("u/a.service", "[Service]\nEnvironment=API_TOKEN=hunter2\n"),
+    ("a.yaml", "secrets: [hunter2]\n"),
+    ("a.yaml", "secrets: [HUNTER2]\n"),
+    ("a.yaml", "steps: [{name: read /hunter2/API_KEY, run: x}, {name: hunter2, key: /shop/API_KEY}]\n"),
+    ("a.yaml", "secrets: {PIN: /hunter2/x}\n"),
+    ("a.yaml", "secrets: {HUNTER2: PIN}\n"),
+    ("a.conf", "API_KEY=/hunter2/API_KEY\n"),
+    ("a.yaml", "secrets: {PIN: hunter2}\n"),
+])
+def test_a_secret_written_into_a_file_is_shown_by_the_check(path: str, new: str) -> None:
+    assert (found := _named(path, "", new)) and "hunter2" not in " ".join(found).lower()
+
+
+def test_a_list_of_names_that_the_policy_knows_gives_no_secret() -> None:
+    new = "tracked: [/shop/app/APP_KEY]\n"
+    assert _named("lists/a.yaml", "tracked: []\n", new) and not _named("lists/a.yaml", "tracked: []\n", new, secret_lists=["lists/a.yaml"])
+
+
+def test_a_settings_file_that_moves_to_another_service_brings_its_secrets_unseen() -> None:
+    def rules(to: str) -> list[str]:
+        moved = rl.Change(to, "renamed", "", old_path="a/x.yaml", read=lambda side: BASE_SETTINGS)
+        return [f.rule for f in rl.classify("app", [moved], rl.RedLinePolicy(schema_version=1))]
+    assert rules("b/x.yaml") == ["secret-named"] and rules("a/y.yaml") == []
