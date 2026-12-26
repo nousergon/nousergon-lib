@@ -1162,7 +1162,7 @@ def test_the_repository_check_installs_with_uv_and_a_host_with_pip(
     running = host_deploy.load(host.write(tmp_path / "bootstrap"))
     assert host.deploy(running) == "ok"
     deployed = "\n".join(host.calls)
-    assert " -m venv " in deployed and "bin/pip install --no-deps --require-hashes" in deployed
+    assert " -m venv " in deployed and "bin/pip install --no-cache-dir --no-deps --require-hashes" in deployed
     assert "uv " not in deployed
 
 
