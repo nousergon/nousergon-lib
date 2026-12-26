@@ -113,21 +113,29 @@ def _raw(fd: int) -> Generator[None]:
 def relay(argv: Sequence[str], on_text: Callable[[str], None], *, columns: int | None = None) -> int:
     """Run ``argv`` in its own terminal, copy keystrokes in and output out, and pass each output piece to
     ``on_text``. Returns the program's exit status."""
+    import fcntl
     import pty
     import struct
 
+    # The size is set by the child on its own terminal before the program starts, so the program never reads
+    # another one first; COLUMNS is cleared or set to match, because an inherited one would win.
+    if columns is not None:
+        size: bytes | None = struct.pack("HHHH", 50, columns, 0, 0)
+    elif os.isatty(sys.stdout.fileno()):  # the far end lays out for this window, not a zero-width one
+        size = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8)
+    else:
+        size = None
     pid, fd = pty.fork()
     if pid == 0:  # the child
         try:
-            os.execvp(argv[0], list(argv))  # noqa: S606 - argv is this module's own fixed command
+            if size is not None:
+                fcntl.ioctl(0, termios.TIOCSWINSZ, size)
+            env = {k: v for k, v in os.environ.items() if k not in {"COLUMNS", "LINES"}}
+            if columns is not None:
+                env["COLUMNS"] = str(columns)
+            os.execvpe(argv[0], list(argv), env)  # noqa: S606 - argv is this module's own fixed command
         finally:
             os._exit(127)
-    import fcntl
-
-    if columns is not None:
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, columns, 0, 0))
-    elif os.isatty(sys.stdout.fileno()):  # the far end lays out for this window, not a zero-width one
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8))
     stdin = sys.stdin.fileno()
     out = sys.stdout.buffer
     with _raw(stdin):
