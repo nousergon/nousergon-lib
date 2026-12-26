@@ -222,7 +222,7 @@ class Settings(BaseModel):
         if value is None:
             return ()
         if isinstance(value, Mapping):
-            return [{"owner": owner, "key": key} for owner, key in value.items()]
+            return [{"owner": owner, "key": key} for owner, key in cast("Json", value).items()]
         return value
 
 
@@ -962,10 +962,8 @@ def _record_key(item: object) -> Key | None:
     return Key(repo.lower(), int(number))
 
 
-def _record_claims(payload: object, record: ClaimRecord, now: datetime) -> tuple[list[Claim], bool]:
+def _record_claims(payload: Json, record: ClaimRecord, now: datetime) -> tuple[list[Claim], bool]:
     """The claims in one record, and whether its ``ran_at`` is stale."""
-    if not isinstance(payload, Mapping):
-        raise ValueError("record is not an object")
     ran_at = _time(payload.get("ran_at"))
     if ran_at is None or ran_at.tzinfo is None:
         raise ValueError("record has no readable ran_at")
@@ -973,8 +971,9 @@ def _record_claims(payload: object, record: ClaimRecord, now: datetime) -> tuple
     if not isinstance(rows, list):
         raise ValueError("record has no rows list")
     found: list[Claim] = []
-    for row in cast("list[object]", rows):
-        if not isinstance(row, Mapping) or row.get("table") != "issue":
+    for value in cast("list[object]", rows):
+        row = _json(value)
+        if row.get("table") != "issue":
             continue
         key = _record_key(row.get("item"))
         taken = _time(row.get("taken"))
@@ -992,26 +991,16 @@ def read_claim_records(bucket: str, settings: Settings,
                        now: datetime) -> tuple[list[Claim], list[str], dict[str, set[Key]]]:
     """The claims in the configured records, the failures that make the books look, and the keys each failed
     record is known to hold."""
-    raw: object = settings.claim_records
-    if isinstance(raw, Mapping):
-        configured: list[object] = [{"owner": owner, "key": key} for owner, key in raw.items()]
-    else:
-        configured = list(cast("Iterable[object]", raw))
     claims: list[Claim] = []
     failures: list[str] = []
     failed: dict[str, set[Key]] = {}
     s3: _RecordS3 | None = None
-    for one in configured:
-        try:
-            record = one if isinstance(one, ClaimRecord) else ClaimRecord.model_validate(one)
-        except ValidationError:
-            continue
+    for record in settings.claim_records:
         try:
             if s3 is None:
-                s3 = cast("_RecordS3", boto3.client("s3"))
+                s3 = cast("_RecordS3", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no stubs
             body = s3.get_object(Bucket=bucket, Key=record.key)["Body"].read()
-            payload: object = json.loads(body)
-            found, stale = _record_claims(payload, record, now)
+            found, stale = _record_claims(_json(json.loads(body)), record, now)
         except Exception:  # noqa: BLE001 - one bad record must not stop the run
             failures.append(f"claim record {record.owner} ({record.key}) cannot be read")
             failed.setdefault(record.owner, set())

@@ -34,8 +34,8 @@ def iso(at: datetime) -> str:
 
 
 def with_records(*records: tuple[str, str]) -> issue_ledger.Settings:
-    return SETTINGS.model_copy(update={"claim_records": tuple(
-        issue_ledger.ClaimRecord(owner=owner, key=key) for owner, key in records)})
+    return issue_ledger.Settings.model_validate({**SETTINGS.model_dump(), "claim_records": [
+        {"owner": owner, "key": key} for owner, key in records]})
 
 
 def write_record(key: str, payload: object) -> None:
@@ -535,12 +535,13 @@ def test_an_ended_record_claim_never_makes_an_issue_done(
     world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    issue, pull = world.add("a", 1), world.add("a", 2, body="Closes #1", pull=True)
+    issue = world.add("a", 1)
     write_record("claims.json", {"ran_at": iso(world.now), "rows": [
         {"table": "issue", "item": "example/a#1", "stage": "drafting", "taken": iso(world.now),
          "ended": iso(world.now + timedelta(minutes=10))}]})
     ledger.run(settings=with_records(("shipru", "claims.json")))
     assert ledger.items()["a#1"] == ("waiting", "a new owner", None)
+    pull = world.add("a", 2, body="Closes #1", pull=True)
     world.close(pull, merged=True)
     world.close(issue)
     write_record("claims.json", {"ran_at": iso(world.now), "rows": [
