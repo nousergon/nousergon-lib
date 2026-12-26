@@ -1,10 +1,9 @@
 """The environment registry resolver: environment is one setting.
 
-``nousergon_lib.env`` is the ONLY reader of the fleet environment registry
-(clause ``ENV-REGISTRY`` of the delivery policy, plan S-03,
-``alpha-engine-config-I12491``). Code asks it
+``nousergon_lib.env`` is the ONLY reader of the fleet environment registry.
+Callers resolve resources by role through this module, asking it
 for an account, region, bucket, stack, topic, instance or SSM prefix by ROLE
-and never names one literally (``ENV-NO-LITERALS``)::
+and never naming one literally::
 
     from nousergon_lib import env
 
@@ -82,9 +81,9 @@ REGISTRY_VAR = "NE_ENV_REGISTRY"
 #: The only schema version this resolver reads.
 SCHEMA_VERSION = 1
 
-#: ``alert_routing`` values (S-20, alpha-engine-config-I12508). ``page``: the
-#: normal alert path, which may reach a phone. ``digest``: the environment's
-#: alerts are records for its daily digest and console pane, and never page.
+#: ``alert_routing`` values. ``page``: the normal alert path, which may reach a
+#: phone. ``digest``: the environment's alerts are records for its daily digest
+#: and console pane, and never page.
 ALERT_ROUTING_PAGE = "page"
 ALERT_ROUTING_DIGEST = "digest"
 
@@ -156,9 +155,8 @@ class _Schedule(_Strict):
 
 class _Trader(_Strict):
     #: Order routes the trader may enable in this environment (the values of
-    #: crucible-trader's ``CRUCIBLE_TRADER_ORDER_ROUTING``). REQUIRED, and an
-    #: empty list is a statement: this environment never routes (staging,
-    #: S-19, ``alpha-engine-config-I12685``). Deny is the only reading of a
+    #: crucible-trader's ``CRUCIBLE_TRADER_ORDER_ROUTING``). REQUIRED: an empty
+    #: required routing list denies every route. Deny is the only reading of a
     #: route that is not listed.
     routing_allowed: list[_Role]
 
@@ -211,10 +209,10 @@ class _Registry(_Strict):
             raise PydanticCustomError("unsupported_schema_version", "this resolver reads another schema_version")
         if self.default not in self.environments:
             raise PydanticCustomError("unknown_default_environment", "default is not a declared environment")
-        # A consumer that sets no NE_ENV gets the default, so the default must
-        # page: a registry edit can make a declared environment digest-only, but
-        # never the one every unconfigured process resolves (fails toward the
-        # operator, as krepis.alerts' own defaults do; I12508).
+        # A consumer that sets no NE_ENV resolves to the default, so the default
+        # must page: a registry edit can make a declared environment digest-only,
+        # but never the one every unconfigured process resolves (fails toward the
+        # operator, as krepis.alerts' own defaults do).
         if self.environments[self.default].alert_routing != ALERT_ROUTING_PAGE:
             raise PydanticCustomError("default_must_page", "the default environment's alerts must page")
         return self
