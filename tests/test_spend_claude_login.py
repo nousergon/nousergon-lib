@@ -154,6 +154,15 @@ def test_every_claude_program_is_removed_and_the_sign_in_kept(tmp_path: Path) ->
     assert credentials.exists()
 
 
+def test_a_share_link_named_claude_is_removed_once(tmp_path: Path) -> None:
+    (tmp_path / ".local" / "share").mkdir(parents=True)
+    (tmp_path / "target").write_text("x")
+    (tmp_path / ".local" / "share" / "claude").symlink_to(tmp_path / "target")
+    assert len(cl.leftovers(tmp_path)) == 1
+    cl.remove_program(tmp_path)
+    assert cl.leftovers(tmp_path) == []
+
+
 def test_the_host_half_refuses_without_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
     with pytest.raises(cl.LoginError, match="sudo"):

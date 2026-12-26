@@ -148,7 +148,10 @@ def relay(argv: Sequence[str], on_text: Callable[[str], None], *, columns: int |
             if stdin in ready:
                 data = os.read(stdin, 1024)
                 if data:
-                    os.write(fd, data)
+                    try:
+                        os.write(fd, data)
+                    except OSError:  # the program ended between select and write: drain what it said, then stop
+                        watching.remove(stdin)
                 else:
                     watching.remove(stdin)  # the keyboard closed: let the program finish on its own
             if fd in ready:
@@ -176,7 +179,7 @@ def leftovers(home: Path) -> list[Path]:
     """Any claude program in ``home``: the same test as the meter unit's ExecStartPre."""
     found = [p for p in home.rglob("claude") if p.is_file() or p.is_symlink()] if home.is_dir() else []
     share = home / ".local" / "share" / "claude"
-    return found + ([share] if share.exists() else [])
+    return found + ([share] if (share.exists() or share.is_symlink()) and share not in found else [])
 
 
 def remove_program(home: Path) -> None:
@@ -217,7 +220,9 @@ def box(user: str, home: Path, unit: str, *, run: Runner = relay) -> int:
     try:
         _say(f"1/4 Removing anything a stopped sign-in left in {home}, then installing Claude Code there")
         remove_program(home)
-        if subprocess.run([*as_user, "bash", "-c", f"curl -fsSL {INSTALLER} | bash"], check=False).returncode:
+        if subprocess.run(
+            [*as_user, "bash", "-c", f"set -o pipefail; curl -fsSL {INSTALLER} | bash"], check=False
+        ).returncode:
             raise LoginError("Claude Code could not be installed: check the host can reach claude.ai")
         _say("2/4 Signing in: your browser opens the approval page. Approve, then paste the code here")
         scanner = Scanner()
@@ -229,14 +234,16 @@ def box(user: str, home: Path, unit: str, *, run: Runner = relay) -> int:
 
         if run([*as_user, str(program), "auth", "login", "--claudeai"], name_link, columns=WIDE):
             raise LoginError("the sign-in did not finish")
+        signed_in = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         _say("3/4 Checking the stored sign-in")
         check_sign_in(home / ".claude" / ".credentials.json")
         _say("  the sign-in has a refresh token and the scope the meter needs")
     finally:
         remove_program(home)
     _say(f"4/4 Claude Code removed again; one reading with {unit}")
-    subprocess.run(["systemctl", "start", unit], check=False)  # noqa: S607 - systemd's own tool, found on PATH
-    _say(f"{DONE_MARK}{datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')}")
+    if subprocess.run(["systemctl", "start", unit], check=False).returncode:  # noqa: S607 - systemd's tool, on PATH
+        _say(f"  {unit} did not start cleanly: see `journalctl -u {unit}`. The sign-in itself is stored")
+    _say(f"{DONE_MARK}{signed_in}")
     return 0
 
 
