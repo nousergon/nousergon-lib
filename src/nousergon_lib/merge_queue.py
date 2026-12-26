@@ -1,29 +1,22 @@
 """Merge-queue readiness primitives, shared by the in-repo guard and the
 org-wide sweep.
 
-**Why this is a library module and not a script.** The logic below existed as
-`nousergon-lib/scripts/validate_merge_group_required_checks.py`, which can only
-audit the repo it is running inside — it globs `.github/workflows` relative to
-the working directory. `auto-merge-policy.md` §7.0 and `scm-platform-policy.md`
-§3.2 both need the same questions answered *about other repos*, from a sweep
-that has no checkout of them. Copying the parser into that sweep would be the
-second adoption `shared-code-policy.md` names, so it is lifted here instead and
-the script becomes a thin CLI over it (`nous-ergon-ops-I349`).
+**Why this is a library module and not a script.** The in-repo guard reads
+`.github/workflows` relative to its working directory. A sweep must audit
+other repositories without local checkouts, so both callers share this parser
+instead of copying it.
 
 **The failure this whole module exists to prevent.** A merge queue re-runs
 required checks against a synthetic merge commit, delivered as a `merge_group`
 event. A workflow triggered only on `pull_request` never fires for that event,
 so the required context never reports, so the entry waits until GitHub's
 response timeout and **auto-dequeues unmerged** — nothing red, nothing logged,
-the PR simply does not merge. That is what deadlocked the fleet on 2026-07-24
-and forced a same-day revert (`nous-ergon-ops/retros/17-...`).
+the PR simply does not merge.
 
 **Two mechanisms, always both.** Required checks live in classic branch
 protection (`/branches/main/protection`) *or* in a ruleset
 (`/rulesets`) — a ruleset-only repo returns 404 from the classic endpoint.
-Reading one and not the other produces confident false answers in both
-directions, which is how `nousergon-lib` was reported unprotected on
-2026-07-28 while being the fleet's best-configured repo.
+Reading only one can misreport protection or omit required checks.
 
 Every network read goes through an injected `api` callable so the pure logic is
 testable with recorded state and no credentials.
@@ -57,8 +50,7 @@ __all__ = [
 #: :func:`guard_is_required`). GitHub emits this check under at least three
 #: shapes across the fleet — the bare slug, `<job-id> / <called job name>` for a
 #: reusable-workflow call, and title-cased display names — so a literal
-#: substring test on the raw context misses the very shape
-#: `alpha-engine-config` emits: `guard / merge-group required-check guard`.
+#: substring test misses `guard / merge-group required-check guard`.
 GUARD_CONTEXT_MARKER = "merge-group-required-check-guard"
 
 # Any, not object: callers inject recorded-state fakes and the result is
@@ -88,7 +80,7 @@ def gh_api(path: str) -> Any:  # pyright: ignore[reportExplicitAny]  # the ApiFn
     Raises on failure rather than returning a sentinel. A sweep that cannot read
     a repo's protection must not silently record that repo as compliant — an
     unreadable repo and a clean repo are the two things this module may never
-    confuse (`principles.md` §2.7).
+    confuse.
     """
     gh = shutil.which("gh") or "gh"
     result = subprocess.run(
@@ -117,7 +109,7 @@ def required_contexts(repo: str, *, api: ApiFn = gh_api) -> list[str]:
     An empty list means *no required checks*, which is a real state and not an
     error — several fleet repos have none. A repo whose classic protection
     cannot be read by either endpoint RAISES rather than returning a list that
-    silently omits it (`alpha-engine-config-I12731`).
+    silently omits it.
     """
     contexts: list[str] = []
 
@@ -163,18 +155,17 @@ def _classic_contexts(repo: str, api: ApiFn) -> list[str]:
 
     **Two reads, because the admin one is usually refused.**
     `/branches/main/protection` needs admin, so a workflow `GITHUB_TOKEN` and
-    the nightly token get 403 there — and a 404 (ruleset-only repo) looks the
-    same through `gh_api`. Treating either as "no classic protection" made the
-    guard pass VACUOUSLY on `nousergon-data`, whose three required checks live
-    only in classic protection (`alpha-engine-config-I12731`). So on any failure
-    the non-admin `/branches/main` is read instead: its
+    non-admin tokens get 403 there — and a 404 (ruleset-only repo) looks the
+    same through `gh_api`. Treating either as "no classic protection" can omit
+    required checks and make the guard pass without validating them.
+    On any failure the non-admin `/branches/main` is read instead: its
     `.protection.required_status_checks` carries the same contexts under
     `contents: read`, and on a ruleset-only repo it reads as unprotected or
     carries contexts already gathered from the rulesets.
 
     If NEITHER is readable this raises. An unmeasurable classic set is not an
     empty one, and an empty set is what the guard reports as "nothing to
-    validate" — the one answer it may never invent (`principles.md` §2.7).
+    validate" — the one answer it may never invent.
     """
     prot = _api_or_none(api, f"/repos/{repo}/branches/main/protection")
     if isinstance(prot, dict):
@@ -208,11 +199,8 @@ def _classic_contexts(repo: str, api: ApiFn) -> list[str]:
 def active_merge_queue(repo: str, *, api: ApiFn = gh_api) -> MergeQueueConfig | None:
     """The active `merge_queue` rule on `repo`, or None.
 
-    **Detected by rule type, never by ruleset name.** After the 2026-07-24
-    revert, ~10 repos carried a ruleset literally named `main-merge-queue` whose
-    `rules` was `[]` — it enforced nothing. A name-based check would have read
-    every one of them as a live queue, which is exactly backwards from what an
-    auditor needs.
+    **Detected by rule type, never by ruleset name.** A queue-named ruleset
+    with empty `rules` enforces nothing; its name does not prove a live queue.
     """
     for rs in cast("list[dict[str, object]]", api(f"/repos/{repo}/rulesets") or []):
         if rs.get("enforcement") != "active":
@@ -234,11 +222,8 @@ def parse_workflow(text: str) -> tuple[str | None, set[str]]:
     makes the guard useless in opposite directions:
 
     * **A job's status context is its `name:` if present, else its job ID.** The
-      original parser collected only `name:`, so `jobs: {pytest: {...}}` — the
-      most common shape in the fleet — was invisible. Measured 2026-07-29: every
-      one of 14 required checks across 7 repos reported `Produced by: UNKNOWN`,
-      and worse, a `merge_group` trigger that DID cover such a job could not be
-      seen, so the guard would keep reporting a gap after the gap was closed.
+      parser must include unnamed jobs such as `jobs: {pytest: {...}}`, or it
+      reports an unknown producer and a gap even when `merge_group` covers it.
     * **Matrix names are templates.** `pytest (py${{ matrix.py }})` emits
       `pytest (py3.11)`. The raw template is retained here and resolved by
       :func:`job_name_matches`.
@@ -295,9 +280,8 @@ def reusable_calls(text: str) -> list[tuple[str, str]]:
     workflow (`jobs.<id>.uses:`).
 
     GitHub names each job of a called workflow
-    `<caller job name-or-id> / <called job name-or-id>` — the shape
-    `alpha-engine-config`'s required `guard / merge-group required-check guard`
-    has. :func:`parse_workflow` returns only the caller half, which no status
+    `<caller job name-or-id> / <called job name-or-id>`.
+    :func:`parse_workflow` returns only the caller half, which no status
     context ever carries alone, so these are resolved in :func:`coverage_gaps`.
     """
     doc = yaml.safe_load(text)
@@ -441,17 +425,12 @@ def _normalise_context(ctx: str) -> str:
 def guard_is_required(contexts: list[str]) -> bool:
     """Whether `merge-group-required-check-guard` is itself a required context.
 
-    `scm-platform-policy.md` §3.2 makes this a precondition of running a queue:
-    advisory is the wrong authority for a control whose failure mode is a silent
-    dequeue. The guard reported the 2026-07-24 gap correctly and could not
-    prevent it, because reporting is all an advisory check can do.
+    Require the guard before running a queue: an advisory check can report a
+    trigger gap but cannot prevent the resulting silent dequeue.
 
-    Matched on the normalised context. A literal substring test looks correct
-    and is not: `alpha-engine-config` emits this check as
-    `guard / merge-group required-check guard`, which does not contain the slug,
-    so the naive version would report the guard as advisory on the one repo
-    where it is required — a false finding on the exact case the check exists
-    for.
+    Matched on the normalised context. The reusable-workflow context
+    `guard / merge-group required-check guard` does not contain the literal
+    slug, so a raw substring test would falsely report it as advisory.
     """
     marker = _normalise_context(GUARD_CONTEXT_MARKER)
     return any(marker in _normalise_context(ctx) for ctx in contexts)

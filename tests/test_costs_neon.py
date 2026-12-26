@@ -304,10 +304,24 @@ def test_an_unreadable_consumption_history_falls_back_to_the_counters_for_comput
     measured = run(world)
     assert measured[f"{A}:compute"].state == "ok"
     assert "project counter" in measured[f"{A}:compute"].detail
-    # the project counter counts private transfer too, so it never grades the public line
-    assert measured[f"{A}:transfer"].state == "unknown"
-    assert "private transfer" in measured[f"{A}:transfer"].detail
+    # the project counter counts private transfer too, so it only bounds the public line from above:
+    # 1 of 10 GB is under the alert level, so the line is safe, and the snapshot still shows no figure
+    assert measured[f"{A}:transfer"].state == "ok"
+    assert measured[f"{A}:transfer"].detail.endswith(
+        "at most 1.00 of 10 GB, 10%, project counter (public and private transfer): consumption history has no row"
+    )
     assert "transfer" not in s3.snapshot("latest")["projects"][A]["axes"]
+
+
+def test_without_a_v2_row_a_counter_at_the_alert_level_leaves_transfer_unknown(world):
+    fake, s3 = world
+    healthy_history(s3)
+    fake.status["/consumption_history"] = 500
+    fake.projects[A]["data_transfer_bytes"] = 8e9
+    measured = run(world)
+    assert measured[f"{A}:transfer"].state == "unknown"
+    assert "8.00 of 10 GB" in measured[f"{A}:transfer"].detail
+    assert "private transfer" in measured[f"{A}:transfer"].detail
 
 
 def _period(start: str, compute: float | None, transfer: float | None) -> dict[str, Any]:

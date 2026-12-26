@@ -20,7 +20,7 @@ from nousergon_lib.run_check import derive
 
 NOW = datetime.fromtimestamp(1700000100, timezone.utc)
 CONFIG = box_units.Config(check_id="example-units", bucket="example-bucket", cadence_minutes=5,
-                          grace_minutes=2, unit_prefixes=["example-"],
+                          grace_minutes=2, unit_paths=["/etc/systemd/", "/opt/"],
                           pointer_keys=["ROUTER_CREDENTIAL_SECRET", "API_TOKEN"])
 RUNNING = """Id=example-worker@one.service
 LoadState=loaded
@@ -77,10 +77,15 @@ def host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 def recorded(monkeypatch: pytest.MonkeyPatch, loaded: str, installed: str, shown: str) -> list[list[str]]:
+    """``example-alias.service`` is another name of ``example-job.service``; only ``example-`` units are the operator's."""
     calls: list[list[str]] = []
 
     def run(argv: Sequence[str]) -> str:
         calls.append(list(argv))
+        if argv[2] == "--property=Id,FragmentPath":
+            names = [name.replace("-alias", "-job") for name in argv[4:]]
+            return "\n\n".join(f"Id={name}\nFragmentPath={'/etc' if name.startswith('example-') else '/usr/lib'}/systemd/system/{name}"
+                               for name in names)
         return {"list-units": loaded, "list-unit-files": installed, "show": shown, "list-timers": TIMERS}[argv[1]]
 
     monkeypatch.setattr(box_units, "run_command", run)
@@ -114,6 +119,7 @@ def test_a_missing_value_is_null_and_never_zero(host: None, monkeypatch: pytest.
     assert calls == [
         ["systemctl", "list-units", "--all", "--plain", "--no-legend", "--full", "--type=service,timer,slice"],
         ["systemctl", "list-unit-files", "--plain", "--no-legend", "--full", "--type=service,timer,slice"],
+        ["systemctl", "show", "--property=Id,FragmentPath", "--", "example-job.service", "example-worker@one.service"],
         ["systemctl", "show", "--timestamp=unix", "--property=" + ",".join(box_units.PROPERTIES), "--",
          "example-job.service", "example-worker@one.service"],
     ]
@@ -136,14 +142,14 @@ def test_a_unit_that_gave_no_answer_makes_the_record_unknown(
     status, _, findings = derive([measured], ("systemd-read",), NOW, NOW)
     assert status == "error"  # run_check represents an unknown measurement as an error record
     assert findings[0]["key"] == "systemd-read"
-    assert len(calls) == (3 if loaded else 2)
+    assert len(calls) == (4 if loaded else 2)
 
 
-def test_a_finished_unit_that_systemd_unloaded_is_still_listed_and_no_template_is_shown(
+def test_the_operators_units_are_read_by_where_their_file_is_also_when_systemd_unloaded_them(
     host: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = recorded(monkeypatch, "other-worker.service loaded active running\nexample-worker@.service loaded inactive dead",
-                     "example-job.service static\nexample-worker@.service disabled\nexample-worker@.timer disabled\n"
+                     "example-job.service static\nexample-alias.service alias\nexample-worker@.service disabled\nexample-worker@.timer disabled\n"
                      "other-job.service enabled", FINISHED)
     document, measured, _ = box_units.read_units(CONFIG, NOW)
     assert [row.unit for row in document.rows] == ["example-job.service"]
@@ -218,7 +224,7 @@ def test_command_failure_is_unknown_without_command_output(
 
 
 @pytest.mark.parametrize("text", [
-    "unit_prefixes: []", "unit_prefixes: ['']", "unit_prefixes: [7]", "unit_prefixes: ['   ']",
+    "unit_paths: []", "unit_paths: ['']", "unit_paths: [7]", "unit_paths: [/opt]", "unit_paths: [opt/]",
     "cadence_minutes: '5'", "cadence_minutes: true", "cadence_minutes: 0", "grace_minutes: 0",
     "check_id: bad/id", "bucket: ''", "unexpected: secret", "bucket: first\nbucket: secret",
 ])
