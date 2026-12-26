@@ -57,6 +57,11 @@ SERVICES = {
     # Its own exit is a finding, but its clean-up fails with another status.
     "cleanup": "ExecStart=/bin/sh -c 'exit 3'\nExecStopPost=/bin/sh -c 'exit 7'",
 }
+#: The interval timer's spacing, in seconds. Half of it is how late a start may come and still be
+#: counted for the occasion before it, so 30s gives a start 15s of slack: a busy machine was seen
+#: making a start 8s late, which at the 10s spacing of two merge runs on 12-25 read as a missed
+#: start.
+INTERVAL_SECONDS = 30
 #: What some of them have in [Unit].
 UNIT_LINES = {
     "limited": "StartLimitIntervalSec=600\nStartLimitBurst=1",
@@ -84,7 +89,7 @@ def installed():
     for name, service in SERVICES.items():
         install(name, service, "OnActiveSec=100ms")
     install("calendar", "ExecStart=/usr/bin/true", "OnCalendar=*-*-* *:*:00 UTC")
-    install("interval", "ExecStart=/usr/bin/true", "OnActiveSec=100ms\nOnUnitActiveSec=10s")
+    install("interval", "ExecStart=/usr/bin/true", f"OnActiveSec=100ms\nOnUnitActiveSec={INTERVAL_SECONDS}s")
     _ = sh("systemctl", "daemon-reload")
 
 
@@ -166,28 +171,41 @@ def test_a_start_refused_by_a_dependency_or_a_condition_does_not_change_the_run_
 
 
 def test_a_timer_that_stops_shows_as_occasions_without_a_result():
+    assert not runs("calendar") and not runs("interval")  # the counts below are the runs of this boot
     begin = datetime.now(timezone.utc)
     _ = sh("systemctl", "start", "share-calendar.timer", "share-interval.timer")
-    time.sleep(130)
+    # Both timers run in the same wait, and that wait is one occasion of each, not three minutes:
+    # _due_times reads the calendar timer at most once a minute, so what the test can shrink is
+    # the number of minutes it waits for. Two starts of the interval timer are all it grades.
+    deadline = time.monotonic() + 3 * INTERVAL_SECONDS
+    while time.monotonic() < deadline and sum(run.outcome is not None for run in runs("interval")) < 2:
+        time.sleep(1)
     _ = sh("systemctl", "stop", "share-calendar.timer", "share-interval.timer")
     stopped = datetime.now(timezone.utc)
-    time.sleep(65)
+
+    # What each timer missed while it was stopped shows only once the occasion after the stop has
+    # passed: the calendar timer's at the start of the next minute, the interval timer's one
+    # interval after its last start. One sleep covers the later of the two.
+    now = datetime.now(timezone.utc)
+    until = max(now.replace(second=0, microsecond=0) + timedelta(minutes=1),
+                now + timedelta(seconds=INTERVAL_SECONDS + 2)) + timedelta(seconds=2)
+    time.sleep((until - now).total_seconds())
     now = datetime.now(timezone.utc)
 
     schedule, days = success_share.timer_days("share-calendar.timer", False, begin, now, now)
     assert schedule == "*-*-* *:*:00 UTC"
-    due = sum(counts.due for counts in days.values())
-    good = sum(counts.good for counts in days.values())
-    assert good in (2, 3)
-    assert due - good >= 1  # what it missed after it was stopped
+    assert sum(counts.good for counts in days.values()) == len(runs("calendar"))
+    assert sum(counts.due - counts.good for counts in days.values()) >= 1  # what it missed after it was stopped
 
     schedule, days = success_share.timer_days("share-interval.timer", False, begin, now, now)
-    assert schedule == "OnUnitActive=10s"
+    assert schedule == f"OnUnitActive={INTERVAL_SECONDS}s"
     assert sum(counts.bad for counts in days.values()) == 0
     before = success_share.timer_days("share-interval.timer", False, begin, stopped, stopped)[1]
-    assert sum(counts.good for counts in before.values()) >= 10
+    # The starts the test expects are the ones the journal shows, not a number of its own that a
+    # slow machine could change.
+    assert sum(counts.good for counts in before.values()) == len(runs("interval"))
     assert sum(counts.due - counts.good for counts in before.values()) == 0  # drift alone is not a missed start
-    assert sum(counts.due - counts.good for counts in days.values()) >= 4
+    assert sum(counts.due - counts.good for counts in days.values()) >= 1  # what it missed after it was stopped
 
 
 def test_a_period_the_journal_does_not_cover_is_not_graded():
