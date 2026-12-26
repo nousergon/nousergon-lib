@@ -92,7 +92,7 @@ class Review(BaseModel):
     pull: int
     verdict: Literal["PASS", "FAIL"]
     reviewer: Family
-    writer: Family
+    writer: Family | Annotated[list[Family], Field(min_length=1)]
     body: str
 
 
@@ -152,7 +152,8 @@ def handler(event: Json, context: _Context) -> Json:
             _ = body.write_text(asked.body, encoding="utf-8")
             argv += [f"--body-file={body}"]
             argv += ([f"--title={asked.title}", *(["--draft"] if asked.draft else [])] if isinstance(asked, Open) else
-                     [f"--pull={asked.pull}", f"--verdict={asked.verdict}", f"--reviewer={asked.reviewer}", f"--writer={asked.writer}"])
+                     [f"--pull={asked.pull}", f"--verdict={asked.verdict}", f"--reviewer={asked.reviewer}",
+                      *(f"--writer={family}" for family in ([asked.writer] if isinstance(asked.writer, str) else asked.writer))])
         else:
             argv += [f"--pull={asked.pull}"]
         _ = agent_pr.main(argv)
@@ -230,6 +231,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         given["body"] = file.read_text(encoding="utf-8")
     if bundle := cast("Path | None", given.get("bundle")):
         given["bundle"] = base64.b64encode(bundle.read_bytes()).decode()
+    # A function of an earlier release knows one family, as text.
+    if len(families := cast("list[Family]", given.get("writer", []))) == 1:
+        given["writer"] = families[0]
     last = ask(function, region, role, asked_by, given)
     print(json.dumps(last))
     return 0 if last.get("outcome") == "ok" else 1

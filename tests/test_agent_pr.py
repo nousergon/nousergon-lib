@@ -525,7 +525,7 @@ def review(case, tmp_path, capsys):
 
     def run(verdict: str = "PASS", *, head: str = case.head, reviewer: str = "openai", writer: str = "anthropic") -> dict[str, object]:
         agent_pr.main(["review", f"--config={tmp_path}/app.yaml", "--repo=app", "--pull=7", f"--head={head}", f"--verdict={verdict}",
-                       f"--reviewer={reviewer}", f"--writer={writer}", f"--body-file={tmp_path}/review.md"])
+                       f"--reviewer={reviewer}", *(f"--writer={one}" for one in writer.split()), f"--body-file={tmp_path}/review.md"])
         return json.loads(capsys.readouterr().out.splitlines()[-1])
 
     return run
@@ -541,6 +541,7 @@ def test_a_review_counts_for_another_commit(case, review, verdict, event):
 
 @pytest.mark.parametrize(("who", "reason"), [
     ({"reviewer": "anthropic"}, "reviewer_is_of_the_writers_family"),
+    ({"writer": "anthropic openai"}, "reviewer_is_of_the_writers_family"),
     ({"reviewer": "anthropic", "writer": "deepseek"}, "branch_names_another_writer"),
 ])
 def test_a_family_passes_its_own_change(case, review, who, reason):

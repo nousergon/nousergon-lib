@@ -360,17 +360,17 @@ def submit_merge(repo: Repository, pull: Json, head: str) -> Json:
 # ── review ───────────────────────────────────────────────────────────────────
 
 
-def review_refusal(pull: Json, *, repo: Repository, head: str, reviewer: Family, writer: Family) -> str | None:
+def review_refusal(pull: Json, *, repo: Repository, head: str, reviewer: Family, writers: Sequence[Family]) -> str | None:
     """Why this review may not be written; ``None`` when it may."""
     if (reason := merge_refusal({**pull, "draft": False, "mergeable": None}, repo=repo, head=head)) is not None:
         return reason
     branch = str(_obj(pull.get("head")).get("ref"))
-    if any(branch.startswith(prefix) and family != writer for prefix, family in AGENT_BRANCHES.items()):
+    if any(branch.startswith(prefix) and family not in writers for prefix, family in AGENT_BRANCHES.items()):
         return "branch_names_another_writer"
     # An App lets its caller use only its own prefix; a person may choose any.
     if branch.startswith(tuple(AGENT_BRANCHES)) and _obj(pull.get("user")).get("type") != "Bot":
         return "agent_branch_opened_by_no_app"
-    return None if reviewer in reviewers(writer) else "reviewer_is_of_the_writers_family"
+    return None if all(reviewer in reviewers(writer) for writer in writers) else "reviewer_is_of_the_writers_family"
 
 
 def run_check_again(repo: Repository, head: str, *, passed: bool) -> str:
@@ -441,7 +441,7 @@ def _review(args: argparse.Namespace, log: Log) -> None:
     repo = Repository(config.owner, args.repo, mode_token(config, "review", args.repo))
     log.step("token")
     if reason := review_refusal(_obj(repo.repo(f"pulls/{args.pull}")), repo=repo, head=args.head,
-                                reviewer=args.reviewer, writer=args.writer):
+                                reviewer=args.reviewer, writers=args.writer):
         raise Stopped("refused", reason)
     done = _obj(repo.call("POST", f"/repos/{repo.full_name}/pulls/{args.pull}/reviews", {
         "commit_id": args.head, "event": "APPROVE" if args.verdict == "PASS" else "REQUEST_CHANGES",
@@ -492,7 +492,8 @@ def review_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--pull", required=True, type=int)
     parser.add_argument("--verdict", required=True, choices=("PASS", "FAIL"))
     parser.add_argument("--reviewer", required=True, choices=get_args(Family), help="the model family that reviewed")
-    parser.add_argument("--writer", required=True, choices=get_args(Family), help="the model family that wrote the change")
+    parser.add_argument("--writer", required=True, action="append", choices=get_args(Family),
+                        help="a model family that wrote in the change; give each one")
     parser.add_argument("--body-file", required=True, type=Path)
 
 
