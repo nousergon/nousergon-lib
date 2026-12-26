@@ -88,7 +88,6 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from itertools import groupby, islice
-from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, TypedDict, cast
 from zoneinfo import ZoneInfo
 
@@ -106,11 +105,12 @@ from pydantic import (
     field_validator,
 )
 
+from nousergon_lib.config_args import read_config
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import GitHubRateLimitFault, api_json
 from nousergon_lib.github_repos import list_owner_repos_archived_flags
 from nousergon_lib.run_check import CLOCK_SKEW, Measurement, run_check, store_rows
-from nousergon_lib.yaml_strict import safe_load_unique
+from nousergon_lib.yaml_strict import UniqueKeyLoader
 
 State = Literal["ok", "failing", "stopped", "never_ran", "no_result", "unknown", "known", "disabled", "new", "red", "green"]
 FAULTS: tuple[State, ...] = ("failing", "stopped", "never_ran", "no_result", "red")
@@ -289,7 +289,7 @@ def _entry(value: object) -> Schedule:
 def _triggers(text: str) -> object:
     """The value of a workflow file's ``on``. Raises ``ValueError``, and nothing else, when it cannot be read."""
     try:
-        loaded = safe_load_unique(text)
+        loaded = cast(object, yaml.load(text, Loader=UniqueKeyLoader))  # noqa: S506 -- UniqueKeyLoader is a SafeLoader
     except Exception:  # noqa: BLE001 - PyYAML lets KeyError, RecursionError and others out for bad input
         raise ValueError("the workflow file is not readable YAML") from None
     if not isinstance(loaded, dict):
@@ -641,28 +641,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.workflow_health", description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.epilog = f"A known_failing date may lie at most {MAX_ACCEPTED.days} days ahead."
-    parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--publish", action="store_true", help="store the record; only the unit file passes this")
-    args, unknown = parser.parse_known_args(argv)
-    if unknown:
-        parser.error("unrecognized arguments")  # argparse's own text repeats them
-    try:
-        config = Config.model_validate(safe_load_unique(args.config.read_text(encoding="utf-8")))
-    except (OSError, ValueError, yaml.YAMLError) as exc:
-        print(json.dumps({"component": "workflow_health", "step": "config", "status": "error",
-                          "reason": failure_location(exc)}), flush=True)
+    loaded = read_config(parser, argv, Config, Repository, component="workflow_health")
+    if loaded is None:
         return 1
+    config, publish = loaded
     now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
     rows: list[Row] = []
     code = run_check(
         config.check_id, lambda: measure(config, now, rows), label="Scheduled workflow health",
         expected=frozenset(config.repositories) | frozenset(f"{owner}/*" for owner in config.coverage_owners),
         bucket=config.bucket, cadence_minutes=config.cadence_minutes,
-        grace_minutes=config.grace_minutes, publish=args.publish)
+        grace_minutes=config.grace_minutes, publish=publish)
     if rows:  # without any, the old rows stay, and their time shows their age
         try:
             store_rows(config.check_id, sorted(rows, key=lambda row: row["origin"]), bucket=config.bucket, now=now,
-                       publish=args.publish)
+                       publish=publish)
         except Exception as exc:  # noqa: BLE001 - the verdicts are published; the exit status says the run failed
             print(json.dumps({"component": config.check_id, "step": "rows", "status": "error",
                               "reason": failure_location(exc)}), flush=True)
