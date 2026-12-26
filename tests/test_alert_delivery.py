@@ -13,6 +13,7 @@ from moto import mock_aws
 
 from nousergon_lib import alert_delivery
 from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV
+from nousergon_lib.run_check import PAGING_EXIT
 
 BUCKET = "example-bucket"
 ARGS = ["--bus", "example-bus", "--log", f"s3://{BUCKET}/alerts/", "--identity", "example-host", "--bucket", BUCKET,
@@ -77,12 +78,12 @@ def test_a_delivered_alert_reads_as_lost_just_after_midnight(bus: dict[str, Any]
 
 def test_another_alert_in_the_log_passes_for_the_probe(bus: dict[str, Any]) -> None:
     bus["deliver"] = lambda _detail: land(today(), "other")('{"body": "nonce=000000000000"}')
-    assert (alert_delivery.main([*ARGS, "--publish"]), record()["status"]) == (1, "attention")
+    assert (alert_delivery.main([*ARGS, "--publish"]), record()["status"]) == (PAGING_EXIT, "attention")
 
 
 def test_a_bus_that_refuses_the_event_reads_as_healthy(bus: dict[str, Any]) -> None:
     bus["answer"], bus["deliver"] = {"FailedEntryCount": 1}, land(today(), "a")
-    assert (alert_delivery.main([*ARGS, "--publish"]), record()["status"]) == (1, "attention")
+    assert (alert_delivery.main([*ARGS, "--publish"]), record()["status"]) == (PAGING_EXIT, "attention")
 
 
 def test_an_unreadable_log_reads_as_a_lost_alert(bus: dict[str, Any], capsys: pytest.CaptureFixture[str]) -> None:

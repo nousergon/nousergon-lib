@@ -165,6 +165,17 @@ def test_only_a_published_ok_exits_zero_and_only_a_published_attention_exits_thr
     assert life == timedelta(minutes=90)
 
 
+def test_a_finding_that_pages_fails_the_unit_whose_other_findings_only_reach_the_record(s3):
+    quiet = _fresh("attention")
+    loud = [quiet[0].model_copy(update={"key": "b", "pages": True})]
+    assert _run(lambda: quiet + loud, expected=("a", "b")) == run_check.PAGING_EXIT
+    assert _record(s3)["status"] == "attention"
+    # Beside a key that could not be measured the check broke, and says so.
+    assert _run(lambda: loud, expected=("a", "b")) == 1
+    # What it says about an ok is nothing: only a finding pages.
+    assert _run(lambda: [_fresh("ok")[0].model_copy(update={"pages": True})]) == 0
+
+
 def test_a_check_that_breaks_publishes_an_error_without_the_exception_text(s3, capsys):
     def leaks():
         yield from _fresh("ok")

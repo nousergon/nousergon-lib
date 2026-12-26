@@ -30,7 +30,7 @@ a workflow (with GitHub's own attempts). It is good if any of those attempts fin
 repaired failure is a rerun and not a failure, and a success stays one whatever a later attempt does.
 
 Correct is systemd's "unit succeeded", or GitHub's conclusion ``success``. With ``run_check: true`` it is
-also ``run_check.ATTENTION_EXIT``: that check worked, and what it found is not its own failure. A skipped
+also ``run_check``'s ``ATTENTION_EXIT`` or ``PAGING_EXIT``: that check worked, and what it found is not its own failure. A skipped
 run, or a start that an unmet ``Condition...=`` declined, is not counted. An occasion with no result is
 missing and lowers the share: no start came, or a dependency, the start limit or a hung run prevented it.
 A run that the end of its boot cut off failed.
@@ -80,7 +80,7 @@ from nousergon_lib.github_http import api_json
 from nousergon_lib.pg_schema import transaction
 from nousergon_lib.required_env import required_env
 from nousergon_lib.retired_uses import Unit, from_release, loaded_units
-from nousergon_lib.run_check import ATTENTION_EXIT, Measurement, run_check
+from nousergon_lib.run_check import ATTENTION_EXIT, PAGING_EXIT, Measurement, run_check
 from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -136,7 +136,7 @@ class Component(BaseModel):
     #: Who takes the fix as their next item.
     owner: str = Field(min_length=1)
     timer: Timer | None = None
-    #: The timer's service runs ``run_check``, so ``ATTENTION_EXIT`` is a correct finish.
+    #: The timer's service runs ``run_check``, so ``ATTENTION_EXIT`` and ``PAGING_EXIT`` are correct finishes.
     run_check: bool = False
     repository: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")] | None = None
     workflow: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]+\.ya?ml$")] | None = None
@@ -321,7 +321,7 @@ def _boot_runs(entries: Iterable[Mapping[str, object]], check: bool) -> list[Run
         elif kind == SKIPPED:
             run.outcome = "skipped"
         elif kind == FAILED:
-            found = check and entry.get("UNIT_RESULT") == "exit-code" and run.exit_status == str(ATTENTION_EXIT)
+            found = check and entry.get("UNIT_RESULT") == "exit-code" and run.exit_status in (str(ATTENTION_EXIT), str(PAGING_EXIT))
             run.outcome = "good" if found else "bad"
     return runs
 

@@ -142,6 +142,7 @@ def state_deepinfra(source: DeepInfraBalanceSource, row: BalanceRow | None, now:
         observed_at=last.at,
         max_age=timedelta(hours=source.max_unread_hours),
         final_at=last.at,
+        pages=True,
     )
 
 
@@ -176,4 +177,5 @@ def state_recorded(source: RecordedBalanceSource, now: datetime) -> Measurement:
         observed_at=now,
         max_age=timedelta(hours=1),
         final_at=now,
+        pages=True,
     )

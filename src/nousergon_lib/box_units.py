@@ -435,7 +435,7 @@ def _secrets_measurement(blocks: Mapping[str, Mapping[str, str]], complete: bool
     else:
         state, detail = "unknown", "systemd could not be read"
     return Measurement(key="unit-secrets", state=state, detail=detail, observed_at=now, max_age=max_age,
-                       final_at=now, condition="unit_secrets" if named else None)
+                       final_at=now, condition="unit_secrets" if named else None, pages=True)
 
 
 def read_units(config: Config, now: datetime) -> tuple[Document, Measurement, Measurement]:

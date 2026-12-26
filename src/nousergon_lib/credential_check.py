@@ -179,7 +179,7 @@ def measure(config: Config, now: datetime, read: Callable[[str], str]) -> list[M
         print(json.dumps({"component": config.check_id, "step": "ask", "name": item.name, "state": state,
                           "detail": detail}), flush=True)
         measured.append(Measurement(key=item.name, state=state, detail=detail, observed_at=now,
-                                    max_age=timedelta(hours=1), final_at=now))
+                                    max_age=timedelta(hours=1), final_at=now, pages=True))
     return measured
 
 
