@@ -90,7 +90,11 @@ class Host:
     def deploy(self, running: host_deploy.Deploy) -> str:
         self.calls.clear()
         deployer = host_release.Deployer(
-            host_deploy.spec(running), run=self.run, units_dir=self.units, sleep=self.slept.append
+            host_deploy.spec(running),
+            run=self.run,
+            units_dir=self.units,
+            sleep=self.slept.append,
+            clock=lambda: sum(self.slept),
         )
         with deployer.locked():
             return deployer.deploy()[0]
@@ -142,7 +146,7 @@ def test_a_running_deployer_moves_to_a_release_whose_worker_and_keys_it_does_not
     assert host.systemd.active == {"example-next.service", TIMER}
     assert any(call.startswith("/usr/bin/python3.99 -m venv ") for call in host.calls)
     assert any(call.startswith("setpriv --reuid=other ") for call in host.calls)
-    assert host.slept == [1, 1, 2, 2]
+    assert host.slept == [1, 2]
     venv = (host.root / "current/venv").resolve()
     assert f"timeout --kill-after=10 600 {venv}/bin/example prepare" in host.calls
 
@@ -227,8 +231,13 @@ def test_failed_qualification_diagnostics_leak_into_the_published_failure(
         return host.run(argv)
 
     real = host_release.Deployer
+    slept: list[float] = []
     monkeypatch.setattr(
-        host_release, "Deployer", lambda spec: real(spec, run=run, units_dir=host.units, sleep=lambda _: None)
+        host_release,
+        "Deployer",
+        lambda spec: real(
+            spec, run=run, units_dir=host.units, sleep=slept.append, clock=lambda: sum(slept)
+        ),
     )
     assert host_deploy.main(["--config", str(running), "deploy"]) == 1
     out, err = capsys.readouterr()
@@ -299,8 +308,13 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         return host.run(argv)
 
     real = host_release.Deployer
+    slept: list[float] = []
     monkeypatch.setattr(
-        host_release, "Deployer", lambda spec: real(spec, run=run, units_dir=host.units, sleep=lambda _: None)
+        host_release,
+        "Deployer",
+        lambda spec: real(
+            spec, run=run, units_dir=host.units, sleep=slept.append, clock=lambda: sum(slept)
+        ),
     )
     if alarm:
         _ = (tmp_path / "alarm.json").write_text(json.dumps({"MetricName": alarm, "AlarmActions": [alarm, None]}))
@@ -374,7 +388,9 @@ def on_host(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
     real = host_release.Deployer
 
     def deployer(spec: host_release.ReleaseSpec) -> host_release.Deployer:
-        return real(spec, run=host.run, units_dir=host.units, sleep=host.slept.append)
+        return real(
+            spec, run=host.run, units_dir=host.units, sleep=host.slept.append, clock=lambda: sum(host.slept)
+        )
 
     monkeypatch.setattr(host_release, "Deployer", deployer)
     monkeypatch.setattr(host_deploy, "Deployer", deployer)
