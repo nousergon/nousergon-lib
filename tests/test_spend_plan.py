@@ -96,11 +96,21 @@ def test_a_refused_or_silent_app_server_writes_nothing_and_is_unknown(tmp_path: 
 
 
 def test_the_app_server_ends_by_itself_so_that_it_can_save_a_renewed_sign_in(tmp_path: Path) -> None:
-    result = {"rateLimits": {"limitId": "codex", "primary": {
-        "usedPercent": 1, "windowDurationMins": WEEK, "resetsAt": int((NOW + timedelta(days=1)).timestamp())}}}
+    result = {
+        "rateLimits": {
+            "limitId": "codex",
+            "primary": {
+                "usedPercent": 1,
+                "windowDurationMins": WEEK,
+                "resetsAt": int((NOW + timedelta(days=1)).timestamp()),
+            },
+        }
+    }
     saving = f"\nimport time\ntime.sleep(0.5)\nopen({str(tmp_path / 'saved')!r}, 'w').close()\n"
     binary = script(tmp_path, ANSWER % json.dumps(result) + saving)
-    assert by_key(measure(config(tmp_path, binary), NOW, "run-1", publish=True, s3=FakeS3()))["plan:codex"].state == "ok"
+    assert (
+        by_key(measure(config(tmp_path, binary), NOW, "run-1", publish=True, s3=FakeS3()))["plan:codex"].state == "ok"
+    )
     assert (tmp_path / "saved").exists()
 
 
@@ -131,6 +141,43 @@ def test_a_week_that_has_reset_is_not_written(tmp_path: Path) -> None:
     assert measured["plan:codex"].state == "unknown"
     assert measured["plan:codex"].detail == "no current weekly window"
     assert s3.calls == []
+
+
+def test_an_unused_week_that_starts_at_the_read_is_written_as_starting_now(tmp_path: Path) -> None:
+    # Seen live 12-26: a fresh week with nothing used says it resets a week after the read, by Codex's clock.
+    resets = NOW + timedelta(minutes=WEEK, seconds=3)
+    result = {
+        "rateLimits": {
+            "limitId": "codex",
+            "primary": {"usedPercent": 0, "windowDurationMins": WEEK, "resetsAt": int(resets.timestamp())},
+        }
+    }
+    binary = script(tmp_path, ANSWER % json.dumps(result))
+    s3 = FakeS3()
+    measured = by_key(measure(config(tmp_path, binary), NOW, "run-1", publish=True, s3=s3))
+    assert measured["plan:codex"].state == "ok"
+    record = json.loads(s3.calls[0]["Body"])
+    assert record["weekly"]["used_percent"] == 0
+    assert record["weekly"]["week_start"] == "2026-01-01T12:00:00+00:00"
+
+
+def test_a_week_that_starts_in_the_future_is_not_written_when_used_or_far_off(tmp_path: Path) -> None:
+    for used, ahead in ((5, timedelta(seconds=3)), (0, timedelta(hours=1))):
+        result = {
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": {
+                    "usedPercent": used,
+                    "windowDurationMins": WEEK,
+                    "resetsAt": int((NOW + timedelta(minutes=WEEK) + ahead).timestamp()),
+                },
+            }
+        }
+        binary = script(tmp_path, ANSWER % json.dumps(result))
+        s3 = FakeS3()
+        measured = by_key(measure(config(tmp_path, binary), NOW, "run-1", publish=True, s3=s3))
+        assert measured["plan:codex"].detail == "no current weekly window"
+        assert s3.calls == []
 
 
 def test_the_record_has_every_field_the_reader_needs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
