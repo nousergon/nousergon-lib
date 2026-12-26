@@ -626,7 +626,7 @@ def measure_repository(
                 state, reason = "known", f"{reason}; accepted until {until}"
             counts[state] += 1
             results.setdefault(name, []).append((state, reason))
-            if state not in ("ok", "green"):
+            if state not in ("ok", "green", "ran"):
                 (faults if state in (*FAULTS, "unknown") else notes).append(f"{name} {state}: {reason}")
         for position in unmatched.values():
             counts["unknown"] += 1

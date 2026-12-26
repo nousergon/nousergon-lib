@@ -224,7 +224,7 @@ def test_a_dispatched_workflow_whose_newest_run_succeeded_has_an_ok_row() -> Non
     row = _row_for(rows, "dispatch.yml")
     assert (measured.state, row["state"]) == ("ok", "ok")
     assert "ran: workflow_dispatch succeeded 3.0 days ago" in row["detail"]
-    assert "1 ran" in measured.detail and "dispatch.yml ran:" in measured.detail
+    assert "1 ran" in measured.detail and "dispatch.yml" not in measured.detail
 
 
 def test_a_dispatched_workflow_whose_newest_run_failed_has_an_attention_row_and_the_repository_stays_ok() -> None:
