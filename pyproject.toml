@@ -65,6 +65,8 @@ git-credential-github-app = "nousergon_lib.github_app:git_credential_main"
 # Opens and merges agent pull requests as the App; `request` asks the operator's workflow to. Needs [github_app].
 nousergon-agent-pr = "nousergon_lib.agent_pr:main"
 nousergon-agent-pr-call = "nousergon_lib.agent_pr_lambda:main"
+# Renews a host's Claude plan sign-in in one line: `mac` on the person's computer runs `box` on the host over SSM.
+nousergon-claude-login = "nousergon_lib.spend.claude_login:main"
 # Release channel: binds a product's tested CI wheel to the hash-locked GitHub release
 # that nousergon_lib.host_release installs. The product's facts live in its pyproject.
 nousergon-release-channel = "nousergon_lib.release_channel:main"
