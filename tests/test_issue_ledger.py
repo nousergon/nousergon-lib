@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import re
@@ -21,7 +22,7 @@ from nousergon_lib.run_check import Measurement
 
 T0 = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 SETTINGS = issue_ledger.Settings.model_validate({
-    "org": "example", "start_labels": ["started", "asked"], "holding_labels": ["started"], "track_repository": "plans",
+    "org": "example", "start_labels": ["started", "asked"], "holding_labels": ["started"], "track_repository": "plans", "priorities": "order.md",
     "claims": ["SELECT repo, number, 'queue', since FROM public.claimed"], "run_records": [r"https://runs\.example/\d+"], "quiet_hours": 24, "left_out": {"old": "archived soon"},
     "ignored_authors": ["helper"]})
 
@@ -43,6 +44,7 @@ class World:
         self.children: dict[int, list[dict[str, Any]]] = {}
         self.plans: list[list[dict[str, Any]]] = []
         self.merges: list[Any] = []
+        self.priorities: str | None = "Not a rank: #1\n"
 
     def add(self, repo: str, number: int, *, body: str = "", pull: bool = False) -> dict[str, Any]:
         item = {
@@ -82,6 +84,10 @@ class World:
         self.asked.append(path)
         if self.broken and self.broken in path:
             raise urllib.error.HTTPError(path, 502, "secret text", Message(), None)
+        if path == "/repos/example/plans/contents/order.md":
+            if self.priorities is None:
+                raise urllib.error.HTTPError(path, 404, "secret text", Message(), None)
+            return {"content": base64.b64encode(self.priorities.encode()).decode()}, ""
         if timeline := re.search(r"/repos/example/(\w+)/issues/(\d+)/timeline", path):
             return self.events[self.items[timeline[1], int(timeline[2])]["node_id"]], ""
         if found := re.search(r"/search/issues\?q=org%3Aexample%20is%3Apr%20merged%3A%3E%3D([^&]+)", path):
@@ -168,7 +174,7 @@ def test_finished_and_dropped_issues_leave_the_books_out_of_balance(world: World
     world.close(unproven)
     world.close(untouched)
     second = ledger.run()
-    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 15 requests")
+    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 16 requests")
     assert ledger.items() == {
         "a#1": ("done", None, pull["html_url"]), "a#2": ("done", None, "https://runs.example/42"),
         "a#3": ("done", None, praxis["html_url"]), "a#4": ("dropped", None, f"{dropped['html_url']}#said"),
@@ -376,13 +382,14 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
         ledger.run()
     assert (len(world.plans), ledger.items()) == (1, {})
     world.broken = ""
+    world.priorities = "# Order\n1. #2 track:old | first\n2. #1 track:console | second\n3. #2 listed again\n"
     ledger.run(hours=24)
     # By now the closed track is no longer among the changes since the last run.
     ledger.run()
     item = {"table": "item", "track": "plans#1"}
     assert world.plans[-1] == [
         {"table": "track", "track": "plans#1", "title": "plans 1", "url": track["html_url"], "state": "open",
-         "due": "2027-01-07", "milestone": "Week 1", "most": 15, "open": 2, "opened_7d": 4, "closed_7d": 2, "overdue": 0,
+         "due": "2027-01-07", "milestone": "Week 1", "rank": 2, "most": 15, "open": 2, "opened_7d": 4, "closed_7d": 2, "overdue": 0,
          "no_finish_line": 1},
         {**item, "item": "b#1", "title": "b 1", "url": held["html_url"], "order": 1, "state": "waiting",
          "waits_for": "the vendor", "owner": "bob", "until": "2027-02-28", "moved_at": "2026-12-01T14:00:00+00:00"},
@@ -394,10 +401,18 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
          "waits_for": "proof: it was closed without the ledger", "owner": None, "until": None,
          "moved_at": "2026-12-01T14:00:00+00:00"},
         {"table": "track", "track": "plans#2", "title": "plans 2", "url": old["html_url"], "state": "closed",
-         "due": None, "milestone": None, "most": 15, "open": 0, "opened_7d": 0, "closed_7d": 0, "overdue": 0,
+         "due": None, "milestone": None, "rank": 1, "most": 15, "open": 0, "opened_7d": 0, "closed_7d": 0, "overdue": 0,
          "no_finish_line": 0}]
     ledger.run(hours=24 * 7)
     assert [row["track"] for row in world.plans[-1] if row["table"] == "track"] == ["plans#1"]
+
+
+def test_ranks_the_token_cannot_read_show_as_unknown_not_as_unlisted(world: World, ledger: Ledger) -> None:
+    world.label(world.add("plans", 1), "track:console")
+    world.priorities = None
+    books = ledger.run()["books"]
+    assert books.detail is not None and "the tracks' ranks can't be read" in books.detail
+    assert [row["rank"] for row in world.plans[-1] if row["table"] == "track"] == [None]
 
 
 def test_a_merged_pull_request_is_missing_from_the_last_24_hours(world: World, ledger: Ledger) -> None:
