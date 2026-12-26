@@ -27,7 +27,7 @@ A new version is released on almost every merge, so pin the one you tested. A mo
 | `costs-ledger` | `costs.ledger` |
 | `flow_doctor` | Error reports through flow-doctor in `krepis.logging` |
 | `gates` | Validating a ladder document in `gates` |
-| `github_app` | `github_app`, `agent_pr`, `issue_expiry`, `workflow_dispatch` |
+| `github_app` | `github_app`, `agent_pr`, `issue_expiry`, `open_asks`, `workflow_dispatch` |
 | `postgres` | `actions_billing`, `alerts_catalog`, `issue_ledger`, `success_share` |
 | `pr-body` | Checking a body with `pr_rubric` |
 | `quant` | `quant.factor_risk` |
@@ -99,6 +99,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `fleet_check_result`: The record that every check publishes.
 - `component_registry` †: Read and check one YAML declaration per running component.
 - `console_metrics` †: Copy check results and component rows into Postgres for dashboards.
+- `table_copy` †: Copy one Postgres schema into a SQLite file on S3, for an agent that writes its own SQL.
 - `alerts_catalog` †: Load the alert sorter's runs into Postgres as fault episodes and events, with console views.
 - `issue_expiry` †: Close the open issues that nobody will finish, so that every open issue is one that somebody will.
 - `issue_ledger` †: Keep every started issue on one ledger in Postgres until it is done with proof or dropped with a reason.
@@ -115,7 +116,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `guard_mode`: Let a new guard observe before it can stop a job.
 - `gates`: Judge project phases from stored evidence, and report on them.
 - `healthchecks` †: Keep the checks at Healthchecks, the outside watcher of silent jobs, as one list declares.
-- `open_asks` †: Which open GitHub issues have met their own closing condition.
+- `open_asks` †: Close the GitHub issues that have met their own closing condition, and list the other asks.
 - `decision_sheet` †: Check that a written request for a decision has its required parts.
 
 ### AWS and hosts
