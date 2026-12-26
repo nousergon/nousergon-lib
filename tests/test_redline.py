@@ -574,6 +574,8 @@ def test_a_red_line_trailer_always_counts_and_a_bare_one_is_red_line_3() -> None
     ("Merge: owner, red line 1 (three keys for the 2 routers) · Operator: none", {1}),
     ("Merge: Alex red lines 1 and 3 · Operator: apply it on Monday 12-28", {1, 3}),
     ("**Merge:** Alex (the choice is theirs)", {3}),
+    ("+ Merge: owner, red line 1", {1}),
+    ("2. `Merge:` owner, red line 2", {2}),
     ("Merge:", {3}),
     ("Merge: auto · Operator: none", set()),
     ("Merge: auto after a review, no red line 1 or 3", set()),

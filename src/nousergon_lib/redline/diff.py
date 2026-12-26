@@ -1084,10 +1084,16 @@ def lines_of(findings: Iterable[Finding]) -> list[int]:
 
 
 _TRAILER = re.compile(r"^[ \t]*Red-line[ \t]*:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
-#: A pull request's `Merge:` line. Unless it starts with `auto` or `agent`, it leaves the merge to a person.
-_MERGE = re.compile(r"^[ \t>*_-]*Merge[*_]*[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
+#: A pull request's `Merge:` line, also as a list item, a quote or a heading.
+_MERGE = re.compile(r"^[^\nA-Za-z]*Merge[*_`]*[ \t]*:[*_`]*(.*)$", re.IGNORECASE | re.MULTILINE)
 _BY_ITSELF = re.compile(r"[\s*_`]*(?:auto|agent)", re.IGNORECASE)
 _NAMED = re.compile(r"red[ -]lines?[ :]*((?:[1-5]\b(?:[\s,&+/]|and\b)*)+)", re.IGNORECASE)
+
+
+def left_to_a_person(message: str) -> list[str]:
+    """What each `Merge:` line says that leaves the merge to a person: every one that doesn't start with `auto` or
+    `agent`."""
+    return [said.strip() for said in cast("list[str]", _MERGE.findall(message)) if not _BY_ITSELF.match(said)]
 
 
 def declared(message: str) -> set[int]:
@@ -1096,8 +1102,7 @@ def declared(message: str) -> set[int]:
     closed: the author said that somebody has to decide)."""
     out: set[int] = set()
     said: list[str] = _TRAILER.findall(message)
-    said += [" ".join(_NAMED.findall(group)) for group in _MERGE.findall(message)
-             if not _BY_ITSELF.match(group)]
+    said += [" ".join(_NAMED.findall(line)) for line in left_to_a_person(message)]
     for group in said:
         nums = {int(n) for n in re.findall(r"[1-5]", group)}
         out |= nums or {3}

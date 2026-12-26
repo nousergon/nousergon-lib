@@ -114,7 +114,7 @@ def test_a_red_line_pull_request_waiting_for_approval_is_missing_from_the_asks(
     """agent_pr labels a pull request it refused as a red line; the owner must see it beside the issues."""
     asks["acme/a", "ask:run"] = [issue(1, FRESH)]
     issues_api = open_asks.api_json
-    pulls = {"ask:run": [issue(7, "Text\nMerge: owner red line 3 · Operator: none", pull_request={},
+    pulls = {"ask:run": [issue(7, "Merge: auto\n**Merge:** owner red line 3 · Operator: none", pull_request={},
                                repository_url="https://api.github.com/repos/acme/b")],
              "ask:decide": [issue(8, None, pull_request={}, repository_url="https://api.github.com/repos/acme/c")]}
 
@@ -132,6 +132,7 @@ def test_a_red_line_pull_request_waiting_for_approval_is_missing_from_the_asks(
     rows = {(row["repo"], row["number"]): row for row in published(ROWS)["rows"]}
     assert {key: (row["kind"], row["outcome"]) for key, row in rows.items()} == {
         ("acme/b", 7): ("pull", "APPROVAL"), ("acme/c", 8): ("pull", "APPROVAL")}
+    assert rows["acme/b", 7]["reason"].endswith("owner red line 3 · Operator: none")
     assert {path for _, path, _ in WRITES} == {"/repos/acme/a/issues/1/comments", "/repos/acme/a/issues/1"}
     with pytest.raises(ValueError, match="only an issue"):
         open_asks.close(rows["acme/b", 7], "open-asks")
