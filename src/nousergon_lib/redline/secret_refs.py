@@ -1,8 +1,8 @@
 """Which secrets a file hands to whoever reads it, by name.
 
 A service, a container or an agent gets a secret where its settings name one: a key under ``secrets:``, a parameter
-path, an SSM prefix, a systemd credential. :func:`secret_refs` lists those names with their place in the file, so that a
-new name, or an old one at a new place, reads as access that wasn't there before. It never reads a value.
+path, an SSM prefix, a systemd credential. :func:`new_secrets` compares those names and their places in two versions, so that a
+new name, or an old one at a new place, reads as access that wasn't there before.
 
 A place counts, not only a name: a file can already name a secret for one reader and give it to a second one.
 """
@@ -80,11 +80,11 @@ def _names_one(key: str) -> bool:
 
 
 def _who(item: object) -> str:
-    """The name of an item of a list: a secret that one item names already is a new one for another item."""
+    """The name of an item of a list. A secret that one item names already is a new one for another item."""
     if not isinstance(item, dict):
         return ""
     fields = cast("dict[object, object]", item)
-    return next((name for key in ("name", "id") if isinstance(name := fields.get(key), str)), "")
+    return name if isinstance(name := fields.get("name"), str) else ""
 
 
 def _is_map(value: object) -> bool:
@@ -113,10 +113,9 @@ def _walk(node: object, place: str, key: str, held: bool, paths: bool = False) -
             names = _names_one(text) or (paths and not _is_map(value))
             yield from _walk(value, inside, text, _last(text) in _HOLDS, names)
     elif isinstance(node, list):
-        for number, item in enumerate(cast("list[object]", node), 1):
+        for item in cast("list[object]", node):
             if held and isinstance(item, str):
-                # It can be the secret itself, so only what is written like a name is shown.
-                yield place, item if _ENV_NAME.fullmatch(item) or _PATH.fullmatch(item) else f"item {number}"
+                yield place, item
             else:
                 yield from _walk(item, f"{place}[{who}]" if (who := _who(item)) else place, key, held, paths)
     elif isinstance(node, str):
@@ -149,32 +148,46 @@ def _data(path: str, text: str) -> list[object] | None:
         return None
 
 
+def _in_line(line: str, key: str, *, variables: bool) -> Iterator[str]:
+    if load := _LOAD.match(line):
+        yield load[1] or load[2]
+        return
+    if handed := _ENV_FILE.search(line):
+        yield handed[1]
+    yield from _named(line, any_path=_names_one(key))
+    if variables:
+        yield from (word for word in _WORD.findall(line) if _about(word))
+        yield from (value for name, value in _SET.findall(line) if _is_variable(name, value))
+
+
 def _lines(text: str, *, variables: bool) -> Iterator[tuple[str, str]]:
+    """The key of each line that names a secret, and the name."""
     for line in text.splitlines():
-        if line.lstrip().startswith(("#", "//", ";", "location ")):
-            continue
-        if load := _LOAD.match(line):
-            yield "", load[1] or load[2]
-            continue
-        if handed := _ENV_FILE.search(line):
-            yield "", handed[1]
-        key = found[1] if (found := _LINE_KEY.match(line)) else ""
-        for path in _named(line, any_path=_names_one(key)):
-            yield "", path  # the whole file is one service's
-        if variables:
-            yield from (("", word) for word in _WORD.findall(line) if _about(word))
-            yield from (("", value) for name, value in _SET.findall(line) if _is_variable(name, value))
+        if not line.lstrip().startswith(("#", "//", ";", "location ")):
+            key = found[1] if (found := _LINE_KEY.match(line)) else ""
+            yield from ((key, name) for name in _in_line(line, key, variables=variables))
 
 
 def is_settings(path: str) -> bool:
     return path.endswith(SETTING_SUFFIXES)
 
 
-def secret_refs(path: str, text: str | None) -> set[tuple[str, str]]:
-    """Every (place, name) of a secret that the settings file ``path`` with ``text`` hands out."""
+def _refs(path: str, text: str | None) -> Iterator[tuple[str, str]]:
     if not text or not is_settings(path):
-        return set()
+        return
     data = _data(path, text) if path.endswith(_DATA_SUFFIXES) else None
     if data is None:
-        return set(_lines(text, variables=path.endswith(_VARIABLE_SUFFIXES)))
-    return {found for document in data for found in _walk(document, "", "", held=False)}
+        yield from _lines(text, variables=path.endswith(_VARIABLE_SUFFIXES))
+    for document in data or []:
+        yield from _walk(document, "", "", held=False)
+
+
+def new_secrets(path: str, text: str | None, old_path: str, old: str | None) -> list[str]:
+    """The places where the settings file ``path`` with ``text`` hands out a secret that ``old`` didn't hand out there.
+
+    Only places, never the name: what stands there can be a secret that somebody wrote into the file."""
+    before = set(_refs(old_path, old))
+    if not path.endswith(_DATA_SUFFIXES):  # the whole file is one service's, whichever line names it
+        known = {found[1] for found in before}
+        return sorted({place or "a line" for place, name in _refs(path, text) if name not in known})
+    return sorted({place or "the top" for place, _ in set(_refs(path, text)) - before})

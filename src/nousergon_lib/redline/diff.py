@@ -40,7 +40,7 @@ from typing import Literal, Protocol, cast
 import yaml
 
 from nousergon_lib.redline.policy import RedLinePolicy
-from nousergon_lib.redline.secret_refs import is_settings, secret_refs
+from nousergon_lib.redline.secret_refs import is_settings, new_secrets
 
 RED_LINES = {
     1: "access widening",
@@ -398,9 +398,8 @@ def _secret_findings(c: Change) -> list[Finding]:
         new, old = "\n".join(c.added), "\n".join(c.removed)
     if c.old_path and PurePosixPath(c.old_path).parent != PurePosixPath(c.path).parent:
         old = None  # in another folder it is another service's
-    gained = sorted(secret_refs(c.path, new) - secret_refs(c.old_path or c.path, old))
-    return [Finding(1, c.path, "secret-named", "; ".join(f"{name} at {place or 'the top'}" for place, name in gained))] \
-        if gained else []
+    places = new_secrets(c.path, new, c.old_path or c.path, old)
+    return [Finding(1, c.path, "secret-named", "; ".join(places))] if places else []
 
 
 def _template_findings(c: Change) -> list[Finding]:

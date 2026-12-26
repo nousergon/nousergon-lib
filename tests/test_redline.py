@@ -998,10 +998,13 @@ def test_a_settings_change_that_gives_no_secret_is_held(path: str, old: str, new
     ("u/a.service", "[Service]\nSetCredential=pin:hunter2\n"),
     ("u/a.service", "[Service]\nEnvironment=API_TOKEN=hunter2\n"),
     ("a.yaml", "secrets: [hunter2]\n"),
+    ("a.yaml", "secrets: [HUNTER2]\n"),
+    ("a.yaml", "secrets: {PIN: /hunter2/x}\n"),
+    ("a.conf", "API_KEY=/hunter2/API_KEY\n"),
     ("a.yaml", "secrets: {PIN: hunter2}\n"),
 ])
 def test_a_secret_written_into_a_file_is_shown_by_the_check(path: str, new: str) -> None:
-    assert (found := _named(path, "", new)) and "hunter2" not in " ".join(found)
+    assert (found := _named(path, "", new)) and "hunter2" not in " ".join(found).lower()
 
 
 def test_a_list_of_names_that_the_policy_knows_gives_no_secret() -> None:
