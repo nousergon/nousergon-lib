@@ -1,12 +1,11 @@
 """Run identity primitives: a run id and the code sha it ran at.
 
-`alpha-engine-config-I10831` deliverable 2. Both functions started life inside
-:mod:`nousergon_lib.run_manifest`, bound in name (if never in behavior) to that
-module's ``data_run_manifest.v1`` contract. Crucible's ``run_manifest.v2``
-needs the same two primitives — a lexically sortable run id and a refused,
-never-guessed commit sha — and re-importing them from ``run_manifest`` would
-couple crucible's writer to a schema module that is not its own
-(`alpha-engine-config-I10784`, `alpha-engine-config-I10810`; crucible-PR305).
+The same two primitives serve more than one manifest writer — a lexically
+sortable run id and a refused, never-guessed commit sha. Crucible's
+``run_manifest.v2`` writer needs them just as ``run_manifest``'s
+``data_run_manifest.v1`` writer does, and importing them from ``run_manifest``
+would couple crucible's writer to a schema module that is not its own. Hence
+this module.
 
 Neither function reads or writes anything schema-shaped: no ``schema_version``,
 no manifest field name, nothing from either contract. That is what makes this
@@ -35,7 +34,7 @@ __all__ = [
 CODE_SHA_ENV = "NE_DATA_CODE_SHA"
 
 #: A real, non-placeholder git sha: forty lowercase hex characters, explicitly
-#: NOT the all-zero placeholder. Mirrors crucible's ``_REAL_SHA_RE``.
+#: NOT the all-zero placeholder.
 _REAL_SHA_RE = re.compile(r"^(?!0{40}$)[0-9a-f]{40}$")
 #: Public name for :data:`_REAL_SHA_RE`, for modules that refuse the same shape
 #: (``run_manifest``) without re-deriving it.
@@ -76,9 +75,9 @@ def resolve_code_sha(env_var: str = CODE_SHA_ENV, cwd: str | None = None) -> str
     Off the box (a laptop or CI run inside a real checkout) the variable is
     normally unset and ``git rev-parse HEAD`` is the real answer.
 
-    Either source producing something other than a real 40-character lowercase
-    sha is REFUSED rather than written as the all-zero placeholder that used to
-    validate and answer nothing.
+    Either source producing anything other than a real 40-character lowercase
+    sha is REFUSED; the all-zero placeholder is not a real sha and can never be
+    written as a value that answers nothing.
     """
     declared = os.environ.get(env_var)
     if declared is not None:
