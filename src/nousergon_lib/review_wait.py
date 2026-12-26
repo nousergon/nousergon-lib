@@ -3,8 +3,9 @@
     python -m nousergon_lib.review_wait --org ORG --reviewer LOGIN --hours N --bucket BUCKET --cadence-minutes N
         --grace-minutes N [--leave-out OWNER/NAME ...] [--publish]
 
-A pull request waits when :func:`nousergon_lib.merge_policy.review_required` holds for it and ``--reviewer`` has not voted
-on its newest commit. A failed review is an answer: that change waits for its author. Drafts, changes from a fork and
+A pull request waits when :func:`nousergon_lib.merge_policy.review_required` holds for it and its newest commit has
+neither ``--reviewer``'s approval, as the merge gate counts it, nor its request for changes. A request for changes is an
+answer: that change waits for its author. A dismissed vote is none. Drafts, changes from a fork and
 those of an App named by ``--without-review`` (a dependency updater, say) are left out.
 
 The wait starts when GitHub got the commit or when the draft was marked ready, whichever came last. The measurement
@@ -24,12 +25,13 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import NamedTuple, cast
+from urllib.parse import quote
 
 from nousergon_lib.github_http import api_json
 from nousergon_lib.github_repos import list_org_repos_archived_flags
 from nousergon_lib.merge_policy import complexity_of, review_required
 from nousergon_lib.redline import declared
-from nousergon_lib.redline.approval import VOTES, reviews_of
+from nousergon_lib.redline.approval import approved, reviews_of
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
 
@@ -54,13 +56,13 @@ def _obj(value: object) -> Json:
     return cast("Json", value) if isinstance(value, dict) else {}
 
 
-def _pages(get: Get, path: str, field: str | None = None) -> Iterator[Json]:
+def _pages(get: Get, path: str) -> Iterator[Json]:
     page = 0
     more = True
     while more:
         page += 1
         body, link = get(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
-        yield from cast("list[Json]", cast("Json", body)[field] if field else body)
+        yield from cast("list[Json]", body)
         more = 'rel="next"' in link
 
 
@@ -76,16 +78,22 @@ def needs_review(pull: Json, without_review: Sequence[str]) -> bool:
 
 
 def waits_since(get: Get, repo: str, pull: Json, reviewer: str) -> datetime | None:
-    """When its wait for a review began, or None: ``reviewer`` has voted on this commit."""
-    number, head = cast("int", pull["number"]), cast("str", _obj(pull["head"])["sha"])
-    if any(vote.user is not None and vote.user.login == reviewer and vote.commit_id == head and vote.state in VOTES
-           for vote in reviews_of(get, repo, number)):
+    """When its wait for a review began, or None: ``reviewer`` has answered for this commit."""
+    number, branch = cast("int", pull["number"]), _obj(pull["head"])
+    head = cast("str", branch["sha"])
+    reviews = list(reviews_of(get, repo, number))
+    if approved(reviews, head, reviewer) or any(
+            review.user is not None and review.user.login == reviewer and review.commit_id == head and review.state == "CHANGES_REQUESTED"
+            for review in reviews):
         return None
-    # A commit's own date is its author's clock. GitHub makes the first check suite of a commit when it gets it.
-    pushed = [cast("str", suite["created_at"]) for suite in _pages(get, f"/repos/{repo}/commits/{head}/check-suites", "check_suites")]
+    # A commit's own date is its author's clock, so the time is that of the push. GitHub lists a branch's newest push first.
+    pushes, _ = get(f"/repos/{repo}/activity?per_page=100&ref={quote('refs/heads/' + cast('str', branch['ref']), safe='')}")
+    pushed = [cast("str", push["timestamp"]) for push in cast("list[Json]", pushes) if push["after"] == head]
+    if not pushed:
+        raise LookupError(f"{repo}#{number}: GitHub names no push of its newest commit")
     ready = [cast("str", event["created_at"]) for event in _pages(get, f"/repos/{repo}/issues/{number}/events")
              if event.get("event") == "ready_for_review"]
-    return datetime.fromisoformat(max([cast("str", pull["created_at"]), *([min(pushed)] if pushed else []), *ready]))
+    return max(map(datetime.fromisoformat, [cast("str", pull["created_at"]), pushed[0], *ready]))
 
 
 def waiting(get: Get, repos: Sequence[str], reviewer: str, without_review: Sequence[str]) -> list[Wait]:
@@ -105,12 +113,12 @@ def waiting(get: Get, repos: Sequence[str], reviewer: str, without_review: Seque
 def measure(get: Get, repos: Sequence[str], reviewer: str, without_review: Sequence[str], hours: int, check_id: str, bucket: str,
             publish: bool, now: datetime) -> list[Measurement]:
     waits = waiting(get, repos, reviewer, without_review)
-    aged = [(wait, round((now - wait.since).total_seconds() / 3600, 1)) for wait in waits]
+    aged = [(wait, (now - wait.since).total_seconds() / 3600) for wait in waits]
     store_rows(check_id, [{"repo": wait.repo, "number": wait.number, "title": wait.title, "url": wait.url,
-                           "since": wait.since.isoformat(), "hours": age} for wait, age in aged],
+                           "since": wait.since.isoformat(), "hours": round(age, 1)} for wait, age in aged],
                bucket=bucket, now=now, publish=publish)
     late = [f"{wait.repo.partition('/')[2]}#{wait.number}" for wait, age in aged if age > hours]
-    oldest = max(aged[0][1], 0.0) if aged else 0.0
+    oldest = max(round(aged[0][1], 1), 0.0) if aged else 0.0
     detail = f"{len(late)} waited more than {hours} hours for a review: {', '.join(late[:10])}" if late else f"longest wait {oldest} hours"
     ended = datetime.now(timezone.utc)
     return [Measurement(key="oldest_hours", state="attention" if late else "ok", detail=detail, value=oldest,

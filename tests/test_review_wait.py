@@ -31,19 +31,18 @@ class World:
         self.pulls.append({
             "number": number, "title": f"change {number}", "html_url": f"https://example.test/{number}", "draft": False, "body": None,
             "created_at": ago(opened), "labels": [{"name": f"complexity:{complexity}"}], "user": {"login": "helper[bot]"},
-            "head": {"sha": HEAD, "repo": {"full_name": REPO}}, "base": {"repo": {"full_name": REPO}}, **over})
+            "head": {"sha": HEAD, "ref": "topic", "repo": {"full_name": REPO}}, "base": {"repo": {"full_name": REPO}}, **over})
         self.answers[f"/repos/{REPO}/pulls/{number}/reviews"] = [
             {"user": {"login": who}, "state": state, "commit_id": commit} for who, state, commit in votes]
         self.answers[f"/repos/{REPO}/issues/{number}/events"] = [{"event": "ready_for_review", "created_at": ago(ready)}] if ready else []
-        # A rerun adds a later suite; the commit was there from the first.
-        self.answers[f"/repos/{REPO}/commits/{HEAD}/check-suites"] = [{"created_at": ago(pushed - 1)}, {"created_at": ago(pushed)}]
+        self.answers[f"/repos/{REPO}/activity"] = [
+            {"after": HEAD, "timestamp": ago(pushed)}, {"after": OLD, "timestamp": ago(pushed + 5)}]
 
     def get(self, path: str) -> tuple[object, str]:
         path = path.partition("?")[0]
         if path == f"/repos/{REPO}/pulls":
             return self.pulls, ""
-        rows = self.answers[path]
-        return ({"check_suites": rows} if path.endswith("check-suites") else rows), ""
+        return self.answers[path], ""
 
 
 @pytest.fixture
@@ -62,10 +61,11 @@ def test_a_stopped_reviewer_goes_unseen(world: World, monkeypatch: pytest.Monkey
     world.add(pushed=4)
     world.add(votes=(("somebody", "APPROVED", HEAD), (REVIEWER, "APPROVED", OLD), (REVIEWER, "COMMENTED", HEAD)))
     world.add(complexity="low", body="Red-line: 3")
+    world.add(votes=((REVIEWER, "DISMISSED", HEAD),))
     found, rows = run(world, monkeypatch)
     assert found["oldest_hours"].state == "attention"
     assert "a#2" in found["oldest_hours"].detail
-    assert sorted(rows) == [1, 2, 3]
+    assert sorted(rows) == [1, 2, 3, 4]
 
 
 def test_a_change_that_waits_for_no_review_raises_the_alarm(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -86,3 +86,10 @@ def test_an_old_pull_request_that_only_now_asks_for_a_review_raises_the_alarm(
     world.add(**since)
     found, rows = run(world, monkeypatch)
     assert (found["oldest_hours"].state, found["oldest_hours"].value, rows) == ("ok", 1.0, [1])
+
+
+def test_an_unknown_wait_is_reported_as_a_number(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.add()
+    world.answers[f"/repos/{REPO}/activity"] = [{"after": OLD, "timestamp": ago(30)}]
+    with pytest.raises(LookupError, match="a#1"):
+        run(world, monkeypatch)
