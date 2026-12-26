@@ -57,6 +57,9 @@ output is shown, because the reader has the repository. `retired_repositories` n
 no tracked file or a unit it renders may name, outside comments and issue or pull request references, and
 `retired_uses` lists the files or folders still allowed to name them, each with a reason.
 `artifact_registry`, when configured, validates the repository's artifact registry and its lineage.
+Every enabled unit and worker of a product that is not staged must have a component row in an `observability.d`
+folder, with `origin` `systemd:<unit>` or the same name with only its final `.timer` or `.service` suffix swapped.
+A product whose own check failed is not compared, and a missing or invalid registry adds no coverage diagnostics.
 `--since COMMIT` builds only the products that the change since that commit can reach (`reached`); everything
 that is not about one product is still checked whole. A run without it, on a schedule, covers the rest.
 Two products that bring the same unit fail the check, because the host has one folder for all. Of a product that
@@ -82,6 +85,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import replace
 from functools import cache, partial
 from pathlib import Path
@@ -846,6 +850,24 @@ def app_signing_works() -> None:
         ) from None
 
 
+def _component_coverage(deploys: Mapping[Path, Deploy], origins: set[str]) -> list[str]:
+    """The enabled units and workers of each live product that no component row covers."""
+    problems: list[str] = []
+    for folder in sorted(deploys):
+        block = deploys[folder]
+        if block.release.staged:
+            continue
+        for unit in sorted(set(block.enable) | set(block.workers)):
+            wanted = {f"systemd:{unit}"}
+            if unit.endswith(".timer"):
+                wanted.add(f"systemd:{unit[: -len('.timer')]}.service")
+            elif unit.endswith(".service"):
+                wanted.add(f"systemd:{unit[: -len('.service')]}.timer")
+            if wanted.isdisjoint(origins):
+                problems.append(f"{folder}: {unit} has no component row: add one with origin systemd:{unit}")
+    return problems
+
+
 def check_repository(settings_file: Path, *, since: str | None = None) -> int:
     settings = _validated(RepositorySettings, _document(settings_file))
     repository = settings_file.resolve().parent
@@ -934,6 +956,10 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                 checked += units is not None
                 brings[folder] = units or []
                 print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
+        deploys: dict[Path, Deploy] = {}
+        for folder in brings:  # includes skipped products and excludes failed ones
+            with suppress(OSError, UnicodeError, Refused):
+                deploys[folder] = load(tree / folder / "config.yaml", other_release=True)
         owners: dict[str, Path] = {}
         for folder, brought in sorted(brings.items()):
             for unit in brought:
@@ -959,7 +985,16 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             except Exception as failure:
                 problems.append(f"{name}: {reason(failure)}")
         registries = sorted({tree / p.parent for p in paths if p.parent.name == "observability.d"})
-        problems += [problem.replace(f"{tree}/", "") for problem in component_registry.check(registries)]
+        component_problems = [problem.replace(f"{tree}/", "") for problem in component_registry.check(registries)]
+        problems += component_problems
+        if registries and not component_problems:
+            try:
+                rows = component_registry.load(*registries)
+            except component_registry.RegistryError as error:
+                problems += [problem.replace(f"{tree}/", "") for problem in error.problems]
+            else:
+                origins = {cast(str, row["origin"]) for row, _ in rows.values()}
+                problems += _component_coverage(deploys, origins)
     if not checked and not skipped and not problems:
         problems.append("no product was checked")
     for problem in problems:
