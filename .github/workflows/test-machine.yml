@@ -1,0 +1,51 @@
+name: Test machine
+# Proves the action itself, on a service that only survives a restart because it was enabled.
+on:
+  pull_request:
+    paths: ['.github/actions/test-machine/**', '.github/workflows/test-machine.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - name: Write the start files
+        run: |
+          mkdir files
+          cat > files/user-data <<'EOF'
+          #cloud-config
+          write_files:
+            - path: /etc/systemd/system/example.service
+              content: |
+                [Service]
+                ExecStart=/usr/bin/sleep infinity
+                [Install]
+                WantedBy=multi-user.target
+          runcmd:
+            - systemctl enable --now example.service
+          EOF
+          echo 'systemctl is-active example.service' > files/check.sh
+          echo '[ ! -e /var/lib/test-machine ]' > files/fails-after-restart.sh
+      - uses: ./.github/actions/test-machine
+        with:
+          files: files
+          check: check.sh
+          timeout_minutes: "5"
+      - name: A check that fails only after the restart
+        id: fails
+        continue-on-error: true
+        uses: ./.github/actions/test-machine
+        with:
+          files: files
+          check: fails-after-restart.sh
+          timeout_minutes: "5"
+      - name: It was reported
+        run: '[ "$OUTCOME" = failure ]'
+        env:
+          OUTCOME: ${{ steps.fails.outcome }}
