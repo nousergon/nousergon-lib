@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Starts the machine, waits until it has switched itself off after the second check, and prints what the checks said.
 set -euo pipefail
-[ -f "$FILES/user-data" ] && [ -f "$FILES/$CHECK" ]
+if ! [ -f "$FILES/user-data" ] || ! [ -f "$FILES/$CHECK" ]; then echo "::error::the folder has no user-data or no $CHECK"; exit 1; fi
 folder=$(mktemp -d -p "$RUNNER_TEMP")
 cp -r "$FILES/." "$folder/seed"
 cp "$GITHUB_ACTION_PATH/after-start.sh" "$folder/seed/"
@@ -28,12 +28,13 @@ bootcmd:
 EOF
 genisoimage -quiet -V cidata -r -J -o seed.iso seed
 
+off=yes
 timeout "${MINUTES}m" qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m "$MEMORY" -display none \
   -serial file:console.log -serial file:check.log -nic user,model=virtio-net-pci \
   -drive file=disk.qcow2,if=virtio,cache=unsafe -drive file=seed.iso,if=virtio,format=raw,readonly=on \
-  || echo "::error::the machine did not switch itself off within $MINUTES minutes"
+  || { off=; echo "::error::the machine did not switch itself off within $MINUTES minutes"; }
 tr -d '\r' < check.log
-[ "$(grep -c '^test-machine: start [12]: healthy$' <(tr -d '\r' < check.log))" = 2 ] || {
+[ "$off" ] && [ "$(grep -c '^test-machine: start [12]: healthy$' <(tr -d '\r' < check.log))" = 2 ] || {
   echo "::group::The machine's console"; tail -n 200 console.log; echo "::endgroup::"
   exit 1
 }
