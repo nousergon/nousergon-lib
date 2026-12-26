@@ -406,11 +406,16 @@ class Refused(ValueError):
 
 
 class CommandFailed(RuntimeError):
-    """A host command that exited with `returncode`. Its output is never logged or published: it can
-    hold anything. `stdout` is kept only for a product probe to read the report it printed."""
+    """A host command that exited with `returncode`. Raw output is never logged or published:
+    it can hold anything. `stdout` is kept for a product probe. The qualification exception is
+    structured records with string step/outcome fields: only their last five are logged, nested
+    under `line`, never published. Producers must keep these diagnostic records safe to log."""
 
-    def __init__(self, returncode: int, *, stdout: str = "") -> None:
+    def __init__(
+        self, returncode: int, *, stdout: str = "", structured_lines: Sequence[dict[str, object]] = ()
+    ) -> None:
         self.returncode, self.stdout = returncode, stdout
+        self.structured_lines = list(structured_lines)
         super().__init__(f"exited {returncode}")
 
 
@@ -456,7 +461,20 @@ def run_command(argv: Sequence[str], *, show_failure: bool = False) -> str:
     if done.returncode:
         if show_failure:
             print(done.stdout + done.stderr, file=sys.stderr)
-        raise CommandFailed(done.returncode, stdout=done.stdout[:STDOUT_KEPT_CHARS])
+        structured_lines: list[dict[str, object]] = []
+        for stream in (done.stdout, done.stderr):
+            for line in stream.splitlines():
+                try:
+                    record = cast(object, json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict):
+                    fields = cast(dict[str, object], record)
+                    if isinstance(fields.get("step"), str) and isinstance(fields.get("outcome"), str):
+                        structured_lines.append(fields)
+        raise CommandFailed(
+            done.returncode, stdout=done.stdout[:STDOUT_KEPT_CHARS], structured_lines=structured_lines
+        )
     return done.stdout.strip()
 
 
@@ -865,6 +883,8 @@ class Deployer:
             try:
                 _ = self.run([*worker, *argv])
             except CommandFailed as failure:
+                for record in failure.structured_lines[-5:]:
+                    self.log("qualify", "reported", command=number, line=record)
                 raise Refused(f"qualification command {number} exited {failure.returncode}") from None
 
     def pin(self, release: Path) -> ReleasePin:

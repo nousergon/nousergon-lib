@@ -10,8 +10,9 @@ The check states, for each project the config declares (``<id>`` is the Neon pro
 * ``<id>:compute``, ``<id>:transfer``, ``<id>:storage``: the period's usage against the project's line.
   ``attention`` at ``alert_at_percent`` of the line or more. Compute (CU-hours) and public transfer come
   from consumption history v2, Neon's billing source, for the project's latest billing period. When v2
-  has no row, compute comes from the project's counter and transfer is ``unknown``, because that counter
-  includes private transfer. A metric v2 leaves out, or a period begun before this month, is ``unknown``.
+  has no row, compute comes from the project's counter. Transfer then uses the project's counter only as an
+  upper bound, because it includes private transfer: ``ok`` while the bound is under the alert level,
+  ``unknown`` once it is not. A metric v2 leaves out, or a period begun before this month, is ``unknown``.
   Storage is the project's ``synthetic_storage_size``, a level that does not reset with the period.
 * ``<id>:awake``, for a project with ``awake_max_percent``: the share of wall time the project's
   compute was awake, from ``active_time_seconds`` between two daily snapshots taken
@@ -458,6 +459,8 @@ def level(used: float, line: float | None, alert_at_percent: float) -> str:
 
 
 def grade_axis(axis: str, reading: Reading, line: float, config: NeonConfig) -> tuple[State, str]:
+    if axis == "transfer" and reading.usage is None:
+        return _grade_transfer_bound(reading, line, config)
     used = reading.used(axis)
     unit = UNITS[axis]
     source = (
@@ -471,6 +474,21 @@ def grade_axis(axis: str, reading: Reading, line: float, config: NeonConfig) -> 
     return (
         "attention",
         f"{detail}: at or past {config.alert_at_percent:g}% of the line. Find the caller, or raise the line",
+    )
+
+
+def _grade_transfer_bound(reading: Reading, line: float, config: NeonConfig) -> tuple[State, str]:
+    """Without a v2 row, the project counter (public and private transfer) bounds the public figure from above:
+    under the alert level it proves the line is safe; at or past it, it proves nothing."""
+    bound = _number(reading.project.data_transfer_bytes) / BYTES_PER_GB
+    if level(bound, line, config.alert_at_percent) != "OK":
+        raise NeonError(
+            f"consumption history has no row, and the project counter, {bound:.2f} of {line:g} GB, counts private "
+            "transfer as well as public, so it cannot grade the public line"
+        )
+    return "ok", (
+        f"at most {bound:.2f} of {line:g} GB, {100.0 * bound / line:.0f}%, project counter (public and private "
+        "transfer): consumption history has no row"
     )
 
 

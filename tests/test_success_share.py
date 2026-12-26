@@ -218,6 +218,11 @@ def test_a_start_within_the_delay_the_timer_allows_is_not_missed():
     assert goods(success_share.interval_occasions(timer, runs, T0, runs[-1].end)) == [(True, False)] * 5
 
 
+def test_one_slow_start_on_a_busy_host_reads_as_a_lost_start():
+    runs = [run(moment * MINUTE, "good") for moment in (0, 1.4, 2.4, 3.4)]
+    assert goods(success_share.interval_occasions(EVERY_MINUTE, runs, T0, runs[-1].end)) == [(True, False)] * 4
+
+
 def test_an_automatic_restart_is_not_a_second_occasion():
     runs = [run(MINUTE, "bad"), run(1.2 * MINUTE, "good", restart=True), run(2 * MINUTE, "bad")]
     assert goods(success_share.interval_occasions(EVERY_MINUTE, runs, T0 + MINUTE, T0 + 3 * MINUTE)) == [(True, True), (False, False)]

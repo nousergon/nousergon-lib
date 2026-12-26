@@ -1484,6 +1484,85 @@ def test_a_lock_that_does_not_match_its_pinned_digest_is_never_installed(tmp_pat
     assert not any("pip" in line for line in host.calls) and not (host.root / "current").exists()
 
 
+@pytest.mark.parametrize("number", [0, 1])
+@pytest.mark.parametrize("case", ["mixed", "seven", "unterminated", "invalid", "success"])
+def test_failed_qualification_loses_records_or_logs_unaccepted_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], number: int, case: str
+) -> None:
+    records = [
+        {"step": "config", "outcome": "failed", "key": f"missing_{i}", "details": {"items": [i, None]}}
+        for i in range(7)
+    ]
+    rejected = '\n'.join([
+        "free-text-sentinel", "{broken", "[]", '"scalar"', "42", "true", "null",
+        '{}', '{"step":"config"}', '{"outcome":"failed"}',
+        '{"step":1,"outcome":"failed"}', '{"step":"config","outcome":null}',
+        '{"step":[],"outcome":false}',
+    ])
+    accepted = records[:2]
+    stdout = rejected + "\n" + json.dumps(records[0]) + "\nfree-text-sentinel\n"
+    stderr = rejected + "\n" + json.dumps(records[1]) + "\nfree-text-sentinel\n"
+    if case == "seven":
+        accepted = records
+        stdout = "\n".join(map(json.dumps, records[:4]))
+        stderr = "\n".join(map(json.dumps, records[4:]))
+    elif case == "unterminated":
+        stdout, stderr = map(json.dumps, accepted)
+    elif case == "invalid":
+        stdout = stderr = rejected
+        accepted = []
+    code = 0 if case == "success" else 7
+    host = Host(tmp_path)
+    _ = host.deploy()
+    release = host.root / "current"
+    commands = host.qualify(release)
+    script = "import sys; sys.stdout.write(sys.argv[1]); sys.stderr.write(sys.argv[2]); sys.exit(int(sys.argv[3]))"
+
+    def run(argv: Sequence[str]) -> str:
+        if argv[0] == "setpriv" and list(argv[-len(commands[number]):]) == commands[number]:
+            return deploy.run_command([sys.executable, "-c", script, stdout, stderr, str(code)])
+        return host.run(argv)
+
+    deployer = replace(host.deployer(), run=run)
+    _ = capsys.readouterr()
+    if code:
+        with pytest.raises(deploy.Refused) as caught:
+            deployer.qualify(release)
+        assert str(caught.value) == f"qualification command {number} exited 7"
+    else:
+        deployer.qualify(release)
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert "free-text-sentinel" not in out
+    assert [json.loads(line) for line in out.splitlines()] == [
+        {"component": f"{PRODUCT}_deploy", "run_id": deployer.run_id, "step": "qualify",
+         "outcome": "reported", "command": number, "line": record}
+        for record in (accepted[-5:] if code else [])
+    ]
+
+
+@pytest.mark.parametrize("show_failure", [False, True])
+def test_failed_command_truncation_loses_structured_records_or_changes_raw_output(
+    capsys: pytest.CaptureFixture[str], show_failure: bool
+) -> None:
+    first, second = CommandFailed(3), CommandFailed(4)
+    assert (first.returncode, first.stdout, str(first), first.structured_lines) == (3, "", "exited 3", [])
+    first.structured_lines.append({"step": "config", "outcome": "failed"})
+    assert second.structured_lines == []
+    record = {"step": "config", "outcome": "failed", "key": "beyond-prefix"}
+    stdout = "x" * (deploy.STDOUT_KEPT_CHARS + 1) + "\n" + json.dumps(record)
+    stderr = "free-text-sentinel"
+    script = "import sys; sys.stdout.write(sys.argv[1]); sys.stderr.write(sys.argv[2]); sys.exit(9)"
+    with pytest.raises(CommandFailed) as caught:
+        deploy.run_command([sys.executable, "-c", script, stdout, stderr], show_failure=show_failure)
+    failure = caught.value
+    assert (failure.returncode, str(failure)) == (9, "exited 9")
+    assert failure.stdout == stdout[:deploy.STDOUT_KEPT_CHARS]
+    assert failure.structured_lines == [record]
+    assert capsys.readouterr() == ("", stdout + stderr + "\n" if show_failure else "")
+    assert deploy.run_command([sys.executable, "-c", "print('  retained stdout  ')"]) == "retained stdout"
+
+
 def test_a_release_that_fails_qualification_never_replaces_the_running_one(tmp_path: Path) -> None:
     host = Host(tmp_path)
     _ = host.deploy()

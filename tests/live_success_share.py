@@ -134,7 +134,7 @@ def test_the_journal_says_how_each_kind_of_run_ended():
 def test_box_units_reads_when_a_timer_last_started_its_service():
     """It read a property that systemd writes as a date, so on every host the field was empty."""
     config = box_units.Config(check_id="live", bucket="example-bucket", cadence_minutes=5, grace_minutes=5,
-                              unit_prefixes=["share-good", "share-calendar"])
+                              unit_paths=["/etc/systemd/", "/run/systemd/"])
     now = datetime.now(timezone.utc)
     document, measured, _ = box_units.read_units(config, now)
     last = {row.unit: row.last_trigger for row in document.rows if row.kind == "timer"}
