@@ -197,7 +197,7 @@ def opener_finding(opener: str | None, agent_commits: int, github_repo: str, bra
         return None
     return (
         f"{agent_commits} agent-session commit(s) in a pull request opened by the person `{opener}`. Close it, keep its "
-        f"branch, and open it as the App: nousergon-agent-pr request open --repo {github_repo.rpartition('/')[2]} "
+        f"branch, and open it as the App: nousergon-agent-pr-call --function <name> --region <region> open --repo {github_repo.rpartition('/')[2]} "
         f"--head {branch or '<branch>'} --title '<title>' --body-file <file>"
     )
 

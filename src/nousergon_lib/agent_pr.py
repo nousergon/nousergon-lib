@@ -31,10 +31,7 @@ reviewer is of the model family that wrote the change (:func:`~nousergon_lib.mer
 its own, whose key no writer can reach: GitHub lets no login approve what it opened. The App needs write access to
 Actions too: when the pull request's ``principles`` check doesn't show the new verdict, it is run again.
 
-A session that has no App credentials asks the workflow, through ``gh api``, and waits for its result::
-
-    nousergon-agent-pr request --workflow OWNER/REPO/FILE.yml open  --repo NAME --head BRANCH ...
-    nousergon-agent-pr request --workflow OWNER/REPO/FILE.yml merge --repo NAME --pull N --head SHA
+A session that has no App credentials asks the function that :mod:`~nousergon_lib.agent_pr_lambda` describes.
 
 Each step prints one JSON line. The last one is the result: ``outcome`` is ``ok``, ``refused`` (a rule said no)
 or ``failed`` (a rerun may work), with a fixed ``reason`` code. A provider's error text is never printed. Exit 0 is ``ok``.
@@ -45,17 +42,14 @@ from __future__ import annotations
 import argparse
 import base64
 import http.client
-import io
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
-import zipfile
 from collections.abc import Iterable, Sequence
 from functools import partial
 from pathlib import Path
@@ -79,7 +73,6 @@ GITHUB = "https://github.com"
 GREEN = frozenset({"success", "neutral", "skipped"})
 POLL_SECONDS = 5
 MERGE_WAIT_SECONDS = 180
-REQUEST_WAIT_SECONDS = 900
 #: Put on a pull request the merge refuses as a red line, so it shows on the operator's list of asks.
 ASK_LABEL = "gate:operator"
 
@@ -492,55 +485,6 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))
 
 
-# ── from a session ───────────────────────────────────────────────────────────
-
-
-def _gh(path: str, body: Json | None = None) -> bytes:
-    gh = shutil.which("gh")
-    if gh is None:
-        raise Stopped("failed", "gh_not_installed")
-    sent = [] if body is None else ["--method", "POST", "--input", "-"]
-    done = subprocess.run([gh, "api", path, *sent], input=None if body is None else json.dumps(body).encode(),
-                          stdout=subprocess.PIPE, check=False)  # gh's own error stays on this terminal
-    if done.returncode:
-        raise Stopped("failed", "gh_api_failed")
-    return done.stdout
-
-
-def _request(args: argparse.Namespace) -> Json:
-    """Dispatch the workflow, wait for its run and return the run's last step record."""
-    inputs: Json = {"action": args.action, "repo": args.repo, "head": args.head}
-    if args.action == "open":
-        body = Path(args.body_file).read_text(encoding="utf-8")
-        if problems := open_refusal(args.head, args.title, body):
-            raise Stopped("refused", "input", problems=problems)
-        inputs |= {"title": args.title, "body": body, "draft": args.draft}
-    else:
-        inputs["pull"] = str(args.pull)
-    repository, _, file = str(args.workflow).rpartition("/")
-    api = f"repos/{repository}/actions"
-    run = _obj(json.loads(_gh(f"{api}/workflows/{file}/dispatches",
-                              {"ref": BASE, "inputs": inputs, "return_run_details": True})))
-    where, deadline = {"run": run.get("html_url")}, time.monotonic() + REQUEST_WAIT_SECONDS
-    state: Json = {}
-    while state.get("status") != "completed":
-        if time.monotonic() > deadline:
-            raise Stopped("failed", "run_not_finished", **where)
-        time.sleep(POLL_SECONDS)
-        state = _obj(json.loads(_gh(f"{api}/runs/{run['workflow_run_id']}")))
-    # The archive of all logs, not one job's text: gh 2.100 refuses to print text with color codes.
-    with zipfile.ZipFile(io.BytesIO(_gh(f"{api}/runs/{run['workflow_run_id']}/logs"))) as logs:
-        texts = [logs.read(name).decode(errors="replace") for name in logs.namelist() if name.endswith(".txt")]
-    for line in (line for text in texts for line in reversed(text.splitlines())):
-        _, brace, rest = line.partition("{")
-        if brace and rest.startswith(f'"component": "{COMPONENT}"'):
-            last = _obj(json.loads(brace + rest))
-            if last.get("outcome") == "ok" and state.get("conclusion") != "success":
-                raise Stopped("failed", "run_stopped_early", after=last.get("step"), **where)
-            return {**last, **where}
-    raise Stopped("failed", "run_left_no_result", **where)
-
-
 # ── command line ─────────────────────────────────────────────────────────────
 
 
@@ -555,32 +499,20 @@ def review_arguments(parser: argparse.ArgumentParser) -> None:
 def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="nousergon-agent-pr", description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    request = commands.add_parser("request", help="ask the operator's workflow to do it, and wait")
-    request.add_argument("--workflow", default=os.environ.get("AGENT_PR_WORKFLOW"),
-                         required="AGENT_PR_WORKFLOW" not in os.environ, metavar="OWNER/REPO/FILE.yml")
-    asked = request.add_subparsers(dest="action", required=True)
+    opening = commands.add_parser("open", help="open a pull request from a pushed branch into main")
+    opening.add_argument("--title", required=True)
+    opening.add_argument("--body-file", required=True)
+    opening.add_argument("--draft", action="store_true")
+    merging = commands.add_parser("merge", help="merge a pull request at one exact commit")
+    merging.add_argument("--pull", required=True, type=int)
     pushing = commands.add_parser("push", help="add an agent's commits to its branch")
     pushing.add_argument("--bundle", required=True, help="a Git bundle that holds one branch")
-    pushing.add_argument("--repo", required=True, help="repository name, without its owner")
-    pushing.add_argument("--head", required=True, help="the branch")
-    pushing.add_argument("--config", required=True)
     reviewing = commands.add_parser("review", help="write the review of one exact commit")
     review_arguments(reviewing)
-    reviewing.add_argument("--repo", required=True, help="repository name, without its owner")
-    reviewing.add_argument("--head", required=True, help="the full commit SHA")
-    reviewing.add_argument("--config", required=True)
-    for group in (commands, asked):
-        opening = group.add_parser("open", help="open a pull request from a pushed branch into main")
-        opening.add_argument("--title", required=True)
-        opening.add_argument("--body-file", required=True)
-        opening.add_argument("--draft", action="store_true")
-        merging = group.add_parser("merge", help="merge a pull request at one exact commit")
-        merging.add_argument("--pull", required=True, type=int)
-        for command in (opening, merging):
-            command.add_argument("--repo", required=True, help="repository name, without its owner")
-            command.add_argument("--head", required=True, help="open: the branch; merge: the full commit SHA")
-            if group is commands:
-                command.add_argument("--config", required=True)
+    for command in (pushing, opening, merging, reviewing):
+        command.add_argument("--repo", required=True, help="repository name, without its owner")
+        command.add_argument("--head", required=True, help="push and open: the branch; merge and review: the full commit SHA")
+        command.add_argument("--config", required=True)
     return parser.parse_args(argv)
 
 
@@ -588,10 +520,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _arguments(argv)
     log = Log(command=args.command, repo=args.repo, head=args.head, pull=getattr(args, "pull", None))
     try:
-        if args.command == "request":
-            result = _request(args)
-            print(json.dumps(result))
-            return 0 if result.get("outcome") == "ok" else 1
         {"push": _push, "open": _open, "merge": _merge, "review": _review}[args.command](args, log)
         return 0
     except Stopped as exc:

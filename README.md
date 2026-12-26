@@ -103,6 +103,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `alerts_catalog` †: Load the alert sorter's runs into Postgres as fault episodes and events, with console views.
 - `issue_expiry` †: Close the open issues that nobody will finish, so that every open issue is one that somebody will.
 - `issue_ledger` †: Keep every started issue on one ledger in Postgres until it is done with proof or dropped with a reason.
+- `review_wait` †: The open pull requests that wait for a review, and for how long.
 - `success_share` †: The share of each job's runs that finished correctly, reruns included.
 - `alert_delivery` †, `alert_transport_probe`: Prove that an alert sent from here arrives.
 - `agent_heartbeat`: Heartbeats and structured log lines for agents.
@@ -211,7 +212,6 @@ git-credential-github-app --config /path/app.yaml --mode push token widgets   # 
 ```
 
 A repository outside the mode gets no token and exit status 1. Each request logs one line to stderr with its `outcome` and `reason`, never the token.
-`nousergon-agent-pr request` takes its workflow from `--workflow` or `AGENT_PR_WORKFLOW`.
 
 `nousergon_lib.agent_pr_lambda` runs the same commands as an AWS Lambda, and `nousergon-agent-pr-call` asks it. Use it where a workflow run is billed.
 

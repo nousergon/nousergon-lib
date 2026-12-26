@@ -7,6 +7,9 @@ this package, because each release is validated and later deployed by its own co
 must be plain or a template, not an explicit instance (`x@i.timer`), and `Alias=` and `Also=` are
 refused: the names a release brings to systemd are its file names and the instances it enables.
 
+A release is proven live in two steps: its workers become ready within `health.seconds`, then they
+stay ready for `health.soak_seconds` (defaulting to `health.seconds`).
+
 The first run on an empty host is the same `deploy`, from any Python with this package and any
 copy of the file: it creates `<root>`, the checkout and the release, and the deploy timer the
 release enables takes over. Rerun it if it stops.
@@ -57,6 +60,9 @@ output is shown, because the reader has the repository. `retired_repositories` n
 no tracked file or a unit it renders may name, outside comments and issue or pull request references, and
 `retired_uses` lists the files or folders still allowed to name them, each with a reason.
 `artifact_registry`, when configured, validates the repository's artifact registry and its lineage.
+Every enabled unit and worker of a product that is not staged must have a component row in an `observability.d`
+folder, with `origin` `systemd:<unit>` or the same name with only its final `.timer` or `.service` suffix swapped.
+A product whose own check failed is not compared, and a missing or invalid registry adds no coverage diagnostics.
 `--since COMMIT` builds only the products that the change since that commit can reach (`reached`); everything
 that is not about one product is still checked whole. A run without it, on a schedule, covers the rest.
 Two products that bring the same unit fail the check, because the host has one folder for all. Of a product that
@@ -82,6 +88,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import replace
 from functools import cache, partial
 from pathlib import Path
@@ -188,7 +195,10 @@ class Metric(_Section):
 class Health(_Section):
     """What proves a release live, beyond what `host_release.Deployer.observe` proves of its units."""
 
+    #: How long a release may take to become ready.
     seconds: float = Field(default=120, gt=0, le=900)
+    #: How long the release must stay ready after it becomes ready; without it, `seconds`.
+    soak_seconds: float | None = Field(default=None, gt=0, le=900)
     #: How long after a release goes live two unhealthy runs in a row bring the release before it back
     #: (`host_release.Watch`). Not for a product whose release changes its database: the older release may not
     #: read what the newer one left. Without it an unhealthy release stays and is only reported. It takes at least
@@ -519,6 +529,7 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
             group=stated.group,
             home=stated.home,
             health_seconds=stated.health.seconds,
+            soak_seconds=stated.health.soak_seconds,
             watch_seconds=stated.health.watch_seconds,
             package=stated.package,
             lock_asset=stated.lock_asset,
@@ -846,6 +857,24 @@ def app_signing_works() -> None:
         ) from None
 
 
+def _component_coverage(deploys: Mapping[Path, Deploy], origins: set[str]) -> list[str]:
+    """The enabled units and workers of each live product that no component row covers."""
+    problems: list[str] = []
+    for folder in sorted(deploys):
+        block = deploys[folder]
+        if block.release.staged:
+            continue
+        for unit in sorted(set(block.enable) | set(block.workers)):
+            wanted = {f"systemd:{unit}"}
+            if unit.endswith(".timer"):
+                wanted.add(f"systemd:{unit[: -len('.timer')]}.service")
+            elif unit.endswith(".service"):
+                wanted.add(f"systemd:{unit[: -len('.service')]}.timer")
+            if wanted.isdisjoint(origins):
+                problems.append(f"{folder}: {unit} has no component row: add one with origin systemd:{unit}")
+    return problems
+
+
 def check_repository(settings_file: Path, *, since: str | None = None) -> int:
     settings = _validated(RepositorySettings, _document(settings_file))
     repository = settings_file.resolve().parent
@@ -934,6 +963,10 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                 checked += units is not None
                 brings[folder] = units or []
                 print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
+        deploys: dict[Path, Deploy] = {}
+        for folder in brings:  # includes skipped products and excludes failed ones
+            with suppress(OSError, UnicodeError, Refused):
+                deploys[folder] = load(tree / folder / "config.yaml", other_release=True)
         owners: dict[str, Path] = {}
         for folder, brought in sorted(brings.items()):
             for unit in brought:
@@ -959,7 +992,16 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             except Exception as failure:
                 problems.append(f"{name}: {reason(failure)}")
         registries = sorted({tree / p.parent for p in paths if p.parent.name == "observability.d"})
-        problems += [problem.replace(f"{tree}/", "") for problem in component_registry.check(registries)]
+        component_problems = [problem.replace(f"{tree}/", "") for problem in component_registry.check(registries)]
+        problems += component_problems
+        if registries and not component_problems:
+            try:
+                rows = component_registry.load(*registries)
+            except component_registry.RegistryError as error:
+                problems += [problem.replace(f"{tree}/", "") for problem in error.problems]
+            else:
+                origins = {cast(str, row["origin"]) for row, _ in rows.values()}
+                problems += _component_coverage(deploys, origins)
     if not checked and not skipped and not problems:
         problems.append("no product was checked")
     for problem in problems:

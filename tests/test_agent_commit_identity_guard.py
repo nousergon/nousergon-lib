@@ -295,7 +295,7 @@ def test_agent_work_does_not_merge_under_a_persons_name(tmp_path, capsys, flag, 
     repo.commit(f"fix\n\n{trailer}\n", author=AGENT)
     ev = _event(tmp_path, repo, user_type=user_type)
     assert g.main(["--repo", str(repo.path), "--event", str(ev), *flag], get=_getter(repo)) == code
-    shown = "nousergon-agent-pr request open --repo example --head claude/x" in capsys.readouterr().out
+    shown = "nousergon-agent-pr-call --function <name> --region <region> open --repo example --head claude/x" in capsys.readouterr().out
     assert shown == bool(code)
 
 

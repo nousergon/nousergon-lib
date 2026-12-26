@@ -16,7 +16,7 @@ The config file is YAML (:class:`Config`)::
     bucket: example-bucket
     cadence_minutes: 15
     grace_minutes: 5
-    unit_paths: [/etc/systemd/, /opt/, /run/systemd/generator/]
+    unit_paths: [/etc/systemd/, /run/systemd/generator/]
     pointer_keys: [EXAMPLE_CREDENTIAL_SECRET]
 
 The folders are where an operator puts units; a distribution's own are in ``/usr/lib/systemd/``. So a new product's units
@@ -290,7 +290,7 @@ def _names(folders: Sequence[str]) -> list[str]:
     if not found:
         return []
     blocks = _blocks(run_command(["systemctl", "show", "--property=Id,FragmentPath", "--", *sorted(found)]))
-    if len(blocks) != len(found):
+    if len(blocks) != len(found) or any(not block.get("Id") for block in blocks):
         raise ValueError("systemd did not say where every unit's file is")
     # An alias answers with the name of the unit it stands for.
     return sorted({block["Id"] for block in blocks if block.get("FragmentPath", "").startswith(tuple(folders))})

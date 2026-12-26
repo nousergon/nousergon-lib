@@ -212,7 +212,8 @@ class Host:
         self.slow, self.job_seconds = 0, 0.0
         #: Releases whose health report exits 1 printing nothing, so it names no release.
         self.silent: set[str] = set()
-        #: The deployer's monotonic clock, advanced by its sleeps and by each probe's `probe_seconds`.
+        #: The deployer's sleeps, and its monotonic clock, advanced by them and by each probe's `probe_seconds`.
+        self.slept: list[float] = []
         self.now, self.probe_seconds = 0.0, 0.0
         #: What the product's `in_use` command prints: release directories a reloaded worker still reads.
         self.using: list[str] = []
@@ -405,6 +406,7 @@ class Host:
         )
 
     def advance(self, seconds: float) -> None:
+        self.slept.append(seconds)
         self.now += seconds
 
     def deploy(self) -> tuple[str, str, str | None]:
@@ -1655,6 +1657,96 @@ def test_any_failure_after_the_swap_restores_the_previous_release_and_holds_the_
     assert host.held(host.commit)
     host.pids = iter([MAIN] * 100)
     assert host.deploy() == ("error", "0", first)
+
+
+@pytest.mark.parametrize("limit", [15, 20])
+def test_a_slow_start_within_its_limit_is_not_rolled_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], limit: int
+) -> None:
+    """Readiness may take until its deadline without rolling the release back; only the soak follows."""
+    host = Host(tmp_path)
+    host.installs = replace(host.installs, health_seconds=limit, soak_seconds=2)
+    health = host.health
+    failed = 0
+
+    def slow(**kwargs: Any) -> dict[str, object]:
+        nonlocal failed
+        state = health(**kwargs)
+        if kwargs.get("ready") and failed < 3:
+            failed += 1
+            return {**state, "healthy": False}
+        return state
+
+    monkeypatch.setattr(host, "health", slow)
+    _ = capsys.readouterr()
+    assert host.deploy() == ("ok", "1", host.commit)
+    assert (host.root / "current").resolve().name == host.commit
+    assert host.slept == [5, 5, 5, 2]
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    ok = next(line for line in logged if (line["step"], line["outcome"]) == ("activate", "ok"))
+    assert ok["ready_after_seconds"] == 15.0 and ok["ready_limit_seconds"] == limit
+
+
+def test_a_release_that_is_never_ready_is_rolled_back_at_its_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host = Host(tmp_path)
+    host.installs = replace(host.installs, health_seconds=12, soak_seconds=2)
+    assert host.deploy() == ("ok", "1", host.commit)
+    origin = host.commit
+    candidate = host.commit = "b" * 40
+    host.slept.clear()
+    probe = host.probe
+    started: float | None = None
+    observations: list[float] = []
+
+    def never_ready(current: Path, run: deploy.Run) -> deploy.HealthObservation:
+        nonlocal started
+        if current.resolve().name == candidate:
+            if started is None:
+                started = host.now
+            observations.append(host.now - started)
+            raise deploy.ProbeFailed(f"report exited {len(observations)}", str(current.resolve() / "config/config.yaml"))
+        return probe(current, run)
+
+    monkeypatch.setattr(host, "probe", never_ready)
+    _ = capsys.readouterr()
+    status, _, current = host.deploy()
+    assert (status, current) == ("error", origin)
+    assert host.held(candidate)
+    assert observations == [0, 5, 10, 12]
+    # Candidate readiness sleeps 5, 5 and 2; the origin's soak during rollback adds 2.
+    assert host.slept == [5, 5, 2, 2]
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    failed = next(line for line in logged if (line["step"], line["outcome"]) == ("activate", "failed"))
+    assert failed["reason"] == "health: report exited 4"
+
+
+def test_a_worker_that_restarts_while_soaking_is_rolled_back(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    assert host.deploy() == ("ok", "1", host.commit)
+    origin = host.commit
+    candidate = host.commit = "b" * 40
+    host.installs = replace(host.installs, health_seconds=5, soak_seconds=2)
+    host.pids = iter([MAIN, MAIN, OTHER, *[MAIN] * 100])
+    host.slept.clear()
+    status, _ = host.deployer().deploy()
+    assert status == "error"
+    assert (host.root / "current").resolve().name == origin
+    assert host.held(candidate)
+    assert host.record() is None
+    assert host.slept == [2, 2]
+
+
+def test_an_uninstalled_unit_fails_at_once_and_is_not_waited_for(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    host.installs = replace(host.installs, health_seconds=10, soak_seconds=2)
+    assert host.deploy() == ("ok", "1", host.commit)
+    host.slept.clear()
+    (host.units_dir / host.worker).unlink()
+    with pytest.raises(deploy.Drift):
+        _ = host.deployer().prove(host.root / "current")
+    assert host.slept == []
 
 
 def test_malformed_health_report_rolls_back_the_release(

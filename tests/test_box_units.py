@@ -145,6 +145,30 @@ def test_a_unit_that_gave_no_answer_makes_the_record_unknown(
     assert len(calls) == (4 if loaded else 2)
 
 
+@pytest.mark.parametrize("shown", [
+    "Id=example-job.service\nFragmentPath=/etc/systemd/system/example-job.service",
+    "Id=example-job.service\nFragmentPath=/etc/systemd/system/example-job.service\n\n"
+    "FragmentPath=/etc/systemd/system/example-worker@one.service",
+])
+def test_a_unit_whose_place_systemd_does_not_say_makes_the_record_unknown(
+    host: None, monkeypatch: pytest.MonkeyPatch, shown: str
+) -> None:
+    """A ``show`` block without an ``Id`` used to raise ``KeyError`` out of ``read_units`` and record nothing."""
+    def run(argv: Sequence[str]) -> str:
+        if argv[1] == "list-units":
+            return "example-worker@one.service\nexample-job.service"
+        if argv[1] == "list-unit-files":
+            return ""
+        if argv[1] == "show" and argv[2] == "--property=Id,FragmentPath":
+            return shown
+        raise AssertionError(f"unexpected systemctl call: {argv}")
+
+    monkeypatch.setattr(box_units, "run_command", run)
+    document, measured, _ = box_units.read_units(CONFIG, NOW)
+    assert measured.state == "unknown"
+    assert document.rows == []
+
+
 def test_the_operators_units_are_read_by_where_their_file_is_also_when_systemd_unloaded_them(
     host: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

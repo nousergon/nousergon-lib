@@ -73,7 +73,6 @@ import math
 import re
 import tempfile
 from collections.abc import Callable, Collection, Mapping, Sequence
-from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -90,13 +89,15 @@ from nousergon_lib.argument_pattern import argument_pattern
 from nousergon_lib.component_registry import Component as Component_
 from nousergon_lib.component_registry import Metric
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
-from nousergon_lib.pg_schema import create_schema
+from nousergon_lib.pg_schema import create_schema, transaction
 from nousergon_lib.repo_lines import fetch, newest
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, run_check, store_rows
 from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
+#: The module's fixed name in ``pg_stat_activity``.
+COMPONENT = "console-metrics"
 #: A read that takes longer than this grades old figures.
 MAX_AGE = timedelta(minutes=30)
 #: A scheduled component's result is stale when it is older than its cadence times this, plus the slack.
@@ -718,11 +719,9 @@ def store(database_url: str, schema: str, rows: Tables) -> bool:
     ``run_success_7d`` reads ``component_run_day``, which success_share creates. Until it exists that view is not
     made and this returns ``False``; everything else is still written.
     """
-    import psycopg2
     from psycopg2 import sql
 
-    with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
-        cursor.execute("SET LOCAL statement_timeout = '60s'")
+    with transaction(database_url, COMPONENT, statement_seconds=60) as cursor:
         cursor.execute(create_schema(schema))
         # New tables go to the schema; component_run_day is found in public, where success_share keeps it.
         cursor.execute(sql.SQL("SET LOCAL search_path TO {}, public").format(sql.Identifier(schema)))
@@ -901,7 +900,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--product-map", type=Path, help="YAML file of registry folder name to product name")
     _ = parser.add_argument("--schema", default="console", type=argument_pattern(r"[a-z_][a-z0-9_]*", "a schema name"),
                             help="Postgres schema of the tables; default %(default)s")
-    _ = parser.add_argument("--check-id", default="console-metrics", type=argument_pattern(_SEGMENT, "a check id"),
+    _ = parser.add_argument("--check-id", default=COMPONENT, type=argument_pattern(_SEGMENT, "a check id"),
                             help="default %(default)s")
     _ = parser.add_argument("--workflow-check", type=argument_pattern(_SEGMENT, "a check id"), metavar="CHECK_ID",
                             help="the check whose rows give the state of workflows that publish none")

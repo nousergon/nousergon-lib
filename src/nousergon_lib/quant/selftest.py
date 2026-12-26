@@ -70,7 +70,8 @@ import signal
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from types import FrameType
+from typing import Callable, NamedTuple
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,7 @@ class Case(NamedTuple):
 
     name: str
     description: str
-    inputs: dict
+    inputs: dict[str, object]
     expected: float
     compute: Callable[[], float]
     tolerance: float = 1e-9
@@ -215,7 +216,7 @@ def _call_with_timeout(fn: Callable[[], float], seconds: float) -> float:
             )
         return value
 
-    def _fire(_signum, _frame):
+    def _fire(_signum: int, _frame: FrameType | None) -> None:
         raise SelfTestTimeout(f"case exceeded its {seconds:g}s budget")
 
     previous = signal.signal(signal.SIGALRM, _fire)
@@ -238,8 +239,8 @@ def run_self_test(
     case_timeout_seconds: float = CASE_TIMEOUT_SECONDS,
     extra_case_providers: dict[str, Callable[[], list[Case]]] | None = None,
     primary_scope: str | None = None,
-    extra_header: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    extra_header: dict[str, object] | None = None,
+) -> dict[str, object]:
     """Run a known-answer battery on the DEPLOYED instrument and return the artifact body.
 
     Never raises — see the module docstring's CONTRACT section. ``component`` and
@@ -264,7 +265,7 @@ def run_self_test(
     """
     started = time.monotonic()
     scopes = [primary_scope] + sorted(extra_case_providers or {}) if primary_scope else None
-    header: dict[str, Any] = {
+    header: dict[str, object] = {
         "schema": schema,
         "component": component,
         "run_date": run_date,
@@ -301,10 +302,10 @@ def run_self_test(
                 "error_class": type(exc).__name__, "error_msg": str(exc)[:500],
                 "wall_clock_seconds": round(time.monotonic() - started, 3)}
 
-    records: list[dict] = []
+    records: list[dict[str, object]] = []
     for index, case in enumerate(cases):
         try:
-            record: dict[str, Any] = {
+            record: dict[str, object] = {
                 "case": case.name,
                 "description": case.description,
                 "inputs": case.inputs,
@@ -399,8 +400,8 @@ def run_self_test(
         logger.info(
             "self-test PASS — %d/%d known-answer cases agreed on %s (%s); "
             "%d of them PIN a known gap rather than endorse it",
-            len(records), len(records), header["python"],
-            ", ".join(f"{k} {v}" for k, v in header["libraries"].items()),
+            len(records), len(records), platform.python_version(),
+            ", ".join(f"{k} {v}" for k, v in resolved_libraries.items()),
             n_known_gaps,
         )
     elif verdict == UNKNOWN:
@@ -415,7 +416,7 @@ def run_self_test(
             "hand-derived expectation on the DEPLOYED libraries (%s). THIS "
             "CYCLE'S NUMBERS ARE NOT TRUSTWORTHY.",
             n_failed, len(records),
-            ", ".join(f"{k} {v}" for k, v in header["libraries"].items()),
+            ", ".join(f"{k} {v}" for k, v in resolved_libraries.items()),
         )
     return body
 

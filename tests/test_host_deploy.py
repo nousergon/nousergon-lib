@@ -90,7 +90,11 @@ class Host:
     def deploy(self, running: host_deploy.Deploy) -> str:
         self.calls.clear()
         deployer = host_release.Deployer(
-            host_deploy.spec(running), run=self.run, units_dir=self.units, sleep=self.slept.append
+            host_deploy.spec(running),
+            run=self.run,
+            units_dir=self.units,
+            sleep=self.slept.append,
+            clock=lambda: sum(self.slept),
         )
         with deployer.locked():
             return deployer.deploy()[0]
@@ -142,7 +146,7 @@ def test_a_running_deployer_moves_to_a_release_whose_worker_and_keys_it_does_not
     assert host.systemd.active == {"example-next.service", TIMER}
     assert any(call.startswith("/usr/bin/python3.99 -m venv ") for call in host.calls)
     assert any(call.startswith("setpriv --reuid=other ") for call in host.calls)
-    assert host.slept == [1, 1, 2, 2]
+    assert host.slept == [1, 2]
     venv = (host.root / "current/venv").resolve()
     assert f"timeout --kill-after=10 600 {venv}/bin/example prepare" in host.calls
 
@@ -227,8 +231,13 @@ def test_failed_qualification_diagnostics_leak_into_the_published_failure(
         return host.run(argv)
 
     real = host_release.Deployer
+    slept: list[float] = []
     monkeypatch.setattr(
-        host_release, "Deployer", lambda spec: real(spec, run=run, units_dir=host.units, sleep=lambda _: None)
+        host_release,
+        "Deployer",
+        lambda spec: real(
+            spec, run=run, units_dir=host.units, sleep=slept.append, clock=lambda: sum(slept)
+        ),
     )
     assert host_deploy.main(["--config", str(running), "deploy"]) == 1
     out, err = capsys.readouterr()
@@ -299,8 +308,13 @@ def test_a_failure_is_reported_by_its_place_and_never_by_what_the_configuration_
         return host.run(argv)
 
     real = host_release.Deployer
+    slept: list[float] = []
     monkeypatch.setattr(
-        host_release, "Deployer", lambda spec: real(spec, run=run, units_dir=host.units, sleep=lambda _: None)
+        host_release,
+        "Deployer",
+        lambda spec: real(
+            spec, run=run, units_dir=host.units, sleep=slept.append, clock=lambda: sum(slept)
+        ),
     )
     if alarm:
         _ = (tmp_path / "alarm.json").write_text(json.dumps({"MetricName": alarm, "AlarmActions": [alarm, None]}))
@@ -374,7 +388,9 @@ def on_host(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
     real = host_release.Deployer
 
     def deployer(spec: host_release.ReleaseSpec) -> host_release.Deployer:
-        return real(spec, run=host.run, units_dir=host.units, sleep=host.slept.append)
+        return real(
+            spec, run=host.run, units_dir=host.units, sleep=host.slept.append, clock=lambda: sum(host.slept)
+        )
 
     monkeypatch.setattr(host_release, "Deployer", deployer)
     monkeypatch.setattr(host_deploy, "Deployer", deployer)
@@ -619,7 +635,17 @@ class Repository:
                 "component_id": "example",
                 "owning_repo": "example",
                 "substrate": "shared-box",
-                "origin": "systemd:example",
+                "origin": "systemd:example-deploy.timer",
+                "lifecycle": "in-service",
+            },
+        )
+        self.put(
+            "example/observability.d/example-apply.yaml",
+            {
+                "component_id": "example-apply",
+                "owning_repo": "example",
+                "substrate": "shared-box",
+                "origin": "systemd:example-apply.service",
                 "lifecycle": "in-service",
             },
         )
@@ -826,7 +852,11 @@ def test_a_home_that_the_deploy_unit_can_see_passes(repository: Repository, home
         ({"own/check.yaml": {**OWN_CHECK, "comands": []}}, {}, "own: check.yaml: Value error, unknown key"),
         ({"own/expected-units/own.service": "[Service]\nNice=1\n"}, {}, "own: the rendered units differ"),
         ({"example/observability.d/example.yaml": "component_id: example\n"}, {}, "observability.d/example.yaml: "),
-        ({"example/observability.d/example.yaml": None}, {}, "no component was checked"),
+        (
+            {"example/observability.d/example.yaml": None, "example/observability.d/example-apply.yaml": None},
+            {},
+            "no component was checked",
+        ),
         (
             dict.fromkeys(("example/config.yaml", "example/deploy-alarm.json", "own/config.yaml", "own/check.yaml")),
             {},
@@ -852,6 +882,29 @@ def test_a_fault_in_one_product_or_nothing_to_check_fails_and_the_others_are_sti
     out, err = capsys.readouterr()
     assert reason in err
     assert json.loads(out.splitlines()[-1])["ok"] is False and '"product": "waiting", "ok": true' in out
+
+
+@pytest.mark.parametrize("case", ["uncovered", "staged", "suffix"])
+def test_an_enabled_unit_without_a_component_row_is_refused_once_the_product_is_live(
+    repository: Repository, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    if case == "suffix":
+        name, origin = "example/observability.d/example-apply.yaml", "systemd:example-apply.timer"
+    else:
+        name, origin = "example/observability.d/example.yaml", "systemd:unrelated.timer"
+    row: dict[str, str] = yaml.safe_load((repository.root / name).read_text())
+    row["origin"] = origin
+    repository.put(name, row)
+    if case == "staged":
+        repository.host.block["release"]["staged"] = True
+        _ = repository.host.write(repository.root / "example")
+        (repository.root / "example/deploy-alarm.json").unlink()
+    if case == "uncovered":
+        assert repository.check() == 1
+        assert capsys.readouterr().err == f"example: {TIMER} has no component row: add one with origin systemd:{TIMER}\n"
+    else:
+        assert repository.check() == 0
+        assert capsys.readouterr().err == ""
 
 
 def test_a_broken_site_or_first_boot_file_fails_before_it_can_merge(
@@ -940,7 +993,7 @@ def test_a_broken_site_or_first_boot_file_fails_before_it_can_merge(
                     "component_id": "example",
                     "owning_repo": "example",
                     "substrate": "shared-box",
-                    "origin": "systemd:example",
+                    "origin": "systemd:example-deploy.timer",
                     "lifecycle": "in-service",
                     "produces": ["/srv/old-home/x"],
                 }
@@ -1109,7 +1162,7 @@ def test_the_repository_check_installs_with_uv_and_a_host_with_pip(
     running = host_deploy.load(host.write(tmp_path / "bootstrap"))
     assert host.deploy(running) == "ok"
     deployed = "\n".join(host.calls)
-    assert " -m venv " in deployed and "bin/pip install --no-deps --require-hashes" in deployed
+    assert " -m venv " in deployed and "bin/pip install --no-cache-dir --no-deps --require-hashes" in deployed
     assert "uv " not in deployed
 
 
@@ -1167,3 +1220,14 @@ def test_a_declared_reload_reaches_the_deployer_with_the_release_filled_and_the_
     assert pin.reload == host_release.Reload(
         (f"{release}/venv/bin/example", "may-reload", "{origin}"), 300, (f"{release}/venv/bin/example", "in-use")
     )
+
+
+@pytest.mark.parametrize("soak", [None, 3])
+def test_a_configuration_without_soak_seconds_keeps_its_window(
+    host: Host, tmp_path: Path, soak: int | None
+) -> None:
+    if soak is not None:
+        host.block["health"]["soak_seconds"] = soak
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert host.deploy(running) == "ok"
+    assert host.slept == [host.block["health"]["seconds"] if soak is None else soak]

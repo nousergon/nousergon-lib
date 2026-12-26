@@ -8,11 +8,12 @@ from typing import Any
 
 import pytest
 
-from nousergon_lib import agent_pr, agent_pr_lambda
-from nousergon_lib.release_follow import Follower, Json, Settings, request_merge, request_open, run
+from nousergon_lib import agent_pr_lambda
+from nousergon_lib.release_follow import Follower, Function, Json, Settings, request_merge, request_open, run
 
 OLD, NEW = b"old-lock", b"new-lock"
 CONFIG = ("product/config.yaml",)
+OPENER = Function(name="opener", region="here")
 TEMPLATE = "https://github.com/example/product/releases/download/v{version}/{asset}"
 
 
@@ -76,7 +77,7 @@ def follower(tmp_path: Path, github: FakeGitHub, asked: list[object], *, merge: 
   release_url_template: "{TEMPLATE}"
   metric: {{namespace: Example, region: example-region}}
 """)
-    settings = Settings(agent_pr_workflow="example/config/agent-pr.yml", follow=CONFIG,
+    settings = Settings(agent_pr_function=OPENER, follow=CONFIG,
                         merge=merge)
     return Follower(settings, tmp_path, "example/config", "b" * 40, github, fetch=lambda url: NEW,
                     open_pull=lambda branch, title, body: asked.append(title) or True,
@@ -151,7 +152,7 @@ def test_a_green_proposal_is_merged_at_its_exact_commit_only_where_the_settings_
     assert (line["outcome"], asked) == ("merged", [(5, HEAD)])
     assert github.written == [("issues/5/labels", {"labels": ["complexity:low"]})]
     with pytest.raises(ValueError, match="follow does not"):
-        _ = Settings(agent_pr_workflow="a/b/c.yml", follow=("one.yaml",), merge=("two.yaml",))
+        _ = Settings(agent_pr_function=OPENER, follow=("one.yaml",), merge=("two.yaml",))
 
 
 @pytest.mark.parametrize("change", ["second commit", "amended"])
@@ -180,22 +181,11 @@ def test_only_a_version_that_a_person_closed_is_declined(tmp_path: Path, capsys,
     assert line["outcome"] == expected
 
 
-@pytest.mark.parametrize(("opener", "asked"), [
-    ({"agent_pr_function": {"name": "opener", "region": "here"}}, ["--function", "opener", "--region", "here"]),
-    ({"agent_pr_workflow": "example/config/agent-pr.yml"}, ["request", "--workflow", "example/config/agent-pr.yml"]),
-])
-def test_a_proposal_is_opened_and_merged_by_the_opener_that_the_settings_name(monkeypatch, opener, asked) -> None:
+def test_a_proposal_is_opened_and_merged_by_the_function_that_the_settings_name(monkeypatch) -> None:
+    asked = ["--function", "opener", "--region", "here"]
     calls: list[list[str]] = []
-    module = agent_pr_lambda if "agent_pr_function" in opener else agent_pr
-    monkeypatch.setattr(module, "main", lambda argv: calls.append(argv) or 0)
-    settings = Settings(follow=CONFIG, **opener)
+    monkeypatch.setattr(agent_pr_lambda, "main", lambda argv: calls.append(argv) or 0)
+    settings = Settings(follow=CONFIG, agent_pr_function=OPENER)
     assert request_open(settings, "example/config")("branch", "Title", "Body") and request_merge(settings, "example/config")(5, HEAD)
     assert calls[0][:-1] == [*asked, "open", "--repo", "config", "--head", "branch", "--title", "Title", "--body-file"]
     assert calls[1] == [*asked, "merge", "--repo", "config", "--pull", "5", "--head", HEAD]
-
-
-def test_settings_that_name_no_opener_or_two_are_refused() -> None:
-    both = {"agent_pr_function": {"name": "opener", "region": "here"}, "agent_pr_workflow": "a/b/c.yml"}
-    for opener in ({}, both):
-        with pytest.raises(ValueError, match="either"):
-            _ = Settings(follow=CONFIG, **opener)
