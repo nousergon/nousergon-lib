@@ -20,14 +20,18 @@ SETTINGS = issue_expiry.Settings(
     queues={"a": frozenset({"ready"})}, label="not-now", most=2)
 
 
+def repositories(*extra: str, archived: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+    return [{"full_name": f"example/{name}", "name": name, "archived": name in archived}
+            for name in ("a", "b", "plans", *extra)]
+
+
 class Run:
     def __init__(self, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
         self.world = world
         self.written: list[tuple[str, str]] = []
         self.rows: list[dict[str, Any]] = []
         monkeypatch.setenv("GITHUB_TOKEN", "read")
-        monkeypatch.setattr(issue_expiry, "org_repos", lambda _org, _token: [
-            {"full_name": f"example/{name}", "name": name, "archived": False} for name in ("a", "b", "plans")])
+        monkeypatch.setattr(issue_expiry, "org_repos", lambda _org, _token: repositories())
         monkeypatch.setattr(issue_expiry, "store_rows", lambda _id, rows, **_: setattr(self, "rows", rows))
 
     def write(self, repo: str, method: str, path: str, body: Mapping[str, object]) -> object:
@@ -157,8 +161,10 @@ def test_one_run_closes_everything_after_a_wrong_setting(world: World, run: Run)
         _ = world.add("a", number)
     found = run(15)["expired"]
     assert (found.state, found.value, is_open(world)) == ("attention", 2, [3])
+    assert "more are due" in found.detail
     found = run(15.1)["expired"]
     assert (found.state, found.value, is_open(world)) == ("ok", 1, [])
+    assert "more are due" not in found.detail
 
 
 def test_an_issue_that_someone_just_took_is_closed(world: World, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -201,3 +207,46 @@ def test_a_value_of_a_private_file_reaches_the_log(tmp_path: Path, capsys: pytes
                                "--bucket", "b", "--cadence-minutes", "1", "--grace-minutes", "1"])
     said = capsys.readouterr().err
     assert ("days: int_parsing" in said, "private-value" in said) == (True, False)
+
+
+def test_an_issue_named_by_an_open_pull_request_in_its_history_stays_open(world: World, run: Run) -> None:
+    _ = world.add("a", 1)
+    # The pull only mentions the issue, so the issue lists do not name it; its history does.
+    _ = world.add("a", 2, body="Refs #1", pull=True)
+    found = run(15)
+    assert (is_open(world), found["expired"].value) == ([1, 2], 0)
+
+
+def test_an_issue_closed_after_the_lists_were_read_is_not_touched(
+        world: World, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
+    item = world.add("a", 1)
+    lists = issue_expiry.homes
+
+    def close_after_read(*args: Any) -> Any:
+        # Closed without changing updated_at, so only its state says it was touched.
+        item["state"] = "closed"
+        item["closed_at"] = iso(world.now)
+        return lists(*args)
+
+    monkeypatch.setattr(issue_expiry, "homes", close_after_read)
+    found = run(15)
+    assert (found["expired"].value, run.written, item["state"]) == (0, [], "closed")
+
+
+def test_an_issue_in_an_archived_repository_is_not_read(
+        world: World, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
+    item = world.add("archived", 1)
+    monkeypatch.setattr(issue_expiry, "org_repos",
+                        lambda _org, _token: repositories("archived", archived=("archived",)))
+    found = run(15)
+    assert (item["state"], found["expired"].value) == ("open", 0)
+    assert not any("/repos/example/archived/" in path for path in world.asked)
+
+
+def test_an_issue_in_a_left_out_repository_is_not_read(
+        world: World, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
+    item = world.add("old", 1)
+    monkeypatch.setattr(issue_expiry, "org_repos", lambda _org, _token: repositories("old"))
+    found = run(15)
+    assert (item["state"], found["expired"].value) == ("open", 0)
+    assert not any("/repos/example/old/" in path for path in world.asked)
