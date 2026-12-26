@@ -696,6 +696,59 @@ def test_a_foreign_unit_of_the_older_release_is_replaced_by_a_rollback(
     assert host.published() == ["ok"]
 
 
+def test_a_repair_that_failed_once_is_not_tried_again_because_the_source_is_out_of_reach(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = _upgraded(tmp_path, 3600)
+    host.bad = set()
+    _ = host.systemd("stop", host.worker)
+    host.fail_once = {f"systemctl restart {host.worker}"}
+    assert host.published() == ["error"]
+    assert host.record()
+    monkeypatch.setattr(deploy.Deployer, "fetch", Mock(side_effect=deploy.Refused("offline")))
+    assert host.published() == ["error"]
+    assert host.record() is None
+    assert (host.root / "current").resolve().name == host.commit
+
+
+def test_a_run_that_counts_a_red_release_is_published_as_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = _upgraded(tmp_path, 3600)
+    host.bad = set()
+    watch = deploy.Deployer.watch
+
+    def late(self: deploy.Deployer) -> str | None:
+        host.bad = {host.commit}
+        return watch(self)
+
+    monkeypatch.setattr(deploy.Deployer, "watch", late)
+    assert host.published() == ["error"]
+
+
+def test_a_bad_fix_ends_the_watch_on_the_bad_release_that_it_replaced(tmp_path: Path) -> None:
+    host = _upgraded(tmp_path, 3600)
+    assert host.published() == ["error"]
+    host.commit, host.bad = "c" * 40, {"b" * 40, "c" * 40}
+    assert host.published() == ["error"]
+    assert (host.root / "current").resolve().name == "a" * 40
+    assert host.record() is None
+
+
+def test_an_older_release_that_no_longer_reads_makes_a_proven_one_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = Host(tmp_path)
+    host.installs = replace(host.installs, watch_seconds=3600)
+    assert host.published() == ["ok"]
+    host.commit = "b" * 40
+    units = deploy.Deployer.units
+
+    def unread(self: deploy.Deployer, release: Path) -> Any:
+        if release.name == "a" * 40 and (host.root / "current").resolve().name == host.commit:
+            raise deploy.Refused("a configuration of an older kind")
+        return units(self, release)
+
+    monkeypatch.setattr(deploy.Deployer, "units", unread)
+    assert host.published() == ["ok"]
+
+
 def test_a_watched_release_is_not_held_when_the_older_one_fails_too(tmp_path: Path) -> None:
     host = _upgraded(tmp_path, 3600)
     host.bad = {"a" * 40, "b" * 40}
