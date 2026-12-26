@@ -1220,3 +1220,14 @@ def test_a_declared_reload_reaches_the_deployer_with_the_release_filled_and_the_
     assert pin.reload == host_release.Reload(
         (f"{release}/venv/bin/example", "may-reload", "{origin}"), 300, (f"{release}/venv/bin/example", "in-use")
     )
+
+
+@pytest.mark.parametrize("soak", [None, 3])
+def test_a_configuration_without_soak_seconds_keeps_its_window(
+    host: Host, tmp_path: Path, soak: int | None
+) -> None:
+    if soak is not None:
+        host.block["health"]["soak_seconds"] = soak
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    assert host.deploy(running) == "ok"
+    assert host.slept == [host.block["health"]["seconds"] if soak is None else soak]
