@@ -735,6 +735,17 @@ def test_no_open_record_makes_a_stopped_worker_a_fault_of_its_release(
         assert host.worker in host.systemd.invocations
 
 
+def test_a_stopped_timer_never_counts_also_beside_a_stopped_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = _upgraded(tmp_path, 3600)
+    host.bad = set()
+    monkeypatch.setattr(deploy.Deployer, "fetch", Mock(side_effect=deploy.Refused("offline")))
+    for _ in range(3):
+        _ = host.systemd("stop", host.worker)
+        host.systemd.states[host.beat_timer] = "failed"
+        assert host.published() == ["error"]
+    assert (host.root / "current").resolve().name == host.commit
+
+
 def test_a_worker_that_no_longer_starts_is_rolled_back_while_the_source_is_out_of_reach(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

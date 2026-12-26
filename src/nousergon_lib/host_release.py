@@ -1569,20 +1569,21 @@ class Deployer:
         root, release = self.spec.root, linked(self.spec.root / "current")
         if not release or not (watch := Watch.read(root, release)) or Activation.replaced(root):
             return None
-        bad: Exception | None = None
+        bad: Unproven | None = None
         try:
-            _ = self.observe(release)
-        except Drift:
-            return None  # its files or timers are not as installed: that says nothing of the release
-        except Stopped as stopped:
-            self.refuse_foreign(release)
-            write_record(self.problem, f"{release.name[:12]} started again after {reason(stopped)}")
             try:
-                self.restart(release, "if_down")
+                _ = self.observe(release)
+            except Stopped as stopped:
+                self.refuse_foreign(release)
+                write_record(self.problem, f"{release.name[:12]} started again after {reason(stopped)}")
+                try:
+                    self.restart(release, "if_down")
+                except CommandFailed as failure:
+                    raise Unproven(f"its worker does not start: {reason(failure)}") from None
                 self.prove(release)
-            except Exception as failure:  # whatever keeps the worker down
-                bad = failure
-        except Unproven as failure:
+        except Drift:
+            pass  # its files or timers are not as installed: that says nothing of the release
+        except Unproven as failure:  # systemd itself not answering is no fault of the release: that ends the run
             bad = failure
         if bad is None:
             if watch.failed:
