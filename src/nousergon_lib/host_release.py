@@ -21,7 +21,7 @@ waits as `stuck` or, when a release proven live minutes earlier now fails the sa
 `host_fault`, and alarms on its own until it is resolved, superseded by a newer head or set aside.
 
 A release that goes bad after it was proven is watched for the time its configuration names
-(`Watch`): when two runs in a row find it unhealthy, the release before it comes back, and the bad
+(`Watch`): when two runs in a row end with it unhealthy, the release before it comes back, and the bad
 one is held, as after a failed activation.
 
 The deployer never replaces a unit that it did not make, wherever systemd loads it from: it changes
@@ -74,7 +74,7 @@ PREPARE_SECONDS: Final = 600
 #: Counted attempts an open record gets to restore its origin before it waits as stuck or
 #: host_fault. A backstop: a normal rollback finishes on its first.
 ROLLBACK_LIMIT: Final = 3
-#: Runs in a row that must find a watched release unhealthy before it is rolled back.
+#: Runs in a row that must end with a watched release unhealthy before it is rolled back.
 WATCH_LIMIT: Final = 2
 #: The longest an operator may let an admission check run before activation; timeout(1) then exits 124.
 PREFLIGHT_SECONDS_MAX: Final = 600
@@ -662,7 +662,7 @@ class Activation:
 @dataclass(frozen=True)
 class Watch:
     """What an activation that was proven leaves behind, until `until`: the release that one replaced, and how
-    many runs in a row found the new one unhealthy. Only a release that was live, and that installs units, is worth
+    many runs in a row ended with the new one unhealthy. Only a release that was live, and that installs units, is worth
     going back to: there is no watch after a fix of a broken release, a first install or a staged release."""
 
     release: str
@@ -1423,7 +1423,14 @@ class Deployer:
         self.findings.clear()
         try:
             self.deliver_clears()
-            return self.reconcile()
+            try:
+                outcome = self.reconcile()
+            except (Exception, SystemExit):
+                if back := self.watch():
+                    return "error", back
+                raise
+            back = self.watch()
+            return ("error", back) if back else outcome
         finally:
             try:
                 left = Activation.read(self.spec.root)
@@ -1433,7 +1440,6 @@ class Deployer:
                 self.report(left)
 
     def reconcile(self) -> tuple[str, str]:
-        self.watch()
         head = self.fetch()
         root = self.spec.root
         problem, unfinished = None, Activation.read(root)
@@ -1553,35 +1559,45 @@ class Deployer:
             seen.write(root)
         return None
 
-    def watch(self) -> None:
-        """Look at a watched release before anything else, because a run may end at any later step: count that it is
-        unhealthy, and at `WATCH_LIMIT` bring the one before it back. The run then goes on to the head as always."""
+    def watch(self) -> str | None:
+        """The last step of a run, however the rest of it ended: is a watched release (`Watch`) well now? One that
+        needs a repair gets it first, so a worker that something else stopped is no fault of its release. When it is
+        unhealthy even so, the run counts; at `WATCH_LIMIT` the release before it comes back. Then this says so."""
         root, release = self.spec.root, linked(self.spec.root / "current")
-        if not release or not (watch := Watch.read(root, release)) or Activation.read(root):
-            return
-        origin = root / "releases" / watch.origin
-        self.refuse_foreign(release, origin)
+        if not release or not (watch := Watch.read(root, release)):
+            return None
+        repair = Activation.read(root)
+        if repair and not repair.target == repair.origin == release:
+            return None  # another release's activation is open: its own record bounds and reports it
+        self.refuse_foreign(release)
+        if not repair:
+            with suppress(Unproven):  # what counts is how it is afterwards
+                _ = self.tend(release)
         try:
             _ = self.observe(release)
-        except Drift:  # `tend` repairs it
-            return
+        except Drift:
+            return None  # its files are not as installed: that says nothing of the release
         except Unproven as failure:
             red = reason(failure)
         else:
             if watch.failed:
                 replace(watch, failed=0).write(root)
-            return
+            return None
         watch = replace(watch, failed=watch.failed + 1)
         watch.write(root)
         self.log("watch", "failed", release=release.name, failed=watch.failed, limit=WATCH_LIMIT, reason=red)
+        origin = root / "releases" / watch.origin
         if watch.failed < WATCH_LIMIT or self.held(origin):
-            return
+            return None
+        self.refuse_foreign(origin)
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        failed = self.begin(Activation(release, origin, None, now, phase="rolling_back", origin_live_before=True))
+        back = Activation(release, origin, None, now, phase="rolling_back", origin_live_before=True)
+        failed = self.begin(back, replaces=Activation.read(root))
         Watch.path(root).unlink()
         left = Activation.read(root)
-        back = unsettled(left, failed) if left else f"; {origin.name[:12]} is back"
-        write_record(self.problem, f"{release.name[:12]} went bad after its activation ({red}){back}")
+        return f"{release.name[:12]} went bad after its activation ({red})" + (
+            unsettled(left, failed) if left else f"; {origin.name[:12]} is back"
+        )
 
     def begin(self, record: Activation, replaces: Activation | None = None, *, reload: bool = False) -> str | None:
         if replaces is not None:
@@ -1669,7 +1685,8 @@ class Deployer:
             else:
                 Watch.path(root).unlink(missing_ok=True)
                 seconds = self.pin(release).watch_seconds
-                if seconds and record.origin and record.origin_live_before and self.units(record.origin):
+                live = record.origin_live_before and not record.superseded  # seen live by this activation itself
+                if seconds and record.origin and live and self.units(record.origin):
                     Watch(release.name, record.origin.name, time.time() + seconds).write(root)
                 Activation.close(root)
                 self.log("activate", "ok", release=release.name)

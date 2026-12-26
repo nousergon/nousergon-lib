@@ -635,13 +635,64 @@ def test_a_run_that_ends_before_the_installed_release_is_proven_still_watches_it
     assert (host.root / "current").resolve().name == "a" * 40
 
 
-def test_the_newer_head_is_deployed_by_the_run_that_rolls_back(tmp_path: Path) -> None:
+def test_a_fix_waits_for_the_rollback_of_the_release_that_it_replaces(tmp_path: Path) -> None:
     host = _upgraded(tmp_path, 3600)
     assert host.published() == ["error"]
     host.commit = "c" * 40
-    assert host.published() == ["error"]  # c runs, and what happened to b is reported once
+    assert host.published() == ["ok"]
     assert (host.root / "current").resolve().name == "c" * 40
+    assert not host.held("b" * 40)
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_a_healthy_release_is_rolled_back_because_something_else_keeps_stopping_its_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline: bool
+) -> None:
+    host = _upgraded(tmp_path, 3600)
+    host.bad = set()
+    if offline:  # the run ends before it comes to the worker
+        monkeypatch.setattr(deploy.Deployer, "fetch", Mock(side_effect=deploy.Refused("offline")))
+    for _ in range(4):
+        _ = host.systemd("stop", host.worker)
+        assert host.published() == ["error"]  # it was started again, and that is reported
+        assert host.worker in host.systemd.invocations
+    assert (host.root / "current").resolve().name == host.commit
+
+
+def test_a_release_whose_worker_no_longer_starts_stays_because_its_repair_is_still_open(tmp_path: Path) -> None:
+    host = _upgraded(tmp_path, 3600)
+    host.bad = set()
+    run = host.run
+
+    def crashes(*args: Any, **more: Any) -> Any:
+        host.stopped = (host.root / "current").resolve().name == "b" * 40
+        return run(*args, **more)
+
+    host.run = crashes  # type: ignore[method-assign]
+    assert host.published() == ["error"]
+    record = host.record()
+    assert record and record.target == record.origin
+    assert host.published() == ["error"]
+    assert (host.root / "current").resolve().name == "a" * 40
     assert host.held("b" * 40)
+    assert host.record() is None
+
+
+def test_a_foreign_unit_of_the_older_release_is_replaced_by_a_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = _upgraded(tmp_path, 3600)
+    refuse = deploy.Deployer.refuse_foreign
+
+    def foreign(self: deploy.Deployer, *releases: Path | None) -> None:
+        if any(release and release.name == "a" * 40 for release in releases):
+            raise deploy.Refused("a unit of another owner")
+        refuse(self, *releases)
+
+    monkeypatch.setattr(deploy.Deployer, "refuse_foreign", foreign)
+    assert [host.published() for _ in range(3)] == [["error"]] * 3
+    assert (host.root / "current").resolve().name == host.commit
+    host.bad = set()
     assert host.published() == ["ok"]
 
 
