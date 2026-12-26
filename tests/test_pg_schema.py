@@ -8,7 +8,13 @@ import psycopg2
 import pytest
 
 from nousergon_lib.costs.ledger.store import Statements
-from nousergon_lib.pg_schema import create_schema
+from nousergon_lib.pg_schema import create_schema, transaction
+
+
+def test_a_connection_can_be_traced_to_its_job(server: str) -> None:
+    with transaction(server, "some-job") as cursor:
+        cursor.execute("SELECT current_setting('application_name'), current_setting('statement_timeout')")
+        assert cursor.fetchone() == ("some-job", "30s")
 
 
 def test_a_login_that_may_not_create_schemas_runs_where_its_schemas_are_there(server: str) -> None:

@@ -39,6 +39,8 @@ from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.step_log import step_log
 
+#: The module's fixed name in ``pg_stat_activity``.
+COMPONENT = "table-copy"
 MAX_AGE = timedelta(hours=2)
 #: Rows in memory at once.
 PAGE = 2000
@@ -69,7 +71,7 @@ def copy(database_url: str, schema: str, target: Path) -> dict[str, int]:
     import psycopg2
     from psycopg2 import sql
 
-    with closing(psycopg2.connect(database_url, connect_timeout=10)) as source:
+    with closing(psycopg2.connect(database_url, connect_timeout=10, application_name=COMPONENT)) as source:
         source.set_session(isolation_level="REPEATABLE READ", readonly=True)
         with source.cursor() as cursor:
             cursor.execute("SET LOCAL statement_timeout = '60s'")

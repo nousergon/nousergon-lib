@@ -45,7 +45,7 @@ import urllib.error
 import urllib.request
 import zlib
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import closing, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast
@@ -55,6 +55,7 @@ from pydantic import BaseModel, Field
 
 from nousergon_lib.github_http import GITHUB_API, api_json, safe_urlopen
 from nousergon_lib.github_repos import list_org_repos_archived_flags
+from nousergon_lib.pg_schema import transaction
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
 from nousergon_lib.step_log import step_log
@@ -284,10 +285,7 @@ def measure_repo(org: str, repo: str, commit: str, token: str) -> Lines:
 
 def known(database_url: str, repos: Sequence[str]) -> dict[tuple[str, str], Lines]:
     """The newest stored figures for each repository and commit, including its languages."""
-    import psycopg2
-
-    with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
-        cursor.execute("SET LOCAL statement_timeout = '30s'")
+    with transaction(database_url, COMPONENT) as cursor:
         cursor.execute("SELECT to_regclass('repo_lines_daily')")
         if cursor.fetchone() == (None,):
             return {}
@@ -312,10 +310,7 @@ def figures(org: str, repo: str, commit: str, token: str, cached: dict[tuple[str
 def store(database_url: str, today: date, repos: Sequence[str], found: Mapping[tuple[date, str], Lines],
           observed_at: datetime, run_id: str) -> list[dict[str, object]]:
     """Write a row per day and repository and return the last ``HISTORY_DAYS`` days, in one transaction."""
-    import psycopg2
-
-    with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
-        cursor.execute("SET LOCAL statement_timeout = '30s'")
+    with transaction(database_url, COMPONENT) as cursor:
         cursor.execute(DDL)
         for (day, repo), lines in sorted(found.items()):
             cursor.execute(UPSERT, (day, repo, lines.commit, lines.code, lines.config, lines.docs, lines.unknown_files,
