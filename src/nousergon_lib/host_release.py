@@ -1422,15 +1422,18 @@ class Deployer:
         live, installed as it was when it was proven; `main` publishes it as an error when `tend`
         left a problem to report. A record still open at the end is reported."""
         self.findings.clear()
+        begun: Activation | None = None
         try:
             self.deliver_clears()
+            with suppress(Refused):  # unreadable: the run itself says so
+                begun = Activation.read(self.spec.root)
             try:
                 outcome = self.reconcile()
             except (Exception, SystemExit) as failure:
-                if red := self.watch():
+                if red := self.watch(begun):
                     return "error", f"{reason(failure)}; {red}"
                 raise
-            if red := self.watch():
+            if red := self.watch(begun):
                 return "error", red if outcome[0] == "ok" else f"{outcome[1]}; {red}"
             return outcome
         finally:
@@ -1442,6 +1445,7 @@ class Deployer:
                 self.report(left)
 
     def reconcile(self) -> tuple[str, str]:
+        head = self.fetch()
         root = self.spec.root
         problem, unfinished = None, Activation.read(root)
         if unfinished and Activation.replaced(root):
@@ -1460,7 +1464,6 @@ class Deployer:
             )
             problem = self.settle(unfinished, resumed=True)
             unfinished = Activation.read(root)
-        head = self.fetch()  # after the record: a source out of reach never leaves the host half changed
         release = root / "releases" / head
         current = linked(root / "current")
         incomplete = unsettled(unfinished, problem)
@@ -1561,9 +1564,9 @@ class Deployer:
             seen.write(root)
         return None
 
-    def watch(self) -> str | None:
+    def watch(self, begun: Activation | None) -> str | None:
         """The last step of a run, however the rest of it ended: is a watched release (`Watch`) well now? One that
-        needs a repair has had it: from the open record that the run settled, or here. So a worker that something else
+        needs a repair has had it, from the run or here (`begun` is the record that the run found open). So a worker that something else
         stopped is no fault of its release. When its workers or its health are bad even so, the run counts, and at
         `WATCH_LIMIT` the release before it comes back. What a counted run found; None when it did not count."""
         root, release = self.spec.root, linked(self.spec.root / "current")
@@ -1573,7 +1576,11 @@ class Deployer:
         if open_record and open_record.origin != release:
             return None  # an activation of this release itself, which its own record bounds and reports
         self.refuse_foreign(release, open_record.target if open_record else None)
-        if not open_record:
+        if open_record and open_record == begun and open_record.phase not in SPENT:  # the run ended before it
+            if open_record.target != release:
+                return None  # a newer head's activation is still to be settled
+            _ = self.settle(open_record, resumed=True)
+        elif not open_record:
             with suppress(Unproven):  # what counts is how it is afterwards
                 _ = self.tend(release)
         try:

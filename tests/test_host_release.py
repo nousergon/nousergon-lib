@@ -711,14 +711,31 @@ def test_a_repair_that_failed_once_is_not_tried_again_because_the_source_is_out_
     assert (host.root / "current").resolve().name == host.commit
 
 
+def test_a_worker_that_no_longer_starts_is_not_rolled_back_while_the_source_is_out_of_reach(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = _upgraded(tmp_path, 3600)
+    host.bad = set()
+    run = host.run
+
+    def crashes(*args: Any, **more: Any) -> Any:
+        host.stopped = (host.root / "current").resolve().name == "b" * 40
+        return run(*args, **more)
+
+    host.run = crashes  # type: ignore[method-assign]
+    monkeypatch.setattr(deploy.Deployer, "fetch", Mock(side_effect=deploy.Refused("offline")))
+    assert [host.published() for _ in range(2)] == [["error"]] * 2
+    assert (host.root / "current").resolve().name == "a" * 40
+
+
 def test_a_run_that_counts_a_red_release_is_published_as_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     host = _upgraded(tmp_path, 3600)
     host.bad = set()
     watch = deploy.Deployer.watch
 
-    def late(self: deploy.Deployer) -> str | None:
+    def late(self: deploy.Deployer, begun: deploy.Activation | None) -> str | None:
         host.bad = {host.commit}
-        return watch(self)
+        return watch(self, begun)
 
     monkeypatch.setattr(deploy.Deployer, "watch", late)
     assert host.published() == ["error"]
