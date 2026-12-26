@@ -207,6 +207,13 @@ def test_red_line_change_waits_for_a_person(case):
     assert case.github.writes == [ASK]
 
 
+def test_a_body_that_leaves_the_merge_to_a_person_is_merged(case):
+    case.github.pull["body"] = "Adds a key.\n\nMerge: owner, red line 1 (a new key) · Operator: none"
+    result = case.run("merge")
+    assert (result["reason"], result["red_lines"]) == ("red_line_needs_a_person", [1])
+    assert case.github.writes == [ASK]
+
+
 ASK = ("POST", "/repos/acme/app/issues/7/labels", {"labels": ["gate:operator"]})
 
 

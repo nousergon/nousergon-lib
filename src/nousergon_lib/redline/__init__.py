@@ -15,6 +15,7 @@ from nousergon_lib.redline.diff import (
     classify_paths,
     declared,
     iam_widening,
+    left_to_a_person,
     lines_of,
 )
 from nousergon_lib.redline.git import classify_change, classify_git, commits, git_changes, git_message
@@ -41,6 +42,7 @@ __all__ = [
     "git_changes",
     "git_message",
     "iam_widening",
+    "left_to_a_person",
     "lines_of",
     "load_policy",
     "policy_at",
