@@ -7,6 +7,9 @@ this package, because each release is validated and later deployed by its own co
 must be plain or a template, not an explicit instance (`x@i.timer`), and `Alias=` and `Also=` are
 refused: the names a release brings to systemd are its file names and the instances it enables.
 
+A release is proven live in two steps: its workers become ready within `health.seconds`, then they
+stay ready for `health.soak_seconds` (defaulting to `health.seconds`).
+
 The first run on an empty host is the same `deploy`, from any Python with this package and any
 copy of the file: it creates `<root>`, the checkout and the release, and the deploy timer the
 release enables takes over. Rerun it if it stops.
@@ -192,7 +195,10 @@ class Metric(_Section):
 class Health(_Section):
     """What proves a release live, beyond what `host_release.Deployer.observe` proves of its units."""
 
+    #: How long a release may take to become ready.
     seconds: float = Field(default=120, gt=0, le=900)
+    #: How long the release must stay ready after it becomes ready; without it, `seconds`.
+    soak_seconds: float | None = Field(default=None, gt=0, le=900)
     #: How long after a release goes live two unhealthy runs in a row bring the release before it back
     #: (`host_release.Watch`). Not for a product whose release changes its database: the older release may not
     #: read what the newer one left. Without it an unhealthy release stays and is only reported. It takes at least
@@ -523,6 +529,7 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
             group=stated.group,
             home=stated.home,
             health_seconds=stated.health.seconds,
+            soak_seconds=stated.health.soak_seconds,
             watch_seconds=stated.health.watch_seconds,
             package=stated.package,
             lock_asset=stated.lock_asset,
