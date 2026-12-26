@@ -2,7 +2,7 @@
 
     python -m nousergon_lib.box_units --config FILE [--publish]
 
-Every systemd unit whose name starts with one of the configured prefixes is read in one
+Every systemd unit whose file is in one of the configured folders is read in one
 ``systemctl show``, with its state, memory and CPU, and each timer's last start in one
 ``systemctl list-timers``, and printed as one document. A value
 that systemd or the kernel does not give is ``null``, never 0. A unit in a failed state is
@@ -16,8 +16,11 @@ The config file is YAML (:class:`Config`)::
     bucket: example-bucket
     cadence_minutes: 15
     grace_minutes: 5
-    unit_prefixes: [example-worker, example-timer]
+    unit_paths: [/etc/systemd/, /opt/, /run/systemd/generator/]
     pointer_keys: [EXAMPLE_CREDENTIAL_SECRET]
+
+The folders are where an operator puts units; a distribution's own are in ``/usr/lib/systemd/``. So a new product's units
+are read without a change here.
 
 Names come from both ``list-units`` and ``list-unit-files`` because systemd unloads a
 finished unit that nothing refers to. A template itself (``name@.service``, ``name@.timer``) is left out;
@@ -117,7 +120,8 @@ class Config(BaseModel):
     #: How often the caller really runs this, and how late a run may be before its record is stale.
     cadence_minutes: Annotated[int, Field(gt=0)]
     grace_minutes: Annotated[int, Field(gt=0)]
-    unit_prefixes: Annotated[list[Nonempty], Field(min_length=1)]
+    #: Folders whose units are read, each with its last slash.
+    unit_paths: Annotated[list[Annotated[str, StringConstraints(pattern=r"^/(?:.*/)?$")]], Field(min_length=1)]
     #: Keys whose value names a credential held elsewhere, never the credential itself.
     pointer_keys: list[Nonempty] = Field(default_factory=list)
 
@@ -269,10 +273,9 @@ def _row(name: str, values: Mapping[str, str], now: datetime, cpus: int | None, 
     )
 
 
-def _names(prefixes: Sequence[str]) -> list[str]:
-    """Every loaded or installed unit of the prefixes, templates themselves left out."""
+def _names(folders: Sequence[str]) -> list[str]:
+    """Every loaded or installed unit whose file is in one of the folders, templates themselves left out."""
     found: set[str] = set()
-    wanted = tuple(prefixes)
     for command in ("list-units", "list-unit-files"):
         flags = ["--all"] if command == "list-units" else []
         answer = run_command(["systemctl", command, *flags, "--plain", "--no-legend", "--full",
@@ -282,9 +285,15 @@ def _names(prefixes: Sequence[str]) -> list[str]:
                 continue
             name = line.split()[0]
             # A template of any kind (``name@.timer`` too) is no unit, and ``systemctl show`` refuses it.
-            if name.startswith(wanted) and name.endswith((".service", ".timer", ".slice")) and "@." not in name:
+            if name.endswith((".service", ".timer", ".slice")) and "@." not in name:
                 found.add(name)
-    return sorted(found)
+    if not found:
+        return []
+    blocks = _blocks(run_command(["systemctl", "show", "--property=Id,FragmentPath", "--", *sorted(found)]))
+    if len(blocks) != len(found):
+        raise ValueError("systemd did not say where every unit's file is")
+    # An alias answers with the name of the unit it stands for.
+    return sorted({block["Id"] for block in blocks if block.get("FragmentPath", "").startswith(tuple(folders))})
 
 
 def _last_triggers() -> dict[str, datetime]:
@@ -437,7 +446,7 @@ def read_units(config: Config, now: datetime) -> tuple[Document, Measurement, Me
     complete = False
     detail = "no units found"
     try:
-        names = _names(config.unit_prefixes)
+        names = _names(config.unit_paths)
         if names:
             answer = run_command(["systemctl", "show", "--timestamp=unix",
                                   "--property=" + ",".join(PROPERTIES), "--", *names])
