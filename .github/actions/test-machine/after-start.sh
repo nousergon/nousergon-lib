@@ -7,6 +7,8 @@ if cloud-init status --wait > /dev/null; then
   bash "/run/test-machine/$1"; status=$?
 else
   tail -n 100 /var/log/cloud-init-output.log; status="cloud-init failed"
+  # What stopped it is often a unit, and only the journal has that unit's words.
+  journalctl -b -o short-monotonic --no-hostname _TRANSPORT=stdout + _PID=1 | tail -n 300
 fi
 [ "$status" = 0 ] && echo "test-machine: start $start: healthy" || echo "test-machine: start $start: not healthy ($status)"
 # A machine that is not healthy after its first start says no more by starting again.

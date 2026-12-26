@@ -4,7 +4,8 @@
 set -eu
 umask 022
 src=/run/test-machine own=/opt/test-server
-dnf -y -q install awscli-2 postgresql16-server postgresql16-contrib nftables > /dev/null
+# PostgreSQL is the version that the server itself installs: Amazon Linux allows one per machine.
+dnf -y -q install awscli-2 postgresql17-server postgresql17-contrib nftables > /dev/null
 # AWS: moto's server, also at the address where a machine asks who it is.
 python3.12 -m venv $own/moto
 $own/moto/bin/pip install -q 'moto[server]==5.*'
