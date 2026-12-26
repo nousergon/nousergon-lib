@@ -4,7 +4,7 @@ Provider calls must use the krepis router, without parallel setups.
 This guard detects bypasses.
 
 Every test builds a real throwaway git repo because the script enumerates its
-scan surface with `git ls-files`, as in test_openrouter_guard.py.
+scan surface with `git ls-files`.
 
 Regression cases cover surfaces a vendor-specific source scan cannot see:
   * ``anthropic.Anthropic(api_key=...)`` in a Lambda handler is invisible
@@ -82,7 +82,7 @@ def _classes(matches) -> set[str]:
     return {m.pattern_class for m in matches}
 
 
-# -- the regressions the predecessor guards were blind to --------------------
+# -- shapes that a guard for one vendor cannot see ---------------------------
 
 
 def test_detects_direct_anthropic_sdk_client(tmp_path):
@@ -133,7 +133,7 @@ def test_detects_vercel_ai_sdk_as_a_parallel_abstraction(tmp_path):
 def test_detects_credential_in_a_launchd_plist(tmp_path):
     """A non-code execution surface is a call site with no source file.
 
-    Neither predecessor guard scanned .plist / .service, so a scheduled job
+    No guard once scanned .plist / .service, so a scheduled job
     holding its own provider credential was undetectable.
     """
     repo = _git_repo(tmp_path)
@@ -158,7 +158,7 @@ def test_detects_base_url_repointing(tmp_path):
     assert "openrouter:base_url" in classes
 
 
-def test_retains_openrouter_parity_with_the_predecessor_guard(tmp_path):
+def test_detects_an_openrouter_url_and_credential(tmp_path):
     repo = _git_repo(tmp_path)
     _add(repo, "svc.py", 'URL = "https://openrouter.ai/api/v1"\nK = os.environ["OPENROUTER_API_KEY"]\n')
     classes = _classes(_scan(repo))
@@ -399,9 +399,11 @@ def test_every_new_detection_warns_until_its_date_and_what_failed_before_still_f
         "a.py": "import anthropic\n", "b.py": "from openai import types\n", "c.py": "K = 'CO_API_KEY'\n",
         "a.ts": 'import x from "groq-sdk"\n', "a.jsx": "const k = 'OPENAI_API_KEY'\n",
         'quote".py': "K = 'OPENAI_API_KEY'\n", "new\nline.py": "K = 'OPENAI_API_KEY'\n",
+        "settings.py": "k = settings.openrouter_api_key\n",
         "a/requirements.txt": "langchain-anthropic==1\n", "package.json": '{"dependencies": {"openai": "1"}}\n',
     }
     before = {
+        "both.py": "openai_api_key = env['OPENAI_API_KEY']\n",
         "caf\u00e9.py": "K = 'OPENAI_API_KEY'\n", "d.py": "c = anthropic.Anthropic()\n", "e.js": "const k = 'OPENAI_API_KEY'\n",
         "b/requirements.txt": "anthropic==1\n", "c/requirements-x.txt": "langchain-openai openai\n",
     }
