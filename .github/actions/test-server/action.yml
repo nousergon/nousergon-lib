@@ -27,7 +27,7 @@ runs:
         CONFIG: ${{ inputs.config }}
         PRODUCTS: ${{ inputs.products }}
       run: python3 "$GITHUB_ACTION_PATH/prepare.py" "$RUNNER_TEMP/test-server" "$CONFIG" "$PRODUCTS"
-    - uses: nousergon/nousergon-lib/.github/actions/test-machine@a32ac54a410f1848e92d1fd020cadb2f3b8fa4a3
+    - uses: nousergon/nousergon-lib/.github/actions/test-machine@064317931da1f385b5b597124ab694ac68bb89b3
       with:
         files: ${{ runner.temp }}/test-server
         check: check.sh
