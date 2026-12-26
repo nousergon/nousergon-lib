@@ -619,7 +619,17 @@ class Repository:
                 "component_id": "example",
                 "owning_repo": "example",
                 "substrate": "shared-box",
-                "origin": "systemd:example",
+                "origin": "systemd:example-deploy.timer",
+                "lifecycle": "in-service",
+            },
+        )
+        self.put(
+            "example/observability.d/example-apply.yaml",
+            {
+                "component_id": "example-apply",
+                "owning_repo": "example",
+                "substrate": "shared-box",
+                "origin": "systemd:example-apply.service",
                 "lifecycle": "in-service",
             },
         )
@@ -826,7 +836,11 @@ def test_a_home_that_the_deploy_unit_can_see_passes(repository: Repository, home
         ({"own/check.yaml": {**OWN_CHECK, "comands": []}}, {}, "own: check.yaml: Value error, unknown key"),
         ({"own/expected-units/own.service": "[Service]\nNice=1\n"}, {}, "own: the rendered units differ"),
         ({"example/observability.d/example.yaml": "component_id: example\n"}, {}, "observability.d/example.yaml: "),
-        ({"example/observability.d/example.yaml": None}, {}, "no component was checked"),
+        (
+            {"example/observability.d/example.yaml": None, "example/observability.d/example-apply.yaml": None},
+            {},
+            "no component was checked",
+        ),
         (
             dict.fromkeys(("example/config.yaml", "example/deploy-alarm.json", "own/config.yaml", "own/check.yaml")),
             {},
@@ -852,6 +866,35 @@ def test_a_fault_in_one_product_or_nothing_to_check_fails_and_the_others_are_sti
     out, err = capsys.readouterr()
     assert reason in err
     assert json.loads(out.splitlines()[-1])["ok"] is False and '"product": "waiting", "ok": true' in out
+
+
+@pytest.mark.parametrize("case", ["uncovered", "staged", "suffix"])
+def test_an_enabled_unit_without_a_component_row_is_refused_once_the_product_is_live(
+    repository: Repository, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    timer_path = repository.root / "example/observability.d/example.yaml"
+    worker_path = repository.root / "example/observability.d/example-apply.yaml"
+    timer = yaml.safe_load(timer_path.read_text())
+    worker = yaml.safe_load(worker_path.read_text())
+    if case in ("uncovered", "staged"):
+        timer["origin"] = "systemd:unrelated.timer"
+        repository.put("example/observability.d/example.yaml", timer)
+    if case == "uncovered":
+        assert repository.check() == 1
+        assert capsys.readouterr().err == (
+            f"example: {TIMER} has no component row: add one with origin systemd:{TIMER}\n"
+        )
+    elif case == "staged":
+        repository.host.block["release"]["staged"] = True
+        _ = repository.host.write(repository.root / "example")
+        (repository.root / "example/deploy-alarm.json").unlink()
+        assert repository.check() == 0
+        assert capsys.readouterr().err == ""
+    else:
+        worker["origin"] = "systemd:example-apply.timer"
+        repository.put("example/observability.d/example-apply.yaml", worker)
+        assert repository.check() == 0
+        assert capsys.readouterr().err == ""
 
 
 def test_a_broken_site_or_first_boot_file_fails_before_it_can_merge(
@@ -940,7 +983,7 @@ def test_a_broken_site_or_first_boot_file_fails_before_it_can_merge(
                     "component_id": "example",
                     "owning_repo": "example",
                     "substrate": "shared-box",
-                    "origin": "systemd:example",
+                    "origin": "systemd:example-deploy.timer",
                     "lifecycle": "in-service",
                     "produces": ["/srv/old-home/x"],
                 }
