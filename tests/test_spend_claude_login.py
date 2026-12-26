@@ -104,6 +104,8 @@ def test_the_session_command_is_one_json_parameter() -> None:
     argv = cl.session_command("ne-admin", "us-east-1", "i-0example", "/opt/x/python")
     parameters = json.loads(argv[argv.index("--parameters") + 1])
     assert parameters == {"command": ["sudo /opt/x/python -I -m nousergon_lib.spend.claude_login box"]}
+    spaced = cl.session_command("p", "r", "i-0", "/opt/my env/python")
+    assert "sudo '/opt/my env/python' -I" in json.loads(spaced[-1])["command"][0]
 
 
 def test_relay_runs_a_program_in_a_wide_terminal(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -26,6 +26,7 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -260,7 +261,7 @@ def ensure_aws(profile: str) -> None:
 
 
 def session_command(profile: str, region: str, target: str, python: str) -> list[str]:
-    remote = f"sudo {python} -I -m nousergon_lib.spend.claude_login box"
+    remote = f"sudo {shlex.quote(python)} -I -m nousergon_lib.spend.claude_login box"
     return [
         "aws", "ssm", "start-session", "--profile", profile, "--region", region, "--target", target,
         "--document-name", "AWS-StartInteractiveCommand",
