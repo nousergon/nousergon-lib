@@ -13,7 +13,7 @@ import json
 import re
 import tomllib
 from collections.abc import Iterator
-from typing import NamedTuple, cast
+from typing import cast
 
 import yaml
 
@@ -96,22 +96,7 @@ def _plain(value: object) -> str | None:
     return None if isinstance(value, (dict, list)) else str(value)
 
 
-class Place(NamedTuple):
-    """Where a secret is named. ``whose`` compares two versions and holds the name of a list's item; ``shown`` is for people and
-    holds keys and numbers only."""
-
-    whose: str = ""
-    shown: str = ""
-
-    def key(self, key: str) -> Place:
-        return Place(f"{self.whose}.{key}", f"{self.shown}.{key}".lstrip("."))
-
-    def item(self, number: int, item: object) -> Place:
-        # A secret that one item names already is a new one for another item.
-        return Place(f"{self.whose}[{who}]" if (who := _who(item)) else self.whose, f"{self.shown}[{number}]")
-
-
-def _walk(node: object, place: Place, key: str, held: bool, paths: bool = False) -> Iterator[tuple[Place, str]]:
+def _walk(node: object, place: str, key: str, held: bool, paths: bool = False) -> Iterator[tuple[str, str]]:
     """``held``: the block above holds secrets, so what stands right in it is one, path or not.
     ``paths``: that block or key names parameters, so every path in it is one."""
     if isinstance(node, dict):
@@ -119,7 +104,7 @@ def _walk(node: object, place: Place, key: str, held: bool, paths: bool = False)
             text = str(name)
             if text in _PROSE:
                 continue
-            inside, plain = place.key(text), _plain(value)
+            inside, plain = f"{place}.{text}", _plain(value)
             if held and plain is not None and _ENV_NAME.fullmatch(text) and not _named(plain, any_path=True):
                 yield inside, text
             if isinstance(value, str) and (_is_variable(key, value) or _is_variable(text, value)):
@@ -127,11 +112,11 @@ def _walk(node: object, place: Place, key: str, held: bool, paths: bool = False)
             names = _names_one(text) or (paths and not _is_map(value))
             yield from _walk(value, inside, text, _last(text) in _HOLDS, names)
     elif isinstance(node, list):
-        for number, item in enumerate(cast("list[object]", node), 1):
+        for item in cast("list[object]", node):
             if held and isinstance(item, str):
                 yield place, item
             else:
-                yield from _walk(item, place.item(number, item), key, held, paths)
+                yield from _walk(item, f"{place}[{who}]" if (who := _who(item)) else place, key, held, paths)
     elif isinstance(node, str):
         for path in _named(node, any_path=held or paths):
             yield place, path
@@ -174,31 +159,30 @@ def _in_line(line: str, key: str, *, variables: bool) -> Iterator[str]:
         yield from (value for name, value in _SET.findall(line) if _is_variable(name, value))
 
 
-def _lines(text: str, *, variables: bool) -> Iterator[tuple[Place, str]]:
-    """The whole file is one service's, whichever line names the secret; only ``shown`` says which one does."""
-    for number, line in enumerate(text.splitlines(), 1):
+def _lines(text: str, *, variables: bool) -> Iterator[tuple[str, str]]:
+    """The whole file is one service's, so a line has no place of its own."""
+    for line in text.splitlines():
         if not line.lstrip().startswith(("#", "//", ";", "location ")):
             key = found[1] if (found := _LINE_KEY.match(line)) else ""
-            yield from ((Place(shown=f"line {number}"), name) for name in _in_line(line, key, variables=variables))
+            yield from (("", name) for name in _in_line(line, key, variables=variables))
 
 
 def is_settings(path: str) -> bool:
     return path.endswith(SETTING_SUFFIXES)
 
 
-def _refs(path: str, text: str | None) -> Iterator[tuple[Place, str]]:
+def _refs(path: str, text: str | None) -> Iterator[tuple[str, str]]:
     if not text or not is_settings(path):
         return
     data = _data(path, text) if path.endswith(_DATA_SUFFIXES) else None
     if data is None:
         yield from _lines(text, variables=path.endswith(_VARIABLE_SUFFIXES))
     for document in data or []:
-        yield from _walk(document, Place(), "", held=False)
+        yield from _walk(document, "", "", held=False)
 
 
-def new_secrets(path: str, text: str | None, old_path: str, old: str | None) -> list[str]:
-    """The places where the settings file ``path`` with ``text`` hands out a secret that ``old`` didn't hand out there.
+def new_secrets(path: str, text: str | None, old_path: str, old: str | None) -> int:
+    """How many secrets the settings file ``path`` with ``text`` hands out at a place where ``old`` didn't.
 
-    Only places, never what stands there: it can be a secret that somebody wrote into the file."""
-    before = {(place.whose, name) for place, name in _refs(old_path, old)}
-    return list(dict.fromkeys(place.shown or "the top" for place, name in _refs(path, text) if (place.whose, name) not in before))
+    Only the number: a key, a name or a value of such a file can be a secret that somebody wrote into it."""
+    return len(set(_refs(path, text)) - set(_refs(old_path, old)))

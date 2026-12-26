@@ -398,8 +398,8 @@ def _secret_findings(c: Change) -> list[Finding]:
         new, old = "\n".join(c.added), "\n".join(c.removed)
     if c.old_path and PurePosixPath(c.old_path).parent != PurePosixPath(c.path).parent:
         old = None  # in another folder it is another service's
-    places = new_secrets(c.path, new, c.old_path or c.path, old)
-    return [Finding(1, c.path, "secret-named", "; ".join(places))] if places else []
+    count = new_secrets(c.path, new, c.old_path or c.path, old)
+    return [Finding(1, c.path, "secret-named", f"{count} not handed out there before")] if count else []
 
 
 def _template_findings(c: Change) -> list[Finding]:

@@ -1001,6 +1001,7 @@ def test_a_settings_change_that_gives_no_secret_is_held(path: str, old: str, new
     ("a.yaml", "secrets: [HUNTER2]\n"),
     ("a.yaml", "steps: [{name: read /hunter2/API_KEY, run: x}, {name: hunter2, key: /shop/API_KEY}]\n"),
     ("a.yaml", "secrets: {PIN: /hunter2/x}\n"),
+    ("a.yaml", "secrets: {HUNTER2: PIN}\n"),
     ("a.conf", "API_KEY=/hunter2/API_KEY\n"),
     ("a.yaml", "secrets: {PIN: hunter2}\n"),
 ])
