@@ -141,7 +141,7 @@ def scan_repo(
 class BurndownReport:
     """Outcome of one guard evaluation. ``ok`` iff the ratchet holds."""
 
-    violations: Mapping[str, list[str]] = field(default_factory=dict)
+    violations: Mapping[str, list[str]] = field(default_factory=dict[str, list[str]])
     stale_migrating: tuple[str, ...] = ()
     stale_exempt: tuple[str, ...] = ()
     missing_entries: tuple[str, ...] = ()
