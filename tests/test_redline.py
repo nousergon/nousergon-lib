@@ -957,6 +957,8 @@ def _named(path: str, old: str, new: str, **policy: Any) -> list[str]:
     ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "router: {credential_secret: CONSUMER_SHOP}\n"),
     ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "run: {key_env: {ROUTER_KEY: CONSUMER_SHOP}}\n"),
     ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "c: {secrets: [SLACK_TOKEN]}\n"),
+    ("a.yaml", "x: {ssm_prefix: /app/reader/}\n", "x: {ssm_prefix: /app/writer/}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "key: /data/shop/API_KEY\n"),
     ("a.yaml", "", BASE_SETTINGS),
     ("a.yaml", "a: {{ x }}\n", "a: {{ x }}\nkey: /shop/app/APP_KEY\n"),
     ("s.json", '{"parameters": {}}', '{"parameters": {"DB": "/shop/db/url"}}'),
@@ -981,7 +983,7 @@ def test_a_service_is_given_a_secret_without_the_owner(path: str, old: str, new:
     ("a.yaml", BASE_SETTINGS, "# reads /shop/app/OTHER_KEY\n" + BASE_SETTINGS.replace("memory: 1", "memory: 2")),
     ("a.yaml", BASE_SETTINGS, "b: {memory: 1}\na: {secrets: {APP_KEY: /shop/app/APP_KEY}}\n"),
     ("a.yaml", BASE_SETTINGS, "b: {memory: 1}\n"),
-    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "log: /var/log/APP_KEY\nurl: https://x.example/a/APP_KEY\ntokens_in: 5\nkey: name\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "log: /var/log/app.log\nurl: https://x.example/a/APP_KEY\ntokens_in: 5\nkey: name\n"),
     ("a.yaml", "a: 1\n", "sort_key: PRICE_DATE\ntoken_metric: TOTAL_TOKENS\ns3: {key: DAILY}\ndescription: GET /oauth/v1/token\n"),
     ("a.yaml", "name: x\nsecrets: {A: /shop/a}\n", "name: y\nsecrets: {A: /shop/a}\n"),
     ("nginx.conf", "server {}\n", "server {\n  location /oauth/v1/token { return 404; }\n}\n"),
@@ -990,6 +992,16 @@ def test_a_service_is_given_a_secret_without_the_owner(path: str, old: str, new:
 ])
 def test_a_settings_change_that_gives_no_secret_is_held(path: str, old: str, new: str) -> None:
     assert _named(path, old, new) == []
+
+
+@pytest.mark.parametrize(("path", "new"), [
+    ("u/a.service", "[Service]\nSetCredential=pin:hunter2\n"),
+    ("u/a.service", "[Service]\nEnvironment=API_TOKEN=hunter2\n"),
+    ("a.yaml", "secrets: [hunter2]\n"),
+    ("a.yaml", "secrets: {PIN: hunter2}\n"),
+])
+def test_a_secret_written_into_a_file_is_shown_by_the_check(path: str, new: str) -> None:
+    assert (found := _named(path, "", new)) and "hunter2" not in " ".join(found)
 
 
 def test_a_list_of_names_that_the_policy_knows_gives_no_secret() -> None:

@@ -28,10 +28,8 @@ _VARIABLE_SUFFIXES = (".service", ".socket", ".timer", ".conf", ".env")
 _HOLDS = {"secret", "secrets", "credential", "credentials"}
 #: A key whose value is a secret's name when it is a path: `dsn_parameter`, `ssm_prefix`.
 _NAMES = {"parameter", "parameters", "ssm"}
-#: A path that starts here is a file on a machine.
-_FILES = r"(?:etc|run|opt|usr|var|home|srv|tmp|dev|proc|sys|bin|sbin|lib|root|mnt|boot|app|data)"
-#: A path of a parameter store: absolute, no file on a machine, and no tail of a URL, a variable or a longer path.
-_PATH = re.compile(rf"(?:(?<![\w./:$}}~*-])|(?<=ssm:)|(?<=ssm-secure:))/(?!{_FILES}/)(?:[\w.-]+/)*[\w.-]*(?![\w*{{])")
+#: An absolute path, of a parameter store or a file, and no tail of a URL, a variable or a longer path.
+_PATH = re.compile(r"(?:(?<![\w./:$}~*-])|(?<=ssm:)|(?<=ssm-secure:))/(?:[\w.-]+/)*[\w.-]*(?![\w*{])")
 #: One whose own name says that it is a secret, whichever key holds it.
 _TELLS = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|(?i:.*(?:secret|token|password|passwd|credential|dsn|(?:^|[_-])pat$"
                     r"|(?:api|private|access|app|signing|consumer|tts)[_-]?key|database[_-]url))")
@@ -49,7 +47,8 @@ _SET = re.compile(r"([A-Z][A-Z0-9_]*)=([A-Z][A-Z0-9_]*)(?![\w/.-])")
 _PROSE = {"description", "comment", "note", "notes", "title", "summary", "reason"}
 #: A unit's file of variables. The one that a release brings along names its secrets itself; any other can hold them.
 _ENV_FILE = re.compile(r"(?:^\s*EnvironmentFile\s*=\s*-?|\s--env-file[ =])(?!\S*/current/)(\S+)")
-_LOAD = re.compile(r"^\s*(?:(?:Load|Set|Import)Credential(?:Encrypted)?)\s*=\s*(\S+)")
+#: `SetCredential=` holds the value itself after the colon, so only its name is taken.
+_LOAD = re.compile(r"^\s*(?:(?:Load|Import)Credential(?:Encrypted)?\s*=\s*(\S+)|SetCredential(?:Encrypted)?\s*=\s*([^\s:]+))")
 _LINE_KEY = re.compile(r"""^\s*(?:export\s+|-\s+)?["']?([A-Za-z_][\w.-]*)["']?\s*[:=]""")
 _ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 
@@ -114,9 +113,10 @@ def _walk(node: object, place: str, key: str, held: bool, paths: bool = False) -
             names = _names_one(text) or (paths and not _is_map(value))
             yield from _walk(value, inside, text, _last(text) in _HOLDS, names)
     elif isinstance(node, list):
-        for item in cast("list[object]", node):
+        for number, item in enumerate(cast("list[object]", node), 1):
             if held and isinstance(item, str):
-                yield place, item
+                # It can be the secret itself, so only what is written like a name is shown.
+                yield place, item if _ENV_NAME.fullmatch(item) or _PATH.fullmatch(item) else f"item {number}"
             else:
                 yield from _walk(item, f"{place}[{who}]" if (who := _who(item)) else place, key, held, paths)
     elif isinstance(node, str):
@@ -154,7 +154,7 @@ def _lines(text: str, *, variables: bool) -> Iterator[tuple[str, str]]:
         if line.lstrip().startswith(("#", "//", ";", "location ")):
             continue
         if load := _LOAD.match(line):
-            yield "", load[1]
+            yield "", load[1] or load[2]
             continue
         if handed := _ENV_FILE.search(line):
             yield "", handed[1]
