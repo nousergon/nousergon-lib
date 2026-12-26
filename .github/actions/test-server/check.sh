@@ -28,6 +28,8 @@ for product in ${products//,/ }; do
     echo "FAILED  $product"; bad=1; { tail -n 25 /tmp/deploy.log; lib /run/test-machine/why.py "$root/source/$product/config.yaml"; } 2>&1 | cut -c 1-600 | tail -n 80
   fi
 done
-systemctl list-units --failed --plain --no-legend | sed 's/^/failed unit  /'
+while read -r unit _; do
+  echo "failed unit  $unit"; journalctl -b -u "$unit" -o cat | tail -n 6 | cut -c 1-400 | sed 's/^/      /'
+done < <(systemctl list-units --failed --plain --no-legend)
 free -m | sed -n 2p; echo "up for $(cut -d. -f1 /proc/uptime) s"
 exit $bad

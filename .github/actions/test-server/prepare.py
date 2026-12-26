@@ -80,8 +80,14 @@ data["runcmd"] = [first + data["runcmd"][0], *data["runcmd"][1:]]
 data["output"] = {"all": ">> /var/log/cloud-init-output.log"}
 (out / "user-data").write_text("#cloud-config\n" + json.dumps(data))
 
-# The server asks its own public names, and must get itself with a certificate that it trusts.
+# The server asks its own public names, and must get itself with a certificate that it trusts. OpenSSL's own settings
+# would make it an authority's certificate, which a strict client (Rust's) refuses from a server.
 names = settings.get("hostnames", [])
+(out / "openssl.cnf").write_text(
+    "[req]\nprompt = no\ndistinguished_name = name\nx509_extensions = server\n[name]\nCN = test-server\n"
+    "[server]\nbasicConstraints = critical, CA:FALSE\n"
+    f"subjectAltName = {','.join(f'DNS:{n}' for n in [*names, 'localhost'])}\n"
+)
 run(
     "openssl",
     "req",
@@ -91,10 +97,8 @@ run(
     "-nodes",
     "-days",
     "30",
-    "-subj",
-    "/CN=test-server",
-    "-addext",
-    "subjectAltName=" + ",".join(f"DNS:{n}" for n in [*names, "localhost"]),
+    "-config",
+    out / "openssl.cnf",
     "-keyout",
     out / "key",
     "-out",
