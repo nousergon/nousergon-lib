@@ -872,27 +872,21 @@ def test_a_fault_in_one_product_or_nothing_to_check_fails_and_the_others_are_sti
 def test_an_enabled_unit_without_a_component_row_is_refused_once_the_product_is_live(
     repository: Repository, capsys: pytest.CaptureFixture[str], case: str
 ) -> None:
-    timer_path = repository.root / "example/observability.d/example.yaml"
-    worker_path = repository.root / "example/observability.d/example-apply.yaml"
-    timer = yaml.safe_load(timer_path.read_text())
-    worker = yaml.safe_load(worker_path.read_text())
-    if case in ("uncovered", "staged"):
-        timer["origin"] = "systemd:unrelated.timer"
-        repository.put("example/observability.d/example.yaml", timer)
-    if case == "uncovered":
-        assert repository.check() == 1
-        assert capsys.readouterr().err == (
-            f"example: {TIMER} has no component row: add one with origin systemd:{TIMER}\n"
-        )
-    elif case == "staged":
+    if case == "suffix":
+        name, origin = "example/observability.d/example-apply.yaml", "systemd:example-apply.timer"
+    else:
+        name, origin = "example/observability.d/example.yaml", "systemd:unrelated.timer"
+    row: dict[str, str] = yaml.safe_load((repository.root / name).read_text())
+    row["origin"] = origin
+    repository.put(name, row)
+    if case == "staged":
         repository.host.block["release"]["staged"] = True
         _ = repository.host.write(repository.root / "example")
         (repository.root / "example/deploy-alarm.json").unlink()
-        assert repository.check() == 0
-        assert capsys.readouterr().err == ""
+    if case == "uncovered":
+        assert repository.check() == 1
+        assert capsys.readouterr().err == f"example: {TIMER} has no component row: add one with origin systemd:{TIMER}\n"
     else:
-        worker["origin"] = "systemd:example-apply.timer"
-        repository.put("example/observability.d/example-apply.yaml", worker)
         assert repository.check() == 0
         assert capsys.readouterr().err == ""
 

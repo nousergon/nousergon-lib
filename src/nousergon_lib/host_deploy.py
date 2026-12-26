@@ -85,6 +85,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import replace
 from functools import cache, partial
 from pathlib import Path
@@ -947,24 +948,18 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                 return failure
 
         brings = {folder: [path.name for path in (tree / folder / "units").glob("*")] for folder in skipped}
-        failed: set[Path] = set()
         with ThreadPoolExecutor() as pool:  # nearly all the time is each product's own pip and commands
             for folder, units in zip(folders, pool.map(product, folders)):
                 if isinstance(units, Exception):
                     problems.append(f"{folder}: {reason(units)}")
-                    failed.add(folder)
                     continue
                 checked += units is not None
                 brings[folder] = units or []
                 print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
         deploys: dict[Path, Deploy] = {}
-        for folder in [*folders, *skipped]:
-            if folder in failed:
-                continue
-            try:
+        for folder in brings:  # includes skipped products and excludes failed ones
+            with suppress(OSError, UnicodeError, Refused):
                 deploys[folder] = load(tree / folder / "config.yaml", other_release=True)
-            except Exception:  # not a readable product configuration
-                continue
         owners: dict[str, Path] = {}
         for folder, brought in sorted(brings.items()):
             for unit in brought:
