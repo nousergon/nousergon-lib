@@ -32,8 +32,9 @@ pointer. A pointer is a path, an SSM or ARN name or a reference (``$VAR``, a ``%
 the bare name of a credential that the job looks up (``EXAMPLE_CREDENTIAL_SECRET=ROUTER_CONSUMER_X``) is listed in
 ``pointer_keys``: no rule tells such a name from a password in capitals, so the config says which keys hold names.
 A file that others can read but holds no literal credential is fine; one that cannot be read leaves the measurement
-unknown, unless the check, run unprivileged, cannot reach it because a directory on its way belongs to root, gives
-no search to its group or others and carries no ACL: no user but root reaches that file. The values are compared in memory only; the
+unknown, unless the check, run unprivileged, cannot reach it because a directory on its way belongs to root or to the
+unit's own user, gives no search to its group or others and carries no ACL: no other user reaches that file. An absent
+file exposes nothing. An unknown record names each unit, file and reason it could not measure. The values are compared in memory only; the
 finding names the unit and the kind.
 
 Command lines, environments and unit text are never printed or stored: one JSON line per
@@ -48,6 +49,7 @@ import importlib
 import json
 import math
 import os
+import pwd
 import re
 import shlex
 import stat
@@ -71,7 +73,7 @@ PROPERTIES = (
     "Id", "LoadState", "ActiveState", "SubState", "Result", "UnitFileState", "InvocationID", "TriggeredBy",
     "ActiveEnterTimestamp", "StateChangeTimestamp", "ExecMainStartTimestamp", "ExecMainExitTimestamp",
     "CPUUsageNSec", "MemoryCurrent", "TasksCurrent", "NRestarts", "ControlGroup",
-    "Environment", "EnvironmentFiles",
+    "Environment", "EnvironmentFiles", "User",
 )
 #: The one property systemd writes once per value: ``EnvironmentFiles=<path> (ignore_errors=yes|no)``.
 REPEATED = frozenset({"EnvironmentFiles"})
@@ -331,12 +333,20 @@ def _file_holds_credential(path: str, pointer_keys: frozenset[str]) -> bool:
         for pair in shlex.split(line.strip().removeprefix("export "))[:1]), pointer_keys)
 
 
-def _behind_root_only_directory(path: str) -> bool:
-    """Whether a file this process may not reach sits behind a directory that only root can search.
+def _owners(user: str) -> frozenset[int]:
+    """Root and the unit's own user, who may hold the unit's secrets. A user that can't be looked up adds nobody."""
+    try:
+        return frozenset({0, pwd.getpwnam(user).pw_uid}) if user else frozenset({0})
+    except KeyError:
+        return frozenset({0})
 
-    The directory that refused is the first ancestor of the file's real path whose child cannot be read: it must
-    belong to root, give no search to its group or to others, and carry no ACL. Then no user but root reaches the file,
-    whatever its own mode. Anything else, such as a group that may search it, leaves the file unmeasured."""
+
+def _unreached(path: str, owners: frozenset[int]) -> str | None:
+    """Why a file this process may not reach could be readable by another user, or ``None`` when it can't be.
+
+    The directory that refused is the first ancestor of the file's real path whose child cannot be read. It must
+    belong to root or to the unit's own user, give no search to its group or to others, and carry no ACL; then no
+    other user reaches the file, whatever its own mode. The answer names the directory, its owner and its mode."""
     real = Path(os.path.realpath(path))
     for directory, child in zip(real.parents[::-1], [*real.parents[::-1][1:], real]):
         try:
@@ -344,56 +354,60 @@ def _behind_root_only_directory(path: str) -> bool:
         except PermissionError:
             try:
                 status = os.stat(directory)
-            except OSError:
-                return False
+            except OSError as exc:
+                return f"{directory} not readable ({errno.errorcode.get(exc.errno or 0, 'error')})"
+            where = f"behind {directory} (uid {status.st_uid}, mode {stat.S_IMODE(status.st_mode):04o})"
             try:
                 _ = os.getxattr(directory, "system.posix_acl_access")
             except OSError as exc:
                 if exc.errno not in NO_ACL:
-                    return False  # the ACL can't be read
+                    return f"{where}, ACL not readable"
             else:
-                return False  # it carries an ACL
-            return status.st_uid == 0 and not status.st_mode & (stat.S_IXGRP | stat.S_IXOTH)
-        except OSError:
-            return False
-    return False
+                return f"{where} with an ACL"
+            if status.st_uid in owners and not status.st_mode & (stat.S_IXGRP | stat.S_IXOTH):
+                return None
+            return where
+        except OSError as exc:
+            return f"{child} not readable ({errno.errorcode.get(exc.errno or 0, 'error')})"
+    return "not readable"
 
 
-def _secret_findings(values: Mapping[str, str], pointer_keys: frozenset[str]) -> tuple[list[str], bool]:
-    """What in one unit exposes a credential, by kind only, and whether every part could be read.
+def _secret_findings(values: Mapping[str, str], pointer_keys: frozenset[str]) -> tuple[list[str], list[str]]:
+    """What in one unit exposes a credential, by kind only, and what could not be measured, by path and reason.
 
     A literal credential in ``Environment=`` is a finding whatever any file's mode: ``systemctl show`` prints it to
-    every local user. One in an environment file that others can read is one too."""
+    every local user. One in an environment file that others can read is one too. An absent file exposes nothing,
+    whether or not the unit may start without it."""
     found: list[str] = []
-    readable = True
+    problems: list[str] = []
     try:
         if _holds_credential(shlex.split(values.get("Environment", "")), pointer_keys):
             found.append("credential in Environment=")
     except ValueError:
-        readable = False
+        problems.append("Environment= not parsed")
     for line in values.get("EnvironmentFiles", "").splitlines():
-        path, _, flags = line.strip().partition(" (")
+        path, _, _ = line.strip().partition(" (")
         if not path:
             continue
         try:
             mode = os.stat(path).st_mode
         except FileNotFoundError:
-            readable = readable and "ignore_errors=yes" in flags  # an optional file that is absent is fine
             continue
         except PermissionError:
-            readable = readable and _behind_root_only_directory(path)
+            why = _unreached(path, _owners(values.get("User", "")))
+            problems += [] if why is None else [f"{path} {why}"]
             continue
-        except OSError:
-            readable = False
+        except OSError as exc:
+            problems.append(f"{path} not readable ({errno.errorcode.get(exc.errno or 0, 'error')})")
             continue
         if not mode & stat.S_IROTH:
             continue
         try:
             if _file_holds_credential(path, pointer_keys):
                 found.append("credential in an environment file readable by other users")
-        except (OSError, UnicodeDecodeError, ValueError):
-            readable = False
-    return found, readable
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            problems.append(f"{path} not read ({type(exc).__name__})")
+    return found, problems
 
 
 def _secrets_measurement(blocks: Mapping[str, Mapping[str, str]], complete: bool, now: datetime,
@@ -401,15 +415,15 @@ def _secrets_measurement(blocks: Mapping[str, Mapping[str, str]], complete: bool
     named: list[str] = []
     unread: list[str] = []
     for name, values in sorted(blocks.items()):
-        found, whole = _secret_findings(values, pointer_keys)
-        unread += [] if whole else [name]
+        found, problems = _secret_findings(values, pointer_keys)
+        unread += [f"{name}: {problem}" for problem in problems]
         named += [f"{name}: {kind}" for kind in found]
     if named:
         state, detail = "attention", "; ".join(named)
     elif complete and not unread:
         state, detail = "ok", "no unit holds a credential"
     elif unread:
-        state, detail = "unknown", "not read in full: " + ", ".join(unread)
+        state, detail = "unknown", "not measured: " + "; ".join(unread)
     else:
         state, detail = "unknown", "systemd could not be read"
     return Measurement(key="unit-secrets", state=state, detail=detail, observed_at=now, max_age=max_age,
