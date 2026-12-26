@@ -44,14 +44,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, NamedTuple
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from nousergon_lib.config_args import read_config
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.host_deploy import retired_names_in
 from nousergon_lib.host_release import run_command, template
 from nousergon_lib.run_check import Measurement, run_check
-from nousergon_lib.yaml_strict import safe_load_unique
 
 CGROUPS = Path("/sys/fs/cgroup")
 PROCESSES = Path("/proc")
@@ -177,22 +176,15 @@ def measure(config: Config, now: datetime) -> list[Measurement]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.retired_uses", description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--publish", action="store_true", help="store the record; only the unit file passes this")
-    args, unknown = parser.parse_known_args(argv)
-    if unknown:
-        parser.error("unrecognized arguments")  # argparse's own text repeats them
-    try:
-        config = Config.model_validate(safe_load_unique(args.config.read_text(encoding="utf-8")))
-    except (OSError, ValueError, yaml.YAMLError) as exc:
-        print(json.dumps({"component": "retired_uses", "step": "config", "status": "error",
-                          "reason": failure_location(exc)}), flush=True)
+    loaded = read_config(parser, argv, Config, component="retired_uses")
+    if loaded is None:
         return 1
+    config, publish = loaded
     now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
     return run_check(
         config.check_id, lambda: measure(config, now), label="Uses of retired repositories",
         expected=("moved", "others"), bucket=config.bucket, cadence_minutes=config.cadence_minutes,
-        grace_minutes=config.grace_minutes, publish=args.publish)
+        grace_minutes=config.grace_minutes, publish=publish)
 
 
 if __name__ == "__main__":
