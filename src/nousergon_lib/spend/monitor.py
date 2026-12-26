@@ -140,6 +140,7 @@ def state_line(source: DeepInfraSource, row: Row, now: datetime, *, comparable: 
         observed_at=at,
         max_age=timedelta(hours=source.max_unread_hours),
         final_at=at,
+        pages=True,
     )
 
 

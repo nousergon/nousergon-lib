@@ -19,6 +19,7 @@ from psycopg2.extensions import connection as Connection
 
 from nousergon_lib import alerts_catalog
 from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV
+from nousergon_lib.run_check import PAGING_EXIT
 
 BUCKET = "example-bucket"
 PREFIX = "catalog/"
@@ -395,7 +396,7 @@ def test_a_catalog_that_stopped_arriving_or_was_never_loaded_fails_the_freshness
     old = datetime.now(timezone.utc) - 4 * HOUR
     _ = alerts_catalog.load_run(db, old.strftime("%Y-%m-%dT%H:%M:%SZ"), files(old - 6 * HOUR, [], []))
     code, status, findings = _run(monkeypatch, server)
-    assert status == "attention" and findings["freshness"].endswith("minutes old, over 180") and code == 1
+    assert status == "attention" and findings["freshness"].endswith("minutes old, over 180") and code == PAGING_EXIT
 
 
 def test_an_unreachable_database_is_named_by_a_fixed_class_not_the_driver_text(

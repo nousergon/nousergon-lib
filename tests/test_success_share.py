@@ -233,7 +233,7 @@ def entry(second: int, kind: str | None, run_id: str = "r1", **fields: str) -> d
     return {"__REALTIME_TIMESTAMP": stamp, "MESSAGE_ID": kind, "INVOCATION_ID": run_id, "_BOOT_ID": "b1", **fields}
 
 
-@pytest.mark.parametrize("status, result, outcome", [("3", "exit-code", "good"), ("1", "exit-code", "bad"), ("3", "timeout", "bad")])
+@pytest.mark.parametrize("status, result, outcome", [("3", "exit-code", "good"), ("4", "exit-code", "good"), ("1", "exit-code", "bad"), ("3", "timeout", "bad")])
 def test_a_check_that_found_a_problem_worked_and_one_that_broke_did_not(status, result, outcome):
     entries = [
         entry(0, success_share.STARTING),

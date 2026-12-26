@@ -34,7 +34,7 @@ from pydantic import BaseModel
 
 from nousergon_lib.alert_transport_probe import new_nonce, synthetic_detail
 from nousergon_lib.fleet_check_result import failure_location
-from nousergon_lib.run_check import ATTENTION_EXIT, Measurement, run_check
+from nousergon_lib.run_check import Measurement, run_check
 
 State = Literal["ok", "attention", "unknown"]
 #: What the readers of the log look for.
@@ -154,12 +154,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - reported as unknown
             state, detail = "unknown", f"the probe could not be sent or looked for: {failure_location(exc)}"
         print(json.dumps({"component": check_id, "step": "probe", "identity": identity, "state": state, "detail": detail}), flush=True)
-        return [Measurement(key=identity, state=state, detail=detail, observed_at=_now(), max_age=MAX_AGE, final_at=started)]
+        return [Measurement(key=identity, state=state, detail=detail, observed_at=_now(), max_age=MAX_AGE, final_at=started,
+                            pages=True)]  # alerts from here are lost, so no reader of the records can tell anyone
 
-    code = run_check(check_id, measure, label="Alert delivery", expected=(identity,), bucket=cast(str, args.bucket),
+    return run_check(check_id, measure, label="Alert delivery", expected=(identity,), bucket=cast(str, args.bucket),
                      cadence_minutes=cast(int, args.cadence_minutes), grace_minutes=cast(int, args.grace_minutes), publish=publish)
-    # The finding is that alerts from here are lost, so no reader of the records will tell anyone: the unit itself has to fail.
-    return 1 if code == ATTENTION_EXIT else code
 
 
 if __name__ == "__main__":
