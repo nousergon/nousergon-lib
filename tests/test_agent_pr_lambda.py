@@ -160,5 +160,11 @@ def test_a_caller_hears_how_it_ended(monkeypatch, capsys, tmp_path, answer, code
     (tmp_path / "sent").write_bytes(b"\x00commits")
     assert agent_pr_lambda.main([*where, "push", "--repo=app", "--head=claude/fix", f"--bundle={tmp_path}/sent"]) == code
     assert json.loads(calls[1]["Payload"]) == PUSH
+    review = ["review", "--repo=app", f"--head={REVIEW['head']}", f"--pull={REVIEW['pull']}", f"--verdict={REVIEW['verdict']}",
+              f"--reviewer={REVIEW['reviewer']}", f"--body-file={tmp_path}/body.md", "--writer=anthropic"]
+    assert agent_pr_lambda.main([*where, *review]) == code
+    assert json.loads(calls[2]["Payload"]) == REVIEW, "a function of an earlier release takes only this form"
+    _ = agent_pr_lambda.main([*where, *review, "--writer=deepseek"])
+    assert json.loads(calls[3]["Payload"]) == {**REVIEW, "writer": ["anthropic", "deepseek"]}
     del as_role[1:]
     assert as_role == ["arn:aws:iam::123:role/asker" if role else None]

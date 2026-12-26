@@ -231,6 +231,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         given["body"] = file.read_text(encoding="utf-8")
     if bundle := cast("Path | None", given.get("bundle")):
         given["bundle"] = base64.b64encode(bundle.read_bytes()).decode()
+    # A function of an earlier release knows one family, as text.
+    if len(families := cast("list[Family]", given.get("writer", []))) == 1:
+        given["writer"] = families[0]
     last = ask(function, region, role, asked_by, given)
     print(json.dumps(last))
     return 0 if last.get("outcome") == "ok" else 1
