@@ -70,6 +70,8 @@ class RedLinePolicy(BaseModel):
     decommission: list[str] = Field(default_factory=lambda: list[str]())
     #: Infrastructure trees where an added ARN, action or principal is an access grant (red line 1).
     template_roots: list[str] = Field(default_factory=lambda: list[str]())
+    #: Files that name secrets and hand none out, such as the list of a check that every secret has an owner.
+    secret_lists: list[str] = Field(default_factory=lambda: list[str]())
     #: Status-check names a ruleset requires: a condition added to a job of that name skips a guard.
     required_contexts: list[str] = Field(default_factory=lambda: list[str]())
     #: Globs, relative to the policy file, of ruleset exports to read more required contexts from.

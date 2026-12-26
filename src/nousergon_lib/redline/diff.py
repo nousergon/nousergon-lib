@@ -4,7 +4,8 @@ A deterministic reading of a diff against five red lines. No model call. Each ru
 over the patch (added and removed lines) or, for IAM and alarm JSON, over both parsed versions:
 
 1. access widening (an IAM/trust statement that allows more, a removed Deny, a new token scope or
-   secret reference in a workflow, an IAM grant in a template);
+   secret reference in a workflow, an IAM grant in a template, a secret that a service's settings name
+   where they didn't before);
 2. trading risk limits and position sizing;
 3. removing or loosening a check, alarm, limit, hold or approval step;
 4. deleting production data in a way that cannot be undone;
@@ -39,6 +40,7 @@ from typing import Literal, Protocol, cast
 import yaml
 
 from nousergon_lib.redline.policy import RedLinePolicy
+from nousergon_lib.redline.secret_refs import is_settings, secret_refs
 
 RED_LINES = {
     1: "access widening",
@@ -384,6 +386,21 @@ _IAM_LINE = re.compile(
     r"Effect\s*[:=]\s*[\"']?Allow|\bPrincipal\b|AssumeRole|PolicyDocument|ManagedPolicyArns|PolicyArn"
     r"|^\s*-?\s*[\"']?[a-z0-9-]+:[A-Z*][A-Za-z*]*[\"']?\s*,?$|arn:aws[\w-]*:|\$\{[^}]*\.?Arn\}|\.Arn\b"
     r"|\baws\s+iam\s+(?:put|attach|create|update-assume)")
+
+
+def _secret_findings(c: Change) -> list[Finding]:
+    """The secrets that a settings file names where it didn't before: whoever reads the file gets them."""
+    if not is_settings(c.path):
+        return []
+    old, new = c.text("old") if c.status != "added" else None, c.text("new")
+    if new is None or (c.status != "added" and old is None):
+        # Only the diff is there, so a name that it adds counts and one that it moves doesn't.
+        new, old = "\n".join(c.added), "\n".join(c.removed)
+    if c.old_path and PurePosixPath(c.old_path).parent != PurePosixPath(c.path).parent:
+        old = None  # in another folder it is another service's
+    gained = sorted(secret_refs(c.path, new) - secret_refs(c.old_path or c.path, old))
+    return [Finding(1, c.path, "secret-named", "; ".join(f"{name} at {place or 'the top'}" for place, name in gained))] \
+        if gained else []
 
 
 def _template_findings(c: Change) -> list[Finding]:
@@ -1059,6 +1076,7 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
             if exempt:
                 out.append(Finding(3, c.path, "exemption-added", exempt[0]))
             out += _kv_findings(c)
+            out += _secret_findings(c) if c.path not in policy.secret_lists else []
         loose = list(_not_readded(
             loosens, removed_loosen, str.strip, consume=True
         ))

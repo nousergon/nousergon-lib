@@ -1,0 +1,180 @@
+"""Which secrets a file hands to whoever reads it, by name.
+
+A service, a container or an agent gets a secret where its settings name one: a key under ``secrets:``, a parameter
+path, an SSM prefix, a systemd credential. :func:`secret_refs` lists those names with their place in the file, so that a
+new name, or an old one at a new place, reads as access that wasn't there before. It never reads a value.
+
+A place counts, not only a name: a file can already name a secret for one reader and give it to a second one.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import tomllib
+from collections.abc import Iterator
+from typing import cast
+
+import yaml
+
+#: Files that settings, units and deployments are written in. Code gets its names from one of them.
+SETTING_SUFFIXES = (".yaml", ".yml", ".json", ".toml", ".tf", ".hcl", ".tfvars", ".conf", ".env", ".ini", ".cfg",
+                    ".properties", ".service", ".socket", ".timer", ".sh", ".template")
+_DATA_SUFFIXES = (".yaml", ".yml", ".json", ".toml")
+#: Files that hand a service its variables: a variable that such a file names reaches the service.
+_VARIABLE_SUFFIXES = (".service", ".socket", ".timer", ".conf", ".env")
+
+#: A key that holds secrets, by the last word of its name: `secrets`, `edge_secrets`, `credentials`.
+_HOLDS = {"secret", "secrets", "credential", "credentials"}
+#: A key whose value is a secret's name when it is a path: `dsn_parameter`, `ssm_prefix`.
+_NAMES = {"parameter", "parameters", "ssm"}
+#: A path that starts here is a file on a machine.
+_FILES = r"(?:etc|run|opt|usr|var|home|srv|tmp|dev|proc|sys|bin|sbin|lib|root|mnt|boot|app|data)"
+#: A path of a parameter store: absolute, no file on a machine, and no tail of a URL, a variable or a longer path.
+_PATH = re.compile(rf"(?:(?<![\w./:$}}~*-])|(?<=ssm:)|(?<=ssm-secure:))/(?!{_FILES}/)(?:[\w.-]+/)*[\w.-]*(?![\w*{{])")
+#: One whose own name says that it is a secret, whichever key holds it.
+_TELLS = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|(?i:.*(?:secret|token|password|passwd|credential|dsn|(?:^|[_-])pat$"
+                    r"|(?:api|private|access|app|signing|consumer|tts)[_-]?key|database[_-]url))")
+#: A file on a machine that holds a secret: something under `/run/box-secrets/`, `/run/credentials/`.
+_KEPT = re.compile(r"(?<![\w./-])/(?:[\w.-]+/)*[\w.-]*(?:secrets?|credentials?)\b[\w.-]*(?:/[\w.-]*)*")
+#: A name that speaks of a secret: `credential_secret`, `GITHUB_TOKEN_FILE`.
+_ABOUT = {"secret", "secrets", "credential", "credentials", "key", "keys", "token", "password", "dsn", "pat"}
+#: The last word of a key whose value is the variable that a secret comes in: `router_key_env: CONSUMER_A`.
+_HOLDS_VARIABLE = {"env", "secret", "secrets", "credential", "credentials"}
+_VARIABLE = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+_WORD = re.compile(r"(?<![\w/.-])[A-Z][A-Z0-9_]*(?![\w/-])(?!=\d+\s*$)")
+#: `CREDENTIAL_SECRET=CONSUMER_A`
+_SET = re.compile(r"([A-Z][A-Z0-9_]*)=([A-Z][A-Z0-9_]*)(?![\w/.-])")
+#: Keys that only people read.
+_PROSE = {"description", "comment", "note", "notes", "title", "summary", "reason"}
+#: A unit's file of variables. The one that a release brings along names its secrets itself; any other can hold them.
+_ENV_FILE = re.compile(r"(?:^\s*EnvironmentFile\s*=\s*-?|\s--env-file[ =])(?!\S*/current/)(\S+)")
+_LOAD = re.compile(r"^\s*(?:(?:Load|Set|Import)Credential(?:Encrypted)?)\s*=\s*(\S+)")
+_LINE_KEY = re.compile(r"""^\s*(?:export\s+|-\s+)?["']?([A-Za-z_][\w.-]*)["']?\s*[:=]""")
+_ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+
+
+def _last(key: str) -> str:
+    words = [w for w in re.split(r"[_.\-\s]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower()) if w]
+    return words[-1] if words else ""
+
+
+def _named(text: str, *, any_path: bool) -> list[str]:
+    paths = [m.group(0) for m in _PATH.finditer(text) if m.group(0).strip("/")]
+    if not any_path:
+        paths = [p for p in paths if p.count("/") > 1 and _TELLS.fullmatch(p.rsplit("/", 1)[-1])]
+    return paths + [m.group(0) for m in _KEPT.finditer(text)]
+
+
+def _about(key: str) -> bool:
+    return bool(_ABOUT & set(re.split(r"[_.\-]+", key.lower())))
+
+
+def _is_variable(key: str, value: str) -> bool:
+    """Whether ``value`` is the variable that a secret comes in, as ``key`` says."""
+    return bool(_VARIABLE.fullmatch(value)) and _about(key) and (_last(key) in _HOLDS_VARIABLE or _about(value))
+
+
+def _names_one(key: str) -> bool:
+    words = re.split(r"[_.\-]+", key.lower())
+    return bool(_NAMES & set(words)) or _last(key) in _HOLDS
+
+
+def _who(item: object) -> str:
+    """The name of an item of a list: a secret that one item names already is a new one for another item."""
+    if not isinstance(item, dict):
+        return ""
+    fields = cast("dict[object, object]", item)
+    return next((name for key in ("name", "id") if isinstance(name := fields.get(key), str)), "")
+
+
+def _is_map(value: object) -> bool:
+    return isinstance(value, dict)
+
+
+def _plain(value: object) -> str | None:
+    """The text of one value; None for a block."""
+    return None if isinstance(value, (dict, list)) else str(value)
+
+
+def _walk(node: object, place: str, key: str, held: bool, paths: bool = False) -> Iterator[tuple[str, str]]:
+    """``held``: the block above holds secrets, so what stands right in it is one, path or not.
+    ``paths``: that block or key names parameters, so every path in it is one."""
+    if isinstance(node, dict):
+        for name, value in cast("dict[object, object]", node).items():
+            text = str(name)
+            inside = f"{place}.{text}" if place else text
+            plain = _plain(value)
+            if held and plain is not None and _ENV_NAME.fullmatch(text) and not _named(plain, any_path=True):
+                yield inside, text
+            if text in _PROSE:
+                continue
+            if isinstance(value, str) and (_is_variable(key, value) or _is_variable(text, value)):
+                yield inside, value
+            names = _names_one(text) or (paths and not _is_map(value))
+            yield from _walk(value, inside, text, _last(text) in _HOLDS, names)
+    elif isinstance(node, list):
+        for item in cast("list[object]", node):
+            if held and isinstance(item, str):
+                yield place, item
+            else:
+                yield from _walk(item, f"{place}[{who}]" if (who := _who(item)) else place, key, held, paths)
+    elif isinstance(node, str):
+        for path in _named(node, any_path=held or paths):
+            yield place, path
+
+
+class _Loader(yaml.SafeLoader):
+    """Reads a value with a tag of its own (`!Ref x`) as the plain value."""
+
+
+def _untagged(loader: _Loader, _tag: str, node: yaml.Node) -> object:
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node, deep=True)
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    return node.value
+
+
+_Loader.add_multi_constructor("!", _untagged)  # pyright: ignore[reportUnknownMemberType] - the stub has no types
+
+
+def _data(path: str, text: str) -> list[object] | None:
+    """The documents of the file. None: it isn't readable as data (a template), so its lines are read."""
+    try:
+        if path.endswith(".json"):
+            return [cast(object, json.loads(text))]
+        return [tomllib.loads(text)] if path.endswith(".toml") else list(yaml.load_all(text, Loader=_Loader))
+    except (ValueError, yaml.YAMLError, RecursionError):
+        return None
+
+
+def _lines(text: str, *, variables: bool) -> Iterator[tuple[str, str]]:
+    for line in text.splitlines():
+        if line.lstrip().startswith(("#", "//", ";", "location ")):
+            continue
+        if load := _LOAD.match(line):
+            yield "", load[1]
+            continue
+        if handed := _ENV_FILE.search(line):
+            yield "", handed[1]
+        key = found[1] if (found := _LINE_KEY.match(line)) else ""
+        for path in _named(line, any_path=_names_one(key)):
+            yield "", path  # the whole file is one service's
+        if variables:
+            yield from (("", word) for word in _WORD.findall(line) if _about(word))
+            yield from (("", value) for name, value in _SET.findall(line) if _is_variable(name, value))
+
+
+def is_settings(path: str) -> bool:
+    return path.endswith(SETTING_SUFFIXES)
+
+
+def secret_refs(path: str, text: str | None) -> set[tuple[str, str]]:
+    """Every (place, name) of a secret that the settings file ``path`` with ``text`` hands out."""
+    if not text or not is_settings(path):
+        return set()
+    data = _data(path, text) if path.endswith(_DATA_SUFFIXES) else None
+    if data is None:
+        return set(_lines(text, variables=path.endswith(_VARIABLE_SUFFIXES)))
+    return {found for document in data for found in _walk(document, "", "", held=False)}
