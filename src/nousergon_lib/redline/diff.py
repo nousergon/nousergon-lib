@@ -1084,14 +1084,21 @@ def lines_of(findings: Iterable[Finding]) -> list[int]:
 
 
 _TRAILER = re.compile(r"^[ \t]*Red-line[ \t]*:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
+#: A pull request's `Merge:` line. Unless it starts with `auto` or `agent`, it leaves the merge to a person.
+_MERGE = re.compile(r"^[ \t>*_-]*Merge[*_]*[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
+_BY_ITSELF = re.compile(r"[\s*_`]*(?:auto|agent)", re.IGNORECASE)
+_NAMED = re.compile(r"red[ -]lines?[ :]*((?:[1-5]\b(?:[\s,&+/]|and\b)*)+)", re.IGNORECASE)
 
 
 def declared(message: str) -> set[int]:
-    """Red lines a `Red-line:` trailer declares. A trailer naming no digit 1-5 counts as 3 (fail
-    closed: the author said it is on a red line)."""
+    """The red lines that a change's own text says it is on: a `Red-line:` trailer, or a `Merge:` line that leaves
+    the merge to a person (`Merge: owner, red line 1 (a new key)`). One that names no digit 1-5 counts as 3 (fail
+    closed: the author said that somebody has to decide)."""
     out: set[int] = set()
-    for group in _TRAILER.findall(message):
+    said: list[str] = _TRAILER.findall(message)
+    said += [" ".join(_NAMED.findall(group)) for group in _MERGE.findall(message)
+             if not _BY_ITSELF.match(group)]
+    for group in said:
         nums = {int(n) for n in re.findall(r"[1-5]", group)}
         out |= nums or {3}
     return out
-
