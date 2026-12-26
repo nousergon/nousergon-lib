@@ -81,23 +81,20 @@ import sys
 import urllib.error
 import urllib.parse
 from collections import Counter, defaultdict
-from collections.abc import Generator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Annotated, Literal, NoReturn, cast
+from typing import Annotated, Literal, NoReturn, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from nousergon_lib.github_http import api_json
 from nousergon_lib.github_repos import org_repos
+from nousergon_lib.pg_schema import transaction
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
 from nousergon_lib.step_log import step_log
-
-if TYPE_CHECKING:
-    from psycopg2.extensions import cursor as Cursor
 
 TOKEN_ENV = "GITHUB_BILLING_TOKEN"  # noqa: S105 - an env var NAME, not a secret
 DATABASE_URL_ENV = "DATABASE_URL"
@@ -342,18 +339,9 @@ def day_report(day: date, usage: DayUsage, daily_cap: int) -> dict[str, object]:
     }
 
 
-@contextmanager
-def _transaction(database_url: str) -> Generator[Cursor]:
-    import psycopg2
-
-    with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
-        cursor.execute("SET LOCAL statement_timeout = '30s'")
-        yield cursor
-
-
 def database_time(database_url: str) -> datetime:
     """The database's own clock, noted before GitHub is read."""
-    with _transaction(database_url) as cursor:
+    with transaction(database_url, COMPONENT) as cursor:
         cursor.execute("SELECT now()")
         row = cursor.fetchone()
     if row is None:
@@ -363,7 +351,7 @@ def database_time(database_url: str) -> datetime:
 
 def store_snapshot(database_url: str, taken: Snapshot, run_id: str) -> None:
     rows = [found.model_dump(mode="json") for found in taken.repositories.values()]
-    with _transaction(database_url) as cursor:
+    with transaction(database_url, COMPONENT) as cursor:
         cursor.execute(DDL)
         cursor.execute("INSERT INTO github_repository_snapshots VALUES (%s, %s, %s::jsonb)",
                        (taken.taken_at, run_id, json.dumps(rows)))
@@ -371,14 +359,14 @@ def store_snapshot(database_url: str, taken: Snapshot, run_id: str) -> None:
 
 def load_snapshots(database_url: str, start: date) -> list[Snapshot]:
     """The stored snapshots that days from ``start`` on can need."""
-    with _transaction(database_url) as cursor:
+    with transaction(database_url, COMPONENT) as cursor:
         cursor.execute(SNAPSHOTS, (datetime(start.year, start.month, start.day, tzinfo=timezone.utc),))
         return [snapshot(taken_at, rows) for taken_at, rows in cursor.fetchall()]
 
 
 def publish_rows(database_url: str, bucket: str, check_id: str, now: datetime) -> None:
     """Publish the stored last 90 days, including rows retained after a refused write."""
-    with _transaction(database_url) as cursor:
+    with transaction(database_url, COMPONENT) as cursor:
         cursor.execute("""SELECT day, total_minutes, (report->>'billed_minutes')::bigint,
             (report->>'daily_cap')::bigint FROM actions_usage_daily WHERE day > %s ORDER BY day""",
                        (now.date() - timedelta(days=90),))
@@ -393,7 +381,7 @@ def store(
 ) -> dict[date, str]:
     """Upsert every day's total and report in one transaction. Returns why each refused day was not stored."""
     refused: dict[date, str] = {}
-    with _transaction(database_url) as cursor:
+    with transaction(database_url, COMPONENT) as cursor:
         cursor.execute(DDL)
         for day, (total, report) in sorted(rows.items()):
             cursor.execute(UPSERT, (day, observed_at, run_id, total, json.dumps(report)))

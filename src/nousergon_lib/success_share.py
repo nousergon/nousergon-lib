@@ -63,7 +63,6 @@ import urllib.parse
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
@@ -78,6 +77,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, Str
 from nousergon_lib.cron import schedule_crons
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.github_http import api_json
+from nousergon_lib.pg_schema import transaction
 from nousergon_lib.required_env import required_env
 from nousergon_lib.retired_uses import Unit, from_release, loaded_units
 from nousergon_lib.run_check import ATTENTION_EXIT, Measurement, run_check
@@ -614,10 +614,7 @@ class _S3(Protocol):
 
 def store(database_url: str, read: Mapping[str, tuple[str, Days]], components: Sequence[str]) -> dict[str, dict[date, Row]]:
     """Put what was read into the table in one transaction, and return every stored day of ``components``."""
-    import psycopg2
-
-    with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
-        cursor.execute("SET LOCAL statement_timeout = '30s'")
+    with transaction(database_url, COMPONENT) as cursor:
         rows = load(cursor, components)
         for component, (schedule, days) in read.items():
             rows[component] = merge(rows[component], schedule, days)
