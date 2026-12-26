@@ -20,6 +20,12 @@ worker only when it is down, and only for `ROLLBACK_LIMIT` counted attempts. The
 waits as `stuck` or, when a release proven live minutes earlier now fails the same check,
 `host_fault`, and alarms on its own until it is resolved, superseded by a newer head or set aside.
 
+A candidate is proven in two phases, as Kubernetes separates `progressDeadlineSeconds` from
+`minReadySeconds`: readiness is observed at once and retried until `health_seconds` have elapsed,
+then the ready workers are soaked for `soak_seconds` (the same `health_seconds` when unset), and
+must still be the same process with the same links. Readiness that arrives within its deadline is
+not rolled back for having been slow.
+
 A release that goes bad after it was proven is watched for the time its configuration names
 (`Watch`): when two runs in a row end with its workers or its health
 bad, the release before it comes back, and the bad
@@ -254,6 +260,8 @@ class ReleasePin:
     group: str
     home: Path
     health_seconds: float
+    #: How long the ready workers are soaked before proof; None uses `health_seconds`.
+    soak_seconds: float | None = None
     #: How long after its activation the release is watched (`Watch`); 0: it is only reported.
     watch_seconds: float = 0
     package: str = ""
@@ -1195,17 +1203,32 @@ class Deployer:
             raise Unproven("health.report names another release than the current one")
         return Proof(release.name, links, self.boot_id.read_text().strip(), invocations)
 
-    def prove(self, release: Path) -> None:
-        """Record `release` as proven: the same units, enabled by the same links, and the same worker
-        invocations before and after the health window."""
-        window = self.pin(release).health_seconds
-        self.sleep(window)
-        first = self.observe(release)
-        self.sleep(window)
+    def prove(self, release: Path) -> float:
+        """Record `release` as proven: ready within `health_seconds`, then the same units, enabled by
+        the same links, and the same worker invocations after `soak_seconds` (or `health_seconds`
+        when unset). Returns how many seconds readiness took."""
+        pin = self.pin(release)
+        limit = pin.health_seconds
+        started = self.clock()
+        while True:
+            try:
+                first = self.observe(release)
+                break
+            except Drift:
+                raise
+            except Unproven as failure:
+                elapsed = self.clock() - started
+                if elapsed >= limit:
+                    raise failure
+                self.sleep(min(5, limit - elapsed))
+        ready_after = self.clock() - started
+        soak = limit if pin.soak_seconds is None else pin.soak_seconds
+        self.sleep(soak)
         last = self.observe(release)
         if last != first:
             raise Unproven("a worker restarted or a link changed during the health window")
         last.write(self.spec.root)
+        return float(ready_after)
 
     def held(self, release: Path) -> bool:
         """Whether `release` must never be started again: `<root>/held/<release>`, which pruning never
@@ -1669,13 +1692,20 @@ class Deployer:
             try:
                 point(root / "previous", origin)
                 self.converge(target, "always")
-                self.prove(target)
+                ready_after = self.prove(target)
             except Exception as failure:  # the one boundary: any failure is handed back
                 problem = reason(failure)
                 self.log("activate", "failed", release=target.name, reason=problem)
             else:
                 Activation.close(root)
-                self.log("activate", "ok", release=target.name, record="replaced deployer's")
+                self.log(
+                    "activate",
+                    "ok",
+                    release=target.name,
+                    record="replaced deployer's",
+                    ready_after_seconds=round(ready_after, 1),
+                    ready_limit_seconds=self.pin(target).health_seconds,
+                )
                 return None
         if origin is None:
             return f"{problem}; no release to hand back to"
@@ -1710,7 +1740,7 @@ class Deployer:
                 point(root / "current", release)
                 self.log("swap", "ok", release=release.name, previous=record.origin.name if record.origin else None)
                 self.converge(release, "reload" if reload and not resumed else "always")
-                self.prove(release)
+                ready_after = self.prove(release)
             except Exception as failure:  # the one boundary: any failure is rolled back.
                 problem = reason(failure)
                 self.log("activate", "failed", release=release.name, reason=problem)
@@ -1723,7 +1753,13 @@ class Deployer:
                 if seconds and record.origin and self.watchable(record):
                     Watch(release.name, record.origin.name, time.time() + seconds).write(root)
                 Activation.close(root)
-                self.log("activate", "ok", release=release.name)
+                self.log(
+                    "activate",
+                    "ok",
+                    release=release.name,
+                    ready_after_seconds=round(ready_after, 1),
+                    ready_limit_seconds=self.pin(release).health_seconds,
+                )
                 return None
         errors = self.restore(record)
         if reinstall and not errors:
