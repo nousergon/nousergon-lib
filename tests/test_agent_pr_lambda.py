@@ -50,7 +50,9 @@ def test_the_request_reaches_the_command_whole(asked):
     assert (asked.args.command, asked.args.head, asked.body) == ("push", "claude/fix", b"\x00commits")
     agent_pr_lambda.handler(REVIEW, CONTEXT)
     assert (asked.args.pull, asked.args.head, asked.args.verdict, asked.args.reviewer, asked.args.writer, asked.body) == (
-        7, "a" * 40, "FAIL", "openai", "anthropic", "Why.\n")
+        7, "a" * 40, "FAIL", "openai", ["anthropic"], "Why.\n")
+    agent_pr_lambda.handler({**REVIEW, "writer": ["anthropic", "deepseek"]}, CONTEXT)
+    assert asked.args.writer == ["anthropic", "deepseek"]
 
 
 @pytest.mark.parametrize("event", [{**MERGE, "config": "other.yaml"}, {**MERGE, "action": "request"}, {"action": "merge"}, {}])

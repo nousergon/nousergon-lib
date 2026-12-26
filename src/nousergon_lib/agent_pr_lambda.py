@@ -92,7 +92,7 @@ class Review(BaseModel):
     pull: int
     verdict: Literal["PASS", "FAIL"]
     reviewer: Family
-    writer: Family
+    writer: Family | Annotated[list[Family], Field(min_length=1)]
     body: str
 
 
@@ -152,7 +152,8 @@ def handler(event: Json, context: _Context) -> Json:
             _ = body.write_text(asked.body, encoding="utf-8")
             argv += [f"--body-file={body}"]
             argv += ([f"--title={asked.title}", *(["--draft"] if asked.draft else [])] if isinstance(asked, Open) else
-                     [f"--pull={asked.pull}", f"--verdict={asked.verdict}", f"--reviewer={asked.reviewer}", f"--writer={asked.writer}"])
+                     [f"--pull={asked.pull}", f"--verdict={asked.verdict}", f"--reviewer={asked.reviewer}",
+                      *(f"--writer={family}" for family in ([asked.writer] if isinstance(asked.writer, str) else asked.writer))])
         else:
             argv += [f"--pull={asked.pull}"]
         _ = agent_pr.main(argv)
