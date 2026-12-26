@@ -34,9 +34,9 @@ class _DeepInfraUsage(_Answer):
 
 
 class _DeepInfraChecklist(_Answer):
-    #: Cents. Negative is money ready to spend, positive is money owed.
+    #: Dollars, unlike the usage above. Negative is money ready to spend, positive is money owed.
     stripe_balance: float
-    #: Cents used since the latest invoice, not yet taken from ``stripe_balance``.
+    #: Dollars used since the latest invoice, not yet taken from ``stripe_balance``.
     recent: float
     suspended: bool
 
@@ -55,7 +55,7 @@ def deepinfra_balance(source: DeepInfraBalanceSource, secret: Secret) -> tuple[f
     """Dollars ready to spend, and whether DeepInfra has suspended the account. The usage since the latest
     invoice is taken off the credit, because DeepInfra takes it only when it invoices."""
     answer = _DeepInfraChecklist.model_validate_json(_get(DEEPINFRA_CHECKLIST_URL, secret(source.secret)))
-    return round((-answer.stripe_balance - answer.recent) / 100, 4), answer.suspended
+    return round(-answer.stripe_balance - answer.recent, 4), answer.suspended
 
 
 def deepinfra(source: DeepInfraSource, now: datetime, secret: Secret) -> float:
