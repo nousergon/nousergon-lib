@@ -43,7 +43,9 @@ its own schema by name and column.
 **The plan.** ``rows.json``, next to the check's verdict, has one row for each track that is open or closed within
 ``PLAN_KEEPS``, with its counts, and one for each of its sub-issues, in the track's order, with the ledger's state of it. A sub-issue
 that is not on the ledger is ``not started``; if it was closed it is ``dropped`` when GitHub says "not planned", and
-else ``waiting`` for proof. Every author's track counts, also one in ``ignored_authors``.
+else ``waiting`` for proof. Every author's track counts, also one in ``ignored_authors``. A track's ``rank`` is its place
+in the ``priorities`` file; it is null for a track the file leaves out, and for every track when the file can't be read,
+which also puts the books out of balance so that an unknown order never reads as no order.
 
 **What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
 the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
@@ -60,6 +62,7 @@ no model and writes nothing on GitHub. Needs the ``[postgres]`` extra.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import re
 import urllib.error
@@ -188,6 +191,9 @@ class Settings(BaseModel):
     #: Patterns of a link to a run record.
     run_records: tuple[re.Pattern[str], ...] = ()
     track_repository: str
+    #: The file in the track repository that ranks the tracks, one ``<rank>. #<track> ...`` line each. A track it
+    #: leaves out has no rank.
+    priorities: str | None = None
     quiet_hours: int = Field(gt=0)
     #: A track with more open items than this has to choose. It is shown, and stops nothing.
     track_items: int = Field(default=15, gt=0)
@@ -573,6 +579,33 @@ class GitHub:
                 return None
             raise
 
+    def text(self, path: str) -> str | None:
+        """A file's text, or ``None`` when the token may not read it or it is not there."""
+        self.reads += 1
+        try:
+            found, _ = self._read(path)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 404):
+                return None
+            raise
+        return base64.b64decode(cast("str", _json(found)["content"])).decode()
+
+
+_RANK = re.compile(r"^(\d+)\.\s+#(\d+)\b", re.MULTILINE)
+
+
+def read_ranks(github: GitHub, settings: Settings) -> dict[int, int] | None:
+    """Each listed track's rank by its issue number, ``{}`` with no file named, ``None`` when the file can't be read."""
+    if not settings.priorities:
+        return {}
+    text = github.text(f"/repos/{settings.org}/{settings.track_repository}/contents/{urllib.parse.quote(settings.priorities)}")
+    if text is None:
+        return None
+    ranks: dict[int, int] = {}
+    for found in _RANK.finditer(text):
+        _ = ranks.setdefault(int(found[2]), int(found[1]))  # a track listed twice keeps its higher place
+    return ranks
+
 
 @dataclass
 class Reading:
@@ -783,13 +816,14 @@ def _counts(items: Sequence[Thing], rows: Mapping[str, Row], now: datetime) -> d
 
 
 def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row], settings: Settings,
-         now: datetime) -> list[dict[str, object]]:
-    """The rows of the console's plan page, which reads them by name."""
+         now: datetime, ranks: Mapping[int, int] | None = None) -> list[dict[str, object]]:
+    """The rows of the console's plan page, which reads them by name. ``rank`` is null when unlisted or unknown."""
     places = {row.key: row for row in rows.values()}
     made: list[dict[str, object]] = []
     for track, items in tracks:
         made.append({"table": "track", "track": str(track.key), "title": track.title, "url": track.url,
                      "state": "open" if track.is_open else "closed", "due": track.due, "milestone": track.milestone,
+                     "rank": (ranks or {}).get(track.key.number),
                      "most": settings.track_items, **_counts(items, rows, now)})
         for order, item in enumerate(items, 1):
             row = rows.get(item.id) or places.get(item.key)
@@ -897,6 +931,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     with ThreadPoolExecutor(READERS) as pool:
         reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool)
         tracks = read_tracks(github, settings, now, pool)
+    ranks = read_ranks(github, settings)
     landed = merged(github, settings, now)
     broken: list[str] = []
     if connect:
@@ -907,14 +942,14 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
             broken = [f"{rows[item].key} has a break in its rows" for (item,) in cast("list[tuple[str]]", cursor.fetchall())]
     else:
         rows = {move.row.item: move.row for move in made}
-    wrong = broken + disagreements(reading, rows, settings)
+    wrong = broken + disagreements(reading, rows, settings) + (["the tracks' ranks can't be read"] if ranks is None else [])
     counts = figures(rows, now)
     print(json.dumps({"component": check_id, "step": "pass", "run_id": run_id, "first": since is None,
                       "repositories": len(covered), "reads": github.reads, "moves": len(made), **counts,
                       "tracks": len(tracks), "track_items": sum(len(items) for _, items in tracks),
                       "merged": len(landed),
                       "wrong": wrong}), flush=True)
-    store_rows(check_id, plan(tracks, rows, settings, now), bucket=bucket, now=now, publish=publish)
+    store_rows(check_id, plan(tracks, rows, settings, now, ranks), bucket=bucket, now=now, publish=publish)
     store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
     detail = f"does not balance: {', '.join(wrong[:NAMED])}" + (f" and {len(wrong) - NAMED} more" if len(wrong) > NAMED else "")
     ended = datetime.now(timezone.utc)
