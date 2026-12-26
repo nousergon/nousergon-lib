@@ -6,6 +6,7 @@ import io
 import json
 import re
 import urllib.error
+import urllib.parse
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -41,12 +42,13 @@ class World:
         self.asked: list[str] = []
         self.children: dict[int, list[dict[str, Any]]] = {}
         self.plans: list[list[dict[str, Any]]] = []
+        self.merges: list[Any] = []
 
     def add(self, repo: str, number: int, *, body: str = "", pull: bool = False) -> dict[str, Any]:
         item = {
             "node_id": f"{'PR' if pull else 'I'}_{repo}{number}", "number": number, "title": f"{repo} {number}", "milestone": None, "state": "open", "state_reason": None,
             "repository_url": f"https://api.github.com/repos/example/{repo}", "body": body, "user": {"login": "ann"},
-            "html_url": f"https://github.com/example/{repo}/{'pull' if pull else 'issues'}/{number}", "labels": [],
+            "author_association": "MEMBER", "html_url": f"https://github.com/example/{repo}/{'pull' if pull else 'issues'}/{number}", "labels": [],
             "created_at": iso(self.now), "updated_at": iso(self.now), "closed_at": None, "closed_by": None, "assignees": [],
             "sub_issues_summary": {"total": 0, "completed": 0}, "parent_issue_url": None,
             **({"pull_request": {"merged_at": None}} if pull else {})}
@@ -82,6 +84,10 @@ class World:
             raise urllib.error.HTTPError(path, 502, "secret text", Message(), None)
         if timeline := re.search(r"/repos/example/(\w+)/issues/(\d+)/timeline", path):
             return self.events[self.items[timeline[1], int(timeline[2])]["node_id"]], ""
+        if found := re.search(r"/search/issues\?q=org%3Aexample%20is%3Apr%20merged%3A%3E%3D([^&]+)", path):
+            day = urllib.parse.unquote(found[1])
+            merged = [item for item in self.items.values() if ((item.get("pull_request") or {}).get("merged_at") or "") >= day]
+            return {"incomplete_results": False, "items": merged}, ""
         repo = path.split("/")[3]
         since = re.search(r"since=([^\s&]+)", path)
         found = [item for (name, _), item in self.items.items() if name == repo
@@ -125,7 +131,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     world = World()
     monkeypatch.setattr(issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
-    monkeypatch.setattr(issue_ledger, "store_rows", lambda _id, rows, **_: world.plans.append(rows))
+    monkeypatch.setattr(issue_ledger, "store_rows", lambda _id, rows, *, name="rows", **_: (
+        world.plans if name == "rows" else world.merges).append(rows))
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
         {"full_name": f"example/{name}", "name": name, "archived": name == "past"} for name in ("a", "b", "plans", "old", "past")])
     return world
@@ -161,7 +168,7 @@ def test_finished_and_dropped_issues_leave_the_books_out_of_balance(world: World
     world.close(unproven)
     world.close(untouched)
     second = ledger.run()
-    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 14 requests")
+    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 15 requests")
     assert ledger.items() == {
         "a#1": ("done", None, pull["html_url"]), "a#2": ("done", None, "https://runs.example/42"),
         "a#3": ("done", None, praxis["html_url"]), "a#4": ("dropped", None, f"{dropped['html_url']}#said"),
@@ -354,6 +361,7 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
     world.label(held, "started")
     world.now += timedelta(hours=1)
     world.say(held, "Waiting for: the vendor until 2027-02-28")
+    held["body"] = "Why.\n\n**Done when:** it runs."
     skipped, unproven = world.add("a", 2), world.add("a", 3)
     for item in (skipped, unproven):
         world.close(item)
@@ -374,7 +382,8 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
     item = {"table": "item", "track": "plans#1"}
     assert world.plans[-1] == [
         {"table": "track", "track": "plans#1", "title": "plans 1", "url": track["html_url"], "state": "open",
-         "due": "2027-01-07", "milestone": "Week 1"},
+         "due": "2027-01-07", "milestone": "Week 1", "most": 15, "open": 2, "opened_7d": 4, "closed_7d": 2, "overdue": 0,
+         "no_finish_line": 1},
         {**item, "item": "b#1", "title": "b 1", "url": held["html_url"], "order": 1, "state": "waiting",
          "waits_for": "the vendor", "owner": "bob", "until": "2027-02-28", "moved_at": "2026-12-01T14:00:00+00:00"},
         {**item, "item": "a#1", "title": "a 1", "url": idle["html_url"], "order": 2, "state": "not started",
@@ -385,9 +394,21 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
          "waits_for": "proof: it was closed without the ledger", "owner": None, "until": None,
          "moved_at": "2026-12-01T14:00:00+00:00"},
         {"table": "track", "track": "plans#2", "title": "plans 2", "url": old["html_url"], "state": "closed",
-         "due": None, "milestone": None}]
+         "due": None, "milestone": None, "most": 15, "open": 0, "opened_7d": 0, "closed_7d": 0, "overdue": 0,
+         "no_finish_line": 0}]
     ledger.run(hours=24 * 7)
     assert [row["track"] for row in world.plans[-1] if row["table"] == "track"] == ["plans#1"]
+
+
+def test_a_merged_pull_request_is_missing_from_the_last_24_hours(world: World, ledger: Ledger) -> None:
+    pulls = [world.add(repo, 1, pull=True) for repo in ("a", "b")]
+    world.close(pulls[0], merged=True)
+    _ = ledger.run(20)
+    world.close(pulls[1], merged=True)
+    _ = ledger.run(1)
+    _ = ledger.run(5)
+    assert [[row["repo"] for row in rows] for rows in world.merges] == [["example/a"], ["example/b", "example/a"], ["example/b"]]
+    assert world.merges[-1][0]["merged_at"] == pulls[1]["pull_request"]["merged_at"]
 
 
 def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, ledger: Ledger) -> None:

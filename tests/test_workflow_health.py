@@ -90,6 +90,26 @@ def _push(conclusion: str | None = "success", age: float = 0.2, **changes: objec
             "created_at": _at(age), "updated_at": _at(age), **changes}
 
 
+def _event_run(event: str = "workflow_dispatch", conclusion: str | None = "success",
+               age: float = 0.2, **changes: object) -> dict[str, object]:
+    return {"event": event, "status": "completed", "conclusion": conclusion, "created_at": _at(age), **changes}
+
+
+def _event_runs(workflow_id: int) -> str:
+    return f"/actions/workflows/{workflow_id}/runs?per_page=10&exclude_pull_requests=true"
+
+
+def _with_workflow(replies: Replies, name: str, workflow_id: int, text: str) -> None:
+    workflows = cast("list[object]", cast("dict[str, object]", replies[LIST])["workflows"])
+    workflows.append(_workflow(id=workflow_id, path=f".github/workflows/{name}"))
+    cast("dict[str, object]", replies[LIST])["total_count"] = len(workflows)
+    tree = cast("list[object]", cast("dict[str, object]", replies[TREE])["tree"])
+    tree.append({"path": name, "type": "blob"})
+    replies[f"/contents/.github/workflows/{name}?ref=HEAD"] = _file(text)
+    replies[f"/actions/workflows/{workflow_id}/runs?event=push&branch=main&per_page=10&exclude_pull_requests=true"] = {
+        "total_count": 0, "workflow_runs": []}
+
+
 def _github(cron: str = DAILY, runs: list[tuple[float, str]] | None = None,
             pushes: list[dict[str, object]] | None = None, **changes: object) -> Replies:
     return {
@@ -120,6 +140,11 @@ def _get(replies: Replies) -> Callable[[str], object]:
                 assert "status" not in query
                 return {"total_count": len(reply),
                         "workflow_runs": copy.deepcopy(reply[:int(query["per_page"][0])])}
+            if "event" not in query and "status" not in query:
+                limit = int(query["per_page"][0])
+                found = [_event_run(conclusion=conclusion, age=age)
+                         for age, conclusion in sorted(reply)[:limit]]
+                return {"total_count": len(reply), "workflow_runs": found}
             return _run_page(cast("list[tuple[float, str]]", reply), path)
         return copy.deepcopy(reply)
     return get
@@ -180,6 +205,90 @@ def test_state_of_the_default_branch(
     assert "nightly.yml green" not in measured.detail
     if any(push["conclusion"] == "cancelled" for push in pushes) and state == "attention":
         assert "cancelled" in measured.detail and "time limit" in measured.detail
+
+
+def _dispatch_replies(name: str = "dispatch.yml", workflow_id: int = 8) -> Replies:
+    replies = _github()
+    _with_workflow(replies, name, workflow_id, "on:\n  workflow_dispatch:\n")
+    return replies
+
+
+def _row_for(rows: list[workflow_health.Row], name: str) -> workflow_health.Row:
+    return next(row for row in rows if row["origin"].endswith(f"/{name}"))
+
+
+def test_a_dispatched_workflow_whose_newest_run_succeeded_has_an_ok_row() -> None:
+    replies = _dispatch_replies()
+    replies[_event_runs(8)] = {"total_count": 1, "workflow_runs": [_event_run(age=3.0)]}
+    measured, rows = measure_repository(REPO, Repository(), _get(replies), NOW, DAY)
+    row = _row_for(rows, "dispatch.yml")
+    assert (measured.state, row["state"]) == ("ok", "ok")
+    assert "ran: workflow_dispatch succeeded 3.0 days ago" in row["detail"]
+    assert "1 ran" in measured.detail and "dispatch.yml" not in measured.detail
+
+
+def test_a_dispatched_workflow_whose_newest_run_failed_has_an_attention_row_and_the_repository_stays_ok() -> None:
+    replies = _dispatch_replies()
+    replies[_event_runs(8)] = {
+        "total_count": 1, "workflow_runs": [_event_run(conclusion="failure", age=3.0)]}
+    measured, rows = measure_repository(REPO, Repository(), _get(replies), NOW, DAY)
+    row = _row_for(rows, "dispatch.yml")
+    assert (measured.state, row["state"]) == ("ok", "attention")
+    assert "ran_red: workflow_dispatch failure 3.0 days ago" in row["detail"]
+    assert "1 ran_red" in measured.detail and "dispatch.yml ran_red:" in measured.detail
+
+
+@pytest.mark.parametrize("trigger", ["pull_request", "pull_request_target", "merge_group"])
+def test_a_workflow_for_pull_requests_gets_no_row_and_costs_no_extra_run_request(trigger: str) -> None:
+    replies = _dispatch_replies("pull.yml")
+    replies["/contents/.github/workflows/pull.yml?ref=HEAD"] = _file(f"on:\n  {trigger}:\n")
+    asked: list[str] = []
+
+    def get(path: str) -> object:
+        asked.append(path)
+        return _get(replies)(path)
+
+    _, rows = measure_repository(REPO, Repository(), get, NOW, DAY)
+    assert all(not row["origin"].endswith("/pull.yml") for row in rows)
+    assert _event_runs(8) not in asked
+
+
+@pytest.mark.parametrize("conclusion", ["cancelled", "skipped", "neutral", "stale"])
+def test_a_cancelled_newest_run_is_passed_over_for_the_one_before_it(conclusion: str) -> None:
+    replies = _dispatch_replies()
+    replies[_event_runs(8)] = {"total_count": 2, "workflow_runs": [
+        _event_run(conclusion=conclusion, age=0.2), _event_run(conclusion="success", age=1.2)]}
+    _, rows = measure_repository(REPO, Repository(), _get(replies), NOW, DAY)
+    row = _row_for(rows, "dispatch.yml")
+    assert row["state"] == "ok"
+    assert "workflow_dispatch succeeded 1.2 days ago" in row["detail"]
+
+
+def test_a_run_list_that_disagrees_with_its_count_makes_the_file_unknown() -> None:
+    replies = _dispatch_replies()
+    replies[_event_runs(8)] = {"total_count": 2, "workflow_runs": [_event_run()]}
+    measured, rows = measure_repository(REPO, Repository(), _get(replies), NOW, DAY)
+    row = _row_for(rows, "dispatch.yml")
+    assert (measured.state, row["state"]) == ("unknown", "error")
+    assert "unknown: could not be read" in row["detail"]
+
+
+def test_a_run_from_the_future_makes_a_dispatched_file_unknown() -> None:
+    replies = _dispatch_replies()
+    replies[_event_runs(8)] = {"total_count": 1, "workflow_runs": [_event_run(age=-2)]}
+    measured, rows = measure_repository(REPO, Repository(), _get(replies), NOW, DAY)
+    assert (measured.state, _row_for(rows, "dispatch.yml")["state"]) == ("unknown", "error")
+
+
+@pytest.mark.parametrize(("until", "accepted"), [(NOW.date(), True), (NOW.date() - timedelta(days=1), False)])
+def test_a_declared_dispatch_failure_is_known_until_its_day(until: date, accepted: bool) -> None:
+    replies = _dispatch_replies()
+    replies[_event_runs(8)] = {"total_count": 1, "workflow_runs": [_event_run(conclusion="failure")]}
+    measured, rows = measure_repository(REPO, Repository(known_failing={"dispatch.yml": until}),
+                                        _get(replies), NOW, DAY)
+    row = _row_for(rows, "dispatch.yml")
+    assert measured.state == "ok" and row["state"] == ("ok" if accepted else "attention")
+    assert ("known: workflow_dispatch failure" in row["detail"]) == accepted
 
 
 def _newest_success(age: float) -> dict[str, object]:

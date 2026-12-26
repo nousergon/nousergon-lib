@@ -26,6 +26,7 @@ github_app:
     push: {permissions: {contents: write}, repositories: [app]}
     open: {permissions: {pull_requests: write}, repositories: [app]}
     merge: {permissions: {contents: write}, repositories: [app]}
+    review: {permissions: {pull_requests: write}, repositories: [app]}
 """
 PULL = "/repos/acme/app/pulls/7"
 
@@ -55,6 +56,8 @@ class GitHub:
         self.posted: object = None
         self.open_pulls: list[object] = []
         self.comments: list[object] = []
+        self.reviews: list[object] = []
+        self.held: list[list[dict[str, object]]] = [[]]
 
     def __call__(self, method: str, path: str, token: str, body: object = None) -> tuple[object, str]:
         if method != "GET":
@@ -70,7 +73,10 @@ class GitHub:
                   "parameters": {"required_status_checks": [{"context": name} for name in self.required]}}]
         if self.queue:
             rules.append({"type": "merge_queue", "parameters": {}})
+        if path.endswith("event=pull_request&per_page=100"):
+            return {"workflow_runs": self.held.pop(0) if len(self.held) > 1 else self.held[0]}, ""
         for suffix, answer in {
+            "/pulls/7/reviews?per_page=100&page=1": self.reviews,
             "/pulls/7": self.pull,
             "/merge-async/u": {"status": "merged", "details": {"sha": "m"}},
             "/check-runs?filter=all&per_page=100": {"check_runs": self.runs},
@@ -265,7 +271,34 @@ def test_the_verdict_of_the_operators_reviewer_does_not_count(case, monkeypatch)
     case.github.pull["labels"] = [{"name": "complexity:mid"}]
     case.github.comments = [{"user": _user("robot[bot]"), "body": f"PASS at head {case.head}"}]
     assert case.run("merge")["reason"] == "review_missing"
+    review = {"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": "0" * 40}
+    case.github.reviews = [review, {**review, "user": _user("robot[bot]"), "commit_id": case.head}]
+    assert case.run("merge")["reason"] == "review_missing"
+    case.github.reviews = [{**review, "commit_id": case.head}]
+    assert case.run("merge")["outcome"] == "ok"
+    case.github.reviews = []
     case.github.comments.append({"user": _user("judge[bot]"), "body": f"PASS at head {case.head}"})
+    assert case.run("merge")["outcome"] == "ok"
+
+
+@pytest.mark.parametrize(("first", "then"), [
+    ("review APPROVED judge[bot]", "comment FAIL owner"),
+    ("review APPROVED judge[bot]", "comment FAIL judge[bot]"),
+    ("review APPROVED judge[bot]", "review DISMISSED judge[bot]"),
+    ("comment PASS judge[bot]", "review CHANGES_REQUESTED judge[bot]"),
+    ("comment PASS owner", "review CHANGES_REQUESTED judge[bot]"),
+])
+def test_an_older_pass_outlives_a_newer_fail_of_the_other_kind(case, monkeypatch, first, then):
+    monkeypatch.setenv("AGENT_PR_REVIEWERS", "judge[bot]")
+    case.github.pull["labels"] = [{"name": "complexity:mid"}]
+    for minute, (kind, said, who) in enumerate(map(str.split, (first, then))):
+        at = f"2027-01-01T00:0{minute}:00Z"
+        if kind == "review":
+            case.github.reviews.append({"user": _user(who), "state": said, "commit_id": case.head, "submitted_at": at})
+        else:
+            case.github.comments.append({"user": _user(who), "body": f"{said} at head {case.head}", "created_at": at, "updated_at": at})
+    assert case.run("merge")["reason"] == "review_missing"
+    case.github.comments.append({"user": _user("owner"), "body": f"PASS at head {case.head}", "created_at": "2027-01-02", "updated_at": "2027-01-02"})
     assert case.run("merge")["outcome"] == "ok"
 
 
@@ -465,3 +498,67 @@ def test_a_rule_of_github_raises_the_functions_alarm(case, push, tmp_path):
     hook.chmod(0o755)
     push.commit("one")
     assert push("claude/fix")["reason"] == "push_refused_by_github"
+
+
+# ── review ───────────────────────────────────────────────────────────────────
+
+RERUN = ("POST", "/repos/acme/app/actions/runs/9/rerun", {})
+
+
+def _held(number: int, status: str, conclusion: str | None, path: str = agent_pr.HOLDS) -> dict[str, object]:
+    return {"id": number, "path": path, "status": status, "conclusion": conclusion}
+
+
+@pytest.fixture
+def review(case, tmp_path, capsys):
+    """``review(verdict, ...)`` writes a review of the pull request's commit and returns the last step's record."""
+    (tmp_path / "review.md").write_text("Reads well.\n")
+    case.github.pull["head"] = {**case.github.pull["head"], "ref": "claude/fix"}
+    case.github.pull["user"] = _user("robot[bot]")
+
+    def run(verdict: str = "PASS", *, head: str = case.head, reviewer: str = "openai", writer: str = "anthropic") -> dict[str, object]:
+        agent_pr.main(["review", f"--config={tmp_path}/app.yaml", "--repo=app", "--pull=7", f"--head={head}", f"--verdict={verdict}",
+                       f"--reviewer={reviewer}", f"--writer={writer}", f"--body-file={tmp_path}/review.md"])
+        return json.loads(capsys.readouterr().out.splitlines()[-1])
+
+    return run
+
+
+@pytest.mark.parametrize(("verdict", "event"), [("PASS", "APPROVE"), ("FAIL", "REQUEST_CHANGES")])
+def test_a_review_counts_for_another_commit(case, review, verdict, event):
+    assert review(verdict)["outcome"] == "ok"
+    assert case.github.writes == [("POST", "/repos/acme/app/pulls/7/reviews", {
+        "commit_id": case.head, "event": event, "body": f"{verdict} at head {case.head}\n\nReads well.\n"})]
+    assert review(head="0" * 40)["reason"] == "head_moved"
+
+
+@pytest.mark.parametrize(("who", "reason"), [
+    ({"reviewer": "anthropic"}, "reviewer_is_of_the_writers_family"),
+    ({"reviewer": "anthropic", "writer": "deepseek"}, "branch_names_another_writer"),
+])
+def test_a_family_passes_its_own_change(case, review, who, reason):
+    assert review(**who)["reason"] == reason
+    assert case.github.writes == []
+
+
+def test_a_session_gives_its_change_the_branch_name_of_another_family(case, review):
+    case.github.pull["user"] = _user("owner")
+    assert review()["reason"] == "agent_branch_opened_by_no_app"
+    case.github.pull["head"]["ref"] = "fix/by-hand"
+    assert review()["outcome"] == "ok"
+
+
+@pytest.mark.parametrize(("verdict", "runs", "said", "again"), [
+    ("PASS", [[_held(9, "completed", "failure"), _held(8, "completed", "success")]], "started", True),
+    # It still runs and may have read the reviews before this one came.
+    ("PASS", [[_held(9, "in_progress", None)], [_held(9, "completed", "failure")]], "started", True),
+    ("PASS", [[_held(9, "in_progress", None)], [_held(9, "completed", "success")]], "agrees", False),
+    # The review before this one had passed.
+    ("FAIL", [[_held(9, "completed", "success")]], "started", True),
+    ("FAIL", [[_held(9, "completed", "failure")]], "agrees", False),
+    ("PASS", [[_held(9, "completed", "failure", "ci.yml")]], "no_check", False),
+])
+def test_the_check_shows_another_verdict_than_the_newest_review(case, review, verdict, runs, said, again):
+    case.github.held = runs
+    assert review(verdict)["run"] == said
+    assert (RERUN in case.github.writes) is again

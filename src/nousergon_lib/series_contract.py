@@ -1,31 +1,26 @@
 """
 series_contract.py — L2 per-series data-contract validation gates.
 
-**Why this exists.** alpha-engine-config#2456 (L2 of the market-value-
-integrity framework, alpha-engine-config#1277). L1 (``artifact_freshness``,
-this package) answers "did the artifact land at all, on time" — an
-ARTIFACT-shaped question. L2 answers a SERIES-shaped question that L1
-structurally cannot: "is the price series itself internally sound" —
-schema-correct, sane, not stale per-symbol, gap-free against the real NYSE
-calendar, free of unexplained outsized moves, and date-ordered. Same
-governing principle as L1: no number a human trades on should be trusted
-unless it has passed a gate.
+**Why this exists.** :mod:`nousergon_lib.artifact_freshness` (L1, this
+package) answers an ARTIFACT-shaped question: "did the artifact land at
+all, on time". L2 answers a SERIES-shaped question L1 structurally cannot:
+"is the price series itself internally sound" — schema-correct, sane, not
+stale per-symbol, gap-free against the real NYSE calendar, free of
+unexplained outsized moves, and date-ordered. Same governing principle as
+L1: no number a human trades on should be trusted unless it has passed a
+gate.
 
-**Proximate trigger.** alpha-engine-config#1276 — a bad SPY close silently
-entered the settled store because nothing checked it against the prior
-history at write time in a calendar-aware way. ``nousergon-data``'s
-``validators/price_validator.py`` already covers schema-adjacent OHLC/
-sanity/volume checks at write time (``validate_today_row``) and a NAIVE
-calendar-DAY gap check on full history (``validate_parquet``'s
-``MAX_GAP_TRADING_DAYS`` logic) — the gap check doesn't consult a real
-trading calendar, so a gap that happens to straddle a holiday can dodge it,
-it has no explicit duplicate/out-of-order date check, and its outlier
-threshold is a fixed 50% rather than scaled to the series' own realized
-volatility. This module supplies exactly those three gaps as reusable,
-calendar-aware, vol-scaled primitives — plus schema/sanity/staleness
-checks with the same structured-result contract — so every repo that reads
-price series (data, predictor, backtester) can share one validation
-substrate instead of re-deriving calendar/vol logic per repo.
+**Why a dedicated module.** A schema-adjacent OHLC/sanity/volume check and
+a NAIVE calendar-DAY gap check miss three things: the gap check does not
+consult a real trading calendar, so a gap that happens to straddle a
+holiday can dodge it; there is no explicit duplicate/out-of-order date
+check; and a fixed outlier threshold is not scaled to the series' own
+realized volatility. This module supplies exactly those three gaps as
+reusable, calendar-aware, vol-scaled primitives — plus
+schema/sanity/staleness checks with the same structured-result contract —
+so every repo that reads price series (data, predictor, backtester) can
+share one validation substrate instead of re-deriving calendar/vol logic
+per repo.
 
 **Public surface — the six L2 gates, each returning a
 :class:`GateResult`:**
@@ -42,8 +37,7 @@ substrate instead of re-deriving calendar/vol logic per repo.
   stale because the producer silently stopped updating one symbol).
 - :func:`check_continuity` — calendar-aware: no missing NYSE trading
   days between the series' first and last observation, cross-referenced
-  against :mod:`krepis.trading_calendar`. This is the check that would
-  have caught the 2026-06-24 gap referenced in the parent epic.
+  against :mod:`krepis.trading_calendar`.
 - :func:`check_outlier` — dynamic: flags ``|move| > n_sigma × trailing
   realized volatility`` rather than a fixed percentage. See
   :data:`DEFAULT_OUTLIER_N_SIGMA` for the sizing rationale.
@@ -57,24 +51,23 @@ text to route through the existing flow-doctor convention (see below).
 
 **Alarming.** This module is pure — no logging, no network calls, no
 flow-doctor coupling — mirroring :mod:`nousergon_lib.artifact_freshness`'s
-"pure probe, caller alerts" split. Consumers already running inside a
-flow-doctor-initialized entrypoint (``setup_logging(...,
-flow_doctor_yaml=...)`` at module import time — see
-``nousergon-data/weekly_collector.py``) alarm by calling
+split of a pure probe from caller-side alerts. A consumer already running
+inside a flow-doctor-initialized entrypoint (``setup_logging(...,
+flow_doctor_yaml=...)`` at module import time) alarms by calling
 ``logger.error(...)`` with :attr:`SeriesContractReport.summary`; flow-
 doctor's ERROR-level log handler captures it automatically and fans out
 per the entrypoint's ``flow-doctor.yaml`` (email / GitHub issue / S3
-changelog / Telegram via :mod:`nousergon_lib.flow_doctor_fleet`). Contexts
-without an initialized singleton (a Lambda) should call
+changelog / Telegram via :mod:`nousergon_lib.flow_doctor_fleet`). A
+context without an initialized singleton (a Lambda) should call
 ``notify_via_flow_doctor`` / the ``flow_doctor_fleet`` helpers directly.
 This module does not duplicate either path.
 
 **Quarantine.** A gate failure means: do not promote the datum into the
 settled store. :func:`quarantine_decision` is the pure reducer callers use
 to decide whether to skip the write; the actual skip/continue wiring is
-caller-side (see ``nousergon-data/builders/daily_append.py``'s
-``validate_today_row`` call site, which this module supplements rather
-than replaces for the checks ``price_validator`` already owns).
+caller-side (a write-time validation call site, which this module
+supplements rather than replaces for the checks a write-time validator
+already owns).
 """
 
 from __future__ import annotations
@@ -201,28 +194,26 @@ DEFAULT_BLOCK_GATES: frozenset[GateName] = frozenset({
     "calendar_monotonic",
 })
 
-# ── Outlier sizing (issue's gotcha) ──────────────────────────────────────────
+# ── Outlier sizing ───────────────────────────────────────────────────────────
 # The threshold must be sized against the series' OWN historical realized
-# volatility distribution, not a fixed percentage — a fixed % (the
-# ``price_validator.MAX_DAILY_RETURN=0.50`` this module supplements) is
-# either too loose for a low-vol name (SPY rarely moves 50% intraday-close-
-# to-close, so a real 15% gap-down on a shock day sails under a 50%
-# threshold undetected) or too tight for a high-vol name (a leveraged/small-
-# cap name can legitimately move >50% on a real catalyst). Scaling by
-# trailing realized vol makes the threshold self-calibrating per series.
+# volatility distribution, not a fixed percentage — a fixed % is either too
+# loose for a low-vol name (SPY rarely moves 50% close-to-close, so a real
+# 15% gap-down on a shock day sails under a 50% threshold undetected) or too
+# tight for a high-vol name (a leveraged/small-cap name can legitimately move
+# >50% on a real catalyst). Scaling by trailing realized vol makes the
+# threshold self-calibrating per series.
 #
-# N=6 is the conservative default the issue's gotcha asks for: sized against
-# a normal-ish daily-return distribution, a 6-sigma move has a vanishingly
-# small false-positive rate under normal trading, so the gate only fires on
-# moves at the extreme tail — not every elevated-vol day. Genuine large
-# moves (earnings surprises, FOMC-day repricings, guidance cuts) DO
-# sometimes clear 6 sigma — that's a real quarantine-and-alarm case, not a
-# false positive — but a 6-sigma bar is deliberately looser than a naive
-# "3-sigma" statistical-outlier convention, which would false-positive on a
-# meaningful fraction of ordinary earnings reactions and train operators to
-# ignore the alarm (the exact operational nuisance the issue's gotcha warns
-# against). Tune per-series via ``n_sigma`` if a name's realized behavior
-# warrants it; this default is a starting point, not a universal constant.
+# N=6 is a conservative default, sized against a normal-ish daily-return
+# distribution: a 6-sigma move has a vanishingly small false-positive rate
+# under normal trading, so the gate only fires on moves at the extreme tail
+# — not every elevated-vol day. Genuine large moves (earnings surprises,
+# FOMC-day repricings, guidance cuts) DO sometimes clear 6 sigma — that's a
+# real quarantine-and-alarm case, not a false positive — but a 6-sigma bar
+# is deliberately looser than a naive 3-sigma statistical-outlier convention,
+# which would false-positive on a meaningful fraction of ordinary earnings
+# reactions and train operators to ignore the alarm. Tune per-series via
+# ``n_sigma`` if a name's realized behavior warrants it; this default is a
+# starting point, not a universal constant.
 DEFAULT_OUTLIER_N_SIGMA: float = 6.0
 
 # Trailing window (trading days) for the realized-volatility estimate the
@@ -322,9 +313,9 @@ class QuarantineDecision:
             effective block set — the caller MUST NOT promote this
             datum into the settled store.
         alarm: ``True`` iff at least one gate failed at all (block or
-            warn) — the caller SHOULD alarm even when not quarantining,
-            per the issue's "quarantine + alarm, do not sit silent"
-            requirement for every gate failure.
+            warn) — the caller SHOULD alarm even when not quarantining:
+            every gate failure requires quarantine and an alarm, never
+            silence.
         blocking_gates / warning_gates: Gate names partitioned by the
             effective severity used for this decision.
         message: Alarm text ready to pass to ``logger.error(...)`` (or
@@ -348,11 +339,9 @@ def quarantine_decision(
 
     ``block_gates`` overrides which failing gates trigger quarantine
     (default :data:`DEFAULT_BLOCK_GATES`); every OTHER failing gate
-    still alarms, it just doesn't refuse the write — mirrors
-    ``validators/price_validator.py``'s block/warn severity split so a
-    caller can upgrade e.g. ``outlier`` to block during a known-quiet
-    observation window, matching that module's
-    ``DAILY_APPEND_BLOCK_ANOMALY_TYPES`` escape hatch.
+    still alarms, it just doesn't refuse the write. This keeps the
+    block/warn severity split while letting a caller upgrade e.g.
+    ``outlier`` to block during a known-quiet observation window.
     """
     block_set = frozenset(block_gates)
     blocking: tuple[GateName, ...] = tuple(
@@ -387,8 +376,7 @@ def check_schema(
     dtype containing non-numeric values) both fail. An all-NaN numeric
     column passes THIS gate (NaN-ness is a sanity/coverage question,
     not a schema question) — :func:`check_sanity` catches non-positive
-    values, and NaN already fails ``price_validator``'s
-    ``nan_or_inf``-class checks for the feature surface.
+    values, leaving NaN-ness to coverage checks elsewhere.
     """
     missing = [c for c in required_fields if c not in df.columns]
     if missing:
@@ -549,16 +537,15 @@ def check_continuity(
     Cross-references the expected trading-day set — every date ``d``
     with ``krepis.trading_calendar.is_trading_day(d)`` between the
     series' min and max index date, inclusive — against the dates
-    actually present. This is calendar-aware in a way
-    ``price_validator.validate_parquet``'s ``MAX_GAP_TRADING_DAYS``
-    logic is not: that check flags a run of >5 CALENDAR days between
-    consecutive rows, which both under- and over-fires relative to the
-    real NYSE calendar (a holiday-adjacent single missing trading day
-    can produce a calendar-day gap short enough to dodge the flag; a
-    multi-holiday stretch can trip it even though every real trading
-    day is present). This gate instead builds the exact expected set
-    and reports the exact missing dates — the check that would have
-    caught the 2026-06-24 gap referenced in the parent epic.
+    actually present. This is calendar-aware in a way a naive
+    calendar-day gap check is not: a threshold in CALENDAR days both
+    under- and over-fires relative to the real NYSE calendar (a
+    holiday-adjacent single missing trading day can produce a
+    calendar-day gap short enough to dodge the flag; a multi-holiday
+    stretch can trip it even though every real trading day is present).
+    This gate instead builds the exact expected set and reports the exact
+    missing dates, so a missing trading day that straddles a holiday is
+    still caught.
 
     Only trading days are expected — weekends and NYSE holidays are
     correctly absent and never reported as gaps.
@@ -617,13 +604,12 @@ def check_outlier(
     """Flag ``|move| > n_sigma × trailing realized volatility``.
 
     Deliberately NOT a fixed-percentage threshold (see
-    :data:`DEFAULT_OUTLIER_N_SIGMA` for the sizing rationale the
-    issue's gotcha asks for). Trailing realized vol is the rolling
-    stdev of daily simple returns over ``vol_window`` trading days,
-    computed causally (each day's threshold uses only PRIOR days' vol,
-    never including the day itself) so a huge move cannot inflate its
-    own detection threshold — the classic self-defeating-outlier-
-    detector bug.
+    :data:`DEFAULT_OUTLIER_N_SIGMA` for the sizing rationale). Trailing
+    realized vol is the rolling stdev of daily simple returns over
+    ``vol_window`` trading days, computed causally (each day's threshold
+    uses only PRIOR days' vol, never including the day itself) so a huge
+    move cannot inflate its own detection threshold — the classic
+    self-defeating-outlier-detector bug.
 
     Abstains (``ok=True`` with an explanatory reason, no violation
     reported) when there are fewer than ``min_observations`` trailing

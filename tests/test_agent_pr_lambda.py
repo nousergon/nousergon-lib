@@ -17,6 +17,8 @@ from nousergon_lib import agent_pr, agent_pr_lambda
 MERGE = {"action": "merge", "repo": "app", "pull": 7, "head": "a" * 40}
 OPEN = {"action": "open", "repo": "app", "head": "fix", "title": "Fix it", "body": "Why.\n", "draft": True}
 PUSH = {"action": "push", "repo": "app", "head": "claude/fix", "bundle": base64.b64encode(b"\x00commits").decode()}
+REVIEW = {"action": "review", "repo": "app", "pull": 7, "head": "a" * 40, "verdict": "FAIL", "reviewer": "openai",
+          "writer": "anthropic", "body": "Why.\n"}
 CONTEXT = SimpleNamespace(aws_request_id="request-1", client_context=None, invoked_function_arn="arn:aws:lambda:r:1:function:ask")
 
 
@@ -29,7 +31,7 @@ def asked(monkeypatch):
 
     def main(argv):
         seen.args = agent_pr._arguments(argv)
-        seen.body = (Path(seen.args.body_file).read_text() if argv[0] == "open"
+        seen.body = (Path(seen.args.body_file).read_text() if argv[0] in ("open", "review")
                      else Path(seen.args.bundle).read_bytes() if argv[0] == "push" else None)
         print('{"step": "token", "outcome": "ok"}')
         print(json.dumps(seen.last))
@@ -46,6 +48,9 @@ def test_the_request_reaches_the_command_whole(asked):
     assert (asked.args.head, asked.args.title, asked.body, asked.args.draft) == ("fix", "Fix it", "Why.\n", True)
     agent_pr_lambda.handler(PUSH, CONTEXT)
     assert (asked.args.command, asked.args.head, asked.body) == ("push", "claude/fix", b"\x00commits")
+    agent_pr_lambda.handler(REVIEW, CONTEXT)
+    assert (asked.args.pull, asked.args.head, asked.args.verdict, asked.args.reviewer, asked.args.writer, asked.body) == (
+        7, "a" * 40, "FAIL", "openai", "anthropic", "Why.\n")
 
 
 @pytest.mark.parametrize("event", [{**MERGE, "config": "other.yaml"}, {**MERGE, "action": "request"}, {"action": "merge"}, {}])
@@ -77,6 +82,13 @@ def test_a_caller_that_may_only_push_and_open_merges(asked, monkeypatch, alias, 
     said = {event["action"]: agent_pr_lambda.handler(event, context) for event in (PUSH, OPEN, MERGE)}
     assert [action for action, last in said.items() if last["outcome"] == "ok"] == answered
     assert all(last == asked.last or last["reason"] == "not_for_this_caller" for last in said.values())
+
+
+def test_a_session_writes_under_the_name_of_another_model_family(asked, monkeypatch):
+    monkeypatch.setenv("AGENT_PR_ALIASES", '{"$LATEST": {"commands": ["push", "open", "merge"], "branches": ["claude/"]}}')
+    assert agent_pr_lambda.handler({**PUSH, "head": "claude/fix"}, CONTEXT)["outcome"] == "ok"
+    assert agent_pr_lambda.handler({**PUSH, "head": "codex/fix"}, CONTEXT)["reason"] == "not_for_this_caller"
+    assert agent_pr_lambda.handler(MERGE, CONTEXT)["outcome"] == "ok"
 
 
 @pytest.mark.parametrize("event", ["push", "open"])

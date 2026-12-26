@@ -70,3 +70,12 @@ def reviewed_at(head: str, comments: Iterable[tuple[str, str]], may_judge: Calla
     ``may_judge`` says whose word counts."""
     said = [found[1] for login, text in comments if (found := VERDICT.match(text)) and found[2] == head and may_judge(login)]
     return said[-1:] == ["PASS"]
+
+
+def may_judge(repo_get: Callable[[str], object], login: str) -> bool:
+    """Whether this person can write to the repository, so that their verdict counts for :func:`reviewed_at`.
+    ``repo_get`` reads a path under the repository's GitHub API root and returns the decoded answer. A comment's
+    ``author_association`` can't say it: GitHub shows a member whose membership is private as an outsider to a
+    token that may not list members."""
+    answer = repo_get(f"collaborators/{login}/permission")
+    return isinstance(answer, dict) and cast(dict[str, object], answer).get("permission") in ("admin", "write")
