@@ -346,6 +346,23 @@ def test_an_incomplete_upload_is_skipped_and_never_fails_the_run(
     assert whole not in out and '"detail": "0 loaded, 1 already loaded, 1 incomplete skipped"' in out
 
 
+def test_a_fault_that_is_over_by_morning_is_never_seen(
+    db: Connection, bucket: object, server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    old, over, still = (now - hours * HOUR for hours in (30, 5, 2))
+    faults = [fault(name, at, state="closed" if closed else "open", closed_at=iso(closed) if closed else None,
+                    close_reason="cleared" if closed else None)
+              for name, at, closed in (("old", old, old + HOUR), ("over", over, over + HOUR), ("still", still, None),
+                                       ("ended", old, over))]
+    events = [event(name, name, at) for name, at in (("old", old), ("over", over), ("still", still), ("ended", old))]
+    _ = _upload(bucket, now - HOUR, files(now - 31 * HOUR, events, faults))
+    assert _run(monkeypatch, server)[:2] == (0, "ok")
+    rows = json.loads(bucket.get_object(Bucket=BUCKET, Key="ops/checks/alerts-catalog-load/recent.json")["Body"].read())["rows"]
+    assert [(row["condition"], row["closed_at"], row["close_reason"]) for row in rows] == [
+        ("still", None, None), ("over", (over + HOUR).isoformat(), "cleared"), ("ended", over.isoformat(), "cleared")]
+
+
 def test_a_failed_run_logs_a_fixed_reason_never_the_rejected_row_and_the_next_run_still_loads(
     db: Connection, bucket: object, server: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
