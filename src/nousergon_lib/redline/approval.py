@@ -1,25 +1,28 @@
-"""Whether each pull request of a GitHub event that is on a red line has the owner's approval.
+"""Whether each pull request of a GitHub event has the review it needs and, on a red line, the owner's approval.
 
-    python -m nousergon_lib.redline.approval --approver LOGIN [--report]
+    python -m nousergon_lib.redline.approval --approver LOGIN [--reviewer LOGIN] [--report]
 
 Runs in GitHub Actions on ``pull_request`` and ``merge_group``, on the commit GitHub tests, in a checkout
 with full history. It needs ``GITHUB_TOKEN`` with read access to pull requests. It prints one JSON line
 per pull request: its number and head, the ``result`` and the findings.
 
-- ``ordinary``: not a red line.
-- ``approved``: a red line that ``--approver`` approved at this exact head.
+- ``ordinary``: not a red line, and either small enough to land without a review or no ``--reviewer`` was given.
+- ``reviewed``: not a red line, and ``--reviewer`` approved it at this exact head.
+- ``needs_review``: ``--reviewer`` hasn't. :func:`~nousergon_lib.merge_policy.review_required` says which change
+  needs it; a red line does too, and the owner is asked after it.
+- ``approved``: a red line that ``--approver`` approved at this exact head, with a comment ``approve SHA``.
 - ``needs_approval``: a red line without that. A new commit needs a new approval.
-- ``wrong_author``: a red line opened by the approver. GitHub lets nobody approve their own pull request,
-  so it has to be opened by a bot account.
 - ``unreadable``: the event or GitHub's answer could not be read, so nobody knows whether it was approved.
 
 A change is a red line also when its rules or its content can't be read, so the owner can still let it in.
 
-Exit 0 when every result is ``ordinary`` or ``approved``, else 1. ``--report`` prints the same and always
+Exit 0 when every result is ``ordinary``, ``reviewed`` or ``approved``, else 1. ``--report`` prints the same and always
 exits 0: use it to see what the check would stop.
 
-The approval is GitHub's own review record, and the check trusts it. It stops mistakes and automation, not
-a program that acts under the approver's login.
+The approval is a comment and no review, because GitHub says of a comment whether an App wrote it for the
+approver, and because nobody may review a pull request that was opened with their own login. A comment that an
+App wrote or that was edited is no approval: somebody else may have written its words. A program that holds the
+approver's own login still looks like them. A comment starts no check: run this one again after it.
 """
 
 from __future__ import annotations
@@ -32,11 +35,12 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Annotated, Literal, NamedTuple
+from typing import Annotated, Literal, NamedTuple, cast
 
 from pydantic import BaseModel, StringConstraints, TypeAdapter
 
 from nousergon_lib.github_http import api_json
+from nousergon_lib.merge_policy import complexity_of, review_required
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline.git import classify_change
 from nousergon_lib.redline.policy import policy_at
@@ -44,7 +48,7 @@ from nousergon_lib.redline.policy import policy_at
 Sha = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
 #: GitHub's answer to an API path, with its ``Link`` header.
 Get = Callable[[str], tuple[object, str]]
-Result = Literal["ordinary", "approved", "needs_approval", "wrong_author", "unreadable"]
+Result = Literal["ordinary", "reviewed", "approved", "needs_review", "needs_approval", "unreadable"]
 
 
 class _User(BaseModel):
@@ -56,6 +60,20 @@ class Review(BaseModel):
     user: _User | None
     state: str
     commit_id: str | None
+    submitted_at: str | None = None
+
+
+class Comment(BaseModel):
+    user: _User | None
+    body: str
+    created_at: str
+    updated_at: str
+    #: The App that wrote it with the user's login; None: the user did.
+    performed_via_github_app: object | None
+
+
+class _Label(BaseModel):
+    name: str
 
 
 class _Ref(BaseModel):
@@ -66,7 +84,7 @@ class _Ref(BaseModel):
 class Pull(BaseModel):
     number: int
     state: str
-    user: _User | None
+    labels: list[_Label]
     base: _Ref
     head: _Ref
 
@@ -93,24 +111,41 @@ class Tested(NamedTuple):
 
 
 _REVIEWS = TypeAdapter(list[Review])
+_COMMENTS = TypeAdapter(list[Comment])
 _PULLS = TypeAdapter(list[Pull])
 #: Votes. A comment leaves the reviewer's last vote as it was.
-_VOTES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
+VOTES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
 
 
-def approved(reviews: Iterable[Review], head: str, approver: str) -> bool:
-    """Whether ``approver``'s last vote approves exactly ``head``. GitHub lists reviews oldest first."""
-    votes = [r for r in reviews if r.user is not None and r.user.login == approver and r.state in _VOTES]
+def said_yes(comments: Iterable[Comment], head: str, approver: str) -> bool:
+    """Whether ``approver``'s login wrote ``approve`` and exactly this commit, not through an App, and unedited since."""
+    return any(c.user is not None and c.user.login == approver and c.performed_via_github_app is None
+               and c.created_at == c.updated_at and c.body.strip().lower() == f"approve {head}" for c in comments)
+
+
+def approved(reviews: Iterable[Review], head: str, reviewer: str) -> bool:
+    """Whether ``reviewer``'s last vote approves exactly ``head``. GitHub lists reviews oldest first."""
+    votes = [r for r in reviews if r.user is not None and r.user.login == reviewer and r.state in VOTES]
     return bool(votes) and votes[-1].state == "APPROVED" and votes[-1].commit_id == head
 
 
-def _reviews(get: Get, repo: str, number: int) -> Iterator[Review]:
+def _rows(get: Get, path: str) -> Iterator[object]:
     more, page = True, 0
     while more:
         page += 1
-        rows, link = get(f"/repos/{repo}/pulls/{number}/reviews?per_page=100&page={page}")
-        yield from _REVIEWS.validate_python(rows)
+        rows, link = get(f"{path}?per_page=100&page={page}")
+        yield rows
         more = 'rel="next"' in link
+
+
+def reviews_of(get: Get, repo: str, number: int) -> Iterator[Review]:
+    for rows in _rows(get, f"/repos/{repo}/pulls/{number}/reviews"):
+        yield from _REVIEWS.validate_python(rows)
+
+
+def _comments(get: Get, repo: str, number: int) -> Iterator[Comment]:
+    for rows in _rows(get, f"/repos/{repo}/issues/{number}/comments"):
+        yield from _COMMENTS.validate_python(rows)
 
 
 def _parents(root: Path, commit: str) -> tuple[str, str]:
@@ -161,26 +196,28 @@ def _findings(root: Path, name: str, pull: Tested) -> list[str]:
     return [f.text() for f in found]
 
 
-def judge(pull: Tested, get: Get, root: Path, repo: str, approver: str) -> tuple[Result, list[str]]:
+def judge(pull: Tested, get: Get, root: Path, repo: str, approver: str, reviewer: str | None) -> tuple[Result, list[str]]:
     """The result for one pull request, with the text of each finding."""
     now = Pull.model_validate(get(f"/repos/{repo}/pulls/{pull.number}")[0])
     if now.head.sha != pull.head:
         raise ValueError("the pull request has moved on from the tested head")
     found = _findings(root, repo.rsplit("/", 1)[-1], pull)
+    needs = reviewer is not None and review_required(complexity_of(label.name for label in now.labels), red_line=bool(found))
+    if reviewer is not None and needs and not approved(reviews_of(get, repo, pull.number), pull.head, reviewer):
+        return "needs_review", found
     if not found:
-        return "ordinary", found
-    if now.user is not None and now.user.login == approver:
-        return "wrong_author", found
-    return "approved" if approved(_reviews(get, repo, pull.number), pull.head, approver) else "needs_approval", found
+        return "reviewed" if needs else "ordinary", found
+    return "approved" if said_yes(_comments(get, repo, pull.number), pull.head, approver) else "needs_approval", found
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.redline.approval",
                                      description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--approver", required=True, help="the login whose approval a red line needs")
+    parser.add_argument("--reviewer", help="the login whose review a medium or high change needs; without it none is asked for")
     parser.add_argument("--report", action="store_true", help="print the results and exit 0 whatever they are")
     args = parser.parse_args(argv)
-    approver, report = str(args.approver), bool(args.report)
+    approver, reviewer, report = str(args.approver), cast("str | None", args.reviewer), bool(args.report)
     results: list[Result] = []
 
     def show(number: int | None, head: str, result: Result, findings: list[str]) -> None:
@@ -198,12 +235,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         for pull in pulls_of(event, get, root, repo, tested):
             try:
-                show(pull.number, pull.head, *judge(pull, get, root, repo, approver))
+                show(pull.number, pull.head, *judge(pull, get, root, repo, approver, reviewer))
             except Exception as exc:
                 show(pull.number, pull.head, "unreadable", [type(exc).__name__])
     except Exception as exc:
         show(None, "", "unreadable", [type(exc).__name__])
-    held = not results or not {"ordinary", "approved"}.issuperset(results)
+    held = not results or not {"ordinary", "reviewed", "approved"}.issuperset(results)
     return 1 if held and not report else 0
 
 

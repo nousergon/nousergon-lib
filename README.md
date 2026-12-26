@@ -194,7 +194,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 
 ## GitHub App access
 
-`git-credential-github-app` gives Git a short-lived App token, and `nousergon-agent-pr` pushes an agent's branch, opens and merges pull requests as the App. Both need the `github_app` extra and one YAML file, where each mode lists its permissions and repositories; `nousergon-agent-pr` uses the modes `push`, `open` and `merge`. `ssm_prefix` names the AWS SSM parameters `github_app_id`, `github_app_installation_id` and `github_app_private_key`:
+`git-credential-github-app` gives Git a short-lived App token, and `nousergon-agent-pr` pushes an agent's branch, opens, reviews and merges pull requests as the App. Both need the `github_app` extra and one YAML file, where each mode lists its permissions and repositories; `nousergon-agent-pr` uses the modes `push`, `open`, `merge` and `review`. Give `review` an App of its own: GitHub lets no login approve what it opened. `ssm_prefix` names the AWS SSM parameters `github_app_id`, `github_app_installation_id` and `github_app_private_key`:
 
 ```yaml
 github_app:
