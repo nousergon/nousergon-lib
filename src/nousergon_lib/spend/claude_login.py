@@ -11,7 +11,7 @@ Two halves, one module, so the person runs one line and the host needs nothing b
   account's home, installs Claude Code there for the sign-in only, runs ``claude auth login --claudeai``
   as that account in a wide terminal (so the program never wraps the link), and names the link on one
   marked line. It checks the stored sign-in (refresh token present, ``user:profile`` scope) and prints
-  scopes and expiry only, then removes the program again, also when anything fails, because the account
+  only that the checks passed, nothing read from the file, then removes the program again, also when anything fails, because the account
   must hold nothing that can run a model. Last, it starts the meter's unit once and names the sign-in time.
 
 Neither half prints, logs or stores the pasted code or any token: the code goes from the person's keyboard
@@ -182,8 +182,8 @@ def remove_program(home: Path) -> None:
         raise LoginError(f"could not remove the claude program from {home}: {', '.join(map(str, left))}")
 
 
-def check_sign_in(credentials: Path) -> list[str]:
-    """The stored sign-in's scope and expiry lines; raises when the meter could not use it."""
+def check_sign_in(credentials: Path) -> None:
+    """Raise when the meter could not use the stored sign-in. Nothing read from the file is returned or printed."""
     if not credentials.is_file():
         raise LoginError(f"no {credentials} after the sign-in: Claude Code stored it somewhere else")
     credentials.chmod(0o600)
@@ -199,13 +199,6 @@ def check_sign_in(credentials: Path) -> list[str]:
         raise LoginError("the sign-in has no refresh token, so the meter could not keep it alive")
     if scopes and "user:profile" not in scopes:
         raise LoginError("the sign-in lacks the user:profile scope: use `claude auth login --claudeai`")
-    expires = oauth.get("expiresAt")
-    when = (
-        datetime.fromtimestamp(expires / 1000, timezone.utc).isoformat()
-        if isinstance(expires, (int, float))
-        else "not recorded"
-    )
-    return [f"scopes: {' '.join(scopes) or 'not recorded'}", f"access token expires: {when}"]
 
 
 def box(user: str, home: Path, unit: str, *, run: Runner = relay) -> int:
@@ -229,8 +222,8 @@ def box(user: str, home: Path, unit: str, *, run: Runner = relay) -> int:
         if run([*as_user, str(program), "auth", "login", "--claudeai"], name_link, columns=WIDE):
             raise LoginError("the sign-in did not finish")
         _say("3/4 Checking the stored sign-in")
-        for line in check_sign_in(home / ".claude" / ".credentials.json"):
-            _say(f"  {line}")
+        check_sign_in(home / ".claude" / ".credentials.json")
+        _say("  the sign-in has a refresh token and the scope the meter needs")
     finally:
         remove_program(home)
     _say(f"4/4 Claude Code removed again; one reading with {unit}")

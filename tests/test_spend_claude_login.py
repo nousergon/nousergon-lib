@@ -123,14 +123,11 @@ def _credentials(home: Path, **oauth: object) -> Path:
     return path
 
 
-def test_a_usable_sign_in_prints_scopes_and_expiry_never_a_token(tmp_path: Path) -> None:
+def test_a_usable_sign_in_passes_and_is_made_private(tmp_path: Path) -> None:
     path = _credentials(
         tmp_path, accessToken="sk-secret", refreshToken="rt-secret", scopes=["user:profile"], expiresAt=1798300000000
     )
-    lines = cl.check_sign_in(path)
-    assert lines[0] == "scopes: user:profile"
-    assert lines[1].startswith("access token expires: 2026-12-")
-    assert "secret" not in "".join(lines)
+    cl.check_sign_in(path)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
