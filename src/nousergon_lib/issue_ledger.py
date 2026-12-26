@@ -41,16 +41,19 @@ that the opening balance is incomplete. The console reads the views ``issue_item
 its own schema by name and column.
 
 **The plan.** ``rows.json``, next to the check's verdict, has one row for each track that is open or closed within
-``PLAN_KEEPS`` and one for each of its sub-issues, in the track's order, with the ledger's state of it. A sub-issue
+``PLAN_KEEPS``, with its counts, and one for each of its sub-issues, in the track's order, with the ledger's state of it. A sub-issue
 that is not on the ledger is ``not started``; if it was closed it is ``dropped`` when GitHub says "not planned", and
 else ``waiting`` for proof. Every author's track counts, also one in ``ignored_authors``.
+
+**What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
+the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
 
 **The books.** The measurement ``books`` is ``attention`` and names the items when a move does not start where the last
 one ended, or an item disagrees with GitHub. The other measurements carry the day's figures. A run that can't read
 everything fails and writes nothing.
 
 It reads ``GITHUB_TOKEN`` (read access to issues, pull requests and metadata) and, with ``--publish``,
-``DATABASE_URL``. Without ``--publish`` it reads GitHub as a first run would and only prints the counts and the plan. It calls
+``DATABASE_URL``. Without ``--publish`` it reads GitHub as a first run would and only prints the counts and the tables. It calls
 no model and writes nothing on GitHub. Needs the ``[postgres]`` extra.
 """
 
@@ -60,6 +63,7 @@ import argparse
 import json
 import re
 import urllib.error
+import urllib.parse
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -185,6 +189,8 @@ class Settings(BaseModel):
     run_records: tuple[re.Pattern[str], ...] = ()
     track_repository: str
     quiet_hours: int = Field(gt=0)
+    #: A track with more open items than this has to choose. It is shown, and stops nothing.
+    track_items: int = Field(default=15, gt=0)
     #: Queries for the claims in work queues of the same database. Each gives repo (owner/name), number, owner, since.
     claims: tuple[str, ...] = ()
 
@@ -208,7 +214,7 @@ def _time(value: object) -> datetime | None:
     return datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else None
 
 
-def _date(text: str | None) -> date | None:
+def as_date(text: str | None) -> date | None:
     try:
         return date.fromisoformat(text or "")
     except ValueError:  # none given, or one that a person mistyped
@@ -224,8 +230,9 @@ _REFERENCE = (r"(?:https://github\.com/(?P<url>[\w.-]+/[\w.-]+)/(?:issues|pull)/
 _ANY = re.compile(_REFERENCE)
 _CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?):?\s+" + _REFERENCE, re.IGNORECASE)
 _TRACKER = re.compile(r"^[^\w\n]*Tracker[^\w\n:]*:(.*)$", re.IGNORECASE | re.MULTILINE)
+_FINISH = re.compile(r"^[^\w\n]*(?:Done when|Finish line|Acceptance)\b", re.IGNORECASE | re.MULTILINE)
 _PULL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b")
-_WAITS = re.compile(r"^[ \t]*Waiting for:[ \t]*(?P<what>.*?\S)(?:[ \t]+until[ \t]+(?P<until>\d{4}-\d\d-\d\d)\.?)?[ \t\r]*$",
+WAITS = re.compile(r"^[ \t]*Waiting for:[ \t]*(?P<what>.*?\S)(?:[ \t]+until[ \t]+(?P<until>\d{4}-\d\d-\d\d)\.?)?[ \t\r]*$",
                     re.IGNORECASE | re.MULTILINE)
 #: The proof that whoever closed the item gives in words. A public pull request can't name a private issue.
 _PROOF = re.compile(r"^[^\w\n]*(?:Proof|Landed by \w+)[^\w\n]*:[^\w\n]*" + _PULL.pattern, re.IGNORECASE | re.MULTILINE)
@@ -258,6 +265,9 @@ class Thing:
     is_open: bool
     not_planned: bool
     author: str
+    #: Whether a member of the organization or an app wrote it, and whether an app or a bot did.
+    ours: bool
+    automatic: bool
     created: datetime
     updated: datetime
     closed: datetime | None
@@ -272,6 +282,8 @@ class Thing:
     #: For a pull request: the issues it names with a closing keyword, and those plus the ones on its Tracker line.
     closes: frozenset[Key]
     names: frozenset[Key]
+    #: Whether its text says when it is done.
+    finish_line: bool
 
     @property
     def kind(self) -> str:
@@ -292,6 +304,7 @@ def thing(payload: Json) -> Thing:
     children = _json(payload.get("sub_issues_summary"))
     total, completed = cast("int", children.get("total", 0)), cast("int", children.get("completed", 0))
     milestone = _json(payload.get("milestone"))
+    bot = _json(payload.get("user")).get("type") == "Bot"
     parent = re.search(r"/repos/([^/]+/[^/]+)/issues/(\d+)$", cast("str | None", payload.get("parent_issue_url")) or "")
     created = cast("datetime", _time(payload["created_at"]))
     return Thing(
@@ -301,12 +314,15 @@ def thing(payload: Json) -> Thing:
         due=(cast("str | None", milestone.get("due_on")) or "")[:10] or None,
         is_pull=bool(pull), is_open=payload["state"] == "open",
         not_planned=payload.get("state_reason") in ("not_planned", "duplicate"), author=_login(payload.get("user")) or "",
+        ours=bot or payload.get("author_association") in MEMBERS,
+        automatic=bot or bool(payload.get("performed_via_github_app")),
         created=created, updated=_time(payload["updated_at"]) or created, closed=_time(payload.get("closed_at")),
         closed_by=_login(payload.get("closed_by")), merged=bool(_json(pull).get("merged_at")),
         labels=frozenset(cast("str", _json(label)["name"]) for label in cast("list[object]", payload.get("labels", []))),
         assignees=tuple(login for one in cast("list[object]", payload.get("assignees") or []) if (login := _login(one))),
         parent=Key(parent[1].lower(), int(parent[2])) if parent else None,
-        sub_issues=total, open_sub_issues=total > completed, closes=closes, names=closes | tracked)
+        sub_issues=total, open_sub_issues=total > completed, closes=closes, names=closes | tracked,
+        finish_line=bool(_FINISH.search(body)))
 
 
 @dataclass(frozen=True)
@@ -410,7 +426,7 @@ def starts(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | No
     return sorted(found, key=lambda event: (event.at, event.id))
 
 
-def _is_track(item: Thing, settings: Settings) -> bool:
+def is_track(item: Thing, settings: Settings) -> bool:
     return (item.repo_name == settings.track_repository and not item.is_pull
             and any(label.startswith(TRACK_LABEL) for label in item.labels))
 
@@ -460,10 +476,10 @@ def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Non
     held = item.is_pull or holder is not None or bool(item.labels & set(settings.holding_labels))
     holder = holder or (next((start.who for start in reversed(begun) if start.who), None) if held else None)
     for comment in reversed(past.comments):
-        if waits := _WAITS.search(comment.body):
+        if waits := WAITS.search(comment.body):
             if comment.at > begun[-1].at:
                 return Stand(WAITING, comment.at, comment.id, waits["what"], holder,
-                             _date(waits["until"]), comment.url)
+                             as_date(waits["until"]), comment.url)
             break
     if not held:
         ends = [*begun, *past.others, *(Event(f"{pull.id}:closed", pull.closed, None) for pull in pulls if pull.closed)]
@@ -536,6 +552,9 @@ class GitHub:
         while path:
             page, link = self._read(path)
             self.reads += 1
+            if isinstance(page, dict):  # a search, and all of it
+                found = cast("Json", page)
+                page = found.get("items") if found.get("incomplete_results") is False else None
             if not isinstance(page, list):
                 raise TypeError("GitHub answered a list request with something else")
             yield from cast("list[Json]", page)
@@ -701,7 +720,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         begun = starts(item, past, named, claim, settings, row.started if row else None)
         if not begun and item.closed and not item.not_planned and item.parent and _track(item, settings):
             track = reading.things.get(item.parent) or github.one(item.parent)
-            if track and _is_track(track, settings):
+            if track and is_track(track, settings):
                 begun = [Event(f"{item.id}:closed", item.closed, item.closed_by)]
         if not begun:
             return []
@@ -726,7 +745,7 @@ def read_tracks(github: GitHub, settings: Settings, now: datetime,
     path = f"/repos/{settings.org}/{settings.track_repository}/issues?sort=updated&direction=desc&per_page=100&state="
     found = {one.key: one for query in ("open", f"closed&since={since.strftime('%Y-%m-%dT%H:%M:%SZ')}")
              for one in map(thing, github.pages(path + query))
-             if _is_track(one, settings) and (one.closed is None or one.closed >= since)}
+             if is_track(one, settings) and (one.closed is None or one.closed >= since)}
     tracks = [found[key] for key in sorted(found)]
 
     def children(track: Thing) -> list[Thing]:
@@ -739,13 +758,39 @@ def read_tracks(github: GitHub, settings: Settings, now: datetime,
     return list(zip(tracks, pool.map(children, tracks), strict=True))
 
 
-def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row]) -> list[dict[str, object]]:
+def merged(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, object]]:
+    """Every pull request merged in the 24 hours before ``now``, newest first."""
+    since = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    query = urllib.parse.quote(f"org:{settings.org} is:pr merged:>={since}")
+    rows: dict[str, dict[str, object]] = {}
+    for item in github.pages(f"/search/issues?q={query}&sort=created&per_page=100"):
+        one = thing(item)
+        rows[one.url] = {"repo": one.key.repo, "number": one.key.number, "title": one.title, "url": one.url,
+                         "author": one.author, "merged_at": _json(item["pull_request"])["merged_at"]}
+    return sorted(rows.values(), key=lambda row: str(row["merged_at"]), reverse=True)
+
+
+def _counts(items: Sequence[Thing], rows: Mapping[str, Row], now: datetime) -> dict[str, int]:
+    """A track's open items, those opened and closed in the last seven days, those past the date they wait for, and
+    the open ones whose text says no finish line."""
+    week = now - timedelta(days=7)
+    alive = [item for item in items if item.is_open]
+    places = {row.key: row for row in rows.values()}
+    return {"open": len(alive), "opened_7d": sum(item.created >= week for item in items),
+            "closed_7d": sum(item.closed is not None and item.closed >= week for item in items),
+            "overdue": sum(bool((row := rows.get(item.id) or places.get(item.key)) and row.until and row.until < now.date()) for item in alive),
+            "no_finish_line": sum(not item.finish_line for item in alive)}
+
+
+def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row], settings: Settings,
+         now: datetime) -> list[dict[str, object]]:
     """The rows of the console's plan page, which reads them by name."""
     places = {row.key: row for row in rows.values()}
     made: list[dict[str, object]] = []
     for track, items in tracks:
         made.append({"table": "track", "track": str(track.key), "title": track.title, "url": track.url,
-                     "state": "open" if track.is_open else "closed", "due": track.due, "milestone": track.milestone})
+                     "state": "open" if track.is_open else "closed", "due": track.due, "milestone": track.milestone,
+                     "most": settings.track_items, **_counts(items, rows, now)})
         for order, item in enumerate(items, 1):
             row = rows.get(item.id) or places.get(item.key)
             # Closed and never on the ledger: nothing proves the work, and it must not be offered as the next item.
@@ -852,6 +897,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     with ThreadPoolExecutor(READERS) as pool:
         reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool)
         tracks = read_tracks(github, settings, now, pool)
+    landed = merged(github, settings, now)
     broken: list[str] = []
     if connect:
         with closing(connect()) as conn, conn, conn.cursor() as cursor:
@@ -866,8 +912,10 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     print(json.dumps({"component": check_id, "step": "pass", "run_id": run_id, "first": since is None,
                       "repositories": len(covered), "reads": github.reads, "moves": len(made), **counts,
                       "tracks": len(tracks), "track_items": sum(len(items) for _, items in tracks),
+                      "merged": len(landed),
                       "wrong": wrong}), flush=True)
-    store_rows(check_id, plan(tracks, rows), bucket=bucket, now=now, publish=publish)
+    store_rows(check_id, plan(tracks, rows, settings, now), bucket=bucket, now=now, publish=publish)
+    store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
     detail = f"does not balance: {', '.join(wrong[:NAMED])}" + (f" and {len(wrong) - NAMED} more" if len(wrong) > NAMED else "")
     ended = datetime.now(timezone.utc)
     return [

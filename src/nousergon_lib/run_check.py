@@ -257,8 +257,9 @@ class _Boto3(Protocol):
     def client(self, name: str) -> object: ...
 
 
-def store_rows(check_id: str, rows: Sequence[Mapping[str, object]], *, bucket: str, now: datetime, publish: bool) -> None:
-    """Replace ``ops/checks/<check id>/rows.json``, the table behind a check's verdict, for readers that look up one row.
+def store_rows(check_id: str, rows: Sequence[Mapping[str, object]], *, bucket: str, now: datetime, publish: bool,
+               name: str = "rows") -> None:
+    """Replace ``ops/checks/<check id>/<name>.json``, a table behind a check's verdict, for readers that look up one row.
 
     The document is ``{"generated_utc": "...", "rows": [...]}``. A failed write raises: the caller's run must fail, so
     that nobody takes the old rows for new ones. Without ``publish`` the document is printed.
@@ -268,9 +269,9 @@ def store_rows(check_id: str, rows: Sequence[Mapping[str, object]], *, bucket: s
         print(body, flush=True)
         return
     s3 = cast("_S3", cast("_Boto3", importlib.import_module("boto3")).client("s3"))
-    key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/rows.json", rehearsal.rehearsal_token())
+    key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/{name}.json", rehearsal.rehearsal_token())
     _ = s3.put_object(Bucket=bucket, Key=key, Body=body.encode(), ContentType="application/json")
-    print(json.dumps({"component": check_id, "step": "rows", "rows": len(rows)}), flush=True)
+    print(json.dumps({"component": check_id, "step": name, "rows": len(rows)}), flush=True)
 
 
 def _exit_status(exc: BaseException) -> int:
