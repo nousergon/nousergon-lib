@@ -34,7 +34,7 @@ mkdir -p /etc/systemd/system.conf.d
 printf '[Manager]\nDefaultEnvironment=%s\n' "$(tr '\n' ' ' < /etc/test-server.env)" > /etc/systemd/system.conf.d/test-server.conf
 # The server under its own names.
 cat $src/hosts >> /etc/hosts
-cp $src/crt /etc/pki/ca-trust/source/anchors/test-server.crt; update-ca-trust
+cp $src/ca /etc/pki/ca-trust/source/anchors/test-server.crt; update-ca-trust
 while read -r path; do mkdir -p "$(dirname "$path")"; cp $src/crt "$path.crt"; cp $src/key "$path.key"; done < $src/certificates
 # The database.
 postgresql-setup --initdb > /dev/null

@@ -80,31 +80,20 @@ data["runcmd"] = [first + data["runcmd"][0], *data["runcmd"][1:]]
 data["output"] = {"all": ">> /var/log/cloud-init-output.log"}
 (out / "user-data").write_text("#cloud-config\n" + json.dumps(data))
 
-# The server asks its own public names, and must get itself with a certificate that it trusts. OpenSSL's own settings
-# would make it an authority's certificate, which a strict client (Rust's) refuses from a server.
+# The server asks its own public names, and must get itself with a certificate that it trusts: one of an authority made
+# here. A single certificate for both parts doesn't do, because Rust's clients refuse an authority's own from a server.
 names = settings.get("hostnames", [])
-(out / "openssl.cnf").write_text(
-    "[req]\nprompt = no\ndistinguished_name = name\nx509_extensions = server\n[name]\nCN = test-server\n"
-    "[server]\nbasicConstraints = critical, CA:FALSE\n"
-    f"subjectAltName = {','.join(f'DNS:{n}' for n in [*names, 'localhost'])}\n"
+(out / "names").write_text(
+    f"basicConstraints = critical, CA:FALSE\nsubjectAltName = {','.join(f'DNS:{n}' for n in [*names, 'localhost'])}\n"
 )
-run(
-    "openssl",
-    "req",
-    "-x509",
-    "-newkey",
-    "rsa:2048",
-    "-nodes",
-    "-days",
-    "30",
-    "-config",
-    out / "openssl.cnf",
-    "-keyout",
-    out / "key",
-    "-out",
-    out / "crt",
-    stderr=subprocess.DEVNULL,
-)
+new_key = ["openssl", "req", "-newkey", "rsa:2048", "-nodes"]
+sign = ["openssl", "x509", "-req", "-days", "30", "-CA", out / "ca", "-CAkey", out / "ca-key", "-CAcreateserial"]
+for command in (
+    [*new_key, "-x509", "-days", "30", "-subj", "/CN=test-authority", "-keyout", out / "ca-key", "-out", out / "ca"],
+    [*new_key, "-subj", "/CN=test-server", "-keyout", out / "key", "-out", out / "request"],
+    [*sign, "-in", out / "request", "-extfile", out / "names", "-out", out / "crt"],
+):
+    run(*command, stderr=subprocess.DEVNULL)
 (out / "hosts").write_text("".join(f"127.0.0.1 {n}\n" for n in names))
 (out / "certificates").write_text("".join(f"{c}\n" for c in settings.get("certificates", [])))
 key, crt = (out / "key").read_text(), (out / "crt").read_text()
