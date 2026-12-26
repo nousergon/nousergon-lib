@@ -814,11 +814,12 @@ class Deployer:
     def install(self, python: str, target: Path, lock: bytes) -> None:
         """Make the virtualenv at `target` with `python` and install the pinned lock into it, so that the
         lock is the whole truth: every requirement is pinned, hashed and installed without its
-        dependencies. The lock is written into `target` first, and stays there afterwards."""
+        dependencies. The lock is written into `target` first, and stays there afterwards. pip keeps no copy
+        of what it downloads: each release is installed once, and the copies would stay for good."""
         _ = self.run([python, "-m", "venv", str(target)])
         file = target / "host.lock"
         _ = file.write_bytes(lock)
-        _ = self.run([str(target / "bin/pip"), "install", "--no-deps", "--require-hashes", "-r", str(file)])
+        _ = self.run([str(target / "bin/pip"), "install", "--no-cache-dir", "--no-deps", "--require-hashes", "-r", str(file)])
 
     def venv(self, pin: ReleasePin) -> Path:
         """The virtualenv of the pinned lock, Python and `prepare` commands, built in place once (each
