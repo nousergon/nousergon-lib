@@ -1,29 +1,24 @@
 """The rolling-issue adapter: comment, create, rewrite a body — never close.
 
-Lifted from crucible. What moved is the WIRE: request construction, credential
-resolution, the find-or-create by title, and the three mutating calls. What did
-not move is any caller's vocabulary — the repository, the environment-variable
-names and the issue title are all constructor arguments or call arguments, so
-nothing here names one system.
+The repository, the environment-variable names and the issue title are
+constructor or call arguments, so nothing here names one system.
 
-**It may comment, create, and rewrite a body. It may never close.** Closing
-or reopening an issue is a human's authority. A machine comment is a RECORD,
-not a closure. The mutating requests this module
-can construct are a ``POST`` to an issue's ``/comments``, a ``POST`` creating
-an issue, and a ``PATCH`` on ``/issues/{n}`` whose payload is the LITERAL
-``{"body": ...}`` — never a caller-supplied dict, so it cannot carry
-``state`` and cannot close or reopen anything regardless of what a caller
+**It may comment, create, and rewrite a body. It may never close.** Closing or
+reopening an issue is a human's authority, and a machine comment is a RECORD,
+not a closure. The mutating requests this module can construct are a ``POST``
+to an issue's ``/comments``, a ``POST`` creating an issue, and a ``PATCH`` on
+``/issues/{n}`` whose payload is the LITERAL ``{"body": ...}`` — never a
+caller-supplied dict, so it cannot carry ``state`` regardless of what a caller
 passes. There is no close method, and its absence is the control.
 
-**Two open issues with the same title is a loud error, never a pick.**
-Posting to whichever one a race or a manual duplicate left behind is a full
-update nobody can find from the headline that links it.
+**Two open issues with the same title is a loud error, never a pick:** posting
+to whichever one a race or a manual duplicate left behind is a full update
+nobody can find from the headline that links it.
 
-**The credential is operator-granted and its absence is never green.** Every
-call raises :class:`TrackerError` when no credential is configured, naming
-both variables — a report that silently skipped its tracker post while its
-manifest read ``ok`` is the accountability gap the whole instrument exists to
-close.
+**The credential is operator-granted and its absence is never green:** without
+one, every request but :meth:`Tracker.read_issue`, which returns the problem,
+raises :class:`TrackerError` and names both variables, so a report cannot
+silently skip its tracker post while its manifest reads ``ok``.
 """
 
 from __future__ import annotations
@@ -65,8 +60,8 @@ API_ROOT = "https://api.github.com"
 #: caller.
 SEARCH_API_ROOT = f"{API_ROOT}/search/issues"
 
-#: The narrowing requested at mint time. The installation holds more; the
-#: token this adapter uses holds exactly what its calls need.
+#: The narrowing requested at mint time: the token holds exactly what this
+#: adapter's calls need, not more.
 TRACKER_APP_PERMISSIONS: dict[str, str] = {"issues": "write"}
 
 #: Seconds. A daily report blocked forever on a hung socket is an absence page
@@ -83,8 +78,8 @@ ISSUE_STATES: tuple[str, ...] = ("open", "closed")
 COMMENT_PAGE_SIZE = 100
 
 #: How many pages :meth:`Tracker.comment_bodies` will follow before it
-#: REFUSES. A listing that would need more raises rather than truncating —
-#: see that method for why a short listing is the dangerous direction.
+#: REFUSES, rather than truncating — see that method for why a short listing is
+#: the dangerous direction.
 COMMENT_PAGE_CEILING = 10
 
 #: A GitHub API request, as a caller may substitute it. ``(status, body)``.
@@ -96,9 +91,8 @@ Opener = Callable[[urllib.request.Request], "tuple[int, bytes]"]
 def _field(document: object, name: str) -> object:
     """``name`` out of a decoded JSON answer, or ``None`` when it has none.
 
-    An answer that is not a JSON object carries no field at all, so every
-    reader below narrows through this one place rather than testing the shape
-    of the document at each call.
+    An answer that is not a JSON object carries no field, so every reader below
+    narrows through this one place.
     """
     fields: JsonObject | None = as_json_object(document)
     return None if fields is None else fields.get(name)
@@ -107,19 +101,18 @@ def _field(document: object, name: str) -> object:
 class TrackerError(RuntimeError):
     """A tracker call that could not be performed.
 
-    Raised, never swallowed. A record filed to the store while the tracker was
-    never told is precisely the two-instruments-disagreeing defect this
-    mechanism exists to remove.
+    Raised, never swallowed: a record filed to the store while the tracker was
+    never told is two instruments disagreeing.
     """
 
 
 class TrackerCredentialError(TrackerError):
     """The App-minted credential was CONFIGURED and could not be produced.
 
-    Distinct from "no credential at all": a prefix that is set and an SSM read
-    or a GitHub mint that then fails is a statement about this identity's
-    grant or the App's health, and it is reported with its cause rather than
-    rendered as the same absence an unconfigured laptop shows.
+    Distinct from "no credential at all": a set prefix whose SSM read or GitHub
+    mint then fails is a statement about this identity's grant or the App's
+    health, and it is raised with its cause rather than rendered as the same
+    absence an unconfigured laptop shows.
     """
 
 
@@ -127,16 +120,16 @@ class TrackerCredentialError(TrackerError):
 class TrackerConfig:
     """Which repository this adapter writes to, and where its credential is.
 
-    The variable NAMES are configuration, not constants, because two systems
-    now use this adapter against the same tracker repository with different
-    credentials, and a shared variable name would make one system's grant
-    silently serve the other's job.
+    The variable NAMES are configuration, not constants: two systems use this
+    adapter against the same tracker repository with different credentials, and
+    a shared variable name would let one system's grant silently serve the
+    other's job.
     """
 
     repo: str
     token_var: str
     app_ssm_prefix_var: str
-    #: The exact operator step that grants this adapter its credential, in the
+    #: The operator step that grants this adapter its credential, in the
     #: caller's own vocabulary (which stack, which role, which repo variable).
     #: Appended verbatim to every credential-absence message, because an
     #: operator step recorded in an issue and nowhere else is a step nobody
@@ -163,12 +156,11 @@ class IssueRead:
     ``state`` is one of :data:`ISSUE_STATES` when the read succeeded and
     ``None`` otherwise; exactly one of ``state``/``problem`` is set.
 
-    ``access_problem`` is the field that earns this class its existence. A
-    fault in OUR access — no credential, a 403, a transport failure — is a
-    statement about this identity's grant, NOT about the issue. A consumer
-    renders it ``UNMEASURABLE``; folding it into "the issue is not closed"
-    would report an IAM gap as a met-or-unmet verdict, which is a wrong answer
-    wearing a measurement's clothes.
+    ``access_problem`` marks a fault in OUR access — no credential, a 403, a
+    transport failure — which is a statement about this identity's grant, NOT
+    about the issue. A consumer renders it ``UNMEASURABLE``; folding it into
+    "the issue is not closed" would report an IAM gap as a met-or-unmet
+    verdict.
     """
 
     state: str | None
@@ -257,10 +249,9 @@ class Tracker:
     ) -> tuple[int, bytes]:
         """The one request builder every call goes through.
 
-        Split from :meth:`_request` so a caller addressing something other
-        than ``/repos/{repo}/...`` — the search API — still gets the same
-        headers and the same injectable opener, rather than a second,
-        divergent request construction.
+        Split from :meth:`_request` so a caller addressing something other than
+        ``/repos/{repo}/...`` — the search API — still gets the same headers and
+        the same injectable opener, rather than a second request construction.
         """
         data = None if payload is None else json.dumps(payload).encode("utf-8")
         request = urllib.request.Request(url, data=data, method=method)  # noqa: S310
@@ -299,23 +290,22 @@ class Tracker:
         """The number of the OPEN issue titled exactly ``title``, or ``None``.
 
         RAISES :class:`TrackerError` when MORE than one carries it: a second
-        open issue with this title is a loud failure, never a pick — posting
-        to whichever one a race or a manual duplicate left behind is a full
-        update nobody can find from the headline that links it.
+        open issue with this title is a loud failure, never a pick — posting to
+        whichever one a race or a manual duplicate left behind is a full update
+        nobody can find from the headline that links it.
 
         ``include_closed`` widens the match to CLOSED issues too, for a caller
         whose title is a one-time record (an incident keyed by its date) rather
         than a rolling issue: once a human has closed it, filing it again the
         next morning would reopen a decision somebody already made. An open
-        match still wins, and two open matches still raise; with no open match
-        the OLDEST closed one is returned, because there is nothing to post to
-        and the only question asked is "was this ever filed".
+        match still wins, and two open matches still raise; with none, the
+        OLDEST closed one is returned, since the only question left is "was
+        this ever filed".
 
         GitHub's search API does PHRASE matching over the whole document, not
         an exact-field match, so every candidate it returns is re-checked
-        against ``title`` byte for byte (and against ``state == "open"``,
-        which the query already asks for) before it counts — a substring or
-        fuzzy match would silently pick a differently named issue.
+        against ``title`` byte for byte (and against ``state == "open"``, which
+        the query already asks for) before it counts.
         """
         repo = self.config.repo
         doing = f"searching {repo} for an issue titled {title!r}"
@@ -358,11 +348,11 @@ class Tracker:
     def read_issue(self, issue: int) -> IssueRead:
         """Whether ``issue`` is open or closed. NEVER raises.
 
-        The lenient face, opposite :meth:`comment_bodies`, and deliberately
-        so: its callers render one row of a board per issue, and a board that
-        died because one optional read was denied tells nobody anything. Every
-        fault becomes an :class:`IssueRead` carrying ``access_problem=True``,
-        which a consumer renders as UNMEASURABLE rather than as a verdict.
+        The lenient face, opposite :meth:`comment_bodies`, and deliberately so:
+        its callers render one row of a board per issue, and a board that died
+        because one optional read was denied tells nobody anything. Every fault
+        becomes an :class:`IssueRead` carrying ``access_problem=True``, which a
+        consumer renders as UNMEASURABLE rather than as a verdict.
 
         A ``state`` outside :data:`ISSUE_STATES` is a PROBLEM, not a value
         passed through — see that constant.
@@ -412,14 +402,13 @@ class Tracker:
 
         The strict face, because its caller is a WRITER: it exists so a record
         is not posted twice, and a listing that silently came back short would
-        post a duplicate rather than skip one. The lenient reading that suits
-        :meth:`read_issue` is the wrong default here — one of these two
-        callers is harmed by a guess in each direction, which is why there are
-        two methods and not one with a flag.
+        post a duplicate rather than skip one. One of these two readers is
+        harmed by a guess in each direction, which is why there are two methods
+        and not one with a flag.
 
         Pagination is followed to :data:`COMMENT_PAGE_CEILING` and a listing
-        needing more RAISES rather than truncating: an issue carrying that
-        many comments is a fact worth failing on, not one worth guessing past.
+        needing more RAISES rather than truncating: an issue carrying that many
+        comments is a fact worth failing on, not one worth guessing past.
         """
         repo = self.config.repo
         doing = f"listing comments on {repo}#{issue}"
@@ -455,13 +444,12 @@ class Tracker:
         """Create an issue titled ``title``. Returns its number.
 
         One of the three mutating requests this adapter can construct — an
-        issue CREATE, never a close, reopen, label or assign. Reached exactly
-        once per rolling issue's lifetime.
+        issue CREATE, never a close, reopen, label or assign.
 
-        ``labels`` are set AT CREATION only, as the create payload's
-        ``labels`` key, and the key is omitted when there are none so a call
-        without them sends exactly what it always sent. There is still no
-        request that labels, relabels or unlabels an existing issue.
+        ``labels`` are set AT CREATION only, as the create payload's ``labels``
+        key, and the key is omitted when there are none so a call without them
+        sends exactly what it always sent. There is still no request that
+        labels, relabels or unlabels an existing issue.
         """
         repo = self.config.repo
         doing = f"creating the issue {title!r} in {repo}"
@@ -490,8 +478,7 @@ class Tracker:
     ) -> int:
         """The rolling issue's number, creating it once if it does not exist.
 
-        ``body`` is the issue's INITIAL body only. It is not re-posted on a
-        day the issue already exists: every delivery after the first is one
+        ``body`` is the issue's INITIAL body only: every later delivery is one
         more comment, and the body is rewritten separately by
         :meth:`update_issue_body` with a regenerated index. ``labels`` apply
         only to an issue this call creates; an issue found is left as it is.
@@ -505,9 +492,9 @@ class Tracker:
     def post_comment(self, issue: int, body: str) -> str:
         """Post ``body`` as a comment on ``issue``. Returns its permalink.
 
-        The permalink is the return value because the headline that goes to
-        the operator is a POINTER at this comment — a comment posted whose
-        location cannot be named is a full update nobody can reach.
+        The permalink is returned because the headline that goes to the
+        operator is a POINTER at this comment: a comment whose location cannot
+        be named is a full update nobody can reach.
         """
         repo = self.config.repo
         doing = f"posting a comment to {repo}#{issue}"
@@ -537,9 +524,9 @@ class Tracker:
 
         **The payload is a LITERAL ``{"body": body}``, never a caller-supplied
         dict.** ``PATCH /issues/{n}`` is the one GitHub request that COULD
-        close or reopen an issue, by carrying a ``state`` key — this method
-        accepts no argument that could ever reach that key, so it cannot be
-        made to close anything regardless of what a caller passes.
+        close or reopen an issue, by carrying a ``state`` key; this method
+        accepts no argument that could reach that key, so it cannot be made to
+        close anything regardless of what a caller passes.
         """
         repo = self.config.repo
         doing = f"rewriting the body of {repo}#{issue}"

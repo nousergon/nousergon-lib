@@ -23,6 +23,7 @@ ARGS = ["--label", "ask:run", "--label", "ask:decide", "--bucket", BUCKET, "--ca
 FRESH = f"Closes-when: s3-fresh:s3://{BUCKET}/there.json@24h"
 GONE = f"Closes-when: s3-fresh:s3://{BUCKET}/not-there.json@24h"
 UNREAD = "Closes-when: alarm-ok:no-such-alarm"
+WRITES: list[tuple[str, str, dict[str, object]]] = []
 
 
 def issue(number: int, body: str | None, **more: object) -> dict[str, object]:
@@ -42,7 +43,14 @@ def asks(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[tuple[str, str], list
         first = (int(query["page"][0]) - 1) * int(query["per_page"][0])
         return issues.get((repo, query["labels"][0]), [])[first:first + int(query["per_page"][0])], ""
 
+    def write(repo: str, method: str, path: str, body: dict[str, object]) -> None:
+        if repo == "locked":
+            raise urllib.error.HTTPError(path, 403, "secret text", Message(), None)
+        WRITES.append((method, path, body))
+
+    WRITES.clear()
     monkeypatch.setattr(open_asks, "api_json", api)
+    monkeypatch.setattr(open_asks, "app_write", write)
     monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
@@ -62,30 +70,31 @@ def run(*repos: str) -> tuple[int, dict[int, str]]:
     return code, {row["number"]: row["outcome"] for row in published(ROWS)["rows"]}
 
 
-def test_an_ask_without_a_readable_line_is_hidden_or_shown_as_met(asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
+def test_an_ask_without_a_readable_line_is_hidden_or_closed(asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
     asks["acme/a", "ask:run"] = [issue(1, None), issue(2, "Closes-when: somebody says so"), issue(3, f"{FRESH}\n{FRESH}")]
     assert run("acme/a") == (0, {1: "NO_LINE", 2: "BAD_LINE", 3: "BAD_LINE"})
     assert [bool(row["reason"]) for row in published(ROWS)["rows"]] == [False, True, True]
 
 
-def test_one_met_condition_hides_another_that_is_not(asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
+def test_one_met_condition_closes_an_ask_whose_other_condition_is_not(asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
     asks["acme/a", "ask:run"] = [
         issue(1, FRESH), issue(2, GONE), issue(3, f"{FRESH} & {GONE.removeprefix('Closes-when: ')}"),
         issue(4, f"{FRESH} & {UNREAD.removeprefix('Closes-when: ')}")]
-    assert run("acme/a") == (0, {1: "MET", 2: "UNMET", 3: "UNMET", 4: "UNMEASURABLE"})
+    assert run("acme/a") == (0, {2: "UNMET", 3: "UNMET", 4: "UNMEASURABLE"})
+    assert {path for _, path, _ in WRITES} == {"/repos/acme/a/issues/1", "/repos/acme/a/issues/1/comments"}
 
 
 def test_asks_past_the_first_page_or_under_the_second_label_are_missed_and_pull_requests_counted(
         asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
-    asks["acme/a", "ask:run"] = [issue(number, FRESH) for number in range(1, 151)]
-    asks["acme/a", "ask:decide"] = [issue(150, FRESH), issue(151, None), issue(152, FRESH, pull_request={})]
+    asks["acme/a", "ask:run"] = [issue(number, GONE) for number in range(1, 151)]
+    asks["acme/a", "ask:decide"] = [issue(150, GONE), issue(151, None), issue(152, FRESH, pull_request={})]
     _, rows = run("acme/a")
     assert sorted(rows) == list(range(1, 152))
 
 
 def test_a_repository_that_cannot_be_read_empties_the_page(
         asks: dict[tuple[str, str], list[dict[str, object]]], capsys: pytest.CaptureFixture[str]) -> None:
-    asks["acme/a", "ask:run"] = [issue(1, FRESH)]
+    asks["acme/a", "ask:run"] = [issue(1, GONE)]
     asks["acme/b", "ask:run"] = [issue(2, GONE)]
     before = run("acme/a", "acme/b")
     del asks["acme/b", "ask:run"]
@@ -98,3 +107,32 @@ def test_a_repository_that_cannot_be_read_empties_the_page(
 def test_a_lost_grant_reads_as_a_healthy_check(asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
     asks["acme/a", "ask:run"] = [issue(1, UNREAD), issue(2, None)]
     assert run("acme/a") == (1, {1: "UNMEASURABLE", 2: "NO_LINE"})
+
+
+def test_an_ask_stays_after_it_is_done_or_closes_without_saying_what_was_measured(
+        asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
+    asks["acme/a", "ask:run"] = [issue(1, FRESH)]
+    assert run("acme/a") == (0, {})
+    (_, comments, comment), (method, path, state) = WRITES
+    assert comments == "/repos/acme/a/issues/1/comments"
+    assert f"`s3-fresh:s3://{BUCKET}/there.json@24h`: last modified" in str(comment["body"])
+    assert (method, path, state) == ("PATCH", "/repos/acme/a/issues/1", {"state": "closed", "state_reason": "completed"})
+
+
+def test_a_hand_run_closes_asks(asks: dict[tuple[str, str], list[dict[str, object]]], capsys: pytest.CaptureFixture[str]) -> None:
+    asks["acme/a", "ask:run"] = [issue(1, FRESH)]
+    open_asks.main(["--repo", "acme/a", *ARGS[:-1]])
+    assert (WRITES, '"outcome": "MET"' in capsys.readouterr().out) == ([], True)
+
+
+def test_an_ask_that_could_not_be_closed_leaves_the_list(asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
+    asks["acme/locked", "ask:run"] = [issue(1, GONE)]
+    before = run("acme/locked")
+    asks["acme/locked", "ask:run"] = [issue(1, FRESH)]
+    assert run("acme/locked") == (1, before[1])
+
+
+def test_an_ask_for_a_later_day_is_shown_as_due_now(asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
+    asks["acme/a", "ask:run"] = [issue(1, f"Due: 2027-01-05\n{GONE}"), issue(2, "Due: 2027-02-30"), issue(3, GONE)]
+    assert run("acme/a") == (0, {1: "UNMET", 2: "BAD_LINE", 3: "UNMET"})
+    assert [row["due"] for row in published(ROWS)["rows"]] == ["2027-01-05", None, None]

@@ -178,13 +178,14 @@ def _close(one: Thing, past: issue_ledger.History, label: str, write: Write, now
     _ = write(one.repo_name, "PATCH", path, {"state": "closed", "state_reason": "not_planned"})
 
 
-def _app_write(repo: str, method: str, path: str, body: Mapping[str, object]) -> object:
+def app_write(repo: str, method: str, path: str, body: Mapping[str, object]) -> object:
+    """Write to one repository's issues as the GitHub App. ``repo`` has no owner."""
     token = installation_token(permissions={"issues": "write"}, repositories=[repo])
     return api_json(method, path, token, dict(body))
 
 
 def measure(settings: Settings, ledger: issue_ledger.Settings, check_id: str, bucket: str, publish: bool, now: datetime,
-            write: Write = _app_write) -> list[Measurement]:
+            write: Write = app_write) -> list[Measurement]:
     token, run_id = required_env("GITHUB_TOKEN"), uuid4().hex
     repos = [cast("str", repo["full_name"]) for repo in org_repos(ledger.org, token)
              if not repo.get("archived") and cast("str", repo["name"]) not in ledger.left_out]

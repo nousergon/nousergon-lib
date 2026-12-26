@@ -245,6 +245,10 @@ def read_windows(source: CodexPlanSource, now: datetime) -> list[dict[str, objec
     return windows
 
 
+#: How far after the read an unused week may say it starts: the read's own duration plus clock skew.
+UNSTARTED_WEEK_SKEW = timedelta(minutes=15)
+
+
 def build_record(windows: list[dict[str, object]], source: CodexPlanSource, now: datetime) -> PlanRecord | None:
     """Build a record only for a measured, current weekly window the reader can accept."""
     for window in windows:
@@ -257,7 +261,11 @@ def build_record(windows: list[dict[str, object]], source: CodexPlanSource, now:
             return None
         week_start = resets - timedelta(minutes=source.window_minutes)
         if week_start > now:
-            return None
+            # A week nothing has used yet has not started: Codex reports it as starting at the moment of the read,
+            # by its own clock, which is a little after ``now``. Read it as starting now, 0% used.
+            if used != 0 or week_start - now > UNSTARTED_WEEK_SKEW:
+                return None
+            week_start = now
         return {
             "schema": "codex-usage/1",
             "utc": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
