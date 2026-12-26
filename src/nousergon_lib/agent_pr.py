@@ -54,7 +54,7 @@ from typing import Literal, cast
 
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
-from nousergon_lib.merge_policy import complexity_of, review_required, reviewed_at
+from nousergon_lib.merge_policy import complexity_of, may_judge, review_required, reviewed_at
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
@@ -257,12 +257,6 @@ def _comments(repo: Repository, pull: int, reviewers: Sequence[str]) -> list[tup
     return out
 
 
-def _may_judge(repo: Repository, login: str) -> bool:
-    """Whether this person can write to the repository. A comment's ``author_association`` can't say it: GitHub
-    shows a member whose membership is private as an outsider to a token that may not list members."""
-    return _obj(repo.repo(f"collaborators/{login}/permission")).get("permission") in ("admin", "write")
-
-
 def _check_runs(repo: Repository, sha: str) -> Iterable[Json]:
     """Every check run of the commit (GitHub's default leaves out what a rerun replaced, even when that rerun was
     skipped), each with the ``workflow`` it belongs to: two workflows may use one job
@@ -425,7 +419,11 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     log.step("red-line")
     if review_required(complexity, red_line=False):
         reviewers = os.environ.get("AGENT_PR_REVIEWERS", "").split()
-        if not reviewed_at(head, _comments(repo, args.pull, reviewers), lambda who: who in reviewers or _may_judge(repo, who)):
+
+        def judge(who: str) -> bool:
+            return who in reviewers or may_judge(repo.repo, who)
+
+        if not reviewed_at(head, _comments(repo, args.pull, reviewers), judge):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))
