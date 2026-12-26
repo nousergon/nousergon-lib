@@ -801,6 +801,16 @@ def test_an_older_release_that_no_longer_reads_does_not_fail_a_proven_one(tmp_pa
     assert host.published() == ["ok"]
 
 
+@pytest.mark.parametrize("marked", ["held", "deferred"])
+def test_a_rollback_never_starts_a_release_that_waits_for_a_newer_head_or_a_person(tmp_path: Path, marked: str) -> None:
+    host = _upgraded(tmp_path, 3600)
+    marker = host.root / marked / ("a" * 40)
+    marker.parent.mkdir(exist_ok=True)
+    marker.touch()
+    assert [host.published() for _ in range(3)] == [["error"]] * 3
+    assert (host.root / "current").resolve().name == host.commit
+
+
 def test_a_watched_release_is_not_held_when_the_older_one_fails_too(tmp_path: Path) -> None:
     host = _upgraded(tmp_path, 3600)
     host.bad = {"a" * 40, "b" * 40}

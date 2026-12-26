@@ -1594,7 +1594,8 @@ class Deployer:
         watch.write(root)
         self.log("watch", "failed", release=release.name, failed=watch.failed, limit=WATCH_LIMIT, reason=red)
         origin = root / "releases" / watch.origin
-        if watch.failed < WATCH_LIMIT or self.held(origin) or not origin.is_dir():
+        barred = self.held(origin) or self.deferred(origin).exists() or not origin.is_dir()
+        if watch.failed < WATCH_LIMIT or barred:
             return red
         self.refuse_foreign(origin)
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
