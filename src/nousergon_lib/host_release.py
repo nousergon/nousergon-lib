@@ -1422,18 +1422,15 @@ class Deployer:
         live, installed as it was when it was proven; `main` publishes it as an error when `tend`
         left a problem to report. A record still open at the end is reported."""
         self.findings.clear()
-        begun: Activation | None = None
         try:
-            self.deliver_clears()
-            with suppress(Refused):  # unreadable: the run itself says so
-                begun = Activation.read(self.spec.root)
             try:
+                self.deliver_clears()
                 outcome = self.reconcile()
             except (Exception, SystemExit) as failure:
-                if red := self.watch(begun):
+                if red := self.watch():
                     return "error", f"{reason(failure)}; {red}"
                 raise
-            if red := self.watch(begun):
+            if red := self.watch():
                 return "error", red if outcome[0] == "ok" else f"{outcome[1]}; {red}"
             return outcome
         finally:
@@ -1564,35 +1561,34 @@ class Deployer:
             seen.write(root)
         return None
 
-    def watch(self, begun: Activation | None) -> str | None:
-        """The last step of a run, however the rest of it ended: is a watched release (`Watch`) well now? One that
-        needs a repair has had it, from the run or here (`begun` is the record that the run found open). So a worker that something else
-        stopped is no fault of its release. When its workers or its health are bad even so, the run counts, and at
-        `WATCH_LIMIT` the release before it comes back. What a counted run found; None when it did not count."""
+    def watch(self) -> str | None:
+        """The last step of a run, however the rest of it ended: is a watched release (`Watch`) well now? Its workers
+        and its health say so, never an activation record: a stopped worker is started here first, because something
+        else may have stopped it, and only one that does not come up counts. At `WATCH_LIMIT` the release before it
+        comes back. What a counted run found; None when it did not count."""
         root, release = self.spec.root, linked(self.spec.root / "current")
-        if not release or not (watch := Watch.read(root, release)):
+        if not release or not (watch := Watch.read(root, release)) or Activation.replaced(root):
             return None
-        open_record = Activation.read(root)
-        if open_record and open_record.origin != release:
-            return None  # an activation of this release itself, which its own record bounds and reports
-        self.refuse_foreign(release, open_record.target if open_record else None)
-        if open_record and open_record == begun and open_record.phase not in SPENT:  # the run ended before it
-            if open_record.target != release:
-                return None  # a newer head's activation is still to be settled
-            _ = self.settle(open_record, resumed=True)
-        elif not open_record:
-            with suppress(Unproven):  # what counts is how it is afterwards
-                _ = self.tend(release)
+        bad: Exception | None = None
         try:
             _ = self.observe(release)
         except Drift:
             return None  # its files or timers are not as installed: that says nothing of the release
+        except Stopped as stopped:
+            self.refuse_foreign(release)
+            write_record(self.problem, f"{release.name[:12]} started again after {reason(stopped)}")
+            try:
+                self.restart(release, "if_down")
+                self.prove(release)
+            except Exception as failure:  # whatever keeps the worker down
+                bad = failure
         except Unproven as failure:
-            red = f"{release.name[:12]} is unhealthy after its activation ({reason(failure)})"
-        else:
+            bad = failure
+        if bad is None:
             if watch.failed:
                 replace(watch, failed=0).write(root)
             return None
+        red = f"{release.name[:12]} is unhealthy after its activation ({reason(bad)})"
         watch = replace(watch, failed=watch.failed + 1)
         watch.write(root)
         self.log("watch", "failed", release=release.name, failed=watch.failed, limit=WATCH_LIMIT, reason=red)
@@ -1613,7 +1609,7 @@ class Deployer:
         if not record.origin or not record.origin_live_before or record.superseded:
             return False  # `superseded`: it was seen live before an earlier activation, not before this one
         with suppress(Exception):
-            return bool(self.units(record.origin))
+            return bool(self.units(record.origin) and self.units(record.target))
         return False
 
     def begin(self, record: Activation, replaces: Activation | None = None, *, reload: bool = False) -> str | None:

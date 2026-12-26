@@ -635,7 +635,7 @@ def test_a_run_that_ends_before_the_installed_release_is_proven_still_watches_it
     assert (host.root / "current").resolve().name == "a" * 40
 
 
-def test_a_fix_waits_for_the_rollback_of_the_release_that_it_replaces(tmp_path: Path) -> None:
+def test_a_newer_head_replaces_a_red_release_before_its_rollback(tmp_path: Path) -> None:
     host = _upgraded(tmp_path, 3600)
     assert host.published() == ["error"]
     host.commit = "c" * 40
@@ -645,7 +645,7 @@ def test_a_fix_waits_for_the_rollback_of_the_release_that_it_replaces(tmp_path: 
 
 
 @pytest.mark.parametrize("offline", [False, True])
-def test_a_healthy_release_is_rolled_back_because_something_else_keeps_stopping_its_worker(
+def test_a_release_whose_worker_something_else_keeps_stopping_is_never_rolled_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline: bool
 ) -> None:
     host = _upgraded(tmp_path, 3600)
@@ -659,7 +659,7 @@ def test_a_healthy_release_is_rolled_back_because_something_else_keeps_stopping_
     assert (host.root / "current").resolve().name == host.commit
 
 
-def test_a_release_whose_worker_no_longer_starts_stays_because_its_repair_is_still_open(tmp_path: Path) -> None:
+def test_a_release_whose_worker_no_longer_starts_is_rolled_back_although_its_repair_is_open(tmp_path: Path) -> None:
     host = _upgraded(tmp_path, 3600)
     host.bad = set()
     run = host.run
@@ -678,7 +678,7 @@ def test_a_release_whose_worker_no_longer_starts_stays_because_its_repair_is_sti
     assert host.record() is None
 
 
-def test_a_foreign_unit_of_the_older_release_is_replaced_by_a_rollback(
+def test_a_rollback_never_replaces_a_foreign_unit_of_the_older_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = _upgraded(tmp_path, 3600)
@@ -696,7 +696,7 @@ def test_a_foreign_unit_of_the_older_release_is_replaced_by_a_rollback(
     assert host.published() == ["ok"]
 
 
-def test_a_repair_that_failed_once_is_not_tried_again_because_the_source_is_out_of_reach(
+def test_a_repair_that_failed_once_is_tried_again_while_the_source_is_out_of_reach(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = _upgraded(tmp_path, 3600)
@@ -707,11 +707,35 @@ def test_a_repair_that_failed_once_is_not_tried_again_because_the_source_is_out_
     assert host.record()
     monkeypatch.setattr(deploy.Deployer, "fetch", Mock(side_effect=deploy.Refused("offline")))
     assert host.published() == ["error"]
-    assert host.record() is None
+    assert host.worker in host.systemd.invocations
     assert (host.root / "current").resolve().name == host.commit
 
 
-def test_a_worker_that_no_longer_starts_is_not_rolled_back_while_the_source_is_out_of_reach(
+@pytest.mark.parametrize("phase", ["activating", "rolling_back", "stuck", "host_fault"])
+@pytest.mark.parametrize("target", ["b", "c"])
+@pytest.mark.parametrize("offline", [False, True])
+def test_no_open_record_makes_a_stopped_worker_a_fault_of_its_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: Any, target: str, offline: bool
+) -> None:
+    host = _upgraded(tmp_path, 3600)
+    host.bad = {"c" * 40}
+    release = host.root / "releases" / host.commit
+    host.commit = target * 40
+    if offline:
+        monkeypatch.setattr(deploy.Deployer, "fetch", Mock(side_effect=deploy.Refused("offline")))
+    elif target == "c":
+        host.deployer().build(host.root / "releases" / host.commit)
+    for _ in range(4):
+        deploy.Activation(
+            host.root / "releases" / host.commit, release, None, "2026-01-01T00:00:00Z", phase, attempts=LIMIT
+        ).write(host.root)
+        _ = host.systemd("stop", host.worker)
+        assert host.published() == ["error"]
+        assert (host.root / "current").resolve() == release
+        assert host.worker in host.systemd.invocations
+
+
+def test_a_worker_that_no_longer_starts_is_rolled_back_while_the_source_is_out_of_reach(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = _upgraded(tmp_path, 3600)
@@ -728,20 +752,20 @@ def test_a_worker_that_no_longer_starts_is_not_rolled_back_while_the_source_is_o
     assert (host.root / "current").resolve().name == "a" * 40
 
 
-def test_a_run_that_counts_a_red_release_is_published_as_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_run_that_counts_a_red_release_is_published_as_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     host = _upgraded(tmp_path, 3600)
     host.bad = set()
     watch = deploy.Deployer.watch
 
-    def late(self: deploy.Deployer, begun: deploy.Activation | None) -> str | None:
+    def late(self: deploy.Deployer) -> str | None:
         host.bad = {host.commit}
-        return watch(self, begun)
+        return watch(self)
 
     monkeypatch.setattr(deploy.Deployer, "watch", late)
     assert host.published() == ["error"]
 
 
-def test_a_bad_fix_ends_the_watch_on_the_bad_release_that_it_replaced(tmp_path: Path) -> None:
+def test_a_bad_fix_does_not_end_the_watch_on_the_release_that_it_replaced(tmp_path: Path) -> None:
     host = _upgraded(tmp_path, 3600)
     assert host.published() == ["error"]
     host.commit, host.bad = "c" * 40, {"b" * 40, "c" * 40}
@@ -750,7 +774,7 @@ def test_a_bad_fix_ends_the_watch_on_the_bad_release_that_it_replaced(tmp_path: 
     assert host.record() is None
 
 
-def test_an_older_release_that_no_longer_reads_makes_a_proven_one_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_older_release_that_no_longer_reads_does_not_fail_a_proven_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     host = Host(tmp_path)
     host.installs = replace(host.installs, watch_seconds=3600)
     assert host.published() == ["ok"]
