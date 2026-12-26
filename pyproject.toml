@@ -68,6 +68,8 @@ nousergon-agent-pr-call = "nousergon_lib.agent_pr_lambda:main"
 # Release channel: binds a product's tested CI wheel to the hash-locked GitHub release
 # that nousergon_lib.host_release installs. The product's facts live in its pyproject.
 nousergon-release-channel = "nousergon_lib.release_channel:main"
+# GitHub API rate-limit check for every token named by --token-env (issue #697).
+check-github-rate-limit = "nousergon_lib.github_rate_limit:main"
 
 [project.optional-dependencies]
 # ArcticDB 6.x round-trips pandas 3's datetime64[us] indexes as datetime64[ns]: the values
