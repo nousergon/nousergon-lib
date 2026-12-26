@@ -1,19 +1,15 @@
 """GitHub App installation-token minting — the fleet's bot write identity.
 
-Consolidation point (config-I2785, lifted on second adoption from
-``alpha-engine-config/scripts/github_app_token.py``): the console Decision
-Queue loader and the scheduled-groom dispatcher both authenticate GitHub
-REST calls as the org's GitHub App (``ne-groomer[bot]``) instead of an
-operator PAT. The 2026-07-16 GitHub partial outage (config-I2784) 503'd
-every user-token REST call for ~an hour while App installation tokens rode
-through untouched — the App identity is the resilient default; operator
-PATs are the fallback, decided by each consumer.
+Shared GitHub REST authentication through App installation tokens.
+App tokens can remain available when user-token requests fail, so the App
+identity is the resilient default; each consumer decides whether to fall
+back to an operator PAT.
 
 Requires the ``[github_app]`` extra (``PyJWT[crypto]``)::
 
     from nousergon_lib.github_app import installation_token
 
-    token = installation_token()  # SSM /alpha-engine/groom/github_app_*
+    token = installation_token()  # credentials from SSM or environment
 
 Installation tokens live one hour; :func:`installation_token` caches the
 minted token in-process and re-mints once it is within
@@ -42,11 +38,11 @@ GITHUB_API = "https://api.github.com"
 JWT_TTL_SECONDS = 9 * 60  # GitHub caps App JWTs at 10 minutes
 REFRESH_MARGIN_SECONDS = 5 * 60  # re-mint when < this remains on a cached token
 # Fleet App credentials. Full SSM paths — krepis.secrets.get_secret is NOT
-# usable here (it enforces a flat /alpha-engine/<NAME> namespace and rejects
+# usable here (it enforces a flat namespace and rejects
 # nested names), so this module reads SSM directly via boto3.
 DEFAULT_SSM_PREFIX = "/alpha-engine/groom/"
 # Env-var override (checked before SSM) — same contract the groom harness's
-# bootstrap already exports for scripts/github_app_token.py.
+# bootstrap already exports.
 _ENV_OVERRIDES = {
     "github_app_id": "GROOM_GH_APP_ID",
     "github_app_installation_id": "GROOM_GH_APP_INSTALLATION_ID",
@@ -57,7 +53,7 @@ _USER_AGENT = "nousergon-lib-github-app"
 # Keyed by (ssm_prefix, requested-permissions, requested-repositories) — NOT by
 # prefix alone. A single key would let a full-authority (or repo-unrestricted)
 # token minted by one consumer be served to a narrowed one in the same process,
-# silently undoing §4's narrowest-grant rule.
+# silently widening the requested grant.
 _cache: dict[tuple[str, str, str], InstallationToken] = {}
 _repository_ids: dict[tuple[str, str, str], int] = {}
 _cache_lock = threading.Lock()
@@ -122,11 +118,9 @@ def build_app_jwt(app_id: str, private_key_pem: str) -> str:
         import jwt
     except ImportError as exc:  # pragma: no cover — packaging error, not logic
         raise GitHubAppTokenError(
-            # HYPHENATED (alpha-engine-config-I6963): pip <23.3 does not
-            # normalise `_` to `-` in a REQUESTED extra and drops it with a
-            # WARNING on a SUCCESSFUL exit. This message is the one an
-            # operator copies, so the underscored form told them to run the
-            # install that reproduces this very error.
+            # Use a hyphenated extra: pip <23.3 drops underscored requested
+            # extras with a warning but exits successfully. The copied
+            # install command must install the dependency that is missing.
             "PyJWT not installed — pip install 'nousergon-lib[github-app]'"
         ) from exc
     now = int(time.time())
@@ -166,15 +160,13 @@ def mint_installation_token(
     the installation has is rejected by the API, so this cannot widen authority
     by accident or by a typo.
 
-    That property is why it exists. `identity-access-policy.md` §4 requires the
-    narrowest grant that works, and §7 forbids a second identity per consumer.
-    Without narrowing those two pull opposite ways: a read-only consumer either
-    holds a write token it does not need, or a new App is created for it. Mint
-    time is where the tension resolves, and it resolves per-request rather than
-    by a configuration a later edit could widen.
+    Use the narrowest grant that works without a separate identity per consumer.
+    Narrowing at mint time lets read-only consumers share an App without
+    holding write tokens. Grants are narrowed per request rather than by
+    configuration that a later edit could widen.
 
     ``repositories`` narrows along the orthogonal axis: repo *names* (no owner
-    prefix, e.g. ``["nous-ergon-ops"]``) the token may act on, out of every repo
+    prefix, e.g. ``["nousergon-lib"]``) the token may act on, out of every repo
     the installation covers. **A token narrowed this way 404s on any other
     repository the installation has access to** — that is GitHub's documented
     behavior for a repo-narrowed installation token used outside its granted

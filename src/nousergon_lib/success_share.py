@@ -376,9 +376,9 @@ def interval_occasions(timer: Interval, runs: Sequence[Run], since: datetime, no
     expected = since
     for start, group in [*((group[0].start, group) for group in groups), (now, None)]:
         late = start - expected
-        if late > timer.delay + timer.every / 10:  # a tenth more, for a host that is slow to start it
-            missed = max(1, round(late / timer.every))
-            found += [Occasion(expected + step * timer.every, None) for step in range(missed)]
+        # Under half an interval late, on a host that is slow to start it, no start was lost.
+        missed = round(late / timer.every) if late > timer.delay else 0
+        found += [Occasion(expected + step * timer.every, None) for step in range(missed)]
         if group is not None:
             occasion = _occasion(start, [run.outcome for run in group])
             end = group[-1].end

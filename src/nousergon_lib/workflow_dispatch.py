@@ -36,18 +36,16 @@ import urllib.error
 import urllib.parse
 from collections.abc import Iterator, Sequence
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from nousergon_lib.config_args import read_config
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_app import installation_token
 from nousergon_lib.github_http import api_request, safe_urlopen
 from nousergon_lib.run_check import Measurement, run_check
-from nousergon_lib.yaml_strict import safe_load_unique
 
 #: The only grant a dispatch needs. GitHub refuses a mint that asks for more than the App holds.
 PERMISSIONS = {"actions": "write"}
@@ -134,19 +132,10 @@ def measure(config: Config, now: datetime, dispatch: bool) -> Iterator[Measureme
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.workflow_dispatch", description=__doc__,
                                      allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter)
-    _ = parser.add_argument("--config", type=Path, required=True)
-    _ = parser.add_argument("--publish", action="store_true",
-                            help="start the workflows and store the record; only the unit file passes this")
-    args, unknown = parser.parse_known_args(argv)
-    if unknown:
-        parser.error("unrecognized arguments")  # argparse's own text repeats them
-    publish = bool(args.publish)
-    try:
-        config = Config.model_validate(safe_load_unique(Path(args.config).read_text(encoding="utf-8")))
-    except (OSError, ValueError, yaml.YAMLError) as exc:
-        print(json.dumps({"component": "workflow_dispatch", "step": "config", "status": "error",
-                          "reason": failure_location(exc)}), flush=True)
+    loaded = read_config(parser, argv, Config, Target, component="workflow_dispatch")
+    if loaded is None:
         return 1
+    config, publish = loaded
     now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
     return run_check(
         config.check_id, lambda: measure(config, now, publish), label="Workflows started on time",

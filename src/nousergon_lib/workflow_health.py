@@ -24,8 +24,8 @@ The config file is YAML (:class:`Config`)::
 Repositories are written ``owner/name``.
 ``known_failing`` maps a workflow's file name to the last UTC day on which its failure is
 accepted, written as a plain YAML date without quotes. After it the workflow is a fault
-again, and until then only ``failing`` and ``red`` are accepted: a workflow that stops still
-needs attention. An entry for a file that is not graded there makes the repository
+again, and until then only ``failing``, ``red`` and ``ran_red`` are accepted: a workflow that
+stops still needs attention. An entry for a file that is not graded there makes the repository
 ``unknown``, and one that lies too far ahead stops the run. By default, a repository where
 no schedule could be graded, because it has none or all are new or disabled, is ``unknown``.
 Set ``scheduled: false`` for a repository without schedules to grade its default branch
@@ -48,31 +48,37 @@ makes a workflow ok. The other states say why there is no such success:
 failing     a run since then failed
 red         the newest decisive default-branch push run failed or was cancelled
 green       the newest decisive default-branch push run succeeded
+ran         the newest completed run of any event succeeded
+ran_red     the newest completed run of any event failed
 stopped     no run since then, or GitHub switched the schedule off
 never_ran   no scheduled run has ever completed
 no_result   runs since then only ended cancelled or skipped
 unknown     it could not be read
-known       failing or red as declared in ``known_failing``: reported, not a fault
+known       failing, red or ran_red as declared in ``known_failing``: reported, not a fault
 disabled    a person switched it off: reported, not a fault
 new         the file had no schedule yet at that time: reported, not a fault
 =========== =====================================================================
 
 The repository is ``unknown`` if any workflow is or if none could be graded, else
 ``attention`` if any is at fault, else ok. Only ``event=schedule`` runs count toward schedule
-health; ``event=push`` runs on the default branch decide red or green independently. A manual
-run clears neither fault. One old push failure is dropped: that of a file which no longer runs on
-pushes, once a later run of any kind succeeded, because no push could ever clear it. A workflow
-whose scheduled job usually skips itself has too few successes to be ok. ``GH_TOKEN`` needs read
-access to Actions and contents.
+health; ``event=push`` runs on the default branch decide red or green independently. A workflow
+that has neither a schedule result nor a push result, and whose file names none of
+``pull_request``, ``pull_request_target`` or ``merge_group``, is graded by its newest completed
+run of any event, passing over runs that ended skipped, neutral, stale or cancelled: ``ran`` if it
+succeeded and ``ran_red`` if it failed. Both are reported, neither is a fault and neither counts as
+graded. A manual run clears neither fault. One old push failure
+is dropped: that of a file which no longer runs on pushes, once a later run of any kind succeeded,
+because no push could ever clear it. A workflow whose scheduled job usually skips itself has too
+few successes to be ok. ``GH_TOKEN`` needs read access to Actions and contents.
 
 Each run that could read a repository also replaces ``ops/checks/<check id>/rows.json``, one row for each graded file::
 
     {"generated_utc": "...", "rows": [{"origin": "widgets/.github/workflows/nightly.yml",
      "state": "attention", "detail": "failing: ...; green: ..."}]}
 
-``state`` is ``error`` for ``unknown``, ``attention`` for a fault, else ``ok``: the worst of the file's
-results, all of which ``detail`` names. A file that was not graded, or whose repository could not be
-read, has no row: its state is not known.
+``state`` is ``error`` for ``unknown``, ``attention`` for a fault or ``ran_red``, else ``ok``: the
+worst of the file's results, all of which ``detail`` names. A file that was not graded, or whose
+repository could not be read, has no row: its state is not known.
 """
 
 from __future__ import annotations
@@ -88,7 +94,6 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from itertools import groupby, islice
-from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, TypedDict, cast
 from zoneinfo import ZoneInfo
 
@@ -106,13 +111,15 @@ from pydantic import (
     field_validator,
 )
 
+from nousergon_lib.config_args import read_config
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import GitHubRateLimitFault, api_json
 from nousergon_lib.github_repos import list_owner_repos_archived_flags
 from nousergon_lib.run_check import CLOCK_SKEW, Measurement, run_check, store_rows
-from nousergon_lib.yaml_strict import safe_load_unique
+from nousergon_lib.yaml_strict import UniqueKeyLoader
 
-State = Literal["ok", "failing", "stopped", "never_ran", "no_result", "unknown", "known", "disabled", "new", "red", "green"]
+State = Literal["ok", "failing", "stopped", "never_ran", "no_result", "unknown", "known", "disabled", "new", "red", "green",
+                "ran", "ran_red"]
 FAULTS: tuple[State, ...] = ("failing", "stopped", "never_ran", "no_result", "red")
 #: These states mean a schedule was graded, independently of default-branch pushes.
 GRADED: tuple[State, ...] = ("ok", "known", "failing", "stopped", "never_ran", "no_result")
@@ -125,6 +132,7 @@ START_DELAY = timedelta(hours=6)
 MAX_ACCEPTED = timedelta(days=60)
 DAY = timedelta(days=1)
 FAILED = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
+PULL_REQUEST_TRIGGERS = frozenset({"pull_request", "pull_request_target", "merge_group"})
 
 Get = Callable[[str], object]
 Count = Annotated[StrictInt, Field(ge=0)]
@@ -226,6 +234,18 @@ class _PushPage(BaseModel):
     workflow_runs: list[_PushRun]
 
 
+class _EventRun(BaseModel):
+    event: str
+    status: str
+    conclusion: Conclusion | None
+    created_at: AwareDatetime
+
+
+class _EventPage(BaseModel):
+    total_count: Count
+    workflow_runs: list[_EventRun]
+
+
 class _AnyRun(BaseModel):
     """A run of any event, from a query that names none."""
 
@@ -289,7 +309,7 @@ def _entry(value: object) -> Schedule:
 def _triggers(text: str) -> object:
     """The value of a workflow file's ``on``. Raises ``ValueError``, and nothing else, when it cannot be read."""
     try:
-        loaded = safe_load_unique(text)
+        loaded = cast(object, yaml.load(text, Loader=UniqueKeyLoader))  # noqa: S506 -- UniqueKeyLoader is a SafeLoader
     except Exception:  # noqa: BLE001 - PyYAML lets KeyError, RecursionError and others out for bad input
         raise ValueError("the workflow file is not readable YAML") from None
     if not isinstance(loaded, dict):
@@ -302,6 +322,13 @@ def declares_push(text: str) -> bool:
     """Whether a workflow file runs on pushes. Raises ``ValueError`` when the file cannot be read."""
     trigger = _triggers(text)
     return trigger == "push" or (isinstance(trigger, (list, dict)) and "push" in trigger)
+
+
+def _declares_any(text: str, triggers: frozenset[str]) -> bool:
+    trigger = _triggers(text)
+    if isinstance(trigger, str):
+        return trigger in triggers
+    return isinstance(trigger, (list, dict)) and any(name in trigger for name in triggers)
 
 
 def read_schedule(text: str) -> list[Schedule]:
@@ -509,6 +536,26 @@ def _newest_push(repo: str, workflow: _Workflow, branch: str, get: Get, now: dat
     return None
 
 
+def _check_any_event(repo: str, workflow: _Workflow, get: Get, now: datetime) -> tuple[State, str] | None:
+    """The state the newest completed run of any event gives, or None when no run decides."""
+    if _declares_any(_text(repo, workflow.path, get), PULL_REQUEST_TRIGGERS):
+        return None
+    query = urllib.parse.urlencode({"per_page": RUNS_READ, "exclude_pull_requests": "true"})
+    page = _EventPage.model_validate(get(f"/repos/{repo}/actions/workflows/{workflow.id}/runs?{query}"))
+    if len(page.workflow_runs) != min(RUNS_READ, page.total_count):
+        raise ValueError("GitHub's run list does not match its own count")
+    for run in page.workflow_runs:
+        _ = _past(run.created_at, now)
+    for run in page.workflow_runs:
+        if run.status != "completed" or run.conclusion in ("skipped", "neutral", "stale", "cancelled"):
+            continue
+        if run.conclusion == "success":
+            return "ran", f"{run.event} succeeded {_span(now - run.created_at)} ago"
+        if run.conclusion in FAILED:
+            return "ran_red", f"{run.event} {run.conclusion} {_span(now - run.created_at)} ago"
+    return None
+
+
 def _grade_files(repo: str, get: Get, now: datetime) -> Iterator[tuple[str, State, str]]:
     """``(file name, state, reason)`` for schedules and active default-branch workflows."""
     branch = _Repository.model_validate(get(f"/repos/{repo}")).default_branch
@@ -521,6 +568,7 @@ def _grade_files(repo: str, get: Get, now: datetime) -> Iterator[tuple[str, Stat
             raise  # every later read would wait out the same limit
         except Exception as exc:  # noqa: BLE001 - reported as unknown, so one bad answer stays in its own repository
             graded = ("unknown", f"could not be read: {failure_location(exc)}")
+        gave_result = graded is not None
         if graded is not None:
             state, reason = graded
             yield name, state, reason
@@ -535,13 +583,24 @@ def _grade_files(repo: str, get: Get, now: datetime) -> Iterator[tuple[str, Stat
             if pushed is not None:
                 state, reason = pushed
                 yield name, state, reason
+                gave_result = True
+            if not gave_result:
+                try:
+                    other = _check_any_event(repo, workflow, get, now)
+                except GitHubRateLimitFault:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - a bad answer is unknown for this file
+                    other = ("unknown", f"could not be read: {failure_location(exc)}")
+                if other is not None:
+                    state, reason = other
+                    yield name, state, reason
 
 
 def _row(repo: str, name: str, results: Sequence[tuple[State, str]]) -> Row:
     """One file's row from all its results: the worst decides."""
     states = {state for state, _ in results}
     return Row(origin=f"{repo.partition('/')[2]}/{WORKFLOW_DIR}/{name}",
-               state="error" if "unknown" in states else "attention" if states.intersection(FAULTS) else "ok",
+               state="error" if "unknown" in states else "attention" if states.intersection((*FAULTS, "ran_red")) else "ok",
                detail="; ".join(f"{state}: {reason}" for state, reason in results))
 
 
@@ -563,11 +622,11 @@ def measure_repository(
             graded |= state in (GRADED if settings.scheduled else ("red", "green"))
             unmatched.pop(name, None)
             until = settings.known_failing.get(name)
-            if state in ("failing", "red") and until is not None and now.astimezone(timezone.utc).date() <= until:
+            if state in ("failing", "red", "ran_red") and until is not None and now.astimezone(timezone.utc).date() <= until:
                 state, reason = "known", f"{reason}; accepted until {until}"
             counts[state] += 1
             results.setdefault(name, []).append((state, reason))
-            if state not in ("ok", "green"):
+            if state not in ("ok", "green", "ran"):
                 (faults if state in (*FAULTS, "unknown") else notes).append(f"{name} {state}: {reason}")
         for position in unmatched.values():
             counts["unknown"] += 1
@@ -641,28 +700,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.workflow_health", description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.epilog = f"A known_failing date may lie at most {MAX_ACCEPTED.days} days ahead."
-    parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--publish", action="store_true", help="store the record; only the unit file passes this")
-    args, unknown = parser.parse_known_args(argv)
-    if unknown:
-        parser.error("unrecognized arguments")  # argparse's own text repeats them
-    try:
-        config = Config.model_validate(safe_load_unique(args.config.read_text(encoding="utf-8")))
-    except (OSError, ValueError, yaml.YAMLError) as exc:
-        print(json.dumps({"component": "workflow_health", "step": "config", "status": "error",
-                          "reason": failure_location(exc)}), flush=True)
+    loaded = read_config(parser, argv, Config, Repository, component="workflow_health")
+    if loaded is None:
         return 1
+    config, publish = loaded
     now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
     rows: list[Row] = []
     code = run_check(
         config.check_id, lambda: measure(config, now, rows), label="Scheduled workflow health",
         expected=frozenset(config.repositories) | frozenset(f"{owner}/*" for owner in config.coverage_owners),
         bucket=config.bucket, cadence_minutes=config.cadence_minutes,
-        grace_minutes=config.grace_minutes, publish=args.publish)
+        grace_minutes=config.grace_minutes, publish=publish)
     if rows:  # without any, the old rows stay, and their time shows their age
         try:
             store_rows(config.check_id, sorted(rows, key=lambda row: row["origin"]), bucket=config.bucket, now=now,
-                       publish=args.publish)
+                       publish=publish)
         except Exception as exc:  # noqa: BLE001 - the verdicts are published; the exit status says the run failed
             print(json.dumps({"component": config.check_id, "step": "rows", "status": "error",
                               "reason": failure_location(exc)}), flush=True)

@@ -212,6 +212,43 @@ def test_deploy_unit_writes_units_that_keep_deploying_the_product(
     assert "which the product also brings" in refused(host.write(config.parent), capsys)
 
 
+def test_failed_qualification_diagnostics_leak_into_the_published_failure(
+    host: Host, aws: Aws, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    record = {"step": "config", "outcome": "failed", "key": "missing_key"}
+    sentinel = "free-text-sentinel"
+    running = host.write(tmp_path / "bootstrap")
+    script = "import sys; print(sys.argv[1]); print(sys.argv[2], file=sys.stderr); sys.exit(3)"
+
+    def run(argv: Sequence[str]) -> str:
+        if argv[0] == "setpriv" and argv[-1] == "check":
+            return host_release.run_command([sys.executable, "-c", script, json.dumps(record), sentinel])
+        return host.run(argv)
+
+    real = host_release.Deployer
+    monkeypatch.setattr(
+        host_release, "Deployer", lambda spec: real(spec, run=run, units_dir=host.units, sleep=lambda _: None)
+    )
+    assert host_deploy.main(["--config", str(running), "deploy"]) == 1
+    out, err = capsys.readouterr()
+    lines = [json.loads(line) for line in out.splitlines()]
+    (reported,) = [line for line in lines if line["step"] == "qualify" and line["outcome"] == "reported"]
+    assert reported == {
+        "component": "example_deploy", "run_id": reported["run_id"], "step": "qualify",
+        "outcome": "reported", "command": 0, "line": record,
+    }
+    assert reported["run_id"].startswith("example-deploy:")
+    assert all("missing_key" not in json.dumps(line) for line in lines if line is not reported)
+    assert sentinel not in out + err + "".join(aws.bodies)
+    assert (aws.stored, aws.metric) == (["error"], [0])
+    (published,) = map(json.loads, aws.bodies)
+    assert published["summary"] == "deploy failed: qualification command 0 exited 3"
+    assert published["findings"] == []
+    assert not {"line", "structured_lines", "command", "step", "outcome", "key"} & published.keys()
+    assert "missing_key" not in aws.bodies[0]
+
+
 GIT_ERROR = "fatal: unable to access 'https://user@private-git.invalid/private-text'"
 
 

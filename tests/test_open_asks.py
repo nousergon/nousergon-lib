@@ -109,6 +109,44 @@ def test_a_lost_grant_reads_as_a_healthy_check(asks: dict[tuple[str, str], list[
     assert run("acme/a") == (1, {1: "UNMEASURABLE", 2: "NO_LINE"})
 
 
+def test_a_red_line_pull_request_waiting_for_approval_is_missing_from_the_asks(
+        asks: dict[tuple[str, str], list[dict[str, object]]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """agent_pr labels a pull request it refused as a red line; the owner must see it beside the issues."""
+    asks["acme/a", "ask:run"] = [issue(1, FRESH)]
+    issues_api = open_asks.api_json
+    pulls = {"ask:run": [issue(7, "Text\nMerge: owner red line 3 · Operator: none", pull_request={},
+                               repository_url="https://api.github.com/repos/acme/b")],
+             "ask:decide": [issue(8, None, pull_request={}, repository_url="https://api.github.com/repos/acme/c")]}
+
+    def api(method: str, path: str, token: str) -> tuple[object, str]:
+        url = urlsplit(path)
+        if url.path != "/search/issues":
+            return issues_api(method, path, token)
+        query = parse_qs(url.query)["q"][0]
+        assert "org:acme" in query and "is:pr is:open" in query
+        label = query.split('label:"', 1)[1].rstrip('"')
+        return {"incomplete_results": False, "items": pulls[label]}, ""
+
+    monkeypatch.setattr(open_asks, "api_json", api)
+    assert open_asks.main(["--repo", "acme/a", "--pulls-in", "acme", *ARGS]) == 0
+    rows = {(row["repo"], row["number"]): row for row in published(ROWS)["rows"]}
+    assert {key: (row["kind"], row["outcome"]) for key, row in rows.items()} == {
+        ("acme/b", 7): ("pull", "APPROVAL"), ("acme/c", 8): ("pull", "APPROVAL")}
+    assert {path for _, path, _ in WRITES} == {"/repos/acme/a/issues/1/comments", "/repos/acme/a/issues/1"}
+    with pytest.raises(ValueError, match="only an issue"):
+        open_asks.close(rows["acme/b", 7], "open-asks")
+    assert rows["acme/b", 7]["reason"] == "owner red line 3 · Operator: none"
+
+    def broken(method: str, path: str, token: str) -> tuple[object, str]:
+        if urlsplit(path).path == "/search/issues":
+            return {"incomplete_results": True, "items": []}, ""
+        return issues_api(method, path, token)
+
+    monkeypatch.setattr(open_asks, "api_json", broken)
+    assert open_asks.main(["--repo", "acme/a", "--pulls-in", "acme", *ARGS]) == 1
+    assert len(published(ROWS)["rows"]) == 2
+
+
 def test_an_ask_stays_after_it_is_done_or_closes_without_saying_what_was_measured(
         asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
     asks["acme/a", "ask:run"] = [issue(1, FRESH)]

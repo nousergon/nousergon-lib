@@ -91,17 +91,17 @@ class World:
             response.status_code, response._content = 200, json.dumps({"months": [month]}).encode()
         return response
 
-    def credit(self, cents_left: float | None, *, recent: float = 0, suspended: bool = False) -> None:
+    def credit(self, dollars_left: float | None, *, recent: float = 0, suspended: bool = False) -> None:
         """What DeepInfra's checklist says; ``None`` refuses the key."""
         body = {
-            "stripe_balance": -(cents_left or 0) - recent,
+            "stripe_balance": -(dollars_left or 0) - recent,
             "recent": recent,
             "suspended": suspended,
             "limit": None,
             "suspend_reason": None,
             "email": True,
         }
-        self.checklist = (401, b"") if cents_left is None else (200, json.dumps(body).encode())
+        self.checklist = (401, b"") if dollars_left is None else (200, json.dumps(body).encode())
 
     def run(self, cfg: SpendConfig, now: datetime) -> tuple[str, dict[str, str]]:
         store = DocumentStore(cfg, self.s3)
@@ -124,8 +124,8 @@ def world(monkeypatch: pytest.MonkeyPatch):
 def test_a_credit_draining_toward_zero_is_attention_before_it_runs_out(world: World) -> None:
     """The incident: a prepaid credit ran out overnight and nothing said so first."""
     cfg = config(credit=CREDIT)
-    for hours, cents in ((0, 5000), (6, 4000), (12, 3000)):
-        world.credit(cents)
+    for hours, dollars in ((0, 50), (6, 40), (12, 30)):
+        world.credit(dollars)
         status, findings = world.run(cfg, NOW + hours * HOUR)
     assert status == "attention"
     assert "$30.00 left, about 0.8 days at $40.00 a day" in findings["balance:models-credit"]
@@ -133,21 +133,21 @@ def test_a_credit_draining_toward_zero_is_attention_before_it_runs_out(world: Wo
 
 def test_a_healthy_credit_is_ok_and_its_first_reading_does_not_guess_a_burn(world: World) -> None:
     cfg = config(credit=CREDIT)
-    world.credit(50000)
+    world.credit(500)
     assert world.run(cfg, NOW) == ("ok", {})
-    world.credit(49900)
+    world.credit(499)
     assert world.run(cfg, NOW + 12 * HOUR) == ("ok", {})
 
 
 def test_usage_not_yet_invoiced_is_taken_off_the_credit(world: World) -> None:
-    world.credit(400, recent=10000)
+    world.credit(4, recent=100)
     status, findings = world.run(config(credit=CREDIT), NOW)
     assert status == "attention"
     assert "$4.00 left; the burn is not measured yet" in findings["balance:models-credit"]
 
 
 def test_a_suspended_account_is_attention_whatever_its_balance(world: World) -> None:
-    world.credit(50000, suspended=True)
+    world.credit(500, suspended=True)
     status, findings = world.run(config(credit=CREDIT), NOW)
     assert status == "attention"
     assert "suspended" in findings["balance:models-credit"]
@@ -204,12 +204,12 @@ def test_a_gap_that_holds_a_top_up_does_not_count_toward_a_measured_burn() -> No
 def test_a_burn_that_stays_unknown_past_its_window_is_unknown_not_ok(world: World) -> None:
     """Readings too sparse to measure a burn must not leave a draining credit reading ok for good."""
     cfg = config(credit={**CREDIT, "burn_days": 1.0, "min_burn_hours": 12.0})
-    world.credit(50000)
+    world.credit(500)
     assert world.run(cfg, NOW) == ("ok", {})  # a first reading: the burn is not known yet, and that is fine
     world.credit(None)
     for hours in range(1, 25):  # the key is refused for a day, so that first reading leaves the window
         world.run(cfg, NOW + hours * HOUR)
-    world.credit(49000)
+    world.credit(490)
     status, findings = world.run(cfg, NOW + 25 * HOUR)
     assert status == "error"
     assert (
@@ -238,7 +238,7 @@ def test_a_balance_never_read_is_unknown_not_healthy(world: World, answer: tuple
 
 def test_an_unreadable_balance_stands_on_its_last_reading_then_goes_unknown(world: World) -> None:
     cfg = config(credit=CREDIT)
-    world.credit(50000)
+    world.credit(500)
     world.run(cfg, NOW)
     world.credit(None)
     assert world.run(cfg, NOW + HOUR) == ("ok", {})
@@ -316,7 +316,7 @@ def test_a_burn_measured_over_half_its_window_is_accepted() -> None:
 def test_a_balance_and_a_budget_line_may_share_a_name(world: World) -> None:
     """The two are different measurements: neither may hide the other."""
     world.cents_spent = 1700
-    world.credit(400)
+    world.credit(4)
     status, findings = world.run(config(credit={**CREDIT, "line": "models"}), NOW)
     assert status == "attention"
     assert "It passed 80%" in findings["line:models"]
@@ -356,7 +356,7 @@ def test_a_document_written_before_balances_existed_is_still_read(world: World) 
             }
         ).encode(),
     )
-    world.credit(50000)
+    world.credit(500)
     assert world.run(config(credit=CREDIT), NOW) == ("ok", {})
 
 
@@ -378,12 +378,12 @@ def test_a_recorded_credit_written_in_yaml_is_read_as_written() -> None:
 def test_the_burn_history_survives_the_first_of_the_month(world: World) -> None:
     """Each month has its own document: the 1st's run must still measure the burn from last month's readings."""
     cfg = config(credit=CREDIT)
-    for at, cents in (
-        (datetime(2031, 12, 31, 18, tzinfo=timezone.utc), 5000),
-        (datetime(2031, 12, 31, 23, tzinfo=timezone.utc), 4500),
-        (datetime(2032, 1, 1, 5, tzinfo=timezone.utc), 4000),
+    for at, dollars in (
+        (datetime(2031, 12, 31, 18, tzinfo=timezone.utc), 50),
+        (datetime(2031, 12, 31, 23, tzinfo=timezone.utc), 45),
+        (datetime(2032, 1, 1, 5, tzinfo=timezone.utc), 40),
     ):
-        world.credit(cents)
+        world.credit(dollars)
         _, findings = world.run(cfg, at)
     assert "$40.00 left, about 1.8 days" in findings["balance:models-credit"]
     january = json.loads(world.s3.get_object(Bucket="example-bucket", Key="spend/2032-01.json")["Body"].read())
