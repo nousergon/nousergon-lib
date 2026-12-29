@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PlainSerializer, model_validator
 from typing_extensions import Self
 
 from nousergon_lib.check_settings import CheckSettings
@@ -115,8 +116,27 @@ class RecordedBalanceSource(_Balance):
     expires_on: Annotated[date | None, Field(strict=False)] = None
 
 
+class GrantedCreditSource(_Model):
+    """A granted API credit no key we hold can read. What is left is the grant less our own successful calls
+    since it, read from the model router's spend export in S3."""
+
+    meter: Literal["granted_credit"]
+    line: Line
+    label: Annotated[str, Field(min_length=1)]
+    amount_usd: Positive
+    #: With its offset. A string or a YAML timestamp.
+    granted_at: Annotated[AwareDatetime, Field(strict=False)]
+    #: With its offset, if the credit expires.
+    expires_at: Annotated[AwareDatetime | None, Field(strict=False)] = None
+    #: Text that ``model_served`` contains, such as ``openai/``.
+    provider_match: Annotated[str, Field(min_length=1)]
+    #: S3 prefix of the router's ``router-spend-*.json.gz`` exports.
+    router_export: Annotated[str, Field(pattern=r"^s3://[^/]+/.+$")]
+
+
 BalanceSource = Annotated[
-    DeepInfraBalanceSource | PublishedBalanceSource | RecordedBalanceSource, Field(discriminator="meter")
+    DeepInfraBalanceSource | PublishedBalanceSource | RecordedBalanceSource | GrantedCreditSource,
+    Field(discriminator="meter"),
 ]
 
 
@@ -126,7 +146,7 @@ class SpendConfig(_Model, CheckSettings):
     #: Each run writes ``<document>YYYY-MM.json``.
     document: Annotated[str, Field(pattern=r"^s3://[^/]+/(?:[^/]+/)+$")]
     sources: Annotated[list[DeepInfraSource], Field(min_length=1)]
-    #: Prepaid credits that stop every caller when they run out.
+    #: Prepaid balances and granted API credits.
     balances: list[BalanceSource] = []
 
     @model_validator(mode="after")
@@ -228,7 +248,8 @@ class BalanceReading(_Model):
 
 
 class BalanceRow(_Model):
-    """One API-read prepaid balance and the good readings its burn is measured from, oldest first."""
+    """One API-read prepaid balance and the good readings its burn is measured from, oldest first. For a
+    granted credit, the readings are empty and the grant, spend and what is left are in the fields below."""
 
     key: str
     label: str
@@ -237,6 +258,16 @@ class BalanceRow(_Model):
     readings: list[BalanceReading]
     #: Since when the burn could not be measured from the readings; ``None`` while it can.
     burn_unknown_since: AwareDatetime | None = None
+    #: For ``granted_credit``: what was granted, what our calls spent since, what is left, and the share used.
+    granted_usd: Usd | None = None
+    # Judge the exact sum, keeping the published dollar fields JSON numbers.
+    spent_usd: Annotated[Decimal, Field(ge=0, allow_inf_nan=False), PlainSerializer(float, when_used="json")] | None = None
+    left_usd: Usd | None = None
+    used_percent: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None = None
+    #: The spend in the last 3 days, per day.
+    pace_usd_per_day: Usd | None = None
+    #: When the newest router export was written.
+    exported_at: AwareDatetime | None = None
 
 
 class Document(_Model):

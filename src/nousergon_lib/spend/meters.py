@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import re
 from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Annotated, cast
+from typing import Annotated, NamedTuple, cast
 
 import requests
 from krepis.http_retry import request_with_retry
+from krepis.strict_config import json_document
 from pydantic import BaseModel, ConfigDict, Field
 
 from nousergon_lib.spend.models import DeepInfraBalanceSource, DeepInfraSource, PublishedBalanceSource, SpendError
+from nousergon_lib.spend.values import iso_time
 
 DEEPINFRA_USAGE_URL = "https://api.deepinfra.com/payment/usage"
 DEEPINFRA_CHECKLIST_URL = "https://api.deepinfra.com/payment/checklist"
@@ -102,3 +105,36 @@ def published_balance(source: PublishedBalanceSource, fetch: Callable[[str], byt
     if when is None or when.tzinfo is None:
         raise SpendError(f"{source.at_field} is not a time with its offset")
     return dollars, when.astimezone(timezone.utc)
+
+
+class RouterExport(NamedTuple):
+    at: datetime
+    start: datetime | None
+    records: list[dict[str, object]]
+
+
+def router_time(raw: object) -> datetime:
+    """Refuse dates alone and offsets fromisoformat normalises."""
+    if isinstance(raw, str) and re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?" + _OFFSET.pattern, raw
+    ):
+        parsed = iso_time(raw, assume_utc=False)
+        if parsed is not None:
+            return parsed.astimezone(timezone.utc)
+    raise SpendError("invalid router timestamp")
+
+
+def router_export(content: bytes) -> RouterExport:
+    """Krepis exports the whole spend table. Its days describe grading, not the range of spend_records."""
+    try:
+        found = json_document(gzip.decompress(content).decode())
+    except Exception as exc:  # noqa: BLE001 - malformed gzip or JSON is a safe refusal, not an input echo
+        raise SpendError("the router spend export could not be read") from exc
+    if not isinstance(found, dict):
+        raise SpendError("the router spend export is not a JSON object")
+    fields = cast("dict[str, object]", found)
+    records = fields.get("spend_records")
+    if not isinstance(records, list) or not all(isinstance(item, dict) for item in cast(list[object], records)):
+        raise SpendError("the router spend export needs a list of spend records")
+    start = router_time(fields["coverage_start"]) if "coverage_start" in fields else None
+    return RouterExport(router_time(fields.get("exported_at")), start, cast(list[dict[str, object]], records))

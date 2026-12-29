@@ -45,13 +45,20 @@ from krepis.aws_region import resolve_region
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
-from nousergon_lib.spend.balance import read_balance, state_deepinfra, state_recorded
+from nousergon_lib.spend.balance import (
+    read_balance,
+    read_granted_credit,
+    state_deepinfra,
+    state_granted_credit,
+    state_recorded,
+)
 from nousergon_lib.spend.meters import Secret, deepinfra
 from nousergon_lib.spend.models import (
     BalanceRow,
     DeepInfraBalanceSource,
     DeepInfraSource,
     Document,
+    GrantedCreditSource,
     LastRead,
     PublishedBalanceSource,
     RecordedBalanceSource,
@@ -169,6 +176,11 @@ def measure(
         if isinstance(source, (DeepInfraBalanceSource, PublishedBalanceSource)):
             balances[source.line] = read_balance(source, stored_balances.get(source.line), now, secret, store.fetch)
             step_log(config.check_id, "read", run_id, balance=source.line, error=balances[source.line].error)
+        elif isinstance(source, GrantedCreditSource):
+            balances[source.line] = read_granted_credit(
+                source, now, store.list_objects, store.fetch, stored_balances.get(source.line)
+            )
+            step_log(config.check_id, "read", run_id, balance=source.line, error=balances[source.line].error)
     document = Document(
         period=_period(now),
         as_of=now,
@@ -197,6 +209,8 @@ def measure(
     credits = [
         state_recorded(source, now)
         if isinstance(source, RecordedBalanceSource)
+        else state_granted_credit(source, balances.get(source.line), now)
+        if isinstance(source, GrantedCreditSource)
         else state_deepinfra(source, balances.get(source.line), now)
         for source in config.balances
     ]
@@ -238,6 +252,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         DeepInfraBalanceSource,
                         PublishedBalanceSource,
                         RecordedBalanceSource,
+                        GrantedCreditSource,
                     ),
                 }
             ),
