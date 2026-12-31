@@ -525,6 +525,41 @@ def test_a_pull_request_ends_issues_that_it_did_not_finish(world: World, ledger:
         "a#3": ("waiting", "a new owner", None), "a#6": ("done", None, alone["html_url"])}
 
 
+def test_nested_items_count_once_for_their_own_track(world: World) -> None:
+    top, nested = (world.add("plans", i, body=GOAL) for i in (1, 2))
+    for track in top, nested:
+        world.label(track, "track:work")
+    parent, sibling = world.add("plans", 3), world.add("plans", 4)
+    first, second, other = (world.add("a", i) for i in (1, 2, 3))
+    world.children[1] = [parent, sibling]
+    world.children[3] = [first, second, nested]
+    world.children[4] = [first]
+    world.children[2] = [other]
+    for item in top, nested, parent, sibling:
+        item["sub_issues_summary"]["total"] = len(world.children[item["number"]])
+    parent["sub_issues_summary"]["total"] += 1
+    with pytest.raises(ValueError, match="plans#3 has 4 sub-issues and 3"):
+        issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    parent["sub_issues_summary"]["total"] -= 1
+    issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    assert [(row["track"], row["item"]) for row in world.plans[-1] if row["table"] == "item"] == [
+        ("plans#1", "plans#3"), ("plans#1", "a#1"), ("plans#1", "a#2"), ("plans#1", "plans#4"),
+        ("plans#2", "a#3")]
+
+
+def test_the_plan_stops_at_githubs_nesting_limit(world: World) -> None:
+    parent = world.add("plans", 1, body=GOAL)
+    world.label(parent, "track:work")
+    for number in range(2, 11):
+        parent["sub_issues_summary"]["total"] = 1
+        child = world.add("plans", number)
+        world.children[parent["number"]] = [child]
+        parent = child
+    issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    assert [row["item"] for row in world.plans[-1] if row["table"] == "item"] == [
+        f"plans#{number}" for number in range(2, 10)]
+
+
 def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(world: World, ledger: Ledger) -> None:
     ledger.run()
     assert world.plans == [[]]

@@ -1052,7 +1052,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
 
 def read_tracks(github: GitHub, settings: Settings, now: datetime,
                 pool: ThreadPoolExecutor) -> list[tuple[Thing, list[Thing]]]:
-    """The tracks of the plan, each with its sub-issues in their order.
+    """The tracks of the plan, each with its descendants in depth-first order.
 
     It reads the track repository itself: the run's lists leave out authors and repositories that the plan must show.
     """
@@ -1063,14 +1063,25 @@ def read_tracks(github: GitHub, settings: Settings, now: datetime,
              if is_track(one, settings) and (one.closed is None or one.closed >= since)}
     tracks = [found[key] for key in sorted(found)]
 
-    def children(track: Thing) -> list[Thing]:
+    def direct(parent: Thing) -> list[Thing]:
         items = [thing(one) for one in github.pages(
-            f"/repos/{track.key.repo}/issues/{track.key.number}/sub_issues?per_page=100")]
-        if len(items) < track.sub_issues:  # GitHub leaves out what the token may not see
-            raise ValueError(f"{track.key} has {track.sub_issues} sub-issues and {len(items)} can be read")
+            f"/repos/{parent.key.repo}/issues/{parent.key.number}/sub_issues?per_page=100")]
+        if len(items) < parent.sub_issues:  # GitHub leaves out what the token may not see
+            raise ValueError(f"{parent.key} has {parent.sub_issues} sub-issues and {len(items)} can be read")
         return items
 
-    return list(zip(tracks, pool.map(children, tracks), strict=True))
+    seen = set(found)
+
+    def children(items: list[Thing], depth: int) -> Iterator[Thing]:
+        for item in items:
+            if item.key in seen or is_track(item, settings):
+                continue
+            seen.add(item.key)
+            yield item
+            if item.sub_issues and depth < GITHUB_NESTING:
+                yield from children(direct(item), depth + 1)
+
+    return [(track, list(children(items, 1))) for track, items in zip(tracks, pool.map(direct, tracks), strict=True)]
 
 
 #: An RFC 3339 time: seconds, and a zone that is Z or a real offset; T and Z may be lower case (RFC 3339 § 5.6).
