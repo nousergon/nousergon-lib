@@ -341,6 +341,7 @@ def build_claude_record(
 ) -> PlanRecord | None:
     """Build a record only for a measured, current seven-day window; the five-hour window rides in ``meter``."""
     windows: list[dict[str, object]] = []
+    weekly: tuple[float, datetime] | None = None
     for name, minutes in (("seven_day", source.window_minutes), ("five_hour", 300)):
         bucket = payload.get(name)
         if not isinstance(bucket, dict):
@@ -348,20 +349,22 @@ def build_claude_record(
         bucket = cast(dict[str, object], bucket)
         used = _number(bucket.get("utilization"))
         resets = _aware_iso(bucket.get("resets_at"))
+        if used is None or not 0 <= used <= 100 or resets is None:
+            continue
+        if name == "seven_day":
+            weekly = used, resets
         windows.append(
             {
                 "name": name,
                 "used_percent": used,
                 "window_minutes": float(minutes),
-                "resets_at": _utc(resets) if resets is not None else None,
+                "resets_at": _utc(resets),
             }
         )
-    weekly = next((window for window in windows if window["name"] == "seven_day"), None)
     if weekly is None:
         return None
-    used = _number(weekly["used_percent"])
-    resets = _aware_iso(weekly["resets_at"])
-    if used is None or resets is None or not 0 <= used <= 100 or resets <= now:
+    used, resets = weekly
+    if resets <= now:
         return None
     week_start = resets - timedelta(minutes=source.window_minutes)
     if week_start > now:

@@ -7,6 +7,7 @@ import re
 import shutil
 import sys
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -190,11 +191,22 @@ def test_a_release_whose_credential_helper_cannot_sign_is_refused_by_check(
     assert "nousergon-lib[github-app]" in refused(config, capsys)
 
 
-def test_a_product_with_both_or_neither_unit_source_is_refused(
+def test_missing_unit_sources_refusal_names_deploy_unit_as_an_option(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = host.write(tmp_path / "product")
+    shutil.rmtree(config.parent / "units")
+    assert "provide units/, render, or deploy_unit" in refused(config, capsys)
+
+
+def test_conflicting_unit_sources_refusal_says_to_remove_units_or_render(
     host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     host.block["render"] = ["{release}/venv/bin/example", "--render", "{units}"]
-    assert "exactly one unit source" in refused(host.write(tmp_path / "product"), capsys)
+    reason = refused(host.write(tmp_path / "product"), capsys)
+    assert "units/ and render cannot be combined" in reason
+    assert "remove one" in reason
+    assert "deploy_unit is optional and can accompany either" in reason
 
 
 def test_deploy_unit_writes_units_that_keep_deploying_the_product(
@@ -407,6 +419,67 @@ def deploy_missing(host: Host, tmp_path: Path, *arguments: str) -> int:
     return host_deploy.main(argv)
 
 
+def test_an_unchanged_deploy_keeps_the_activation_time_and_a_rollback_dates_the_return(
+    on_host: Host,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    aws: Aws,  # noqa: F811
+) -> None:
+    point = host_release.point
+    current = on_host.root / "current"
+
+    def timed_point(link: Path, target: Path | None) -> None:
+        point(link, target)
+        if link == current and target:
+            os.utime(link, (now.timestamp(), now.timestamp()), follow_symlinks=False)
+
+    monkeypatch.setattr(host_release, "point", timed_point)
+    on_host.block["package"] = "example-wheel"
+    on_host.block["release"]["version"] = "4"
+    config = on_host.write(tmp_path / "bootstrap")
+    argv = ["--config", str(config), "deploy"]
+    now = datetime(2026, 1, 1, 11, 0, tzinfo=timezone.utc)
+    assert host_deploy.main(argv) == 0
+
+    on_host.tree = "b" * 40
+    on_host.block["release"]["version"] = "5"
+    on_host.block["health"]["watch_seconds"] = 3600
+    now = now.replace(hour=12)
+    assert host_deploy.main(argv) == 0
+    live = json.loads(aws.bodies[-1])
+    assert live["release"] == {"package": "example-wheel", "version": "5"}
+    assert live["live_since"] == now.isoformat()
+
+    now = now.replace(minute=20)
+    assert host_deploy.main(argv) == 0
+    unchanged = json.loads(aws.bodies[-1])
+    assert unchanged["release"] == live["release"] and unchanged["live_since"] == live["live_since"]
+
+    now = now.replace(minute=30)
+    on_host.failing = f"{on_host.tree}/config/probe"
+    for _ in range(host_release.WATCH_LIMIT - 1):
+        assert host_deploy.main(argv) == 1
+        assert not {"release", "live_since"} & json.loads(aws.bodies[-1]).keys()
+    assert host_deploy.main(argv) == 1
+    restored = json.loads(aws.bodies[-1])
+    assert restored["release"] == {"package": "example-wheel", "version": "4"}
+    assert restored["live_since"] == now.isoformat()
+
+
+def test_a_current_link_without_its_own_proof_does_not_claim_a_live_release(
+    host: Host,
+    tmp_path: Path,
+    aws: Aws,  # noqa: F811
+) -> None:
+    host.block["package"] = "example-wheel"
+    release = host.root / "releases" / host.tree
+    spec = host_deploy.spec(host_deploy.load(host.write(release / "config")))
+    host_release.point(host.root / "current", release)
+    host_release.Proof("b" * 40, {}, "boot", {}).write(host.root)
+    host_release.publisher(spec)("error", "interrupted")
+    assert not {"release", "live_since"} & json.loads(aws.bodies[-1]).keys()
+
+
 def test_a_missing_product_is_installed_once_and_a_failed_one_neither_stops_the_others_nor_passes(
     on_host: Host,
     tmp_path: Path,
@@ -426,12 +499,17 @@ def test_a_first_install_that_failed_is_tried_again_and_a_held_upgrade_is_not(
     tmp_path: Path,
     aws: Aws,  # noqa: F811
 ) -> None:
+    on_host.block["package"] = "example-wheel"
     on_host.failing = "/config/probe"
     _ = deploy_missing(on_host, tmp_path)
     assert aws.stored == ["error"] and not on_host.systemd.active
+    assert not {"release", "live_since"} & json.loads(aws.bodies[-1]).keys()
     on_host.failing = ""
     _ = deploy_missing(on_host, tmp_path)
     assert aws.stored[-1] == "ok" and on_host.systemd.active == {WORKER, TIMER}
+    installed = json.loads(aws.bodies[-1])
+    assert installed["release"] == {"package": "example-wheel", "version": "1.0"}
+    assert installed["live_since"]
     held = on_host.root / "held" / ("b" * 40)
     held.parent.mkdir(exist_ok=True)  # the first install's failure held its release there
     held.touch()
@@ -445,8 +523,12 @@ def test_a_staged_product_and_a_stopped_first_install_are_deployed_again(
     aws: Aws,  # noqa: F811
 ) -> None:
     """Neither has a timer of its own that would."""
+    on_host.block["package"] = "example-wheel"
     on_host.block["release"]["staged"] = True
     _ = deploy_missing(on_host, tmp_path)
+    staged = json.loads(aws.bodies[-1])
+    assert staged["release"] == {"package": "example-wheel", "version": "1.0"}
+    assert staged["live_since"]
     assert (on_host.root / "current").is_symlink() and not on_host.systemd.active
     on_host.block["release"]["staged"], on_host.tree = False, "b" * 40
     _ = deploy_missing(on_host, tmp_path)
@@ -685,6 +767,112 @@ class Repository:
 @pytest.fixture
 def repository(host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repository:
     return Repository(host, tmp_path, monkeypatch)
+
+
+def _same_values(
+    repository: Repository,
+    *,
+    first: str = "review_label",
+    files: tuple[str, ...] = ("example/reviewer.conf", "own/ledger.yaml"),
+) -> None:
+    repository.put(
+        "repository.yaml",
+        {
+            "allowed_files": ["*"],
+            "refusal": "configuration only",
+            "same_values": [
+                {
+                    "why": "the ledger counts reviews",
+                    "first": {"file": files[0], "key": first},
+                    "others": [{"file": name, "key": "reviews.label"} for name in files[1:]],
+                }
+            ],
+        },
+    )
+
+
+@pytest.mark.parametrize("changed", ["example/reviewer.conf", "own/ledger.yaml"])
+def test_a_review_label_changed_on_either_side_is_refused_without_printing_values(
+    repository: Repository, capsys: pytest.CaptureFixture[str], changed: str
+) -> None:
+    _same_values(repository)
+    repository.put("example/reviewer.conf", 'review_label = "original-value"')
+    repository.put("own/ledger.yaml", {"reviews": {"label": "original-value"}})
+    assert repository.check() == 0
+    repository.put(
+        changed, 'review_label = "changed-value"' if changed.endswith(".conf") else "reviews:\n  label: changed-value\n"
+    )
+    assert repository.check() == 1
+    err = capsys.readouterr().err
+    assert "example/reviewer.conf:review_label differs from own/ledger.yaml:reviews.label" in err
+    assert "the ledger counts reviews" in err
+    assert "original-value" not in err and "changed-value" not in err
+
+
+@pytest.mark.parametrize(("toml", "other"), [("3", "3"), ("true", 1), ("[true]", [1])])
+def test_equal_looking_values_of_different_types_are_refused(repository: Repository, toml: str, other: object) -> None:
+    _same_values(repository)
+    repository.put("example/reviewer.conf", f"review_label = {toml}")
+    repository.put("own/ledger.yaml", {"reviews": {"label": other}})
+    assert repository.check() == 1
+
+
+@pytest.mark.parametrize("toml", [None, 'other_label = "review"', "review_label = [", "review_label = []"])
+def test_an_unreadable_or_unmeasurable_value_is_not_counted_as_equal(
+    repository: Repository, capsys: pytest.CaptureFixture[str], toml: str | None
+) -> None:
+    _same_values(repository, first="review_label.0")
+    if toml is not None:
+        repository.put("example/reviewer.conf", toml)
+    repository.put("own/ledger.yaml", {"reviews": {"label": "review"}})
+    assert repository.check() == 1
+    assert "same_values: example/reviewer.conf:review_label.0:" in capsys.readouterr().err
+
+
+def test_an_untracked_value_file_is_not_compared(repository: Repository, capsys: pytest.CaptureFixture[str]) -> None:
+    _same_values(repository)
+    repository.put(".gitignore", "example/reviewer.conf\n")
+    repository.put("example/reviewer.conf", 'review_label = "review"')
+    repository.put("own/ledger.yaml", {"reviews": {"label": "review"}})
+    assert repository.check() == 1
+    assert "example/reviewer.conf:review_label: not a tracked regular file" in capsys.readouterr().err
+
+
+def test_a_repeated_json_key_cannot_hide_a_different_value(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _same_values(repository, files=("example/reviewer.conf", "own/ledger.json"))
+    repository.put("example/reviewer.conf", 'review_label = "review"')
+    repository.put("own/ledger.json", '{"reviews": {"label": "hidden-value", "label": "review"}}')
+    assert repository.check() == 1
+    err = capsys.readouterr().err
+    assert "own/ledger.json:reviews.label: ValueError" in err
+    assert "hidden-value" not in err
+
+
+def test_since_does_not_skip_a_comparison_when_only_one_value_file_changes(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The changed file belongs to no product, and the first comparison still matches.
+    _same_values(
+        repository, first="review_label.0", files=("reviewer/reviewer.conf", "own/ledger.yaml", "ledger/reviews.json")
+    )
+    repository.put("reviewer/reviewer.conf", 'review_label = ["review"]')
+    repository.put("own/ledger.yaml", {"reviews": {"label": "review"}})
+    repository.put("ledger/reviews.json", json.dumps({"reviews": {"label": "review"}}, indent="\t"))
+    assert repository.check() == 0
+    _ = repository.git("commit", "-qm", "matching values")
+    repository.put("ledger/reviews.json", json.dumps({"reviews": {"label": "other"}}))
+    assert repository.check("--since", "HEAD") == 1
+    result = capsys.readouterr()
+    assert "reviewer/reviewer.conf:review_label.0 differs from ledger/reviews.json:reviews.label" in result.err
+    assert json.loads(result.out.splitlines()[-1])["products"] == 0
+
+
+def test_value_files_are_not_compared_without_the_setting(repository: Repository) -> None:
+    repository.put("example/reviewer.yaml", {"review_label": "review"})
+    repository.put("own/ledger.yaml", {"reviews": {"label": "other"}})
+    assert repository.check() == 0
 
 
 def _log_agent(
@@ -998,6 +1186,73 @@ def test_a_home_that_the_deploy_unit_hides_is_refused(
 )
 def test_a_home_that_the_deploy_unit_can_see_passes(repository: Repository, home: str, protect: str) -> None:
     _write_deploy_service(repository, home, protect)
+    assert repository.check() == 0
+
+
+@pytest.mark.parametrize(
+    ("service", "command", "conf"),
+    [
+        ("DynamicUser=yes\n", "aws sts get-caller-identity", ""),
+        ("DynamicUser=true\n", "/bin/sh -ec 'aws s3 ls'", ""),
+        ("DynamicUser=on\n", "/bin/sh -c 'echo $(aws s3 ls)'", ""),
+        ("DynamicUser=1\n", "/bin/sh -c 'true | aws s3 ls'", ""),
+        ("DynamicUser=yes\n", "/bin/sh -c 'true; aws s3 ls'", ""),
+        ("DynamicUser=yes\n", "/bin/sh -c 'true && aws s3 ls'", ""),
+        ("DynamicUser=yes\n", "/bin/sh -c '! aws s3 ls'", ""),
+        ("DynamicUser=yes\n", "/bin/sh -c '(aws s3 ls)'", ""),
+        ("DynamicUser=yes\n", "/bin/sh -c 'if aws s3 ls; then true; fi'", ""),
+        ("DynamicUser=yes\n", "/bin/sh -c 'exec aws s3 ls'", ""),
+        ("DynamicUser=yes\n# Environment=HOME=/tmp\n", "", "aws s3 ls\n"),
+        ("DynamicUser=yes\nEnvironment=OTHER=HOME=/tmp\n", "", "exec aws s3 ls\n"),
+        ("DynamicUser=yes\nEnvironment=HOME=/tmp\nEnvironment=\n", "aws s3 ls", ""),
+        ("DynamicUser=yes\n[Unit]\nEnvironment=HOME=/tmp\n", "aws s3 ls", ""),
+    ],
+)
+def test_a_dynamic_user_that_runs_aws_needs_a_home(
+    repository: Repository, capsys: pytest.CaptureFixture[str], service: str, command: str, conf: str
+) -> None:
+    repository.put("repository.yaml", {"allowed_files": ["*"], "refusal": "configuration only"})
+    if conf:
+        repository.put("example/scripts/job.conf", conf)
+        command = f"/bin/sh {repository.host.root}/current/config/scripts/job.conf"
+    repository.put(f"example/units/{WORKER}", f"[Service]\nExecStart={command}\n{service}{INSTALL}")
+
+    assert repository.check() == 1
+    assert (
+        f"{WORKER}: runs as a dynamic user and sets no HOME; the aws command does not start without one"
+        in capsys.readouterr().err
+    )
+
+
+def test_aws_in_one_unit_requires_a_home_in_every_dynamic_service(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repository.put(f"example/units/{WORKER}", f"[Service]\nDynamicUser=yes\nExecStart=/bin/true\n{INSTALL}")
+    repository.put("example/units/example-deploy.service", "[Service]\nType=oneshot\nExecStart=aws s3 ls\n")
+
+    assert repository.check() == 1
+    assert f"{WORKER}: runs as a dynamic user and sets no HOME" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("service", "commands", "conf"),
+    [
+        ("DynamicUser=yes\nEnvironment=HOME=/tmp\n", "ExecStart=aws s3 ls\n", ""),
+        ("DynamicUser=yes\nEnvironment=A=b HOME=%C/%N\n", "ExecStart=aws s3 ls\n", ""),
+        ('DynamicUser=yes\nEnvironment="HOME=/some folder"\n', "ExecStart=aws s3 ls\n", ""),
+        ("", "ExecStart=aws s3 ls\n", ""),
+        ("DynamicUser=no\n", "ExecStart=aws s3 ls\n", ""),
+        ("DynamicUser=yes\n", "# ExecStart=aws s3 ls\n; ExecStart=aws s3 ls\nExecStart=/bin/true\n", ""),
+        ("DynamicUser=yes\n", "ExecStart=/bin/true\n", "  # aws s3 ls\n  ; aws s3 ls\n"),
+        ("DynamicUser=yes\n", "ExecStart=curl https://example.org/aws path\n", ""),
+    ],
+)
+def test_a_home_or_no_aws_passes(repository: Repository, service: str, commands: str, conf: str) -> None:
+    if conf:
+        repository.put("repository.yaml", {"allowed_files": ["*"], "refusal": "configuration only"})
+        repository.put("example/job.conf", conf)
+    repository.put(f"example/units/{WORKER}", f"[Service]\n{commands}{service}{INSTALL}")
+
     assert repository.check() == 0
 
 

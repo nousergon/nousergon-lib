@@ -152,6 +152,8 @@ class UsageSpec(_Model):
     #: Hours from a weekly reset to the backstop, and the backstop's share.
     pace_hours: Annotated[float, Field(gt=0, le=168)]
     cap_pct: Annotated[float, Field(gt=0, le=100)]
+    #: Models whose pace starts when their meter first reaches this share of the week.
+    free_pct: dict[str, float] = {}
     timezone: str = "UTC"
 
     @field_validator("timezone")
@@ -172,6 +174,14 @@ class UsageSpec(_Model):
         for meter in self.meters:
             if meter.model not in self.labels:
                 raise ValueError(f"a live meter names a model that labels does not: {meter.model}")
+        return self
+
+    @model_validator(mode="after")
+    def _free_share(self) -> Self:
+        if not self.free_pct.keys() <= self.labels.keys():
+            raise ValueError("free_pct names a model that labels does not")
+        if any(not 0 < pct < self.cap_pct for pct in self.free_pct.values()):
+            raise ValueError("free_pct must be above 0 and below cap_pct")
         return self
 
     @property

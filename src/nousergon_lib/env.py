@@ -22,9 +22,11 @@ deployment facts, so this public library ships only the schema and the
 loader; the operator keeps the file in its private configuration and points
 ``NE_ENV_REGISTRY`` at it. Neither set raises :class:`RegistryNotConfiguredError`.
 
-Everything fails loudly: an unknown environment, an unknown role, an unknown
-key anywhere in the document, a missing key, or a malformed value raises.
-Nothing is guessed and nothing falls back to a literal.
+Everything fails loudly: an unknown environment, an unknown role, a missing
+key, or a malformed value raises. Nothing is guessed and nothing falls back to
+a literal. A key this version doesn't know is ignored: the file changes daily
+and its readers are pinned releases, so a new key must not stop an older one.
+Every key read here is required, so a misspelled one is still missing.
 
 CLI (what the private repo's CI runs)::
 
@@ -132,28 +134,28 @@ _Instance = Annotated[str, StringConstraints(pattern=r"^i-[0-9a-f]{8,17}$")]
 _SsmPrefix = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]*/$")]
 
 
-class _Strict(BaseModel):
+class _Section(BaseModel):
     # YAML spells infinity `.inf`: as a spend cap it would be no cap, so no number may be infinite or NaN.
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True, allow_inf_nan=False)
 
 
-class _Store(_Strict):
+class _Store(_Section):
     bucket: _Role
     prefix: str = Field(pattern=r"^[A-Za-z0-9_.\-/]*[A-Za-z0-9_.\-]$|^$")
 
 
-class _Universe(_Strict):
+class _Universe(_Section):
     scope: str = Field(pattern=r"^(full|subset)$")
     bucket: _Role
     key: str = Field(pattern=r"^[A-Za-z0-9_.\-/]+$")
 
 
-class _Schedule(_Strict):
+class _Schedule(_Section):
     days: str = Field(pattern=r"^(DAILY|(MON|TUE|WED|THU|FRI|SAT|SUN)(-(MON|TUE|WED|THU|FRI|SAT|SUN))?)$")
     time_et: str = Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 
 
-class _Trader(_Strict):
+class _Trader(_Section):
     #: Order routes the trader may enable in this environment (the values of
     #: crucible-trader's ``CRUCIBLE_TRADER_ORDER_ROUTING``). REQUIRED: an empty
     #: required routing list denies every route. Deny is the only reading of a
@@ -167,13 +169,13 @@ class _Trader(_Strict):
         return self
 
 
-class _StateStore(_Strict):
+class _StateStore(_Section):
     #: ``None`` declares the branch absent (not yet provisioned), which is a
     #: statement, not an omission: the key itself is still required.
     neon_branch: str | None = Field(pattern=r"^[a-z0-9][a-z0-9_\-]*$")
 
 
-class _Environment(_Strict):
+class _Environment(_Section):
     account: str = Field(pattern=r"^[0-9]{12}$")
     region: str = Field(pattern=r"^[a-z]{2}(-gov)?-[a-z]+-[0-9]$")
     buckets: dict[_Role, _Bucket] = Field(min_length=1)
@@ -198,7 +200,7 @@ class _Environment(_Strict):
         return self
 
 
-class _Registry(_Strict):
+class _Registry(_Section):
     schema_version: int
     default: str
     environments: dict[_EnvName, _Environment] = Field(min_length=1)
@@ -326,11 +328,6 @@ class Environment:
         """
         if route not in self._spec.trader.routing_allowed:
             raise RoutingNotAllowedError(f"environment {self.name!r} does not allow order route {route!r}")
-
-    def schedule_et(self, role: str) -> tuple[str, str]:
-        """``(days, "HH:MM")`` in America/New_York for a declared schedule."""
-        s = _lookup("schedule", self._spec.schedules_et, role, self.name)
-        return s.days, s.time_et
 
     def roles(self, section: str) -> list[str]:
         """Declared role names of one section (``buckets``, ``stacks``, ...)."""

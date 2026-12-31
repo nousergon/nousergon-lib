@@ -46,8 +46,9 @@ A selection is a ``collect_list`` entry whose ``include`` filters match on the u
 ``"(_SYSTEMD_)?UNIT":"(example-|other)``. An entry with ``units`` is none: journalctl settles those patterns when the agent
 starts, and a unit whose first line comes later is left out. Nor is one with ``matches``, which sends chosen lines only.
 
-Command lines, environments and unit text are never printed or stored: one JSON line per
-step names only a count and a state.
+With --publish, failed.json lists up to 40 failed services and the last 30 lines of each failed
+invocation. A line that may hold a credential is withheld. An unreadable journal gives null lines
+without changing the measurements. Step logs give only counts and states.
 """
 
 from __future__ import annotations
@@ -63,6 +64,7 @@ import re
 import shlex
 import stat
 import sys
+import tomllib
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -87,8 +89,11 @@ PROPERTIES = (
 #: The one property systemd writes once per value: ``EnvironmentFiles=<path> (ignore_errors=yes|no)``.
 REPEATED = frozenset({"EnvironmentFiles"})
 #: A key that names a credential, by its end only: ``GITHUB_TOKEN`` is one, ``GITHUB_TOKEN_FILE`` is a pointer.
-SECRET_KEY = re.compile(r"(?:TOKEN|SECRET|SECRET_KEY|ACCESS_KEY|API_KEY|PRIVATE_KEY|PASSWORD|PASSWD|PASS|DSN)$",
-                        re.IGNORECASE)
+CREDENTIAL_SUFFIX = r"(?:TOKEN|SECRET|SECRET_KEY|ACCESS_KEY|API_KEY|PRIVATE_KEY|PASSWORD|PASSWD|PASS|DSN)"
+SECRET_KEY = re.compile(CREDENTIAL_SUFFIX + "$", re.IGNORECASE)
+# Look ahead so a pointer containing another assignment cannot hide that assignment.
+LOG_VALUE = re.compile(CREDENTIAL_SUFFIX + r"""(?:\\?['"])?\s*[:=]\s*(?=((?:"[^"]*"|'[^']*')(?=[\s,;}\]]|$)|\S+))""",
+                       re.IGNORECASE)
 #: A URL that carries its own password: ``scheme://user:password@host``, the user possibly empty.
 URL_PASSWORD = re.compile(r"://[^/\s:@]*:[^\s@]+@")
 #: A value that points at a secret rather than holding it: a path, an SSM or ARN name, or a variable or systemd
@@ -103,6 +108,7 @@ MEMINFO = Path("/proc/meminfo")
 Kind = Literal["service", "timer", "slice"]
 Nonempty = Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
 USEC = 1_000_000
+JOURNAL_LINES = 30
 
 
 class _Timer(BaseModel):
@@ -485,7 +491,8 @@ def read_units(config: Config, now: datetime) -> tuple[Document, Measurement, Me
             by_id = {block["Id"]: block for block in blocks if _value(block.get("Id")) is not None}
             triggers = _last_triggers() if any(name.endswith(".timer") for name in names) else {}
             rows = [_row(name, by_id[name], now, host.vcpus, triggers.get(name)) for name in names if name in by_id]
-            complete = len(blocks) == len(by_id) == len(names) and set(by_id) == set(names)
+            complete = (len(blocks) == len(by_id) == len(names) and set(by_id) == set(names)
+                        and all(row.active_state is not None for row in rows if row.kind == "service"))
             detail = f"{len(rows)} units read" if complete else "systemd did not answer every unit"
     except (CommandFailed, OSError, ValueError) as exc:
         detail = f"systemd could not be read: {failure_location(exc)}"
@@ -494,6 +501,40 @@ def read_units(config: Config, now: datetime) -> tuple[Document, Measurement, Me
     measured = Measurement(key="systemd-read", state="ok" if complete else "unknown", detail=detail,
                            observed_at=now, max_age=max_age, final_at=now)
     return document, measured, _secrets_measurement(by_id, complete, now, max_age, frozenset(config.pointer_keys))
+
+
+def _safe_line(line: str, rules: Sequence[re.Pattern[str]]) -> str:
+    """Check the whole line before cutting it. Even a rule whose filter would excuse it counts."""
+    if (URL_PASSWORD.search(line)
+            or any(not POINTER.match(match[1].strip("'\"")) for match in LOG_VALUE.finditer(line))
+            or any(rule.search(line) for rule in rules)):
+        return "(line withheld)"
+    return line[:500]
+
+
+def _journal(invocation: str | None, rules: Sequence[re.Pattern[str]]) -> list[str] | None:
+    if not invocation:
+        return None
+    try:
+        # journalctl's + joins the service's lines and the manager's in journal order.
+        answer = run_command(["journalctl", "--output=cat", "--no-pager", "-n", str(JOURNAL_LINES),
+                              f"_SYSTEMD_INVOCATION_ID={invocation}", "+", f"INVOCATION_ID={invocation}"])
+    except (CommandFailed, OSError, ValueError):
+        return None
+    # A single journal entry can span several lines.
+    return [_safe_line(line, rules) for line in answer.splitlines()[-JOURNAL_LINES:]]
+
+
+def _failed(rows: Sequence[Row]) -> list[dict[str, object]]:
+    failed = [row for row in rows if row.kind == "service" and row.active_state == "failed"][:40]
+    if not failed:
+        return []
+    with Path(__file__).with_name("secret-rules.toml").open("rb") as source:
+        rules = [re.compile(rule["regex"]) for rule in tomllib.load(source)["rules"]]
+    if not rules:
+        raise ValueError("no secret rules")
+    return [{"unit": row.unit, "result": row.result, "since": row.since, "invocation_id": row.invocation_id,
+             "lines": _journal(row.invocation_id, rules)} for row in failed]
 
 
 def _log(step: str, **fields: object) -> None:
@@ -506,10 +547,20 @@ def measure(config: Config, now: datetime, publish: bool) -> list[Measurement]:
     document, measured, secrets = read_units(config, now)
     _log("read", state=measured.state, units=len(document.rows), unit_secrets=secrets.state)
     if publish:
-        key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{config.check_id}/units.json", rehearsal.rehearsal_token())
-        _ = cast("_S3", importlib.import_module("boto3").client("s3")).put_object(
-            Bucket=config.bucket, Key=key, Body=document.model_dump_json().encode(), ContentType="application/json")
-        _log("published", units=len(document.rows))
+        client = cast("_S3", importlib.import_module("boto3").client("s3"))
+        token = rehearsal.rehearsal_token()
+
+        def put(name: str, body: str) -> None:
+            key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{config.check_id}/{name}", token)
+            _ = client.put_object(Bucket=config.bucket, Key=key, Body=body.encode(), ContentType="application/json")
+
+        put("units.json", document.model_dump_json())
+        if measured.state == "ok":
+            failed = _failed(document.rows)
+            put("failed.json", json.dumps(failed))
+            _log("published", units=len(document.rows), failed=len(failed))
+        else:
+            _log("published", units=len(document.rows))
     else:
         print(document.model_dump_json(), flush=True)
     if config.log_agent_config is None:

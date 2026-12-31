@@ -17,9 +17,11 @@ CONFIG = sf.Config(check_id="security-findings", bucket="example-bucket", cadenc
 def github(pages: dict[str, list[list[dict[str, Any]]]]) -> sf.Get:
     """Answers each listed path page by page, with a Link to the next page."""
 
+    listed = {"/repos?": [[]], **pages}
+
     def get(path: str) -> tuple[object, str]:
         base, _, rest = path.partition("#")
-        lists = next(v for k, v in pages.items() if k in base)
+        lists = next(v for k, v in listed.items() if k in base)
         index = int(rest or 0)
         link = f'<https://api.github.com{base}#{index + 1}>; rel="next"' if index + 1 < len(lists) else ""
         return lists[index], link

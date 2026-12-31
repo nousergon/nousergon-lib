@@ -42,8 +42,6 @@ from typing import TYPE_CHECKING, cast
 from coverage import Coverage, CoverageData
 from coverage.exceptions import CoverageException
 
-from nousergon_lib.private_repo_check import git
-
 if TYPE_CHECKING:
     import pytest
 
@@ -59,6 +57,11 @@ Line = tuple[str, int]
 
 class NotMeasured(Exception):
     """The record cannot answer the question; the message is written here and quotes no input."""
+
+
+def git(repo: Path, *args: str) -> str:
+    """Run git in ``repo`` and return its output."""
+    return subprocess.check_output([shutil.which("git") or "git", "-C", str(repo), *args], text=True, encoding="utf-8")
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:

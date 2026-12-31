@@ -14,20 +14,27 @@ home, the same one the deployer reads:
 * ``lock_path``: the newest release of ``package`` on PyPI. The lock file is compiled again with the ``uv pip
   compile`` command its own header records, with only the package's version changed, and hashed.
 
+The optional ``versions`` mapping limits each named file to versions matching its case-sensitive shell pattern
+(e.g. ``0.0.1.post*``), including when counting time behind. No matching published release is a failure.
+
 When the pin is behind, the release line (``version`` and ``lock_sha256``; every other key kept) and, for a
 ``lock_path``, the lock are committed to ``release-follow/<product>`` from ``GITHUB_SHA`` through the REST git
 data API, and the operator's agent-pr function (:mod:`nousergon_lib.agent_pr_lambda`) is asked to open
 the pull request.
-Each product has that one branch and at most one open pull request. One whose checks are green stands until it is
-merged: by a person or, for a file the settings list under ``merge``, by the next run, which asks the same function
-to merge that exact commit. One that isn't green an hour after it was opened gives way to a new pull request,
-whatever the reason: a failure that passes the next time, a base that moved, checks that never started. It is never
-updated in place, because GitHub holds back the checks of a push made with a workflow's own token until a person
-approves them. One that holds somebody else's commit is left to that person. A version whose pull request a person closed unmerged is not offered again.
+Each product has that one branch and at most one open pull request. A scheduled run looks for newer releases,
+opens proposals and asks the same function to merge green proposals for files listed under ``merge`` at their
+exact commits. Other green proposals stand until a person merges them. A proposal that isn't green an hour
+after it was opened gives way to a new pull request, whatever the reason: a failure that passes the next time,
+a base that moved, checks that never started. It is never updated in place, because GitHub holds back the checks
+of a push made with a workflow's own token until a person approves them. One that holds somebody else's commit
+is left to that person. A version whose pull request a person closed unmerged is not offered again.
+
+A second scheduled run after the checks' usual time merges the green proposals the first run opened for files
+listed under ``merge``.
 
 Fail closed: an unreadable file, a release without its lock, a lock that does not match GitHub's digest or the pin,
 or a pin still behind ``max_behind_hours`` after the first newer release was published is ``failed`` with a fixed
-reason code, never ``current``. Each product logs one JSON line; the exit status is 1 when any failed.
+reason code, never ``current``. Each processed product logs one JSON line; the exit status is 1 when any failed.
 """
 
 from __future__ import annotations
@@ -47,6 +54,7 @@ import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Annotated, Final, Protocol, cast
 
@@ -66,7 +74,9 @@ PYPI_JSON: Final = "https://pypi.org/pypi/{package}/json"
 #: A backstop on release pages read to find when a pin fell behind: 1,000 releases.
 MAX_RELEASE_PAGES: Final = 10
 RELEASE_LINE: Final = re.compile(r"^(?P<lead>[ \t]*release:[ \t]*)(?P<body>\{.*?\})[ \t]*$", re.MULTILINE)
-NUMERIC: Final = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+#: PEP 440 post releases only: digits and dots, then optionally `.post` and a number. Other PEP 440 forms
+#: (pre-releases, dev releases, local versions) are refused.
+VERSION: Final = re.compile(r"(?P<release>[0-9]+(?:\.[0-9]+)*)(?:\.post(?P<post>[0-9]+))?")
 
 #: Starts the title of a proposal this follower closed. One closed under any other title was declined by a person.
 REPLACED: Final = "replaced by: "
@@ -113,13 +123,18 @@ class Settings(BaseModel):
     max_behind_hours: Annotated[float, Field(gt=0)] = 24
     #: Configuration files, relative to the repository root, whose `deploy.release` line may move.
     follow: Annotated[tuple[str, ...], Field(min_length=1)]
-    #: Those of `follow` whose green pull request the next run merges. The others wait for a person.
+    #: Those of `follow` whose green pull requests the follower may merge. The others wait for a person.
     merge: tuple[str, ...] = ()
+    #: Shell-style version patterns keyed by configuration file in `follow`.
+    versions: dict[str, str] = {}
 
     @model_validator(mode="after")
-    def _merge_is_followed(self) -> Settings:
-        if not set(self.merge) <= set(self.follow):
+    def _only_followed_files(self) -> Settings:
+        followed = set(self.follow)
+        if not followed.issuperset(self.merge):
             raise ValueError("merge names a file that follow does not")
+        if not followed.issuperset(self.versions):
+            raise ValueError("versions names a file that follow does not")
         return self
 
 
@@ -151,10 +166,13 @@ class Newest:
     behind_since: datetime | None
 
 
-def version_key(version: str) -> tuple[int, ...]:
-    if not NUMERIC.fullmatch(version):
+def version_key(version: str) -> tuple[tuple[int, ...], int]:
+    found = VERSION.fullmatch(version)
+    if not found:
         raise Failed("version_not_numeric")
-    return tuple(int(part) for part in version.split("."))
+    release = tuple(int(part) for part in found["release"].split("."))
+    post = found["post"]
+    return release, int(post) if post is not None else -1
 
 
 def _obj(value: object) -> Json:
@@ -193,7 +211,11 @@ def github_release_repo(template: str, package: str) -> tuple[str, re.Pattern[st
     return found[1], re.compile(re.escape(before) + r"(?P<version>.+)" + re.escape(after))
 
 
-def newest_github(github: GitHub, deploy: host_deploy.Deploy, fetch: Fetch) -> Newest:
+def _matches_version(version: str, pattern: str | None) -> bool:
+    return VERSION.fullmatch(version) is not None and (pattern is None or fnmatchcase(version, pattern))
+
+
+def newest_github(github: GitHub, deploy: host_deploy.Deploy, fetch: Fetch, *, pattern: str | None = None) -> Newest:
     repo, tag = github_release_repo(deploy.release_url_template, deploy.package)
     pinned = version_key(deploy.release.version)
     published: dict[str, Json] = {}
@@ -201,7 +223,7 @@ def newest_github(github: GitHub, deploy: host_deploy.Deploy, fetch: Fetch) -> N
         rows = _rows(github.get(f"/repos/{repo}/releases?per_page=100&page={page}"))
         for release in rows:
             match = tag.fullmatch(str(release.get("tag_name")))
-            if release.get("draft") or release.get("prerelease") or not match or not NUMERIC.fullmatch(match["version"]):
+            if release.get("draft") or release.get("prerelease") or not match or not _matches_version(match["version"], pattern):
                 continue
             published[match["version"]] = release
         if not rows or any(version_key(version) <= pinned for version in published):
@@ -221,13 +243,14 @@ def newest_github(github: GitHub, deploy: host_deploy.Deploy, fetch: Fetch) -> N
     return Newest(version, lock, since)
 
 
-def newest_pypi(deploy: host_deploy.Deploy, root: Path, fetch_json: FetchJson, compile_lock: Compile) -> Newest:
+def newest_pypi(deploy: host_deploy.Deploy, root: Path, fetch_json: FetchJson, compile_lock: Compile, *,
+                pattern: str | None = None) -> Newest:
     assert deploy.lock_path is not None  # noqa: S101 -- host_deploy.LockSource takes exactly one lock source
     project = _obj(fetch_json(PYPI_JSON.format(package=urllib.parse.quote(deploy.package))))
     uploaded: dict[str, datetime] = {}
     for name, files in _obj(project.get("releases")).items():
         live = [row for row in _rows(files) if not row.get("yanked")]
-        if live and NUMERIC.fullmatch(name):
+        if live and _matches_version(name, pattern):
             uploaded[name] = min(_when(row.get("upload_time_iso_8601")) for row in live)
     if not uploaded:
         raise Failed("no_published_release")
@@ -325,10 +348,12 @@ class Follower:
         except (Refused, OSError):
             raise Failed("config_unreadable") from None
         result: Json = {"product": deploy.product, "pinned": deploy.release.version}
+        branch = f"{BRANCH_PREFIX}{deploy.product}"
+        pattern = self.settings.versions.get(config)
         if deploy.lock_path is None:
-            newest = newest_github(self.github, deploy, self.fetch)
+            newest = newest_github(self.github, deploy, self.fetch, pattern=pattern)
         else:
-            newest = newest_pypi(deploy, self.root, self.fetch_json, self.compile_lock)
+            newest = newest_pypi(deploy, self.root, self.fetch_json, self.compile_lock, pattern=pattern)
         result["newest"] = newest.version
         if newest.behind_since is None:
             if sha256(newest.lock) != deploy.release.lock_sha256 and newest.version == deploy.release.version:
@@ -336,7 +361,7 @@ class Follower:
             return {**result, "outcome": "current"}
         now = self.now or datetime.now(timezone.utc)
         hours = round((now - newest.behind_since).total_seconds() / 3600, 1)
-        result |= {"behind_hours": hours, "branch": (branch := f"{BRANCH_PREFIX}{deploy.product}")}
+        result |= {"behind_hours": hours, "branch": branch}
         result["outcome"] = self.offer(config, deploy, newest, branch, now)
         if result["outcome"] != "merged" and hours > self.settings.max_behind_hours:
             return {**result, "outcome": "failed", "reason": "behind_too_long", "pull": result["outcome"]}
@@ -351,22 +376,17 @@ class Follower:
         """
         title = f"chore({deploy.product}): follow release {newest.version}"
         api = f"/repos/{self.repository}"
-        owner = self.repository.split("/")[0]
-        pulls = _rows(self.github.get(
-            f"{api}/pulls?state=all&per_page=100&head={owner}:{urllib.parse.quote(branch, safe='/')}"))
+        pulls = self.pulls(branch)
         # What a closed proposal offered is read from its own head commit, which never changes.
         if any(self.proposes(_obj(pull.get("head")).get("sha")) == title for pull in pulls
                if pull.get("state") == "closed" and not pull.get("merged_at")
                and not str(pull.get("title")).startswith(REPLACED)):
             return "declined"
-        number = next((pull.get("number") for pull in pulls if pull.get("state") == "open"), None)
+        number = self.open_number(pulls)
         if number is not None:
-            pull = self.read_pull(f"{api}/pulls/{number}")
-            head = _obj(pull.get("head")).get("sha")
-            if not self.own(pull, head):
-                return "pull_open"
-            if pull.get("mergeable_state") == "clean":
-                return self.merge(pull, str(head)) if config in self.settings.merge else "pull_open"
+            pull = self.read_pull(number)
+            if (outcome := self.proposal_outcome(config, pull)) is not None:
+                return outcome
             if pull.get("mergeable") is None or now - _when(pull.get("created_at")) < TESTING:
                 return "pull_open"  # GitHub did not say, or not yet
         files = {config: moved_release_line((self.root / config).read_text(encoding="utf-8"), newest.version,
@@ -392,9 +412,37 @@ class Follower:
             raise Failed("pull_not_opened")
         return "opened" if number is None else "replaced"
 
-    def read_pull(self, path: str) -> Json:
+    def pulls(self, branch: str) -> list[Json]:
+        owner = self.repository.split("/")[0]
+        head = urllib.parse.quote(branch, safe="/")
+        return _rows(self.github.get(f"/repos/{self.repository}/pulls?state=all&per_page=100&head={owner}:{head}"))
+
+    @staticmethod
+    def open_number(pulls: list[Json]) -> int | None:
+        for pull in pulls:
+            if pull.get("state") == "closed":
+                continue
+            number = pull.get("number")
+            if pull.get("state") != "open" or type(number) is not int:
+                raise Failed("answer_malformed")
+            return number
+        return None
+
+    def proposal_outcome(self, config: str, pull: Json) -> str | None:
+        """The outcome for a proposal that stands, or ``None`` if it is ours but not green."""
+        head = _obj(pull.get("head")).get("sha")
+        if not isinstance(head, str) or not head:
+            raise Failed("answer_malformed")
+        if not self.own(pull, head):
+            return "pull_open"
+        if pull.get("mergeable_state") == "clean":
+            return self.merge(pull, head) if config in self.settings.merge else "pull_open"
+        return None
+
+    def read_pull(self, number: int) -> Json:
         """The pull request once GitHub has worked out whether it can merge. It forgets that whenever the base moves,
         and only a read starts the work, so the first answer after a quiet time is always ``null``."""
+        path = f"/repos/{self.repository}/pulls/{number}"
         pull = _obj(self.github.get(path))
         for _ in range(MERGEABLE_READS - 1):
             if pull.get("mergeable") is not None:

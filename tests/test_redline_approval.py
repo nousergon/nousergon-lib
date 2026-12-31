@@ -166,6 +166,19 @@ def test_a_change_lands_without_the_review_it_needs(github: GitHub, capsys: pyte
     assert _run(capsys, *ask) == (0, [(1, "reviewed")])
 
 
+def test_a_change_that_the_reviewer_refused_is_stuck_although_the_owner_approves_it(
+        github: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
+    ask = ("--reviewer", "judge[bot]")
+    github.pull_request(1)
+    github.labels = ["complexity:mid"]
+    github.reviews = [_vote("CHANGES_REQUESTED", github.heads[1], "judge[bot]"), _vote("APPROVED", github.heads[1])]
+    assert _run(capsys, *ask) == (1, [(1, "needs_review")])
+    github.comments = [_said(f"approve {github.base}")]
+    assert _run(capsys, *ask) == (1, [(1, "needs_review")])
+    github.comments = [_said(f"approve {github.heads[1]}")]
+    assert _run(capsys, *ask) == (0, [(1, "approved")])
+
+
 def test_a_red_line_lands_with_only_one_of_its_two_votes(github: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
     owner, judge = _said(f"approve {github.heads[2]}"), _vote("APPROVED", github.heads[2], "judge[bot]")
     github.pull_request(2)

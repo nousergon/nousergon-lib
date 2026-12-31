@@ -60,6 +60,8 @@ output is shown, because the reader has the repository. `retired_repositories` n
 no tracked file or a unit it renders may name, outside comments and issue or pull request references, and
 `retired_uses` lists the files or folders still allowed to name them, each with a reason.
 `artifact_registry`, when configured, validates the repository's artifact registry and its lineage.
+`same_values` checks that copies of a setting in tracked files agree in value and type, even with `--since`.
+It reads `.yaml` as YAML, `.json` as JSON and other files as TOML; dotted keys can index lists from 0.
 Every enabled unit and worker of a product that is not staged must have a component row in an `observability.d`
 folder, with `origin` `systemd:<unit>` or the same name with only its final `.timer` or `.service` suffix swapped.
 A product whose own check failed is not compared, and a missing or invalid registry adds no coverage diagnostics.
@@ -92,6 +94,7 @@ import shutil
 import sys
 import tempfile
 import time
+import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, suppress
@@ -401,6 +404,20 @@ class _AgentConfig(BaseModel):
     )
 
 
+class ValueLocation(_Section):
+    file: Path
+    key: Annotated[str, StringConstraints(pattern=r"^[^.]+(\.[^.]+)*$")]
+
+    def __str__(self) -> str:
+        return f"{self.file}:{self.key}"
+
+
+class SameValues(_Section):
+    why: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    first: ValueLocation
+    others: Annotated[tuple[ValueLocation, ...], Field(min_length=1)]
+
+
 class RepositorySettings(_Section):
     """What `check-repository` is given, in a file at the repository's root."""
 
@@ -429,6 +446,7 @@ class RepositorySettings(_Section):
     #: the checker itself. A file at the root always does. Of a product's configuration only its `deploy.release` does.
     reaches_every_product: tuple[str, ...] = ()
     product_lists: dict[str, Path] = {}
+    same_values: tuple[SameValues, ...] = ()
 
 
 def _release_moved(name: str, repository: Path, since: str) -> bool:
@@ -669,8 +687,13 @@ def reported_release(stdout: str) -> str | None:
 def refuse_two_sources(folder: Path, block: Deploy) -> None:
     static = (folder / "units").is_dir()
     rendered = block.render is not None
-    if static and rendered or not (static or rendered or block.deploy_unit):
-        raise Refused("a deploy section takes exactly one unit source: units/ or render")
+    if static and rendered:
+        raise Refused(
+            "units/ and render cannot be combined. Please remove one. "
+            "deploy_unit is optional and can accompany either."
+        )
+    if not (static or rendered or block.deploy_unit):
+        raise Refused("a deploy section must provide units/, render, or deploy_unit")
 
 
 def static_units(folder: Path, block: Deploy, directory: Path) -> None:
@@ -723,7 +746,7 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
     if name == "deploy":
         release, started = spec(block, candidate=candidate), time.time()
         deployer = host_release.Deployer(release)
-        store = _print_result if candidate else host_release.publisher(release, deployer.findings)
+        store = _print_result if candidate else host_release.publisher(release, deployer=deployer)
 
         def publish(status: str, summary: str) -> None:  # called under the deploy lock, whatever the result
             deploy_idle.forget(block.root)
@@ -935,6 +958,66 @@ def _log_coverage(
     return problems
 
 
+def _typed_value(value: object) -> tuple[type, object]:
+    """Keep types at every depth: Python otherwise equates True and 1 even inside lists and mappings."""
+    kind = type(value)
+    if isinstance(value, dict):
+        return kind, {_typed_value(k): _typed_value(v) for k, v in cast(dict[object, object], value).items()}
+    if isinstance(value, (list, tuple)):
+        return kind, tuple(map(_typed_value, cast(Sequence[object], value)))
+    if isinstance(value, set):
+        return kind, frozenset(map(_typed_value, cast(set[object], value)))
+    return kind, value
+
+
+def _invalid_json_constant(_: str) -> object:
+    raise ValueError("not a JSON constant")
+
+
+def _json_mapping(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    document = dict(pairs)
+    if len(document) != len(pairs):
+        raise ValueError("repeated JSON key")
+    return document
+
+
+def _value_at(repository: Path, tracked: set[str], where: ValueLocation) -> tuple[type, object]:
+    path = repository / where.file
+    if where.file.as_posix() not in tracked or path.resolve() != path or not path.is_file():
+        raise Refused("not a tracked regular file")
+    text = path.read_text(encoding="utf-8")
+    read = {
+        ".yaml": safe_load_unique,
+        ".json": partial(json.loads, parse_constant=_invalid_json_constant, object_pairs_hook=_json_mapping),
+    }
+    value = cast(object, read.get(path.suffix, tomllib.loads)(text))
+    for part in where.key.split("."):
+        if isinstance(value, dict) and part in value:
+            value = cast(dict[object, object], value)[part]
+        elif isinstance(value, list) and re.fullmatch(r"[0-9]+", part):
+            value = cast(list[object], value)[int(part)]
+        else:
+            raise Refused("key or list index not found")
+    return _typed_value(value)
+
+
+def _same_value_problems(repository: Path, tracked: set[str], rules: Sequence[SameValues]) -> list[str]:
+    problems: list[str] = []
+    for rule in rules:
+        first = None
+        for index, where in enumerate((rule.first, *rule.others)):
+            try:
+                value = _value_at(repository, tracked, where)
+            except (Refused, OSError, ValueError, IndexError, OverflowError, RuntimeError, yaml.YAMLError) as failure:
+                problems.append(f"same_values: {where}: {reason(failure)} ({rule.why})")
+                continue
+            if index == 0:
+                first = value
+            elif first is not None and value != first:
+                problems.append(f"same_values: {rule.first} differs from {where} ({rule.why})")
+    return problems
+
+
 def check_repository(settings_file: Path, *, since: str | None = None) -> int:
     settings = _validated(RepositorySettings, _document(settings_file))
     repository = settings_file.resolve().parent
@@ -944,6 +1027,8 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         for name in tracked
         if not any(fnmatch.fnmatchcase(name, pattern) for pattern in settings.allowed_files)
     ]
+    if settings.same_values:
+        problems += _same_value_problems(repository, set(tracked), settings.same_values)
     for name in tracked:
         most = next((most for pattern, most in settings.max_words.items() if fnmatch.fnmatchcase(name, pattern)), None)
         if most is not None and (words := len((repository / name).read_text(encoding="utf-8").split())) > most:
@@ -1246,6 +1331,7 @@ def _check_product(
         except CommandFailed as failure:
             raise Refused(f"{place} exited {failure.returncode}") from None
     rendered = _unit_lines(built / "systemd")
+    _check_aws_home(rendered, built / "config")
     if not release.staged:
         _check_deploy_home(block, rendered)
     for unit in sorted(rendered):
@@ -1257,6 +1343,50 @@ def _check_product(
     if extra.expected_units and _unit_lines(built / "config/expected-units") != rendered:
         raise Refused("the rendered units differ from expected-units/")
     return sorted(rendered), Path(python)
+
+
+_SYSTEMD_TRUE = {"yes", "true", "on", "1"}
+
+
+def _check_aws_home(units: Mapping[str, list[str]], config: Path) -> None:
+    """Check shell command starts, not every mention of aws in a configuration value."""
+    aws_command = re.compile(r"(?:^|\$\(|[|;!(]|&&)[ \t]*(?:(?:if|exec)[ \t]+)*aws[ \t]+[a-z]")
+    # systemd.service(5) and systemd.socket(5) put commands in Exec directives. A shell's
+    # -c argument can start a new command without any separator from the unit's point of view.
+    exec_line = re.compile(r"^[ \t]*Exec(?:Condition|Start(?:Pre|Post)?|Reload|Stop(?:Pre|Post)?)[ \t]*=[ \t]*[-@:+!|]*")
+    shell = re.compile(r"^(?:\S*/)?(?:sh|bash|dash|ksh|zsh)[ \t]+-[a-z]*c[a-z]*[ \t]+['\"]")
+    logical = {unit: "\n".join(lines).replace("\\\n", " ") for unit, lines in units.items()}
+    runs_aws = any(
+        aws_command.search(shell.sub("", line[start.end() :]))
+        for text in logical.values()
+        for line in text.splitlines()
+        if (start := exec_line.match(line))
+    )
+    for path in sorted(config.rglob("*.conf")):
+        if not path.is_dir():
+            runs_aws = any(aws_command.search(line) for line in _uncommented_lines(path)) or runs_aws
+    if not runs_aws:
+        return
+
+    for unit, text in sorted(logical.items()):
+        if not unit.endswith(".service"):
+            continue
+        parts = host_release.SECTION.split(text)
+        dynamic, home = "", False
+        for section, body in zip(parts[1::2], parts[2::2]):
+            if section != "Service":
+                continue
+            for line in body.splitlines():
+                name, separator, value = line.partition("=")
+                if not separator:
+                    continue
+                name, value = name.strip(), value.strip()
+                if name == "DynamicUser":
+                    dynamic = value.lower()
+                elif name == "Environment":
+                    home = bool(value) and (any(word.startswith("HOME=") for word in shlex.split(value)) or home)
+        if dynamic in _SYSTEMD_TRUE and not home:
+            raise Refused(f"{unit}: runs as a dynamic user and sets no HOME; the aws command does not start without one")
 
 
 def _check_deploy_home(block: Deploy, units: Mapping[str, list[str]]) -> None:
@@ -1282,7 +1412,7 @@ def _check_deploy_home(block: Deploy, units: Mapping[str, list[str]]) -> None:
                     starts.append(value)
                 else:
                     starts.clear()
-        if protect not in {"yes", "true", "on", "1", "tmpfs"}:
+        if protect not in _SYSTEMD_TRUE and protect != "tmpfs":
             continue
         for command in starts:
             # Any program that deploys this configuration: `python -m nousergon_lib.host_deploy` or a
@@ -1297,10 +1427,11 @@ def _check_deploy_home(block: Deploy, units: Mapping[str, list[str]]) -> None:
 
 def _unit_lines(folder: Path) -> dict[str, list[str]]:
     """Each unit file's lines, without comments."""
-    return {
-        path.name: [line for line in path.read_text().splitlines() if not line.lstrip().startswith(("#", ";"))]
-        for path in folder.iterdir()
-    }
+    return {path.name: _uncommented_lines(path) for path in folder.iterdir()}
+
+
+def _uncommented_lines(path: Path) -> list[str]:
+    return [line for line in path.read_text().splitlines() if not line.lstrip().startswith(("#", ";"))]
 
 
 if __name__ == "__main__":

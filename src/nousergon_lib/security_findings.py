@@ -141,21 +141,27 @@ def _detail(families: dict[str, dict[str, int]], what: str) -> str:
 def github_families(get: Get, organization: str) -> dict[str, dict[str, dict[str, int]]]:
     """The open alerts of the organization's three alert lists, by source and family."""
     base = f"/orgs/{organization}"
+    # An archived repository is read-only: nobody can fix its alerts, so counting them would keep the check red for good.
+    archived = {_field(r, "full_name") for r in _pages(get, f"{base}/repos?type=all&per_page=100") if r.get("archived")}
+
     def repo(alert: Json) -> str:
         return _field(alert, "repository", "full_name")
+
+    def live(path: str) -> Iterator[Json]:
+        return (a for a in _pages(get, path) if repo(a) not in archived)
 
     dependabot = _families(
         (f"{repo(a)} {_field(a, 'dependency', 'package', 'ecosystem')}/{_field(a, 'dependency', 'package', 'name')}",
          _field(a, "security_advisory", "severity"))
-        for a in _pages(get, f"{base}/dependabot/alerts?state=open&per_page=100"))
+        for a in live(f"{base}/dependabot/alerts?state=open&per_page=100"))
     code = _families(
         (f"{repo(a)} {_field(a, 'rule', 'id')}",
          _field(a, "rule", "security_severity_level") if _obj(a.get("rule")).get("security_severity_level")
          else _field(a, "rule", "severity"))
-        for a in _pages(get, f"{base}/code-scanning/alerts?state=open&per_page=100"))
+        for a in live(f"{base}/code-scanning/alerts?state=open&per_page=100"))
     # A leaked secret can be used until it is revoked, whatever its type.
     secret = _families((f"{repo(a)} {_field(a, 'secret_type')}", "critical")
-                       for a in _pages(get, f"{base}/secret-scanning/alerts?state=open&per_page=100"))
+                       for a in live(f"{base}/secret-scanning/alerts?state=open&per_page=100"))
     return {"dependabot": dependabot, "code_scanning": code, "secret_scanning": secret}
 
 

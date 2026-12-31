@@ -564,13 +564,14 @@ def send_budget_alerts(
     line that drops back under and goes over again that month stays quiet. ``sent`` names the lines
     paged now; the caller records them. A page that raised or reached no channel (:func:`delivered`) is
     not sent, so the next run tries again. A
-    forecast over budget (``going over``) never pages, and neither do the total and the AWS subtotal.
+    forecast over budget (``going over``) never pages, and neither does the total. The AWS subtotal
+    pages like a line: all of AWS can be over with no single line over.
     """
     sent: list[str] = []
     errors: list[str] = []
     for r in rows:
         line_id = str(r.get("line_id"))
-        if r.get("status") != "over now" or line_id in (TOTAL_ID, AWS_SUBTOTAL_ID) or (line_id, period) in paged:
+        if r.get("status") != "over now" or line_id == TOTAL_ID or (line_id, period) in paged:
             continue
         key = f"cost-ledger:budget:{line_id}:{period}"
         try:

@@ -30,28 +30,14 @@ from nousergon_lib.pipeline_status.cycle_shape import (
     read_cycle_shape,
 )
 from nousergon_lib.pipeline_status.read import RunStatus
-from nousergon_lib.pipeline_status.work import classify_work
+from tests.test_pipeline_status_cycle_shape import PIPELINE, SPINE, _outcome
 
-PIPELINE = "ne-weekly-freshness-pipeline"
 RUN_DATE = "2026-09-04"
-SPINE = ("A", "B", "C")
 OBSERVER = (
     "arn:aws:states:us-east-1:123456789012:execution:"
     "ne-weekly-freshness-pipeline:watch-rerun-2026-09-04-4"
 )
 NOW = datetime(2026, 9, 5, 21, 39, 18, tzinfo=timezone.utc)
-
-
-def _outcome(status, entered, *, name="e", arn="arn", spine=SPINE):
-    return classify_work(
-        state_machine_name=PIPELINE,
-        status=status,
-        entered_states=list(entered),
-        execution_arn=arn,
-        execution_name=name,
-        stage_spine=spine,
-        skip_terminals=frozenset({"WeeklyRunDaySkip"}),
-    )
 
 
 # ── The observer ─────────────────────────────────────────────────────────────

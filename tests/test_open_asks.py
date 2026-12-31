@@ -65,15 +65,66 @@ def published(key: str) -> dict[str, Any]:
     return json.loads(boto3.client("s3").get_object(Bucket=BUCKET, Key=key)["Body"].read())
 
 
-def run(*repos: str) -> tuple[int, dict[int, str]]:
-    code = open_asks.main([*(part for repo in repos for part in ("--repo", repo)), *ARGS])
+def run(*repos: str, extra: tuple[str, ...] = ()) -> tuple[int, dict[int, str]]:
+    code = open_asks.main([*(part for repo in repos for part in ("--repo", repo)), *ARGS, *extra])
     return code, {row["number"]: row["outcome"] for row in published(ROWS)["rows"]}
 
 
 def test_an_ask_without_a_readable_line_is_hidden_or_closed(asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
     asks["acme/a", "ask:run"] = [issue(1, None), issue(2, "Closes-when: somebody says so"), issue(3, f"{FRESH}\n{FRESH}")]
-    assert run("acme/a") == (0, {1: "NO_LINE", 2: "BAD_LINE", 3: "BAD_LINE"})
+    assert run("acme/a") == (3, {1: "NO_LINE", 2: "BAD_LINE", 3: "BAD_LINE"})
     assert [bool(row["reason"]) for row in published(ROWS)["rows"]] == [False, True, True]
+
+
+def test_an_ask_without_a_line_makes_the_record_attention_and_is_named(
+        asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
+    asks["acme/a", "ask:run"] = [issue(1, None)]
+    assert run("acme/a") == (3, {1: "NO_LINE"})
+    record = published("ops/checks/open-asks/latest.json")
+    assert record["status"] == "attention"
+    assert "#1" in record["findings"][0]["detail"] and "NO_LINE" in record["findings"][0]["detail"]
+
+
+def test_an_ask_with_a_broken_line_makes_the_record_attention_and_is_named(
+        asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
+    asks["acme/a", "ask:run"] = [issue(2, "Closes-when: somebody says so")]
+    assert run("acme/a") == (3, {2: "BAD_LINE"})
+    record = published("ops/checks/open-asks/latest.json")
+    assert record["status"] == "attention"
+    assert "#2" in record["findings"][0]["detail"] and "BAD_LINE" in record["findings"][0]["detail"]
+
+
+def test_an_ask_with_a_no_line_label_keeps_its_row_and_is_no_finding(
+        asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
+    asks["acme/a", "ask:run"] = [issue(1, None, labels=[{"name": "ask:person"}])]
+    assert run("acme/a", extra=("--no-line-label", "ask:person")) == (0, {1: "NO_LINE"})
+    record = published("ops/checks/open-asks/latest.json")
+    assert (record["status"], record["findings"]) == ("ok", [])
+
+
+def test_excluded_work_is_counted_as_an_ask_or_closed(
+        asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
+    extra = ("--not-label", "work:ready", "--not-label", "work:queued")
+    asks["acme/a", "ask:run"] = [
+        issue(1, None, labels=[{"name": "ask:run"}, {"name": "work:ready"}]),
+        issue(2, FRESH, labels=["ask:run", "work:queued"])]
+    assert run("acme/a", extra=extra) == (0, {})
+    assert published("ops/checks/open-asks/latest.json")["status"] == "ok"
+    asks["acme/a", "ask:run"].append(issue(3, None, labels=["ask:run"]))
+    assert run("acme/a", extra=extra) == (3, {3: "NO_LINE"})
+    record = published("ops/checks/open-asks/latest.json")
+    assert record["status"] == "attention"
+    assert record["findings"][0]["detail"] == "1 NO_LINE: #3 NO_LINE Ask 3"
+    assert WRITES == []
+
+
+def test_missing_labels_let_excluded_work_be_closed(
+        asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
+    asks["acme/a", "ask:run"] = [issue(1, GONE)]
+    before = run("acme/a")
+    asks["acme/a", "ask:run"] = [issue(2, FRESH)]
+    assert run("acme/a", extra=("--not-label", "work:ready")) == (1, before[1])
+    assert WRITES == []
 
 
 def test_one_met_condition_closes_an_ask_whose_other_condition_is_not(asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
@@ -109,45 +160,6 @@ def test_a_lost_grant_reads_as_a_healthy_check(asks: dict[tuple[str, str], list[
     assert run("acme/a") == (1, {1: "UNMEASURABLE", 2: "NO_LINE"})
 
 
-def test_a_red_line_pull_request_waiting_for_approval_is_missing_from_the_asks(
-        asks: dict[tuple[str, str], list[dict[str, object]]], monkeypatch: pytest.MonkeyPatch) -> None:
-    """agent_pr labels a pull request it refused as a red line; the owner must see it beside the issues."""
-    asks["acme/a", "ask:run"] = [issue(1, FRESH)]
-    issues_api = open_asks.api_json
-    pulls = {"ask:run": [issue(7, "Merge: auto\n**Merge:** owner red line 3 · Operator: none", pull_request={},
-                               repository_url="https://api.github.com/repos/acme/b")],
-             "ask:decide": [issue(8, None, pull_request={}, repository_url="https://api.github.com/repos/acme/c")]}
-
-    def api(method: str, path: str, token: str) -> tuple[object, str]:
-        url = urlsplit(path)
-        if url.path != "/search/issues":
-            return issues_api(method, path, token)
-        query = parse_qs(url.query)["q"][0]
-        assert "org:acme" in query and "is:pr is:open" in query
-        label = query.split('label:"', 1)[1].rstrip('"')
-        return {"incomplete_results": False, "items": pulls[label]}, ""
-
-    monkeypatch.setattr(open_asks, "api_json", api)
-    assert open_asks.main(["--repo", "acme/a", "--pulls-in", "acme", *ARGS]) == 0
-    rows = {(row["repo"], row["number"]): row for row in published(ROWS)["rows"]}
-    assert {key: (row["kind"], row["outcome"]) for key, row in rows.items()} == {
-        ("acme/b", 7): ("pull", "APPROVAL"), ("acme/c", 8): ("pull", "APPROVAL")}
-    assert rows["acme/b", 7]["reason"].endswith("owner red line 3 · Operator: none")
-    assert {path for _, path, _ in WRITES} == {"/repos/acme/a/issues/1/comments", "/repos/acme/a/issues/1"}
-    with pytest.raises(ValueError, match="only an issue"):
-        open_asks.close(rows["acme/b", 7], "open-asks")
-    assert rows["acme/b", 7]["reason"] == "owner red line 3 · Operator: none"
-
-    def broken(method: str, path: str, token: str) -> tuple[object, str]:
-        if urlsplit(path).path == "/search/issues":
-            return {"incomplete_results": True, "items": []}, ""
-        return issues_api(method, path, token)
-
-    monkeypatch.setattr(open_asks, "api_json", broken)
-    assert open_asks.main(["--repo", "acme/a", "--pulls-in", "acme", *ARGS]) == 1
-    assert len(published(ROWS)["rows"]) == 2
-
-
 def test_an_ask_stays_after_it_is_done_or_closes_without_saying_what_was_measured(
         asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
     asks["acme/a", "ask:run"] = [issue(1, FRESH)]
@@ -173,5 +185,5 @@ def test_an_ask_that_could_not_be_closed_leaves_the_list(asks: dict[tuple[str, s
 
 def test_an_ask_for_a_later_day_is_shown_as_due_now(asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
     asks["acme/a", "ask:run"] = [issue(1, f"Due: 2027-01-05\n{GONE}"), issue(2, "Due: 2027-02-30"), issue(3, GONE)]
-    assert run("acme/a") == (0, {1: "UNMET", 2: "BAD_LINE", 3: "UNMET"})
+    assert run("acme/a") == (3, {1: "UNMET", 2: "BAD_LINE", 3: "UNMET"})
     assert [row["due"] for row in published(ROWS)["rows"]] == ["2027-01-05", None, None]

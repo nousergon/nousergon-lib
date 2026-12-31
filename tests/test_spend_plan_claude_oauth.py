@@ -219,6 +219,36 @@ def test_measured_window_writes_the_same_record_shape_as_codex_without_a_refresh
     assert_no_secret(put["Body"].decode())
 
 
+@pytest.mark.parametrize(
+    "five_hour",
+    [
+        {"resets_at": NOW.isoformat()},
+        {"utilization": -1, "resets_at": NOW.isoformat()},
+        {"utilization": 101, "resets_at": NOW.isoformat()},
+        {"utilization": 7, "resets_at": "invalid"},
+        {"utilization": 7, "resets_at": "2031-01-01T14:00:00"},
+    ],
+)
+def test_invalid_five_hour_window_is_omitted_without_losing_weekly_usage(
+    home: Path, five_hour: dict[str, object]
+) -> None:
+    reset = NOW + timedelta(days=2)
+    payload: dict[str, object] = {
+        "seven_day": {"utilization": 30, "resets_at": reset.isoformat()},
+        "five_hour": five_hour,
+    }
+    record = plan.build_claude_record(payload, source(home), NOW, None)
+    assert record is not None
+    assert record["weekly"] == {
+        "used_percent": 30,
+        "resets_at": reset.isoformat(),
+        "week_start": (reset - timedelta(minutes=WEEK)).isoformat(),
+    }
+    assert record["meter"]["windows"] == [
+        {"name": "seven_day", "used_percent": 30, "window_minutes": WEEK, "resets_at": reset.isoformat()}
+    ]
+
+
 def test_token_near_expiry_is_refreshed_once_rotated_and_written_atomically_0600(home: Path) -> None:
     path = write_sign_in(home, expires_in=timedelta(minutes=10))
     claude_oauth.track_login(source(home), NOW - timedelta(days=3))

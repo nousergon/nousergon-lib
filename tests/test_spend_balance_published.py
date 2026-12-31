@@ -17,9 +17,8 @@ from nousergon_lib.spend import monitor
 from nousergon_lib.spend.models import SpendConfig
 from nousergon_lib.spend.store import DocumentStore
 from nousergon_lib.yaml_strict import safe_load_unique
+from tests.test_spend_balance import HOUR, LINE, NOW
 
-NOW = datetime(2031, 12, 14, 15, tzinfo=timezone.utc)
-HOUR = timedelta(hours=1)
 BUCKET = "example-bucket"
 KEY = "ledgers/chat-credit/state.json"
 PUBLISHED: dict[str, object] = {
@@ -32,15 +31,6 @@ PUBLISHED: dict[str, object] = {
     "burn_days": 3.0,
     "min_burn_hours": 6.0,
     "max_unread_hours": 6.0,
-}
-LINE: dict[str, object] = {
-    "meter": "deepinfra",
-    "line": "models",
-    "label": "Models",
-    "secret": "/example/models",
-    "budget_usd": 20.0,
-    "alert_at_percent": [80.0],
-    "max_unread_hours": 3.0,
 }
 
 

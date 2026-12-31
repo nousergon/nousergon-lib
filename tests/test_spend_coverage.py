@@ -82,6 +82,46 @@ def test_a_listed_parameter_that_no_longer_exists_is_reported_as_stale() -> None
     assert "/example/beta/ACCESS_TOKEN" in findings["stale"]
 
 
+def test_slack_patterns_track_each_agent_without_crossing_path_segments() -> None:
+    cfg = {
+        **CONFIG,
+        "spend_sources": {"slack": ["/example/agents/*/SLACK_*_TOKEN"]},
+        "no_cost": {"/example/agents/beta/SLACK_BOT_*": "free bot"},
+    }
+    names = [
+        "/example/agents/alpha/SLACK_APP_TOKEN",
+        "/example/agents/beta/SLACK_BOT_TOKEN",
+    ]
+    assert _evaluate(names, cfg=cfg) == ("ok", {})
+    nested = "/example/agents/beta/sub/SLACK_APP_TOKEN"
+    secret = "/example/agents/beta/SLACK_SIGNING_SECRET"
+    status, findings = _evaluate([*names, nested, secret], cfg=cfg)
+    assert status == "attention"
+    assert findings == {"untracked": f"2 untracked credential(s): {secret}, {nested}"}
+
+
+def test_only_patterns_matching_no_discovered_name_are_stale() -> None:
+    pattern = "/example/free/KEY_*"
+    cfg = {**CONFIG, "spend_sources": {}, "no_cost": {pattern: "free", "/example/*/HOST_ID": "local"}}
+    status, findings = _evaluate(["/example/db/HOST_ID"], cfg=cfg)
+    assert status == "attention"
+    assert list(findings) == ["stale"]
+    assert pattern in findings["stale"]
+    assert "HOST_ID" not in findings["stale"]
+
+
+@pytest.mark.parametrize("pattern", ["/*", "**", "/*/*", "/example/**/x"])
+def test_invalid_patterns_are_refused_at_load(pattern: str) -> None:
+    with pytest.raises(ValueError):
+        CoverageConfig.model_validate({**CONFIG, "no_cost": {pattern: "free"}})
+
+
+def test_the_same_pattern_cannot_be_listed_twice() -> None:
+    pattern = "/example/*/TOKEN"
+    with pytest.raises(ValueError, match="listed twice"):
+        CoverageConfig.model_validate({**CONFIG, "spend_sources": {"a": [pattern]}, "no_cost": {pattern: "free"}})
+
+
 def test_zero_discovered_names_is_unknown_never_ok() -> None:
     status, findings = _evaluate([])
     assert status == "error"

@@ -171,10 +171,25 @@ def usage_values(rd: Reading, source: str, now: datetime) -> Values:
     )
 
 
-def pace_pct(at: datetime, resets: datetime, spec: UsageSpec) -> float:
-    """Where usage may be at ``at``: the backstop share times the hours since the week started over the pace hours."""
-    hours = (at - (resets - WEEK)).total_seconds() / 3600
-    return round(min(spec.cap_pct, max(0.0, spec.cap_pct * hours / spec.pace_hours)), 2)
+def pace_pct(
+    at: datetime,
+    resets: datetime,
+    spec: UsageSpec,
+    *,
+    free_pct: float | None = None,
+    reached_at: datetime | None = None,
+) -> float | None:
+    """The even pace from the week's start, or from the hour its free share was first reached."""
+    start = resets - WEEK
+    hours = (at - start).total_seconds() / 3600
+    if free_pct is None:
+        return round(min(spec.cap_pct, max(0.0, spec.cap_pct * hours / spec.pace_hours)), 2)
+    if reached_at is None or at < reached_at:
+        return None
+    if hours >= spec.pace_hours:
+        return spec.cap_pct
+    free_hours = (reached_at - start).total_seconds() / 3600
+    return round(free_pct + (spec.cap_pct - free_pct) * (hours - free_hours) / (spec.pace_hours - free_hours), 2)
 
 
 def collect_usage(
@@ -255,13 +270,18 @@ def usage_row(model: str, resets: datetime, stored: Sequence[Values], now: datet
     backstop: dict[str, float | None] = {}
     pace: dict[str, float | None] = {}
     line: float | None = None
+    free_pct = spec.free_pct.get(model)
+    reached_at: datetime | None = None
     for t, lab in zip(hours, labels):
         rec = by_hour.get(t)
         if rec is not None and rec[4] is not None:
             line = _f(rec[4])
-        used[lab] = _f(rec[3]) if rec is not None else None
+        used_pct = _f(rec[3]) if rec is not None else None
+        if free_pct is not None and reached_at is None and used_pct is not None and used_pct >= free_pct:
+            reached_at = t
+        used[lab] = used_pct
         backstop[lab] = line
-        pace[lab] = pace_pct(t, resets, spec)
+        pace[lab] = pace_pct(t, resets, spec, free_pct=free_pct, reached_at=reached_at)
     newest = next((r for r in reversed(stored) if r[3] is not None), None)
     now_pct = _f(newest[3]) if newest is not None else None
     now_line = _f(newest[4]) if newest is not None else None
@@ -284,7 +304,7 @@ def usage_row(model: str, resets: datetime, stored: Sequence[Values], now: datet
         "pace_pct": pace,
         "meter_pct": now_pct,
         "backstop_now_pct": now_line,
-        "pace_now_pct": pace_pct(now, resets, spec),
+        "pace_now_pct": pace_pct(now, resets, spec, free_pct=free_pct, reached_at=reached_at),
         "room_pct": room,
         "state": "unmeasured" if room is None else "at_backstop" if room <= 0 else "under_backstop",
         "status_text": status_text,

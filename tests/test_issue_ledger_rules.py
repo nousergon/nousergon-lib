@@ -344,7 +344,34 @@ class _TrackGitHub:
 def test_read_tracks_refuses_when_github_shows_fewer_parts_than_the_track_has() -> None:
     track = raw(1, repo="example/plans")
     track["labels"] = [{"name": "track:console"}]
+    track["body"] = "## Goal\nIt works."
     track["sub_issues_summary"] = {"total": 2, "completed": 0}
     github = _TrackGitHub(track, [raw(2)])
     with ThreadPoolExecutor(max_workers=1) as pool, pytest.raises(ValueError, match="2 sub-issues and 1"):
         read_tracks(github, SETTINGS, T0, pool)  # type: ignore[arg-type]
+
+
+def test_a_plan_item_names_each_issue_that_blocks_it_with_its_live_state_and_refuses_a_partial_list() -> None:
+    from nousergon_lib import issue_ledger
+
+    item = raw(2) | {"issue_dependencies_summary": {"blocked_by": 1, "total_blocked_by": 2}}
+    done = raw(3, repo="example/b") | {"state": "closed", "state_reason": "completed", "closed_at": "2026-12-01T00:00:00Z"}
+
+    class Stub:
+        def __init__(self, shown: list[dict[str, Any]]) -> None:
+            self.shown = shown
+
+        def pages(self, path: str) -> Any:
+            assert path.startswith("/repos/example/a/issues/2/dependencies/blocked_by")
+            yield from self.shown
+
+    track = issue_ledger.thing(raw(1, repo="example/plans"))
+    tracks = [(track, [issue_ledger.thing(item)])]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        blocked = issue_ledger.blockers(Stub([raw(4), done]), tracks, pool)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="blocked by 2 issues and 1 can be read"):
+            issue_ledger.blockers(Stub([raw(4)]), tracks, pool)  # type: ignore[arg-type]
+    rows = issue_ledger.plan(tracks, {}, SETTINGS, T0, blocked=blocked)
+    assert rows[1]["blocked_by"] == [
+        {"item": "a#4", "title": "example/a 4", "url": "https://github.com/example/a/issues/4", "open": True},
+        {"item": "b#3", "title": "example/b 3", "url": "https://github.com/example/b/issues/3", "open": False}]

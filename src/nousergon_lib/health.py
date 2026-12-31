@@ -94,38 +94,6 @@ HEALTH_KEYS: Final[dict[str, str]] = {
     "eod_reconcile": "health/eod_reconcile.json",
 }
 
-#: ``health_*`` rows in ``ARTIFACT_REGISTRY.yaml`` — artifact_id → S3 key,
-#: the single source the registry validator and dashboard alignment test read.
-REGISTRY_HEALTH_ARTIFACTS: Final[dict[str, str]] = {
-    "health_alpha_engine_data": "health/daily_data.json",
-    "health_alpha_engine_research": "health/research.json",
-    "health_alpha_engine_predictor": "health/predictor_inference.json",
-    "health_alpha_engine_backtester": "health/backtester.json",
-}
-
-#: Candidate ``health/`` filenames per logical module for staleness checks.
-HEALTH_CHECK_CANDIDATES: Final[dict[str, tuple[str, ...]]] = {
-    "data": ("daily_data.json", "data_phase1.json", "data_phase2.json"),
-    "executor": ("executor.json",),
-    "predictor": (
-        "predictor_inference.json",
-        "predictor_training.json",
-        "predictor_health_check.json",
-    ),
-    "research": ("research.json",),
-    "backtester": ("backtester.json",),
-}
-
-#: Modules shown on the dashboard System Health panel — (module_name, bucket, stale_hrs).
-DASHBOARD_HEALTH_MODULES: Final[tuple[tuple[str, str, int], ...]] = (
-    ("research", "research", 8 * 24),
-    ("predictor_training", "research", 8 * 24),
-    ("predictor_inference", "research", 4 * 24),
-    ("executor", "research", 4 * 24),
-    ("eod_reconcile", "trades", 4 * 24),
-)
-
-
 def health_key(module_name: str) -> str:
     """Resolve the ``health/`` S3 key for ``module_name``.
 

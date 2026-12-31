@@ -1,0 +1,8 @@
+#!/bin/bash
+# Refuses a commit that holds a key or a password (githooks(5), commit-msg: git's last hook before a commit, so nothing
+# that another hook staged gets past it). A link to this file is the hook: in one repository's .git/hooks, or in `hooks`
+# of git's init.templateDir for every new clone. A repository's other hooks stay.
+# Kingfisher scans what is staged (kingfisher-bin on PyPI). A line that is right ends in `kingfisher:ignore`.
+set -euo pipefail
+rules=$(dirname "$(realpath "$0")")/secret-rules.toml
+exec kingfisher scan . --staged --rules-path "$rules" --no-validate --redact --no-update-check --quiet >&2

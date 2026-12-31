@@ -18,7 +18,7 @@ from hypothesis import strategies as st
 from moto import mock_aws
 
 from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV
-from nousergon_lib.run_check import PAGING_EXIT, derive
+from nousergon_lib.run_check import ATTENTION_EXIT, PAGING_EXIT, derive
 from nousergon_lib.spend import monitor
 from nousergon_lib.spend.meters import DEEPINFRA_USAGE_URL
 from nousergon_lib.spend.models import DeepInfraSource, Document, LastRead, Row, SpendConfig, SpendError
@@ -63,13 +63,13 @@ class World:
             self.answers[f"Bearer value-of-/example/{name}"] = (401 if value is None else 200, body)
 
     def run(self, now: datetime, *, publish: bool = True, store: DocumentStore | None = None,
-            **cents: object) -> tuple[str, dict[str, str]]:
+            daily: tuple[str, ...] = (), **cents: object) -> tuple[str, dict[str, str]]:
         """One run: the verdict and its findings."""
         self.bill(now, **cents)
         store = store or DocumentStore(self.config, self.s3)
         measured, reported = monitor.measure(self.config, store, now, "run-1", lambda name: f"value-of-{name}",
                                              publish=publish)
-        status, _, findings = derive(measured, ("line:models", "line:images", "document"), now, now)
+        status, _, findings = derive(measured, ("line:models", "line:images", "document", *daily), now, now)
         if reported and status != "error":  # as run_check does
             store.save(reported)
         assert "value-of" not in str(measured)
@@ -269,6 +269,107 @@ def test_a_line_that_was_never_read_is_an_error_at_once(world: World) -> None:
     assert status == "error" and "no good reading (HTTP 401" in findings["line:models"]
 
 
+def test_a_line_without_a_daily_warning_keeps_the_published_row_shape(world: World) -> None:
+    assert world.run(NOW) == ("ok", {})
+    assert json.loads(world.raw())["providers"][0] == {
+        "key": "models", "label": "Models", "status": "ok", "mtd_cost_usd": 1.0, "budget_usd": 20.0,
+        "error": None, "reported_percent": 0.0,
+        "last_read": {"at": "2031-12-14T15:00:00Z", "mtd_cost_usd": 1.0, "budget_usd": 20.0},
+    }
+
+
+def test_daily_warning_uses_the_latest_reading_before_utc_midnight_and_prunes_history(world: World) -> None:
+    world.config = SpendConfig.model_validate({
+        **CONFIG, "sources": [line("models", budget_usd=1000, daily_alert_usd=10), line("images")],
+    })
+    daily = ("daily_models",)
+    midnight = NOW.replace(hour=0)
+    old = NOW - timedelta(days=4)
+    morning, evening = midnight - 16 * HOUR, midnight - timedelta(minutes=40)
+    for at, cents in [(old, 2000), (morning, 3000), (evening, 4000)]:
+        world.run(at, daily=daily, models=cents)
+    assert world.run(midnight, daily=daily, models=4999) == ("ok", {})
+    for at, cents, dollars in [(NOW, 5000, "10.00"), (NOW + HOUR, 6100, "21.00")]:
+        assert world.run(at, daily=daily, models=cents) == (
+            "attention", {"daily_models": f"Models: ${dollars} spent today (UTC), over the $10.00 daily warning"},
+        )
+    models, images = json.loads(world.raw())["providers"]
+    assert models["readings"] == [
+        {"at": at.isoformat().replace("+00:00", "Z"), "mtd_cost_usd": usd}
+        for at, usd in [(morning, 30), (evening, 40), (midnight, 49.99), (NOW, 50), (NOW + HOUR, 61)]
+    ]
+    assert "readings" not in images
+
+
+def test_daily_warning_fails_closed_without_a_fresh_read_or_a_recent_day_start(world: World) -> None:
+    world.config = SpendConfig.model_validate({**CONFIG, "sources": [line("models", daily_alert_usd=10), line("images")]})
+    daily = ("daily_models",)
+    world.run(NOW - timedelta(days=4), daily=daily, models=100)
+    status, findings = world.run(NOW, daily=daily, models=100)
+    assert status == "error" and "no reading before today's UTC start" in findings["daily_models"]
+    assert world.run(NOW + HOUR, daily=daily, models=100)[0] == "error"  # today's own reads cannot seed today
+    tomorrow = NOW + timedelta(days=1) - HOUR
+    status, findings = world.run(tomorrow, daily=daily, models=None)
+    assert status == "error" and "current month-to-date spend could not be read" in findings["daily_models"]
+    assert world.run(tomorrow + HOUR, daily=daily, models=1100)[0] == "attention"
+
+
+def test_daily_warning_keeps_its_day_identity_and_resets_even_if_the_next_day_is_already_over(
+    world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    monkeypatch.setattr(monitor, "ssm_secret", lambda name, region: f"value-of-{name}")
+    path = tmp_path / "config.yaml"
+    path.write_text(json.dumps({
+        **CONFIG, "sources": [line("models", budget_usd=1000, daily_alert_usd=10), line("images")],
+    }))
+    first = NOW.replace(day=1, hour=23)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.astimezone(tz)
+
+    monkeypatch.setattr(monitor, "datetime", Clock)
+    monkeypatch.setattr("nousergon_lib.run_check.datetime", Clock)
+    for at, cents, spent in [(first, 1200, 12), (first + timedelta(minutes=30), 1300, 13), (first + HOUR, 2300, 10)]:
+        world.bill(at, models=cents)
+        assert monitor.main(["--config", str(path), "--publish"]) == ATTENTION_EXIT
+        record = world.s3.get_object(Bucket="example-bucket", Key="ops/checks/example-spend/latest.json")
+        finding, = json.loads(record["Body"].read())["findings"]
+        assert finding["key"] == "daily_models" and finding["condition"] == f"daily_models_{at.date()}"
+        assert f"${spent}.00 spent today" in finding["detail"]
+
+
+def test_a_failed_last_save_before_midnight_does_not_prevent_a_daily_warning(world: World) -> None:
+    world.config = SpendConfig.model_validate({
+        **CONFIG, "sources": [line("models", budget_usd=1000, daily_alert_usd=10), line("images")],
+    })
+    daily = ("daily_models",)
+    midnight = NOW.replace(hour=0)
+    world.run(midnight - 2 * HOUR, daily=daily, models=3000)
+    stored = world.raw()
+    store = DocumentStore(world.config, world.s3)
+    denied = ClientError({"Error": {"Code": "SlowDown"}}, "PutObject")
+    with patch.object(world.s3, "put_object", side_effect=denied):
+        status, findings = world.run(midnight - HOUR, daily=daily, store=store, models=4000)
+    assert status == "error" and "SlowDown" in findings["document"]
+    assert world.raw() == stored
+    assert world.run(midnight, daily=daily, models=5000) == (
+        "attention", {"daily_models": "Models: $20.00 spent today (UTC), over the $10.00 daily warning"},
+    )
+
+
+def test_an_older_run_loading_after_a_newer_save_does_not_drop_that_daily_reading(world: World) -> None:
+    world.config = SpendConfig.model_validate({**CONFIG, "sources": [line("models", daily_alert_usd=10), line("images")]})
+    daily = ("daily_models",)
+    world.run(NOW, daily=daily, models=100)
+    stored = world.raw()
+    status, findings = world.run(NOW - HOUR, daily=daily, models=100)
+    assert status == "error" and "a newer run" in findings["document"]
+    assert world.raw() == stored
+
+
 def test_a_dry_run_writes_nothing(world: World) -> None:
     assert world.run(NOW, publish=False)[0] == "ok"
     assert "Contents" not in world.s3.list_objects_v2(Bucket="example-bucket")
@@ -372,6 +473,8 @@ def test_a_crossing_is_reported_by_the_next_run_when_the_verdict_fails_after_mea
     ({"sources": []}, "sources: too_short"),
     ({"sources": [line("models"), line("models")]}, "value_error"),
     ({"sources": [line("models", budget_usd=float("inf"))]}, "sources.0.budget_usd: finite_number"),
+    ({"sources": [line("models", daily_alert_usd=0)]}, "sources.0.daily_alert_usd: greater_than"),
+    ({"sources": [line("models", daily_alert_usd=-1)]}, "sources.0.daily_alert_usd: greater_than"),
     ({"sources": [line("models", alert_at_percent=[])]}, "sources.0.alert_at_percent: too_short"),
 ])
 def test_a_refused_config_names_the_place_and_never_the_value(

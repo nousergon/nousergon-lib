@@ -133,14 +133,14 @@ def load_policy(path: Path) -> RedLinePolicy:
 
 
 def policy_at(root: Path, base: str) -> RedLinePolicy:
-    """The policy a repository keeps in :data:`POLICY_FILE`, read from its clone at the trusted commit
+    """The policy a repository keeps in :data:`POLICY_FILE`, read from its clone at the trusted commit or tree
     ``base``, so that a change can't alter the rules it is judged by. The file adds to what holds in every
     repository, so one without it is held to that: code owners, the secret scan and the file itself are
     guard code, and the usual infrastructure trees can grant access. Raises :class:`PolicyError` when the commit
     or the file can't be read."""
     git = git_command(root)
     try:
-        listed = subprocess.run([*git, "ls-tree", "--name-only", f"{base}^{{commit}}", "--", POLICY_FILE],
+        listed = subprocess.run([*git, "ls-tree", "--name-only", f"{base}^{{tree}}", "--", POLICY_FILE],
                                 capture_output=True, text=True, check=True, timeout=60).stdout
         text = subprocess.run([*git, "show", f"{base}:{POLICY_FILE}"],
                               capture_output=True, text=True, check=True, timeout=60).stdout if listed else None

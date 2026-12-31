@@ -10,16 +10,18 @@ The check states, for each project the config declares (``<id>`` is the Neon pro
 * ``<id>:compute``, ``<id>:transfer``, ``<id>:storage``: the period's usage against the project's line.
   ``attention`` at ``alert_at_percent`` of the line or more. Compute (CU-hours) and public transfer come
   from consumption history v2, Neon's billing source, for the project's latest billing period. When v2
-  has no row, compute comes from the project's counter. Transfer then uses the project's counter only as an
-  upper bound, because it includes private transfer: ``ok`` while the bound is under the alert level,
-  ``unknown`` once it is not. A metric v2 leaves out, or a period begun before this month, is ``unknown``.
+  has no figure, compute comes from the project's counter: v2 names no metric for a project that nobody used.
+  Transfer then uses the project's counter only as an upper bound, because it includes private transfer:
+  ``ok`` while the bound is under the alert level, ``unknown`` once it is not. A period begun before this
+  month is ``unknown``.
   Storage is the period's billed GB-months from v2 (root, child, restore history and snapshots); without a
-  v2 row, the project's ``synthetic_storage_size``. A storage of 0 is ``unknown``: Neon reports 0 where it
+  v2 figure, the project's ``synthetic_storage_size``. A storage of 0 is ``unknown``: Neon reports 0 where it
   does not measure it. Compute's line is the lower of the line and a hard quota, which stops the project.
 * ``<id>:awake``, for a project with ``awake_max_percent``: the share of wall time the project's
   compute was awake, from ``active_time_seconds`` between two daily snapshots taken
   ``cadence_minutes`` apart (plus or minus ``grace_minutes``). ``attention`` when each of the last
-  ``awake_days`` daily shares is above the percent. Across a billing-period start the counters restart,
+  ``awake_days`` daily shares is above the percent, unless the config names a ``known_awake`` cause whose
+  end date has not passed. Across a billing-period start the counters restart,
   so the hours before the reset are unread and that day's share is a range; the range decides only when
   all of it is on one side of the percent. ``unknown`` when a missing day could change the
   answer, and always when today's reading is frozen: ``active_time_seconds``, ``compute_time_seconds`` and
@@ -60,13 +62,14 @@ from uuid import uuid4
 
 import requests
 from krepis.http_retry import request_with_retry
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing_extensions import Self
 
 from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.workflow_health import MAX_ACCEPTED
 from nousergon_lib.yaml_strict import safe_load_unique
 
 API_BASE = "https://console.neon.tech/api/v2"
@@ -110,6 +113,23 @@ class _Model(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
 
+class KnownCause(_Model):
+    """A known cause that keeps a project awake for now. It ends by itself after ``until``."""
+
+    until: date
+    #: What the cause is, shown in the awake key's detail.
+    why: Annotated[str, Field(min_length=1)]
+    #: The compute line while the cause lasts, so that use above it is still a finding.
+    compute_cu_hours: Positive
+
+    @field_validator("until")
+    @classmethod
+    def _within_reach(cls, value: date) -> date:
+        if value > datetime.now(timezone.utc).date() + MAX_ACCEPTED:
+            raise ValueError("the end date is too far ahead")
+        return value
+
+
 class ProjectSpec(_Model):
     """One declared project: its lines and the compute controls it must carry."""
 
@@ -126,12 +146,19 @@ class ProjectSpec(_Model):
     max_cu: Positive
     #: The awake alarm; without it the project has no ``awake`` key.
     awake_max_percent: Annotated[float, Field(gt=0, lt=100)] | None = None
+    #: Until its date, being awake is no finding and compute has the line named there.
+    known_awake: KnownCause | None = None
 
     @model_validator(mode="after")
     def _quota_matches_limits(self) -> Self:
         if (self.limits == "hard_quota") != (self.quota_compute_time_seconds is not None):
             raise ValueError("hard_quota needs quota_compute_time_seconds, and alert_only must not set it")
         return self
+
+    def known(self, now: datetime) -> KnownCause | None:
+        """The known cause, while its date has not passed."""
+        cause = self.known_awake
+        return cause if cause and now.astimezone(timezone.utc).date() <= cause.until else None
 
 
 class NeonConfig(_Model, CheckSettings):
@@ -216,7 +243,7 @@ class _Org(_Answer):
 
 class _Metric(_Answer):
     metric_name: str
-    value: float = 0
+    value: float
 
 
 class _Frame(_Answer):
@@ -355,12 +382,8 @@ def billing_month(now: datetime) -> tuple[datetime, datetime]:
     return start, end
 
 
-def consumption(api: Api, org_id: str, now: datetime) -> dict[str, Usage]:
-    """Compute and transfer of each project's current billing period: whole days daily, then today's whole
-    hours hourly, because a daily query leaves out the current day. The window opens at this month's
-    start. A period may begin mid-month (a plan change, for one), so only the latest period counts; one
-    that began before the window is marked not whole, because its earlier part was not read."""
-    start, _ = billing_month(now)
+def _consumption_periods(api: Api, org_id: str, start: datetime, now: datetime) -> dict[str, list[Usage]]:
+    """Read whole days daily and today's whole hours hourly; the daily report omits today."""
     day = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     hour = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
     totals: dict[str, dict[datetime, dict[str, float]]] = {}
@@ -396,14 +419,50 @@ def consumption(api: Api, org_id: str, now: datetime) -> dict[str, Usage]:
                     if metric.metric_name in (*V2_METRICS.values(), *STORAGE_METRICS):
                         if not math.isfinite(metric.value):
                             raise NeonError("consumption history returned a value that is not a number")
+                        if metric.value < 0:
+                            raise NeonError("consumption history returned a negative usage metric")
                         entry[metric.metric_name] = entry.get(metric.metric_name, 0.0) + metric.value
-    usage: dict[str, Usage] = {}
-    for pid, by_period in totals.items():
-        if not by_period:
-            continue
-        begun = max(by_period)
-        usage[pid] = Usage(period_start=_iso(begun), whole=begun >= start, **by_period[begun])
-    return usage
+    return {
+        pid: [Usage(period_start=_iso(begun), whole=begun >= start, **by_period[begun]) for begun in sorted(by_period)]
+        for pid, by_period in totals.items() if by_period
+    }
+
+
+def consumption(api: Api, org_id: str, now: datetime) -> dict[str, Usage]:
+    """Each project's latest billing period. One begun before the window is marked partly read."""
+    periods = _consumption_periods(api, org_id, billing_month(now)[0], now)
+    return {pid: readings[-1] for pid, readings in periods.items()}
+
+
+def billing_cost(
+    api: Api, org_id: str, now: datetime, *, compute_usd_per_cu_hour: float, transfer_usd_per_gb: float,
+    storage_usd_per_gb_month: float, start: datetime,
+) -> dict[str, object]:
+    """Price discovered and metered projects, including usage from deleted projects in the window."""
+    projects = discover(api, org_id)
+    usage = _consumption_periods(api, org_id, start, now)
+    if set(projects) - usage.keys():
+        raise NeonError("a discovered project has no billing period")
+    by_project: dict[str, dict[str, float]] = {}
+    for pid, readings in usage.items():
+        if any(not found.whole or _parse(found.period_start) >= now for found in readings):
+            raise NeonError("a project's billing period is outside the window")
+        compute = math.fsum(_number(found.compute_unit_seconds) for found in readings) / SECONDS_PER_HOUR
+        transfer = math.fsum(_number(found.public_network_transfer_bytes) for found in readings) / BYTES_PER_GB
+        storage = math.fsum(_billed_storage(found.storage_bytes_month()) for found in readings) / BYTES_PER_GB
+        by_project[pid] = {
+            "compute_cu_hours": compute,
+            "data_transfer_gb": transfer,
+            "storage_gb_month": storage,
+            "compute_cost_usd": compute * compute_usd_per_cu_hour,
+            "data_transfer_cost_usd": transfer * transfer_usd_per_gb,
+            "storage_cost_usd": storage * storage_usd_per_gb_month,
+        }
+    costs = {
+        key: math.fsum(project[key] for project in by_project.values())
+        for key in ("compute_cost_usd", "data_transfer_cost_usd", "storage_cost_usd")
+    }
+    return {**costs, "total_cost_usd": math.fsum(costs.values()), "by_project": by_project}
 
 
 class Reading(BaseModel):
@@ -415,29 +474,28 @@ class Reading(BaseModel):
     endpoints: list[_Endpoint]
     usage: Usage | None
 
+    def billed(self, axis: str) -> float | None:
+        """The axis's figure in consumption history, or ``None`` when its answer names none."""
+        if self.usage is None:
+            return None
+        found = self.usage.storage_bytes_month() if axis == "storage" else getattr(self.usage, V2_METRICS[axis])
+        if not self.usage.whole and (found is not None or axis != "storage"):
+            raise NeonError(
+                f"the billing period began {self.usage.period_start}, before this month, so its billed "
+                "figure was only partly read"
+            )
+        return found
+
     def used(self, axis: str) -> float:
         if axis == "storage":
             return self._storage()
-        if self.usage is not None:
-            if not self.usage.whole:
+        if (value := self.billed(axis)) is None:
+            if axis != "compute":
                 raise NeonError(
-                    f"the billing period began {self.usage.period_start}, before this month, so its billed "
-                    "figure was only partly read"
+                    "consumption history has no figure, and the project counter counts private transfer as well as "
+                    "public, so it cannot grade the public line"
                 )
-            if axis == "compute":
-                metric, found = "compute_unit_seconds", self.usage.compute_unit_seconds
-            else:
-                metric, found = "public_network_transfer_bytes", self.usage.public_network_transfer_bytes
-            if found is None:
-                raise NeonError(f"consumption history did not name {metric}")
-            value = found
-        elif axis == "compute":
             value = _number(self.project.compute_time_seconds)
-        else:
-            raise NeonError(
-                "consumption history has no row, and the project counter counts private transfer as well as "
-                "public, so it cannot grade the public line"
-            )
         return value / (SECONDS_PER_HOUR if axis == "compute" else BYTES_PER_GB)
 
     def period_start(self, now: datetime) -> str:
@@ -445,24 +503,13 @@ class Reading(BaseModel):
 
     def _storage(self) -> float:
         """GB-months billed this period. A database is never empty, so a 0 is a figure Neon does not give."""
-        found = self.usage.storage_bytes_month() if self.usage is not None else None
-        if self.usage is not None and found is not None:
-            if not self.usage.whole:
-                raise NeonError(
-                    f"the billing period began {self.usage.period_start}, before this month, so its billed "
-                    "storage was only partly read"
-                )
-            value = found
-        else:
-            value = _number(self.project.synthetic_storage_size)
-            if value <= 0:
-                raise NeonError(
-                    "consumption history names no storage metric, and the project's synthetic_storage_size reads "
-                    "0, which Neon reports on this plan whatever the size"
-                )
+        if (found := self.billed("storage")) is not None:
+            return _billed_storage(found) / BYTES_PER_GB
+        value = _number(self.project.synthetic_storage_size)
         if value <= 0:
             raise NeonError(
-                "billed storage reads 0 or less, and a database is never empty: Neon did not give the figure"
+                "consumption history names no storage metric, and the project's synthetic_storage_size reads "
+                "0, which Neon reports on this plan whatever the size"
             )
         return value / BYTES_PER_GB
 
@@ -476,6 +523,13 @@ class Reading(BaseModel):
 def _number(value: float | None) -> float:
     if value is None or not math.isfinite(value):
         raise NeonError("a usage counter is missing from Neon's answer")
+    return value
+
+
+def _billed_storage(value: float | None) -> float:
+    value = _number(value)
+    if value <= 0:
+        raise NeonError("billed storage reads 0 or less, and a database is never empty: Neon did not give the figure")
     return value
 
 
@@ -503,15 +557,15 @@ def level(used: float, line: float | None, alert_at_percent: float) -> str:
 
 
 def grade_axis(axis: str, reading: Reading, line: float, config: NeonConfig) -> tuple[State, str]:
-    if axis == "transfer" and reading.usage is None:
+    billed = reading.billed(axis) is not None
+    if axis == "transfer" and not billed:
         return _grade_transfer_bound(reading, line, config)
     used = reading.used(axis)
     unit = reading.unit(axis)
-    billed = reading.usage is not None and (axis != "storage" or reading.usage.storage_bytes_month() is not None)
     source = (
         (", GB-months billed this period" if billed else ", project size")
         if axis == "storage"
-        else (", billed figure" if billed else ", project counter: consumption history has no row")
+        else (", billed figure" if billed else ", project counter: consumption history has no figure")
     )
     detail = f"{used:.2f} of {line:g} {unit}, {100.0 * used / line:.0f}%{source}"
     if level(used, line, config.alert_at_percent) == "OK":
@@ -523,24 +577,24 @@ def grade_axis(axis: str, reading: Reading, line: float, config: NeonConfig) -> 
 
 
 def _grade_transfer_bound(reading: Reading, line: float, config: NeonConfig) -> tuple[State, str]:
-    """Without a v2 row, the project counter (public and private transfer) bounds the public figure from above:
+    """Without a v2 figure, the project counter (public and private transfer) bounds the public figure from above:
     under the alert level it proves the line is safe; at or past it, it proves nothing."""
     bound = _number(reading.project.data_transfer_bytes) / BYTES_PER_GB
     if level(bound, line, config.alert_at_percent) != "OK":
         raise NeonError(
-            f"consumption history has no row, and the project counter, {bound:.2f} of {line:g} GB, counts private "
+            f"consumption history has no figure, and the project counter, {bound:.2f} of {line:g} GB, counts private "
             "transfer as well as public, so it cannot grade the public line"
         )
     return "ok", (
         f"at most {bound:.2f} of {line:g} GB, {100.0 * bound / line:.0f}%, project counter (public and private "
-        "transfer): consumption history has no row"
+        "transfer): consumption history has no figure"
     )
 
 
-def lines_of(spec: ProjectSpec) -> dict[str, float]:
+def lines_of(spec: ProjectSpec, now: datetime) -> dict[str, float]:
     """Each axis's line. Compute is the lower of the line and a hard quota: Neon stops the project at the quota,
     so a warning measured only against the line would come after the stop."""
-    compute = spec.compute_cu_hours
+    compute = cause.compute_cu_hours if (cause := spec.known(now)) else spec.compute_cu_hours
     if spec.limits == "hard_quota" and spec.quota_compute_time_seconds is not None:
         compute = min(compute, spec.quota_compute_time_seconds / SECONDS_PER_HOUR)
     return {"compute": compute, "transfer": spec.transfer_gb, "storage": spec.storage_gb}
@@ -680,11 +734,12 @@ def _snapshot_entry(
     frozen: str | None,
 ) -> dict[str, object]:
     project = reading.project
-    lines = lines_of(spec) if spec else {}
+    lines = lines_of(spec, now) if spec else {}
     axes: dict[str, object] = {}
     for axis in AXES:
         try:
             used = reading.used(axis)
+            billed = reading.billed(axis) is not None
         except NeonError:
             continue  # no reading: left out, because readers format "used" as a number
         axes[axis] = {
@@ -692,6 +747,7 @@ def _snapshot_entry(
             "unit": reading.unit(axis),
             "quota": lines.get(axis),
             "level": level(used, lines.get(axis), config.alert_at_percent),
+            "source": "consumption_history_v2" if billed else "project_counters",
         }
     usage = reading.usage
     return {
@@ -703,7 +759,6 @@ def _snapshot_entry(
         "raw": project.model_dump(
             include={"data_transfer_bytes", "synthetic_storage_size", "compute_time_seconds", "active_time_seconds"}
         ),
-        "usage_source": "consumption_history_v2" if usage else "project_counters",
         "usage_period_start": usage.period_start if usage else None,
         "usage_v2": usage.model_dump(exclude={"period_start", "whole"}) if usage else None,
         "quota_compute_time_seconds": (
@@ -783,7 +838,7 @@ def _grade_project(
             state(key, "unknown", f"{name} could not be read: {failures[pid]}")
         return
     reading = readings[pid]
-    lines = lines_of(spec)
+    lines = lines_of(spec, now)
     for axis in AXES:
         try:
             st, detail = grade_axis(axis, reading, lines[axis], config)
@@ -807,6 +862,8 @@ def _grade_project(
     shares[pid] = daily[-1]
     if spec.awake_max_percent is not None:
         st, detail = grade_awake(spec.awake_max_percent, daily)
+        if st == "attention" and (cause := spec.known(now)):
+            st, detail = "ok", f"{detail}. Known until {cause.until}: {cause.why}"
         if frozen[pid] is not None:  # a frozen day must never pass on the strength of an earlier one
             st = "unknown"
             detail += f"; the counters are unchanged since {frozen[pid]}: Neon's reading is frozen"

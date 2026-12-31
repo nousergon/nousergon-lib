@@ -314,19 +314,25 @@ def _jscpd(
     ]
 
 
-_FORMATS = {"service": "ini", "timer": "ini", "conf": "ini", "tf": "hcl", "yaml": "yaml", "yml": "yaml", "json": "json"}
+_FORMATS = {"ini": (".conf", ".env", ".service", ".timer"), "hcl": (".tf",), "yaml": (".yaml", ".yml"), "json": (".json",)}
 
 
-def _configuration(names: Iterable[str], patterns: Sequence[str]) -> list[str]:
-    """The configuration files that the patterns choose, in order: the last one that matches a file counts, and
+def _format(name: str) -> str:
+    """The format that a configuration file's ending names. A file without a known one is refused, so none is skipped."""
+    for known, endings in _FORMATS.items():
+        if name.endswith(endings):
+            return known
+    raise ValueError(f"{name}: no configuration format is known for it")
+
+
+def _configuration(names: Iterable[str], patterns: Sequence[str]) -> dict[str, str]:
+    """The configuration files that the patterns choose, each with its format: the last pattern that matches a file counts, and
     one that starts with `!` leaves it out."""
-    chosen: list[str] = []
+    chosen: dict[str, str] = {}
     for name in names:
         matched = [pattern for pattern in patterns if fnmatch(name, pattern.removeprefix("!"))]
         if matched and not matched[-1].startswith("!"):
-            if PurePosixPath(name).suffix[1:] not in _FORMATS:
-                raise ValueError(f"{name}: no configuration format is known for it")
-            chosen.append(name)
+            chosen[name] = _format(name)
     return chosen
 
 
@@ -336,9 +342,10 @@ def _repeated(
     """Each configuration line, by file and number, inside a block that the tree holds twice: its text and the
     file of another copy. Blank lines are left out, so they count toward no size. Only the chosen files are
     copied, so the tree cannot configure jscpd."""
+    chosen = _configuration(_files(tree), patterns)
     sources = [
         (name, [(number, line.strip()) for number, line in enumerate(text.split("\n"), 1) if line.strip()], text)
-        for name, text in _texts(tree, _configuration(_files(tree), patterns), required)
+        for name, text in _texts(tree, chosen, required)
     ]
     report_path = scratch / "jscpd-report.json"
     report_path.unlink(missing_ok=True)
@@ -348,8 +355,8 @@ def _repeated(
         root = Path(temporary).resolve()
         for number, (name, _, text) in enumerate(sources):
             filled = "".join(f"{line}\n" for line in text.split("\n") if line.strip())
-            (root / f"{number:09}.{_FORMATS[PurePosixPath(name).suffix[1:]]}").write_text(filled, encoding="utf-8")
-        formats = ["--formats-exts", "ini:ini;hcl:hcl;yaml:yaml;json:json"]
+            (root / f"{number:09}.{chosen[name]}").write_text(filled, encoding="utf-8")
+        formats = ["--formats-exts", ";".join(f"{known}:{known}" for known in _FORMATS)]
         _run(["jscpd", *options, *sizes, *formats, "--output", str(scratch), str(root)], scratch)
     held: dict[tuple[str, int], tuple[str, str]] = {}
     for clone in json.loads(report_path.read_text(encoding="utf-8"))["duplicates"]:

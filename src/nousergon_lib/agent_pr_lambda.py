@@ -19,8 +19,15 @@ each function may do, so the one that writes reviews can't merge and the one tha
 the branches it may push or open begin, for example ``{"leads": {"commands": ["push", "open"], "branches":
 ["codex/lead-"]}}``. AWS decides who may call which alias, so a caller that may invoke only ``NAME:leads`` can't merge
 or write another agent's branch. Callers of one alias share its branches: whoever starts several agents behind it gives
-each its own. An alias that it doesn't name answers nothing. The function's own name answers all,
+each its own. An alias that it doesn't name answers nothing. The function's own name answers push, open, merge and review,
 or what the entry ``$LATEST`` says: so everybody else can be kept off the branch names of an agent that has its alias.
+
+Issue commands always need an explicit entry, even for ``$LATEST``. For example::
+
+    nousergon-agent-pr-call --function NAME:ALIAS --region REGION issue-create --repo NAME --title TITLE --body-file FILE --label bug
+    nousergon-agent-pr-call --function NAME:ALIAS --region REGION issue-edit --repo NAME --number N --label-add bug --label-remove task
+    nousergon-agent-pr-call --function NAME:ALIAS --region REGION issue-comment --repo NAME --number N --body-file FILE
+    nousergon-agent-pr-call --function NAME:ALIAS --region REGION issue-blocked-by --repo NAME --number N --by M
 
 It prints the last step's JSON line as :mod:`~nousergon_lib.agent_pr` wrote it, and exits 0 when its ``outcome`` is ``ok``.
 The call names the session that asks (``--asked-by``), and every step's log line repeats it as ``actor``: what the caller
@@ -96,8 +103,58 @@ class Review(BaseModel):
     body: str
 
 
+class _IssueFields(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str
+    milestone: str | None = None
+    parent: str | None = None
+
+
+class IssueCreate(_IssueFields):
+    action: Literal["issue-create"]
+    title: str
+    body: str
+    labels: list[str] = Field(default_factory=list)
+
+
+class IssueEdit(_IssueFields):
+    action: Literal["issue-edit"]
+    number: int
+    body: str | None = None
+    labels_add: list[str] = Field(default_factory=list)
+    labels_remove: list[str] = Field(default_factory=list)
+    state: str | None = None
+    reason: str | None = None
+
+
+class IssueComment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["issue-comment"]
+    repo: str
+    number: int
+    body: str
+
+
+class IssueBlockedBy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["issue-blocked-by"]
+    repo: str
+    number: int
+    by: int
+    by_repo: str | None = None
+
+
+Issue = IssueCreate | IssueEdit | IssueComment | IssueBlockedBy
+Command = Push | Open | Merge | Review | Issue
+
+
 class _Request(BaseModel):
-    request: Annotated[Push | Open | Merge | Review, Field(discriminator="action")]
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    request: Annotated[Command, Field(discriminator="action")]
 
 
 class _ClientContext(Protocol):
@@ -114,17 +171,17 @@ class _Limit(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     commands: list[str]
-    branches: list[str]
+    branches: list[str] = Field(default_factory=list)
 
 
-def _answers(function_arn: str, asked: Push | Open | Merge | Review) -> bool:
+def _answers(function_arn: str, asked: Command) -> bool:
     alias = (function_arn.split(":")[7:] or ["$LATEST"])[0]
     limits = TypeAdapter(dict[str, _Limit]).validate_json(os.environ.get("AGENT_PR_ALIASES", "{}"))
     if alias == "$LATEST" and alias not in limits:
-        return True
+        return not isinstance(asked, Issue)
     limit = limits.get(alias)
     return limit is not None and asked.action in limit.commands and (
-        isinstance(asked, Merge | Review) or asked.head.startswith(tuple(limit.branches)))
+        not isinstance(asked, Push | Open) or asked.head.startswith(tuple(limit.branches)))
 
 
 def handler(event: Json, context: _Context) -> Json:
@@ -133,24 +190,49 @@ def handler(event: Json, context: _Context) -> Json:
     said = context.client_context.custom if context.client_context else None
     actor = (said or {}).get("asked_by", "unnamed")
     if not _answers(context.invoked_function_arn, asked):
+        target = {"number": getattr(asked, "number", None)} if isinstance(asked, Issue) else {"head": asked.head}
         last: Json = {"component": agent_pr.COMPONENT, "run_id": context.aws_request_id, "actor": actor, "step": "stopped",
-                      "command": asked.action, "repo": asked.repo, "head": asked.head, "outcome": "refused", "reason": "not_for_this_caller"}
+                      "command": asked.action, "repo": asked.repo, **target, "outcome": "refused", "reason": "not_for_this_caller"}
         print(json.dumps(last), flush=True)
         return last
     # The run and the asker that every step's log line names.
     os.environ["GITHUB_RUN_ID"] = context.aws_request_id
     os.environ["GITHUB_ACTOR"] = actor
-    argv = [asked.action, f"--config={os.environ['AGENT_PR_CONFIG']}", f"--repo={asked.repo}", f"--head={asked.head}"]
+    argv = [asked.action, f"--config={os.environ['AGENT_PR_CONFIG']}", f"--repo={asked.repo}"]
+    if not isinstance(asked, Issue):
+        argv += [f"--head={asked.head}"]
     out = io.StringIO()
     with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out):
-        if isinstance(asked, Push):
+        if isinstance(asked, Open | Review | IssueCreate | IssueEdit | IssueComment) and asked.body is not None:
+            body = Path(folder, "body.md")
+            _ = body.write_text(asked.body, encoding="utf-8")
+            argv += [f"--body-file={body}"]
+        if isinstance(asked, Issue):
+            if not isinstance(asked, IssueCreate):
+                argv += [f"--number={asked.number}"]
+            if isinstance(asked, IssueCreate | IssueEdit):
+                if asked.milestone is not None:
+                    argv += [f"--milestone={asked.milestone}"]
+                if asked.parent is not None:
+                    argv += [f"--parent={asked.parent}"]
+            if isinstance(asked, IssueCreate):
+                argv += [f"--title={asked.title}", *(f"--label={label}" for label in asked.labels)]
+            elif isinstance(asked, IssueEdit):
+                argv.extend(f"--label-add={label}" for label in asked.labels_add)
+                argv.extend(f"--label-remove={label}" for label in asked.labels_remove)
+                if asked.state is not None:
+                    argv += [f"--state={asked.state}"]
+                if asked.reason is not None:
+                    argv += [f"--reason={asked.reason}"]
+            elif isinstance(asked, IssueBlockedBy):
+                argv += [f"--by={asked.by}"]
+                if asked.by_repo is not None:
+                    argv += [f"--by-repo={asked.by_repo}"]
+        elif isinstance(asked, Push):
             bundle = Path(folder, "commits.bundle")
             _ = bundle.write_bytes(asked.bundle)
             argv += [f"--bundle={bundle}"]
         elif isinstance(asked, Open | Review):
-            body = Path(folder, "body.md")
-            _ = body.write_text(asked.body, encoding="utf-8")
-            argv += [f"--body-file={body}"]
             argv += ([f"--title={asked.title}", *(["--draft"] if asked.draft else [])] if isinstance(asked, Open) else
                      [f"--pull={asked.pull}", f"--verdict={asked.verdict}", f"--reviewer={asked.reviewer}",
                       *(f"--writer={family}" for family in ([asked.writer] if isinstance(asked.writer, str) else asked.writer))])
@@ -221,8 +303,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = merging.add_argument("--pull", required=True, type=int)
     reviewing = actions.add_parser("review", help="write the review of one exact commit")
     agent_pr.review_arguments(reviewing)
-    for command in (pushing, opening, merging, reviewing):
+    pulls = (pushing, opening, merging, reviewing)
+    for command in (*pulls, *agent_pr.issue_arguments(actions)):
         _ = command.add_argument("--repo", required=True, help="repository name, without its owner")
+    for command in pulls:
         _ = command.add_argument("--head", required=True, help="push, open: the branch; merge, review: the full commit SHA")
     given = cast(Json, vars(parser.parse_args(argv)))
     function, region, asked_by = (str(given.pop(name)) for name in ("function", "region", "asked_by"))

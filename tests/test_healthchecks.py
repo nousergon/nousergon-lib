@@ -124,10 +124,10 @@ def test_a_setting_changed_by_hand_at_the_vendor_stays(
     assert check.items() >= {**HOURLY, "channels": "c-1"}.items() and vendor.pings == []
 
 
-def test_a_job_that_is_silent_reads_as_a_fault_of_this_check(
+def test_only_the_vendors_channel_learns_that_a_job_is_silent(
         vendor: Vendor, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _ = vendor.add(HOURLY, status="down")
-    assert run(tmp_path, capsys, HOURLY)["exit"] == 0
+    assert run(tmp_path, capsys, HOURLY)["hourly"] == "the job failed or is silent"
 
 
 def test_a_first_ping_that_the_vendor_dropped_counts_as_armed(

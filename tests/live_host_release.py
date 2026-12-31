@@ -98,7 +98,7 @@ class Host:
         }.items():
             monkeypatch.setenv(name, value)
 
-    def commit(self) -> Path:
+    def commit(self, *, watch_seconds: int = 0) -> Path:
         """Commit the product's folder as it stands; the release it will become."""
         self.version += 1
         folder = self.source / PRODUCT
@@ -121,7 +121,7 @@ class Host:
             "prepare": self.prepare,
             "workers": [WORKER],
             "enable": [SLOT, TICK],
-            "health": {"seconds": 1, "report": ["cat", str(STATE)]},
+            "health": {"seconds": 1, "watch_seconds": watch_seconds, "report": ["cat", str(STATE)]},
             "metric": {"namespace": "Example/Infra", "region": REGION},
         }
         _ = (folder / "config.yaml").write_text(yaml.safe_dump({"deploy": section}))
@@ -142,7 +142,8 @@ class Host:
         code = host_deploy.main(["--config", str(self.source / PRODUCT / "config.yaml"), "deploy"])
         key = fleet_check_result.key_for(f"{PRODUCT}_deploy")
         body = s3.get_object(Bucket=fleet_check_result.RESEARCH_BUCKET, Key=key)["Body"].read()
-        status = json.loads(body)["status"]
+        result = json.loads(body)
+        status, self.summary = result["status"], result["summary"]
         assert code == (0 if status == "ok" else 1)
         return status
 
@@ -234,6 +235,35 @@ def test_a_release_whose_worker_does_not_run_it_is_rolled_back(host: Host, failu
     assert (ROOT / "held" / held.name).exists()  # kept by prune, unlike the release
     if failure.startswith("worker crash-loops"):  # else this proved nothing about the limit
         assert "Start request repeated too quickly" in sh("journalctl", f"--unit={WORKER}", f"--since={since}")
+
+
+def test_a_worker_that_fails_during_the_watch_is_rolled_back_and_held(host: Host) -> None:
+    running = host.commit()
+    assert host.deploy() == "ok"
+    ready = ROOT / "ready"
+    ready.touch()
+    host.units[WORKER] = host.units[WORKER].replace("Restart=always", f"ExecStartPre=/usr/bin/test -f {ready}")
+    held = host.commit(watch_seconds=3600)
+    assert host.deploy() == "ok"
+    host.assert_runs(held)
+
+    ready.unlink()  # Only the newer worker fails, including when the deployer tries to start it again.
+    with pytest.raises(subprocess.CalledProcessError):
+        _ = sh("systemctl", "restart", WORKER)
+    assert show(WORKER, "ActiveState") == "failed"
+    for _ in range(2):
+        assert host.deploy() == "error"
+        if (ROOT / "current").resolve() == running:
+            break
+    host.assert_runs(running)
+    assert f"{held.name[:12]} is unhealthy after its activation" in host.summary
+    assert f"{running.name[:12]} is back" in host.summary
+    assert (ROOT / "held" / held.name).exists()
+
+    ready.touch()
+    assert host.deploy() == "error"
+    assert f"{held.name[:12]} held after a failed activation" in host.summary
+    host.assert_runs(running)
 
 
 def test_another_products_unit_changed_without_a_reload_does_not_fail_a_deploy(host: Host) -> None:

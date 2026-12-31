@@ -57,6 +57,7 @@ from nousergon_lib.costs.ledger.expenses import provider_snapshot
 from nousergon_lib.costs.ledger.lines import (
     Line,
     aws_backfill,
+    aws_export_through,
     backfill_rows,
     lines_from,
     provider_backfill,
@@ -370,7 +371,15 @@ def _publish(
     windows_file = config.uncapped_windows_file
     uncapped = uncapped_windows(read_local_json(Path(windows_file)) if windows_file else None, now)
     missing = missing_sources(doc, state.period, config.provider_source_name)
-    rows = page_rows(state.month, state.period, uncapped, now.astimezone(UTC).date(), credited_lines(config), missing)
+    rows = page_rows(
+        state.month,
+        state.period,
+        uncapped,
+        now.astimezone(UTC).date(),
+        credited_lines(config),
+        missing,
+        aws_through=aws_export_through(doc),
+    )
     usage = usage_rows(state.weeks, now, config.usage) if config.usage is not None else []
     source = f"local ledger view of {config.cost_relation}, {config.usage_relation}"
     ledger.put(config.table_key, artifact(rows, usage, doc, now, source))

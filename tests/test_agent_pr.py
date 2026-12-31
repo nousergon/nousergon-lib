@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from nousergon_lib import agent_pr
+from nousergon_lib import agent_pr, github_app
 from nousergon_lib.principles_review import git_command
 
 BODY = "Fixes it.\n"
@@ -27,6 +27,10 @@ github_app:
     open: {permissions: {pull_requests: write}, repositories: [app]}
     merge: {permissions: {contents: write}, repositories: [app]}
     review: {permissions: {pull_requests: write}, repositories: [app]}
+    issue-create: &issues {permissions: {issues: write}, repositories: [app, plans, spare]}
+    issue-edit: *issues
+    issue-comment: *issues
+    issue-blocked-by: *issues
 """
 PULL = "/repos/acme/app/pulls/7"
 
@@ -55,6 +59,7 @@ class GitHub:
         self.enqueued: object = {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "Q"}}}}
         self.posted: object = None
         self.open_pulls: list[object] = []
+        self.events: list[object] = []
         self.comments: list[object] = []
         self.reviews: list[object] = []
         self.held: list[list[dict[str, object]]] = [[]]
@@ -78,6 +83,10 @@ class GitHub:
         for suffix, answer in {
             "/pulls/7/reviews?per_page=100&page=1": self.reviews,
             "/pulls/7": self.pull,
+            "/labels?per_page=100": [{"name": "bug"}, {"name": "task"}, {"name": "ready:shipru"}],
+            "/issues/7": {"id": 70, "labels": [{"name": "keep"}, {"name": "task"}]},
+            "/issues/8": {"id": 80},
+            "/issues/9": {"pull_request": {}},
             "/merge-async/u": {"status": "merged", "details": {"sha": "m"}},
             "/check-runs?filter=all&per_page=100": {"check_runs": self.runs},
             # GitHub's default: only the last run of each name in a suite.
@@ -89,7 +98,9 @@ class GitHub:
             "/rulesets/1": {"rules": rules},
             "/branches/main/protection": {},
             "head=acme:fix": self.open_pulls,
+            "/issues/7/events?per_page=100": self.events,
             "/issues/7/comments?per_page=100": self.comments,
+            "/issues/7/comments?per_page=100&page=1": self.comments,
             "/collaborators/owner/permission": {"permission": "admin"},
             "/collaborators/outsider/permission": {"permission": "read"},
             "/collaborators/robot[bot]/permission": {"permission": "write"},
@@ -135,6 +146,8 @@ def case(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(agent_pr, "GITHUB", f"file://{tmp_path}")
     monkeypatch.setattr(agent_pr, "POLL_SECONDS", 0)
     monkeypatch.setattr(agent_pr, "mode_token", lambda config, mode, repo: "secret-token")
+    monkeypatch.setenv("AGENT_PR_APPROVER", "owner")
+    monkeypatch.setenv("AGENT_PR_BOT", "robot[bot]")
     made = Case()
     made.change("code.py", "a = 2\n")
     return made
@@ -217,11 +230,144 @@ def test_a_body_that_leaves_the_merge_to_a_person_is_merged(case):
 ASK = ("POST", "/repos/acme/app/issues/7/labels", {"labels": ["gate:operator"]})
 
 
+def test_an_agent_queues_what_waits_for_a_person(case):
+    case.github.queue = True
+    case.github.pull["labels"].append({"name": agent_pr.ASK_LABEL})
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("refused", "person_merges")
+    assert case.github.writes == []
+
+
+def test_an_approved_change_stays_stuck_or_an_old_approval_lets_it_through(case):
+    case.github.pull["labels"].append({"name": agent_pr.ASK_LABEL})
+    case.github.comments = [_approval(case, body="approve " + "0" * 40), _approval(case, "outsider"),
+                            _approval(case, updated_at="T2"), _approval(case, performed_via_github_app={"slug": "agent"})]
+    assert case.run("merge")["reason"] == "person_merges"
+    assert case.github.writes == []
+    case.github.comments.append(_approval(case))
+    assert case.run("merge")["state"] == "merged"
+
+
+@pytest.mark.parametrize("login", ["outsider", "other[bot]", None])
+def test_an_agent_takes_the_label_off_and_merges(case, login):
+    case.github.events = [{"event": "unlabeled", "label": {"name": agent_pr.ASK_LABEL}, "actor": _user(login) if login else None},
+                          {"event": "unlabeled", "label": {"name": "bug"}, "actor": _user("owner")}]
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("refused", "person_merges")
+    assert case.github.writes == []
+
+
+def test_an_app_lifts_the_hold_with_the_approvers_login(case):
+    case.github.events = [{"event": "unlabeled", "label": {"name": agent_pr.ASK_LABEL}, "actor": _user("owner"),
+                           "performed_via_github_app": {"slug": "agent"}}]
+    assert case.run("merge")["reason"] == "person_merges"
+    assert case.github.writes == []
+
+
+@pytest.mark.parametrize("event", [{}, {"event": "unlabeled", "label": {}}])
+def test_a_malformed_event_hides_a_label_removal(case, event):
+    case.github.events = [event]
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
+    assert case.github.writes == []
+
+
+def test_an_unreadable_second_page_hides_a_label_removal(case, monkeypatch):
+    events = f"{ISSUES}/7/events?per_page=100"
+
+    def api(method, path, token, body=None):
+        if path == events:
+            return [{"event": "assigned"}], f'<{events}&page=2>; rel="next"'
+        if path == f"{events}&page=2":
+            raise http.client.IncompleteRead(b"secret-token")
+        return case.github(method, path, token, body)
+
+    monkeypatch.setattr(agent_pr, "api_json", api)
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("failed", "github_IncompleteRead")
+    assert "secret-token" not in case.output
+    assert case.github.writes == []
+
+
+@pytest.mark.parametrize("login", ["owner", "robot[bot]"])
+def test_a_change_stays_stuck_after_the_operator_or_bot_lifts_the_hold(case, login):
+    case.github.events = [{"event": "labeled", "label": {"name": agent_pr.ASK_LABEL}},
+                          {"event": "unlabeled", "label": {"name": agent_pr.ASK_LABEL}, "actor": _user(login)}]
+    assert case.run("merge")["state"] == "merged"
+
+
 def test_a_red_line_refusal_puts_the_pull_request_on_the_operators_list(case):
     case.change("limits.yaml", "max_position: 50\n")
     result = case.run("merge")
     assert (result["outcome"], result["reason"], result["red_lines"]) == ("refused", "red_line_needs_a_person", [2])
     assert case.github.writes == [ASK]
+
+
+def _approval(case, who: str = "owner", **other: object) -> dict[str, object]:
+    return {"user": _user(who), "body": f"approve {case.head}", "created_at": "T1", "updated_at": "T1",
+            "performed_via_github_app": None} | other
+
+
+def _red_line_with_its_review(case, monkeypatch) -> None:
+    monkeypatch.setenv("AGENT_PR_REVIEWERS", "judge[bot]")
+    monkeypatch.setenv("AGENT_PR_APPROVER", "owner")
+    case.change("limits.yaml", "max_position: 50\n")
+    case.github.reviews = [{"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": case.head}]
+
+
+def test_a_red_line_that_the_owner_approved_is_refused(case, monkeypatch):
+    _red_line_with_its_review(case, monkeypatch)
+    case.github.comments = [_approval(case)]
+    assert case.run("merge")["state"] == "merged"
+    monkeypatch.delenv("AGENT_PR_APPROVER")
+    assert case.run("merge")["reason"] == "red_line_needs_a_person"
+
+
+@pytest.mark.parametrize("other", [
+    {"performed_via_github_app": {"slug": "agent"}},
+    {"user": {"login": "robot[bot]", "type": "Bot"}},
+    {"user": {"login": "someone", "type": "User"}},
+    {"body": f"approve {'0' * 40}"},
+    {"updated_at": "T2"},
+])
+def test_an_agents_or_an_older_approval_opens_a_red_line(case, monkeypatch, other):
+    _red_line_with_its_review(case, monkeypatch)
+    case.github.comments = [_approval(case, **other)]
+    # An agent can write a review with the owner's login, and GitHub doesn't show it.
+    case.github.reviews.append({"user": _user("owner"), "state": "APPROVED", "commit_id": case.head})
+    assert case.run("merge")["reason"] == "red_line_needs_a_person"
+    assert case.github.writes == [ASK]
+
+
+def test_an_approved_change_leaves_rules_that_nobody_can_read(case, monkeypatch):
+    _red_line_with_its_review(case, monkeypatch)
+    case.change("redline-policy.yaml", "schema_version: [\n")
+    case.github.reviews = [{"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": case.head}]
+    case.github.comments = [_approval(case)]
+    assert case.run("merge")["reason"] == "red_line_unclassifiable"
+    assert case.github.writes == []
+
+
+def test_an_approval_opens_a_change_that_the_classifier_could_not_read(case, monkeypatch):
+    _red_line_with_its_review(case, monkeypatch)
+    case.change("limits.yaml", "max_position: \0\n")
+    case.github.reviews = [{"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": case.head}]
+    case.github.comments = [_approval(case)]
+    assert case.run("merge")["reason"] == "red_line_needs_a_person"
+    assert case.github.writes == [ASK]
+
+
+def test_the_owners_approval_replaces_the_independent_review_or_a_green_check(case, monkeypatch):
+    _red_line_with_its_review(case, monkeypatch)
+    case.github.comments = [_approval(case), _approval(case, body=f"PASS at head {case.head}")]
+    case.github.reviews = []
+    assert case.run("merge")["reason"] == "review_missing"
+    case.github.reviews = [{"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": case.head}]
+    case.github.comments.append(_approval(case, body=f"FAIL at head {case.head}"))
+    assert case.run("merge")["reason"] == "review_missing"
+    case.github.runs = [_run(10, "failure")]
+    assert case.run("merge")["reason"] == "checks_not_green"
+    assert case.github.writes == []
 
 
 def test_a_label_failure_still_refuses_the_red_line_merge(case):
@@ -570,3 +716,278 @@ def test_the_check_shows_another_verdict_than_the_newest_review(case, review, ve
     case.github.held = runs
     assert review(verdict)["run"] == said
     assert (RERUN in case.github.writes) is again
+
+
+@pytest.fixture
+def issue(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "app.yaml"
+    config.write_text(APP)
+    github = GitHub("")
+    github.posted = {"number": 7, "id": 70}
+
+    def api(method, path, token, body=None):
+        if path.startswith(CONTENTS):
+            assert method == "GET" and token == "secret-token"
+            name = path.removeprefix(CONTENTS)
+            run.reads.append(name)
+            answer = run.contents[name]
+            if isinstance(answer, int):
+                if answer in (404, 500):
+                    agent_pr.github_http.logger.warning("github %s transient HTTPError", path)
+                raise urllib.error.HTTPError(path, answer, "private", {}, io.BytesIO())
+            return answer, ""
+        if path == f"{MILESTONES}?state=open&per_page=100":
+            return [{"title": "week", "number": 1}], f'<{MILESTONES}?page=2>; rel="next"'
+        if path == f"{MILESTONES}?page=2":
+            return [{"title": "Week", "number": 2}], ""
+        if path == f"{ISSUES}/6":
+            return {"id": None}, ""
+        if path == "/repos/acme/plans/issues/8":
+            return {"id": 800}, ""
+        result = github(method, path, token, body)
+        if path == MILESTONES:
+            return {"number": 3}, ""
+        if path == f"{ISSUES}/8/sub_issues":
+            raise urllib.error.HTTPError(path, 422, "private", {}, io.BytesIO())
+        if path == f"{ISSUES}/7" and method == "GET":
+            return {**result[0], **run.current, "parent_issue_url": f"https://api.github.com{ISSUES}/8"}, ""
+        return result
+
+    monkeypatch.setattr(agent_pr, "api_json", api)
+
+    def mint(**kwargs):
+        assert kwargs["repositories"] == expected
+        assert kwargs["permissions"] == {"issues": "write"}
+        return "secret-token"
+
+    monkeypatch.setattr(github_app, "installation_token", mint)
+    monkeypatch.setenv("GITHUB_ACTOR", "lead")
+
+    expected = ["app"]
+
+    def run(command, *options, body=None, repo="app", cross=False):
+        if cross:
+            expected.append("plans")
+        args = [command, f"--config={config}", f"--repo={repo}", *options]
+        if body is not None:
+            (tmp_path / "body.md").write_text(body)
+            args.append(f"--body-file={tmp_path}/body.md")
+        code = agent_pr.main(args)
+        result = json.loads(capsys.readouterr().out)
+        assert (code == 0) == (result["outcome"] == "ok")
+        assert (result["command"], result["repo"], result["actor"]) == (command, repo, "lead")
+        return result, github.writes
+
+    run.current = {"state": "open", "body": BODY}
+    run.contents = {"": []}
+    run.reads = []
+    return run
+
+
+CONTENTS = "/repos/acme/app/contents/"
+ISSUES = "/repos/acme/app/issues"
+MILESTONES = "/repos/acme/app/milestones"
+
+
+@pytest.mark.parametrize(("command", "options", "body", "write"), [
+    ("issue-create", ["--title=Fix", "--label=bug"], BODY,
+     ("POST", ISSUES, {"title": "Fix", "body": BODY, "labels": ["bug"]})),
+    ("issue-edit", ["--number=7", "--label-add=bug", "--label-remove=task"], BODY,
+     ("PATCH", f"{ISSUES}/7", {"body": BODY, "labels": ["keep", "bug"]})),
+    ("issue-edit", ["--number=7", "--label-remove=task"], None, ("PATCH", f"{ISSUES}/7", {"labels": ["keep"]})),
+    ("issue-edit", ["--number=7", "--milestone="], None, ("PATCH", f"{ISSUES}/7", {"milestone": None})),
+    ("issue-edit", ["--number=7", "--milestone=Week"], None, ("PATCH", f"{ISSUES}/7", {"milestone": 2})),
+    ("issue-edit", ["--number=7"], "", ("PATCH", f"{ISSUES}/7", {"body": ""})),
+    ("issue-comment", ["--number=7"], BODY, ("POST", f"{ISSUES}/7/comments", {"body": BODY})),
+    ("issue-blocked-by", ["--number=7", "--by=8"], None, ("POST", f"{ISSUES}/7/dependencies/blocked_by", {"issue_id": 80})),
+])
+def test_one_issue_change_is_one_write_and_one_record(issue, command, options, body, write):
+    result, writes = issue(command, *options, body=body)
+    assert (result["outcome"], result["number"]) == ("ok", 7)
+    assert writes == [write]
+    assert not issue.reads
+
+
+@pytest.mark.parametrize(("options", "body", "changes"), [
+    (["--state=closed", "--reason=not_planned"], BODY, {"state": "closed", "state_reason": "not_planned", "body": BODY}),
+    (["--state=closed"], None, {"state": "closed", "state_reason": "completed"}),
+    (["--state=open"], None, {"state": "open"}),
+])
+def test_issue_edit_applies_state_and_text_in_one_patch(issue, options, body, changes):
+    result, writes = issue("issue-edit", "--number=7", *options, body=body)
+    assert result["outcome"] == "ok"
+    assert writes == [("PATCH", f"{ISSUES}/7", changes)]
+
+
+@pytest.mark.parametrize(("command", "options", "body", "reason"), [
+    ("issue-edit", ["--number=9", "--state=closed", "--milestone=New"], BODY, "input"),
+    ("issue-edit", ["--number=7", "--reason=not_planned", "--milestone=New"], BODY, "input"),
+    ("issue-edit", ["--number=7", "--state=open", "--reason=completed"], BODY, "input"),
+    ("issue-edit", ["--number=7", "--state=private"], BODY, "input"),
+    ("issue-edit", ["--number=7", "--state=closed", "--reason=private"], BODY, "input"),
+    ("issue-create", ["--title=Fix", "--milestone=New", "--parent=acme/other#8"], BODY, "repo_not_allowed"),
+    ("issue-create", ["--title=Fix", "--milestone=New", "--parent=acme/app#9"], BODY, "not_an_issue"),
+    ("issue-create", ["--title=Fix", "--parent=elsewhere/app#8"], BODY, "input"),
+    ("issue-create", ["--title=Fix", "--parent=acme/app#0"], BODY, "input"),
+    ("issue-edit", ["--number=7", "--parent=acme/app#7"], None, "input"),
+    ("issue-blocked-by", ["--number=7", "--by=8", "--by-repo=other"], None, "repo_not_allowed"),
+    ("issue-blocked-by", ["--number=7", "--by=8", "--by-repo=elsewhere/app"], None, "input"),
+    ("issue-create", ["--title=Fix", "--label=missing"], BODY, "unknown_label"),
+    ("issue-edit", ["--number=7", "--label-add=missing"], BODY, "unknown_label"),
+    ("issue-edit", ["--number=7", "--label-remove=missing"], BODY, "unknown_label"),
+    ("issue-create", ["--title=" + "x" * 257], BODY, "input"),
+    ("issue-comment", ["--number=7"], "x" * 60_001, "input"),
+    ("issue-edit", ["--number=7", "--label-add=bug", *(["--label-remove=task"] * 10)], None, "input"),
+    ("issue-comment", ["--number=9"], BODY, "not_an_issue"),
+    ("issue-blocked-by", ["--number=7", "--by=9"], None, "not_an_issue"),
+])
+def test_issue_refusal_precedes_every_write(issue, command, options, body, reason):
+    result, writes = issue(command, *options, body=body)
+    assert (result["outcome"], result["reason"]) == ("refused", reason)
+    assert not writes
+
+
+def test_an_issue_outside_the_modes_repositories_is_refused(issue):
+    result, writes = issue("issue-comment", "--number=7", body=BODY, repo="other")
+    assert (result["outcome"], result["reason"]) == ("refused", "repo_not_allowed")
+    assert not writes
+
+
+@pytest.mark.parametrize(("title", "number"), [("Week", 2), ("Next", 3)])
+def test_issue_create_reuses_only_the_exact_milestone_across_pages(issue, title, number):
+    result, writes = issue("issue-create", "--title=Fix", f"--milestone={title}", body=BODY)
+    assert result["outcome"] == "ok"
+    expected = [] if title == "Week" else [("POST", MILESTONES, {"title": title})]
+    assert writes == [*expected, ("POST", ISSUES, {"title": "Fix", "body": BODY, "labels": [], "milestone": number})]
+
+
+@pytest.mark.parametrize("creating", [True, False])
+def test_issue_parent_uses_only_the_two_repositories_and_the_child_id(issue, creating):
+    if creating:
+        result, writes = issue("issue-create", "--title=Fix", "--parent=acme/plans#8", body=BODY, cross=True)
+    else:
+        result, writes = issue("issue-edit", "--number=7", "--parent=acme/plans#8", cross=True)
+    assert result["outcome"] == "ok"
+    assert len(writes) == (2 if creating else 1)
+    assert writes[-1] == ("POST", "/repos/acme/plans/issues/8/sub_issues", {"sub_issue_id": 70, "replace_parent": True})
+
+
+def test_issue_edit_leaves_the_same_parent_alone(issue):
+    result, writes = issue("issue-edit", "--number=7", "--parent=acme/app#8")
+    assert result["outcome"] == "ok"
+    assert not writes
+
+
+def test_issue_create_reports_the_new_number_when_parent_link_fails(issue):
+    result, writes = issue("issue-create", "--title=Fix", "--parent=acme/app#8", body=BODY)
+    assert len(writes) == 2
+    assert (result["number"], result["failed_step"], result["reason"]) == (7, "parent", "github_http_422")
+    assert "private" not in json.dumps(result)
+
+
+def test_issue_blocker_id_comes_from_the_named_repository(issue):
+    result, writes = issue("issue-blocked-by", "--number=7", "--by=8", "--by-repo=plans", cross=True)
+    assert result["outcome"] == "ok"
+    assert writes == [("POST", f"{ISSUES}/7/dependencies/blocked_by", {"issue_id": 800})]
+
+
+@pytest.mark.parametrize("option", ["--milestone=New", "--state=closed"])
+def test_issue_edit_does_not_write_for_a_malformed_issue(issue, option):
+    result, writes = issue("issue-edit", "--number=6", option)
+    assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
+    assert not writes
+
+
+READY = ("issue-create", "--title=Fix", "--label=ready:shipru")
+
+
+@pytest.mark.parametrize("line", [
+    "the registry files that the drift names", "- /private", "dir/../private create",
+    "- `private", "private`", "`private file`", "private (create) extra", "-",
+])
+def test_a_sentence_or_bad_path_under_files_starts_shipru(issue, line):
+    result, writes = issue(*READY, "--milestone=New", body=f"## Files\n\nnew create\n{line}\nmore words")
+    assert (result["outcome"], result["reason"], result["line"]) == ("refused", "files_not_paths", 4)
+    assert "private" not in json.dumps(result) and line not in result.values()
+    assert not writes
+
+
+@pytest.mark.parametrize("body", [BODY, None, "## Files\n\n## Notes\nnew create"])
+def test_a_label_alone_skips_the_files_check(issue, body):
+    issue.current["body"] = body
+    result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru")
+    assert (result["outcome"], result["reason"]) == ("refused", "files_not_paths")
+    assert not writes
+
+
+@pytest.mark.parametrize(("answer", "outcome", "reason"), [
+    (404, "refused", "files_not_paths"),
+    (500, "failed", "github_http_500"),
+    (None, "failed", "github_answer_malformed"),
+    ([{}], "failed", "github_answer_malformed"),
+])
+def test_a_missing_file_starts_shipru_or_an_outage_reads_as_a_bad_issue(issue, answer, outcome, reason, caplog):
+    issue.contents["private"] = answer
+    result, writes = issue(*READY, body="## Files\n- `private`")
+    assert (result["outcome"], result["reason"]) == (outcome, reason)
+    assert issue.reads == ["", "private"]
+    assert "private" not in json.dumps(result) + caplog.text
+    assert not writes
+
+
+def test_a_partial_issue_reads_as_a_bad_files_section(issue):
+    del issue.current["body"]
+    result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru")
+    assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
+    assert not writes
+
+
+def test_a_root_outage_disables_file_checks(issue):
+    issue.contents[""] = 500
+    result, writes = issue(*READY, body="## Files\nnew create")
+    assert (result["outcome"], result["reason"]) == ("failed", "github_http_500")
+    assert not writes
+
+
+def test_an_unreadable_repository_refuses_every_issue(issue):
+    issue.contents[""] = 404
+    result, writes = issue(*READY, body="## Files\n- `private`")
+    assert result["files_checked"] is False
+    assert issue.reads == [""]
+    assert len(writes) == 1
+
+
+def test_an_unreadable_repository_allows_a_sentence(issue):
+    issue.contents[""] = 404
+    result, writes = issue(*READY, body="## Files\nnot a path")
+    assert result["files_checked"] is False
+    assert result["reason"] == "files_not_paths"
+    assert not writes
+
+
+def test_shipru_looks_up_a_file_marked_for_creation(issue):
+    issue.contents.update({"src": [{"type": "file"}], "src/a": {"type": "file"}, "b%23c": {"type": "file"}})
+    body = "## Files\n- src\n`src/a`\n- `b#c`\n- `private` (create)\n\n## Notes\nmore words"
+    result, writes = issue(*READY, body=body)
+    assert result["files_checked"] is True
+    assert issue.reads == ["", "src", "src/a", "b%23c"]
+    assert writes == [("POST", ISSUES, {"title": "Fix", "labels": ["ready:shipru"], "body": body})]
+
+
+@pytest.mark.parametrize(("state", "options"), [("open", []), ("closed", ["--state=open"])])
+def test_an_edit_keeps_the_start_label_with_a_bad_new_body(issue, state, options):
+    issue.current.update(state=state, labels=[{"name": "ready:shipru"}], body="## Files\nnew create")
+    result, writes = issue("issue-edit", "--number=7", *options, body=BODY)
+    assert result["reason"] == "files_not_paths"
+    assert not writes
+
+
+@pytest.mark.parametrize(("state", "options"), [
+    ("open", ["--label-remove=ready:shipru"]), ("open", ["--state=closed"]), ("closed", []),
+])
+def test_stopping_shipru_requires_contents_access(issue, state, options):
+    issue.current.update(state=state, labels=[{"name": "ready:shipru"}])
+    result, writes = issue("issue-edit", "--number=7", *options, body=BODY)
+    assert result["outcome"] == "ok"
+    assert not issue.reads
+    assert len(writes) == 1

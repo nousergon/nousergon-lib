@@ -77,13 +77,14 @@ LINES = (
     Line(
         "2d",
         "True to the real tool",
-        "Test fakes fail in the ways the real service fails. Each test is named for the production failure it prevents.",
+        "Test fakes fail in the ways the real service fails. Each test covers a line or branch that nothing else covers, "
+        "or keeps a real failure out of production, and is named for the failure it prevents.",
     ),
     Line("3a", "Replaced code goes", "The change deletes what it replaces, or names where and when that happens."),
     Line(
         "3b",
         "Everything has a caller",
-        "New code has a production caller in this change, or the named next change adds it. Runtime dependencies are declared as runtime.",
+        "New code has a production caller in this change, or the named next change adds it. A new setting has one name, and something reads it. Runtime dependencies are declared as runtime.",
     ),
     Line("4a", "No fact typed twice", "A value, rule or list lives in one place and everything else reads it."),
     Line(
@@ -130,16 +131,16 @@ def render() -> str:
 # Review rubric
 <!-- Generated from review_rubric.py, which says how. Edit that file, not this one. -->
 
-Builders and reviewers read this same file. The author answers every line in the pull request body; the reviewer uses the lines to look for faults, and passes or fails the change by the rule below.
+Builders and reviewers read this same file. The author answers every line in the pull request body; the reviewer uses the lines to look for defects and passes or fails by the rule below.
 
 Each line has a stable id. This rubric has {len(LINES)} lines. A new kind of finding adds a line. A kind that repeats also gets an automated check.
 
-**Pass or fail.** Fail only if all three are shown:
+**Pass or fail.** A change fails only when a defect is shown, with all three of these:
 1. **Real trigger:** a caller, file, setting or past event that exists today causes it. For a leak, lost data, a wrong trade or wrong spend, something normal use could plausibly cause is enough.
-2. **Real harm:** a silent wrong answer, one of those four, or something stuck until a person acts, and a rerun doesn't fix it.
-3. **This change causes it,** or it fails to do what it claims.
+2. **Material harm:** something breaks or gives wrong results in use, a secret or private data gets out, money or trading is at risk, data is lost, a guard is loosened, or there is no way back.
+3. **This change causes it,** or the change doesn't do what it claims.
 
-Otherwise pass, and list the rest as notes. The {len(LINES)} lines below say where to look. Missing one isn't a failure by itself. A re-review looks only at the earlier findings and what changed since.
+Everything else goes into the answer as a note with its file and line, and the change passes. A missed section below is such a note unless it does material harm. The {len(LINES)} lines only say where to look; a review doesn't judge them one by one. A re-review looks only at the earlier findings and what changed since.
 
 ## How to answer
 The pull request body holds one fenced `yaml` block like this one, with an entry for every numbered line below. The example shows three of them. `python -m nousergon_lib.pr_rubric --blank` prints the whole block to fill in.

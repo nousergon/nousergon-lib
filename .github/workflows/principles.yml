@@ -9,7 +9,7 @@ permissions:
   pull-requests: read # the last step reads the reviews and the owner's comments
 
 env:
-  HOLD: '["template-typescript"]'
+  HOLD: '["krepis", "nousergon-lib", "template-typescript"]'
 
 jobs:
   principles:
@@ -30,7 +30,7 @@ jobs:
           head: ${{ github.sha }}
       # In the repositories of HOLD it fails while a change lacks the review or the owner's approval it needs. Elsewhere it
       # only says so, and its own failure stops nothing.
-      - uses: nousergon/nousergon-lib/.github/actions/red-line@9130ce4ae85c238eba0e741d5ea53079167af541
+      - uses: nousergon/nousergon-lib/.github/actions/red-line@a135df5e05bb08a787b20d41e87f29e0b4c4c6ac
         continue-on-error: ${{ !contains(fromJSON(env.HOLD), github.event.repository.name) }}
         timeout-minutes: 5
         with:

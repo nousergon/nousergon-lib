@@ -21,7 +21,7 @@ from uuid import uuid4
 import boto3  # pyright: ignore[reportMissingTypeStubs]
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
 from krepis.aws_region import resolve_region
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import AfterValidator, ConfigDict, Field, model_validator
 from typing_extensions import Self
 
 from nousergon_lib.check_settings import CheckSettings
@@ -35,7 +35,15 @@ from nousergon_lib.yaml_strict import safe_load_unique
 MAX_AGE = timedelta(hours=1)
 CREDENTIAL_PATTERN = re.compile(r"key|token|secret|password", re.IGNORECASE)
 _NONEMPTY = Annotated[str, Field(pattern=r".*\S.*")]
-_PARAM = Annotated[str, Field(pattern=r"^/?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")]
+
+
+def _validate_pattern(name: str) -> str:
+    if "**" in name.split("/") or not name.strip("/*"):
+        raise ValueError("a parameter pattern needs a literal character and cannot contain a ** segment")
+    return name
+
+
+_PARAM = Annotated[str, Field(pattern=r"^/?[A-Za-z0-9_.*-]+(?:/[A-Za-z0-9_.*-]+)*$"), AfterValidator(_validate_pattern)]
 
 
 class _Param(TypedDict):
@@ -118,8 +126,17 @@ def measure(
                 _m("stale", "unknown", "no parameter names discovered", now)]
     declared = config.declared_names()
     creds = [n for n in discovered if is_credential_like(n)]
-    untracked = sorted(n for n in creds if n not in declared)
-    stale = sorted(n for n in declared if n not in discovered)
+    patterns = {n for n in declared if "*" in n}
+    tracked = set(declared - patterns)
+    missing = tracked - discovered
+    for entry in patterns:
+        pattern = re.compile(re.escape(entry).replace(r"\*", "[^/]*"))
+        matches = {n for n in discovered if pattern.fullmatch(n)}
+        if not matches:
+            missing.add(entry)
+        tracked.update(matches)
+    untracked = sorted(n for n in creds if n not in tracked)
+    stale = sorted(missing)
     step_log(config.check_id, "list", run_id, total=len(discovered), credentials=len(creds),
              untracked=len(untracked), stale=len(stale))
     return [

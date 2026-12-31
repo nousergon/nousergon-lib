@@ -44,6 +44,7 @@ class Systemd:
         self.units_dir = units_dir
         self.invocations: dict[str, str] = {}  # of the active units
         self.states: dict[str, str] = {}  # of units in any state but active or inactive
+        self.nrestarts: dict[str, int] = {}
         self.count = 0
         self.exited: set[str] = set()  # active units without a main process, as RemainAfterExit= leaves them
         self.jobs: dict[str, str] = {}  # each unit's queued or running job, by id
@@ -106,6 +107,10 @@ class Systemd:
         self.count += 1
         self.invocations[unit] = f"invocation-{self.count}"
 
+    def crash(self, unit: str) -> None:
+        self.start(unit)
+        self.nrestarts[unit] += 1  # Restart=, without an explicit start or restart
+
     def __call__(self, verb: str, *argv: str) -> str:
         units = [word for word in argv if not word.startswith("-")]
         if verb == "enable" and False in list(map(self.enable, units)):
@@ -115,6 +120,7 @@ class Systemd:
         if verb == "show":
             known = {
                 "ActiveState": self.states.get(units[0], "active" if units[0] in self.invocations else "inactive"),
+                "NRestarts": str(self.nrestarts.get(units[0], 0)),
                 "InvocationID": self.invocations.get(units[0], ""),
                 "FragmentPath": str(self.file(units[0]) or ""),
                 "Job": self.jobs.get(units[0], ""),
@@ -138,6 +144,7 @@ class Systemd:
                 self.invocations.pop(unit, None)
             elif verb == "restart" or unit not in self.invocations:
                 self.start(unit)
+                self.nrestarts[unit] = 0
         return ""
 
 
@@ -473,10 +480,13 @@ def test_no_failure_of_a_run_leaves_main_with_its_text(
     deployer = host.deployer()
     deployer.spec = replace(deployer.spec, render_units=Mock(side_effect=error))
     assert deploy.main(host.config, publish=lambda _, summary: sent.append(summary), deployer=deployer) == 1
+    out, err = capfd.readouterr()
+    logged = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    assert [line["reason"] for line in logged if line["step"] == "deploy"] == sent
     host.root.rename(tmp_path / "moved")
     host.root.touch()  # not a directory: the lock cannot be taken
     assert host.main() == 1
-    log = "".join([*sent, *capfd.readouterr()])
+    log = "".join([*sent, out, err, *capfd.readouterr()])
     assert f"deploy failed: {type(error).__name__} at mock.py:" in log and "FileExistsError at " in log
     assert PRIVATE not in log
 
@@ -1230,6 +1240,50 @@ def test_a_cutover_stopped_after_any_write_is_finished_by_the_deploy_command_sys
     assert stop_at > 8  # every write of the cutover and of its finish was a stop point
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_an_elapsed_deploy_timer_with_a_new_date_is_restarted_even_after_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    host = Host(tmp_path)
+    host.unit_content[TIMER] = f"[Timer]\nOnCalendar=2000-01-01 00:00:00\n{INSTALL}"
+    assert host.deploy()[0] == "ok"
+    elapsed = host.systemd.invocations[TIMER]
+    unchanged = host.systemd.invocations[BEAT_TIMER]
+    host.commit = "b" * 40
+    host.unit_content[TIMER] = host.unit_content[TIMER].replace("2000", "2099")
+    if interrupted:
+        run = host.run
+
+        def stop(argv: Sequence[str]) -> str:
+            result = run(argv)
+            if argv[:2] == ["systemctl", "enable"]:
+                raise SystemExit
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(host, "run", stop)
+            with pytest.raises(SystemExit):
+                _ = host.deploy()
+        assert host.systemd.invocations[TIMER] == elapsed
+
+    assert host.deploy()[0] == "ok"
+    assert f"systemctl restart --no-block {TIMER}" in host.calls
+    assert host.systemd.invocations[TIMER] != elapsed
+    assert f"systemctl start --no-block {BEAT_TIMER}" in host.calls
+    assert host.systemd.invocations[BEAT_TIMER] == unchanged
+
+
+def test_a_rollback_restarts_the_timer_with_its_old_file(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    assert host.deploy()[0] == "ok"
+    origin = host.commit
+    host.commit = "b" * 40
+    host.unit_content[TIMER] += "# changed\n"
+    host.bad = {host.commit}
+    assert host.deploy() == ("error", "2", origin)
+    assert host.calls.count(f"systemctl restart --no-block {TIMER}") == 2
+
+
 def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1960,11 +2014,11 @@ def test_a_second_product_keeps_its_commands_assets_and_signals_separate(
             assert (service, region_name) == ("cloudwatch", "other-region")
             return CloudWatch()
 
-    def emit(**envelope: object) -> str:
+    def emit(envelope: dict[str, object]) -> str:
         sent.append(envelope)
         return "stored"
 
-    monkeypatch.setattr(deploy, "emit_result", emit)
+    monkeypatch.setattr(deploy.fleet_check_result, "emit", emit)
     monkeypatch.setattr(deploy.importlib, "import_module", lambda _: Boto3())
     worker = host.deployer()
     worker.spec = replace(
@@ -2364,10 +2418,10 @@ def test_a_worker_that_restarts_between_runs_turns_each_of_those_runs_red(tmp_pa
     host = Host(tmp_path)
     _ = host.deploy()
     for _ in range(2):
-        host.systemd.start(WORKER)
+        host.systemd.crash(WORKER)
         assert host.published() == ["error"]
     assert host.published() == ["ok"]  # recovered: an old crash does not stay red
-    host.systemd.start(WORKER)
+    host.systemd.crash(WORKER)
     aws.failing = {"s3"}
     assert (host.main(), aws.stored) == (1, [])
     assert host.published() == ["error"]
@@ -3327,6 +3381,43 @@ class TwoWorkerHost(Host):
     def load_pin(self, path: Path) -> deploy.ReleasePin:
         pin = super().load_pin(path)
         return replace(pin, units=replace(pin.units, workers=(self.worker, SECOND)))
+
+
+@pytest.mark.parametrize("crashed", [False, True])
+def test_a_deliberate_restart_is_left_out_of_the_fault_even_when_another_worker_crashed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], crashed: bool
+) -> None:
+    host = TwoWorkerHost(tmp_path)
+    assert host.published() == ["ok"]
+    _ = host.run(["systemctl", "restart", WORKER])
+    if crashed:
+        host.systemd.crash(SECOND)
+    sent: list[tuple[str, str]] = []
+    result = deploy.main(
+        host.config, publish=lambda status, text: sent.append((status, text)), deployer=host.deployer()
+    )
+    assert result == int(crashed)
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    (restart,) = [line for line in logged if line["step"] == "worker"]
+    assert restart["deliberate"] == ["workers[0]"]
+    assert restart["failed"] == (["workers[1]"] if crashed else [])
+    ((status, summary),) = sent
+    if crashed:
+        assert status == "error" and summary.endswith("restarted since the last run: workers[1]")
+        assert [line["reason"] for line in logged if line["step"] == "deploy"] == [summary]
+    else:
+        assert status == "ok"
+    assert host.published() == ["ok"]
+    assert '"step": "worker"' not in capsys.readouterr().out
+
+
+def test_an_unreadable_restart_count_reports_the_worker_once(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    assert host.published() == ["ok"]
+    host.systemd.start(WORKER)
+    host.fail_once = {"--property=NRestarts"}
+    assert host.published() == ["error"]
+    assert host.published() == ["ok"]
 
 
 def test_a_rollback_restarts_only_the_worker_that_is_down(tmp_path: Path) -> None:

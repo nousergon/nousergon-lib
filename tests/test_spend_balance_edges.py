@@ -19,40 +19,9 @@ from nousergon_lib.spend.models import (
     Row,
     SpendError,
 )
+from tests.test_spend_balance import CREDIT, HOUR, LINE, NOW, RECORDED
 
-NOW = datetime(2031, 12, 14, 15, tzinfo=timezone.utc)
-HOUR = timedelta(hours=1)
-CREDIT: dict[str, object] = {
-    "meter": "deepinfra_balance",
-    "line": "models-credit",
-    "label": "Models credit",
-    "secret": "/example/models",
-    "warn_days": 3,
-    "floor_usd": 5.0,
-    "burn_days": 7.0,
-    "min_burn_hours": 6.0,
-    "max_unread_hours": 3.0,
-}
-RECORDED: dict[str, object] = {
-    "meter": "recorded_balance",
-    "line": "chat-credit",
-    "label": "Chat credit",
-    "warn_days": 3,
-    "floor_usd": 2.0,
-    "balance_usd": 40.0,
-    "recorded_at": "2031-12-12T15:00:00Z",
-    "burn_usd_per_day": 4.0,
-    "max_record_days": 10.0,
-}
-LINE: dict[str, object] = {
-    "meter": "deepinfra",
-    "line": "models",
-    "label": "Models",
-    "secret": "/example/models",
-    "budget_usd": 20.0,
-    "alert_at_percent": [80.0, 100.0],
-    "max_unread_hours": 3.0,
-}
+LINE_TWO_ALERTS: dict[str, object] = {**LINE, "alert_at_percent": [80.0, 100.0]}
 
 
 def readings(*points: tuple[float, float]) -> list[BalanceReading]:
@@ -216,7 +185,7 @@ def test_zero_burn_text_differs_for_measured_and_stated() -> None:
 
 
 def test_passed_needs_a_reading_from_this_month_and_reports_each_threshold_once() -> None:
-    source = DeepInfraSource.model_validate(LINE)
+    source = DeepInfraSource.model_validate(LINE_TWO_ALERTS)
     row = Row(
         key="models",
         label="Models",
@@ -239,7 +208,7 @@ def test_passed_needs_a_reading_from_this_month_and_reports_each_threshold_once(
 
 
 def test_read_line_marks_a_failed_read_error_and_a_good_one_ok(monkeypatch: pytest.MonkeyPatch) -> None:
-    source = DeepInfraSource.model_validate(LINE)
+    source = DeepInfraSource.model_validate(LINE_TWO_ALERTS)
     monkeypatch.setattr(monitor, "deepinfra", lambda source, now, secret: 2.5)
     good = monitor.read_line(source, None, NOW, lambda name: "secret")
     assert (good.status, good.error) == ("ok", None)
@@ -264,7 +233,7 @@ def test_read_line_marks_a_failed_read_error_and_a_good_one_ok(monkeypatch: pyte
 
 
 def test_state_line_says_when_the_last_reading_failed() -> None:
-    source = DeepInfraSource.model_validate(LINE)
+    source = DeepInfraSource.model_validate(LINE_TWO_ALERTS)
     last = LastRead(at=NOW, mtd_cost_usd=1.0, budget_usd=20.0)
     failed = Row(
         key="models",

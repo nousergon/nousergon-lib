@@ -558,10 +558,61 @@ def test_an_irreversible_delete_is_red_line_4() -> None:
     assert lines(change("decommission.d/x.yaml", "", "state: executing", status="added")) == [4]
 
 
+def test_a_delete_whose_line_changed_before_it_is_not_new() -> None:
+    assert lines(change("scripts/x.py", 'boto3.client("s3").delete_object(', "client.delete_object(")) == []
+
+
+def test_a_new_delete_still_stops() -> None:
+    assert lines(change("scripts/x.py", "", "client.delete_object(")) == [4]
+    assert lines(change("scripts/x.py", "client.delete_object(",
+                        "client.delete_object(\nclient.delete_object(")) == [4]
+    assert lines(change("scripts/a.py", "client.delete_object(", ""),
+                 change("scripts/b.py", "", "client.delete_object(")) == [4]
+    assert lines(change("scripts/x.py", "s3.delete_object(Bucket=a)", "s3.delete_object(Bucket=b)")) == [4]
+    call = "client.delete_object(Bucket=b)"
+    assert lines(change("src/x.py", "// " + call, call, "renamed", old_path="src/x.ts")) == [4]
+
+
+def test_a_word_in_a_node_test_is_no_skipped_check() -> None:
+    line = "['commit', '--no-verify']"
+    assert lines(change("test/x.test.ts", "", line, status="added")) == []
+    assert lines(change("test/x.test.ts", "", line)) == []
+    assert lines(change("src/x.ts", "", line)) == [3]
+    for added in ('const msg = "skip: none";', "const msg = 'it.skip(';",
+                  'const command = "npm test || true";', "run(); // test.only("):
+        assert lines(change("test/x.test.ts", added=added)) == []
+
+
+@pytest.mark.parametrize("suffix", ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"])
+def test_a_commented_or_moved_node_skip_is_ordinary(suffix: str) -> None:
+    path = f"test/x.test.{suffix}"
+    marker = 'it.skip("example", fn)'
+    assert lines(change(path, added="// " + marker)) == []
+    assert lines(change(path, added=marker, status="added")) == []
+    assert lines(change(path, marker, "  " + marker)) == []
+    moved = [change(path, removed=marker), change("test/y.test.ts", added=marker)]
+    assert lines(*moved) == []
+    assert lines(*moved, change("test/z.test.ts", added=marker)) == [3]
+
+
+def test_a_skipped_node_test_is_red_line_3() -> None:
+    for added in ("it.skip(", "test.only(", "describe.todo(", "{ skip: true }", "suite.only(",
+                  'test("example", { todo: true }, fn)', "  only: true,"):
+        assert lines(change("test/x.test.ts", "", added)) == [3]
+
+
 def test_a_budget_raised_or_added_is_red_line_5() -> None:
     assert lines(change("config/budgets.yaml", "monthly_usd: 20", "monthly_usd: 40")) == [5]
     assert lines(change("config/budgets.yaml", "", "  gemini_budget_usd: 15")) == [5]
     assert lines(change("config/budgets.yaml", "monthly_usd: 40", "monthly_usd: 20")) == []
+
+
+@pytest.mark.parametrize(("path", "red"), [
+    ("test/spend.ts", []), ("web/spend.test.tsx", []), ("src/spend.spec.mjs", []),
+    ("src/test/spend.ts", [5]), ("src/spend.ts", [5]), ("src/latest.ts", [5]), ("test", [5]),
+])
+def test_an_amount_in_a_typescript_test_is_no_raised_budget(path: str, red: list[int]) -> None:
+    assert lines(change(path, "monthly_usd: 20,", "monthly_usd: 40,")) == red
 
 
 def test_a_red_line_trailer_always_counts_and_a_bare_one_is_red_line_3() -> None:

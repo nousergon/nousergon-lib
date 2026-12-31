@@ -300,6 +300,12 @@ def providers_through(doc: Mapping[str, object], monitor: Mapping[str, object] |
     return min(as_of, read).astimezone(UTC).date() if read is not None else as_of.astimezone(UTC).date()
 
 
+def aws_export_through(doc: Mapping[str, object]) -> date | None:
+    """The last complete day of the AWS billing export the document carries, or None when it has none."""
+    totals = doc.get("totals")
+    return day_of(cast(Mapping[str, object], totals).get("through")) if isinstance(totals, Mapping) else None
+
+
 def lines_from(
     doc: Mapping[str, object], today: date, budgets: Mapping[str, LineSpec], provider_through: date | None = None
 ) -> list[Line]:
@@ -312,7 +318,7 @@ def lines_from(
     totals = doc.get("totals")
     empty: Mapping[str, object] = {}
     tot = cast(Mapping[str, object], totals) if isinstance(totals, Mapping) else empty
-    aws_days, aws_through = num(tot.get("complete_days")), day_of(tot.get("through"))
+    aws_days, aws_through = num(tot.get("complete_days")), aws_export_through(doc)
     out: list[Line] = []
     for raw in cast(list[object], doc.get("services") or []):
         if not isinstance(raw, Mapping):

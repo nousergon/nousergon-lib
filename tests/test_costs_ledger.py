@@ -24,6 +24,7 @@ from nousergon_lib.costs.ledger.config import AwsSpec, UsageSpec
 from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period, read_current
 from nousergon_lib.costs.ledger.lines import (
     Line,
+    aws_export_through,
     credit_split,
     fell_from,
     line_forecast,
@@ -510,6 +511,80 @@ def test_usage_refuses_half_a_backstop_pair(key: str) -> None:
         cfg.UsageSpec.model_validate(raw)
 
 
+def test_free_pct_refuses_a_model_whose_name_has_no_label() -> None:
+    with pytest.raises(ValidationError, match="free_pct names a model that labels does not"):
+        UsageSpec.model_validate({**meter_only_spec(), "free_pct": {"beta": 50}})
+
+
+@pytest.mark.parametrize("pct", [-1, 0, 95, 96, float("nan"), float("inf")])
+def test_free_pct_refuses_a_threshold_outside_the_open_range(pct: float) -> None:
+    with pytest.raises(ValidationError, match="free_pct must be above 0 and below cap_pct"):
+        UsageSpec.model_validate({**meter_only_spec(), "free_pct": {"alpha": pct}})
+
+
+@pytest.mark.parametrize("free_pct", [None, 50, {"alpha": "50"}, {"alpha": True}])
+def test_free_pct_refuses_malformed_settings(free_pct: object) -> None:
+    with pytest.raises(ValidationError, match="free_pct"):
+        UsageSpec.model_validate({**meter_only_spec(), "free_pct": free_pct})
+
+
+def free_share_chart(readings: dict[int, float | None], now_hour: float) -> tuple[list[float | None], object]:
+    spec = UsageSpec.model_validate({**meter_only_spec(), "free_pct": {"alpha": 50}})
+    start = datetime(2026, 3, 14, tzinfo=UTC)
+    resets = start + timedelta(hours=168)
+    now = start + timedelta(hours=now_hour)
+    measured = []
+    for hour, pct in readings.items():
+        at = start + timedelta(hours=hour)
+        measured.append(Reading("alpha", at, resets, pct, spec.cap_pct, "", at))
+    state = LedgerState()
+    collect_usage(state, lambda _: None, now, measured, spec)
+    [row] = usage_rows(state.weeks, now, spec)
+    return list(cast(dict[str, float | None], row["pace_pct"]).values()), row["pace_now_pct"]
+
+
+@pytest.mark.parametrize(
+    ("reached", "pct", "hourly", "current"),
+    [(24, 50, 77.14, 77.32), (72, 53, 66.15, 66.44)],
+    ids=["reached-at-hour-24", "reached-at-hour-72"],
+)
+def test_pace_spreads_the_remainder_from_the_first_hour_at_or_above_free_pct(
+    reached: int, pct: float, hourly: float, current: float
+) -> None:
+    pace, now_pace = free_share_chart({reached - 1: 49, reached: pct}, 100.5)
+    assert pace[:reached] == [None] * reached
+    assert pace[reached] == 50
+    assert pace[100] == hourly
+    assert now_pace == current
+
+
+def test_pace_stays_null_even_past_pace_hours_if_free_pct_was_never_reached() -> None:
+    pace, now_pace = free_share_chart({24: 49, 150: 49, 156: 49}, 156)
+    assert pace == [None] * 157
+    assert now_pace is None
+
+
+@pytest.mark.parametrize("reached", [24, 150, 156], ids=["before-pace-hours", "at-pace-hours", "after-pace-hours"])
+def test_pace_caps_from_pace_hours_but_never_before_the_threshold_reading(reached: int) -> None:
+    pace, now_pace = free_share_chart({reached: 50}, 160)
+    assert pace[:reached] == [None] * reached
+    assert pace[max(150, reached) :] == [95] * (161 - max(150, reached))
+    assert now_pace == 95
+
+
+def test_a_missing_hour_cannot_start_the_free_share_pace() -> None:
+    pace, now_pace = free_share_chart({22: 49, 24: None, 25: 51}, 25)
+    assert pace[22:26] == [None, None, None, 50]
+    assert now_pace == 50
+
+
+def test_a_drop_below_free_pct_does_not_restart_the_pace() -> None:
+    pace, now_pace = free_share_chart({24: 51, 50: 49, 72: 51}, 100)
+    assert pace[50] == 59.29
+    assert pace[72] == 67.14
+    assert now_pace == 77.14
+
+
 def test_a_label_repeated_by_the_fall_back_carries_its_zone_and_keeps_both_readings() -> None:
     """The night clocks fall back: two UTC hours share "Sun 11-01 01:00", and the second overwrote the first."""
     spec = UsageSpec(labels={"alpha": "Alpha"}, pace_hours=168, cap_pct=100, timezone="America/New_York")
@@ -628,6 +703,21 @@ def test_meter_only_config_produces_rows_from_the_meters(world: tuple[FakeS3, Fa
     assert run(lg)["usage"] == 2
     rows = {r["model"]: r for r in s3.json(lg.config.table_key)["usage"]}
     assert rows["alpha"]["meter_pct"] == 42.0
+
+
+def test_the_table_publishes_pace_gaps_only_for_the_models_with_free_share(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    for model in ("alpha", "beta"):
+        s3.add(BUCKET, f"{model}.json", plan_record(42.0))
+    lg = ledger(tmp, s3, db, usage={**meter_only_spec("alpha", "beta"), "free_pct": {"alpha": 50}})
+    assert run(lg)["errors"] == []
+    rows = {r["model"]: r for r in s3.json(lg.config.table_key)["usage"]}
+    assert set(rows["alpha"]["pace_pct"]) == set(rows["alpha"]["used_pct"])
+    assert set(rows["alpha"]["pace_pct"].values()) == {None}
+    assert rows["alpha"]["pace_now_pct"] is None
+    assert rows["beta"]["pace_pct"]["Sat 03-14 00:00"] == 0.0
+    assert rows["beta"]["pace_pct"]["Sun 03-15 00:00"] == 15.2
+    assert rows["beta"]["pace_now_pct"] == 91.22
 
 
 def weekly_window_record(
@@ -1948,6 +2038,19 @@ def test_a_forecast_over_budget_does_not_page(world: tuple[FakeS3, FakeDb, Path]
     assert alerts.calls == []
 
 
+def test_aws_over_budget_as_a_whole_pages_once_a_month_with_no_line_over() -> None:
+    from nousergon_lib.costs.ledger.trust import send_budget_alerts
+
+    alerts = FakeAlerts()
+    rows: list[dict[str, object]] = [
+        {"line_id": "aws-subtotal", "service": "AWS (subtotal)", "status": "over now", "mtd_usd": 30.0, "budget_usd": 20.0},
+        {"line_id": "aws_a", "service": "AWS A", "status": "ok", "mtd_usd": 30.0, "budget_usd": 40.0},
+    ]
+    assert send_budget_alerts(rows, "2026-03", set(), alerts, None).sent == ["aws-subtotal"]
+    assert send_budget_alerts(rows, "2026-03", {("aws-subtotal", "2026-03")}, alerts, None).sent == []
+    assert len(alerts.calls) == 1
+
+
 def test_a_state_file_without_budget_pages_loads(world: tuple[FakeS3, FakeDb, Path]) -> None:
     s3, db, tmp = world
     run(ledger(tmp, s3, db))
@@ -2183,6 +2286,73 @@ def test_a_budget_page_that_reached_no_channel_is_sent_again_next_run(world: tup
     alerts = FakeAlerts()
     assert run(live(tmp, s3, db, OUT_OF_WINDOW, alerts))["budget_alerts"] == ["vendor_a"]
     assert len(alerts.budget_pages()) == 1
+
+
+def _aws_days(line_id: str, through: int, mtd: float) -> list[tuple[object, ...]]:
+    return [
+        (
+            line_id,
+            "aws",
+            line_id.removeprefix("aws:"),
+            date(2026, 3, n + 1),
+            None,
+            mtd,
+            mtd,
+            n,
+            "reading",
+            datetime(2026, 3, n + 1, 23, tzinfo=UTC),
+            date(2026, 3, n),
+            0.0,
+            mtd,
+        )
+        for n in range(1, through + 1)
+    ]
+
+
+def _stale_and_through(rows: list[dict[str, object]]) -> dict[str, tuple[bool, object]]:
+    return {
+        str(r["line_id"]): (r["status"] == "stale", r["data_through"])
+        for r in rows
+        if str(r["line_id"]).startswith("aws:")
+    }
+
+
+def test_an_aws_service_that_left_a_fresh_billing_export_is_not_stale() -> None:
+    """The incident: a service renamed in the export kept its old line, stale for weeks at $0."""
+    stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
+    rows = page_rows(stored, "2026-03", today=date(2026, 3, 10), aws_through=date(2026, 3, 9))
+    assert _stale_and_through(rows) == {
+        "aws:Example Stream": (False, "2026-03-09"),
+        "aws:Example Compute": (False, "2026-03-09"),
+    }
+
+
+def test_aws_lines_take_an_old_export_cutoff_even_when_their_own_rows_run_later() -> None:
+    """A replacement export through day 4: no line may keep the day 9 an earlier export gave it."""
+    stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
+    rows = page_rows(stored, "2026-03", today=date(2026, 3, 10), aws_through=date(2026, 3, 4))
+    assert _stale_and_through(rows) == {
+        "aws:Example Stream": (True, "2026-03-04"),
+        "aws:Example Compute": (True, "2026-03-04"),
+    }
+
+
+def test_without_an_export_cutoff_each_aws_line_keeps_its_own() -> None:
+    stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
+    rows = page_rows(stored, "2026-03", today=date(2026, 3, 10))
+    assert _stale_and_through(rows) == {
+        "aws:Example Stream": (True, "2026-03-03"),
+        "aws:Example Compute": (False, "2026-03-09"),
+    }
+
+
+def test_the_cutoff_is_the_current_documents_not_the_stored_rows() -> None:
+    """Rows equal but for their read time are not rewritten, so the stored rows cannot tell which export
+    is newest: the cutoff comes from the document this run read."""
+    doc = {"totals": {"through": "2026-03-04"}}
+    assert aws_export_through(doc) == date(2026, 3, 4)
+    assert aws_export_through({"totals": {}}) is None
+    assert aws_export_through({}) is None
 
 
 def test_a_fallen_line_carries_its_last_good_forecast_so_the_total_has_one() -> None:

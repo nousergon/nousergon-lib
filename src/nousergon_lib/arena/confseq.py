@@ -38,7 +38,7 @@ time-uniform — so it is opt-in and the returned bound says which was used.
 
 Nothing here is a multiple-comparison correction across ARMS. Multiplicity
 across arms stays where it already is: DSR deflated for ``n_trials`` and
-CSCV-PBO (``nousergon_lib.quant.stats.dsr`` / ``.pbo``).
+CSCV-PBO.
 """
 
 from __future__ import annotations

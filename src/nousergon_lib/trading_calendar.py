@@ -2,7 +2,7 @@
 
 ``nousergon_lib.trading_calendar`` is now an alias for :mod:`krepis.trading_calendar`. Importing it
 rebinds this module object to the krepis one, so the full public surface
-(including private helpers such as flow-doctor secret seeding) resolves
+(private helpers included) resolves
 unchanged. New code should import from ``krepis.trading_calendar`` directly.
 """
 

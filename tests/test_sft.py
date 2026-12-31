@@ -13,10 +13,7 @@ from nousergon_lib.sft import (
     SftRecord,
     build_record,
     content_hash,
-    dedup,
-    record_content_hash,
     to_json_bytes,
-    to_jsonl_bytes,
 )
 
 # --- envelope -----------------------------------------------------------------------
@@ -79,12 +76,9 @@ def test_both_producer_shapes_map_onto_one_schema():
 # --- serialization ------------------------------------------------------------------
 
 
-def test_to_json_and_jsonl_bytes():
+def test_to_json_bytes():
     r1 = build_record("metron_advisor", captured_at="t1")
-    r2 = build_record("metron_advisor", captured_at="t2")
     assert json.loads(to_json_bytes(r1))["captured_at"] == "t1"
-    lines = to_jsonl_bytes([r1, r2]).decode().splitlines()
-    assert len(lines) == 2 and json.loads(lines[1])["captured_at"] == "t2"
 
 
 def test_serializers_accept_model_instances_too():
@@ -126,26 +120,6 @@ def test_content_hash_stable_and_input_sensitive():
     a = content_hash([{"role": "user", "content": "hi"}])
     assert a == content_hash([{"content": "hi", "role": "user"}])  # key order irrelevant
     assert a != content_hash([{"role": "user", "content": "bye"}])
-
-
-# --- corpus utilities ---------------------------------------------------------------
-
-
-def test_record_content_hash_v3_stored_vs_v2_computed():
-    v3 = build_record("crucible_research", captured_at="t", input_messages=[{"c": "z"}])
-    assert record_content_hash(v3) == content_hash([{"c": "z"}])
-    v2 = {"captured_at": "t", "input_messages": [{"c": "z"}]}  # no provenance
-    assert record_content_hash(v2) == record_content_hash(v3)  # same input → same key
-
-
-def test_dedup_keeps_earliest_of_live_and_replay():
-    live = build_record("crucible_research", captured_at="2026-06-27T00:00:00", input_messages=[{"c": "AMD"}])
-    replay = build_record("crucible_research", captured_at="2026-07-01T00:00:00", input_messages=[{"c": "AMD"}], source="replay")
-    other = build_record("crucible_research", captured_at="2026-06-28T00:00:00", input_messages=[{"c": "NVDA"}])
-    out = dedup([replay, live, other])
-    assert len(out) == 2  # AMD live+replay collapse to one
-    amd = next(r for r in out if r["input_messages"] == [{"c": "AMD"}])
-    assert amd["provenance"]["source"] == "live"  # earliest (2026-06-27) wins, not the replay
 
 
 def test_v2_record_reads_back_without_provenance():

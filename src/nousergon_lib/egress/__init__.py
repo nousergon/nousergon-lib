@@ -1,27 +1,9 @@
-"""LLM egress proxy — content-scanning outbound gateway.
+"""What is left of the LLM egress proxy: its published route list and the folder of the scanner rules.
 
-A gitleaks-scanning HTTP proxy that sits between an LLM client and ONE upstream
-provider.  Every outbound request body is scanned for secrets before forwarding;
-responses stream back untouched and unbuffered.  Fail-closed throughout.
-
-The canonical source of truth for its route contract; the only copy.
-
-Usage::
-
-    python3 -m nousergon_lib.egress.proxy --port 8972 \\
-        --upstream-host api.deepseek.com --api-key-env DEEPSEEK_API_KEY
-
-Or via entry point::
-
-    llm-egress-proxy --port 8972 --upstream-host api.deepseek.com \\
-        --api-key-env DEEPSEEK_API_KEY
+``routes.v1.json`` is fetched by its address, not imported. ``private_repo_check`` uses the scanner rules.
 """
 
 import os
-
-# No public API — the proxy is a standalone CLI entry point.
-# The module exists for importlib.resources (route contract files) and
-# for the pyproject.toml [project.scripts] entry point.
 
 _KREPIS_RULE_FILES = ("gitleaks-egress.toml", "gitleaks-custom.toml")
 

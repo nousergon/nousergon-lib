@@ -1,0 +1,33 @@
+name: Test machine
+description: Start a new Amazon Linux 2023 server in a virtual machine, and check it after its first start and after a restart
+# A product that runs under systemd is only proven on a machine that starts from nothing and then starts again. This does
+# what cloud-init's documentation describes for a test on one's own computer: QEMU, and a disk with the start files
+# (cloud-init's NoCloud source). The machine has no credential and no way to the runner's token. What it has to reach
+# besides the internet, such as an imitation of a cloud service, comes with the start files.
+inputs:
+  files:
+    description: A folder with cloud-init's `user-data`, without a `bootcmd`, and whatever that and the check use. The machine sees it at /run/test-machine.
+    required: true
+  check:
+    description: A Bash script in that folder. It runs as root after each start, once cloud-init is done; exit status 0 means healthy.
+    required: true
+  memory_mib:
+    description: Memory of the machine. The hosted runner has 16 GiB, or 7 GiB in a private repository.
+    default: "4096"
+  disk_gib:
+    description: Size of its disk, which takes only what is written to it
+    default: "30"
+  timeout_minutes:
+    description: For both starts together
+    default: "30"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        FILES: ${{ inputs.files }}
+        CHECK: ${{ inputs.check }}
+        MEMORY: ${{ inputs.memory_mib }}
+        DISK: ${{ inputs.disk_gib }}
+        MINUTES: ${{ inputs.timeout_minutes }}
+      run: bash "$GITHUB_ACTION_PATH/start.sh"

@@ -89,7 +89,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
-from nousergon_lib.github_http import api_json
+from nousergon_lib.github_http import api_json, github_time
 from nousergon_lib.github_repos import org_repos
 from nousergon_lib.pg_schema import transaction
 from nousergon_lib.required_env import required_env
@@ -162,15 +162,6 @@ def _whole_date(value: object) -> date:
     return datetime.fromisoformat(value.removesuffix("Z")).date()
 
 
-def _moment(value: object) -> datetime | None:
-    """``YYYY-MM-DDTHH:MM:SSZ``, as GitHub writes a time, or nothing."""
-    if value is None:
-        return None
-    if not isinstance(value, str) or not value.endswith("Z"):
-        raise ValueError("not a UTC time")
-    return datetime.fromisoformat(f"{value[:-1]}+00:00")
-
-
 class _Strict(BaseModel):
     """GitHub's answer as sent: a JSON boolean or string is not taken for a number."""
 
@@ -199,7 +190,7 @@ class Repository(_Strict):
     id: int
     name: str
     visibility: Literal["public", "private", "internal"] | None = None
-    created_at: Annotated[datetime | None, BeforeValidator(_moment)] = None
+    created_at: Annotated[datetime | None, BeforeValidator(github_time)] = None
 
 
 @dataclass(frozen=True)

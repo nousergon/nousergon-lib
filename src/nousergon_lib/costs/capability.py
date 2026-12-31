@@ -1058,24 +1058,6 @@ def evaluate(config: CapabilityConfig, role_actions: Mapping[str, Sequence[Capab
     return findings, graded
 
 
-def evaluate_declared_principals(config: CapabilityConfig,
-                                 principal_actions: Mapping[str, Principal | Sequence[Capability | str]], *,
-                                 today: date | None = None, kind: str = "user",
-                                 breakers: Breakers | None = None) -> list[str]:
-    """Grade users or groups. A spend-bearing, wildcard, unknown or unresolvable capability needs a
-    current declaration covering it, and each per-request biller must be controlled. Pass is ``[]``."""
-    ctx = _ctx(config, today, breakers)
-    findings: list[str] = []
-    for name, actions in sorted(principal_actions.items()):
-        if isinstance(actions, Principal):
-            findings += grade_principal(ctx, actions.kind, name, actions.capabilities(), principal=actions)[0]
-            continue
-        caps, unresolved = _caps_from(actions)
-        p = Principal(kind, name, unresolved=unresolved) if unresolved else None
-        findings += grade_principal(ctx, kind, name, caps, principal=p)[0]
-    return findings
-
-
 #: Operators under which an ``ec2:InstanceType`` value list is an allow-list. ``...IfExists`` (a
 #: missing key passes), negated forms, ``ForAllValues:`` (vacuously true) and ``Null`` are not.
 _ALLOWLIST_OPERATORS = frozenset({
@@ -1461,7 +1443,7 @@ def measure(config: CapabilityConfig, iam: IamClient | Callable[[], IamClient], 
     return [iam_item, coverage, boundary]
 
 
-def _iam_client() -> IamClient:
+def iam_client() -> IamClient:
     import boto3  # pyright: ignore[reportMissingTypeStubs] - untyped SDK
 
     return cast(IamClient, boto3.client("iam"))  # pyright: ignore[reportUnknownMemberType] - SDK boundary
@@ -1495,7 +1477,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     def iam() -> IamClient:
         if fixture is not None:
             return StaticIam(_mapping(json.loads(fixture.read_text(encoding="utf-8"))))
-        return _iam_client()
+        return iam_client()
 
     budgets = _boto3_budgets if args.verify_breakers else None
     now = datetime.now(timezone.utc)

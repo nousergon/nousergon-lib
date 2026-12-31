@@ -7,27 +7,12 @@ from datetime import date
 from pathlib import Path
 
 import pytest
-import yaml
 
 from nousergon_lib.component_registry import RegistryError, check, load, main
+from tests.test_component_registry_refusals import write
 
-ROW: dict[str, object] = {
-    "component_id": "example_deploy",
-    "owning_repo": "example-ops",
-    "substrate": "shared-box",
-    "origin": "systemd:example-deploy.timer",
-    "lifecycle": "in-service",
-    "cadence_minutes": 5,
-}
 EVENT = {"cadence": "event_driven", "cadence_minutes": None}
 OFF = {"cadence_minutes": None, "lifecycle": "retired", "lifecycle_reason": "r", "lifecycle_reexam": "never"}
-
-
-def write(folder: Path, name: str = "example_deploy", **changes: object) -> Path:
-    folder.mkdir(exist_ok=True)
-    row = {key: value for key, value in {**ROW, "component_id": name, **changes}.items() if value is not None}
-    _ = (folder / f"{name}.yaml").write_text(yaml.safe_dump(row, sort_keys=False), encoding="utf-8")
-    return folder
 
 
 def test_a_valid_row_is_refused(tmp_path: Path) -> None:

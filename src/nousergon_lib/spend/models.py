@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 from typing_extensions import Self
 
 from nousergon_lib.check_settings import CheckSettings
@@ -36,6 +44,8 @@ class DeepInfraSource(_Model):
     budget_usd: Positive
     #: Percentages of the budget. Each is reported once a month, when month-to-date spend passes it.
     alert_at_percent: Annotated[list[Positive], Field(min_length=1)]
+    #: Attention at or above this many dollars spent since the day's start (UTC).
+    daily_alert_usd: Positive | None = None
     #: While a line cannot be read, its last good reading stands for this long. Then it is unknown.
     max_unread_hours: Annotated[float, Field(gt=0, le=72)]
     #: Full name of the SSM parameter that holds the API key. The key needs the billing:read scope.
@@ -192,11 +202,16 @@ class PlanConfig(_Model, CheckSettings):
     source: Annotated[CodexPlanSource | ClaudePlanSource | ClaudeOAuthSource, Field(discriminator="meter")]
 
 
-class LastRead(_Model):
-    """A good reading: month-to-date dollars, and the budget they were compared with."""
+class SpendReading(_Model):
+    """A good reading of month-to-date dollars at a point in time."""
 
     at: AwareDatetime
     mtd_cost_usd: Usd
+
+
+class LastRead(SpendReading):
+    """The newest good reading, and the budget it was compared with."""
+
     budget_usd: Positive
 
     @property
@@ -218,6 +233,15 @@ class Row(_Model):
     last_read: LastRead | None
     #: The share of the budget up to which passed thresholds are in a published record this month.
     reported_percent: Usd
+    #: Recent good readings, kept only for a line with a daily warning.
+    readings: list[SpendReading] = []
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, serialize: SerializerFunctionWrapHandler) -> dict[str, object]:
+        row = cast("dict[str, object]", serialize(self))
+        if not self.readings:
+            row.pop("readings", None)
+        return row
 
 
 class BalanceReading(_Model):

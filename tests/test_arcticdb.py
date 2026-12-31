@@ -830,3 +830,7 @@ def test_batch_results_are_matched_to_their_own_symbol(monkeypatch):
     out = ae_arctic.load_universe_ohlcv("b", lookback_days=3650, end="2025-12-31")
     for sym, df in frames.items():
         assert out[sym]["Close"].tolist() == df["Close"].tolist()
+
+
+def test_preliminary_prices_never_share_a_library_with_settled_ones():
+    assert ae_arctic.PRELIMINARY_LIB not in (ae_arctic.UNIVERSE_LIB, ae_arctic.MACRO_LIB)

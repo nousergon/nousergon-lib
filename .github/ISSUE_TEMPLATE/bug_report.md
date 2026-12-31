@@ -17,7 +17,7 @@ labels: bug
 - nousergon-lib version:
 - Consumer repo (if applicable, e.g. crucible, morning-signal, mnemon):
 - Python version:
-- Relevant extras installed (e.g. `[arcticdb]`, `[rag]`, `[quant]`):
+- Relevant extras installed (e.g. `[arcticdb]`, `[quant]`):
 - OS:
 
 **Additional context**

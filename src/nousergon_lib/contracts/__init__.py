@@ -9,8 +9,7 @@ of truth for those schemas:
 - ``research_intel`` — Slot R neutral product intel     → ``research_intel/{date}.json``
 - ``outcome_record`` — long-format eval outcome (one row per signal/date/horizon;
   used instead of wide horizon-suffixed ``score_performance`` columns). NOT a
-  product SLOT (R/M/S) — it's a cross-repo eval-storage contract, so it lives
-  in :data:`CONTRACT_SCHEMAS` but not :data:`SLOT_SCHEMAS`.
+  product SLOT (R/M/S) — it's a cross-repo eval-storage contract.
 - ``attractiveness_eval`` — universe-board attractiveness vs realized forward
   alpha (the backtester → the evaluator) →
   ``backtest/{date}/attractiveness_eval.json``. Eval-storage contract, not a
@@ -81,7 +80,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only; jsonschema is the optional 
 
 __all__ = [
     "CONTRACT_SCHEMAS",
-    "SLOT_SCHEMAS",
     "SCHEMA_VERSIONS",
     "ContractViolation",
     "load_schema",
@@ -128,15 +126,6 @@ CONTRACT_SCHEMAS: dict[str, str] = {
     # than from HEAD alone. Adopted from crucible's ``run_manifest.v2``.
     # Run-record contract, not a slot.
     "data_run_manifest": "data_run_manifest.schema.json",
-}
-
-# The subset of CONTRACT_SCHEMAS that are product SLOT boundaries (R/M/S), with
-# their slot id. ``outcome_record`` is a cross-repo eval-storage contract, not a
-# slot boundary, so it is deliberately absent here.
-SLOT_SCHEMAS: dict[str, tuple[str, str]] = {
-    "signals": ("signals.schema.json", "R"),
-    "predictions": ("predictions.schema.json", "M"),
-    "research_intel": ("research_intel.schema.json", "R"),
 }
 
 # Current contract version per artifact. Bump ONLY on a breaking change,

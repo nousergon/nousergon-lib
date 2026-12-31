@@ -118,13 +118,6 @@ class TestSchemasAreWellFormed:
         # additive evolution: the contract must NOT lock out new fields
         assert schema.get("additionalProperties", True) is not False
 
-    def test_slot_schemas_are_a_subset_of_contract_schemas(self):
-        # SLOT_SCHEMAS (R/M/S product boundaries) is a labelled subset of the
-        # full contract registry; outcome_record is a contract but not a slot.
-        assert set(contracts.SLOT_SCHEMAS) <= set(contracts.CONTRACT_SCHEMAS)
-        assert "outcome_record" in contracts.CONTRACT_SCHEMAS
-        assert "outcome_record" not in contracts.SLOT_SCHEMAS
-
     def test_unknown_contract_raises(self):
         with pytest.raises(KeyError):
             contracts.load_schema("nope")
@@ -420,10 +413,6 @@ class TestAttractivenessEvalContract:
         assert schema["properties"]["schema_version"]["const"] == 2
         assert "v2" in schema["$id"]
 
-    def test_not_a_slot_boundary(self):
-        # eval-storage contract, not an R/M/S product slot
-        assert "attractiveness_eval" not in contracts.SLOT_SCHEMAS
-
     @pytest.mark.parametrize(
         "missing",
         [
@@ -575,7 +564,6 @@ class TestApplyAuditContract:
         assert contracts.SCHEMA_VERSIONS["apply_audit"] == 1
         schema = contracts.load_schema("apply_audit")
         assert "v1" in schema["$id"]
-        assert "apply_audit" not in contracts.SLOT_SCHEMAS
 
     @pytest.mark.parametrize("missing", ["schema_version", "as_of", "loops"])
     def test_missing_required_top_level_fails(self, missing):
@@ -717,9 +705,6 @@ class TestReportCardContract:
         assert contracts.SCHEMA_VERSIONS["report_card"] == 1
         schema = contracts.load_schema("report_card")
         assert "report_card.v1.json" in schema["$id"]
-        # eval-storage contract, not a product slot boundary
-        assert "report_card" in contracts.CONTRACT_SCHEMAS
-        assert "report_card" not in contracts.SLOT_SCHEMAS
 
     @pytest.mark.parametrize(
         "missing",
@@ -1047,12 +1032,6 @@ class TestExperimentRecordContract:
     def test_bad_status_enum_fails(self):
         assert contracts.conformance_errors("experiment_record", _run_record(status="ok"))
 
-    def test_envelope_contracts_are_not_slots(self):
-        assert "experiment" in contracts.CONTRACT_SCHEMAS
-        assert "experiment_record" in contracts.CONTRACT_SCHEMAS
-        assert "experiment" not in contracts.SLOT_SCHEMAS
-        assert "experiment_record" not in contracts.SLOT_SCHEMAS
-
 
 def _producer_champion_audit(**overrides):
     payload = {
@@ -1084,7 +1063,6 @@ class TestProducerChampionAuditContract:
         assert contracts.SCHEMA_VERSIONS["producer_champion_audit"] == 2
         schema = contracts.load_schema("producer_champion_audit")
         assert "v2" in schema["$id"]
-        assert "producer_champion_audit" not in contracts.SLOT_SCHEMAS
 
     @pytest.mark.parametrize(
         "missing",
@@ -1118,10 +1096,6 @@ class TestProducerChampionAuditContract:
     def test_unknown_blocked_by_slug_rejected(self):
         payload = _producer_champion_audit(blocked_by=["mystery_gate"])
         assert contracts.conformance_errors("producer_champion_audit", payload)
-
-    def test_not_a_slot_boundary(self):
-        assert "producer_champion_audit" in contracts.CONTRACT_SCHEMAS
-        assert "producer_champion_audit" not in contracts.SLOT_SCHEMAS
 
 
 # ── producer_champion_audit: the slot is N-arm (alpha-engine-config-I8756) ──

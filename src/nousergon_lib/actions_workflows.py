@@ -113,7 +113,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationEr
 
 from nousergon_lib import rehearsal
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX
-from nousergon_lib.github_http import GitHubRateLimitFault, api_request, safe_urlopen
+from nousergon_lib.github_http import GitHubRateLimitFault, api_request, github_time, safe_urlopen
 from nousergon_lib.github_repos import org_repos
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check
@@ -199,16 +199,7 @@ class GitHub:
         return body
 
 
-def _moment(value: object) -> datetime | None:
-    """``YYYY-MM-DDTHH:MM:SSZ``, as GitHub writes a time, or nothing."""
-    if value is None:
-        return None
-    if not isinstance(value, str) or not value.endswith("Z"):
-        raise ValueError("not a UTC time")
-    return datetime.fromisoformat(f"{value[:-1]}+00:00")
-
-
-Moment = Annotated[datetime | None, BeforeValidator(_moment)]
+Moment = Annotated[datetime | None, BeforeValidator(github_time)]
 
 
 class _Strict(BaseModel):

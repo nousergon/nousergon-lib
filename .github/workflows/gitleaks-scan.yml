@@ -17,7 +17,7 @@ on:
         default: false
         required: false
       publication:
-        description: Also refuse private references and account ids in what a pull request adds; for a public repository.
+        description: Also refuse private references, account ids, account numbers and amounts of money in what a pull request adds; for a public repository.
         type: boolean
         default: false
         required: false
@@ -59,7 +59,10 @@ jobs:
           repository: nousergon/nousergon-lib
           ref: ${{ steps.source.outputs.sha }}
           path: .nousergon-gitleaks-action
-          sparse-checkout: .github/actions/gitleaks
+          sparse-checkout: |
+            /.github/actions/gitleaks/
+            /src/nousergon_lib/publication.toml
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: ./.nousergon-gitleaks-action/.github/actions/gitleaks
         with:

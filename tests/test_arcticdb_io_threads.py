@@ -261,18 +261,7 @@ class _BatchReads:
         return out
 
 
-def test_read_batch_is_chunked_at_150_and_frames_stay_with_their_symbols(monkeypatch):
-    pd = pytest.importorskip("pandas")
-    idx = pd.date_range("2025-01-01", periods=2, freq="D")
-    # 150 and 151 are literals. Deriving both the fixture and the expected
-    # batch sizes from READ_BATCH_CHUNK_SIZE would stay green if that
-    # constant and the chunk loop drifted together.
-    assert ae_arctic.READ_BATCH_CHUNK_SIZE == 150
-    symbols = [f"S{i:04d}" for i in range(151)]
-    frames = {
-        sym: pd.DataFrame({"Close": [float(i), float(i) + 0.5]}, index=idx)
-        for i, sym in enumerate(symbols)
-    }
+def _counting_arctic(monkeypatch, frames) -> list[int]:
     sizes: list[int] = []
 
     class _Lib(_BatchReads):
@@ -295,6 +284,22 @@ def test_read_batch_is_chunked_at_150_and_frames_stay_with_their_symbols(monkeyp
     mod.ReadRequest = lambda **kw: types.SimpleNamespace(**kw)
     mod.DataError = type("DataError", (), {})
     monkeypatch.setitem(sys.modules, "arcticdb", mod)
+    return sizes
+
+
+def test_read_batch_is_chunked_at_150_and_frames_stay_with_their_symbols(monkeypatch):
+    pd = pytest.importorskip("pandas")
+    idx = pd.date_range("2025-01-01", periods=2, freq="D")
+    # 150 and 151 are literals. Deriving both the fixture and the expected
+    # batch sizes from READ_BATCH_CHUNK_SIZE would stay green if that
+    # constant and the chunk loop drifted together.
+    assert ae_arctic.READ_BATCH_CHUNK_SIZE == 150
+    symbols = [f"S{i:04d}" for i in range(151)]
+    frames = {
+        sym: pd.DataFrame({"Close": [float(i), float(i) + 0.5]}, index=idx)
+        for i, sym in enumerate(symbols)
+    }
+    sizes = _counting_arctic(monkeypatch, frames)
     collects = {"n": 0}
     monkeypatch.setattr(ae_arctic.gc, "collect", lambda: collects.__setitem__("n", collects["n"] + 1))
 
@@ -316,28 +321,7 @@ def test_macro_read_batch_uses_the_same_chunks(monkeypatch):
         sym: pd.DataFrame({"Close": [float(i), float(i) + 1]}, index=idx)
         for i, sym in enumerate(symbols)
     }
-    sizes: list[int] = []
-
-    class _Lib(_BatchReads):
-        def read(self, sym, date_range=None, columns=None):
-            class _R:
-                data = frames[sym].copy()
-
-            return _R()
-
-        def read_batch(self, requests):
-            sizes.append(len(requests))
-            return _BatchReads.read_batch(self, requests)
-
-    class _Arctic:
-        def get_library(self, name, create_if_missing=False):
-            return _Lib()
-
-    mod = types.ModuleType("arcticdb")
-    mod.Arctic = lambda uri: _Arctic()
-    mod.ReadRequest = lambda **kw: types.SimpleNamespace(**kw)
-    mod.DataError = type("DataError", (), {})
-    monkeypatch.setitem(sys.modules, "arcticdb", mod)
+    sizes = _counting_arctic(monkeypatch, frames)
     monkeypatch.setattr(ae_arctic, "READ_BATCH_CHUNK_SIZE", 2)
 
     out = ae_arctic.load_macro_series(

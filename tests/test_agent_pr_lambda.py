@@ -31,7 +31,7 @@ def asked(monkeypatch):
 
     def main(argv):
         seen.args = agent_pr._arguments(argv)
-        seen.body = (Path(seen.args.body_file).read_text() if argv[0] in ("open", "review")
+        seen.body = (Path(seen.args.body_file).read_text() if getattr(seen.args, "body_file", None)
                      else Path(seen.args.bundle).read_bytes() if argv[0] == "push" else None)
         print('{"step": "token", "outcome": "ok"}')
         print(json.dumps(seen.last))
@@ -168,3 +168,51 @@ def test_a_caller_hears_how_it_ended(monkeypatch, capsys, tmp_path, answer, code
     assert json.loads(calls[3]["Payload"]) == {**REVIEW, "writer": ["anthropic", "deepseek"]}
     del as_role[1:]
     assert as_role == ["arn:aws:iam::123:role/asker" if role else None]
+
+
+@pytest.mark.parametrize(("action", "options", "fields"), [
+    ("issue-create", ["--title=Fix", "--label=bug", "--label=task"], {"title": "Fix", "labels": ["bug", "task"], "body": "Why."}),
+    ("issue-edit", ["--number=7", "--label-add=bug", "--label-remove=task"],
+     {"number": 7, "labels_add": ["bug"], "labels_remove": ["task"]}),
+    ("issue-create", ["--title=Fix", "--milestone=Week", "--parent=acme/plans#8"],
+     {"title": "Fix", "body": "Why.", "labels": [], "milestone": "Week", "parent": "acme/plans#8"}),
+    ("issue-edit", ["--number=7", "--milestone=", "--parent=acme/plans#8"],
+     {"number": 7, "labels_add": [], "labels_remove": [], "milestone": "", "parent": "acme/plans#8"}),
+    ("issue-edit", ["--number=7", "--state=closed", "--reason=not_planned"],
+     {"number": 7, "labels_add": [], "labels_remove": [], "state": "closed", "reason": "not_planned", "body": "Why."}),
+    ("issue-edit", ["--number=7", "--state=open"], {"number": 7, "labels_add": [], "labels_remove": [], "state": "open"}),
+    ("issue-blocked-by", ["--number=7", "--by=8", "--by-repo=plans"], {"number": 7, "by": 8, "by_repo": "plans"}),
+    ("issue-comment", ["--number=7"], {"number": 7, "body": "Why."}),
+    ("issue-blocked-by", ["--number=7", "--by=8"], {"number": 7, "by": 8}),
+])
+def test_only_an_explicit_grant_lets_an_issue_command_through(asked, monkeypatch, tmp_path, action, options, fields):
+    event = {"action": action, "repo": "app", **fields}
+    context = SimpleNamespace(**{**vars(CONTEXT), "invoked_function_arn": f"{CONTEXT.invoked_function_arn}:leads"})
+    monkeypatch.setenv("AGENT_PR_ALIASES", '{"leads": {"commands": ["open"], "branches": ["fix"]}}')
+    for caller in (CONTEXT, context):
+        refused = agent_pr_lambda.handler(event, caller)
+        assert (refused["reason"], refused["number"]) == ("not_for_this_caller", fields.get("number"))
+    assert not hasattr(asked, "args")
+
+    def ask(function, region, role, asked_by, request):
+        assert request == event
+        return agent_pr_lambda.handler(request, context)
+
+    monkeypatch.setattr(agent_pr_lambda, "ask", ask)
+    monkeypatch.setenv("AGENT_PR_ALIASES", json.dumps({"leads": {"commands": [action]}}))
+    if "body" in fields:
+        (tmp_path / "body.md").write_text(fields["body"])
+        options = [*options, f"--body-file={tmp_path}/body.md"]
+    assert agent_pr_lambda.main(["--function=ask:leads", "--region=here", action, "--repo=app", *options]) == 0
+    assert (asked.args.command, asked.args.repo) == (action, "app")
+    for name, value in fields.items():
+        assert (asked.body if name == "body" else getattr(asked.args, name)) == value
+
+
+@pytest.mark.parametrize("field", ["state", "reason"])
+def test_issue_edit_validation_does_not_echo_malformed_values(asked, field):
+    event = {"action": "issue-edit", "repo": "app", "number": 7, field: ["private"]}
+    with pytest.raises(ValidationError) as caught:
+        agent_pr_lambda.handler(event, CONTEXT)
+    assert "private" not in str(caught.value)
+    assert not hasattr(asked, "args")

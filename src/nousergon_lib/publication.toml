@@ -1,0 +1,110 @@
+title = "What a public repository may not hold"
+
+# How the rules for ids, numbers and amounts work: an expression takes the whole run of characters and says nothing about
+# what follows it; the allowlist then judges the run from end to end. So an allowed value can't hide the one beside it,
+# nor a part of itself.
+
+# A line that is right although it matches ends in `gitleaks:allow`, with the reason beside it.
+
+# Everything is private that is not listed under `allowlists` below. Add a new public repository there.
+[[rules]]
+id = "private-reference"
+description = "An issue or pull request that a reader of this repository can't open"
+# Another owner's `owner/name#12` doesn't match. A single word before `#` is ordinary text (`queue#12`), so only the
+# short names that we use for private repositories count there.
+regex = '''(?:^|[^\w./-]|github\.com/(?:repos/)?)(nousergon/[\w.-]+?|[a-z][a-z0-9]*(?:-[a-z0-9]+)+|aec|config|ops|strategy)(?:#|/(?:issues|pull|pulls)/)\d+\b'''
+secretGroup = 1
+
+[[rules]]
+id = "private-tracker-reference"
+description = "An issue or pull request, written as <repository>-I12 or <repository>-PR12, that a reader can't open"
+regex = '''(?:^|[^\w.-])([a-z][a-z0-9]*(?:-[a-z0-9]+)*)-(?:I|PR)\d+\b'''
+secretGroup = 1
+
+[[allowlists]]
+targetRules = ["private-reference", "private-tracker-reference"]
+regexes = [
+    '''^(?:nousergon/)?(?:\.github|agens|alert-sorter|crucible(?:-(?:backtester|dashboard|evaluator|executor|predictor|research|trader))?|evidence-review|flow-doctor|krepis|metron|mnemon|morning-signal|ne-console|nousergon-(?:auth|console|data|docs|groomer|lib)|oiax|praxis|scannerctl|shipru|symposion|telos|template-(?:rust|typescript)|vires)$''',
+    '''^(?:nousergon/)?(?:example|old|other|some)-''',
+]
+
+[[rules]]
+id = "aws-account-id"
+description = "An AWS account id; in a test, write AWS's own example, 1234 5678 9012 without spaces, or one digit twelve times"
+# Any number of twelve digits that stands alone, whatever is around it. Not in a path or after a decimal point.
+regex = '''(?:^|[^A-Za-z0-9./]|://)(\d{12}[A-Za-z0-9]*)'''
+[[rules.allowlists]]
+regexes = [
+    # Longer than an id
+    '''^.{13}''',
+    # AWS's own examples, and invented ones in use; in groups, because no file of the package may show twelve digits
+    '''^(?:1234567890(?:12)|(?:21)0987654321|9876543210(?:98)|1{4}2{4}3{4}|4{4}5{4}6{4}|7{4}8{4}9{4}|0{12}|1{12}|2{12}|3{12}|4{12}|5{12}|6{12}|7{12}|8{12}|9{12})$''',
+    # A time as YYYYMMDDhhmm, an amount in whole millions, and the end of an invented UUID
+    '''^20\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d$''',
+    '''^(?:\d{6}0{6}|0{6}\d{6})$''',
+]
+
+[[rules]]
+id = "ec2-instance-id"
+description = "An EC2 instance id; in a test, write one that starts with i- and 0123456789abcdef"
+regex = '''(?:^|[^A-Za-z0-9])(i-[0-9a-f]{17})'''
+[[rules.allowlists]]
+regexes = ['''^i-012345(?:6789abcdef)''']
+
+# An invented account number is one digit repeated, starts with 1234567, or is zeros and up to three digits.
+[[rules]]
+id = "account-number"
+description = "An account number; in a test, write one that starts with 1234567, such as U1234567"
+# The form that Interactive Brokers uses, or any number of 7 to 11 digits that follows the word account.
+# Any other long number is ordinary text: a size in bytes, a time, a number that a public register gave.
+regex = '''(?:^|[^A-Za-z0-9])(DU\d{6}[A-Za-z0-9-]*|U\d{7}[A-Za-z0-9-]*)|(?i:account|acct)s?(?i:[ _-]?(?:number|num|no|nr|id))?[\s"'`:=(\[#.]{1,6}(?:is )?([A-Za-z]{0,3}\d[A-Za-z0-9-]*)'''
+[[rules.allowlists]]
+regexes = [
+    '''^[A-Za-z]{0,3}(?:[0-]+(?:\d-*){0,3}|[1-]+|[2-]+|[3-]+|[4-]+|[5-]+|[6-]+|[7-]+|[8-]+|[9-]+|1234567[\d-]*|1234-5678[\d-]*)$''',
+    # Too short or too long, a name, or a day
+    '''^[A-Za-z]{0,3}(?:\d-*){1,6}$''',
+    '''^[A-Za-z]{0,3}\d{12,}$''',
+    '''\d[A-Za-z]''',
+    '''^(?:19|20)\d\d-\d\d-\d\d$''',
+]
+
+# Two rules for amounts, so that a currency between two of them counts for both.
+[[rules]]
+id = "money-amount"
+description = "An amount of money of 100 or more; in a test, write one digit and zeros, such as $5,000"
+regex = '''(?:\$ ?|(?:USD|SEK|EUR|GBP) ?)([1-9][\d.,-]*(?:(?:[kKmMbBtT]|bn|mn)\b)?)'''
+[[rules.allowlists]]
+regexes = [
+    # Each part under 100, or one digit and zeros
+    '''^(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*)(?:-(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*))*[.,-]*$''',
+    # A company's size, which is written in thousands, millions or billions
+    '''^[\d.,-]+(?:[kKmMbBtT]|bn|mn)$''',
+]
+
+[[rules]]
+id = "money-amount-before-its-currency"
+description = "An amount of money of 100 or more; in a test, write one digit and zeros, such as 5,000 USD"
+regex = '''(?:^|[^A-Za-z0-9.,$-])([1-9][\d.,-]*) ?(?:USD|SEK|EUR|GBP)'''
+[[rules.allowlists]]
+regexes = [
+    # Each part under 100, or one digit and zeros
+    '''^(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*)(?:-(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*))*[.,-]*$''',
+    # A company's size, which is written in thousands, millions or billions
+    '''^[\d.,-]+(?:[kKmMbBtT]|bn|mn)$''',
+    # A day
+    '''^(?:19|20)\d\d-\d\d-\d\d,?$''',
+]
+
+[[rules]]
+id = "private-address"
+description = "An address in a private network; in a test, write one of 192.0.2.0/24, which RFC 5737 keeps for examples"
+regex = '''(?:^|[^0-9.])((?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d[\d.]*)'''
+[[rules.allowlists]]
+regexes = [
+    # Not an address: fewer than four numbers, more than four, or one of more than three digits
+    '''^\d+(?:\.\d+){0,2}\.*$''',
+    '''^\d+(?:\.\d+){4}''',
+    '''\d{4}''',
+    # The start of each private range, and invented or default addresses in use
+    '''^(?:10\.0\.0\.\d+|10\.1\.2\.3|10\.20\.30\.40|10\.88\.0\.\d+|172\.16\.0\.0|192\.168\.[01]\.\d+)\.*$''',
+]

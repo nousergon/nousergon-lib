@@ -230,11 +230,10 @@ def test_the_snapshot_keeps_the_fields_its_readers_use(world):
     alpha = latest["projects"][A]
     assert alpha["name"] == "alpha"
     assert alpha["consumption_period_start"] == PERIOD
-    assert alpha["axes"]["compute"] == {"used": 10.0, "unit": "CU-h", "quota": 100.0, "level": "OK"}
-    assert alpha["axes"]["storage"] == {"used": 1.0, "unit": "GB", "quota": 5.0, "level": "OK"}
+    assert alpha["axes"]["compute"] == {"used": 10.0, "unit": "CU-h", "quota": 100.0, "level": "OK", "source": "consumption_history_v2"}
+    assert alpha["axes"]["storage"] == {"used": 1.0, "unit": "GB", "quota": 5.0, "level": "OK", "source": "project_counters"}
     assert alpha["raw"]["active_time_seconds"] == 17280
     assert alpha["endpoints"]["ep-alpha-1"]["autoscaling_limit_max_cu"] == 1
-    assert alpha["usage_source"] == "consumption_history_v2"
     assert alpha["awake_share"] == pytest.approx(0.1)
 
 
@@ -292,9 +291,9 @@ def test_without_a_v2_row_the_project_counters_are_graded_and_named(world):
     del fake.v2[A]
     measured = run(world)
     assert measured[f"{A}:compute"].detail.endswith(
-        "10.00 of 100 CU-h, 10%, project counter: consumption history has no row"
+        "10.00 of 100 CU-h, 10%, project counter: consumption history has no figure"
     )
-    assert s3.snapshot("latest")["projects"][A]["usage_source"] == "project_counters"
+    assert s3.snapshot("latest")["projects"][A]["axes"]["compute"]["source"] == "project_counters"
 
 
 def test_an_unreadable_consumption_history_falls_back_to_the_counters_for_compute_only(world):
@@ -308,7 +307,7 @@ def test_an_unreadable_consumption_history_falls_back_to_the_counters_for_comput
     # 1 of 10 GB is under the alert level, so the line is safe, and the snapshot still shows no figure
     assert measured[f"{A}:transfer"].state == "ok"
     assert measured[f"{A}:transfer"].detail.endswith(
-        "at most 1.00 of 10 GB, 10%, project counter (public and private transfer): consumption history has no row"
+        "at most 1.00 of 10 GB, 10%, project counter (public and private transfer): consumption history has no figure"
     )
     assert "transfer" not in s3.snapshot("latest")["projects"][A]["axes"]
 
@@ -359,14 +358,62 @@ def test_a_period_begun_before_the_month_is_unknown_not_a_partial_figure(world):
     assert measured[f"{B}:compute"].state == "ok"  # one project's period never hides another's usage
 
 
-def test_an_omitted_metric_is_unknown_never_zero(world):
+def test_a_metric_that_v2_omits_comes_from_the_project_counter_never_zero(world):
     fake, s3 = world
     healthy_history(s3)
-    fake.v2_periods[A] = [_period(PERIOD, 3600.0, None)]
+    fake.v2_periods[A] = [_period(PERIOD, None, None)]
+    fake.projects[A] |= {"compute_time_seconds": 90 * 3600.0, "data_transfer_bytes": 1e9}
     measured = run(world)
-    assert measured[f"{A}:compute"].state == "ok"
-    assert measured[f"{A}:transfer"].state == "unknown"
-    assert "public_network_transfer_bytes" in measured[f"{A}:transfer"].detail
+    assert measured[f"{A}:compute"].state == "attention"
+    assert "90.00 of 100 CU-h" in measured[f"{A}:compute"].detail
+    assert measured[f"{A}:transfer"].state == "ok"
+    assert "at most 1.00 of 10 GB" in measured[f"{A}:transfer"].detail
+    assert s3.snapshot("latest")["projects"][A]["axes"]["compute"]["source"] == "project_counters"
+
+
+def test_an_omitted_metric_of_a_partly_read_period_stays_unknown(world):
+    fake, s3 = world
+    healthy_history(s3)
+    earlier = (NOW.replace(day=1, hour=0, minute=0, second=0, microsecond=0) - timedelta(days=10)).isoformat()
+    fake.v2_periods[A] = [_period(earlier, None, None)]
+    measured = run(world)
+    for axis in ("compute", "transfer"):
+        assert measured[f"{A}:{axis}"].state == "unknown"
+        assert "only partly read" in measured[f"{A}:{axis}"].detail
+
+
+@pytest.mark.parametrize(
+    "days, awake_hours, compute, expected_state",
+    [
+        (0, 21, 150.0, {"awake": "ok", "compute": "ok"}),
+        (0, 21, 170.0, {"awake": "ok", "compute": "attention"}),  # use above the known cause's line
+        (-1, 21, 150.0, {"awake": "attention", "compute": "attention"}),  # the day after its end
+    ],
+)
+def test_a_known_cause_quiets_only_itself_and_only_until_its_date(
+    world, monkeypatch, days, awake_hours, compute, expected_state
+):
+    monkeypatch.setattr(neon, "MAX_ACCEPTED", timedelta(days=9999))
+    fake, s3 = world
+    hour = 3600.0
+    s3.store(NOW - 2 * DAY, {A: 0.0})
+    s3.store(NOW - DAY, {A: awake_hours * hour})
+    fake.projects[A]["active_time_seconds"] = 2 * awake_hours * hour
+    fake.v2_periods[A] = [_period(PERIOD, compute / 2 * hour, 1e9)]  # both queries answer it
+    projects = {pid: spec.model_dump() for pid, spec in config().projects.items()}
+    projects[A] |= {"limits": "alert_only", "quota_compute_time_seconds": None, "known_awake": {
+        "until": (NOW + days * DAY).date(), "why": "an old program leaves soon", "compute_cu_hours": 200.0}}
+    fake.projects[A].pop("settings", None)
+    measured = run(world, config(projects=projects))
+    assert {axis: measured[f"{A}:{axis}"].state for axis in expected_state} == expected_state
+    assert ("an old program leaves soon" in measured[f"{A}:awake"].detail) == (days == 0)
+
+
+def test_a_known_cause_cannot_be_set_for_good():
+    with pytest.raises(ValueError, match="too far ahead"):
+        neon.KnownCause(
+            until=datetime.now(timezone.utc).date() + timedelta(days=61), why="old program", compute_cu_hours=1.0
+        )
 
 
 def test_a_reset_day_that_could_be_under_the_limit_is_unknown_never_ok():

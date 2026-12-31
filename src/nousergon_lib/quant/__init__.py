@@ -11,23 +11,10 @@ stdlib-only modules stay importable without numpy):
 
   - ``factor_risk``    — Σ=B·F·Bᵀ+D ex-ante risk + tracking error (**needs numpy**;
                           install ``nousergon-lib[quant]``)
-  - ``risk_measures``  — historical VaR / CVaR (stdlib)
-  - ``riskstats``      — volatility, Sharpe, Sortino, downside deviation,
-                          max drawdown (stdlib). The fleet's ONLY implementation
-                          of these — see its module docstring.
-  - ``returns``        — XIRR (money-weighted) + time-weighted return (stdlib)
-  - ``attribution``    — Brinson-Fachler decomposition, by group and by security (stdlib)
   - ``transaction_cost`` — √-impact (Almgren-Chriss) cost (stdlib)
-  - ``horizons``       — evaluation-horizon chokepoint: canonical primary vs
-                          diagnostic horizons + wide-column naming (stdlib)
-  - ``selftest``       — shared known-answer self-test runner: the PASS/FAIL/
-                          UNKNOWN taxonomy, ``Case`` record, SIGALRM budget and
-                          provenance helpers every stage's own numeric battery
-                          reuses (stdlib)
 
 Example::
 
-    from nousergon_lib.quant.risk_measures import historical_cvar
     from nousergon_lib.quant.factor_risk import estimate_factor_model, portfolio_risk
 """
 

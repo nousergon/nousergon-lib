@@ -36,6 +36,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from datetime import datetime
 from email.message import Message
 from typing import cast
 
@@ -44,6 +45,15 @@ from krepis.http_retry import call_with_retry
 logger = logging.getLogger(__name__)
 
 GITHUB_API = "https://api.github.com"
+
+
+def github_time(value: object) -> datetime | None:
+    """``YYYY-MM-DDTHH:MM:SSZ``, as GitHub writes a time, or nothing."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.endswith("Z"):
+        raise ValueError("not a UTC time")
+    return datetime.fromisoformat(f"{value[:-1]}+00:00")
 
 #: Seconds any single attempt may take. ``urlopen`` has no timeout by default, so a
 #: stalled connection would never raise and the retry policy would never run.
