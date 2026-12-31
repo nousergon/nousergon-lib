@@ -66,6 +66,11 @@ class Finding:
     rule: str
     detail: str
 
+    @property
+    def unread(self) -> bool:
+        """Whether it says that nobody could tell what the change does, and not what it does."""
+        return self.rule.endswith(("unreadable", "unclassifiable"))
+
     def text(self) -> str:
         return f"red line {self.line} [{self.rule}] {self.path}: {self.detail[:160]}"
 

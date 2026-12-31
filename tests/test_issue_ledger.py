@@ -440,6 +440,41 @@ def test_a_reopened_issue_stays_done(world: World, ledger: Ledger) -> None:
                                  ("waiting", "waiting"), ("waiting", "done")]
 
 
+def test_an_issue_closed_as_not_planned_without_a_comment_waits_for_proof(world: World, ledger: Ledger) -> None:
+    item = world.add("a", 1)
+    world.label(item, "started")
+    ledger.run()
+    world.close(item, reason="not_planned")
+    ledger.run()
+    assert ledger.items() == {"a#1": ("dropped", None, item["html_url"])}
+    assert ledger.ask("SELECT reason FROM console.issue_item") == [("no reason given",)]
+
+
+@pytest.mark.parametrize(("reason", "children", "waits_for"), [
+    ("not_planned", 0, None), ("not_planned", 2, None), ("duplicate", 2, None),
+    ("completed", 2, "its open sub-issues"), ("completed", 0, "proof")])
+def test_a_dropped_issue_waits_like_a_completed_one(world: World, reason: str, children: int, waits_for: str | None) -> None:
+    item = world.add("plans", 1)
+    item["sub_issues_summary"]["total"] = children
+    world.label(item, "started")
+    world.close(item, reason=reason)
+    past = issue_ledger.history(world.events[item["node_id"]], SETTINGS)
+    result = issue_ledger.stand(issue_ledger.thing(item), past, [], None, past.starts, None, SETTINGS, world.now)
+    assert (result.state, result.waits_for, result.evidence) == (
+        ("waiting", waits_for, None) if waits_for else ("dropped", None, item["html_url"]))
+
+
+def test_a_drop_comment_is_lost_when_sub_issues_are_open(world: World) -> None:
+    item = world.add("plans", 1)
+    item["sub_issues_summary"]["total"] = 2
+    world.label(item, "started")
+    world.close(item, reason="not_planned")
+    world.say(item, "Dropped: vendor has no data")
+    past = issue_ledger.history(world.events[item["node_id"]], SETTINGS)
+    result = issue_ledger.stand(issue_ledger.thing(item), past, [], None, past.starts, None, SETTINGS, world.now)
+    assert (result.state, result.waits_for, result.evidence) == ("dropped", None, f"{item['html_url']}#said")
+
+
 def test_a_remark_or_an_outsider_ends_an_issue(world: World, ledger: Ledger) -> None:
     thanked, outside, late = (world.add("a", number) for number in range(1, 4))
     for item in (thanked, outside, late):
@@ -454,7 +489,7 @@ def test_a_remark_or_an_outsider_ends_an_issue(world: World, ledger: Ledger) -> 
     world.say(thanked, "Thanks!")
     world.say(late, "Dropped: the vendor does it now.")
     ledger.run()
-    assert ledger.items() == {"a#1": ("waiting", "proof", None), "a#2": ("waiting", "proof", None),
+    assert ledger.items() == {"a#1": ("dropped", None, thanked["html_url"]), "a#2": ("waiting", "proof", None),
                               "a#3": ("dropped", None, f"{late['html_url']}#said")}
 
 

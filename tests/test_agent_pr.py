@@ -59,7 +59,6 @@ class GitHub:
         self.enqueued: object = {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "Q"}}}}
         self.posted: object = None
         self.open_pulls: list[object] = []
-        self.events: list[object] = []
         self.comments: list[object] = []
         self.reviews: list[object] = []
         self.held: list[list[dict[str, object]]] = [[]]
@@ -98,8 +97,8 @@ class GitHub:
             "/rulesets/1": {"rules": rules},
             "/branches/main/protection": {},
             "head=acme:fix": self.open_pulls,
-            "/issues/7/events?per_page=100": self.events,
             "/issues/7/comments?per_page=100": self.comments,
+            "/issues/7/comments?per_page=100&page=1": self.comments,
             "/collaborators/owner/permission": {"permission": "admin"},
             "/collaborators/outsider/permission": {"permission": "read"},
             "/collaborators/robot[bot]/permission": {"permission": "write"},
@@ -145,8 +144,6 @@ def case(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(agent_pr, "GITHUB", f"file://{tmp_path}")
     monkeypatch.setattr(agent_pr, "POLL_SECONDS", 0)
     monkeypatch.setattr(agent_pr, "mode_token", lambda config, mode, repo: "secret-token")
-    monkeypatch.setenv("AGENT_PR_APPROVER", "owner")
-    monkeypatch.setenv("AGENT_PR_BOT", "robot[bot]")
     made = Case()
     made.change("code.py", "a = 2\n")
     return made
@@ -229,63 +226,78 @@ def test_a_body_that_leaves_the_merge_to_a_person_is_merged(case):
 ASK = ("POST", "/repos/acme/app/issues/7/labels", {"labels": ["gate:operator"]})
 
 
-def test_an_agent_queues_what_waits_for_a_person(case):
-    case.github.queue = True
-    case.github.pull["labels"].append({"name": agent_pr.ASK_LABEL})
-    result = case.run("merge")
-    assert (result["outcome"], result["reason"]) == ("refused", "person_merges")
-    assert case.github.writes == []
-
-
-def test_an_approved_change_stays_stuck_or_an_old_approval_lets_it_through(case):
-    case.github.pull["labels"].append({"name": agent_pr.ASK_LABEL})
-    comment = {"user": _user("owner"), "body": f"approve {case.head}", "created_at": "T1", "updated_at": "T1",
-               "performed_via_github_app": None}
-    case.github.comments = [{**comment, "body": "approve " + "0" * 40}, {**comment, "user": _user("outsider")},
-                            {**comment, "updated_at": "T2"}, {**comment, "performed_via_github_app": {"slug": "agent"}}]
-    assert case.run("merge")["reason"] == "person_merges"
-    assert case.github.writes == []
-    case.github.comments.append(comment)
-    assert case.run("merge")["state"] == "merged"
-
-
-@pytest.mark.parametrize("login", ["outsider", "other[bot]", None])
-def test_an_agent_takes_the_label_off_and_merges(case, login):
-    case.github.events = [{"event": "unlabeled", "label": {"name": agent_pr.ASK_LABEL}, "actor": _user(login) if login else None},
-                          {"event": "unlabeled", "label": {"name": "bug"}, "actor": _user("owner")}]
-    result = case.run("merge")
-    assert (result["outcome"], result["reason"]) == ("refused", "person_merges")
-    assert case.github.writes == []
-
-
-def test_an_unreadable_second_page_hides_a_label_removal(case, monkeypatch):
-    events = f"{ISSUES}/7/events?per_page=100"
-
-    def api(method, path, token, body=None):
-        if path == events:
-            return [{"event": "assigned"}], f'<{events}&page=2>; rel="next"'
-        if path == f"{events}&page=2":
-            raise http.client.IncompleteRead(b"secret-token")
-        return case.github(method, path, token, body)
-
-    monkeypatch.setattr(agent_pr, "api_json", api)
-    result = case.run("merge")
-    assert (result["outcome"], result["reason"]) == ("failed", "github_IncompleteRead")
-    assert "secret-token" not in case.output
-    assert case.github.writes == []
-
-
-@pytest.mark.parametrize("login", ["owner", "robot[bot]"])
-def test_a_change_stays_stuck_after_the_operator_or_bot_lifts_the_hold(case, login):
-    case.github.events = [{"event": "unlabeled", "label": {"name": agent_pr.ASK_LABEL}, "actor": _user(login)}]
-    assert case.run("merge")["state"] == "merged"
-
-
 def test_a_red_line_refusal_puts_the_pull_request_on_the_operators_list(case):
     case.change("limits.yaml", "max_position: 50\n")
     result = case.run("merge")
     assert (result["outcome"], result["reason"], result["red_lines"]) == ("refused", "red_line_needs_a_person", [2])
     assert case.github.writes == [ASK]
+
+
+def _approval(case, who: str = "owner", **other: object) -> dict[str, object]:
+    return {"user": _user(who), "body": f"approve {case.head}", "created_at": "T1", "updated_at": "T1",
+            "performed_via_github_app": None} | other
+
+
+def _red_line_with_its_review(case, monkeypatch) -> None:
+    monkeypatch.setenv("AGENT_PR_REVIEWERS", "judge[bot]")
+    monkeypatch.setenv("AGENT_PR_APPROVER", "owner")
+    case.change("limits.yaml", "max_position: 50\n")
+    case.github.reviews = [{"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": case.head}]
+
+
+def test_a_red_line_that_the_owner_approved_is_refused(case, monkeypatch):
+    _red_line_with_its_review(case, monkeypatch)
+    case.github.comments = [_approval(case)]
+    assert case.run("merge")["state"] == "merged"
+    monkeypatch.delenv("AGENT_PR_APPROVER")
+    assert case.run("merge")["reason"] == "red_line_needs_a_person"
+
+
+@pytest.mark.parametrize("other", [
+    {"performed_via_github_app": {"slug": "agent"}},
+    {"user": {"login": "robot[bot]", "type": "Bot"}},
+    {"user": {"login": "someone", "type": "User"}},
+    {"body": f"approve {'0' * 40}"},
+    {"updated_at": "T2"},
+])
+def test_an_agents_or_an_older_approval_opens_a_red_line(case, monkeypatch, other):
+    _red_line_with_its_review(case, monkeypatch)
+    case.github.comments = [_approval(case, **other)]
+    # An agent can write a review with the owner's login, and GitHub doesn't show it.
+    case.github.reviews.append({"user": _user("owner"), "state": "APPROVED", "commit_id": case.head})
+    assert case.run("merge")["reason"] == "red_line_needs_a_person"
+    assert case.github.writes == [ASK]
+
+
+def test_an_approved_change_leaves_rules_that_nobody_can_read(case, monkeypatch):
+    _red_line_with_its_review(case, monkeypatch)
+    case.change("redline-policy.yaml", "schema_version: [\n")
+    case.github.reviews = [{"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": case.head}]
+    case.github.comments = [_approval(case)]
+    assert case.run("merge")["reason"] == "red_line_unclassifiable"
+    assert case.github.writes == []
+
+
+def test_an_approval_opens_a_change_that_the_classifier_could_not_read(case, monkeypatch):
+    _red_line_with_its_review(case, monkeypatch)
+    case.change("limits.yaml", "max_position: \0\n")
+    case.github.reviews = [{"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": case.head}]
+    case.github.comments = [_approval(case)]
+    assert case.run("merge")["reason"] == "red_line_needs_a_person"
+    assert case.github.writes == [ASK]
+
+
+def test_the_owners_approval_replaces_the_independent_review_or_a_green_check(case, monkeypatch):
+    _red_line_with_its_review(case, monkeypatch)
+    case.github.comments = [_approval(case), _approval(case, body=f"PASS at head {case.head}")]
+    case.github.reviews = []
+    assert case.run("merge")["reason"] == "review_missing"
+    case.github.reviews = [{"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": case.head}]
+    case.github.comments.append(_approval(case, body=f"FAIL at head {case.head}"))
+    assert case.run("merge")["reason"] == "review_missing"
+    case.github.runs = [_run(10, "failure")]
+    assert case.run("merge")["reason"] == "checks_not_green"
+    assert case.github.writes == []
 
 
 def test_a_label_failure_still_refuses_the_red_line_merge(case):

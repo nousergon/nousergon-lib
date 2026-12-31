@@ -25,10 +25,14 @@ the agent needs no login. It only adds commits: to a new branch that shares its 
 the branch has. It takes no branch outside :data:`AGENT_BRANCHES`, so never ``main``, and no change to a workflow.
 
 ``merge`` lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
-head moved, a check is not green, the pull request is a draft, the change is on a red line, its own ``Merge:`` line
-leaves it to a person, it cannot be classified, or the review it needs has not passed this commit. It never approves, and never asks GitHub to bypass a rule.
-With :data:`ASK_LABEL`, it also needs an unedited ``approve SHA`` comment from ``AGENT_PR_APPROVER``, the red-line
-approver's login. Only that login or the App's own login (``AGENT_PR_BOT``) can lift the hold by removing the label.
+head moved, a check is not green, the pull request is a draft, the change can't be classified, or the review it needs has
+not passed this commit. It never approves, and never asks GitHub to bypass a rule.
+
+A change on a red line, or one whose own ``Merge:`` line leaves it to a person, also needs the approval of the login in
+``AGENT_PR_APPROVER``, by the rule of :mod:`~nousergon_lib.redline.approval`: the comment ``approve SHA`` for exactly this
+commit. It opens no change that the classifier couldn't read. An approving review doesn't count, because GitHub doesn't
+say of a review whether an App wrote it with the person's login. Its independent review must come from an App in ``AGENT_PR_REVIEWERS``. Without ``AGENT_PR_APPROVER`` every
+red line is refused.
 
 ``review`` writes GitHub's own review of exactly that commit, so a later commit needs a new one. It refuses when the
 reviewer is of the model family that wrote the change (:func:`~nousergon_lib.merge_policy.reviewers`). Give it an App of
@@ -66,7 +70,7 @@ from nousergon_lib.merge_policy import Family, complexity_of, may_judge, review_
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
-from nousergon_lib.redline.approval import VOTES, Comment, reviews_of, said_yes
+from nousergon_lib.redline.approval import VOTES, comments_of, reviews_of, said_yes
 
 COMPONENT = "agent-pr"
 BASE = "main"
@@ -250,32 +254,6 @@ def _pages(repo: Repository, path: str, field: str | None = None) -> Iterable[Js
         path = _next(link)
 
 
-def _label_name(row: Json) -> str:
-    name = row.get("name")
-    if not isinstance(name, str) or not name:
-        raise Stopped("failed", "github_answer_malformed")
-    return name
-
-
-def _person_merges(repo: Repository, pull: int, head: str, labels: Sequence[str]) -> bool:
-    approver = os.environ.get("AGENT_PR_APPROVER")
-    held = ASK_LABEL in labels
-    if not held:
-        # Issue events run oldest first. Only the last change to this label determines who lifted the hold.
-        bot = os.environ.get("AGENT_PR_BOT")
-        for row in _pages(repo, f"issues/{pull}/events?per_page=100"):
-            event = row.get("event")
-            if not isinstance(event, str) or not event:
-                raise Stopped("failed", "github_answer_malformed")
-            if event in ("labeled", "unlabeled") and _label_name(_obj(row.get("label"))) == ASK_LABEL:
-                actor = _obj(row.get("actor")).get("login")
-                held = event == "labeled" or not actor or actor not in (approver, bot)
-    if not held or not approver:
-        return held
-    comments = _pages(repo, f"issues/{pull}/comments?per_page=100")
-    return not said_yes((Comment.model_validate(row) for row in comments), head, approver)
-
-
 def _verdicts(repo: Repository, pull: int, reviewers: Sequence[str]) -> list[tuple[str, str]]:
     """Every comment of a person or of one of the ``reviewers`` on the pull request, and every review of the latter in the
     words of a verdict, oldest first: login and text. Another App's is left out, and so are an edited one and one that an
@@ -325,15 +303,17 @@ def not_green(runs: Iterable[Json], statuses: Iterable[Json], required: Iterable
     return sorted({name for name, green in results if not green} | (set(required) - {name for name, _ in results}))
 
 
-def red_lines(repo: Repository, *, head: str, body: str) -> list[int]:
-    """The red lines of what the merge would change on ``main``, with every one its author declared."""
+def red_lines(repo: Repository, *, head: str, body: str) -> tuple[list[int], bool]:
+    """The red lines of what the merge would change on ``main``, with every one its author declared, and whether
+    the classifier could read all of it."""
     with tempfile.TemporaryDirectory() as directory:
         clone = Clone(Path(directory), repo)
         clone.git("fetch", "--quiet", "--no-tags", clone.url,
                   f"{head}:refs/heads/head", f"refs/heads/{BASE}:refs/heads/base", login=True)
-        found = classify_change(clone.root, repo.name, "base", head, policy_at(clone.root, "base"),
-                                tested=clone.merged("base", head))
-        return sorted({*lines_of(found), *declared(body)})
+        merged = clone.merged("base", head)
+        found = classify_change(clone.root, repo.name, "base", head, policy_at(clone.root, "base"), tested=merged)
+        policy_at(clone.root, merged)  # what the next change will be judged by
+        return sorted({*lines_of(found), *declared(body)}), not any(f.unread for f in found)
 
 
 def merge_refusal(pull: Json, *, repo: Repository, head: str) -> str | None:
@@ -644,10 +624,7 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     pull = _obj(repo.repo(f"pulls/{args.pull}"))
     if reason := merge_refusal(pull, repo=repo, head=head):
         raise Stopped("refused", reason)
-    labels = [_label_name(row) for row in _rows(pull.get("labels"))]
-    if _person_merges(repo, args.pull, head, labels):
-        raise Stopped("refused", "person_merges")
-    complexity = complexity_of(labels)
+    complexity = complexity_of(str(row.get("name")) for row in _rows(pull.get("labels")))
     log.step("pull", complexity=complexity)
     combined = _obj(repo.repo(f"commits/{head}/status?per_page=100"))
     statuses = _rows(combined.get("statuses"))
@@ -657,16 +634,20 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "checks_not_green", checks=waiting)
     log.step("checks")
     try:
-        lines = red_lines(repo, head=head, body=str(pull.get("body") or ""))
+        lines, read = red_lines(repo, head=head, body=str(pull.get("body") or ""))
     except Exception as exc:  # noqa: BLE001 -- whatever stops the classifier, an unclassified change is held
         raise Stopped("refused", "red_line_unclassifiable", error=type(exc).__name__) from None
-    if lines:
+    approver = os.environ.get("AGENT_PR_APPROVER", "")
+    if lines and not (read and approver and said_yes(comments_of(partial(repo.call, "GET"), repo.full_name, args.pull), head, approver)):
         _ask_operator(repo, args.pull, log)
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
-    log.step("red-line")
-    if review_required(complexity, red_line=False):
+    log.step("red-line", red_lines=lines, approver=approver if lines else None)
+    if review_required(complexity, red_line=bool(lines)):
         apps = os.environ.get("AGENT_PR_REVIEWERS", "").split()
-        if not reviewed_at(head, _verdicts(repo, args.pull, apps), lambda who: who in apps or may_judge(repo.repo, who)):
+        # On a red line a person's PASS is not the independent review; their FAIL still holds the change.
+        said = [(who, text) for who, text in _verdicts(repo, args.pull, apps)
+                if not lines or who in apps or not text.startswith("PASS")]
+        if not reviewed_at(head, said, lambda who: who in apps or may_judge(repo.repo, who)):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))

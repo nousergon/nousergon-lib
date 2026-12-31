@@ -1,4 +1,4 @@
-"""Keep one ledger in Postgres of every issue on which work started, until it is done with proof or dropped with a reason.
+"""Keep one ledger in Postgres of every issue on which work started, until it is done with proof or dropped.
 
 Each run reads GitHub, works out where every started issue stands, and adds a row for each one that moved. No worker
 reports to it, so a worker that stops can't lose an issue.
@@ -20,13 +20,15 @@ reads every item, also the waiting ones that nothing touched:
 open                ``in progress`` while someone holds it and its issue or pull request changed within ``quiet_hours``;
                     otherwise ``waiting`` for a new owner. A comment line ``Waiting for: <what> until <YYYY-MM-DD>``
                     (the date may be left out) makes it wait for that, until a newer start.
-closed, with proof  ``done``: a merged pull request names it with a closing keyword; or a closing comment links a
-                    merged pull request that names it, or a run record (``run_records``); or a comment line
+completed with      ``done``: a merged pull request names it with a closing keyword; or a closing comment links a
+proof               merged pull request that names it, or a run record (``run_records``); or a comment line
                     ``Proof: <link>`` (or ``Landed by <name>: <link>``) gives any merged pull request, as a public one
                     can't name a private issue
-closed as not       ``dropped``: the reason is what whoever closed it wrote just before, as GitHub's "Close with
-planned             comment" does; or a comment line ``Dropped: <why>``, then or later
-closed, neither     ``waiting`` for proof
+closed as not       ``dropped`` even with open sub-issues. Evidence is a ``Dropped: <why>`` comment or the closer's
+planned or          comment just before closing. Otherwise the issue itself is evidence and the reason is
+duplicate           "no reason given".
+completed without   ``waiting`` for proof
+proof
 not found           ``waiting``: cannot be found, unless it was done or dropped
 ==================  ============================================================================================
 
@@ -193,10 +195,13 @@ CREATE OR REPLACE TRIGGER keep_closed BEFORE UPDATE ON nousergon.sprint
 #: role can read; a view runs with its owner's rights, so that role needs no grant on nousergon.
 VIEWS = """CREATE OR REPLACE VIEW {schema}.issue_item AS
 SELECT DISTINCT ON (m.item) m.item, m.kind,
-  m.repo, m.number, 'https://github.com/' || m.repo || '/issues/' || m.number AS url, m.track, m.to_state AS state,
+  m.repo, m.number, i.url, m.track, m.to_state AS state,
   m.waits_for, m.owner, m.until, coalesce(m.until < current_date, false) AS overdue, m.evidence,
-  s.at AS started_at, m.at AS moved_at, floor(extract(epoch FROM now() - s.at) / 86400)::integer AS age_days
+  s.at AS started_at, m.at AS moved_at, floor(extract(epoch FROM now() - s.at) / 86400)::integer AS age_days,
+  CASE WHEN m.to_state = 'dropped' AND m.kind = 'issue' AND lower(m.evidence) = i.url
+       THEN 'no reason given' END AS reason
 FROM nousergon.issue_move m JOIN nousergon.issue_move s ON s.item = m.item AND s.seq = 1
+CROSS JOIN LATERAL (SELECT 'https://github.com/' || m.repo || '/issues/' || m.number AS url) i
 ORDER BY m.item, m.seq DESC;
 CREATE OR REPLACE VIEW {schema}.issue_day AS
 SELECT (at AT TIME ZONE 'UTC')::date AS day, repo, coalesce(track, '') AS track,
@@ -627,9 +632,18 @@ def _proofs(past: History) -> list[Key]:
 def _closed(item: Thing, past: History, pulls: Sequence[Thing], proof: Thing | None, settings: Settings) -> Stand:
     at = cast("datetime", item.closed)
     event_id = past.others[-1].id if past.others else f"{item.id}:closed"
+    words = [comment for comment in past.comments[past.before_reopened:] if comment.at >= at - BEFORE_CLOSE]
+
+    def drop_comment() -> str | None:
+        given = [comment for comment in words if _DROPPED.search(comment.body)] or [
+            comment for comment in past.comments[past.before_reopened:past.before_closed]
+            if comment.who == item.closed_by and comment.at >= at - WITH_CLOSE]
+        return given[-1].url if given else None
+
+    if item.not_planned:
+        return Stand(DROPPED, at, event_id, owner=item.closed_by, evidence=drop_comment() or item.url)
     if item.repo_name == settings.track_repository and item.open_sub_issues:
         return Stand(WAITING, at, event_id, SUB_ISSUES, item.closed_by)
-    words = [comment for comment in past.comments[past.before_reopened:] if comment.at >= at - BEFORE_CLOSE]
     linked = {Key(m[1].lower(), int(m[2])) for comment in words for m in _PULL.finditer(comment.body)}
     if item.is_pull and item.merged:
         return Stand(DONE, at, event_id, owner=item.author, evidence=item.url)
@@ -637,18 +651,14 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], proof: Thing | N
         news = past.reopened is None or (pull.closed is not None and pull.closed > past.reopened)
         if pull.merged and ((news and item.key in pull.closes) or pull.key in linked):
             return Stand(DONE, at, event_id, owner=pull.author, evidence=pull.url)
-    if proof and not item.not_planned:
+    if proof:
         return Stand(DONE, at, event_id, owner=proof.author, evidence=proof.url)
     for comment in words:
         for pattern in settings.run_records:
             if record := pattern.search(comment.body):
                 return Stand(DONE, at, event_id, owner=item.closed_by, evidence=record[0])
-    if item.not_planned or item.is_pull:
-        given = [comment for comment in words if _DROPPED.search(comment.body)] or [
-            comment for comment in past.comments[past.before_reopened:past.before_closed]
-            if comment.who == item.closed_by and comment.at >= at - WITH_CLOSE]
-        if given:
-            return Stand(DROPPED, at, event_id, owner=item.closed_by, evidence=given[-1].url)
+    if item.is_pull and (reason := drop_comment()):
+        return Stand(DROPPED, at, event_id, owner=item.closed_by, evidence=reason)
     return Stand(WAITING, at, event_id, PROOF, item.closed_by)
 
 
@@ -981,7 +991,8 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             if ours(key) and (found := reading.things.get(key) or github.one(key)) and item.key in found.names:
                 naming[key] = found
         # Kept apart from the pull requests that name the item: a proof doesn't start it.
-        proof = next((found for key in (_proofs(past) if item.closed and not item.is_pull else ()) if ours(key)
+        proofs = _proofs(past) if item.closed and not item.is_pull and not item.not_planned else ()
+        proof = next((found for key in proofs if ours(key)
                       and (found := reading.things.get(key) or github.one(key)) and found.merged), None)
         named = sorted((pull for pull in naming.values() if pull.author not in settings.ignored_authors
                         and ours(pull.key)), key=lambda pull: pull.created)
