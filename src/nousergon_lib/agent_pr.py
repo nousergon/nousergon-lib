@@ -521,6 +521,45 @@ def _check_files(repo: Repository, body: object, log: Log) -> None:
         raise Stopped("refused", "files_not_paths", line=heading or 1)
 
 
+def _check_cases(body: str) -> None:
+    missing = ["Missing or bad data:", "Used elsewhere:", "Twice or cut short:", "Not in this change:"]
+    marker = r"(?:[-+*]|[0-9]{1,9}[.)])"
+    in_cases = False
+    fence = ""
+    pending = ""
+    indent = 0
+    for raw in body.splitlines():
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+            continue
+        if opener := re.match(r"`{3,}|~{3,}", line):
+            fence = opener[0]
+            continue
+        if not in_cases:
+            in_cases = bool(re.fullmatch(r" {0,3}## Cases", raw.rstrip()))
+            continue
+        if re.match(r"#{1,2}(?:\s|$)", line):
+            break
+        if not line:
+            continue
+        depth = len(raw) - len(raw.lstrip())
+        item = re.fullmatch(marker + r"\s+(`|\*\*|__|)(\S[^:]*:)\1(?:\s+(.+))?", line)
+        if item and item[2] in missing:
+            if item[3]:
+                missing.remove(item[2])
+                pending = ""
+            else:
+                pending, indent = item[2], depth
+        else:
+            if pending and depth > indent and not re.fullmatch(marker, line):
+                missing.remove(pending)
+            pending = ""
+    if missing:
+        raise Stopped("refused", "cases_missing", missing=missing)
+
+
 def _issue_changes(issue: Json, body: str | None, add: list[str], remove: list[str]) -> tuple[Json, list[str]]:
     """PATCH replaces all labels, so keep those outside the requested change."""
     changes: Json = {}
@@ -643,7 +682,9 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
             if final_state == "open":
                 if body is None and "body" not in issue:
                     raise Stopped("failed", "github_answer_malformed")
-                _check_files(repo, body if body is not None else issue.get("body"), log)
+                final_body = body if body is not None else issue.get("body")
+                _check_files(repo, final_body, log)
+                _check_cases(cast(str, final_body))
         parent_path = None
         if parent is not None:
             _issue_id(_issue(related, parent), "id")
