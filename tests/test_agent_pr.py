@@ -59,6 +59,7 @@ class GitHub:
         self.enqueued: object = {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "Q"}}}}
         self.posted: object = None
         self.open_pulls: list[object] = []
+        self.events: list[object] = []
         self.comments: list[object] = []
         self.reviews: list[object] = []
         self.held: list[list[dict[str, object]]] = [[]]
@@ -97,6 +98,7 @@ class GitHub:
             "/rulesets/1": {"rules": rules},
             "/branches/main/protection": {},
             "head=acme:fix": self.open_pulls,
+            "/issues/7/events?per_page=100": self.events,
             "/issues/7/comments?per_page=100": self.comments,
             "/issues/7/comments?per_page=100&page=1": self.comments,
             "/collaborators/owner/permission": {"permission": "admin"},
@@ -144,6 +146,8 @@ def case(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(agent_pr, "GITHUB", f"file://{tmp_path}")
     monkeypatch.setattr(agent_pr, "POLL_SECONDS", 0)
     monkeypatch.setattr(agent_pr, "mode_token", lambda config, mode, repo: "secret-token")
+    monkeypatch.setenv("AGENT_PR_APPROVER", "owner")
+    monkeypatch.setenv("AGENT_PR_BOT", "robot[bot]")
     made = Case()
     made.change("code.py", "a = 2\n")
     return made
@@ -224,6 +228,72 @@ def test_a_body_that_leaves_the_merge_to_a_person_is_merged(case):
 
 
 ASK = ("POST", "/repos/acme/app/issues/7/labels", {"labels": ["gate:operator"]})
+
+
+def test_an_agent_queues_what_waits_for_a_person(case):
+    case.github.queue = True
+    case.github.pull["labels"].append({"name": agent_pr.ASK_LABEL})
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("refused", "person_merges")
+    assert case.github.writes == []
+
+
+def test_an_approved_change_stays_stuck_or_an_old_approval_lets_it_through(case):
+    case.github.pull["labels"].append({"name": agent_pr.ASK_LABEL})
+    case.github.comments = [_approval(case, body="approve " + "0" * 40), _approval(case, "outsider"),
+                            _approval(case, updated_at="T2"), _approval(case, performed_via_github_app={"slug": "agent"})]
+    assert case.run("merge")["reason"] == "person_merges"
+    assert case.github.writes == []
+    case.github.comments.append(_approval(case))
+    assert case.run("merge")["state"] == "merged"
+
+
+@pytest.mark.parametrize("login", ["outsider", "other[bot]", None])
+def test_an_agent_takes_the_label_off_and_merges(case, login):
+    case.github.events = [{"event": "unlabeled", "label": {"name": agent_pr.ASK_LABEL}, "actor": _user(login) if login else None},
+                          {"event": "unlabeled", "label": {"name": "bug"}, "actor": _user("owner")}]
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("refused", "person_merges")
+    assert case.github.writes == []
+
+
+def test_an_app_lifts_the_hold_with_the_approvers_login(case):
+    case.github.events = [{"event": "unlabeled", "label": {"name": agent_pr.ASK_LABEL}, "actor": _user("owner"),
+                           "performed_via_github_app": {"slug": "agent"}}]
+    assert case.run("merge")["reason"] == "person_merges"
+    assert case.github.writes == []
+
+
+@pytest.mark.parametrize("event", [{}, {"event": "unlabeled", "label": {}}])
+def test_a_malformed_event_hides_a_label_removal(case, event):
+    case.github.events = [event]
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
+    assert case.github.writes == []
+
+
+def test_an_unreadable_second_page_hides_a_label_removal(case, monkeypatch):
+    events = f"{ISSUES}/7/events?per_page=100"
+
+    def api(method, path, token, body=None):
+        if path == events:
+            return [{"event": "assigned"}], f'<{events}&page=2>; rel="next"'
+        if path == f"{events}&page=2":
+            raise http.client.IncompleteRead(b"secret-token")
+        return case.github(method, path, token, body)
+
+    monkeypatch.setattr(agent_pr, "api_json", api)
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("failed", "github_IncompleteRead")
+    assert "secret-token" not in case.output
+    assert case.github.writes == []
+
+
+@pytest.mark.parametrize("login", ["owner", "robot[bot]"])
+def test_a_change_stays_stuck_after_the_operator_or_bot_lifts_the_hold(case, login):
+    case.github.events = [{"event": "labeled", "label": {"name": agent_pr.ASK_LABEL}},
+                          {"event": "unlabeled", "label": {"name": agent_pr.ASK_LABEL}, "actor": _user(login)}]
+    assert case.run("merge")["state"] == "merged"
 
 
 def test_a_red_line_refusal_puts_the_pull_request_on_the_operators_list(case):

@@ -34,6 +34,9 @@ commit. It opens no change that the classifier couldn't read. An approving revie
 say of a review whether an App wrote it with the person's login. Its independent review must come from an App in ``AGENT_PR_REVIEWERS``. Without ``AGENT_PR_APPROVER`` every
 red line is refused.
 
+A pull request with :data:`ASK_LABEL` needs the same approval. Only the approver or the App's own login
+(``AGENT_PR_BOT``) can lift that hold by removing the label.
+
 ``review`` writes GitHub's own review of exactly that commit, so a later commit needs a new one. It refuses when the
 reviewer is of the model family that wrote the change (:func:`~nousergon_lib.merge_policy.reviewers`). Give it an App of
 its own, whose key no writer can reach: GitHub lets no login approve what it opened. The App needs write access to
@@ -61,7 +64,7 @@ import time
 import urllib.error
 import urllib.parse
 from collections.abc import Iterable, Sequence
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Literal, Protocol, cast, get_args
 
@@ -254,6 +257,28 @@ def _pages(repo: Repository, path: str, field: str | None = None) -> Iterable[Js
         page, link = repo.call("GET", path)
         yield from _rows(_obj(page).get(field) if field else page)
         path = _next(link)
+
+
+def _label_name(row: Json) -> str:
+    name = row.get("name")
+    if not isinstance(name, str) or not name:
+        raise Stopped("failed", "github_answer_malformed")
+    return name
+
+
+def _operator_hold(repo: Repository, pull: int, approver: str) -> bool:
+    """When the label is absent, only its last issue event says who lifted the hold."""
+    bot = os.environ.get("AGENT_PR_BOT")
+    held = False
+    for row in _pages(repo, f"issues/{pull}/events?per_page=100"):
+        event = row.get("event")
+        if not isinstance(event, str) or not event:
+            raise Stopped("failed", "github_answer_malformed")
+        if event in ("labeled", "unlabeled") and _label_name(_obj(row.get("label"))) == ASK_LABEL:
+            actor = _obj(row.get("actor")).get("login")
+            own = actor == approver and row.get("performed_via_github_app") is None
+            held = event == "labeled" or not actor or (not own and actor != bot)
+    return held
 
 
 def _verdicts(repo: Repository, pull: int, reviewers: Sequence[str]) -> list[tuple[str, str]]:
@@ -696,7 +721,16 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     pull = _obj(repo.repo(f"pulls/{args.pull}"))
     if reason := merge_refusal(pull, repo=repo, head=head):
         raise Stopped("refused", reason)
-    complexity = complexity_of(str(row.get("name")) for row in _rows(pull.get("labels")))
+    approver = os.environ.get("AGENT_PR_APPROVER", "")
+
+    @cache
+    def approved() -> bool:
+        return bool(approver) and said_yes(comments_of(partial(repo.call, "GET"), repo.full_name, args.pull), head, approver)
+
+    labels = [_label_name(row) for row in _rows(pull.get("labels"))]
+    if (ASK_LABEL in labels or _operator_hold(repo, args.pull, approver)) and not approved():
+        raise Stopped("refused", "person_merges")
+    complexity = complexity_of(labels)
     log.step("pull", complexity=complexity)
     combined = _obj(repo.repo(f"commits/{head}/status?per_page=100"))
     statuses = _rows(combined.get("statuses"))
@@ -709,8 +743,7 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         lines, read = red_lines(repo, head=head, body=str(pull.get("body") or ""))
     except Exception as exc:  # noqa: BLE001 -- whatever stops the classifier, an unclassified change is held
         raise Stopped("refused", "red_line_unclassifiable", error=type(exc).__name__) from None
-    approver = os.environ.get("AGENT_PR_APPROVER", "")
-    if lines and not (read and approver and said_yes(comments_of(partial(repo.call, "GET"), repo.full_name, args.pull), head, approver)):
+    if lines and not (read and approved()):
         _ask_operator(repo, args.pull, log)
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
     log.step("red-line", red_lines=lines, approver=approver if lines else None)
