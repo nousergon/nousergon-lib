@@ -69,6 +69,10 @@ dropped priorities all count. A missing section counts as zero. Any loss is ``at
 **What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
 the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
 
+**What closed.** ``settled.json`` lists the organization's issues closed in the last eight days, newest first.
+``how`` is ``not_planned`` for issues closed as not planned or duplicate and ``completed`` for those closed as
+completed or without a reason.
+
 With ``deploys``, ``live.json`` follows 45 days of merges in the configured repositories. Each row's
 ``issues`` lists the issues the pull request closes as ``owner/repo#number``. Each product's ``live_since``
 is the earliest proven activation since the last confirmed exclusion. An unknown observation
@@ -1247,6 +1251,26 @@ def merged(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, 
     return sorted(rows.values(), key=lambda row: str(row["merged_at"]), reverse=True)
 
 
+def settled(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, object]]:
+    """Every issue closed in the eight days before ``now``, newest first."""
+    since = (now - timedelta(days=8)).replace(microsecond=0)
+    query = urllib.parse.quote(f"org:{settings.org} is:issue closed:>={since:%Y-%m-%dT%H:%M:%SZ}")
+    rows: dict[str, dict[str, object]] = {}
+    for item in github.pages(f"/search/issues?q={query}&sort=created&per_page=100"):
+        one = thing(item)
+        if (one.is_pull or item["state"] != "closed" or one.closed is None or one.closed.tzinfo is None
+                or one.closed < since or not one.id.strip()
+                or type(one.key.number) is not int or one.key.number < 1
+                or not re.fullmatch(r"[\w.-]+/[\w.-]+", one.key.repo)
+                or one.url.lower() != f"https://github.com/{one.key.repo}/issues/{one.key.number}"):
+            raise ValueError("GitHub's closed issue search returned an invalid issue")
+        if item["state_reason"] is not None and not (one.completed or one.not_planned):
+            raise ValueError("unknown issue close reason")
+        rows[one.id] = {"repo": one.key.repo, "number": one.key.number, "url": one.url,
+                        "closed_at": item["closed_at"], "how": "not_planned" if one.not_planned else "completed"}
+    return sorted(rows.values(), key=lambda row: str(row["closed_at"]), reverse=True)
+
+
 @dataclass(frozen=True)
 class ReviewWait:
     key: Key
@@ -1933,6 +1957,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
         reviews = [replace(one, pull=reading.things.get(one.key)) for one in reviews]
     ranks = read_ranks(github, settings)
     landed = merged(github, settings, now)
+    closed = settled(github, settings, now)
     running = live(github, settings, now, bucket, check_id, record_problems) if settings.deploys else None
     shares = share(github, settings, now) if settings.share is not None else None
     broken: list[str] = []
@@ -1971,6 +1996,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                       "wrong": wrong}), flush=True)
     store_rows(check_id, plan(tracks, rows, settings, now, ranks, blocked, reviews), bucket=bucket, now=now, publish=publish)
     store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
+    store_rows(check_id, closed, bucket=bucket, now=now, publish=publish, name="settled")
     if running is not None:
         store_rows(check_id, running, bucket=bucket, now=now, publish=publish, name="live")
     if reviews is not None:
