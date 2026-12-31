@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -312,9 +313,27 @@ def test_an_ask_due_today_disappears_without_a_pull_request(github: Replies) -> 
 def test_a_bad_date_hides_an_ask_or_utc_shows_tomorrows_ask_early(github: Replies) -> None:
     now = datetime(2026, 1, 2, 7, 59, tzinfo=UTC)
     put_asks(now - timedelta(hours=1), [{**ASK, "number": 10, "due": "bad"}, ASK, {**ASK, "number": 8, "due": "2026-01-02"}])
-    result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now, "issues")
+    with patch.object(pull_asks, "datetime") as clock:
+        clock.now.return_value = now
+        result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now, "issues")
     assert result.detail == "2 asks, 1 ready"
     assert [row["item"] for row in published("rows")["rows"]] == ["widgets#1", "widgets#7", "widgets#10"]
+
+
+@pytest.mark.parametrize(("age", "state"), [
+    (timedelta(minutes=1), "ok"),
+    (timedelta(0), "ok"),
+    (timedelta(seconds=-1), "unknown"),
+    (timedelta(minutes=61), "unknown"),
+])
+def test_time_spent_reading_pulls_distorts_the_age_of_asks(github: Replies, age: timedelta, state: str) -> None:
+    read_at = datetime.now(UTC)
+    started = read_at - timedelta(minutes=10)
+    put_asks(read_at - age, [ASK])
+    with patch.object(pull_asks, "datetime") as clock:
+        clock.now.return_value = read_at
+        result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, started, "issues")
+    assert result.state == state
 
 
 @pytest.mark.parametrize("fault", ["missing", "old", "future", "malformed"])

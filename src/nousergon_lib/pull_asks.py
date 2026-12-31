@@ -28,7 +28,14 @@ from nousergon_lib.github_http import GITHUB_API, api_json
 from nousergon_lib.merge_queue import required_contexts
 from nousergon_lib.redline.approval import approved, reviews_of
 from nousergon_lib.review_request import Get, Name, Sha, pages
-from nousergon_lib.run_check import DEFAULT_ROWS_NAME, Measurement, add_arguments, rows_key, run_check, store_rows
+from nousergon_lib.run_check import (
+    DEFAULT_ROWS_NAME,
+    Measurement,
+    add_arguments,
+    rows_key,
+    run_check,
+    store_rows,
+)
 
 MAX_AGE = timedelta(hours=2)
 PAGE = 100
@@ -298,12 +305,13 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
     }
 
 
-def _asks(bucket: str, check_id: str, now: datetime) -> Iterator[dict[str, object]]:
+def _asks(bucket: str, check_id: str) -> Iterator[dict[str, object]]:
     key = namespaced_key(rows_key(check_id, DEFAULT_ROWS_NAME), rehearsal_token())
     s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
     with closing(s3.get_object(Bucket=bucket, Key=key)["Body"]) as body:
         asks = _Asks.model_validate(json_document(body.read().decode("utf-8")))
-    if not timedelta() <= now - asks.generated_utc <= timedelta(hours=1):
+    now = datetime.now(UTC)
+    if not now - timedelta(hours=1) <= asks.generated_utc <= now:
         raise ValueError("open asks outside the last hour")
     today = now.astimezone(ZoneInfo("America/Los_Angeles")).date()
     for ask in sorted(asks.rows, key=lambda row: row.number):
@@ -344,7 +352,7 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
         if with_asks is not None:
             if with_asks == check_id or not re.fullmatch(r"[A-Za-z0-9._-]+", with_asks):
                 raise ValueError("expected a separate open asks check id")
-            rows.extend(_asks(bucket, with_asks, now))
+            rows.extend(_asks(bucket, with_asks))
             counts["asks"] = len(rows) - counts["ready"]
     except Exception as exc:  # noqa: BLE001 - keep the last complete rows
         state, detail = "unknown", f"owner list could not be read: {failure_location(exc)}"
