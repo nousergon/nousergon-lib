@@ -15,6 +15,7 @@ import json
 import math
 import re
 import sqlite3
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
+from nousergon_lib.step_log import step_log
 
 _CHECK_ID = "console-figures"
 _OUTCOMES = ("wrong", "unread")
@@ -282,6 +284,9 @@ def _measure(path: Path, pages: str, bucket: str, check_id: str, publish: bool, 
         count = len(findings)
         detail = f"{count} {key}"
         if findings and key == "unread":
+            if publish:
+                reasons = Counter(cast(str, row["why"]) for row in findings)
+                step_log(check_id, key, now.isoformat(), reasons=reasons)
             detail += f" (first failure: {findings[0]['why']})"
         if findings:
             detail += ": " + ", ".join(cast(str, row["item"]) for row in findings[:10])

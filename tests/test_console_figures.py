@@ -201,7 +201,7 @@ def test_a_moving_figure_recovers_and_a_persistent_mismatch_is_reported_once(con
     assert console.verdict()["rows"][0]["wrong"] == 1
 
 
-def test_failed_page_and_s3_reads_only_make_their_own_figures_unread(console):
+def test_failed_page_and_s3_reads_only_make_their_own_figures_unread(console, capsys):
     console.text["index.md"] = tiles(("Good", "1"), ("Missing source", "1"))
     assert console.run(figure("SELECT 1", label="Good"),
                        figure("SELECT 1", label="Missing source", key="missing.json"),
@@ -213,6 +213,8 @@ def test_failed_page_and_s3_reads_only_make_their_own_figures_unread(console):
     assert "NoSuchKey at " in rows[0]["why"] and "missing.json" not in rows[0]["why"]
     assert "HTTPError at " in rows[1]["why"] and "example.invalid" not in rows[1]["why"]
     assert "2 unread" in console.verdict()["summary"]
+    logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [log["reasons"] for log in logs if log["step"] == "unread"] == [{row["why"]: 1 for row in rows}]
 
 
 def test_rehearsal_uses_its_sources_and_leaves_live_rows_alone(console, monkeypatch):
@@ -254,14 +256,16 @@ def test_wrapped_tiles_are_compared_on_each_page(console):
     {"tiles": [{"label": "Figure", "value": ["private-value"]}]},
     {"tiles": [{"label": "Figure", "value": "1"}], "error": "private-value"},
 ])
-def test_malformed_wrapped_tiles_report_the_read_failure_without_page_text(console, document):
+def test_malformed_wrapped_tiles_report_the_read_failure_without_page_text(console, document, capsys):
     console.text["home"] = json.dumps(document)
-    assert console.run(figure("SELECT 1", page="home")) == 1
-    [row] = console.rows()
-    assert row["outcome"] == "unread"
+    assert console.run(figure("SELECT 1", page="home"), figure("SELECT 2", page="home", label="Other")) == 1
+    rows = console.rows()
+    assert [row["outcome"] for row in rows] == ["unread", "unread"]
     verdict = console.verdict()
     assert "page: ValidationError at " in verdict["summary"]
-    assert "private-value" not in json.dumps([row, verdict])
+    logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [log["reasons"] for log in logs if log["step"] == "unread"] == [{rows[0]["why"]: 2}]
+    assert "private-value" not in json.dumps([rows, verdict, logs])
 
 
 def test_a_partial_http_response_cannot_pass_even_if_it_contains_the_tile(console):
