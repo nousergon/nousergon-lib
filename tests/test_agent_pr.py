@@ -899,6 +899,36 @@ def test_issue_edit_does_not_write_for_a_malformed_issue(issue, option):
 
 
 READY = ("issue-create", "--title=Fix", "--label=ready:shipru")
+CASES = """## Cases
+- `Missing or bad data:` refuse
+- **Used elsewhere:** callers
+- Twice or cut short:
+  - before any write
+- Not in this change: private
+"""
+
+
+@pytest.mark.parametrize("section", [
+    "", "## Cases", f"````md\n```\n{CASES}\n````", f"~~~\n{CASES}\n~~~", f"    {CASES}",
+])
+def test_shipru_starts_without_cases_or_with_only_a_fenced_example(issue, section):
+    result, writes = issue(*READY, "--milestone=New", body=f"{section}\n## Files\nnew create")
+    assert (result["outcome"], result["reason"]) == ("refused", "cases_missing")
+    assert result["missing"] == ["Missing or bad data:", "Used elsewhere:", "Twice or cut short:", "Not in this change:"]
+    assert not writes
+
+
+@pytest.mark.parametrize("last", [
+    "", "- Not in this change:  ", "Not in this change: private", "## Notes\n- Not in this change: private",
+    "- **Not in this change:**\n- private", "- `Not in this change:`\nprivate", "- Not in this change:\n  1.",
+])
+def test_a_label_alone_starts_shipru_with_an_unanswered_case(issue, last):
+    issue.current["body"] = "## Files\nnew create\n" + CASES.replace("- Not in this change: private", last)
+    result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru")
+    assert (result["outcome"], result["reason"]) == ("refused", "cases_missing")
+    assert result["missing"] == ["Not in this change:"]
+    assert "private" not in json.dumps(result)
+    assert not writes
 
 
 @pytest.mark.parametrize("line", [
@@ -951,7 +981,7 @@ def test_a_root_outage_disables_file_checks(issue):
 
 def test_an_unreadable_repository_refuses_every_issue(issue):
     issue.contents[""] = 404
-    result, writes = issue(*READY, body="## Files\n- `private`")
+    result, writes = issue(*READY, body=CASES + "## Files\n- `private`")
     assert result["files_checked"] is False
     assert issue.reads == [""]
     assert len(writes) == 1
@@ -967,7 +997,7 @@ def test_an_unreadable_repository_allows_a_sentence(issue):
 
 def test_shipru_looks_up_a_file_marked_for_creation(issue):
     issue.contents.update({"src": [{"type": "file"}], "src/a": {"type": "file"}, "b%23c": {"type": "file"}})
-    body = "## Files\n- src\n`src/a`\n- `b#c`\n- `private` (create)\n\n## Notes\nmore words"
+    body = CASES + "## Files\n- src\n`src/a`\n- `b#c`\n- `private` (create)\n\n## Notes\nmore words"
     result, writes = issue(*READY, body=body)
     assert result["files_checked"] is True
     assert issue.reads == ["", "src", "src/a", "b%23c"]
