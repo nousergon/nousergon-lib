@@ -8,6 +8,7 @@ from nousergon_lib.redline.diff import Change, classify
 from nousergon_lib.redline.policy import RedLinePolicy
 
 FLOW = "on:\n  push:\n    branches: [main]\n    paths: [a/**]\n  pull_request:\n    paths: [a/**]\njobs:\n  t:\n    steps:\n      - run: pytest\n"
+BRANCHES = FLOW.replace("[main]", "['!x', release/1]")
 RUN = "sh -ec 'cd /tmp; { get; test a; } | tee x || true; check b | tee y || true; check c'\n"
 
 
@@ -34,9 +35,11 @@ def test_the_owner_is_not_asked_when_no_protection_goes(path: str, old: str, new
     FLOW.replace("    paths: [a/**]\n", "").replace("[main]", "[none]"),
     FLOW.replace("    paths: [a/**]\n", "").replace("  pull_request:\n", "  pull_request:\n    branches: [none]\n"),
     FLOW.replace("  pull_request:\n    paths: [a/**]\n", ""),
+    BRANCHES.replace("    paths: [a/**]\n", "").replace("release/1", "release/2"),
+    BRANCHES.replace("    paths: [a/**]\n", "").replace("['!x', release/1]", "[release/1, '!x']"),
 ])
 def test_a_check_that_starts_less_often_waits(new: str) -> None:
-    assert "workflow-check-removed" in _rules(".github/workflows/a.yml", FLOW, new)
+    assert "workflow-check-removed" in _rules(".github/workflows/a.yml", BRANCHES if "release" in new else FLOW, new)
 
 
 @pytest.mark.parametrize("new", [
@@ -49,6 +52,15 @@ def test_a_check_that_starts_less_often_waits(new: str) -> None:
 ])
 def test_a_failure_that_newly_passes_waits(new: str) -> None:
     assert "check-skipped" in _rules("a.sh", RUN, new)
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("echo 'a; pytest || true'; pytest\n", "echo a; pytest || true\n"),
+    ("pytest # a; pytest || true\n", "pytest; pytest || true\n"),
+    ("cd a; pytest || true\ncd b; pytest\n", "cd a; pytest || true; echo\ncd b; pytest || true\n"),
+])
+def test_a_failure_that_passed_elsewhere_excuses_no_other(old: str, new: str) -> None:
+    assert "check-skipped" in _rules("a.sh", old, new)
 
 
 @pytest.mark.parametrize(("path", "old", "new"), [

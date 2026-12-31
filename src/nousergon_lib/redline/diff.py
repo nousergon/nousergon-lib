@@ -481,7 +481,8 @@ _SWALLOWED = re.compile(r"\|\|\s*(?:true\b|:(?=\s*$))")
 
 def _swallowed(line: str) -> Counter[str]:
     """The commands whose failure ``line`` lets pass by `|| true`, each back to the `;` before it, a group whole. What
-    can't be told apart so, in quotes, after an `if` or a loop, or under `set +e`, counts with all that stands before it."""
+    can't be told apart so, in quotes, after an `if` or a loop, or under `set +e`, counts with all that stands before it. A
+    command inside a text counts as another than the same one outside, and one after a comment's sign with the whole line."""
     out: Counter[str] = Counter()
     for found in _SWALLOWED.finditer(line):
         before, depth, at = line[:found.start()], 0, found.start()
@@ -489,9 +490,10 @@ def _swallowed(line: str) -> Counter[str]:
             at -= 1
             depth += (before[at] in ")}") - (before[at] in "({")
         command = before[at:].strip()
-        if any(command.count(quote) % 2 for quote in "'\"`") or re.match(r"(?:fi|done|esac)\b", command):
+        if any(command.count(quote) % 2 for quote in "'\"`") or re.match(r"(?:fi|done|esac)\b", command) or " #" in before:
             command = before.strip()
-        out[command] += 1
+        inside = "".join(quote for quote in "'\"`" if before.count(quote) % 2)
+        out[inside + command] += 1
     if re.search(r"\bset \+", line):
         out[line.strip()] += 1
     return out
@@ -712,14 +714,25 @@ def _step_lost(old: _Node, new: _Node, was: dict[str, str], now: dict[str, str])
     return next((command for command in gone if not _INERT.fullmatch(command)), None)
 
 
+def _exact(node: _Node | None) -> object:
+    """What stands under a node, word for word and in its order."""
+    if isinstance(node, yaml.MappingNode):
+        return {name: _exact(value) for name, _, value in _entries(node)}
+    if isinstance(node, yaml.SequenceNode):
+        return [_exact(item) for item in cast("list[_Node]", node.value)]
+    return str(node.value) if node is not None else ""
+
+
 def _runs_more(old: _Node | None, new: _Node | None) -> tuple[str, ...]:
     """How :func:`_keys_lost` begins the filters of an event that starts the workflow for every file now and is else as it was."""
     out: list[str] = []
     for name, _, was in _entries(old):
-        now, own = _get(new, name), {key for key, _, _ in _entries(was)}
-        rest = Counter(text for text in _texts(was).elements() if not text.startswith(("paths ", "paths-ignore ")))
-        if now is not None and own & {"paths", "paths-ignore"} and +rest == Counter(filter(None, _texts(now).elements())):
-            out.append(f"on {name} paths")
+        now, before = _get(new, name), _exact(was)
+        if now is not None and isinstance(before, dict):
+            filters = cast("dict[str, object]", before)
+            rest = {key: value for key, value in filters.items() if key not in ("paths", "paths-ignore")}
+            if rest != filters and rest == (_exact(now) or {}):
+                out.append(f"on {name} paths")
     return tuple(out)
 
 
@@ -1184,8 +1197,11 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
         ))
         if c.status != "added" and not _is_node_test(c.path):
             passed = sum(map(_swallowed, code_lines(c.old_path or c.path, c.removed)), Counter[str]())
-            loose.extend(a for a in added if _SWALLOW.search(a) and ("workflow" in names or _CHECK_CMD.search(a))
-                         and _swallowed(a) - passed)
+            for line in added:
+                if _SWALLOW.search(line) and ("workflow" in names or _CHECK_CMD.search(line)):
+                    if _swallowed(line) - passed:
+                        loose.append(line)
+                    passed -= _swallowed(line)  # each lets one line pass
         if loose:
             out.append(Finding(3, c.path, "check-skipped", loose[0].strip()))
     return dedupe(out)
