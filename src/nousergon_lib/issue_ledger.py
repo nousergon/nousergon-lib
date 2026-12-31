@@ -1324,8 +1324,9 @@ def levels(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, 
                 or one.url.lower() != f"https://github.com/{key.repo}/issues/{key.number}"):
             raise ValueError("GitHub's labelled issue search returned an invalid issue")
         seen.add(one.id)
-        rows[key] = {"repo": key.repo, "number": key.number, "demands": issue_level.demands(body or ""),
-                     "level": issue_level.level(body) if body and body.strip() else None}
+        count = issue_level.demands(body or "")
+        rows[key] = {"repo": key.repo, "number": key.number, "demands": count,
+                     "level": issue_level.level_for_count(count) if body and body.strip() else None}
     return [rows[key] for key in sorted(rows)]
 
 

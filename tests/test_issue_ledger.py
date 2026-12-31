@@ -723,7 +723,8 @@ def test_levels_change_on_rerun_or_make_an_issue_without_text_look_easy(world: W
     settings = issue_ledger.Settings.model_validate({**SETTINGS.model_dump(), "levels_label": REVIEW_LABEL})
     world.label(world.add("a", 1), REVIEW_LABEL)
     world.now += timedelta(seconds=1)
-    item = world.add("b", 1, body="Keep all rows together. " * 15)
+    body = "It doesn't retry.\n- ```bash\n  echo this is code\n  ```\n" + "Keep all rows together. " * 15
+    item = world.add("b", 1, body=body)
     world.label(item, REVIEW_LABEL)
     world.close(item)
     empty = world.add("a", 2)

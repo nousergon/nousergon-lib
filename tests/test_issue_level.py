@@ -35,6 +35,22 @@ def test_inline_backticks_hide_the_following_requests() -> None:
     assert demands("```example```\nKeep all rows together.") == 1
 
 
+def test_punctuation_turns_short_lines_into_demands() -> None:
+    body = "https://example.org/issues/42\nsrc/nousergon_lib/issue_level.py\nIt doesn't retry.\n- Keep rows together."
+    assert demands(body) == 0
+    assert demands("It doesn't retry twice.") == 1
+
+
+@pytest.mark.parametrize(("opening", "prefix"), [("- ", "  "), ("1. ", "   "), ("> ", "> "), ("> - ", ">   ")])
+def test_nested_fences_count_code_or_hide_later_requests(opening: str, prefix: str) -> None:
+    body = f"{opening}```bash\n{prefix}echo this is code\n{prefix}```\nKeep all rows together.\nWrite the file once."
+    assert demands(body) == 2
+
+
+def test_unclosed_quoted_fence_hides_requests_outside_the_quote() -> None:
+    assert demands("> ~~~\n> This line is code.\nKeep all rows together.\nWrite the file once.") == 2
+
+
 def test_skipped_section_swallows_requests_after_an_empty_heading() -> None:
     assert demands("## Checks\nRun the existing tests.\n##\nKeep all rows together.") == 1
 
