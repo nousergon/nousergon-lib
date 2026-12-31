@@ -30,7 +30,7 @@ jobs:
           head: ${{ github.sha }}
       # In the repositories of HOLD it fails while a change lacks the review or the owner's approval it needs. Elsewhere it
       # only says so, and its own failure stops nothing.
-      - uses: nousergon/nousergon-lib/.github/actions/red-line@a135df5e05bb08a787b20d41e87f29e0b4c4c6ac
+      - uses: nousergon/nousergon-lib/.github/actions/red-line@69712b9ede1e98ab52b2bcf0559014f637ef95f9
         continue-on-error: ${{ !contains(fromJSON(env.HOLD), github.event.repository.name) }}
         timeout-minutes: 5
         with:
