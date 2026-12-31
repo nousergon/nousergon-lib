@@ -9,9 +9,9 @@ fewer than ``warn_days`` at the burn; for a recorded credit also from ``warn_day
 day included. Unlike a budget threshold, this stays ``attention`` until someone tops the credit up, because the
 condition stands.
 
-* ``deepinfra_balance`` reads the account each run. The burn is how far the balance fell per day over the stored
-  readings of the last ``burn_days``. A rise is a top-up, and the readings before it say nothing about the
-  credit now, so once one rises the burn is measured only from the reading after the last rise. Until those
+* ``deepinfra_balance`` and ``deepseek_balance`` read the account each run. The burn is how far the balance
+  fell per day over the stored readings of the last ``burn_days``. A rise is a top-up, and earlier readings say
+  nothing about the credit now, so the burn uses only readings from the last top-up onward. Until those
   readings span ``min_burn_hours`` the burn is not known, and the detail says so; a balance that has not fallen
   since a top-up is not known either, never "nothing was spent". A burn still not known after ``burn_days``
   makes the line unknown instead of ok, though ``attention`` for the floor or a suspension wins over unknown. A
@@ -35,12 +35,13 @@ from typing import Literal
 
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement
-from nousergon_lib.spend.meters import Secret, deepinfra_balance, published_balance
+from nousergon_lib.spend.meters import Secret, deepinfra_balance, deepseek_balance, published_balance
 from nousergon_lib.spend.models import (
     BalanceReading,
     BalanceRow,
     BalanceSource,
-    DeepInfraBalanceSource,
+    DeepSeekBalanceSource,
+    MeasuredBalanceSource,
     PublishedBalanceSource,
     RecordedBalanceSource,
     SpendError,
@@ -55,7 +56,7 @@ def _reason(exc: Exception) -> str:
 
 
 def read_balance(
-    source: DeepInfraBalanceSource | PublishedBalanceSource,
+    source: MeasuredBalanceSource,
     before: BalanceRow | None,
     now: datetime,
     secret: Secret,
@@ -76,7 +77,10 @@ def read_balance(
             if not kept or at > kept[-1].at:
                 kept.append(BalanceReading(at=at, usd=usd, suspended=False))
         else:
-            usd, suspended = deepinfra_balance(source, secret)
+            if isinstance(source, DeepSeekBalanceSource):
+                usd, suspended = deepseek_balance(source, secret)
+            else:
+                usd, suspended = deepinfra_balance(source, secret)
             kept.append(BalanceReading(at=now, usd=usd, suspended=suspended))
     except Exception as exc:  # noqa: BLE001 - one unreadable balance must not hide another line
         error = _reason(exc)
@@ -129,10 +133,8 @@ def judge(usd: float, burn: float | None, source: BalanceSource, *, measured: bo
     return "ok", detail
 
 
-def state_deepinfra(
-    source: DeepInfraBalanceSource | PublishedBalanceSource, row: BalanceRow | None, now: datetime
-) -> Measurement:
-    """The state of a balance read each run: DeepInfra's own, or one another job publishes."""
+def state_deepinfra(source: MeasuredBalanceSource, row: BalanceRow | None, now: datetime) -> Measurement:
+    """The state of a balance read each run."""
     key = f"balance:{source.line}"
     last = row.readings[-1] if row and row.readings else None
     if last is None:

@@ -80,12 +80,15 @@ class World:
         self.s3 = boto3.client("s3", "us-east-1")
         self.s3.create_bucket(Bucket="example-bucket")
         self.checklist: tuple[int, bytes] = (500, b"")
+        self.deepseek: tuple[int, bytes] = (401, b"")
         self.cents_spent = 100
 
     def send(self, _session: requests.Session, request: requests.PreparedRequest, **_: object) -> requests.Response:
         response = requests.Response()
         if (request.url or "").startswith(DEEPINFRA_CHECKLIST_URL):
             response.status_code, response._content = self.checklist
+        elif request.url == "https://api.deepseek.com/user/balance":
+            response.status_code, response._content = self.deepseek
         else:
             month = {"period": "2031.12", "total_cost": self.cents_spent, "items": []}
             response.status_code, response._content = 200, json.dumps({"months": [month]}).encode()
@@ -144,6 +147,32 @@ def test_usage_not_yet_invoiced_is_taken_off_the_credit(world: World) -> None:
     status, findings = world.run(config(credit=CREDIT), NOW)
     assert status == "attention"
     assert "$4.00 left; the burn is not measured yet" in findings["balance:models-credit"]
+
+
+def test_a_low_deepseek_balance_alerts_and_a_refused_key_does_not_hide_deepinfra(world: World) -> None:
+    cfg = config(
+        deepseek={**CREDIT, "meter": "deepseek_balance", "line": "deepseek", "secret": "/example/deepseek"},
+        credit=CREDIT,
+    )
+    world.credit(500)
+    world.deepseek = (200, b'{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"3.00"}]}')
+    status, findings = world.run(cfg, NOW)
+    assert status == "attention"
+    assert "$3.00 left" in findings["balance:deepseek"]
+
+    world.deepseek = (401, b"")
+    world.credit(490)
+    later = NOW + 4 * HOUR
+    status, findings = world.run(cfg, later)
+    assert status == "error"
+    assert "read too long ago" in findings["balance:deepseek"]
+    stored = DocumentStore(cfg, world.s3).load(later)
+    assert stored is not None
+    deepseek, deepinfra = stored.balances
+    assert deepseek.status == "error"
+    assert deepseek.readings == readings((0, 3.0))
+    assert deepinfra.status == "ok"
+    assert deepinfra.readings == readings((0, 500.0), (4, 490.0))
 
 
 def test_a_suspended_account_is_attention_whatever_its_balance(world: World) -> None:

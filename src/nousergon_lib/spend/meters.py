@@ -11,12 +11,20 @@ from typing import Annotated, cast
 
 import requests
 from krepis.http_retry import request_with_retry
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl
 
-from nousergon_lib.spend.models import DeepInfraBalanceSource, DeepInfraSource, PublishedBalanceSource, SpendError
+from nousergon_lib.costs.providers import collect_deepseek
+from nousergon_lib.spend.models import (
+    DeepInfraBalanceSource,
+    DeepInfraSource,
+    DeepSeekBalanceSource,
+    PublishedBalanceSource,
+    SpendError,
+)
 
 DEEPINFRA_USAGE_URL = "https://api.deepinfra.com/payment/usage"
 DEEPINFRA_CHECKLIST_URL = "https://api.deepinfra.com/payment/checklist"
+DEEPSEEK_ORIGIN = HttpUrl("https://api.deepseek.com/")
 
 #: A time ends in Z or a valid offset: hours 00-23, minutes 00-59.
 _OFFSET = re.compile(r"(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)$")
@@ -62,6 +70,11 @@ def deepinfra_balance(source: DeepInfraBalanceSource, secret: Secret) -> tuple[f
     invoice is taken off the credit, because DeepInfra takes it only when it invoices."""
     answer = _DeepInfraChecklist.model_validate_json(_get(DEEPINFRA_CHECKLIST_URL, secret(source.secret)))
     return round(-answer.stripe_balance - answer.recent, 4), answer.suspended
+
+
+def deepseek_balance(source: DeepSeekBalanceSource, secret: Secret) -> tuple[float, bool]:
+    """DeepSeek's USD balance. The collector refuses an unavailable account with credit left."""
+    return collect_deepseek(DEEPSEEK_ORIGIN, secret(source.secret)).usd, False
 
 
 def deepinfra(source: DeepInfraSource, now: datetime, secret: Secret) -> float:
