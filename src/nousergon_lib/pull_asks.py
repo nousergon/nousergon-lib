@@ -1,4 +1,4 @@
-"""List the labelled pull requests ready for their owner's merge.
+"""List ready pull requests with merge commands and use --with-asks to include the owner's issues due by today.
 
 Read GitHub with GITHUB_TOKEN. Without --publish print the rows and the record.
 The command in a row is for the owner to run. This check never writes to GitHub.
@@ -7,14 +7,19 @@ The command in a row is for the owner to run. This check never writes to GitHub.
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
 import re
 from collections import Counter
 from collections.abc import Iterator, Sequence
-from datetime import UTC, datetime, timedelta
-from typing import Literal, cast
+from contextlib import closing
+from datetime import UTC, date, datetime, timedelta
+from typing import Literal, Protocol, cast
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
+from krepis.rehearsal import namespaced_key, rehearsal_token
+from krepis.strict_config import json_document
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool, StrictInt
 
 from nousergon_lib.agent_pr import not_green
@@ -23,10 +28,33 @@ from nousergon_lib.github_http import GITHUB_API, api_json
 from nousergon_lib.merge_queue import required_contexts
 from nousergon_lib.redline.approval import approved, reviews_of
 from nousergon_lib.review_request import Get, Name, Sha, pages
-from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
+from nousergon_lib.run_check import DEFAULT_ROWS_NAME, Measurement, add_arguments, rows_key, run_check, store_rows
 
 MAX_AGE = timedelta(hours=2)
 PAGE = 100
+REPOSITORY = re.compile(r"^[A-Za-z0-9-]+/(?!\.{1,2}\Z)[A-Za-z0-9._-]+\Z")
+
+
+class _Body(Protocol):
+    def read(self) -> bytes: ...
+    def close(self) -> None: ...
+
+
+class _S3(Protocol):
+    def get_object(self, *, Bucket: str, Key: str) -> dict[str, _Body]: ...  # noqa: N803 - boto3's names
+
+
+class _Ask(BaseModel):
+    repo: str = Field(pattern=REPOSITORY)
+    number: StrictInt = Field(gt=0)
+    title: Name
+    outcome: Literal["MET", "UNMET", "UNMEASURABLE", "NO_LINE", "BAD_LINE"]
+    due: str | None
+
+
+class _Asks(BaseModel):
+    generated_utc: AwareDatetime
+    rows: list[_Ask]
 
 
 class _Account(BaseModel):
@@ -157,9 +185,9 @@ def _pulls(get: Get, owner: str, label: str) -> Iterator[tuple[str, int]]:
         hit = _Hit.model_validate(item)
         prefix = f"{GITHUB_API}/repos/"
         repo = hit.repository_url.removeprefix(prefix)
-        login, _, name = repo.partition("/")
+        login = repo.partition("/")[0]
         if (not hit.repository_url.startswith(prefix) or login.lower() != owner.lower()
-                or not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in (".", "..")
+                or not REPOSITORY.fullmatch(repo)
                 or hit.number <= 0 or (repo, hit.number) in seen):
             raise ValueError("unexpected search hit")
         seen.add((repo, hit.number))
@@ -205,14 +233,17 @@ def _checks(get: Get, repo: str, sha: str) -> tuple[bool, _Check | None]:
     return (True, latest) if latest and latest.conclusion == "failure" else (False, None)
 
 
-def _command(repo: str, number: int, sha: str, check: _Check) -> str:
+def _command(repo: str, number: int, sha: str, check: _Check | None) -> str:
+    merge = f"gh pr merge {number} --repo {repo} --match-head-commit {sha}"
+    if check is None:
+        return merge
     run = re.match(rf"https://github\.com/{re.escape(repo)}/actions/runs/([1-9][0-9]*)(?:[/?#]|$)",
                    check.details_url or "", re.IGNORECASE)
     if not run:
         raise ValueError("failed check names no workflow run")
     target = f"{run[1]} --repo {repo}"
     return (f"gh pr comment {number} --repo {repo} --body 'approve {sha}' && gh run rerun {target} --failed"
-            f" && gh run watch {target} --exit-status && gh pr merge {number} --repo {repo} --match-head-commit {sha}")
+            f" && gh run watch {target} --exit-status && {merge}")
 
 
 def _why(body: str) -> str:
@@ -263,12 +294,35 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
     return {
         "kind": "merge", "item": f"{repo.partition('/')[2]}#{number}", "url": pull.html_url, "title": pull.title,
         "why": _why(body), "red_line": int(line[1]) if line else None, "step": "command" if failed else "button",
-        "command": _command(repo, number, sha, failed) if failed else None, "since": _since(get, repo, number, label),
+        "command": _command(repo, number, sha, failed), "since": _since(get, repo, number, label),
     }
 
 
+def _asks(bucket: str, check_id: str, now: datetime) -> Iterator[dict[str, object]]:
+    key = namespaced_key(rows_key(check_id, DEFAULT_ROWS_NAME), rehearsal_token())
+    s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
+    with closing(s3.get_object(Bucket=bucket, Key=key)["Body"]) as body:
+        asks = _Asks.model_validate(json_document(body.read().decode("utf-8")))
+    if not timedelta() <= now - asks.generated_utc <= timedelta(hours=1):
+        raise ValueError("open asks outside the last hour")
+    today = now.astimezone(ZoneInfo("America/Los_Angeles")).date()
+    for ask in sorted(asks.rows, key=lambda row: row.number):
+        if ask.outcome == "MET":
+            continue
+        try:
+            due = date.fromisoformat(ask.due) if ask.due else today
+        except ValueError:
+            due = today
+        if due <= today:
+            yield {
+                "kind": "ask", "item": f"{ask.repo.partition('/')[2]}#{ask.number}",
+                "url": f"https://github.com/{ask.repo}/issues/{ask.number}", "title": ask.title,
+                "why": "", "red_line": None, "step": "open", "command": None, "since": None,
+            }
+
+
 def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, publish: bool,
-            now: datetime) -> list[Measurement]:
+            now: datetime, with_asks: str | None = None) -> list[Measurement]:
     rows: list[dict[str, object]] = []
     counts: Counter[str] = Counter()
     try:
@@ -285,12 +339,17 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
                 counts[result] += 1
             else:
                 rows.append(result)
-    except Exception as exc:  # noqa: BLE001 - keep the last complete rows
-        state, detail = "unknown", f"pull requests could not be read: {failure_location(exc)}"
-    else:
         rows.sort(key=lambda row: str(row["since"]))
-        store_rows(check_id, rows, bucket=bucket, now=now, publish=publish)
         counts["ready"] = len(rows)
+        if with_asks is not None:
+            if with_asks == check_id or not re.fullmatch(r"[A-Za-z0-9._-]+", with_asks):
+                raise ValueError("expected a separate open asks check id")
+            rows.extend(_asks(bucket, with_asks, now))
+            counts["asks"] = len(rows) - counts["ready"]
+    except Exception as exc:  # noqa: BLE001 - keep the last complete rows
+        state, detail = "unknown", f"owner list could not be read: {failure_location(exc)}"
+    else:
+        store_rows(check_id, rows, bucket=bucket, now=now, publish=publish)
         state, detail = "ok", ", ".join(f"{count} {reason}" for reason, count in sorted(counts.items()))
     return [Measurement(key=owner, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now)]
 
@@ -300,13 +359,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--owner", type=_owner, required=True)
     _ = parser.add_argument("--label", required=True)
     _ = parser.add_argument("--reviewer", required=True)
+    _ = parser.add_argument("--with-asks", metavar="CHECK_ID")
     add_arguments(parser, check_id="pull-asks")
     args = parser.parse_args(argv)
     owner, label, reviewer = cast(str, args.owner), cast(str, args.label), cast(str, args.reviewer)
     bucket, check_id, publish = cast(str, args.bucket), cast(str, args.check_id), cast(bool, args.publish)
+    with_asks = cast("str | None", args.with_asks)
     now = datetime.now(UTC)
     return run_check(
-        check_id, lambda: measure(owner, label, reviewer, bucket, check_id, publish, now),
+        check_id, lambda: measure(owner, label, reviewer, bucket, check_id, publish, now, with_asks),
         label="Pull asks", expected=(owner,), bucket=bucket, cadence_minutes=cast(int, args.cadence_minutes),
         grace_minutes=cast(int, args.grace_minutes), publish=publish,
     )

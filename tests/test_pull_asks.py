@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import urllib.error
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from email.message import Message
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
 
 import boto3
 import pytest
@@ -133,7 +135,8 @@ def test_an_old_failed_check_hides_a_green_one_on_another_page(github: Replies) 
     github[PULL]["body"] = "<!-- hidden\ncomment -->\n_Requested by A_\n\n" + "a" * 601 + "\n\nSecond."
     assert pull_asks.main(ARGS) == 0
     row, = published("rows")["rows"]
-    assert (row["step"], row["command"], row["why"], row["red_line"]) == ("button", None, "a" * 600, None)
+    assert (row["step"], row["why"], row["red_line"]) == ("button", "a" * 600, None)
+    assert row["command"] == f"gh pr merge 1 --repo acme/widgets --match-head-commit {SHA}"
 
 
 def test_the_longest_wait_is_lost_on_page_two_or_a_readded_label_jumps_the_queue(github: Replies) -> None:
@@ -282,3 +285,73 @@ def test_a_partial_ruleset_silently_drops_required_checks(github: Replies) -> No
     github[f"{REPO}/rulesets/7"] = {"rules": [{"type": "required_status_checks"}]}
     assert pull_asks.main(ARGS) == 1
     assert published("rows") == before
+
+
+WITH_ASKS = [*ARGS, "--with-asks", "issues"]
+ASK = {"repo": "acme/widgets", "number": 7, "title": "Decide", "outcome": "UNMET", "due": None}
+
+
+def put_asks(now: datetime, rows: list[Replies], source: str = "issues") -> None:
+    body = json.dumps({"generated_utc": now.isoformat(), "rows": rows})
+    boto3.client("s3").put_object(Bucket=BUCKET, Key=f"ops/checks/{source}/rows.json", Body=body)
+
+
+def test_an_ask_due_today_disappears_without_a_pull_request(github: Replies) -> None:
+    github["/search/issues"] = []
+    now = datetime.now(UTC)
+    today = now.astimezone(ZoneInfo("America/Los_Angeles")).date()
+    put_asks(now, [{**ASK, "due": today.isoformat()}, {**ASK, "number": 8, "due": (today + timedelta(days=1)).isoformat()},
+                   {**ASK, "number": 9, "outcome": "MET"}])
+    assert pull_asks.main(WITH_ASKS) == 0
+    assert published("rows")["rows"] == [
+        {"kind": "ask", "item": "widgets#7", "url": f"{URL}/issues/7", "title": "Decide",
+         "why": "", "red_line": None, "step": "open", "command": None, "since": None}]
+    assert "1 asks, 0 ready" in published("latest")["summary"]
+
+
+def test_a_bad_date_hides_an_ask_or_utc_shows_tomorrows_ask_early(github: Replies) -> None:
+    now = datetime(2026, 1, 2, 7, 59, tzinfo=UTC)
+    put_asks(now - timedelta(hours=1), [{**ASK, "number": 10, "due": "bad"}, ASK, {**ASK, "number": 8, "due": "2026-01-02"}])
+    result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now, "issues")
+    assert result.detail == "2 asks, 1 ready"
+    assert [row["item"] for row in published("rows")["rows"]] == ["widgets#1", "widgets#7", "widgets#10"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "old", "future", "malformed"])
+def test_unreadable_asks_replace_the_last_complete_list(github: Replies, fault: str) -> None:
+    assert pull_asks.main(ARGS) == 0
+    before = published("rows")
+    now = datetime.now(UTC)
+    if fault == "malformed":
+        put_asks(now, [ASK, {**ASK, "number": "secret"}])
+    elif fault != "missing":
+        put_asks(now + timedelta(hours=-2 if fault == "old" else 1), [])
+    assert pull_asks.main(WITH_ASKS) == 1
+    assert published("rows") == before
+    record = published("latest")
+    assert record["status"] == "error" and record["findings"][0]["key"] == "acme"
+    assert "secret" not in json.dumps(record)
+
+
+@pytest.mark.parametrize("source", ["pull-asks", "secret/path"])
+def test_an_invalid_source_passes_as_an_empty_ask_list(github: Replies, source: str) -> None:
+    put_asks(datetime.now(UTC), [], "pull-asks")
+    before = published("rows")
+    if source != "pull-asks":
+        put_asks(datetime.now(UTC), [], source)
+    assert pull_asks.main([*ARGS, "--with-asks", source]) == 1
+    assert "secret" not in json.dumps(published("latest"))
+    assert published("rows") == before
+
+
+def test_an_empty_ask_list_hides_a_ready_merge(github: Replies) -> None:
+    put_asks(datetime.now(UTC), [])
+    assert pull_asks.main(WITH_ASKS) == 0
+    assert "0 asks, 1 ready" in published("latest")["summary"]
+
+
+def test_a_merge_only_run_reads_the_bucket(github: Replies) -> None:
+    reads: list[str] = []
+    boto3.DEFAULT_SESSION.events.register("before-call.s3.GetObject", lambda **kwargs: reads.append("read"))
+    assert pull_asks.main(ARGS) == 0
+    assert reads == []
