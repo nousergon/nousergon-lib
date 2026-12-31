@@ -28,10 +28,8 @@ POLICY = rl.load_policy(POLICY_FILE)
 REPO = "ops"
 
 
-def new_text(path: str, patch: str) -> str | None:
-    """A workflow's whole text after the patch, rebuilt from its context and added lines."""
-    if not path.startswith(".github/workflows/"):
-        return None
+def new_text(patch: str) -> str:
+    """The file's whole text after the patch, rebuilt from its context and added lines."""
     return "\n".join(raw[1:] for raw in patch.splitlines()
                      if raw.startswith((" ", "+")) and not raw.startswith("+++")) + "\n"
 
@@ -40,7 +38,7 @@ def change(path: str, removed: str = "", added: str = "", status: str = "modifie
     header = ["name: x"] if added.startswith((" ", "\t")) else []
     patch = "@@ -1,3 +1,3 @@\n" + "".join(f" {ln}\n" for ln in header) + \
         "".join(f"-{ln}\n" for ln in removed.splitlines()) + "".join(f"+{ln}\n" for ln in added.splitlines())
-    kw.setdefault("read", (lambda side: new_text(path, patch) if side == "new" else None))
+    kw.setdefault("read", lambda side: new_text(patch) if side == "new" else "\n".join([*header, removed]))
     return rl.Change(path, status, patch, **kw)
 
 
@@ -53,7 +51,7 @@ def hunk(*rows: tuple[str, str]) -> rl.Change:
     context = _STEPS.splitlines() if rows[0][1].startswith("      -") else ["jobs:"]
     patch = "@@ -1,9 +1,9 @@\n" + "".join(f" {line}\n" for line in context) + \
         "".join(f"{mark}{text}\n" for mark, text in rows)
-    return rl.Change(path, "modified", patch, read=lambda side: new_text(path, patch) if side == "new" else None)
+    return rl.Change(path, "modified", patch, read=lambda side: new_text(patch) if side == "new" else None)
 
 
 def whole(file_text: str, *, from_line: str) -> rl.Change:

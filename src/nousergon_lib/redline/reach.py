@@ -1,8 +1,10 @@
-"""What a settings file lets somebody use or reach: tools, repositories, hosts, ports, networks, a container engine.
+"""Whether a settings file gives somebody more to use or reach: tools, repositories, hosts, ports, networks, an engine's
+socket.
 
-An entry that wasn't there in exactly this form at exactly this place counts, and one that goes doesn't. Nothing here works
-out whether a value is wider than another, because that depends on the program that reads it. A finding names the word that
-made it look, never a value: somebody may have written a secret into the file.
+A file is read as lines, whatever its form, so one that is a template or broken is read as well as any other. A line belongs
+to the lines that it stands under. One that speaks of reach, or stands under one that does, counts when it wasn't there
+before under the same lines. Nothing here works out whether a value is wider than another, because that depends on the
+program that reads it. A finding names the word that made it look, never the line: it may hold a secret.
 
 Trivy and Checkov grade a file as it is, by a fixed idea of good. They don't say what a change opened, and a file that was
 wide before would fail each time.
@@ -10,115 +12,83 @@ wide before would fail each time.
 
 from __future__ import annotations
 
-import json
 import re
-import tomllib
 from collections import Counter
-from collections.abc import Iterator
 from pathlib import PurePosixPath
-from typing import cast
 
-from nousergon_lib.redline.secret_refs import is_settings, read_data, words_of
+from nousergon_lib.redline.secret_refs import is_settings, words_of
 
-#: What stands under a key that ends in one of these, or starts with "allow", is somebody's to use.
-_REACH = ("tools", "repos", "repositories", "hosts", "domains", "capabilities", "channels", "scopes", "mounts", "volumes",
-          "ports")
+#: What stands at a key that ends in one of these, or starts with "allow", is somebody's to use.
+_REACH = {"tools", "repos", "repositories", "hosts", "domains", "capabilities", "channels", "scopes", "mounts", "volumes", "ports"}
 #: Such a list that names what is refused, left out or only recognised. (`exemption-added` reads exemptions.)
 _NARROWS = {"known", "exempt", "left", "denied", "deny", "blocked", "excluded", "exclude", "ignored", "retired"}
 #: A check's own list of repositories says what it watches, so a longer one opens nothing.
 _WATCHES = {"check", "checks", "monitor", "monitors", "health", "watch"}
-#: Which release of an entry: another one is the same entry.
-_RELEASE = {"version", "rev", "sha", "sha256", "digest", "checksum"}
 #: Package files name what is installed; a workflow runs on GitHub's machine and has its own rule.
-_APART = re.compile(r"(?:^|/)(?:pyproject\.toml|package\.json|Cargo\.toml)$|^\.github/workflows/")
-_DATA = (".yaml", ".yml", ".json", ".toml")
-#: Every address, a network, or a container engine's socket, whose user is root on the machine.
-_WIDE = {"every address": re.compile(r"(?<![\d.])0\.0\.0\.0(?![\d.])|\[::\]|(?<![\w:])::/0"),
-         "a network": re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}\b|(?<![\w:])[0-9a-fA-F:]*::[0-9a-fA-F:]*/\d{1,3}\b"),
+_APART = re.compile(r"(?:^|/)(?:pyproject\.toml|package(?:-lock)?\.json|Cargo\.toml)$|^\.github/workflows/")
+#: Every address, a network of either kind, or a container engine's socket, whose user is root on the machine.
+_WIDE = {"every address": re.compile(r"(?<![\d.])0\.0\.0\.0(?![\d.])|(?<![^\s\"'=\[]):{2}(?![^\s\"'\],])"),
+         "a network": re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}\b|(?<![\w:])(?=[0-9a-fA-F:]*:[0-9a-fA-F]*:)[0-9a-fA-F:]+/\d{1,3}\b"),
          "a container engine's socket": re.compile(r"\b(?:docker|podman|containerd|crio)\.sock\b")}
-#: What a template leaves open: `{agent}`, `{{ agent }}`. With a word there the rest often reads as data.
-_GAP = re.compile(r"\{\{[^{}\n]*\}\}|\{[A-Za-z_]\w*\}")
-_KEY = re.compile(r"""^\s*(?:-\s+)?["']?([A-Za-z_][\w.-]*)["']?\s*[:=]""")
-
-#: The word that made it look, the place, and the entry as it stands there.
-Entry = tuple[str, str, str]
-
-
-def _word(key: str, *, watches: bool) -> str:
-    """The word of ``key`` that says it gives something to use; empty when none does."""
-    words = words_of(key)
-    if not words or _NARROWS & set(words) or watches and words[-1] in ("repos", "repositories"):
-        return ""
-    return words[-1] if words[-1] in _REACH else "allow" if words[0] in ("allow", "allowed") else ""
+#: A key anywhere in a line, also in a mapping on one line, a table's head (`[tools]`) and a block's (`ports {`).
+_KEY = re.compile(r"""([A-Za-z_][\w.-]*)["']?\s*(?:[:=](?!/)|\{|\]\s*$)""")
+#: A text in quotes. One that is no key can hold a key's name as prose.
+_TEXT = re.compile(r'''"(?:\\.|[^"\\])*"(\s*[:=])?''')
+#: A plain list on one line, so that an entry which goes is one line that goes.
+_LIST = re.compile(r"(?m)^(\s*(?:- )?[^\[\]{}\n]*[:=][ \t]*\[)([^\[\]{}\n]*)\],?[ \t]*$")
+#: Which release of an entry: another number is the same entry.
+_RELEASE = re.compile(r"""(?<![\w.-])((?:version|rev|sha|sha256|digest|checksum)["']?\s*[:=]\s*)["']?(?:[a-z0-9]+:)?v?\d[\w.+-]*["']?"""
+                      r"""|(?<![\w.-])((?:rev|sha|sha256|digest|checksum)["']?\s*[:=]\s*)["']?(?:[a-z0-9]+:)?[0-9a-f]{40,}["']?""")
+_OPENS_ONLY = re.compile(r"[-\[{(\s]*")
+_CLOSES_ONLY = re.compile(r"[\])},;\s]*")
 
 
-def _entry(node: object) -> object:
-    if isinstance(node, dict):
-        return {str(k): _entry(v) for k, v in cast("dict[object, object]", node).items() if str(k) not in _RELEASE}
-    return [_entry(item) for item in cast("list[object]", node)] if isinstance(node, list) else node
+def _word(line: str, *, watches: bool) -> str:
+    """The word that says that ``line`` gives something to use; empty when none does."""
+    for key in _KEY.findall(_TEXT.sub(lambda text: text[0] if text[1] else "", line)):
+        words = words_of(key)
+        if not words or _NARROWS & set(words) or watches and words[-1] in ("repos", "repositories"):
+            continue
+        if words[-1] in _REACH or words[0] in ("allow", "allowed"):
+            return words[-1] if words[-1] in _REACH else "allow"
+    return next((what for what, wide in _WIDE.items() if wide.search(line)), "")
 
 
-def _walk(node: object, place: str, *, watches: bool) -> Iterator[Entry]:
-    if isinstance(node, dict):
-        for key, value in cast("dict[object, object]", node).items():
-            inside = f"{place}.{key}"
-            if word := _word(str(key), watches=watches):
-                whole = _entry(value)
-                many = [{k: v} for k, v in cast("dict[str, object]", whole).items() if v not in (None, False)] \
-                    if isinstance(whole, dict) else cast("list[object]", whole) if isinstance(whole, list) else [whole]
-                yield from ((word, inside, json.dumps(one, sort_keys=True, default=str)) for one in many
-                            if one not in (None, "", False))
-            yield from _walk(value, inside, watches=watches)
-    elif isinstance(node, list):
-        for at, item in enumerate(cast("list[object]", node)):
-            fields = cast("dict[object, object]", item) if isinstance(item, dict) else {}
-            who = next((str(fields[k]) for k in ("name", "id", "slug") if k in fields), str(at))
-            yield from _walk(cast(object, item), f"{place}[{who}]", watches=watches)
-
-
-def _data(path: str, text: str) -> list[object] | None:
-    if path.endswith(".conf"):  # some are TOML
-        try:
-            return [tomllib.loads(text)]
-        except ValueError:
-            return None
-    if not path.endswith(_DATA):
-        return None
-    found = read_data(path, text)
-    return read_data(path, _GAP.sub("N", text)) if found is None else found
-
-
-def _lines(path: str, text: str) -> list[str]:
-    """The lines that act, a continued one as one line."""
-    marks = ("#", "//", ";") if not path.endswith(".json") else ("//",)
-    acting = "\n".join(line for line in text.splitlines() if line.strip() and not line.lstrip().startswith(marks))
-    return [line.strip() for line in re.sub(r"\\\n", " ", acting).splitlines()]
-
-
-def _entries(path: str, text: str, *, data: bool, whole: bool) -> Counter[Entry]:
+def _reach(path: str, text: str) -> Counter[tuple[str, tuple[str, ...]]]:
+    """Each line that speaks of reach or stands under one that does: the word, then the line after those it stands under."""
     watches = bool(_WATCHES & {word for part in PurePosixPath(path).parts for word in words_of(part)})
-    out: Counter[Entry] = Counter()
-    block, lines = "", _lines(path, text)
-    keys = [found[1] for line in lines if (found := _KEY.match(line))] if not data and path.endswith((*_DATA, ".conf")) else []
-    if word := next((word for key in keys if (word := _word(key, watches=watches))), ""):
-        out.update((word, "", line) for line in lines)  # nobody can say what belongs to it, so every line does
-    for line in lines:
-        if line.endswith(("{", ":")) or line.startswith("["):
-            block = line
-        if not whole and line.startswith("- ") and not _KEY.match(line):
-            out["an entry of a list", "", line] += 1  # what it is a list of stands in lines that nobody read
-        # Above it stands whose line it is: a Terraform rule, a service of Compose.
-        out.update((what, block, line) for what, wide in _WIDE.items() if wide.search(line))
-    for document in (_data(path, text) or []) if data else []:
-        out.update(_walk(document, "", watches=watches))
+    out: Counter[tuple[str, tuple[str, ...]]] = Counter()
+    above: list[tuple[int, str, str]] = []  # how far in it stands, the line, its word
+    acting = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(("#", "//", ";")))
+    acting = _LIST.sub(lambda found: "\n".join([found[1], *(" " * 99 + one.strip() for one in found[2].split(","))]), acting)
+    document, opener = 0, -1
+    for raw in re.sub(r"\\\n\s*", " ", acting).splitlines():
+        line = _RELEASE.sub(r"\1\2#", raw.strip().rstrip(","))
+        depth = 2 * (len(raw) - len(raw.lstrip())) + line.startswith("- ")  # an entry may stand as far out as its list's key
+        if line.startswith("---"):
+            document, above = document + 1, []
+        if _CLOSES_ONLY.fullmatch(line) or line.startswith("---"):
+            continue
+        table = line.startswith("[") and line.endswith("]") and depth == 0
+        while above and (above[-1][0] >= depth or table):
+            above.pop()
+        if above and opener == above[-1][0]:  # `{` alone says nothing of whose it is, so its first line does
+            above[-1] = (opener, line, above[-1][2])
+        opener = depth if _OPENS_ONLY.fullmatch(line) else -1
+        word = _word(line, watches=watches) or (above[-1][2] if above else "")
+        if word and opener < 0:
+            out[word, (str(document), *(one for _, one, _ in above), line)] += 1
+        above.append((-1 if table else depth, line, word))
     return out
 
 
-def opened(path: str, new: str | None, old_path: str, old: str | None, *, whole: bool = True) -> list[str]:
-    """What ``path`` with ``new`` gives somebody to use that ``old_path`` with ``old`` didn't. Without ``whole`` they
-    are only the lines that changed."""
-    if new is None or not is_settings(path) or _APART.search(path):
+def opens(path: str) -> bool:
+    """Whether what stands in ``path`` can give somebody something."""
+    return is_settings(path) and _APART.search(path) is None
+
+
+def opened(path: str, new: str | None, old: str | None) -> list[str]:
+    """What ``path`` gives somebody to use with ``new`` that it didn't with ``old``."""
+    if new is None or not opens(path):
         return []
-    data = whole and _data(path, new) is not None and (old is None or _data(old_path, old) is not None)
-    more = _entries(path, new, data=data, whole=whole) - (_entries(old_path, old, data=data, whole=whole) if old is not None else Counter())
-    return sorted({word for word, _, _ in more})
+    return sorted({word for word, _ in _reach(path, new) - _reach(path, old or "")})

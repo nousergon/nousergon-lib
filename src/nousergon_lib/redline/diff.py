@@ -40,7 +40,7 @@ from typing import Literal, Protocol, cast
 import yaml
 
 from nousergon_lib.redline.policy import RedLinePolicy
-from nousergon_lib.redline.reach import opened
+from nousergon_lib.redline.reach import opened, opens
 from nousergon_lib.redline.secret_refs import is_settings, new_secrets
 
 RED_LINES = {
@@ -416,11 +416,15 @@ def _secret_findings(c: Change) -> list[Finding]:
 
 
 def _reach_findings(c: Change) -> list[Finding]:
+    """What a settings file gives somebody to use or reach that it didn't before, or that nobody can say."""
     old, new = c.text("old") if c.status != "added" else None, c.text("new")
-    whole = new is not None and (old is not None or c.status == "added")
-    if not whole:
-        new, old = "\n".join(c.added), "\n".join(c.removed)
-    said = opened(c.path, new, c.old_path or c.path, old, whole=whole)
+    if c.read is None:  # a caller with nothing but the diff
+        old, new = "\n".join(c.removed), "\n".join(c.added_raw)
+    if opens(c.path) and c.added and (new is None or (c.status != "added" and old is None)):
+        return [Finding(1, c.path, "opened", "it can't be read, so what it gives isn't known")]
+    if c.old_path and PurePosixPath(c.old_path).parent != PurePosixPath(c.path).parent:
+        old = None  # in another folder it is another service's
+    said = opened(c.path, new, old)
     return [Finding(1, c.path, "opened", f"new or changed: {', '.join(said)}")] if said else []
 
 
