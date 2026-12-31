@@ -10,6 +10,7 @@ import argparse
 import importlib
 import os
 import re
+import time
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import closing
@@ -277,8 +278,20 @@ def _since(get: Get, repo: str, number: int, label: str) -> str:
     return latest.created_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+def _pull(get: Get, repo: str, number: int) -> _Pull:
+    """GitHub works out ``mergeable`` after the first request and answers null until then."""
+    path = f"/repos/{repo}/pulls/{number}"
+    pull = _Pull.model_validate(get(path)[0])
+    for _ in range(5):
+        if pull.mergeable is not None or pull.state != "open":
+            break
+        time.sleep(3)
+        pull = _Pull.model_validate(get(path)[0])
+    return pull
+
+
 def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str | dict[str, object]:
-    pull = _Pull.model_validate(get(f"/repos/{repo}/pulls/{number}")[0])
+    pull = _pull(get, repo, number)
     if pull.html_url.lower() != f"https://github.com/{repo}/pull/{number}".lower():
         raise ValueError("unexpected pull request URL")
     labels = {one.name for one in pull.labels}
