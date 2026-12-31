@@ -72,7 +72,7 @@ class World:
         self.moved: dict[tuple[str, int], tuple[str, int]] = {}
         self.broken = ""
         self.asked: list[str] = []
-        self.children: dict[int, list[dict[str, Any]]] = {}
+        self.children: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.milestones: list[dict[str, Any]] = []
         self.cycles: list[list[dict[str, Any]]] = []
         self.sprints: list[list[dict[str, Any]]] = []
@@ -194,8 +194,8 @@ class World:
                  and ("state=all" in path or f"state={item['state']}" in path) and (not since or item["updated_at"] >= since[1])]
         if "labels=sprint" in path:
             found = [item for item in found if {"name": "sprint"} in item["labels"]]
-        if children := re.search(r"/repos/example/plans/issues/(\d+)/sub_issues", path):
-            found = self.children.get(int(children[1]), [])
+        if children := re.search(r"/repos/example/\w+/issues/(\d+)/sub_issues", path):
+            found = self.children.get((repo, int(children[1])), [])
         first, page = path.endswith("page=2"), found[1:] if path.endswith("page=2") else found[:1]
         return page, "" if first or len(found) < 2 else f'<{path}&page=2>; rel="next"'
 
@@ -531,13 +531,14 @@ def test_nested_items_count_once_for_their_own_track(world: World) -> None:
         world.label(track, "track:work")
     parent, sibling = world.add("plans", 3), world.add("plans", 4)
     first, second, other = (world.add("a", i) for i in (1, 2, 3))
-    world.children[1] = [parent, sibling]
-    world.children[3] = [first, second, nested]
-    world.children[4] = [first]
-    world.children[2] = [other]
+    world.children["plans", 1] = [parent, sibling]
+    world.children["plans", 3] = [first, second, nested]
+    world.children["plans", 4] = [first]
+    world.children["plans", 2] = [other]
     for item in top, nested, parent, sibling:
-        item["sub_issues_summary"]["total"] = len(world.children[item["number"]])
+        item["sub_issues_summary"]["total"] = len(world.children["plans", item["number"]])
     parent["sub_issues_summary"]["total"] += 1
+    world.children["plans", 3].append(first)  # A repeated result cannot make up for a missing child.
     with pytest.raises(ValueError, match="plans#3 has 4 sub-issues and 3"):
         issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
     parent["sub_issues_summary"]["total"] -= 1
@@ -547,13 +548,39 @@ def test_nested_items_count_once_for_their_own_track(world: World) -> None:
         ("plans#2", "a#3")]
 
 
+@pytest.mark.parametrize("repo", ["plans", "b"])
+def test_a_nested_close_without_a_start_counts_its_proof_for_the_top_track(world: World, repo: str) -> None:
+    track, parent, child = world.add("plans", 1, body=GOAL), world.add(repo, 2), world.add("a", 3)
+    world.label(track, "track:work")
+    world.label(parent, "started")
+    for name, above, below in (("plans", track, parent), (repo, parent, child)):
+        world.children[name, above["number"]] = [below]
+        above["sub_issues_summary"]["total"] = 1
+        below["parent_issue_url"] = f'{above["repository_url"]}/issues/{above["number"]}'
+    world.now += timedelta(hours=1)
+    world.close(child)
+    parent["sub_issues_summary"]["completed"] = 1
+    world.say(child, "Seen working: https://runs.example/42")
+    github = issue_ledger.GitHub("t")
+    repos = ["example/plans", "example/b", "example/a"]
+    with issue_ledger.ThreadPoolExecutor(2) as pool:
+        tracks = issue_ledger.read_tracks(github, SETTINGS, world.now, pool)
+        _, moves = issue_ledger.work_out(github, repos, {}, T0, T0, [], SETTINGS, world.now, pool, tracks=tracks)
+        rows = {move.row.item: move.row for move in moves}
+        assert {str(row.key): (row.track, row.state) for row in rows.values()} == {
+            f"{repo}#2": ("plans#1", "in progress"), "a#3": ("plans#1", "done")}
+        # Even after the track leaves the plan, its parent links give the same ledger rows.
+        _, repeated = issue_ledger.work_out(github, repos, rows, T0, T0, [], SETTINGS, world.now, pool)
+        assert not repeated
+
+
 def test_the_plan_stops_at_githubs_nesting_limit(world: World) -> None:
     parent = world.add("plans", 1, body=GOAL)
     world.label(parent, "track:work")
     for number in range(2, 11):
         parent["sub_issues_summary"]["total"] = 1
         child = world.add("plans", number)
-        world.children[parent["number"]] = [child]
+        world.children["plans", parent["number"]] = [child]
         parent = child
     issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
     assert [row["item"] for row in world.plans[-1] if row["table"] == "item"] == [
@@ -581,10 +608,11 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
     world.say(held, "Waiting for: the vendor until 2027-02-28")
     held["body"] = "Why.\n\n**Done when:** it runs."
     skipped, unproven = world.add("a", 2), world.add("a", 3)
+    unproven["user"] = {"login": "helper"}  # On the plan, but ignored by the ledger.
     for item in (skipped, unproven):
         world.close(item)
     skipped["state_reason"] = "not_planned"
-    world.children[1] = [held, idle, skipped, unproven]
+    world.children["plans", 1] = [held, idle, skipped, unproven]
     track["sub_issues_summary"] = {"total": 5, "completed": 2}
     with pytest.raises(ValueError, match="5 sub-issues and 4"):
         ledger.run()
@@ -843,7 +871,7 @@ def test_reviews_are_shown_on_only_one_of_the_items_they_name(world: World) -> N
     world.label(track, "track:work")
     first, second, unrelated = (world.add("a", number) for number in range(1, 4))
     track["sub_issues_summary"]["total"] = 3
-    world.children[1] = [first, second, unrelated]
+    world.children["plans", 1] = [first, second, unrelated]
     world.label(unrelated, REVIEW_LABEL)
     older = world.request("a", 4, body="Closes #1\nTracker: #2")
     world.now += timedelta(hours=1)

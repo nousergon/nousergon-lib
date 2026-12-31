@@ -907,18 +907,24 @@ def read_lists(github: GitHub, repos: Sequence[str], since: datetime | None, set
     return reading
 
 
-def _track(item: Thing, settings: Settings) -> str | None:
-    if item.repo_name == settings.track_repository and item.sub_issues:
-        return str(item.key)
-    if item.parent and item.parent.repo.partition("/")[2] == settings.track_repository:
-        return str(item.parent)
+def _track(item: Thing, settings: Settings, github: GitHub, seen: dict[Key, Thing | None]) -> Thing | None:
+    """The nearest track above an issue, through parents in any repository."""
+    for _ in range(GITHUB_NESTING):
+        key = item.parent
+        if key is None:
+            return None
+        if key not in seen:
+            seen[key] = github.one(key)
+        if (parent := seen[key]) is None or is_track(parent, settings):
+            return parent
+        item = parent
     return None
 
 
 def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], since: datetime | None,
              opened: datetime, claims: Iterable[Claim], settings: Settings, now: datetime,
              pool: ThreadPoolExecutor, frozen: Iterable[Key] = (),
-             archived: Iterable[str] = ()) -> tuple[Reading, list[Move]]:
+             archived: Iterable[str] = (), tracks: Iterable[tuple[Thing, Sequence[Thing]]] = ()) -> tuple[Reading, list[Move]]:
     """Read GitHub and give the moves that bring ``rows`` up to date. ``opened`` is when the first run read.
 
     ``archived`` names the repositories (owner/name) that GitHub has made read-only. Nobody can finish an item that is
@@ -926,6 +932,20 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
     archive is followed to its new place as usual. Nothing in an archived repository starts.
     """
     reading = read_lists(github, repos, since, settings, pool)
+    membership = {item.key: track for track, items in tracks for item in items}
+    parents: dict[Key, Thing | None] = dict(reading.things)
+
+    def track_of(item: Thing) -> Thing | None:
+        if is_track(item, settings):
+            return item
+        if track := membership.get(item.key) or _track(item, settings, github, parents):
+            return track
+        # Keep the ledger's direct grouping even when the parent no longer has its track label.
+        parent = parents.get(item.parent) if item.parent else None
+        if parent and not parent.parent and parent.repo_name == settings.track_repository:
+            return parent
+        return None
+
     shut = {repo.lower() for repo in archived}
     by_key: dict[Key, list[Claim]] = {}
     for claim in claims:
@@ -953,8 +973,10 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         closed = row.waits_for in NOT_OPEN
         if one is None:  # in no list, as expected of one that was closed or gone before the last run
             return closed
-        return (one.updated < since and one.is_open is not closed
-                and (one.id, one.key, _track(one, settings)) == (row.item, row.key, row.track))
+        if one.updated >= since or one.is_open is closed:
+            return False
+        track = track_of(one)
+        return (one.id, one.key, str(track.key) if track else None) == (row.item, row.key, row.track)
 
     settled = {row.item for row in rows.values()
                if untouched(row, reading.ids.get(row.item) or reading.things.get(row.key))}
@@ -1030,12 +1052,11 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
                 and not _holding(item, named, item_claims, settings)[0]):
             return []
         begun = starts(item, past, named, item_claims, settings, row.started if row else None)
-        if not begun and item.closed and not item.not_planned and item.parent and _track(item, settings):
-            track = reading.things.get(item.parent) or github.one(item.parent)
-            if track and is_track(track, settings):
-                begun = [Event(f"{item.id}:closed", item.closed, item.closed_by)]
+        track = track_of(item)
         if not begun:
-            return []
+            if not item.closed or item.not_planned or not track or track.key == item.key or not is_track(track, settings):
+                return []
+            begun = [Event(f"{item.id}:closed", item.closed, item.closed_by)]
         if item.is_pull and item.is_open and not alone(item):
             issue = next(reading.things[key] for key in sorted(item.names) if key in reading.things)
             to = Stand(DROPPED, now, f"{issue.id}:named", owner=item.author, evidence=issue.url)
@@ -1044,7 +1065,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         if archived_now and to.state not in ENDED:  # finished before the archive stays finished; nobody can finish the rest
             to = Stand(DROPPED, now, f"archived@{now.isoformat()}", owner=to.owner,
                        evidence=f"https://github.com/{item.key.repo}")
-        return moves(row, item_id, item.key, item.kind, _track(item, settings),
+        return moves(row, item_id, item.key, item.kind, str(track.key) if track else None,
                      tuple(sorted(str(pull.key) for pull in named)), begun[0], to)
 
     return reading, [move for made in pool.map(look, [item for item in items if item not in settled]) for move in made]
@@ -1066,8 +1087,9 @@ def read_tracks(github: GitHub, settings: Settings, now: datetime,
     def direct(parent: Thing) -> list[Thing]:
         items = [thing(one) for one in github.pages(
             f"/repos/{parent.key.repo}/issues/{parent.key.number}/sub_issues?per_page=100")]
-        if len(items) < parent.sub_issues:  # GitHub leaves out what the token may not see
-            raise ValueError(f"{parent.key} has {parent.sub_issues} sub-issues and {len(items)} can be read")
+        count = len({item.key for item in items})
+        if count < parent.sub_issues:  # GitHub leaves out what the token may not see
+            raise ValueError(f"{parent.key} has {parent.sub_issues} sub-issues and {count} can be read")
         return items
 
     seen = set(found)
@@ -1203,29 +1225,14 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor,
             weeks.issues[str(issue.key)] = issue
     seen: dict[Key, Thing | None] = {}
 
-    def track_of(one: Thing) -> Key | None:
-        # GitHub nests sub-issues at most eight deep; an ancestor it does not show ends the walk. The walk follows parents
-        # through any repository, but a track is what is_track says, the ledger's one definition: an issue of the track
-        # repository with a track label and a goal, so a labelled issue elsewhere is a sub-goal, not a track.
-        for _ in range(GITHUB_NESTING):
-            key = one.parent
-            if key is None:
-                return None
-            if key not in seen:
-                seen[key] = github.one(key)
-            if (up := seen[key]) is None:
-                return None
-            if is_track(up, settings):
-                weeks.parents[str(key)] = up
-                return key
-            one = up
-        return None
-
     def row(one: Thing) -> dict[str, object] | None:
         title = cast("str", one.milestone)
-        parent = track_of(one)
-        if parent:
-            weeks.used[title].add(str(parent))
+        track = _track(one, settings, github, seen)
+        parent = None
+        if track:
+            parent = str(track.key)
+            weeks.parents[parent] = track
+            weeks.used[title].add(parent)
         if AD_HOC in one.labels:
             return None
         start = starts[title]
@@ -1234,7 +1241,7 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor,
         on = _time(events[put]["created_at"]) if put is not None else None
         return {"table": "cycle", "milestone": title, "starts": start.isoformat() if start else None,
                 "due": one.due, "item": str(one.key), "title": one.title, "url": one.url,
-                "track": str(parent) if parent else None,
+                "track": parent,
                 # Finished only when GitHub says completed; any other close leaves it expected and unfinished.
                 "state": one.cycle_state,
                 "closed_at": one.closed.astimezone(timezone.utc).isoformat() if one.closed else None,
@@ -1934,9 +1941,9 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     claims = [*claims, *record_claims]
     # The database is not connected while GitHub is read, which takes minutes on the first run.
     with ThreadPoolExecutor(READERS) as pool:
-        reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool, frozen=frozen,
-                                 archived=archived)
         tracks = read_tracks(github, settings, now, pool)
+        reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool, frozen=frozen,
+                                 archived=archived, tracks=tracks)
         week = cycle(github, settings, pool, weeks)
         snapshots = sprints(github, settings, weeks, week, (track for track, _ in tracks), previous, now, rejected)
         blocked = blockers(github, tracks, pool)
