@@ -1,0 +1,82 @@
+"""``scripts/approve.sh`` writes approvals with the owner's own login, so what it writes, and for what, has to hold."""
+
+from __future__ import annotations
+
+import os
+import pty
+import sys
+from pathlib import Path
+
+SCRIPT = Path(__file__).parent.parent / "scripts" / "approve.sh"
+
+#: `gh` for five pull requests, `one/1` to `five/5`, without a merge queue and without the check `principles`. The
+#: one of repository `two` has a red check, and the reviewer refused the one of `five`.
+GH = r'''#!{python}
+import json, pathlib, subprocess, sys
+args, here = sys.argv[1:], pathlib.Path(__file__).parent
+if args[0] == "auth":
+    sys.exit()
+path = next(a for a in args if a.startswith("repos/")).split("?")[0].split("/")
+repo, rest = path[2], path[3:]
+number = {{"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}}[repo]
+head, merged = str(number) * 40, here / f"merged-{{repo}}"
+fields = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "-f")
+if rest[0] == "rules" or rest[-1] == "comments" and not fields:
+    said = []
+elif rest[-1] == "comments":
+    (here / "said").open("a").write(f"{{repo}} {{fields['body']}}\n")
+    said = {{}}
+elif rest[-1] == "merge":
+    assert fields["sha"] == head
+    merged.touch()
+    said = {{"message": "merged"}}
+elif rest[-1] == "reviews":
+    state = "CHANGES_REQUESTED" if repo == "five" else "APPROVED"
+    said = [{{"user": {{"login": "nousergon-reviewer[bot]"}}, "commit_id": head, "state": state}}]
+elif rest[-1] == "check-runs":
+    end = "failure" if repo == "two" else "success"
+    said = {{"check_runs": [] if "check_name" in " ".join(args) else [
+        {{"id": 1, "name": "test", "status": "completed", "conclusion": end}}]}}
+else:
+    said = {{"merged": merged.exists(), "state": "open", "draft": False, "head": {{"sha": head}}, "title": "t",
+             "body": "Merge: owner, red line 3", "mergeable_state": "clean"}}
+if "--jq" in args:
+    sys.exit(subprocess.run(["jq", "-r", args[args.index("--jq") + 1]], input=json.dumps(said), text=True).returncode)
+'''
+
+
+def _run(tmp_path: Path, answer: str, *pulls: str) -> tuple[int, str, list[str]]:
+    gh = tmp_path / "gh"
+    gh.write_text(GH.format(python=sys.executable))
+    gh.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "NAP": "0"}
+    pid, terminal = pty.fork()
+    if pid == 0:
+        os.execvpe("bash", ["bash", str(SCRIPT), *pulls], env)  # noqa: S606, S607 - the script under test
+    os.write(terminal, f"{answer}\n".encode())
+    shown = b""
+    while True:
+        try:
+            part = os.read(terminal, 4096)
+        except OSError:  # Linux: the other side has closed
+            break
+        if not part:
+            break
+        shown += part
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    said = tmp_path / "said"
+    return code, shown.decode(), sorted(said.read_text().splitlines()) if said.exists() else []
+
+
+def test_one_that_is_stuck_holds_up_only_what_comes_after_it(tmp_path: Path) -> None:
+    code, shown, said = _run(tmp_path, "all", "one/1", "two/2,three/3", "four/4")
+    assert code == 1, shown
+    assert {p.name for p in tmp_path.glob("merged-*")} == {"merged-one", "merged-four"}
+    assert said == [f"four approve {'4' * 40}", f"one approve {'1' * 40}", f"two approve {'2' * 40}"]
+
+
+def test_no_approval_is_written_for_what_was_left_out_or_refused(tmp_path: Path) -> None:
+    code, shown, said = _run(tmp_path, "3", "one/1", "five/5", "three/3,four/4")
+    assert code == 0, shown
+    assert "Why you: owner, red line 3" in shown
+    assert said == [f"one approve {'1' * 40}"]
