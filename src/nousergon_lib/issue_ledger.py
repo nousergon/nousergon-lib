@@ -73,6 +73,9 @@ the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
 ``how`` is ``not_planned`` for issues closed as not planned or duplicate and ``completed`` for those closed as
 completed or without a reason. If the search finds more than 1,000 issues, the run fails and the previous file stays.
 
+With ``levels_label``, ``levels.json`` gives the demand count and first-review level of each issue with that
+label updated in the last 28 days. An issue without text has zero demands and a null level.
+
 With ``deploys``, ``live.json`` follows 45 days of merges in the configured repositories. Each row's
 ``issues`` lists the issues the pull request closes as ``owner/repo#number``. Each product's ``live_since``
 is the earliest proven activation since the last confirmed exclusion. An unknown observation
@@ -123,6 +126,7 @@ from krepis import rehearsal
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 from pydantic.types import AwareDatetime
 
+from nousergon_lib import issue_level
 from nousergon_lib.fleet_check_result import key_for
 from nousergon_lib.github_http import api_json, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
@@ -340,6 +344,7 @@ class Settings(BaseModel):
     priorities: str | None = None
     #: The label of the tracks that this week's plan is about.
     focus_label: str = "focus"
+    levels_label: str | None = Field(default=None, pattern=r'^[^"\\\r\n]*[^\s"\\][^"\\\r\n]*$')
     quiet_hours: int = Field(gt=0)
     #: The title that names a week's plan: every milestone whose title starts with it, in any repository, is one. An
     #: issue on it is expected; one put on it after the plan starts is added. A milestone's description gives the start
@@ -800,7 +805,7 @@ class GitHub:
         self.reads += 1
         return self._read(path)
 
-    def pages(self, path: str) -> Iterator[Json]:
+    def pages(self, path: str, *, require_count: bool = False) -> Iterator[Json]:
         total: object = None
         given = 0
         while path:
@@ -809,8 +814,15 @@ class GitHub:
                 found = cast("Json", page)
                 # The largest count any page gave: matches that vanish mid-read must not hide a cut.
                 count = found.get("total_count")
-                total = max(total, count) if isinstance(total, int) and isinstance(count, int) else count or total
+                if require_count:
+                    if type(count) is not int or not 0 <= count <= 1000 or (total is not None and count != total):
+                        raise ValueError("missing, inconsistent or out-of-range GitHub search count")
+                    total = count
+                else:
+                    total = max(total, count) if isinstance(total, int) and isinstance(count, int) else count or total
                 page = found.get("items") if found.get("incomplete_results") is False else None
+            elif require_count:
+                raise ValueError("missing GitHub search result count")
             if not isinstance(page, list):
                 raise TypeError("GitHub answered a list request with something else")
             items = cast("list[Json]", page)
@@ -819,7 +831,7 @@ class GitHub:
             following = re.search(r'<([^>]+)>; rel="next"', link)
             path = following[1] if following else ""
         # A search gives at most 1,000 results, and says so only by its count.
-        if isinstance(total, int) and given < total:
+        if isinstance(total, int) and (given < total or (require_count and given != total)):
             raise ValueError(f"GitHub's search gave {given} of its {total} results")
 
     def count(self, query: str) -> int:
@@ -1287,6 +1299,35 @@ def settled(github: GitHub, settings: Settings, now: datetime) -> list[dict[str,
         rows[one.id] = {"repo": one.key.repo, "number": one.key.number, "url": one.url,
                         "closed_at": item["closed_at"], "how": "not_planned" if one.not_planned else "completed"}
     return sorted(rows.values(), key=lambda row: str(row["closed_at"]), reverse=True)
+
+
+def levels(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, object]] | None:
+    """One row per recently updated issue with the configured label."""
+    label = settings.levels_label
+    if label is None:
+        return None
+    since = (now - timedelta(days=28)).replace(microsecond=0)
+    query = urllib.parse.quote(f'org:{settings.org} is:issue label:"{label}" updated:>={since:%Y-%m-%dT%H:%M:%SZ}')
+    rows: dict[Key, dict[str, object]] = {}
+    seen: set[str] = set()
+    for item in github.pages(f"/search/issues?q={query}&sort=created&per_page=100", require_count=True):
+        body = item.get("body")
+        if "body" not in item or (body is not None and not isinstance(body, str)):
+            raise ValueError("invalid issue body")
+        one = thing(item)
+        key = one.key
+        if ("pull_request" in item or item["state"] not in ("open", "closed") or not one.id.strip() or one.id in seen
+                or not isinstance(item["updated_at"], str) or one.updated.tzinfo is None or one.updated < since
+                or label.casefold() not in {name.casefold() for name in one.labels}
+                or type(key.number) is not int or key.number < 1 or key in rows
+                or not re.fullmatch(r"[\w.-]+/[\w.-]+", key.repo) or not key.repo.startswith(settings.org.lower() + "/")
+                or one.url.lower() != f"https://github.com/{key.repo}/issues/{key.number}"):
+            raise ValueError("GitHub's labelled issue search returned an invalid issue")
+        seen.add(one.id)
+        count = issue_level.demands(body or "")
+        rows[key] = {"repo": key.repo, "number": key.number, "demands": count,
+                     "level": issue_level.level_for_count(count) if body and body.strip() else None}
+    return [rows[key] for key in sorted(rows)]
 
 
 @dataclass(frozen=True)
@@ -1976,6 +2017,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     ranks = read_ranks(github, settings)
     landed = merged(github, settings, now)
     closed = settled(github, settings, now)
+    rated = levels(github, settings, now)
     running = live(github, settings, now, bucket, check_id, record_problems) if settings.deploys else None
     shares = share(github, settings, now) if settings.share is not None else None
     broken: list[str] = []
@@ -2015,6 +2057,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     store_rows(check_id, plan(tracks, rows, settings, now, ranks, blocked, reviews), bucket=bucket, now=now, publish=publish)
     store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
     store_rows(check_id, closed, bucket=bucket, now=now, publish=publish, name="settled")
+    if rated is not None:
+        store_rows(check_id, rated, bucket=bucket, now=now, publish=publish, name="levels")
     if running is not None:
         store_rows(check_id, running, bucket=bucket, now=now, publish=publish, name="live")
     if reviews is not None:
