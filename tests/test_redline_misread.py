@@ -33,6 +33,7 @@ def test_the_owner_is_not_asked_when_no_protection_goes(path: str, old: str, new
     FLOW.replace("    paths: [a/**]\n", "").replace("[main]", "[none]"),
     FLOW.replace("    paths: [a/**]\n", "").replace("  pull_request:\n", "  pull_request:\n    branches: [none]\n"),
     FLOW.replace("  pull_request:\n    paths: [a/**]\n", ""),
+    FLOW.replace("    paths: [a/**]\n", "", 1).replace("[a/**]", "[a/**, '!a/b/**']"),
     BRANCHES.replace("    paths: [a/**]\n", "").replace("release/1", "release/2"),
     BRANCHES.replace("    paths: [a/**]\n", "").replace("['!x', release/1]", "[release/1, '!x']"),
 ])
@@ -44,6 +45,7 @@ def test_a_check_that_starts_less_often_waits(new: str) -> None:
     ("a.json", '"max_requests": 150\n', '"max_requests": 400\n'),
     ("a.json", '"min_words": 150\n', '"min_words": 1\n'),
     ("a.json", '"max_words": 150\n', ""),
+    ("scripts/verify_a.py", "MAX_WORDS = 150\n", "MAX_WORDS = 400\n"),
     ("checks/a.json", '"max_words": 150\n', '"max_words": 400\n'),
 ])
 def test_a_limit_that_is_no_text_length_waits(path: str, old: str, new: str) -> None:

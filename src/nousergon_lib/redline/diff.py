@@ -274,7 +274,8 @@ def _kv_findings(c: Change) -> list[Finding]:
         if segs & (LIMIT_UP | LIMIT_DOWN | LIMIT_ANY):
             if before is not None and after is None and b is not None:
                 out.append(Finding(3, c.path, "limit-removed", what))
-            elif segs & LENGTH and segs & LIMIT_UP and not _GUARD_PATH.search(c.path):
+            elif segs & LENGTH and segs & LIMIT_UP and not (
+                    _GUARD_PATH.search(c.path) or _CHECK_SCRIPT.search(PurePosixPath(c.path).name)):
                 continue
             elif b is not None and a is not None and (
                     (segs & LIMIT_UP and a > b) or (segs & LIMIT_DOWN and a < b) or segs & LIMIT_ANY):
@@ -694,16 +695,20 @@ def _exact(node: _Node | None) -> object:
 
 
 def _runs_more(old: _Node | None, new: _Node | None) -> tuple[str, ...]:
-    """How :func:`_keys_lost` begins the filters of an event that starts the workflow for every file now and is else as it was."""
+    """How :func:`_keys_lost` begins the filters of an event that starts the workflow for every file now. None when
+    anything else of what starts it changed, because one event can lose what another gains."""
+    was, now = _exact(old), _exact(new)
+    if not isinstance(was, dict) or not isinstance(now, dict):
+        return ()
     out: list[str] = []
-    for name, _, was in _entries(old):
-        now, before = _get(new, name), _exact(was)
-        if now is not None and isinstance(before, dict):
-            filters = cast("dict[str, object]", before)
-            rest = {key: value for key, value in filters.items() if key not in ("paths", "paths-ignore")}
-            if rest != filters and rest == (_exact(now) or {}):
+    events, left = cast("dict[str, object]", was), cast("dict[str, object]", now)
+    for name, event in events.items():
+        if event != left.get(name) and isinstance(event, dict):
+            rest = {key: value for key, value in cast("dict[str, object]", event).items() if key not in ("paths", "paths-ignore")}
+            if rest == (left.get(name, "gone") or {}):
                 out.append(f"on {name} paths")
-    return tuple(out)
+                events = {**events, name: left[name]}
+    return tuple(out) if events == left else ()
 
 
 def _workflow_lost(old_text: str, new_text: str) -> list[str] | None:
