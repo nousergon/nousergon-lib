@@ -53,9 +53,12 @@ _LINE_KEY = re.compile(r"""^\s*(?:export\s+|-\s+)?["']?([A-Za-z_][\w.-]*)["']?\s
 _ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 
 
+def words_of(key: str) -> list[str]:
+    return [w for w in re.split(r"[_.\-\s]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower()) if w]
+
+
 def _last(key: str) -> str:
-    words = [w for w in re.split(r"[_.\-\s]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower()) if w]
-    return words[-1] if words else ""
+    return words[-1] if (words := words_of(key)) else ""
 
 
 def _named(text: str, *, any_path: bool) -> list[str]:
@@ -137,7 +140,7 @@ def _untagged(loader: _Loader, _tag: str, node: yaml.Node) -> object:
 _Loader.add_multi_constructor("!", _untagged)  # pyright: ignore[reportUnknownMemberType] - the stub has no types
 
 
-def _data(path: str, text: str) -> list[object] | None:
+def read_data(path: str, text: str) -> list[object] | None:
     """The documents of the file. None: it isn't readable as data (a template), so its lines are read."""
     try:
         if path.endswith(".json"):
@@ -174,7 +177,7 @@ def is_settings(path: str) -> bool:
 def _refs(path: str, text: str | None) -> Iterator[tuple[str, str]]:
     if not text or not is_settings(path):
         return
-    data = _data(path, text) if path.endswith(_DATA_SUFFIXES) else None
+    data = read_data(path, text) if path.endswith(_DATA_SUFFIXES) else None
     if data is None:
         yield from _lines(text, variables=path.endswith(_VARIABLE_SUFFIXES))
     for document in data or []:

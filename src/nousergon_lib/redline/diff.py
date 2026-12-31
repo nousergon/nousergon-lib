@@ -5,7 +5,8 @@ over the patch (added and removed lines) or, for IAM and alarm JSON, over both p
 
 1. access widening (an IAM/trust statement that allows more, a removed Deny, a new token scope or
    secret reference in a workflow, an IAM grant in a template, a secret that a service's settings name
-   where they didn't before);
+   where they didn't before, or a longer list, a wider port or network, a unit that reaches more:
+   :mod:`nousergon_lib.redline.exposure`);
 2. trading risk limits and position sizing;
 3. removing or loosening a check, alarm, limit, hold or approval step;
 4. deleting production data in a way that cannot be undone;
@@ -39,6 +40,7 @@ from typing import Literal, Protocol, cast
 
 import yaml
 
+from nousergon_lib.redline.exposure import is_check_timer, opened, rarer, unshut
 from nousergon_lib.redline.policy import RedLinePolicy
 from nousergon_lib.redline.secret_refs import is_settings, new_secrets
 
@@ -412,6 +414,22 @@ def _secret_findings(c: Change) -> list[Finding]:
         old = None  # in another folder it is another service's
     count = new_secrets(c.path, new, c.old_path or c.path, old)
     return [Finding(1, c.path, "secret-named", f"{count} not handed out there before")] if count else []
+
+
+def _exposure_findings(c: Change) -> list[Finding]:
+    """What a settings file lets somebody reach that it didn't, and which protection of a unit is gone."""
+    new = c.text("new")
+    old, old_path = c.text("old") if c.status != "added" else None, c.old_path or c.path
+    if new is None or (c.status != "added" and old is None):
+        new, old = "\n".join(c.added), "\n".join(c.removed)  # only the diff is there
+    out: list[Finding] = []
+    if more := opened(c.path, new, old_path, old):
+        out.append(Finding(1, c.path, "opened", "; ".join(more)))
+    if less := unshut(c.path, new, old_path, old):
+        out.append(Finding(3, c.path, "protection-removed", "; ".join(less)))
+    if is_check_timer(c.path) and (gone := rarer(new, old)):
+        out.append(Finding(3, c.path, "check-times-changed", "; ".join(gone)))
+    return out
 
 
 def _template_findings(c: Change) -> list[Finding]:
@@ -1111,6 +1129,7 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
                 out.append(Finding(3, c.path, "exemption-added", exempt[0]))
             out += _kv_findings(c)
             out += _secret_findings(c) if c.path not in policy.secret_lists else []
+            out += _exposure_findings(c)
         loose = list(_not_readded(
             loosens, removed_loosen, str.strip, consume=True
         ))
