@@ -100,13 +100,6 @@ class Change:
             elif raw.startswith("-") and not raw.startswith("---"):
                 self.removed.append(raw[1:])
 
-    @property
-    def added_raw(self) -> list[str]:
-        """The added lines as the diff has them, indentation and comments kept: where a workflow line
-        sits is what tells its step from its job and from an input."""
-        return [raw[1:] for raw in (self.patch or "").splitlines()
-                if raw.startswith("+") and not raw.startswith("+++")]
-
     def text(self, side: str) -> str | None:
         if self.read is not None:
             return self.read(side)

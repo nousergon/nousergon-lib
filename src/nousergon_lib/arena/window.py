@@ -160,14 +160,6 @@ class ArmSeries:
     def n_dates(self) -> int:
         return len(self.scores)
 
-    @property
-    def first_date(self) -> str | None:
-        return min(self.scores) if self.scores else None
-
-    @property
-    def last_date(self) -> str | None:
-        return max(self.scores) if self.scores else None
-
 
 @dataclass(frozen=True)
 class PairedWindow:
