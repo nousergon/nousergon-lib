@@ -94,6 +94,13 @@ class DeepInfraBalanceSource(_MeasuredBalance):
     secret: ParameterName
 
 
+class DeepSeekBalanceSource(_MeasuredBalance):
+    """A prepaid account read from DeepSeek's own API."""
+
+    meter: Literal["deepseek_balance"]
+    secret: ParameterName
+
+
 JsonField = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 
 
@@ -125,9 +132,8 @@ class RecordedBalanceSource(_Balance):
     expires_on: Annotated[date | None, Field(strict=False)] = None
 
 
-BalanceSource = Annotated[
-    DeepInfraBalanceSource | PublishedBalanceSource | RecordedBalanceSource, Field(discriminator="meter")
-]
+MeasuredBalanceSource = DeepInfraBalanceSource | DeepSeekBalanceSource | PublishedBalanceSource
+BalanceSource = Annotated[MeasuredBalanceSource | RecordedBalanceSource, Field(discriminator="meter")]
 
 
 class SpendConfig(_Model, CheckSettings):
