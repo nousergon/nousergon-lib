@@ -69,6 +69,10 @@ dropped priorities all count. A missing section counts as zero. Any loss is ``at
 **What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
 the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
 
+With ``deploys``, ``live.json`` follows 45 days of merges in the configured repositories. Each product's
+``live_since`` is the earliest proven activation since the last confirmed exclusion. An unknown observation
+keeps that time only in ``proven_since``. Comparisons need read access to repository contents.
+
 **Open reviews.** ``reviews.key`` names the reviewer's record in the check's bucket. Each issue in ``reviewing``
 without an end counts from ``taken``. The check reports waits longer than ``reviews.hours``. The snapshot in
 ``reviews.json`` lists all waits oldest first. Pull requests already read for the ledger supply titles and links
@@ -109,14 +113,19 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no inline types.
+from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
+from krepis import rehearsal
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
+from pydantic.types import AwareDatetime
 
+from nousergon_lib.fleet_check_result import key_for
 from nousergon_lib.github_http import api_json, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
 from nousergon_lib.pg_schema import create_schema
+from nousergon_lib.release_channel import VERSION, release_tag
 from nousergon_lib.required_env import required_env
 from nousergon_lib.review_request import Sha
-from nousergon_lib.run_check import CLOCK_SKEW, Measurement, add_arguments, run_check, store_rows
+from nousergon_lib.run_check import CLOCK_SKEW, Measurement, add_arguments, rows_key, run_check, store_rows
 from nousergon_lib.yaml_strict import load_private
 
 if TYPE_CHECKING:
@@ -296,6 +305,16 @@ class Reviews(BaseModel):
     hours: float = Field(gt=0, allow_inf_nan=False, strict=True)
 
 
+class Deploy(BaseModel):
+    """The product, GitHub repository and installed package of one deploy check."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    product: str = Field(min_length=1)
+    repo: str = Field(pattern=r"^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$")
+    package: str = Field(min_length=1)
+
+
 class Settings(BaseModel):
     """The private file named by ``--config``."""
 
@@ -330,6 +349,16 @@ class Settings(BaseModel):
     #: The author whose share of each day's merged pull requests is written, and what is left out of it.
     share: Share | None = None
     reviews: Reviews | None = None
+    deploys: Mapping[str, Deploy] = Field(default_factory=dict)
+
+    @field_validator("deploys")
+    @classmethod
+    def _deploys(cls, value: Mapping[str, Deploy]) -> Mapping[str, Deploy]:
+        if any(not re.fullmatch(r"[A-Za-z0-9._-]+", key) for key in value):
+            raise ValueError("invalid deploy check id")
+        if len({(spec.repo.lower(), spec.product) for spec in value.values()}) != len(value):
+            raise ValueError("duplicate product for repository")
+        return value
 
     @field_validator("claim_records", mode="before")
     @classmethod
@@ -1697,6 +1726,147 @@ def read_claim_records(bucket: str, settings: Settings, now: datetime,
     return claims, failures, failed
 
 
+class _Product(BaseModel):
+    product: str
+    version: str | None
+    live_since: AwareDatetime | None
+    unknown: bool
+    proven_since: AwareDatetime | None
+
+
+class _LiveRow(BaseModel):
+    repo: str
+    pull: int
+    merge_sha: Sha | None
+    merged_at: AwareDatetime
+    issues: list[str]
+    products: list[_Product]
+    included: dict[str, bool]
+
+
+class _History(BaseModel):
+    rows: list[_LiveRow]
+
+
+def _previous_live(s3: _RecordS3, bucket: str, check_id: str) -> dict[Key, _LiveRow]:
+    try:
+        key = rehearsal.namespaced_key(rows_key(check_id, "live"), rehearsal.rehearsal_token())
+        body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "NoSuchKey":
+            raise
+        return {}
+    # Only a first publication starts without history. Never replace unreadable proof.
+    rows = _History.model_validate_json(body, strict=True).rows
+    return {Key(row.repo, row.pull): row for row in rows}
+
+
+def _deploy(payload: Json, spec: Deploy, now: datetime) -> tuple[str, datetime] | None:
+    ran = _time(payload.get("ran_at"))
+    if ran is None or ran.tzinfo is None or ran > now + CLOCK_SKEW:
+        raise ValueError("invalid deploy time")
+    if "valid_until" in payload:
+        until = _time(payload["valid_until"])
+    else:
+        minutes = payload.get("cadence_minutes")
+        if type(minutes) is not int or minutes <= 0:
+            raise ValueError("invalid deploy cadence")
+        until = ran + timedelta(minutes=minutes)
+    if until is None or until.tzinfo is None or until <= now or until <= ran:
+        raise ValueError("deploy record is not current")
+    if "release" not in payload and "live_since" not in payload:
+        return None
+    release = _json(payload.get("release"))
+    version = release.get("version")
+    since = _time(payload.get("live_since"))
+    if (release.get("package") != spec.package or not isinstance(version, str) or not VERSION.fullmatch(version)
+            or since is None or since.tzinfo is None or since > min(now, ran) + CLOCK_SKEW):
+        raise ValueError("invalid deploy release")
+    return version, since
+
+
+def _includes(github: GitHub, repo: str, sha: str, version: str) -> bool:
+    result, _ = github.get(f"/repos/{repo}/compare/{sha}...{release_tag(version)}")
+    status = cast("str", _json(result)["status"])
+    return {"ahead": True, "identical": True, "behind": False, "diverged": False}[status]
+
+
+_MERGE_SHA = TypeAdapter(Sha)
+
+
+def live(github: GitHub, settings: Settings, now: datetime, bucket: str, check_id: str,
+         problems: list[str]) -> list[dict[str, object]]:
+    """Keep comparisons for immutable release tags and proof across gaps in observation."""
+    s3 = cast("_RecordS3", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no stubs
+    previous = _previous_live(s3, bucket, check_id)
+    deployed: dict[str, dict[str, tuple[str, datetime] | None]] = {}
+    for source, spec in settings.deploys.items():
+        try:
+            body = s3.get_object(Bucket=bucket, Key=key_for(source))["Body"].read()
+            payload = _json(json.loads(body))
+            if payload.get("check_id", source) != source:
+                raise ValueError("wrong deploy record")
+            release = _deploy(payload, spec, datetime.now(timezone.utc))
+        except Exception:  # noqa: BLE001 - one bad record affects only its product
+            problems.append(f"deploy record {source} is unavailable or invalid")
+            release = None
+        deployed.setdefault(spec.repo.lower(), {})[spec.product] = release
+
+    since = (now - timedelta(days=45)).replace(microsecond=0)
+    rows: list[_LiveRow] = []
+    for repo, releases in deployed.items():
+        query = urllib.parse.quote(f"repo:{repo} is:pr merged:>={since:%Y-%m-%dT%H:%M:%SZ}")
+        seen: set[Key] = set()
+        answers = {row.merge_sha: row.included for row in previous.values() if row.repo == repo and row.merge_sha}
+        failed: set[tuple[str, str]] = set()
+        missing = 0
+        for item in github.pages(f"/search/issues?q={query}&per_page=100"):
+            pull = thing(item)
+            key = pull.key
+            if key.repo != repo or key in seen:
+                continue
+            seen.add(key)
+            old = previous.get(key)
+            try:
+                detail, _ = github.get(f"/repos/{repo}/pulls/{key.number}")
+                sha = _MERGE_SHA.validate_python(_json(detail).get("merge_commit_sha"))
+            except Exception:  # noqa: BLE001 - retry this pull next pass
+                missing += 1
+                sha = None
+            if old and sha and old.merge_sha != sha:
+                old = None
+            prior = {one.product: one.proven_since for one in old.products} if old else {}
+            saved = sha or (old.merge_sha if old else None)
+            included = answers.setdefault(saved, {}) if saved else {}
+            products: list[_Product] = []
+            for product, release in releases.items():
+                proven = prior.get(product)
+                version = release[0] if release else None
+                contains = None
+                if sha and release:
+                    version, activated = release
+                    if version not in included and (sha, version) not in failed:
+                        try:
+                            included[version] = _includes(github, repo, sha, version)
+                        except Exception:  # noqa: BLE001 - never cache a failed comparison
+                            failed.add((sha, version))
+                    contains = included.get(version)
+                    if contains is not None:
+                        proven = min(proven or activated, activated) if contains else None
+                products.append(_Product(product=product, version=version, unknown=contains is None,
+                                         live_since=proven if contains else None, proven_since=proven))
+            rows.append(_LiveRow(repo=repo, pull=key.number, merge_sha=saved,
+                                 merged_at=datetime.fromisoformat(cast("str", _json(item["pull_request"])["merged_at"])),
+                                 issues=sorted(map(str, pull.closes)), products=products, included=included))
+        if any(key.repo == repo and key not in seen and row.merged_at >= since for key, row in previous.items()):
+            raise ValueError("GitHub search omitted a previously recorded merge")
+        if missing:
+            problems.append(f"{repo} missing merge details for {missing} pulls")
+        if failed:
+            problems.append(f"{repo} has {len(failed)} unavailable release comparisons")
+    return [row.model_dump(mode="json") for row in sorted(rows, key=lambda row: row.merged_at, reverse=True)]
+
+
 def figures(rows: Mapping[str, Row], now: datetime) -> dict[str, float]:
     states = Counter(row.state for row in rows.values())
     unproven = sum(row.waits_for == PROOF for row in rows.values())
@@ -1761,6 +1931,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
         reviews = [replace(one, pull=reading.things.get(one.key)) for one in reviews]
     ranks = read_ranks(github, settings)
     landed = merged(github, settings, now)
+    running = live(github, settings, now, bucket, check_id, record_problems) if settings.deploys else None
     shares = share(github, settings, now) if settings.share is not None else None
     broken: list[str] = []
     if connect:
@@ -1798,6 +1969,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                       "wrong": wrong}), flush=True)
     store_rows(check_id, plan(tracks, rows, settings, now, ranks, blocked, reviews), bucket=bucket, now=now, publish=publish)
     store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
+    if running is not None:
+        store_rows(check_id, running, bucket=bucket, now=now, publish=publish, name="live")
     if reviews is not None:
         store_rows(check_id, [one.row(now) for one in reviews], bucket=bucket, now=now, publish=publish, name="reviews")
     if settings.cycle_prefix:
