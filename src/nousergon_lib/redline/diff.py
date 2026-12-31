@@ -40,7 +40,7 @@ from typing import Literal, Protocol, cast
 
 import yaml
 
-from nousergon_lib.redline.exposure import is_check_timer, opened, rarer, unshut
+from nousergon_lib.redline.exposure import check_times, opened, unit_changes
 from nousergon_lib.redline.policy import RedLinePolicy
 from nousergon_lib.redline.secret_refs import is_settings, new_secrets
 
@@ -417,19 +417,19 @@ def _secret_findings(c: Change) -> list[Finding]:
 
 
 def _exposure_findings(c: Change) -> list[Finding]:
-    """What a settings file lets somebody reach that it didn't, and which protection of a unit is gone."""
-    new = c.text("new")
-    old, old_path = c.text("old") if c.status != "added" else None, c.old_path or c.path
-    if new is None or (c.status != "added" and old is None):
+    """What a settings file lets somebody reach that it didn't, and what holds a unit back or starts a check. A workflow
+    runs on GitHub's machine, and its own rule reads its tokens."""
+    if is_workflow(c.path) or is_test(c.path):
+        return []
+    old_path = c.old_path or c.path
+    old, new = c.text("old") if c.status != "added" else None, c.text("new") if c.status != "removed" else None
+    whole = (new is not None or c.status == "removed") and (old is not None or c.status == "added")
+    if not whole:
         new, old = "\n".join(c.added), "\n".join(c.removed)  # only the diff is there
-    out: list[Finding] = []
-    if more := opened(c.path, new, old_path, old):
-        out.append(Finding(1, c.path, "opened", "; ".join(more)))
-    if less := unshut(c.path, new, old_path, old):
-        out.append(Finding(3, c.path, "protection-removed", "; ".join(less)))
-    if is_check_timer(c.path) and (gone := rarer(new, old)):
-        out.append(Finding(3, c.path, "check-times-changed", "; ".join(gone)))
-    return out
+    graded = ((1, "opened", opened(c.path, new, old_path, old, whole=whole)),
+              (3, "unit-rights-changed", unit_changes(c.path, new, old)),
+              (3, "check-times-changed", check_times(old_path, new, old)))
+    return [Finding(line, c.path, rule, ", ".join(places)) for line, rule, places in graded if places]
 
 
 def _template_findings(c: Change) -> list[Finding]:
@@ -1110,6 +1110,8 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
     for c in changes:
         found, names, content = _actual(c, scope)
         out += found
+        if content or c.status == "removed" and names != {"not-graded"}:
+            out += _exposure_findings(c)
         if not content:
             continue
         added = code_lines(c.path, c.added)
@@ -1129,7 +1131,6 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
                 out.append(Finding(3, c.path, "exemption-added", exempt[0]))
             out += _kv_findings(c)
             out += _secret_findings(c) if c.path not in policy.secret_lists else []
-            out += _exposure_findings(c)
         loose = list(_not_readded(
             loosens, removed_loosen, str.strip, consume=True
         ))
