@@ -100,6 +100,52 @@ runs:
           echo "::error::Gitleaks requires a full checkout (fetch-depth: 0)"
           exit 1
         fi
+        if [[ "$PUBLICATION" == true ]]; then
+          # BEGIN publication-trigger
+          python3 - "${GITHUB_WORKFLOW_REF:-}" <<'PY_WORKFLOW'
+        import sys
+        from pathlib import Path
+
+        import yaml
+
+
+        def fail(message):
+            print(f"::error::{message}")
+            raise SystemExit(1)
+
+
+        ref = sys.argv[1]
+        workflow_ref = ref.split("@", 1)[0]
+        parts = workflow_ref.split("/", 2)
+        if len(parts) < 3 or not parts[2]:
+            fail(f"Could not read the calling workflow from GITHUB_WORKFLOW_REF={ref or '<empty>'}")
+        workflow_path = Path(parts[2])
+        try:
+            text = workflow_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            fail(f"Could not read the calling workflow {workflow_path}: {' '.join(str(error).split())}")
+        try:
+            document = yaml.safe_load(text)
+        except Exception as error:  # noqa: BLE001 - any parse failure leaves the trigger unknown
+            fail(f"Could not read the calling workflow {workflow_path}: {' '.join(str(error).split())}")
+        if not isinstance(document, dict):
+            fail(f"Could not read the calling workflow {workflow_path}: not a YAML mapping")
+        # PyYAML reads a bare `on:` key as the boolean True (YAML 1.1).
+        if "on" in document:
+            triggers = document["on"]
+        elif True in document:
+            triggers = document[True]
+        else:
+            triggers = None
+        if isinstance(triggers, (dict, list)):
+            has_pull_request = "pull_request" in triggers
+        else:
+            has_pull_request = triggers == "pull_request"
+        if not has_pull_request:
+            fail(f"publication: true requires pull_request in on: of {workflow_path}; add pull_request to the calling workflow")
+        PY_WORKFLOW
+          # END publication-trigger
+        fi
         # BEGIN scope
         # gitleaks reports nothing found when git refuses its range, so both ends are resolved first.
         SCOPE=()

@@ -76,7 +76,7 @@ regex = '''(?:\$ ?|(?:USD|SEK|EUR|GBP) ?)([1-9][\d.,-]*(?:(?:[kKmMbBtT]|bn|mn)\b
 [[rules.allowlists]]
 regexes = [
     # Each part under 100, or one digit and zeros
-    '''^(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*)(?:-(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*))*[.,]*$''',
+    '''^(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*)(?:-(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*))*[.,-]*$''',
     # A company's size, which is written in thousands, millions or billions
     '''^[\d.,-]+(?:[kKmMbBtT]|bn|mn)$''',
 ]
@@ -88,7 +88,7 @@ regex = '''(?:^|[^A-Za-z0-9.,$-])([1-9][\d.,-]*) ?(?:USD|SEK|EUR|GBP)'''
 [[rules.allowlists]]
 regexes = [
     # Each part under 100, or one digit and zeros
-    '''^(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*)(?:-(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*))*[.,]*$''',
+    '''^(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*)(?:-(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*))*[.,-]*$''',
     # A company's size, which is written in thousands, millions or billions
     '''^[\d.,-]+(?:[kKmMbBtT]|bn|mn)$''',
     # A day

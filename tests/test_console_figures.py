@@ -155,10 +155,21 @@ def test_query_without_exactly_one_row_and_the_declared_width_is_unread(console,
 
 def test_a_document_without_rows_does_not_make_an_empty_table(console):
     console.put("facts.json", {"total": 0})
-    console.text["index.md"] = tiles(("Document", "0"), ("Rows", "0"))
-    assert console.run(figure("SELECT json_extract(j, '$.total') FROM facts_doc", label="Document"),
-                       figure("SELECT count(*) FROM facts", label="Rows")) == 1
-    assert [(row["label"], row["outcome"]) for row in console.rows()] == [("Rows", "unread")]
+    console.text["home"] = tiles(("Document", "0"), ("Rows", "0"))
+    document = figure("SELECT json_extract(j, '$.total') FROM facts_doc", label="Document", page="home")
+    rows = figure("SELECT count(*) FROM facts", label="Rows", page="home")
+    assert console.run(document, rows) == 1
+    [row] = console.rows()
+    assert (row["label"], row["outcome"], row["kind"]) == ("Rows", "unread", "unread")
+
+    console.put("facts.json", {"total": 0, "rows": [{}]})
+    assert console.run(document, rows) == ATTENTION_EXIT
+    [row] = console.rows()
+    assert (row["kind"], row["item"]) == ("wrong", "home: Rows")
+
+    console.put("facts.json", {"total": 0, "rows": []})
+    assert console.run(document, rows) == 0
+    assert console.rows() == []
 
 
 def test_a_moving_figure_recovers_and_a_persistent_mismatch_is_reported_once(console, monkeypatch):

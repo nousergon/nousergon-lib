@@ -893,6 +893,19 @@ wheels = [
 ]
 
 [[package]]
+name = "kingfisher-bin"
+version = "2.25.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f2/a3/10ff89588388a3159814281c0dcc61b7f4f281b0d3467d4672899fbfcae5/kingfisher_bin-2.25.0-py3-none-macosx_10_9_x86_64.whl", hash = "sha256:e57939c87fd3ea93e3905cf12f39fc5f378488059bd25e2a5d55f9eb75fed620", size = 10119286, upload-time = "2026-12-22T10:24:43.432Z" },
+    { url = "https://files.pythonhosted.org/packages/f2/95/b53061f52646eb779f57c17e9c468e82d0834e53b6f63c2910b4acfa876e/kingfisher_bin-2.25.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:e44afec90d969ca64ffa250651f2a3b3241396f1543f87bbee902e68859255dd", size = 9279210, upload-time = "2026-12-22T10:24:45.857Z" },
+    { url = "https://files.pythonhosted.org/packages/90/8f/5b830dcca8ab644cc9a2e33945cc2e638d2c83d502d9aa8e7c80b408ae41/kingfisher_bin-2.25.0-py3-none-manylinux_2_17_aarch64.musllinux_1_2_aarch64.whl", hash = "sha256:24de6ce78c64a0fcaeb5623843f7aaa67ae77b994337346441e2558b22257eaa", size = 10489252, upload-time = "2026-12-22T10:24:47.736Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/af/6279da1149b8e19f98ed9bce63b47fdd8480b432ae0c9c16a6a0350181cc/kingfisher_bin-2.25.0-py3-none-manylinux_2_17_x86_64.musllinux_1_2_x86_64.whl", hash = "sha256:05f8f86066a1f3056a36f6f20bebff13891ec8f960655e017ddf2d123496f95a", size = 11050983, upload-time = "2026-12-22T10:24:49.76Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/d0/805a401dfb1f4a1935683dacdab6a470a1e5ef7c0d9340d3aaeac2b8efaf/kingfisher_bin-2.25.0-py3-none-win_amd64.whl", hash = "sha256:ab44490102fcb7c943053e07a87a8ab1144655338ef5e6ca142f6d707a310fb4", size = 11101293, upload-time = "2026-12-22T10:24:51.977Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/38/17118e5a44758639b7d35c1a77eba19b5cc0a6cb5f2539acb026c9145d16/kingfisher_bin-2.25.0-py3-none-win_arm64.whl", hash = "sha256:73fedc607934abf8479c15a6ebc56142a41460e16768941e1b1a40f371ab2838", size = 9764164, upload-time = "2026-12-22T10:24:53.846Z" },
+]
+
+[[package]]
 name = "krepis"
 version = "0.59.243"
 source = { registry = "https://pypi.org/simple" }
@@ -1160,6 +1173,7 @@ source = { editable = "." }
 dependencies = [
     { name = "boto3" },
     { name = "cronsim" },
+    { name = "cryptography" },
     { name = "krepis" },
     { name = "pydantic" },
     { name = "pyyaml" },
@@ -1184,6 +1198,7 @@ costs-ledger = [
 ]
 dev = [
     { name = "hypothesis" },
+    { name = "kingfisher-bin" },
     { name = "markdown-it-py" },
     { name = "moto" },
     { name = "pyarrow" },
@@ -1224,9 +1239,11 @@ requires-dist = [
     { name = "arcticdb", marker = "extra == 'arcticdb'", specifier = ">=6.11,<7" },
     { name = "boto3", specifier = ">=1.35.69" },
     { name = "cronsim", specifier = ">=2.6" },
+    { name = "cryptography", specifier = ">=42" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.0" },
     { name = "jsonschema", marker = "extra == 'contracts'", specifier = ">=4.21" },
     { name = "jsonschema", marker = "extra == 'gates'", specifier = ">=4.21" },
+    { name = "kingfisher-bin", marker = "extra == 'dev'", specifier = "==2.25.0" },
     { name = "krepis", specifier = ">=0.59.240" },
     { name = "markdown-it-py", marker = "extra == 'pr-body'", specifier = ">=3.0" },
     { name = "moto", marker = "extra == 'dev'", specifier = ">=5.0" },

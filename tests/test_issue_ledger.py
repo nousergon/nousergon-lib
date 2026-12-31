@@ -21,7 +21,8 @@ from moto import mock_aws
 from pydantic import ValidationError
 
 from nousergon_lib import issue_ledger
-from nousergon_lib.run_check import Measurement
+from nousergon_lib.fleet_check_result import key_for
+from nousergon_lib.run_check import Measurement, rows_key, store_rows
 
 T0 = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 SETTINGS = issue_ledger.Settings.model_validate({
@@ -43,13 +44,14 @@ def with_share(**share: object) -> issue_ledger.Settings:
     return issue_ledger.Settings.model_validate({**SETTINGS.model_dump(), "share": {
         "author": "app/some-bot", "left_out_repos": ["old"], "left_out_titles": ["skip me"], **share}})
 
-
-REVIEW_LABEL, REVIEWER = "review: please / now", "judge[bot]"
+GOAL = "## Goal\n\nIt works."
+REVIEW_LABEL = "review: please / now"
+REVIEW_KEY = "reviewer/items.json"
 
 
 def with_reviews(settings: issue_ledger.Settings = SETTINGS, hours: float = 3) -> issue_ledger.Settings:
     return issue_ledger.Settings.model_validate({**settings.model_dump(), "reviews": {
-        "label": REVIEW_LABEL, "reviewer": REVIEWER, "hours": hours}})
+        "key": REVIEW_KEY, "hours": hours}})
 
 
 def write_record(key: str, payload: object) -> None:
@@ -71,14 +73,16 @@ class World:
         self.broken = ""
         self.asked: list[str] = []
         self.children: dict[int, list[dict[str, Any]]] = {}
+        self.milestones: list[dict[str, Any]] = []
+        self.cycles: list[list[dict[str, Any]]] = []
+        self.sprints: list[list[dict[str, Any]]] = []
         self.plans: list[list[dict[str, Any]]] = []
         self.paths: list[list[dict[str, Any]]] = []
         self.merges: list[Any] = []
+        self.live: list[list[dict[str, Any]]] = []
+        self.comparisons: dict[str, str] = {}
         self.shares: list[list[dict[str, Any]]] = []
         self.reviews: list[list[dict[str, Any]]] = []
-        self.pulls: dict[tuple[str, int], dict[str, Any]] = {}
-        self.pushes: dict[tuple[str, str], list[dict[str, str]]] = {}
-        self.votes: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.incomplete = False
         self.incomplete_counts = False
         self.priorities: str | None = "Not a rank: #1\n"
@@ -99,20 +103,10 @@ class World:
                 {"event": "cross-referenced", "created_at": iso(self.now), "source": {"type": "issue", "issue": item}})
         return item
 
-    def request(self, repo: str, number: int, *, body: str = "", draft: bool = False, fork: bool = False) -> dict[str, Any]:
+    def request(self, repo: str, number: int, *, body: str = "") -> dict[str, Any]:
         item = self.add(repo, number, body=body, pull=True)
         self.label(item, REVIEW_LABEL)
-        home = {"full_name": f"example/{repo}"}
-        self.pulls[repo, number] = {"draft": draft, "base": {"repo": home},
-                                    "head": {"ref": f"topic/{number}", "repo": {"full_name": f"fork/{repo}"} if fork else home}}
-        self.push(repo, number, "1" * 40)
         return item
-
-    def push(self, repo: str, number: int, sha: str) -> None:
-        head = self.pulls[repo, number]["head"]
-        head["sha"] = sha
-        self.pushes.setdefault((repo, head["ref"]), []).insert(0, {"after": sha, "timestamp": iso(self.now)})
-        self.items[repo, number]["updated_at"] = iso(self.now)
 
     def event(self, item: dict[str, Any], kind: str, **fields: object) -> None:
         item["updated_at"] = iso(self.now)
@@ -134,6 +128,13 @@ class World:
         self.event(item, "closed")
 
     def _search(self, query: str) -> list[dict[str, Any]]:
+        if milestone := re.search(r'milestone:"([^"]+)"', query):
+            return [item for item in self.items.values() if "pull_request" not in item
+                    and (item["milestone"] or {}).get("title") == milestone[1]]
+        if "no:milestone" in query:
+            assert "label:ad-hoc" in query and "is:open" in query
+            return [item for item in self.items.values() if not item["milestone"] and item["state"] == "open"
+                    and "pull_request" not in item and {"name": "ad-hoc"} in item["labels"]]
         span = re.search(r"merged:(\S+)", query)
         assert span
         window = span[1]
@@ -145,12 +146,15 @@ class World:
             def within(when: str) -> bool:
                 return start <= when <= end
         repos = set(re.findall(r"-repo:\S+/([^\s]+)", query))
+        only = re.search(r"^repo:(\S+)", query)
         phrases = [phrase.lower() for phrase in re.findall(r'NOT "([^"]*)"', query)]
         author = re.search(r"\bauthor:(\S+)", query)
         found = []
         for item in self.items.values():
             merged_at = (item.get("pull_request") or {}).get("merged_at") or ""
             if not merged_at or not within(merged_at):
+                continue
+            if only and not item["repository_url"].endswith("/" + only[1]):
                 continue
             if item["repository_url"].rsplit("/", 1)[-1] in repos:
                 continue
@@ -165,6 +169,10 @@ class World:
         self.asked.append(path)
         if self.broken and self.broken in path:
             raise urllib.error.HTTPError(path, 502, "secret text", Message(), None)
+        if pull := re.fullmatch(r"/repos/example/(\w+)/pulls/(\d+)", path):
+            return {"merge_commit_sha": f"{int(pull[2]):040x}"}, ""
+        if "/compare/" in path:
+            return {"status": self.comparisons[path]}, ""
         if path == "/repos/example/plans/contents/order.md":
             if self.priorities is None:
                 raise urllib.error.HTTPError(path, 404, "secret text", Message(), None)
@@ -178,37 +186,18 @@ class World:
                 return {"incomplete_results": self.incomplete or self.incomplete_counts,
                         "total_count": len(self._search(query)), "items": []}, ""
             return {"incomplete_results": self.incomplete, "items": self._search(query)}, ""
+        if path.startswith("/repos/example/plans/milestones?"):
+            return self.milestones, ""
         repo = path.split("/")[3]
-        route, _, query_string = path.partition("?")
-        params = urllib.parse.parse_qs(query_string)
-        if pull := re.fullmatch(r"/repos/example/\w+/pulls/(\d+)", route):
-            key = (repo, int(pull[1]))
-            item = self.items[key]
-            return {**self.pulls[key], "state": item["state"], "labels": item["labels"]}, ""
-        if route.endswith("/activity"):
-            ref = params["ref"][0].removeprefix("refs/heads/")
-            return self.pushes[repo, ref], ""
-        if detail := re.fullmatch(r"/repos/example/\w+/(issues|pulls)/(\d+)/(events|reviews)", route):
-            key = (repo, int(detail[2]))
-            found = self.events[self.items[key]["node_id"]] if detail[3] == "events" else self.votes.get(key, [])
-            return self.review_page(route, params, found)
-        if "labels" in params:
-            found = [item for (name, _), item in self.items.items() if name == repo and item["state"] == params["state"][0]
-                     and set(params["labels"][0].split(",")) <= {label["name"] for label in item["labels"]}]
-            return self.review_page(route, params, found)
         since = re.search(r"since=([^\s&]+)", path)
         found = [item for (name, _), item in self.items.items() if name == repo
                  and ("state=all" in path or f"state={item['state']}" in path) and (not since or item["updated_at"] >= since[1])]
+        if "labels=sprint" in path:
+            found = [item for item in found if {"name": "sprint"} in item["labels"]]
         if children := re.search(r"/repos/example/plans/issues/(\d+)/sub_issues", path):
             found = self.children.get(int(children[1]), [])
         first, page = path.endswith("page=2"), found[1:] if path.endswith("page=2") else found[:1]
         return page, "" if first or len(found) < 2 else f'<{path}&page=2>; rel="next"'
-
-    @staticmethod
-    def review_page(route: str, params: dict[str, list[str]], found: list[dict[str, Any]]) -> tuple[object, str]:
-        page = int(params["page"][0])
-        next_query = urllib.parse.urlencode({**params, "page": [str(page + 1)]}, doseq=True)
-        return found[page - 1:page], f'<https://api.github.com{route}?{next_query}>; rel="next"' if page < len(found) else ""
 
     def urlopen(self, request: Any, *, absent_ok: bool) -> io.BytesIO:
         assert absent_ok
@@ -246,9 +235,9 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.setattr(issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
-    def store_rows(_id: str, rows: Any, *, name: str = "rows", **_: object) -> None:
-        {"rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
-    monkeypatch.setattr(issue_ledger, "store_rows", store_rows)
+    def capture(_id: str, rows: Any, *, name: str = "rows", **_: object) -> None:
+        {"live": world.live, "cycle": world.cycles, "sprints": world.sprints, "rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
+    monkeypatch.setattr(issue_ledger, "store_rows", capture)
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
         {"full_name": f"example/{name}", "name": name, "archived": name in world.archived} for name in ("a", "b", "plans", "old", "past")])
     return world
@@ -461,6 +450,41 @@ def test_a_reopened_issue_stays_done(world: World, ledger: Ledger) -> None:
                                  ("waiting", "waiting"), ("waiting", "done")]
 
 
+def test_an_issue_closed_as_not_planned_without_a_comment_waits_for_proof(world: World, ledger: Ledger) -> None:
+    item = world.add("a", 1)
+    world.label(item, "started")
+    ledger.run()
+    world.close(item, reason="not_planned")
+    ledger.run()
+    assert ledger.items() == {"a#1": ("dropped", None, item["html_url"])}
+    assert ledger.ask("SELECT reason FROM console.issue_item") == [("no reason given",)]
+
+
+@pytest.mark.parametrize(("reason", "children", "waits_for"), [
+    ("not_planned", 0, None), ("not_planned", 2, None), ("duplicate", 2, None),
+    ("completed", 2, "its open sub-issues"), ("completed", 0, "proof")])
+def test_a_dropped_issue_waits_like_a_completed_one(world: World, reason: str, children: int, waits_for: str | None) -> None:
+    item = world.add("plans", 1)
+    item["sub_issues_summary"]["total"] = children
+    world.label(item, "started")
+    world.close(item, reason=reason)
+    past = issue_ledger.history(world.events[item["node_id"]], SETTINGS)
+    result = issue_ledger.stand(issue_ledger.thing(item), past, [], None, past.starts, None, SETTINGS, world.now)
+    assert (result.state, result.waits_for, result.evidence) == (
+        ("waiting", waits_for, None) if waits_for else ("dropped", None, item["html_url"]))
+
+
+def test_a_drop_comment_is_lost_when_sub_issues_are_open(world: World) -> None:
+    item = world.add("plans", 1)
+    item["sub_issues_summary"]["total"] = 2
+    world.label(item, "started")
+    world.close(item, reason="not_planned")
+    world.say(item, "Dropped: vendor has no data")
+    past = issue_ledger.history(world.events[item["node_id"]], SETTINGS)
+    result = issue_ledger.stand(issue_ledger.thing(item), past, [], None, past.starts, None, SETTINGS, world.now)
+    assert (result.state, result.waits_for, result.evidence) == ("dropped", None, f"{item['html_url']}#said")
+
+
 def test_a_remark_or_an_outsider_ends_an_issue(world: World, ledger: Ledger) -> None:
     thanked, outside, late = (world.add("a", number) for number in range(1, 4))
     for item in (thanked, outside, late):
@@ -475,7 +499,7 @@ def test_a_remark_or_an_outsider_ends_an_issue(world: World, ledger: Ledger) -> 
     world.say(thanked, "Thanks!")
     world.say(late, "Dropped: the vendor does it now.")
     ledger.run()
-    assert ledger.items() == {"a#1": ("waiting", "proof", None), "a#2": ("waiting", "proof", None),
+    assert ledger.items() == {"a#1": ("dropped", None, thanked["html_url"]), "a#2": ("waiting", "proof", None),
                               "a#3": ("dropped", None, f"{late['html_url']}#said")}
 
 
@@ -504,9 +528,16 @@ def test_a_pull_request_ends_issues_that_it_did_not_finish(world: World, ledger:
 def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(world: World, ledger: Ledger) -> None:
     ledger.run()
     assert world.plans == [[]]
-    track, old, held, idle = world.add("plans", 1), world.add("plans", 2), world.add("b", 1), world.add("a", 1)
+    track, old, held, idle = world.add("plans", 1), world.add("plans", 2, body=GOAL), world.add("b", 1), world.add("a", 1)
     track["milestone"] = {"title": "Week 1", "due_on": "2027-01-07T08:00:00Z"}
     track["user"] = {"login": "helper"}
+    track["body"] = ("## Goal\r\n\r\nIt runs alone.\r\nMore words.\r\n\r\n## Priorities\r\n- [ ] The first\r\n- [x] The second\r\n"
+                     "- [X] The third (dropped: not needed)\r\n- a note\r\n\r\n## Done when\r\n- [ ] Not a priority\r\n")
+    world.label(track, "focus")
+    # An ordinary issue that only names its track is no track.
+    named = world.add("plans", 3, body="## Files\n\n- one")
+    for name in ("focus", "track:console"):
+        world.label(named, name)
     for item in (track, old):
         world.label(item, "track:console")
     world.close(old)
@@ -535,7 +566,9 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
     item = {"table": "item", "track": "plans#1"}
     assert world.plans[-1] == [
         {"table": "track", "track": "plans#1", "title": "plans 1", "url": track["html_url"], "state": "open",
-         "due": "2027-01-07", "milestone": "Week 1", "rank": 2, "most": 15, "open": 2, "opened_7d": 4, "closed_7d": 2, "overdue": 0,
+         "due": "2027-01-07", "milestone": "Week 1", "rank": 2, "goal": "It runs alone.", "focus": True,
+         "priorities": [{"text": "The first", "state": "open"}, {"text": "The second", "state": "done"},
+                        {"text": "The third (dropped: not needed)", "state": "dropped"}], "most": 15, "open": 2, "opened_7d": 4, "closed_7d": 2, "overdue": 0,
          "no_finish_line": 1},
         {**item, "item": "b#1", "title": "b 1", "url": held["html_url"], "order": 1, "state": "waiting",
          "waits_for": "the vendor", "blocked_by": [], "owner": "bob", "until": "2027-02-28", "moved_at": "2026-12-01T14:00:00+00:00"},
@@ -547,7 +580,7 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
          "waits_for": "proof: it was closed without the ledger", "blocked_by": [], "owner": None, "until": None,
          "moved_at": "2026-12-01T14:00:00+00:00"},
         {"table": "track", "track": "plans#2", "title": "plans 2", "url": old["html_url"], "state": "closed",
-         "due": None, "milestone": None, "rank": 1, "most": 15, "open": 0, "opened_7d": 0, "closed_7d": 0, "overdue": 0,
+         "due": None, "milestone": None, "rank": 1, "goal": "It works.", "focus": False, "priorities": None, "most": 15, "open": 0, "opened_7d": 0, "closed_7d": 0, "overdue": 0,
          "no_finish_line": 0}]
     # Each plan item's whole path, for the console's one-click view of it.
     assert [(row["seq"], row["from"], row["to"], row["waits_for"]) for row in world.paths[-1] if row["item"] == "b#1"] == [
@@ -557,7 +590,7 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
 
 
 def test_ranks_the_token_cannot_read_show_as_unknown_not_as_unlisted(world: World, ledger: Ledger) -> None:
-    world.label(world.add("plans", 1), "track:console")
+    world.label(world.add("plans", 1, body=GOAL), "track:console")
     world.priorities = None
     books = ledger.run()["books"]
     assert books.detail is not None and "the tracks' ranks can't be read" in books.detail
@@ -573,6 +606,115 @@ def test_a_merged_pull_request_is_missing_from_the_last_24_hours(world: World, l
     _ = ledger.run(5)
     assert [[row["repo"] for row in rows] for rows in world.merges] == [["example/a"], ["example/b", "example/a"], ["example/b"]]
     assert world.merges[-1][0]["merged_at"] == pulls[1]["pull_request"]["merged_at"]
+
+
+def with_deploys(*products: str) -> issue_ledger.Settings:
+    return issue_ledger.Settings.model_validate({**SETTINGS.model_dump(), "deploys": {
+        f"deploy-{name}": {"product": name, "repo": "example/a", "package": "example"} for name in products}})
+
+
+def deployed(version: str, activated: datetime) -> dict[str, Any]:
+    return {"ran_at": iso(datetime.now(timezone.utc)), "cadence_minutes": 10,
+            "release": {"package": "example", "version": version}, "live_since": iso(activated)}
+
+
+def live_pass(world: World, settings: issue_ledger.Settings, hours: float = 1) -> Measurement:
+    world.now += timedelta(hours=hours)
+    books = issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)[0]
+    store_rows("issue-ledger", world.live[-1], name="live", bucket="bucket", now=world.now, publish=True)
+    return books
+
+
+@mock_aws
+def test_a_rollback_resets_the_activation_of_an_unaffected_product(world: World) -> None:
+    settings = with_deploys("one", "two")
+    first = datetime.now(timezone.utc) - timedelta(days=2)
+    world.now = first - timedelta(days=46)
+    world.close(world.add("a", 4, pull=True), merged=True)
+    world.now = first - timedelta(hours=2)
+    world.add("a", 1)
+    world.close(world.add("a", 2, body="Closes #1", pull=True), merged=True)
+    world.close(world.add("b", 3, pull=True), merged=True)
+    compare = f"/repos/example/a/compare/{2:040x}...v"
+    world.comparisons = {compare + "1.0.0": "identical", compare + "1.0.1": "ahead", compare + "0.9.0": "behind"}
+    for check in settings.deploys:
+        write_record(key_for(check), deployed("1.0.0", first))
+    assert live_pass(world, settings, 2 + 1 / 3).state == "ok"
+    row, = world.live[-1]
+    assert (row["repo"], row["pull"], row["issues"], row["merged_at"]) == ("example/a", 2, ["a#1"], iso(first - timedelta(hours=2)))
+    assert [p["live_since"] for p in row["products"]] == [iso(first)] * 2
+    for name, version in (("one", "0.9.0"), ("two", "1.0.1")):
+        write_record(key_for(f"deploy-{name}"), deployed(version, world.now))
+    live_pass(world, settings, 25)
+    live_pass(world, settings)
+    assert not world.merges[-1]
+    one, two = world.live[-1][0]["products"]
+    assert not one["unknown"] and one["live_since"] is one["proven_since"] is None
+    assert two["live_since"] == iso(first)
+    write_record(key_for("deploy-one"), deployed("1.0.0", world.now))
+    live_pass(world, settings)
+    assert world.live[-1][0]["products"][0]["live_since"] == iso(world.now - timedelta(hours=1))
+    assert sorted(path for path in world.asked if "/compare/" in path) == sorted(world.comparisons)
+    assert sum("repo:example/a " in urllib.parse.unquote(path) for path in world.asked) == 4
+
+
+@mock_aws
+def test_a_failed_lookup_loses_proof_or_is_cached_as_an_exclusion(world: World) -> None:
+    settings = with_deploys("one")
+    first = world.now = datetime.now(timezone.utc) - timedelta(days=1)
+    for number in (1, 2):
+        world.close(world.add("a", number, pull=True), merged=True)
+        for version in ("1.0.0", "1.0.1"):
+            world.comparisons[f"/repos/example/a/compare/{number:040x}...v{version}"] = "ahead"
+    key = key_for("deploy-one")
+    write_record(key, deployed("1.0.0", first))
+    live_pass(world, settings)
+    write_record(key, b"secret text")
+    for failure in ("", "/compare/", "/pulls/"):
+        world.broken = failure
+        books = live_pass(world, settings)
+        assert books.state == "attention" and "secret text" not in books.detail and "," not in books.detail
+        for row in world.live[-1]:
+            product, = row["products"]
+            assert product["unknown"] and product["live_since"] is None and product["proven_since"] == iso(first)
+        write_record(key, deployed("1.0.1", world.now))
+    world.broken = ""
+    assert live_pass(world, settings).state == "ok"
+    assert all(row["products"][0]["live_since"] == iso(first) for row in world.live[-1])
+    del world.items["a", 1]
+    with pytest.raises(ValueError, match="omitted"):
+        live_pass(world, settings)
+    write_record(rows_key("issue-ledger", "live"), b"broken")
+    with pytest.raises(ValidationError):
+        live_pass(world, settings)
+
+
+@mock_aws
+def test_a_stale_or_wrong_release_reads_as_live_or_a_legacy_record_alarms(world: World) -> None:
+    settings = with_deploys("one")
+    world.now = datetime.now(timezone.utc) - timedelta(hours=1)
+    world.close(world.add("a", 1, pull=True), merged=True)
+    world.comparisons[f"/repos/example/a/compare/{1:040x}...v1.0.0"] = "diverged"
+    now = datetime.now(timezone.utc)
+    record = deployed("1.0.0", now - timedelta(minutes=30))
+    # The deploy ran after the ledger started, and its explicit deadline overrides cadence.
+    record.update(ran_at=iso(now - timedelta(minutes=15)), valid_until=iso(now + timedelta(minutes=5)))
+    write_record("other", {})
+    for change in (None, {"check_id": "other"}, {"valid_until": iso(now - timedelta(minutes=1))}, {"valid_until": None},
+                   {"live_since": iso(now + timedelta(hours=1))}, {"ran_at": iso(now + timedelta(minutes=6)),
+                    "valid_until": iso(now + timedelta(hours=1))},
+                   {"release": {"package": "other", "version": "1.0.0"}}, {"live_since": "bad"}, {}):
+        if change is not None:
+            write_record(key_for("deploy-one"), {**record, **change})
+        books = issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)[0]
+        product, = world.live[-1][0]["products"]
+        assert product["live_since"] is None and product["unknown"] == (change != {})
+        assert books.state == ("ok" if change == {} else "attention")
+    write_record(key_for("deploy-one"), {"ran_at": iso(now - timedelta(minutes=15)), "cadence_minutes": 10})
+    assert issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)[0].state == "attention"
+    write_record(key_for("deploy-one"), {"ran_at": iso(now), "cadence_minutes": 10})
+    books = issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)[0]
+    assert books.state == "ok" and world.live[-1][0]["products"][0]["unknown"]
 
 
 def test_the_share_of_a_day_counts_what_was_left_out(world: World, ledger: Ledger) -> None:
@@ -630,16 +772,25 @@ def test_a_ledger_without_reviews_reads_and_measures_nothing_more(world: World) 
 
 
 @pytest.mark.parametrize("invalid", [{"hours": 0}, {"hours": -1}, {"hours": float("inf")}, {"hours": True},
-                                      {"hours": "3"}, {"hours": None}, {"label": ""}, {"reviewer": ""}, {"other": 1}])
+                                      {"hours": "3"}, {"hours": None}, {"key": ""}, {"label": "old"}, {"other": 1}])
 def test_invalid_review_settings_do_not_silently_disable_the_alarm(invalid: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
-        issue_ledger.Reviews.model_validate({"label": REVIEW_LABEL, "reviewer": REVIEWER, "hours": 3, **invalid})
+        issue_ledger.Reviews.model_validate({"key": REVIEW_KEY, "hours": 3, **invalid})
     with pytest.raises(ValidationError):
-        issue_ledger.Reviews.model_validate({"label": REVIEW_LABEL, "reviewer": REVIEWER})
+        issue_ledger.Reviews.model_validate({"key": REVIEW_KEY})
 
 
-def test_reviews_are_lost_on_later_pages_or_shown_on_only_one_of_the_items_they_name(world: World) -> None:
-    track = world.add("plans", 1)
+def review(item: str, taken: datetime, **fields: object) -> dict[str, object]:
+    return {"table": "issue", "item": item, "stage": "reviewing", "taken": iso(taken), **fields}
+
+
+def write_reviews(now: datetime, *rows: dict[str, object]) -> None:
+    write_record(REVIEW_KEY, {"ran_at": iso(now), "rows": rows})
+
+
+@mock_aws
+def test_reviews_are_shown_on_only_one_of_the_items_they_name(world: World) -> None:
+    track = world.add("plans", 1, body=GOAL)
     world.label(track, "track:work")
     first, second, unrelated = (world.add("a", number) for number in range(1, 4))
     track["sub_issues_summary"]["total"] = 3
@@ -649,12 +800,9 @@ def test_reviews_are_lost_on_later_pages_or_shown_on_only_one_of_the_items_they_
     world.now += timedelta(hours=1)
     world.request("a", 5, body="Closes #1")
     world.request("b", 1)
-    world.request("a", 6, draft=True)
-    world.request("a", 7, fork=True)
-    world.add("a", 8, pull=True)
-    world.request("old", 1)
-    world.request("past", 1)
     world.now = T0 + timedelta(hours=3)
+    write_reviews(world.now, review("example/b#1", T0 + timedelta(hours=1)),
+                  review("example/a#4", T0, commit="1" * 40), review("example/a#5", T0 + timedelta(hours=1)))
 
     counted = {one.key: one for one in issue_ledger.measure(with_reviews(), "issue-ledger", "console", "bucket", False, world.now)}
     assert (counted["open_reviews"].value, counted["oldest_review_hours"].state, counted["oldest_review_hours"].value) == (3, "ok", 3)
@@ -665,69 +813,96 @@ def test_reviews_are_lost_on_later_pages_or_shown_on_only_one_of_the_items_they_
     assert world.reviews[-1][-1]["items"] == []
     assert [(row["item"], row["review_since"], row["review_url"]) for row in world.plans[-1] if row["table"] == "item"] == [
         ("a#1", T0.isoformat(), older["html_url"]), ("a#2", T0.isoformat(), older["html_url"]), ("a#3", None, None)]
-    assert not any("labels=" in path and ("/old/" in path or "/past/" in path) for path in world.asked)
-    assert any(f"labels={urllib.parse.quote(REVIEW_LABEL, safe='')}" in path for path in world.asked)
+    assert not any("labels=" in path or "/pulls/" in path or "/activity?" in path for path in world.asked)
 
 
-@pytest.mark.parametrize("vote", ["APPROVED", "CHANGES_REQUESTED"])
-def test_an_answered_review_stays_open_or_its_next_commit_inherits_the_wait(world: World, vote: str) -> None:
+@mock_aws
+def test_an_ended_review_with_its_label_still_on_is_not_counted_as_waiting(world: World) -> None:
     world.request("a", 1)
-    settings = with_reviews()
-    world.now += timedelta(minutes=10)
-    world.votes["a", 1] = [{"user": {"login": REVIEWER}, "state": vote, "commit_id": "1" * 40, "submitted_at": iso(world.now)}]
-    measured = issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)
+    world.now += timedelta(hours=24)
+    write_reviews(world.now, review("example/a#1", T0, ended=iso(T0 + timedelta(hours=1))))
+    measured = issue_ledger.measure(with_reviews(), "issue-ledger", "console", "bucket", False, world.now)
     assert world.reviews[-1] == []
-    assert {one.key: one.value for one in measured}["open_reviews"] == 0
-    world.now += timedelta(minutes=10)
-    world.push("a", 1, "2" * 40)
-    issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now - timedelta(seconds=1))
-    assert [(row["asked"], row["commit"], row["hours"]) for row in world.reviews[-1]] == [(world.now.isoformat(), "2" * 40, 0.0)]
+    assert [one.value for one in measured if one.key in issue_ledger.REVIEW_KEYS] == [0, 0]
 
 
+@mock_aws
+def test_seven_hours_reviewing_counts_from_taken_even_without_a_label(world: World) -> None:
+    world.now += timedelta(hours=7)
+    ran_at = world.now - timedelta(minutes=30)
+    write_reviews(ran_at, review("example/a#1", T0, ended=None),
+                  review("example/a#2", T0 - timedelta(hours=1), stage="drafting"), {"table": "summary"})
+    measured = issue_ledger.measure(with_reviews(), "issue-ledger", "console", "bucket", False, world.now)
+    counted = {one.key: one for one in measured}
+    assert counted["open_reviews"].value == 1
+    assert counted["oldest_review_hours"].observed_at == ran_at
+    assert (counted["oldest_review_hours"].value, counted["oldest_review_hours"].state) == (7, "attention")
+
+
+@mock_aws
 def test_a_wait_just_over_the_limit_is_rounded_away_or_the_alarm_hides_late_pulls(world: World) -> None:
-    for number in reversed(range(1, issue_ledger.NAMED + 3)):
-        world.request("a", number)
-        world.now += timedelta(seconds=1)
-    measured = issue_ledger.measure(with_reviews(), "issue-ledger", "console", "bucket", False,
-                                    world.now + timedelta(hours=3))
+    world.now += timedelta(hours=3)
+    write_reviews(world.now, *(review(f"example/a#{number}", T0 - timedelta(seconds=number))
+                               for number in range(1, issue_ledger.NAMED + 3)))
+    measured = issue_ledger.measure(with_reviews(), "issue-ledger", "console", "bucket", False, world.now)
     oldest = next(one for one in measured if one.key == "oldest_review_hours")
     names = ", ".join(f"example/a#{number}" for number in range(issue_ledger.NAMED + 2, 2, -1))
     assert (oldest.state, oldest.value, oldest.detail) == ("attention", 3, f"waited more than 3 hours for a review: {names} and 2 more")
 
 
-@pytest.mark.parametrize("failure", ["list", "number", "kind", "pull", "events"])
+@pytest.mark.parametrize("record", [
+    {"ran_at": iso(T0), "rows": None},
+    {"ran_at": iso(T0), "rows": [review("example/a#1", T0 + timedelta(hours=1))]},
+    {"ran_at": iso(T0), "rows": [review("example/a#1", T0), None]},
+    {"ran_at": iso(T0 - timedelta(hours=2)), "rows": []},
+    {"ran_at": iso(T0), "rows": [review("example/a#1", T0), {"table": "issue"}]},
+    {"ran_at": iso(T0), "rows": [review("example/a#1", T0, ended="bad")]},
+    {"ran_at": iso(T0), "rows": [review("example/a#1", T0, ended=iso(T0 - timedelta(hours=1)))]},
+    {"ran_at": iso(T0), "rows": [review("example/a#1", T0, stage="reviewing ")]},
+    {"ran_at": iso(T0), "rows": [review("example/a#1", T0, commit="secret text")]},
+    {"ran_at": iso(T0), "rows": [review("bad", T0)]},
+    {"ran_at": iso(T0), "rows": [review("example/a#1", T0) | {"taken": None}]},
+])
+@mock_aws
 def test_a_failed_review_read_replaces_good_rows_or_advances_the_ledger(
-    world: World, monkeypatch: pytest.MonkeyPatch, failure: str,
+    world: World, monkeypatch: pytest.MonkeyPatch, record: object,
 ) -> None:
-    item = world.request("a", 1)
-    if failure == "events":
-        world.broken = "/events?"
-    elif failure == "pull":
-        world.pulls["a", 1]["head"]["sha"] = None
-    elif failure == "number":
-        item["number"] = None
-    elif failure == "kind":
-        del item["pull_request"]
-    else:
-        monkeypatch.setattr(issue_ledger, "api_json", lambda *_: ({"message": "not a list"}, ""))
+    write_record(REVIEW_KEY, record)
     def unwritable(*_args: object, **_kwargs: object) -> None:
         pytest.fail("a failed review read must not connect to Postgres or publish rows")
     monkeypatch.setattr(psycopg2, "connect", unwritable)
     monkeypatch.setattr(issue_ledger, "store_rows", unwritable)
     monkeypatch.setenv("DATABASE_URL", "unused")
-    with pytest.raises({"list": ValidationError, "number": TypeError, "kind": TypeError,
-                        "pull": ValidationError, "events": urllib.error.HTTPError}[failure]):
+    with pytest.raises(ValueError):
         issue_ledger.measure(with_reviews(), "issue-ledger", "console", "bucket", True, world.now)
 
 
+@mock_aws
+def test_retry_after_a_partial_review_record_loses_or_duplicates_a_wait(world: World) -> None:
+    waiting = review("example/a#1", T0)
+    write_reviews(world.now, waiting, {"table": "issue"})
+    with pytest.raises(ValueError):
+        issue_ledger.measure(with_reviews(), "issue-ledger", "console", "bucket", False, world.now)
+    assert not world.reviews
+    write_reviews(world.now, waiting)
+    for _ in range(2):
+        measured = issue_ledger.measure(with_reviews(), "issue-ledger", "console", "bucket", False, world.now)
+        assert next(one.value for one in measured if one.key == "open_reviews") == 1
+    assert len(world.reviews[0]) == 1
+    assert world.reviews[0] == world.reviews[1]
+
+
 @pytest.mark.parametrize("enabled, broken", [(False, False), (True, False), (True, True)])
-def test_the_ledger_verdict_omits_review_measurements_or_exposes_github_errors(
+@mock_aws
+def test_the_ledger_verdict_omits_review_measurements_or_exposes_record_errors(
     world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], enabled: bool, broken: bool,
 ) -> None:
     world.now = datetime.now(timezone.utc) - timedelta(hours=4)
     world.request("a", 1)
     if broken:
-        world.broken = "/events?"
+        write_record(REVIEW_KEY, b"secret text")
+    elif enabled:
+        write_reviews(datetime.now(timezone.utc), review("example/a#1", world.now))
     settings = with_reviews() if enabled else SETTINGS
     monkeypatch.setattr(issue_ledger, "load_private", lambda _: settings.model_dump())
     assert issue_ledger.main(["--config", "ledger.yml", "--bucket", "bucket", "--cadence-minutes", "60", "--grace-minutes", "5"]) == 1
@@ -743,12 +918,15 @@ def test_the_ledger_verdict_omits_review_measurements_or_exposes_github_errors(
         assert "example/a#1" in envelope["findings"][0]["detail"]
 
 
+@mock_aws
 def test_an_untouched_review_disappears_on_the_next_run_or_duplicates_ledger_moves(world: World, ledger: Ledger) -> None:
     world.request("a", 1)
     settings = with_reviews()
+    write_reviews(world.now, review("example/a#1", world.now))
     ledger.run(settings=settings)
     moves = ledger.ask("SELECT * FROM nousergon.issue_move")
     asked = list(world.reviews[-1])
+    write_reviews(world.now, review("example/a#1", T0))
     world.now += timedelta(hours=1)
     ledger.run(hours=0, settings=settings)
     assert len(asked) == 1
@@ -770,8 +948,8 @@ def test_reviews_change_the_ledger_for_stale_claims_quiet_issues_or_waiting_comm
         world.label(world.items["b", 1], "started")
         world.label(world.items["b", 2], "started")
         stale = world.request("a", 5, body="Closes #1")
-        world.request("a", 6, body="Closes #2", draft=True)["user"] = {"login": "helper"}
-        world.request("a", 7, body="Closes #3", fork=True)["user"] = {"login": "helper"}
+        world.request("a", 6, body="Closes #2")["user"] = {"login": "helper"}
+        world.request("a", 7, body="Closes #3")["user"] = {"login": "helper"}
         world.request("b", 3, body="Closes #1")
         world.request("old", 1, body="Closes example/a#4")
         world.request("past", 1, body="Closes example/a#4")
@@ -780,12 +958,15 @@ def test_reviews_change_the_ledger_for_stale_claims_quiet_issues_or_waiting_comm
         record = {"rows": [{"table": "issue", "item": f"example/a#{number}", "taken": iso(T0), "ended": None}
                            for number in range(1, 5)]}
         write_record("claims.json", {**record, "ran_at": iso(T0)})
+        write_reviews(world.now, review("example/a#5", T0), review("example/b#3", T0))
         ledger.run(hours=0.5, settings=settings)
         first = moves()
         world.say(world.items["b", 2], "Waiting for: the vendor")
+        write_reviews(world.now + timedelta(hours=25), review("example/a#5", T0), review("example/b#3", T0))
         ledger.run(hours=25, settings=settings)
         quiet = moves()
         world.close(stale)
+        write_reviews(world.now, review("example/b#3", T0))
         ledger.run(settings=settings)
         return [first, quiet, moves()]
 
@@ -807,7 +988,7 @@ def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, l
     unmerged = world.add("a", 2, body="Tracker: none", pull=True)
     for pull in (older, merged):
         world.close(pull, merged=True)
-    track = world.add("plans", 9)
+    track = world.add("plans", 9, body=GOAL)
     world.label(track, "track:console")
     world.add("plans", 10)
     world.now += timedelta(minutes=10)
@@ -1099,7 +1280,7 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned
                  "a#3": [put("Week 2026-12-28", 0), put("Week 2026-12-28", 5)], "a#5": [],
                  "a#6": [put("Week 2026-12-28", 0)], "a#7": [put("Week 2026-12-28", 0)]}
     # plans#8 is a sub-goal under the track plans#9.
-    ancestors = {9: issue("plans", 9, {}, parent=None) | {"labels": [{"name": "track:x"}]},
+    ancestors = {9: issue("plans", 9, {}, parent=None) | {"labels": [{"name": "track:x"}], "body": GOAL},
                  8: issue("plans", 8, {}, parent="plans/issues/9"),
                  # A sub-goal in another repository, under the track.
                  70: issue("a", 70, {}, parent="plans/issues/9")}
@@ -1170,3 +1351,301 @@ def test_a_plan_start_in_lower_case_is_read_as_rfc3339_allows() -> None:
 def test_a_plan_start_is_read_in_any_line_ending() -> None:
     assert issue_ledger._starts("The plan.\r\nStarts: 2026-12-28T17:00:00Z\r\n") == datetime(  # noqa: SLF001
         2026, 12, 28, 17, tzinfo=timezone.utc)
+
+
+SPRINTS = SETTINGS.model_copy(update={"cycle_prefix": "Sprint "})
+
+
+def milestone(world: World, number: int = 1, start: datetime = T0) -> dict[str, Any]:
+    week = {"title": f"Sprint {number}", "created_at": iso(start - timedelta(days=2)),
+            "description": f"starts: {iso(start)}", "due_on": iso(start + timedelta(days=6))}
+    world.milestones.append(week)
+    return week
+
+
+def put(world: World, item: dict[str, Any], week: dict[str, Any] | None) -> None:
+    if item["milestone"]:
+        world.event(item, "demilestoned", milestone=item["milestone"])
+    item["milestone"] = week
+    if week:
+        world.event(item, "milestoned", milestone=week)
+
+
+def sprint_issue(world: World, number: int, body: str) -> dict[str, Any]:
+    text = world.add("plans", number, body=body)
+    text["title"] = "Sprint 1: this week"
+    world.label(text, "sprint")
+    return text
+
+
+def snapshots(world: World, previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    github = issue_ledger.GitHub("t")
+    weeks = issue_ledger._read_weeks(github, SPRINTS)
+    with issue_ledger.ThreadPoolExecutor(2) as pool:
+        tracks = issue_ledger.read_tracks(github, SPRINTS, world.now, pool)
+        score = issue_ledger.cycle(github, SPRINTS, pool, weeks)
+    rows = issue_ledger.sprints(github, SPRINTS, weeks, score, (track for track, _ in tracks), previous or {}, world.now, [])
+    return {**(previous or {}), **{str(row["week"]): issue_ledger._with_counts(row) for row in rows}}
+
+
+def test_focus_changes_rewrite_a_started_week_or_freeze_a_draft(world: World) -> None:
+    start = T0 + timedelta(hours=2)
+    week = milestone(world, start=start)
+    first, second = (world.add("plans", i, body=GOAL) for i in (1, 2))
+    for track in first, second:
+        world.label(track, "track:x")
+    world.label(first, "focus")
+    item = world.add("a", 1)
+    put(world, item, week)
+    draft = snapshots(world)
+    row = draft["Sprint 1"]
+    assert row["title"] is row["retro"] is row["tracks"][0]["by_sunday"] is None
+    assert row["tracks"][0]["track"] == "plans#1"
+    sprint_issue(world, 3, "## Tracks\n- plans#2: it runs alone")
+    world.label(first, "focus", on=False)
+    world.label(second, "focus")
+    world.now += timedelta(hours=1)
+    revised = snapshots(world, draft)
+    track, = revised["Sprint 1"]["tracks"]
+    assert (track["track"], track["by_sunday"], track["goal"]) == ("plans#2", "it runs alone", "It works.")
+    put(world, item, None)
+    world.now = start + timedelta(hours=1)
+    world.label(second, "focus", on=False)
+    world.label(first, "focus")
+    fixed = snapshots(world, revised)["Sprint 1"]
+    assert fixed["tracks"] == [track] and fixed["items"] == []
+
+
+def test_an_issue_off_the_sprint_stays_lost_until_restored_or_moved_later(world: World, ledger: Ledger) -> None:
+    week, later = milestone(world), milestone(world, 2, T0 + timedelta(days=7))
+    item = world.add("a", 1)
+    put(world, item, week)
+    ledger.run(settings=SPRINTS)
+    put(world, item, None)
+    for _ in range(2):
+        lost = ledger.run(settings=SPRINTS)["lost"]
+        assert (lost.state, lost.value, lost.detail) == ("attention", 1, "a#1 left Sprint 1")
+    put(world, item, week)
+    restored = ledger.run(settings=SPRINTS)["lost"]
+    assert (restored.state, restored.value) == ("ok", 0)
+    put(world, item, later)
+    assert ledger.run(settings=SPRINTS)["lost"].value == 0
+
+
+def test_a_lost_issue_still_warns_after_the_due_date_or_sprint_closure(world: World) -> None:
+    item = world.add("a", 1)
+    put(world, item, milestone(world))
+    original = snapshots(world)
+    put(world, item, None)
+    left = snapshots(world, original)
+    github = issue_ledger.GitHub("t")
+    due = T0 + timedelta(days=6)
+    assert issue_ledger.lost(github, SPRINTS, left.values(), [], due).value == 1
+    tomorrow = due + timedelta(days=1)
+    assert issue_ledger.lost(github, SPRINTS, left.values(), [], tomorrow).value == 0
+    world.close(sprint_issue(world, 1, ""))
+    closed = snapshots(world, left)
+    assert issue_ledger.lost(github, SPRINTS, closed.values(), [], due).value == 0
+
+
+def test_removed_priorities_are_lost_but_reworded_or_dropped_ones_still_count(world: World) -> None:
+    milestone(world)
+    three = GOAL + "\n## Priorities\n- [ ] first\n- [x] second\n- [ ] third"
+    five = three + "\n- [ ] fourth\n- [ ] fifth"
+    track = world.add("plans", 1, body=five)
+    world.label(track, "track:x")
+    world.label(track, "focus")
+    original = snapshots(world)
+
+    def check(body: str) -> Measurement:
+        track["body"] = body
+        return issue_ledger.lost(issue_ledger.GitHub("t"), SPRINTS, original.values(), [issue_ledger.thing(track)], world.now)
+
+    lost = check(three)
+    assert (lost.state, lost.value) == ("attention", 2)
+    assert lost.detail == "plans#1 has 2 priorities fewer than when the sprint began"
+    assert check(five.replace("first", "new wording")).value == 0
+    assert check(three + "\n- [x] fourth (dropped: late)\n- [x] fifth (dropped: late)").value == 0
+    assert check(five + "\n- [ ] sixth").value == 0
+    assert check(GOAL).value == 5
+    world.close(track)
+    assert check(GOAL).value == 0
+
+
+def test_a_track_missing_from_the_plan_is_mistaken_for_a_closed_track(world: World) -> None:
+    milestone(world)
+    track = world.add("plans", 1, body=GOAL + "\n## Priorities\n- [ ] first")
+    world.label(track, "track:x")
+    world.label(track, "focus")
+    original = snapshots(world)
+    github = issue_ledger.GitHub("t")
+    track["body"] = ""
+    assert issue_ledger.lost(github, SPRINTS, original.values(), [], world.now).value == 1
+    world.close(track)
+    assert issue_ledger.lost(github, SPRINTS, original.values(), [], world.now).value == 0
+    del world.items["plans", 1]
+    with pytest.raises(ValueError, match="cannot locate a track"):
+        issue_ledger.lost(github, SPRINTS, original.values(), [], world.now)
+
+
+def test_moved_issues_lose_their_reason_or_count_twice_on_a_retry(world: World) -> None:
+    week, later = milestone(world), milestone(world, 2, T0 + timedelta(days=7))
+    done, moved, dropped, added = (world.add("a", i) for i in range(1, 5))
+    world.label(done, "ad-hoc")
+    world.say(dropped, "Dropped: from a previous week")
+    for item in done, moved, dropped:
+        put(world, item, week)
+    world.label(done, "ad-hoc", on=False)
+    world.close(done)
+    world.say(done, "Dropped: outsider", trust="NONE")
+    world.say(dropped, "Dropped: the vendor has no such data")
+    world.close(dropped, reason="not_planned")
+    original = snapshots(world)
+    world.now += timedelta(hours=1)
+    put(world, added, week)
+    world.say(added, "Not done: old\nNot done: waited two days for the review")
+    world.say(moved, "Moved: waits for Friday's data")
+    put(world, moved, later)
+    changed = snapshots(world, original)
+    assert snapshots(world, changed) == changed
+    assert changed["Sprint 2"]["items"][0]["state"] == "open"
+    assert changed["Sprint 2"]["items"][0]["why"] is None
+    row = changed["Sprint 1"]
+    items = {one["item"]: one for one in row["items"]}
+    assert items["a#1"]["was_ad_hoc"] and items["a#1"]["why"] is None
+    assert items["a#2"]["why"] == "waits for Friday's data"
+    assert items["a#3"]["why"] == "the vendor has no such data"
+    assert items["a#4"]["why"] == "waited two days for the review"
+    assert row["counts"] == {"planned": 3, "added": 1, "finished": 1, "not_planned": 1, "moved": 1, "left": 0,
+                             "open": 1, "ad_hoc": 0, "ad_hoc_finished": 0}
+    put(world, moved, None)
+    left = snapshots(world, changed)
+    assert left["Sprint 1"]["counts"]["left"] == 1
+    put(world, moved, week)
+    assert snapshots(world, left)["Sprint 1"]["counts"]["open"] == 2
+
+
+def test_ad_hoc_work_flatters_the_score_or_a_bad_group_edits_part_of_the_list(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    week, later = milestone(world), milestone(world, 2, T0 + timedelta(days=7))
+    for i, plan in enumerate((week, week, week, later, None), 1):
+        item = world.add("a", i)
+        world.label(item, "ad-hoc")
+        put(world, item, plan)
+    world.close(world.items["a", 1])
+    item["created_at"] = iso(T0 - timedelta(days=9))
+    sprint_issue(world, 1, """## Ad hoc
+- a#1, example/a#2: rightly ad hoc: the vendor changed its answer
+- a#3: belonged to plans#1: its key ran out on a known day
+- a#5: belonged to no track: unassigned
+- a#1, a#4: belonged to plans#2: rejected
+invalid
+## Retro
+Look again.
+## Note
+One more.""")
+    measured = issue_ledger.measure(SPRINTS, "issue-ledger", "console", "bucket", False, world.now)
+    assert "lost" not in {one.key for one in measured}
+    assert world.cycles == [[]]
+    future, running = world.sprints[0]
+    assert [one["item"] for one in future["ad_hoc"]] == ["a#4"]
+    first, second, third, waiting = running["ad_hoc"]
+    assert running["items"] == [] and running["counts"]["ad_hoc"] == 3 and running["counts"]["ad_hoc_finished"] == 1
+    assert first["begun"] and first["state"] == "finished"
+    assert first["verdict"] == second["verdict"] == "ad hoc"
+    assert first["why"] == second["why"] == "the vendor changed its answer"
+    assert (third["verdict"], third["track"], third["why"]) == ("planned", "plans#1", "its key ran out on a known day")
+    assert not waiting["begun"] and waiting["opened"] == "2026-11-22"
+    assert waiting["track"] is None and waiting["verdict"] == "planned"
+    assert running["retro"] == "Look again." and running["note"] == "One more."
+    log = json.loads(capsys.readouterr().out)
+    assert len(log["rejected_ad_hoc"]) == 2
+
+
+def test_two_sprint_issues_silently_replace_each_other(world: World) -> None:
+    milestone(world)
+    for number in (1, 2):
+        sprint_issue(world, number, "")
+    with pytest.raises(ValueError, match="two sprint issues"):
+        issue_ledger.measure(SPRINTS, "issue-ledger", "console", "bucket", False, world.now)
+    assert not world.sprints and not world.plans
+
+
+def test_json_returned_as_text_breaks_sprint_counts_and_frozen_tracks(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from psycopg2.extras import register_default_json, register_default_jsonb
+
+    connect = psycopg2.connect
+
+    def text_connection(*args: Any, **kwargs: Any) -> Any:
+        conn = connect(*args, **kwargs)
+        register_default_json(conn, loads=str)
+        register_default_jsonb(conn, loads=str)
+        return conn
+
+    monkeypatch.setattr(psycopg2, "connect", text_connection)
+    put(world, world.add("a", 1), milestone(world))
+    track = world.add("plans", 1, body=GOAL)
+    world.label(track, "track:x")
+    world.label(track, "focus")
+    ledger.run(settings=SPRINTS)
+    world.label(track, "focus", on=False)
+    ledger.run(settings=SPRINTS)
+    first, second = world.sprints
+    assert first == second
+    assert second[0]["counts"]["open"] == 1
+    assert second[0]["tracks"][0]["track"] == "plans#1"
+
+
+def test_a_closed_sprint_is_rewritten_by_later_work_or_deleted(world: World, ledger: Ledger) -> None:
+    week = milestone(world)
+    item = world.add("a", 1)
+    put(world, item, week)
+    text = sprint_issue(world, 1, "")
+    ledger.run(settings=SPRINTS)
+    with pytest.raises(psycopg2.errors.RaiseException):
+        ledger.ask("DELETE FROM nousergon.sprint")
+    text["body"] = "## Retro\nKeep this."
+    world.close(text)
+    ledger.run(settings=SPRINTS)
+    rows = ledger.ask("SELECT retro, closed_at, run_id FROM nousergon.sprint")
+    assert len(rows) == 1 and rows[0][:2] == ("Keep this.", world.now - timedelta(hours=1))
+    world.close(item)
+    ledger.run(settings=SPRINTS)
+    assert ledger.ask("SELECT retro, closed_at, run_id FROM nousergon.sprint") == rows
+    assert ledger.ask("SELECT week, item, state FROM console.sprint_item") == [("Sprint 1", "a#1", "open")]
+    assert world.sprints[-1] == world.sprints[-2] and "run_id" not in world.sprints[-1][0]
+    with pytest.raises(psycopg2.errors.RaiseException):
+        ledger.ask("UPDATE nousergon.sprint SET retro = NULL")
+
+
+def test_a_closed_week_loses_its_retro_and_non_focus_track_when_github_changes(world: World) -> None:
+    week = milestone(world)
+    track = world.add("plans", 1, body=GOAL + "\n## Priorities\n- [ ] task")
+    world.label(track, "track:example")
+    item = world.add("a", 1)
+    item["parent_issue_url"] = "https://api.github.com/repos/example/plans/issues/1"
+    put(world, item, week)
+    text = sprint_issue(world, 2, "## Retro\nFirst week.")
+    world.close(text)
+    closed = snapshots(world)
+    row = closed["Sprint 1"]
+    assert row["closed_at"] == iso(world.now) and row["retro"] == "First week."
+    parent, = row["tracks"]
+    assert not parent["focus"] and parent["priorities"] == [{"text": "task", "state": "open"}]
+    world.close(item)
+    assert snapshots(world, closed) == closed
+
+
+def test_a_partial_sprint_issue_freezes_a_week_without_its_retro(world: World) -> None:
+    milestone(world)
+    text = sprint_issue(world, 1, "## Retro\nKeep this.")
+    world.close(text)
+    del text["body"]
+    with pytest.raises(KeyError):
+        snapshots(world)
+
+
+def test_an_unknown_state_disappears_from_sprint_totals() -> None:
+    with pytest.raises(ValueError, match="sprint item state"):
+        issue_ledger._with_counts({"items": [{"state": "unknown", "added": False}], "ad_hoc": []})

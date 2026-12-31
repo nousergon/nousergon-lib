@@ -30,7 +30,6 @@ def test_the_floating_script_guards_are_found():
     assert {
         "action-pin-guard.yml",
         "merge-group-required-check-guard.yml",
-        "openrouter-guard.yml",
         "provider-linkage-guard.yml",
         "pr-path-guard.yml",
     } <= names

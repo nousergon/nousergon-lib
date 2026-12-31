@@ -3,7 +3,7 @@
     python -m nousergon_lib.credential_check --config FILE [--publish]
 
 A provider can revoke a token, or its last day can pass, without a change on this side. The first sign is then the
-failure of a job that uses it. This asks each provider with a cheap GET request. The config file is YAML
+failure of a job that uses it. For tokens this asks the provider with a cheap GET request. The config file is YAML
 (:class:`Config`)::
 
     check_id: credentials
@@ -28,24 +28,28 @@ that has a required field, as a GitHub issue has its title; an empty request to 
 A credential with a fixed life instead names ``lifetime_days`` and no URL, headers, reads, creates or ``expiry_header``;
 it is never called, and its last day is the parameter's last-modified date plus ``lifetime_days``. ``warn_days`` can be
 set on a credential to override the config's default.
+For an IAM Roles Anywhere sign-in certificate, give only ``name``, ``certificate`` (the exact common name) and optionally
+``warn_days``. The last day comes from the certificate AWS saw most recently.
 
 ============= =====================================================================================================
 ok            accepted, with the access for all of ``reads`` and ``creates``, and good for more than ``warn_days``
 attention     refused (401), or without the access for one of those (401, 403, 404), or it ends within ``warn_days``, or
-              no value is stored
+              no value is stored or AWS has never seen the subject
 unknown       everything else: an outage, a time limit, a 403 from ``url``, which GitHub also sends to a caller that
               asks too often, a redirect, an empty POST that was accepted, a value that can't be read
 ============= =====================================================================================================
 
-:func:`nousergon_lib.run_check.run_check` publishes the verdict. A finding names the credential, the HTTP status and
-a path as the config writes it. No secret, answer or exception text is printed or published.
+:func:`nousergon_lib.run_check.run_check` publishes the verdict. HTTP findings use paths as the config writes them.
+Certificate findings give the last use and expiry dates when available. No secret, answer or exception text is printed
+or published.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import partial
@@ -57,6 +61,7 @@ import boto3  # pyright: ignore[reportMissingTypeStubs]
 import requests
 import yaml
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships none
+from cryptography import x509
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.aws_region import resolve_region
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -83,7 +88,8 @@ class Credential(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     name: Text
-    parameter: Text
+    parameter: Text | None = None
+    certificate: Text | None = None
     url: Address | None = None
     headers: dict[Text, Text] = {}
     reads: list[OnHost] = []
@@ -94,6 +100,12 @@ class Credential(BaseModel):
 
     @model_validator(mode="after")
     def _is_sent(self) -> Credential:
+        if "certificate" in self.model_fields_set:
+            if self.certificate is None or self.model_fields_set - {"name", "certificate", "warn_days"}:
+                raise ValueError("certificate takes only name and warn_days")
+            return self
+        if self.parameter is None:
+            raise ValueError("parameter is required unless certificate is set")
         if self.lifetime_days is not None:
             if self.url is not None or self.headers or self.reads or self.creates or self.expiry_header is not None:
                 raise ValueError(
@@ -204,6 +216,41 @@ def _lifetime_state(stored: datetime, lifetime_days: int, now: datetime, warn_da
         f"stored {stored:%Y-%m-%d}, good until {ends:%Y-%m-%d}{': make a new one' if soon else ''}")
 
 
+class _Subjects(Protocol):
+    def paginate(self) -> Iterable[dict[str, list[dict[str, str]]]]: ...
+
+
+class _Seen(TypedDict):
+    seenAt: datetime
+    x509CertificateData: str
+
+
+class _RolesAnywhere(Protocol):
+    def get_paginator(self, name: str) -> _Subjects: ...
+    def get_subject(self, *, subjectId: str) -> dict[str, dict[str, list[_Seen]]]: ...
+
+
+def _certificate_state(common_name: str, now: datetime, warn_days: int) -> tuple[State, str]:
+    client = cast(_RolesAnywhere, boto3.client("rolesanywhere", region_name=resolve_region()))  # pyright: ignore[reportUnknownMemberType]
+    matches: list[str] = []
+    for page in client.get_paginator("list_subjects").paginate():
+        for subject in page["subjects"]:
+            name = x509.Name.from_rfc4514_string(re.sub(r"(?<!\\), +", ",", subject["x509Subject"]))
+            if [attr.value for attr in name.get_attributes_for_oid(x509.NameOID.COMMON_NAME)] == [common_name]:
+                matches.append(subject["subjectId"])
+    if not matches:
+        return "attention", "AWS has never seen this subject"
+    if len(matches) != 1:
+        return "unknown", "more than one subject has this common name"
+    credentials = client.get_subject(subjectId=matches[0])["subject"]["credentials"]
+    latest = max(credentials, key=lambda entry: entry["seenAt"])
+    if latest["seenAt"].tzinfo is None or sum(entry["seenAt"] == latest["seenAt"] for entry in credentials) != 1:
+        return "unknown", "the last use does not identify one certificate"
+    ends = x509.load_pem_x509_certificate(latest["x509CertificateData"].encode()).not_valid_after_utc
+    soon = ends - now <= timedelta(days=warn_days)
+    return "attention" if soon else "ok", f"last used {latest['seenAt']:%Y-%m-%d}, good until {ends:%Y-%m-%d}"
+
+
 def measure(
     config: Config, now: datetime, read: Callable[[str], str],
     modified: Callable[[str], datetime | None] | None = None,
@@ -214,7 +261,11 @@ def measure(
         detail = "no value is stored"
         warn_days = item.warn_days if item.warn_days is not None else config.warn_days
         try:
-            if item.lifetime_days is not None:
+            if item.certificate is not None:
+                state, detail = _certificate_state(item.certificate, now, warn_days)
+            elif item.parameter is None:
+                raise ValueError("missing parameter")
+            elif item.lifetime_days is not None:
                 if modified is None:
                     modified = partial(ssm_last_modified, region=resolve_region())
                 stored = modified(item.parameter)
@@ -223,7 +274,8 @@ def measure(
             elif secret := read(item.parameter).strip():
                 state, detail = ask(item, secret, now, warn_days)
         except ClientError as exc:
-            if cast(dict[str, dict[str, str]], exc.response).get("Error", {}).get("Code") != "ParameterNotFound":
+            code = cast(dict[str, dict[str, str]], exc.response).get("Error", {}).get("Code")
+            if item.certificate is not None or code != "ParameterNotFound":
                 state, detail = "unknown", f"its value can't be read: {failure_location(exc)}"
         except Exception as exc:  # noqa: BLE001 - its text can hold the secret, and the other credentials still count
             state, detail = "unknown", f"it can't be tested: {failure_location(exc)}"

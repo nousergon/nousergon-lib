@@ -687,8 +687,13 @@ def reported_release(stdout: str) -> str | None:
 def refuse_two_sources(folder: Path, block: Deploy) -> None:
     static = (folder / "units").is_dir()
     rendered = block.render is not None
-    if static and rendered or not (static or rendered or block.deploy_unit):
-        raise Refused("a deploy section takes exactly one unit source: units/ or render")
+    if static and rendered:
+        raise Refused(
+            "units/ and render cannot be combined. Please remove one. "
+            "deploy_unit is optional and can accompany either."
+        )
+    if not (static or rendered or block.deploy_unit):
+        raise Refused("a deploy section must provide units/, render, or deploy_unit")
 
 
 def static_units(folder: Path, block: Deploy, directory: Path) -> None:
@@ -741,7 +746,7 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
     if name == "deploy":
         release, started = spec(block, candidate=candidate), time.time()
         deployer = host_release.Deployer(release)
-        store = _print_result if candidate else host_release.publisher(release, deployer.findings)
+        store = _print_result if candidate else host_release.publisher(release, deployer=deployer)
 
         def publish(status: str, summary: str) -> None:  # called under the deploy lock, whatever the result
             deploy_idle.forget(block.root)

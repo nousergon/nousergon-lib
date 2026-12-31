@@ -64,7 +64,9 @@ class RedLinePolicy(BaseModel):
     #: Per repository name, the trees whose every changed value is trading configuration (red line 2).
     #: A module named for what it decides (``hard_risk``, ``order_router``) needs no entry in any repository.
     trading_paths: dict[str, list[str]] = Field(default_factory=lambda: dict[str, list[str]]())
-    #: Regenerated from sources that are graded themselves: never a finding.
+    #: Hold units and settings naming what may be used even when only a comment changes.
+    settings_by_whole_file: bool = True
+    #: Regenerated from sources that are graded themselves, subject to whole-file holds.
     generated: list[str] = Field(default_factory=lambda: list[str]())
     #: Manifests whose addition or edit deletes components (red line 4).
     decommission: list[str] = Field(default_factory=lambda: list[str]())
@@ -133,14 +135,14 @@ def load_policy(path: Path) -> RedLinePolicy:
 
 
 def policy_at(root: Path, base: str) -> RedLinePolicy:
-    """The policy a repository keeps in :data:`POLICY_FILE`, read from its clone at the trusted commit
+    """The policy a repository keeps in :data:`POLICY_FILE`, read from its clone at the trusted commit or tree
     ``base``, so that a change can't alter the rules it is judged by. The file adds to what holds in every
     repository, so one without it is held to that: code owners, the secret scan and the file itself are
     guard code, and the usual infrastructure trees can grant access. Raises :class:`PolicyError` when the commit
     or the file can't be read."""
     git = git_command(root)
     try:
-        listed = subprocess.run([*git, "ls-tree", "--name-only", f"{base}^{{commit}}", "--", POLICY_FILE],
+        listed = subprocess.run([*git, "ls-tree", "--name-only", f"{base}^{{tree}}", "--", POLICY_FILE],
                                 capture_output=True, text=True, check=True, timeout=60).stdout
         text = subprocess.run([*git, "show", f"{base}:{POLICY_FILE}"],
                               capture_output=True, text=True, check=True, timeout=60).stdout if listed else None

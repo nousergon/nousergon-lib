@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from nousergon_lib.costs import neon
-from tests.test_costs_neon import PERIOD, A, B, FakeNeon, FakeS3, config, healthy_history, run
+from tests.test_costs_neon import NOW, PERIOD, A, B, FakeNeon, FakeS3, config, healthy_history, run
 
 GB = 1e9
 
@@ -96,4 +96,4 @@ def test_compute_is_graded_against_a_hard_quota_below_its_line(world):
 
 def test_an_alert_only_project_keeps_its_line() -> None:
     spec = config().projects[B]
-    assert neon.lines_of(spec)["compute"] == spec.compute_cu_hours
+    assert neon.lines_of(spec, NOW)["compute"] == spec.compute_cu_hours

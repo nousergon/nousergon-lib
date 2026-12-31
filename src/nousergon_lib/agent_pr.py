@@ -11,7 +11,8 @@ The commands run where the App's credentials are, inside the operator's own work
 
 ``--config`` is the ``github_app`` file :class:`~nousergon_lib.github_app.CredentialConfig` reads. Its ``push``,
 ``open``, ``merge`` and ``review`` modes say which repositories each command may act on and with which permissions; the token is
-minted for that one repository. Each issue command likewise uses the mode of its own name, with issues write access.
+minted for that one repository. Issue commands use their own mode with issues write access, including the parent or
+blocking repository in the token when it differs.
 What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
 shared rules and the repository's own file on ``main``, as the pull request check reads them. Whether it needs
 a review is :func:`~nousergon_lib.merge_policy.review_required`; the verdict is GitHub's own review by one of the Apps
@@ -24,8 +25,17 @@ the agent needs no login. It only adds commits: to a new branch that shares its 
 the branch has. It takes no branch outside :data:`AGENT_BRANCHES`, so never ``main``, and no change to a workflow.
 
 ``merge`` lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
-head moved, a check is not green, the pull request is a draft, the change is on a red line, its own ``Merge:`` line
-leaves it to a person, it cannot be classified, or the review it needs has not passed this commit. It never approves, and never asks GitHub to bypass a rule.
+head moved, a check is not green, the pull request is a draft, the change can't be classified, or the review it needs has
+not passed this commit. It never approves, and never asks GitHub to bypass a rule.
+
+A change on a red line, or one whose own ``Merge:`` line leaves it to a person, also needs the approval of the login in
+``AGENT_PR_APPROVER``, by the rule of :mod:`~nousergon_lib.redline.approval`: the comment ``approve SHA`` for exactly this
+commit. It opens no change that the classifier couldn't read. An approving review doesn't count, because GitHub doesn't
+say of a review whether an App wrote it with the person's login. Its independent review must come from an App in ``AGENT_PR_REVIEWERS``. Without ``AGENT_PR_APPROVER`` every
+red line is refused.
+
+A pull request with :data:`ASK_LABEL` needs the same approval. Only the approver or the App's own login
+(``AGENT_PR_BOT``) can lift that hold by removing the label.
 
 ``review`` writes GitHub's own review of exactly that commit, so a later commit needs a new one. It refuses when the
 reviewer is of the model family that wrote the change (:func:`~nousergon_lib.merge_policy.reviewers`). Give it an App of
@@ -44,6 +54,7 @@ import argparse
 import base64
 import http.client
 import json
+import logging
 import os
 import re
 import subprocess
@@ -51,18 +62,20 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 from collections.abc import Iterable, Sequence
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Literal, Protocol, cast, get_args
 
+from nousergon_lib import github_app, github_http
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
 from nousergon_lib.merge_policy import Family, complexity_of, may_judge, review_required, reviewed_at, reviewers
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
-from nousergon_lib.redline.approval import VOTES, reviews_of
+from nousergon_lib.redline.approval import VOTES, comments_of, reviews_of, said_yes
 
 COMPONENT = "agent-pr"
 BASE = "main"
@@ -238,12 +251,34 @@ def _next(link: str) -> str:
     return following[1] if following else ""
 
 
-def _pages(repo: Repository, path: str, field: str) -> Iterable[Json]:
+def _pages(repo: Repository, path: str, field: str | None = None) -> Iterable[Json]:
     path = f"/repos/{repo.full_name}/{path}"
     while path:
         page, link = repo.call("GET", path)
-        yield from _rows(_obj(page).get(field))
+        yield from _rows(_obj(page).get(field) if field else page)
         path = _next(link)
+
+
+def _label_name(row: Json) -> str:
+    name = row.get("name")
+    if not isinstance(name, str) or not name:
+        raise Stopped("failed", "github_answer_malformed")
+    return name
+
+
+def _operator_hold(repo: Repository, pull: int, approver: str) -> bool:
+    """When the label is absent, only its last issue event says who lifted the hold."""
+    bot = os.environ.get("AGENT_PR_BOT")
+    held = False
+    for row in _pages(repo, f"issues/{pull}/events?per_page=100"):
+        event = row.get("event")
+        if not isinstance(event, str) or not event:
+            raise Stopped("failed", "github_answer_malformed")
+        if event in ("labeled", "unlabeled") and _label_name(_obj(row.get("label"))) == ASK_LABEL:
+            actor = _obj(row.get("actor")).get("login")
+            own = actor == approver and row.get("performed_via_github_app") is None
+            held = event == "labeled" or not actor or (not own and actor != bot)
+    return held
 
 
 def _verdicts(repo: Repository, pull: int, reviewers: Sequence[str]) -> list[tuple[str, str]]:
@@ -295,15 +330,17 @@ def not_green(runs: Iterable[Json], statuses: Iterable[Json], required: Iterable
     return sorted({name for name, green in results if not green} | (set(required) - {name for name, _ in results}))
 
 
-def red_lines(repo: Repository, *, head: str, body: str) -> list[int]:
-    """The red lines of what the merge would change on ``main``, with every one its author declared."""
+def red_lines(repo: Repository, *, head: str, body: str) -> tuple[list[int], bool]:
+    """The red lines of what the merge would change on ``main``, with every one its author declared, and whether
+    the classifier could read all of it."""
     with tempfile.TemporaryDirectory() as directory:
         clone = Clone(Path(directory), repo)
         clone.git("fetch", "--quiet", "--no-tags", clone.url,
                   f"{head}:refs/heads/head", f"refs/heads/{BASE}:refs/heads/base", login=True)
-        found = classify_change(clone.root, repo.name, "base", head, policy_at(clone.root, "base"),
-                                tested=clone.merged("base", head))
-        return sorted({*lines_of(found), *declared(body)})
+        merged = clone.merged("base", head)
+        found = classify_change(clone.root, repo.name, "base", head, policy_at(clone.root, "base"), tested=merged)
+        policy_at(clone.root, merged)  # what the next change will be judged by
+        return sorted({*lines_of(found), *declared(body)}), not any(f.unread for f in found)
 
 
 def merge_refusal(pull: Json, *, repo: Repository, head: str) -> str | None:
@@ -397,6 +434,10 @@ def run_check_again(repo: Repository, head: str, *, passed: bool) -> str:
 
 # ── issues ──────────────────────────────────────────────────────────────────
 
+ISSUE_STATES = ("open", "closed")
+DEFAULT_ISSUE_CLOSE_REASON = "completed"
+ISSUE_CLOSE_REASONS = (DEFAULT_ISSUE_CLOSE_REASON, "not_planned")
+
 
 def _check_labels(repo: Repository, labels: Sequence[str]) -> None:
     missing = set(labels)
@@ -409,11 +450,11 @@ def _check_labels(repo: Repository, labels: Sequence[str]) -> None:
         raise Stopped("refused", "unknown_label")
 
 
-def _issue(repo: Repository, number: int) -> Json:
+def _issue(repo: Repository, number: int, *, changing_state: bool = False) -> Json:
     # GitHub also accepts a pull request number on the issues endpoints.
     issue = _obj(repo.repo(f"issues/{number}"))
     if "pull_request" in issue:
-        raise Stopped("refused", "not_an_issue")
+        raise Stopped("refused", "input" if changing_state else "not_an_issue")
     return issue
 
 
@@ -424,20 +465,118 @@ def _issue_id(issue: Json, field: str) -> int:
     return value
 
 
-def _issue_changes(issue: Json, body: str | None, add: list[str], remove: list[str]) -> Json:
+def _contents_found(repo: Repository, path: str) -> bool:
+    # The shared retry warning includes the URL, which can contain rejected issue text.
+    endpoint = f"contents/{urllib.parse.quote(path)}"
+
+    def safe_warning(record: logging.LogRecord) -> bool:
+        return endpoint not in record.getMessage()
+
+    github_http.logger.addFilter(safe_warning)
+    try:
+        answer = repo.repo(endpoint)
+    except Stopped as exc:
+        if exc.reason == "github_http_404":
+            return False
+        raise
+    finally:
+        github_http.logger.removeFilter(safe_warning)
+    if isinstance(answer, list):
+        if any(_obj(row).get("type") not in ("file", "dir", "symlink", "submodule") for row in cast(list[object], answer)):
+            raise Stopped("failed", "github_answer_malformed")
+        return True
+    if path and _obj(answer).get("type") in ("file", "dir"):
+        return True
+    raise Stopped("failed", "github_answer_malformed")
+
+
+def _check_files(repo: Repository, body: object, log: Log) -> None:
+    if body is not None and not isinstance(body, str):
+        raise Stopped("failed", "github_answer_malformed")
+    # A token without contents access sees a 404 even at the root.
+    checked = _contents_found(repo, "")
+    log.run["files_checked"] = checked
+    heading = None
+    found = False
+    for number, raw in enumerate((body or "").splitlines(), 1):
+        line = raw.strip()
+        if heading is None:
+            if line == "## Files":
+                heading = number
+            continue
+        if re.match(r"#{1,2}(?:\s|$)", line):
+            break
+        if not line:
+            continue
+        match = re.fullmatch(r"(`?)([^\s`]+)\1(?:\s+(create|\(create\)))?", line.removeprefix("- ").lstrip())
+        if not match or line == "-":
+            raise Stopped("refused", "files_not_paths", line=number)
+        path = match[2]
+        if path.startswith("/") or ".." in path.split("/") or "\\" in path or re.match(r"[A-Za-z]:/", path):
+            raise Stopped("refused", "files_not_paths", line=number)
+        if checked and not match[3] and not _contents_found(repo, path):
+            raise Stopped("refused", "files_not_paths", line=number)
+        found = True
+    if not found:
+        raise Stopped("refused", "files_not_paths", line=heading or 1)
+
+
+def _issue_changes(issue: Json, body: str | None, add: list[str], remove: list[str]) -> tuple[Json, list[str]]:
     """PATCH replaces all labels, so keep those outside the requested change."""
     changes: Json = {}
     if body is not None:
         changes["body"] = body
+    labels: list[str] = []
+    for row in _rows(issue.get("labels")):
+        name = row.get("name")
+        if not isinstance(name, str):
+            raise Stopped("failed", "github_answer_malformed")
+        if name not in remove:
+            labels.append(name)
     if add or remove:
-        kept = [row["name"] for row in _rows(issue.get("labels")) if row["name"] not in remove]
-        labels = list(dict.fromkeys([*kept, *add]))
+        labels = list(dict.fromkeys([*labels, *add]))
         if len(labels) > 10:
             raise Stopped("refused", "input")
         changes["labels"] = labels
-    if not changes:
+    return changes, labels
+
+
+def _issue_repositories(args: argparse.Namespace) -> tuple[Repository, Repository, int | None]:
+    config = CredentialConfig.load(args.config)
+    related = getattr(args, "by_repo", args.repo)
+    parent = None
+    if hasattr(args, "parent"):
+        match = re.fullmatch(r"([^/]+)/([A-Za-z0-9._-]+)#([1-9][0-9]{0,18})", args.parent)
+        if not match or match[1].lower() != config.owner.lower():
+            raise Stopped("refused", "input")
+        related, parent = match[2], int(match[3])
+        if related.lower() == args.repo.lower() and parent == getattr(args, "number", None):
+            raise Stopped("refused", "input")
+    if not related or "/" in related:
         raise Stopped("refused", "input")
-    return changes
+    if related == args.repo:
+        token = mode_token(config, args.command, args.repo)
+    else:
+        # mode_token accepts only one repository. Check both before asking for a shared token.
+        grant = config.modes.get(args.command)
+        if grant is None:
+            raise Stopped("refused", "unknown_mode")
+        if args.repo not in grant.repositories or related not in grant.repositories:
+            raise Stopped("refused", "repo_not_allowed")
+        permissions = {str(name): str(level) for name, level in grant.permissions.items()}
+        token = github_app.installation_token(ssm_prefix=config.ssm_prefix, region=config.region, owner=config.owner,
+                                              permissions=permissions, repositories=[args.repo, related])
+    return Repository(config.owner, args.repo, token), Repository(config.owner, related, token), parent
+
+
+def _milestone(repo: Repository, title: str) -> int:
+    for row in _pages(repo, "milestones?state=open&per_page=100"):
+        if not isinstance(row.get("title"), str):
+            raise Stopped("failed", "github_answer_malformed")
+        if row["title"] == title and row.get("state", "open") == "open":
+            return _issue_id(row, "number")
+    created, _ = repo.call("POST", f"/repos/{repo.full_name}/milestones", {"title": title})
+    return _issue_id(_obj(created), "number")
 
 
 # ── in the workflow ──────────────────────────────────────────────────────────
@@ -464,24 +603,69 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "input")
     if getattr(args, "number", 1) <= 0 or getattr(args, "by", 1) <= 0:
         raise Stopped("refused", "input")
-    config = CredentialConfig.load(args.config)
-    repo = Repository(config.owner, args.repo, mode_token(config, args.command, args.repo))
+    state: str | None = getattr(args, "state", None)
+    reason: str | None = getattr(args, "reason", None)
+    if state is not None and state not in ISSUE_STATES:
+        raise Stopped("refused", "input")
+    if reason is not None and (state != "closed" or reason not in ISSUE_CLOSE_REASONS):
+        raise Stopped("refused", "input")
+    repo, related, parent = _issue_repositories(args)
     _check_labels(repo, labels + add + remove)
     path = f"/repos/{repo.full_name}/issues"
-    if args.command == "issue-create":
-        result = repo.call("POST", path, {"title": args.title, "body": body, "labels": labels})[0]
-        number = _issue_id(_obj(result), "number")
-    else:
-        number = args.number
-        issue = _issue(repo, number)
+    issue: Json = {}
+    number = getattr(args, "number", None)
+    if number is not None:
+        issue = _issue(repo, number, changing_state=state is not None)
         path = f"{path}/{number}"
-        if args.command == "issue-edit":
-            repo.call("PATCH", path, _issue_changes(issue, body, add, remove))
-        elif args.command == "issue-comment":
-            repo.call("POST", f"{path}/comments", {"body": body})
+    if args.command == "issue-comment":
+        repo.call("POST", f"{path}/comments", {"body": body})
+    elif args.command == "issue-blocked-by":
+        blocking_id = _issue_id(_issue(related, args.by), "id")
+        repo.call("POST", f"{path}/dependencies/blocked_by", {"issue_id": blocking_id})
+    else:
+        creating = args.command == "issue-create"
+        if creating:
+            changes: Json = {"title": args.title, "body": body, "labels": labels}
         else:
-            blocking_id = _issue_id(_issue(repo, args.by), "id")
-            repo.call("POST", f"{path}/dependencies/blocked_by", {"issue_id": blocking_id})
+            changes, labels = _issue_changes(issue, body, add, remove)
+            if state is not None:
+                changes["state"] = state
+                if state == "closed":
+                    changes["state_reason"] = reason or DEFAULT_ISSUE_CLOSE_REASON
+            if state is not None or parent is not None or hasattr(args, "milestone"):
+                _issue_id(issue, "id")
+            elif not changes:
+                raise Stopped("refused", "input")
+        if "ready:shipru" in labels:
+            final_state = state or ("open" if creating else issue.get("state"))
+            if final_state not in ISSUE_STATES:
+                raise Stopped("failed", "github_answer_malformed")
+            if final_state == "open":
+                if body is None and "body" not in issue:
+                    raise Stopped("failed", "github_answer_malformed")
+                _check_files(repo, body if body is not None else issue.get("body"), log)
+        parent_path = None
+        if parent is not None:
+            _issue_id(_issue(related, parent), "id")
+            path_to_parent = f"/repos/{related.full_name}/issues/{parent}"
+            current = issue.get("parent_issue_url")
+            if current is not None and not isinstance(current, str):
+                raise Stopped("failed", "github_answer_malformed")
+            if (current or "").lower() != (github_app.GITHUB_API + path_to_parent).lower():
+                parent_path = path_to_parent
+        if hasattr(args, "milestone"):
+            if not args.milestone.strip() and (creating or args.milestone):
+                raise Stopped("refused", "input")
+            changes["milestone"] = _milestone(repo, args.milestone) if args.milestone else None
+        if creating:
+            issue = _obj(repo.call("POST", path, changes)[0])
+            number = _issue_id(issue, "number")
+        elif changes:
+            repo.call("PATCH", path, changes)
+        if parent_path:
+            log.run.update(number=number, failed_step="parent")
+            related.call("POST", f"{parent_path}/sub_issues", {"sub_issue_id": _issue_id(issue, "id"), "replace_parent": True})
+            del log.run["failed_step"]
     log.step(args.command, number=number)
 
 
@@ -537,7 +721,16 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     pull = _obj(repo.repo(f"pulls/{args.pull}"))
     if reason := merge_refusal(pull, repo=repo, head=head):
         raise Stopped("refused", reason)
-    complexity = complexity_of(str(row.get("name")) for row in _rows(pull.get("labels")))
+    approver = os.environ.get("AGENT_PR_APPROVER", "")
+
+    @cache
+    def approved() -> bool:
+        return bool(approver) and said_yes(comments_of(partial(repo.call, "GET"), repo.full_name, args.pull), head, approver)
+
+    labels = [_label_name(row) for row in _rows(pull.get("labels"))]
+    if (ASK_LABEL in labels or _operator_hold(repo, args.pull, approver)) and not approved():
+        raise Stopped("refused", "person_merges")
+    complexity = complexity_of(labels)
     log.step("pull", complexity=complexity)
     combined = _obj(repo.repo(f"commits/{head}/status?per_page=100"))
     statuses = _rows(combined.get("statuses"))
@@ -547,16 +740,19 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "checks_not_green", checks=waiting)
     log.step("checks")
     try:
-        lines = red_lines(repo, head=head, body=str(pull.get("body") or ""))
+        lines, read = red_lines(repo, head=head, body=str(pull.get("body") or ""))
     except Exception as exc:  # noqa: BLE001 -- whatever stops the classifier, an unclassified change is held
         raise Stopped("refused", "red_line_unclassifiable", error=type(exc).__name__) from None
-    if lines:
+    if lines and not (read and approved()):
         _ask_operator(repo, args.pull, log)
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
-    log.step("red-line")
-    if review_required(complexity, red_line=False):
+    log.step("red-line", red_lines=lines, approver=approver if lines else None)
+    if review_required(complexity, red_line=bool(lines)):
         apps = os.environ.get("AGENT_PR_REVIEWERS", "").split()
-        if not reviewed_at(head, _verdicts(repo, args.pull, apps), lambda who: who in apps or may_judge(repo.repo, who)):
+        # On a red line a person's PASS is not the independent review; their FAIL still holds the change.
+        said = [(who, text) for who, text in _verdicts(repo, args.pull, apps)
+                if not lines or who in apps or not text.startswith("PASS")]
+        if not reviewed_at(head, said, lambda who: who in apps or may_judge(repo.repo, who)):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))
@@ -582,12 +778,19 @@ def issue_arguments(commands: _Commands) -> list[argparse.ArgumentParser]:
     creating = commands.add_parser("issue-create", help="create an issue")
     creating.add_argument("--title", required=True)
     creating.add_argument("--label", dest="labels", action="append", default=[])
-    editing = commands.add_parser("issue-edit", help="change an issue's body or labels")
+    editing = commands.add_parser("issue-edit", help="change an issue")
     editing.add_argument("--label-add", dest="labels_add", action="append", default=[])
     editing.add_argument("--label-remove", dest="labels_remove", action="append", default=[])
+    editing.add_argument("--state", metavar="|".join(ISSUE_STATES), default=argparse.SUPPRESS)
+    editing.add_argument("--reason", metavar="|".join(ISSUE_CLOSE_REASONS), default=argparse.SUPPRESS,
+                         help=f"only with --state closed; defaults to {DEFAULT_ISSUE_CLOSE_REASON}")
     commenting = commands.add_parser("issue-comment", help="comment on an issue")
-    blocking = commands.add_parser("issue-blocked-by", help="add a blocking issue in the same repository")
+    blocking = commands.add_parser("issue-blocked-by", help="add a blocking issue")
     blocking.add_argument("--by", required=True, type=int, help="blocking issue number")
+    blocking.add_argument("--by-repo", metavar="NAME", default=argparse.SUPPRESS)
+    for command in (creating, editing):
+        command.add_argument("--milestone", metavar="TITLE", default=argparse.SUPPRESS, help="empty on edit clears the milestone")
+        command.add_argument("--parent", metavar="OWNER/NAME#N", default=argparse.SUPPRESS)
     for command in (editing, commenting, blocking):
         command.add_argument("--number", required=True, type=int)
     for command in (creating, editing, commenting):

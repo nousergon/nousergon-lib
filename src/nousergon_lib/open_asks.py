@@ -1,9 +1,10 @@
 """Close the open asks that have met their own closing condition, and list the others.
 
     python -m nousergon_lib.open_asks --repo OWNER/NAME [--repo OWNER/NAME] --label LABEL [--label LABEL]
-        [--no-line-label LABEL] --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]
+        [--not-label LABEL]... [--no-line-label LABEL] --bucket BUCKET --cadence-minutes N --grace-minutes N [--publish]
 
-An ask is an open issue with one of the labels. Its ``Closes-when:`` line is parsed and measured by
+An ask is an open issue with one of the ``--label`` labels and none of the ``--not-label`` labels.
+Its ``Closes-when:`` line is parsed and measured by
 :mod:`nousergon_lib.gates.closes_when`, and every ask gets one row in ``ops/checks/<check id>/rows.json``::
 
     {"generated_utc": "...", "rows": [{"repo": "acme/widgets", "number": 7, "title": "...",
@@ -86,8 +87,8 @@ class Row(TypedDict):
     due: str | None
 
 
-def open_asks(repo: str, labels: Sequence[str], token: str) -> list[_Issue]:
-    """The open issues with any of ``labels``, by number. GitHub's own label filter asks for all of them."""
+def open_asks(repo: str, labels: Sequence[str], token: str, not_labels: Sequence[str] = ()) -> list[_Issue]:
+    """Open issues with any of ``labels`` and none of ``not_labels``. GitHub's own label filter asks for all of them."""
     found: dict[int, _Issue] = {}
     for label in labels:
         page, size = 1, PAGE
@@ -97,7 +98,15 @@ def open_asks(repo: str, labels: Sequence[str], token: str) -> list[_Issue]:
             if not isinstance(body, list):
                 raise ValueError("GitHub did not answer with a list of issues")
             issues = [_Issue.model_validate(item) for item in cast("list[object]", body)]
-            found |= {issue.number: issue for issue in issues if issue.pull_request is None}
+            for issue in issues:
+                if issue.pull_request is not None:
+                    continue
+                if not_labels:
+                    if not issue.labels:
+                        raise ValueError("GitHub did not return issue labels")
+                    if not _labels(issue).isdisjoint(not_labels):
+                        continue
+                found[issue.number] = issue
             page, size = page + 1, len(issues)
     return [found[number] for number in sorted(found)]
 
@@ -141,7 +150,7 @@ def _labels(issue: _Issue) -> set[str]:
 
 
 def measure(repos: Sequence[str], labels: Sequence[str], bucket: str, check_id: str, publish: bool,
-            now: datetime, no_line_labels: Sequence[str] = ()) -> list[Measurement]:
+            now: datetime, no_line_labels: Sequence[str] = (), not_labels: Sequence[str] = ()) -> list[Measurement]:
     """Grade every ask and close those that are met, replace the rows if no repository failed, then state one key per
     repository."""
     token, aws = os.environ["GITHUB_TOKEN"], cast("_Boto3", importlib.import_module("boto3"))
@@ -151,7 +160,7 @@ def measure(repos: Sequence[str], labels: Sequence[str], bucket: str, check_id: 
     exempt = frozenset(no_line_labels)
     for repo in repos:
         try:
-            issues = open_asks(repo, labels, token)
+            issues = open_asks(repo, labels, token, not_labels)
             graded = [grade(repo, issue, token, aws, bucket, now) for issue in issues]
             met = [row for row in graded if publish and row["outcome"] == "MET"]
             for row in met:
@@ -191,6 +200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("--repo", action="append", required=True, type=_repository, help="where asks are filed; repeat")
     _ = parser.add_argument("--label", action="append", required=True, help="a label that makes an issue an ask; repeat")
+    _ = parser.add_argument("--not-label", action="append", default=[], help="a label that excludes an issue; repeat")
     _ = parser.add_argument("--no-line-label", action="append", default=[],
                             help="a label whose issues may stand without a Closes-when: line; repeat")
     _ = parser.add_argument("--bucket", required=True, help="S3 bucket the check and the rows are published to")
@@ -202,9 +212,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     repos = tuple(dict.fromkeys(cast("list[str]", args.repo)))
     bucket, check_id, publish = cast(str, args.bucket), cast(str, args.check_id), cast(bool, args.publish)
     no_line_labels = cast("list[str]", args.no_line_label)
+    not_labels = cast("list[str]", args.not_label)
     now = datetime.now(UTC)
     return run_check(
-        check_id, lambda: measure(repos, cast("list[str]", args.label), bucket, check_id, publish, now, no_line_labels),
+        check_id, lambda: measure(repos, cast("list[str]", args.label), bucket, check_id, publish, now,
+                                  no_line_labels, not_labels),
         label="Open asks", expected=repos, bucket=bucket, cadence_minutes=cast(int, args.cadence_minutes),
         grace_minutes=cast(int, args.grace_minutes), publish=publish,
     )

@@ -58,6 +58,10 @@ def _found(line: str) -> set[str]:
         ("the interest was $" + "474.19 in May", "money-amount"),
         ("fee: 12" + ",345 SEK", "money-amount-before-its-currency"),
         ("cash,USD " + "1500.25", "money-amount"),
+        ("about $" + "474- a month", "money-amount"),
+        ("about $50-" + "474- a month", "money-amount"),
+        ("about 474" + "- USD a month", "money-amount-before-its-currency"),
+        ("about 50-474" + "- USD a month", "money-amount-before-its-currency"),
     ],
 )
 def test_a_private_fact_in_a_public_repository_is_found(line: str, rule: str) -> None:
@@ -76,6 +80,7 @@ def test_a_private_fact_in_a_public_repository_is_found(line: str, rule: str) ->
      "U1234567", "account: 12345678", "ACCOUNT=000000000", "memory: 104857600", "CIK 1067983", "accounts for 2027",
      # Invented and small amounts, a company's size, and a variable
      "$5,000", "$100.00 a month", "$50-100", "on 2026-12-28 USD 5,000", "account 2026-12-28", "account 1234-56", "1,000 USD", "$19 a month", "a market value of $250B", "$187.5M", "$3.25bn", "echo $HOME", "run $1abc",
+     "$1-$2-$3", "about $50- a month", "about 50- USD a month",
      "width: 640", "SPY closed on 2026-12-24"],
 )
 def test_a_public_reference_and_a_sample_id_are_not(line: str) -> None:

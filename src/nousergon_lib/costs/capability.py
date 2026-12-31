@@ -1443,7 +1443,7 @@ def measure(config: CapabilityConfig, iam: IamClient | Callable[[], IamClient], 
     return [iam_item, coverage, boundary]
 
 
-def _iam_client() -> IamClient:
+def iam_client() -> IamClient:
     import boto3  # pyright: ignore[reportMissingTypeStubs] - untyped SDK
 
     return cast(IamClient, boto3.client("iam"))  # pyright: ignore[reportUnknownMemberType] - SDK boundary
@@ -1477,7 +1477,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     def iam() -> IamClient:
         if fixture is not None:
             return StaticIam(_mapping(json.loads(fixture.read_text(encoding="utf-8"))))
-        return _iam_client()
+        return iam_client()
 
     budgets = _boto3_budgets if args.verify_breakers else None
     now = datetime.now(timezone.utc)

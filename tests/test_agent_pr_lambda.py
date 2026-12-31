@@ -174,6 +174,14 @@ def test_a_caller_hears_how_it_ended(monkeypatch, capsys, tmp_path, answer, code
     ("issue-create", ["--title=Fix", "--label=bug", "--label=task"], {"title": "Fix", "labels": ["bug", "task"], "body": "Why."}),
     ("issue-edit", ["--number=7", "--label-add=bug", "--label-remove=task"],
      {"number": 7, "labels_add": ["bug"], "labels_remove": ["task"]}),
+    ("issue-create", ["--title=Fix", "--milestone=Week", "--parent=acme/plans#8"],
+     {"title": "Fix", "body": "Why.", "labels": [], "milestone": "Week", "parent": "acme/plans#8"}),
+    ("issue-edit", ["--number=7", "--milestone=", "--parent=acme/plans#8"],
+     {"number": 7, "labels_add": [], "labels_remove": [], "milestone": "", "parent": "acme/plans#8"}),
+    ("issue-edit", ["--number=7", "--state=closed", "--reason=not_planned"],
+     {"number": 7, "labels_add": [], "labels_remove": [], "state": "closed", "reason": "not_planned", "body": "Why."}),
+    ("issue-edit", ["--number=7", "--state=open"], {"number": 7, "labels_add": [], "labels_remove": [], "state": "open"}),
+    ("issue-blocked-by", ["--number=7", "--by=8", "--by-repo=plans"], {"number": 7, "by": 8, "by_repo": "plans"}),
     ("issue-comment", ["--number=7"], {"number": 7, "body": "Why."}),
     ("issue-blocked-by", ["--number=7", "--by=8"], {"number": 7, "by": 8}),
 ])
@@ -199,3 +207,12 @@ def test_only_an_explicit_grant_lets_an_issue_command_through(asked, monkeypatch
     assert (asked.args.command, asked.args.repo) == (action, "app")
     for name, value in fields.items():
         assert (asked.body if name == "body" else getattr(asked.args, name)) == value
+
+
+@pytest.mark.parametrize("field", ["state", "reason"])
+def test_issue_edit_validation_does_not_echo_malformed_values(asked, field):
+    event = {"action": "issue-edit", "repo": "app", "number": 7, field: ["private"]}
+    with pytest.raises(ValidationError) as caught:
+        agent_pr_lambda.handler(event, CONTEXT)
+    assert "private" not in str(caught.value)
+    assert not hasattr(asked, "args")

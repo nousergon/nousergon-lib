@@ -102,6 +102,31 @@ def test_an_ask_with_a_no_line_label_keeps_its_row_and_is_no_finding(
     assert (record["status"], record["findings"]) == ("ok", [])
 
 
+def test_excluded_work_is_counted_as_an_ask_or_closed(
+        asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
+    extra = ("--not-label", "work:ready", "--not-label", "work:queued")
+    asks["acme/a", "ask:run"] = [
+        issue(1, None, labels=[{"name": "ask:run"}, {"name": "work:ready"}]),
+        issue(2, FRESH, labels=["ask:run", "work:queued"])]
+    assert run("acme/a", extra=extra) == (0, {})
+    assert published("ops/checks/open-asks/latest.json")["status"] == "ok"
+    asks["acme/a", "ask:run"].append(issue(3, None, labels=["ask:run"]))
+    assert run("acme/a", extra=extra) == (3, {3: "NO_LINE"})
+    record = published("ops/checks/open-asks/latest.json")
+    assert record["status"] == "attention"
+    assert record["findings"][0]["detail"] == "1 NO_LINE: #3 NO_LINE Ask 3"
+    assert WRITES == []
+
+
+def test_missing_labels_let_excluded_work_be_closed(
+        asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
+    asks["acme/a", "ask:run"] = [issue(1, GONE)]
+    before = run("acme/a")
+    asks["acme/a", "ask:run"] = [issue(2, FRESH)]
+    assert run("acme/a", extra=("--not-label", "work:ready")) == (1, before[1])
+    assert WRITES == []
+
+
 def test_one_met_condition_closes_an_ask_whose_other_condition_is_not(asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
     asks["acme/a", "ask:run"] = [
         issue(1, FRESH), issue(2, GONE), issue(3, f"{FRESH} & {GONE.removeprefix('Closes-when: ')}"),

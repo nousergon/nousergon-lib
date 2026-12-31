@@ -14,6 +14,7 @@ license = { text = "AGPL-3.0-only" }
 dependencies = [
     "cronsim>=2.6",  # workflow_health, success_share; 2.6 is the first version that iterates backwards
     "boto3>=1.35.69",  # first S3 PutObject with IfMatch (nousergon_lib.spend.store)
+    "cryptography>=42",  # credential_check reads the timezone-aware X.509 not_valid_after_utc
     "pydantic>=2.0",
     "pyyaml>=6.0",
     "requests>=2.31",
@@ -101,6 +102,8 @@ dev = [
     # tests/test_provider_linkage_guard.py scans with it, offline; the principles action's pin.
     "semgrep==1.190.0",
     "pytest-socket>=0.7",
+    # tests/test_secret_rules.py scans with it, offline.
+    "kingfisher-bin==2.25.0",
 ]
 # Stub-only package for pyright's benefit — gives pipeline_status/read.py's
 # `if TYPE_CHECKING: from mypy_boto3_stepfunctions.client import SFNClient`
@@ -124,7 +127,7 @@ where = ["src"]
 # The closed list of data files this public package ships: no wildcards, so a new
 # file ships only once it is named here (tests/test_cost_gate_no_leak.py). None
 # holds a deployment's settings: a loader reads those from a path the operator gives.
-"nousergon_lib" = ["principles/config.yaml", "principles/rules.semgrep.yaml", "publication.toml", "py.typed", "review-rubric.md"]
+"nousergon_lib" = ["commit-msg", "principles/config.yaml", "principles/rules.semgrep.yaml", "publication.toml", "py.typed", "review-rubric.md", "secret-rules.toml"]
 "nousergon_lib.contracts" = [
     "apply_audit.schema.json",
     "arena_cycle.schema.json",

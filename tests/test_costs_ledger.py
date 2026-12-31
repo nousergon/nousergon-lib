@@ -2058,6 +2058,19 @@ def test_a_forecast_over_budget_does_not_page(world: tuple[FakeS3, FakeDb, Path]
     assert alerts.calls == []
 
 
+def test_aws_over_budget_as_a_whole_pages_once_a_month_with_no_line_over() -> None:
+    from nousergon_lib.costs.ledger.trust import send_budget_alerts
+
+    alerts = FakeAlerts()
+    rows: list[dict[str, object]] = [
+        {"line_id": "aws-subtotal", "service": "AWS (subtotal)", "status": "over now", "mtd_usd": 30.0, "budget_usd": 20.0},
+        {"line_id": "aws_a", "service": "AWS A", "status": "ok", "mtd_usd": 30.0, "budget_usd": 40.0},
+    ]
+    assert send_budget_alerts(rows, "2026-03", set(), alerts, None).sent == ["aws-subtotal"]
+    assert send_budget_alerts(rows, "2026-03", {("aws-subtotal", "2026-03")}, alerts, None).sent == []
+    assert len(alerts.calls) == 1
+
+
 def test_a_state_file_without_budget_pages_loads(world: tuple[FakeS3, FakeDb, Path]) -> None:
     s3, db, tmp = world
     run(ledger(tmp, s3, db))

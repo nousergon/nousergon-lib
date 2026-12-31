@@ -76,12 +76,18 @@ def host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     peak.write_text("8192\n", encoding="utf-8")
 
 
-def recorded(monkeypatch: pytest.MonkeyPatch, loaded: str, installed: str, shown: str) -> list[list[str]]:
+def recorded(monkeypatch: pytest.MonkeyPatch, loaded: str, installed: str, shown: str,
+             journal: str | CommandFailed | None = None) -> list[list[str]]:
     """``example-alias.service`` is another name of ``example-job.service``; only ``example-`` units are the operator's."""
     calls: list[list[str]] = []
 
     def run(argv: Sequence[str]) -> str:
         calls.append(list(argv))
+        if argv[0] == "journalctl":
+            assert journal is not None
+            if isinstance(journal, CommandFailed):
+                raise journal
+            return journal
         if argv[2] == "--property=Id,FragmentPath":
             names = [name.replace("-alias", "-job") for name in argv[4:]]
             return "\n\n".join(f"Id={name}\nFragmentPath={'/etc' if name.startswith('example-') else '/usr/lib'}/systemd/system/{name}"
@@ -270,20 +276,12 @@ def test_bad_config_prints_one_safe_json_line(
     assert "secret" not in output
 
 
-def test_cli_prints_record_and_publish_uses_rehearsal_namespace(
-    host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import yaml
-
-    from nousergon_lib import run_check as checks
-
-    config = tmp_path / "config.yaml"
-    config.write_text(yaml.safe_dump(CONFIG.model_dump()), encoding="utf-8")
-    recorded(monkeypatch, "example-job.service", "", FINISHED)
-    stored: list[dict[str, object]] = []
+@pytest.fixture
+def stored(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str | bytes]]:
+    stored: list[dict[str, str | bytes]] = []
 
     class S3:
-        def put_object(self, **fields: object) -> None:
+        def put_object(self, **fields: str | bytes) -> None:
             stored.append(fields)
 
     class Boto:
@@ -302,14 +300,35 @@ def test_cli_prints_record_and_publish_uses_rehearsal_namespace(
 
     monkeypatch.setattr(box_units, "importlib", Imports)
     monkeypatch.setattr(box_units.rehearsal, "rehearsal_token", lambda: "example-rehearsal")
-    monkeypatch.setattr(checks, "emit", lambda envelope, **_kwargs: envelope)
+    return stored
+
+
+def test_cli_prints_record_and_publish_uses_rehearsal_namespace(
+    host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: list[dict[str, str | bytes]],
+    capsys: pytest.CaptureFixture[str]
+) -> None:
+    import yaml
+
+    from nousergon_lib import run_check as checks
+
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(CONFIG.model_dump()), encoding="utf-8")
+    recorded(monkeypatch, "example-job.service", "", FINISHED)
+
+    def emit(envelope: object, **_kwargs: object) -> object:
+        return envelope
+
+    monkeypatch.setattr(checks, "emit", emit)
     assert box_units.main(["--config", str(config)]) == 1  # run_check dry runs return 1
     output = capsys.readouterr().out
     assert '"status": "ok"' in output
     assert '"rows":[{' in output
     assert stored == []
     assert box_units.main(["--config", str(config), "--publish"]) == 0
-    assert len(stored) == 1
+    assert len(stored) == 2
+    assert stored[1]["Key"] == box_units.rehearsal.namespaced_key(
+        "ops/checks/example-units/failed.json", "example-rehearsal")
+    assert json.loads(stored[1]["Body"]) == []
     assert stored[0]["Key"] == box_units.rehearsal.namespaced_key(
         "ops/checks/example-units/units.json", "example-rehearsal")
     assert stored[0]["Bucket"] == CONFIG.bucket
@@ -321,6 +340,75 @@ def test_cli_prints_record_and_publish_uses_rehearsal_namespace(
 
 
 SECRET = "hunter2-example-value"
+FAILED = RUNNING.replace("ActiveState=active", "ActiveState=failed").replace("Result=success", "Result=exit-code")
+
+
+def test_only_the_failed_invocation_is_shown_and_recovery_clears_it(
+    host: None, monkeypatch: pytest.MonkeyPatch, stored: list[dict[str, str | bytes]], capsys: pytest.CaptureFixture[str],
+) -> None:
+    name = "example-worker@one.service"
+    invocation = "0123456789abcdef0123456789abcdef"
+    lines = [f"message {i}" for i in range(30)] + ["x" * 501, "Failed with result 'exit-code'."]
+    calls = recorded(monkeypatch, name, "", FAILED, "\n".join(lines) + "\n")
+    assert all(item.state == "ok" for item in box_units.measure(CONFIG, NOW, publish=True))
+    assert calls[-1] == ["journalctl", "--output=cat", "--no-pager", "-n", "30",
+                         f"_SYSTEMD_INVOCATION_ID={invocation}", "+", f"INVOCATION_ID={invocation}"]
+    assert json.loads(stored[-1]["Body"]) == [
+        {"unit": name, "result": "exit-code", "since": "2023-11-14T22:13:20+00:00", "invocation_id": invocation,
+         "lines": [line[:500] for line in lines[-30:]]}]
+    output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert output[-1] == {"component": "box-units", "step": "published", "run_id": "example-run", "units": 1, "failed": 1}
+    recorded(monkeypatch, name, "", RUNNING)
+    box_units.measure(CONFIG, NOW, publish=True)
+    assert stored[-1]["Key"] == stored[1]["Key"]
+    assert json.loads(stored[-1]["Body"]) == []
+
+
+@pytest.mark.parametrize("shown", [FINISHED, FINISHED + "\n\n" + FAILED.replace("ActiveState=failed\n", "")])
+def test_an_incomplete_snapshot_cannot_clear_a_previous_failure(
+    host: None, monkeypatch: pytest.MonkeyPatch, stored: list[dict[str, str | bytes]], shown: str,
+) -> None:
+    recorded(monkeypatch, "example-worker@one.service\nexample-job.service", "", shown)
+    assert box_units.measure(CONFIG, NOW, publish=True)[0].state == "unknown"
+    assert len(stored) == 1
+    assert str(stored[0]["Key"]).endswith("/units.json")
+
+
+def test_a_password_in_a_log_line_never_leaves_the_host(
+    host: None, monkeypatch: pytest.MonkeyPatch, stored: list[dict[str, str | bytes]], capsys: pytest.CaptureFixture[str],
+) -> None:
+    unsafe = [f"https://user:{SECRET}@example.org", "EXAMPLE_TOKEN: value", 'forgot {"password": "abc"}',
+              'PASSWORD="$VAR other"', 'PASS="$VAR"abc', r'{\"password\":\"abc\"}',
+              "TOKEN=/path?PASS=abc", "API_TOKEN=/path PASS=abc",
+              "AKIA" + "IOSFODNN7EXAMPLE", "a" * 501 + " token=value"]
+    pointer = 'TOKEN=/run/key DB_PASS="$DB_PASS"'
+    recorded(monkeypatch, "example-worker@one.service", "", FAILED, "\n".join(["before", *unsafe, pointer, "after"]))
+    box_units.measure(CONFIG, NOW, publish=True)
+    assert json.loads(stored[-1]["Body"])[0]["lines"] == ["before", *(["(line withheld)"] * len(unsafe)), pointer, "after"]
+    assert SECRET not in str(stored) + capsys.readouterr().out
+
+
+@pytest.mark.parametrize("journal", [CommandFailed(1, stdout=SECRET), None])
+def test_an_unreadable_or_unidentified_journal_keeps_the_failure_without_changing_the_check(
+    host: None, monkeypatch: pytest.MonkeyPatch, stored: list[dict[str, str | bytes]], capsys: pytest.CaptureFixture[str],
+    journal: CommandFailed | None,
+) -> None:
+    shown = FAILED if journal else FAILED.replace("0123456789abcdef0123456789abcdef", "")
+    recorded(monkeypatch, "example-worker@one.service", "", shown, journal)
+    assert all(item.state == "ok" for item in box_units.measure(CONFIG, NOW, publish=True))
+    assert json.loads(stored[-1]["Body"])[0]["lines"] is None
+    assert SECRET not in str(stored) + capsys.readouterr().out
+
+
+def test_many_failures_read_at_most_forty_service_journals(
+    host: None, monkeypatch: pytest.MonkeyPatch, stored: list[dict[str, str | bytes]],
+) -> None:
+    names = ["example-clock.timer", *(f"example-job{i}.service" for i in range(41))]
+    shown = "\n\n".join(FAILED.replace("example-worker@one.service", name) for name in names)
+    calls = recorded(monkeypatch, "\n".join(names), "", shown, "failed")
+    box_units.measure(CONFIG, NOW, publish=True)
+    assert sum(call[0] == "journalctl" for call in calls) == 40
+    assert [row["unit"] for row in json.loads(stored[-1]["Body"])] == sorted(names[1:])[:40]
 
 
 @pytest.mark.parametrize(("environment", "files", "state"), [

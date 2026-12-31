@@ -17,8 +17,9 @@ twice changes nothing.
 
 It never deletes, pauses or resumes a check. One that the list lacks, one that exists twice and one that is
 paused are ``attention``, for a person to settle on the project's page. So is a list longer than
-``--max-checks``, of which nothing is written. A check that is ``down`` is fine here, unless this run had to
-change its channel: the vendor alarms once, on the channel of that moment.
+``--max-checks``, of which nothing is written. A check that is ``down`` is ``attention`` too, so that whoever reads
+this result learns of the silent job and not only the vendor's channel. The vendor alarms once, on the channel of that
+moment: the text says so if this run had to change it.
 
 Only checks with a ``timeout`` are supported. One that has a cron ``schedule`` when the run reads the checks is
 ``attention`` and is not written, because the vendor drops the schedule when it gets a ``timeout``. The vendor has no
@@ -165,8 +166,8 @@ def settle(project: Project, want: dict[str, JsonValue], held: list[Held], *, wr
     if now.status not in ARMED:
         why = {"new": "it was never pinged", "paused": "it is paused"}.get(now.status, "its status is unknown")
         return "attention", f"{did}{why}, so its silence alarms nobody"
-    if missed:
-        return "attention", f"{did}the job was silent already, and the alarm did not go to this channel"
+    if now.status == "down":
+        return "attention", f"{did}the job failed or is silent" + (", and the alarm did not go to this channel" if missed else "")
     return "ok", f"{did}as declared"
 
 

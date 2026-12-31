@@ -1,7 +1,7 @@
 """Which red lines a change is on, read from what it changes.
 
 A deterministic reading of a diff against five red lines. No model call. Each rule is a fixed pattern
-over the patch (added and removed lines) or, for IAM and alarm JSON, over both parsed versions:
+over the patch, the paths or the whole files on both sides:
 
 1. access widening (an IAM/trust statement that allows more, a removed Deny, a new token scope or
    secret reference in a workflow, an IAM grant in a template, a secret that a service's settings name
@@ -12,9 +12,10 @@ over the patch (added and removed lines) or, for IAM and alarm JSON, over both p
 5. raising a budget or spend limit.
 
 Adding or tightening a guard, rewording prose, registry status rows, regenerated files and comments are
-not red lines. Where content cannot be graded the classifier FAILS CLOSED: the change is put on a red
-line and the finding says why (an unreadable diff, an IAM document using ``Not*`` keys, or the guard
-code itself, whose loosening a diff rule cannot tell from tightening).
+not red lines on their own outside whole-file holds. Where content cannot be graded the classifier
+FAILS CLOSED: the change is put on a red line and the finding says why (an unreadable diff, an IAM
+document using ``Not*`` keys, or the guard code itself, whose loosening a diff rule cannot tell from
+tightening).
 
 Which paths are guard code, the authority card, trading configuration, generated files, decommission
 manifests and infrastructure templates is the caller's :class:`~nousergon_lib.redline.policy.RedLinePolicy`.
@@ -66,6 +67,11 @@ class Finding:
     rule: str
     detail: str
 
+    @property
+    def unread(self) -> bool:
+        """Whether it says that nobody could tell what the change does, and not what it does."""
+        return self.rule.endswith(("unreadable", "unclassifiable"))
+
     def text(self) -> str:
         return f"red line {self.line} [{self.rule}] {self.path}: {self.detail[:160]}"
 
@@ -93,13 +99,6 @@ class Change:
                 self.added.append(raw[1:])
             elif raw.startswith("-") and not raw.startswith("---"):
                 self.removed.append(raw[1:])
-
-    @property
-    def added_raw(self) -> list[str]:
-        """The added lines as the diff has them, indentation and comments kept: where a workflow line
-        sits is what tells its step from its job and from an input."""
-        return [raw[1:] for raw in (self.patch or "").splitlines()
-                if raw.startswith("+") and not raw.startswith("+++")]
 
     def text(self, side: str) -> str | None:
         if self.read is not None:
@@ -393,6 +392,34 @@ _IAM_LINE = re.compile(
     r"Effect\s*[:=]\s*[\"']?Allow|\bPrincipal\b|AssumeRole|PolicyDocument|ManagedPolicyArns|PolicyArn"
     r"|^\s*-?\s*[\"']?[a-z0-9-]+:[A-Z*][A-Za-z*]*[\"']?\s*,?$|arn:aws[\w-]*:|\$\{[^}]*\.?Arn\}|\.Arn\b"
     r"|\baws\s+iam\s+(?:put|attach|create|update-assume)")
+
+
+#: systemd and Quadlet unit types. Drop-ins take the type of their directory.
+_UNIT_SUFFIXES = (".service", ".socket", ".device", ".mount", ".automount", ".swap", ".target", ".path",
+                  ".timer", ".slice", ".scope", ".artifact", ".build", ".container", ".image", ".kube",
+                  ".network", ".pod", ".volume")
+_SETTINGS = re.compile(
+    r"""(?i)(?:tools?|repos?|repositor(?:y|ies)|hosts?|domains?|ports?|scopes?|volumes?|mounts?|channels?|"""
+    r"""capabilit(?:y|ies)|networks?)["'\]]{0,3}\s*[:={]|allow|cidr|\.sock\b|0\.0\.0\.0""")
+
+
+def _settings_findings(c: Change, paths: list[str]) -> list[Finding]:
+    """Either name can put the whole file in scope, even when the other name would be skipped."""
+    settings = False
+    for path in paths:
+        p = PurePosixPath(path)
+        if (is_test(path) or path.startswith(".github/workflows/") or ".example" in p.name
+                or p.name in (*LOCK_NAMES, "pyproject.toml", "package.json", "Cargo.toml")):
+            continue
+        if path.endswith(_UNIT_SUFFIXES) or any(
+                part.endswith(".d") and part[:-2].endswith(_UNIT_SUFFIXES) for part in p.parts[:-1]):
+            return [Finding(3, c.path, "settings-file", "a systemd or Quadlet unit or drop-in")]
+        settings |= is_settings(path)
+    if settings:
+        for side, absent in (("old", "added"), ("new", "removed")):
+            if c.status != absent and ((text := c.text(side)) is None or _SETTINGS.search(text)):
+                return [Finding(3, c.path, "settings-file", "settings that name what may be used or could not be read")]
+    return []
 
 
 def _secret_findings(c: Change) -> list[Finding]:
@@ -1047,6 +1074,8 @@ def _actual(c: Change, scope: Scope) -> tuple[list[Finding], set[str], bool]:
     paths = [p for p in (c.path, c.old_path) if p]
     matched = [(rule, hit) for rule in PATH_RULES if (hit := _matches(rule, c.path, paths, scope)) is not None]
     out = _moved_out(c, scope)
+    if scope.policy.settings_by_whole_file:
+        out += _settings_findings(c, paths)
     for rule, hit in matched:
         if rule.kind == "skip":
             return out, {rule.name}, False

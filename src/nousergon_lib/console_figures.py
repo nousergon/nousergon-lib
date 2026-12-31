@@ -203,21 +203,23 @@ def _read(keys: Iterable[str], reader: Callable[[str], _T]) -> dict[str, _T | _U
 
 
 def _look(figure: _Figure, page: list[_Tile] | _Unread, sources: dict[str, object]) -> dict[str, object] | None:
-    row: dict[str, object] = {"page": figure.page, "label": figure.label, "shown": None, "expected": None}
+    def finding(outcome: str, why: str, shown: str | None = None, expected: object = None) -> dict[str, object]:
+        return {"page": figure.page, "label": figure.label, "shown": shown, "expected": expected,
+                "outcome": outcome, "why": why, "kind": outcome, "item": f"{figure.page}: {figure.label}"}
+
     if isinstance(page, _Unread):
-        return {**row, "outcome": "unread", "why": f"page: {page.why}"}
+        return finding("unread", f"page: {page.why}")
     for source in sources.values():
         if isinstance(source, _Unread):
-            return {**row, "outcome": "unread", "why": f"source: {source.why}"}
+            return finding("unread", f"source: {source.why}")
     try:
         shown = _tile(page, figure.label)
         right, shown_value, expected = _compare(figure, shown, _query(figure, sources))
     except (ValueError, sqlite3.Error, RecursionError) as exc:
-        return {**row, "outcome": "unread", "why": failure_location(exc)}
+        return finding("unread", failure_location(exc))
     if right:
         return None
-    return {**row, "outcome": "wrong", "shown": shown_value, "expected": expected,
-            "why": "shown figure differs from the query"}
+    return finding("wrong", "shown figure differs from the query", shown_value, expected)
 
 
 def compare(figures: Sequence[_Figure], read_page: Callable[[str], list[_Tile]], read_source: Callable[[str], object],
@@ -273,7 +275,7 @@ def _measure(path: Path, pages: str, bucket: str, check_id: str, publish: bool, 
     store_rows(check_id, rows, bucket=bucket, now=datetime.now(timezone.utc), publish=publish)
     measured: list[Measurement] = []
     for key in _OUTCOMES:
-        names = [f"{row['page']}: {row['label']}" for row in rows if row["outcome"] == key]
+        names = [cast(str, row["item"]) for row in rows if row["outcome"] == key]
         count = len(names)
         detail = f"{count} {key}"
         if names:

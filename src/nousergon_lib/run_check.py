@@ -33,6 +33,7 @@ from nousergon_lib.fleet_check_result import (
     build,
     emit,
     failure_location,
+    key_for,
 )
 
 #: Clock difference allowed before an ``observed_at`` in the future is refused.
@@ -264,19 +265,31 @@ class _Boto3(Protocol):
     def client(self, name: str) -> object: ...
 
 
+DEFAULT_ROWS_NAME = "rows"
+
+
+def rows_key(check_id: str, name: str) -> str:
+    """The key for a list, reserving the verdict for run_check."""
+    key = f"{CHECKS_PREFIX}{check_id}/{name}.json"
+    if key == key_for(check_id):
+        raise ValueError("invalid list name")
+    return key
+
+
 def store_rows(check_id: str, rows: Sequence[Mapping[str, object]], *, bucket: str, now: datetime, publish: bool,
-               name: str = "rows") -> None:
+               name: str = DEFAULT_ROWS_NAME) -> None:
     """Replace ``ops/checks/<check id>/<name>.json``, a table behind a check's verdict, for readers that look up one row.
 
     The document is ``{"generated_utc": "...", "rows": [...]}``. A failed write raises: the caller's run must fail, so
     that nobody takes the old rows for new ones. Without ``publish`` the document is printed.
     """
+    key = rows_key(check_id, name)
     body = json.dumps({"generated_utc": now.isoformat(), "rows": rows}, indent=2)
     if not publish:
         print(body, flush=True)
         return
     s3 = cast("_S3", cast("_Boto3", importlib.import_module("boto3")).client("s3"))
-    key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/{name}.json", rehearsal.rehearsal_token())
+    key = rehearsal.namespaced_key(key, rehearsal.rehearsal_token())
     _ = s3.put_object(Bucket=bucket, Key=key, Body=body.encode(), ContentType="application/json")
     print(json.dumps({"component": check_id, "step": name, "rows": len(rows)}), flush=True)
 

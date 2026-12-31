@@ -7,10 +7,16 @@ import threading
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Protocol, cast
 
+import boto3  # pyright: ignore[reportMissingTypeStubs]
 import pytest
 import requests
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships none
+from botocore.stub import Stubber  # pyright: ignore[reportMissingTypeStubs]
+from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.hazmat.primitives.serialization import Encoding
 from pydantic import ValidationError
 
 from nousergon_lib import credential_check
@@ -233,3 +239,104 @@ def test_lifetime_mixed_with_url_refused(change: dict[str, object]) -> None:
 def test_lifetime_missing_parameter_is_no_value_stored() -> None:
     (found,) = measure(config(lifetime_credential()), NOW, lambda _: SECRET, lambda _: None)
     assert (found.state, found.detail) == ("attention", "no value is stored")
+
+
+CERTIFICATE = Credential(name="sign-in", certificate="widget", warn_days=30)
+SUBJECT = {"subjectId": "12345678-1234-1234-1234-123456789abc", "x509Subject": "O=Example, CN=widget"}
+
+
+class RolesStub(Protocol):
+    def add_response(self, method: str, response: dict[str, object], expected: dict[str, str] | None = None) -> None: ...
+    def add_client_error(self, method: str, code: str, message: str, status: int) -> None: ...
+
+
+@pytest.fixture
+def roles(monkeypatch: pytest.MonkeyPatch) -> Iterator[RolesStub]:
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    client = cast(object, boto3.client(  # pyright: ignore[reportUnknownMemberType]
+        "rolesanywhere", region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test"))
+
+    def local(service: str, *, region_name: str) -> object:
+        assert service == "rolesanywhere" and region_name == "us-east-1"
+        return client
+
+    monkeypatch.setattr(boto3, "client", local)
+    with Stubber(client) as stub:
+        yield cast(RolesStub, stub)
+        stub.assert_no_pending_responses()
+
+
+def seen(days_left: int, days_ago: int = 1) -> dict[str, object]:
+    key = ed25519.Ed25519PrivateKey.generate()
+    name = x509.Name.from_rfc4514_string(SUBJECT["x509Subject"].replace(", ", ","))
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(123456789).not_valid_before(NOW - timedelta(days=365))
+            .not_valid_after(NOW + timedelta(days=days_left)).sign(key, None))
+    return {"seenAt": NOW - timedelta(days=days_ago), "serialNumber": str(cert.serial_number),
+            "x509CertificateData": cert.public_bytes(Encoding.PEM).decode()}
+
+
+@pytest.mark.parametrize(("days", "state"), [(31, "ok"), (30, "attention")])
+def test_certificate_on_second_page_uses_its_own_warning_days(
+    roles: RolesStub, days: int, state: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    roles.add_response("list_subjects", {"subjects": [{"x509Subject": "CN=widget-old"}], "nextToken": "next"}, {})
+    roles.add_response("list_subjects", {"subjects": [SUBJECT]}, {"nextToken": "next"})
+    roles.add_response("get_subject", {"subject": {"credentials": [seen(days)]}}, {"subjectId": SUBJECT["subjectId"]})
+    assert state_of(CERTIFICATE) == (
+        state, f"last used {NOW - timedelta(days=1):%Y-%m-%d}, good until {NOW + timedelta(days=days):%Y-%m-%d}")
+    printed = capsys.readouterr().out
+    assert "CERTIFICATE" not in printed and "123456789" not in printed
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_expired_certificate_does_not_hide_renewal(roles: RolesStub, reverse: bool) -> None:
+    credentials = [seen(-1, 10), seen(90)]
+    if reverse:
+        credentials.reverse()
+    roles.add_response("list_subjects", {"subjects": [SUBJECT]})
+    roles.add_response("get_subject", {"subject": {"credentials": credentials}})
+    assert state_of(CERTIFICATE)[0] == "ok"
+
+
+@pytest.mark.parametrize(("days_ago", "state"), [(2, "attention"), (1, "unknown")])
+def test_longer_lived_certificate_cannot_mask_a_shorter_lived_one(
+    roles: RolesStub, days_ago: int, state: str
+) -> None:
+    roles.add_response("list_subjects", {"subjects": [SUBJECT]})
+    roles.add_response("get_subject", {"subject": {"credentials": [seen(90, days_ago), seen(10)]}})
+    assert state_of(CERTIFICATE)[0] == state
+
+
+def test_similar_common_name_is_not_the_missing_subject(roles: RolesStub) -> None:
+    roles.add_response("list_subjects", {"subjects": [{"x509Subject": r"O=Example\,CN=widget,CN=widget-old"}]})
+    assert state_of(CERTIFICATE)[0] == "attention"
+
+
+def test_ambiguous_common_name_is_not_healthy(roles: RolesStub) -> None:
+    other = {"subjectId": "12345678-1234-1234-1234-123456789abd", "x509Subject": "CN=widget"}
+    roles.add_response("list_subjects", {"subjects": [SUBJECT, other]})
+    assert state_of(CERTIFICATE)[0] == "unknown"
+
+
+def test_access_denied_is_not_a_missing_subject(roles: RolesStub) -> None:
+    roles.add_client_error("list_subjects", "AccessDeniedException", SECRET, 403)
+    state, detail = state_of(CERTIFICATE)
+    assert state == "unknown" and SECRET not in detail
+
+
+def test_unreadable_latest_certificate_does_not_fall_back_to_a_good_one(roles: RolesStub) -> None:
+    roles.add_response("list_subjects", {"subjects": [SUBJECT]})
+    roles.add_response("get_subject", {"subject": {"credentials": [
+        seen(90), {"seenAt": NOW, "x509CertificateData": SECRET}]}})
+    state, detail = state_of(CERTIFICATE)
+    assert state == "unknown" and SECRET not in detail
+
+
+@pytest.mark.parametrize("change", [
+    {"url": "https://api.example.com/me"}, {"parameter": "/example/token"}, {"lifetime_days": 365},
+    {"headers": {}}, {"reads": []}, {"creates": []}, {"expiry_header": "x-last-day"},
+])
+def test_certificate_mixed_with_another_check_is_refused(change: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        _ = Credential.model_validate({"name": "sign-in", "certificate": "widget", **change})

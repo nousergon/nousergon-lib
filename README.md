@@ -88,6 +88,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `review_request`: The review that a pull request asks for: on which commit, since when, and what the reviewer answered.
 - `success_share` †: The share of each job's runs that finished correctly, reruns included.
 - `work_days` †: Keep daily figures per model in Postgres (tried, merged, paid, and the same tokens at API price) for any period.
+- `alert_senders` †: Find who can alert a person without the alert log hearing of it.
 - `alert_delivery` †, `alert_transport_probe`: Prove that an alert sent from here arrives.
 - `agent_heartbeat`: Heartbeats and structured log lines for agents.
 - `box_units` †: The state, memory and CPU of a host's systemd units.
@@ -133,6 +134,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `pr_rubric` †, `review_rubric`: Check a pull request body and its review answers.
 - `principles_review` †: Run review tools on a change and report only new findings.
 - `private_repo_check` †: Refuse general code in a private repository.
+- `commit-msg`: Refuse a commit that holds a key or a password. A git hook: link to it from a repository's `.git/hooks`, or from `hooks` in git's `init.templateDir` for every new clone. It applies `secret-rules.toml` with [Kingfisher](https://github.com/mongodb/kingfisher).
 - `repo_lines` †: Count lines per repository.
 
 ### Language models and documents

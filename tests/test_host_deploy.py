@@ -7,6 +7,7 @@ import re
 import shutil
 import sys
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -190,11 +191,22 @@ def test_a_release_whose_credential_helper_cannot_sign_is_refused_by_check(
     assert "nousergon-lib[github-app]" in refused(config, capsys)
 
 
-def test_a_product_with_both_or_neither_unit_source_is_refused(
+def test_missing_unit_sources_refusal_names_deploy_unit_as_an_option(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = host.write(tmp_path / "product")
+    shutil.rmtree(config.parent / "units")
+    assert "provide units/, render, or deploy_unit" in refused(config, capsys)
+
+
+def test_conflicting_unit_sources_refusal_says_to_remove_units_or_render(
     host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     host.block["render"] = ["{release}/venv/bin/example", "--render", "{units}"]
-    assert "exactly one unit source" in refused(host.write(tmp_path / "product"), capsys)
+    reason = refused(host.write(tmp_path / "product"), capsys)
+    assert "units/ and render cannot be combined" in reason
+    assert "remove one" in reason
+    assert "deploy_unit is optional and can accompany either" in reason
 
 
 def test_deploy_unit_writes_units_that_keep_deploying_the_product(
@@ -407,6 +419,67 @@ def deploy_missing(host: Host, tmp_path: Path, *arguments: str) -> int:
     return host_deploy.main(argv)
 
 
+def test_an_unchanged_deploy_keeps_the_activation_time_and_a_rollback_dates_the_return(
+    on_host: Host,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    aws: Aws,  # noqa: F811
+) -> None:
+    point = host_release.point
+    current = on_host.root / "current"
+
+    def timed_point(link: Path, target: Path | None) -> None:
+        point(link, target)
+        if link == current and target:
+            os.utime(link, (now.timestamp(), now.timestamp()), follow_symlinks=False)
+
+    monkeypatch.setattr(host_release, "point", timed_point)
+    on_host.block["package"] = "example-wheel"
+    on_host.block["release"]["version"] = "4"
+    config = on_host.write(tmp_path / "bootstrap")
+    argv = ["--config", str(config), "deploy"]
+    now = datetime(2026, 1, 1, 11, 0, tzinfo=timezone.utc)
+    assert host_deploy.main(argv) == 0
+
+    on_host.tree = "b" * 40
+    on_host.block["release"]["version"] = "5"
+    on_host.block["health"]["watch_seconds"] = 3600
+    now = now.replace(hour=12)
+    assert host_deploy.main(argv) == 0
+    live = json.loads(aws.bodies[-1])
+    assert live["release"] == {"package": "example-wheel", "version": "5"}
+    assert live["live_since"] == now.isoformat()
+
+    now = now.replace(minute=20)
+    assert host_deploy.main(argv) == 0
+    unchanged = json.loads(aws.bodies[-1])
+    assert unchanged["release"] == live["release"] and unchanged["live_since"] == live["live_since"]
+
+    now = now.replace(minute=30)
+    on_host.failing = f"{on_host.tree}/config/probe"
+    for _ in range(host_release.WATCH_LIMIT - 1):
+        assert host_deploy.main(argv) == 1
+        assert not {"release", "live_since"} & json.loads(aws.bodies[-1]).keys()
+    assert host_deploy.main(argv) == 1
+    restored = json.loads(aws.bodies[-1])
+    assert restored["release"] == {"package": "example-wheel", "version": "4"}
+    assert restored["live_since"] == now.isoformat()
+
+
+def test_a_current_link_without_its_own_proof_does_not_claim_a_live_release(
+    host: Host,
+    tmp_path: Path,
+    aws: Aws,  # noqa: F811
+) -> None:
+    host.block["package"] = "example-wheel"
+    release = host.root / "releases" / host.tree
+    spec = host_deploy.spec(host_deploy.load(host.write(release / "config")))
+    host_release.point(host.root / "current", release)
+    host_release.Proof("b" * 40, {}, "boot", {}).write(host.root)
+    host_release.publisher(spec)("error", "interrupted")
+    assert not {"release", "live_since"} & json.loads(aws.bodies[-1]).keys()
+
+
 def test_a_missing_product_is_installed_once_and_a_failed_one_neither_stops_the_others_nor_passes(
     on_host: Host,
     tmp_path: Path,
@@ -426,12 +499,17 @@ def test_a_first_install_that_failed_is_tried_again_and_a_held_upgrade_is_not(
     tmp_path: Path,
     aws: Aws,  # noqa: F811
 ) -> None:
+    on_host.block["package"] = "example-wheel"
     on_host.failing = "/config/probe"
     _ = deploy_missing(on_host, tmp_path)
     assert aws.stored == ["error"] and not on_host.systemd.active
+    assert not {"release", "live_since"} & json.loads(aws.bodies[-1]).keys()
     on_host.failing = ""
     _ = deploy_missing(on_host, tmp_path)
     assert aws.stored[-1] == "ok" and on_host.systemd.active == {WORKER, TIMER}
+    installed = json.loads(aws.bodies[-1])
+    assert installed["release"] == {"package": "example-wheel", "version": "1.0"}
+    assert installed["live_since"]
     held = on_host.root / "held" / ("b" * 40)
     held.parent.mkdir(exist_ok=True)  # the first install's failure held its release there
     held.touch()
@@ -445,8 +523,12 @@ def test_a_staged_product_and_a_stopped_first_install_are_deployed_again(
     aws: Aws,  # noqa: F811
 ) -> None:
     """Neither has a timer of its own that would."""
+    on_host.block["package"] = "example-wheel"
     on_host.block["release"]["staged"] = True
     _ = deploy_missing(on_host, tmp_path)
+    staged = json.loads(aws.bodies[-1])
+    assert staged["release"] == {"package": "example-wheel", "version": "1.0"}
+    assert staged["live_since"]
     assert (on_host.root / "current").is_symlink() and not on_host.systemd.active
     on_host.block["release"]["staged"], on_host.tree = False, "b" * 40
     _ = deploy_missing(on_host, tmp_path)

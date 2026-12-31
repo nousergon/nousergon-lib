@@ -344,6 +344,7 @@ class _TrackGitHub:
 def test_read_tracks_refuses_when_github_shows_fewer_parts_than_the_track_has() -> None:
     track = raw(1, repo="example/plans")
     track["labels"] = [{"name": "track:console"}]
+    track["body"] = "## Goal\nIt works."
     track["sub_issues_summary"] = {"total": 2, "completed": 0}
     github = _TrackGitHub(track, [raw(2)])
     with ThreadPoolExecutor(max_workers=1) as pool, pytest.raises(ValueError, match="2 sub-issues and 1"):
