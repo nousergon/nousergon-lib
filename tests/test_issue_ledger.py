@@ -79,6 +79,7 @@ class World:
         self.plans: list[list[dict[str, Any]]] = []
         self.paths: list[list[dict[str, Any]]] = []
         self.merges: list[Any] = []
+        self.settled: list[list[dict[str, Any]]] = []
         self.live: list[list[dict[str, Any]]] = []
         self.comparisons: dict[str, str] = {}
         self.shares: list[list[dict[str, Any]]] = []
@@ -135,6 +136,9 @@ class World:
             assert "label:ad-hoc" in query and "is:open" in query
             return [item for item in self.items.values() if not item["milestone"] and item["state"] == "open"
                     and "pull_request" not in item and {"name": "ad-hoc"} in item["labels"]]
+        if closed := re.fullmatch(r"org:example is:issue closed:>=(\S+)", query):
+            return [item for item in self.items.values() if "pull_request" not in item
+                    and item["state"] == "closed" and item["closed_at"] >= closed[1]]
         span = re.search(r"merged:(\S+)", query)
         assert span
         window = span[1]
@@ -236,7 +240,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
     def capture(_id: str, rows: Any, *, name: str = "rows", **_: object) -> None:
-        {"live": world.live, "cycle": world.cycles, "sprints": world.sprints, "rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
+        {"live": world.live, "cycle": world.cycles, "sprints": world.sprints, "rows": world.plans, "merged": world.merges,
+         "settled": world.settled, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
     monkeypatch.setattr(issue_ledger, "store_rows", capture)
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
         {"full_name": f"example/{name}", "name": name, "archived": name in world.archived} for name in ("a", "b", "plans", "old", "past")])
@@ -272,7 +277,7 @@ def test_finished_and_dropped_issues_leave_the_books_out_of_balance(world: World
     world.close(unproven)
     world.close(untouched)
     second = ledger.run()
-    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 16 requests")
+    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 17 requests")
     assert ledger.items() == {
         "a#1": ("done", None, pull["html_url"]), "a#2": ("done", None, "https://runs.example/42"),
         "a#3": ("done", None, praxis["html_url"]), "a#4": ("dropped", None, f"{dropped['html_url']}#said"),
@@ -669,6 +674,51 @@ def test_a_merged_pull_request_is_missing_from_the_last_24_hours(world: World, l
     _ = ledger.run(5)
     assert [[row["repo"] for row in rows] for rows in world.merges] == [["example/a"], ["example/b", "example/a"], ["example/b"]]
     assert world.merges[-1][0]["merged_at"] == pulls[1]["pull_request"]["merged_at"]
+
+
+def test_closed_issues_are_repeated_or_out_of_order_across_search_pages(world: World) -> None:
+    oldest, middle, newest = world.add("a", 1), world.add("b", 1), world.add("a", 2)
+    world.close(oldest, reason=None)
+    world.now += timedelta(hours=1)
+    world.close(middle, reason="duplicate")
+    world.now += timedelta(hours=1)
+    world.close(newest)
+    first = {"total_count": 3, "incomplete_results": False, "items": [middle, oldest]}
+    last = {**first, "items": [middle, newest]}
+    pages = iter([(first, '<https://x/2>; rel="next"'), (last, "")])
+    github = issue_ledger.GitHub("t", read=lambda path: next(pages))
+    assert issue_ledger.settled(github, SETTINGS, world.now) == [
+        {"repo": "example/a", "number": 2, "url": newest["html_url"], "closed_at": newest["closed_at"], "how": "completed"},
+        {"repo": "example/b", "number": 1, "url": middle["html_url"], "closed_at": middle["closed_at"], "how": "not_planned"},
+        {"repo": "example/a", "number": 1, "url": oldest["html_url"], "closed_at": oldest["closed_at"], "how": "completed"}]
+
+
+@pytest.mark.parametrize("bad", [{"closed_at": iso(T0 - timedelta(seconds=1))}, {"html_url": "https://github.com/example/a/issues/2"}])
+def test_a_stale_or_mismatched_search_result_enters_settled(world: World, bad: dict[str, str]) -> None:
+    item = world.add("a", 1)
+    world.close(item)
+    page = {"total_count": 1, "incomplete_results": False, "items": [{**item, **bad}]}
+    github = issue_ledger.GitHub("t", read=lambda path: (page, ""))
+    with pytest.raises(ValueError, match="invalid issue"):
+        issue_ledger.settled(github, SETTINGS, T0 + timedelta(days=8))
+
+
+def test_a_failed_read_replaces_settled_or_a_reopened_issue_stays(world: World) -> None:
+    item = world.add("a", 1)
+    world.close(item, reason="not_planned")
+    world.now += timedelta(days=8)
+    _ = issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    assert [urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["q"][0]
+            for path in world.asked if "closed%3A" in path] == [f"org:example is:issue closed:>={iso(T0)}"]
+    assert world.settled[-1][0]["how"] == "not_planned"
+    item["state_reason"] = "unknown"
+    with pytest.raises(ValueError, match="unknown issue close reason"):
+        issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    assert len(world.settled) == 1
+    item.update(state="open", closed_at=None, state_reason="reopened")
+    world.event(item, "reopened")
+    _ = issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    assert world.settled[-1] == []
 
 
 def with_deploys(*products: str) -> issue_ledger.Settings:
