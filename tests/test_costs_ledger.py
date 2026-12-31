@@ -1466,12 +1466,16 @@ def test_allowance_uses_the_last_utc_hour_even_when_its_meter_is_missing() -> No
     assert "FROM example.usage ORDER BY model, day, hour DESC" in view
     assert "(week_resets_at AT TIME ZONE 'UTC')::date AS ends" in view
     assert "model AS source, 'pct'::text AS unit, meter_pct AS used" in view
-    assert "CASE WHEN meter_pct IS NOT NULL THEN GREATEST(0, 100 - meter_pct / passed) END AS will_lapse" in view
+    assert "CASE WHEN meter_pct IS NOT NULL AND passed IS NOT NULL " in view
+    assert "THEN GREATEST(0, 100 - meter_pct / passed) END AS will_lapse" in view
 
 
 def test_allowance_projects_at_the_reading_hour_with_at_least_one_hour_passed() -> None:
     view = Statements("example", "example.cost", "example.usage").views["allowance_day"]
-    assert "GREATEST(3600, 604800 - EXTRACT(EPOCH FROM (week_resets_at - hour))::numeric) / 604800 AS passed" in view
+    assert (
+        "CASE WHEN week_resets_at IS NOT NULL THEN "
+        "GREATEST(3600, 604800 - EXTRACT(EPOCH FROM (week_resets_at - hour))::numeric) / 604800 END AS passed"
+    ) in view
     assert "100 * passed AS even" in view
 
 

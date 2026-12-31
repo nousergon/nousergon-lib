@@ -329,10 +329,13 @@ class Statements:
         return self._view(
             "allowance_day",
             "(SELECT day, model AS source, 'pct'::text AS unit, meter_pct AS used, 100 * passed AS even, "  # noqa: S608
-            "CASE WHEN meter_pct IS NOT NULL THEN GREATEST(0, 100 - meter_pct / passed) END AS will_lapse, ends "
+            "CASE WHEN meter_pct IS NOT NULL AND passed IS NOT NULL "
+            "THEN GREATEST(0, 100 - meter_pct / passed) END AS will_lapse, ends "
             "FROM (SELECT DISTINCT ON (model, day) model, (hour AT TIME ZONE 'UTC')::date AS day, "
             "meter_pct, (week_resets_at AT TIME ZONE 'UTC')::date AS ends, "
-            f"GREATEST(3600, {seconds} - EXTRACT(EPOCH FROM (week_resets_at - hour))::numeric) / {seconds} AS passed "
+            "CASE WHEN week_resets_at IS NOT NULL THEN "
+            f"GREATEST(3600, {seconds} - EXTRACT(EPOCH FROM (week_resets_at - hour))::numeric) "
+            f"/ {seconds} END AS passed "
             f"FROM {self.usage} ORDER BY model, day, hour DESC) AS latest) AS daily",
         )
 
