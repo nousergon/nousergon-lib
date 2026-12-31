@@ -626,6 +626,19 @@ def live_pass(world: World, settings: issue_ledger.Settings, hours: float = 1) -
 
 
 @mock_aws
+def test_live_attributes_an_issue_to_the_wrong_repository(world: World) -> None:
+    world.now = datetime.now(timezone.utc) - timedelta(hours=2)
+    world.add("b", 3)
+    world.close(world.add("a", 1, pull=True), merged=True)
+    world.close(world.add("a", 2, body="Closes example/b#3", pull=True), merged=True)
+    write_record(rows_key("issue-ledger", "live"), {"rows": [
+        {"repo": "example/a", "pull": 2, "merge_sha": f"{2:040x}", "merged_at": iso(world.now),
+         "issues": ["b#3"], "products": [], "included": {}}]})
+    live_pass(world, with_deploys("one"))
+    assert {row["pull"]: row["issues"] for row in world.live[-1]} == {1: [], 2: ["example/b#3"]}
+
+
+@mock_aws
 def test_a_rollback_resets_the_activation_of_an_unaffected_product(world: World) -> None:
     settings = with_deploys("one", "two")
     first = datetime.now(timezone.utc) - timedelta(days=2)
@@ -641,7 +654,8 @@ def test_a_rollback_resets_the_activation_of_an_unaffected_product(world: World)
         write_record(key_for(check), deployed("1.0.0", first))
     assert live_pass(world, settings, 2 + 1 / 3).state == "ok"
     row, = world.live[-1]
-    assert (row["repo"], row["pull"], row["issues"], row["merged_at"]) == ("example/a", 2, ["a#1"], iso(first - timedelta(hours=2)))
+    assert (row["repo"], row["pull"], row["issues"], row["merged_at"]) == (
+        "example/a", 2, ["example/a#1"], iso(first - timedelta(hours=2)))
     assert [p["live_since"] for p in row["products"]] == [iso(first)] * 2
     for name, version in (("one", "0.9.0"), ("two", "1.0.1")):
         write_record(key_for(f"deploy-{name}"), deployed(version, world.now))
