@@ -9,8 +9,8 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).parent.parent / "scripts" / "approve.sh"
 
-#: `gh` for five pull requests, `one/1` to `five/5`, without a merge queue and without the check `principles`. The
-#: one of repository `two` has a red check, and the reviewer refused the one of `five`.
+#: `gh` for six pull requests, `one/1` to `six/6`, without a merge queue and without the check `principles`. The
+#: one of repository `two` has a red check, and the reviewer refused the one of `five`, and the one of `six` once the list was shown.
 GH = r'''#!{python}
 import json, pathlib, subprocess, sys
 args, here = sys.argv[1:], pathlib.Path(__file__).parent
@@ -18,7 +18,7 @@ if args[0] == "auth":
     sys.exit()
 path = next(a for a in args if a.startswith("repos/")).split("?")[0].split("/")
 repo, rest = path[2], path[3:]
-number = {{"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}}[repo]
+number = {{"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6}}[repo]
 head, merged = str(number) * 40, here / f"merged-{{repo}}"
 fields = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "-f")
 if rest[0] == "rules" or rest[-1] == "comments" and not fields:
@@ -31,8 +31,11 @@ elif rest[-1] == "merge":
     merged.touch()
     said = {{"message": "merged"}}
 elif rest[-1] == "reviews":
-    state = "CHANGES_REQUESTED" if repo == "five" else "APPROVED"
-    said = [{{"user": {{"login": "nousergon-reviewer[bot]"}}, "commit_id": head, "state": state}}]
+    asked = here / f"asked-{{repo}}"
+    state = "CHANGES_REQUESTED" if repo == "five" or repo == "six" and asked.exists() else "APPROVED"
+    asked.touch()
+    said = [{{"user": {{"login": "nousergon-reviewer[bot]"}}, "commit_id": head, "state": state}},
+            {{"user": {{"login": "nousergon-reviewer[bot]"}}, "commit_id": head, "state": "COMMENTED"}}]
 elif rest[-1] == "check-runs":
     end = "failure" if repo == "two" else "success"
     said = {{"check_runs": [] if "check_name" in " ".join(args) else [
@@ -76,7 +79,12 @@ def test_one_that_is_stuck_holds_up_only_what_comes_after_it(tmp_path: Path) -> 
 
 
 def test_no_approval_is_written_for_what_was_left_out_or_refused(tmp_path: Path) -> None:
-    code, shown, said = _run(tmp_path, "3", "one/1", "five/5", "three/3,four/4")
+    code, shown, said = _run(tmp_path, "3", "one/1,five/5", "three/3,four/4")
     assert code == 0, shown
     assert "Why you: owner, red line 3" in shown
     assert said == [f"one approve {'1' * 40}"]
+
+
+def test_a_version_that_was_refused_after_the_list_was_shown_gets_no_approval(tmp_path: Path) -> None:
+    code, shown, said = _run(tmp_path, "all", "six/6")
+    assert (code, said) == (1, []), shown
