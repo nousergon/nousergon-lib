@@ -129,6 +129,14 @@ entries:
     expires: 2027-02-28
     tracking: alpha-engine-config-I9263
 
+  - path: src/nousergon_lib/spend/meters.py
+    pattern: deepseek:base_url
+    reason: >-
+      DeepSeek's balance endpoint (/user/balance). It returns what is left of
+      the prepaid credit; no model is called or selected, and the router does
+      not serve this path.
+    expires: 2027-02-28
+
   - path: src/nousergon_lib/spend/claude_oauth.py
     pattern: anthropic:base_url
     reason: >-

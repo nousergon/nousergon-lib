@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from nousergon_lib.run_check import derive
 from nousergon_lib.spend import monitor
 from nousergon_lib.spend.balance import burn_per_day, state_deepinfra, state_recorded
-from nousergon_lib.spend.meters import DEEPINFRA_CHECKLIST_URL
+from nousergon_lib.spend.meters import DEEPINFRA_CHECKLIST_URL, DEEPSEEK_ORIGIN
 from nousergon_lib.spend.models import (
     BalanceReading,
     BalanceRow,
@@ -87,7 +87,7 @@ class World:
         response = requests.Response()
         if (request.url or "").startswith(DEEPINFRA_CHECKLIST_URL):
             response.status_code, response._content = self.checklist
-        elif request.url == "https://api.deepseek.com/user/balance":
+        elif request.url == f"{DEEPSEEK_ORIGIN}user/balance":
             response.status_code, response._content = self.deepseek
         else:
             month = {"period": "2031.12", "total_cost": self.cents_spent, "items": []}
