@@ -40,6 +40,7 @@ from typing import Literal, Protocol, cast
 import yaml
 
 from nousergon_lib.redline.policy import RedLinePolicy
+from nousergon_lib.redline.reach import opened
 from nousergon_lib.redline.secret_refs import is_settings, new_secrets
 
 RED_LINES = {
@@ -412,6 +413,15 @@ def _secret_findings(c: Change) -> list[Finding]:
         old = None  # in another folder it is another service's
     count = new_secrets(c.path, new, c.old_path or c.path, old)
     return [Finding(1, c.path, "secret-named", f"{count} not handed out there before")] if count else []
+
+
+def _reach_findings(c: Change) -> list[Finding]:
+    old, new = c.text("old") if c.status != "added" else None, c.text("new")
+    whole = new is not None and (old is not None or c.status == "added")
+    if not whole:
+        new, old = "\n".join(c.added), "\n".join(c.removed)
+    said = opened(c.path, new, c.old_path or c.path, old, whole=whole)
+    return [Finding(1, c.path, "opened", f"new or changed: {', '.join(said)}")] if said else []
 
 
 def _template_findings(c: Change) -> list[Finding]:
@@ -1111,6 +1121,7 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
                 out.append(Finding(3, c.path, "exemption-added", exempt[0]))
             out += _kv_findings(c)
             out += _secret_findings(c) if c.path not in policy.secret_lists else []
+            out += _reach_findings(c)
         loose = list(_not_readded(
             loosens, removed_loosen, str.strip, consume=True
         ))
