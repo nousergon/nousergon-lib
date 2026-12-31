@@ -39,9 +39,12 @@ elif rest[-1] == "reviews":
 elif rest[-1] == "check-runs":
     end = "failure" if repo == "two" else "success"
     said = {{"check_runs": [] if "check_name" in " ".join(args) else [
-        {{"id": 1, "name": "test", "status": "completed", "conclusion": end}}]}}
+        {{"id": i, "name": "test", "app": {{"id": 1}}, "status": "completed", "conclusion": e}}
+        for i, e in enumerate(["cancelled", end, "skipped"])]}}
+elif rest[-1] == "status":
+    said = {{"statuses": [{{"context": "deploy", "state": "success"}}]}}
 else:
-    said = {{"merged": merged.exists(), "state": "open", "draft": False, "head": {{"sha": head}}, "title": "t",
+    said = {{"merged": merged.exists(), "state": "open", "draft": False, "base": {{"ref": "main"}}, "head": {{"sha": head}}, "title": "t\x1b[2J\u202e",
              "body": "Merge: owner, red line 3", "mergeable_state": "clean"}}
 if "--jq" in args:
     sys.exit(subprocess.run(["jq", "-r", args[args.index("--jq") + 1]], input=json.dumps(said), text=True).returncode)
@@ -82,7 +85,14 @@ def test_no_approval_is_written_for_what_was_left_out_or_refused(tmp_path: Path)
     code, shown, said = _run(tmp_path, "3", "one/1,five/5", "three/3,four/4")
     assert code == 0, shown
     assert "Why you: owner, red line 3" in shown
+    assert not {"\x1b", "\u202e"} & set(shown), "a title painted over the list"
     assert said == [f"one approve {'1' * 40}"]
+
+
+def test_an_answer_that_is_not_understood_approves_nothing(tmp_path: Path) -> None:
+    code, shown, said = _run(tmp_path, "2 5'\n9\n\nnone", "one/1", "three/3")
+    assert (code, said) == (0, []), shown
+    assert _run(tmp_path, "all", "one/1,three/3", "three/3")[2] == [], "named twice, so leaving one out would leave the other"
 
 
 def test_a_version_that_was_refused_after_the_list_was_shown_gets_no_approval(tmp_path: Path) -> None:

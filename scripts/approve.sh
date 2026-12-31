@@ -9,10 +9,15 @@
 exec 1>&2
 set -uo pipefail
 [ $# -gt 0 ] || { echo "STOPPED: name at least one pull request, for example nousergon-lib/1215"; exit 1; }
+names=${*//,/ }
+twice=$(tr ' A-Z' '\na-z' <<<"$names" | sort | uniq -d | tr '\n' ' ')
+[ -z "$twice" ] || { echo "STOPPED: named more than once: $twice"; exit 1; }
 gh auth status >/dev/null 2>&1 </dev/null || { echo "STOPPED: run gh auth login, then this again"; exit 1; }
 ! command -v caffeinate >/dev/null || caffeinate -i -w $$ &
 dir=$(mktemp -d) || exit 1
 trap 'rm -rf "$dir"' EXIT
+# Others write the titles and reasons. Without control characters or a change of direction none can paint over the list.
+clean() { LC_ALL=C sed $'s/\xc2[\x80-\x9f]//g; s/\xe2\x80[\x8e\x8f\xaa-\xae]//g; s/\xe2\x81[\xa6-\xa9]//g' | LC_ALL=C tr -d '\000-\010\013-\037\177'; }
 note() { echo "$1"; echo "  $1" >>"$dir/sum"; case "$1" in STOPPED*) : >"$dir/bad" ;; esac; }
 pull() { gh api "repos/nousergon/$1/pulls/$2" --jq "$3" </dev/null; }
 principles() { gh api "repos/nousergon/$1/commits/$2/check-runs?check_name=principles&per_page=100" --jq '[.check_runs[]]|max_by(.id)|"\(.status) \(.conclusion) \(.details_url)"' </dev/null; }
@@ -46,17 +51,28 @@ say() {
   done
   return 1
 }
+# red <repo> <commit>: what isn't green on it. The newest run of a check counts, and a skipped one hides none. GitHub itself
+# refuses a merge without the checks that its rules require.
+red() {
+  local runs says
+  runs=$(gh api --paginate "repos/nousergon/$1/commits/$2/check-runs?per_page=100" --jq '.check_runs[]|[.name, .app.id, .id, if .status=="completed" then .conclusion else "running" end]|@tsv' </dev/null) || return 1
+  says=$(gh api "repos/nousergon/$1/commits/$2/status" --jq '.statuses[]|select(.state!="success")|.context+"="+(if .state=="pending" then "running" else .state end)' </dev/null) || return 1
+  [ -n "$runs" ] || { echo running; return; }
+  { awk -F'\t' '$4 != "skipped" && $3 + 0 >= at[$1 FS $2] + 0 { at[$1 FS $2] = $3; end[$1 FS $2] = $4 }
+      END { for (k in end) if (end[k] != "success" && end[k] != "neutral") { split(k, part, FS); print part[1] "=" end[k] } }' <<<"$runs"
+    echo "$says"; } | clean | sort -u | tr '\n' ' ' | sed 's/^ *//; s/ *$//'
+}
 # land <repo> <number> <commit> <the verdict that the owner saw>: merges that commit and no other. It never changes the
 # branch, so there is no commit that the owner didn't see; one that has to take in main first is for its author.
 land() {
   local r=repos/nousergon/$1 c=$3 s i queue
   queue=$(gh api "$r/rules/branches/main" --jq '[.[]|select(.type=="merge_queue")]|length' </dev/null) || return 1
   s=$(pull "$1" "$2" '"\(.merged) \(.state) \(.draft) \(.head.sha)"') || return 1
-  case "$s" in "true "*) return 0 ;; "false open false $c") ;; *) echo "$1/$2 changed since you said yes"; return 1 ;; esac
+  case "$s" in "true "*" $c") return 0 ;; "false open false $c") ;; *) echo "$1/$2 changed since you said yes"; return 1 ;; esac
   ! new_refusal "$@" || return 1
   say "$1" "$2" "$c" || { echo "$1/$2: GitHub's check did not accept the approval"; return 1; }
   for i in $(seq 80); do
-    s=$(gh api "$r/commits/$c/check-runs?per_page=100" --jq 'if (.check_runs|length)==0 then "running" else [.check_runs|group_by(.name)[]|max_by(.id)|select(.status!="completed" or (.conclusion|IN("success","skipped","neutral")|not))|.name+"="+(.conclusion // "running")]|join(", ") end' </dev/null) || s=running
+    s=$(red "$1" "$c") || s=running
     case "$s" in "") break ;; *running*) sleep "${NAP:-15}" ;; *) echo "$1/$2 is not green: $s"; return 1 ;; esac
   done
   [ -z "$s" ] || { echo "$1/$2: its checks did not end in time"; return 1; }
@@ -65,7 +81,10 @@ land() {
   # shellcheck disable=SC2016 # GraphQL's own variables
   gh api graphql -f query='mutation($p:ID!,$o:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$o}){mergeQueueEntry{state}}}' -f p="$(pull "$1" "$2" .node_id)" -f o="$c" --silent </dev/null || return 1
   echo "$1/$2 is in the merge queue. This takes up to 20 minutes."
-  for i in $(seq 80); do [ "$(pull "$1" "$2" .merged)" != true ] || return 0; sleep "${NAP:-30}"; done
+  for i in $(seq 80); do
+    s=$(pull "$1" "$2" '"\(.merged) \(.head.sha)"') || s=
+    case "$s" in "true $c") return 0 ;; "false $c" | '') sleep "${NAP:-30}" ;; *) echo "$1/$2 changed since you said yes"; return 1 ;; esac
+  done
   echo "$1/$2 is still in the queue or fell out of it"; return 1
 }
 # skip <group> <what to say>: number $n does not land, so nothing after it in its group does
@@ -92,9 +111,9 @@ for group in "$@"; do
   for x in $(tr , ' ' <<<"$group"); do
     n=$((n + 1)) repo=${x%/*} num=${x#*/}
     ! gone "$group" || { skip "$group" "left out $x, because it comes after one that does not land"; continue; }
-    [[ "$x" =~ ^[A-Za-z0-9_.-]+/[0-9]+$ ]] || { skip "$group" "STOPPED  $x is not a repository and a number"; continue; }
-    s=$(pull "$repo" "$num" '"\(.merged) \(.state) \(.draft) \(.head.sha) \(.title)"') || { skip "$group" "STOPPED  $x could not be read"; continue; }
-    case "$s" in "true "*) note "done     $x was merged already"; continue ;; "false open false "*) ;; *) skip "$group" "left out $x: it is closed or a draft"; continue ;; esac
+    [[ "$x" =~ ^[A-Za-z0-9_.-]+/[1-9][0-9]*$ ]] || { skip "$group" "STOPPED  $x is not a repository and a number"; continue; }
+    s=$(pull "$repo" "$num" '"\(.merged) \(.state) \(.draft or .base.ref!="main") \(.head.sha) \(.title)"') || { skip "$group" "STOPPED  $x could not be read"; continue; }
+    case "$s" in "true "*) note "done     $x was merged already"; continue ;; "false open false "*) ;; *) skip "$group" "left out $x: it is closed, a draft or not for main"; continue ;; esac
     read -r _ _ _ c title <<<"$s"
     v=$(verdict "$repo" "$num" "$c") || { skip "$group" "STOPPED  $x: could not read what our reviewer said"; continue; }
     shown=$v
@@ -105,20 +124,20 @@ for group in "$@"; do
       *) v="has not seen this version" ;;
     esac
     echo "$n $x $c $group $shown" >>"$dir/list"
-    printf '\n%s. %s: %s\n   Version %s\n   Why you: %s\n   Our reviewer %s. https://github.com/nousergon/%s/pull/%s\n' "$n" "$x" "$title" "${c:0:10}" "$(why "$repo" "$num" "$c" | cut -c1-300)" "$v" "$repo" "$num"
+    printf '\n%s. %s: %s\n   Version %s\n   Why you: %s\n   Our reviewer %s. https://github.com/nousergon/%s/pull/%s\n' "$n" "$x" "$(clean <<<"$title")" "${c:0:10}" "$(why "$repo" "$num" "$c" | clean | tr '\n' ' ' | cut -c1-300)" "$v" "$repo" "$num"
   done
 done
 if [ -s "$dir/list" ]; then
   while :; do
     printf '\nType all to let these in, the numbers to leave out (like 2 5), or none: '
     a=; read -r a <"${ASK_FROM:-/dev/tty}" || a=none
-    a=$(tr ',' ' ' <<<"$a" | xargs)
+    a=${a//,/ }
     case "$a" in
       all) a=; break ;;
-      none) a=$(cut -d' ' -f1 "$dir/list" | xargs); break ;;
-      '' | *[!0-9\ ]*) ;;
+      none) a=$(cut -d' ' -f1 "$dir/list" | tr '\n' ' '); break ;;
+      *[!0-9\ ]*) ;;
       *) for i in $a; do grep -q "^$i " "$dir/list" || { echo "There is no $i in the list."; a=; break; }; done
-        [ -z "$a" ] || break ;;
+        [ -z "${a// /}" ] || break ;;
     esac
   done
   while read -r n x c group shown; do
