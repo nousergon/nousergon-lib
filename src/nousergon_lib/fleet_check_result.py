@@ -44,6 +44,7 @@ import json
 import logging
 import os
 import traceback
+import urllib.error
 from collections.abc import Mapping, Sequence
 
 # Use timezone.utc for Python 3.9 compatibility; datetime.UTC requires 3.11.
@@ -187,9 +188,10 @@ def emit(envelope: Mapping[str, object], *, dry_run: bool = False, bucket: str |
 
 
 def failure_location(exc: BaseException) -> str:
-    """Return the exception type and code locations, omitting potentially secret exception text."""
+    """Return the exception type, an HTTP status and code locations, omitting potentially secret exception text."""
+    code = f" {exc.code}" if isinstance(exc, urllib.error.HTTPError) else ""
     frames = reversed(traceback.extract_tb(exc.__traceback__)[-3:])
-    return f"{type(exc).__name__} at " + " < ".join(f"{os.path.basename(f.filename)}:{f.lineno}" for f in frames)
+    return f"{type(exc).__name__}{code} at " + " < ".join(f"{os.path.basename(f.filename)}:{f.lineno}" for f in frames)
 
 
 def emit_result(

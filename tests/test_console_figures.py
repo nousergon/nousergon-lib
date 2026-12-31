@@ -211,7 +211,7 @@ def test_failed_page_and_s3_reads_only_make_their_own_figures_unread(console):
         ("Missing source", "unread"), ("Missing page", "unread"),
     ]
     assert "NoSuchKey at " in rows[0]["why"] and "missing.json" not in rows[0]["why"]
-    assert "HTTPError at " in rows[1]["why"] and "example.invalid" not in rows[1]["why"]
+    assert "HTTPError " in rows[1]["why"] and "example.invalid" not in rows[1]["why"]
     assert "2 unread" in console.verdict()["summary"]
 
 
