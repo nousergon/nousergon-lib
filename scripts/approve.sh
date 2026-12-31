@@ -52,7 +52,10 @@ api_jq() { # path, jq expression returning a string
 }
 api_pages() { # expr, path templates with %s for page
   local expr=$1 tmpl chosen='' out rawc page=1; shift
-  for tmpl in "$@"; do if out=$(api_jq "$(printf "$tmpl" 1)" "$expr"); then chosen=$tmpl; break; fi; done
+  for tmpl in "$@"; do
+    case "$tmpl" in *%s*) ;; *) continue ;; esac
+    if out=$(api_jq "$(printf "$tmpl" 1)" "$expr"); then chosen=$tmpl; break; fi
+  done
   [ -n "$chosen" ] || return 1
   while [ "$page" -le 10000 ]; do
     if [ "$page" -gt 1 ]; then out=$(api_jq "$(printf "$chosen" "$page")" "$expr") || return 1; fi
@@ -60,7 +63,6 @@ api_pages() { # expr, path templates with %s for page
     case "$rawc" in ''|*[!0-9]*) return 1 ;; esac
     if [ "$rawc" -eq 0 ]; then return 0; fi
     printf '%s\n' "$out"
-    case "$chosen" in *%s*) ;; *) return 0 ;; esac
     page=$((page+1))
   done
   return 1
@@ -69,7 +71,7 @@ api_pages() { # expr, path templates with %s for page
 # waiting labels, why text, state, merged, draft, vote state, vote key, refusal key.
 REASON_JQ='
 ((.body // "") | gsub("\r\n"; "\n") | gsub("<!--.*?(-->|$)"; ""; "m")) as $b |
-($b | split("\n") | map(select(test("^[ \\t]*Red-line:"; "i") or (test("Merge:"; "i") and (test("Merge:[ \\t]*(auto|agent)\\b"; "i") | not)) or (test("Operator:"; "i") and (test("Operator:[ \\t]*none\\b"; "i") | not)))) | join("; ") | gsub("[[:cntrl:]]"; " ")) as $w |
+($b | split("\n") | map(select(test("^[ \\t]*Red-line[ \\t]*:"; "i") or (test("^[^\\nA-Za-z]*Merge[*_`]*[ \\t]*:[*_`]*"; "i") and (test("^[^\\nA-Za-z]*Merge[*_`]*[ \\t]*:[*_`]*[ \\t*_`]*(auto|agent)"; "i") | not)) or (test("Operator:"; "i") and (test("Operator:[ \\t]*none\\b"; "i") | not)))) | join("; ") | gsub("[[:cntrl:]]"; " ")) as $w |
 ($b | split("\n")) as $ls |
 ($ls | to_entries | map(select(.value | test("^##[ \\t]+Why[ \\t]*$"; "i"))) | .[0].key) as $wi |
 (if $wi != null then ($ls[$wi+1:] | reduce .[] as $ln ({stop:false,out:[]}; if .stop then . elif ($ln | test("^#{1,2}[ \\t]")) then .stop=true else .out += [$ln] end) | .out | join("\n") | sub("^[ \\t\\r\\n]+"; "") | sub("[ \\t\\r\\n]+$"; "")) else "" end) as $sec |
@@ -107,14 +109,28 @@ refusal_changed() { # index
   local i=$1
   is_new_refusal "$S_RKEY" "${PR_RKEY[$i]}" || { [ "$S_VOTE" = "CHANGES_REQUESTED" ] && { [ "$S_VOTE" != "${PR_VOTE[$i]}" ] || [ "$S_VKEY" != "${PR_VKEY[$i]}" ]; }; }
 }
+SNAPSHOT_REASON=''
+check_snapshot() { # index, suffix for reason text
+  local i=$1 suffix=$2 snap
+  SNAPSHOT_REASON=''
+  if ! snap=$(snapshot_api "${PR_REPO[$i]}" "${PR_NUM[$i]}") || ! parse_snapshot "$snap"; then
+    SNAPSHOT_REASON="could not read it${suffix}"; return 1
+  fi
+  if [ "$S_SHA" != "${PR_SHA[$i]}" ]; then SNAPSHOT_REASON="a new commit appeared${suffix}"; return 1; fi
+  if [ "$S_BASE" != "${PR_BASE[$i]}" ]; then SNAPSHOT_REASON="a new base branch appeared${suffix}"; return 1; fi
+  if refusal_changed "$i"; then SNAPSHOT_REASON="a new refusal appeared${suffix}"; return 1; fi
+  if [ "$S_STATE" != "open" ] || [ "$S_MERGED" = "true" ]; then SNAPSHOT_REASON="it is no longer open"; return 1; fi
+  if [ "${PR_DRAFT[$i]}" = "false" ] && [ "$S_DRAFT" = "true" ]; then SNAPSHOT_REASON="it became a draft"; return 1; fi
+  return 0
+}
 snapshot_api() { # repo num
   local repo=$1 num=$2 base="repos/$1/pulls/$2" fields sha expr all rawc mc st rid rc rrid sig total=0 state=none key='' ref_total=0 ref_key='' refkey
   fields=$(api_jq "$base" "$PULL_JQ") || return 1
   sha=${fields#*$'\037'}; sha=${sha%%$'\037'*}
   case "$sha" in ''|*[!0-9a-f]*) return 1 ;; esac
   [ "${#sha}" -eq 40 ] || return 1
-  expr='(if type == "array" then . else error end) as $p | ([$p[]? | select((.user.login // "") == "'"$REVIEWER"'" and (((.state // "") | ascii_upcase) == "APPROVED" or ((.state // "") | ascii_upcase) == "CHANGES_REQUESTED" or ((.state // "") | ascii_upcase) == "DISMISSED"))]) as $m | ([$m[] | select(((.state // "") | ascii_upcase) == "CHANGES_REQUESTED")]) as $r | ($m | last) as $l | ($r | last) as $lr | [($p | length), ($m | length), (if $l == null then "none" elif (($l.state // "") | ascii_upcase) == "CHANGES_REQUESTED" then "CHANGES_REQUESTED" elif (($l.commit_id // "") == "'"$sha"'") then (($l.state // "") | ascii_upcase) else "none" end), (if $l == null then "" else (($l) | ((.id // "") | tostring) + "|" + ((.submitted_at // .submittedAt // "") | tostring)) end), ($r | length), (if $lr == null then "" else (($lr) | ((.id // "") | tostring) + "|" + ((.submitted_at // .submittedAt // "") | tostring)) end), ($p | tojson)] | join("\u001f")'
-  all=$(api_pages "$expr" "$base/reviews?per_page=100&page=%s" "$base/reviews?page=%s" "$base/reviews") || return 1
+  expr='(if type == "array" then . else error end) as $p | ([$p[]? | select((.user.login // "") == "'"$REVIEWER"'" and (((.state // "") | ascii_upcase) == "APPROVED" or ((.state // "") | ascii_upcase) == "CHANGES_REQUESTED" or ((.state // "") | ascii_upcase) == "DISMISSED"))]) as $m | ([$m[] | select(((.state // "") | ascii_upcase) == "CHANGES_REQUESTED")]) as $r | ($m | map(select((.commit_id // "") == "'"$sha"'")) | last) as $l | ($r | last) as $lr | [($p | length), ($m | length), (if $l == null then "none" else (($l.state // "") | ascii_upcase) end), (if $l == null then "" else (($l) | ((.id // "") | tostring) + "|" + ((.submitted_at // .submittedAt // "") | tostring)) end), ($r | length), (if $lr == null then "" else (($lr) | ((.id // "") | tostring) + "|" + ((.submitted_at // .submittedAt // "") | tostring)) end), ($p | tojson)] | join("\u001f")'
+  all=$(api_pages "$expr" "$base/reviews?per_page=100&page=%s" "$base/reviews?page=%s") || return 1
   while IFS=$'\037' read -r rawc mc st rid rc rrid sig; do
     [ -n "$rawc" ] || continue
     case "$mc" in ''|*[!0-9]*) return 1 ;; esac
@@ -129,12 +145,6 @@ EOF
   refkey="${ref_total}:${ref_key}"
   printf '%s\037%s\037%s:%s\037%s' "$fields" "$state" "$total" "$key" "$refkey"
 }
-snapshot_view() { # repo num
-  local out
-  out=$(gh pr view "$2" --repo "$1" --json title,headRefOid,baseRefName,body,labels,reviews,state,mergedAt,isDraft --jq "\"@@\" + (($VIEW_JQ) | tostring)" 2>/dev/null) || return 1
-  filter_output "$VIEW_JQ" "$out"
-}
-read_snapshot() { snapshot_api "$1" "$2" || snapshot_view "$1" "$2"; }
 owner_login() {
   if [ -z "$OWNER" ]; then
     OWNER=$(api_jq "user" '(if type == "object" then (.login // "") else "" end) | tostring') || return 1
@@ -146,7 +156,7 @@ owner_login() {
 has_owner_approval() { # repo num sha owner
   local repo=$1 num=$2 sha=$3 owner=$4 base="repos/$1/issues/$2/comments" all rawc mc sig expr
   expr='(if type == "array" then . else error end) as $p | ([$p[]? | select((.user.login // "") == "'"$owner"'" and (.performed_via_github_app == null) and ((.created_at // "") != "" and (.created_at // "") == (.updated_at // "")) and (((.body // "") | gsub("^[ \\t\\r\\n]+"; "") | gsub("[ \\t\\r\\n]+$"; "") | ascii_downcase) == "approve '"$sha"'"))]) as $m | [($p | length), ($m | length), ($p | tojson)] | join("\u001f")'
-  all=$(api_pages "$expr" "$base?per_page=100&page=%s" "$base?page=%s" "$base") || return 2
+  all=$(api_pages "$expr" "$base?per_page=100&page=%s" "$base?page=%s") || return 2
   while IFS=$'\037' read -r rawc mc sig; do
     [ -n "$rawc" ] || continue
     case "$mc" in ''|*[!0-9]*) return 2 ;; esac
@@ -157,9 +167,9 @@ EOF
   return 1
 }
 failed_principles() { # repo sha -> run id, empty when none/latest not failed; 1 on read error
-  local repo=$1 sha=$2 base="repos/$1/commits/$2/check-runs" all rawc cid conc url sig best_id=0 best_conc='' best_url='' rid rest prefix url_lc repo_lc meta path name expr
+  local repo=$1 sha=$2 base="repos/$1/commits/$2/check-runs" all rawc cid conc url sig best_id=0 best_conc='' best_url='' rid rest prefix url_lc repo_lc meta path expr
   expr='(if type == "array" then . elif type == "object" and (.check_runs | type) == "array" then .check_runs else error end) as $p | ([$p[]? | select((.name // "") == "principles" and (.conclusion // "") != "skipped")] | max_by(.id // 0)) as $r | [($p | length), (if $r == null then "" else (($r.id // 0) | tostring) end), (if $r == null then "" else (($r.conclusion // "") | tostring) end), (if $r == null then "" else (($r.details_url // $r.html_url // "") | tostring | gsub("[[:cntrl:]]"; "")) end), ($p | tojson)] | join("\u001f")'
-  all=$(api_pages "$expr" "$base?filter=all&per_page=100&page=%s" "$base?per_page=100&page=%s" "$base?filter=all&page=%s" "$base?page=%s" "$base") || return 1
+  all=$(api_pages "$expr" "$base?filter=all&per_page=100&page=%s" "$base?per_page=100&page=%s" "$base?filter=all&page=%s" "$base?page=%s") || return 1
   while IFS=$'\037' read -r rawc cid conc url sig; do
     case "$cid" in ''|*[!0-9]*) continue ;; esac
     if [ "$cid" -gt "$best_id" ]; then best_id=$cid; best_conc=$conc; best_url=$url; fi
@@ -172,19 +182,21 @@ EOF
   prefix="https://github.com/${repo_lc}/actions/runs/"
   case "$url_lc" in "$prefix"*) rest=${url_lc#"$prefix"}; rid=${rest%%[/?#]*} ;; *) return 0 ;; esac
   case "$rid" in ''|*[!0-9]*|0*) return 0 ;; esac
-  expr='(if type != "object" then error else . end) | (if ((.path // "") | type) != "string" then error else (.path // "") end) as $p | (if ((.name // .workflowName // .workflow_name // "") | type) != "string" then error else (.name // .workflowName // .workflow_name // "") end) as $n | [$p, $n] | join("\u001f")'
+  expr='(if type != "object" then error else . end) | (if ((.path // "") | type) != "string" or (.path // "") == "" then error else (.path // "") end) as $p | (if ((.head_sha // .headSha // "") | type) != "string" then error else ((.head_sha // .headSha // "") | ascii_downcase) end) as $h | [$p, $h] | join("\u001f")'
   if ! meta=$(api_jq "repos/$repo/actions/runs/$rid" "$expr"); then
-    meta=$(gh run view "$rid" --repo "$repo" --json workflowName,path --jq "\"@@\" + ($expr)" 2>/dev/null) || return 1
+    meta=$(gh run view "$rid" --repo "$repo" --json workflowName,path,headSha --jq "\"@@\" + ($expr)" 2>/dev/null) || return 1
     meta=$(filter_output "$expr" "$meta") || return 1
   fi
-  IFS=$'\037' read -r path name <<EOF
+  IFS=$'\037' read -r path headsha <<EOF
 $meta
 EOF
   case "$path" in
     "$WORKFLOW") ;;
-    '') case "$name" in principles|Principles) ;; '') return 1 ;; *) return 0 ;; esac ;;
     *) return 0 ;;
   esac
+  case "$headsha" in ''|*[!0-9a-f]*) return 1 ;; esac
+  [ "${#headsha}" -eq 40 ] || return 1
+  [ "$headsha" = "$sha" ] || return 1
   printf '%s' "$rid"
 }
 has_merge_queue() { # repo -> 0 queued, 1 not queued, 2 unknown
@@ -204,16 +216,38 @@ stop_pr() { # index, reason
   GROUP_STOP[$g]=1; FAILED=1
   printf 'stopped %s#%s: %s\n' "$(clean "${PR_REPO[$idx]}")" "${PR_NUM[$idx]}" "$reason"
 }
+withdraw_merge() { # index
+  local i=$1 out
+  if ! out=$(gh pr merge "${PR_NUM[$i]}" --repo "${PR_REPO[$i]}" --disable-auto 2>&1); then
+    printf 'could not withdraw the merge request for %s#%s\n' "$(clean "${PR_REPO[$i]}")" "${PR_NUM[$i]}"
+    print_log "$out"
+    return 1
+  fi
+  printf 'withdrew the merge request for %s#%s\n' "$(clean "${PR_REPO[$i]}")" "${PR_NUM[$i]}"
+  return 0
+}
+stop_wait() { # index, reason
+  local i=$1 reason=$2
+  if [ "$submitted" -eq 1 ]; then withdraw_merge "$i"; submitted=0; fi
+  stop_pr "$i" "$reason"
+}
 LOCK=''
-unlock_comment() { [ -z "$LOCK" ] || { rmdir "$LOCK" 2>/dev/null || true; LOCK=''; }; }
+unlock_comment() {
+  local lock=$LOCK; LOCK=''
+  [ -z "$lock" ] || rmdir "$lock" 2>/dev/null || true
+}
 trap unlock_comment 0
 lock_comment() {
-  local base=${TMPDIR:-/tmp} n=0
-  [ -w "$base" ] || return 0
-  LOCK="$base/approve-lock-$(printf '%s_%s_%s' "$1" "$2" "$3" | tr '/#' '__' | tr '[:upper:]' '[:lower:]')"
-  mkdir "$LOCK" 2>/dev/null && return 0
-  [ -d "$LOCK" ] || { LOCK=''; return 0; }
-  while ! mkdir "$LOCK" 2>/dev/null; do n=$((n+1)); [ "$n" -lt 300 ] || { LOCK=''; return 0; }; sleep 0.1 2>/dev/null || sleep 1; done
+  local base=${TMPDIR:-/tmp} n=0 path
+  [ -d "$base" ] && [ -w "$base" ] || return 1
+  path="$base/approve-lock-$(printf '%s_%s_%s' "$1" "$2" "$3" | tr '/#' '__' | tr '[:upper:]' '[:lower:]')"
+  while ! mkdir "$path" 2>/dev/null; do
+    [ -d "$path" ] || return 1
+    n=$((n+1)); [ "$n" -lt 300 ] || return 1
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  LOCK=$path
+  return 0
 }
 parse_ref() { # ref -> P_REPO, P_NUM
   local ref=$1 repo= num=
@@ -269,25 +303,11 @@ done
 case "$TIMEOUT" in ''|*[!0-9]*) die "timeout must be a whole number of seconds" ;; esac
 case "$POLL" in ''|*[!0-9]*) die "poll must be a whole number of seconds" ;; esac
 [[ "$REVIEWER" =~ ^[A-Za-z0-9_.-]+(\[bot\])?$ ]] || die "reviewer login is not valid"
-VIEW_JQ="${REASON_JQ}"'
-(.title // "") as $t | ([(.labels // [])[]? | .name // "" | select(test("^(gate|ask):"; "i"))] | join(",") | gsub("[[:cntrl:]]"; " ")) as $l |
-(.headRefOid | if type == "string" then gsub("[[:cntrl:]]"; " ") else "" end) as $sha |
-(if (.reviews | type) == "array" then .reviews else error end) as $rv |
-([$rv[] | select((.author.login // .user.login // "") == "'"$REVIEWER"'" and (((.state // "") | ascii_upcase) == "APPROVED" or ((.state // "") | ascii_upcase) == "CHANGES_REQUESTED" or ((.state // "") | ascii_upcase) == "DISMISSED"))]) as $m |
-([$m[] | select(((.state // "") | ascii_upcase) == "CHANGES_REQUESTED")]) as $r |
-($m | length) as $mc | ($m | last) as $last | ($r | last) as $rlast |
-(if $last == null then "none" elif (($last.state // "") | ascii_upcase) == "CHANGES_REQUESTED" then "CHANGES_REQUESTED" elif (($last.commit.oid // $last.commit_id // "") == $sha) then (($last.state // "") | ascii_upcase) else "none" end) as $vote |
-($mc | tostring) + ":" + ((($last // {}) | (.id // .submittedAt // .submitted_at // .node_id // "")) | tostring) as $vkey |
-(($r | length) | tostring) + ":" + ((($rlast // {}) | (.id // .submittedAt // .submitted_at // .node_id // "")) | tostring) as $rkey |
-[($t | gsub("[[:cntrl:]]"; " ")), $sha, (.baseRefName | if type == "string" then gsub("[[:cntrl:]]"; " ") else "" end), $w, $l, $why,
- (if (.state | type) == "string" then (.state | ascii_downcase) else "" end),
- (if (.state | type) != "string" or (has("mergedAt") | not) then "" elif (.state | ascii_upcase) == "MERGED" or .mergedAt != null then "true" else "false" end),
- (if (.isDraft | type) == "boolean" then (.isDraft | tostring) else "" end), $vote, $vkey, $rkey] | join("\u001f")'
 # List once, with the snapshot we will compare against after the answer.
 i=0
 while [ "$i" -lt "$COUNT" ]; do
   repo=${PR_REPO[$i]}; num=${PR_NUM[$i]}
-  if ! snap=$(read_snapshot "$repo" "$num") || ! parse_snapshot "$snap"; then
+  if ! snap=$(snapshot_api "$repo" "$num") || ! parse_snapshot "$snap"; then
     PR_BAD[$i]=1; PR_SHA[$i]=''; PR_BASE[$i]=''; PR_VOTE[$i]=''; PR_VKEY[$i]=''; PR_RKEY[$i]=''; PR_DRAFT[$i]=''
     printf '%s. %s#%s [unreadable] | could not read it\n' "$((i+1))" "$(clean "$repo")" "$num"
   else
@@ -324,23 +344,20 @@ while [ "$i" -lt "$COUNT" ]; do
   if [ "${GROUP_STOP[$g]}" -eq 1 ]; then printf 'held up by an earlier pull request in its comma group: %s#%s\n' "$(clean "$repo")" "$num"; FAILED=1; i=$((i+1)); continue; fi
   if case "$OMIT" in *" $((i+1)) "*) true ;; *) false ;; esac; then printf 'left out: %s#%s\n' "$(clean "$repo")" "$num"; GROUP_STOP[$g]=1; i=$((i+1)); continue; fi
   if [ "${PR_BAD[$i]}" -eq 1 ]; then stop_pr "$i" "could not read it"; i=$((i+1)); continue; fi
-  if ! snap=$(read_snapshot "$repo" "$num") || ! parse_snapshot "$snap"; then stop_pr "$i" "could not read it again"; i=$((i+1)); continue; fi
-  if [ "$S_SHA" != "${PR_SHA[$i]}" ]; then stop_pr "$i" "a new commit appeared since the list was shown"
-  elif [ "$S_BASE" != "${PR_BASE[$i]}" ]; then stop_pr "$i" "a new base branch appeared since the list was shown"
-  elif refusal_changed "$i"; then
-    stop_pr "$i" "a new refusal appeared since the list was shown"
-  elif [ "$S_STATE" != "open" ] || [ "$S_MERGED" = "true" ]; then stop_pr "$i" "it is no longer open"
-  elif [ "${PR_DRAFT[$i]}" = "false" ] && [ "$S_DRAFT" = "true" ]; then stop_pr "$i" "it became a draft"
-  fi
+  if ! check_snapshot "$i" " since the list was shown"; then stop_pr "$i" "$SNAPSHOT_REASON"; i=$((i+1)); continue; fi
   if [ "${GROUP_STOP[$g]}" -eq 1 ]; then i=$((i+1)); continue; fi
-  existing=0; lock_comment "$repo" "$num" "$S_SHA"
+  existing=0
+  if ! lock_comment "$repo" "$num" "$S_SHA"; then stop_pr "$i" "could not lock the approval comments"; i=$((i+1)); continue; fi
   if ! owner=$(owner_login 2>/dev/null); then unlock_comment; stop_pr "$i" "could not read the owner login"; i=$((i+1)); continue; fi
   has_owner_approval "$repo" "$num" "$S_SHA" "$owner"; rc=$?
   if [ "$rc" -eq 0 ]; then existing=1
   elif [ "$rc" -ne 1 ]; then unlock_comment; stop_pr "$i" "could not read the approval comments"; i=$((i+1)); continue
   fi
-  if [ "$existing" -eq 0 ] && ! out=$(gh pr comment "$num" --repo "$repo" --body "approve $S_SHA" 2>&1); then
-    unlock_comment; stop_pr "$i" "the approval comment failed"; print_log "$out"; i=$((i+1)); continue
+  if [ "$existing" -eq 0 ]; then
+    if ! check_snapshot "$i" " since the list was shown"; then unlock_comment; stop_pr "$i" "$SNAPSHOT_REASON"; i=$((i+1)); continue; fi
+    if ! out=$(gh pr comment "$num" --repo "$repo" --body "approve $S_SHA" 2>&1); then
+      unlock_comment; stop_pr "$i" "the approval comment failed"; print_log "$out"; i=$((i+1)); continue
+    fi
   fi
   unlock_comment
   printf 'approved %s#%s at %s\n' "$(clean "$repo")" "$num" "${S_SHA:0:10}"
@@ -359,19 +376,22 @@ while [ "$i" -lt "$COUNT" ]; do
   attempt=0; submitted=0
   while :; do
     attempt=$((attempt+1))
-    if ! snap=$(read_snapshot "$repo" "$num") || ! parse_snapshot "$snap"; then
-      stop_pr "$i" "could not read it while waiting to merge"; break
+    if ! snap=$(snapshot_api "$repo" "$num") || ! parse_snapshot "$snap"; then
+      stop_wait "$i" "could not read it while waiting to merge"; break
     fi
-    if [ "$S_SHA" != "${PR_SHA[$i]}" ]; then stop_pr "$i" "a new commit appeared while waiting to merge"; break; fi
-    if [ "$S_BASE" != "${PR_BASE[$i]}" ]; then stop_pr "$i" "a new base branch appeared while waiting to merge"; break; fi
+    if [ "$S_SHA" != "${PR_SHA[$i]}" ]; then stop_wait "$i" "a new commit appeared while waiting to merge"; break; fi
+    if [ "$S_BASE" != "${PR_BASE[$i]}" ]; then stop_wait "$i" "a new base branch appeared while waiting to merge"; break; fi
     if refusal_changed "$i"; then
-      stop_pr "$i" "a new refusal appeared while waiting to merge"; break
+      stop_wait "$i" "a new refusal appeared while waiting to merge"; break
     fi
     if [ "$S_STATE" != "open" ] || [ "$S_MERGED" = "true" ]; then
       if [ "$submitted" -eq 1 ] && [ "$S_MERGED" = "true" ]; then
         printf 'merged %s#%s at %s\n' "$(clean "$repo")" "$num" "${PR_SHA[$i]:0:10}"; break
       fi
-      stop_pr "$i" "it is no longer open"; break
+      stop_wait "$i" "it is no longer open"; break
+    fi
+    if [ "$SECONDS" -ge "$deadline" ] || [ "$attempt" -gt "$MAX_ATTEMPTS" ]; then
+      stop_wait "$i" "GitHub did not accept the merge within $TIMEOUT seconds"; break
     fi
     if [ "$submitted" -eq 0 ]; then
       extra=''; [ "$queue" -eq 1 ] && extra=' --auto'
@@ -379,11 +399,13 @@ while [ "$i" -lt "$COUNT" ]; do
       if [ "$ok" -eq 1 ]; then submitted=1; printf 'asked GitHub to merge %s#%s at %s\n' "$(clean "$repo")" "$num" "${PR_SHA[$i]:0:10}"; continue; fi
       print_log "$out"
     fi
-    if [ "$SECONDS" -ge "$deadline" ] || [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
-      stop_pr "$i" "GitHub did not accept the merge within $TIMEOUT seconds"; break
-    fi
     printf 'waiting for GitHub to accept the merge of %s#%s at %s\n' "$(clean "$repo")" "$num" "${PR_SHA[$i]:0:10}"
-    sleep "$POLL" || true
+    if [ "$POLL" -gt 0 ]; then
+      remaining=$((deadline - SECONDS))
+      if [ "$remaining" -gt 0 ]; then
+        if [ "$POLL" -lt "$remaining" ]; then sleep "$POLL" || true; else sleep "$remaining" || true; fi
+      fi
+    fi
   done
   i=$((i+1))
 done

@@ -49,20 +49,32 @@ if cmd=="api":
             if p.get("queued") and p.get("merge_at_read") and p["reads"]>=p["merge_at_read"]: p["merged"]=True
             save(); print(json.dumps(p)); sys.exit(0)
         if len(parts)==6 and parts[5]=="reviews":
+            if p.get("reviews_fail"): die("gh: reviews failed (HTTP 500)")
+            if p.get("reviews_page_fail") and "page=" in raw: die("gh: paged reviews failed (HTTP 500)")
             if p.get("reviews_per_page_100_fail") and "per_page=100" in raw: die("gh: fallback")
             print(json.dumps(page_of(p.get("reviews",[]),raw))); sys.exit(0)
     if len(parts)==6 and parts[0]=="repos" and parts[3]=="commits" and parts[5]=="check-runs":
         for p in state["pulls"].values():
-            if p["head"]["sha"]==parts[4]: print(json.dumps({"check_runs":page_of(p.get("checks",[]),raw)})); sys.exit(0)
+            if p["head"]["sha"]==parts[4]:
+                if p.get("checks_page_fail") and "page=" in raw: die("gh: paged checks failed (HTTP 500)")
+                print(json.dumps({"check_runs":page_of(p.get("checks",[]),raw)})); sys.exit(0)
         print(json.dumps({"check_runs":[]})); sys.exit(0)
     if len(parts)==6 and parts[0]=="repos" and parts[3]=="actions" and parts[4]=="runs":
-        rid=parts[5]; print(json.dumps(state.get("runs",{}).get(rid,{"path":".github/workflows/principles.yml","name":"principles"}))); sys.exit(0)
+        rid=parts[5]
+        if rid in state.get("runs", {}): print(json.dumps(state["runs"][rid])); sys.exit(0)
+        head=""
+        for p in state["pulls"].values():
+            if any(f"/actions/runs/{rid}/" in c.get("details_url","") for c in p.get("checks",[])):
+                head=p["head"]["sha"]; break
+        print(json.dumps({"path":".github/workflows/principles.yml","name":"principles","head_sha":head})); sys.exit(0)
     if len(parts)==4 and parts[0]=="repos" and parts[3]=="rulesets": print(json.dumps(state.get("rulesets",[]))); sys.exit(0)
     if len(parts)==5 and parts[0]=="repos" and parts[3]=="rulesets":
         if state.get("ruleset_detail_fail"): die("gh: ruleset failed (HTTP 500)")
         print(json.dumps(state.get("ruleset_details",{}).get(parts[4],{"rules":[]}))); sys.exit(0)
     if len(parts)==6 and parts[0]=="repos" and parts[3]=="issues" and parts[5]=="comments":
-        p=find(parts[1]+"/"+parts[2],parts[4]); print(json.dumps(page_of(comment_objs(p),raw))); sys.exit(0)
+        p=find(parts[1]+"/"+parts[2],parts[4])
+        if p.get("comments_page_fail") and "page=" in raw: die("gh: paged comments failed (HTTP 500)")
+        print(json.dumps(page_of(comment_objs(p),raw))); sys.exit(0)
     die("gh: Not Found (HTTP 404)")
 if cmd=="pr" and len(argv)>1 and argv[1]=="comment":
     repo,num=argv[argv.index("--repo")+1],argv[2]; p=find(repo,num)
@@ -71,6 +83,10 @@ if cmd=="pr" and len(argv)>1 and argv[1]=="comment":
     if "comment_objs" in p: p["comment_objs"].append({"user":{"login":state.get("owner","owner")},"body":body,"created_at":"t","updated_at":"t"})
     save(); sys.exit(0)
 if cmd=="pr" and len(argv)>1 and argv[1]=="merge":
+    if "--disable-auto" in argv:
+        repo,num=argv[argv.index("--repo")+1],argv[2]; p=find(repo,num)
+        if p.get("disable_fail"): die("gh: disable auto failed (HTTP 500)")
+        p["queued"]=False; p["auto_merge"]=False; save(); sys.exit(0)
     repo,num,sha=argv[argv.index("--repo")+1],argv[2],argv[argv.index("--match-head-commit")+1]
     if not any(x in argv for x in ("--squash","--merge","--rebase")): die("gh: merge strategy required")
     if state.get("queue_repo") and "--auto" not in argv: die("gh: merge queue requires --auto")
@@ -99,6 +115,9 @@ def pr(title, sha, body="Merge: owner, red line 3 (x)", reviews=None, **extra):
 
 def vote(sha, state="APPROVED"):
     return [{"user": {"login": REVIEWER}, "state": state, "commit_id": sha}]
+
+def queue_rules():
+    return {"rulesets": [{"id": 5, "enforcement": "active"}], "ruleset_details": {"5": {"rules": [{"type": "merge_queue"}]}}, "queue_repo": True}
 
 def run(tmp_path, pulls, args, answer, extra=None, state_extra=None):
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -171,9 +190,12 @@ def test_control_and_direction_characters_are_removed(tmp_path):
     assert proc.returncode == 0 and all(x not in out for x in ("\x1b", "\x07", "\u202e")) and "Title" in out and "not yet" in out and state["pulls"]["o/r#1"]["merged"]
 
 def test_merge_timeout_stops(tmp_path):
-    proc, calls, state = run(tmp_path, {"o/r#1": pr("One", "1" * 40, merge_failures=99)}, ["o/r#1"], "all\n",
-                             {"APPROVE_TIMEOUT_SECONDS": "0", "APPROVE_POLL_SECONDS": "0"})
+    proc, calls, state = run(tmp_path / "a", {"o/r#1": pr("One", "1" * 40, merge_failures=99)}, ["o/r#1"], "all\n",
+                             {"APPROVE_TIMEOUT_SECONDS": "1", "APPROVE_POLL_SECONDS": "10"})
     assert proc.returncode != 0 and "did not accept" in proc.stdout and len([c for c in calls if c[:2] == ["pr", "merge"]]) == 1 and not state["pulls"]["o/r#1"].get("merged")
+    proc, calls, state = run(tmp_path / "b", {"o/r#1": pr("One", "1" * 40, merge_failures=99)}, ["o/r#1"], "all\n",
+                             {"APPROVE_TIMEOUT_SECONDS": "0", "APPROVE_POLL_SECONDS": "0"})
+    assert proc.returncode != 0 and "did not accept" in proc.stdout and not [c for c in calls if c[:2] == ["pr", "merge"]] and not state["pulls"]["o/r#1"].get("merged")
 
 def test_guard_code_names_the_script():
     assert "  - scripts/approve.sh" in (ROOT / "redline-policy.yaml").read_text()
@@ -195,20 +217,22 @@ def test_second_refusal_on_same_commit_is_new(tmp_path):
 
 def test_fresh_snapshot_before_every_merge_attempt(tmp_path):
     sha = "1" * 40
-    pulls = {"o/r#1": pr("One", sha, changes=[{"at": 3, "set": {"head": {"sha": "a" * 40}}}])}
+    pulls = {"o/r#1": pr("One", sha, changes=[{"at": 4, "set": {"head": {"sha": "a" * 40}}}])}
     proc, calls, state = run(tmp_path, pulls, ["o/r#1"], "all\n")
     assert proc.returncode != 0 and "new commit appeared while waiting to merge" in proc.stdout and not [c for c in calls if c[:2] == ["pr", "merge"]] and not state["pulls"]["o/r#1"].get("merged")
-    pulls = {"o/r#1": pr("One", sha, merge_failures=1, changes=[{"at": 4, "set": {"head": {"sha": "a" * 40}}}])}
+    pulls = {"o/r#1": pr("One", sha, merge_failures=1, changes=[{"at": 5, "set": {"head": {"sha": "a" * 40}}}])}
     proc, calls, state = run(tmp_path / "b", pulls, ["o/r#1"], "all\n")
     assert proc.returncode != 0 and "new commit appeared while waiting to merge" in proc.stdout and len([c for c in calls if c[:2] == ["pr", "merge"]]) == 1 and not state["pulls"]["o/r#1"].get("merged")
 
 def test_merge_strategy_and_queue_enqueue_is_not_merged(tmp_path):
     sha = "1" * 40
     pulls = {"o/r#1": pr("One", sha, queue=True), "o/r#2": pr("Two", "2" * 40)}
-    rules = {"rulesets": [{"id": 5, "enforcement": "active"}], "ruleset_details": {"5": {"rules": [{"type": "merge_queue"}]}}, "queue_repo": True}
+    rules = queue_rules()
     proc, calls, state = run(tmp_path, pulls, ["o/r#1,o/r#2"], "all\n", state_extra=rules)
     merges = [c for c in calls if c[:2] == ["pr", "merge"]]
-    assert proc.returncode != 0 and "held up" in proc.stdout and len(merges) == 1 and "--auto" in merges[0] and "--squash" in merges[0]
+    attempts = [c for c in merges if "--auto" in c or "--squash" in c]
+    assert proc.returncode != 0 and "held up" in proc.stdout and len(attempts) == 1 and "--auto" in attempts[0] and "--squash" in attempts[0]
+    assert any("--disable-auto" in c for c in merges) and not state["pulls"]["o/r#1"].get("queued")
     assert not state["pulls"]["o/r#1"].get("merged") and not state["pulls"]["o/r#2"].get("merged") and not [c for c in calls if c[:2] == ["pr", "comment"] and c[2] == "2"]
 
 def test_reads_all_check_pages_and_latest_principles_wins(tmp_path):
@@ -290,3 +314,107 @@ def test_missing_run_metadata_stops_without_merge(tmp_path):
     checks = [{"name": "principles", "conclusion": "failure", "id": 1, "details_url": "https://github.com/o/r/actions/runs/77/job/1"}]
     proc, calls, state = run(tmp_path, {"o/r#1": pr("One", "1" * 40, checks=checks)}, ["o/r#1"], "all\n", state_extra={"runs": {"77": {}}})
     assert proc.returncode != 0 and "principles check" in proc.stdout and not state["pulls"]["o/r#1"].get("merged")
+
+
+def test_reason_shows_declared_merge_and_redline_lines(tmp_path):
+    body = "Summary here.\n\n**Merge**: owner, red line 3\nRed-line : 4\nMerge: automated\n"
+    proc, _, _ = run(tmp_path, {"o/r#1": pr("One", "1" * 40, body=body)}, ["o/r#1"], "none\n")
+    assert proc.returncode == 0 and all(x in proc.stdout for x in ("Summary here.", "owner, red line 3", "Red-line : 4"))
+    assert "Merge: automated" not in proc.stdout
+
+
+def test_vote_display_is_scoped_to_the_shown_commit(tmp_path):
+    current, old = "1" * 40, "2" * 40
+    reviews = [{"user": {"login": REVIEWER}, "state": "APPROVED", "commit_id": current, "id": 1},
+               {"user": {"login": REVIEWER}, "state": "CHANGES_REQUESTED", "commit_id": old, "id": 2}]
+    proc, _, state = run(tmp_path, {"o/r#1": pr("One", current, reviews=reviews)}, ["o/r#1"], "all\n")
+    assert proc.returncode == 0 and "reviewer: APPROVED" in proc.stdout and "reviewer: CHANGES_REQUESTED" not in proc.stdout and state["pulls"]["o/r#1"]["merged"]
+
+
+def test_rest_review_failure_stops_instead_of_using_bounded_view(tmp_path):
+    sha = "1" * 40
+    proc, calls, state = run(tmp_path, {"o/r#1": pr("One", sha, reviews=vote(sha), reviews_fail=True)}, ["o/r#1"], "all\n")
+    assert proc.returncode != 0 and "could not read it" in proc.stdout and not [c for c in calls if c[:2] == ["pr", "comment"]] and not state["pulls"]["o/r#1"].get("merged")
+
+
+def test_paged_review_failure_never_accepts_bare_first_page(tmp_path):
+    sha = "1" * 40
+    reviews = [{"user": {"login": "someone"}, "state": "COMMENTED", "commit_id": sha} for _ in range(60)]
+    reviews.append({"user": {"login": REVIEWER}, "state": "CHANGES_REQUESTED", "commit_id": sha, "id": 99})
+    proc, calls, state = run(tmp_path, {"o/r#1": pr("One", sha, reviews=reviews, reviews_page_fail=True)}, ["o/r#1"], "all\n")
+    assert proc.returncode != 0 and "could not read it" in proc.stdout and not [c for c in calls if c[:2] == ["pr", "comment"]] and not state["pulls"]["o/r#1"].get("merged")
+
+
+def test_workflow_path_and_head_sha_must_match_for_rerun(tmp_path):
+    sha = "1" * 40
+    checks = [{"name": "principles", "conclusion": "failure", "id": 1, "details_url": "https://github.com/o/r/actions/runs/77/job/1"}]
+    for i, run_meta in enumerate(({"path": ".github/workflows/principles.yml", "name": "principles", "head_sha": "9" * 40},
+                                  {"name": "principles"})):
+        proc, calls, state = run(tmp_path / str(i), {"o/r#1": pr("One", sha, checks=checks)}, ["o/r#1"], "all\n",
+                                 state_extra={"runs": {"77": run_meta}})
+        assert proc.returncode != 0 and "principles check" in proc.stdout and not [c for c in calls if c[:2] == ["run", "rerun"]] and not state["pulls"]["o/r#1"].get("merged")
+
+
+def test_lock_failure_blocks_comment_and_preserves_foreign_lock(tmp_path):
+    sha = "1" * 40
+    lockdir = tmp_path / "locktmp"
+    lockdir.mkdir()
+    foreign = lockdir / f"approve-lock-o_r_1_{sha}"
+    foreign.write_text("someone else")
+    proc, calls, state = run(tmp_path, {"o/r#1": pr("One", sha)}, ["o/r#1"], "all\n", extra={"TMPDIR": str(lockdir)})
+    assert proc.returncode != 0 and "could not lock" in proc.stdout and foreign.exists()
+    assert not [c for c in calls if c[:2] == ["pr", "comment"]] and not state["pulls"]["o/r#1"].get("merged")
+
+
+def test_base_change_after_lock_blocks_comment(tmp_path):
+    sha = "1" * 40
+    pulls = {"o/r#1": pr("One", sha, changes=[{"at": 3, "set": {"base": {"ref": "next"}}}])}
+    proc, calls, state = run(tmp_path, pulls, ["o/r#1"], "all\n")
+    assert proc.returncode != 0 and "new base branch appeared since the list was shown" in proc.stdout
+    assert not [c for c in calls if c[:2] == ["pr", "comment"]] and not state["pulls"]["o/r#1"].get("merged")
+
+
+def test_stop_after_queue_submission_withdraws_request(tmp_path):
+    sha = "1" * 40
+    rules = queue_rules()
+    refusal = vote(sha, "CHANGES_REQUESTED")
+    pulls = {"o/r#1": pr("One", sha, queue=True, changes=[{"at": 5, "set": {"reviews": refusal}}])}
+    proc, calls, state = run(tmp_path, pulls, ["o/r#1"], "all\n", state_extra=rules)
+    merges = [c for c in calls if c[:2] == ["pr", "merge"]]
+    assert proc.returncode != 0 and "new refusal appeared while waiting to merge" in proc.stdout
+    assert any("--disable-auto" in c for c in merges) and not state["pulls"]["o/r#1"].get("queued") and not state["pulls"]["o/r#1"].get("merged")
+
+
+def test_comments_and_checks_paging_fail_closed(tmp_path):
+    sha = "1" * 40
+    checks = [{"name": "principles", "conclusion": "failure", "id": 1, "details_url": "https://github.com/o/r/actions/runs/77/job/1"}]
+    proc, calls, state = run(tmp_path / "a", {"o/r#1": pr("One", sha, comments_page_fail=True)}, ["o/r#1"], "all\n")
+    assert proc.returncode != 0 and "approval comments" in proc.stdout and not [c for c in calls if c[:2] == ["pr", "comment"]] and not state["pulls"]["o/r#1"].get("merged")
+    proc, calls, state = run(tmp_path / "b", {"o/r#1": pr("One", sha, checks=checks, checks_page_fail=True)}, ["o/r#1"], "all\n")
+    assert proc.returncode != 0 and "principles check" in proc.stdout and not [c for c in calls if c[:2] == ["run", "rerun"]] and not state["pulls"]["o/r#1"].get("merged")
+
+
+def test_queue_stop_on_unreadable_or_moved_head_withdraws_request(tmp_path):
+    sha = "1" * 40
+    rules = queue_rules()
+    for i, change in enumerate(({"base": None}, {"head": {"sha": "a" * 40}})):
+        pulls = {"o/r#1": pr("One", sha, queue=True, changes=[{"at": 5, "set": change}])}
+        proc, calls, state = run(tmp_path / str(i), pulls, ["o/r#1"], "all\n", state_extra=rules)
+        merges = [c for c in calls if c[:2] == ["pr", "merge"]]
+        assert proc.returncode != 0 and any("--disable-auto" in c for c in merges) and not state["pulls"]["o/r#1"].get("queued") and not state["pulls"]["o/r#1"].get("merged")
+
+
+def test_unwritable_tmpdir_lock_blocks_comment(tmp_path):
+    sha = "1" * 40
+    missing = tmp_path / "no-such-tmpdir"
+    proc, calls, state = run(tmp_path, {"o/r#1": pr("One", sha)}, ["o/r#1"], "all\n", extra={"TMPDIR": str(missing)})
+    assert proc.returncode != 0 and "could not lock" in proc.stdout
+    assert not [c for c in calls if c[:2] == ["pr", "comment"]] and not state["pulls"]["o/r#1"].get("merged")
+
+
+def test_withdrawal_failure_is_reported(tmp_path):
+    sha = "1" * 40
+    rules = queue_rules()
+    pulls = {"o/r#1": pr("One", sha, queue=True, disable_fail=True, changes=[{"at": 5, "set": {"reviews": vote(sha, "CHANGES_REQUESTED")}}])}
+    proc, calls, state = run(tmp_path, pulls, ["o/r#1"], "all\n", state_extra=rules)
+    assert proc.returncode != 0 and "could not withdraw" in proc.stdout and state["pulls"]["o/r#1"].get("queued") and not state["pulls"]["o/r#1"].get("merged")
