@@ -241,6 +241,29 @@ def test_the_wrong_summary_is_bounded_but_does_not_drop_rows(console):
     assert [row["label"] for row in console.rows()] == labels
 
 
+def test_wrapped_tiles_are_compared_on_each_page(console):
+    for page in ("home", "costs"):
+        console.text[page] = json.dumps({"tiles": json.loads(tiles(("Figure", "1")))})
+    assert console.run(figure("SELECT 1", page="home"), figure("SELECT 1", page="costs")) == 0
+    assert console.run(figure("SELECT 1", page="home"), figure("SELECT 2", page="costs")) == ATTENTION_EXIT
+    [row] = console.rows()
+    assert (row["page"], row["outcome"], row["expected"]) == ("costs", "wrong", 2)
+
+
+@pytest.mark.parametrize("document", [
+    {"tiles": [{"label": "Figure", "value": ["private-value"]}]},
+    {"tiles": [{"label": "Figure", "value": "1"}], "error": "private-value"},
+])
+def test_malformed_wrapped_tiles_report_the_read_failure_without_page_text(console, document):
+    console.text["home"] = json.dumps(document)
+    assert console.run(figure("SELECT 1", page="home")) == 1
+    [row] = console.rows()
+    assert row["outcome"] == "unread"
+    verdict = console.verdict()
+    assert "page: ValidationError at " in verdict["summary"]
+    assert "private-value" not in json.dumps([row, verdict])
+
+
 def test_a_partial_http_response_cannot_pass_even_if_it_contains_the_tile(console):
     console.text["index.md"] = tiles(("Figure", "1"))
     console.status["index.md"] = 206

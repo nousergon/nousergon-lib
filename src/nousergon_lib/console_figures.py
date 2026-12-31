@@ -259,7 +259,10 @@ def _page(url: str) -> list[_Tile]:
         response.raise_for_status()
         if response.status_code != 200:
             raise ValueError("page response is not a complete document")
-        return _TILES.validate_python(json_document(response.content.decode("utf-8")))
+        document = json_document(response.content.decode("utf-8"))
+        if isinstance(document, dict) and document.keys() == {"tiles"}:
+            document = cast("dict[str, object]", document)["tiles"]
+        return _TILES.validate_python(document)
 
 
 def _measure(path: Path, pages: str, bucket: str, check_id: str, publish: bool, now: datetime) -> list[Measurement]:
@@ -275,11 +278,13 @@ def _measure(path: Path, pages: str, bucket: str, check_id: str, publish: bool, 
     store_rows(check_id, rows, bucket=bucket, now=datetime.now(timezone.utc), publish=publish)
     measured: list[Measurement] = []
     for key in _OUTCOMES:
-        names = [cast(str, row["item"]) for row in rows if row["outcome"] == key]
-        count = len(names)
+        findings = [row for row in rows if row["outcome"] == key]
+        count = len(findings)
         detail = f"{count} {key}"
-        if names:
-            detail += ": " + ", ".join(names[:10])
+        if findings and key == "unread":
+            detail += f" (first failure: {findings[0]['why']})"
+        if findings:
+            detail += ": " + ", ".join(cast(str, row["item"]) for row in findings[:10])
         if count > 10:
             detail += f" and {count - 10} more"
         measured.append(Measurement(key=key, state=("attention" if key == "wrong" else "unknown") if count else "ok",
@@ -291,7 +296,8 @@ def _measure(path: Path, pages: str, bucket: str, check_id: str, publish: bool, 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.console_figures", description=__doc__)
     _ = parser.add_argument("--figures", required=True, type=Path, help="path to figures.json")
-    _ = parser.add_argument("--pages", required=True, help="base URL that gives each page's tiles as JSON, a list of label and value")
+    _ = parser.add_argument("--pages", required=True,
+                            help="base URL for JSON tile lists, bare or in an object with only a tiles key")
     add_arguments(parser, check_id=_CHECK_ID)
     args = parser.parse_args(argv)
     path, pages, bucket = cast(Path, args.figures), cast(str, args.pages), cast(str, args.bucket)
