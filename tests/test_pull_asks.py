@@ -92,6 +92,14 @@ def published(name: str) -> Replies:
     return json.loads(boto3.client("s3").get_object(Bucket=BUCKET, Key=key)["Body"].read())
 
 
+def test_the_list_fails_while_github_still_works_out_whether_a_pull_can_merge(
+        github: Replies, monkeypatch: pytest.MonkeyPatch) -> None:
+    github[PULL]["mergeable"] = None
+    monkeypatch.setattr(pull_asks.time, "sleep", lambda _seconds: github[PULL].update(mergeable=True))
+    assert pull_asks.main(ARGS) == 0
+    assert [row["item"] for row in published("rows")["rows"]] == ["widgets#1"]
+
+
 @pytest.mark.parametrize(("changes", "conclusion", "reason"), [
     ({"draft": True, "mergeable": False}, "failure", "draft"),
     ({"mergeable": False}, "failure", "conflict"),
