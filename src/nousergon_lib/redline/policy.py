@@ -64,7 +64,9 @@ class RedLinePolicy(BaseModel):
     #: Per repository name, the trees whose every changed value is trading configuration (red line 2).
     #: A module named for what it decides (``hard_risk``, ``order_router``) needs no entry in any repository.
     trading_paths: dict[str, list[str]] = Field(default_factory=lambda: dict[str, list[str]]())
-    #: Regenerated from sources that are graded themselves: never a finding.
+    #: Hold units and settings naming what may be used even when only a comment changes.
+    settings_by_whole_file: bool = True
+    #: Regenerated from sources that are graded themselves, subject to whole-file holds.
     generated: list[str] = Field(default_factory=lambda: list[str]())
     #: Manifests whose addition or edit deletes components (red line 4).
     decommission: list[str] = Field(default_factory=lambda: list[str]())
