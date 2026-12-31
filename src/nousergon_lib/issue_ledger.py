@@ -69,8 +69,9 @@ dropped priorities all count. A missing section counts as zero. Any loss is ``at
 **What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
 the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
 
-With ``deploys``, ``live.json`` follows 45 days of merges in the configured repositories. Each product's
-``live_since`` is the earliest proven activation since the last confirmed exclusion. An unknown observation
+With ``deploys``, ``live.json`` follows 45 days of merges in the configured repositories. Each row's
+``issues`` lists the issues the pull request closes as ``owner/repo#number``. Each product's ``live_since``
+is the earliest proven activation since the last confirmed exclusion. An unknown observation
 keeps that time only in ``proven_since``. Comparisons need read access to repository contents.
 
 **Open reviews.** ``reviews.key`` names the reviewer's record in the check's bucket. Each issue in ``reviewing``
@@ -1857,7 +1858,8 @@ def live(github: GitHub, settings: Settings, now: datetime, bucket: str, check_i
                                          live_since=proven if contains else None, proven_since=proven))
             rows.append(_LiveRow(repo=repo, pull=key.number, merge_sha=saved,
                                  merged_at=datetime.fromisoformat(cast("str", _json(item["pull_request"])["merged_at"])),
-                                 issues=sorted(map(str, pull.closes)), products=products, included=included))
+                                 issues=sorted(f"{issue.repo}#{issue.number}" for issue in pull.closes),
+                                 products=products, included=included))
         if any(key.repo == repo and key not in seen and row.merged_at >= since for key, row in previous.items()):
             raise ValueError("GitHub search omitted a previously recorded merge")
         if missing:
