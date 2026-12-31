@@ -72,13 +72,14 @@ class World:
         self.moved: dict[tuple[str, int], tuple[str, int]] = {}
         self.broken = ""
         self.asked: list[str] = []
-        self.children: dict[int, list[dict[str, Any]]] = {}
+        self.children: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.milestones: list[dict[str, Any]] = []
         self.cycles: list[list[dict[str, Any]]] = []
         self.sprints: list[list[dict[str, Any]]] = []
         self.plans: list[list[dict[str, Any]]] = []
         self.paths: list[list[dict[str, Any]]] = []
         self.merges: list[Any] = []
+        self.settled: list[list[dict[str, Any]]] = []
         self.live: list[list[dict[str, Any]]] = []
         self.comparisons: dict[str, str] = {}
         self.shares: list[list[dict[str, Any]]] = []
@@ -135,6 +136,9 @@ class World:
             assert "label:ad-hoc" in query and "is:open" in query
             return [item for item in self.items.values() if not item["milestone"] and item["state"] == "open"
                     and "pull_request" not in item and {"name": "ad-hoc"} in item["labels"]]
+        if closed := re.fullmatch(r"org:example is:issue closed:>=(\S+)", query):
+            return [item for item in self.items.values() if "pull_request" not in item
+                    and item["state"] == "closed" and item["closed_at"] >= closed[1]]
         span = re.search(r"merged:(\S+)", query)
         assert span
         window = span[1]
@@ -194,8 +198,8 @@ class World:
                  and ("state=all" in path or f"state={item['state']}" in path) and (not since or item["updated_at"] >= since[1])]
         if "labels=sprint" in path:
             found = [item for item in found if {"name": "sprint"} in item["labels"]]
-        if children := re.search(r"/repos/example/plans/issues/(\d+)/sub_issues", path):
-            found = self.children.get(int(children[1]), [])
+        if children := re.search(r"/repos/example/\w+/issues/(\d+)/sub_issues", path):
+            found = self.children.get((repo, int(children[1])), [])
         first, page = path.endswith("page=2"), found[1:] if path.endswith("page=2") else found[:1]
         return page, "" if first or len(found) < 2 else f'<{path}&page=2>; rel="next"'
 
@@ -236,7 +240,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
     def capture(_id: str, rows: Any, *, name: str = "rows", **_: object) -> None:
-        {"live": world.live, "cycle": world.cycles, "sprints": world.sprints, "rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
+        {"live": world.live, "cycle": world.cycles, "sprints": world.sprints, "rows": world.plans, "merged": world.merges,
+         "settled": world.settled, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
     monkeypatch.setattr(issue_ledger, "store_rows", capture)
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
         {"full_name": f"example/{name}", "name": name, "archived": name in world.archived} for name in ("a", "b", "plans", "old", "past")])
@@ -272,7 +277,7 @@ def test_finished_and_dropped_issues_leave_the_books_out_of_balance(world: World
     world.close(unproven)
     world.close(untouched)
     second = ledger.run()
-    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 16 requests")
+    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 17 requests")
     assert ledger.items() == {
         "a#1": ("done", None, pull["html_url"]), "a#2": ("done", None, "https://runs.example/42"),
         "a#3": ("done", None, praxis["html_url"]), "a#4": ("dropped", None, f"{dropped['html_url']}#said"),
@@ -525,6 +530,68 @@ def test_a_pull_request_ends_issues_that_it_did_not_finish(world: World, ledger:
         "a#3": ("waiting", "a new owner", None), "a#6": ("done", None, alone["html_url"])}
 
 
+def test_nested_items_count_once_for_their_own_track(world: World) -> None:
+    top, nested = (world.add("plans", i, body=GOAL) for i in (1, 2))
+    for track in top, nested:
+        world.label(track, "track:work")
+    parent, sibling = world.add("plans", 3), world.add("plans", 4)
+    first, second, other = (world.add("a", i) for i in (1, 2, 3))
+    world.children["plans", 1] = [parent, sibling]
+    world.children["plans", 3] = [first, second, nested]
+    world.children["plans", 4] = [first]
+    world.children["plans", 2] = [other]
+    for item in top, nested, parent, sibling:
+        item["sub_issues_summary"]["total"] = len(world.children["plans", item["number"]])
+    parent["sub_issues_summary"]["total"] += 1
+    world.children["plans", 3].append(first)  # A repeated result cannot make up for a missing child.
+    with pytest.raises(ValueError, match="plans#3 has 4 sub-issues and 3"):
+        issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    parent["sub_issues_summary"]["total"] -= 1
+    issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    assert [(row["track"], row["item"]) for row in world.plans[-1] if row["table"] == "item"] == [
+        ("plans#1", "plans#3"), ("plans#1", "a#1"), ("plans#1", "a#2"), ("plans#1", "plans#4"),
+        ("plans#2", "a#3")]
+
+
+@pytest.mark.parametrize("repo", ["plans", "b"])
+def test_a_nested_close_without_a_start_counts_its_proof_for_the_top_track(world: World, repo: str) -> None:
+    track, parent, child = world.add("plans", 1, body=GOAL), world.add(repo, 2), world.add("a", 3)
+    world.label(track, "track:work")
+    world.label(parent, "started")
+    for name, above, below in (("plans", track, parent), (repo, parent, child)):
+        world.children[name, above["number"]] = [below]
+        above["sub_issues_summary"]["total"] = 1
+        below["parent_issue_url"] = f'{above["repository_url"]}/issues/{above["number"]}'
+    world.now += timedelta(hours=1)
+    world.close(child)
+    parent["sub_issues_summary"]["completed"] = 1
+    world.say(child, "Seen working: https://runs.example/42")
+    github = issue_ledger.GitHub("t")
+    repos = ["example/plans", "example/b", "example/a"]
+    with issue_ledger.ThreadPoolExecutor(2) as pool:
+        tracks = issue_ledger.read_tracks(github, SETTINGS, world.now, pool)
+        _, moves = issue_ledger.work_out(github, repos, {}, T0, T0, [], SETTINGS, world.now, pool, tracks=tracks)
+        rows = {move.row.item: move.row for move in moves}
+        assert {str(row.key): (row.track, row.state) for row in rows.values()} == {
+            f"{repo}#2": ("plans#1", "in progress"), "a#3": ("plans#1", "done")}
+        # Even after the track leaves the plan, its parent links give the same ledger rows.
+        _, repeated = issue_ledger.work_out(github, repos, rows, T0, T0, [], SETTINGS, world.now, pool)
+        assert not repeated
+
+
+def test_the_plan_stops_at_githubs_nesting_limit(world: World) -> None:
+    parent = world.add("plans", 1, body=GOAL)
+    world.label(parent, "track:work")
+    for number in range(2, 11):
+        parent["sub_issues_summary"]["total"] = 1
+        child = world.add("plans", number)
+        world.children["plans", parent["number"]] = [child]
+        parent = child
+    issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    assert [row["item"] for row in world.plans[-1] if row["table"] == "item"] == [
+        f"plans#{number}" for number in range(2, 10)]
+
+
 def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(world: World, ledger: Ledger) -> None:
     ledger.run()
     assert world.plans == [[]]
@@ -546,10 +613,11 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
     world.say(held, "Waiting for: the vendor until 2027-02-28")
     held["body"] = "Why.\n\n**Done when:** it runs."
     skipped, unproven = world.add("a", 2), world.add("a", 3)
+    unproven["user"] = {"login": "helper"}  # On the plan, but ignored by the ledger.
     for item in (skipped, unproven):
         world.close(item)
     skipped["state_reason"] = "not_planned"
-    world.children[1] = [held, idle, skipped, unproven]
+    world.children["plans", 1] = [held, idle, skipped, unproven]
     track["sub_issues_summary"] = {"total": 5, "completed": 2}
     with pytest.raises(ValueError, match="5 sub-issues and 4"):
         ledger.run()
@@ -606,6 +674,51 @@ def test_a_merged_pull_request_is_missing_from_the_last_24_hours(world: World, l
     _ = ledger.run(5)
     assert [[row["repo"] for row in rows] for rows in world.merges] == [["example/a"], ["example/b", "example/a"], ["example/b"]]
     assert world.merges[-1][0]["merged_at"] == pulls[1]["pull_request"]["merged_at"]
+
+
+def test_closed_issues_are_repeated_or_out_of_order_across_search_pages(world: World) -> None:
+    oldest, middle, newest = world.add("a", 1), world.add("b", 1), world.add("a", 2)
+    world.close(oldest, reason=None)
+    world.now += timedelta(hours=1)
+    world.close(middle, reason="duplicate")
+    world.now += timedelta(hours=1)
+    world.close(newest)
+    first = {"total_count": 3, "incomplete_results": False, "items": [middle, oldest]}
+    last = {**first, "items": [middle, newest]}
+    pages = iter([(first, '<https://x/2>; rel="next"'), (last, "")])
+    github = issue_ledger.GitHub("t", read=lambda path: next(pages))
+    assert issue_ledger.settled(github, SETTINGS, world.now) == [
+        {"repo": "example/a", "number": 2, "url": newest["html_url"], "closed_at": newest["closed_at"], "how": "completed"},
+        {"repo": "example/b", "number": 1, "url": middle["html_url"], "closed_at": middle["closed_at"], "how": "not_planned"},
+        {"repo": "example/a", "number": 1, "url": oldest["html_url"], "closed_at": oldest["closed_at"], "how": "completed"}]
+
+
+@pytest.mark.parametrize("bad", [{"closed_at": iso(T0 - timedelta(seconds=1))}, {"html_url": "https://github.com/example/a/issues/2"}])
+def test_a_stale_or_mismatched_search_result_enters_settled(world: World, bad: dict[str, str]) -> None:
+    item = world.add("a", 1)
+    world.close(item)
+    page = {"total_count": 1, "incomplete_results": False, "items": [{**item, **bad}]}
+    github = issue_ledger.GitHub("t", read=lambda path: (page, ""))
+    with pytest.raises(ValueError, match="invalid issue"):
+        issue_ledger.settled(github, SETTINGS, T0 + timedelta(days=8))
+
+
+def test_a_failed_read_replaces_settled_or_a_reopened_issue_stays(world: World) -> None:
+    item = world.add("a", 1)
+    world.close(item, reason="not_planned")
+    world.now += timedelta(days=8)
+    _ = issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    assert [urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["q"][0]
+            for path in world.asked if "closed%3A" in path] == [f"org:example is:issue closed:>={iso(T0)}"]
+    assert world.settled[-1][0]["how"] == "not_planned"
+    item["state_reason"] = "unknown"
+    with pytest.raises(ValueError, match="unknown issue close reason"):
+        issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    assert len(world.settled) == 1
+    item.update(state="open", closed_at=None, state_reason="reopened")
+    world.event(item, "reopened")
+    _ = issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    assert world.settled[-1] == []
 
 
 def with_deploys(*products: str) -> issue_ledger.Settings:
@@ -808,7 +921,7 @@ def test_reviews_are_shown_on_only_one_of_the_items_they_name(world: World) -> N
     world.label(track, "track:work")
     first, second, unrelated = (world.add("a", number) for number in range(1, 4))
     track["sub_issues_summary"]["total"] = 3
-    world.children[1] = [first, second, unrelated]
+    world.children["plans", 1] = [first, second, unrelated]
     world.label(unrelated, REVIEW_LABEL)
     older = world.request("a", 4, body="Closes #1\nTracker: #2")
     world.now += timedelta(hours=1)
