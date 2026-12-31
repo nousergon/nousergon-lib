@@ -41,6 +41,7 @@ import yaml
 
 from nousergon_lib.redline.policy import RedLinePolicy
 from nousergon_lib.redline.secret_refs import is_settings, new_secrets
+from nousergon_lib.redline.units import is_unit, unit_changes
 
 RED_LINES = {
     1: "access widening",
@@ -412,6 +413,18 @@ def _secret_findings(c: Change) -> list[Finding]:
         old = None  # in another folder it is another service's
     count = new_secrets(c.path, new, c.old_path or c.path, old)
     return [Finding(1, c.path, "secret-named", f"{count} not handed out there before")] if count else []
+
+
+def _unit_findings(c: Change) -> list[Finding]:
+    """What changes about a systemd unit, one that goes or gets another name included. A test's unit runs nowhere."""
+    path, old_path = ("" if is_test(p) or not is_unit(p) else p for p in (c.path, c.old_path or c.path))
+    if not path and not old_path:
+        return []
+    old, new = c.text("old") if c.status != "added" else None, c.text("new") if c.status != "removed" else None
+    if (old is None and c.status != "added") or (new is None and c.status != "removed"):
+        return [Finding(3, c.path, "unit-unreadable", "the unit could not be read on both sides")]
+    said = unit_changes(path, new, old_path, old)
+    return [Finding(3, c.path, "unit-changed", ", ".join(said))] if said else []
 
 
 def _template_findings(c: Change) -> list[Finding]:
@@ -1092,6 +1105,8 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
     for c in changes:
         found, names, content = _actual(c, scope)
         out += found
+        if not names & {"not-graded"}:
+            out += _unit_findings(c)
         if not content:
             continue
         added = code_lines(c.path, c.added)
