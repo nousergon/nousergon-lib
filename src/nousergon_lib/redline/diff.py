@@ -236,6 +236,8 @@ LIMIT_ANY = {"threshold", "tolerance", "grace"}
 TIME = {"seconds", "secs", "sec", "s", "ms", "minutes", "mins", "hours", "days", "age", "ttl", "timeout", "interval",
         "delay", "sleep", "period"}
 BUDGET = {"budget", "budgets", "spend", "usd", "dollars", "credit", "cost"}
+#: How long a text may be. Raising that opens nothing, unless a check's own file says it.
+LENGTH = {"words", "chars", "characters"}
 GUARD_ON = {"enabled", "enforce", "enforced", "enforcing", "required", "blocking", "strict", "armed", "page",
             "paging", "alert", "alerting", "actionsenabled", "gate", "gated", "protected", "verify"}
 GUARD_OFF = {"disabled", "disable", "skip", "bypass", "advisory", "muted", "mute", "paused", "optional"}
@@ -272,6 +274,8 @@ def _kv_findings(c: Change) -> list[Finding]:
         if segs & (LIMIT_UP | LIMIT_DOWN | LIMIT_ANY):
             if before is not None and after is None and b is not None:
                 out.append(Finding(3, c.path, "limit-removed", what))
+            elif segs & LENGTH and segs & LIMIT_UP and not _GUARD_PATH.search(c.path):
+                continue
             elif b is not None and a is not None and (
                     (segs & LIMIT_UP and a > b) or (segs & LIMIT_DOWN and a < b) or segs & LIMIT_ANY):
                 out.append(Finding(3, c.path, "limit-loosened", what))
@@ -680,6 +684,28 @@ def _step_lost(old: _Node, new: _Node, was: dict[str, str], now: dict[str, str])
     return next((command for command in gone if not _INERT.fullmatch(command)), None)
 
 
+def _exact(node: _Node | None) -> object:
+    """What stands under a node, word for word and in its order."""
+    if isinstance(node, yaml.MappingNode):
+        return {name: _exact(value) for name, _, value in _entries(node)}
+    if isinstance(node, yaml.SequenceNode):
+        return [_exact(item) for item in cast("list[_Node]", node.value)]
+    return str(node.value) if node is not None else ""
+
+
+def _runs_more(old: _Node | None, new: _Node | None) -> tuple[str, ...]:
+    """How :func:`_keys_lost` begins the filters of an event that starts the workflow for every file now and is else as it was."""
+    out: list[str] = []
+    for name, _, was in _entries(old):
+        now, before = _get(new, name), _exact(was)
+        if now is not None and isinstance(before, dict):
+            filters = cast("dict[str, object]", before)
+            rest = {key: value for key, value in filters.items() if key not in ("paths", "paths-ignore")}
+            if rest != filters and rest == (_exact(now) or {}):
+                out.append(f"on {name} paths")
+    return tuple(out)
+
+
 def _workflow_lost(old_text: str, new_text: str) -> list[str] | None:
     """What a workflow no longer waits for, starts on or runs. None: a side can't be read as a workflow."""
     old_root, new_root = _root(old_text), _root(new_text)
@@ -687,7 +713,8 @@ def _workflow_lost(old_text: str, new_text: str) -> list[str] | None:
     if not old_jobs or not new_jobs:
         return None
     lost = [f"job {name}" for name in old_jobs if name not in new_jobs]
-    lost += _keys_lost(old_root, new_root, _TOP_APART)
+    wider = _runs_more(_get(old_root, "on"), _get(new_root, "on"))
+    lost += [key for key in _keys_lost(old_root, new_root, _TOP_APART) if not key.startswith(wider)]
     both = [(job, new_jobs[name]) for name, job in old_jobs.items() if name in new_jobs]
     for old, new in both:
         lost += _keys_lost(old, new, _JOB_APART)
