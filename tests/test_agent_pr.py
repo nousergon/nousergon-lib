@@ -82,7 +82,7 @@ class GitHub:
         for suffix, answer in {
             "/pulls/7/reviews?per_page=100&page=1": self.reviews,
             "/pulls/7": self.pull,
-            "/labels?per_page=100": [{"name": "bug"}, {"name": "task"}],
+            "/labels?per_page=100": [{"name": "bug"}, {"name": "task"}, {"name": "ready:shipru"}],
             "/issues/7": {"id": 70, "labels": [{"name": "keep"}, {"name": "task"}]},
             "/issues/8": {"id": 80},
             "/issues/9": {"pull_request": {}},
@@ -656,6 +656,16 @@ def issue(tmp_path, monkeypatch, capsys):
     github.posted = {"number": 7, "id": 70}
 
     def api(method, path, token, body=None):
+        if path.startswith(CONTENTS):
+            assert method == "GET" and token == "secret-token"
+            name = path.removeprefix(CONTENTS)
+            run.reads.append(name)
+            answer = run.contents[name]
+            if isinstance(answer, int):
+                if answer in (404, 500):
+                    agent_pr.github_http.logger.warning("github %s transient HTTPError", path)
+                raise urllib.error.HTTPError(path, answer, "private", {}, io.BytesIO())
+            return answer, ""
         if path == f"{MILESTONES}?state=open&per_page=100":
             return [{"title": "week", "number": 1}], f'<{MILESTONES}?page=2>; rel="next"'
         if path == f"{MILESTONES}?page=2":
@@ -670,7 +680,7 @@ def issue(tmp_path, monkeypatch, capsys):
         if path == f"{ISSUES}/8/sub_issues":
             raise urllib.error.HTTPError(path, 422, "private", {}, io.BytesIO())
         if path == f"{ISSUES}/7" and method == "GET":
-            return {**result[0], "parent_issue_url": f"https://api.github.com{ISSUES}/8"}, ""
+            return {**result[0], **run.current, "parent_issue_url": f"https://api.github.com{ISSUES}/8"}, ""
         return result
 
     monkeypatch.setattr(agent_pr, "api_json", api)
@@ -698,9 +708,13 @@ def issue(tmp_path, monkeypatch, capsys):
         assert (result["command"], result["repo"], result["actor"]) == (command, repo, "lead")
         return result, github.writes
 
+    run.current = {"state": "open", "body": BODY}
+    run.contents = {"": []}
+    run.reads = []
     return run
 
 
+CONTENTS = "/repos/acme/app/contents/"
 ISSUES = "/repos/acme/app/issues"
 MILESTONES = "/repos/acme/app/milestones"
 
@@ -721,6 +735,7 @@ def test_one_issue_change_is_one_write_and_one_record(issue, command, options, b
     result, writes = issue(command, *options, body=body)
     assert (result["outcome"], result["number"]) == ("ok", 7)
     assert writes == [write]
+    assert not issue.reads
 
 
 @pytest.mark.parametrize(("options", "body", "changes"), [
@@ -811,3 +826,98 @@ def test_issue_edit_does_not_write_for_a_malformed_issue(issue, option):
     result, writes = issue("issue-edit", "--number=6", option)
     assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
     assert not writes
+
+
+READY = ("issue-create", "--title=Fix", "--label=ready:shipru")
+
+
+@pytest.mark.parametrize("line", [
+    "the registry files that the drift names", "- /private", "dir/../private create",
+    "- `private", "private`", "`private file`", "private (create) extra", "-",
+])
+def test_a_sentence_or_bad_path_under_files_starts_shipru(issue, line):
+    result, writes = issue(*READY, "--milestone=New", body=f"## Files\n\nnew create\n{line}\nmore words")
+    assert (result["outcome"], result["reason"], result["line"]) == ("refused", "files_not_paths", 4)
+    assert "private" not in json.dumps(result) and line not in result.values()
+    assert not writes
+
+
+@pytest.mark.parametrize("body", [BODY, None, "## Files\n\n## Notes\nnew create"])
+def test_a_label_alone_skips_the_files_check(issue, body):
+    issue.current["body"] = body
+    result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru")
+    assert (result["outcome"], result["reason"]) == ("refused", "files_not_paths")
+    assert not writes
+
+
+@pytest.mark.parametrize(("answer", "outcome", "reason"), [
+    (404, "refused", "files_not_paths"),
+    (500, "failed", "github_http_500"),
+    (None, "failed", "github_answer_malformed"),
+    ([{}], "failed", "github_answer_malformed"),
+])
+def test_a_missing_file_starts_shipru_or_an_outage_reads_as_a_bad_issue(issue, answer, outcome, reason, caplog):
+    issue.contents["private"] = answer
+    result, writes = issue(*READY, body="## Files\n- `private`")
+    assert (result["outcome"], result["reason"]) == (outcome, reason)
+    assert issue.reads == ["", "private"]
+    assert "private" not in json.dumps(result) + caplog.text
+    assert not writes
+
+
+def test_a_partial_issue_reads_as_a_bad_files_section(issue):
+    del issue.current["body"]
+    result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru")
+    assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
+    assert not writes
+
+
+def test_a_root_outage_disables_file_checks(issue):
+    issue.contents[""] = 500
+    result, writes = issue(*READY, body="## Files\nnew create")
+    assert (result["outcome"], result["reason"]) == ("failed", "github_http_500")
+    assert not writes
+
+
+def test_an_unreadable_repository_refuses_every_issue(issue):
+    issue.contents[""] = 404
+    result, writes = issue(*READY, body="## Files\n- `private`")
+    assert result["files_checked"] is False
+    assert issue.reads == [""]
+    assert len(writes) == 1
+
+
+def test_an_unreadable_repository_allows_a_sentence(issue):
+    issue.contents[""] = 404
+    result, writes = issue(*READY, body="## Files\nnot a path")
+    assert result["files_checked"] is False
+    assert result["reason"] == "files_not_paths"
+    assert not writes
+
+
+def test_shipru_looks_up_a_file_marked_for_creation(issue):
+    issue.contents.update({"src": [{"type": "file"}], "src/a": {"type": "file"}, "b%23c": {"type": "file"}})
+    body = "## Files\n- src\n`src/a`\n- `b#c`\n- `private` (create)\n\n## Notes\nmore words"
+    result, writes = issue(*READY, body=body)
+    assert result["files_checked"] is True
+    assert issue.reads == ["", "src", "src/a", "b%23c"]
+    assert writes == [("POST", ISSUES, {"title": "Fix", "labels": ["ready:shipru"], "body": body})]
+
+
+@pytest.mark.parametrize(("state", "options"), [("open", []), ("closed", ["--state=open"])])
+def test_an_edit_keeps_the_start_label_with_a_bad_new_body(issue, state, options):
+    issue.current.update(state=state, labels=[{"name": "ready:shipru"}], body="## Files\nnew create")
+    result, writes = issue("issue-edit", "--number=7", *options, body=BODY)
+    assert result["reason"] == "files_not_paths"
+    assert not writes
+
+
+@pytest.mark.parametrize(("state", "options"), [
+    ("open", ["--label-remove=ready:shipru"]), ("open", ["--state=closed"]), ("closed", []),
+])
+def test_stopping_shipru_requires_contents_access(issue, state, options):
+    issue.current.update(state=state, labels=[{"name": "ready:shipru"}])
+    result, writes = issue("issue-edit", "--number=7", *options, body=BODY)
+    assert result["outcome"] == "ok"
+    assert not issue.reads
+    assert len(writes) == 1

@@ -51,6 +51,7 @@ import argparse
 import base64
 import http.client
 import json
+import logging
 import os
 import re
 import subprocess
@@ -58,12 +59,13 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 from collections.abc import Iterable, Sequence
 from functools import partial
 from pathlib import Path
 from typing import Literal, Protocol, cast, get_args
 
-from nousergon_lib import github_app
+from nousergon_lib import github_app, github_http
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
 from nousergon_lib.merge_policy import Family, complexity_of, may_judge, review_required, reviewed_at, reviewers
@@ -438,18 +440,80 @@ def _issue_id(issue: Json, field: str) -> int:
     return value
 
 
-def _issue_changes(issue: Json, body: str | None, add: list[str], remove: list[str]) -> Json:
+def _contents_found(repo: Repository, path: str) -> bool:
+    # The shared retry warning includes the URL, which can contain rejected issue text.
+    endpoint = f"contents/{urllib.parse.quote(path)}"
+
+    def safe_warning(record: logging.LogRecord) -> bool:
+        return endpoint not in record.getMessage()
+
+    github_http.logger.addFilter(safe_warning)
+    try:
+        answer = repo.repo(endpoint)
+    except Stopped as exc:
+        if exc.reason == "github_http_404":
+            return False
+        raise
+    finally:
+        github_http.logger.removeFilter(safe_warning)
+    if isinstance(answer, list):
+        if any(_obj(row).get("type") not in ("file", "dir", "symlink", "submodule") for row in cast(list[object], answer)):
+            raise Stopped("failed", "github_answer_malformed")
+        return True
+    if path and _obj(answer).get("type") in ("file", "dir"):
+        return True
+    raise Stopped("failed", "github_answer_malformed")
+
+
+def _check_files(repo: Repository, body: object, log: Log) -> None:
+    if body is not None and not isinstance(body, str):
+        raise Stopped("failed", "github_answer_malformed")
+    # A token without contents access sees a 404 even at the root.
+    checked = _contents_found(repo, "")
+    log.run["files_checked"] = checked
+    heading = None
+    found = False
+    for number, raw in enumerate((body or "").splitlines(), 1):
+        line = raw.strip()
+        if heading is None:
+            if line == "## Files":
+                heading = number
+            continue
+        if re.match(r"#{1,2}(?:\s|$)", line):
+            break
+        if not line:
+            continue
+        match = re.fullmatch(r"(`?)([^\s`]+)\1(?:\s+(create|\(create\)))?", line.removeprefix("- ").lstrip())
+        if not match or line == "-":
+            raise Stopped("refused", "files_not_paths", line=number)
+        path = match[2]
+        if path.startswith("/") or ".." in path.split("/") or "\\" in path or re.match(r"[A-Za-z]:/", path):
+            raise Stopped("refused", "files_not_paths", line=number)
+        if checked and not match[3] and not _contents_found(repo, path):
+            raise Stopped("refused", "files_not_paths", line=number)
+        found = True
+    if not found:
+        raise Stopped("refused", "files_not_paths", line=heading or 1)
+
+
+def _issue_changes(issue: Json, body: str | None, add: list[str], remove: list[str]) -> tuple[Json, list[str]]:
     """PATCH replaces all labels, so keep those outside the requested change."""
     changes: Json = {}
     if body is not None:
         changes["body"] = body
+    labels: list[str] = []
+    for row in _rows(issue.get("labels")):
+        name = row.get("name")
+        if not isinstance(name, str):
+            raise Stopped("failed", "github_answer_malformed")
+        if name not in remove:
+            labels.append(name)
     if add or remove:
-        kept = [row["name"] for row in _rows(issue.get("labels")) if row["name"] not in remove]
-        labels = list(dict.fromkeys([*kept, *add]))
+        labels = list(dict.fromkeys([*labels, *add]))
         if len(labels) > 10:
             raise Stopped("refused", "input")
         changes["labels"] = labels
-    return changes
+    return changes, labels
 
 
 def _issue_repositories(args: argparse.Namespace) -> tuple[Repository, Repository, int | None]:
@@ -538,7 +602,7 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
         if creating:
             changes: Json = {"title": args.title, "body": body, "labels": labels}
         else:
-            changes = _issue_changes(issue, body, add, remove)
+            changes, labels = _issue_changes(issue, body, add, remove)
             if state is not None:
                 changes["state"] = state
                 if state == "closed":
@@ -547,6 +611,14 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
                 _issue_id(issue, "id")
             elif not changes:
                 raise Stopped("refused", "input")
+        if "ready:shipru" in labels:
+            final_state = state or ("open" if creating else issue.get("state"))
+            if final_state not in ISSUE_STATES:
+                raise Stopped("failed", "github_answer_malformed")
+            if final_state == "open":
+                if body is None and "body" not in issue:
+                    raise Stopped("failed", "github_answer_malformed")
+                _check_files(repo, body if body is not None else issue.get("body"), log)
         parent_path = None
         if parent is not None:
             _issue_id(_issue(related, parent), "id")
