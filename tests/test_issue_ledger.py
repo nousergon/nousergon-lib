@@ -79,6 +79,7 @@ class World:
         self.plans: list[list[dict[str, Any]]] = []
         self.paths: list[list[dict[str, Any]]] = []
         self.merges: list[Any] = []
+        self.levels: list[list[dict[str, Any]]] = []
         self.settled: list[list[dict[str, Any]]] = []
         self.live: list[list[dict[str, Any]]] = []
         self.comparisons: dict[str, str] = {}
@@ -136,6 +137,9 @@ class World:
             assert "label:ad-hoc" in query and "is:open" in query
             return [item for item in self.items.values() if not item["milestone"] and item["state"] == "open"
                     and "pull_request" not in item and {"name": "ad-hoc"} in item["labels"]]
+        if rated := re.fullmatch(r'org:example is:issue label:"([^"]+)" updated:>=(\S+)', query):
+            return [item for item in self.items.values() if "pull_request" not in item
+                    and {"name": rated[1]} in item["labels"] and item["updated_at"] >= rated[2]]
         if closed := re.fullmatch(r"org:example is:issue closed:>=(\S+)", query):
             return [item for item in self.items.values() if "pull_request" not in item
                     and item["state"] == "closed" and item["closed_at"] >= closed[1]]
@@ -189,7 +193,8 @@ class World:
             if params.get("per_page") == ["1"]:
                 return {"incomplete_results": self.incomplete or self.incomplete_counts,
                         "total_count": len(self._search(query)), "items": []}, ""
-            return {"incomplete_results": self.incomplete, "items": self._search(query)}, ""
+            items = self._search(query)
+            return {"incomplete_results": self.incomplete, "total_count": len(items), "items": items}, ""
         if path.startswith("/repos/example/plans/milestones?"):
             return self.milestones, ""
         repo = path.split("/")[3]
@@ -241,7 +246,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
     def capture(_id: str, rows: Any, *, name: str = "rows", **_: object) -> None:
         {"live": world.live, "cycle": world.cycles, "sprints": world.sprints, "rows": world.plans, "merged": world.merges,
-         "settled": world.settled, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
+         "settled": world.settled, "levels": world.levels, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
     monkeypatch.setattr(issue_ledger, "store_rows", capture)
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
         {"full_name": f"example/{name}", "name": name, "archived": name in world.archived} for name in ("a", "b", "plans", "old", "past")])
@@ -701,6 +706,72 @@ def test_a_stale_or_mismatched_search_result_enters_settled(world: World, bad: d
     github = issue_ledger.GitHub("t", read=lambda path: (page, ""))
     with pytest.raises(ValueError, match="invalid issue"):
         issue_ledger.settled(github, SETTINGS, T0 + timedelta(days=8))
+
+
+def test_blank_levels_label_can_replace_the_file_with_an_empty_search() -> None:
+    with pytest.raises(ValidationError):
+        issue_ledger.Settings.model_validate({**SETTINGS.model_dump(), "levels_label": "   "})
+
+
+def test_unconfigured_levels_search_or_write_a_file(world: World) -> None:
+    _ = issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    assert not any("updated:>=" in urllib.parse.unquote(path) for path in world.asked)
+    assert not world.levels
+
+
+def test_levels_change_on_rerun_or_make_an_issue_without_text_look_easy(world: World) -> None:
+    settings = issue_ledger.Settings.model_validate({**SETTINGS.model_dump(), "levels_label": REVIEW_LABEL})
+    world.label(world.add("a", 1), REVIEW_LABEL)
+    world.now += timedelta(seconds=1)
+    item = world.add("b", 1, body="Keep all rows together. " * 15)
+    world.label(item, REVIEW_LABEL)
+    world.close(item)
+    empty = world.add("a", 2)
+    empty["body"] = None
+    world.label(empty, REVIEW_LABEL)
+    world.now += timedelta(days=28)
+    for _ in range(2):
+        issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)
+    assert world.levels == [[{"repo": "example/a", "number": 2, "demands": 0, "level": None},
+                             {"repo": "example/b", "number": 1, "demands": 15, "level": 2}]] * 2
+
+
+@pytest.mark.parametrize("failure", ["overflow", "pull", "bare list", "missing count", "extra result",
+                                     "missing body", "bad body", "repeated id"])
+def test_a_cut_or_invalid_search_replaces_levels(world: World, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    settings = SETTINGS.model_copy(update={"levels_label": REVIEW_LABEL})
+    world.label(world.add("a", 1), REVIEW_LABEL)
+    _ = issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)
+    pull = world.request("b", 2)
+
+    def api(method: str, path: str, token: str) -> tuple[object, str]:
+        page, link = world.api(method, path, token)
+        if "updated:>=" in urllib.parse.unquote(path):
+            assert isinstance(page, dict)
+            if failure == "bare list":
+                return page["items"], link
+            if failure == "overflow":
+                page["total_count"] = 1001
+            elif failure == "extra result":
+                page["total_count"] = 0
+            elif failure == "pull":
+                page["items"] = [pull]
+            elif failure == "missing body":
+                page["items"] = [world.items["a", 1].copy()]
+                del page["items"][0]["body"]
+            elif failure == "bad body":
+                page["items"] = [{**world.items["a", 1], "body": False}]
+            elif failure == "repeated id":
+                page["total_count"] = 2
+                page["items"].append({**world.items["a", 1], "number": 2, "html_url": "https://github.com/example/a/issues/2"})
+            else:
+                del page["total_count"]
+        return page, link
+
+    monkeypatch.setattr(issue_ledger, "api_json", api)
+    with pytest.raises(ValueError):
+        issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)
+    assert len(world.levels) == 1
 
 
 def test_a_failed_read_replaces_settled_or_a_reopened_issue_stays(world: World) -> None:
