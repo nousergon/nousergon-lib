@@ -71,7 +71,7 @@ the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
 
 **What closed.** ``settled.json`` lists the organization's issues closed in the last eight days, newest first.
 ``how`` is ``not_planned`` for issues closed as not planned or duplicate and ``completed`` for those closed as
-completed or without a reason.
+completed or without a reason. If the search finds more than 1,000 issues, the run fails and the previous file stays.
 
 With ``deploys``, ``live.json`` follows 45 days of merges in the configured repositories. Each row's
 ``issues`` lists the issues the pull request closes as ``owner/repo#number``. Each product's ``live_since``
