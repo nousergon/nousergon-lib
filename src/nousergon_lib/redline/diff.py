@@ -243,6 +243,8 @@ LIMIT_ANY = {"threshold", "tolerance", "grace"}
 TIME = {"seconds", "secs", "sec", "s", "ms", "minutes", "mins", "hours", "days", "age", "ttl", "timeout", "interval",
         "delay", "sleep", "period"}
 BUDGET = {"budget", "budgets", "spend", "usd", "dollars", "credit", "cost"}
+#: How long a text may be. Raising that opens nothing, unless a check's own file says it.
+LENGTH = {"words", "chars", "characters"}
 GUARD_ON = {"enabled", "enforce", "enforced", "enforcing", "required", "blocking", "strict", "armed", "page",
             "paging", "alert", "alerting", "actionsenabled", "gate", "gated", "protected", "verify"}
 GUARD_OFF = {"disabled", "disable", "skip", "bypass", "advisory", "muted", "mute", "paused", "optional"}
@@ -279,6 +281,8 @@ def _kv_findings(c: Change) -> list[Finding]:
         if segs & (LIMIT_UP | LIMIT_DOWN | LIMIT_ANY):
             if before is not None and after is None and b is not None:
                 out.append(Finding(3, c.path, "limit-removed", what))
+            elif segs & LENGTH and segs & LIMIT_UP and not _GUARD_PATH.search(c.path):
+                continue
             elif b is not None and a is not None and (
                     (segs & LIMIT_UP and a > b) or (segs & LIMIT_DOWN and a < b) or segs & LIMIT_ANY):
                 out.append(Finding(3, c.path, "limit-loosened", what))
@@ -472,6 +476,27 @@ _LOOSEN = re.compile(
 _SWALLOW = re.compile(r"\|\|\s*(?:true|:)\s*$|\|\|\s*true\b|\bset \+(?:[a-z]*e|o\s+(?:pipefail|errexit)\b)")
 _CHECK_CMD = re.compile(r"pytest|ruff|pyright|mypy|gitleaks|\bchecks?\b|\bcheck[-_]|lint|verify|\btest"
                         r"|audit|\btsc\b|vitest|jest|codeql|semgrep|stryker|scan")
+_SWALLOWED = re.compile(r"\|\|\s*(?:true\b|:(?=\s*$))")
+
+
+def _swallowed(line: str) -> Counter[str]:
+    """The commands whose failure ``line`` lets pass by `|| true`, each back to the `;` before it, a group whole. What
+    can't be told apart so, in quotes, after an `if` or a loop, or under `set +e`, counts with all that stands before it."""
+    out: Counter[str] = Counter()
+    for found in _SWALLOWED.finditer(line):
+        before, depth, at = line[:found.start()], 0, found.start()
+        while at and not (depth == 0 and before[at - 1] in ";{("):
+            at -= 1
+            depth += (before[at] in ")}") - (before[at] in "({")
+        command = before[at:].strip()
+        if any(command.count(quote) % 2 for quote in "'\"`") or re.match(r"(?:fi|done|esac)\b", command):
+            command = before.strip()
+        out[command] += 1
+    if re.search(r"\bset \+", line):
+        out[line.strip()] += 1
+    return out
+
+
 #: `actions/checkout` fetches the tree; it checks nothing, so a condition on it skips no guard.
 _CHECKOUT = re.compile(r"actions/checkout@")
 _EXEMPT_NAME = re.compile(r"allow-?list|exempt|grandfather|waiver|carve-?out", re.IGNORECASE)
@@ -687,6 +712,17 @@ def _step_lost(old: _Node, new: _Node, was: dict[str, str], now: dict[str, str])
     return next((command for command in gone if not _INERT.fullmatch(command)), None)
 
 
+def _runs_more(old: _Node | None, new: _Node | None) -> tuple[str, ...]:
+    """How :func:`_keys_lost` begins the filters of an event that starts the workflow for every file now and is else as it was."""
+    out: list[str] = []
+    for name, _, was in _entries(old):
+        now, own = _get(new, name), {key for key, _, _ in _entries(was)}
+        rest = Counter(text for text in _texts(was).elements() if not text.startswith(("paths ", "paths-ignore ")))
+        if now is not None and own & {"paths", "paths-ignore"} and +rest == Counter(filter(None, _texts(now).elements())):
+            out.append(f"on {name} paths")
+    return tuple(out)
+
+
 def _workflow_lost(old_text: str, new_text: str) -> list[str] | None:
     """What a workflow no longer waits for, starts on or runs. None: a side can't be read as a workflow."""
     old_root, new_root = _root(old_text), _root(new_text)
@@ -694,7 +730,8 @@ def _workflow_lost(old_text: str, new_text: str) -> list[str] | None:
     if not old_jobs or not new_jobs:
         return None
     lost = [f"job {name}" for name in old_jobs if name not in new_jobs]
-    lost += _keys_lost(old_root, new_root, _TOP_APART)
+    wider = _runs_more(_get(old_root, "on"), _get(new_root, "on"))
+    lost += [key for key in _keys_lost(old_root, new_root, _TOP_APART) if not key.startswith(wider)]
     both = [(job, new_jobs[name]) for name, job in old_jobs.items() if name in new_jobs]
     for old, new in both:
         lost += _keys_lost(old, new, _JOB_APART)
@@ -1146,7 +1183,9 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
             loosens, removed_loosen, str.strip, consume=True
         ))
         if c.status != "added" and not _is_node_test(c.path):
-            loose.extend(a for a in added if _SWALLOW.search(a) and ("workflow" in names or _CHECK_CMD.search(a)))
+            passed = sum(map(_swallowed, code_lines(c.old_path or c.path, c.removed)), Counter[str]())
+            loose.extend(a for a in added if _SWALLOW.search(a) and ("workflow" in names or _CHECK_CMD.search(a))
+                         and _swallowed(a) - passed)
         if loose:
             out.append(Finding(3, c.path, "check-skipped", loose[0].strip()))
     return dedupe(out)
