@@ -13,6 +13,12 @@ The commands run where the App's credentials are, inside the operator's own work
 ``open``, ``merge`` and ``review`` modes say which repositories each command may act on and with which permissions; the token is
 minted for that one repository. Issue commands use their own mode with issues write access, including the parent or
 blocking repository in the token when it differs.
+
+In public repositories, ``issue-create``, ``issue-edit``, ``issue-comment`` and ``open`` check new text with Gitleaks
+and the patterns in ``AGENT_PR_PRIVATE_NAMES``. Findings count the title as line 1 when supplied. An issue starts
+with a parent track or the ``ad-hoc`` label, in the repository doing the work. A ``Private:`` reason permits another
+repository and is required in each repository listed in ``AGENT_PR_REASON_REPOSITORIES``.
+
 What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
 shared rules and the repository's own file on ``main``, as the pull request check reads them. Whether it needs
 a review is :func:`~nousergon_lib.merge_policy.review_required`; the verdict is GitHub's own review by one of the Apps
@@ -66,11 +72,12 @@ import urllib.parse
 from collections.abc import Iterable, Sequence
 from functools import cache, partial
 from pathlib import Path
-from typing import Literal, Protocol, cast, get_args
+from typing import Protocol, cast, get_args
 
 from nousergon_lib import github_app, github_http
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
+from nousergon_lib.issue_rules import Stopped, check_start, check_text
 from nousergon_lib.merge_policy import Family, complexity_of, may_judge, review_required, reviewed_at, reviewers
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
@@ -91,14 +98,6 @@ MERGE_WAIT_SECONDS = 180
 ASK_LABEL = "gate:operator"
 
 Json = dict[str, object]
-
-
-class Stopped(Exception):
-    """The command ends here. ``reason`` is a fixed code, safe to log."""
-
-    def __init__(self, outcome: Literal["refused", "failed"], reason: str, **fields: object) -> None:
-        super().__init__(reason)
-        self.outcome, self.reason, self.fields = outcome, reason, fields
 
 
 def _obj(value: object) -> Json:
@@ -127,6 +126,15 @@ class Repository:
 
     def get(self, path: str) -> object:
         return self.call("GET", path)[0]
+
+    def check_public_text(self, title: str | None, body: str | None) -> None:
+        if not title and not body:
+            return
+        private = _obj(self.get(f"/repos/{self.full_name}")).get("private")
+        if not isinstance(private, bool):
+            raise Stopped("failed", "github_answer_malformed")
+        if not private:
+            check_text("\n".join(part for part in (title, body) if part is not None))
 
     def repo(self, path: str) -> object:
         return self.get(f"/repos/{self.full_name}/{path}")
@@ -227,6 +235,7 @@ def push_branch(repo: Repository, *, branch: str, bundle: Path) -> Json:
 
 def open_pull(repo: Repository, *, head: str, title: str, body: str, draft: bool) -> Json:
     """Open the pull request, or return the one the App already has open for this branch."""
+    repo.check_public_text(title, body)
     payload: Json = {"base": BASE, "head": head, "title": title, "body": body, "draft": draft}
     try:
         pull = _obj(repo.call("POST", f"/repos/{repo.full_name}/pulls", payload)[0])
@@ -490,15 +499,13 @@ def _contents_found(repo: Repository, path: str) -> bool:
     raise Stopped("failed", "github_answer_malformed")
 
 
-def _check_files(repo: Repository, body: object, log: Log) -> None:
-    if body is not None and not isinstance(body, str):
-        raise Stopped("failed", "github_answer_malformed")
+def _check_files(repo: Repository, body: str, log: Log, *, local: bool) -> None:
     # A token without contents access sees a 404 even at the root.
-    checked = _contents_found(repo, "")
+    checked = local and _contents_found(repo, "")
     log.run["files_checked"] = checked
     heading = None
     found = False
-    for number, raw in enumerate((body or "").splitlines(), 1):
+    for number, raw in enumerate(body.splitlines(), 1):
         line = raw.strip()
         if heading is None:
             if line == "## Files":
@@ -649,6 +656,7 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
     if reason is not None and (state != "closed" or reason not in ISSUE_CLOSE_REASONS):
         raise Stopped("refused", "input")
     repo, related, parent = _issue_repositories(args)
+    repo.check_public_text(getattr(args, "title", None), body)
     _check_labels(repo, labels + add + remove)
     path = f"/repos/{repo.full_name}/issues"
     issue: Json = {}
@@ -675,6 +683,11 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
                 _issue_id(issue, "id")
             elif not changes:
                 raise Stopped("refused", "input")
+        current = issue.get("parent_issue_url")
+        if current is not None and (not isinstance(current, str) or not re.fullmatch(
+            rf"{re.escape(github_app.GITHUB_API)}/repos/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/issues/[1-9][0-9]*", current
+        )):
+            raise Stopped("failed", "github_answer_malformed")
         if "ready:shipru" in labels:
             final_state = state or ("open" if creating else issue.get("state"))
             if final_state not in ISSUE_STATES:
@@ -683,15 +696,16 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
                 if body is None and "body" not in issue:
                     raise Stopped("failed", "github_answer_malformed")
                 final_body = body if body is not None else issue.get("body")
-                _check_files(repo, final_body, log)
-                _check_cases(cast(str, final_body))
+                if final_body is not None and not isinstance(final_body, str):
+                    raise Stopped("failed", "github_answer_malformed")
+                final_body = final_body or ""
+                local = check_start(repo.full_name, final_body, labels, has_parent=parent is not None or current is not None)
+                _check_files(repo, final_body, log, local=local)
+                _check_cases(final_body)
         parent_path = None
         if parent is not None:
             _issue_id(_issue(related, parent), "id")
             path_to_parent = f"/repos/{related.full_name}/issues/{parent}"
-            current = issue.get("parent_issue_url")
-            if current is not None and not isinstance(current, str):
-                raise Stopped("failed", "github_answer_malformed")
             if (current or "").lower() != (github_app.GITHUB_API + path_to_parent).lower():
                 parent_path = path_to_parent
         if hasattr(args, "milestone"):

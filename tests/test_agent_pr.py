@@ -8,13 +8,14 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import shutil
 import subprocess
 import urllib.error
 from pathlib import Path
 
 import pytest
 
-from nousergon_lib import agent_pr, github_app
+from nousergon_lib import agent_pr, github_app, issue_rules
 from nousergon_lib.principles_review import git_command
 
 BODY = "Fixes it.\n"
@@ -49,6 +50,7 @@ class GitHub:
     """Answers by (method, path); records every write."""
 
     def __init__(self, head: str) -> None:
+        self.private = True
         self.writes: list[tuple[str, str, object]] = []
         self.pull = {"number": 7, "node_id": "PR_7", "state": "open", "draft": False, "mergeable": True, "body": BODY, "labels": [{"name": "complexity:low"}],
                      "html_url": "https://example.invalid/7", "base": {"ref": "main"},
@@ -74,6 +76,8 @@ class GitHub:
             if isinstance(self.posted, Exception):
                 raise self.posted
             return self.posted, ""
+        if path == "/repos/acme/app":
+            return {"private": self.private}, ""
         rules = [{"type": "required_status_checks",
                   "parameters": {"required_status_checks": [{"context": name} for name in self.required]}}]
         if self.queue:
@@ -83,7 +87,7 @@ class GitHub:
         for suffix, answer in {
             "/pulls/7/reviews?per_page=100&page=1": self.reviews,
             "/pulls/7": self.pull,
-            "/labels?per_page=100": [{"name": "bug"}, {"name": "task"}, {"name": "ready:shipru"}],
+            "/labels?per_page=100": [{"name": name} for name in ("bug", "task", "ready:shipru", "ad-hoc")],
             "/issues/7": {"id": 70, "labels": [{"name": "keep"}, {"name": "task"}]},
             "/issues/8": {"id": 80},
             "/issues/9": {"pull_request": {}},
@@ -750,7 +754,7 @@ def issue(tmp_path, monkeypatch, capsys):
         if path == f"{ISSUES}/8/sub_issues":
             raise urllib.error.HTTPError(path, 422, "private", {}, io.BytesIO())
         if path == f"{ISSUES}/7" and method == "GET":
-            return {**result[0], **run.current, "parent_issue_url": f"https://api.github.com{ISSUES}/8"}, ""
+            return {**result[0], **run.current}, ""
         return result
 
     monkeypatch.setattr(agent_pr, "api_json", api)
@@ -778,7 +782,9 @@ def issue(tmp_path, monkeypatch, capsys):
         assert (result["command"], result["repo"], result["actor"]) == (command, repo, "lead")
         return result, github.writes
 
-    run.current = {"state": "open", "body": BODY}
+    run.github = github
+    run.current = {"state": "open", "body": BODY, "parent_issue_url": f"https://api.github.com{ISSUES}/8"}
+    monkeypatch.delenv("AGENT_PR_REASON_REPOSITORIES", raising=False)
     run.contents = {"": []}
     run.reads = []
     return run
@@ -898,7 +904,8 @@ def test_issue_edit_does_not_write_for_a_malformed_issue(issue, option):
     assert not writes
 
 
-READY = ("issue-create", "--title=Fix", "--label=ready:shipru")
+START = ("issue-create", "--title=Fix", "--label=ready:shipru")
+READY = (*START, "--label=ad-hoc")
 CASES = """## Cases
 - `Missing or bad data:` refuse
 - **Used elsewhere:** callers
@@ -1001,7 +1008,7 @@ def test_shipru_looks_up_a_file_marked_for_creation(issue):
     result, writes = issue(*READY, body=body)
     assert result["files_checked"] is True
     assert issue.reads == ["", "src", "src/a", "b%23c"]
-    assert writes == [("POST", ISSUES, {"title": "Fix", "labels": ["ready:shipru"], "body": body})]
+    assert writes == [("POST", ISSUES, {"title": "Fix", "labels": ["ready:shipru", "ad-hoc"], "body": body})]
 
 
 @pytest.mark.parametrize(("state", "options"), [("open", []), ("closed", ["--state=open"])])
@@ -1021,3 +1028,143 @@ def test_stopping_shipru_requires_contents_access(issue, state, options):
     assert result["outcome"] == "ok"
     assert not issue.reads
     assert len(writes) == 1
+
+
+@pytest.fixture
+def names(tmp_path, monkeypatch):
+    path = tmp_path / "names"
+    path.write_text(r"example-node-\d+")
+    monkeypatch.setenv("AGENT_PR_PRIVATE_NAMES", str(path))
+
+
+@pytest.fixture(params=["machine", "name"])
+def private_text(request, names, monkeypatch):
+    if request.param == "machine":
+        if not shutil.which("gitleaks"):
+            pytest.skip("needs gitleaks")
+        return "i-" + "a" * 17, "ec2-instance-id"
+    monkeypatch.setattr(issue_rules, "_gitleaks", lambda text, publication: [])
+    return "example-node-42", "private-name"
+
+
+@pytest.mark.parametrize(("command", "options", "line"), [
+    ("issue-create", ["--title=Fix", "--milestone=Next"], 3),
+    ("issue-comment", ["--number=7"], 1),
+    ("issue-edit", ["--number=7", "--milestone=Next"], 1),
+])
+def test_private_issue_text_reaches_only_private_repositories(issue, private_text, command, options, line):
+    value, rule = private_text
+    body = BODY + value if command == "issue-create" else value
+    issue.github.private = False
+    result, writes = issue(command, *options, body=body)
+    assert (result["outcome"], result["reason"], result["found"]) == ("refused", "private_text", [f"{rule} in line {line}"])
+    assert not writes and value not in json.dumps(result)
+    issue.github.private = True
+    result, writes = issue(command, *options, body=body)
+    assert result["outcome"] == "ok" and writes[-1][2]["body"] == body
+
+
+def test_private_pull_text_reaches_only_private_repositories(case, tmp_path, private_text):
+    value, rule = private_text
+    (tmp_path / "body.md").write_text(value)
+    case.github.private = False
+    result = case.run("open")
+    assert (result["outcome"], result["reason"], result["found"]) == ("refused", "private_text", [f"{rule} in line 2"])
+    assert not case.github.writes and value not in case.output
+    case.github.private = True
+    case.github.posted = {"user": {"type": "Bot"}, "number": 7}
+    assert case.run("open")["pull"] == 7
+    assert case.github.writes[0][2]["body"] == value
+
+
+@pytest.mark.skipif(not shutil.which("gitleaks"), reason="needs gitleaks")
+@pytest.mark.parametrize("args", [("issue-create", "--title=Fix"), ("issue-comment", "--number=7")])
+def test_unopenable_references_do_not_block_a_public_issue(issue, names, args):
+    issue.github.private = False
+    number = 12
+    body = f"See strategy#{number} and strategy-I{number}"
+    result, writes = issue(*args, body=body)
+    assert result["outcome"] == "ok" and writes[0][2]["body"] == body
+
+
+def test_a_private_title_is_not_published(issue, names, monkeypatch):
+    monkeypatch.setattr(issue_rules, "_gitleaks", lambda text, publication: [])
+    issue.github.private = False
+    result, writes = issue("issue-create", "--title=example-node-9", body=BODY)
+    assert result["found"] == ["private-name in line 1"]
+    assert not writes
+
+
+def test_public_issue_without_names_creates_no_milestone(issue, monkeypatch):
+    monkeypatch.delenv("AGENT_PR_PRIVATE_NAMES", raising=False)
+    issue.github.private = False
+    result, writes = issue("issue-create", "--title=Fix", "--milestone=Next", body=BODY)
+    assert (result["outcome"], result["reason"]) == ("failed", "scan_unavailable")
+    assert not writes
+
+
+def test_repository_visibility_must_be_boolean(issue):
+    issue.github.private = 1
+    result, writes = issue("issue-comment", "--number=7", body=BODY)
+    assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
+    assert not writes
+
+
+VALID = CASES + "## Files\nnew create"
+
+
+def test_start_requires_a_track_before_creating_a_milestone(issue):
+    result, writes = issue(*START, "--milestone=Next", body=VALID)
+    assert (result["outcome"], result["reason"]) == ("refused", "track_missing")
+    assert not writes
+
+
+def test_a_new_parent_supplies_the_track(issue):
+    result, writes = issue(*START, "--parent=acme/plans#8", body=VALID, cross=True)
+    assert result["outcome"] == "ok" and len(writes) == 2
+
+
+def test_existing_parent_starts_public_work_without_rescanning_stored_text(issue, monkeypatch):
+    monkeypatch.delenv("AGENT_PR_PRIVATE_NAMES", raising=False)
+    issue.github.private = False
+    issue.current["body"] = VALID
+    result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru")
+    assert result["outcome"] == "ok" and len(writes) == 1
+
+
+@pytest.mark.parametrize(("parent", "reason"), [
+    (None, "track_missing"), (7, "github_answer_malformed"), (" ", "github_answer_malformed"),
+    (f"https://api.github.com{ISSUES}/", "github_answer_malformed"),
+])
+def test_removing_ad_hoc_cannot_start_untracked_work(issue, parent, reason):
+    issue.current.update(labels=[{"name": "ad-hoc"}], parent_issue_url=parent, body=VALID)
+    result, writes = issue("issue-edit", "--number=7", "--label-remove=ad-hoc", "--label-add=ready:shipru")
+    assert result["reason"] == reason and not writes
+
+
+@pytest.mark.parametrize("reason", ["", "Private: weakness", "Private: other, not repaired yet"])
+def test_misplaced_work_needs_a_private_reason(issue, reason):
+    result, writes = issue(*READY, body=f"Repo: acme/other\n{reason}\n{VALID}")
+    assert (result["outcome"], result["reason"], result["needs"]) == ("refused", "wrong_repository", "acme/other")
+    assert not writes
+
+
+@pytest.mark.parametrize("path", ["other.py", "not a path"])
+def test_other_repository_paths_are_checked_only_for_form(issue, path):
+    body = f"Repo: acme/other\nPrivate: weakness, not repaired yet\n{CASES}## Files\n{path}"
+    result, writes = issue(*READY, body=body)
+    assert not issue.reads
+    if path == "other.py":
+        assert result["outcome"] == "ok" and len(writes) == 1
+    else:
+        assert result["reason"] == "files_not_paths" and not writes
+
+
+@pytest.mark.parametrize(("listed", "reason"), [(True, ""), (True, "Private: access, needs credentials"), (False, "")])
+def test_only_listed_repositories_require_a_reason_for_local_work(issue, monkeypatch, listed, reason):
+    monkeypatch.setenv("AGENT_PR_REASON_REPOSITORIES", "acme/plans acme/app" if listed else "acme/plans")
+    result, writes = issue(*READY, body=f"Repo: acme/app\n{reason}\n{VALID}")
+    if listed and not reason:
+        assert result["reason"] == "private_reason_missing" and not writes
+    else:
+        assert result["outcome"] == "ok" and issue.reads == [""] and len(writes) == 1
