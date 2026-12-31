@@ -28,6 +28,8 @@ elif rest[-1] == "comments":
     said = {{}}
 elif rest[-1] == "merge":
     assert fields["sha"] == head
+    if repo == "two":
+        sys.exit("405: a required check has failed")
     merged.touch()
     said = {{"message": "merged"}}
 elif rest[-1] == "reviews":
@@ -37,14 +39,9 @@ elif rest[-1] == "reviews":
     said = [{{"user": {{"login": "nousergon-reviewer[bot]"}}, "commit_id": head, "state": state}},
             {{"user": {{"login": "nousergon-reviewer[bot]"}}, "commit_id": head, "state": "COMMENTED"}}]
 elif rest[-1] == "check-runs":
-    end = "failure" if repo == "two" else "success"
-    said = {{"check_runs": [] if "check_name" in " ".join(args) else [
-        {{"id": i, "name": "test", "app": {{"id": 1}}, "status": "completed", "conclusion": e}}
-        for i, e in enumerate(["cancelled", end, "skipped"])]}}
-elif rest[-1] == "status":
-    said = {{"statuses": [{{"context": "deploy", "state": "success"}}]}}
+    said = {{"check_runs": []}}
 else:
-    said = {{"merged": merged.exists(), "state": "open", "draft": False, "base": {{"ref": "main"}}, "head": {{"sha": head}}, "title": "t\x1b[2J\u202e",
+    said = {{"merged": merged.exists(), "state": "closed" if merged.exists() else "open", "draft": False, "base": {{"ref": "main"}}, "head": {{"sha": head}}, "title": "t\x1b[2J\u202e",
              "body": "Merge: owner, red line 3", "mergeable_state": "clean"}}
 if "--jq" in args:
     sys.exit(subprocess.run(["jq", "-r", args[args.index("--jq") + 1]], input=json.dumps(said), text=True).returncode)

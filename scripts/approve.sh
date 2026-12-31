@@ -9,8 +9,12 @@
 exec 1>&2
 set -uo pipefail
 [ $# -gt 0 ] || { echo "STOPPED: name at least one pull request, for example nousergon-lib/1215"; exit 1; }
-names=${*//,/ }
-twice=$(tr ' A-Z' '\na-z' <<<"$names" | sort | uniq -d | tr '\n' ' ')
+names=''
+for group in "$@"; do
+  [[ "$group" =~ ^[a-z0-9_.-]+/[1-9][0-9]*(,[a-z0-9_.-]+/[1-9][0-9]*)*$ ]] || { echo "STOPPED: $group is not repo/number, or several of them joined by a comma"; exit 1; }
+  names="$names ${group//,/ }"
+done
+twice=$(tr ' ' '\n' <<<"$names" | sed '/^$/d' | sort | uniq -d | tr '\n' ' ')
 [ -z "$twice" ] || { echo "STOPPED: named more than once: $twice"; exit 1; }
 gh auth status >/dev/null 2>&1 </dev/null || { echo "STOPPED: run gh auth login, then this again"; exit 1; }
 ! command -v caffeinate >/dev/null || caffeinate -i -w $$ &
@@ -51,41 +55,37 @@ say() {
   done
   return 1
 }
-# red <repo> <commit>: what isn't green on it. The newest run of a check counts, and a skipped one hides none. GitHub itself
-# refuses a merge without the checks that its rules require.
-red() {
-  local runs says
-  runs=$(gh api --paginate "repos/nousergon/$1/commits/$2/check-runs?per_page=100" --jq '.check_runs[]|[.name, .app.id, .id, if .status=="completed" then .conclusion else "running" end]|@tsv' </dev/null) || return 1
-  says=$(gh api "repos/nousergon/$1/commits/$2/status" --jq '.statuses[]|select(.state!="success")|.context+"="+(if .state=="pending" then "running" else .state end)' </dev/null) || return 1
-  [ -n "$runs" ] || { echo running; return; }
-  { awk -F'\t' '$4 != "skipped" && $3 + 0 >= at[$1 FS $2] + 0 { at[$1 FS $2] = $3; end[$1 FS $2] = $4 }
-      END { for (k in end) if (end[k] != "success" && end[k] != "neutral") { split(k, part, FS); print part[1] "=" end[k] } }' <<<"$runs"
-    echo "$says"; } | clean | sort -u | tr '\n' ' ' | sed 's/^ *//; s/ *$//'
+# at <repo> <number> <commit>: whether it is merged with that commit (merged), or still open for main with it (open)
+at() {
+  local s
+  s=$(pull "$1" "$2" '"\(.merged) \(.state) \(.draft) \(.base.ref) \(.head.sha)"') || { echo unknown; return; }
+  case "$s" in "true closed "*" main $3") echo merged ;; "false open false main $3") echo open ;; *) echo other ;; esac
 }
 # land <repo> <number> <commit> <the verdict that the owner saw>: merges that commit and no other. It never changes the
-# branch, so there is no commit that the owner didn't see; one that has to take in main first is for its author.
+# branch, so there is no commit that the owner didn't see. GitHub alone decides when the checks that main asks for are
+# green: until then it refuses, and this asks again.
 land() {
-  local r=repos/nousergon/$1 c=$3 s i queue
+  local r=repos/nousergon/$1 i queue id queued='' said=''
   queue=$(gh api "$r/rules/branches/main" --jq '[.[]|select(.type=="merge_queue")]|length' </dev/null) || return 1
-  s=$(pull "$1" "$2" '"\(.merged) \(.state) \(.draft) \(.head.sha)"') || return 1
-  case "$s" in "true "*" $c") return 0 ;; "false open false $c") ;; *) echo "$1/$2 changed since you said yes"; return 1 ;; esac
+  id=$(pull "$1" "$2" .node_id) || return 1
+  case "$(at "$1" "$2" "$3")" in merged) return 0 ;; open) ;; *) echo "$1/$2 changed since you said yes"; return 1 ;; esac
   ! new_refusal "$@" || return 1
-  say "$1" "$2" "$c" || { echo "$1/$2: GitHub's check did not accept the approval"; return 1; }
-  for i in $(seq 80); do
-    s=$(red "$1" "$c") || s=running
-    case "$s" in "") break ;; *running*) sleep "${NAP:-15}" ;; *) echo "$1/$2 is not green: $s"; return 1 ;; esac
+  say "$1" "$2" "$3" || { echo "$1/$2: GitHub's check did not accept the approval"; return 1; }
+  for i in $(seq 100); do
+    case "$(at "$1" "$2" "$3")" in merged) return 0 ;; other) echo "$1/$2 changed since you said yes"; return 1 ;; esac
+    if [ -z "$queued" ]; then
+      ! new_refusal "$@" || return 1
+      if [ "$queue" = 0 ]; then
+        said=$(gh api -X PUT "$r/pulls/$2/merge" -f merge_method=squash -f sha="$3" --jq .message </dev/null 2>&1) && continue
+      else
+        # shellcheck disable=SC2016 # GraphQL's own variables
+        said=$(gh api graphql -f query='mutation($p:ID!,$o:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$o}){mergeQueueEntry{state}}}' \
+          -f p="$id" -f o="$3" --silent </dev/null 2>&1) && queued=1 && echo "$1/$2 is in the merge queue. This takes up to 20 minutes."
+      fi
+    fi
+    sleep "${NAP:-20}"
   done
-  [ -z "$s" ] || { echo "$1/$2: its checks did not end in time"; return 1; }
-  ! new_refusal "$@" || return 1
-  if [ "$queue" = 0 ]; then gh api -X PUT "$r/pulls/$2/merge" -f merge_method=squash -f sha="$c" --jq .message </dev/null; return; fi
-  # shellcheck disable=SC2016 # GraphQL's own variables
-  gh api graphql -f query='mutation($p:ID!,$o:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$o}){mergeQueueEntry{state}}}' -f p="$(pull "$1" "$2" .node_id)" -f o="$c" --silent </dev/null || return 1
-  echo "$1/$2 is in the merge queue. This takes up to 20 minutes."
-  for i in $(seq 80); do
-    s=$(pull "$1" "$2" '"\(.merged) \(.head.sha)"') || s=
-    case "$s" in "true $c") return 0 ;; "false $c" | '') sleep "${NAP:-30}" ;; *) echo "$1/$2 changed since you said yes"; return 1 ;; esac
-  done
-  echo "$1/$2 is still in the queue or fell out of it"; return 1
+  echo "$1/$2 did not merge in time. GitHub's last word: $(clean <<<"${said:-none}" | tr '\n' ' ' | cut -c1-300)"; return 1
 }
 # skip <group> <what to say>: number $n does not land, so nothing after it in its group does
 skip() { echo "$n $1" >>"$dir/gone"; note "$2"; }
@@ -111,7 +111,6 @@ for group in "$@"; do
   for x in $(tr , ' ' <<<"$group"); do
     n=$((n + 1)) repo=${x%/*} num=${x#*/}
     ! gone "$group" || { skip "$group" "left out $x, because it comes after one that does not land"; continue; }
-    [[ "$x" =~ ^[A-Za-z0-9_.-]+/[1-9][0-9]*$ ]] || { skip "$group" "STOPPED  $x is not a repository and a number"; continue; }
     s=$(pull "$repo" "$num" '"\(.merged) \(.state) \(.draft or .base.ref!="main") \(.head.sha) \(.title)"') || { skip "$group" "STOPPED  $x could not be read"; continue; }
     case "$s" in "true "*) note "done     $x was merged already"; continue ;; "false open false "*) ;; *) skip "$group" "left out $x: it is closed, a draft or not for main"; continue ;; esac
     read -r _ _ _ c title <<<"$s"
