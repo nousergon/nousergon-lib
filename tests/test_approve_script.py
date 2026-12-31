@@ -37,7 +37,9 @@ def comment_objs(p):
 cmd=argv[0] if argv else ""
 if cmd=="api":
     raw=argv[1]; parts=raw.partition("?")[0].split("/")
-    if parts==["user"]: print(json.dumps({"login":state.get("owner","owner")})); sys.exit(0)
+    if parts==["user"]:
+        if state.get("user_fail"): die("gh: user failed (HTTP 500)")
+        print(json.dumps({"login":state.get("owner","owner")})); sys.exit(0)
     if len(parts)>=5 and parts[0]=="repos" and parts[3]=="pulls":
         repo,num=parts[1]+"/"+parts[2],parts[4]; p=find(repo,num)
         if len(parts)==5:
@@ -56,7 +58,9 @@ if cmd=="api":
     if len(parts)==6 and parts[0]=="repos" and parts[3]=="actions" and parts[4]=="runs":
         rid=parts[5]; print(json.dumps(state.get("runs",{}).get(rid,{"path":".github/workflows/principles.yml","name":"principles"}))); sys.exit(0)
     if len(parts)==4 and parts[0]=="repos" and parts[3]=="rulesets": print(json.dumps(state.get("rulesets",[]))); sys.exit(0)
-    if len(parts)==5 and parts[0]=="repos" and parts[3]=="rulesets": print(json.dumps(state.get("ruleset_details",{}).get(parts[4],{"rules":[]}))); sys.exit(0)
+    if len(parts)==5 and parts[0]=="repos" and parts[3]=="rulesets":
+        if state.get("ruleset_detail_fail"): die("gh: ruleset failed (HTTP 500)")
+        print(json.dumps(state.get("ruleset_details",{}).get(parts[4],{"rules":[]}))); sys.exit(0)
     if len(parts)==6 and parts[0]=="repos" and parts[3]=="issues" and parts[5]=="comments":
         p=find(parts[1]+"/"+parts[2],parts[4]); print(json.dumps(page_of(comment_objs(p),raw))); sys.exit(0)
     die("gh: Not Found (HTTP 404)")
@@ -256,3 +260,33 @@ def test_existing_owner_comment_on_later_page_and_retry_do_not_double_post(tmp_p
     state["pulls"]["o/r#1"]["rerun_fail"] = False
     proc, calls, state = run(tmp_path / "c", state["pulls"], ["o/r#1"], "all\n")
     assert proc.returncode == 0 and not [c for c in calls if c[:2] == ["pr", "comment"]] and len(state["pulls"]["o/r#1"]["comments"]) == 1 and state["pulls"]["o/r#1"]["merged"]
+
+def test_refusal_superseded_by_approval_is_still_new(tmp_path):
+    sha = "1" * 40
+    r1 = [{"user": {"login": REVIEWER}, "state": "CHANGES_REQUESTED", "commit_id": sha, "id": 1}]
+    r2 = r1 + [{"user": {"login": REVIEWER}, "state": "CHANGES_REQUESTED", "commit_id": sha, "id": 2},
+               {"user": {"login": REVIEWER}, "state": "APPROVED", "commit_id": sha, "id": 3}]
+    proc, calls, state = run(tmp_path, {"o/r#1": pr("One", sha, reviews=r1, changes=[{"at": 2, "set": {"reviews": r2}}])}, ["o/r#1"], "all\n")
+    assert proc.returncode != 0 and "new refusal" in proc.stdout and not [c for c in calls if c[:2] == ["pr", "comment"]] and not state["pulls"]["o/r#1"].get("merged")
+
+def test_repeated_review_pages_still_reach_later_refusal(tmp_path):
+    sha = "1" * 40
+    later = [{"user": {"login": "someone"}, "state": "COMMENTED", "commit_id": sha} for _ in range(60)]
+    later.append({"user": {"login": REVIEWER}, "state": "CHANGES_REQUESTED", "commit_id": sha})
+    pulls = {"o/r#1": pr("One", sha, reviews=vote(sha), reviews_per_page_100_fail=True, changes=[{"at": 2, "set": {"reviews": later}}])}
+    proc, calls, state = run(tmp_path, pulls, ["o/r#1"], "all\n")
+    assert proc.returncode != 0 and "new refusal" in proc.stdout and not [c for c in calls if c[:2] == ["pr", "comment"]] and not state["pulls"]["o/r#1"].get("merged")
+
+def test_owner_login_failure_stops_without_comment(tmp_path):
+    proc, calls, state = run(tmp_path, {"o/r#1": pr("One", "1" * 40)}, ["o/r#1"], "all\n", state_extra={"user_fail": True})
+    assert proc.returncode != 0 and "owner login" in proc.stdout and not [c for c in calls if c[:2] == ["pr", "comment"]] and not state["pulls"]["o/r#1"].get("merged")
+
+def test_ruleset_read_failure_stops_without_merge(tmp_path):
+    rules = {"rulesets": [{"id": 5, "enforcement": "active"}], "ruleset_detail_fail": True}
+    proc, calls, state = run(tmp_path, {"o/r#1": pr("One", "1" * 40)}, ["o/r#1"], "all\n", state_extra=rules)
+    assert proc.returncode != 0 and "merge queue" in proc.stdout and not state["pulls"]["o/r#1"].get("merged")
+
+def test_missing_run_metadata_stops_without_merge(tmp_path):
+    checks = [{"name": "principles", "conclusion": "failure", "id": 1, "details_url": "https://github.com/o/r/actions/runs/77/job/1"}]
+    proc, calls, state = run(tmp_path, {"o/r#1": pr("One", "1" * 40, checks=checks)}, ["o/r#1"], "all\n", state_extra={"runs": {"77": {}}})
+    assert proc.returncode != 0 and "principles check" in proc.stdout and not state["pulls"]["o/r#1"].get("merged")
