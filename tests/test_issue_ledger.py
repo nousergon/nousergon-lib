@@ -1653,18 +1653,16 @@ def test_moved_issues_lose_their_reason_or_count_twice_on_a_retry(world: World) 
 
 
 def test_ad_hoc_work_flatters_the_score_or_a_bad_group_edits_part_of_the_list(world: World, capsys: pytest.CaptureFixture[str]) -> None:
-    week, later = milestone(world), milestone(world, 2, T0 + timedelta(days=7))
-    for i, plan in enumerate((week, week, week, later, None), 1):
+    week = milestone(world, start=T0 - timedelta(hours=1))
+    # added planned items appear in ad_hoc with on_week true
+    for i in range(1, 4):
         item = world.add("a", i)
-        world.label(item, "ad-hoc")
-        put(world, item, plan)
+        put(world, item, week)
     world.close(world.items["a", 1])
-    item["created_at"] = iso(T0 - timedelta(days=9))
     sprint_issue(world, 1, """## Ad hoc
 - a#1, example/a#2: rightly ad hoc: the vendor changed its answer
 - a#3: belonged to plans#1: its key ran out on a known day
-- a#5: belonged to no track: unassigned
-- a#1, a#4: belonged to plans#2: rejected
+- a#1, a#9: belonged to plans#2: rejected
 invalid
 ## Retro
 Look again.
@@ -1672,17 +1670,13 @@ Look again.
 One more.""")
     measured = issue_ledger.measure(SPRINTS, "issue-ledger", "console", "bucket", False, world.now)
     assert "lost" not in {one.key for one in measured}
-    assert world.cycles == [[]]
-    future, running = world.sprints[0]
-    assert [one["item"] for one in future["ad_hoc"]] == ["a#4"]
-    first, second, third, waiting = running["ad_hoc"]
-    assert running["items"] == [] and running["counts"]["ad_hoc"] == 3 and running["counts"]["ad_hoc_finished"] == 1
-    assert first["begun"] and first["state"] == "finished"
+    running = [s for s in world.sprints[0] if s["week"] == "Sprint 1"][0]
+    first, second, third = running["ad_hoc"]
+    assert running["counts"]["ad_hoc"] == 3
+    assert first["on_week"] is True
     assert first["verdict"] == second["verdict"] == "ad hoc"
     assert first["why"] == second["why"] == "the vendor changed its answer"
     assert (third["verdict"], third["track"], third["why"]) == ("planned", "plans#1", "its key ran out on a known day")
-    assert not waiting["begun"] and waiting["opened"] == "2026-11-22"
-    assert waiting["track"] is None and waiting["verdict"] == "planned"
     assert running["retro"] == "Look again." and running["note"] == "One more."
     log = json.loads(capsys.readouterr().out)
     assert len(log["rejected_ad_hoc"]) == 2

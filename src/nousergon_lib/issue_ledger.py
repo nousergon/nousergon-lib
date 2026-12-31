@@ -340,6 +340,8 @@ class Settings(BaseModel):
     priorities: str | None = None
     #: The label of the tracks that this week's plan is about.
     focus_label: str = "focus"
+    #: The label of an issue that is done between sprints.
+    stock_label: str = "between-sprints"
     quiet_hours: int = Field(gt=0)
     #: The title that names a week's plan: every milestone whose title starts with it, in any repository, is one. An
     #: issue on it is expected; one put on it after the plan starts is added. A milestone's description gives the start
@@ -1404,9 +1406,15 @@ def _verdicts(body: str, org: str, items: dict[str, dict[str, object]], source: 
             rejected.append(f"{source} Ad hoc line {number}")
             continue
         track = match[2]
+        if track:
+            verdict = "planned"
+            where = None if track == "no track" else _short(track, org)
+        else:
+            verdict, where = "ad hoc", None
         for name in names:
-            items[name].update(verdict="planned" if track else "ad hoc", why=match[3],
-                               track=_short(track, org) if track and track != "no track" else None)
+            if items[name].get("verdict") == "between sprints":
+                continue
+            items[name].update(verdict=verdict, why=match[3], track=where)
 
 
 def _sprint_items(week: str, weeks: Weeks, score: Sequence[Json], previous: Sequence[Json],
@@ -1429,6 +1437,9 @@ def _sprint_items(week: str, weeks: Weeks, score: Sequence[Json], previous: Sequ
                 continue
             later = one.milestone != week and due and one.due and one.due > due
             row = {**row, "state": "moved" if later else "left"}
+            if later and isinstance(one.milestone, str):
+                moved_put = _put(events, one.milestone)
+                after = events[moved_put + 1:] if moved_put is not None else after
         labeled = any(event.get("event") == "labeled" and _json(event.get("label")).get("name") == AD_HOC
                       for event in events[:put or 0])
         reasons = [match[1].strip() for event in after if event.get("event") == "commented" and _counts_as_ours(event)
@@ -1437,15 +1448,29 @@ def _sprint_items(week: str, weeks: Weeks, score: Sequence[Json], previous: Sequ
     return items
 
 
+def _sprint_window(week: str, ordered: list[str], weeks: Weeks, previous: Mapping[str, Json]) -> tuple[datetime | None, datetime | None]:
+    index = ordered.index(week)
+    start = weeks.starts[week]
+    before = ordered[index - 1] if index else None
+    after = ordered[index + 1] if index + 1 < len(ordered) else None
+    if before is None:
+        since = start
+    else:
+        closed = previous.get(before, {}).get("closed_at")
+        since = _time(closed) if isinstance(closed, str) else None
+        if since is None:
+            since = weeks.starts.get(before) or start
+    until = weeks.starts.get(after) if after else None
+    return since, until
+
+
 def sprints(github: GitHub, settings: Settings, weeks: Weeks, score: Sequence[Json], tracks: Iterable[Thing],
-            previous: Mapping[str, Json], now: datetime, rejected: list[str]) -> list[dict[str, object]]:
-    running = next((week for week, start in weeks.starts.items() if (not start or start <= now)
-                    and (not weeks.due[week] or str(weeks.due[week]) >= now.date().isoformat())), None)
-    if running and not previous.get(running, {}).get("closed_at"):
-        query = urllib.parse.quote(f"org:{settings.org} is:issue is:open label:{AD_HOC} no:milestone")
-        for one in map(thing, github.pages(f"/search/issues?q={query}&per_page=100")):
-            if one.is_open and not one.is_pull and not one.milestone and AD_HOC in one.labels:
-                weeks.issues.setdefault(str(one.key), one)
+            previous: Mapping[str, Json], now: datetime, rejected: list[str],
+            ledger_rows: Mapping[str, Row] | None = None,
+            moved: Sequence[tuple[str, str, int, str, str, datetime]] = ()) -> list[dict[str, object]]:
+    ledger_rows = {} if ledger_rows is None else ledger_rows
+    ordered = sorted(weeks.starts, key=lambda name: (weeks.starts[name] or datetime.min.replace(tzinfo=timezone.utc), name))
+    sprint_keys = {str(thing(payload).key) for payload in weeks.texts.values()}
 
     parents = {**weeks.parents, **{str(track.key): track for track in tracks}}
     result: list[dict[str, object]] = []
@@ -1481,31 +1506,86 @@ def sprints(github: GitHub, settings: Settings, weeks: Weeks, score: Sequence[Js
                 focus = track.is_open and settings.focus_label in track.labels
                 if focus or name in weeks.used[week]:
                     snapshot.append({**_track_fields(track, settings), "focus": focus, "by_sunday": sunday.get(name)})
+
+        planned_names = {str(item["item"]) for item in items}
         extra: dict[str, dict[str, object]] = {}
-        for name, one in sorted(weeks.issues.items()):
-            if AD_HOC in one.labels and (one.milestone == week or (not one.milestone and one.is_open and week == running)):
-                extra[name] = {"item": name, "title": one.title, "url": one.url, "state": one.cycle_state,
-                               "opened": one.created.date().isoformat(), "begun": bool(one.milestone),
-                               "verdict": None, "track": None, "why": None}
+        kept = {str(one.get("item")): _json(one) for one in cast("list[object]", old.get("ad_hoc") or [])}
+        since, until = _sprint_window(week, ordered, weeks, previous)
+        for item_id, repo, number, kind, to_state, at in moved:
+            if kind != "issue" or to_state not in ("in progress", "done"):
+                continue
+            if since and at < since:
+                continue
+            if until and at >= until:
+                continue
+            key = Key(repo, number)
+            name = str(key)
+            if name in planned_names or name in sprint_keys or name in extra:
+                continue
+            row = ledger_rows.get(item_id) or next((one for one in ledger_rows.values() if one.key == key), None)
+            extra[name] = {"item": name, "title": None, "url": f"https://github.com/{repo}/issues/{number}",
+                           "state": row.state if row else to_state, "on_week": False, "verdict": None, "track": None, "why": None}
+        # add planned items that were added
+        for item in items:
+            if not item.get("added"):
+                continue
+            name = str(item["item"])
+            row = next((one for one in ledger_rows.values() if str(one.key) == name), None)
+            extra[name] = {"item": name, "title": item.get("title"), "url": item.get("url"),
+                           "state": (row.state if row else ("done" if item["state"] == "finished" else "in progress")),
+                           "on_week": True, "verdict": None, "track": None, "why": None}
+        # fill titles/states from GitHub/ledger and apply between-sprints / exclusions
+        for name in list(extra.keys()):
+            repo, number = name.split("#")
+            key = Key(f"{settings.org}/{repo}", int(number))
+            found = weeks.issues.get(name)
+            if found is None:
+                found = github.one(key)
+                if found is not None:
+                    weeks.issues[name] = found
+            old_one = kept.get(name, {})
+            if found is not None:
+                if found.is_pull or is_track(found, settings) or name in sprint_keys:
+                    del extra[name]
+                    continue
+                extra[name]["title"] = old_one.get("title") or found.title
+                extra[name]["url"] = found.url
+                row = next((one for one in ledger_rows.values() if one.key == key), None)
+                if row is not None:
+                    extra[name]["state"] = row.state
+                if settings.stock_label in found.labels:
+                    extra[name]["verdict"] = "between sprints"
+            else:
+                if old_one.get("title"):
+                    extra[name]["title"] = old_one["title"]
+                if old_one.get("url"):
+                    extra[name]["url"] = old_one["url"]
+                row = next((one for one in ledger_rows.values() if one.key == key), None)
+                if row is not None:
+                    extra[name]["state"] = row.state
+        # keep title from previous row if still missing
+        for name, one in extra.items():
+            if not one.get("title") and kept.get(name, {}).get("title"):
+                one["title"] = kept[name]["title"]
         _verdicts(body, settings.org, extra, f"{settings.track_repository}#{text.get('number')}", rejected)
+        ad_hoc = [extra[name] for name in sorted(extra)]
         result.append({"week": week, "title": text.get("title"), "url": text.get("html_url"),
                        "starts": start.isoformat() if start else None, "due": weeks.due[week],
-                       "tracks": snapshot, "items": items, "ad_hoc": list(extra.values()),
+                       "tracks": snapshot, "items": items, "ad_hoc": ad_hoc,
                        "retro": (_section(body, "Retro") or "").strip() or None,
                        "note": (_section(body, "Note") or "").strip() or None, "closed_at": text.get("closed_at")})
     return result
-
 
 def _with_counts(row: Json) -> dict[str, object]:
     items = cast("list[Json]", row["items"])
     states = Counter(item["state"] for item in items)
     added = sum(bool(item["added"]) for item in items)
-    begun = [one for one in cast("list[Json]", row["ad_hoc"]) if one["begun"]]
+    ad_hoc = cast("list[Json]", row["ad_hoc"])
     counts = {key.replace(" ", "_"): states[key] for key in ("finished", "not planned", "moved", "left", "open")}
     if sum(counts.values()) != len(items):
         raise ValueError("unrecognized sprint item state")
-    counts.update(planned=len(items) - added, added=added, ad_hoc=len(begun),
-                  ad_hoc_finished=sum(one["state"] == "finished" for one in begun))
+    counts.update(planned=len(items) - added, added=added, ad_hoc=len(ad_hoc),
+                  ad_hoc_finished=sum(one.get("state") in ("done", "finished") for one in ad_hoc))
     return {**row, "counts": counts}
 
 
@@ -1935,6 +2015,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     connect: Callable[[], Connection] | None = None
     rows: dict[str, Row] = {}
     previous: dict[str, Json] = {}
+    ad_hoc_moved: list[tuple[str, str, int, str, str, datetime]] = []
     weeks = _read_weeks(github, settings)
     rejected: list[str] = []
     since, opened, claims, last_run = None, now, [], None
@@ -1953,10 +2034,14 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
             claims = read_claims(cursor, settings)
             if weeks.starts:
                 register_default_jsonb(cursor)
-                cursor.execute("SELECT week, tracks, items, closed_at FROM nousergon.sprint WHERE week = ANY(%s)",
+                cursor.execute("SELECT week, tracks, items, ad_hoc, closed_at FROM nousergon.sprint WHERE week = ANY(%s)",
                                (list(weeks.starts),))
-                previous = {name: {"tracks": saved, "items": items, "closed_at": closed}
-                            for name, saved, items, closed in cast("list[tuple[str, object, object, object]]", cursor.fetchall())}
+                previous = {name: {"tracks": saved, "items": items, "ad_hoc": ad_hoc, "closed_at": closed}
+                            for name, saved, items, ad_hoc, closed in
+                            cast("list[tuple[str, object, object, object, object]]", cursor.fetchall())}
+                cursor.execute("SELECT item, repo, number, kind, to_state, at FROM nousergon.issue_move "
+                               "WHERE to_state IN ('in progress', 'done')")
+                ad_hoc_moved = cast("list[tuple[str, str, int, str, str, datetime]]", cursor.fetchall())
     record_claims, record_problems, record_failed = read_claim_records(
         bucket, settings, now, last_run, (row.key for row in rows.values() if row.state in ENDED))
     frozen = {key for keys in record_failed.values() for key in keys}
@@ -1969,7 +2054,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
         reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool, frozen=frozen,
                                  archived=archived, tracks=tracks)
         week = cycle(github, settings, pool, weeks)
-        snapshots = sprints(github, settings, weeks, week, (track for track, _ in tracks), previous, now, rejected)
+        snapshots = sprints(github, settings, weeks, week, (track for track, _ in tracks), previous, now, rejected,
+                            rows, ad_hoc_moved)
         blocked = blockers(github, tracks, pool)
     if reviews is not None:
         reviews = [replace(one, pull=reading.things.get(one.key)) for one in reviews]
