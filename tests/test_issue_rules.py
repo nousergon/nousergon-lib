@@ -49,7 +49,7 @@ def test_both_scans_and_the_names_file_contribute_only_rule_and_line(names, monk
 
     def scan(command, **kwargs):
         calls.append(command)
-        assert kwargs["timeout"] == 20 and kwargs["input"] == "secret\nexample"
+        assert kwargs["timeout"] == 20 and kwargs["input"] == "secret\nexample\n"
         if len(calls) == 1:
             assert kwargs["env"]["GITLEAKS_CONFIG_TOML"] == "extend.useDefault = true"
             rule = "generic-api-key"

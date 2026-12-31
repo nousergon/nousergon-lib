@@ -30,6 +30,9 @@ def _gitleaks(text: str, *, publication: bool) -> list[str]:
         command.extend(["--config", str(Path(__file__).with_name("publication.toml"))])
     else:
         env["GITLEAKS_CONFIG_TOML"] = "extend.useDefault = true"
+    # Give Gitleaks a complete last line even for a one-line comment.
+    if not text.endswith("\n"):
+        text += "\n"
     result = subprocess.run(command, input=text, capture_output=True, encoding="utf-8", env=env, timeout=20, check=False)
     if result.returncode not in (0, 2):
         raise Stopped("failed", "scan_unavailable")
@@ -39,7 +42,7 @@ def _gitleaks(text: str, *, publication: bool) -> list[str]:
     rows = cast(list[object], report)
     if bool(rows) != (result.returncode == 2):
         raise Stopped("failed", "scan_unavailable")
-    last_line = text.count("\n") + int(not text.endswith("\n"))
+    last_line = text.count("\n")
     found: list[str] = []
     for row in rows:
         if not isinstance(row, dict):

@@ -15,9 +15,9 @@ minted for that one repository. Issue commands use their own mode with issues wr
 blocking repository in the token when it differs.
 
 In public repositories, ``issue-create``, ``issue-edit``, ``issue-comment`` and ``open`` check new text with Gitleaks
-and the patterns in ``AGENT_PR_PRIVATE_NAMES``. An issue starts with a parent track or the ``ad-hoc`` label, in the
-repository doing the work. A ``Private:`` reason permits another repository and is required in each repository
-listed in ``AGENT_PR_REASON_REPOSITORIES``.
+and the patterns in ``AGENT_PR_PRIVATE_NAMES``. Findings count the title as line 1 when supplied. An issue starts
+with a parent track or the ``ad-hoc`` label, in the repository doing the work. A ``Private:`` reason permits another
+repository and is required in each repository listed in ``AGENT_PR_REASON_REPOSITORIES``.
 
 What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
 shared rules and the repository's own file on ``main``, as the pull request check reads them. Whether it needs

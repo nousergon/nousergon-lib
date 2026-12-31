@@ -1049,12 +1049,12 @@ def private_text(request, names, monkeypatch):
 
 @pytest.mark.parametrize(("command", "options", "line"), [
     ("issue-create", ["--title=Fix", "--milestone=Next"], 3),
-    ("issue-comment", ["--number=7"], 2),
-    ("issue-edit", ["--number=7", "--milestone=Next"], 2),
+    ("issue-comment", ["--number=7"], 1),
+    ("issue-edit", ["--number=7", "--milestone=Next"], 1),
 ])
 def test_private_issue_text_reaches_only_private_repositories(issue, private_text, command, options, line):
     value, rule = private_text
-    body = BODY + value
+    body = BODY + value if command == "issue-create" else value
     issue.github.private = False
     result, writes = issue(command, *options, body=body)
     assert (result["outcome"], result["reason"], result["found"]) == ("refused", "private_text", [f"{rule} in line {line}"])
@@ -1078,11 +1078,12 @@ def test_private_pull_text_reaches_only_private_repositories(case, tmp_path, pri
 
 
 @pytest.mark.skipif(not shutil.which("gitleaks"), reason="needs gitleaks")
-def test_unopenable_references_do_not_block_a_public_issue(issue, names):
+@pytest.mark.parametrize("args", [("issue-create", "--title=Fix"), ("issue-comment", "--number=7")])
+def test_unopenable_references_do_not_block_a_public_issue(issue, names, args):
     issue.github.private = False
     number = 12
-    body = f"strategy#{number} and strategy-I{number}"
-    result, writes = issue("issue-create", "--title=Fix", body=body)
+    body = f"See strategy#{number} and strategy-I{number}"
+    result, writes = issue(*args, body=body)
     assert result["outcome"] == "ok" and writes[0][2]["body"] == body
 
 
