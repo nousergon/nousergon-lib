@@ -21,7 +21,8 @@ from moto import mock_aws
 from pydantic import ValidationError
 
 from nousergon_lib import issue_ledger
-from nousergon_lib.run_check import Measurement
+from nousergon_lib.fleet_check_result import key_for
+from nousergon_lib.run_check import Measurement, rows_key, store_rows
 
 T0 = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 SETTINGS = issue_ledger.Settings.model_validate({
@@ -78,6 +79,8 @@ class World:
         self.plans: list[list[dict[str, Any]]] = []
         self.paths: list[list[dict[str, Any]]] = []
         self.merges: list[Any] = []
+        self.live: list[list[dict[str, Any]]] = []
+        self.comparisons: dict[str, str] = {}
         self.shares: list[list[dict[str, Any]]] = []
         self.reviews: list[list[dict[str, Any]]] = []
         self.incomplete = False
@@ -143,12 +146,15 @@ class World:
             def within(when: str) -> bool:
                 return start <= when <= end
         repos = set(re.findall(r"-repo:\S+/([^\s]+)", query))
+        only = re.search(r"^repo:(\S+)", query)
         phrases = [phrase.lower() for phrase in re.findall(r'NOT "([^"]*)"', query)]
         author = re.search(r"\bauthor:(\S+)", query)
         found = []
         for item in self.items.values():
             merged_at = (item.get("pull_request") or {}).get("merged_at") or ""
             if not merged_at or not within(merged_at):
+                continue
+            if only and not item["repository_url"].endswith("/" + only[1]):
                 continue
             if item["repository_url"].rsplit("/", 1)[-1] in repos:
                 continue
@@ -163,6 +169,10 @@ class World:
         self.asked.append(path)
         if self.broken and self.broken in path:
             raise urllib.error.HTTPError(path, 502, "secret text", Message(), None)
+        if pull := re.fullmatch(r"/repos/example/(\w+)/pulls/(\d+)", path):
+            return {"merge_commit_sha": f"{int(pull[2]):040x}"}, ""
+        if "/compare/" in path:
+            return {"status": self.comparisons[path]}, ""
         if path == "/repos/example/plans/contents/order.md":
             if self.priorities is None:
                 raise urllib.error.HTTPError(path, 404, "secret text", Message(), None)
@@ -225,9 +235,9 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.setattr(issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
-    def store_rows(_id: str, rows: Any, *, name: str = "rows", **_: object) -> None:
-        {"cycle": world.cycles, "sprints": world.sprints, "rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
-    monkeypatch.setattr(issue_ledger, "store_rows", store_rows)
+    def capture(_id: str, rows: Any, *, name: str = "rows", **_: object) -> None:
+        {"live": world.live, "cycle": world.cycles, "sprints": world.sprints, "rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
+    monkeypatch.setattr(issue_ledger, "store_rows", capture)
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
         {"full_name": f"example/{name}", "name": name, "archived": name in world.archived} for name in ("a", "b", "plans", "old", "past")])
     return world
@@ -596,6 +606,115 @@ def test_a_merged_pull_request_is_missing_from_the_last_24_hours(world: World, l
     _ = ledger.run(5)
     assert [[row["repo"] for row in rows] for rows in world.merges] == [["example/a"], ["example/b", "example/a"], ["example/b"]]
     assert world.merges[-1][0]["merged_at"] == pulls[1]["pull_request"]["merged_at"]
+
+
+def with_deploys(*products: str) -> issue_ledger.Settings:
+    return issue_ledger.Settings.model_validate({**SETTINGS.model_dump(), "deploys": {
+        f"deploy-{name}": {"product": name, "repo": "example/a", "package": "example"} for name in products}})
+
+
+def deployed(version: str, activated: datetime) -> dict[str, Any]:
+    return {"ran_at": iso(datetime.now(timezone.utc)), "cadence_minutes": 10,
+            "release": {"package": "example", "version": version}, "live_since": iso(activated)}
+
+
+def live_pass(world: World, settings: issue_ledger.Settings, hours: float = 1) -> Measurement:
+    world.now += timedelta(hours=hours)
+    books = issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)[0]
+    store_rows("issue-ledger", world.live[-1], name="live", bucket="bucket", now=world.now, publish=True)
+    return books
+
+
+@mock_aws
+def test_a_rollback_resets_the_activation_of_an_unaffected_product(world: World) -> None:
+    settings = with_deploys("one", "two")
+    first = datetime.now(timezone.utc) - timedelta(days=2)
+    world.now = first - timedelta(days=46)
+    world.close(world.add("a", 4, pull=True), merged=True)
+    world.now = first - timedelta(hours=2)
+    world.add("a", 1)
+    world.close(world.add("a", 2, body="Closes #1", pull=True), merged=True)
+    world.close(world.add("b", 3, pull=True), merged=True)
+    compare = f"/repos/example/a/compare/{2:040x}...v"
+    world.comparisons = {compare + "1.0.0": "identical", compare + "1.0.1": "ahead", compare + "0.9.0": "behind"}
+    for check in settings.deploys:
+        write_record(key_for(check), deployed("1.0.0", first))
+    assert live_pass(world, settings, 2 + 1 / 3).state == "ok"
+    row, = world.live[-1]
+    assert (row["repo"], row["pull"], row["issues"], row["merged_at"]) == ("example/a", 2, ["a#1"], iso(first - timedelta(hours=2)))
+    assert [p["live_since"] for p in row["products"]] == [iso(first)] * 2
+    for name, version in (("one", "0.9.0"), ("two", "1.0.1")):
+        write_record(key_for(f"deploy-{name}"), deployed(version, world.now))
+    live_pass(world, settings, 25)
+    live_pass(world, settings)
+    assert not world.merges[-1]
+    one, two = world.live[-1][0]["products"]
+    assert not one["unknown"] and one["live_since"] is one["proven_since"] is None
+    assert two["live_since"] == iso(first)
+    write_record(key_for("deploy-one"), deployed("1.0.0", world.now))
+    live_pass(world, settings)
+    assert world.live[-1][0]["products"][0]["live_since"] == iso(world.now - timedelta(hours=1))
+    assert sorted(path for path in world.asked if "/compare/" in path) == sorted(world.comparisons)
+    assert sum("repo:example/a " in urllib.parse.unquote(path) for path in world.asked) == 4
+
+
+@mock_aws
+def test_a_failed_lookup_loses_proof_or_is_cached_as_an_exclusion(world: World) -> None:
+    settings = with_deploys("one")
+    first = world.now = datetime.now(timezone.utc) - timedelta(days=1)
+    for number in (1, 2):
+        world.close(world.add("a", number, pull=True), merged=True)
+        for version in ("1.0.0", "1.0.1"):
+            world.comparisons[f"/repos/example/a/compare/{number:040x}...v{version}"] = "ahead"
+    key = key_for("deploy-one")
+    write_record(key, deployed("1.0.0", first))
+    live_pass(world, settings)
+    write_record(key, b"secret text")
+    for failure in ("", "/compare/", "/pulls/"):
+        world.broken = failure
+        books = live_pass(world, settings)
+        assert books.state == "attention" and "secret text" not in books.detail and "," not in books.detail
+        for row in world.live[-1]:
+            product, = row["products"]
+            assert product["unknown"] and product["live_since"] is None and product["proven_since"] == iso(first)
+        write_record(key, deployed("1.0.1", world.now))
+    world.broken = ""
+    assert live_pass(world, settings).state == "ok"
+    assert all(row["products"][0]["live_since"] == iso(first) for row in world.live[-1])
+    del world.items["a", 1]
+    with pytest.raises(ValueError, match="omitted"):
+        live_pass(world, settings)
+    write_record(rows_key("issue-ledger", "live"), b"broken")
+    with pytest.raises(ValidationError):
+        live_pass(world, settings)
+
+
+@mock_aws
+def test_a_stale_or_wrong_release_reads_as_live_or_a_legacy_record_alarms(world: World) -> None:
+    settings = with_deploys("one")
+    world.now = datetime.now(timezone.utc) - timedelta(hours=1)
+    world.close(world.add("a", 1, pull=True), merged=True)
+    world.comparisons[f"/repos/example/a/compare/{1:040x}...v1.0.0"] = "diverged"
+    now = datetime.now(timezone.utc)
+    record = deployed("1.0.0", now - timedelta(minutes=30))
+    # The deploy ran after the ledger started, and its explicit deadline overrides cadence.
+    record.update(ran_at=iso(now - timedelta(minutes=15)), valid_until=iso(now + timedelta(minutes=5)))
+    write_record("other", {})
+    for change in (None, {"check_id": "other"}, {"valid_until": iso(now - timedelta(minutes=1))}, {"valid_until": None},
+                   {"live_since": iso(now + timedelta(hours=1))}, {"ran_at": iso(now + timedelta(minutes=6)),
+                    "valid_until": iso(now + timedelta(hours=1))},
+                   {"release": {"package": "other", "version": "1.0.0"}}, {"live_since": "bad"}, {}):
+        if change is not None:
+            write_record(key_for("deploy-one"), {**record, **change})
+        books = issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)[0]
+        product, = world.live[-1][0]["products"]
+        assert product["live_since"] is None and product["unknown"] == (change != {})
+        assert books.state == ("ok" if change == {} else "attention")
+    write_record(key_for("deploy-one"), {"ran_at": iso(now - timedelta(minutes=15)), "cadence_minutes": 10})
+    assert issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)[0].state == "attention"
+    write_record(key_for("deploy-one"), {"ran_at": iso(now), "cadence_minutes": 10})
+    books = issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)[0]
+    assert books.state == "ok" and world.live[-1][0]["products"][0]["unknown"]
 
 
 def test_the_share_of_a_day_counts_what_was_left_out(world: World, ledger: Ledger) -> None:
