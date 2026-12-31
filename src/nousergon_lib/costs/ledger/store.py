@@ -9,7 +9,7 @@ replaces anything, so a replayed outbox changes nothing that a newer run wrote.
 The same window's run then writes what the console reads (:func:`write_console`): the page's
 current rows into ``<cost table>_lines``, rewritten whole, and each run's health line into
 ``<cost table>_health``, kept 90 days, both in one transaction. The console's read-only role may
-read only its own schema, so the ledger also keeps four views there over its tables (:data:`VIEW_COLUMNS`).
+read only its own schema, so the ledger also keeps views there over its tables (:data:`VIEW_COLUMNS`).
 A view runs with its owner's rights: the console's role needs no grant on the ledger's schema.
 """
 
@@ -74,6 +74,7 @@ USAGE_COLUMNS = (
     "read_at",
     "written_at",
 )
+WEEK = timedelta(hours=168)
 WEEK_FIELDS = ("model", "hour", "week_resets_at", "meter_pct", "backstop_pct", "read_at", "source", "night")
 
 #: The current page rows the console reads, one per line, ``total`` and ``aws-subtotal`` included.
@@ -120,6 +121,7 @@ VIEW_COLUMNS = {
     "usage_hour": ("model", "hour", "week_resets_at", "meter_pct", "backstop_pct", "night"),
     "cost_lines": LINE_COLUMNS,
     "cost_health": HEALTH_COLUMNS,
+    "allowance_day": ("day", "source", "unit", "used", "even", "will_lapse", "ends"),
 }
 #: The comment each view carries: who made it, and a digest of the exact statement that did. A view
 #: is made again only when its comment differs, so an unchanged view is never locked to be replaced.
@@ -321,6 +323,23 @@ class Statements:
         )
 
     @property
+    def _allowance_day(self) -> str:
+        """Keep the last hour even when unmeasured. Postgres GREATEST alone would turn null into zero."""
+        seconds = int(WEEK.total_seconds())
+        return self._view(
+            "allowance_day",
+            "(SELECT day, model AS source, 'pct'::text AS unit, meter_pct AS used, 100 * passed AS even, "  # noqa: S608
+            "CASE WHEN meter_pct IS NOT NULL AND passed IS NOT NULL "
+            "THEN GREATEST(0, 100 - meter_pct / passed) END AS will_lapse, ends "
+            "FROM (SELECT DISTINCT ON (model, day) model, (hour AT TIME ZONE 'UTC')::date AS day, "
+            "meter_pct, (week_resets_at AT TIME ZONE 'UTC')::date AS ends, "
+            "CASE WHEN week_resets_at IS NOT NULL THEN "
+            f"GREATEST(3600, {seconds} - EXTRACT(EPOCH FROM (week_resets_at - hour))::numeric) "
+            f"/ {seconds} END AS passed "
+            f"FROM {self.usage} ORDER BY model, day, hour DESC) AS latest) AS daily",
+        )
+
+    @property
     def views(self) -> dict[str, str]:
         """Each view's statement, by name, over the tables this ledger writes: at cutover the live
         ledger points the same names at its own tables."""
@@ -329,6 +348,7 @@ class Statements:
             "usage_hour": self._view("usage_hour", self.usage),
             "cost_lines": self._view("cost_lines", self.lines),
             "cost_health": self._view("cost_health", self.health),
+            "allowance_day": self._allowance_day,
         }
 
     def mark(self, name: str) -> str:

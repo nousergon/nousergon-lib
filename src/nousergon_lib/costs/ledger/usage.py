@@ -17,10 +17,18 @@ from zoneinfo import ZoneInfo
 
 from nousergon_lib.costs.ledger.config import UsageSpec
 from nousergon_lib.costs.ledger.lines import num, ts
-from nousergon_lib.costs.ledger.store import USAGE_COLUMNS, WEEK_FIELDS, LedgerState, Values, Week, buffer, numeric
+from nousergon_lib.costs.ledger.store import (
+    USAGE_COLUMNS,
+    WEEK,
+    WEEK_FIELDS,
+    LedgerState,
+    Values,
+    Week,
+    buffer,
+    numeric,
+)
 
 UTC = timezone.utc
-WEEK = timedelta(hours=168)
 #: The two readers may round the same weekly reset differently.
 SAME_WEEK = timedelta(hours=2)
 Row = dict[str, object]

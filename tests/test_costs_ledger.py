@@ -1407,6 +1407,7 @@ CONSOLE_VIEWS = {
     "cost_lines": "line_id, provider, label, budget_usd, mtd_usd, forecast_usd, paid_forecast_usd, credit_usd, "
     "verdict, verdict_label, note, as_of",
     "cost_health": "checked_at, status, conditions",
+    "allowance_day": "day, source, unit, used, even, will_lapse, ends",
 }
 
 
@@ -1425,7 +1426,11 @@ def test_the_window_writes_the_page_rows_the_health_line_and_the_console_views(
     s3, db, tmp = world
     summary = run(ledger(tmp, s3, db))
     assert summary["errors"] == [] and summary["console"] == "written"
-    assert view_sources(db) == {
+    views = view_sources(db)
+    allowance = views.pop("allowance_day")
+    assert allowance.startswith(f"{CONSOLE_VIEWS['allowance_day']} FROM (")
+    assert "FROM example.usage_meter_hour_shadow " in allowance
+    assert views == {
         "cost_day": f"{CONSOLE_VIEWS['cost_day']} FROM example.cost_line_day_shadow",
         "usage_hour": f"{CONSOLE_VIEWS['usage_hour']} FROM example.usage_meter_hour_shadow",
         "cost_lines": f"{CONSOLE_VIEWS['cost_lines']} FROM example.cost_line_day_shadow_lines",
@@ -1453,6 +1458,25 @@ def test_the_window_writes_the_page_rows_the_health_line_and_the_console_views(
         }
     ]
     assert LedgerState.load(tmp / settings().state_file).health == []
+
+
+def test_allowance_uses_the_last_utc_hour_even_when_its_meter_is_missing() -> None:
+    view = Statements("example", "example.cost", "example.usage").views["allowance_day"]
+    assert "DISTINCT ON (model, day) model, (hour AT TIME ZONE 'UTC')::date AS day" in view
+    assert "FROM example.usage ORDER BY model, day, hour DESC" in view
+    assert "(week_resets_at AT TIME ZONE 'UTC')::date AS ends" in view
+    assert "model AS source, 'pct'::text AS unit, meter_pct AS used" in view
+    assert "CASE WHEN meter_pct IS NOT NULL AND passed IS NOT NULL " in view
+    assert "THEN GREATEST(0, 100 - meter_pct / passed) END AS will_lapse" in view
+
+
+def test_allowance_projects_at_the_reading_hour_with_at_least_one_hour_passed() -> None:
+    view = Statements("example", "example.cost", "example.usage").views["allowance_day"]
+    assert (
+        "CASE WHEN week_resets_at IS NOT NULL THEN "
+        "GREATEST(3600, 604800 - EXTRACT(EPOCH FROM (week_resets_at - hour))::numeric) / 604800 END AS passed"
+    ) in view
+    assert "100 * passed AS even" in view
 
 
 def test_unchanged_views_are_not_made_again_and_every_run_keeps_a_health_line(
@@ -1498,7 +1522,7 @@ def test_a_failed_console_write_keeps_the_health_lines_for_the_next_window(world
     assert len(LedgerState.load(tmp / settings().state_file).health) == 1
     db.fail_on = None
     assert run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))["console"] == "written"
-    assert len(db.health) == 2 and db.lines and len(db.views) == 4
+    assert len(db.health) == 2 and db.lines and db.views.keys() == CONSOLE_VIEWS.keys()
 
 
 def test_health_lines_are_kept_ninety_days(world: tuple[FakeS3, FakeDb, Path]) -> None:
