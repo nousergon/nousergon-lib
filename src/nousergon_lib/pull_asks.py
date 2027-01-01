@@ -2,6 +2,17 @@
 
 Read GitHub with GITHUB_TOKEN. Without --publish print the rows and the record.
 The command in a row is for the owner to run. This check never writes to GitHub.
+
+``step`` text for the owner comes from a line in the issue (an ask, or the issue that a pull request closes) or in the
+pull request itself, which wins::
+
+    Your step: Merge the new price check, so that a wrong price stops the order.
+    Your command: bash ~/Downloads/keys.sh
+    Your file: https://example.com/keys.sh
+
+It is one plain sentence that begins with what the owner does: "Merge ..." for a pull request, another verb for an ask.
+Only an ask has the other two lines, and needs neither. A row without a good sentence has ``say`` null, so that a list
+for the owner leaves it out. The check names it, and asks for attention once it has waited for ``UNSAID_HOURS``.
 """
 
 from __future__ import annotations
@@ -11,6 +22,7 @@ import importlib
 import os
 import re
 import time
+import urllib.error
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import closing
@@ -38,6 +50,16 @@ from nousergon_lib.run_check import (
 
 MAX_AGE = timedelta(hours=2)
 PAGE = 100
+#: So long may an item stay without the owner's sentence before somebody has to look.
+UNSAID_HOURS = 6
+#: ``P0`` comes first. An item without such a label stands between P1 and P3.
+PRIORITY = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+STEP = re.compile(r"^Your step:[ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
+COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULTILINE)
+FILE = re.compile(r"^Your file:[ \t]*(https://[^\s<>()]+)[ \t]*$", re.MULTILINE)
+#: What a sentence for the owner never holds: markup, an address or the number of an issue.
+CODE = re.compile(r"[`\[\]<>*|]|://|#\d")
+CLOSES = re.compile(r"\bcloses:?\s+([A-Za-z0-9-]+/[A-Za-z0-9._-]+)?#(\d+)\b", re.IGNORECASE)
 REPOSITORY = re.compile(r"^[A-Za-z0-9-]+/(?!\.{1,2}\Z)[A-Za-z0-9._-]+\Z")
 
 
@@ -96,6 +118,12 @@ class _Pull(BaseModel):
     html_url: Name
     title: Name
     body: str | None
+
+
+class _Issue(BaseModel):
+    labels: list[_Label]
+    body: str | None
+    created_at: AwareDatetime
 
 
 class _Run(BaseModel):
@@ -185,7 +213,8 @@ def _checks(get: Get, repo: str, pull: _Pull) -> tuple[bool, _Run | None]:
 
 
 def _command(repo: str, number: int, sha: str, failed: _Run | None) -> str:
-    merge = f"gh pr merge {number} --repo {repo} --match-head-commit {sha}"
+    # A merge queue sets its own method; elsewhere gh would stop and ask for one.
+    merge = f"gh pr merge {number} --repo {repo} --squash --match-head-commit {sha}"
     if failed is None:
         return merge
     target = f"{failed.id} --repo {repo}"
@@ -201,6 +230,32 @@ def _why(body: str) -> str:
         text = re.sub(r"^[ \t]*_Requested by.*$", "", body, flags=re.MULTILINE)
         why = re.split(r"\n[ \t]*\n", text.strip(), maxsplit=1)[0]
     return why[:600]
+
+
+def _plain(body: str | None) -> str:
+    return re.sub(r"<!--.*?(?:-->|\Z)", "", (body or "").replace("\r\n", "\n"), flags=re.DOTALL)
+
+
+def _say(body: str, merge: bool) -> str | None:
+    """The owner's sentence, or None when there is none that can be shown as it stands."""
+    line = STEP.search(body)
+    if line is None or not 20 <= len(line[1]) <= 240 or CODE.search(line[1]) or not line[1][0].isupper():
+        return None
+    return line[1] if line[1].startswith("Merge ") is merge else None
+
+
+def _issue(get: Get, repo: str, number: int) -> _Issue | None:
+    """An issue, or None when it can't be opened with this token."""
+    try:
+        return _Issue.model_validate(get(f"/repos/{repo}/issues/{number}")[0])
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 404):
+            return None
+        raise
+
+
+def _rank(labels: Sequence[_Label]) -> int:
+    return min((PRIORITY[one.name] for one in labels if one.name in PRIORITY), default=2)
 
 
 def _since(get: Get, repo: str, number: int, label: str) -> str:
@@ -229,7 +284,7 @@ def _pull(get: Get, repo: str, number: int) -> _Pull:
     return pull
 
 
-def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str | dict[str, object]:
+def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str | tuple[int, datetime, dict[str, object]]:
     pull = _pull(get, repo, number)
     if pull.html_url.lower() != f"https://github.com/{repo}/pull/{number}".lower():
         raise ValueError("unexpected pull request URL")
@@ -248,16 +303,20 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
         return "checks"
     if "complexity:low" not in labels and not approved(reviews_of(get, repo, number), sha, reviewer):
         return "missing review"
-    body = re.sub(r"<!--.*?(?:-->|\Z)", "", (pull.body or "").replace("\r\n", "\n"), flags=re.DOTALL)
+    body = _plain(pull.body)
+    named = CLOSES.search(body)
+    closes = _issue(get, named[1] or repo, int(named[2])) if named else None
+    say = _say(body, merge=True) or (_say(_plain(closes.body), merge=True) if closes else None)
+    since = _since(get, repo, number, label)
     line = re.search(r"^[ \t]*Merge: Brian red line ([0-9]+)\b", body, re.MULTILINE)
-    return {
+    return _rank([*pull.labels, *(closes.labels if closes else [])]), datetime.fromisoformat(since), {
         "kind": "merge", "item": f"{repo.partition('/')[2]}#{number}", "url": pull.html_url, "title": pull.title,
-        "why": _why(body), "red_line": int(line[1]) if line else None, "step": "command" if failed else "button",
-        "command": _command(repo, number, sha, failed), "since": _since(get, repo, number, label),
+        "say": say, "file": None, "why": _why(body), "red_line": int(line[1]) if line else None, "step": "command" if failed else "button",
+        "command": _command(repo, number, sha, failed), "since": since,
     }
 
 
-def _asks(bucket: str, check_id: str) -> Iterator[dict[str, object]]:
+def _asks(get: Get, bucket: str, check_id: str) -> Iterator[tuple[int, datetime, dict[str, object]]]:
     key = namespaced_key(rows_key(check_id, DEFAULT_ROWS_NAME), rehearsal_token())
     s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
     with closing(s3.get_object(Bucket=bucket, Key=key)["Body"]) as body:
@@ -274,16 +333,22 @@ def _asks(bucket: str, check_id: str) -> Iterator[dict[str, object]]:
         except ValueError:
             due = today
         if due <= today:
-            yield {
+            issue = _Issue.model_validate(get(f"/repos/{ask.repo}/issues/{ask.number}")[0])
+            body = _plain(issue.body)
+            command, file = COMMAND.search(body), FILE.search(body)
+            yield _rank(issue.labels), issue.created_at, {
                 "kind": "ask", "item": f"{ask.repo.partition('/')[2]}#{ask.number}",
                 "url": f"https://github.com/{ask.repo}/issues/{ask.number}", "title": ask.title,
-                "why": "", "red_line": None, "step": "open", "command": None, "since": None,
+                "say": _say(body, merge=False), "file": file[1] if file else None,
+                "why": "", "red_line": None, "step": "command" if command else "open",
+                "command": command[1] if command else None, "since": None,
             }
 
 
 def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, publish: bool,
             now: datetime, with_asks: str | None = None) -> list[Measurement]:
-    rows: list[dict[str, object]] = []
+    found: list[tuple[int, datetime, dict[str, object]]] = []
+    asked: list[tuple[int, datetime, dict[str, object]]] = []
     counts: Counter[str] = Counter()
     try:
         token = os.environ["GITHUB_TOKEN"]
@@ -298,19 +363,23 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
             if isinstance(result, str):
                 counts[result] += 1
             else:
-                rows.append(result)
-        rows.sort(key=lambda row: str(row["since"]))
-        counts["ready"] = len(rows)
+                found.append(result)
+        counts["ready"] = len(found)
         if with_asks is not None:
             if with_asks == check_id or not re.fullmatch(r"[A-Za-z0-9._-]+", with_asks):
                 raise ValueError("expected a separate open asks check id")
-            rows.extend(_asks(bucket, with_asks))
-            counts["asks"] = len(rows) - counts["ready"]
+            asked = list(_asks(get, bucket, with_asks))
+            counts["asks"] = len(asked)
     except Exception as exc:  # noqa: BLE001 - keep the last complete rows
         state, detail = "unknown", f"owner list could not be read: {failure_location(exc)}"
     else:
-        store_rows(check_id, rows, bucket=bucket, now=now, publish=publish)
-        state, detail = "ok", ", ".join(f"{count} {reason}" for reason, count in sorted(counts.items()))
+        ordered = [*sorted(found, key=lambda one: one[:2]), *sorted(asked, key=lambda one: one[:2])]
+        store_rows(check_id, [row for _, _, row in ordered], bucket=bucket, now=now, publish=publish)
+        unsaid = [(since, row["item"]) for _, since, row in ordered if row["say"] is None]
+        late = any(since < now - timedelta(hours=UNSAID_HOURS) for since, _ in unsaid)
+        state, detail = "attention" if late else "ok", ", ".join(f"{count} {reason}" for reason, count in sorted(counts.items()))
+        if unsaid:
+            detail += f"; {len(unsaid)} without a sentence for the owner: " + ", ".join(str(item) for _, item in unsaid)
     return [Measurement(key=owner, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now)]
 
 
