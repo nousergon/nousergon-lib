@@ -284,13 +284,14 @@ def test_a_recorded_credit_is_estimated_from_its_record_and_burn(world: World) -
     assert "about $8.00 left, about 2.0 days" in findings["balance:chat-credit"]
 
 
-def test_a_forgotten_record_fails_closed_to_unknown(world: World) -> None:
+def test_a_forgotten_record_needs_attention_without_failing_the_check(world: World) -> None:
     status, findings = world.run(config(recorded=RECORDED), NOW + 6 * 24 * HOUR)
     assert status == "attention"
     status, findings = world.run(config(recorded={**RECORDED, "burn_usd_per_day": 0.0}), NOW + 6 * 24 * HOUR)
     assert status == "ok"
     status, findings = world.run(config(recorded=RECORDED), NOW + 9 * 24 * HOUR)
-    assert status == "error"
+    assert status == "attention"
+    assert "11.0 days old" in findings["balance:chat-credit"]
     assert "record it again" in findings["balance:chat-credit"]
 
 
@@ -423,7 +424,7 @@ def test_a_record_written_with_an_offset_is_stated_in_utc(world: World) -> None:
     status, findings = world.run(
         config(recorded={**RECORDED, "recorded_at": "2031-12-12T17:00:00+02:00"}), NOW + 9 * 24 * HOUR
     )
-    assert status == "error"
+    assert status == "attention"
     assert "recorded at 2031-12-12 15:00 UTC" in findings["balance:chat-credit"]
 
 

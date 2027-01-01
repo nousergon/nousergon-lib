@@ -119,8 +119,8 @@ class PublishedBalanceSource(_MeasuredBalance):
 
 class RecordedBalanceSource(_Balance):
     """A prepaid credit no API key we hold can read, recorded by a person: the balance on the provider's page,
-    when it was read, and the burn they expect. What is left now is estimated from those, and the line is
-    unknown once the record is older than ``max_record_days``, so a forgotten record never reads as healthy."""
+    when it was read, and the burn they expect. What is left now is estimated from those. A record older
+    than ``max_record_days`` gives ``attention``. One more than an hour in the future gives ``unknown``."""
 
     meter: Literal["recorded_balance"]
     balance_usd: Usd
