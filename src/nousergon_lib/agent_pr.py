@@ -70,6 +70,7 @@ import time
 import urllib.error
 import urllib.parse
 from collections.abc import Iterable, Sequence
+from datetime import datetime
 from functools import cache, partial
 from pathlib import Path
 from typing import Protocol, cast, get_args
@@ -615,6 +616,53 @@ def _issue_repositories(args: argparse.Namespace) -> tuple[Repository, Repositor
     return Repository(config.owner, args.repo, token), Repository(config.owner, related, token), parent
 
 
+def _choose_unlink(repo: Repository, parent: int, issue: Json) -> tuple[int, str] | None:
+    """Choose before any write. Leave the unlink until the new child is ready."""
+    total = _obj(issue.get("sub_issues_summary")).get("total")
+    if type(total) is not int or total < 0:
+        raise Stopped("failed", "github_answer_malformed")
+    if total < 100:
+        return None
+
+    seen: set[int] = set()
+    candidates: list[tuple[datetime, int, Json]] = []
+    for row in _pages(repo, f"issues/{parent}/sub_issues?per_page=100"):
+        child = _issue_id(row, "id")
+        state = row.get("state")
+        if child in seen or state not in ISSUE_STATES or "closed_at" not in row:
+            raise Stopped("failed", "github_answer_malformed")
+        seen.add(child)
+        closed = row["closed_at"]
+        if state == "open" and closed is None:
+            continue
+        if state != "closed" or not isinstance(closed, str):
+            raise Stopped("failed", "github_answer_malformed")
+        try:
+            when = datetime.fromisoformat(closed)
+        except ValueError:
+            raise Stopped("failed", "github_answer_malformed") from None
+        if when.tzinfo is None:
+            raise Stopped("failed", "github_answer_malformed")
+        milestone = row.get("milestone")
+        if milestone is not None:
+            status = _obj(milestone).get("state")
+            if status not in ISSUE_STATES:
+                raise Stopped("failed", "github_answer_malformed")
+            if status == "open":
+                continue
+        candidates.append((when, child, row))
+    # GitHub omits sub-issues the token cannot see, and another run may have unlinked one.
+    if not candidates:
+        raise Stopped("refused", "parent_full")
+    _, child, row = min(candidates)
+    url = row.get("repository_url")
+    if not isinstance(url, str) or not (match := re.fullmatch(
+        rf"{re.escape(github_app.GITHUB_API)}/repos/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)", url
+    )):
+        raise Stopped("failed", "github_answer_malformed")
+    return child, f"{match[1]}#{_issue_id(row, 'number')}"
+
+
 def _milestone(repo: Repository, title: str) -> int:
     for row in _pages(repo, "milestones?state=open&per_page=100"):
         if not isinstance(row.get("title"), str):
@@ -703,11 +751,14 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
                 _check_files(repo, final_body, log, local=local)
                 _check_cases(final_body)
         parent_path = None
+        unlink = None
         if parent is not None:
-            _issue_id(_issue(related, parent), "id")
+            parent_issue = _issue(related, parent)
+            _issue_id(parent_issue, "id")
             path_to_parent = f"/repos/{related.full_name}/issues/{parent}"
             if (current or "").lower() != (github_app.GITHUB_API + path_to_parent).lower():
                 parent_path = path_to_parent
+                unlink = _choose_unlink(related, parent, parent_issue)
         if hasattr(args, "milestone"):
             if not args.milestone.strip() and (creating or args.milestone):
                 raise Stopped("refused", "input")
@@ -719,7 +770,11 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
             repo.call("PATCH", path, changes)
         if parent_path:
             log.run.update(number=number, failed_step="parent")
-            related.call("POST", f"{parent_path}/sub_issues", {"sub_issue_id": _issue_id(issue, "id"), "replace_parent": True})
+            child = _issue_id(issue, "id")
+            if unlink:
+                related.call("DELETE", f"{parent_path}/sub_issue", {"sub_issue_id": unlink[0]})
+                log.run["unlinked"] = unlink[1]
+            related.call("POST", f"{parent_path}/sub_issues", {"sub_issue_id": child, "replace_parent": True})
             del log.run["failed_step"]
     log.step(args.command, number=number)
 
@@ -845,7 +900,9 @@ def issue_arguments(commands: _Commands) -> list[argparse.ArgumentParser]:
     blocking.add_argument("--by-repo", metavar="NAME", default=argparse.SUPPRESS)
     for command in (creating, editing):
         command.add_argument("--milestone", metavar="TITLE", default=argparse.SUPPRESS, help="empty on edit clears the milestone")
-        command.add_argument("--parent", metavar="OWNER/NAME#N", default=argparse.SUPPRESS)
+        command.add_argument("--parent", metavar="OWNER/NAME#N", default=argparse.SUPPRESS,
+                             help="if full, unlink the earliest closed sub-issue with no milestone or a closed one, "
+                                  "or refuse with parent_full if none qualifies")
     for command in (editing, commenting, blocking):
         command.add_argument("--number", required=True, type=int)
     for command in (creating, editing, commenting):
