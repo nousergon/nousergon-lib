@@ -10,7 +10,8 @@ pull request itself, which wins::
     Your command: bash ~/Downloads/keys.sh
     Your link: https://example.com/keys.sh
 
-It is plain words without a code. For a pull request they say what works once it is in, for an ask what the owner does.
+It is plain words without a code. For a pull request they say what works once it is in, for an ask what the owner does,
+with one of the words in ``ACT`` first.
 Only an ask has the other two lines, and needs neither. A row without a good sentence has ``say`` null, so that a list
 for the owner leaves it out. The check names it, and asks for attention once it has waited for ``UNSAID_HOURS``.
 """
@@ -60,6 +61,8 @@ COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULT
 LINK = re.compile(r"^Your link:[ \t]*(https://[^\s<>()]+)[ \t]*$", re.MULTILINE)
 #: What a sentence for the owner never holds: markup, an address or the number of an issue.
 CODE = re.compile(r"[`\[\]<>*|@]|://|\bwww\.|#\d", re.IGNORECASE)
+#: An ask says what its owner does. Any other first word is the title of something, and nobody can act on it.
+ACT = re.compile(r"(?:Answer|Approve|Choose|Decide|Run|Tell)\b")
 REPOSITORY = re.compile(r"^[A-Za-z0-9-]+/(?!\.{1,2}\Z)[A-Za-z0-9._-]+\Z")
 
 
@@ -335,11 +338,12 @@ def _asks(get: Get, bucket: str, check_id: str) -> Iterator[tuple[int, datetime,
         if due <= today:
             issue = _Issue.model_validate(get(f"/repos/{ask.repo}/issues/{ask.number}")[0])
             body = _plain(issue.body)
+            say = _say(body)
             command, link = COMMAND.search(body), LINK.search(body)
             yield _rank(issue.labels), issue.created_at, {
                 "kind": "ask", "item": f"{ask.repo.partition('/')[2]}#{ask.number}",
                 "url": f"https://github.com/{ask.repo}/issues/{ask.number}", "title": ask.title,
-                "say": _say(body), "link": link[1] if link else None,
+                "say": say if say and ACT.match(say) else None, "link": link[1] if link else None,
                 "why": "", "red_line": None, "step": "command" if command else "open",
                 "command": command[1] if command else None, "since": None,
             }

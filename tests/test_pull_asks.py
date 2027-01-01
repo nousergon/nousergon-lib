@@ -408,3 +408,11 @@ def test_a_fault_of_github_turns_every_sentence_off(github: Replies, monkeypatch
     assert pull_asks.main(ARGS) == 1
     with pytest.raises(ClientError):
         published("rows")
+
+
+def test_the_title_of_an_ask_passes_for_something_that_its_owner_can_do(github: Replies) -> None:
+    add_issue(github, 7, "Your step: The price report is ready for review.")
+    put_asks(datetime.now(UTC), [ASK])
+    assert pull_asks.main(WITH_ASKS) == 3
+    assert [row["say"] for row in published("rows")["rows"] if row["kind"] == "ask"] == [None]
+    assert "widgets#7" in str(published("latest")["summary"])
