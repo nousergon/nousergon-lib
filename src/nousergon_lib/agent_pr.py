@@ -13,6 +13,8 @@ The commands run where the App's credentials are, inside the operator's own work
 ``open``, ``merge`` and ``review`` modes say which repositories each command may act on and with which permissions; the token is
 minted for that one repository. Issue commands use their own mode with issues write access, including the parent or
 blocking repository in the token when it differs.
+A parent that is full first moves finished sub-issues into a folder below it, with a token for all repositories of the
+mode. An issue that starts takes the label ``focus`` of its track, unless a label says already when its turn is.
 
 In public repositories, ``issue-create``, ``issue-edit``, ``issue-comment`` and ``open`` check new text with Gitleaks
 and the patterns in ``AGENT_PR_PRIVATE_NAMES``. Findings count the title as line 1 when supplied. An issue starts
@@ -97,6 +99,12 @@ POLL_SECONDS = 5
 MERGE_WAIT_SECONDS = 180
 #: Put on a pull request the merge refuses as a red line, so it shows on the operator's list of asks.
 ASK_LABEL = "gate:operator"
+#: What GitHub allows under one issue, and how many finished ones leave a full one at a time.
+SUB_ISSUES = 100
+MOVED_AT_ONCE = 20
+#: The label of a track that goes first, and those that already say when an issue's turn is.
+FOCUS = "focus"
+TURNS = frozenset({"P0", FOCUS, "P1", "P2", "P3"})
 
 Json = dict[str, object]
 
@@ -475,6 +483,13 @@ def _issue_id(issue: Json, field: str) -> int:
     return value
 
 
+def _is_blocked_by(repo: Repository, number: int, blocking_id: int) -> bool:
+    try:
+        return any(row.get("id") == blocking_id for row in _pages(repo, f"issues/{number}/dependencies/blocked_by?per_page=100"))
+    except Stopped:
+        return False  # The caller's own error says more.
+
+
 def _contents_found(repo: Repository, path: str) -> bool:
     # The shared retry warning includes the URL, which can contain rejected issue text.
     endpoint = f"contents/{urllib.parse.quote(path)}"
@@ -512,7 +527,7 @@ def _check_files(repo: Repository, body: str, log: Log, *, local: bool) -> None:
             if line == "## Files":
                 heading = number
             continue
-        if re.match(r"#{1,2}(?:\s|$)", line):
+        if line == "---" or re.match(r"#{1,2}(?:\s|$)", line):
             break
         if not line:
             continue
@@ -623,65 +638,108 @@ def _parent_url(value: object) -> str:
     return value
 
 
-def _read_parent(config: CredentialConfig, args: argparse.Namespace, path: str) -> str | None:
-    # The edit token cannot see a parent in another repository.
-    grant = config.modes[args.command]
+def _for_all(config: CredentialConfig, args: argparse.Namespace, level: str) -> Repository:
+    """The repository with a token for every one that the command may act on: an issue's family can be spread over them."""
     token = github_app.installation_token(ssm_prefix=config.ssm_prefix, region=config.region, owner=config.owner,
-                                          permissions={"issues": "read"}, repositories=grant.repositories)
+                                          permissions={"issues": level}, repositories=config.modes[args.command].repositories)
+    return Repository(config.owner, args.repo, token)
+
+
+def _read_parent(config: CredentialConfig, args: argparse.Namespace, path: str) -> Json | None:
+    # The edit token cannot see a parent in another repository.
     try:
-        parent = Repository(config.owner, args.repo, token).get(f"{path}/parent")
+        parent = _obj(_for_all(config, args, "read").get(f"{path}/parent"))
     except Stopped as exc:
         if exc.reason == "github_http_404":
             return None
         raise
-    return _parent_url(_obj(parent).get("url"))
+    _parent_url(parent.get("url"))
+    return parent
 
 
-def _choose_unlink(repo: Repository, parent: int, issue: Json) -> tuple[int, str] | None:
-    """Choose before any write. Leave the unlink until the new child is ready."""
+def _focus(repo: Repository, track: Json | None) -> str | None:
+    """Why an issue that starts doesn't get its track's ``focus``, or None if it does. No reason stops the start."""
+    if track is None:
+        return "no_track"
+    try:
+        if FOCUS not in [_label_name(row) for row in _rows(track.get("labels"))]:
+            return "track_without_focus"
+        _check_labels(repo, [FOCUS])
+    except Stopped as exc:
+        return exc.reason
+    return None
+
+
+def _children(issue: Json) -> int:
     total = _obj(issue.get("sub_issues_summary")).get("total")
     if type(total) is not int or total < 0:
         raise Stopped("failed", "github_answer_malformed")
-    if total < 100:
-        return None
+    return total
 
+
+def _loose_folder(repo: Repository, title: re.Pattern[str]) -> Json | None:
+    """A folder that an earlier run created and didn't link any more."""
+    for row in _pages(repo, "issues?state=open&per_page=100"):
+        if (title.match(str(row.get("title"))) and "pull_request" not in row and row.get("parent_issue_url") is None
+                and _children(row) <= SUB_ISSUES - 2):  # one place for the folder's own, one for the new sub-issue's
+            return row
+    return None
+
+
+def _make_room(repo: Repository, parent: int, movable: Iterable[str], log: Log) -> None:
+    """Move finished sub-issues of a full parent into a folder below it. Nothing is ever without a parent, so a run that
+    stops halfway has lost nothing and the next one goes on."""
+    title = re.compile(rf"Folder: finished issues of #{parent}(?![0-9])")
+    here = f"{github_app.GITHUB_API}/repos/{repo.full_name}".lower()
+    places = {f"{github_app.GITHUB_API}/repos/{repo.owner}/{name}".lower() for name in movable}
+    finished: list[tuple[datetime, int]] = []
+    folders: list[tuple[int, int]] = []
     seen: set[int] = set()
-    candidates: list[tuple[datetime, int, Json]] = []
     for row in _pages(repo, f"issues/{parent}/sub_issues?per_page=100"):
-        child = _issue_id(row, "id")
-        state = row.get("state")
-        if child in seen or state not in ISSUE_STATES or "closed_at" not in row:
+        child, state, closed = _issue_id(row, "id"), row.get("state"), row.get("closed_at")
+        if child in seen or state not in ISSUE_STATES or (state == "open") != (closed is None) or "closed_at" not in row:
             raise Stopped("failed", "github_answer_malformed")
         seen.add(child)
-        closed = row["closed_at"]
-        if state == "open" and closed is None:
+        place = str(row.get("repository_url")).lower()
+        if title.match(str(row.get("title"))) and place == here:
+            if state == "open" and (held := _children(row)) < SUB_ISSUES:
+                folders.append((_issue_id(row, "number"), held))
             continue
-        if state != "closed" or not isinstance(closed, str):
-            raise Stopped("failed", "github_answer_malformed")
-        try:
-            when = datetime.fromisoformat(closed)
-        except ValueError:
-            raise Stopped("failed", "github_answer_malformed") from None
-        if when.tzinfo is None:
-            raise Stopped("failed", "github_answer_malformed")
-        milestone = row.get("milestone")
-        if milestone is not None:
-            status = _obj(milestone).get("state")
-            if status not in ISSUE_STATES:
+        if closed is not None:
+            try:
+                when = datetime.fromisoformat(str(closed))
+            except ValueError:
+                raise Stopped("failed", "github_answer_malformed") from None
+            if when.tzinfo is None:
                 raise Stopped("failed", "github_answer_malformed")
-            if status == "open":
-                continue
-        candidates.append((when, child, row))
-    # GitHub omits sub-issues the token cannot see, and another run may have unlinked one.
-    if not candidates:
+            if place in places:
+                finished.append((when, child))
+    # A new folder takes a place too. GitHub omits sub-issues the token cannot see.
+    if len(finished) < (1 if folders else 2):
         raise Stopped("refused", "parent_full")
-    _, child, row = min(candidates)
-    url = row.get("repository_url")
-    if not isinstance(url, str) or not (match := re.fullmatch(
-        rf"{re.escape(github_app.GITHUB_API)}/repos/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)", url
-    )):
-        raise Stopped("failed", "github_answer_malformed")
-    return child, f"{match[1]}#{_issue_id(row, 'number')}"
+    finished.sort()
+
+    def move(child: int, to: int) -> None:
+        repo.call("POST", f"/repos/{repo.full_name}/issues/{to}/sub_issues", {"sub_issue_id": child, "replace_parent": True})
+
+    log.run.update(failed_step="room", moved=0)
+    new = None
+    if folders:
+        number, held = max(folders)
+    else:
+        new = _loose_folder(repo, title)
+        if new is None:
+            new = _obj(repo.call("POST", f"/repos/{repo.full_name}/issues", {
+                "title": f"Folder: finished issues of #{parent}",
+                "body": f"GitHub allows {SUB_ISSUES} sub-issues under one issue, so finished ones of #{parent} move here."})[0])
+        number, held = _issue_id(new, "number"), _children(new)
+    log.run["folder"] = f"{repo.full_name}#{number}"
+    for count, (_, child) in enumerate(finished[:min(MOVED_AT_ONCE, SUB_ISSUES - held)], 1):
+        move(child, number)
+        log.run["moved"] = count
+        if new and count == 1:
+            move(_issue_id(new, "id"), parent)
+    del log.run["failed_step"]
 
 
 def _milestone(repo: Repository, title: str) -> int:
@@ -725,6 +783,8 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "input")
     if reason is not None and (state != "closed" or reason not in ISSUE_CLOSE_REASONS):
         raise Stopped("refused", "input")
+    if hasattr(args, "milestone") and not args.milestone.strip() and (args.milestone or args.command == "issue-create"):
+        raise Stopped("refused", "input")
     config = CredentialConfig.load(args.config)
     repo, related, parent = _issue_repositories(args, config)
     repo.check_public_text(getattr(args, "title", None), body)
@@ -739,7 +799,12 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
         repo.call("POST", f"{path}/comments", {"body": body})
     elif args.command == "issue-blocked-by":
         blocking_id = _issue_id(_issue(related, args.by), "id")
-        repo.call("POST", f"{path}/dependencies/blocked_by", {"issue_id": blocking_id})
+        try:
+            repo.call("POST", f"{path}/dependencies/blocked_by", {"issue_id": blocking_id})
+        except Stopped as exc:
+            if exc.reason != "github_http_422" or not _is_blocked_by(repo, args.number, blocking_id):
+                raise
+            log.run["already"] = True
     else:
         creating = args.command == "issue-create"
         if creating:
@@ -754,6 +819,8 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
                 _issue_id(issue, "id")
             elif not changes:
                 raise Stopped("refused", "input")
+        track: Json | None = None
+        starts = False
         current = issue.get("parent_issue_url")
         if current is not None:
             current = _parent_url(current)
@@ -769,22 +836,34 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
                     raise Stopped("failed", "github_answer_malformed")
                 final_body = final_body or ""
                 if not creating and parent is None and current is None and "ad-hoc" not in labels:
-                    current = _read_parent(config, args, path)
+                    track = _read_parent(config, args, path)
+                    current = _parent_url(track["url"]) if track else None
                 local = check_start(repo.full_name, final_body, labels, has_parent=parent is not None or current is not None)
                 _check_files(repo, final_body, log, local=local)
                 _check_cases(final_body)
+                starts = (creating or "ready:shipru" in add and "ready:shipru" not in
+                          [_label_name(row) for row in _rows(issue.get("labels"))]) and not TURNS & set(labels)
         parent_path = None
-        unlink = None
         if parent is not None:
-            parent_issue = _issue(related, parent)
-            _issue_id(parent_issue, "id")
+            track = _issue(related, parent)
+            _issue_id(track, "id")
             path_to_parent = f"/repos/{related.full_name}/issues/{parent}"
             if (current or "").lower() != (github_app.GITHUB_API + path_to_parent).lower():
                 parent_path = path_to_parent
-                unlink = _choose_unlink(related, parent, parent_issue)
+                if _children(track) >= SUB_ISSUES:
+                    whole = Repository(config.owner, related.name, _for_all(config, args, "write").token)
+                    _make_room(whole, parent, config.modes[args.command].repositories, log)
+        if starts:
+            if track is None and current is not None:
+                try:
+                    track = _read_parent(config, args, path)
+                except Stopped as exc:
+                    log.run["focus"] = exc.reason
+            if "focus" not in log.run:
+                log.run["focus"] = _focus(repo, track) or "added"
+            if log.run["focus"] == "added":
+                changes["labels"] = [*labels, FOCUS]
         if hasattr(args, "milestone"):
-            if not args.milestone.strip() and (creating or args.milestone):
-                raise Stopped("refused", "input")
             changes["milestone"] = _milestone(repo, args.milestone) if args.milestone else None
         if creating:
             issue = _obj(repo.call("POST", path, changes)[0])
@@ -794,9 +873,6 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
         if parent_path:
             log.run.update(number=number, failed_step="parent")
             child = _issue_id(issue, "id")
-            if unlink:
-                related.call("DELETE", f"{parent_path}/sub_issue", {"sub_issue_id": unlink[0]})
-                log.run["unlinked"] = unlink[1]
             related.call("POST", f"{parent_path}/sub_issues", {"sub_issue_id": child, "replace_parent": True})
             del log.run["failed_step"]
     log.step(args.command, number=number)
@@ -924,8 +1000,7 @@ def issue_arguments(commands: _Commands) -> list[argparse.ArgumentParser]:
     for command in (creating, editing):
         command.add_argument("--milestone", metavar="TITLE", default=argparse.SUPPRESS, help="empty on edit clears the milestone")
         command.add_argument("--parent", metavar="OWNER/NAME#N", default=argparse.SUPPRESS,
-                             help="if full, unlink the earliest closed sub-issue with no milestone or a closed one, "
-                                  "or refuse with parent_full if none qualifies")
+                             help="if full, its finished sub-issues move into a folder below it, or parent_full if there are none")
     for command in (editing, commenting, blocking):
         command.add_argument("--number", required=True, type=int)
     for command in (creating, editing, commenting):

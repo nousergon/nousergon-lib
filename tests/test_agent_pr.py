@@ -87,7 +87,7 @@ class GitHub:
         for suffix, answer in {
             "/pulls/7/reviews?per_page=100&page=1": self.reviews,
             "/pulls/7": self.pull,
-            "/labels?per_page=100": [{"name": name} for name in ("bug", "task", "ready:shipru", "ad-hoc")],
+            "/labels?per_page=100": [{"name": name} for name in ("bug", "task", "ready:shipru", "ad-hoc", "focus", "P2")],
             "/issues/7": {"id": 70, "labels": [{"name": "keep"}, {"name": "task"}]},
             "/issues/8": {"id": 80, "sub_issues_summary": {"total": 0}},
             "/issues/9": {"pull_request": {}},
@@ -755,9 +755,9 @@ def issue(tmp_path, monkeypatch, capsys):
             return {"id": None}, ""
         if path == "/repos/acme/plans/issues/8":
             return run.parent, ""
-        if path == "/repos/acme/plans/issues/8/sub_issues?per_page=100":
-            assert method == "GET" and run.children is not None
-            return run.children, ""
+        if path.startswith(f"{ISSUES}/7/dependencies/blocked_by?per_page=100"):
+            page = run.blockers[int(path[-1]) - 1 if "&page=" in path else 0]
+            return page, f'<{ISSUES}/7/dependencies/blocked_by?per_page=100&page=2>; rel="next"' if page is run.blockers[0] else ""
         result = github(method, path, token, body)
         if path == MILESTONES:
             return {"number": 3}, ""
@@ -774,6 +774,9 @@ def issue(tmp_path, monkeypatch, capsys):
             assert kwargs["repositories"] == ["app", "plans", "spare"]
             run.read_tokens += 1
             return "read-token"
+        if kwargs["repositories"] == ["app", "plans", "spare"]:
+            assert kwargs["permissions"] == {"issues": "write"}
+            return "wide-token"
         assert kwargs["repositories"] == expected
         assert kwargs["permissions"] == {"issues": "write"}
         return "secret-token"
@@ -800,7 +803,7 @@ def issue(tmp_path, monkeypatch, capsys):
     run.lookup = 404
     run.read_tokens = run.parent_reads = 0
     run.parent = {"id": 800, "sub_issues_summary": {"total": 99}}
-    run.children = None
+    run.blockers = [[{"id": 1}], [{"id": 80}]]
     run.current = {"state": "open", "body": BODY, "parent_issue_url": f"https://api.github.com{ISSUES}/8"}
     monkeypatch.delenv("AGENT_PR_REASON_REPOSITORIES", raising=False)
     run.contents = {"": []}
@@ -896,58 +899,132 @@ def test_issue_parent_uses_only_the_two_repositories_and_the_child_id(issue, cre
     assert writes[-1] == ("POST", "/repos/acme/plans/issues/8/sub_issues", {"sub_issue_id": 70, "replace_parent": True})
 
 
+PLANS = "/repos/acme/plans/issues"
+
+
 @pytest.fixture
-def full_parent(issue):
-    issue.parent["sub_issues_summary"]["total"] = 100
-    issue.children = [{"id": n + 1000, "number": n, "repository_url": "https://api.github.com/repos/acme/app",
-                       "state": "open", "closed_at": None, "milestone": None} for n in range(10, 110)]
-    issue.children[0].update(state="closed", closed_at="2026-12-30T00:00:00Z")
-    issue.children[1].update(state="closed", closed_at="2026-12-29T00:00:00Z")
+def full_parent(issue, monkeypatch):
+    """Issue 8 with 100 sub-issues, of which 30 are finished, at a GitHub that keeps its limit of 100."""
+    plain = agent_pr.api_json
+    url = "https://api.github.com/repos/acme/"
+
+    def row(n, title="Work", closed=None, repo="app"):
+        return {"id": n + 1000, "number": n, "title": title, "repository_url": url + repo,
+                "state": "closed" if closed else "open", "closed_at": closed, "milestone": {"state": "open"}}
+
+    issue.rows = {n + 1000: row(n, closed=f"2026-12-30T00:{n - 10:02}:00Z" if n < 40 else None) for n in range(10, 110)}
+    issue.under = {8: list(issue.rows)}
+    issue.rows.update({70: {**row(7), "id": 70}, 71: {**row(7), "id": 71}})
+    issue.loose = []
+
+    def shown(child):
+        entry = dict(issue.rows[child])
+        if child in issue.damaged:
+            entry.update(issue.damaged[child])
+        return {**entry, "sub_issues_summary": {"total": len(issue.under.get(entry["number"], []))}}
+
+    def api(method, path, token, body=None):
+        if not path.startswith(PLANS):
+            return plain(method, path, token, body)
+        if method == "GET" and path == f"{PLANS}/8":
+            return {"id": 800, "sub_issues_summary": {"total": len(issue.under[8])}}, ""
+        if method == "GET" and path == f"{PLANS}?state=open&per_page=100":
+            assert token == "wide-token"
+            return [shown(child) for child in issue.loose], ""
+        if method == "GET":
+            assert token == "wide-token" and path == f"{PLANS}/8/sub_issues?per_page=100"
+            return [shown(child) for child in issue.under[8]], ""
+        issue.github.writes.append((method, path, body))
+        if path == PLANS:
+            assert token == "wide-token"
+            issue.rows[9000] = {**row(200, body["title"], repo="plans"), "id": 9000}
+            issue.loose.append(9000)
+            return shown(9000), ""
+        number, child = int(path.split("/")[-2]), body["sub_issue_id"]
+        if len(issue.under.setdefault(number, [])) >= 100 or issue.stop_after == len(issue.github.writes):
+            raise urllib.error.HTTPError(path, 422, "private", {}, io.BytesIO())
+        for family in issue.under.values():
+            if child in family:
+                assert body["replace_parent"]
+                family.remove(child)
+        issue.under[number].append(child)
+        issue.loose = [one for one in issue.loose if one != child]
+        return {}, ""
+
+    def folder(number, held, **parent):
+        child = number + 1000
+        issue.rows[child] = row(number, "Folder: finished issues of #8, Sprint 1", repo="plans")
+        issue.under[number] = list(range(50_000, 50_000 + held))
+        if parent.get("linked", True):
+            issue.under[8][-1] = child
+        else:
+            issue.loose.append(child)
+
+    monkeypatch.setattr(agent_pr, "api_json", api)
+    issue.folder, issue.damaged, issue.stop_after = folder, {}, None
     return issue
 
 
-@pytest.mark.parametrize("visible", [100, 99])
-def test_full_parent_unlinks_oldest_closed_child_just_before_linking(full_parent, visible):
-    full_parent.children = full_parent.children[:visible]
-    result, writes = full_parent("issue-create", "--title=Fix", "--parent=acme/plans#8", body=BODY, cross=True)
-    assert (result["outcome"], result["unlinked"]) == ("ok", "acme/app#11")
-    assert writes == [
-        ("POST", ISSUES, {"title": "Fix", "body": BODY, "labels": []}),
-        ("DELETE", "/repos/acme/plans/issues/8/sub_issue", {"sub_issue_id": 1011}),
-        ("POST", "/repos/acme/plans/issues/8/sub_issues", {"sub_issue_id": 70, "replace_parent": True}),
-    ]
+def _file_under_full(issue, *more):
+    return issue("issue-create", "--title=Fix", "--parent=acme/plans#8", *more, body=BODY, cross=True)
 
 
-def test_failed_parent_link_reports_unlink_and_retry_uses_free_slot(full_parent):
-    full_parent.failed_link = "/repos/acme/plans/issues/8/sub_issues"
-    result, writes = full_parent("issue-create", "--title=Fix", "--parent=acme/plans#8", body=BODY, cross=True)
-    assert (result["reason"], result["unlinked"]) == ("github_http_422", "acme/app#11")
-
-    writes.clear()
-    full_parent.failed_link = None
-    full_parent.current["parent_issue_url"] = None
-    full_parent.parent["sub_issues_summary"]["total"] = 99
-    full_parent.children = None
-    retry, writes = full_parent("issue-edit", f"--number={result['number']}", "--parent=acme/plans#8", cross=True)
-    assert retry["outcome"] == "ok" and "unlinked" not in retry
-    assert writes == [("POST", "/repos/acme/plans/issues/8/sub_issues", {"sub_issue_id": 70, "replace_parent": True})]
+def test_a_full_parent_loses_finished_issues_or_refuses_a_new_one(full_parent):
+    before = set(full_parent.under[8])
+    result, _ = _file_under_full(full_parent)
+    assert (result["outcome"], result["moved"], result["folder"]) == ("ok", 20, "acme/plans#200")
+    assert full_parent.under[200] == list(range(1010, 1030)), "the oldest go first"
+    assert set(full_parent.under[8]) == before - set(range(1010, 1030)) | {9000, 70}
 
 
-def test_full_parent_keeps_open_milestone_even_when_closed_earlier(full_parent):
-    full_parent.children[0]["milestone"] = {"state": "closed"}
-    full_parent.children[1]["milestone"] = {"state": "open"}
-    result, writes = full_parent("issue-edit", "--number=7", "--parent=acme/plans#8", cross=True)
-    assert (result["outcome"], result["unlinked"]) == ("ok", "acme/app#10")
-    assert writes[0] == ("DELETE", "/repos/acme/plans/issues/8/sub_issue", {"sub_issue_id": 1010})
+def test_a_second_folder_is_made_beside_one_with_room(full_parent):
+    full_parent.folder(300, held=95)
+    result, _ = _file_under_full(full_parent)
+    assert (result["moved"], result["folder"]) == (5, "acme/plans#300")
+    full_parent.under[8] += range(60_000, 60_000 + 100 - len(full_parent.under[8]))
+    full_parent.rows.update({n: {**full_parent.rows[1100], "id": n} for n in range(60_000, 60_005)})
+    result, _ = _file_under_full(full_parent)
+    assert result["folder"] == "acme/plans#200", "a full folder takes no more"
+    assert 1300 in full_parent.under[8], "a folder is never moved"
 
 
-@pytest.mark.parametrize("creating", [True, False])
-def test_full_parent_refuses_before_writing_when_only_open_milestones(full_parent, creating):
-    for child in full_parent.children[:2]:
-        child["milestone"] = {"state": "open"}
-    command, option = ("issue-create", "--title=Fix") if creating else ("issue-edit", "--number=7")
-    result, writes = full_parent(command, option, "--parent=acme/plans#8", "--milestone=New", body=BODY, cross=True)
+@pytest.mark.parametrize("stop_after", [2, 3, 4])
+def test_a_run_cut_short_loses_an_issue_or_makes_a_second_folder(full_parent, stop_after):
+    full_parent.stop_after = stop_after
+    result, writes = _file_under_full(full_parent)
+    assert (result["outcome"], result["failed_step"]) == ("failed", "room")
+    assert ISSUES not in [path for _, path, _ in writes], "no issue is created without its place"
+    full_parent.stop_after = None
+    for child in (70, 71):  # cut short between its two links, a folder gets its own place when the parent is full again
+        full_parent.github.posted["id"] = child
+        result, writes = _file_under_full(full_parent)
+        assert result["outcome"] == "ok"
+    assert [path for _, path, _ in writes].count(PLANS) == 1
+    everyone = [child for family in full_parent.under.values() for child in family]
+    assert sorted(everyone) == [70, 71, *range(1010, 1110), 9000]
+
+
+@pytest.mark.parametrize("finished", [0, 1])
+def test_a_parent_without_finished_issues_gets_an_empty_folder(full_parent, finished):
+    for child in range(1010 + finished, 1040):
+        full_parent.rows[child].update(state="open", closed_at=None)
+    result, writes = _file_under_full(full_parent, "--milestone=New")
     assert (result["outcome"], result["reason"]) == ("refused", "parent_full")
+    assert not writes
+
+
+def test_an_issue_of_a_repository_the_command_may_not_change_is_moved(full_parent):
+    full_parent.rows[1010]["repository_url"] = "https://api.github.com/repos/acme/other"
+    result, _ = _file_under_full(full_parent)
+    assert result["outcome"] == "ok" and 1010 in full_parent.under[8]
+
+
+@pytest.mark.parametrize("damage", [{"id": None}, {"state": None}, {"state": "open"}, {"closed_at": "yesterday"},
+                                    {"closed_at": "2026-12-29T00:00:00"}])
+def test_incomplete_child_data_stops_before_any_write(full_parent, damage):
+    full_parent.damaged[1011] = damage
+    result, writes = _file_under_full(full_parent)
+    assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
     assert not writes
 
 
@@ -958,17 +1035,6 @@ def test_bad_parent_summary_stops_before_creation(issue, summary):
     else:
         issue.parent["sub_issues_summary"] = summary
     result, writes = issue("issue-create", "--title=Fix", "--parent=acme/plans#8", body=BODY, cross=True)
-    assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
-    assert not writes
-
-
-@pytest.mark.parametrize("field", ["id", "state", "closed_at", "bad_date"])
-def test_incomplete_child_data_stops_before_edit(full_parent, field):
-    if field == "bad_date":
-        full_parent.children[1]["closed_at"] = "yesterday"
-    else:
-        del full_parent.children[-1][field]
-    result, writes = full_parent("issue-edit", "--number=7", "--parent=acme/plans#8", body=BODY, cross=True)
     assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
     assert not writes
 
@@ -990,6 +1056,17 @@ def test_issue_blocker_id_comes_from_the_named_repository(issue):
     result, writes = issue("issue-blocked-by", "--number=7", "--by=8", "--by-repo=plans", cross=True)
     assert result["outcome"] == "ok"
     assert writes == [("POST", f"{ISSUES}/7/dependencies/blocked_by", {"issue_id": 800})]
+
+
+@pytest.mark.parametrize(("blockers", "reason"), [
+    ([[{"id": 1}], [{"id": 80}]], None), ([[{"id": 1}], [{"id": 2}]], "github_http_422"), ([{}, []], "github_http_422"),
+])
+def test_a_link_that_exists_fails_or_another_refusal_passes(issue, blockers, reason):
+    issue.failed_link, issue.blockers = f"{ISSUES}/7/dependencies/blocked_by", blockers
+    result, writes = issue("issue-blocked-by", "--number=7", "--by=8")
+    assert (result["outcome"], result.get("reason"), result.get("already")) == (
+        ("failed", reason, None) if reason else ("ok", None, True))
+    assert len(writes) == 1
 
 
 @pytest.mark.parametrize("option", ["--milestone=New", "--state=closed"])
@@ -1050,6 +1127,14 @@ def test_a_label_alone_skips_the_files_check(issue, body):
     result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru")
     assert (result["outcome"], result["reason"]) == ("refused", "files_not_paths")
     assert not writes
+
+
+@pytest.mark.parametrize(("paths", "reason"), [("src\n", None), ("", "files_not_paths")])
+def test_the_line_above_a_signature_is_read_as_a_path(issue, paths, reason):
+    issue.contents["src"] = []
+    result, _ = issue(*READY, body=f"{CASES}## Files\n{paths}---\n_Written by a program_")
+    assert result.get("reason") == reason
+    assert issue.reads == ["", "src"][:1 + bool(paths)]
 
 
 @pytest.mark.parametrize(("answer", "outcome", "reason"), [
@@ -1239,6 +1324,36 @@ def test_start_allows_level_three_or_a_reason_to_stay_whole(issue, count, reason
     assert result["outcome"] == "ok" and len(writes) == 1
 
 
+@pytest.mark.parametrize(("labels", "more", "focus"), [
+    (["track", "focus"], [], "added"), (["track", "focus"], ["--label=P2"], None), (["track"], [], "track_without_focus"),
+])
+def test_a_new_issue_of_a_focus_track_waits_behind_upkeep(issue, labels, more, focus):
+    issue.parent["labels"] = [{"name": name} for name in labels]
+    result, writes = issue(*START, "--parent=acme/plans#8", *more, body=VALID, cross=True)
+    assert (result["outcome"], result.get("focus")) == ("ok", focus)
+    assert ("focus" in writes[0][2]["labels"]) is (focus == "added")
+
+
+@pytest.mark.parametrize(("before", "lookup", "focus"), [
+    ([], {"labels": [{"name": "focus"}]}, "added"), (["ready:shipru"], {"labels": [{"name": "focus"}]}, None),
+    ([], 403, "github_http_403"), ([], 404, "no_track"), ([], {"labels": None}, "github_answer_malformed"),
+])
+def test_an_edit_takes_focus_back_or_stops_for_a_track_it_cannot_read(issue, before, lookup, focus):
+    issue.current.update(labels=[{"name": name} for name in before], body=VALID)
+    issue.lookup = lookup if isinstance(lookup, int) else {"url": "https://api.github.com/repos/acme/plans/issues/8", **lookup}
+    result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru")
+    assert (result["outcome"], result.get("focus")) == ("ok", focus)
+    assert writes == [("PATCH", f"{ISSUES}/7", {"labels": ["ready:shipru", *(["focus"] if focus == "added" else [])]})]
+
+
+def test_a_repository_without_the_label_focus_gets_it_by_accident(issue, monkeypatch):
+    monkeypatch.setattr(agent_pr, "FOCUS", "missing")
+    issue.parent["labels"] = [{"name": "missing"}]
+    result, writes = issue(*START, "--parent=acme/plans#8", body=VALID, cross=True)
+    assert (result["outcome"], result["focus"]) == ("ok", "unknown_label")
+    assert writes[0][2]["labels"] == ["ready:shipru"]
+
+
 def test_a_new_parent_supplies_the_track(issue):
     result, writes = issue(*START, "--parent=acme/plans#8", body=VALID, cross=True)
     assert result["outcome"] == "ok" and len(writes) == 2
@@ -1248,7 +1363,7 @@ def test_existing_parent_starts_public_work_without_rescanning_stored_text(issue
     monkeypatch.delenv("AGENT_PR_PRIVATE_NAMES", raising=False)
     issue.github.private = False
     issue.current["body"] = VALID
-    result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru")
+    result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru", "--label-add=P2")
     assert result["outcome"] == "ok" and len(writes) == 1
     assert issue.read_tokens == issue.parent_reads == 0
 
