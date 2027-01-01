@@ -59,8 +59,9 @@ PRIORITY = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 STEP = re.compile(r"^Your step:[ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
 COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULTILINE)
 LINK = re.compile(r"^Your link:[ \t]*(https://[^\s<>()]+)[ \t]*$", re.MULTILINE)
-#: What a sentence for the owner never holds: markup, an address or the number of an issue.
-CODE = re.compile(r"[`\[\]<>*|@]|://|\bwww\.|#\d", re.IGNORECASE)
+#: The sentence is plain words: letters, digits and the signs of prose. So markup, an address, a path or a file's name
+#: (a dot inside a word) and an issue's number can't be in it, in whatever form.
+WORDS = re.compile(r"(?:(?!\w\.[^\W\d_]|\d\.\d+\.\d|#\d|-I\d)(?:[^\W_]|[ .,:;!?'\u2018\u2019\"\u201c\u201d()%$&#-]))+")
 #: An ask says what its owner does. Any other first word is the title of something, and nobody can act on it.
 ACT = re.compile(r"(?:Answer|Approve|Choose|Decide|Run|Tell)\b")
 REPOSITORY = re.compile(r"^[A-Za-z0-9-]+/(?!\.{1,2}\Z)[A-Za-z0-9._-]+\Z")
@@ -242,7 +243,7 @@ def _plain(body: str | None) -> str:
 def _say(body: str) -> str | None:
     """The owner's sentence, or None when there is none that can be shown as it stands."""
     line = STEP.search(body)
-    if line is None or not 20 <= len(line[1]) <= 240 or CODE.search(line[1]) or not line[1][0].isupper():
+    if line is None or not 20 <= len(line[1]) <= 240 or not WORDS.fullmatch(line[1]) or not line[1][0].isupper():
         return None
     return line[1]
 
