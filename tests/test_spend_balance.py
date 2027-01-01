@@ -445,3 +445,49 @@ def test_a_recorded_credit_with_no_burn_does_not_claim_a_measurement(world: Worl
 def test_a_burn_window_shorter_than_the_unread_window_is_refused() -> None:
     with pytest.raises(ValidationError, match="burn_days must cover max_unread_hours"):
         config(credit={**CREDIT, "burn_days": 0.1})
+
+
+QUIET: dict[str, object] = {**CREDIT, "quiet_until": "2031-12-15", "quiet_why": "kept empty until it is needed"}
+
+
+def empty_row() -> BalanceRow:
+    return BalanceRow(
+        key="models-credit",
+        label="Models credit",
+        status="ok",
+        error=None,
+        readings=[BalanceReading(at=NOW, usd=0.0, suspended=True)],
+    )
+
+
+def test_a_credit_kept_empty_on_purpose_shows_attention_and_why_without_paging() -> None:
+    # Someone stopped topping up a credit on purpose: an hourly page for it would bury every real one.
+    source = DeepInfraBalanceSource.model_validate(QUIET)
+    measurement = state_deepinfra(source, empty_row(), NOW + HOUR)
+    assert measurement.state == "attention"
+    assert not measurement.pages
+    assert "Not paging through 2031-12-15: kept empty until it is needed" in measurement.detail
+
+
+def test_a_quiet_credit_pages_again_the_day_after_with_no_config_change() -> None:
+    # A quiet window nobody remembers to end would hide the credit for good.
+    source = DeepInfraBalanceSource.model_validate(QUIET)
+    assert state_deepinfra(source, empty_row(), datetime(2031, 12, 15, 23, 59, tzinfo=timezone.utc)).pages is False
+    measurement = state_deepinfra(source, empty_row(), datetime(2031, 12, 16, tzinfo=timezone.utc))
+    assert measurement.pages
+    assert "Not paging" not in measurement.detail
+
+
+def test_a_quiet_recorded_credit_does_not_page() -> None:
+    source = RecordedBalanceSource.model_validate(
+        {**RECORDED, "floor_usd": 50.0, "quiet_until": "2031-12-14", "quiet_why": "paused"}
+    )
+    measurement = state_recorded(source, NOW)
+    assert measurement.state == "attention"
+    assert not measurement.pages
+
+
+@pytest.mark.parametrize("fields", [{"quiet_until": "2031-12-15"}, {"quiet_why": "no date"}])
+def test_quiet_without_both_a_day_and_a_reason_is_refused(fields: dict[str, object]) -> None:
+    with pytest.raises(ValidationError, match="go together"):
+        DeepInfraBalanceSource.model_validate({**CREDIT, **fields})
