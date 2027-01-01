@@ -29,6 +29,8 @@ from nousergon_lib.run_check import DEFAULT_ROWS_NAME, Measurement, add_argument
 
 MAX_AGE = timedelta(hours=2)
 PAGE = 100
+OWNER = r"[A-Za-z0-9-]+"
+NAME = r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+"
 Kind = Literal["issue", "comment", "review_comment"]
 PATHS: dict[Kind, str] = {"issue": "issues", "comment": "issues/comments", "review_comment": "pulls/comments"}
 
@@ -85,15 +87,21 @@ def _previous(bucket: str, check_id: str, now: datetime) -> tuple[datetime, list
     return generated - timedelta(hours=1), previous.rows
 
 
+class _OtherRepository(ValueError):
+    """A valid GitHub page in another repository."""
+
+
 def _address(repo: str, kind: Kind, url: str) -> str:
     """Map a GitHub page to its REST resource. Pull requests are also issues."""
-    match = re.fullmatch(rf"https://github.com/{re.escape(repo)}/(issues|pull)/([1-9][0-9]*)"
-                         r"(?:#(issuecomment-|discussion_r)([1-9][0-9]*))?", url, re.IGNORECASE)
+    match = re.fullmatch(rf"https://github.com/({OWNER}/{NAME})/(issues|pull)/([1-9][0-9]*)"
+                         r"(?:#(issuecomment-|discussion_r)([1-9][0-9]*))?", url, re.IGNORECASE | re.ASCII)
     if not match:
         raise ValueError("invalid GitHub page")
-    page, number, anchor, comment = match.groups()
+    target, page, number, anchor, comment = match.groups()
     if (kind == "issue" and not anchor or kind == "comment" and anchor == "issuecomment-"
             or kind == "review_comment" and page == "pull" and anchor == "discussion_r"):
+        if target.lower() != repo.lower():
+            raise _OtherRepository
         return f"/repos/{repo}/{PATHS[kind]}/{comment or number}"
     raise ValueError("wrong GitHub page for kind")
 
@@ -135,7 +143,12 @@ def _public(owner: str, name: str, token: str, since: str, pending: dict[str, Ki
                 continue
             raise
         item = _Text.model_validate(raw)
-        if _address(repo, kind, item.html_url) != address:
+        try:
+            current = _address(repo, kind, item.html_url)
+        except _OtherRepository:
+            # urllib followed a transfer. The text is gone from this repository.
+            continue
+        if current != address:
             raise ValueError("different GitHub resource")
         if row := _scan(name, kind, item):
             found[address] = row
@@ -150,9 +163,9 @@ def measure(owner: str, repos: Sequence[str], bucket: str, check_id: str, publis
     pending: dict[str, dict[str, Kind]] = {name: {} for name in repos}
     for row in previous:
         name = names.get(row.repo.lower())
-        if name is None:
-            raise ValueError("stored finding outside the configured repositories")
-        pending[name][_address(f"{owner}/{name}", row.kind, row.url)] = row.kind
+        address = _address(f"{owner}/{name or row.repo}", row.kind, row.url)
+        if name is not None:
+            pending[name][address] = row.kind
     since = quote(start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
     rows: list[_Row] = []
     measured: list[Measurement] = []
@@ -182,8 +195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     owner = cast(str, args.owner)
     repos = tuple({name.lower(): name for name in cast("list[str]", args.repo)}.values())
-    if not re.fullmatch(r"[A-Za-z0-9-]+", owner) or any(
-            not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in (".", "..") for name in repos):
+    if not re.fullmatch(OWNER, owner) or any(not re.fullmatch(NAME, name) for name in repos):
         parser.error("expected a GitHub owner and repository names")
     bucket, check_id, publish = cast(str, args.bucket), cast(str, args.check_id), cast(bool, args.publish)
     now = datetime.now(UTC)

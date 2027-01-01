@@ -197,19 +197,43 @@ def test_a_partial_read_moves_the_start_past_unread_text(github: GitHub, bad: ob
     assert {row["key"] for row in read(RECORD)["findings"]} == {"a", "b"}
 
 
-def test_omitting_a_repository_erases_its_outstanding_findings(github: GitHub) -> None:
+def test_a_retired_repository_blocks_the_remaining_scans(github: GitHub) -> None:
+    save({"generated_utc": UPDATED, "rows": [
+        {"repo": "old", "url": "https://github.com/acme/old/issues/1", "kind": "issue", "found": FOUND},
+    ]})
     github.answers[COMMENTS] = [comment(1)]
     assert run() == 3
+    assert [row["repo"] for row in read(ROWS)["rows"]] == ["a"]
+    assert github.since == [datetime.fromisoformat(UPDATED) - timedelta(hours=1)] * 3
+
+
+def test_a_transferred_issue_freezes_the_scan_window(github: GitHub) -> None:
+    issue = {"html_url": "https://github.com/acme/a/issues/7", "updated_at": UPDATED, "title": SECRET, "body": None}
+    github.answers[ROOT + "/issues"] = [issue]
+    assert run() == 3
+    github.answers[ROOT + "/issues"] = []
+    github.answers[ROOT + "/issues/7"] = dict(issue, html_url="https://github.com/acme/b/issues/9")
+    assert run() == 0
+    assert read(ROWS)["rows"] == []
+    assert github.scanned == [SECRET]
+
+
+@pytest.mark.parametrize("url", ["https://github.com/acme/a/issues/8", "https://example.org/acme/b/issues/9"])
+def test_a_bad_recheck_is_mistaken_for_a_transfer(github: GitHub, url: str) -> None:
+    save({"generated_utc": UPDATED, "rows": [
+        {"repo": "a", "url": "https://github.com/acme/a/issues/7", "kind": "issue", "found": FOUND},
+    ]})
     previous = read(ROWS)
-    github.answers["/repos/acme/b"] = {"private": True}
-    assert run("b") == 1
+    github.answers[ROOT + "/issues/7"] = {"html_url": url, "updated_at": UPDATED, "title": SECRET, "body": None}
+    assert run() == 1
     assert read(ROWS) == previous
 
 
-def test_unreadable_rows_are_treated_as_the_first_run(github: GitHub) -> None:
-    save({"generated_utc": UPDATED, "rows": [{}]})
+@pytest.mark.parametrize("row", [{}, {"repo": "old", "url": comment(1)["html_url"], "kind": "comment", "found": FOUND}])
+def test_unreadable_rows_are_treated_as_the_first_run(github: GitHub, row: dict[str, object]) -> None:
+    save({"generated_utc": UPDATED, "rows": [row]})
     assert run() == 1
-    assert read(ROWS)["rows"] == [{}]
+    assert read(ROWS)["rows"] == [row]
     assert not github.calls
 
 
