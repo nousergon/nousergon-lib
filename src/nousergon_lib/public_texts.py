@@ -1,6 +1,7 @@
 """Check public GitHub issues, pulls and comments, including earlier findings.
 
-Use --owner OWNER and repeat --repo NAME. Reads with GITHUB_TOKEN and uses
+Use --owner OWNER and repeat --repo NAME. Without --bucket, use the research
+bucket from NE_ENV_REGISTRY for the selected environment. Reads with GITHUB_TOKEN and uses
 issue_rules.check_text (Gitleaks and AGENT_PR_PRIVATE_NAMES). Only --publish
 replaces the S3 checkpoint, after the complete verdict has been published.
 """
@@ -22,7 +23,7 @@ from botocore.exceptions import ClientError  # pyright: ignore[reportMissingType
 from krepis.strict_config import json_document
 from pydantic import BaseModel, Field
 
-from nousergon_lib import issue_rules, rehearsal
+from nousergon_lib import env, issue_rules, rehearsal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import api_json, github_time
 from nousergon_lib.run_check import DEFAULT_ROWS_NAME, Measurement, add_arguments, rows_key, run_check, store_rows
@@ -259,12 +260,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.public_texts", description=__doc__)
     _ = parser.add_argument("--owner", required=True)
     _ = parser.add_argument("--repo", action="append", required=True)
-    add_arguments(parser, check_id="public-texts")
+    add_arguments(parser, check_id="public-texts", require_bucket=False)
     args = parser.parse_args(argv)
     owner, repos = cast(str, args.owner), tuple(dict.fromkeys(cast("list[str]", args.repo)))
     if not all(re.fullmatch(FULL, f"{owner}/{name}") for name in repos):
         parser.error("invalid owner or repository")
-    bucket, check_id, publish = cast(str, args.bucket), cast(str, args.check_id), cast(bool, args.publish)
+    bucket = cast("str | None", args.bucket)
+    if bucket is None:
+        try:
+            bucket = env.resolve().bucket("research")
+        except env.EnvRegistryError as exc:
+            parser.error(f"cannot resolve --bucket: {failure_location(exc)}")
+    check_id, publish = cast(str, args.check_id), cast(bool, args.publish)
     now = datetime.now(UTC)
     rows: list[dict[str, object]] = []
 
