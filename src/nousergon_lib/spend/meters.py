@@ -65,11 +65,10 @@ def _get(url: str, key: str, params: dict[str, str] | None = None) -> bytes:
     return response.content
 
 
-def deepinfra_balance(source: DeepInfraBalanceSource, secret: Secret) -> tuple[float, bool]:
-    """Dollars ready to spend, and whether DeepInfra has suspended the account. The usage since the latest
-    invoice is taken off the credit, because DeepInfra takes it only when it invoices."""
+def deepinfra_balance(source: DeepInfraBalanceSource, secret: Secret) -> tuple[float, bool, float]:
+    """Dollars left after unbilled usage, suspension status and the unbilled usage itself."""
     answer = _DeepInfraChecklist.model_validate_json(_get(DEEPINFRA_CHECKLIST_URL, secret(source.secret)))
-    return round(-answer.stripe_balance - answer.recent, 4), answer.suspended
+    return round(-answer.stripe_balance - answer.recent, 4), answer.suspended, answer.recent
 
 
 def deepseek_balance(source: DeepSeekBalanceSource, secret: Secret) -> tuple[float, bool]:
