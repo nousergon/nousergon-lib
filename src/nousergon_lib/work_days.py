@@ -22,12 +22,23 @@ What is added to each row, from the settings and never from code:
   model's name). Null when the model has no price or its tokens are unknown, never 0. A ``tokens_cached`` that is
   unknown counts as 0 here, so the figure is the most it could be.
 
+Four counts came later. Each is null when the source does not send it, as the old engine's never does:
+
+- ``first_review_failed``: first reviews that asked for changes, beside ``first_review_passed``.
+- ``unknown_token_sessions``: sessions that gave no token figures. The token sums leave them out.
+- ``merged_unreviewed``: merges without a review that passed.
+- ``repaired_7d_unreviewed``: those of them that were repaired within seven days.
+
+A review counts in two rows, the reviewer's and the writer's, so a reader picks the ``role`` before it sums.
+
 Each source loads in one transaction with the others: its rows of every date it lists replace the stored ones, so a
 row the source no longer lists goes. A date the table has that the source lists not at all is kept, never deleted,
 and named in the record, so a damaged record can't wipe the history.
 
 The record has a key ``load``, ``ok`` when every source was read and stored and ``unknown`` when one could not be
-(nothing is written then); a key ``kept``, ``attention`` when a source no longer lists a date it listed before; and
+(nothing is written then). While it is ``ok``, its detail names the counts in a source's rows that this module does not
+know and so does not store: at most ``UNKNOWN_NAMED`` plain names for each source, and how many more there are. A key
+``kept``, ``attention`` when a source no longer lists a date it listed before; and
 a key ``missing_<source>`` for each daily source. That one names each date from the
 source's first stored date to yesterday that the source does not list now, and is ``attention`` when there is one.
 
@@ -42,8 +53,10 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import hashlib
 import importlib
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -66,17 +79,22 @@ if TYPE_CHECKING:
 
 NONE = "(none)"
 KEY = ("source", "date", "caller", "model", "role", "complexity", "kind", "repository")
+#: Counts added after the table's first shape. They stand at the end of the view: CREATE OR REPLACE VIEW can only add there.
+ADDED_COUNTS = ("first_review_failed", "unknown_token_sessions", "merged_unreviewed", "repaired_7d_unreviewed")
 #: Sums and counts. A null is unknown and stays null in a sum over days that are all null.
 COUNTS = (
     "attempts", "merged", "withdrawn", "stopped", "first_review_passed", "redone", "retries_ours", "repaired_7d",
     "sessions", "unknown_cost_sessions", "tokens_in", "tokens_cached", "tokens_out", "cost_microusd",
     "seconds", "seconds_count", "landed_under_1h", "landed_1_4h", "landed_4_24h", "landed_over_24h",
     "lines_added", "lines_removed", "aged_count", "aged_kept_lines", "aged_added_lines",
-    "verdicts_pass", "verdicts_fail", "findings",
+    "verdicts_pass", "verdicts_fail", "findings", *ADDED_COUNTS,
 )
 MAX_AGE = timedelta(hours=2)
 MILLION = Decimal(1_000_000)
 _NAME = r"^[a-z_][a-z0-9_]*$"
+#: Most unknown counts the record names for a source, and the longest name it repeats.
+UNKNOWN_NAMED = 20
+UNKNOWN_LENGTH = 63
 
 TABLE = """CREATE TABLE IF NOT EXISTS {schema}.work_day (
     source text NOT NULL, date date NOT NULL, caller text NOT NULL, model text NOT NULL, role text NOT NULL,
@@ -88,7 +106,8 @@ TABLE = """CREATE TABLE IF NOT EXISTS {schema}.work_day (
 );
 COMMENT ON TABLE {schema}.work_day IS 'Daily figures per model, sums and counts only (nousergon_lib.work_days). date is
 the calendar day in the loader''s zone: an attempt counts on the day it ended, a review on the day it ran, a merge on
-the day of the merge, and so does everything learned about that merge later. A null is unknown, never 0. paid_usd is
+the day of the merge, and so does everything learned about that merge later. A review counts in two rows, the reviewer''s
+and the writer''s: pick the role before a sum. A null is unknown, never 0. paid_usd is
 what was paid (a plan: its day''s price split by token share across all sources); api_usd is the same tokens at list
 price. (none) stands for an unknown key.'"""
 
@@ -99,8 +118,13 @@ VIEW = """CREATE OR REPLACE VIEW {schema}.work_period AS SELECT
     CASE WHEN paid_usd IS NULL THEN coalesce(sessions, unknown_cost_sessions, 0)
          WHEN payment = 'api' THEN coalesce(unknown_cost_sessions, 0) ELSE 0 END AS sessions_without_paid_usd,
     CASE WHEN api_usd IS NULL THEN coalesce(sessions, unknown_cost_sessions, 0) ELSE 0 END
-        AS sessions_without_api_usd
+        AS sessions_without_api_usd,
+    {added}
 FROM {schema}.work_day"""
+#: The view's comment holds a digest of its statement. A run replaces the view, which waits for its readers, only when
+#: the two differ.
+VIEW_MARK = "SELECT obj_description(to_regclass(%s), 'pg_class')"
+PRESENT = "SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND table_name = 'work_day'"
 
 #: A plan's price for a day, split by each row's share of that plan's tokens on that day, across all sources. A row
 #: with any token count unknown makes every share of its plan and date unknown, unless it shows no use at all: no
@@ -216,9 +240,9 @@ class Settings(BaseModel):
 
 
 class DayRow(BaseModel):
-    """One row as a source gives it. An unknown extra field is ignored; a negative count is refused."""
+    """One row as a source gives it. An unknown extra field is not stored; a negative count is refused."""
 
-    model_config = ConfigDict(frozen=True, extra="ignore", strict=False)
+    model_config = ConfigDict(frozen=True, extra="allow", strict=False)
 
     date: date
     caller: str | None = None
@@ -255,6 +279,10 @@ class DayRow(BaseModel):
     verdicts_pass: NonNegativeInt | None = None
     verdicts_fail: NonNegativeInt | None = None
     findings: NonNegativeInt | None = None
+    first_review_failed: NonNegativeInt | None = None
+    unknown_token_sessions: NonNegativeInt | None = None
+    merged_unreviewed: NonNegativeInt | None = None
+    repaired_7d_unreviewed: NonNegativeInt | None = None
 
 
 @dataclass(frozen=True)
@@ -365,6 +393,19 @@ def shipru_rows(document: object) -> list[DayRow]:
         raise RefusedError(f"a row that is not valid ({places})") from None
 
 
+def unknown_counts(rows: Iterable[DayRow]) -> list[str]:
+    """The names of the numbers in the rows that are no field of :class:`DayRow`."""
+    return sorted({name for row in rows for name, value in (row.model_extra or {}).items()
+                   if isinstance(value, (int, float)) and not isinstance(value, bool)})
+
+
+def _unknown_text(source: str, names: Sequence[str]) -> str:
+    """The names for the record. One that is no plain name could hold anything, so it is only counted."""
+    plain = [name for name in names if len(name) <= UNKNOWN_LENGTH and re.fullmatch(_NAME, name)][:UNKNOWN_NAMED]
+    more = [f"{len(names) - len(plain)} more"] if len(names) > len(plain) else []
+    return f"{source} sends counts that are not stored: {', '.join(plain + more)}"
+
+
 def praxis_rows(lines: Iterable[str], zone: ZoneInfo) -> list[DayRow]:
     """Attempts and merges per date and family, from the old engine's per-issue history."""
     sums: dict[tuple[date, str, str], dict[str, int]] = {}
@@ -431,7 +472,19 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
     counts_ddl = ", ".join(f"{name} bigint" for name in COUNTS)
     cursor.execute(create_schema(schema))
     cursor.execute(TABLE.format(schema=schema, counts=counts_ddl))
-    cursor.execute(VIEW.format(schema=schema, counts=", ".join(COUNTS)))
+    cursor.execute(PRESENT, (schema,))
+    present = {cast("str", name) for (name,) in cursor.fetchall()}
+    # Only when one is missing: ALTER TABLE waits for every reader, even when it then adds nothing.
+    if absent := [name for name in ADDED_COUNTS if name not in present]:
+        cursor.execute(f"ALTER TABLE {schema}.work_day "
+                       + ", ".join(f"ADD COLUMN IF NOT EXISTS {name} bigint" for name in absent))
+    view = VIEW.format(schema=schema, counts=", ".join(name for name in COUNTS if name not in ADDED_COUNTS),
+                       added=", ".join(ADDED_COUNTS))
+    mark = f"nousergon_lib.work_days {hashlib.sha256(view.encode()).hexdigest()[:16]}"
+    cursor.execute(VIEW_MARK, (f"{schema}.work_period",))
+    if cursor.fetchone() != (mark,):
+        cursor.execute(view)
+        cursor.execute(f"COMMENT ON VIEW {schema}.work_period IS '{mark}'")
     cursor.execute(COVERED.format(schema=schema))
     insert = INSERT.format(schema=schema)
     listed: dict[str, list[date]] = {}
@@ -501,14 +554,18 @@ def measure(settings: Settings, bucket: str, check_id: str, publish: bool, now: 
 
     s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
     loaded: dict[str, list[Row]] = {}
+    unknown: list[str] = []
     for source in settings.sources:
         try:
-            loaded[source.name] = priced(settings, source, read_source(s3, bucket, settings, source), today)
+            given = read_source(s3, bucket, settings, source)
+            loaded[source.name] = priced(settings, source, given, today)
         except RefusedError as exc:
             return failed("unknown", f"nothing stored: {exc}", "not read")
         except Exception as exc:  # noqa: BLE001 - say which source, by the error's type only
             return failed("unknown", f"nothing stored: {source.name} not read ({type(exc).__name__})", "not read")
-    sizes = ", ".join(f"{name} {len(rows)} rows" for name, rows in loaded.items())
+        if names := unknown_counts(given):
+            unknown.append(_unknown_text(source.name, names))
+    sizes = "; ".join([", ".join(f"{name} {len(rows)} rows" for name, rows in loaded.items()), *unknown])
     if not publish:
         print(json.dumps({name: [row.as_dict() for row in rows] for name, rows in loaded.items()}, default=str,
                          indent=1), flush=True)
