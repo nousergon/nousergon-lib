@@ -342,11 +342,19 @@ def read_schedule(text: str) -> list[Schedule]:
     return [_entry(value) for value in cast("list[object]", entries)]
 
 
-def _fires_back(cron: str, start: datetime) -> CronSim:
-    if len(cron.split()) != 5:  # cronsim also reads a sixth field, seconds; GitHub does not
+def fires_back(schedule: Schedule, before: datetime) -> Iterator[datetime]:
+    """Every time before ``before`` at which ``schedule`` fires, in its own timezone, newest first.
+
+    Raises ``ValueError`` for an unreadable cron or timezone.
+    """
+    if len(schedule.cron.split()) != 5:  # cronsim also reads a sixth field, seconds; GitHub does not
         raise ValueError("not a five-field cron")
     try:
-        return CronSim(cron, start, reverse=True)
+        zone = ZoneInfo(schedule.timezone)
+    except (KeyError, ValueError, OSError):
+        raise ValueError("unknown timezone") from None
+    try:
+        return CronSim(schedule.cron, before.astimezone(zone), reverse=True)
     except (CronSimError, AssertionError):  # it asserts on some forms GitHub does not have, such as "5L/2"
         raise ValueError("unreadable cron") from None
 
@@ -356,12 +364,7 @@ def last_fires(schedules: Sequence[Schedule], before: datetime, count: int) -> l
 
     Raises ``ValueError`` for an unreadable cron or timezone, or when it does not fire that often.
     """
-    try:
-        zones = [ZoneInfo(schedule.timezone) for schedule in schedules]
-    except (KeyError, ValueError, OSError):
-        raise ValueError("unknown timezone") from None
-    fires = heapq.merge(*(_fires_back(schedule.cron, before.astimezone(zone))
-                          for schedule, zone in zip(schedules, zones)), reverse=True)
+    fires = heapq.merge(*(fires_back(schedule, before) for schedule in schedules), reverse=True)
     latest = list(islice((fire for fire, _ in groupby(fires)), count))
     if len(latest) < count:
         raise ValueError("the schedule does not fire often enough")

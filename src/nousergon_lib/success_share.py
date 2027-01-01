@@ -74,7 +74,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple, Protocol, cast
 
 import yaml
-from cronsim import CronSim
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -87,7 +86,6 @@ from pydantic import (
 )
 
 from nousergon_lib.check_settings import CheckSettings
-from nousergon_lib.cron import schedule_crons
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.github_http import api_json
 from nousergon_lib.pg_schema import transaction
@@ -95,6 +93,7 @@ from nousergon_lib.required_env import required_env
 from nousergon_lib.retired_uses import Unit, from_release, loaded_units
 from nousergon_lib.run_check import ATTENTION_EXIT, PAGING_EXIT, Measurement, run_check
 from nousergon_lib.step_log import step_log
+from nousergon_lib.workflow_health import fires_back, read_schedule
 from nousergon_lib.yaml_strict import safe_load_unique
 
 if TYPE_CHECKING:
@@ -540,17 +539,18 @@ def workflow_days(repository: str, workflow: str, start: datetime, end: datetime
     """The schedule of a workflow, and the counts of its scheduled runs for the days in ``[start, end)``.
 
     GitHub starts runs late, even on the next day, and names no due time. So a day's ``due`` is what the
-    crons ask for and can differ from its runs; only the sums over the window are compared.
+    crons ask for, each in its own timezone and on the UTC day it falls on, and can differ from its runs; only the sums
+    over the window are compared.
     """
     path = f"/repos/{repository}/contents/.github/workflows/{workflow}"
     text = base64.b64decode(_File.model_validate(api_json("GET", path, token)[0]).content).decode()
-    crons = schedule_crons(text)
-    if not crons:
+    schedules = read_schedule(text)
+    if not schedules:
         raise ValueError("the workflow declares no schedule that can be read")
     days: Days = {day: Counts() for day in _days(start, end)}
-    for cron in crons:
-        for at in takewhile(lambda at: at < end, CronSim(cron, start - timedelta(minutes=1))):
-            days[at.date()].due += 1
+    for schedule in schedules:
+        for at in takewhile(lambda at: at >= start, fires_back(schedule, end)):
+            days[at.astimezone(timezone.utc).date()].due += 1
     for run in _workflow_runs(repository, workflow, start, end, token):
         counts = days[run.created_at.astimezone(timezone.utc).date()]
         occasion = _occasion(run.created_at, [_outcome(attempt) for attempt in _attempts(repository, run, token)])
@@ -560,7 +560,8 @@ def workflow_days(repository: str, workflow: str, start: datetime, end: datetime
         counts.good += occasion.good is True
         counts.bad += occasion.good is False
         counts.rerun += occasion.rerun
-    return "; ".join(sorted(crons)), days
+    # The timezone is left out for UTC, as in the rows stored before it was read.
+    return "; ".join(sorted(cron if zone == "UTC" else f"{cron} {zone}" for cron, zone in schedules)), days
 
 
 def merge(stored: Mapping[date, Row], schedule: str, read: Days) -> dict[date, Row]:

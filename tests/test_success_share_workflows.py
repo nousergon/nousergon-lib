@@ -147,6 +147,38 @@ def test_workflow_days_refuses_a_workflow_without_a_schedule(monkeypatch):
         success_share.workflow_days("acme/widgets", "links.yml", T0, T0 + DAY, "t")
 
 
+def _schedule_only(monkeypatch, text: str) -> None:
+    content = base64.b64encode(text.encode()).decode()
+    _fake_api(monkeypatch, lambda path: {"content": content, "encoding": "base64"} if "/contents/" in path
+              else {"total_count": 0, "workflow_runs": []})
+
+
+def test_a_run_due_near_midnight_in_another_timezone_counts_for_the_wrong_day(monkeypatch):
+    """23:30 in Los Angeles is the next UTC day, both before and after the clocks go forward on 10 March 2030."""
+    _schedule_only(monkeypatch, "on:\n  schedule:\n    - {cron: '30 23 8-11 3 *', timezone: America/Los_Angeles}\n")
+    schedule, days = success_share.workflow_days(
+        "acme/widgets", "links.yml", T0 + 7 * DAY, T0 + 13 * DAY, "t")
+    assert schedule == "30 23 8-11 3 * America/Los_Angeles"
+    assert {day.day: counts.due for day, counts in days.items()} == {8: 0, 9: 1, 10: 1, 11: 1, 12: 1, 13: 0}
+
+
+def test_two_schedules_in_different_timezones_are_both_counted_within_the_window(monkeypatch):
+    _schedule_only(monkeypatch, "on:\n  schedule:\n    - {cron: '0 0 * * *', timezone: Asia/Tokyo}\n    - cron: '0 0 * * *'\n")
+    schedule, days = success_share.workflow_days("acme/widgets", "links.yml", T0, T0 + 2 * DAY, "t")
+    assert schedule == "0 0 * * *; 0 0 * * * Asia/Tokyo"
+    assert days == {D0: Counts(due=2), D0 + DAY: Counts(due=2)}
+
+
+@pytest.mark.parametrize("text", [
+    "on:\n  schedule:\n", "on:\n  schedule:\n    - cron: '0 7 * * *\n",
+    "on:\n  schedule:\n    - {cron: '0 7 * * *', timezone: Mars/Olympus}\n",
+])
+def test_a_schedule_that_cannot_be_read_counts_as_nothing_due(monkeypatch, text):
+    _schedule_only(monkeypatch, text)
+    with pytest.raises(ValueError, match="without a cron|not readable YAML|unknown timezone"):
+        success_share.workflow_days("acme/widgets", "links.yml", T0, T0 + DAY, "t")
+
+
 def test_a_skipped_run_takes_one_off_the_runs_due_that_day(monkeypatch):
     run = _run_payload(1, T0 + 7 * timedelta(hours=1), conclusion="skipped")
 
