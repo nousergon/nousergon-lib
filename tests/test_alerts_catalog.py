@@ -291,6 +291,52 @@ def test_the_console_views_show_each_open_fault_and_only_what_a_channel_delivere
                      "AND table_type = 'VIEW'") == [(0,)]
 
 
+def test_a_stored_message_is_not_a_delivery_and_evidence_is_not_a_channel(db: Connection) -> None:
+    now = datetime.now(timezone.utc)
+    outcomes = [{"telegram": True, "telegram_delivered": False, "telegram_action_requested": False},
+                {"telegram_delivered": True, "telegram_action_requested": True, "sns": True, "other": True},
+                {"telegram_delivered": True, "telegram_action_requested": False}]
+    events = [{**event(str(i), None, now), "sent_to": outcome} for i, outcome in enumerate(outcomes)]
+    _ = load(db, "r1", now - HOUR, events, [])
+    assert query(db, "SELECT channel, delivered FROM console.sent_per_day ORDER BY channel") == [
+        ("sns", 1), ("telegram", 2)]
+    assert query(db, alerts_catalog.MESSAGE_ROWS, now)[0][1:] == (2, 1, 1, 0)
+
+
+def test_missing_evidence_never_means_a_message_asked_nothing(
+    db: Connection, bucket: object, server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(timezone.utc)
+    outcomes = [{"telegram": True}, {"telegram": True, "telegram_delivered": "false", "telegram_action_requested": False},
+                {"telegram_delivered": True}, {"telegram_delivered": True, "telegram_action_requested": 0},
+                None, ["telegram"]]
+    events = [{**event(str(i), None, now - HOUR), "sent_to": outcome} for i, outcome in enumerate(outcomes)]
+    _ = _upload(bucket, now - HOUR, files(now - 2 * HOUR, events, []))
+    assert _run(monkeypatch, server)[:2] == (0, "ok")
+    assert query(db, "SELECT delivered FROM console.sent_per_day") == [(4,)]
+    key = "ops/checks/alerts-catalog-load/messages.json"
+    document = json.loads(bucket.get_object(Bucket=BUCKET, Key=key)["Body"].read())
+    assert document["generated_utc"]
+    assert sum(row["telegram_delivered"] for row in document["rows"]) == 2
+    assert sum(row["not_known"] for row in document["rows"]) == 4
+    assert all(row["asked_nothing"] == row["asked_action"] == 0 for row in document["rows"])
+
+    _ = query(db, "ALTER TABLE alerts.event RENAME COLUMN sent_to TO missing; SELECT 1")
+    assert _run(monkeypatch, server)[2]["freshness"] == "not read: sqlstate 42703"
+    assert json.loads(bucket.get_object(Bucket=BUCKET, Key=key)["Body"].read()) == document
+
+
+def test_a_late_evening_message_stays_on_its_los_angeles_day(db: Connection) -> None:
+    now = datetime.now(timezone.utc)
+    _ = load(db, "r1", now - HOUR, [event("a", None, now)], [])
+    # Set the winter timestamp after loading so the 90-day retention rule cannot remove it.
+    january = datetime(2026, 1, 8, 7, 30, tzinfo=timezone.utc)
+    _ = query(db, "UPDATE alerts.event SET seen_at = %s RETURNING seen_at", january)
+    rows = alerts_catalog.fault_rows(db, alerts_catalog.MESSAGE_ROWS, january + HOUR)
+    assert rows == [{"day": f"2026-01-{day:02}", "telegram_delivered": 0, "asked_nothing": 0,
+                     "asked_action": 0, "not_known": int(day == 7)} for day in range(8, 1, -1)]
+
+
 def _upload(client: object, run: datetime, content: Mapping[str, bytes], complete: bool = True) -> str:
     name = run.strftime("%Y-%m-%dT%H:%M:%SZ")
     folder = f"{PREFIX}dt={run.date().isoformat()}/{name}/"

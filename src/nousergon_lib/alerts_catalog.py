@@ -17,8 +17,8 @@ Each run loads in one transaction, so it lands whole or not at all:
 
 The console reads two views by name and column, in its own schema (``--console-schema``, default ``console``,
 the schema console_metrics writes): ``fault_open``, one row per open fault with its ``age_hours``, and
-``sent_per_day``, the events each channel delivered per UTC day (``sent_to`` holds the sender's outcome per channel,
-such as ``{"telegram": true, "sns": null}``; only ``true`` counts).
+``sent_per_day``, the events Telegram and SNS delivered per UTC day. A boolean ``telegram_delivered`` in
+``sent_to`` takes precedence over ``telegram``. Only ``true`` counts.
 
 An open episode last seen before the run's window closes as ``quiet``; a clear the run saw closes the stored
 episode it comes after as ``cleared``, and a ``retired`` clear closes every open episode of its component as
@@ -40,6 +40,8 @@ Once its record is stored, a run replaces ``ops/checks/<check id>/rows.json`` wi
 check's record say how current it is: a run that could not read the faults leaves the old file, and ``freshness``
 unknown beside it. ``recent.json`` beside it has every fault that opened or closed in the last 24 hours, also one that
 is over again, the last opened first, with ``closed_at`` and ``close_reason``: what happened overnight.
+``messages.json`` counts Telegram deliveries and how many asked for action, asked nothing or lack evidence
+for the last seven days in America/Los_Angeles, today first.
 
 ``python -m nousergon_lib.alerts_catalog --help`` lists the arguments. With ``--publish`` it reads ``DATABASE_URL``
 and writes; without it nothing is read from or written to the database, and the runs it would load are printed.
@@ -138,21 +140,24 @@ CREATE TABLE IF NOT EXISTS alerts.load (
   faults_read integer     NOT NULL,
   closed      integer     NOT NULL
 )"""
+# Only a JSON boolean is evidence of delivery or non-delivery.
+TELEGRAM_DELIVERED = """CASE WHEN jsonb_typeof(e.sent_to -> 'telegram_delivered') = 'boolean'
+  THEN e.sent_to -> 'telegram_delivered' END"""
 #: The console reads these two views by name and column, so renaming one breaks it. They live in the console's schema,
 #: which its read-only role can read; a view runs with its owner's rights, so that role needs no grant on alerts.
 #: Nothing else in that schema is touched.
-VIEWS = """CREATE OR REPLACE VIEW {schema}.fault_open AS
+VIEWS = f"""CREATE OR REPLACE VIEW {{schema}}.fault_open AS
 SELECT component, condition, treatment, opened_at, last_seen_at,
   round((extract(epoch FROM now() - opened_at) / 3600)::numeric, 1) AS age_hours, event_count, wait_until, work_link
 FROM alerts.fault WHERE state = 'open';
--- What each sender delivered, per UTC day and channel: a channel whose value in sent_to is true. Events are kept
--- 90 days, so this covers 90 days.
-CREATE OR REPLACE VIEW {schema}.sent_per_day AS
+-- What each sender delivered per UTC day over the 90 days of retained events.
+CREATE OR REPLACE VIEW {{schema}}.sent_per_day AS
 SELECT (e.seen_at AT TIME ZONE 'UTC')::date AS day, c.channel, count(*) AS delivered
 FROM alerts.event e
-  CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(e.sent_to) = 'object' THEN e.sent_to END) AS c (channel, outcome)
+  CROSS JOIN LATERAL (VALUES ('telegram', coalesce({TELEGRAM_DELIVERED}, e.sent_to -> 'telegram')),
+                             ('sns', e.sent_to -> 'sns')) AS c (channel, outcome)
 WHERE c.outcome = 'true'::jsonb
-GROUP BY 1, 2"""
+GROUP BY 1, 2"""  # noqa: S608 - only the fixed delivery expression is interpolated
 LOADED = "SELECT EXISTS (SELECT 1 FROM alerts.load WHERE run = %s)"
 STAGE = """CREATE TEMP TABLE staged_fault (doc jsonb) ON COMMIT DROP;
 CREATE TEMP TABLE staged_event (doc jsonb) ON COMMIT DROP;
@@ -276,6 +281,22 @@ OPEN_ROWS = """SELECT component, condition, treatment, opened_at, last_seen_at, 
 FROM {schema}.fault_open ORDER BY opened_at, component, condition"""
 RECENT_ROWS = """SELECT component, condition, treatment, opened_at, last_seen_at, event_count, work_link, closed_at, close_reason
 FROM alerts.fault WHERE greatest(opened_at, closed_at) >= now() - interval '24 hours' ORDER BY opened_at DESC, component, condition"""
+MESSAGE_ROWS = f"""WITH days AS (
+  SELECT (%s AT TIME ZONE zone)::date - n AS day, zone
+  FROM generate_series(0, 6) n, (VALUES ('America/Los_Angeles')) tz(zone)
+), messages AS (
+  SELECT e.seen_at, e.sent_to -> 'telegram' AS telegram, {TELEGRAM_DELIVERED} AS delivered,
+    e.sent_to -> 'telegram_action_requested' AS requested
+  FROM alerts.event e
+)
+SELECT day, count(*) FILTER (WHERE delivered = 'true') AS telegram_delivered,
+  count(*) FILTER (WHERE delivered = 'true' AND requested = 'false') AS asked_nothing,
+  count(*) FILTER (WHERE delivered = 'true' AND requested = 'true') AS asked_action,
+  count(*) FILTER (WHERE (delivered IS NULL AND telegram = 'true')
+    OR (delivered = 'true' AND jsonb_typeof(requested) IS DISTINCT FROM 'boolean')) AS not_known
+FROM days LEFT JOIN messages ON seen_at >= day::timestamp AT TIME ZONE zone
+  AND seen_at < (day + 1)::timestamp AT TIME ZONE zone
+GROUP BY day ORDER BY day DESC"""  # noqa: S608 - only the fixed delivery expression is interpolated
 NEWEST = "SELECT floor(extract(epoch FROM now() - max(run::timestamptz)) / 60)::bigint FROM alerts.load"
 
 
@@ -356,10 +377,10 @@ def newest_age_minutes(conn: Connection) -> int | None:
         return cast("tuple[int | None]", cursor.fetchone())[0]
 
 
-def fault_rows(conn: Connection, query: str) -> list[dict[str, object]]:
-    """The rows of :data:`OPEN_ROWS` or :data:`RECENT_ROWS`, with times as ISO 8601 text."""
+def fault_rows(conn: Connection, query: str, *params: object) -> list[dict[str, object]]:
+    """Catalog rows for a check file, with dates and times as ISO 8601 text."""
     with conn, conn.cursor() as cursor:
-        cursor.execute(query)
+        cursor.execute(query, params or None)
         names = [column[0] for column in cast("Sequence[Sequence[str]]", cursor.description)]
         rows = cast("list[tuple[object, ...]]", cursor.fetchall())
     return [{name: _plain(value) for name, value in zip(names, row, strict=True)} for row in rows]
@@ -441,8 +462,8 @@ class Options:
 def measure(options: Options, now: datetime, faults: dict[str, list[dict[str, object]]] | None = None) -> list[Measurement]:
     """Load each whole run of yesterday and today, then state the two expected keys.
 
-    With ``faults``, the open and the recent faults are read once the runs are loaded and put in it by file name. A read
-    that fails leaves it empty and makes ``freshness`` unknown, so no empty table stands in for one not read.
+    With ``faults``, read the faults and daily message counts by file name after loading the runs.
+    A failed read makes ``freshness`` unknown and leaves that file untouched.
     """
     run_id = uuid4().hex
     database_url = required_env("DATABASE_URL") if options.publish else ""
@@ -512,6 +533,7 @@ def measure(options: Options, now: datetime, faults: dict[str, list[dict[str, ob
             if faults is not None and age is not None:
                 faults["rows"] = fault_rows(conn, OPEN_ROWS.format(schema=options.console_schema))
                 faults["recent"] = fault_rows(conn, RECENT_ROWS)
+                faults["messages"] = fault_rows(conn, MESSAGE_ROWS, now)
         except psycopg2.Error as exc:
             return [measured, stated("freshness", "unknown", f"not read: {reason(exc)}")]
     step_log(options.check_id, "freshness", run_id, newest_run_age_minutes=age)
