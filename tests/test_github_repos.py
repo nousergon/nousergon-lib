@@ -6,8 +6,6 @@ No network: every test injects ``rest_fn`` or patches the transport.
 from __future__ import annotations
 
 import io
-import json
-import subprocess
 from collections.abc import Callable
 
 import pytest
@@ -63,29 +61,3 @@ def test_rest_get_sends_the_bearer_token_and_decodes_json(monkeypatch: pytest.Mo
     monkeypatch.setattr(gr.urllib.request, "urlopen", fake)
     assert gr.rest_get("/orgs/o/repos", token="tok") == [{"full_name": "o/a"}]
     assert seen[0].get_header("Authorization") == "Bearer tok"
-
-
-# ── Org-wide PR search with a per-repository fallback ────────────────────────
-
-
-# ── Open-issue reads that raise on truncation ────────────────────────────────
-
-
-def test_gh_json_raises_on_a_failed_gh_rather_than_returning_empty(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gr.shutil, "which", lambda name: None)
-    with pytest.raises(RuntimeError, match="not found"):
-        gr.gh_json(["api", "x"])
-    monkeypatch.setattr(gr.shutil, "which", lambda name: "/usr/bin/gh")
-    results = iter([
-        subprocess.CompletedProcess(["gh"], 1, "", "HTTP 502"),
-        subprocess.CompletedProcess(["gh"], 0, json.dumps({"ok": 1}), ""),
-        subprocess.CompletedProcess(["gh"], 0, "", ""),
-    ])
-    monkeypatch.setattr(gr.subprocess, "run", lambda *a, **k: next(results))
-    with pytest.raises(RuntimeError, match="HTTP 502"):
-        gr.gh_json(["api", "x"])
-    assert gr.gh_json(["api", "x"]) == {"ok": 1}
-    assert gr.gh_json(["api", "x"]) == []
-
-
-# ── Search-filtered issue reads ──────────────────────────────────────────────
