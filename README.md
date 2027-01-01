@@ -110,6 +110,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `host_deploy` †, `host_release`: Install hash-locked releases on a systemd host, and roll back.
 - `host_files`: Check nginx and cloud-init files before they merge.
 - `release_channel` †, `release_follow` †: Publish a tested wheel as a release; open pull requests that move release pins.
+- `dependency_updates` †: Ask the merge bot for each small, green update from Dependabot, and fail when one waits too long.
 - `retired_uses` †: Find systemd units that still use a retired repository.
 - `text_copies` †: Check that each selected section of a source file appears exactly once in each configured copy across GitHub repositories.
 - `security_findings` †: Report the open security findings: GitHub's three alert lists, container image scans (and start the next one), and host patch compliance.
