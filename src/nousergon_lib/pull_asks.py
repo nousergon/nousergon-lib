@@ -17,7 +17,8 @@ names the item, and the check asks for attention once one has waited for ``UNSAI
 
 ``starts`` is the moment from which an issue with a later ``Due:`` day can be done, and null for everything that waits now. ``done`` is when
 an item was merged or closed as completed. Such rows come from this check's own last list, so only what stood on it is shown as
-done: for ``DONE_HOURS``, the newest ``DONE_ROWS``.
+done: for ``DONE_HOURS``, the newest ``DONE_ROWS``. An item that left the list while GitHub didn't let it be read stays as it was,
+with ``left``, until it can be read or the same hours are over.
 """
 
 from __future__ import annotations
@@ -154,9 +155,9 @@ class _Listed(BaseModel, extra="allow"):
 
     kind: str
     url: str
-    say: str | None
     command: str | None
     done: AwareDatetime | None = None
+    left: AwareDatetime | None = None
 
 
 class _Before(BaseModel):
@@ -406,33 +407,38 @@ def _before(bucket: str, check_id: str) -> list[_Listed]:
         raise
 
 
-def _ended(get: Get, url: str) -> datetime | None:
-    """When the item at this address was merged or closed as completed. None for any other end, and for one that is open."""
-    address = ADDRESS.fullmatch(url)
-    if not address:
-        return None
-    item = _read(get, f"/repos/{address['repo']}/issues/{address['number']}", _Ended)
-    if item is None:
-        return None
-    if item.html_url.lower() != url.lower():
-        raise ValueError("unexpected item")
+def _ended(item: _Ended) -> datetime | None:
+    """When it was merged or closed as completed. None for any other end, and for one that is open."""
     if item.pull_request:
         return item.pull_request.merged_at
     return item.closed_at if item.state == "closed" and item.state_reason not in ("not_planned", "duplicate") else None
 
 
-def _done(get: Get, before: Sequence[_Listed], waiting: set[object], now: datetime) -> list[dict[str, object]]:
-    """What stood on the last list, waits no more and was finished since yesterday."""
-    found: list[tuple[datetime, dict[str, object]]] = []
+def _gone(get: Get, before: Sequence[_Listed], waiting: set[object], now: datetime) -> list[dict[str, object]]:
+    """What stood on the last list and waits no more: finished since yesterday, or not known because it can't be read."""
+    unknown: list[dict[str, object]] = []
+    done: list[tuple[datetime, dict[str, object]]] = []
+    since = now - timedelta(hours=DONE_HOURS)
     for row in before:
-        if row.url in waiting or row.say is None:
+        address = ADDRESS.fullmatch(row.url)
+        if row.url in waiting or not address:
             continue
-        at = row.done or _ended(get, row.url)
-        if at and at > now - timedelta(hours=DONE_HOURS):
-            found.append((at, {**row.model_dump(), "holds": None, "starts": None, "done": at.isoformat(),
-                               "command": row.command if row.kind == "ask" else None}))
-    found.sort(key=lambda one: one[0], reverse=True)
-    return [row for _, row in found[:DONE_ROWS]]
+        at = row.done
+        if at is None:
+            item = _read(get, f"/repos/{address['repo']}/issues/{address['number']}", _Ended)
+            if item is None:
+                left = row.left or now
+                if left > since:
+                    unknown.append({**row.model_dump(), "done": None, "left": left.isoformat()})
+                continue
+            if item.html_url.lower() != row.url.lower():
+                raise ValueError("unexpected item")
+            at = _ended(item)
+        if at and at > since:
+            done.append((at, {**row.model_dump(exclude={"left"}), "holds": None, "starts": None, "done": at.isoformat(),
+                              "command": row.command if row.kind == "ask" else None}))
+    done.sort(key=lambda one: one[0], reverse=True)
+    return [*unknown, *(row for _, row in done[:DONE_ROWS])]
 
 
 def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, publish: bool,
@@ -461,11 +467,11 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
             rows.extend(_asks(get, bucket, with_asks))
             counts["later"] = sum(row["starts"] is not None for row in rows)
             counts["asks"] = len(rows) - counts["ready"] - counts["later"]
-        done = _done(get, _before(bucket, check_id), {row["url"] for row in rows}, now)
+        gone = _gone(get, _before(bucket, check_id), {row["url"] for row in rows}, now)
     except Exception as exc:  # noqa: BLE001 - keep the last complete rows
         state, detail = "unknown", f"owner list could not be read: {failure_location(exc)}"
     else:
-        store_rows(check_id, [*rows, *done], bucket=bucket, now=now, publish=publish)
+        store_rows(check_id, [*rows, *gone], bucket=bucket, now=now, publish=publish)
         unsaid = [row for row in rows if row["say"] is None]
         late = any(row["since"] is None or datetime.fromisoformat(str(row["since"])) < now - timedelta(hours=UNSAID_HOURS)
                    for row in unsaid)
