@@ -89,7 +89,7 @@ class GitHub:
             "/pulls/7": self.pull,
             "/labels?per_page=100": [{"name": name} for name in ("bug", "task", "ready:shipru", "ad-hoc")],
             "/issues/7": {"id": 70, "labels": [{"name": "keep"}, {"name": "task"}]},
-            "/issues/8": {"id": 80},
+            "/issues/8": {"id": 80, "sub_issues_summary": {"total": 0}},
             "/issues/9": {"pull_request": {}},
             "/merge-async/u": {"status": "merged", "details": {"sha": "m"}},
             "/check-runs?filter=all&per_page=100": {"check_runs": self.runs},
@@ -747,11 +747,14 @@ def issue(tmp_path, monkeypatch, capsys):
         if path == f"{ISSUES}/6":
             return {"id": None}, ""
         if path == "/repos/acme/plans/issues/8":
-            return {"id": 800}, ""
+            return run.parent, ""
+        if path == "/repos/acme/plans/issues/8/sub_issues?per_page=100":
+            assert method == "GET" and run.children is not None
+            return run.children, ""
         result = github(method, path, token, body)
         if path == MILESTONES:
             return {"number": 3}, ""
-        if path == f"{ISSUES}/8/sub_issues":
+        if path == run.failed_link:
             raise urllib.error.HTTPError(path, 422, "private", {}, io.BytesIO())
         if path == f"{ISSUES}/7" and method == "GET":
             return {**result[0], **run.current}, ""
@@ -770,8 +773,7 @@ def issue(tmp_path, monkeypatch, capsys):
     expected = ["app"]
 
     def run(command, *options, body=None, repo="app", cross=False):
-        if cross:
-            expected.append("plans")
+        expected[:] = ["app", "plans"] if cross else ["app"]
         args = [command, f"--config={config}", f"--repo={repo}", *options]
         if body is not None:
             (tmp_path / "body.md").write_text(body)
@@ -783,6 +785,9 @@ def issue(tmp_path, monkeypatch, capsys):
         return result, github.writes
 
     run.github = github
+    run.failed_link = f"{ISSUES}/8/sub_issues"
+    run.parent = {"id": 800, "sub_issues_summary": {"total": 99}}
+    run.children = None
     run.current = {"state": "open", "body": BODY, "parent_issue_url": f"https://api.github.com{ISSUES}/8"}
     monkeypatch.delenv("AGENT_PR_REASON_REPOSITORIES", raising=False)
     run.contents = {"": []}
@@ -876,6 +881,83 @@ def test_issue_parent_uses_only_the_two_repositories_and_the_child_id(issue, cre
     assert result["outcome"] == "ok"
     assert len(writes) == (2 if creating else 1)
     assert writes[-1] == ("POST", "/repos/acme/plans/issues/8/sub_issues", {"sub_issue_id": 70, "replace_parent": True})
+
+
+@pytest.fixture
+def full_parent(issue):
+    issue.parent["sub_issues_summary"]["total"] = 100
+    issue.children = [{"id": n + 1000, "number": n, "repository_url": "https://api.github.com/repos/acme/app",
+                       "state": "open", "closed_at": None, "milestone": None} for n in range(10, 110)]
+    issue.children[0].update(state="closed", closed_at="2026-12-30T00:00:00Z")
+    issue.children[1].update(state="closed", closed_at="2026-12-29T00:00:00Z")
+    return issue
+
+
+@pytest.mark.parametrize("visible", [100, 99])
+def test_full_parent_unlinks_oldest_closed_child_just_before_linking(full_parent, visible):
+    full_parent.children = full_parent.children[:visible]
+    result, writes = full_parent("issue-create", "--title=Fix", "--parent=acme/plans#8", body=BODY, cross=True)
+    assert (result["outcome"], result["unlinked"]) == ("ok", "acme/app#11")
+    assert writes == [
+        ("POST", ISSUES, {"title": "Fix", "body": BODY, "labels": []}),
+        ("DELETE", "/repos/acme/plans/issues/8/sub_issue", {"sub_issue_id": 1011}),
+        ("POST", "/repos/acme/plans/issues/8/sub_issues", {"sub_issue_id": 70, "replace_parent": True}),
+    ]
+
+
+def test_failed_parent_link_reports_unlink_and_retry_uses_free_slot(full_parent):
+    full_parent.failed_link = "/repos/acme/plans/issues/8/sub_issues"
+    result, writes = full_parent("issue-create", "--title=Fix", "--parent=acme/plans#8", body=BODY, cross=True)
+    assert (result["reason"], result["unlinked"]) == ("github_http_422", "acme/app#11")
+
+    writes.clear()
+    full_parent.failed_link = None
+    full_parent.current["parent_issue_url"] = None
+    full_parent.parent["sub_issues_summary"]["total"] = 99
+    full_parent.children = None
+    retry, writes = full_parent("issue-edit", f"--number={result['number']}", "--parent=acme/plans#8", cross=True)
+    assert retry["outcome"] == "ok" and "unlinked" not in retry
+    assert writes == [("POST", "/repos/acme/plans/issues/8/sub_issues", {"sub_issue_id": 70, "replace_parent": True})]
+
+
+def test_full_parent_keeps_open_milestone_even_when_closed_earlier(full_parent):
+    full_parent.children[0]["milestone"] = {"state": "closed"}
+    full_parent.children[1]["milestone"] = {"state": "open"}
+    result, writes = full_parent("issue-edit", "--number=7", "--parent=acme/plans#8", cross=True)
+    assert (result["outcome"], result["unlinked"]) == ("ok", "acme/app#10")
+    assert writes[0] == ("DELETE", "/repos/acme/plans/issues/8/sub_issue", {"sub_issue_id": 1010})
+
+
+@pytest.mark.parametrize("creating", [True, False])
+def test_full_parent_refuses_before_writing_when_only_open_milestones(full_parent, creating):
+    for child in full_parent.children[:2]:
+        child["milestone"] = {"state": "open"}
+    command, option = ("issue-create", "--title=Fix") if creating else ("issue-edit", "--number=7")
+    result, writes = full_parent(command, option, "--parent=acme/plans#8", "--milestone=New", body=BODY, cross=True)
+    assert (result["outcome"], result["reason"]) == ("refused", "parent_full")
+    assert not writes
+
+
+@pytest.mark.parametrize("summary", [None, {}, {"total": True}, {"total": -1}, {"total": 1.5}, {"total": "99"}])
+def test_bad_parent_summary_stops_before_creation(issue, summary):
+    if summary is None:
+        del issue.parent["sub_issues_summary"]
+    else:
+        issue.parent["sub_issues_summary"] = summary
+    result, writes = issue("issue-create", "--title=Fix", "--parent=acme/plans#8", body=BODY, cross=True)
+    assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
+    assert not writes
+
+
+@pytest.mark.parametrize("field", ["id", "state", "closed_at", "bad_date"])
+def test_incomplete_child_data_stops_before_edit(full_parent, field):
+    if field == "bad_date":
+        full_parent.children[1]["closed_at"] = "yesterday"
+    else:
+        del full_parent.children[-1][field]
+    result, writes = full_parent("issue-edit", "--number=7", "--parent=acme/plans#8", body=BODY, cross=True)
+    assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
+    assert not writes
 
 
 def test_issue_edit_leaves_the_same_parent_alone(issue):
