@@ -28,7 +28,6 @@ from nousergon_lib.run_check import CLOCK_SKEW, Measurement
 
 _LIMIT = 400
 _MAX_AGE = timedelta(hours=2)
-_LEAD_TIMES = ("at", "started", "ran_at", "started_at", "ran", "run_at", "finished", "finished_at", "ended")
 _REPO = r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}[/#])[A-Za-z0-9_.-]+"
 _ROOT = rf"https://github\.com/({_REPO})"
 _PULL = re.compile(rf"{_ROOT}/pull/[1-9][0-9]*")
@@ -105,8 +104,7 @@ def _issue(row: _Row, owner: str | None) -> str:
 
 
 def _cards(source: str, rows: list[_Row], owner: str | None) -> Iterator[_Card]:
-    latest: dict[str, tuple[datetime, _Row]] = {}
-    conflicts: set[str] = set()
+    leads: dict[str, list[tuple[datetime | None, _Row]]] = {}
     for row in rows:
         table = _text(row.get("table", row.get("kind")))
         if source == "ledger" and table == "item":
@@ -130,18 +128,21 @@ def _cards(source: str, rows: list[_Row], owner: str | None) -> Iterator[_Card]:
             yield _Card(source, _issue(row, owner), stage, bad)
         elif source == "gen" and table == "lead_run":
             track = _text(row["track"])
-            # A null time column must not mask the run time in another column.
-            stamp = _time(next((row[name] for name in _LEAD_TIMES if row.get(name) is not None), None))
-            if track in latest and stamp == latest[track][0] and row["item"] != latest[track][1]["item"]:
-                conflicts.add(track)
-            if track not in latest or stamp > latest[track][0]:
-                conflicts.discard(track)
-                latest[track] = stamp, row
-    if conflicts:
-        raise ValueError("conflicting latest lead runs")
-    for _, row in latest.values():
-        if row["item"] is not None:
-            yield _Card(source, _issue(row, owner), "lead_run")
+            value = next((row[name] for name in ("at", "started", "ran_at") if row.get(name) is not None), None)
+            stamp = _time(value) if value is not None else None
+            leads.setdefault(track, []).append((stamp, row))
+    for runs in leads.values():
+        latest = max((stamp for stamp, _ in runs if stamp is not None), default=None)
+        # An undated run could be newest. Every possible winner must agree, including on no card.
+        issues = {
+            _issue(row, owner) if row["item"] is not None else None
+            for stamp, row in runs if stamp is None or stamp == latest
+        }
+        if len(issues) != 1:
+            raise ValueError("conflicting latest lead runs")
+        issue = issues.pop()
+        if issue is not None:
+            yield _Card(source, issue, "lead_run")
 
 
 def _github(issue: str, token: str) -> str:

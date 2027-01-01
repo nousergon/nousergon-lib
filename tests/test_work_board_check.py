@@ -96,7 +96,7 @@ def test_only_newest_lead_per_track_counts_even_when_it_has_no_item(board):
     assert {row["key"] for row in board.run(ATTENTION_EXIT)} == {"shipru:acme/app#7", "gen:acme/app#2"}
 
 
-@pytest.mark.parametrize("field", ["started", "ran_at", "started_at", "ran", "run_at", "finished", "finished_at", "ended"])
+@pytest.mark.parametrize("field", ["started", "ran_at"])
 def test_null_at_does_not_hide_the_newest_lead(board, field):
     board.records["gen"]["rows"] = [
         {"table": "lead_run", "track": "a", "at": None, field: "2027-01-01T00:00:00Z", "item": "app#2"},
@@ -106,9 +106,33 @@ def test_null_at_does_not_hide_the_newest_lead(board, field):
     assert board.calls == ["/repos/acme/app/issues/7", "/repos/acme/app/issues/2"]
 
 
-@pytest.mark.parametrize("times", [{}, {"at": "private", "started": "2027-01-01T00:00:00Z"}, {"started_at": "2027-01-01"}])
-def test_unreadable_lead_time_fails_before_github(board, times):
-    board.records["gen"]["rows"] = [{"table": "lead_run", "track": "a", "item": "app#2", **times}]
+def test_unordered_runs_with_one_possible_card_still_check_github(board):
+    board.records["gen"]["rows"] = [
+        {"table": "lead_run", "track": "a", "item": "app#2"},
+        {"table": "lead_run", "track": "a", "item": "acme/app#2", "at": None, "started": None, "ran_at": None},
+        {"table": "lead_run", "track": "b", "item": None},
+    ]
+    board.answer = _CLOSED
+    assert {row["key"] for row in board.run(ATTENTION_EXIT)} == {"shipru:acme/app#7", "gen:acme/app#2"}
+    assert board.calls == ["/repos/acme/app/issues/7", "/repos/acme/app/issues/2"]
+
+
+@pytest.mark.parametrize("at", [" ", 1798761600, "private", "2027-01-01"])
+def test_malformed_time_fails_even_for_one_lead(board, at):
+    board.records["gen"]["rows"] = [
+        {"table": "lead_run", "track": "a", "item": "app#2", "at": at, "started": "2027-01-01T00:00:00Z"},
+    ]
+    finding, = board.run(1)
+    assert "gen record missing or unreadable" in finding["detail"]
+    assert not board.calls
+
+
+@pytest.mark.parametrize("times", [{}, {"at": None, "finished_at": "2027-01-01T12:00:00Z"}, {"at": "2027-01-01T11:00:00Z"}])
+def test_ambiguous_latest_lead_fails_before_github(board, times):
+    board.records["gen"]["rows"] = [
+        {"table": "lead_run", "track": "a", "item": "app#2", **times},
+        {"table": "lead_run", "track": "a", "item": None, "at": "2027-01-01T11:00:00Z"},
+    ]
     finding, = board.run(1)
     assert "gen record missing or unreadable" in finding["detail"]
     assert not board.calls
