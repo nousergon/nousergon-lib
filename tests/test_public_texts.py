@@ -28,12 +28,12 @@ PRIVATE = "internal wording"
 FOUND = ["private-name in line 1"]
 
 
-def item(page: str, body: str | None = PRIVATE, **extra: object) -> dict[str, Any]:
-    return {"html_url": f"https://github.com/acme/{page}", "updated_at": AT, "body": body, **extra}
+def item(page: str, body: str | None = PRIVATE, *, owner: str = "acme", **extra: object) -> dict[str, Any]:
+    return {"html_url": f"https://github.com/{owner}/{page}", "updated_at": AT, "body": body, **extra}
 
 
-def row(page: str = "a/issues/7", kind: str = "issue") -> dict[str, object]:
-    return {"repo": page.split("/")[0], "url": item(page)["html_url"], "kind": kind, "found": FOUND}
+def row(page: str = "a/issues/7", kind: str = "issue", *, owner: str = "acme") -> dict[str, object]:
+    return {"repo": page.split("/")[0], "url": item(page, owner=owner)["html_url"], "kind": kind, "found": FOUND}
 
 
 def put(data: object) -> None:
@@ -44,8 +44,8 @@ def read(key: str = ROWS) -> dict[str, Any]:
     return json.loads(boto3.client("s3").get_object(Bucket=BUCKET, Key=key)["Body"].read())
 
 
-def run(*names: str, check_id: str = CHECK) -> int:
-    return public_texts.main(["--owner", "acme", *(arg for name in names for arg in ("--repo", name)),
+def run(*names: str, owner: str = "acme", check_id: str = CHECK) -> int:
+    return public_texts.main(["--owner", owner, *(arg for name in names for arg in ("--repo", name)),
                               "--check-id", check_id, "--bucket", BUCKET, "--cadence-minutes", "60", "--grace-minutes", "30", "--publish"])
 
 
@@ -61,12 +61,13 @@ class GitHub:
 
     def get(self, method: str, path: str, token: str) -> tuple[object, str]:
         url = urlsplit(path)
-        assert method == "GET" and url.path.startswith("/repos/acme/")
-        key = url.path.removeprefix("/repos/acme/")
+        assert method == "GET" and url.path.startswith("/repos/")
+        full = url.path.removeprefix("/repos/")
+        key = full.removeprefix("acme/")
         self.calls.append(key)
         if url.query:
             query = parse_qs(url.query)
-            assert key.partition("/")[2] in ("issues", "issues/comments", "pulls/comments")
+            assert full.split("/", 2)[2] in ("issues", "issues/comments", "pulls/comments")
             if key.endswith("/issues"):
                 assert query["state"] == ["all"]
             self.since.extend(query["since"])
@@ -116,6 +117,31 @@ def test_quiet_rename_keeps_the_issue_until_clean(gh: GitHub, repos: tuple[str, 
     gh.answers["renamed/issues/7"]["body"] = None
     assert run(*repos) == 0
     assert read()["rows"] == []
+
+
+def test_updated_owner_rechecks_saved_issue_by_repository_id(gh: GitHub) -> None:
+    put({"generated_utc": AT, "rows": [row()]})
+    gh.answers["a"] = gh.answers["neworg/a"] = {"id": 1, "full_name": "neworg/a", "private": False}
+    gh.answers["neworg/a/issues/7"] = item("a/issues/7", owner="neworg", title=None)
+    assert run("a", owner="neworg") == 3
+    assert read()["rows"] == [row(owner="neworg")] and read()["generated_utc"] != AT
+    assert gh.calls.count("a") == gh.calls.count("neworg/a/issues/7") == 1
+
+
+@pytest.mark.parametrize("failed_lookup", [False, True])
+def test_retired_or_unavailable_transfer_does_not_block_other_rechecks(gh: GitHub, failed_lookup: bool) -> None:
+    saved = {"generated_utc": AT, "rows": [row(owner="neworg"), row("b/issues/3")]}
+    put(saved)
+    gh.answers["neworg/a"] = {"id": 1, "full_name": "neworg/a", "private": False}
+    gh.answers["b/issues/3"] = item("b/issues/3", None, title=None)
+    if failed_lookup:
+        gh.answers["a"] = 503
+        assert run("a", "b") == 1 and read() == saved
+        assert [f["key"] for f in read(key_for(CHECK))["findings"]] == ["a"]
+    else:
+        assert run("b") == 0 and read()["rows"] == []
+    assert "neworg/a" in gh.calls and "neworg/a/issues/7" not in gh.calls
+    assert "b/issues/3" in gh.calls
 
 
 def test_alias_and_listing_do_not_duplicate_saved_comment_or_fetch_it_twice(gh: GitHub) -> None:

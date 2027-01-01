@@ -102,14 +102,14 @@ def _metadata(full: str, token: str) -> _Repo:
     return repo
 
 
-def _outstanding(rows: list[_Row], owner: str, cache: dict[str, _Repo | None],
+def _outstanding(rows: list[_Row], cache: dict[str, _Repo | None],
                  token: str) -> tuple[dict[int, dict[str, str]], str]:
     error = ""
     pending: dict[int, dict[str, str]] = defaultdict(dict)
     configured = {repo.id for repo in cache.values() if repo}
     for row in rows:
         full, resource = _address(row.kind, row.url)
-        if full.split("/")[1] != row.repo.lower() or (full not in cache and full.split("/")[0] != owner.lower()):
+        if full.split("/")[1] != row.repo.lower():
             raise ValueError("wrong saved repository")
         if full not in cache:
             try:
@@ -212,7 +212,7 @@ def measure(owner: str, repos: Sequence[str], bucket: str, check_id: str, now: d
     history_error = ""
     try:
         since, saved = _checkpoint(bucket, check_id, now)
-        pending, history_error = _outstanding(saved, owner, cache, token)
+        pending, history_error = _outstanding(saved, cache, token)
     except Exception as exc:  # noqa: BLE001 - no public scan can vouch for missing history
         history_error = failure_location(exc)
         since, pending = now - FIRST_LOOKBACK, {}
