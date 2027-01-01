@@ -460,6 +460,77 @@ def test_a_unit_that_shows_a_credential_to_other_users_is_a_finding_that_never_r
     assert SECRET not in secrets.detail + document.model_dump_json() + capsys.readouterr().out
 
 
+def command(text: str, name: str = "ExecStart") -> str:
+    """As ``systemctl show --timestamp=unix`` of systemd 255 prints one command; it keeps no outer quotes."""
+    return (f"{name}={{ path=/opt/example/bin/worker ; argv[]=/opt/example/bin/worker {text} ; ignore_errors=no ; "
+            "start_time=[@1700000000] ; stop_time=[n/a] ; pid=7 ; code=(null) ; status=0/0 }")
+
+
+@pytest.mark.parametrize("text", [
+    f"--token {SECRET}",
+    f"--api-key {SECRET} --quiet",
+    f"-password {SECRET}",
+    f"--api-key={SECRET}",
+    f"--env=API_KEY={SECRET}",
+    f"-c export GITHUB_TOKEN='{SECRET}'; exec worker",
+    f"--url postgresql://app:{SECRET}@db.example/app",
+    f"--url=https://api.example/v1?size=9&access_token={SECRET}",
+    f"-c first\n\nGITHUB_TOKEN={SECRET} worker",  # an argument with line breaks, printed as it is
+])
+@pytest.mark.parametrize("name", ["ExecStart", "ExecStopPost"])
+def test_a_credential_on_a_command_line_is_found_and_never_repeated(
+    host: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], text: str, name: str,
+) -> None:
+    shown = "\n".join([RUNNING, command("--quiet"), command("first", name), command(text, name), command(text, "ExecReload")])
+    recorded(monkeypatch, "example-worker@one.service\nexample-job.service", "", shown + "\n\n" + FINISHED)
+    document, measured, secrets = box_units.read_units(CONFIG, NOW)
+    assert (measured.state, secrets.state) == ("ok", "attention")
+    assert secrets.detail == "example-worker@one.service: credential on a command line"
+    _ = box_units.measure(CONFIG, NOW, publish=False)
+    assert SECRET not in secrets.detail + document.model_dump_json() + capsys.readouterr().out
+
+
+@pytest.mark.parametrize("text", [
+    "--key-file /run/example/key --token-file x --bypass x",
+    "-c TOKEN=$(read it) worker",
+    '-c export API_KEY="$(read it)"; API_TOKEN=`read` worker --token "$API_KEY"',
+    "NAME_TOKEN=/run/example/token",
+    "--api-token ROUTER_CONSUMER_EXAMPLE",  # a pointer key of the config, spelled as an option
+    "--env=ROUTER_CREDENTIAL_SECRET=ROUTER_CONSUMER_EXAMPLE",
+    "--token --quiet",
+    "--quiet --token",
+    "--unit=example-token other",
+    '-c GITHUB_TOKEN=none; CODEX_KEY="sk-$EXAMPLE_API_KEY" DB_PASSWORD="sk-$DB_PASS" worker',
+    "-c printf A_TOKEN=%s\\\\nB_TOKEN=%s\\\\n $a $b",
+    "--url postgresql://app:${DB_PASS}@db.example/app",
+])
+def test_a_command_line_without_a_literal_credential_is_no_finding(
+    host: None, monkeypatch: pytest.MonkeyPatch, text: str,
+) -> None:
+    recorded(monkeypatch, "example-worker@one.service", "", RUNNING + "\n" + command(text))
+    _, measured, secrets = box_units.read_units(CONFIG, NOW)
+    assert (measured.state, secrets.state, secrets.detail) == ("ok", "ok", "no unit holds a credential")
+
+
+@pytest.mark.parametrize("line", ["ExecStart=anything", "ExecStart={ path=/a ; argv[]=/a ; flags= ; status=0/0 }"])
+def test_a_command_line_that_is_not_understood_is_unknown_and_not_healthy(
+    host: None, monkeypatch: pytest.MonkeyPatch, line: str,
+) -> None:
+    recorded(monkeypatch, "example-worker@one.service", "", f"{RUNNING}\n{line}\n{line}")
+    _, measured, secrets = box_units.read_units(CONFIG, NOW)
+    assert (measured.state, secrets.state) == ("ok", "unknown")
+    assert secrets.detail == "not measured: example-worker@one.service: ExecStart= not parsed"
+
+
+def test_a_command_line_that_never_ends_does_not_swallow_the_next_unit(
+    host: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shown = RUNNING + "\nExecStart={ path=/a ; argv[]=/a\n\n" + FINISHED
+    recorded(monkeypatch, "example-worker@one.service\nexample-job.service", "", shown)
+    _, measured, secrets = box_units.read_units(CONFIG, NOW)
+    assert (measured.state, secrets.state) == ("unknown", "unknown")
+
+
 def test_two_environment_files_are_both_read(host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     first, second = tmp_path / "first.env", tmp_path / "second.env"
     first.write_text("A=1\n", encoding="utf-8")

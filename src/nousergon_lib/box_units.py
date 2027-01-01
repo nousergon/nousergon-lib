@@ -28,8 +28,10 @@ its instances are kept. ``show`` writes its timestamps as ``@<seconds>``, but no
 stays a local date whatever ``--timestamp`` says. So that one comes from ``list-timers``, in microseconds.
 
 A second measurement, ``unit-secrets``, is ``attention`` when a unit holds a literal credential where others can
-read it: in ``Environment=``, which ``systemctl show`` prints to every local user, or in an ``EnvironmentFile`` that
-other users can read. A literal credential is a URL with its password, or a value under a key that names one
+read it: in ``Environment=`` or on a command line (``ExecStart=`` and its five siblings), which ``systemctl show``
+prints to every local user, or in an ``EnvironmentFile`` that other users can read. On a command line that is
+``KEY=value``, ``--key=value``, ``--key value`` or a URL with its password; a value that a shell or systemd fills in
+(``$VAR``, ``$(command)``) and ``none`` are not. A literal credential is a URL with its password, or a value under a key that names one
 (ending in TOKEN, SECRET, SECRET_KEY, ACCESS_KEY, API_KEY, PRIVATE_KEY, PASSWORD, PASSWD, PASS or DSN) that is not a
 pointer. A pointer is a path, an SSM or ARN name or a reference (``$VAR``, a ``%`` specifier). A key whose value is
 the bare name of a credential that the job looks up (``EXAMPLE_CREDENTIAL_SECRET=ROUTER_CONSUMER_X``) is listed in
@@ -79,18 +81,25 @@ from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.host_release import CommandFailed, run_command, template
 from nousergon_lib.run_check import Measurement, run_check
 
+#: A unit's command lines, each written once per command: ``ExecStart={ path=… ; argv[]=… ; ignore_errors=no ; … }``.
+COMMANDS = ("ExecStartPre", "ExecStart", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost")
 #: The properties read for every unit, in one call.
 PROPERTIES = (
     "Id", "LoadState", "ActiveState", "SubState", "Result", "UnitFileState", "InvocationID", "TriggeredBy",
     "ActiveEnterTimestamp", "StateChangeTimestamp", "ExecMainStartTimestamp", "ExecMainExitTimestamp",
     "CPUUsageNSec", "MemoryCurrent", "TasksCurrent", "NRestarts", "ControlGroup",
-    "Environment", "EnvironmentFiles", "User",
+    "Environment", "EnvironmentFiles", "User", *COMMANDS,
 )
-#: The one property systemd writes once per value: ``EnvironmentFiles=<path> (ignore_errors=yes|no)``.
-REPEATED = frozenset({"EnvironmentFiles"})
+#: The properties systemd writes once per value, such as ``EnvironmentFiles=<path> (ignore_errors=yes|no)``.
+REPEATED = frozenset({"EnvironmentFiles", *COMMANDS})
+#: How systemd ends a command. An argument can hold a line break, so the line alone does not end it.
+COMMAND_STARTS = tuple(f"{name}={{ path=" for name in COMMANDS)
+COMMAND_END = re.compile(r" ; status=\S* \}$")
 #: A key that names a credential, by its end only: ``GITHUB_TOKEN`` is one, ``GITHUB_TOKEN_FILE`` is a pointer.
 CREDENTIAL_SUFFIX = r"(?:TOKEN|SECRET|SECRET_KEY|ACCESS_KEY|API_KEY|PRIVATE_KEY|PASSWORD|PASSWD|PASS|DSN)"
 SECRET_KEY = re.compile(CREDENTIAL_SUFFIX + "$", re.IGNORECASE)
+#: An option whose last word names a credential: ``--api-key`` is one, ``--bypass`` and ``--token-file`` are not.
+SECRET_OPTION = re.compile(r"^-(?:[^=]*[-_.])?" + CREDENTIAL_SUFFIX.replace("_", "[-_]") + "$", re.IGNORECASE)
 # Look ahead so a pointer containing another assignment cannot hide that assignment.
 LOG_VALUE = re.compile(CREDENTIAL_SUFFIX + r"""(?:\\?['"])?\s*[:=]\s*(?=((?:"[^"]*"|'[^']*')(?=[\s,;}\]]|$)|\S+))""",
                        re.IGNORECASE)
@@ -99,6 +108,9 @@ URL_PASSWORD = re.compile(r"://[^/\s:@]*:[^\s@]+@")
 #: A value that points at a secret rather than holding it: a path, an SSM or ARN name, or a variable or systemd
 #: specifier reference. A bare name in capitals is not one: ``GITHUB_TOKEN=ABC123DEF`` is a literal token.
 POINTER = re.compile(r"^(?:/|\./|~/|ssm:|arn:|\$\{?\w+\}?$|%[a-zA-Z]$)")
+#: A value on a command line that is no secret: another option, what a shell or ``printf`` fills in (``$VAR``,
+#: ``sk-$VAR``, ``$(command)``, ``%s``), or the word a script uses for no credential.
+NO_LITERAL = re.compile(r"^(?:-|\$|`|%s|none$)|\$[A-Za-z_({$]", re.IGNORECASE)
 #: What reading a directory's access ACL raises when it has none: none is set, or its filesystem (ramfs) holds none.
 NO_ACL = frozenset({errno.ENODATA, errno.EOPNOTSUPP, errno.ENOTSUP})
 #: What systemd and the kernel write for a value they do not give.
@@ -315,7 +327,14 @@ def _blocks(answer: str) -> list[dict[str, str]]:
     """``systemctl show`` split into one mapping per unit; a repeated key is no answer at all."""
     blocks: list[dict[str, str]] = []
     current: dict[str, str] = {}
-    for line in [*answer.splitlines(), ""]:
+    lines = iter([*answer.splitlines(), ""])
+    for line in lines:
+        if line.startswith(COMMAND_STARTS):
+            while not COMMAND_END.search(line):
+                more = next(lines, None)
+                if more is None:
+                    raise ValueError("a command line does not end")
+                line += " " + more  # noqa: PLW2901 - the rest of the same value
         if not line.strip():
             if current:
                 blocks.append(current)
@@ -331,13 +350,37 @@ def _blocks(answer: str) -> list[dict[str, str]]:
     return blocks
 
 
+def _literal(key: str, value: str, pointer_keys: frozenset[str]) -> bool:
+    """Whether a key names a credential and its value is one, not a pointer to it."""
+    return bool(SECRET_KEY.search(key) and value and key not in pointer_keys and not POINTER.match(value))
+
+
 def _holds_credential(pairs: Iterable[str], pointer_keys: frozenset[str]) -> bool:
     """Whether any ``KEY=value`` holds a literal credential. The values are compared here and never kept."""
     for pair in pairs:
         key, _, value = pair.partition("=")
-        if URL_PASSWORD.search(value):
+        if URL_PASSWORD.search(value) or _literal(key, value, pointer_keys):
             return True
-        if SECRET_KEY.search(key) and value and key not in pointer_keys and not POINTER.match(value):
+    return False
+
+
+def _command_holds_credential(line: str, pointer_keys: frozenset[str]) -> bool:
+    """The same for one command, as systemd prints it: its words joined by spaces, with quotes only inside a word."""
+    _, start, rest = line.partition("argv[]=")
+    command, end, _ = rest.rpartition(" ; ignore_errors=")
+    if not start or not end:
+        raise ValueError("not a command")
+    words = command.split()
+    if any(not found[0].split(":", 2)[2].startswith("$") for word in words for found in URL_PASSWORD.finditer(word)):
+        return True
+    pairs = [(word, value) for word, value in zip(words, words[1:]) if SECRET_OPTION.match(word)]
+    # Each ``=`` may be the one behind the key, as in ``--env=API_TOKEN=x`` or ``https://host/?token=x``.
+    pairs += [(word[:at.start()], word[at.end():]) for word in words for at in re.finditer("=", word)]
+    pointers = frozenset(key.upper() for key in pointer_keys)
+    for before, after in pairs:
+        key = re.split(r"[=?&\"']", before.lstrip("-"))[-1].replace("-", "_").upper()
+        value = after.strip("\"';")
+        if not NO_LITERAL.search(value) and _literal(key, value, pointers):
             return True
     return False
 
@@ -392,8 +435,8 @@ def _unreached(path: str, owners: frozenset[int]) -> str | None:
 def _secret_findings(values: Mapping[str, str], pointer_keys: frozenset[str]) -> tuple[list[str], list[str]]:
     """What in one unit exposes a credential, by kind only, and what could not be measured, by path and reason.
 
-    A literal credential in ``Environment=`` is a finding whatever any file's mode: ``systemctl show`` prints it to
-    every local user. One in an environment file that others can read is one too. An absent file exposes nothing,
+    A literal credential in ``Environment=`` or on a command line is a finding whatever any file's mode:
+    ``systemctl show`` prints both to every local user. One in an environment file that others can read is one too. An absent file exposes nothing,
     whether or not the unit may start without it."""
     found: list[str] = []
     problems: list[str] = []
@@ -402,6 +445,15 @@ def _secret_findings(values: Mapping[str, str], pointer_keys: frozenset[str]) ->
             found.append("credential in Environment=")
     except ValueError:
         problems.append("Environment= not parsed")
+    exposed = False
+    for name in COMMANDS:
+        try:
+            for line in filter(None, values.get(name, "").splitlines()):
+                exposed = _command_holds_credential(line, pointer_keys) or exposed
+        except ValueError:
+            problems.append(f"{name}= not parsed")
+    if exposed:
+        found.append("credential on a command line")
     for line in values.get("EnvironmentFiles", "").splitlines():
         path, _, _ = line.strip().partition(" (")
         if not path:
