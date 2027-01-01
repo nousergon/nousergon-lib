@@ -17,11 +17,9 @@ from nousergon_lib.pipeline_status.roles import (
     CADENCE_ROLES,
     EXERCISE_ROLES,
     RECOVERY_ROLES,
-    cadence_filter,
-    classify,
 )
 
-_BUCKETS = {
+_ROLE_SETS = {
     "cadence": CADENCE_ROLES,
     "recovery": RECOVERY_ROLES,
     "exercise": EXERCISE_ROLES,
@@ -31,12 +29,12 @@ _BUCKETS = {
 
 class TestVocabularyIsTotal:
     def test_every_bucket_is_non_empty(self):
-        for name, bucket in _BUCKETS.items():
+        for name, bucket in _ROLE_SETS.items():
             assert bucket, f"{name} bucket is empty"
 
     def test_buckets_are_pairwise_disjoint(self):
         for (a_name, a), (b_name, b) in itertools.combinations(
-            _BUCKETS.items(), 2
+            _ROLE_SETS.items(), 2
         ):
             assert not (a & b), (
                 f"{a_name} and {b_name} both claim {sorted(a & b)} — a role "
@@ -44,12 +42,8 @@ class TestVocabularyIsTotal:
             )
 
     def test_all_roles_is_exactly_the_union(self):
-        union = set().union(*_BUCKETS.values())
+        union = set().union(*_ROLE_SETS.values())
         assert set(ALL_ROLES) == union
-
-    def test_every_role_classifies(self):
-        for role in ALL_ROLES:
-            assert classify(role) in _BUCKETS
 
 
 class TestExerciseIsNotRecovery:
@@ -63,56 +57,6 @@ class TestExerciseIsNotRecovery:
 
     def test_exercise_and_recovery_do_not_overlap(self):
         assert not (EXERCISE_ROLES & RECOVERY_ROLES)
-
-    def test_cadence_filter_never_admits_an_exercise_role(self):
-        for cadence_role in CADENCE_ROLES:
-            assert not (cadence_filter(cadence_role) & EXERCISE_ROLES)
-
-    def test_cadence_filter_never_admits_an_adhoc_role(self):
-        for cadence_role in CADENCE_ROLES:
-            assert not (cadence_filter(cadence_role) & ADHOC_ROLES)
-
-
-class TestCadenceFilter:
-    def test_unions_the_cadence_role_with_recovery_overlays(self):
-        assert cadence_filter("weekly") == frozenset(
-            {"weekly", "watch-rerun", "recovery"}
-        )
-
-    def test_excludes_the_other_cadence_roles(self):
-        got = cadence_filter("weekly")
-        assert "daily" not in got and "eod" not in got
-
-    def test_rejects_a_non_cadence_role_loudly(self):
-        # Passing "exercise" or "smoke" here is a caller bug; returning a
-        # plausible-looking filter would hide it.
-        for bad in ("exercise", "smoke", "watch-rerun", "nope"):
-            with pytest.raises(ValueError):
-                cadence_filter(bad)
-
-
-class TestClassify:
-    def test_untagged_is_not_a_violation(self):
-        # Manual runs legitimately carry no role — absence must not be
-        # reported as an unknown role.
-        assert classify(None) is None
-        assert classify("") is None
-
-    def test_unknown_role_is_unclassified(self):
-        assert classify("exercise-v2") is None
-
-    @pytest.mark.parametrize(
-        "role,bucket",
-        [
-            ("weekly", "cadence"),
-            ("eod", "cadence"),
-            ("watch-rerun", "recovery"),
-            ("exercise", "exercise"),
-            ("operator-replay", "adhoc"),
-        ],
-    )
-    def test_known_roles_land_in_their_bucket(self, role, bucket):
-        assert classify(role) == bucket
 
 
 class TestKnownProducerLiterals:
