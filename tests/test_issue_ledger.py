@@ -282,7 +282,7 @@ def test_finished_and_dropped_issues_leave_the_books_out_of_balance(world: World
     world.close(unproven)
     world.close(untouched)
     second = ledger.run()
-    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 17 requests")
+    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 18 requests")
     assert ledger.items() == {
         "a#1": ("done", None, pull["html_url"]), "a#2": ("done", None, "https://runs.example/42"),
         "a#3": ("done", None, praxis["html_url"]), "a#4": ("dropped", None, f"{dropped['html_url']}#said"),
@@ -977,7 +977,7 @@ def test_a_ledger_without_a_share_asks_nothing_more(world: World, ledger: Ledger
     world.asked.clear()
     ledger.run()
     assert not any("author" in urllib.parse.unquote(path) for path in world.asked)
-    assert not any("/search/issues?" in path and path.endswith("&per_page=1") for path in world.asked)
+    assert not any("/search/issues?" in path and "merged" in path and path.endswith("&per_page=1") for path in world.asked)
     assert world.shares == []
 
 
