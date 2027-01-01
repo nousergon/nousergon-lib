@@ -1,6 +1,6 @@
 """
 Unit tests for ``nousergon_lib.health`` — the consolidated module-health
-enrichment writer/reader: one copy in place of the per-module versions.
+enrichment writer: one copy in place of the per-module versions.
 
 Two contracts are pinned:
 
@@ -9,10 +9,8 @@ Two contracts are pinned:
    the structural invariant that a run with an absent *required* deliverable
    can NEVER be ``"ok"`` (it is ``"failed"``), regardless of warnings.
 
-2. :func:`write_health` → :func:`read_health` — a round-trip through a fake
-   in-memory S3 client (no live S3, no moto needed), asserting the canonical
-   eight legacy keys + the new ``deliverables`` field survive the write/read,
-   and that the derived status is what lands on the wire.
+2. :func:`write_health` — the JSON stored in the in-memory S3 client
+   matches the returned payload, including the derived status.
 """
 
 from __future__ import annotations
@@ -28,11 +26,9 @@ from nousergon_lib.health import (
     STATUSES,
     Deliverable,
     build_health_payload,
-    check_upstream_health,
     derive_status,
     health_key,
     missing_required,
-    read_health,
     verify_fresh_s3,
     write_health,
 )
@@ -41,13 +37,7 @@ from nousergon_lib.health import (
 
 
 class _FakeS3:
-    """Minimal in-memory S3 double supporting ``put_object`` / ``get_object``.
-
-    Bodies are stored as bytes; ``get_object`` returns a dict whose
-    ``"Body"`` has a ``.read()`` returning those bytes — matching the shape
-    :func:`read_health` consumes. ``get_object`` on a missing key raises, so
-    the reader's "collapse to None" path is exercised too.
-    """
+    """In-memory S3 double for writes and artifact verification."""
 
     def __init__(self) -> None:
         self.store: dict[tuple[str, str], bytes] = {}
@@ -59,13 +49,6 @@ class _FakeS3:
             {"Bucket": Bucket, "Key": Key, "ContentType": ContentType}
         )
         self.store[(Bucket, Key)] = Body
-
-    def get_object(self, *, Bucket, Key):
-        try:
-            body = self.store[(Bucket, Key)]
-        except KeyError as exc:
-            raise KeyError(f"no such key s3://{Bucket}/{Key}") from exc
-        return {"Body": _Body(body)}
 
     def head_object(self, *, Bucket, Key):
         if (Bucket, Key) not in self.store:
@@ -79,14 +62,6 @@ class _NotFoundError(Exception):
     def __init__(self, bucket: str, key: str) -> None:
         super().__init__(f"no such key s3://{bucket}/{key}")
         self.response = {"Error": {"Code": "404"}}
-
-
-class _Body:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-
-    def read(self) -> bytes:
-        return self._data
 
 
 # ── Deliverable helpers ──────────────────────────────────────────────────────
@@ -252,17 +227,11 @@ def test_write_read_round_trip():
         }
     ]
 
-    got = read_health("predictor_inference", s3_client=s3)
-    assert got == written
     raw = json.loads(s3.store[(DEFAULT_HEALTH_BUCKET, "health/predictor_inference.json")])
+    assert raw == written
     assert raw["module"] == "predictor_inference"
     assert raw["summary"] == {"rows": 512}
     assert len(raw["deliverables"]) == 2
-
-
-def test_read_missing_returns_none():
-    s3 = _FakeS3()
-    assert read_health("nope", s3_client=s3) is None
 
 
 def test_write_derives_failed_and_nulls_last_success_on_missing_required():
@@ -276,7 +245,8 @@ def test_write_derives_failed_and_nulls_last_success_on_missing_required():
     )
     assert written["status"] == "failed"
     assert written["last_success"] is None
-    assert read_health("research", s3_client=s3)["status"] == "failed"
+    raw = json.loads(s3.store[(DEFAULT_HEALTH_BUCKET, health_key("research"))])
+    assert raw["status"] == "failed"
 
 
 def test_write_never_raises_on_s3_failure():
@@ -293,65 +263,6 @@ def test_write_never_raises_on_s3_failure():
         s3_client=_Boom(),
     )
     assert payload["status"] == "ok"
-
-
-# ── check_upstream_health ────────────────────────────────────────────────────
-
-
-def test_check_upstream_health_unknown_stale_and_fresh():
-    s3 = _FakeS3()
-    # fresh: written just now with last_success populated
-    write_health(
-        module_name="data",
-        deliverables=[_req(True)],
-        run_date="2026-07-05",
-        duration_seconds=1.0,
-        s3_client=s3,
-    )
-    # stale: a failed stamp (last_success = None) → treated as stale
-    write_health(
-        module_name="research",
-        deliverables=[_req(False)],
-        run_date="2026-07-05",
-        duration_seconds=1.0,
-        s3_client=s3,
-    )
-
-    result = check_upstream_health(
-        ["data", "research", "predictor"], s3_client=s3, max_age_hours=48
-    )
-
-    assert result["data"]["status"] == "ok"
-    assert result["data"]["stale"] is False
-    assert result["data"]["age_hours"] >= 0
-
-    assert result["research"]["status"] == "failed"
-    assert result["research"]["stale"] is True  # last_success None → age -1
-
-    assert result["predictor"] == {"status": "unknown", "age_hours": -1, "stale": True}
-
-
-def test_check_upstream_health_flags_old_stamp_as_stale():
-    s3 = _FakeS3()
-    stale_payload = {
-        "module": "data",
-        "status": "ok",
-        "last_success": datetime(2020, 1, 1, tzinfo=timezone.utc).isoformat(),
-        "run_date": "2020-01-01",
-        "duration_seconds": 1.0,
-        "summary": {},
-        "warnings": [],
-        "error": None,
-        "deliverables": [],
-    }
-    s3.store[(DEFAULT_HEALTH_BUCKET, "health/daily_data.json")] = json.dumps(
-        stale_payload
-    ).encode("utf-8")
-
-    result = check_upstream_health(["data"], s3_client=s3, max_age_hours=48)
-    assert result["data"]["status"] == "ok"
-    assert result["data"]["stale"] is True  # years old
-    assert result["data"]["age_hours"] > 48
 
 
 # ── verify_fresh_s3 ─────────────────────────────────────────────────────────
