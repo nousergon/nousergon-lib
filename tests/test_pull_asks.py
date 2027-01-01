@@ -14,10 +14,12 @@ from zoneinfo import ZoneInfo
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
 from nousergon_lib import pull_asks
 from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV
+from nousergon_lib.github_http import GitHubApiFault
 
 BUCKET = "example-bucket"
 ARGS = ["--owner", "acme", "--label", "ask:merge", "--reviewer", "reviewer", "--bucket", BUCKET,
@@ -280,7 +282,7 @@ def test_a_bad_date_hides_an_ask_or_utc_shows_tomorrows_ask_early(github: Replie
     add_issue(github, 7)
     add_issue(github, 10, created="2026-01-02T00:00:01Z")
     put_asks(now - timedelta(hours=1), [{**ASK, "number": 10, "due": "bad"}, ASK, {**ASK, "number": 8, "due": "2026-01-02"}])
-    with patch.object(pull_asks, "datetime") as clock:
+    with patch.object(pull_asks, "datetime", wraps=datetime) as clock:
         clock.now.return_value = now
         result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now, "issues")
     assert result.detail == "2 asks, 1 ready"
@@ -298,7 +300,7 @@ def test_time_spent_reading_pulls_distorts_the_age_of_asks(github: Replies, age:
     read_at = datetime.now(UTC)
     started = read_at - timedelta(minutes=10)
     put_asks(read_at - age, [ASK])
-    with patch.object(pull_asks, "datetime") as clock:
+    with patch.object(pull_asks, "datetime", wraps=datetime) as clock:
         clock.now.return_value = read_at
         result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, started, "issues")
     assert result.state == state
@@ -350,6 +352,9 @@ def test_a_merge_only_run_reads_the_bucket(github: Replies) -> None:
     ("Closes acme/widgets#5", MERGE, MERGE),
     ("Closes #5", None, None),
     ("Closes #404", None, None),
+    ("Resolves #404, fixes https://github.com/acme/widgets/issues/5", MERGE, MERGE),
+    ("Your step: A question for www.example.com is answered.", None, None),
+    ("Your step: A question for owner@example.com is answered.", None, None),
     (f"<!-- {MERGE} -->", None, None),
     ("Your step: Prices stop.", None, None),
     ("Your step: With acme/widgets#9 it is so that a wrong price stops the order.", None, None),
@@ -375,9 +380,9 @@ def test_an_ask_loses_its_command_or_a_later_priority_comes_first(github: Replie
     put_asks(datetime.now(UTC), [ASK, {**ASK, "number": 8}])
     _ = pull_asks.main(WITH_ASKS)
     rows = published("rows")["rows"]
-    assert [row["item"] for row in rows] == ["widgets#2", "widgets#1", "widgets#8", "widgets#7"]
-    assert rows[2]["say"] is None
-    assert (rows[3]["say"], rows[3]["step"], rows[3]["command"], rows[3]["link"]) == (
+    assert [row["item"] for row in rows] == ["widgets#8", "widgets#2", "widgets#7", "widgets#1"]
+    assert rows[0]["say"] is None
+    assert (rows[2]["say"], rows[2]["step"], rows[2]["command"], rows[2]["link"]) == (
         run.removeprefix("Your step: "), "command", "bash ~/keys.sh", "https://example.com/keys.sh")
 
 
@@ -388,3 +393,18 @@ def test_an_item_without_a_sentence_waits_unseen_for_ever(github: Replies, hours
     github[PULL]["body"] = None
     _ = pull_asks.main(ARGS)
     assert published("latest")["status"] == status
+
+
+def test_a_fault_of_github_turns_every_sentence_off(github: Replies, monkeypatch: pytest.MonkeyPatch) -> None:
+    github[PULL]["body"] = "Closes #5"
+    reply = pull_asks.api_json
+
+    def api(method: str, path: str, token: str) -> tuple[object, str]:
+        if path.endswith("/issues/5"):
+            raise GitHubApiFault(path, 404, "gone for now", Message(), None)
+        return reply(method, path, token)
+
+    monkeypatch.setattr(pull_asks, "api_json", api)
+    assert pull_asks.main(ARGS) == 1
+    with pytest.raises(ClientError):
+        published("rows")

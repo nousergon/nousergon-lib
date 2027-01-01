@@ -36,7 +36,8 @@ from krepis.strict_config import json_document
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool, StrictInt
 
 from nousergon_lib.fleet_check_result import failure_location
-from nousergon_lib.github_http import GITHUB_API, api_json
+from nousergon_lib.github_http import GITHUB_API, GitHubApiFault, api_json
+from nousergon_lib.issue_ledger import closed_by
 from nousergon_lib.redline.approval import approved, reviews_of
 from nousergon_lib.review_request import Get, Name, Sha, pages
 from nousergon_lib.run_check import (
@@ -58,8 +59,7 @@ STEP = re.compile(r"^Your step:[ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
 COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULTILINE)
 LINK = re.compile(r"^Your link:[ \t]*(https://[^\s<>()]+)[ \t]*$", re.MULTILINE)
 #: What a sentence for the owner never holds: markup, an address or the number of an issue.
-CODE = re.compile(r"[`\[\]<>*|]|://|#\d")
-CLOSES = re.compile(r"\bcloses:?\s+([A-Za-z0-9-]+/[A-Za-z0-9._-]+)?#(\d+)\b", re.IGNORECASE)
+CODE = re.compile(r"[`\[\]<>*|@]|://|\bwww\.|#\d", re.IGNORECASE)
 REPOSITORY = re.compile(r"^[A-Za-z0-9-]+/(?!\.{1,2}\Z)[A-Za-z0-9._-]+\Z")
 
 
@@ -249,9 +249,10 @@ def _issue(get: Get, repo: str, number: int) -> _Issue | None:
     try:
         return _Issue.model_validate(get(f"/repos/{repo}/issues/{number}")[0])
     except urllib.error.HTTPError as exc:
-        if exc.code in (403, 404):
-            return None
-        raise
+        # A fault of GitHub's is no answer about rights, and must not turn a complete list into one without sentences.
+        if isinstance(exc, GitHubApiFault) or exc.code not in (403, 404):
+            raise
+        return None
 
 
 def _rank(labels: Sequence[_Label]) -> int:
@@ -304,12 +305,11 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
     if "complexity:low" not in labels and not approved(reviews_of(get, repo, number), sha, reviewer):
         return "missing review"
     body = _plain(pull.body)
-    named = CLOSES.search(body)
-    closes = _issue(get, named[1] or repo, int(named[2])) if named else None
-    say = _say(body) or (_say(_plain(closes.body)) if closes else None)
+    closes = [issue for key in sorted(closed_by(body, repo)) if (issue := _issue(get, *key))]
+    say = next((text for one in [pull.body, *(issue.body for issue in closes)] if (text := _say(_plain(one)))), None)
     since = _since(get, repo, number, label)
     line = re.search(r"^[ \t]*Merge: Brian red line ([0-9]+)\b", body, re.MULTILINE)
-    return _rank([*pull.labels, *(closes.labels if closes else [])]), datetime.fromisoformat(since), {
+    return _rank([*pull.labels, *(name for issue in closes for name in issue.labels)]), datetime.fromisoformat(since), {
         "kind": "merge", "item": f"{repo.partition('/')[2]}#{number}", "url": pull.html_url, "title": pull.title,
         "say": say, "link": None, "why": _why(body), "red_line": int(line[1]) if line else None, "step": "command" if failed else "button",
         "command": _command(repo, number, sha, failed), "since": since,
@@ -348,7 +348,6 @@ def _asks(get: Get, bucket: str, check_id: str) -> Iterator[tuple[int, datetime,
 def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, publish: bool,
             now: datetime, with_asks: str | None = None) -> list[Measurement]:
     found: list[tuple[int, datetime, dict[str, object]]] = []
-    asked: list[tuple[int, datetime, dict[str, object]]] = []
     counts: Counter[str] = Counter()
     try:
         token = os.environ["GITHUB_TOKEN"]
@@ -368,12 +367,12 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
         if with_asks is not None:
             if with_asks == check_id or not re.fullmatch(r"[A-Za-z0-9._-]+", with_asks):
                 raise ValueError("expected a separate open asks check id")
-            asked = list(_asks(get, bucket, with_asks))
-            counts["asks"] = len(asked)
+            found.extend(_asks(get, bucket, with_asks))
+            counts["asks"] = len(found) - counts["ready"]
     except Exception as exc:  # noqa: BLE001 - keep the last complete rows
         state, detail = "unknown", f"owner list could not be read: {failure_location(exc)}"
     else:
-        ordered = [*sorted(found, key=lambda one: one[:2]), *sorted(asked, key=lambda one: one[:2])]
+        ordered = sorted(found, key=lambda one: one[:2])
         store_rows(check_id, [row for _, _, row in ordered], bucket=bucket, now=now, publish=publish)
         unsaid = [(since, row["item"]) for _, since, row in ordered if row["say"] is None]
         late = any(since < now - timedelta(hours=UNSAID_HOURS) for since, _ in unsaid)
