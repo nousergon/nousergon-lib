@@ -127,7 +127,7 @@ where = ["src"]
 # The closed list of data files this public package ships: no wildcards, so a new
 # file ships only once it is named here (tests/test_cost_gate_no_leak.py). None
 # holds a deployment's settings: a loader reads those from a path the operator gives.
-"nousergon_lib" = ["commit-msg", "principles/config.yaml", "principles/rules.semgrep.yaml", "publication.toml", "py.typed", "review-rubric.md", "secret-rules.toml"]
+"nousergon_lib" = ["commit-msg", "principles/config.yaml", "principles/rules.semgrep.yaml", "publication.toml", "py.typed", "review-rubric.md", "secret-rules.toml", "systemd/repo-lines.timer"]
 "nousergon_lib.contracts" = [
     "apply_audit.schema.json",
     "arena_cycle.schema.json",

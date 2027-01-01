@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule the repo-lines check
+
+[Timer]
+OnCalendar=*-*-* 09:03:00 UTC
+Persistent=yes
+Unit=lib-monitor@repo-lines.service
+
+[Install]
+WantedBy=timers.target
