@@ -28,7 +28,7 @@ RUNS = f"{REPO}/actions/runs"
 PULL = f"{REPO}/pulls/1"
 URL = "https://github.com/acme/widgets"
 SINCE = "2026-01-02T00:00:00Z"
-SAY = "Merge the new price check, so that a wrong price stops the order."
+SAY = "A wrong price stops the order."
 MERGE = f"Your step: {SAY}"
 DECIDE = "Decide which prices count, so that the report can go out."
 Replies = dict[str, Any]
@@ -131,7 +131,7 @@ def test_the_owner_gets_a_button_that_github_refuses(github: Replies) -> None:
                " && gh run watch 123 --repo acme/widgets --exit-status"
                f" && gh pr merge 1 --repo acme/widgets --squash --match-head-commit {SHA}")
     assert published("rows")["rows"] == [
-        {"kind": "merge", "item": "widgets#1", "url": f"{URL}/pull/1", "title": "Change", "say": SAY, "file": None,
+        {"kind": "merge", "item": "widgets#1", "url": f"{URL}/pull/1", "title": "Change", "say": SAY, "link": None,
          "why": "This helps.\n\nMore.", "red_line": 3, "step": "command", "command": command, "since": SINCE}]
     assert published("latest")["findings"] == []
 
@@ -270,7 +270,7 @@ def test_an_ask_due_today_disappears_without_a_pull_request(github: Replies) -> 
                    {**ASK, "number": 9, "outcome": "MET"}])
     assert pull_asks.main(WITH_ASKS) == 0
     assert published("rows")["rows"] == [
-        {"kind": "ask", "item": "widgets#7", "url": f"{URL}/issues/7", "title": "Decide", "say": DECIDE, "file": None,
+        {"kind": "ask", "item": "widgets#7", "url": f"{URL}/issues/7", "title": "Decide", "say": DECIDE, "link": None,
          "why": "", "red_line": None, "step": "open", "command": None, "since": None}]
     assert "1 asks, 0 ready" in published("latest")["summary"]
 
@@ -346,15 +346,14 @@ def test_a_merge_only_run_reads_the_bucket(github: Replies) -> None:
 
 
 @pytest.mark.parametrize(("own", "closed", "say"), [
-    (f"Text\r\n{MERGE}\r\nCloses #5", "Your step: Merge something older, so that it is gone.", MERGE),
+    (f"Text\r\n{MERGE}\r\nCloses #5", "Your step: Something older is gone for good.", MERGE),
     ("Closes acme/widgets#5", MERGE, MERGE),
     ("Closes #5", None, None),
     ("Closes #404", None, None),
     (f"<!-- {MERGE} -->", None, None),
-    ("Your step: Merge it.", None, None),
-    ("Your step: Decide which of the two prices counts today.", None, None),
-    ("Your step: Merge acme/widgets#9, so that a wrong price stops the order.", None, None),
-    ("Your step: Merge the `price` check, so that a wrong price stops the order.", None, None),
+    ("Your step: Prices stop.", None, None),
+    ("Your step: With acme/widgets#9 it is so that a wrong price stops the order.", None, None),
+    ("Your step: With the `price` check it is so that a wrong price stops the order.", None, None),
 ])
 def test_the_owner_reads_a_raw_title_a_code_or_a_hidden_text(
         github: Replies, own: str, closed: str | None, say: str | None) -> None:
@@ -368,8 +367,8 @@ def test_the_owner_reads_a_raw_title_a_code_or_a_hidden_text(
 
 def test_an_ask_loses_its_command_or_a_later_priority_comes_first(github: Replies) -> None:
     run = "Your step: Run the key file, so that the old key stops working."
-    add_issue(github, 7, f"{run}\nYour command: `bash ~/keys.sh`\nYour file: https://example.com/keys.sh", "P1")
-    add_issue(github, 8, "Your step: Merge what an ask can never merge by itself.", "P0")
+    add_issue(github, 7, f"{run}\nYour command: `bash ~/keys.sh`\nYour link: https://example.com/keys.sh", "P1")
+    add_issue(github, 8, None, "P0")
     add_issue(github, 5, MERGE, "P0")
     add_pull(github, 2, body="Closes #5")
     github[f"{REPO}/issues/2/events"][0]["created_at"] = "2026-01-05T00:00:00Z"
@@ -378,7 +377,7 @@ def test_an_ask_loses_its_command_or_a_later_priority_comes_first(github: Replie
     rows = published("rows")["rows"]
     assert [row["item"] for row in rows] == ["widgets#2", "widgets#1", "widgets#8", "widgets#7"]
     assert rows[2]["say"] is None
-    assert (rows[3]["say"], rows[3]["step"], rows[3]["command"], rows[3]["file"]) == (
+    assert (rows[3]["say"], rows[3]["step"], rows[3]["command"], rows[3]["link"]) == (
         run.removeprefix("Your step: "), "command", "bash ~/keys.sh", "https://example.com/keys.sh")
 
 

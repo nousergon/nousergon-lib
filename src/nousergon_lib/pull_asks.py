@@ -6,11 +6,11 @@ The command in a row is for the owner to run. This check never writes to GitHub.
 ``step`` text for the owner comes from a line in the issue (an ask, or the issue that a pull request closes) or in the
 pull request itself, which wins::
 
-    Your step: Merge the new price check, so that a wrong price stops the order.
+    Your step: A wrong price stops the order.
     Your command: bash ~/Downloads/keys.sh
-    Your file: https://example.com/keys.sh
+    Your link: https://example.com/keys.sh
 
-It is one plain sentence that begins with what the owner does: "Merge ..." for a pull request, another verb for an ask.
+It is plain words without a code. For a pull request they say what works once it is in, for an ask what the owner does.
 Only an ask has the other two lines, and needs neither. A row without a good sentence has ``say`` null, so that a list
 for the owner leaves it out. The check names it, and asks for attention once it has waited for ``UNSAID_HOURS``.
 """
@@ -56,7 +56,7 @@ UNSAID_HOURS = 6
 PRIORITY = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 STEP = re.compile(r"^Your step:[ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
 COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULTILINE)
-FILE = re.compile(r"^Your file:[ \t]*(https://[^\s<>()]+)[ \t]*$", re.MULTILINE)
+LINK = re.compile(r"^Your link:[ \t]*(https://[^\s<>()]+)[ \t]*$", re.MULTILINE)
 #: What a sentence for the owner never holds: markup, an address or the number of an issue.
 CODE = re.compile(r"[`\[\]<>*|]|://|#\d")
 CLOSES = re.compile(r"\bcloses:?\s+([A-Za-z0-9-]+/[A-Za-z0-9._-]+)?#(\d+)\b", re.IGNORECASE)
@@ -236,12 +236,12 @@ def _plain(body: str | None) -> str:
     return re.sub(r"<!--.*?(?:-->|\Z)", "", (body or "").replace("\r\n", "\n"), flags=re.DOTALL)
 
 
-def _say(body: str, merge: bool) -> str | None:
+def _say(body: str) -> str | None:
     """The owner's sentence, or None when there is none that can be shown as it stands."""
     line = STEP.search(body)
     if line is None or not 20 <= len(line[1]) <= 240 or CODE.search(line[1]) or not line[1][0].isupper():
         return None
-    return line[1] if line[1].startswith("Merge ") is merge else None
+    return line[1]
 
 
 def _issue(get: Get, repo: str, number: int) -> _Issue | None:
@@ -306,12 +306,12 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
     body = _plain(pull.body)
     named = CLOSES.search(body)
     closes = _issue(get, named[1] or repo, int(named[2])) if named else None
-    say = _say(body, merge=True) or (_say(_plain(closes.body), merge=True) if closes else None)
+    say = _say(body) or (_say(_plain(closes.body)) if closes else None)
     since = _since(get, repo, number, label)
     line = re.search(r"^[ \t]*Merge: Brian red line ([0-9]+)\b", body, re.MULTILINE)
     return _rank([*pull.labels, *(closes.labels if closes else [])]), datetime.fromisoformat(since), {
         "kind": "merge", "item": f"{repo.partition('/')[2]}#{number}", "url": pull.html_url, "title": pull.title,
-        "say": say, "file": None, "why": _why(body), "red_line": int(line[1]) if line else None, "step": "command" if failed else "button",
+        "say": say, "link": None, "why": _why(body), "red_line": int(line[1]) if line else None, "step": "command" if failed else "button",
         "command": _command(repo, number, sha, failed), "since": since,
     }
 
@@ -335,11 +335,11 @@ def _asks(get: Get, bucket: str, check_id: str) -> Iterator[tuple[int, datetime,
         if due <= today:
             issue = _Issue.model_validate(get(f"/repos/{ask.repo}/issues/{ask.number}")[0])
             body = _plain(issue.body)
-            command, file = COMMAND.search(body), FILE.search(body)
+            command, link = COMMAND.search(body), LINK.search(body)
             yield _rank(issue.labels), issue.created_at, {
                 "kind": "ask", "item": f"{ask.repo.partition('/')[2]}#{ask.number}",
                 "url": f"https://github.com/{ask.repo}/issues/{ask.number}", "title": ask.title,
-                "say": _say(body, merge=False), "file": file[1] if file else None,
+                "say": _say(body), "link": link[1] if link else None,
                 "why": "", "red_line": None, "step": "command" if command else "open",
                 "command": command[1] if command else None, "since": None,
             }
