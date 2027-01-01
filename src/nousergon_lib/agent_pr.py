@@ -83,7 +83,7 @@ from nousergon_lib.merge_policy import Family, complexity_of, may_judge, review_
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
-from nousergon_lib.redline.approval import VOTES, comments_of, reviews_of, said_yes
+from nousergon_lib.redline.approval import VOTES, comments_of, lets_in, reviews_of, said_yes
 
 COMPONENT = "agent-pr"
 BASE = "main"
@@ -862,7 +862,9 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         # On a red line a person's PASS is not the independent review; their FAIL still holds the change.
         said = [(who, text) for who, text in _verdicts(repo, args.pull, apps)
                 if not lines or who in apps or not text.startswith("PASS")]
-        if not reviewed_at(head, said, lambda who: who in apps or may_judge(repo.repo, who)):
+        read_api, name = partial(repo.call, "GET"), repo.full_name
+        if not reviewed_at(head, said, lambda who: who in apps or may_judge(repo.repo, who)) and not (approver and lets_in(
+                reviews_of(read_api, name, args.pull), comments_of(read_api, name, args.pull), head, approver, apps, red_line=bool(lines))):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))

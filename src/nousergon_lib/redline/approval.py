@@ -11,7 +11,8 @@ per pull request: its number and head, the ``result`` and the findings.
 - ``needs_review``: ``--reviewer`` hasn't. :func:`~nousergon_lib.merge_policy.review_required` says which change
   needs it; a red line does too, and the owner is asked after it.
 - ``approved``: ``--approver`` approved it at this exact head, with a comment ``approve SHA``. Without a red line that
-  takes the place of the review, so a refused change isn't stuck; a red line needs both.
+  takes the place of the review. A red line needs both, unless the approval came after the reviewer refused this same
+  head: then the approver knew of the refusal and overrules it. :func:`lets_in` holds this rule, for the merge bot too.
 - ``needs_approval``: a red line without that. A new commit needs a new approval.
 - ``unreadable``: the event or GitHub's answer could not be read, so nobody knows whether it was approved.
 
@@ -35,7 +36,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, cast
 
@@ -127,6 +128,18 @@ def said_yes(comments: Iterable[Comment], head: str, approver: str) -> bool:
                and c.created_at == c.updated_at and c.body.strip().lower() == f"approve {head}" for c in comments)
 
 
+def lets_in(reviews: Iterable[Review], comments: Iterable[Comment], head: str, approver: str, reviewers: Collection[str], *,
+            red_line: bool) -> bool:
+    """Whether ``approver``'s yes lands a change that none of the ``reviewers`` passed. On a red line it does so only after
+    a refusal of exactly this head: a yes from before it was given without knowing it, and with no review nothing was read."""
+    yes = [c for c in comments if said_yes([c], head, approver)]
+    if not red_line:
+        return bool(yes)
+    last = [r for r in reviews if r.user is not None and r.user.login in reviewers and r.state in VOTES][-1:]
+    return any(r.state == "CHANGES_REQUESTED" and r.commit_id == head and r.submitted_at is not None and c.created_at > r.submitted_at
+               for r in last for c in yes)
+
+
 def approved(reviews: Iterable[Review], head: str, reviewer: str) -> bool:
     """Whether ``reviewer``'s last vote approves exactly ``head``. GitHub lists reviews oldest first."""
     votes = [r for r in reviews if r.user is not None and r.user.login == reviewer and r.state in VOTES]
@@ -208,8 +221,8 @@ def judge(pull: Tested, get: Get, root: Path, repo: str, approver: str, reviewer
     found = _findings(root, repo.rsplit("/", 1)[-1], pull)
     found += [f"red line {line}: the pull request's own text says so" for line in sorted(declared(now.body or ""))]
     needs = reviewer is not None and review_required(complexity_of(label.name for label in now.labels), red_line=bool(found))
-    if reviewer is not None and needs and not approved(reviews_of(get, repo, pull.number), pull.head, reviewer):
-        owner = not found and said_yes(comments_of(get, repo, pull.number), pull.head, approver)
+    if reviewer is not None and needs and not approved(votes := list(reviews_of(get, repo, pull.number)), pull.head, reviewer):
+        owner = lets_in(votes, comments_of(get, repo, pull.number), pull.head, approver, [reviewer], red_line=bool(found))
         return "approved" if owner else "needs_review", found
     if not found:
         return "reviewed" if needs else "ordinary", found

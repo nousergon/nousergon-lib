@@ -188,6 +188,15 @@ def test_a_red_line_lands_with_only_one_of_its_two_votes(github: GitHub, capsys:
         assert _run(capsys, "--reviewer", "judge[bot]") == (int(expected != "approved"), [(2, expected)])
 
 
+def test_a_yes_from_before_the_refusal_overrules_it_or_one_for_an_older_head(github: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
+    github.pull_request(2)
+    head = github.heads[2]
+    for refused, said, expected in ((head, "T1", "needs_review"), (head, "T3", "approved"), (github.base, "T3", "needs_review")):
+        github.reviews = [{**_vote("CHANGES_REQUESTED", refused, "judge[bot]"), "submitted_at": "T2"}]
+        github.comments = [{**_said(f"approve {head}"), "created_at": said, "updated_at": said}]
+        assert _run(capsys, "--reviewer", "judge[bot]") == (int(expected != "approved"), [(2, expected)])
+
+
 def test_a_merge_group_checks_every_pull_request_it_would_land(
         github: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
     github.queue(2, 1)

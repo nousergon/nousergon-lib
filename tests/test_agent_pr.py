@@ -352,6 +352,15 @@ def test_an_approved_change_leaves_rules_that_nobody_can_read(case, monkeypatch)
     assert case.github.writes == []
 
 
+def test_an_approval_from_before_the_refusal_overrules_it_or_one_from_after_it_does_not(case, monkeypatch):
+    _red_line_with_its_review(case, monkeypatch)
+    case.github.reviews = [{"user": _user("judge[bot]"), "state": "CHANGES_REQUESTED", "commit_id": case.head, "submitted_at": "T2"}]
+    case.github.comments = [_approval(case)]
+    assert case.run("merge")["reason"] == "review_missing"
+    case.github.comments.append(_approval(case, created_at="T3", updated_at="T3"))
+    assert case.run("merge")["state"] == "merged"
+
+
 def test_an_approval_opens_a_change_that_the_classifier_could_not_read(case, monkeypatch):
     _red_line_with_its_review(case, monkeypatch)
     case.change("limits.yaml", "max_position: \0\n")
@@ -426,7 +435,7 @@ def _user(login: str) -> dict[str, str]:
 def test_the_verdict_of_the_operators_reviewer_does_not_count(case, monkeypatch):
     monkeypatch.setenv("AGENT_PR_REVIEWERS", "judge[bot] other[bot]")
     case.github.pull["labels"] = [{"name": "complexity:mid"}]
-    case.github.comments = [{"user": _user("robot[bot]"), "body": f"PASS at head {case.head}"}]
+    case.github.comments = [_approval(case, "robot[bot]", body=f"PASS at head {case.head}")]
     assert case.run("merge")["reason"] == "review_missing"
     review = {"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": "0" * 40}
     case.github.reviews = [review, {**review, "user": _user("robot[bot]"), "commit_id": case.head}]
@@ -434,7 +443,7 @@ def test_the_verdict_of_the_operators_reviewer_does_not_count(case, monkeypatch)
     case.github.reviews = [{**review, "commit_id": case.head}]
     assert case.run("merge")["outcome"] == "ok"
     case.github.reviews = []
-    case.github.comments.append({"user": _user("judge[bot]"), "body": f"PASS at head {case.head}"})
+    case.github.comments.append(_approval(case, "judge[bot]", body=f"PASS at head {case.head}"))
     assert case.run("merge")["outcome"] == "ok"
 
 
@@ -453,7 +462,7 @@ def test_an_older_pass_outlives_a_newer_fail_of_the_other_kind(case, monkeypatch
         if kind == "review":
             case.github.reviews.append({"user": _user(who), "state": said, "commit_id": case.head, "submitted_at": at})
         else:
-            case.github.comments.append({"user": _user(who), "body": f"{said} at head {case.head}", "created_at": at, "updated_at": at})
+            case.github.comments.append(_approval(case, who, body=f"{said} at head {case.head}", created_at=at, updated_at=at))
     assert case.run("merge")["reason"] == "review_missing"
     case.github.comments.append({"user": _user("owner"), "body": f"PASS at head {case.head}", "created_at": "2027-01-02", "updated_at": "2027-01-02"})
     assert case.run("merge")["outcome"] == "ok"
