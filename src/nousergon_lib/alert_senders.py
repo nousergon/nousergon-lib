@@ -2,10 +2,11 @@
 
 Run with ``python -m nousergon_lib.alert_senders --config FILE [--publish]``.
 
-A role, user or group that may publish to an alert topic or send mail, but may not write to the alert log
-(``events:PutEvents`` on its bus), alerts around the sorter: its message reaches a person and no record. The config declares each
-known one with how the sorter hears of it instead (an alarm, a check result) and, when that ends, a last day. A sender
-that is not declared is a finding. So is a declared one past its last day, and one that is no longer found.
+A role, user or group that may publish to an alert topic, send mail or read a chat bot's token, but may not write
+to the alert log (``events:PutEvents`` on its bus), alerts around the sorter: its message reaches a person and no record.
+The config declares each known one with how the sorter hears of it instead (an alarm, a check result) and, when
+that ends, a last day. A sender that is not declared is a finding. So is a declared one past its last day, and one
+that is no longer found.
 
 The rights are read once with ``iam:GetAccountAuthorizationDetails`` and resolved by :mod:`nousergon_lib.costs.capability`.
 A policy that can't be read makes the result ``unknown``, never ``ok``.
@@ -44,6 +45,7 @@ from nousergon_lib.yaml_strict import safe_load_unique
 
 EXPECTED = ("senders", "both")
 LOG_ACTION = "events:PutEvents"
+TOKEN_ACTIONS = ("ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath")
 MAIL_ACTIONS = ("ses:SendEmail", "ses:SendRawEmail", "ses:SendBulkEmail", "ses:SendTemplatedEmail", "ses:SendBulkTemplatedEmail")
 
 Text = Annotated[str, Field(min_length=1)]
@@ -63,6 +65,8 @@ class AlertSendersConfig(CheckSettings):
     checks_bucket: Text
     #: ARNs of the topics whose messages reach a person.
     topics: Annotated[list[Arn], Field(min_length=1)]
+    #: ARNs of the parameters that hold chat bots' tokens.
+    bot_tokens: list[Arn] = Field(default_factory=list)
     #: ARN of the event bus of the alert log.
     log: Arn
     #: ``role:NAME``, ``user:NAME`` or ``group:NAME`` to what is known of it.
@@ -82,12 +86,15 @@ def _denied(principal: Principal, action: str, arn: str) -> bool:
                and not grant.statement.get("Condition") for grant in principal.denies)
 
 
-def can_alert(principal: Principal, topics: Sequence[str]) -> bool:
-    """It may publish to one of ``topics`` or send mail."""
+def can_alert(principal: Principal, topics: Sequence[str], bot_tokens: Sequence[str] = ()) -> bool:
+    """It may publish to one of ``topics``, send mail or read a chat bot's token."""
     allows = principal.statements()
-    return any(
-        statement_covers(st, "sns:Publish") and _names(st, topic) and not _denied(principal, "sns:Publish", topic)
-        for st in allows for topic in topics
+
+    def permitted(action: str, arn: str) -> bool:
+        return any(statement_covers(st, action) and _names(st, arn) for st in allows) and not _denied(principal, action, arn)
+
+    return any(permitted("sns:Publish", topic) for topic in topics) or any(
+        permitted(action, token) for token in bot_tokens for action in TOKEN_ACTIONS
     ) or any(
         statement_covers(st, action) and not principal.standing_denies(action) for st in allows for action in MAIL_ACTIONS)
 
@@ -109,7 +116,7 @@ def measure(config: AlertSendersConfig, inventory: Mapping[str, Principal], now:
     if unread or not inventory:
         detail = f"policies that can't be read: {', '.join(unread) or 'no principal was returned'}"
         return [item(key, "unknown", detail, None) for key in EXPECTED]
-    senders = {who for who, principal in inventory.items() if can_alert(principal, config.topics)}
+    senders = {who for who, principal in inventory.items() if can_alert(principal, config.topics, config.bot_tokens)}
     around = {who for who in senders if not can_log(inventory[who], config.log)}
     ended = {who for who, known in config.known.items() if known.until and known.until < now.date()}
     problems = [
