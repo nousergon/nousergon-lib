@@ -1983,7 +1983,13 @@ RETIRING_DEFINITION_STAGES: Final[dict[str, dict[str, str]]] = {
     },
     "ne-preopen-trading-pipeline": {},
     "ne-postclose-trading-pipeline": {},
-    "ne-postclose-reconcile-pipeline": {},
+    # nousergon-data-PR2732 removes EODReconcile. Keep it on the spine until
+    # stale_retiring_stages flags its absence on nousergon-data main, then
+    # drop it from the spine and this map in the same release.
+    "ne-postclose-reconcile-pipeline": {
+        "EODReconcile": "nousergon-data-PR2732 (the reconcile step leaves; the pipeline "
+        "keeps the snapshot retry, the collection check and its heal loop)",
+    },
 }
 
 

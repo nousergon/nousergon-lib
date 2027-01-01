@@ -195,8 +195,9 @@ def test_postclose_split_moves_the_collector_stages_to_the_reconcile_machine() -
     assert reconcile == moved
     assert not set(moved) & set(postclose)
     assert "CaptureSnapshot" in postclose
+    assert not registry.RETIRING_DEFINITION_STAGES["ne-postclose-trading-pipeline"]
+    assert set(registry.RETIRING_DEFINITION_STAGES["ne-postclose-reconcile-pipeline"]) == {"EODReconcile"}
     for pipeline in ("ne-postclose-trading-pipeline", "ne-postclose-reconcile-pipeline"):
-        assert not registry.RETIRING_DEFINITION_STAGES[pipeline]
         assert not registry.PENDING_DEFINITION_STAGES[pipeline]
     # Every moved stage keeps the registry entry it had before the split.
     for stage in moved:

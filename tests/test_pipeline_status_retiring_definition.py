@@ -320,3 +320,12 @@ def test_a_run_that_still_enters_the_v1_copies_counts_them_as_entered():
     outcome = _weekly_run(walk)
     assert outcome.verdict is WorkVerdict.COMPLETED
     assert set(_V1_DATA_COPIES) <= set(outcome.stages_entered)
+
+
+def test_reconcile_definition_without_eodreconcile_passes():
+    pipeline = "ne-postclose-reconcile-pipeline"
+    names = set(PIPELINE_STAGE_ORDER[pipeline])
+    assert undefined_spine_stages(pipeline, names) == ()
+    names.remove("EODReconcile")
+    assert undefined_spine_stages(pipeline, names) == ()
+    assert stale_retiring_stages(pipeline, names) == ("EODReconcile",)
