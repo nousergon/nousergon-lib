@@ -1,6 +1,6 @@
 """Check saved OpenTofu plans for secrets, IAM policy size and duplicate resources.
 
-    python -m nousergon_lib.tofu_plans PLAN.json [PLAN.json ...]
+    python -m nousergon_lib.tofu_plans [--allow ADDRESS:NAME=VALUE ...] PLAN.json [PLAN.json ...]
 
 Read the JSON from ``tofu show -json`` without calling OpenTofu or AWS. These
 checks need to compare resources across modules. Checkov's resource checks do
@@ -29,6 +29,10 @@ _POLICY_LIMITS = {"aws_iam_role_policy": 10_240, "aws_iam_policy": 6_144}
 _IDENTITY_FIELDS = ("id", "region", "bucket", "function_name", "log_group_name")
 # Match whole JSON strings before matching whitespace so escapes and spaces in strings count.
 _JSON_STRING_OR_SPACE = re.compile(r'"(?:[^"\\]|\\.)*"|[ \t\r\n]+')
+# An address holds a colon only inside the quotes of an index, as in module.a["b:c"].
+_ALLOWANCE = re.compile(
+    r'(?P<address>(?:[^":]|"(?:[^"\\]|\\.)*")+):(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>.*)', re.DOTALL
+)
 
 _Text = Annotated[str, StringConstraints(min_length=1)]
 
@@ -36,6 +40,15 @@ _Text = Annotated[str, StringConstraints(min_length=1)]
 class _Finding(NamedTuple):
     status: Literal[0, 1, 2]  # warning, refusal, or unreadable input
     message: str
+
+
+class _Allowance(NamedTuple):
+    address: str
+    name: str
+    value: str
+
+
+_Uses = dict[_Allowance, bool]  # whether a plan holds the allowed setting
 
 
 class _Model(BaseModel):
@@ -114,11 +127,23 @@ def _size_finding(name: str, length: int, limit: int) -> Iterator[_Finding]:
         yield _Finding(1 if length > limit else 0, f"{name} has {length} of {limit} characters")
 
 
-def _secret_findings(resource: _Resource) -> Iterator[_Finding]:
+def _allowance(text: str) -> _Allowance:
+    match = _ALLOWANCE.fullmatch(text)
+    if match is None:
+        # argparse would print the text, and with it the value.
+        raise argparse.ArgumentTypeError("expected ADDRESS:NAME=VALUE")
+    return _Allowance(match["address"], match["name"], match["value"])
+
+
+def _secret_findings(resource: _Resource, allowed: _Uses) -> Iterator[_Finding]:
     for block in _FunctionValues.model_validate(resource.values).environment or ():
         if block is not None:
-            for name in block.variables or ():
-                if name.endswith(_SECRET_SUFFIXES):
+            for name, value in (block.variables or {}).items():
+                if not name.endswith(_SECRET_SUFFIXES):
+                    continue
+                if isinstance(value, str) and (setting := _Allowance(resource.address, name, value)) in allowed:
+                    allowed[setting] = True
+                else:
                     yield _Finding(1, f"{resource.address} holds {name}")
 
 
@@ -137,7 +162,7 @@ def _policy_findings(resource: _Resource, unknown: bool, role_lengths: Counter[s
         yield from _size_finding(resource.address, length, _POLICY_LIMITS[resource.type])
 
 
-def _findings(plan: _Plan, index: int) -> Iterator[_Finding]:
+def _findings(plan: _Plan, index: int, allowed: _Uses) -> Iterator[_Finding]:
     unknown_policies = {
         item.address
         for item in plan.resource_changes
@@ -149,7 +174,7 @@ def _findings(plan: _Plan, index: int) -> Iterator[_Finding]:
         address, kind, values = resource.address, resource.type, resource.values
         try:
             if kind == "aws_lambda_function":
-                yield from _secret_findings(resource)
+                yield from _secret_findings(resource, allowed)
             if kind in _POLICY_LIMITS:
                 yield from _policy_findings(resource, address in unknown_policies, role_lengths)
         except (ValueError, RecursionError) as exc:
@@ -174,13 +199,13 @@ def _unreadable(index: int, exc: BaseException) -> _Finding:
     return _Finding(2, f"plan {index} could not be checked: {failure_location(exc)}")
 
 
-def _check(path: Path, index: int) -> Iterator[_Finding]:
+def _check(path: Path, index: int, allowed: _Uses) -> Iterator[_Finding]:
     try:
         plan = _Plan.model_validate_json(path.read_bytes())
     except (OSError, ValueError) as exc:
         yield _unreadable(index, exc)
     else:
-        yield from _findings(plan, index)
+        yield from _findings(plan, index, allowed)
 
 
 def _report(finding: _Finding, in_actions: bool) -> None:
@@ -198,13 +223,28 @@ def _report(finding: _Finding, in_actions: bool) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("plans", metavar="PLAN.json", type=Path, nargs="+")
+    parser.add_argument(
+        "--allow",
+        metavar="ADDRESS:NAME=VALUE",
+        type=_allowance,
+        action="append",
+        default=[],
+        help="let the function at ADDRESS hold the setting NAME while its planned value is exactly VALUE. "
+        "The value stands in the open on the command line, so never allow a real secret. "
+        "An allowance that no plan uses is refused. Can be repeated.",
+    )
     args = parser.parse_args(argv)
+    allowed: _Uses = dict.fromkeys(args.allow, False)
     in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
     status = 0
     for index, path in enumerate(args.plans, start=1):
-        for finding in _check(path, index):
+        for finding in _check(path, index, allowed):
             _report(finding, in_actions)
             status = max(status, finding.status)
+    if status < 2:  # a plan that could not be read may hold the setting
+        for address, name, _ in (setting for setting, used in allowed.items() if not used):
+            _report(_Finding(1, f"allowance {address}:{name} is not used"), in_actions)
+            status = 1
     return status
 
 
