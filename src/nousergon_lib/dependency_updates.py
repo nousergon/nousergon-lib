@@ -11,8 +11,9 @@ What counts as small is :func:`nousergon_lib.merge_policy.complexity_at`. An upd
 most releases with harmful code are found and withdrawn in their first days.
 
 One JSON line for each pull request says what came of it: ``young``, ``needs_review`` (not small), ``asked_owner`` (the bot has put it
-on the owner's list), ``merged``, ``waiting`` with the bot's reason, or ``late``: small and still open after ``max_wait_days``.
-Repair what its checks say, or close it, and Dependabot leaves that version out. Exit 1 when one is late or anything could not be read.
+on the owner's list), ``merged``, ``waiting`` with the bot's reason (``enqueued``: the merge queue has it and can still refuse it),
+``late``: small and still open after ``max_wait_days``, or ``failed``: GitHub or the bot gave no answer. For a late one, repair what its
+checks say, or close it, and Dependabot leaves that version out. Exit 1 when one is late or anything failed.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime, timedelta, timezone
@@ -37,6 +39,10 @@ from nousergon_lib.release_follow import Function
 from nousergon_lib.yaml_strict import safe_load_unique
 
 COMPONENT: Final = "dependency-updates"
+
+#: GitHub's refusal when another merge in the same run moved ``main``. The next run asks again.
+MOVED: Final = "merge_refused_by_github"
+_CODE: Final = re.compile(r"[A-Za-z0-9_]{1,80}")
 
 #: GitHub's answer to an API path.
 Get = Callable[[str], object]
@@ -95,10 +101,15 @@ def _outcome(pull: _Pull, get: Get, root: str, ask: Callable[[], dict[str, objec
     if complexity_at(get(f"{root}/pulls/{pull.number}"), lambda path: get(f"{root}/{path}")) != "low":
         return {"outcome": "needs_review"}
     said = ask()
-    if said.get("outcome") == "ok":
+    if said.get("state") == "merged":
         return {"outcome": "merged"}
+    # A function that broke gives its error's own text as the reason, and that can quote anything.
+    reason = str(said.get("state") or said.get("reason"))
+    reason = reason if _CODE.fullmatch(reason) else "unknown"
+    if said.get("outcome") not in ("ok", "refused") and reason != MOVED:
+        return {"outcome": "failed", "reason": reason}
     late = age > timedelta(days=settings.max_wait_days)
-    return {"outcome": "late" if late else "waiting", "reason": said.get("reason"), "checks": said.get("checks")}
+    return {"outcome": "late" if late else "waiting", "reason": reason}
 
 
 def run(settings: Settings, get: Get, merge: Merge, now: datetime, run_id: str) -> int:
@@ -131,8 +142,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--dry-run", action="store_true", help="ask for no merge; each would stay `waiting`")
     args = parser.parse_args(argv)
     config, dry_run = Path(args.config), bool(args.dry_run)
-    settings = Settings.model_validate(safe_load_unique(config.read_text(encoding="utf-8")))
-    token, run_id = os.environ["GITHUB_TOKEN"], f"{COMPONENT}:{os.environ.get('GITHUB_RUN_ID', 'local')}"
+    run_id = f"{COMPONENT}:{os.environ.get('GITHUB_RUN_ID', 'local')}"
+    try:
+        settings = Settings.model_validate(safe_load_unique(config.read_text(encoding="utf-8")))
+        token = os.environ["GITHUB_TOKEN"]
+    except Exception as exc:  # noqa: BLE001 -- its text can quote the file
+        print(json.dumps({"component": COMPONENT, "run_id": run_id, "outcome": "failed", "reason": f"settings_{type(exc).__name__}"}))
+        return 1
     function = settings.agent_pr_function
 
     def merge(name: str, pull: int, head: str) -> dict[str, object]:
