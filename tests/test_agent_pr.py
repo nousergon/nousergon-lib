@@ -759,6 +759,16 @@ def issue(tmp_path, monkeypatch, capsys):
             raise urllib.error.HTTPError(path, 422, "private", {}, io.BytesIO())
         if path == f"{ISSUES}/7" and method == "GET":
             return {**result[0], **run.current}, ""
+        names = [row["name"] for row in run.current.get("labels", [])]
+        if path == f"{ISSUES}/7" and method == "PATCH":
+            run.current.update({key: body[key] for key in ("body", "state") if key in body})
+            names = body.get("labels", names)
+            run.current["labels"] = [{"name": name} for name in names]
+            run.overlap()
+        elif path.startswith(f"{ISSUES}/7/labels"):
+            names = [*names, *body["labels"]] if method == "POST" else [
+                name for name in names if name != urllib.parse.unquote(path.rsplit("/", 1)[1])]
+            run.current["labels"] = [{"name": name} for name in names]
         return result
 
     monkeypatch.setattr(agent_pr, "api_json", api)
@@ -792,6 +802,7 @@ def issue(tmp_path, monkeypatch, capsys):
     run.current = {"state": "open", "body": BODY, "parent_issue_url": f"https://api.github.com{ISSUES}/8"}
     monkeypatch.delenv("AGENT_PR_REASON_REPOSITORIES", raising=False)
     run.contents = {"": []}
+    run.overlap = lambda: None
     run.reads = []
     return run
 
@@ -1103,8 +1114,24 @@ def test_a_hand_picked_complexity_decides_about_the_review(issue, demands, label
     assert writes[0][2]["labels"] == ["ready:shipru", "ad-hoc", f"complexity:{label}"]
 
     issue.current.update(body=body, labels=[{"name": one} for one in ("keep", *picked)])
-    issue("issue-edit", "--number=7", "--label-add=ready:shipru")
-    assert set(writes[-1][2]["labels"]) == {"keep", "ready:shipru", f"complexity:{label}"}
+    assert issue("issue-edit", "--number=7", "--label-add=ready:shipru")[0]["outcome"] == "ok"
+    assert {row["name"] for row in issue.current["labels"]} == {"keep", "ready:shipru", f"complexity:{label}"}
+
+
+@pytest.mark.parametrize("before", ["low", "mid"])
+def test_an_overlapping_edit_leaves_a_large_issue_low_or_undoes_a_stop(issue, before):
+    small, large = (line * 15 + CASES + "## Files\nnew create" for line in ("", "Change one more thing here.\n"))
+    started = [{"name": name} for name in ("ready:shipru", f"complexity:{before}")]
+    issue.current.update(body=small, labels=started)
+    # The other edit is complete: its text is in and so is the label that it counted.
+    issue.overlap = lambda: issue.current.update(body=large, labels=[{"name": "ready:shipru"}, {"name": "complexity:low"}])
+    assert issue("issue-edit", "--number=7", body=small)[0]["outcome"] == "ok"
+    assert [row["name"] for row in issue.current["labels"]] == ["ready:shipru", "complexity:mid"]
+
+    issue.current.update(body=small, labels=started)
+    issue.overlap = lambda: issue.current.update(labels=[{"name": "added"}])
+    assert issue("issue-edit", "--number=7", body=large)[0]["outcome"] == "ok"
+    assert [row["name"] for row in issue.current["labels"]] == ["added"]
 
 
 @pytest.mark.parametrize(("state", "options"), [("open", []), ("closed", ["--state=open"])])

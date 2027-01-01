@@ -597,6 +597,39 @@ def _issue_changes(issue: Json, body: str | None, add: list[str], remove: list[s
     return changes, labels
 
 
+def _drop_label(repo: Repository, number: int, name: str) -> None:
+    try:
+        repo.call("DELETE", f"/repos/{repo.full_name}/issues/{number}/labels/{urllib.parse.quote(name)}")
+    except Stopped as exc:
+        if exc.reason != "github_http_404":  # Another edit took it off first.
+            raise
+
+
+def _settle_complexity(repo: Repository, number: int) -> None:
+    """Make a started issue's label agree with its text as both are now.
+
+    GitHub has no conditional write, so edits can overlap. Each one reads the issue again after its last write, and
+    so the last of them sees the final text. Only the one label is changed, never the whole list."""
+    for _ in range(5):
+        issue = _issue(repo, number)
+        names = [row.get("name") for row in _rows(issue.get("labels"))]
+        if issue.get("state") != "open" or "ready:shipru" not in names:
+            return
+        body = issue.get("body") or ""
+        if not isinstance(body, str):
+            raise Stopped("failed", "github_answer_malformed")
+        counted = issue_level.label(body)
+        picked = [name for name in names if isinstance(name, str) and name.startswith(COMPLEXITY_LABEL_PREFIX)]
+        if picked == [counted]:
+            return
+        for name in picked:
+            if name != counted:
+                _drop_label(repo, number, name)
+        if counted not in picked:
+            repo.call("POST", f"/repos/{repo.full_name}/issues/{number}/labels", {"labels": [counted]})
+    raise Stopped("failed", "complexity_unsettled")
+
+
 def _issue_repositories(args: argparse.Namespace) -> tuple[Repository, Repository, int | None]:
     config = CredentialConfig.load(args.config)
     related = getattr(args, "by_repo", args.repo)
@@ -742,6 +775,7 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
             elif not changes:
                 raise Stopped("refused", "input")
         current = issue.get("parent_issue_url")
+        stale: list[str] = []
         if current is not None and (not isinstance(current, str) or not re.fullmatch(
             rf"{re.escape(github_app.GITHUB_API)}/repos/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/issues/[1-9][0-9]*", current
         )):
@@ -762,12 +796,14 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
                 _check_cases(final_body)
                 # Counted from the text, so nobody picks by hand whether the change needs a review.
                 counted = issue_level.label(final_body)
-                if [name for name in labels if name.startswith(COMPLEXITY_LABEL_PREFIX)] != [counted]:
-                    _check_labels(repo, [counted])
-                    labels = [*(name for name in labels if not name.startswith(COMPLEXITY_LABEL_PREFIX)), counted]
+                _check_labels(repo, [counted])
+                stale = [name for name in labels if name.startswith(COMPLEXITY_LABEL_PREFIX) and name != counted]
+                if creating or "labels" in changes:
+                    labels = list(dict.fromkeys([*(name for name in labels if name not in stale), counted]))
                     if len(labels) > 10:
                         raise Stopped("refused", "input")
                     changes["labels"] = labels
+                    stale = []
         parent_path = None
         unlink = None
         if parent is not None:
@@ -785,7 +821,11 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
             issue = _obj(repo.call("POST", path, changes)[0])
             number = _issue_id(issue, "number")
         elif changes:
+            # Without a label until the new text is in, which asks for a review.
+            for name in stale:
+                _drop_label(repo, args.number, name)
             repo.call("PATCH", path, changes)
+            _settle_complexity(repo, args.number)
         if parent_path:
             log.run.update(number=number, failed_step="parent")
             child = _issue_id(issue, "id")
