@@ -414,7 +414,7 @@ def _settings_findings(c: Change, paths: list[str]) -> list[Finding]:
     for path in paths:
         p = PurePosixPath(path)
         if (is_test(path) or path.startswith(".github/workflows/") or ".example" in p.name
-                or p.name in (*LOCK_NAMES, "pyproject.toml", "package.json", "Cargo.toml")):
+                or p.name in (*LOCK_NAMES, "pyproject.toml", "package.json", "Cargo.toml", "rust-toolchain.toml")):
             continue
         if path.endswith(_UNIT_SUFFIXES) or any(
                 part.endswith(".d") and part[:-2].endswith(_UNIT_SUFFIXES) for part in p.parts[:-1]):
