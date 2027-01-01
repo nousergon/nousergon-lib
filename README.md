@@ -99,6 +99,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `gates`: Judge project phases from stored evidence, and report on them.
 - `healthchecks` †: Keep the checks at Healthchecks, the outside watcher of silent jobs, as one list declares.
 - `open_asks` †: Close the GitHub issues that have met their own closing condition, and list the other asks.
+- `public_texts` †: Scan public GitHub issues, pulls and comments for private text and recheck outstanding findings.
 
 ### AWS and hosts
 
