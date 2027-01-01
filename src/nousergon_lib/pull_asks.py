@@ -17,8 +17,8 @@ names the item, and the check asks for attention once one has waited for ``UNSAI
 
 ``starts`` is the moment from which an issue with a later ``Due:`` day can be done, and null for everything that waits now. ``done`` is when
 an item was merged or closed as completed. Such rows come from this check's own last list, so only what stood on it is shown as
-done: for ``DONE_HOURS``, the newest ``DONE_ROWS``. An item that left the list while GitHub didn't let it be read stays as it was,
-with ``left``, until it can be read or the same hours are over.
+done: for ``DONE_HOURS``, the newest ``DONE_ROWS``. If GitHub doesn't show such an item, the run fails and the last list stays, so the
+next run asks again. A list older than ``DONE_HOURS`` isn't looked at, so this ends by itself.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as day_time
-from typing import Literal, Protocol, TypeVar, cast
+from typing import Literal, Protocol, cast
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -69,9 +69,6 @@ COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULT
 LINK = re.compile(r"^Your link:[ \t]*(https://\S+)[ \t]*$", re.MULTILINE)
 ADDRESS = re.compile(r"https://github\.com/(?P<repo>[^/\s]+/[^/\s]+)/(?:pull|issues)/(?P<number>[1-9][0-9]*)")
 REPOSITORY = re.compile(r"^[A-Za-z0-9-]+/(?!\.{1,2}\Z)[A-Za-z0-9._-]+\Z")
-
-
-_Form = TypeVar("_Form", bound=BaseModel)
 
 
 class _Body(Protocol):
@@ -156,11 +153,12 @@ class _Listed(BaseModel, extra="allow"):
     kind: str
     url: str
     command: str | None
+    since: str | None
     done: AwareDatetime | None = None
-    left: AwareDatetime | None = None
 
 
 class _Before(BaseModel):
+    generated_utc: AwareDatetime
     rows: list[_Listed]
 
 
@@ -278,19 +276,15 @@ def _line(pattern: re.Pattern[str], body: str) -> str | None:
     return found[1].rstrip() if found else None
 
 
-def _read(get: Get, path: str, form: type[_Form]) -> _Form | None:
-    """An item, or None when this token can't open it, so that it has nothing to give."""
+def _issue(get: Get, repo: str, number: int) -> _Issue | None:
+    """An issue, or None when this token can't open it, so that it has no text to give."""
     try:
-        return form.model_validate(get(path)[0])
+        return _Issue.model_validate(get(f"/repos/{repo}/issues/{number}")[0])
     except urllib.error.HTTPError as exc:
         # A fault of GitHub's says nothing about rights. It fails the check, which keeps the last complete list.
         if isinstance(exc, GitHubApiFault) or exc.code not in (403, 404):
             raise
         return None
-
-
-def _issue(get: Get, repo: str, number: int) -> _Issue | None:
-    return _read(get, f"/repos/{repo}/issues/{number}", _Issue)
 
 
 def _said(body: str) -> dict[str, str | None]:
@@ -395,50 +389,44 @@ def _asks(get: Get, bucket: str, check_id: str) -> Iterator[dict[str, object]]:
         }
 
 
-def _before(bucket: str, check_id: str) -> list[_Listed]:
+def _before(bucket: str, check_id: str, now: datetime) -> list[_Listed]:
     """The rows of the last run. A file that isn't a list counts as none: it would otherwise stop every later run too."""
     try:
-        return _Before.model_validate(_document(bucket, check_id)).rows
+        last = _Before.model_validate(_document(bucket, check_id))
     except ValueError:
         return []
     except Exception as exc:
         if type(exc).__name__ == "NoSuchKey":  # the first run
             return []
         raise
+    return last.rows if last.generated_utc > now - timedelta(hours=DONE_HOURS) else []
 
 
 def _ended(item: _Ended) -> datetime | None:
     """When it was merged or closed as completed. None for any other end, and for one that is open."""
     if item.pull_request:
         return item.pull_request.merged_at
-    return item.closed_at if item.state == "closed" and item.state_reason not in ("not_planned", "duplicate") else None
+    return item.closed_at if item.state == "closed" and item.state_reason == "completed" else None
 
 
-def _gone(get: Get, before: Sequence[_Listed], waiting: set[object], now: datetime) -> list[dict[str, object]]:
-    """What stood on the last list and waits no more: finished since yesterday, or not known because it can't be read."""
-    unknown: list[dict[str, object]] = []
-    done: list[tuple[datetime, dict[str, object]]] = []
-    since = now - timedelta(hours=DONE_HOURS)
+def _done(get: Get, before: Sequence[_Listed], waiting: set[object], now: datetime) -> list[dict[str, object]]:
+    """What stood on the last list, waits no more and was finished since yesterday."""
+    found: list[tuple[datetime, dict[str, object]]] = []
     for row in before:
         address = ADDRESS.fullmatch(row.url)
-        if row.url in waiting or not address:
+        # Without ``since`` the token couldn't open the item while it waited, and can't now.
+        if row.url in waiting or not address or row.since is None:
             continue
         at = row.done
         if at is None:
-            item = _read(get, f"/repos/{address['repo']}/issues/{address['number']}", _Ended)
-            if item is None:
-                left = row.left or now
-                if left > since:
-                    unknown.append({**row.model_dump(), "done": None, "left": left.isoformat()})
-                continue
-            if item.html_url.lower() != row.url.lower():
-                raise ValueError("unexpected item")
-            at = _ended(item)
-        if at and at > since:
-            done.append((at, {**row.model_dump(exclude={"left"}), "holds": None, "starts": None, "done": at.isoformat(),
-                              "command": row.command if row.kind == "ask" else None}))
-    done.sort(key=lambda one: one[0], reverse=True)
-    return [*unknown, *(row for _, row in done[:DONE_ROWS])]
+            item = _Ended.model_validate(get(f"/repos/{address['repo']}/issues/{address['number']}")[0])
+            # GitHub answers with another address for an item that was moved.
+            at = _ended(item) if item.html_url.lower() == row.url.lower() else None
+        if at and at > now - timedelta(hours=DONE_HOURS):
+            found.append((at, {**row.model_dump(), "holds": None, "starts": None, "done": at.isoformat(),
+                               "command": row.command if row.kind == "ask" else None}))
+    found.sort(key=lambda one: one[0], reverse=True)
+    return [row for _, row in found[:DONE_ROWS]]
 
 
 def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, publish: bool,
@@ -467,11 +455,11 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
             rows.extend(_asks(get, bucket, with_asks))
             counts["later"] = sum(row["starts"] is not None for row in rows)
             counts["asks"] = len(rows) - counts["ready"] - counts["later"]
-        gone = _gone(get, _before(bucket, check_id), {row["url"] for row in rows}, now)
+        done = _done(get, _before(bucket, check_id, now), {row["url"] for row in rows}, now)
     except Exception as exc:  # noqa: BLE001 - keep the last complete rows
         state, detail = "unknown", f"owner list could not be read: {failure_location(exc)}"
     else:
-        store_rows(check_id, [*rows, *gone], bucket=bucket, now=now, publish=publish)
+        store_rows(check_id, [*rows, *done], bucket=bucket, now=now, publish=publish)
         unsaid = [row for row in rows if row["say"] is None]
         late = any(row["since"] is None or datetime.fromisoformat(str(row["since"])) < now - timedelta(hours=UNSAID_HOURS)
                    for row in unsaid)

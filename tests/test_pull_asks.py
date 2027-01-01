@@ -384,7 +384,7 @@ def test_a_finished_step_vanishes_or_still_asks_for_something(github: Replies) -
 
 
 @pytest.mark.parametrize("end", [
-    {"state_reason": "not_planned"}, {"state_reason": "duplicate"}, {"state": "open", "closed_at": None, "state_reason": "reopened"},
+    {"state_reason": "not_planned"}, {"state_reason": None}, {"state": "open", "closed_at": None, "state_reason": "reopened"},
     {"pull_request": {"merged_at": None}}, {"hours": 25},
 ])
 def test_a_step_that_was_not_finished_since_yesterday_is_called_done(github: Replies, end: Replies) -> None:
@@ -397,24 +397,30 @@ def test_a_step_that_was_not_finished_since_yesterday_is_called_done(github: Rep
     assert [row["item"] for row in published("rows")["rows"]] == ["widgets#1"]
 
 
-def test_a_finished_step_is_lost_while_github_refuses_to_show_it_or_stays_for_ever(github: Replies) -> None:
+def test_a_finished_step_is_lost_while_github_refuses_to_show_it_or_stops_the_list_for_good(github: Replies) -> None:
     add_issue(github, 7, body="No sentence")
     put_asks(datetime.now(UTC), [ASK])
     assert pull_asks.main(WITH_ASKS) == 3
+    before = published("rows")
     put_asks(datetime.now(UTC), [])
     del github[f"{REPO}/issues/7"]
-    assert pull_asks.main(WITH_ASKS) == 0
-    _, row = published("rows")["rows"]
-    assert (row["item"], row["done"], row["starts"]) == ("widgets#7", None, None) and row["left"]
+    assert pull_asks.main(WITH_ASKS) == 1
+    assert published("rows") == before
     closed = finish(github, 7, 1)
     assert pull_asks.main(WITH_ASKS) == 0
-    _, seen = published("rows")["rows"]
-    assert (seen["item"], seen["done"], seen["say"], "left" in seen) == ("widgets#7", closed, None, False)
-    put_rows = {"generated_utc": SINCE, "rows": [{**row, "left": (datetime.now(UTC) - timedelta(hours=25)).isoformat()}]}
-    boto3.client("s3").put_object(Bucket=BUCKET, Key="ops/checks/pull-asks/rows.json", Body=json.dumps(put_rows))
+    assert [(row["item"], row["done"]) for row in published("rows")["rows"]] == [("widgets#1", None), ("widgets#7", closed)]
+    before["generated_utc"] = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
+    boto3.client("s3").put_object(Bucket=BUCKET, Key="ops/checks/pull-asks/rows.json", Body=json.dumps(before))
     del github[f"{REPO}/issues/7"]
     assert pull_asks.main(WITH_ASKS) == 0
-    assert [one["item"] for one in published("rows")["rows"]] == ["widgets#1"]
+    assert [row["item"] for row in published("rows")["rows"]] == ["widgets#1"]
+
+
+def test_an_ask_that_the_token_never_could_open_stops_the_list_once_it_is_gone(github: Replies) -> None:
+    put_asks(datetime.now(UTC), [ASK])
+    assert pull_asks.main(WITH_ASKS) == 3
+    put_asks(datetime.now(UTC), [])
+    assert pull_asks.main(WITH_ASKS) == 0
 
 
 def test_a_reopened_step_stands_twice_or_old_ones_push_out_the_newest(github: Replies) -> None:
@@ -444,11 +450,10 @@ def test_a_broken_last_list_stops_every_later_run(github: Replies, content: str)
 
 def test_githubs_answer_about_another_item_finishes_a_step(github: Replies) -> None:
     assert pull_asks.main(ARGS) == 0
-    before = published("rows")
     github["/search/issues"] = []
     finish(github, 1, 1, "pull", html_url=f"{URL}/pull/2")
-    assert pull_asks.main(ARGS) == 1
-    assert published("rows") == before
+    assert pull_asks.main(ARGS) == 0
+    assert published("rows")["rows"] == []
 
 
 @pytest.mark.parametrize(("own", "closed", "say"), [
