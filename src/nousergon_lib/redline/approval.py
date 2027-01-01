@@ -42,7 +42,7 @@ from typing import Annotated, Literal, NamedTuple, cast
 from pydantic import BaseModel, StringConstraints, TypeAdapter
 
 from nousergon_lib.github_http import api_json
-from nousergon_lib.merge_policy import complexity_of, review_required
+from nousergon_lib.merge_policy import complexity_at, review_required
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline.diff import declared
 from nousergon_lib.redline.git import classify_change
@@ -75,10 +75,6 @@ class Comment(BaseModel):
     performed_via_github_app: object | None
 
 
-class _Label(BaseModel):
-    name: str
-
-
 class _Ref(BaseModel):
     ref: str
     sha: Sha
@@ -87,7 +83,6 @@ class _Ref(BaseModel):
 class Pull(BaseModel):
     number: int
     state: str
-    labels: list[_Label]
     body: str | None
     base: _Ref
     head: _Ref
@@ -202,12 +197,14 @@ def _findings(root: Path, name: str, pull: Tested) -> list[str]:
 
 def judge(pull: Tested, get: Get, root: Path, repo: str, approver: str, reviewer: str | None) -> tuple[Result, list[str]]:
     """The result for one pull request, with the text of each finding."""
-    now = Pull.model_validate(get(f"/repos/{repo}/pulls/{pull.number}")[0])
+    answer = get(f"/repos/{repo}/pulls/{pull.number}")[0]
+    now = Pull.model_validate(answer)
     if now.head.sha != pull.head:
         raise ValueError("the pull request has moved on from the tested head")
     found = _findings(root, repo.rsplit("/", 1)[-1], pull)
     found += [f"red line {line}: the pull request's own text says so" for line in sorted(declared(now.body or ""))]
-    needs = reviewer is not None and review_required(complexity_of(label.name for label in now.labels), red_line=bool(found))
+    complexity = complexity_at(answer, lambda path: get(f"/repos/{repo}/{path}")[0])
+    needs = reviewer is not None and review_required(complexity, red_line=bool(found))
     if reviewer is not None and needs and not approved(reviews_of(get, repo, pull.number), pull.head, reviewer):
         owner = not found and said_yes(comments_of(get, repo, pull.number), pull.head, approver)
         return "approved" if owner else "needs_review", found
