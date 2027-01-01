@@ -1,4 +1,4 @@
-"""Statistical factor risk model — ex-ante portfolio risk + tracking error.
+"""Statistical factor risk model — ex-ante portfolio risk.
 
 Pure numpy (no sklearn/scipy), data-source-agnostic. Regresses each holding's
 return series on a set of **factor return series** (e.g. market + style-ETF
@@ -9,10 +9,10 @@ covariance. The structural covariance
     Σ = B · F · Bᵀ + D
 
 then gives the portfolio's **ex-ante volatility**, its split into **factor vs
-idiosyncratic** risk, **per-factor risk contributions**, and **tracking error**
-vs a benchmark. Descriptive risk analytics — no advice, no trade.
+idiosyncratic** risk, and **per-factor risk contributions**.
+Descriptive risk analytics — no advice, no trade.
 
-The consumption layer (``portfolio_risk`` / ``tracking_error`` / decomposition)
+The consumption layer (``portfolio_risk`` / decomposition)
 is estimator-agnostic: it consumes any ``FactorRiskModel`` (B, F, D). Two
 estimators are supported as factor *sources*: the time-series factor-ETF
 regression here (``estimate_factor_model``), and — once wired — a universe-wide
@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TypedDict, cast
+from typing import TypedDict
 
 import numpy as np
 import numpy.typing as npt
@@ -44,15 +44,6 @@ class PortfolioRisk(TypedDict):
     idio_pct: float
 
 
-class TrackingError(TypedDict):
-    """What :func:`tracking_error` returns; volatilities are annualized."""
-
-    tracking_error: float
-    active_factor_vol: float
-    active_idio_vol: float
-    active_exposures: dict[str, float]
-
-
 def ledoit_wolf_cov(observations: Floats, *, shrinkage: str = "ledoit_wolf") -> Floats:
     """Covariance of an ``(n_obs, k)`` matrix, optionally Ledoit-Wolf shrunk.
 
@@ -69,16 +60,16 @@ def ledoit_wolf_cov(observations: Floats, *, shrinkage: str = "ledoit_wolf") -> 
         return (Xc.T @ Xc) / max(n - 1, 1)
 
     sample = (Xc.T @ Xc) / n  # MLE divisor (Ledoit-Wolf convention)
-    mu = np.trace(sample) / p
+    mu = sample.trace() / p
     target = mu * np.eye(p)
-    d2 = float(np.sum((sample - target) ** 2) / p)
+    d2 = float(((sample - target) ** 2).sum() / p)
     if d2 == 0.0:
         return sample
     # b̄² — mean squared error of the per-observation outer products vs the sample.
     b_sum = 0.0
     for t in range(n):
         xt = Xc[t][:, None]
-        b_sum += float(np.sum((xt @ xt.T - sample) ** 2))
+        b_sum += float(((xt @ xt.T - sample) ** 2).sum())
     b2 = min(b_sum / (n * n) / p, d2)
     shrink = b2 / d2  # → 0 for a clean sample, → 1 when the sample is all noise
     return shrink * target + (1.0 - shrink) * sample
@@ -87,12 +78,12 @@ def ledoit_wolf_cov(observations: Floats, *, shrinkage: str = "ledoit_wolf") -> 
 def _ols(y: Floats, factors: Floats) -> tuple[Floats, float]:
     """OLS of ``y`` on ``factors`` (+ intercept). Returns (betas, residual variance)."""
     n = len(y)
-    design = np.column_stack([np.ones(n), factors])
-    # NumPy types the result as any float; both inputs are float64, so it is too.
+    design = np.ones((n, factors.shape[1] + 1))
+    design[:, 1:] = factors
     coef, *_ = np.linalg.lstsq(design, y, rcond=None)
     resid = y - design @ coef
     dof = max(n - design.shape[1], 1)
-    return cast(Floats, coef[1:]), float(resid @ resid / dof)
+    return np.asarray(coef[1:], dtype=np.float64), float(resid @ resid / dof)
 
 
 @dataclass(frozen=True)
@@ -115,7 +106,7 @@ class FactorRiskModel:
 
 def _factor_matrix(factor_returns: dict[str, Sequence[float]]) -> tuple[list[str], Floats]:
     factors = list(factor_returns)
-    mat = np.column_stack([np.asarray(factor_returns[f], dtype=float) for f in factors])
+    mat = np.asarray([factor_returns[f] for f in factors], dtype=float).T
     return factors, mat
 
 
@@ -160,17 +151,6 @@ def estimate_factor_model(
     )
 
 
-def benchmark_exposure(benchmark_returns: Sequence[float], factor_returns: dict[str, Sequence[float]]) -> Floats:
-    """Benchmark's factor exposure — OLS betas of its return series on the factors.
-
-    A diversified benchmark's idiosyncratic risk is ≈ 0, so only its factor
-    exposure is needed for tracking error.
-    """
-    _, fmat = _factor_matrix(factor_returns)
-    beta, _ = _ols(np.asarray(benchmark_returns, dtype=float), fmat)
-    return beta
-
-
 def _weight_vector(model: FactorRiskModel, weights: dict[str, float]) -> Floats:
     """Weights aligned to ``model.tickers``, renormalized to sum 1 over the covered set."""
     w = np.array([float(weights.get(t, 0.0)) for t in model.tickers])
@@ -196,7 +176,7 @@ def portfolio_risk(model: FactorRiskModel, weights: dict[str, float]) -> Portfol
 
     contrib = x * fx  # per-factor variance contribution; Σ = factor_var
     # NB: zip() without strict=: the iterables
-    # are equal-length by construction (factors, contrib, x, active are all length K).
+    # are equal-length by construction (factors, contrib, x are all length K).
     pct = {f: (float(c) / total_var if total_var > 0 else 0.0) for f, c in zip(model.factors, contrib)}
     return {
         "total_vol": float(np.sqrt(max(total_var, 0.0) * ann)),
@@ -205,26 +185,4 @@ def portfolio_risk(model: FactorRiskModel, weights: dict[str, float]) -> Portfol
         "factor_exposures": {f: float(v) for f, v in zip(model.factors, x)},
         "factor_pct_contrib": pct,
         "idio_pct": (idio_var / total_var if total_var > 0 else 0.0),
-    }
-
-
-def tracking_error(model: FactorRiskModel, weights: dict[str, float], benchmark_exposures: Floats) -> TrackingError:
-    """Annualized tracking error (active risk) vs a benchmark.
-
-    Active factor exposure is ``Bᵀw − x_b``; the portfolio's idiosyncratic risk is
-    treated as fully active (a diversified benchmark contributes ≈ 0 idio). Also
-    returns the per-factor active exposures so you can see which tilts drive the
-    deviation from the benchmark.
-    """
-    w = _weight_vector(model, weights)
-    ann = model.periods_per_year
-    active = model.betas.T @ w - np.asarray(benchmark_exposures, dtype=float)
-    active_factor_var = float(active @ model.factor_cov @ active)
-    active_idio_var = float(np.sum(w**2 * model.idio_var))
-    te_var = active_factor_var + active_idio_var
-    return {
-        "tracking_error": float(np.sqrt(max(te_var, 0.0) * ann)),
-        "active_factor_vol": float(np.sqrt(max(active_factor_var, 0.0) * ann)),
-        "active_idio_vol": float(np.sqrt(max(active_idio_var, 0.0) * ann)),
-        "active_exposures": {f: float(v) for f, v in zip(model.factors, active)},
     }
