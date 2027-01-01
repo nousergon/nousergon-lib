@@ -61,7 +61,7 @@ COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULT
 LINK = re.compile(r"^Your link:[ \t]*(https://[^\s<>()]+)[ \t]*$", re.MULTILINE)
 #: The sentence is plain words: letters, digits and the signs of prose. So markup, an address, a path or a file's name
 #: (a dot inside a word) and an issue's number can't be in it, in whatever form.
-WORDS = re.compile(r"(?:(?!\w\.[^\W\d_]|\d\.\d+\.\d|#\d|-I\d)(?:[^\W_]|[ .,:;!?'\u2018\u2019\"\u201c\u201d()%$&#-]))+")
+WORDS = re.compile(r"(?:(?!\w\.[^\W\d_]|\d\.\d+\.\d|#\d|-[Ii]\d)(?:[^\W_]|[ .,:;!?'\u2018\u2019\"\u201c\u201d()%#-]))+")
 #: An ask says what its owner does. Any other first word is the title of something, and nobody can act on it.
 ACT = re.compile(r"(?:Answer|Approve|Choose|Decide|Run|Tell)\b")
 REPOSITORY = re.compile(r"^[A-Za-z0-9-]+/(?!\.{1,2}\Z)[A-Za-z0-9._-]+\Z")
