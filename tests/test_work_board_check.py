@@ -96,6 +96,24 @@ def test_only_newest_lead_per_track_counts_even_when_it_has_no_item(board):
     assert {row["key"] for row in board.run(ATTENTION_EXIT)} == {"shipru:acme/app#7", "gen:acme/app#2"}
 
 
+@pytest.mark.parametrize("field", ["started", "ran_at", "started_at", "ran", "run_at", "finished", "finished_at", "ended"])
+def test_null_at_does_not_hide_the_newest_lead(board, field):
+    board.records["gen"]["rows"] = [
+        {"table": "lead_run", "track": "a", "at": None, field: "2027-01-01T00:00:00Z", "item": "app#2"},
+        {"table": "lead_run", "track": "a", "at": "2026-12-31T23:59:00Z", "item": "app#1"},
+    ]
+    assert board.run() == []
+    assert board.calls == ["/repos/acme/app/issues/7", "/repos/acme/app/issues/2"]
+
+
+@pytest.mark.parametrize("times", [{}, {"at": "private", "started": "2027-01-01T00:00:00Z"}, {"started_at": "2027-01-01"}])
+def test_unreadable_lead_time_fails_before_github(board, times):
+    board.records["gen"]["rows"] = [{"table": "lead_run", "track": "a", "item": "app#2", **times}]
+    finding, = board.run(1)
+    assert "gen record missing or unreadable" in finding["detail"]
+    assert not board.calls
+
+
 @pytest.mark.parametrize("pull", ["https://github.com/acme/app/pulls?q=head:x", "https://github.com/acme/app/pull/1?private",
                                   "https://github.com/acme/app/pull/0", "https://github.com.private/acme/app/pull/5"])
 def test_a_search_or_malformed_link_is_reported_without_echoing_it(board, pull):

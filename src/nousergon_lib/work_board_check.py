@@ -28,6 +28,7 @@ from nousergon_lib.run_check import CLOCK_SKEW, Measurement
 
 _LIMIT = 400
 _MAX_AGE = timedelta(hours=2)
+_LEAD_TIMES = ("at", "started", "ran_at", "started_at", "ran", "run_at", "finished", "finished_at", "ended")
 _REPO = r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}[/#])[A-Za-z0-9_.-]+"
 _ROOT = rf"https://github\.com/({_REPO})"
 _PULL = re.compile(rf"{_ROOT}/pull/[1-9][0-9]*")
@@ -129,7 +130,8 @@ def _cards(source: str, rows: list[_Row], owner: str | None) -> Iterator[_Card]:
             yield _Card(source, _issue(row, owner), stage, bad)
         elif source == "gen" and table == "lead_run":
             track = _text(row["track"])
-            stamp = _time(row.get("at", row.get("started", row.get("ran_at"))))
+            # A null time column must not mask the run time in another column.
+            stamp = _time(next((row[name] for name in _LEAD_TIMES if row.get(name) is not None), None))
             if track in latest and stamp == latest[track][0] and row["item"] != latest[track][1]["item"]:
                 conflicts.add(track)
             if track not in latest or stamp > latest[track][0]:
