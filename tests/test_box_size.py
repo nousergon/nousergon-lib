@@ -7,16 +7,23 @@ from unittest.mock import patch
 
 import pytest
 import requests
+from botocore.exceptions import ClientError
+from pydantic import ValidationError
 
 from nousergon_lib.costs import box_size
 from nousergon_lib.run_check import derive
 
+SMALLER = {"instance_type": "example1.tiny", "memory_gib": 8, "current_memory_gib": 16, "spare_percent": 15,
+           "metric_namespace": "Example", "metric_name": "Available"}
+INSTANCE_ID = "i-" + "a" * 17
+END = datetime(2030, 4, 5, tzinfo=timezone.utc)
 
-def config():
+
+def config(smaller=None):
     return box_size.BoxSizeConfig(
         check_id="example-size", checks_bucket="example-checks", cadence_minutes=1440,
         grace_minutes=60, instance_type="example1.small", next_review=date(2030, 4, 5),
-        reason="Recorded workload review",
+        reason="Recorded workload review", smaller=smaller,
     )
 
 
@@ -82,17 +89,30 @@ def test_the_review_day_is_ok_and_the_day_after_is_attention(now, expected):
 
 
 @pytest.mark.parametrize("publish", [False, True])
-def test_the_cli_routes_both_keys_and_publication_through_run_check(tmp_path, publish):
+@pytest.mark.parametrize("smaller", [False, True])
+def test_the_cli_routes_configured_keys_and_publication_through_run_check(tmp_path, publish, smaller):
     path = tmp_path / "config.yaml"
     path.write_text("check_id: example-size\nchecks_bucket: example-checks\ncadence_minutes: 1440\n"
                     "grace_minutes: 60\ninstance_type: example1.small\nnext_review: 2030-04-05\nreason: review\n")
+    expected = ("type", "review", "disk_used_percent")
+    if smaller:
+        with path.open("a") as stream:
+            stream.write(f"smaller: {json.dumps(SMALLER)}\n")
+        expected += ("memory_peak_gib",)
     with patch.object(box_size, "run_check", return_value=3) as run:
         assert box_size.main(["--config", str(path), *(["--publish"] if publish else [])]) == 3
-    assert run.call_args.kwargs["expected"] == ("type", "review", "disk_used_percent")
+    assert run.call_args.kwargs["expected"] == expected
     assert run.call_args.kwargs["publish"] is publish
     assert run.call_args.kwargs["bucket"] == "example-checks"
-    with patch.object(box_size, "live_type", return_value="example1.small"):
-        assert [item.key for item in run.call_args.args[1]()] == ["type", "review", "disk_used_percent"]
+    with (patch.object(box_size, "live_type", return_value="example1.small"),
+          patch.object(box_size, "request_with_retry", side_effect=[response("token"), response(INSTANCE_ID)]),
+          patch.object(box_size.boto3, "client") as client):
+        client.return_value.get_metric_statistics.return_value = {"Datapoints": []}
+        assert tuple(item.key for item in run.call_args.args[1]()) == expected
+    if smaller:
+        client.assert_called_once_with("cloudwatch")
+    else:
+        client.assert_not_called()
 
 
 @pytest.mark.parametrize("field, value", [
@@ -135,3 +155,87 @@ def test_a_disk_that_no_job_can_write_to_reads_as_full():
     with (patch.object(box_size, "live_type", return_value="example1.small"),
           patch.object(box_size.shutil, "disk_usage", return_value=usage)):
         assert box_size.measure(config(), now, "example-run")[2].value == 100.0
+
+
+@pytest.mark.parametrize("override", [
+    {"memory_gib": 0}, {"current_memory_gib": 8}, {"spare_percent": 0}, {"spare_percent": 51},
+    {"memory_gib": "8"}, {"metric_name": " "}, {"metric_namespace": ""}, {"instance_type": "bad"}, {"extra": 1},
+])
+def test_invalid_smaller_settings_cannot_trigger_a_recommendation(override):
+    with pytest.raises(ValidationError):
+        config(SMALLER | override)
+
+
+@pytest.fixture
+def readings():
+    return [{"Timestamp": END - timedelta(days=i), "Minimum": 80.0} for i in range(1, 15)]
+
+
+def measure_memory(readings, *, error=None, instance_id=INSTANCE_ID):
+    now = datetime(2030, 4, 6, 1, tzinfo=timezone(timedelta(hours=2)))
+    replies = [response("token"), response("example1.small"), response("token"), response(instance_id)]
+    with (patch.object(box_size, "request_with_retry", side_effect=replies) as request,
+          patch.object(box_size.boto3, "client") as client):
+        statistics = client.return_value.get_metric_statistics
+        statistics.return_value = {"Datapoints": readings}
+        statistics.side_effect = error
+        measured = box_size.measure(config(SMALLER), now, "example-run")
+    assert request.call_args.args[0].endswith("/meta-data/instance-id")
+    assert request.call_args.kwargs["session"].headers["X-aws-ec2-metadata-token"] == "token"
+    if instance_id == INSTANCE_ID:
+        statistics.assert_called_once_with(
+            Namespace="Example", MetricName="Available", Dimensions=[{"Name": "InstanceId", "Value": INSTANCE_ID}],
+            StartTime=END - timedelta(days=14), EndTime=END, Period=86400, Statistics=["Minimum"],
+        )
+    else:
+        client.assert_not_called()
+    assert [item.state for item in measured[:3]] == ["ok"] * 3
+    assert measured[3].key == "memory_peak_gib"
+    return measured[3]
+
+
+@pytest.mark.parametrize("minimum, peak", [(60.0, 6.4), (57.5, 6.8)])
+def test_a_smaller_machine_that_fits_is_reported(readings, minimum, peak, capsys):
+    readings[7]["Minimum"] = minimum
+    memory = measure_memory(readings)
+    assert (memory.state, memory.value) == ("attention", peak)
+    assert memory.detail == f"the peak of 14 days, {peak} GiB, fits example1.tiny: decide the size"
+    logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [line["step"] for line in logs] == [*box_size.EXPECTED, memory.key]
+    assert logs[-1]["detail"] == memory.detail
+
+
+@pytest.mark.parametrize("minimum, peak, excess", [(45.1, 8.8, "2.0"), (57.4, 6.8, "less than 0.1")])
+def test_rounding_cannot_propose_a_machine_that_is_too_small(readings, minimum, peak, excess):
+    readings[-1]["Minimum"] = minimum
+    memory = measure_memory(readings)
+    assert (memory.state, memory.value) == ("ok", peak)
+    assert memory.detail == f"the peak of 14 days, {peak} GiB, is {excess} GiB too much"
+
+
+def test_a_gap_prevents_a_verdict_even_with_a_duplicate_day(readings):
+    for points in (readings[:-1], readings[:-1] + readings[:1]):
+        memory = measure_memory(points)
+        assert (memory.state, memory.value, memory.detail) == ("ok", 3.2, "13 of 14 days measured")
+    memory = measure_memory(readings[1:])
+    assert (memory.state, memory.value, memory.detail) == ("unknown", None, "ValueError")
+
+
+@pytest.mark.parametrize("invalid", [-1, 101, float("nan"), True, "60", None])
+def test_bad_minimum_cannot_look_like_low_usage(readings, invalid):
+    readings[3]["Minimum"] = invalid
+    memory = measure_memory(readings)
+    assert (memory.state, memory.value, memory.detail) == ("unknown", None, "ValidationError")
+
+
+@pytest.mark.parametrize("instance_id", ["private response", INSTANCE_ID[:-1]])
+def test_unreadable_instance_id_stops_the_query(readings, instance_id):
+    memory = measure_memory(readings, instance_id=instance_id)
+    assert (memory.state, memory.detail) == ("unknown", "ValueError")
+
+
+def test_a_refused_call_preserves_other_figures_and_hides_error_text(readings, capsys):
+    error = ClientError({"Error": {"Code": "AccessDenied", "Message": "private response"}}, "GetMetricStatistics")
+    memory = measure_memory(readings, error=error)
+    assert (memory.state, memory.value, memory.detail) == ("unknown", None, "ClientError")
+    assert "private response" not in capsys.readouterr().out

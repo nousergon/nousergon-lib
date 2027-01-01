@@ -4,7 +4,8 @@ Run with ``--config FILE [--publish]``. AWS IMDSv2 supplies the live type;
 ``run_check`` owns verdicts, freshness and publishing. The companion monitoring
 timer owns scheduling and alarms. ``disk_used_percent`` records one
 figure a day, so that a page can show when the disk fills; the host's own disk
-alarm judges it.
+alarm judges it. When configured, compare a smaller machine's usable memory
+with peak use over the last 14 full UTC days.
 """
 
 from __future__ import annotations
@@ -18,12 +19,13 @@ import sys
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from uuid import uuid4
 
+import boto3  # pyright: ignore[reportMissingTypeStubs] - untyped SDK
 import requests
 from krepis.http_retry import request_with_retry
-from pydantic import ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_refusal import config_refusal
@@ -34,7 +36,26 @@ from nousergon_lib.yaml_strict import safe_load_unique
 TYPE_PATTERN = r"^[a-z][a-z0-9-]*\.[a-z0-9]+$"
 IMDS = "http://169.254.169.254/latest"
 EXPECTED = ("type", "review", "disk_used_percent")
+MEMORY_KEY = "memory_peak_gib"
+DAYS = 14
 MAX_AGE = timedelta(hours=1)
+
+
+class Smaller(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True, allow_inf_nan=False)
+
+    instance_type: Annotated[str, Field(pattern=TYPE_PATTERN)]
+    memory_gib: Annotated[float, Field(gt=0)]
+    current_memory_gib: Annotated[float, Field(gt=0)]
+    spare_percent: Annotated[float, Field(ge=1, le=50)]
+    metric_namespace: Annotated[str, Field(pattern=r"\S")]
+    metric_name: Annotated[str, Field(pattern=r"\S")]
+
+    @model_validator(mode="after")
+    def smaller_has_less_memory(self) -> Self:
+        if self.current_memory_gib <= self.memory_gib:
+            raise ValueError("current_memory_gib must exceed memory_gib")
+        return self
 
 
 class BoxSizeConfig(CheckSettings):
@@ -46,9 +67,10 @@ class BoxSizeConfig(CheckSettings):
     instance_type: Annotated[str, Field(pattern=TYPE_PATTERN)]
     next_review: date
     reason: Annotated[str, Field(pattern=r"\S")]
+    smaller: Smaller | None = None
 
 
-def live_type() -> str:
+def _metadata(field: str, pattern: str) -> str:
     """AWS's IMDSv2 token handshake, using the shared HTTP retry implementation."""
     with requests.Session() as session:
         session.trust_env = False  # Metadata is link-local; never send it through an operator's proxy.
@@ -60,17 +82,71 @@ def live_type() -> str:
             raise ValueError("empty IMDS token")
         del session.headers["X-aws-ec2-metadata-token-ttl-seconds"]
         session.headers["X-aws-ec2-metadata-token"] = token.text.strip()
-        response = request_with_retry(f"{IMDS}/meta-data/instance-type", session=session,
-                                      timeout=3, honor_retry_after=False, label="imds-type")
+        response = request_with_retry(f"{IMDS}/meta-data/instance-{field}", session=session,
+                                      timeout=3, honor_retry_after=False, label=f"imds-{field}")
         response.raise_for_status()
         result = response.text.strip()
-        if re.fullmatch(TYPE_PATTERN, result) is None:
-            raise ValueError("invalid IMDS instance type")
+        if re.fullmatch(pattern, result) is None:
+            raise ValueError(f"invalid IMDS instance {field}")
         return result
 
 
+def live_type() -> str:
+    return _metadata("type", TYPE_PATTERN)
+
+
+class _DailyMinimum(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    Timestamp: AwareDatetime
+    Minimum: Annotated[float, Field(ge=0, le=100)]
+
+
+class _Statistics(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    Datapoints: list[_DailyMinimum]
+
+
+def _memory(smaller: Smaller, now: datetime) -> Measurement:
+    end = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    start = end - timedelta(days=DAYS)
+    instance_id = _metadata("id", r"i-(?:[0-9a-f]{8}|[0-9a-f]{17})")
+    result = _Statistics.model_validate(boto3.client("cloudwatch").get_metric_statistics(  # pyright: ignore[reportUnknownMemberType] - SDK boundary
+        Namespace=smaller.metric_namespace, MetricName=smaller.metric_name,
+        Dimensions=[{"Name": "InstanceId", "Value": instance_id}],
+        StartTime=start, EndTime=end, Period=86400, Statistics=["Minimum"],
+    ))
+    days: set[date] = set()
+    lowest = 100.0
+    for point in result.Datapoints:
+        if not start <= point.Timestamp < end:
+            raise ValueError("outside memory window")
+        days.add(point.Timestamp.astimezone(timezone.utc).date())
+        lowest = min(lowest, point.Minimum)
+    if (end - timedelta(days=1)).date() not in days:
+        raise ValueError("missing yesterday")
+
+    peak = smaller.current_memory_gib * (100 - lowest) / 100
+    limit = smaller.memory_gib * (100 - smaller.spare_percent) / 100
+    value = round(peak, 1)
+    state: Literal["ok", "attention"] = "ok"
+    detail = f"the peak of {DAYS} days, {value} GiB"
+    if len(days) < DAYS:
+        detail = f"{len(days)} of {DAYS} days measured"
+    elif peak <= limit:
+        state = "attention"
+        detail += f", fits {smaller.instance_type}: decide the size"
+    else:
+        excess = peak - limit
+        amount = f"{excess:.1f}" if excess >= 0.05 else "less than 0.1"
+        detail += f", is {amount} GiB too much"
+    return Measurement(key=MEMORY_KEY, state=state, detail=detail, value=value,
+                       observed_at=now, max_age=MAX_AGE, final_at=now)
+
+
 def measure(config: BoxSizeConfig, now: datetime, run_id: str) -> list[Measurement]:
-    """Read the three fixed keys, retaining the others' results even if IMDS fails."""
+    """Retain the other results even if IMDS or CloudWatch fails."""
     state: Literal["ok", "attention", "unknown"]
     try:
         live = live_type()
@@ -95,7 +171,16 @@ def measure(config: BoxSizeConfig, now: datetime, run_id: str) -> list[Measureme
     disk = Measurement(key="disk_used_percent", state="ok", detail=f"{percent}% of the root disk is used", value=percent,
                        observed_at=now, max_age=MAX_AGE, final_at=now)
     step_log(config.check_id, "disk_used_percent", run_id, state=disk.state, detail=disk.detail)
-    return [size, review, disk]
+    results = [size, review, disk]
+    if config.smaller is not None:
+        try:
+            memory = _memory(config.smaller, now)
+        except Exception as exc:  # noqa: BLE001 - never publish metadata or service error text
+            memory = Measurement(key=MEMORY_KEY, state="unknown", detail=type(exc).__name__,
+                                 observed_at=now, max_age=MAX_AGE, final_at=now)
+        step_log(config.check_id, memory.key, run_id, state=memory.state, detail=memory.detail)
+        results.append(memory)
+    return results
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -112,7 +197,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     step_log(config.check_id, "config", run_id, status="ok")
     now = datetime.now(timezone.utc)
     code = run_check(
-        config.check_id, lambda: measure(config, now, run_id), label="Box size", expected=EXPECTED,
+        config.check_id, lambda: measure(config, now, run_id), label="Box size",
+        expected=EXPECTED if config.smaller is None else (*EXPECTED, MEMORY_KEY),
         bucket=config.checks_bucket, cadence_minutes=config.cadence_minutes,
         grace_minutes=config.grace_minutes, publish=args.publish,
     )
