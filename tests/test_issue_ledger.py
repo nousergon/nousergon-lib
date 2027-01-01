@@ -743,7 +743,8 @@ def test_levels_change_on_rerun_or_make_an_issue_without_text_look_easy(world: W
     world.label(world.add("a", 1), REVIEW_LABEL)
     world.now += timedelta(seconds=1)
     body = "It doesn't retry.\n- ```bash\n  echo this is code\n  ```\n" + "Keep all rows together. " * 15
-    item = world.add("b", 1, body=body)
+    reason = "the two halves share one file format"
+    item = world.add("b", 1, body=body + f"\n## Cases\nNot split because: {reason}")
     world.label(item, REVIEW_LABEL)
     world.close(item)
     empty = world.add("a", 2)
@@ -752,8 +753,8 @@ def test_levels_change_on_rerun_or_make_an_issue_without_text_look_easy(world: W
     world.now += timedelta(days=28)
     for _ in range(2):
         issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)
-    assert world.levels == [[{"repo": "example/a", "number": 2, "demands": 0, "level": None},
-                             {"repo": "example/b", "number": 1, "demands": 15, "level": 2}]] * 2
+    assert world.levels == [[{"repo": "example/a", "number": 2, "demands": 0, "level": None, "whole": None},
+                             {"repo": "example/b", "number": 1, "demands": 15, "level": 2, "whole": reason}]] * 2
 
 
 @pytest.mark.parametrize("failure", ["overflow", "pull", "bare list", "missing count", "extra result",
