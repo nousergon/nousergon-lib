@@ -1,7 +1,7 @@
 """
-Write and read the per-module health stamp at ``health/{module}.json``.
+Write the per-module health stamp at ``health/{module}.json``.
 
-One writer and one reader keep the payload's shape from drifting between the
+One writer keeps the payload's shape from drifting between the
 modules that publish it. The stamps explain *why* a freshness alert fired and
 feed the dashboard's System Health page; they are enrichment, not a gating
 authority, so anything that gates on one needs an independent check.
@@ -47,14 +47,6 @@ class _JsonDict(TypedDict, total=False):
     warnings: list[str]
     error: str | None
     deliverables: list[_DeliverableRow]
-
-
-class _UpstreamHealth(TypedDict):
-    """One ``check_upstream_health`` row."""
-
-    status: object
-    age_hours: float
-    stale: bool
 
 
 #: Grace window subtracted from the verification cutoff (``now -
@@ -140,28 +132,16 @@ class Deliverable:
         }
 
 
-class _Readable(Protocol):
-    def read(self) -> bytes: ...
-
-
 class _HeadObjectResponse(TypedDict, total=False):
     """Only the ``head_object`` keys this module reads."""
 
     LastModified: datetime | None
 
 
-class _GetObjectResponse(TypedDict):
-    """Only the ``get_object`` key this module reads."""
-
-    Body: _Readable
-
-
 class _S3HealthClient(Protocol):
     """The S3 calls this module makes (a boto3 S3 client satisfies it)."""
 
     def head_object(self, *, Bucket: str, Key: str) -> _HeadObjectResponse: ...
-
-    def get_object(self, *, Bucket: str, Key: str) -> _GetObjectResponse: ...
 
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...
 
@@ -171,7 +151,7 @@ def _default_s3_client() -> _S3HealthClient:
     import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
     # `boto3.client` is untyped, so its result is Unknown here; the cast names
-    # the three calls this module makes, all of which a boto3 S3 client answers.
+    # the two calls this module makes, all of which a boto3 S3 client answers.
     return cast(_S3HealthClient, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no type stubs
 
 
@@ -441,69 +421,3 @@ def write_health(
     except Exception as exc:  # pragma: no cover - defensive; enrichment only
         logger.warning("Failed to write health status for %s: %s", module_name, exc)
     return payload
-
-
-# ── Readers ──────────────────────────────────────────────────────────────────
-
-
-def read_health(
-    module_name: str,
-    *,
-    bucket: str = DEFAULT_HEALTH_BUCKET,
-    s3_client: _S3HealthClient | None = None,
-) -> dict[str, object] | None:
-    """Read the health JSON for ``module_name``. Returns ``None`` if absent.
-
-    Any read failure (missing key, permission, malformed JSON) collapses to
-    ``None``, so an upstream-health check treats "no stamp" and "unreadable
-    stamp" alike. ``s3_client`` is injectable as in :func:`write_health`.
-    """
-    try:
-        if s3_client is None:
-            s3_client = _default_s3_client()
-        obj = s3_client.get_object(Bucket=bucket, Key=health_key(module_name))
-        parsed: object = json.loads(obj["Body"].read())
-    except Exception:
-        return None
-    # Raw JSON read back from S3: the shape is not checked, and a stamp that is
-    # not a JSON object reads as a missing stamp.
-    if not isinstance(parsed, dict):
-        return None
-    return cast("dict[str, object]", parsed)
-
-
-def check_upstream_health(
-    modules: list[str],
-    *,
-    bucket: str = DEFAULT_HEALTH_BUCKET,
-    max_age_hours: float = 48,
-    s3_client: _S3HealthClient | None = None,
-) -> dict[str, _UpstreamHealth]:
-    """Check the health of multiple upstream modules.
-
-    Returns ``{module: {"status": str, "age_hours": float, "stale": bool}}``.
-    A module with no stamp is ``{"status": "unknown", "age_hours": -1,
-    "stale": True}``. ``age_hours`` is derived from ``last_success``, which is
-    nulled on failed runs and so reads as ``-1`` / stale.
-    """
-    results: dict[str, _UpstreamHealth] = {}
-    now = datetime.now(timezone.utc)
-    for mod in modules:
-        health = read_health(mod, bucket=bucket, s3_client=s3_client)
-        if health is None:
-            results[mod] = {"status": "unknown", "age_hours": -1, "stale": True}
-            continue
-        age_hours = -1.0
-        last_success = health.get("last_success")
-        if isinstance(last_success, str) and last_success:
-            try:
-                last = datetime.fromisoformat(last_success)
-                age_hours = (now - last).total_seconds() / 3600
-            except (ValueError, TypeError):
-                pass
-        results[mod] = {
-            "status": health.get("status", "unknown"),
-            "age_hours": round(age_hours, 1),
-            "stale": age_hours < 0 or age_hours > max_age_hours,
-        }
-    return results
