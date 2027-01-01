@@ -248,7 +248,45 @@ def test_an_old_allowance_stays_behind_unseen(tmp_path, capsys):
     assert "is not used" not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("text", ["do not print me", "a.b:KEY", "a.b=do not print me", ":KEY=x", "a.b:=x", "a.b:K-Y=x"])
+@pytest.mark.parametrize(
+    ("unknown", "status", "message"),
+    [
+        (True, 1, "{} LIST_KEY is not known yet\n"),
+        ({"environment": True}, 1, "{} LIST_KEY is not known yet\n"),
+        ({"environment": [{"variables": True}]}, 1, "{} LIST_KEY is not known yet\n"),
+        ({"environment": [{"variables": {"LIST_KEY": True}}]}, 1, "{} LIST_KEY is not known yet\n"),
+        ({"environment": [{"variables": {"OTHER": True}}], "arn": True}, 0, ""),
+        ({"environment": "do not print me"}, 2, "plan 2 could not be checked: ValidationError at "),
+    ],
+)
+def test_an_allowance_used_in_one_plan_passes_an_unknown_value_in_another(tmp_path, capsys, unknown, status, message):
+    item = function_with(ALLOWED)
+    later = {**item, "values": {"environment": [{"variables": {}}]}}
+    changes = [{"address": item["address"], "change": {"after_unknown": unknown}}]
+    paths = [
+        write_plan(tmp_path, saved_plan(item), "known.json"),
+        write_plan(tmp_path, saved_plan(later, changes=changes)),
+    ]
+    assert tofu_plans.main([*allow(item), *paths]) == status
+    out = capsys.readouterr().out
+    assert out.startswith(message.format(item["address"])) and len(out.splitlines()) == bool(message)
+    assert "do not print me" not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a.b.KEY=do not print me:part=1",
+        'a["x.b:KEY=1',
+        "a:KEY=1",
+        "do not print me",
+        "a.b:KEY",
+        "a.b=do not print me",
+        ":KEY=x",
+        "a.b:=x",
+        "a.b:K-Y=x",
+    ],
+)
 def test_a_misspelled_allowance_is_ignored_or_printed(tmp_path, capsys, text):
     with pytest.raises(SystemExit) as stop:
         tofu_plans.main(["--allow", text, write_plan(tmp_path, saved_plan())])

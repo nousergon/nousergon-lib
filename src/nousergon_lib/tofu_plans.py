@@ -20,7 +20,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, NoReturn
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
 from nousergon_lib.fleet_check_result import failure_location
 
@@ -29,9 +29,10 @@ _POLICY_LIMITS = {"aws_iam_role_policy": 10_240, "aws_iam_policy": 6_144}
 _IDENTITY_FIELDS = ("id", "region", "bucket", "function_name", "log_group_name")
 # Match whole JSON strings before matching whitespace so escapes and spaces in strings count.
 _JSON_STRING_OR_SPACE = re.compile(r'"(?:[^"\\]|\\.)*"|[ \t\r\n]+')
-# An address holds a colon only inside the quotes of an index, as in module.a["b:c"].
+# One step of an address: a name, and the index of a module or resource that is made several times.
+_STEP = r'[^\W\d][\w-]*(?:\[(?:\d+|"(?:[^"\\]|\\.)*")\])?'
 _ALLOWANCE = re.compile(
-    r'(?P<address>(?:[^":]|"(?:[^"\\]|\\.)*")+):(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>.*)', re.DOTALL
+    rf"(?P<address>{_STEP}(?:\.{_STEP})+):(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>.*)", re.DOTALL
 )
 
 _Text = Annotated[str, StringConstraints(min_length=1)]
@@ -75,6 +76,9 @@ class _Values(_Model):
 
     root_module: _Module = Field(default_factory=_Module)
     outputs: dict[str, object] = {}
+
+
+_UnknownEnvironment = TypeAdapter(list[bool | dict[str, bool | dict[str, object]]])
 
 
 class _Change(_Model):
@@ -133,6 +137,28 @@ def _allowance(text: str) -> _Allowance:
         # argparse would print the text, and with it the value.
         raise argparse.ArgumentTypeError("expected ADDRESS:NAME=VALUE")
     return _Allowance(match["address"], match["name"], match["value"])
+
+
+def _not_known_yet(unknown: dict[str, object] | bool, name: str) -> bool:
+    """Whether a plan marks the setting ``name``, or anything that holds it, as known only after the apply."""
+    if isinstance(unknown, bool):
+        return unknown
+    environment = unknown.get("environment", False)
+    blocks = [environment] if isinstance(environment, bool) else _UnknownEnvironment.validate_python(environment)
+    for block in blocks:
+        variables = block if isinstance(block, bool) else block.get("variables", False)
+        if variables is True or isinstance(variables, dict) and variables.get(name) is True:
+            return True
+    return False
+
+
+def _unknown_findings(plan: _Plan, allowed: _Uses) -> Iterator[_Finding]:
+    """An allowed setting that this plan does not know yet. OpenTofu leaves it out of the planned values."""
+    for item in plan.resource_changes:
+        for setting in allowed:
+            if setting.address == item.address and _not_known_yet(item.change.after_unknown, setting.name):
+                allowed[setting] = True
+                yield _Finding(1, f"{setting.address} {setting.name} is not known yet")
 
 
 def _secret_findings(resource: _Resource, allowed: _Uses) -> Iterator[_Finding]:
@@ -206,6 +232,10 @@ def _check(path: Path, index: int, allowed: _Uses) -> Iterator[_Finding]:
         yield _unreadable(index, exc)
     else:
         yield from _findings(plan, index, allowed)
+        try:
+            yield from _unknown_findings(plan, allowed)
+        except ValueError as exc:
+            yield _unreadable(index, exc)
 
 
 def _report(finding: _Finding, in_actions: bool) -> None:
