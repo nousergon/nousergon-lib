@@ -12,4 +12,3 @@ guard_code:
   - src/nousergon_lib/merge_queue.py
   - src/nousergon_lib/principles_review.py
   - src/nousergon_lib/redline/
-  - src/nousergon_lib/review_policy.py

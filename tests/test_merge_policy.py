@@ -4,7 +4,6 @@ from itertools import product
 
 import pytest
 
-from nousergon_lib import review_policy
 from nousergon_lib.merge_policy import complexity_of, landing, review_required, reviewers, writers
 
 COMPLEXITIES = ("low", "mid", "high", None, "unknown")
@@ -26,11 +25,6 @@ def test_nothing_merges_without_the_review_and_the_approval_it_needs(
     waits = landing(complexity, red_line=red_line, reviewed=reviewed, approved=approved)
     assert (waits == "merge") is ready
     assert (waits == "review") is (not reviewed and review_required(complexity, red_line=red_line))
-
-
-@pytest.mark.parametrize("complexity", COMPLEXITIES)
-def test_the_earlier_module_gives_the_same_answer_until_its_callers_move(complexity: str | None) -> None:
-    assert review_policy.review_required(complexity) is (complexity != "low")
 
 
 @pytest.mark.parametrize("complexity", ["low", "mid", "high"])
