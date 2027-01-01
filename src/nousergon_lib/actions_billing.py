@@ -12,8 +12,9 @@ exit status come from :func:`nousergon_lib.run_check.run_check`. The declared ke
 * ``day:DATE``, each graded day: ``unknown`` with no usage line, which is never zero; with a line that
   cannot be used (no product, SKU, unit or repository, minutes under a product other than Actions, an
   unexpected unit, a negative or fractional quantity); with a repository that nobody can say was
-  public or not that day; or when its row could not be stored, because the stored total is higher or
-  a run that started later had written it. Otherwise ``attention`` over the cap, else ``ok``.
+  public or not that day, unless it is new and the cap decides either way (below); or when its row
+  could not be stored, because the stored total is higher or a run that started later had written it.
+  Otherwise ``attention`` over the cap, else ``ok``.
 
 Every Actions minute GitHub bills to the organization counts, except standard runners in public
 repositories, which are free. Larger runners are billed there too, so they count. A SKU that is
@@ -29,7 +30,11 @@ repository became public or stopped being public, or it was deleted, moved, or h
 Two exceptions:
 
 * A repository created between two of the snapshots may be missing from the earlier ones if it is not
-  public. If it is public, it may have been private at first, so the day is ``unknown``.
+  public. If it is public, it may have been private at first, and nobody can say which of its minutes
+  on standard runners are billed. The day is then ``ok`` if it is within the cap with all of them,
+  ``attention`` if it is over the cap with none of them, else ``unknown``. A stored row's
+  ``billed_minutes`` counts only confirmed minutes. When billing is uncertain, the row and the
+  console feed also give ``max_billed_minutes`` including the lines with ``billed`` null.
 * A name in none of them makes the day ``unknown``. If the token may not see the repository, that
   lasts until it may.
 
@@ -144,15 +149,23 @@ STANDARD_RUNNERS = frozenset({"linux", "linux_slim", "linux_arm", "windows", "wi
 LARGER_RUNNER = re.compile(
     r"(linux|windows|macos)_((arm|advanced|gpu)_)?([0-9]+_core(_(arm|advanced|gpu))?|large|x?l)")
 
+#: What :func:`was_public` says of a repository whose minutes may or may not be billed.
+NEW_AND_PUBLIC = "is new and public, and may have been private at first"
+
 
 @dataclass
 class DayUsage:
-    """One day's minutes by ``(repository, sku)``, those of them that are billed, and why any part of the
-    day could not be used."""
+    """One day's minutes by ``(repository, sku)``, those of them that are billed, those that may be, and why
+    any part of the day could not be used."""
 
     minutes: Counter[tuple[str, str]] = field(default_factory=lambda: Counter[tuple[str, str]]())
     billed: dict[tuple[str, str], int] = field(default_factory=lambda: dict[tuple[str, str], int]())
+    maybe_billed: dict[tuple[str, str], int] = field(default_factory=lambda: dict[tuple[str, str], int]())
     unusable: list[str] = field(default_factory=lambda: list[str]())
+
+    def billing_bounds(self) -> tuple[int, int]:
+        confirmed = sum(self.billed.values())
+        return confirmed, confirmed + sum(self.maybe_billed.values())
 
 
 def _whole_date(value: object) -> date:
@@ -269,6 +282,7 @@ def runner(sku: str) -> str:
 def was_public(name: str, snapshots: Sequence[Snapshot]) -> bool | str:
     """Whether the repository was public in all of these or in none, or why nobody can say. Pure."""
     public: set[bool] = set()
+    new_public = False
     for key in {key for one in snapshots for key, found in one.repositories.items()
                 if found.name.casefold() == name.casefold()}:
         states = [one.repositories.get(key) for one in snapshots]
@@ -278,18 +292,23 @@ def was_public(name: str, snapshots: Sequence[Snapshot]) -> bool | str:
             return "was deleted, moved, or hidden from the token"
         if any(state.visibility is None for state in found):
             return "has no visibility in GitHub's list"
-        if missing and (found[0].created_at is None or found[0].created_at < snapshots[missing - 1].taken_at):
-            return "was moved here or hidden from the token, or has no creation time"
-        if missing and found[0].visibility == "public":
-            return "is new and public, and may have been private at first"
+        if missing:
+            created = found[0].created_at
+            if created is None or not snapshots[missing - 1].taken_at <= created <= snapshots[missing].taken_at:
+                return "was moved here or hidden from the token, or has no valid creation time"
+            if found[0].visibility == "public":
+                new_public = True
         public |= {state.visibility == "public" for state in found}
     if not public:
         return "is not in GitHub's list: deleted, or the token may lack access to it"
-    return public.pop() if len(public) == 1 else "became public or stopped being public"
+    if len(public) > 1:
+        return "became public or stopped being public"
+    return NEW_AND_PUBLIC if new_public else public.pop()
 
 
 def bill(day: date, usage: DayUsage, snapshots: Sequence[Snapshot]) -> None:
-    """Fill ``usage.billed`` from the snapshots around the day. What they cannot say makes it unusable."""
+    """Fill ``usage.billed`` and ``usage.maybe_billed`` from the snapshots around the day. What else they
+    cannot say makes it unusable."""
     start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
     before = max((one.taken_at for one in snapshots if one.taken_at <= start), default=None)
     after = min((one.taken_at for one in snapshots if one.taken_at >= start + timedelta(days=1)), default=None)
@@ -299,32 +318,41 @@ def bill(day: date, usage: DayUsage, snapshots: Sequence[Snapshot]) -> None:
     around = sorted((one for one in snapshots if before <= one.taken_at <= after), key=lambda one: one.taken_at)
     for (name, sku), used in usage.minutes.items():
         public = was_public(name, around)
-        if isinstance(public, str):
+        if isinstance(public, str) and public != NEW_AND_PUBLIC:
             usage.unusable.append(f"{name} {public}")
         elif not public or LARGER_RUNNER.fullmatch(runner(sku)):
             usage.billed[name, sku] = used
         elif runner(sku) not in STANDARD_RUNNERS:
             usage.unusable.append(f"an unknown runner SKU in {name}, which is public")
+        elif public == NEW_AND_PUBLIC:
+            usage.maybe_billed[name, sku] = used
 
 
 def grade_day(usage: DayUsage, daily_cap: int) -> tuple[Literal["ok", "attention", "unknown"], str]:
     """The state of one settled day and what to say about it. Pure."""
-    total = sum(usage.billed.values())
+    total, most = usage.billing_bounds()
     if usage.unusable:
         return "unknown", f"{usage.unusable[0]}; at least {total:,} minutes counted, cap {daily_cap:,}"
     if not usage.minutes:
         return "unknown", "GitHub reports no Actions minutes"
+    if usage.maybe_billed:
+        name = next(iter(usage.maybe_billed))[0]
+        return ("attention" if total > daily_cap else "ok" if most <= daily_cap else "unknown",
+                f"{name} {NEW_AND_PUBLIC}; {total:,} to {most:,} minutes, cap {daily_cap:,}")
     return "attention" if total > daily_cap else "ok", f"{total:,} minutes, cap {daily_cap:,}"
 
 
 def day_report(day: date, usage: DayUsage, daily_cap: int) -> dict[str, object]:
-    """One row's ``report``: the cap, the billed minutes and every line."""
+    """One row's ``report``: the cap, the billing bounds and every line."""
+    confirmed, most = usage.billing_bounds()
     return {
         "day": day.isoformat(),
         "daily_cap": daily_cap,
-        "billed_minutes": sum(usage.billed.values()),
+        "billed_minutes": confirmed,
+        **({"max_billed_minutes": most} if usage.maybe_billed else {}),
         "lines": [
-            {"repo": line[0], "sku": line[1], "minutes": used, "billed": line in usage.billed}
+            {"repo": line[0], "sku": line[1], "minutes": used,
+             "billed": None if line in usage.maybe_billed else line in usage.billed}
             for line, used in sorted(usage.minutes.items())
         ],
     }
@@ -359,11 +387,13 @@ def publish_rows(database_url: str, bucket: str, check_id: str, now: datetime) -
     """Publish the stored last 90 days, including rows retained after a refused write."""
     with transaction(database_url, COMPONENT) as cursor:
         cursor.execute("""SELECT day, total_minutes, (report->>'billed_minutes')::bigint,
-            (report->>'daily_cap')::bigint FROM actions_usage_daily WHERE day > %s ORDER BY day""",
+            (report->>'daily_cap')::bigint, (report->>'max_billed_minutes')::bigint
+            FROM actions_usage_daily WHERE day > %s ORDER BY day""",
                        (now.date() - timedelta(days=90),))
-        stored = cast("list[tuple[date, int, int, int]]", cursor.fetchall())
-    rows = [{"day": day.isoformat(), "total_minutes": total, "billed_minutes": billed, "daily_cap": cap}
-            for day, total, billed, cap in stored]
+        stored = cast("list[tuple[date, int, int, int, int | None]]", cursor.fetchall())
+    rows = [{"day": day.isoformat(), "total_minutes": total, "billed_minutes": billed, "daily_cap": cap,
+             **({"max_billed_minutes": most} if most is not None else {})}
+            for day, total, billed, cap, most in stored]
     store_rows(check_id, rows, bucket=bucket, now=now, publish=True)
 
 

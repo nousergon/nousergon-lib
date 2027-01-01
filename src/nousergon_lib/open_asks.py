@@ -8,8 +8,7 @@ Its ``Closes-when:`` line is parsed and measured by
 :mod:`nousergon_lib.gates.closes_when`, and every ask gets one row in ``ops/checks/<check id>/rows.json``::
 
     {"generated_utc": "...", "rows": [{"repo": "acme/widgets", "number": 7, "title": "...",
-     "outcome": "UNMET", "reason": "", "clauses": [...], "due": "2026-01-31",
-     "starts": "2026-01-31T16:45:00-08:00"}]}
+     "outcome": "UNMET", "reason": "", "clauses": [...], "due": "2026-01-31"}]}
 
 ============== ==================================================================
 MET            every condition holds. The run closes the ask, so it has no row; without ``--publish`` it has
@@ -19,8 +18,7 @@ NO_LINE        the issue has no ``Closes-when:`` line
 BAD_LINE       this line or ``Due:`` can't be parsed; ``reason`` says why
 ============== ==================================================================
 
-``due`` is the day of the ask's line ``Due: YYYY-MM-DD`` or ``Due: YYYY-MM-DD HH:MM``, and ``starts`` is its moment in
-Pacific time, midnight when the line has no time. Without the line both are null. A reader need not show the ask before it.
+``due`` is the day of the ask's line ``Due: YYYY-MM-DD``, or null: a reader need not show the ask before it.
 
 An ask is closed as completed, with a comment that says what was measured, by the GitHub App of
 :func:`nousergon_lib.issue_expiry.app_write`. A person who reopens it changes its line, or the next run closes it again.
@@ -46,7 +44,6 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Protocol, TypedDict, cast
 from urllib.parse import quote
-from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 
@@ -60,8 +57,6 @@ from nousergon_lib.run_check import Measurement, run_check, store_rows
 #: A reading is of the run that took it.
 MAX_AGE = timedelta(hours=2)
 PAGE = 100
-#: The zone of a ``Due:`` line.
-PACIFIC = ZoneInfo("America/Los_Angeles")
 DUE = re.compile(r"^Due:[ \t]*(?P<day>[^\r\n]*)", re.MULTILINE)
 
 
@@ -90,7 +85,6 @@ class Row(TypedDict):
     reason: str
     clauses: list[dict[str, object]]
     due: str | None
-    starts: str | None
 
 
 def open_asks(repo: str, labels: Sequence[str], token: str, not_labels: Sequence[str] = ()) -> list[_Issue]:
@@ -117,25 +111,15 @@ def open_asks(repo: str, labels: Sequence[str], token: str, not_labels: Sequence
     return [found[number] for number in sorted(found)]
 
 
-def _starts(text: str) -> datetime:
-    """The moment that the text of a ``Due:`` line names."""
-    day, *clock = text.split(maxsplit=1)
-    at = clock[0].strip() if clock else "00:00"
-    if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", at):  # strptime also takes 4:45, which may mean the afternoon
-        raise ValueError("not a time")
-    return datetime.combine(date.fromisoformat(day), datetime.strptime(at, "%H:%M").time(), PACIFIC)
-
-
 def grade(repo: str, issue: _Issue, token: str, aws: _Boto3, bucket: str, now: datetime) -> Row:
     """One ask's row: the worst of its conditions."""
     row = Row(repo=repo, number=issue.number, title=issue.title, outcome="NO_LINE", reason="",
-              clauses=[], due=None, starts=None)
+              clauses=[], due=None)
     if line := DUE.search(issue.body or ""):
         try:
-            starts = _starts(line["day"])
-            row["due"], row["starts"] = starts.date().isoformat(), starts.isoformat()
+            row["due"] = date.fromisoformat(line["day"].strip()).isoformat()
         except ValueError:
-            return {**row, "outcome": "BAD_LINE", "reason": "its Due: line is not a day such as 2026-01-31 or a time such as 2026-01-31 16:45"}
+            return {**row, "outcome": "BAD_LINE", "reason": "its Due: line is not a day such as 2026-01-31"}
     try:
         clauses = closes_when.parse(issue.body or "")
     except ClauseMisconfiguredError as exc:  # its text is about the line in the issue

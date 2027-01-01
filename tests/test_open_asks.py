@@ -187,11 +187,3 @@ def test_an_ask_for_a_later_day_is_shown_as_due_now(asks: dict[tuple[str, str], 
     asks["acme/a", "ask:run"] = [issue(1, f"Due: 2027-01-05\n{GONE}"), issue(2, "Due: 2027-02-30"), issue(3, GONE)]
     assert run("acme/a") == (3, {1: "UNMET", 2: "BAD_LINE", 3: "UNMET"})
     assert [row["due"] for row in published(ROWS)["rows"]] == ["2027-01-05", None, None]
-
-
-def test_a_due_time_loses_its_offset_or_a_bad_one_hides_the_ask(asks: dict[tuple[str, str], list[dict[str, object]]]) -> None:
-    lines = ["2028-03-01 16:45", "2028-07-01", "2028-03-01 25:00", "2028-03-01 4:45"]
-    asks["acme/a", "ask:run"] = [issue(number, f"Due: {line}\r\n{GONE}") for number, line in enumerate(lines)]
-    assert run("acme/a") == (3, {0: "UNMET", 1: "UNMET", 2: "BAD_LINE", 3: "BAD_LINE"})
-    assert [(row["due"], row["starts"]) for row in published(ROWS)["rows"]] == [
-        ("2028-03-01", "2028-03-01T16:45:00-08:00"), ("2028-07-01", "2028-07-01T00:00:00-07:00"), (None, None), (None, None)]
