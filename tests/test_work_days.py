@@ -90,6 +90,7 @@ def test_an_api_row_is_paid_what_it_cost() -> None:
 @pytest.mark.parametrize("bad", [
     {"days": [row("2026-12-29")]},  # a date in the future
     {"days": [row("2026-12-24", attempts=-1)]},
+    {"days": [row("2026-12-24", merged_unreviewed=-1)]},
     {"days": [row("2026-12-24"), row("2026-12-24")]},  # one key twice
     {"no_days": []},
 ])
@@ -361,3 +362,76 @@ def test_unknown_cost_sessions_count_as_without_api_usd_when_sessions_are_unknow
 def test_store_refuses_a_load_without_every_configured_source(db: Connection) -> None:
     with pytest.raises(RefusedError, match="every configured source"):
         store(db, settings(SHIPRU, OTHER), {"shipru": []})
+
+
+#: The table and the view as the release before the four added counts made them.
+OLD_COUNTS = (
+    "attempts", "merged", "withdrawn", "stopped", "first_review_passed", "redone", "retries_ours", "repaired_7d",
+    "sessions", "unknown_cost_sessions", "tokens_in", "tokens_cached", "tokens_out", "cost_microusd",
+    "seconds", "seconds_count", "landed_under_1h", "landed_1_4h", "landed_4_24h", "landed_over_24h",
+    "lines_added", "lines_removed", "aged_count", "aged_kept_lines", "aged_added_lines",
+    "verdicts_pass", "verdicts_fail", "findings",
+)
+OLD_TABLE = f"""CREATE SCHEMA console; CREATE TABLE console.work_day (
+    source text NOT NULL, date date NOT NULL, caller text NOT NULL, model text NOT NULL, role text NOT NULL,
+    complexity text NOT NULL, kind text NOT NULL, repository text NOT NULL,
+    {", ".join(f"{name} bigint" for name in OLD_COUNTS)},
+    payment text NOT NULL, plan text NOT NULL, plan_day_usd numeric, paid_usd numeric, api_usd numeric,
+    loaded_at timestamptz NOT NULL,
+    PRIMARY KEY (source, date, caller, model, role, complexity, kind, repository));
+CREATE VIEW console.work_period AS SELECT
+    source, date, date_trunc('week', date)::date AS week, date_trunc('month', date)::date AS month, 'all'::text AS all_time,
+    caller, model, role, complexity, kind, repository, payment, plan,
+    {", ".join(OLD_COUNTS)}, paid_usd, api_usd,
+    CASE WHEN paid_usd IS NULL THEN coalesce(sessions, unknown_cost_sessions, 0)
+         WHEN payment = 'api' THEN coalesce(unknown_cost_sessions, 0) ELSE 0 END AS sessions_without_paid_usd,
+    CASE WHEN api_usd IS NULL THEN coalesce(sessions, unknown_cost_sessions, 0) ELSE 0 END
+        AS sessions_without_api_usd
+FROM console.work_day;
+INSERT INTO console.work_day (source, date, caller, model, role, complexity, kind, repository, attempts,
+    first_review_passed, cost_microusd, payment, plan, paid_usd, loaded_at)
+VALUES ('shipru', '2026-12-20', 'shipru', 'model-a', 'writer', 'small', 'fix', 'o/r', 3, 2, 1500000, 'api', '(none)',
+    1.5, '2026-12-21T00:00:00Z')"""  # noqa: S608 - the test's own text
+ADDED = "first_review_failed, unknown_token_sessions, merged_unreviewed, repaired_7d_unreviewed"
+
+
+def view(conn: Connection, columns: str = "*") -> tuple[list[str], list[tuple[object, ...]]]:
+    with conn, conn.cursor() as cursor:
+        cursor.execute(f"SELECT {columns} FROM console.work_period ORDER BY date")  # noqa: S608 - the test's own text
+        return [column.name for column in cursor.description or ()], cursor.fetchall()
+
+
+def test_a_table_from_the_release_before_keeps_its_rows_and_gets_the_new_counts(db: Connection) -> None:
+    with db, db.cursor() as cursor:
+        cursor.execute(OLD_TABLE)
+    old_names, [old_row] = view(db)
+    old_stored = table(db, "*")[0]
+    loaded = rows({"days": [row("2026-12-24", first_review_failed=1, unknown_token_sessions=2, merged_unreviewed=3,
+                                repaired_7d_unreviewed=0), row("2026-12-25", first_review_failed=4)]})
+    for _ in range(2):
+        store(db, settings(), {"shipru": loaded})
+        names, found = view(db)
+        assert names == [*old_names, *ADDED.split(", ")]
+        assert found[0] == (*old_row, None, None, None, None)
+        assert table(db, "*")[0] == (*old_stored, None, None, None, None)
+        assert view(db, ADDED)[1][1:] == [(1, 2, 3, 0), (4, None, None, None)]
+
+
+def test_a_run_that_changes_no_column_takes_no_lock_that_waits_for_readers(db: Connection) -> None:
+    store(db, settings(), {"shipru": []})
+    with db, db.cursor() as cursor:
+        work_days.store(cursor, settings(), {"shipru": rows({"days": [row("2026-12-24")]})}, date(2026, 12, 27), NOW)
+        cursor.execute("SELECT relation::regclass::text FROM pg_locks WHERE mode = 'AccessExclusiveLock' "
+                       "AND relation IN ('console.work_day'::regclass, 'console.work_period'::regclass)")
+        assert cursor.fetchall() == []
+
+
+@mock_aws
+def test_an_unknown_count_is_named_and_odd_names_are_only_counted() -> None:
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=BUCKET)
+    s3.put_object(Bucket=BUCKET, Key=SHIPRU.key, Body=json.dumps({"days": [
+        row("2026-12-24", attempts=1, note="text", flag=True), row("2026-12-25", surprise=3, **{"odd name\n": 1})]}))
+    load = work_days.measure(settings(), BUCKET, "work-days", False, NOW)[0]
+    assert (load.key, load.state) == ("load", "ok")
+    assert load.detail.endswith("; shipru sends counts that are not stored: surprise, 1 more")
