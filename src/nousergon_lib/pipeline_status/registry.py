@@ -1544,6 +1544,13 @@ STATE_TO_ARCHIVE_PAGE: Final[dict[str, ArchivePageRef | ArtifactReason]] = {
         "skip_post_market_data=true, skip_capture_snapshot=true). No "
         "persisted artifact (the email IS the surface)."
     ),
+    "PublishPreconditionUnconfirmed": ArtifactReason(
+        reason="SNS alert fired when the EOD precondition probe errors or "
+        "returns no true/false verdict: the close is unconfirmed, the run "
+        "ends degraded and collection is not re-run. Requires a manual "
+        "operator-replay once the close is present. No persisted artifact "
+        "(the email IS the surface)."
+    ),
     # config-I2702: loud page for the narrower case where the precondition
     # itself converged but the auto-replay StartExecution call failed.
     "HealReplayDispatchFailed": ArtifactReason(
