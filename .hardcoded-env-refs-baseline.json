@@ -4,16 +4,13 @@
   "tracker": "alpha-engine-config-I12492",
   "note": "Shrink-only ceiling of hard-coded account/bucket literals per file. Never raise an entry; lower it with `python3 hardcoded_env_refs.py --repo . --update` when a literal is removed.",
   "totals": {
-    "account_hits": 1,
-    "account_files": 1,
+    "account_hits": 0,
+    "account_files": 0,
     "bucket_hits": 13,
     "bucket_files": 6,
-    "files": 7
+    "files": 6
   },
   "files": {
-    ".github/workflows/changelog.yml": {
-      "account": 1
-    },
     ".gitleaks-baseline.json": {
       "bucket": 4
     },
