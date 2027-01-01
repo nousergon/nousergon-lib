@@ -89,6 +89,8 @@ def gh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[GitHub]:
     monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
     monkeypatch.setattr(public_texts, "api_json", github.get)
+    # Exercise check_text's private-name rule even on runners without the Gitleaks CLI.
+    monkeypatch.setattr(issue_rules, "_gitleaks", lambda text, publication: [])
     check = issue_rules.check_text
 
     def scan(text: str) -> None:
@@ -161,6 +163,8 @@ def test_transfer_and_retired_repository_leave_only_independent_finding(gh: GitH
     {"a": {"id": True, "full_name": "acme/a", "private": False}},
     {"a": {"id": 0, "full_name": "acme/a", "private": False}},
     {"a": {"id": 1, "full_name": "acme/..", "private": False}},
+    {"a": {"id": 1, "full_name": "acme/" + "a" * 101, "private": False}},
+    {"a": {"id": 1, "full_name": "a" * 40 + "/a", "private": False}},
     {"a": {"id": 1, "full_name": "acme/a", "private": 0}},
     {"a": 404}, {"old": 503},
     {"a/issues/7": item("a/issues/9", title=None)},

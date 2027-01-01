@@ -29,8 +29,8 @@ from nousergon_lib.run_check import DEFAULT_ROWS_NAME, Measurement, add_argument
 
 PAGE = 100
 FIRST_LOOKBACK = timedelta(days=1)
-OWNER = r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
-NAME = r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+"
+OWNER = r"(?=[^/]{1,39}/)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
+NAME = r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]{1,100}"
 FULL = rf"{OWNER}/{NAME}"
 NUMBER = r"[1-9][0-9]*"
 # GitHub's issues endpoint also serves pulls and their conversation comments.
