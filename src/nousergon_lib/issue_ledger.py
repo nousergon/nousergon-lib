@@ -793,6 +793,10 @@ def moves(before: Row | None, item_id: str, key: Key, kind: str, track: str | No
     return made
 
 
+#: A search with more results is read in halves. GitHub gives 1,000; the rest is room for what is closed meanwhile.
+SEARCH_HALVES = 900
+
+
 class GitHub:
     """The reads of one run. Any failure but a missing issue raises, which ends the run before it writes."""
 
@@ -843,6 +847,19 @@ class GitHub:
                 or isinstance(total, bool) or total < 0):
             raise TypeError("GitHub answered a count request with something else")
         return total
+
+    def closed(self, query: str, start: datetime, end: datetime) -> Iterator[Json]:
+        """Every item of a search that was closed between two moments, both included.
+
+        A search gives at most 1,000 results, so a longer time is read in halves.
+        """
+        span = f"{start:%Y-%m-%dT%H:%M:%SZ}..{end:%Y-%m-%dT%H:%M:%SZ}"
+        half = timedelta(seconds=(end - start) // timedelta(seconds=2))
+        if half and self.count(f"{query} closed:{span}") > SEARCH_HALVES:
+            yield from self.closed(query, start, start + half)
+            yield from self.closed(query, start + half + timedelta(seconds=1), end)
+        else:
+            yield from self.pages(f"/search/issues?q={urllib.parse.quote(f'{query} closed:{span}')}&sort=created&per_page=100")
 
     def one(self, key: Key) -> Thing | None:
         """The issue or pull request, where it is now, or ``None`` when GitHub does not show it."""
@@ -1283,10 +1300,10 @@ def merged(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, 
 
 def settled(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, object]]:
     """Every issue closed in the eight days before ``now``, newest first."""
-    since = (now - timedelta(days=8)).replace(microsecond=0)
-    query = urllib.parse.quote(f"org:{settings.org} is:issue closed:>={since:%Y-%m-%dT%H:%M:%SZ}")
+    until = now.replace(microsecond=0)
+    since = until - timedelta(days=8)
     rows: dict[str, dict[str, object]] = {}
-    for item in github.pages(f"/search/issues?q={query}&sort=created&per_page=100"):
+    for item in github.closed(f"org:{settings.org} is:issue", since, until):
         one = thing(item)
         if (one.is_pull or item["state"] != "closed" or one.closed is None or one.closed.tzinfo is None
                 or one.closed < since or not one.id.strip()

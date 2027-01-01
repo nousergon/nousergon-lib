@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.message import Message
-from typing import Any
+from typing import Any, cast
 
 import boto3
 import psycopg2
@@ -140,9 +140,9 @@ class World:
         if rated := re.fullmatch(r'org:example is:issue label:"([^"]+)" updated:>=(\S+)', query):
             return [item for item in self.items.values() if "pull_request" not in item
                     and {"name": rated[1]} in item["labels"] and item["updated_at"] >= rated[2]]
-        if closed := re.fullmatch(r"org:example is:issue closed:>=(\S+)", query):
+        if closed := re.fullmatch(r"org:example is:issue closed:(\S+)\.\.(\S+)", query):
             return [item for item in self.items.values() if "pull_request" not in item
-                    and item["state"] == "closed" and item["closed_at"] >= closed[1]]
+                    and item["state"] == "closed" and closed[1] <= item["closed_at"] <= closed[2]]
         span = re.search(r"merged:(\S+)", query)
         assert span
         window = span[1]
@@ -282,7 +282,7 @@ def test_finished_and_dropped_issues_leave_the_books_out_of_balance(world: World
     world.close(unproven)
     world.close(untouched)
     second = ledger.run()
-    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 17 requests")
+    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 18 requests")
     assert ledger.items() == {
         "a#1": ("done", None, pull["html_url"]), "a#2": ("done", None, "https://runs.example/42"),
         "a#3": ("done", None, praxis["html_url"]), "a#4": ("dropped", None, f"{dropped['html_url']}#said"),
@@ -690,12 +690,31 @@ def test_closed_issues_are_repeated_or_out_of_order_across_search_pages(world: W
     world.close(newest)
     first = {"total_count": 3, "incomplete_results": False, "items": [middle, oldest]}
     last = {**first, "items": [middle, newest]}
-    pages = iter([(first, '<https://x/2>; rel="next"'), (last, "")])
+    pages = iter([(first, ""), (first, '<https://x/2>; rel="next"'), (last, "")])
     github = issue_ledger.GitHub("t", read=lambda path: next(pages))
     assert issue_ledger.settled(github, SETTINGS, world.now) == [
         {"repo": "example/a", "number": 2, "url": newest["html_url"], "closed_at": newest["closed_at"], "how": "completed"},
         {"repo": "example/b", "number": 1, "url": middle["html_url"], "closed_at": middle["closed_at"], "how": "not_planned"},
         {"repo": "example/a", "number": 1, "url": oldest["html_url"], "closed_at": oldest["closed_at"], "how": "completed"}]
+
+
+def test_more_closed_issues_than_a_search_gives_end_the_whole_run(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(issue_ledger, "SEARCH_HALVES", 2)
+    given: list[int] = []
+
+    def read(path: str) -> tuple[object, str]:
+        page, link = world.api("GET", path, "t")
+        if not path.endswith("&per_page=1"):
+            given.append(cast("dict[str, int]", page)["total_count"])
+        return page, link
+
+    # Two on each edge of a half, so that none is lost or read twice between them.
+    for number, seconds in enumerate((0, 4 * 86400, 4 * 86400 + 1, 6 * 86400, 6 * 86400 + 1, 8 * 86400), 1):
+        world.now = T0 + timedelta(seconds=seconds)
+        world.close(world.add("a", number))
+    rows = issue_ledger.settled(issue_ledger.GitHub("t", read=read), SETTINGS, world.now)
+    assert [row["number"] for row in rows] == [6, 5, 4, 3, 2, 1]
+    assert max(given) <= 2 and sum(given) == 6
 
 
 @pytest.mark.parametrize("bad", [{"closed_at": iso(T0 - timedelta(seconds=1))}, {"html_url": "https://github.com/example/a/issues/2"}])
@@ -781,7 +800,7 @@ def test_a_failed_read_replaces_settled_or_a_reopened_issue_stays(world: World) 
     world.now += timedelta(days=8)
     _ = issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
     assert [urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["q"][0]
-            for path in world.asked if "closed%3A" in path] == [f"org:example is:issue closed:>={iso(T0)}"]
+            for path in world.asked if "closed%3A" in path] == [f"org:example is:issue closed:{iso(T0)}..{iso(world.now)}"] * 2
     assert world.settled[-1][0]["how"] == "not_planned"
     item["state_reason"] = "unknown"
     with pytest.raises(ValueError, match="unknown issue close reason"):
@@ -958,7 +977,7 @@ def test_a_ledger_without_a_share_asks_nothing_more(world: World, ledger: Ledger
     world.asked.clear()
     ledger.run()
     assert not any("author" in urllib.parse.unquote(path) for path in world.asked)
-    assert not any("/search/issues?" in path and path.endswith("&per_page=1") for path in world.asked)
+    assert not any("/search/issues?" in path and "merged" in path and path.endswith("&per_page=1") for path in world.asked)
     assert world.shares == []
 
 
