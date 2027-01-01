@@ -669,6 +669,7 @@ def _milestone(repo: Repository, title: str) -> int:
             raise Stopped("failed", "github_answer_malformed")
         if row["title"] == title and row.get("state", "open") == "open":
             return _issue_id(row, "number")
+    repo.check_public_text(title, None)
     created, _ = repo.call("POST", f"/repos/{repo.full_name}/milestones", {"title": title})
     return _issue_id(_obj(created), "number")
 
