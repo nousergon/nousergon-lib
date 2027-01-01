@@ -61,9 +61,9 @@ def _positive_minutes(text: str) -> int:
     return minutes
 
 
-def add_arguments(parser: argparse.ArgumentParser, *, check_id: str) -> None:
+def add_arguments(parser: argparse.ArgumentParser, *, check_id: str, require_bucket: bool = True) -> None:
     """A module calls this instead of declaring the five scheduled-check arguments itself."""
-    _ = parser.add_argument("--bucket", required=True, help="S3 bucket the check is published to")
+    _ = parser.add_argument("--bucket", required=require_bucket, help="S3 bucket the check is published to")
     _ = parser.add_argument("--check-id", default=check_id, help="fleet check to publish (default %(default)s)")
     _ = parser.add_argument("--cadence-minutes", type=_positive_minutes, required=True,
                             help="minutes between scheduled runs")
