@@ -8,9 +8,11 @@ Each row has the owner's own text, from lines that somebody wrote for him::
     Your step: A wrong price stops the order.
     Your command: bash ~/Downloads/keys.sh
     Your link: https://example.com/keys.sh
+    Holds up: Every order waits for it.
 
-A pull request has the first line in its own body or in an issue that it closes. An ask may have all three. ``say`` is the
-sentence as it was written: whoever shows it makes it safe for the place. Without the line ``say`` is null, the record
+A pull request has the first line in its own body or in an issue that it closes. An ask may have the command and the link too.
+``holds`` says what stands still until he did the step, so that he can be called for it. Null means that it can wait. ``say``
+and ``holds`` are the sentences as they were written: whoever shows them makes them safe for the place. Without the line ``say`` is null, the record
 names the item, and the check asks for attention once one has waited for ``UNSAID_HOURS``.
 """
 
@@ -53,6 +55,7 @@ PAGE = 100
 #: So long may an item stay without the owner's sentence before somebody has to look.
 UNSAID_HOURS = 6
 STEP = re.compile(r"^Your step:[ \t]*(\S.{0,299})$", re.MULTILINE)
+HOLDS = re.compile(r"^Holds up:[ \t]*(\S.{0,299})$", re.MULTILINE)
 COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULTILINE)
 LINK = re.compile(r"^Your link:[ \t]*(https://\S+)[ \t]*$", re.MULTILINE)
 REPOSITORY = re.compile(r"^[A-Za-z0-9-]+/(?!\.{1,2}\Z)[A-Za-z0-9._-]+\Z")
@@ -245,10 +248,17 @@ def _issue(get: Get, repo: str, number: int) -> _Issue | None:
         return None
 
 
-def _closed_say(get: Get, body: str, repo: str) -> str | None:
-    """The sentence in an issue that this body closes."""
+def _said(body: str) -> dict[str, str | None]:
+    """The owner's step and what waits for it, which belong together and so come from one text."""
+    say = _line(STEP, body)
+    return {"say": say, "holds": _line(HOLDS, body) if say else None}
+
+
+def _closed_said(get: Get, body: str, repo: str) -> dict[str, str | None]:
+    """What an issue that this body closes says to the owner."""
     issues = (_issue(get, name, number) for name, number in sorted(closed_by(body, repo)))
-    return next((say for issue in issues if issue and (say := _line(STEP, _plain(issue.body)))), None)
+    told = (_said(_plain(issue.body)) for issue in issues if issue)
+    return next((one for one in told if one["say"]), _said(""))
 
 
 def _since(get: Get, repo: str, number: int, label: str) -> str:
@@ -297,10 +307,11 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
     if "complexity:low" not in labels and not approved(reviews_of(get, repo, number), sha, reviewer):
         return "missing review"
     body = _plain(pull.body)
+    said = _said(body)
     line = re.search(r"^[ \t]*Merge: Brian red line ([0-9]+)\b", body, re.MULTILINE)
     return {
         "kind": "merge", "item": f"{repo.partition('/')[2]}#{number}", "url": pull.html_url, "title": pull.title,
-        "say": _line(STEP, body) or _closed_say(get, body, repo), "link": None,
+        **(said if said["say"] else _closed_said(get, body, repo)), "link": None,
         "why": _why(body), "red_line": int(line[1]) if line else None, "step": "command" if failed else "button",
         "command": _command(repo, number, sha, failed), "since": _since(get, repo, number, label),
     }
@@ -329,7 +340,7 @@ def _asks(get: Get, bucket: str, check_id: str) -> Iterator[dict[str, object]]:
             yield {
                 "kind": "ask", "item": f"{ask.repo.partition('/')[2]}#{ask.number}",
                 "url": f"https://github.com/{ask.repo}/issues/{ask.number}", "title": ask.title,
-                "say": _line(STEP, body), "link": _line(LINK, body),
+                **_said(body), "link": _line(LINK, body),
                 "why": "", "red_line": None, "step": "command" if command else "open", "command": command,
                 "since": issue.created_at.isoformat() if issue else None,
             }

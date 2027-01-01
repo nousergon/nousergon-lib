@@ -133,7 +133,7 @@ def test_the_owner_gets_a_button_that_github_refuses(github: Replies) -> None:
                " && gh run watch 123 --repo acme/widgets --exit-status"
                f" && gh pr merge 1 --repo acme/widgets --match-head-commit {SHA}")
     assert published("rows")["rows"] == [
-        {"kind": "merge", "item": "widgets#1", "url": f"{URL}/pull/1", "title": "Change", "say": SAY, "link": None,
+        {"kind": "merge", "item": "widgets#1", "url": f"{URL}/pull/1", "title": "Change", "say": SAY, "holds": None, "link": None,
          "why": "This helps.\n\nMore.", "red_line": 3, "step": "command", "command": command, "since": SINCE}]
     assert published("latest")["findings"] == []
 
@@ -272,7 +272,7 @@ def test_an_ask_due_today_disappears_without_a_pull_request(github: Replies) -> 
                    {**ASK, "number": 9, "outcome": "MET"}])
     assert pull_asks.main(WITH_ASKS) == 0
     assert published("rows")["rows"] == [
-        {"kind": "ask", "item": "widgets#7", "url": f"{URL}/issues/7", "title": "Decide", "say": DECIDE, "link": None,
+        {"kind": "ask", "item": "widgets#7", "url": f"{URL}/issues/7", "title": "Decide", "say": DECIDE, "holds": None, "link": None,
          "why": "", "red_line": None, "step": "open", "command": None, "since": "2026-01-02T00:00:00+00:00"}]
     assert "1 asks, 0 ready" in published("latest")["summary"]
 
@@ -371,6 +371,20 @@ def test_an_ask_loses_its_command_or_its_file(github: Replies) -> None:
     row = published("rows")["rows"][-1]
     assert (row["say"], row["step"], row["command"], row["link"]) == (
         DECIDE, "command", "bash ~/keys.sh", "https://example.com/keys.sh")
+
+
+def test_a_step_that_holds_up_work_looks_like_any_other_or_gets_the_reason_of_another_step(github: Replies) -> None:
+    add_issue(github, 5, f"{MERGE}\nHolds up: Every order waits for it.")
+    add_issue(github, 7, f"Your step: {DECIDE}\r\nHolds up: The report stays out.\r\n")
+    put_asks(datetime.now(UTC), [ASK])
+
+    def holds(own: str) -> list[str | None]:
+        github[PULL]["body"] = own
+        assert pull_asks.main(WITH_ASKS) == 0
+        return [row["holds"] for row in published("rows")["rows"]]
+
+    assert holds("Closes #5") == ["Every order waits for it.", "The report stays out."]
+    assert holds(f"{MERGE}\nCloses #5") == [None, "The report stays out."]
 
 
 @pytest.mark.parametrize(("hours", "status"), [(5, "ok"), (7, "attention")])
