@@ -32,49 +32,10 @@ ADHOC_ROLES = frozenset({"smoke", "shell-run", "backfill", "operator-replay"})
 #: Every role a fleet producer may legitimately mint.
 ALL_ROLES = CADENCE_ROLES | RECOVERY_ROLES | EXERCISE_ROLES | ADHOC_ROLES
 
-_BUCKETS: tuple[tuple[str, frozenset[str]], ...] = (
-    ("cadence", CADENCE_ROLES),
-    ("recovery", RECOVERY_ROLES),
-    ("exercise", EXERCISE_ROLES),
-    ("adhoc", ADHOC_ROLES),
-)
-
-
-def classify(role: str | None) -> str | None:
-    """Bucket name for ``role``, or None when it is untagged or unknown.
-
-    A role outside :data:`ALL_ROLES` is a contract violation the caller should
-    surface, not drop; callers that need to tell it from a missing role check
-    ``role`` for emptiness themselves.
-    """
-    if not role:
-        return None
-    for name, bucket in _BUCKETS:
-        if role in bucket:
-            return name
-    return None
-
-
-def cadence_filter(cadence_role: str) -> frozenset[str]:
-    """The roles a cadence row reads: ``cadence_role`` plus the recovery overlays.
-
-    Exercise and ad-hoc roles are absent, so neither can displace or complete
-    the cadence verdict.
-    """
-    if cadence_role not in CADENCE_ROLES:
-        raise ValueError(
-            f"{cadence_role!r} is not a cadence role; expected one of "
-            f"{sorted(CADENCE_ROLES)}"
-        )
-    return frozenset({cadence_role}) | RECOVERY_ROLES
-
-
 __all__ = [
     "ADHOC_ROLES",
     "ALL_ROLES",
     "CADENCE_ROLES",
     "EXERCISE_ROLES",
     "RECOVERY_ROLES",
-    "cadence_filter",
-    "classify",
 ]
