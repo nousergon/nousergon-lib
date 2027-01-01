@@ -24,7 +24,8 @@ condition stands.
   measures the burn the same way. A publisher that stops leaves its last reading, which turns unknown after
   ``max_unread_hours``.
 * ``recorded_balance`` is for a credit no key we hold can read. What is left now is the recorded balance less
-  the recorded burn since it was read. It is ``unknown`` once the record is older than ``max_record_days``.
+  the recorded burn since it was read. A record older than ``max_record_days`` needs
+  ``attention``. A record more than an hour in the future is a configuration error and gives ``unknown``.
 """
 
 from __future__ import annotations
@@ -175,8 +176,9 @@ def state_recorded(source: RecordedBalanceSource, now: datetime) -> Measurement:
     key, age = f"balance:{source.line}", now - source.recorded_at
     recorded = f"{source.recorded_at.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC"
     state: State
-    if age > source.max_record_days * DAY or age < -timedelta(hours=1):
-        state = "unknown"
+    stale = age > source.max_record_days * DAY
+    if stale or age < -timedelta(hours=1):
+        state = "attention" if stale else "unknown"
         detail = (
             f"the balance recorded at {recorded} is {age / DAY:.1f} days old. "
             "Read it on the provider's page and record it again"
@@ -194,7 +196,7 @@ def state_recorded(source: RecordedBalanceSource, now: datetime) -> Measurement:
         if source.expires_on is not None and (source.expires_on - now.date()).days <= source.warn_days:
             state = "attention"
             detail += f". The credit expires on {source.expires_on:%Y-%m-%d}"
-    # Stated at the run's time: the record's own age is judged above, and fails closed to unknown.
+    # Stated at the run's time: the record's own age is judged above.
     return Measurement(
         key=key,
         state=state,
