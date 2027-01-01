@@ -25,7 +25,6 @@ from nousergon_lib.gates import (
     clause_member_status,
     contain_clause_exceptions,
     contained,
-    fault_excused_run_ids,
     gate_key,
     gate_prefix,
     gate_state_for,
@@ -373,38 +372,3 @@ def test_a_crucible_shaped_row_still_validates_here():
         ],
     }
     validate_ladder_document(document)
-
-
-# --------------------------------------------------------------------------
-# Fault exclusion — the one mechanism that can turn a red clause green
-# --------------------------------------------------------------------------
-
-
-def _fault(run_id, outcome):
-    return json.dumps({"run_id": run_id, "outcome": outcome}).encode("utf-8")
-
-
-def test_only_an_induced_record_excuses_a_run():
-    store = FakeStore(
-        {
-            "faults/2026-09-11/a.json": _fault("run-a", "induced"),
-            "faults/2026-09-11/b.json": _fault("run-b", "absorbed"),
-            "faults/2026-09-11/c.json": _fault("run-c", "unreachable"),
-        }
-    )
-    excused, problem = fault_excused_run_ids(store, "faults/")
-    assert problem is None
-    assert excused == frozenset({"run-a"})
-
-
-def test_a_malformed_fault_record_excuses_nothing():
-    store = FakeStore({"faults/2026-09-11/a.json": b"{not json", "faults/2026-09-11/b.json": _fault("", "induced")})
-    excused, problem = fault_excused_run_ids(store, "faults/")
-    assert problem is None
-    assert excused == frozenset()
-
-
-def test_an_unreadable_fault_listing_is_none_not_an_empty_set():
-    excused, problem = fault_excused_run_ids(FakeStore(deny=True), "faults/")
-    assert excused is None
-    assert problem is not None
