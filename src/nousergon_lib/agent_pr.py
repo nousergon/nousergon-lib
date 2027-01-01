@@ -17,7 +17,8 @@ blocking repository in the token when it differs.
 In public repositories, ``issue-create``, ``issue-edit``, ``issue-comment`` and ``open`` check new text with Gitleaks
 and the patterns in ``AGENT_PR_PRIVATE_NAMES``. Findings count the title as line 1 when supplied. An issue starts
 with a parent track or the ``ad-hoc`` label, in the repository doing the work. A ``Private:`` reason permits another
-repository and is required in each repository listed in ``AGENT_PR_REASON_REPOSITORIES``.
+repository and is required in each repository listed in ``AGENT_PR_REASON_REPOSITORIES``. Its ``complexity:`` label is
+counted from its text by :mod:`~nousergon_lib.issue_level` and replaces one that somebody picked.
 
 What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
 shared rules and the repository's own file on ``main``, as the pull request check reads them. Whether it needs
@@ -75,11 +76,20 @@ from functools import cache, partial
 from pathlib import Path
 from typing import Protocol, cast, get_args
 
-from nousergon_lib import github_app, github_http
+from nousergon_lib import github_app, github_http, issue_level
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
 from nousergon_lib.issue_rules import Stopped, check_start, check_text
-from nousergon_lib.merge_policy import Family, complexity_of, may_judge, review_required, reviewed_at, reviewers
+from nousergon_lib.merge_policy import (
+    COMPLEXITY_LABEL_PREFIX,
+    Family,
+    complexity_label,
+    complexity_of,
+    may_judge,
+    review_required,
+    reviewed_at,
+    reviewers,
+)
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
@@ -750,6 +760,14 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
                 local = check_start(repo.full_name, final_body, labels, has_parent=parent is not None or current is not None)
                 _check_files(repo, final_body, log, local=local)
                 _check_cases(final_body)
+                # Counted from the text, so nobody picks by hand whether the change needs a review.
+                counted = complexity_label(issue_level.level(final_body))
+                if [label for label in labels if label.startswith(COMPLEXITY_LABEL_PREFIX)] != [counted]:
+                    _check_labels(repo, [counted])
+                    labels = [*(label for label in labels if not label.startswith(COMPLEXITY_LABEL_PREFIX)), counted]
+                    if len(labels) > 10:
+                        raise Stopped("refused", "input")
+                    changes["labels"] = labels
         parent_path = None
         unlink = None
         if parent is not None:

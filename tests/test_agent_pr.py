@@ -19,6 +19,7 @@ from nousergon_lib import agent_pr, github_app, issue_rules
 from nousergon_lib.principles_review import git_command
 
 BODY = "Fixes it.\n"
+COMPLEXITIES = ("complexity:low", "complexity:mid", "complexity:high")
 APP = """
 github_app:
   owner: acme
@@ -87,7 +88,7 @@ class GitHub:
         for suffix, answer in {
             "/pulls/7/reviews?per_page=100&page=1": self.reviews,
             "/pulls/7": self.pull,
-            "/labels?per_page=100": [{"name": name} for name in ("bug", "task", "ready:shipru", "ad-hoc")],
+            "/labels?per_page=100": [{"name": name} for name in ("bug", "task", "ready:shipru", "ad-hoc", *COMPLEXITIES)],
             "/issues/7": {"id": 70, "labels": [{"name": "keep"}, {"name": "task"}]},
             "/issues/8": {"id": 80, "sub_issues_summary": {"total": 0}},
             "/issues/9": {"pull_request": {}},
@@ -1090,7 +1091,20 @@ def test_shipru_looks_up_a_file_marked_for_creation(issue):
     result, writes = issue(*READY, body=body)
     assert result["files_checked"] is True
     assert issue.reads == ["", "src", "src/a", "b%23c"]
-    assert writes == [("POST", ISSUES, {"title": "Fix", "labels": ["ready:shipru", "ad-hoc"], "body": body})]
+    assert writes == [("POST", ISSUES, {"title": "Fix", "labels": ["ready:shipru", "ad-hoc", "complexity:low"], "body": body})]
+
+
+@pytest.mark.parametrize(("demands", "label"), [(14, "low"), (20, "low"), (21, "mid"), (36, "mid"), (37, "high")])
+@pytest.mark.parametrize("picked", [[], ["complexity:low"], ["complexity:mid", "complexity:high"]])
+def test_a_hand_picked_complexity_decides_about_the_review(issue, demands, label, picked):
+    body = "Change one more thing here.\n" * demands + CASES + "## Files\nnew create"
+    result, writes = issue(*READY, *(f"--label={one}" for one in picked), body=body)
+    assert result["outcome"] == "ok"
+    assert writes[0][2]["labels"] == ["ready:shipru", "ad-hoc", f"complexity:{label}"]
+
+    issue.current.update(body=body, labels=[{"name": one} for one in ("keep", *picked)])
+    issue("issue-edit", "--number=7", "--label-add=ready:shipru")
+    assert set(writes[-1][2]["labels"]) == {"keep", "ready:shipru", f"complexity:{label}"}
 
 
 @pytest.mark.parametrize(("state", "options"), [("open", []), ("closed", ["--state=open"])])
