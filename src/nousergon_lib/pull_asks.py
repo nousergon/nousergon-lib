@@ -14,6 +14,12 @@ A pull request has the first line in its own body or in an issue that it closes.
 ``holds`` says what stands still until he did the step, so that he can be called for it. Null means that it can wait. ``say``
 and ``holds`` are the sentences as they were written: whoever shows them makes them safe for the place. Without the line ``say`` is null, the record
 names the item, and the check asks for attention once one has waited for ``UNSAID_HOURS``.
+
+With ``--with-later-and-done`` every row also has ``starts`` and ``done``, null where they don't apply. The asks of
+``--with-asks`` for a later day get rows too, and ``starts`` is the moment of an ask that is still to come. The newest
+``DONE_ROWS`` pull requests merged and issues closed as completed in the last ``DONE_HOURS`` hours get a row with
+``done``, the moment of that. They need the ``--label`` label and a sentence. Their ``holds`` is null, and so is the
+``command`` of a merged one.
 """
 
 from __future__ import annotations
@@ -30,7 +36,6 @@ from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal, Protocol, cast
 from urllib.parse import quote
-from zoneinfo import ZoneInfo
 
 from krepis.rehearsal import namespaced_key, rehearsal_token
 from krepis.strict_config import json_document
@@ -39,6 +44,7 @@ from pydantic import AwareDatetime, BaseModel, Field, StrictBool, StrictInt
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import GITHUB_API, GitHubApiFault, api_json
 from nousergon_lib.issue_ledger import closed_by
+from nousergon_lib.open_asks import PACIFIC
 from nousergon_lib.redline.approval import approved, reviews_of
 from nousergon_lib.review_request import Get, Name, Sha, pages
 from nousergon_lib.run_check import (
@@ -54,6 +60,8 @@ MAX_AGE = timedelta(hours=2)
 PAGE = 100
 #: So long may an item stay without the owner's sentence before somebody has to look.
 UNSAID_HOURS = 6
+DONE_HOURS = 24
+DONE_ROWS = 5
 STEP = re.compile(r"^Your step:[ \t]*(\S.{0,299})$", re.MULTILINE)
 HOLDS = re.compile(r"^Holds up:[ \t]*(\S.{0,299})$", re.MULTILINE)
 COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULTILINE)
@@ -76,6 +84,8 @@ class _Ask(BaseModel):
     title: Name
     outcome: Literal["MET", "UNMET", "UNMEASURABLE", "NO_LINE", "BAD_LINE"]
     due: str | None
+    #: Absent in a file of a release before this key.
+    starts: str | None = None
 
 
 class _Asks(BaseModel):
@@ -123,6 +133,22 @@ class _Issue(BaseModel):
     created_at: AwareDatetime
 
 
+class _Merge(BaseModel):
+    merged_at: AwareDatetime | None
+
+
+class _Closed(_Issue):
+    """An issue or a pull request, as GitHub's issues API gives both."""
+
+    state: Literal["open", "closed"]
+    state_reason: str | None
+    closed_at: AwareDatetime | None
+    html_url: Name
+    title: Name
+    labels: list[_Label]
+    pull_request: _Merge | None = None
+
+
 class _Run(BaseModel):
     id: StrictInt = Field(gt=0)
     workflow_id: StrictInt
@@ -164,12 +190,12 @@ def _owner(text: str) -> str:
     return text
 
 
-def _pulls(get: Get, owner: str, label: str) -> Iterator[tuple[str, int]]:
+def _labelled(get: Get, owner: str, label: str, which: str) -> Iterator[tuple[str, int]]:
     if not label.strip() or re.search(r'["\r\n]', label):
         raise ValueError("invalid search")
     account = _Account.model_validate(get(f"/users/{owner}")[0])
     qualifier = "org" if account.type == "Organization" else "user"
-    query = quote(f'{qualifier}:{owner} is:pr is:open label:"{label}"', safe="")
+    query = quote(f'{qualifier}:{owner} {which} label:"{label}"', safe="")
     seen: set[tuple[str, int]] = set()
     for item in _found(get, query):
         hit = _Hit.model_validate(item)
@@ -306,18 +332,67 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
         return "checks"
     if "complexity:low" not in labels and not approved(reviews_of(get, repo, number), sha, reviewer):
         return "missing review"
+    return _merge_row(get, repo, number, label, pull, "command" if failed else "button",
+                      _command(repo, number, sha, failed))
+
+
+def _merge_row(get: Get, repo: str, number: int, label: str, pull: _Pull | _Closed, step: str,
+               command: str | None) -> dict[str, object]:
     body = _plain(pull.body)
     said = _said(body)
     line = re.search(r"^[ \t]*Merge: Brian red line ([0-9]+)\b", body, re.MULTILINE)
     return {
         "kind": "merge", "item": f"{repo.partition('/')[2]}#{number}", "url": pull.html_url, "title": pull.title,
         **(said if said["say"] else _closed_said(get, body, repo)), "link": None,
-        "why": _why(body), "red_line": int(line[1]) if line else None, "step": "command" if failed else "button",
-        "command": _command(repo, number, sha, failed), "since": _since(get, repo, number, label),
+        "why": _why(body), "red_line": int(line[1]) if line else None, "step": step,
+        "command": command, "since": _since(get, repo, number, label),
     }
 
 
-def _asks(get: Get, bucket: str, check_id: str) -> Iterator[dict[str, object]]:
+def _ask_row(repo: str, number: int, title: str, issue: _Issue | None) -> dict[str, object]:
+    body = _plain(issue.body if issue else None)
+    command = _line(COMMAND, body)
+    return {
+        "kind": "ask", "item": f"{repo.partition('/')[2]}#{number}",
+        "url": f"https://github.com/{repo}/issues/{number}", "title": title,
+        **_said(body), "link": _line(LINK, body),
+        "why": "", "red_line": None, "step": "command" if command else "open", "command": command,
+        "since": issue.created_at.isoformat() if issue else None,
+    }
+
+
+def _done(get: Get, owner: str, label: str, now: datetime) -> list[dict[str, object]]:
+    """The newest finished items with a sentence. A merged pull request stands for the issues that it closes."""
+    start = now - timedelta(hours=DONE_HOURS)
+    found: list[tuple[datetime, dict[str, object]]] = []
+    merged: set[tuple[str, int]] = set()
+    for which in ("is:pr is:merged merged", "is:issue is:closed reason:completed closed"):
+        for repo, number in _labelled(get, owner, label, f"{which}:>={start:%Y-%m-%dT%H:%M:%SZ}"):
+            # The search may lag behind, so the item itself says whether it was opened again.
+            one = _Closed.model_validate(get(f"/repos/{repo}/issues/{number}")[0])
+            if (one.state != "closed" or label not in {name.name for name in one.labels}
+                    or (repo.lower(), number) in merged):
+                continue
+            if one.pull_request:
+                when = one.pull_request.merged_at
+            else:
+                when = one.closed_at if one.state_reason == "completed" else None
+            if when is None or when < start:
+                continue
+            row = (_merge_row(get, repo, number, label, one, "open", None) if one.pull_request
+                   else _ask_row(repo, number, one.title, one))
+            if row["say"] is None:
+                continue
+            if one.pull_request:
+                merged.update((key.repo, key.number) for key in closed_by(_plain(one.body), repo))
+            # Nothing waits for it any more.
+            found.append((when, {**row, "holds": None, "done": when.isoformat()}))
+    found.sort(key=lambda pair: pair[0], reverse=True)
+    return [row for _, row in found[:DONE_ROWS]]
+
+
+def _asks(get: Get, bucket: str, check_id: str, with_later: bool) -> Iterator[tuple[str, dict[str, object]]]:
+    """Each ask's row, with the name that it is counted under."""
     key = namespaced_key(rows_key(check_id, DEFAULT_ROWS_NAME), rehearsal_token())
     s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
     with closing(s3.get_object(Bucket=bucket, Key=key)["Body"]) as body:
@@ -325,7 +400,7 @@ def _asks(get: Get, bucket: str, check_id: str) -> Iterator[dict[str, object]]:
     now = datetime.now(UTC)
     if not now - timedelta(hours=1) <= asks.generated_utc <= now:
         raise ValueError("open asks outside the last hour")
-    today = now.astimezone(ZoneInfo("America/Los_Angeles")).date()
+    today = now.astimezone(PACIFIC).date()
     for ask in sorted(asks.rows, key=lambda row: row.number):
         if ask.outcome == "MET":
             continue
@@ -333,21 +408,18 @@ def _asks(get: Get, bucket: str, check_id: str) -> Iterator[dict[str, object]]:
             due = date.fromisoformat(ask.due) if ask.due else today
         except ValueError:
             due = today
-        if due <= today:
-            issue = _issue(get, ask.repo, ask.number)
-            body = _plain(issue.body if issue else None)
-            command = _line(COMMAND, body)
-            yield {
-                "kind": "ask", "item": f"{ask.repo.partition('/')[2]}#{ask.number}",
-                "url": f"https://github.com/{ask.repo}/issues/{ask.number}", "title": ask.title,
-                **_said(body), "link": _line(LINK, body),
-                "why": "", "red_line": None, "step": "command" if command else "open", "command": command,
-                "since": issue.created_at.isoformat() if issue else None,
-            }
+        if due > today and not with_later:
+            continue
+        row = _ask_row(ask.repo, ask.number, ask.title, _issue(get, ask.repo, ask.number))
+        if with_later and due >= today:
+            starts = (datetime.fromisoformat(ask.starts) if ask.starts
+                      else datetime(due.year, due.month, due.day, tzinfo=PACIFIC))
+            row["starts"] = starts.isoformat() if starts > now else None
+        yield "later" if due > today else "asks", row
 
 
 def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, publish: bool,
-            now: datetime, with_asks: str | None = None) -> list[Measurement]:
+            now: datetime, with_asks: str | None = None, with_later_and_done: bool = False) -> list[Measurement]:
     rows: list[dict[str, object]] = []
     counts: Counter[str] = Counter()
     try:
@@ -358,19 +430,31 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
         def get(path: str) -> tuple[object, str]:
             return api_json("GET", path, token)
 
-        for repo, number in _pulls(get, owner, label):
+        for repo, number in _labelled(get, owner, label, "is:pr is:open"):
             result = _grade(get, repo, number, label, reviewer)
             if isinstance(result, str):
                 counts[result] += 1
             else:
                 rows.append(result)
         rows.sort(key=lambda row: str(row["since"]))
+        done = _done(get, owner, label, now) if with_later_and_done else []
+        # Finished while this run read, or since the open asks were written: it has its row in done.
+        finished = {str(row["url"]).lower() for row in done}
+        rows = [row for row in rows if str(row["url"]).lower() not in finished]
         counts["ready"] = len(rows)
         if with_asks is not None:
             if with_asks == check_id or not re.fullmatch(r"[A-Za-z0-9._-]+", with_asks):
                 raise ValueError("expected a separate open asks check id")
-            rows.extend(_asks(get, bucket, with_asks))
-            counts["asks"] = len(rows) - counts["ready"]
+            counts["asks"] = 0
+            if with_later_and_done:
+                counts["later"] = 0
+            for name, row in _asks(get, bucket, with_asks, with_later_and_done):
+                if str(row["url"]).lower() not in finished:
+                    counts[name] += 1
+                    rows.append(row)
+        if with_later_and_done:
+            counts["done"] = len(done)
+            rows = [{"starts": None, "done": None, **row} for row in [*rows, *done]]
     except Exception as exc:  # noqa: BLE001 - keep the last complete rows
         state, detail = "unknown", f"owner list could not be read: {failure_location(exc)}"
     else:
@@ -390,14 +474,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--label", required=True)
     _ = parser.add_argument("--reviewer", required=True)
     _ = parser.add_argument("--with-asks", metavar="CHECK_ID")
+    _ = parser.add_argument("--with-later-and-done", action="store_true",
+                            help="also list the asks of a later day and what was finished in the last day")
     add_arguments(parser, check_id="pull-asks")
     args = parser.parse_args(argv)
     owner, label, reviewer = cast(str, args.owner), cast(str, args.label), cast(str, args.reviewer)
     bucket, check_id, publish = cast(str, args.bucket), cast(str, args.check_id), cast(bool, args.publish)
     with_asks = cast("str | None", args.with_asks)
+    with_later_and_done = cast(bool, args.with_later_and_done)
     now = datetime.now(UTC)
     return run_check(
-        check_id, lambda: measure(owner, label, reviewer, bucket, check_id, publish, now, with_asks),
+        check_id, lambda: measure(owner, label, reviewer, bucket, check_id, publish, now, with_asks,
+                                  with_later_and_done),
         label="Pull asks", expected=(owner,), bucket=bucket, cadence_minutes=cast(int, args.cadence_minutes),
         grace_minutes=cast(int, args.grace_minutes), publish=publish,
     )

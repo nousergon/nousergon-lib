@@ -33,6 +33,8 @@ SINCE = "2026-01-02T00:00:00Z"
 SAY = "A wrong price stops the order."
 MERGE = f"Your step: {SAY}"
 DECIDE = "Decide which prices count, so that the report can go out."
+NOW = datetime(2026, 1, 15, 20, tzinfo=UTC)
+DONE = ("is:pr is:merged merged", "is:issue is:closed reason:completed closed")
 Replies = dict[str, Any]
 
 
@@ -71,7 +73,13 @@ def github(monkeypatch: pytest.MonkeyPatch) -> Iterator[Replies]:
         link = '<next>; rel="next"' if first + size < len(data) else ""
         if url.path == "/search/issues":
             scope = replies.get("scope", "org")
-            assert query["q"] == [f'{scope}:acme is:pr is:open label:"ask:merge"']
+            asked, = query["q"]
+            if "is:open" not in asked:
+                since = f"{NOW - timedelta(days=1):%Y-%m-%dT%H:%M:%SZ}"
+                which = next(which for which in DONE if asked == f'{scope}:acme {which}:>={since} label:"ask:merge"')
+                rows = replies.get(which, [])
+                return {"items": rows, "total_count": len(rows), "incomplete_results": replies.get("partial done", False)}, ""
+            assert asked == f'{scope}:acme is:pr is:open label:"ask:merge"'
             return {"items": rows, "total_count": len(data), "incomplete_results": replies.get("partial", False)}, link
         if url.path == RUNS:
             assert query["head_sha"] == [SHA]
@@ -416,3 +424,103 @@ def test_an_ask_that_the_token_cannot_open_stops_the_whole_list(github: Replies)
     assert pull_asks.main(WITH_ASKS) == 3
     assert [(row["item"], row["say"]) for row in published("rows")["rows"]] == [("widgets#1", SAY), ("widgets#7", None)]
     assert "1 without a sentence for the owner: widgets#7" in str(published("latest")["summary"])
+
+
+def add_done(replies: Replies, number: int, hours: float, body: str = MERGE, *, merged: bool = False, **changes: object) -> str:
+    """Finish an item so many hours before NOW."""
+    at = (NOW - timedelta(hours=hours)).isoformat()
+    replies.setdefault(DONE[not merged], []).append(
+        {"repository_url": f"https://api.github.com{REPO}", "number": number})
+    replies[f"{REPO}/issues/{number}"] = {
+        "body": body, "created_at": SINCE, "state": "closed", "state_reason": None if merged else "completed",
+        "closed_at": at, "title": "Finished", "html_url": f"{URL}/{'pull' if merged else 'issues'}/{number}",
+        "labels": [{"name": "ask:merge"}], **({"pull_request": {"merged_at": at}} if merged else {}), **changes}
+    replies[f"{REPO}/issues/{number}/events"] = [
+        {"event": "labeled", "label": {"name": "ask:merge"}, "created_at": SINCE}]
+    return at
+
+
+def list_all(asks: list[Replies], switch: bool = True) -> tuple[str, list[Replies]]:
+    put_asks(NOW, asks)
+    with patch.object(pull_asks, "datetime", wraps=datetime) as clock:
+        clock.now.return_value = NOW
+        result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, NOW, "issues", switch)
+    return f"{result.state}: {result.detail}", published("rows")["rows"]
+
+
+def test_the_owner_misses_what_comes_later_or_what_was_finished(github: Replies) -> None:
+    for number in (7, 8, 9, 10):
+        add_issue(github, number)
+    merged = add_done(github, 20, 2, merged=True)
+    completed = add_done(github, 21, 1, f"{MERGE}\nHolds up: The report.\nYour command: bash ~/keys.sh")
+    _ = add_done(github, 22, 1, state_reason="not_planned")
+    _ = add_done(github, 23, 25)
+    _ = add_done(github, 24, 1, "No sentence.")
+    asks = [{**ASK, "due": "2026-01-16", "starts": "2026-01-16T16:45:00-08:00"},
+            {**ASK, "number": 8, "due": "2026-02-15"},
+            {**ASK, "number": 9, "due": "2026-01-15", "starts": "2026-01-15T00:00:00-08:00"},
+            {**ASK, "number": 10, "due": "2026-01-15", "starts": "2026-01-15T16:45:00-08:00"}]
+    detail, rows = list_all(asks)
+    assert detail == "ok: 2 asks, 2 done, 2 later, 1 ready"
+    assert [(row["item"], row["starts"], row["done"]) for row in rows] == [
+        ("widgets#1", None, None),
+        ("widgets#7", "2026-01-16T16:45:00-08:00", None),
+        ("widgets#8", "2026-02-15T00:00:00-08:00", None),
+        ("widgets#9", None, None),
+        ("widgets#10", "2026-01-15T16:45:00-08:00", None),
+        ("widgets#21", None, completed),
+        ("widgets#20", None, merged)]
+    assert rows[-2:] == [
+        {"kind": "ask", "item": "widgets#21", "url": f"{URL}/issues/21", "title": "Finished", "say": SAY, "holds": None, "link": None,
+         "why": "", "red_line": None, "step": "command", "command": "bash ~/keys.sh",
+         "since": "2026-01-02T00:00:00+00:00", "starts": None, "done": completed},
+        {"kind": "merge", "item": "widgets#20", "url": f"{URL}/pull/20", "title": "Finished", "say": SAY, "holds": None, "link": None,
+         "why": MERGE, "red_line": None, "step": "open", "command": None, "since": SINCE, "starts": None, "done": merged}]
+    detail, rows = list_all(asks, switch=False)
+    assert detail == "ok: 2 asks, 1 ready"
+    assert [row["item"] for row in rows] == ["widgets#1", "widgets#9", "widgets#10"]
+    assert all("starts" not in row and "done" not in row for row in rows)
+
+
+def test_finished_items_flood_the_list(github: Replies) -> None:
+    for number in range(20, 26):
+        _ = add_done(github, number, number - 19, merged=number % 2 == 0)
+    detail, rows = list_all([])
+    assert detail == "ok: 0 asks, 5 done, 0 later, 1 ready"
+    assert [row["item"] for row in rows[1:]] == [f"widgets#{number}" for number in range(20, 25)]
+
+
+def test_one_piece_of_work_has_two_rows(github: Replies) -> None:
+    _ = add_done(github, 20, 2, f"{MERGE}\nCloses #21", merged=True)
+    _ = add_done(github, 21, 1)
+    _ = add_done(github, 22, 1, state="open", state_reason="reopened", closed_at=None)
+    _ = add_done(github, 23, 3)
+    detail, rows = list_all([{**ASK, "number": 22}, {**ASK, "number": 23}])
+    assert detail == "ok: 1 asks, 2 done, 0 later, 1 ready"
+    assert [(row["item"], row["done"] is None) for row in rows] == [
+        ("widgets#1", True), ("widgets#22", True), ("widgets#20", False), ("widgets#23", False)]
+
+
+def test_a_later_ask_without_a_sentence_goes_unnamed(github: Replies) -> None:
+    add_issue(github, 7, None)
+    detail, _ = list_all([{**ASK, "due": "2026-02-15"}])
+    assert detail == "attention: 0 asks, 0 done, 1 later, 1 ready; 1 without a sentence for the owner: widgets#7"
+
+
+@pytest.mark.parametrize("fault", ["partial search", "unreadable item"])
+def test_an_incomplete_read_of_finished_items_replaces_the_list(github: Replies, fault: str) -> None:
+    _, before = list_all([])
+    _ = add_done(github, 20, 1)
+    if fault == "partial search":
+        github["partial done"] = True
+    else:
+        del github[f"{REPO}/issues/20"]
+    detail, rows = list_all([])
+    assert detail.startswith("unknown: ") and rows == before
+
+
+def test_the_switch_does_not_reach_the_run(github: Replies) -> None:
+    with patch.object(pull_asks, "_done", return_value=[]):
+        assert pull_asks.main([*ARGS, "--with-later-and-done"]) == 0
+    summary = published("latest")["summary"]
+    assert "0 done, 1 ready" in summary and "later" not in summary
