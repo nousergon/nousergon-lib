@@ -215,7 +215,14 @@ def measure(
         stored = store.load(now)
     except Exception as exc:  # noqa: BLE001 - stated below, beside what the lines say
         unread = f"the stored document could not be read. It is left as it is until someone repairs or deletes it: {_reason(exc)}"
-    if stored is not None and stored.as_of > now and any(s.daily_alert_usd is not None for s in config.sources):
+    if (
+        stored is not None
+        and stored.as_of > now
+        and (
+            any(s.daily_alert_usd is not None for s in config.sources)
+            or any(isinstance(s, DeepInfraBalanceSource) for s in config.balances)
+        )
+    ):
         # An older overlapping run must not trim or replace a history that already contains a newer read.
         stored = None
         unread = "a newer run already wrote the document; it was left as is"

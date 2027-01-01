@@ -48,7 +48,7 @@ def test_burn_needs_a_positive_span_and_at_least_the_shortest_time() -> None:
 
 def test_read_balance_keeps_unknown_since_until_a_burn_is_measured(monkeypatch: pytest.MonkeyPatch) -> None:
     source = DeepInfraBalanceSource.model_validate(CREDIT)
-    answers = iter([(50.0, False), (49.0, False), (48.0, False)])
+    answers = iter([(50.0, False, 0.0), (49.0, False, 1.0), (48.0, False, 2.0)])
     monkeypatch.setattr(balance, "deepinfra_balance", lambda source, secret: next(answers))
     first = read_balance(source, None, NOW, lambda name: "secret")
     assert (first.status, first.error, first.burn_unknown_since) == ("ok", None, NOW)
@@ -71,7 +71,7 @@ def test_a_failed_read_keeps_its_reason_and_the_readings_before_it(monkeypatch: 
         burn_unknown_since=NOW,
     )
 
-    def refuse(source: DeepInfraBalanceSource, secret: object) -> tuple[float, bool]:
+    def refuse(source: DeepInfraBalanceSource, secret: object) -> tuple[float, bool, float]:
         raise SpendError("the key is refused")
 
     monkeypatch.setattr(balance, "deepinfra_balance", refuse)
@@ -85,14 +85,14 @@ def test_a_failed_read_keeps_its_reason_and_the_readings_before_it(monkeypatch: 
 def test_a_reason_keeps_our_own_text_and_hides_another_errors_text(monkeypatch: pytest.MonkeyPatch) -> None:
     source = DeepInfraBalanceSource.model_validate(CREDIT)
 
-    def own(source: DeepInfraBalanceSource, secret: object) -> tuple[float, bool]:
+    def own(source: DeepInfraBalanceSource, secret: object) -> tuple[float, bool, float]:
         raise SpendError("the key is refused")
 
     monkeypatch.setattr(balance, "deepinfra_balance", own)
     row = read_balance(source, None, NOW, lambda name: "secret")
     assert row.error == "the key is refused"
 
-    def other(source: DeepInfraBalanceSource, secret: object) -> tuple[float, bool]:
+    def other(source: DeepInfraBalanceSource, secret: object) -> tuple[float, bool, float]:
         raise ValueError("do-not-publish")
 
     monkeypatch.setattr(balance, "deepinfra_balance", other)

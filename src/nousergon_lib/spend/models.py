@@ -64,12 +64,11 @@ class _Balance(_Model):
 
 
 class _MeasuredBalance(_Balance):
-    """A balance read each run, whose burn is the fall of the stored readings since the last top-up, so a
-    top-up does not count as negative spend."""
+    """A balance read each run, with burn measured from stored readings."""
 
     #: The burn is measured over this many days of stored readings.
     burn_days: Annotated[float, Field(gt=0, le=14)]
-    #: Until the readings since the last top-up span this many hours the burn is not known, and only the floor
+    #: Until the readings since the last top-up or invoice span this many hours the burn is not known, and only the floor
     #: and a suspension count. At most half of ``burn_days``, so a missed or late run cannot keep the burn
     #: unknown. A burn still unknown after ``burn_days`` makes the line unknown, unless the floor or a
     #: suspension makes it attention.
@@ -91,6 +90,7 @@ class DeepInfraBalanceSource(_MeasuredBalance):
     """A prepaid DeepInfra account, read from its billing checklist."""
 
     meter: Literal["deepinfra_balance"]
+    invoice_tax_rate: Annotated[float, Field(ge=0, le=0.5)]
     secret: ParameterName
 
 
@@ -255,6 +255,7 @@ class BalanceReading(_Model):
     #: Dollars ready to spend. Negative when the account owes.
     usd: Annotated[float, Field(allow_inf_nan=False)]
     suspended: bool
+    unbilled_usd: Usd | None = None
 
 
 class BalanceRow(_Model):
