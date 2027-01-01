@@ -457,6 +457,11 @@ def _keys(matches: Iterable[re.Match[str]], repo: str) -> frozenset[Key]:
     return frozenset(found)
 
 
+def closed_by(body: str, repo: str) -> frozenset[Key]:
+    """The issues that a pull request of ``repo`` with this body closes."""
+    return _keys(_CLOSES.finditer(body), repo)
+
+
 @dataclass(frozen=True)
 class Thing:
     """An issue or a pull request, as GitHub's lists describe it."""
@@ -516,7 +521,7 @@ def thing(payload: Json) -> Thing:
     pull = payload.get("pull_request")
     body = cast("str | None", payload.get("body")) or ""
     tracker = "\n".join(cast("list[str]", _TRACKER.findall(body)))
-    closes = _keys(_CLOSES.finditer(body if pull else ""), repo)
+    closes = closed_by(body if pull else "", repo)
     tracked = _keys(_ANY.finditer(tracker if pull else ""), repo)
     children = _json(payload.get("sub_issues_summary"))
     total, completed = cast("int", children.get("total", 0)), cast("int", children.get("completed", 0))

@@ -2,6 +2,16 @@
 
 Read GitHub with GITHUB_TOKEN. Without --publish print the rows and the record.
 The command in a row is for the owner to run. This check never writes to GitHub.
+
+Each row has the owner's own text, from lines that somebody wrote for him::
+
+    Your step: A wrong price stops the order.
+    Your command: bash ~/Downloads/keys.sh
+    Your link: https://example.com/keys.sh
+
+A pull request has the first line in its own body or in an issue that it closes. An ask may have all three. ``say`` is the
+sentence as it was written: whoever shows it makes it safe for the place. Without the line ``say`` is null, the record
+names the item, and the check asks for attention once one has waited for ``UNSAID_HOURS``.
 """
 
 from __future__ import annotations
@@ -11,6 +21,7 @@ import importlib
 import os
 import re
 import time
+import urllib.error
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import closing
@@ -24,7 +35,8 @@ from krepis.strict_config import json_document
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool, StrictInt
 
 from nousergon_lib.fleet_check_result import failure_location
-from nousergon_lib.github_http import GITHUB_API, api_json
+from nousergon_lib.github_http import GITHUB_API, GitHubApiFault, api_json
+from nousergon_lib.issue_ledger import closed_by
 from nousergon_lib.redline.approval import approved, reviews_of
 from nousergon_lib.review_request import Get, Name, Sha, pages
 from nousergon_lib.run_check import (
@@ -38,6 +50,11 @@ from nousergon_lib.run_check import (
 
 MAX_AGE = timedelta(hours=2)
 PAGE = 100
+#: So long may an item stay without the owner's sentence before somebody has to look.
+UNSAID_HOURS = 6
+STEP = re.compile(r"^Your step:[ \t]*(\S.{0,299})$", re.MULTILINE)
+COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULTILINE)
+LINK = re.compile(r"^Your link:[ \t]*(https://\S+)[ \t]*$", re.MULTILINE)
 REPOSITORY = re.compile(r"^[A-Za-z0-9-]+/(?!\.{1,2}\Z)[A-Za-z0-9._-]+\Z")
 
 
@@ -96,6 +113,11 @@ class _Pull(BaseModel):
     html_url: Name
     title: Name
     body: str | None
+
+
+class _Issue(BaseModel):
+    body: str | None
+    created_at: AwareDatetime
 
 
 class _Run(BaseModel):
@@ -203,6 +225,30 @@ def _why(body: str) -> str:
     return why[:600]
 
 
+def _plain(body: str | None) -> str:
+    return re.sub(r"<!--.*?(?:-->|\Z)", "", (body or "").replace("\r\n", "\n"), flags=re.DOTALL)
+
+
+def _line(pattern: re.Pattern[str], body: str) -> str | None:
+    found = pattern.search(body)
+    return found[1].rstrip() if found else None
+
+
+def _closed_say(get: Get, body: str, repo: str) -> str | None:
+    """The sentence in an issue that this body closes. An issue that this token can't open has none to give."""
+    for name, number in sorted(closed_by(body, repo)):
+        try:
+            issue = _Issue.model_validate(get(f"/repos/{name}/issues/{number}")[0])
+        except urllib.error.HTTPError as exc:
+            # A fault of GitHub's says nothing about rights. It fails the check, which keeps the last complete list.
+            if isinstance(exc, GitHubApiFault) or exc.code not in (403, 404):
+                raise
+            continue
+        if say := _line(STEP, _plain(issue.body)):
+            return say
+    return None
+
+
 def _since(get: Get, repo: str, number: int, label: str) -> str:
     events = map(_Event.model_validate, pages(get, f"/repos/{repo}/issues/{number}/events"))
     latest: _Event | None = None
@@ -248,16 +294,17 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
         return "checks"
     if "complexity:low" not in labels and not approved(reviews_of(get, repo, number), sha, reviewer):
         return "missing review"
-    body = re.sub(r"<!--.*?(?:-->|\Z)", "", (pull.body or "").replace("\r\n", "\n"), flags=re.DOTALL)
+    body = _plain(pull.body)
     line = re.search(r"^[ \t]*Merge: Brian red line ([0-9]+)\b", body, re.MULTILINE)
     return {
         "kind": "merge", "item": f"{repo.partition('/')[2]}#{number}", "url": pull.html_url, "title": pull.title,
+        "say": _line(STEP, body) or _closed_say(get, body, repo), "link": None,
         "why": _why(body), "red_line": int(line[1]) if line else None, "step": "command" if failed else "button",
         "command": _command(repo, number, sha, failed), "since": _since(get, repo, number, label),
     }
 
 
-def _asks(bucket: str, check_id: str) -> Iterator[dict[str, object]]:
+def _asks(get: Get, bucket: str, check_id: str) -> Iterator[dict[str, object]]:
     key = namespaced_key(rows_key(check_id, DEFAULT_ROWS_NAME), rehearsal_token())
     s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
     with closing(s3.get_object(Bucket=bucket, Key=key)["Body"]) as body:
@@ -274,10 +321,15 @@ def _asks(bucket: str, check_id: str) -> Iterator[dict[str, object]]:
         except ValueError:
             due = today
         if due <= today:
+            issue = _Issue.model_validate(get(f"/repos/{ask.repo}/issues/{ask.number}")[0])
+            body = _plain(issue.body)
+            command = _line(COMMAND, body)
             yield {
                 "kind": "ask", "item": f"{ask.repo.partition('/')[2]}#{ask.number}",
                 "url": f"https://github.com/{ask.repo}/issues/{ask.number}", "title": ask.title,
-                "why": "", "red_line": None, "step": "open", "command": None, "since": None,
+                "say": _line(STEP, body), "link": _line(LINK, body),
+                "why": "", "red_line": None, "step": "command" if command else "open", "command": command,
+                "since": issue.created_at.isoformat(),
             }
 
 
@@ -304,13 +356,17 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
         if with_asks is not None:
             if with_asks == check_id or not re.fullmatch(r"[A-Za-z0-9._-]+", with_asks):
                 raise ValueError("expected a separate open asks check id")
-            rows.extend(_asks(bucket, with_asks))
+            rows.extend(_asks(get, bucket, with_asks))
             counts["asks"] = len(rows) - counts["ready"]
     except Exception as exc:  # noqa: BLE001 - keep the last complete rows
         state, detail = "unknown", f"owner list could not be read: {failure_location(exc)}"
     else:
         store_rows(check_id, rows, bucket=bucket, now=now, publish=publish)
-        state, detail = "ok", ", ".join(f"{count} {reason}" for reason, count in sorted(counts.items()))
+        unsaid = [row for row in rows if row["say"] is None]
+        late = any(datetime.fromisoformat(str(row["since"])) < now - timedelta(hours=UNSAID_HOURS) for row in unsaid)
+        state, detail = "attention" if late else "ok", ", ".join(f"{count} {reason}" for reason, count in sorted(counts.items()))
+        if unsaid:
+            detail += f"; {len(unsaid)} without a sentence for the owner: " + ", ".join(str(row["item"]) for row in unsaid)
     return [Measurement(key=owner, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now)]
 
 
