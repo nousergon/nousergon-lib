@@ -83,7 +83,6 @@ from nousergon_lib.issue_rules import Stopped, check_start, check_text
 from nousergon_lib.merge_policy import (
     COMPLEXITY_LABEL_PREFIX,
     Family,
-    complexity_label,
     complexity_of,
     may_judge,
     review_required,
@@ -762,10 +761,10 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
                 _check_files(repo, final_body, log, local=local)
                 _check_cases(final_body)
                 # Counted from the text, so nobody picks by hand whether the change needs a review.
-                counted = complexity_label(issue_level.level(final_body))
-                if [label for label in labels if label.startswith(COMPLEXITY_LABEL_PREFIX)] != [counted]:
+                counted = issue_level.label(final_body)
+                if [name for name in labels if name.startswith(COMPLEXITY_LABEL_PREFIX)] != [counted]:
                     _check_labels(repo, [counted])
-                    labels = [*(label for label in labels if not label.startswith(COMPLEXITY_LABEL_PREFIX)), counted]
+                    labels = [*(name for name in labels if not name.startswith(COMPLEXITY_LABEL_PREFIX)), counted]
                     if len(labels) > 10:
                         raise Stopped("refused", "input")
                     changes["labels"] = labels

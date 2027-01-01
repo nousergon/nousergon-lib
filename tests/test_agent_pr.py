@@ -1094,7 +1094,7 @@ def test_shipru_looks_up_a_file_marked_for_creation(issue):
     assert writes == [("POST", ISSUES, {"title": "Fix", "labels": ["ready:shipru", "ad-hoc", "complexity:low"], "body": body})]
 
 
-@pytest.mark.parametrize(("demands", "label"), [(14, "low"), (20, "low"), (21, "mid"), (36, "mid"), (37, "high")])
+@pytest.mark.parametrize(("demands", "label"), [(14, "low"), (15, "mid"), (36, "mid"), (37, "high")])
 @pytest.mark.parametrize("picked", [[], ["complexity:low"], ["complexity:mid", "complexity:high"]])
 def test_a_hand_picked_complexity_decides_about_the_review(issue, demands, label, picked):
     body = "Change one more thing here.\n" * demands + CASES + "## Files\nnew create"

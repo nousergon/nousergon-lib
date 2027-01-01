@@ -61,3 +61,8 @@ def level_for_count(count: int) -> int:
 def level(body: str) -> int:
     """Rate the issue text."""
     return level_for_count(demands(body))
+
+
+def label(body: str) -> str:
+    """The issue's ``complexity:`` label. Only level 1 is low, the one that can go without a review."""
+    return "complexity:" + ("low", "mid", "mid", "mid", "high")[level(body) - 1]

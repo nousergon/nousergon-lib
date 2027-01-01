@@ -42,11 +42,6 @@ def reviewers(author: Family) -> tuple[Family, ...]:
     return _REVIEWERS[author]
 
 
-def complexity_label(level: int) -> str:
-    """The label for a level that :mod:`nousergon_lib.issue_level` counted. Levels 1 and 2 are low, so they need no review."""
-    return COMPLEXITY_LABEL_PREFIX + ("low" if level <= 2 else "mid" if level <= 4 else "high")
-
-
 def review_required(complexity: str | None, *, red_line: bool) -> bool:
     """Every change needs a review but a low one that is not a red line."""
     return red_line or complexity != "low"
