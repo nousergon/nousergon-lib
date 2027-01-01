@@ -11,6 +11,7 @@ import pytest
 
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import approval
+from tests.test_merge_policy import dependabots
 
 OWNER, BOT = "owner", "bot[bot]"
 
@@ -42,6 +43,7 @@ class GitHub:
             _git(self.root, "checkout", "-q", "--detach", self.base)
             self.heads[number] = self.commit(f"pr {number}", path, "x = 1\n")
         self.labels = ["complexity:low"]
+        self.author, self.commit_of = {"login": "a"}, {}
         self.body: str | None = None
         self.reviews: list[dict[str, Any]] = []
         self.comments: list[dict[str, Any]] = []
@@ -65,13 +67,15 @@ class GitHub:
 
     def pull(self, number: int) -> dict[str, Any]:
         return {"number": number, "state": "open",
-                "labels": [{"name": name} for name in self.labels], "body": self.body,
+                "labels": [{"name": name} for name in self.labels], "body": self.body, "user": self.author, "commits": 1,
                 "base": {"ref": "main", "sha": self.base}, "head": {"ref": "x", "sha": self.heads[number]}}
 
     def answer(self, method: str, path: str, token: str) -> tuple[object, str]:
         assert (method, token) == ("GET", "t")
         path, _, query = path.removeprefix("/repos/o/r/").partition("?")
         kind, key, *rest = path.split("/")
+        if kind == "commits" and not rest:
+            return self.commit_of[key], ""
         if kind == "commits":
             return [self.pull(n) for n, head in self.heads.items() if head == key], ""
         if rest:
@@ -229,3 +233,14 @@ def test_one_unreadable_pull_request_does_not_hide_the_others_in_its_group(
     github.monkeypatch.setattr(approval, "api_json", lambda method, path, token: (
         (moved, "") if path.endswith("/pulls/1") else asked(method, path, token)))
     assert _run(capsys) == (1, [(1, "unreadable"), (2, "needs_approval")])
+
+
+def test_a_small_update_of_dependabot_needs_no_review_unless_it_crosses_a_red_line(
+        github: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
+    github.labels, (pull, commit) = [], dependabots("version-update:semver-patch")
+    github.author = pull["user"]
+    github.commit_of = {head: {**commit, "sha": head} for head in github.heads.values()}
+    github.pull_request(1)
+    assert _run(capsys, "--reviewer", "robot") == (0, [(1, "ordinary")])
+    github.pull_request(2)
+    assert _run(capsys, "--reviewer", "robot") == (1, [(2, "needs_review")])
