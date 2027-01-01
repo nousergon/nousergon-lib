@@ -10,6 +10,7 @@ must contain a letter, digit or underscore. Levels 1 through 4 end at 14, 20, 27
 from __future__ import annotations
 
 import re
+import sys
 from bisect import bisect_left
 
 _SKIP = re.compile(r"(?:files|checks|cases|required\s+base\s+files|log|why|out\s+of\s+scope|not\s+part)\b", re.I)
@@ -75,3 +76,32 @@ def level_for_count(count: int) -> int:
 def level(body: str) -> int:
     """Rate the issue text."""
     return level_for_count(demands(body))
+
+
+def label(body: str) -> str:
+    """Return the complexity label for a nonblank issue."""
+    if not body.strip():
+        raise ValueError("empty issue text")
+    rating = level(body)
+    if rating == 1:
+        return "complexity:low"
+    if rating == 5:
+        return "complexity:high"
+    return "complexity:mid"
+
+
+def main() -> int:
+    """Print the label for the UTF-8 issue text on standard input."""
+    try:
+        if sys.stdin is None:
+            raise OSError("standard input unavailable")
+        result = label(sys.stdin.buffer.read().decode("utf-8"))
+    except (OSError, ValueError):
+        print("Expected nonblank UTF-8 issue text on standard input.", file=sys.stderr)
+        return 1
+    print(result)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
