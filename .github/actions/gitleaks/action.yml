@@ -53,6 +53,11 @@ description: Scan the caller's Git history for secrets and publish redacted SARI
 # `publication`, for a public repository: the lines that a pull request adds must also hold nothing private
 # (src/nousergon_lib/publication.toml, in the package too, so a program can run the same rules before it pushes). Lines that are already there don't count, so a repository switches it on without a clean-up.
 #
+# Our own rules. A pull request is judged by src/nousergon_lib/secret-rules.toml as well, the rules of the `commit-msg` hook,
+# so a push from a machine without the hook is still found. Kingfisher applies them, because gitleaks can't read their
+# format. It reads each commit of the pull request and every file whole that a commit changes. A line that is right ends
+# in `kingfisher:ignore`; a key that is real goes, and so does the branch's history that holds it.
+#
 # Call this step after checkout with fetch-depth: 0. Public repos and
 # private repos opting into Code Scanning need security-events: write.
 inputs:
@@ -85,6 +90,24 @@ runs:
         tar -xzf gitleaks.tar.gz gitleaks
         chmod +x gitleaks
         ./gitleaks version
+        echo "$tools" >> "$GITHUB_PATH"
+
+    - name: Install Kingfisher (pinned, checksum-verified)
+      if: startsWith(github.event_name, 'pull_request')
+      env:
+        # The version and the wheel that uv.lock pins for the hook's tests; a test holds the two together.
+        KINGFISHER_URL: "https://files.pythonhosted.org/packages/b1/af/6279da1149b8e19f98ed9bce63b47fdd8480b432ae0c9c16a6a0350181cc/kingfisher_bin-2.25.0-py3-none-manylinux_2_17_x86_64.musllinux_1_2_x86_64.whl"
+        KINGFISHER_SHA256: "05f8f86066a1f3056a36f6f20bebff13891ec8f960655e017ddf2d123496f95a"
+      shell: bash
+      run: |
+        set -euo pipefail
+        tools="$(mktemp -d "$RUNNER_TEMP/kingfisher.XXXXXX")"
+        cd "$tools"
+        curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors --retry-max-time 120 -o kingfisher.whl "$KINGFISHER_URL"
+        echo "${KINGFISHER_SHA256}  kingfisher.whl" | sha256sum -c -
+        unzip -q -j kingfisher.whl kingfisher/bin/kingfisher
+        chmod +x kingfisher
+        ./kingfisher --version
         echo "$tools" >> "$GITHUB_PATH"
 
     - name: Run gitleaks (baseline-aware, SARIF)
@@ -148,12 +171,13 @@ runs:
         fi
         # BEGIN scope
         # gitleaks reports nothing found when git refuses its range, so both ends are resolved first.
-        SCOPE=()
+        SCOPE=() OWN_RULES=()
         case "$GITHUB_EVENT_NAME" in
           pull_request|pull_request_target)
             base="$(git rev-parse --verify --quiet "origin/$GITHUB_BASE_REF^{commit}")" || { echo "::error::The base branch is not in the checkout"; exit 1; }
             head="$(git rev-parse --verify --quiet "$PULL_HEAD^{commit}")" || { echo "::error::The pull request's head is not in the checkout"; exit 1; }
-            SCOPE=("--log-opts=--full-history $base..$head") ;;
+            SCOPE=("--log-opts=--full-history $base..$head")
+            OWN_RULES=(--since-commit "$base" --branch "$head") ;;
           push|merge_group)
             head="$(git rev-parse --verify "HEAD^{commit}")"
             SCOPE=("--log-opts=--full-history $head") ;;
@@ -238,6 +262,25 @@ runs:
             exit 1
           }
         fi
+        # BEGIN own-rules
+        if [[ ${#OWN_RULES[@]} != 0 ]]; then
+          report="$RUNNER_TEMP/kingfisher.json" errors="$RUNNER_TEMP/kingfisher.err" status=0
+          kingfisher scan . "${OWN_RULES[@]}" --rules-path "$GITHUB_ACTION_PATH/../../../src/nousergon_lib/secret-rules.toml" \
+            --no-validate --redact --no-update-check --quiet --format json >"$report" 2>"$errors" || status=$?
+          # It ends with 0 as well when it can't read the range, and then says so as an ERROR.
+          if [[ $status != 0 && $status != 200 ]] || grep -q ERROR "$errors"; then
+            cat "$errors"
+            echo "::error::Our own rules did not run: Kingfisher ended with $status"
+            exit 1
+          fi
+          if [[ $status == 200 ]]; then
+            # Only the place, never the line.
+            jq -cn 'input | .findings[] | [.finding.path, .finding.line, .finding.git_metadata.commit.id[:9], .rule.id]' "$report" || true
+            echo "::error::A commit of this pull request holds a key or a password; the places are named above"
+            exit 1
+          fi
+        fi
+        # END own-rules
 
     # The findings signal is the `detect` step's exit status, NOT this upload.
     # gitleaks exits non-zero on a finding, so a real leak reddens the job
