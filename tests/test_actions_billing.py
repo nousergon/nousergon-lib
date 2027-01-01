@@ -387,6 +387,22 @@ def test_a_repository_private_at_noon_is_not_free_that_day(daily, database_url):
     assert rows(database_url) == {}
 
 
+@pytest.mark.parametrize("known, new, sku, state, detail", [
+    (40, 60, "actions linux", "ok", "40 to 100"), (40, 61, "actions linux", "unknown", "40 to 101"),
+    (101, 5, "actions linux", "attention", "101 to 106"), (40, 61, "actions_linux_4_core", "attention", "101"),
+])
+def test_a_new_public_repository_makes_a_day_unknown_only_if_its_minutes_decide(known, new, sku, state, detail):
+    a = repo(1, "private-a")
+    usage = actions_billing.DayUsage()
+    usage.minutes.update({("private-a", "actions linux"): known, ("x", sku): new})
+    actions_billing.bill(date(2030, 3, 1), usage, [seen(1, a, month=2), seen(2, a, repo(8, "x", "public", MADE))])
+    found, text = actions_billing.grade_day(usage, 100)
+    assert (found, text.rpartition("; ")[2]) == (state, f"{detail} minutes, cap 100")
+    report = actions_billing.day_report(date(2030, 3, 1), usage, 100)
+    assert report["billed_minutes"] == known + new
+    assert [line["billed"] for line in report["lines"]] == [True, None if "to" in detail else True]
+
+
 def test_a_row_of_an_older_writer_does_not_refuse_a_day_for_good(daily, database_url):
     with psycopg2.connect(database_url) as conn, conn.cursor() as cursor:
         cursor.execute("""DROP TABLE IF EXISTS actions_minutes_daily; CREATE TABLE actions_minutes_daily AS
