@@ -234,19 +234,21 @@ def _line(pattern: re.Pattern[str], body: str) -> str | None:
     return found[1].rstrip() if found else None
 
 
+def _issue(get: Get, repo: str, number: int) -> _Issue | None:
+    """An issue, or None when this token can't open it, so that it has no text to give."""
+    try:
+        return _Issue.model_validate(get(f"/repos/{repo}/issues/{number}")[0])
+    except urllib.error.HTTPError as exc:
+        # A fault of GitHub's says nothing about rights. It fails the check, which keeps the last complete list.
+        if isinstance(exc, GitHubApiFault) or exc.code not in (403, 404):
+            raise
+        return None
+
+
 def _closed_say(get: Get, body: str, repo: str) -> str | None:
-    """The sentence in an issue that this body closes. An issue that this token can't open has none to give."""
-    for name, number in sorted(closed_by(body, repo)):
-        try:
-            issue = _Issue.model_validate(get(f"/repos/{name}/issues/{number}")[0])
-        except urllib.error.HTTPError as exc:
-            # A fault of GitHub's says nothing about rights. It fails the check, which keeps the last complete list.
-            if isinstance(exc, GitHubApiFault) or exc.code not in (403, 404):
-                raise
-            continue
-        if say := _line(STEP, _plain(issue.body)):
-            return say
-    return None
+    """The sentence in an issue that this body closes."""
+    issues = (_issue(get, name, number) for name, number in sorted(closed_by(body, repo)))
+    return next((say for issue in issues if issue and (say := _line(STEP, _plain(issue.body)))), None)
 
 
 def _since(get: Get, repo: str, number: int, label: str) -> str:
@@ -321,15 +323,15 @@ def _asks(get: Get, bucket: str, check_id: str) -> Iterator[dict[str, object]]:
         except ValueError:
             due = today
         if due <= today:
-            issue = _Issue.model_validate(get(f"/repos/{ask.repo}/issues/{ask.number}")[0])
-            body = _plain(issue.body)
+            issue = _issue(get, ask.repo, ask.number)
+            body = _plain(issue.body if issue else None)
             command = _line(COMMAND, body)
             yield {
                 "kind": "ask", "item": f"{ask.repo.partition('/')[2]}#{ask.number}",
                 "url": f"https://github.com/{ask.repo}/issues/{ask.number}", "title": ask.title,
                 "say": _line(STEP, body), "link": _line(LINK, body),
                 "why": "", "red_line": None, "step": "command" if command else "open", "command": command,
-                "since": issue.created_at.isoformat(),
+                "since": issue.created_at.isoformat() if issue else None,
             }
 
 
@@ -363,7 +365,8 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
     else:
         store_rows(check_id, rows, bucket=bucket, now=now, publish=publish)
         unsaid = [row for row in rows if row["say"] is None]
-        late = any(datetime.fromisoformat(str(row["since"])) < now - timedelta(hours=UNSAID_HOURS) for row in unsaid)
+        late = any(row["since"] is None or datetime.fromisoformat(str(row["since"])) < now - timedelta(hours=UNSAID_HOURS)
+                   for row in unsaid)
         state, detail = "attention" if late else "ok", ", ".join(f"{count} {reason}" for reason, count in sorted(counts.items()))
         if unsaid:
             detail += f"; {len(unsaid)} without a sentence for the owner: " + ", ".join(str(row["item"]) for row in unsaid)

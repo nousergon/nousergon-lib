@@ -395,3 +395,10 @@ def test_a_fault_of_github_turns_every_sentence_off(github: Replies, monkeypatch
     assert pull_asks.main(ARGS) == 1
     with pytest.raises(ClientError):
         published("rows")
+
+
+def test_an_ask_that_the_token_cannot_open_stops_the_whole_list(github: Replies) -> None:
+    put_asks(datetime.now(UTC), [ASK])
+    assert pull_asks.main(WITH_ASKS) == 3
+    assert [(row["item"], row["say"]) for row in published("rows")["rows"]] == [("widgets#1", SAY), ("widgets#7", None)]
+    assert "1 without a sentence for the owner: widgets#7" in str(published("latest")["summary"])
