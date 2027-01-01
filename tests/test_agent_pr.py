@@ -1206,6 +1206,26 @@ def test_start_requires_a_track_before_creating_a_milestone(issue):
     assert not writes
 
 
+@pytest.mark.parametrize(("count", "level", "reason"), [(28, 4, ""), (37, 5, "Not split because: big\n")])
+def test_a_large_issue_without_a_reason_writes_nothing(issue, count, level, reason):
+    body = "Keep all rows together.\n" * count + reason + VALID
+    result, writes = issue(*READY, "--milestone=Next", body=body)
+    assert (result["outcome"], result["reason"]) == ("refused", "too_large")
+    assert (result["level"], result["demands"]) == (level, count)
+    assert result["needs"] == ("Split it: each piece works and can be merged on its own. What depends on another piece "
+                               "waits as a comment 'Then: ...' on that piece. Or add a line 'Not split because: ...'.")
+    assert not writes
+
+
+@pytest.mark.parametrize(("count", "reason"), [
+    (27, ""), (28, "Not split because: the two halves share one file format\n"),
+])
+def test_start_allows_level_three_or_a_reason_to_stay_whole(issue, count, reason):
+    body = "Keep all rows together.\n" * count + reason + VALID
+    result, writes = issue(*READY, body=body)
+    assert result["outcome"] == "ok" and len(writes) == 1
+
+
 def test_a_new_parent_supplies_the_track(issue):
     result, writes = issue(*START, "--parent=acme/plans#8", body=VALID, cross=True)
     assert result["outcome"] == "ok" and len(writes) == 2

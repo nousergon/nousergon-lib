@@ -2,7 +2,14 @@
 
 import pytest
 
-from nousergon_lib.issue_level import demands, level
+from nousergon_lib.issue_level import demands, level, whole_reason
+
+
+def test_only_the_first_reason_line_can_justify_keeping_an_issue_whole() -> None:
+    assert whole_reason("") is None
+    assert whole_reason("Example Not split because: one shared format") is None
+    assert whole_reason("Not split because: two words ...\nNot split because: one shared format") is None
+    assert whole_reason("Title\nNot split because:  one shared format  \nMore text") == "one shared format"
 
 
 def test_code_background_and_footer_inflate_the_list_of_demands() -> None:

@@ -16,6 +16,20 @@ _SKIP = re.compile(r"(?:files|checks|cases|required\s+base\s+files|log|why|out\s
 _FENCE = re.compile(r"((?:>\s*|(?:[-+*]|[0-9]{1,9}[.)])\s+)*)(`{3,}(?=[^`]*$)|~{3,})")
 
 
+def _words(text: str) -> int:
+    return sum(bool(re.search(r"\w", word)) for word in text.split())
+
+
+def whole_reason(body: str) -> str | None:
+    """Read the first Not split because: line, requiring at least three words."""
+    prefix = "Not split because:"
+    for line in body.splitlines():
+        if line.startswith(prefix):
+            reason = line[len(prefix):].strip()
+            return reason if _words(reason) >= 3 else None
+    return None
+
+
 def demands(body: str) -> int:
     """Count the requests in the issue text."""
     count = 0
@@ -48,7 +62,7 @@ def demands(body: str) -> int:
                 skipped = depth if _SKIP.match(heading[2]) else 0
         if not skipped:
             for piece in re.split(r"(?<=[.!?:;])\s+", line):
-                if sum(bool(re.search(r"\w", word)) for word in piece.split()) >= 4:
+                if _words(piece) >= 4:
                     count += 1
     return count
 

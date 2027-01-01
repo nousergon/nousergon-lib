@@ -75,6 +75,7 @@ completed or without a reason. If the search finds more than 1,000 issues, the r
 
 With ``levels_label``, ``levels.json`` gives the demand count and first-review level of each issue with that
 label updated in the last 28 days. An issue without text has zero demands and a null level.
+``whole`` gives the reason for keeping the issue together, or null.
 
 With ``deploys``, ``live.json`` follows 45 days of merges in the configured repositories. Each row's
 ``issues`` lists the issues the pull request closes as ``owner/repo#number``. Each product's ``live_since``
@@ -1348,7 +1349,8 @@ def levels(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, 
         seen.add(one.id)
         count = issue_level.demands(body or "")
         rows[key] = {"repo": key.repo, "number": key.number, "demands": count,
-                     "level": issue_level.level_for_count(count) if body and body.strip() else None}
+                     "level": issue_level.level_for_count(count) if body and body.strip() else None,
+                     "whole": issue_level.whole_reason(body or "")}
     return [rows[key] for key in sorted(rows)]
 
 
