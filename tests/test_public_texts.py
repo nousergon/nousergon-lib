@@ -16,9 +16,10 @@ import boto3
 import pytest
 from moto import mock_aws
 
-from nousergon_lib import issue_rules, public_texts
+from nousergon_lib import env, issue_rules, public_texts
 from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV, key_for
 from nousergon_lib.run_check import rows_key
+from tests.test_env import registry_document
 
 BUCKET = "example-bucket"
 CHECK = "public-texts"
@@ -44,9 +45,10 @@ def read(key: str = ROWS) -> dict[str, Any]:
     return json.loads(boto3.client("s3").get_object(Bucket=BUCKET, Key=key)["Body"].read())
 
 
-def run(*names: str, owner: str = "acme", check_id: str = CHECK) -> int:
+def run(*names: str, owner: str = "acme", check_id: str = CHECK, bucket: str | None = BUCKET) -> int:
+    target = [] if bucket is None else ["--bucket", bucket]
     return public_texts.main(["--owner", owner, *(arg for name in names for arg in ("--repo", name)),
-                              "--check-id", check_id, "--bucket", BUCKET, "--cadence-minutes", "60", "--grace-minutes", "30", "--publish"])
+                              "--check-id", check_id, *target, "--cadence-minutes", "60", "--grace-minutes", "30", "--publish"])
 
 
 class GitHub:
@@ -102,6 +104,33 @@ def gh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[GitHub]:
     with mock_aws():
         boto3.client("s3").create_bucket(Bucket=BUCKET)
         yield github
+
+
+def test_omitted_bucket_rechecks_and_publishes_in_selected_environment(
+        gh: GitHub, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    registry = registry_document()
+    registry["environments"]["staging"]["buckets"]["research"] = BUCKET
+    path = tmp_path / "registry.yaml"
+    path.write_text(json.dumps(registry))
+    monkeypatch.setenv(env.REGISTRY_VAR, str(path))
+    monkeypatch.setenv(env.ENV_VAR, "staging")
+    put({"generated_utc": AT, "rows": [row()]})
+    gh.answers["a/issues/7"] = item("a/issues/7", title=None)
+    assert run("a", bucket=None) == 3
+    assert read(key_for(CHECK))["status"] == "attention"
+    gh.answers["a/issues/7"]["body"] = None
+    assert run("a", bucket=None) == 0
+    assert read()["rows"] == [] and read(key_for(CHECK))["status"] == "ok"
+
+
+def test_unreadable_registry_requires_explicit_bucket(
+        gh: GitHub, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv(env.REGISTRY_VAR, str(tmp_path / "private-path"))
+    with pytest.raises(SystemExit) as refused:
+        run("a", bucket=None)
+    assert refused.value.code == 2 and not gh.calls
+    assert "private-path" not in capsys.readouterr().err
+    assert run("a") == 0
 
 
 @pytest.mark.parametrize("repos", [("a",), ("renamed",), ("a", "renamed")])
