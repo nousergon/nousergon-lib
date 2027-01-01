@@ -29,9 +29,6 @@ from typing import TypedDict
 import numpy as np
 import numpy.typing as npt
 
-# Only the general array-like overload is partly unknown. Both callers pass float64 arrays.
-from numpy import column_stack  # pyright: ignore[reportUnknownVariableType]
-
 _TRADING_DAYS = 252
 Floats = npt.NDArray[np.float64]
 
@@ -81,11 +78,12 @@ def ledoit_wolf_cov(observations: Floats, *, shrinkage: str = "ledoit_wolf") -> 
 def _ols(y: Floats, factors: Floats) -> tuple[Floats, float]:
     """OLS of ``y`` on ``factors`` (+ intercept). Returns (betas, residual variance)."""
     n = len(y)
-    design = column_stack([np.ones(n), factors])
+    design = np.ones((n, factors.shape[1] + 1))
+    design[:, 1:] = factors
     coef, *_ = np.linalg.lstsq(design, y, rcond=None)
     resid = y - design @ coef
     dof = max(n - design.shape[1], 1)
-    return coef[1:], float(resid @ resid / dof)
+    return np.asarray(coef[1:], dtype=np.float64), float(resid @ resid / dof)
 
 
 @dataclass(frozen=True)
@@ -108,7 +106,7 @@ class FactorRiskModel:
 
 def _factor_matrix(factor_returns: dict[str, Sequence[float]]) -> tuple[list[str], Floats]:
     factors = list(factor_returns)
-    mat = column_stack([np.asarray(factor_returns[f], dtype=float) for f in factors])
+    mat = np.asarray([factor_returns[f] for f in factors], dtype=float).T
     return factors, mat
 
 
