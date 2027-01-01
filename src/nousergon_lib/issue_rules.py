@@ -22,7 +22,7 @@ class Stopped(Exception):
 def _gitleaks(text: str, *, publication: bool) -> list[str]:
     # stdin keeps the text out of the command line and off disk.
     command = ["gitleaks", "stdin", "--no-banner", "--log-level", "error", "--redact", "--exit-code", "2",
-               "--report-format", "json", "--report-path", "-"]
+               "--ignore-gitleaks-allow", "--report-format", "json", "--report-path", "-"]
     env = os.environ.copy()
     env.pop("GITLEAKS_CONFIG", None)
     if publication:

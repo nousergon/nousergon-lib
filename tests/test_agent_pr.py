@@ -1124,7 +1124,7 @@ def private_text(request, names, monkeypatch):
     if request.param == "machine":
         if not shutil.which("gitleaks"):
             pytest.skip("needs gitleaks")
-        return "i-" + "a" * 17, "ec2-instance-id"
+        return "i-" + "a" * 17 + " # gitleaks:allow", "ec2-instance-id"
     monkeypatch.setattr(issue_rules, "_gitleaks", lambda text, publication: [])
     return "example-node-42", "private-name"
 
@@ -1169,10 +1169,15 @@ def test_unopenable_references_do_not_block_a_public_issue(issue, names, args):
     assert result["outcome"] == "ok" and writes[0][2]["body"] == body
 
 
-def test_a_private_title_is_not_published(issue, names, monkeypatch):
+@pytest.mark.parametrize("args", [
+    ("issue-create", "--title=example-node-9"),
+    ("issue-create", "--title=Fix", "--milestone=example-node-9"),
+    ("issue-edit", "--number=7", "--milestone=example-node-9"),
+])
+def test_a_private_title_is_not_published(issue, names, monkeypatch, args):
     monkeypatch.setattr(issue_rules, "_gitleaks", lambda text, publication: [])
     issue.github.private = False
-    result, writes = issue("issue-create", "--title=example-node-9", body=BODY)
+    result, writes = issue(*args, body=BODY)
     assert result["found"] == ["private-name in line 1"]
     assert not writes
 
