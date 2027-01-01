@@ -5,21 +5,24 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import boto3
 import pytest
 import requests
+import yaml
 from moto import mock_aws
 from pydantic import ValidationError
 
 from nousergon_lib.run_check import derive
 from nousergon_lib.spend import monitor
-from nousergon_lib.spend.balance import burn_per_day, state_deepinfra, state_recorded
+from nousergon_lib.spend.balance import burn_per_day, state_measured, state_recorded
 from nousergon_lib.spend.meters import DEEPINFRA_CHECKLIST_URL, DEEPSEEK_ORIGIN
 from nousergon_lib.spend.models import (
     BalanceReading,
     BalanceRow,
     DeepInfraBalanceSource,
+    DeepSeekBalanceSource,
     RecordedBalanceSource,
     SpendConfig,
 )
@@ -262,6 +265,27 @@ def test_a_suspended_account_is_attention_whatever_its_balance(world: World) -> 
     assert "suspended" in findings["balance:models-credit"]
 
 
+def test_a_suspended_account_is_not_blamed_on_another_provider() -> None:
+    """The same words judge every provider, so only the line's own label may name one."""
+    source = DeepSeekBalanceSource.model_validate({**MEASURED, "meter": "deepseek_balance", "label": "DeepSeek credit"})
+    reading = BalanceReading(at=NOW, usd=500, suspended=True)
+    row = BalanceRow(key=source.line, label=source.label, status="ok", error=None, readings=[reading])
+    measurement = state_measured(source, row, NOW)
+    assert measurement.state == "attention"
+    assert measurement.detail.startswith("DeepSeek credit: the provider has suspended the account; $500.00 left")
+
+
+def test_a_config_that_asks_for_the_removed_published_balance_stops_the_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = config(credit=CREDIT).model_dump(mode="json")
+    settings["balances"][0]["meter"] = "published_balance"
+    path = tmp_path / "spend.yaml"
+    path.write_text(yaml.safe_dump(settings), encoding="utf-8")
+    assert monitor.main(["--config", str(path), "--publish"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"step": "config", "error": "balances.0: union_tag_invalid"}
+
+
 def readings(*points: tuple[float, float]) -> list[BalanceReading]:
     return [BalanceReading(at=NOW + hours * HOUR, usd=usd, suspended=False) for hours, usd in points]
 
@@ -282,7 +306,7 @@ def test_a_large_top_up_between_flat_readings_is_an_unknown_burn_not_nothing_spe
     assert burn_per_day(readings(*points), 6.0) is None
     source = DeepInfraBalanceSource.model_validate(CREDIT)
     row = BalanceRow(key="models-credit", label="Models credit", status="ok", error=None, readings=readings(*points))
-    measurement = state_deepinfra(source, row, NOW + 37 * HOUR)
+    measurement = state_measured(source, row, NOW + 37 * HOUR)
     assert "the burn is not measured yet" in measurement.detail
     assert "nothing was spent" not in measurement.detail
     assert burn_per_day(readings((0, 50.0), (12, 50.0), (24, 50.0)), 6.0) == 0.0  # no top-up: nothing spent

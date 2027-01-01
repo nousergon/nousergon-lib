@@ -22,9 +22,6 @@ condition stands.
 
   Known limit: a top-up smaller than the spend between two readings shows only as a smaller fall, so balances
   alone cannot see it and the burn reads low for that interval. The floor still catches a credit near empty.
-* ``published_balance`` reads a balance that another job publishes in S3, at the time that job read it, and
-  measures the burn the same way. A publisher that stops leaves its last reading, which turns unknown after
-  ``max_unread_hours``.
 * ``recorded_balance`` is for a credit no key we hold can read. What is left now is the recorded balance less
   the recorded burn since it was read. A record older than ``max_record_days`` needs
   ``attention``. A record more than an hour in the future is a configuration error and gives ``unknown``.
@@ -33,7 +30,6 @@ condition stands.
 from __future__ import annotations
 
 from calendar import monthrange
-from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal
 from itertools import pairwise
@@ -41,7 +37,7 @@ from typing import Literal
 
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement
-from nousergon_lib.spend.meters import Secret, deepinfra_balance, deepseek_balance, published_balance
+from nousergon_lib.spend.meters import Secret, deepinfra_balance, deepseek_balance
 from nousergon_lib.spend.models import (
     BalanceReading,
     BalanceRow,
@@ -49,7 +45,6 @@ from nousergon_lib.spend.models import (
     DeepInfraBalanceSource,
     DeepSeekBalanceSource,
     MeasuredBalanceSource,
-    PublishedBalanceSource,
     RecordedBalanceSource,
     SpendError,
 )
@@ -63,35 +58,20 @@ def _reason(exc: Exception) -> str:
 
 
 def read_balance(
-    source: MeasuredBalanceSource,
-    before: BalanceRow | None,
-    now: datetime,
-    secret: Secret,
-    fetch: Callable[[str], bytes] | None = None,
+    source: MeasuredBalanceSource, before: BalanceRow | None, now: datetime, secret: Secret
 ) -> BalanceRow:
-    """This run's row: the stored readings of the burn window, and this run's when it could be read. A
-    published balance is read at the publisher's own time, and a reading no newer than the last is not kept
-    again, so a publisher that stopped ages into unknown instead of looking current."""
+    """This run's row: the stored readings of the burn window, and this run's when it could be read."""
     kept = [reading for reading in (before.readings if before else []) if now - reading.at <= source.burn_days * DAY]
     error = None
     try:
-        if isinstance(source, PublishedBalanceSource):
-            if fetch is None:
-                raise SpendError("no S3 reader was given")
-            usd, at = published_balance(source, fetch)
-            if at > now:
-                raise SpendError(f"{source.at_field} is later than this run")
-            if not kept or at > kept[-1].at:
-                kept.append(BalanceReading(at=at, usd=usd, suspended=False))
+        unbilled = None
+        if isinstance(source, DeepSeekBalanceSource):
+            usd, suspended = deepseek_balance(source, secret)
         else:
-            unbilled = None
-            if isinstance(source, DeepSeekBalanceSource):
-                usd, suspended = deepseek_balance(source, secret)
-            else:
-                usd, suspended, unbilled = deepinfra_balance(source, secret)
-            reading = BalanceReading(at=now, usd=usd, suspended=suspended, unbilled_usd=unbilled)
-            if unbilled is None or not kept or kept[-1] != reading:
-                kept.append(reading)
+            usd, suspended, unbilled = deepinfra_balance(source, secret)
+        reading = BalanceReading(at=now, usd=usd, suspended=suspended, unbilled_usd=unbilled)
+        if unbilled is None or not kept or kept[-1] != reading:
+            kept.append(reading)
     except Exception as exc:  # noqa: BLE001 - one unreadable balance must not hide another line
         error = _reason(exc)
     since = None
@@ -170,7 +150,7 @@ def judge(usd: float, burn: float | None, source: BalanceSource, *, measured: bo
     return "ok", detail
 
 
-def state_deepinfra(source: MeasuredBalanceSource, row: BalanceRow | None, now: datetime) -> Measurement:
+def state_measured(source: MeasuredBalanceSource, row: BalanceRow | None, now: datetime) -> Measurement:
     """The state of a balance read each run."""
     key = f"balance:{source.line}"
     readings = row.readings if row else []
@@ -207,7 +187,7 @@ def state_deepinfra(source: MeasuredBalanceSource, row: BalanceRow | None, now: 
             and _spent(readings[-2], last) < 0
         ):
             detail = "the invoice took the credit. Top it up to restore service"
-        state, detail = "attention", f"DeepInfra has suspended the account; {detail}"
+        state, detail = "attention", f"the provider has suspended the account; {detail}"
     if row and row.status == "error":
         detail = f"not read ({row.error}); at {last.at:%Y-%m-%d %H:%M} UTC: {detail}"
     return Measurement(
