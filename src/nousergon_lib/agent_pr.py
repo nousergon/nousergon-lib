@@ -40,6 +40,10 @@ commit. It opens no change that the classifier couldn't read. An approving revie
 say of a review whether an App wrote it with the person's login. Its independent review must come from an App in ``AGENT_PR_REVIEWERS``. Without ``AGENT_PR_APPROVER`` every
 red line is refused.
 
+Where ``main`` requires the check :data:`RESULT`, ``merge`` writes it on the commit: green once every rule above is met,
+just before it asks GitHub to merge, and red again when GitHub doesn't. When the branch rule takes it only from this App,
+``merge`` is the only way to ``main``. The App needs write access to Checks there.
+
 A pull request with :data:`ASK_LABEL` needs the same approval. Only the approver or the App's own login
 (``AGENT_PR_BOT``) can lift that hold by removing the label.
 
@@ -95,6 +99,8 @@ GITHUB = "https://github.com"
 GREEN = frozenset({"success", "neutral", "skipped"})
 POLL_SECONDS = 5
 MERGE_WAIT_SECONDS = 180
+#: The check that ``merge`` itself writes, for a private repository, where the workflow above costs a paid minute for each push.
+RESULT = "red-line"
 #: Put on a pull request the merge refuses as a red line, so it shows on the operator's list of asks.
 ASK_LABEL = "gate:operator"
 
@@ -821,6 +827,13 @@ def _review(args: argparse.Namespace, log: Log) -> None:
     log.step("check", run=run_check_again(repo, args.head, passed=args.verdict == "PASS"))
 
 
+def _write_result(repo: Repository, head: str, *, passed: bool) -> None:
+    repo.call("POST", f"/repos/{repo.full_name}/check-runs", {
+        "name": RESULT, "head_sha": head, "status": "completed", "conclusion": "success" if passed else "failure",
+        "output": {"title": "Its review and approval are there" if passed else "Not merged",
+                   "summary": "Written by the merge function, which is the only way to merge here. Ask it again to merge."}})
+
+
 def _merge(args: argparse.Namespace, log: Log) -> None:
     head: str = args.head
     if not re.fullmatch(r"[0-9a-f]{40}", head):
@@ -846,7 +859,12 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     statuses = _rows(combined.get("statuses"))
     if combined.get("total_count") != len(statuses):
         raise Stopped("refused", "checks_unreadable")
-    if waiting := not_green(_check_runs(repo, head), statuses, required_contexts(repo.full_name, api=repo.get)):
+    required = set(required_contexts(repo.full_name, api=repo.get))
+    writes_result = RESULT in required
+    runs: Iterable[Json] = _check_runs(repo, head)
+    if writes_result:  # what an earlier merge wrote says nothing about this one
+        runs = (run for run in runs if run.get("name") != RESULT)
+    if waiting := not_green(runs, statuses, required - {RESULT}):
         raise Stopped("refused", "checks_not_green", checks=waiting)
     log.step("checks")
     try:
@@ -865,7 +883,16 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         if not reviewed_at(head, said, lambda who: who in apps or may_judge(repo.repo, who)):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
-    log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))
+    if writes_result:
+        _write_result(repo, head, passed=True)
+        log.step("result")
+    try:
+        done = submit_merge(repo, pull, head)
+    except Exception:
+        if writes_result:  # so that no green result stands ready for another way to merge
+            _write_result(repo, head, passed=False)
+        raise
+    log.step("merge", url=pull.get("html_url"), **done)
 
 
 # ── command line ─────────────────────────────────────────────────────────────

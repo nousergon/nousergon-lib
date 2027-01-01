@@ -214,6 +214,34 @@ def test_check_that_failed_and_then_passed_does_not_hold_the_merge(case):
     assert case.run("merge")["outcome"] == "ok"
 
 
+@pytest.fixture
+def results(case):
+    """What the merges wrote where main requires their result, in order, with the request to merge between."""
+    case.github.required.append(agent_pr.RESULT)
+    return lambda: [body["conclusion"] if path.endswith("/check-runs") and body["head_sha"] == case.head else method
+                    for method, path, body in case.github.writes]
+
+
+def test_a_change_waits_for_ever_for_the_result_that_only_its_merge_writes(case, results):
+    case.github.runs.append(_run(2, "failure", agent_pr.RESULT, workflow=2))  # an earlier merge that GitHub refused
+    assert case.run("merge")["state"] == "merged"
+    assert results() == ["success", "PUT"]
+
+
+def test_a_green_result_stays_for_another_way_to_merge(case, results, monkeypatch):
+    monkeypatch.setattr(agent_pr, "MERGE_WAIT_SECONDS", 0)
+    assert case.run("merge")["reason"] == "merge_still_pending"
+    assert results() == ["success", "PUT", "failure"]
+
+
+def test_a_change_that_still_waits_gets_a_green_result(case, results):
+    case.github.runs = [_run(1, None)]
+    assert case.run("merge")["reason"] == "checks_not_green"
+    case.github.runs, case.github.pull["labels"] = [_run(1, "success")], []
+    assert case.run("merge")["reason"] == "review_missing"
+    assert results() == []
+
+
 def test_red_line_change_waits_for_a_person(case):
     case.change("limits.yaml", "max_position: 50\n")
     assert case.run("merge")["red_lines"] == [2]
