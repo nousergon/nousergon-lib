@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.client
 import io
 import socket
+import traceback
 import urllib.error
 import urllib.request
 import urllib.response
@@ -317,7 +318,7 @@ def test_a_write_that_github_certainly_did_not_do_is_sent_again(
     assert len(calls) == 2
 
 
-def _redirected(monkeypatch: pytest.MonkeyPatch, to: str, first: int = 1) -> list[tuple[str, str | None]]:
+def _redirected(monkeypatch: pytest.MonkeyPatch, to: str, first: int = 1, code: int = 302) -> list[tuple[str, str | None]]:
     """The real opener over a network that redirects the first ``first`` requests for ``_URL`` to ``to``."""
     seen: list[tuple[str, str | None]] = []
 
@@ -326,7 +327,7 @@ def _redirected(monkeypatch: pytest.MonkeyPatch, to: str, first: int = 1) -> lis
         headers = Message()
         status = 200
         if req.full_url == _URL:
-            headers["Location"], status = to, 302
+            headers["Location"], status = to, code
         elif len(seen) <= 2 * first - 2:
             status = 502
         answer = urllib.response.addinfourl(io.BytesIO(b"{}"), headers, req.full_url, status)
@@ -363,9 +364,20 @@ def test_a_repeat_after_a_redirect_starts_again_with_the_token(
     assert seen == [(_URL, "Bearer x"), (storage, None)] * 2
 
 
-def test_a_redirect_away_from_https_is_refused_without_naming_the_address(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen = _redirected(monkeypatch, "http://api.github.com/a.zip?signature=invented")
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("to", [
+    "http://api.github.com/a.zip?signature=invented",
+    "ftp://api.github.com/a.zip?signature=invented",
+    "file:///a.zip?signature=invented",
+    "other:a.zip?signature=invented",
+    "https://[invented",
+    "https://api.github.com:invented/a.zip",
+])
+def test_a_redirect_away_from_https_is_refused_without_naming_the_address(
+        monkeypatch: pytest.MonkeyPatch, to: str, code: int) -> None:
+    seen = _redirected(monkeypatch, to, code=code)
     with pytest.raises(urllib.error.HTTPError, match="refusing a redirect") as excinfo:
         gh.safe_urlopen(_req())
-    assert "invented" not in str(excinfo.value)
+    assert "invented" not in "".join(traceback.format_exception(excinfo.value))
+    assert excinfo.value.url == _URL
     assert len(seen) == 1

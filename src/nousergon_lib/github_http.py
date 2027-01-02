@@ -49,6 +49,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import urllib.response
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from email.message import Message
@@ -175,11 +176,22 @@ def _origin(url: str) -> tuple[str, str | None, int]:
 class _Redirects(urllib.request.HTTPRedirectHandler):
     """The standard redirects, without the sign-in on another host and never away from https."""
 
+    def http_error_302(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str,
+                       headers: http.client.HTTPMessage) -> urllib.response.addinfourl | None:
+        to = _header(headers, "location") or _header(headers, "uri") or ""
+        try:
+            https = _origin(urllib.parse.urljoin(req.full_url, to))[0] == "https"
+        except ValueError:  # no address at all, and the error's text would quote it
+            https = False
+        if not https:
+            # Refused before the standard handler, whose own refusal names the new address: it can carry a signature.
+            raise urllib.error.HTTPError(req.full_url, code, "refusing a redirect to a non-https URL", headers, fp)
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str,
                          headers: http.client.HTTPMessage, newurl: str) -> urllib.request.Request | None:
-        if urllib.parse.urlsplit(newurl).scheme != "https":
-            # The new address stays out of the message: it can carry a signature.
-            raise urllib.error.HTTPError(req.full_url, code, "refusing a redirect to a non-https URL", headers, fp)
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is not None and _origin(newurl) != _origin(req.full_url):
             new.remove_header("Authorization")
