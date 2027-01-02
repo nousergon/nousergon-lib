@@ -100,6 +100,7 @@ import argparse
 import fnmatch
 import io
 import json
+import os
 import posixpath
 import re
 import shlex
@@ -1199,6 +1200,7 @@ def _same_value_problems(repository: Path, tracked: set[str], rules: Sequence[Sa
 
 
 def check_repository(settings_file: Path, *, since: str | None = None) -> int:
+    token = _take_workflow_token()
     settings = _validated(RepositorySettings, _document(settings_file))
     repository = settings_file.resolve().parent
     tracked = [name for name in run_command(["git", "-C", str(repository), "ls-files", "-z"]).split("\0") if name]
@@ -1336,6 +1338,7 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                     folder / "config.yaml",
                     fetch,
                     installing,
+                    token,
                     retired=settings.retired_repositories,
                     allowed=_covering_key(str(folder), settings.retired_uses) is not None,
                     found=product_uses,
@@ -1445,11 +1448,21 @@ def _installer_check(python: Path, config: Path, run: Run) -> str | None:
     return None
 
 
-def _workflow_token() -> str:
+def _take_workflow_token() -> Callable[[], str]:
+    """`GITHUB_TOKEN`, out of the environment from here on: each command of a product would otherwise inherit it."""
     try:
-        return required_env("GITHUB_TOKEN")
-    except RuntimeError as missing:
-        raise Refused(f"deploy.release.versions asks GitHub for the newest release: {missing}") from None
+        token, missing = required_env("GITHUB_TOKEN"), ""
+    except RuntimeError as failure:
+        token, missing = "", str(failure)
+    else:
+        del os.environ["GITHUB_TOKEN"]
+
+    def read() -> str:
+        if not token:  # only a product with `versions` needs it
+            raise Refused(f"deploy.release.versions asks GitHub for the newest release: {missing}")
+        return token
+
+    return read
 
 
 def _check_product(
@@ -1457,6 +1470,7 @@ def _check_product(
     file: Path,
     fetch: Callable[[str], bytes],
     installing: dict[str, Lock],
+    token: Callable[[], str],
     *,
     retired: Sequence[str] = (),
     allowed: bool = False,
@@ -1473,7 +1487,7 @@ def _check_product(
     if block.source.config != file:
         raise Refused("deploy.source.config names another file than this one")
     named = config
-    if choice := choose(config, before, _workflow_token):
+    if choice := choose(config, before, token):
         named = root / "named" / file
         named.parent.mkdir(parents=True)
         _ = named.write_text(choice.text, encoding="utf-8")

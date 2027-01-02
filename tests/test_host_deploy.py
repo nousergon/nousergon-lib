@@ -2124,6 +2124,24 @@ def test_a_configuration_repository_is_checked_with_the_release_that_its_host_wo
     assert '"version"' not in (repository.root / "example/config.yaml").read_text()  # only its copy is changed
 
 
+def test_a_product_s_own_command_is_given_the_token_that_lists_releases(
+    repository: Repository, releases: Releases, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ = releases.publish("1.0", 1)
+    _ = repository.host.write(repository.root / "example")
+    inherited: list[str | None] = []
+
+    def run(argv: Sequence[str], *, show_failure: bool = False) -> str:
+        inherited.append(os.environ.get("GITHUB_" + "TOKEN"))
+        return repository.run(argv, show_failure=show_failure)
+
+    monkeypatch.setattr(host_deploy, "run_command", run)
+    monkeypatch.setattr(host_deploy, "app_signing_works", lambda: None)
+    monkeypatch.setenv("GITHUB_TOKEN", "read-token")
+    assert repository.check() == 0, capsys.readouterr().err
+    assert inherited and set(inherited) == {None}
+
+
 def test_a_product_that_moves_from_a_version_to_a_pattern_is_checked_with_an_older_release_than_its_host_keeps(
     repository: Repository, releases: Releases, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2136,10 +2154,12 @@ def test_a_product_that_moves_from_a_version_to_a_pattern_is_checked_with_an_old
     _ = repository.git("commit", "--quiet", "-m", "base")
     repository.host.block["release"] = {"versions": "*"}
     _ = repository.host.write(repository.root / "example")
+    monkeypatch.setenv("GITHUB_TOKEN", "read-token")
     built: list[str] = []
     monkeypatch.setattr(host_release, "download", lambda url: built.append(url) or url.split("/")[-2].encode())
     assert repository.check("--since", "HEAD") == 0, capsys.readouterr().err
     assert {url.split("/")[-2] for url in built} == {"v1.0"}
     del releases.listed[0]
+    monkeypatch.setenv("GITHUB_TOKEN", "read-token")
     assert repository.check("--since", "HEAD") == 1
     assert "running_release_not_published_and_none_newer" in capsys.readouterr().err
