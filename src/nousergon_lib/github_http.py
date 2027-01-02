@@ -3,6 +3,10 @@
 The retry loop, backoff and jitter come from :func:`krepis.http_retry.call_with_retry`.
 This module adds only the rules that are specific to GitHub's API:
 
+* Every retry below is for ``GET``, ``HEAD``, ``PUT`` and ``DELETE``, which change nothing more when they
+  are sent twice. ``POST``, ``PATCH`` and any other method are sent again only when GitHub certainly did
+  not apply the first one (RFC 9110, section 9.2.2): after a ``429``, a rate-limit ``403``, a ``404`` of a
+  repository that answers, as below, and when no connection was made (refused, or no such host).
 * ``429`` and ``5xx`` are retried, honouring ``Retry-After``.
 * A ``403`` is retried only on positive evidence of a rate limit: an
   ``x-ratelimit-remaining: 0`` header, a ``Retry-After`` header, or a body that
@@ -35,6 +39,7 @@ import json
 import logging
 import os
 import re
+import socket
 import time
 import urllib.error
 import urllib.request
@@ -72,7 +77,10 @@ BACKOFF_BASE = float(os.environ.get("GH_HTTP_BACKOFF_BASE", "1.0"))
 #: rate-limit reset, so a mistaken header cannot park a job for an hour.
 MAX_SLEEP = float(os.environ.get("GH_HTTP_MAX_SLEEP", "30"))
 
-_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+_SERVER_FAULTS = frozenset({500, 502, 503, 504})
+
+#: The methods whose repeat changes nothing more, so GitHub may already have done the first one.
+_IDEMPOTENT = frozenset({"GET", "HEAD", "PUT", "DELETE"})
 
 _REPO_SUBRESOURCE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/.+")
 
@@ -202,7 +210,8 @@ def safe_urlopen(req: str | urllib.request.Request, *, timeout: float | None = N
 
     ``timeout`` defaults to :data:`DEFAULT_TIMEOUT_SECONDS`. ``absent_ok=True`` is
     for existence checks: a 404 is the answer, so it is raised at once, without the
-    repository probe or retries. 5xx and rate limits are still retried.
+    repository probe or retries. 5xx and rate limits are still retried, 5xx only for
+    the methods the module's docstring names.
     The body is the caller's to read, and a failure there is not retried.
     """
     return _call(req, lambda resp: resp, timeout=timeout, absent_ok=absent_ok)
@@ -215,7 +224,8 @@ def _call(req: str | urllib.request.Request, read: Callable[[http.client.HTTPRes
     if not url.startswith("https://"):
         raise ValueError(f"refusing non-https URL: {url!r}")
     bound = DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout
-    only_reads = not isinstance(req, urllib.request.Request) or req.get_method() in ("GET", "HEAD")
+    method = req.get_method() if isinstance(req, urllib.request.Request) else "GET"
+    only_reads = method in ("GET", "HEAD")
     attempts = 0
     answered = False
 
@@ -230,12 +240,17 @@ def _call(req: str | urllib.request.Request, read: Callable[[http.client.HTTPRes
 
     def _retryable(exc: BaseException) -> bool:
         if isinstance(exc, urllib.error.HTTPError):
-            if exc.code in _RETRYABLE_STATUS:
+            if exc.code == 429:
                 return True
+            if exc.code in _SERVER_FAULTS:
+                return method in _IDEMPOTENT
             if exc.code == 404:
                 return (not absent_ok and isinstance(req, urllib.request.Request)
                         and _repo_root_resolves(url, req))
             return _is_rate_limit_403(exc)
+        if method not in _IDEMPOTENT:
+            return (isinstance(exc, urllib.error.URLError)
+                    and isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror)))
         if only_reads and isinstance(exc, (TimeoutError, http.client.IncompleteRead)):
             return True
         return (only_reads or not answered) and isinstance(exc, (urllib.error.URLError, ConnectionError))
