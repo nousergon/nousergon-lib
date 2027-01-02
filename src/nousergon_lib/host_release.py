@@ -4,7 +4,9 @@
 
 A release is named by the Git tree id of the product's folder in the configuration
 repository, so a commit that changes only another product's files builds and restarts
-nothing. Every read of a release goes through its path, never its name: a release that
+nothing. Where that folder leaves the version to the host (`ReleaseSpec.choose`), the chosen one
+follows the id, so a failed version stays held until there is a newer one or the folder changes.
+Every read of a release goes through its path, never its name: a release that
 an earlier version named by commit still runs and is still rolled back to.
 
 One path, `Deployer.converge`, installs, upgrades, repairs, rolls back and recovers. It brings
@@ -69,7 +71,7 @@ from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Final, Literal, Protocol, TypedDict, cast, get_args
+from typing import Final, Literal, NamedTuple, Protocol, TypedDict, cast, get_args
 
 from pydantic import TypeAdapter
 from typing_extensions import Required
@@ -340,6 +342,9 @@ class ReleaseSpec:
     metric_region: str
     source_branch: str = "main"
     credential_helper: Callable[[Path], str] | None = None
+    #: Called on the fetched configuration, with the current release. When that configuration leaves the version to the
+    #: host, it returns the one it chose and the text of the same file with that version in it; otherwise None.
+    choose: Callable[[Path, Path | None, Run], Choice | None] | None = None
 
     def __post_init__(self) -> None:
         # systemctl links to resolved paths, and the links of a root that is a symlink must match them.
@@ -351,6 +356,14 @@ class ReleaseSpec:
 
     def pin(self, release: Path) -> ReleasePin:
         return self.load_pin(release / "config" / self.config_path.name)
+
+
+class Choice(NamedTuple):
+    """A version that the host chose. A release's own copy of the configuration gets `text`, so it always names one
+    version. The fetched file is only read."""
+
+    version: str
+    text: str
 
 
 class ContractMetric(TypedDict):
@@ -563,7 +576,8 @@ def publisher(
                 if pin.package.strip() and pin.version.strip():
                     since = datetime.fromtimestamp(current.lstat().st_mtime, timezone.utc)
                     envelope.update(
-                        release={"package": pin.package, "version": pin.version}, live_since=since.isoformat()
+                        release={"package": pin.package, "version": pin.version, "lock_sha256": pin.lock_sha256},
+                        live_since=since.isoformat()
                     )
         stored = fleet_check_result.emit(envelope)
         boto3 = cast(_Boto3, importlib.import_module("boto3"))
@@ -789,6 +803,12 @@ def unsettled(record: Activation | None, problem: str | None) -> str:
     return f"; {state}: {problem}" if problem else f"; {state}"
 
 
+def short(release: str) -> str:
+    """A release's name for people: the start of its folder's id and, where the host chose it, the version."""
+    folder, _, version = release.partition("-")
+    return f"{folder[:12]} ({version})" if version else folder[:12]
+
+
 def linked(link: Path) -> Path | None:
     return link.resolve() if link.is_symlink() else None
 
@@ -931,7 +951,19 @@ class Deployer:
         self.log("fetch", "ok", commit=commit, release=release)
         return release
 
-    def build(self, release: Path) -> None:
+    def choose(self, head: str) -> tuple[str, Choice | None]:
+        """The id of the release to run for the fetched `head`, and what the host chose for it, if the configuration
+        leaves the version to the host: then the id ends with it."""
+        if self.spec.choose is None:
+            return head, None
+        config = self.spec.checkout / self.spec.config_path
+        choice = self.spec.choose(config, linked(self.spec.root / "current"), self.run)
+        if choice is None:
+            return head, None
+        self.log("choose", "ok", version=choice.version)
+        return f"{head}-{choice.version}", choice
+
+    def build(self, release: Path, choice: Choice | None = None) -> None:
         """Stage configuration and units with the release's own tooling. The lock must install the version that the
         configuration names, because that is the one that is published as live."""
         config = self.spec.checkout / self.spec.config_path
@@ -942,7 +974,12 @@ class Deployer:
         staged = release.with_name(release.name + ".new")
         shutil.rmtree(staged, ignore_errors=True)
         _ = shutil.copytree(config.parent, staged / "config")
-        pin = self.spec.load_pin(config)
+        own = staged / "config" / config.name
+        if choice:
+            _ = own.write_text(choice.text, encoding="utf-8")
+        pin = self.spec.load_pin(own)
+        if choice and pin.version != choice.version:
+            raise Refused("the configuration does not take the chosen version")
         (staged / "venv").symlink_to(self.venv(pin))
         if pin.package:
             read = "import importlib.metadata as m, sys; print(m.version(sys.argv[1]))"
@@ -1420,9 +1457,9 @@ class Deployer:
         codes: dict[Phase, FindingCode] = {"stuck": "rollback_stuck", "host_fault": "host_fault"}
         code = codes.get(record.phase, "rollback_open")
         detail = {
-            "rollback_open": f"rollback of {target[:12]} incomplete after {record.attempts} attempts",
-            "rollback_stuck": f"release {target[:12]} and its rollback to {(origin or 'nothing')[:12]} both failed",
-            "host_fault": f"the host fails health on {(origin or '')[:12]}, a release live before this activation",
+            "rollback_open": f"rollback of {short(target)} incomplete after {record.attempts} attempts",
+            "rollback_stuck": f"release {short(target)} and its rollback to {short(origin or 'nothing')} both failed",
+            "host_fault": f"the host fails health on {short(origin or '')}, a release live before this activation",
         }[code]
         finding: Finding = {"code": code, "key": f"{code}:{target}", "detail": detail, "target": target}
         finding["origin"], finding["attempts"], finding["since"] = origin, record.attempts, record.started_at
@@ -1573,7 +1610,7 @@ class Deployer:
         problem, unfinished = None, Activation.read(root)
         if unfinished and Activation.replaced(root):
             if problem := self.settle_replaced(unfinished):
-                return "error", f"the replaced deployer's activation of {unfinished.target.name[:12]}: {problem}"
+                return "error", f"the replaced deployer's activation of {short(unfinished.target.name)}: {problem}"
             unfinished = None
         self.refuse_foreign(linked(root / "current"), *((unfinished.target, unfinished.origin) if unfinished else ()))
         if unfinished:
@@ -1587,31 +1624,46 @@ class Deployer:
             )
             problem = self.settle(unfinished, resumed=True)
             unfinished = Activation.read(root)
-        release = root / "releases" / head
         current = linked(root / "current")
         incomplete = unsettled(unfinished, problem)
+
+        def stay(why: str) -> tuple[str, str]:
+            """The head can't run, so the release that runs is looked after."""
+            if current and not unfinished and (problem := self.tend(current)):
+                return "error", f"{why}; {short(current.name)} could not be reinstalled: {problem}"
+            return "error", f"{why}{incomplete}"
+
+        try:
+            head, choice = self.choose(head)
+        except Exception as failure:
+            return stay(reason(failure))
+        release = root / "releases" / head
         held, deferred = self.held(release), self.deferred(release).exists()
         if held or deferred:
             self.log("release", "deferred" if deferred else "held", release=head)
-            if current and not unfinished and (problem := self.tend(current)):
-                incomplete = f"; {current.name[:12]} could not be reinstalled: {problem}"
             if held:
-                return "error", f"{head[:12]} held after a failed activation{incomplete}"
-            detail = f"{head[:12]} deferred after a host fault"
+                return stay(f"{short(head)} held after a failed activation")
+            detail = f"{short(head)} deferred after a host fault"
             key = f"deferred_after_host_fault:{head}"
             self.findings.append({"code": "deferred_after_host_fault", "key": key, "detail": detail})
             self.notify("deferred_after_host_fault", head, f"{detail}; push a newer commit or set the record aside")
-            return "error", f"{detail}{incomplete}"
+            return stay(detail)
         if unfinished and unfinished.target == release:
             failed = "could not be reinstalled" if unfinished.origin == release else "failed activation"
-            return "error", f"{head[:12]} {failed}{incomplete}"
+            return "error", f"{short(head)} {failed}{incomplete}"
         if current != release or unfinished:
-            if not release.exists():
-                self.build(release)
-            self.refuse_foreign(release)
-            self.qualify(release)
-            if not self.admitted(release):
-                return "error", f"{head[:12]} refused by its preflight{incomplete}"
+            try:
+                if not release.exists():
+                    self.build(release, choice)
+                self.refuse_foreign(release)
+                self.qualify(release)
+                admitted = self.admitted(release)
+            except Exception as failure:
+                if current and not unfinished and (problem := self.tend(current)):
+                    raise Refused(f"{reason(failure)}; {short(current.name)} could not be reinstalled: {problem}") from failure
+                raise
+            if not admitted:
+                return stay(f"{short(head)} refused by its preflight")
             # A superseding record keeps the replaced record's origin, prior and evidence: the
             # predecessor survives a second failure, and a host known faulty is not observed again.
             record = Activation(
@@ -1626,26 +1678,26 @@ class Deployer:
             self.log("activation", "mode", release=head, mode="reload" if reload else "restart")
             if problem := self.begin(record, replaces=unfinished, reload=reload):
                 left = Activation.read(root)
-                return "error", f"{head[:12]} failed activation" + (
+                return "error", f"{short(head)} failed activation" + (
                     unsettled(left, problem) if left else f" and is held: {problem}"
                 )
         if problem := self.tend(release):
             left = unsettled(Activation.read(root), problem) or f": {problem}"
-            return "error", f"{head[:12]} could not be reinstalled{left}"
+            return "error", f"{short(head)} could not be reinstalled{left}"
         self.prune()
         self.undefer()  # a newer head runs: a deferred one may be retried
         outcome = "running" if self.units(release) else "staged: built and qualified, no unit installed"
         self.log("release", outcome, release=head)
-        return "ok", f"{head[:12]} {outcome}"
+        return "ok", f"{short(head)} {outcome}"
 
     def rehearse(self) -> str:
         """Fetch the head, build it and qualify it, and stop there: no unit, link or record of this host
         changes, and nothing outside it. A later `deploy` of the same head activates what this built.
         The head's release id."""
-        head = self.fetch()
+        head, choice = self.choose(self.fetch())
         release = self.spec.root / "releases" / head
         if not release.exists():
-            self.build(release)
+            self.build(release, choice)
         self.refuse_foreign(release)
         self.qualify(release, rehearsal=True)
         self.log("release", "rehearsed", release=head, lock_sha256=self.pin(release).lock_sha256)
@@ -1678,7 +1730,7 @@ class Deployer:
                 self.log("worker", "stopped", release=release.name, reason=found, action="starting it")
             else:
                 self.log("units", "drifted", release=release.name, reason=found)
-            write_record(self.problem, f"{release.name[:12]} reinstalled after {found}")
+            write_record(self.problem, f"{short(release.name)} reinstalled after {found}")
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             return self.begin(Activation(release, release, linked(root / "previous"), now, origin_live_before=live))
         if seen.boot == proven.boot and seen.invocations != proven.invocations:
@@ -1696,7 +1748,7 @@ class Deployer:
                 (deliberate if count == "0" else failed).append(units.place(worker))
             self.log("worker", "restarted", release=release.name, failed=failed, deliberate=deliberate)
             if failed:
-                write_record(self.problem, f"{release.name[:12]} restarted since the last run: {', '.join(failed)}")
+                write_record(self.problem, f"{short(release.name)} restarted since the last run: {', '.join(failed)}")
         if seen != proven:
             seen.write(root)
         return None
@@ -1715,7 +1767,7 @@ class Deployer:
                 _ = self.observe(release)
             except Stopped as stopped:
                 self.refuse_foreign(release)
-                write_record(self.problem, f"{release.name[:12]} started again after {reason(stopped)}")
+                write_record(self.problem, f"{short(release.name)} started again after {reason(stopped)}")
                 try:
                     self.restart(release, "if_down")
                 except CommandFailed as failure:
@@ -1729,7 +1781,7 @@ class Deployer:
             if watch.failed:
                 replace(watch, failed=0).write(root)
             return None
-        red = f"{release.name[:12]} is unhealthy after its activation ({reason(bad)})"
+        red = f"{short(release.name)} is unhealthy after its activation ({reason(bad)})"
         watch = replace(watch, failed=watch.failed + 1)
         watch.write(root)
         self.log("watch", "failed", release=release.name, failed=watch.failed, limit=WATCH_LIMIT, reason=red)
@@ -1743,7 +1795,7 @@ class Deployer:
         failed = self.begin(back, replaces=Activation.read(root))
         Watch.path(root).unlink()
         left = Activation.read(root)
-        return red + (unsettled(left, failed) if left else f"; {origin.name[:12]} is back")
+        return red + (unsettled(left, failed) if left else f"; {short(origin.name)} is back")
 
     def watchable(self, record: Activation) -> bool:
         """Whether the release that this proven activation replaced is worth going back to. Never fails: the
@@ -1812,7 +1864,7 @@ class Deployer:
         point(root / "current", origin)
         _ = self.run(["systemctl", "daemon-reload"])
         self.log("activation", "handed back", release=target.name, restoring=origin.name, reason=problem)
-        return f"{problem}; handed back to the replaced deployer, whose next run restores {origin.name[:12]}"
+        return f"{problem}; handed back to the replaced deployer, whose next run restores {short(origin.name)}"
 
     def settle(self, record: Activation, *, resumed: bool = False, reload: bool = False) -> str | None:
         """Carry an open record to a consistent host; None when its target is active, else why not: link

@@ -14,9 +14,10 @@ slower resync, as Flux (`interval`) and Argo CD (`timeout.reconciliation`) do. `
 * every health command of the release passes, and its report names a worker's main process and this release.
 
 Anything else, an unreadable file or answer included, means the full run at once, which finds and reports the
-cause. What still waits for the resync: a link that someone added to the unit directory, a unit that systemd
-holds in another version than its file, and damage to what only a new release needs, the source checkout and the
-packages in the virtualenv (which this run and the health commands use).
+cause. What still waits for the resync: a newer release of a product that leaves its version to the host, a link
+that someone added to the unit directory, a unit that systemd holds in another version than its file, and damage to
+what only a new release needs, the source checkout and the packages in the virtualenv (which this run and the health
+commands use).
 
 What :func:`remember` keeps, ``<root>/idle.json``, holds the read token that asks GitHub: minting one costs more
 than the question. The file is root's alone, and the token ends within the hour. :func:`forget` removes
@@ -136,7 +137,7 @@ def _work(root: Path, idle: Idle) -> str:
         pids = {active[unit]["MainPID"] for unit in workers}
         if "0" in pids:  # a process that systemd lost
             return "units"
-    if _remote_id(idle["folder"], idle["token"]) != release:
+    if _remote_id(idle["folder"], idle["token"]) != release.partition("-")[0]:  # a chosen version follows the id
         return "configuration"
     for argv in idle["health"]:
         _ = _output(argv)

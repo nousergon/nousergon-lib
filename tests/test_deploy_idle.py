@@ -15,7 +15,8 @@ from nousergon_lib import deploy_idle, host_deploy, host_release
 from tests.test_host_deploy import Host
 from tests.test_host_release import Aws, aws  # noqa: F401 # pyright: ignore[reportUnusedImport] -- a fixture.
 
-RELEASE, BOOT = "a" * 40, "boot-1"
+TREE, BOOT = "a" * 40, "boot-1"
+RELEASE = f"{TREE}-1.2.post3"  # of a product whose host chose the version
 WORKER, TIMER = "example-apply.service", "example-deploy.timer"
 FOLDER = "example/host-config/git/trees/main%3Aproducts%2Fexample"
 
@@ -27,7 +28,7 @@ class Answer(io.BytesIO):
 class GitHub:
     """`http.client.HTTPSConnection` to an API that knows one folder and one token."""
 
-    status, tree = 200, RELEASE
+    status, tree = 200, TREE
 
     def __init__(self, host: str, timeout: float) -> None:
         assert host == "api.github.com" and timeout
