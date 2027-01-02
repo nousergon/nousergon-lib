@@ -358,6 +358,13 @@ def test_an_event_is_marked_as_reported_only_after_its_record_is_stored(s3, monk
     assert marked == ["attention"]
 
 
+def test_a_document_of_a_check_replaces_its_verdict(s3, capsys):
+    assert _run(lambda: _fresh("ok"), document=lambda: {"as_of": "2030-01-02", "resources": []}) == 0
+    assert (_record(s3)["as_of"], _record(s3)["resources"], _record(s3)["status"]) == ("2030-01-02", [], "ok")
+    assert _run(lambda: _fresh("attention"), document=lambda: {"status": "ok"}) == 1
+    assert "failed: ValueError" in capsys.readouterr().out
+
+
 def test_a_measured_value_is_published_as_a_day_row(capsys):
     def measure():
         now = datetime.now(timezone.utc)
