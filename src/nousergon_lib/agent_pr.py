@@ -5,7 +5,7 @@ The commands run where the App's credentials are, inside the operator's own work
 
     nousergon-agent-pr push  --config APP.yaml --repo NAME --head BRANCH --bundle FILE
     nousergon-agent-pr open  --config APP.yaml --repo NAME --head BRANCH --title TITLE --body-file FILE [--draft] \
-        [--label NAME]
+        [--label gate:operator]
     nousergon-agent-pr merge --config APP.yaml --repo NAME --pull N --head SHA
     nousergon-agent-pr review --config APP.yaml --repo NAME --pull N --head SHA --verdict PASS --reviewer openai \
         --writer anthropic --body-file FILE
@@ -79,7 +79,7 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime
 from functools import cache, partial
 from pathlib import Path
-from typing import Protocol, cast, get_args
+from typing import Literal, Protocol, cast, get_args
 
 from nousergon_lib import github_app, github_http, pull_asks
 from nousergon_lib.gates import closes_when
@@ -103,7 +103,8 @@ GREEN = frozenset({"success", "neutral", "skipped"})
 POLL_SECONDS = 5
 MERGE_WAIT_SECONDS = 180
 #: Put on a pull request the merge refuses as a red line, so it shows on the operator's list of asks.
-ASK_LABEL = "gate:operator"
+AskLabel = Literal["gate:operator"]
+ASK_LABEL: AskLabel = "gate:operator"
 
 Json = dict[str, object]
 
@@ -241,8 +242,10 @@ def push_branch(repo: Repository, *, branch: str, bundle: Path) -> Json:
         return {"sha": sent[0], "new_branch": not there}
 
 
-def open_pull(repo: Repository, *, head: str, title: str, body: str, draft: bool) -> Json:
-    """Open the pull request, or return the one the App already has open for this branch."""
+def open_pull(repo: Repository, *, head: str, title: str, body: str, draft: bool, label: AskLabel | None = None) -> Json:
+    """Open the pull request, or return the one the App already has open for this branch. Then give it the label."""
+    if label:
+        check_ask(body, issue=False)
     repo.check_public_text(title, body)
     payload: Json = {"base": BASE, "head": head, "title": title, "body": body, "draft": draft}
     try:
@@ -257,6 +260,13 @@ def open_pull(repo: Repository, *, head: str, title: str, body: str, draft: bool
     result: Json = {"pull": pull.get("number"), "url": pull.get("html_url"), "head_sha": _obj(pull.get("head")).get("sha")}
     if _obj(pull.get("user")).get("type") != "Bot":
         raise Stopped("refused", "already_open_by_a_person_close_it_first", **result)
+    if label:
+        try:
+            # One that was open already keeps its own text.
+            check_ask(cast("str | None", pull.get("body")), issue=False)
+            repo.call("POST", f"/repos/{repo.full_name}/issues/{pull.get('number')}/labels", {"labels": [label]})
+        except Stopped as exc:
+            raise Stopped(exc.outcome, exc.reason, **exc.fields, **result, failed_step="label") from None
     return result
 
 
@@ -836,19 +846,10 @@ def _open(args: argparse.Namespace, log: Log) -> None:
     body = Path(args.body_file).read_text(encoding="utf-8")
     if problems := open_refusal(args.head, args.title, body):
         raise Stopped("refused", "input", problems=problems)
-    labels: list[str] = args.labels
-    if ASK_LABEL in labels:
-        check_ask(body, issue=False)
     config = CredentialConfig.load(args.config)
     repo = Repository(config.owner, args.repo, mode_token(config, "open", args.repo))
     log.step("token")
-    _check_labels(repo, labels)
-    opened = open_pull(repo, head=args.head, title=args.title, body=body, draft=args.draft)
-    if labels:
-        log.run.update(opened, failed_step="labels")
-        repo.call("POST", f"/repos/{repo.full_name}/issues/{opened['pull']}/labels", {"labels": labels})
-        del log.run["failed_step"]
-    log.step("open", **opened)
+    log.step("open", **open_pull(repo, head=args.head, title=args.title, body=body, draft=args.draft, label=args.label))
 
 
 def _push(args: argparse.Namespace, log: Log) -> None:
@@ -933,6 +934,11 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
 # ── command line ─────────────────────────────────────────────────────────────
 
 
+def open_arguments(parser: argparse.ArgumentParser) -> None:
+    # Only this label: with any other one a writer could free its own change from the review.
+    parser.add_argument("--label", choices=get_args(AskLabel), help="the pull request waits for the owner")
+
+
 def review_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--pull", required=True, type=int)
     parser.add_argument("--verdict", required=True, choices=("PASS", "FAIL"))
@@ -979,7 +985,7 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     opening.add_argument("--title", required=True)
     opening.add_argument("--body-file", required=True)
     opening.add_argument("--draft", action="store_true")
-    opening.add_argument("--label", dest="labels", action="append", default=[])
+    open_arguments(opening)
     merging = commands.add_parser("merge", help="merge a pull request at one exact commit")
     merging.add_argument("--pull", required=True, type=int)
     pushing = commands.add_parser("push", help="add an agent's commits to its branch")

@@ -23,7 +23,8 @@ class Stopped(Exception):
 
     def __init__(self, outcome: Literal["refused", "failed"], reason: str, **fields: object) -> None:
         super().__init__(reason)
-        self.outcome, self.reason, self.fields = outcome, reason, fields
+        self.outcome: Literal["refused", "failed"] = outcome
+        self.reason, self.fields = reason, fields
 
 
 def _gitleaks(text: str, *, publication: bool) -> list[str]:

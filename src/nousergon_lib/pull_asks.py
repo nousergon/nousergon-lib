@@ -332,9 +332,13 @@ def _merge_said(get: Get, body: str, repo: str) -> dict[str, object]:
     own = _said(body)
     if own["say"]:
         return own
-    issues = (_issue(get, name, number) for name, number in sorted(closed_by(body, repo)))
-    told = [own, *(_said(_plain(issue.body)) for issue in issues if issue)]
-    return next((one for one in told if one["say"]), None) or next((one for one in told if one["too_long"]), own)
+    for name, number in sorted(closed_by(body, repo)):
+        if issue := _issue(get, name, number):
+            said = _said(_plain(issue.body))
+            if said["say"]:
+                return said
+            own = own if own["too_long"] else said
+    return own
 
 
 def _since(get: Get, repo: str, number: int, label: str) -> str:

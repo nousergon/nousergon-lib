@@ -479,6 +479,19 @@ def test_the_owner_reads_a_raw_title_or_a_hidden_text(
     assert "too_long" not in row
 
 
+def test_an_issue_that_nobody_needs_to_read_stops_the_list(github: Replies, monkeypatch: pytest.MonkeyPatch) -> None:
+    add_issue(github, 5, MERGE)
+    github[PULL]["body"] = "Closes #5, closes #6"
+    reply = pull_asks.api_json
+
+    def api(method: str, path: str, token: str) -> tuple[object, str]:
+        assert not path.endswith("/issues/6")
+        return reply(method, path, token)
+
+    monkeypatch.setattr(pull_asks, "api_json", api)
+    assert pull_asks.main(ARGS) == 0
+
+
 def test_an_ask_loses_its_command_or_its_file(github: Replies) -> None:
     add_issue(github, 7, f"Your step: {DECIDE}\r\nYour command: `bash ~/keys.sh`\r\nYour link: https://example.com/keys.sh\r\n")
     put_asks(datetime.now(UTC), [ASK])

@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from nousergon_lib import agent_pr, agent_pr_lambda
 
 MERGE = {"action": "merge", "repo": "app", "pull": 7, "head": "a" * 40}
-OPEN = {"action": "open", "repo": "app", "head": "fix", "title": "Fix it", "body": "Why.\n", "draft": True, "labels": ["bug"]}
+OPEN = {"action": "open", "repo": "app", "head": "fix", "title": "Fix it", "body": "Why.\n", "draft": True, "label": "gate:operator"}
 PUSH = {"action": "push", "repo": "app", "head": "claude/fix", "bundle": base64.b64encode(b"\x00commits").decode()}
 REVIEW = {"action": "review", "repo": "app", "pull": 7, "head": "a" * 40, "verdict": "FAIL", "reviewer": "openai",
           "writer": "anthropic", "body": "Why.\n"}
@@ -45,8 +45,8 @@ def test_the_request_reaches_the_command_whole(asked):
     assert agent_pr_lambda.handler(MERGE, CONTEXT) == asked.last
     assert (asked.args.command, asked.args.repo, asked.args.pull, asked.args.head) == ("merge", "app", 7, "a" * 40)
     agent_pr_lambda.handler(OPEN, CONTEXT)
-    assert (asked.args.head, asked.args.title, asked.body, asked.args.draft, asked.args.labels) == (
-        "fix", "Fix it", "Why.\n", True, ["bug"])
+    assert (asked.args.head, asked.args.title, asked.body, asked.args.draft, asked.args.label) == (
+        "fix", "Fix it", "Why.\n", True, "gate:operator")
     agent_pr_lambda.handler(PUSH, CONTEXT)
     assert (asked.args.command, asked.args.head, asked.body) == ("push", "claude/fix", b"\x00commits")
     agent_pr_lambda.handler(REVIEW, CONTEXT)
@@ -153,7 +153,7 @@ def test_a_caller_hears_how_it_ended(monkeypatch, capsys, tmp_path, answer, code
     monkeypatch.setenv("CLAUDE_CODE_REMOTE_SESSION_ID", "cse_1")
     (tmp_path / "body.md").write_text("Why.\n")
     where = ["--function=ask", "--region=here", *([f"--role={role}"] if role else [])]
-    opening = ["open", "--repo=app", "--head=fix", "--title=Fix it", f"--body-file={tmp_path}/body.md", "--draft", "--label=bug"]
+    opening = ["open", "--repo=app", "--head=fix", "--title=Fix it", f"--body-file={tmp_path}/body.md", "--draft", "--label=gate:operator"]
     assert agent_pr_lambda.main([*where, *opening]) == code
     assert json.loads(capsys.readouterr().out) == printed
     assert [(call["FunctionName"], json.loads(call["Payload"])) for call in calls] == [("ask", OPEN)]
@@ -168,7 +168,7 @@ def test_a_caller_hears_how_it_ended(monkeypatch, capsys, tmp_path, answer, code
     _ = agent_pr_lambda.main([*where, *review, "--writer=deepseek"])
     assert json.loads(calls[3]["Payload"]) == {**REVIEW, "writer": ["anthropic", "deepseek"]}
     _ = agent_pr_lambda.main([*where, *opening[:-1]])
-    assert "labels" not in json.loads(calls[4]["Payload"]), "a function of an earlier release refuses the field"
+    assert "label" not in json.loads(calls[4]["Payload"]), "a function of an earlier release refuses the field"
     del as_role[1:]
     assert as_role == ["arn:aws:iam::123:role/asker" if role else None]
 

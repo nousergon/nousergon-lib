@@ -9,7 +9,7 @@ whole minute. Who may ask is the operator's AWS setup: a role that may invoke th
 
     nousergon-agent-pr-call --function NAME --region REGION --role ROLE push --repo NAME --head BRANCH --bundle FILE
     nousergon-agent-pr-call --function NAME --region REGION --role ROLE \
-        open --repo NAME --head BRANCH --title TITLE --body-file FILE [--label NAME]
+        open --repo NAME --head BRANCH --title TITLE --body-file FILE [--label gate:operator]
     nousergon-agent-pr-call --function NAME --region REGION --role ROLE merge --repo NAME --pull N --head SHA
 
 ``review`` belongs in a second function with an App, a key and a role of its own: the modes in its App file say what
@@ -79,7 +79,7 @@ class Open(BaseModel):
     title: str
     body: str
     draft: bool = False
-    labels: list[str] = Field(default_factory=list)
+    label: agent_pr.AskLabel | None = None
 
 
 class Merge(BaseModel):
@@ -235,7 +235,7 @@ def handler(event: Json, context: _Context) -> Json:
             argv += [f"--bundle={bundle}"]
         elif isinstance(asked, Open | Review):
             argv += ([f"--title={asked.title}", *(["--draft"] if asked.draft else []),
-                      *(f"--label={label}" for label in asked.labels)] if isinstance(asked, Open) else
+                      *([f"--label={asked.label}"] if asked.label else [])] if isinstance(asked, Open) else
                      [f"--pull={asked.pull}", f"--verdict={asked.verdict}", f"--reviewer={asked.reviewer}",
                       *(f"--writer={family}" for family in ([asked.writer] if isinstance(asked.writer, str) else asked.writer))])
         else:
@@ -301,7 +301,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = opening.add_argument("--title", required=True)
     _ = opening.add_argument("--body-file", required=True, type=Path)
     _ = opening.add_argument("--draft", action="store_true")
-    _ = opening.add_argument("--label", dest="labels", action="append", default=[])
+    agent_pr.open_arguments(opening)
     merging = actions.add_parser("merge", help="merge a pull request at one exact commit")
     _ = merging.add_argument("--pull", required=True, type=int)
     reviewing = actions.add_parser("review", help="write the review of one exact commit")
@@ -321,8 +321,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     # A function of an earlier release knows one family, as text.
     if len(families := cast("list[Family]", given.get("writer", []))) == 1:
         given["writer"] = families[0]
-    if given["action"] == "open" and not given["labels"]:
-        del given["labels"]  # A function of an earlier release doesn't know it.
+    if given.get("label", "") is None:
+        del given["label"]  # A function of an earlier release doesn't know it.
     last = ask(function, region, role, asked_by, given)
     print(json.dumps(last))
     return 0 if last.get("outcome") == "ok" else 1

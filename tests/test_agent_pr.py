@@ -511,9 +511,21 @@ def test_a_pull_request_asks_the_owner_without_a_step_or_loses_its_label(case, t
     assert case.run("open", label=agent_pr.ASK_LABEL)["reason"] == "ask_step_missing"
     assert case.github.writes == []
     (tmp_path / "body.md").write_text("Your step: A wrong price stops the order.\n")
-    case.github.posted = {"number": 7, "html_url": "u", "head": {"sha": "s"}, "user": {"type": "Bot"}}
+    there = {"number": 7, "html_url": "u", "head": {"sha": "s"}, "user": {"type": "Bot"}}
+    case.github.posted = {**there, "body": "Your step: A wrong price stops the order.\n"}
     assert case.run("open", label=agent_pr.ASK_LABEL)["pull"] == 7
     assert case.github.writes[1:] == [ASK]
+    case.github.posted = _refusal(422)
+    case.github.open_pulls = [{**there, "body": None}]
+    result = case.run("open", label=agent_pr.ASK_LABEL)
+    assert (result["reason"], result["pull"], result["failed_step"]) == ("ask_step_missing", 7, "label")
+    assert ASK not in case.github.writes[2:]
+
+
+def test_a_writer_frees_its_own_change_from_the_review(case):
+    with pytest.raises(SystemExit):
+        case.run("open", label="complexity:low")
+    assert case.github.writes == []
 
 
 @pytest.mark.parametrize("extra", [{"head": "main"}, {"head": "a..b"}, {"title": " "}, {"body-file": "/dev/null"}])
