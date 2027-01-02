@@ -251,14 +251,14 @@ def usage_readings(ledger: Ledger) -> list[Reading]:
         return []
     if spec.backstop_key is None:
         readings: list[Reading] = []
-        for meter in spec.meters:
+        for meter in spec.live_meters:
             reading = meter_reading(ledger.read(meter.key), meter.model, spec, ledger.clock())
             if reading is not None and not any(r.model == meter.model for r in readings):
                 readings.append(reading)
         return readings
     record = ledger.read(spec.backstop_key)
     readings = readings_from(record, spec.labels) if record is not None else []
-    for meter in spec.meters:
+    for meter in spec.live_meters:
         readings = with_live(readings, ledger.read(meter.key), meter.model, ledger.clock())
     return readings
 
