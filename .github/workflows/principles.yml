@@ -8,9 +8,6 @@ permissions:
   contents: read
   pull-requests: read # the last step reads the reviews and the owner's comments
 
-env:
-  HOLD: '["krepis", "nousergon-lib", "template-typescript"]'
-
 jobs:
   principles:
     runs-on: ubuntu-latest
@@ -28,13 +25,11 @@ jobs:
         with:
           base: ${{ steps.pr-base.outputs.sha || github.event.merge_group.base_sha }}
           head: ${{ github.sha }}
-      # In the repositories of HOLD it fails while a change lacks the review or the owner's approval it needs. Elsewhere it
-      # only says so, and its own failure stops nothing.
+      # It fails while a change lacks the review or the owner's approval it needs, in every repository that has this check.
       - uses: nousergon/nousergon-lib/.github/actions/red-line@f02acafc1fd155996a19ec9c3841b2f40444c712
-        continue-on-error: ${{ !contains(fromJSON(env.HOLD), github.event.repository.name) }}
         timeout-minutes: 5
         with:
           approver: cipher813
           reviewer: nousergon-reviewer[bot]
-          hold: ${{ contains(fromJSON(env.HOLD), github.event.repository.name) }}
+          hold: true
           token: ${{ github.token }}
