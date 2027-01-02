@@ -87,10 +87,40 @@ def test_proof_waits_and_ended_work_are_not_checked(board):
     assert board.calls == ["/repos/acme/app/issues/8"]
 
 
-def test_a_lead_run_which_has_no_card_fails_the_check_or_is_reported_as_one(board):
-    board.records["gen"]["rows"] = [{"table": "lead_run", "track": "acme/app#1", "taken": "2026-12-30T12:00:00Z", "item": "acme/app#2"}]
-    board.run()
-    assert board.calls == ["/repos/acme/app/issues/7"]
+def test_newest_lead_per_track_wins_even_when_still_running_or_without_an_item(board):
+    older = {
+        "table": "lead_run", "track": "a", "item": "app#1", "taken": "2026-12-30T11:00:00Z",
+        "since": "2026-12-30T10:00:00Z", "ended": "2026-12-30T11:30:00Z", "fire": 1, "run": 1,
+        "runs": 1, "model": "example", "needs_person": False, "planned": True, "pull": None,
+        "reason": None, "refused": False, "said": "", "step": "done", "who": "lead",
+    }
+    newer = {**older, "item": "app#2", "taken": "2026-12-30T12:00:00Z", "ended": None, "fire": 2, "run": 2, "step": "running"}
+    board.records["gen"]["rows"] = [newer, older, {**older, "track": "b"}, {**newer, "track": "b", "item": None}]
+    assert board.run() == []
+    assert board.calls == ["/repos/acme/app/issues/7", "/repos/acme/app/issues/2"]
+
+
+@pytest.mark.parametrize("times", [
+    {}, dict.fromkeys(("at", "started", "ran_at"), "2026-12-30T12:00:00Z"),
+    {"taken": "private"}, {"taken": "2026-12-30T12:00:00"},
+])
+def test_missing_or_invalid_taken_cannot_fall_back_to_other_times(board, times):
+    board.records["gen"]["rows"] = [
+        {"table": "lead_run", "track": "a", "item": "app#1", "since": "2026-12-30T11:00:00Z", **times},
+    ]
+    finding, = board.run(1)
+    assert "gen record missing or unreadable: ValueError" in finding["detail"]
+    assert not board.calls
+
+
+def test_conflicting_leads_fail_only_when_tied_for_latest(board):
+    lead = {"table": "lead_run", "track": "a", "taken": "2026-12-30T11:00:00Z", "item": "app#1"}
+    rows = [lead, {**lead, "item": "app#2"}]
+    with pytest.raises(ValueError, match="conflicting latest lead runs"):
+        list(work_board_check._cards("gen", rows, "acme"))
+    board.records["gen"]["rows"] = [*rows, {**lead, "taken": "2026-12-30T12:00:00Z", "item": "app#3"}]
+    assert board.run() == []
+    assert board.calls == ["/repos/acme/app/issues/7", "/repos/acme/app/issues/3"]
 
 
 @pytest.mark.parametrize("closed,expected", [(timedelta(seconds=1), 0), (timedelta(seconds=-1), ATTENTION_EXIT)])
