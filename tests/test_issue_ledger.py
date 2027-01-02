@@ -1664,6 +1664,31 @@ def test_an_issue_that_gets_the_ad_hoc_label_looks_lost_or_counts_twice(world: W
     assert (counts["left"], counts["finished"], counts["ad_hoc"]) == (0, 1, 0)
 
 
+def test_planned_work_vanishes_when_its_old_ad_hoc_label_comes_back(world: World) -> None:
+    week = milestone(world)
+    item = world.add("a", 1)
+    world.label(item, "ad-hoc")
+    put(world, item, week)
+    world.label(item, "ad-hoc", on=False)
+    original = snapshots(world)
+    world.label(item, "ad-hoc")
+    row = snapshots(world, original)["Sprint 1"]
+    assert [(one["item"], one["state"]) for one in row["items"]] == [("a#1", "open")] and row["ad_hoc"] == []
+
+
+def test_work_put_back_after_the_start_counts_as_expected_from_the_start(world: World) -> None:
+    week = milestone(world)
+    item = world.add("a", 1)
+    put(world, item, week)
+    original = snapshots(world)
+    world.now += timedelta(hours=1)
+    put(world, item, None)
+    put(world, item, week)
+    world.label(item, "ad-hoc")
+    counts = snapshots(world, original)["Sprint 1"]["counts"]
+    assert (counts["planned"], counts["added"]) == (0, 1)
+
+
 def test_an_issue_that_left_the_plan_and_came_back_as_ad_hoc_work_looks_lost(world: World) -> None:
     week = milestone(world)
     item = world.add("a", 1)

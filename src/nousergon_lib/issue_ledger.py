@@ -1203,6 +1203,18 @@ def _put(events: Sequence[Json], week: str) -> int | None:
     return named if named is not None else last("milestoned", len(events) if removed is None else removed, None)
 
 
+def _added(events: Sequence[Json], put: int | None, start: datetime | None) -> bool:
+    """Put on after the start. Before it, or when the timeline can't say: expected, so the score is never flattered."""
+    on = _time(events[put]["created_at"]) if put is not None else None
+    return bool(on and start and on > start)
+
+
+def _ad_hoc_marks(events: Sequence[Json]) -> list[bool]:
+    """In order, each time the ad-hoc label was put on (true) or taken off (false)."""
+    return [event.get("event") == "labeled" for event in events
+            if event.get("event") in ("labeled", "unlabeled") and _json(event.get("label")).get("name") == AD_HOC]
+
+
 def _milestones(github: GitHub, settings: Settings) -> Weeks:
     if not settings.cycle_prefix:
         return Weeks()
@@ -1292,8 +1304,7 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor,
                 "state": one.cycle_state,
                 "closed_at": one.closed.astimezone(timezone.utc).isoformat() if one.closed else None,
                 "milestoned_at": on.astimezone(timezone.utc).isoformat() if on else None,
-                # Put on before the start, or when the timeline can't say: expected, so the score is never flattered.
-                "added": bool(on and start and on > start)}
+                "added": _added(events, put, start)}
 
     planned = (item for item in pool.map(row, weeks.issues.values()) if item is not None)
     return sorted(planned, key=lambda one: (str(one["starts"]), str(one["item"])), reverse=True)
@@ -1493,13 +1504,12 @@ def _sprint_items(week: str, weeks: Weeks, score: Sequence[Json], previous: Sequ
         events = weeks.timelines[name]
         put = _put(events, week)
         after = events[put + 1:] if put is not None else []
-        marks = [event.get("event") == "labeled" for event in events[:put or 0]
-                 if event.get("event") in ("labeled", "unlabeled") and _json(event.get("label")).get("name") == AD_HOC]
+        before, since = _ad_hoc_marks(events[:put or 0]), _ad_hoc_marks(after)
         one = weeks.issues.get(name)
         if name not in current and one and one.milestone == week:  # off the plan only by its ad-hoc label
-            if marks and marks[-1]:  # it came back as ad hoc work, which has a list of its own
+            if before and before[-1] and all(since):  # since it was put on, it was never anything but ad hoc work
                 continue
-            row = {**row, "state": one.cycle_state}
+            row = {**row, "state": one.cycle_state, "added": _added(events, put, start)}
         elif name not in current:
             one = weeks.issues[name]
             removed = next((_time(event.get("created_at")) for event in after if event.get("event") == "demilestoned"
@@ -1510,7 +1520,7 @@ def _sprint_items(week: str, weeks: Weeks, score: Sequence[Json], previous: Sequ
             row = {**row, "state": "moved" if later else "left"}
         reasons = [match[1].strip() for event in after if event.get("event") == "commented" and _counts_as_ours(event)
                    for match in _WHY.finditer(cast("str", event.get("body") or ""))]
-        items.append({**row, "was_ad_hoc": any(marks), "why": reasons[-1] if reasons else None})
+        items.append({**row, "was_ad_hoc": any(before), "why": reasons[-1] if reasons else None})
     return items
 
 
