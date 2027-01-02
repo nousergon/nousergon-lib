@@ -44,7 +44,7 @@ def test_a_second_merge_meets_a_moved_main(capsys):
 @pytest.mark.parametrize(("case", "outcomes"), [
     ({"days": (2,)}, [("young", False)]),
     ({"days": (40,), "kind": "version-update:semver-major"}, [("needs_review", False)]),
-    ({"days": (40,), "labels": [{"name": "gate:operator"}]}, [("asked_owner", False)]),
+    ({"labels": [{"name": "gate:operator"}]}, [("asked_owner", False)]),
     ({"mergeable_state": "behind"}, [("behind", False)]),
     ({"user": {"login": "somebody"}}, []),
 ])
@@ -53,7 +53,8 @@ def test_a_new_large_or_held_update_is_merged_by_itself(capsys, case, outcomes):
 
 
 @pytest.mark.parametrize(("case", "outcome"), [
-    ({"answer": "refused"}, "refused"), ({"answer": "ok"}, "ok"), ({"mergeable_state": "behind"}, "behind")])
+    ({"answer": "refused"}, "refused"), ({"answer": "ok"}, "ok"), ({"mergeable_state": "behind"}, "behind"),
+    ({"labels": [{"name": "gate:operator"}]}, "asked_owner")])
 def test_a_small_update_that_stays_open_goes_unnoticed(capsys, case, outcome):
     assert _look(capsys, days=(14,), **case)[:2] == (0, [(outcome, False)])
     assert _look(capsys, days=(15,), **case)[:2] == (1, [(outcome, True)])
@@ -62,6 +63,14 @@ def test_a_small_update_that_stays_open_goes_unnoticed(capsys, case, outcome):
 @pytest.mark.parametrize("answer", ["failed", None, "a private text"])
 def test_a_broken_bot_looks_like_a_refusal(capsys, answer):
     assert _look(capsys, answer=answer)[:2] == (1, [("failed", False)])
+
+
+def test_github_still_merges_after_the_bot_gave_up_and_a_second_merge_follows(capsys):
+    assert _look(capsys, days=(5, 15), answer="failed") == (1, [("failed", False), ("next_run", True)], [("app", 1, HEAD)])
+
+
+def test_a_refused_update_blocks_the_next_one(capsys):
+    assert len(_look(capsys, days=(5, 4), answer="refused")[2]) == 2
 
 
 def test_a_repository_that_cannot_be_read_hides_the_others_or_itself(capsys):

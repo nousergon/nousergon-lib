@@ -9,10 +9,10 @@ itself and refuses one that isn't green or needs a person. This job can't loosen
 
 What counts as small is :func:`nousergon_lib.merge_policy.complexity_at`. An update is asked for once it is ``min_age_days`` old:
 most releases with harmful code are found and withdrawn in their first days. Each repository gets one merge in a run, because the
-next one would meet a moved ``main``.
+next one would meet a moved ``main``; a request that failed counts too, since GitHub may still carry it out.
 
 The alarm doesn't depend on the bot's answer: GitHub shows a small update that is still open after ``max_wait_days``, whatever holds
-it. Repair what its checks say, or close it, and Dependabot leaves that version out. The bot's own log says why it refused.
+it, the owner's list included. Repair what its checks say, or close it, and Dependabot leaves that version out. The bot's own log says why it refused.
 
 One JSON line for each pull request: ``young``, ``needs_review`` (not small), ``asked_owner`` (on the owner's list), ``behind`` (it must
 take in ``main`` first), ``next_run``, or the bot's answer ``ok``, ``refused`` or ``failed``. Exit 1 when one is ``late`` or ``failed``.
@@ -92,16 +92,17 @@ def _open_updates(get: Get, root: str) -> Iterator[_Pull]:
         page += 1
 
 
-def _look(pull: _Pull, get: Get, root: str, settings: Settings, age: timedelta) -> str:
-    """What keeps this run from asking for it, or ``small``."""
-    if age < timedelta(days=settings.min_age_days):
-        return "young"
-    if any(label.name == ASK_LABEL for label in pull.labels):
-        return "asked_owner"
+def _look(pull: _Pull, get: Get, root: str, settings: Settings, age: timedelta) -> tuple[str, bool]:
+    """What keeps this run from asking for it, or ``small``; and whether it is small and has waited too long."""
     full = get(f"{root}/pulls/{pull.number}")
     if complexity_at(full, lambda path: get(f"{root}/{path}")) != "low":
-        return "needs_review"
-    return "behind" if _State.model_validate(full).mergeable_state == "behind" else "small"
+        return "needs_review", False
+    late = age > timedelta(days=settings.max_wait_days)
+    if age < timedelta(days=settings.min_age_days):
+        return "young", late
+    if any(label.name == ASK_LABEL for label in pull.labels):
+        return "asked_owner", late
+    return "behind" if _State.model_validate(full).mergeable_state == "behind" else "small", late
 
 
 def run(settings: Settings, get: Get, merge: Merge, now: datetime, run_id: str) -> int:
@@ -111,18 +112,17 @@ def run(settings: Settings, get: Get, merge: Merge, now: datetime, run_id: str) 
         print(json.dumps({"component": COMPONENT, "run_id": run_id, **line}, sort_keys=True), flush=True)
 
     for name in settings.repositories:
-        root, merged = f"/repos/{settings.owner}/{name}", False
+        root, asked = f"/repos/{settings.owner}/{name}", False
         try:
             for pull in list(_open_updates(get, root)):
                 age = now - pull.created_at
-                outcome = _look(pull, get, root, settings, age)
-                late = outcome in ("small", "behind") and age > timedelta(days=settings.max_wait_days)
-                if outcome == "small" and merged:
+                outcome, late = _look(pull, get, root, settings, age)
+                if outcome == "small" and asked:
                     outcome = "next_run"
                 elif outcome == "small":
                     answer = merge(name, pull.number, pull.head.sha).get("outcome")
                     outcome = answer if answer in ("ok", "refused") else "failed"
-                    merged = outcome == "ok"
+                    asked = outcome != "refused"  # after a failure GitHub may still merge it
                 failed |= late or outcome == "failed"
                 log(repo=name, pull=pull.number, age_days=age.days, outcome=outcome, late=late)
         except Exception as exc:  # noqa: BLE001 -- its text can hold a URL or an answer; the place is enough
