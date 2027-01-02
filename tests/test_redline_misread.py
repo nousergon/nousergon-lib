@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import difflib
+
 import pytest
 
 from nousergon_lib.redline.diff import Change, classify
@@ -12,8 +14,7 @@ BRANCHES = FLOW.replace("[main]", "['!x', release/1]")
 
 
 def _rules(path: str, old: str, new: str) -> list[str]:
-    before, after = old.splitlines(), new.splitlines()
-    patch = "".join(["@@ -1 +1 @@\n", *(f"-{x}\n" for x in before if x not in after), *(f"+{x}\n" for x in after if x not in before)])
+    patch = "".join(difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True), n=0))
     change = Change(path, "modified", patch, read=lambda side: old if side == "old" else new)
     return [f.rule for f in classify("any", [change], RedLinePolicy(schema_version=1, settings_by_whole_file=False))]
 
@@ -50,3 +51,22 @@ def test_a_check_that_starts_less_often_waits(new: str) -> None:
 ])
 def test_a_limit_that_is_no_text_length_waits(path: str, old: str, new: str) -> None:
     assert {"limit-loosened", "limit-removed"} & set(_rules(path, old, new))
+
+
+@pytest.mark.parametrize(("old", "new", "rule"), [
+    ("max_jobs: 10\nmax_jobs: 20\n", "max_jobs: 15\nmax_jobs: 5\n", "limit-loosened"),
+    ("max_jobs: 20\nmax_jobs: 10\n", "max_jobs: 5\nmax_jobs: 15\n", "limit-loosened"),
+    ("budget_usd: 10\nbudget_usd: 20\n", "budget_usd: 15\nbudget_usd: 5\n", "budget-raised"),
+    ("budget_usd: 20\nbudget_usd: 10\n", "budget_usd: 5\nbudget_usd: 15\n", "budget-raised"),
+    ("max_jobs: 10\nmax_jobs: 20\n", "max_jobs: 5\n", "limit-removed"),
+    ("budget_usd: 10\nbudget_usd: 20\n", "budget_usd: 5\n", "budget-removed"),
+    ("max_jobs: 10\n", "max_jobs: 15\nmax_jobs: 5\n", "limit-loosened"),
+    ("max_jobs: 10\nmax_jobs: 20\n", "max_jobs: 20\nmax_jobs: 10\n", "limit-loosened"),
+    ("strict: true\nstrict: false\n", "strict: false\nstrict: true\n", "guard-switched-off"),
+])
+def test_settings_of_one_name_are_compared_one_by_one(old: str, new: str, rule: str) -> None:
+    assert rule in _rules("a.yaml", old, new)
+
+
+def test_settings_of_one_name_that_all_get_stricter_pass() -> None:
+    assert not _rules("a.yaml", "max_jobs: 10\nmax_jobs: 20\n", "max_jobs: 5\nmax_jobs: 15\n")
