@@ -8,10 +8,11 @@ An issue has a **home** when one of these holds:
 * it is a track (see :mod:`nousergon_lib.issue_ledger`);
 * someone is assigned, its repository is in ``kept_repositories``, or it has one of ``kept_labels``;
 * an open pull request names it;
-* its milestone day has not passed, or its last ``Waiting for: <what> until <YYYY-MM-DD>`` comment still holds;
+* its milestone day has not passed more than a day ago, or its last ``Waiting for: <what> until <YYYY-MM-DD>`` comment still holds;
 * it has a work queue label for its repository (``queues``), or another issue in its family has a home.
-  This last rule ends for planned issues the UTC day after their milestone is due. Families follow parents and
-  sub-issues up to, but excluding, a track.
+  This last rule ends for issues whose milestone day passed more than a day ago. A track keeps its own home but gives
+  none to its sub-issues, so a track ends a family in :func:`root`. Families follow parents and sub-issues up to, but
+  excluding, a track.
 
 Without a home, a planned issue is due immediately after its week ends. Otherwise the family closes when the last
 eligible issue has been open for ``days`` since creation or reopening. Issues by outsiders and ``ad-hoc`` issues
@@ -108,7 +109,7 @@ def homes(reading: Reading, opened: Sequence[Thing], tracks: set[Key], settings:
         due = issue_ledger.as_date(one.due)
         if one.due and (due is None or not one.milestone):
             raise ValueError("invalid dated milestone")
-        if due and due < today and AD_HOC not in one.labels:
+        if due and due + DAY < today and AD_HOC not in one.labels:
             ended.add(one.key)
         if (one.key in tracks or one.assignees or one.repo_name in settings.kept_repositories
                 or one.labels & settings.kept_labels
@@ -211,15 +212,25 @@ def kinds(github: GitHub, reading: Reading, opened: Sequence[Thing], tracks: set
     running = max((title for title, start in starts.items() if start <= now), key=starts.__getitem__, default=None)
     local = {plans: milestones[running]} if running else {}
     corrected = 0
-    for one in opened:
+    candidates = [one for one in reading.things.values()
+                  if not one.is_pull and (one.is_open or (one.completed and one.closed is not None
+                      and one.closed >= now - timedelta(days=2)))]
+    for one in candidates:
         if (one.key in tracks or one.key in closed or not one.ours or "sprint" in one.labels
                 or one.repo_name in settings.kept_repositories):
             continue
-        label = one.milestone is None and AD_HOC not in one.labels
-        begun = one.assignees or one.labels.intersection(ledger.start_labels) or any(
+        undated = one.milestone is None or one.due is None
+        label = undated and AD_HOC not in one.labels and one.is_open
+        begun = bool(one.assignees) or bool(one.labels.intersection(ledger.start_labels)) or any(
             pull.is_open for pull in reading.naming.get(one.key, {}).values())
-        move = (running and begun and (one.milestone is None or (
-            AD_HOC in one.labels and one.milestone in starts and starts[one.milestone] < starts[running])))
+        recent = (not one.is_open and one.completed and one.closed is not None
+                  and one.closed >= now - timedelta(days=2))
+        is_ad_hoc = AD_HOC in one.labels
+        makes_ad_hoc = is_ad_hoc or label
+        move = False
+        if running and (begun or recent) and (makes_ad_hoc or recent):
+            if undated or (one.milestone in starts and starts[one.milestone] < starts[running]):
+                move = True
         if not label and not move:
             continue
         latest = github.one(one.key)

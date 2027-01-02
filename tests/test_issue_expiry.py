@@ -158,7 +158,7 @@ def test_a_malformed_milestone_leaves_issues_without_a_home(world: World, run: R
 def test_a_queue_or_family_hides_an_unfinished_week(world: World, run: Run) -> None:
     world.now = T0 + timedelta(days=34)
     item = world.add("a", 3)
-    item["milestone"] = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
+    item["milestone"] = {"title": "Week 1", "due_on": "2027-01-03T08:00:00Z"}
     world.label(item, "ready")
     parent = world.add("a", 1)
     parent["assignees"] = [{"login": "ann"}]
@@ -179,7 +179,7 @@ def test_a_queue_or_family_hides_an_unfinished_week(world: World, run: Run) -> N
 
 @pytest.mark.parametrize("home", ["assignment", "wait"])
 def test_an_ended_week_splits_siblings_that_share_a_home(world: World, run: Run, home: str) -> None:
-    world.add("a", 1)["milestone"] = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
+    world.add("a", 1)["milestone"] = {"title": "Week 1", "due_on": "2027-01-03T08:00:00Z"}
     child = world.add("a", 2)
     under(child, "a", 1)
     under(world.add("a", 3), "a", 1)
@@ -192,7 +192,7 @@ def test_an_ended_week_splits_siblings_that_share_a_home(world: World, run: Run,
 
 
 def test_a_recent_child_delays_the_close_of_an_unfinished_week(world: World, run: Run) -> None:
-    world.add("a", 1)["milestone"] = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
+    world.add("a", 1)["milestone"] = {"title": "Week 1", "due_on": "2027-01-03T08:00:00Z"}
     world.now = T0 + timedelta(days=34)
     under(world.add("a", 2), "a", 1)
     _ = run(35)
@@ -200,7 +200,7 @@ def test_a_recent_child_delays_the_close_of_an_unfinished_week(world: World, run
 
 
 def test_retry_after_a_comment_loses_the_unexplained_close(world: World, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
-    world.add("a", 3)["milestone"] = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
+    world.add("a", 3)["milestone"] = {"title": "Week 1", "due_on": "2027-01-03T08:00:00Z"}
     write = run.write
 
     def fail_after_comment(repo: str, method: str, path: str, body: Mapping[str, object]) -> object:
@@ -221,7 +221,7 @@ def test_retry_after_a_comment_loses_the_unexplained_close(world: World, run: Ru
 def test_a_leads_reason_is_replaced_or_a_current_commitment_is_closed(world: World, run: Run) -> None:
     world.now = T0 + timedelta(days=34)
     for number in range(4, 9):
-        world.add("a", number)["milestone"] = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
+        world.add("a", number)["milestone"] = {"title": "Week 1", "due_on": "2027-01-03T08:00:00Z"}
     world.say(world.items["a", 4], "Decision\nDropped: the vendor has no such data")
     _ = world.add("a", 20, body="Refs #5", pull=True)
     world.say(world.items["a", 6], "Waiting for: the vendor until 2027-01-10")
@@ -234,7 +234,7 @@ def test_a_leads_reason_is_replaced_or_a_current_commitment_is_closed(world: Wor
     assert run(36)["unexplained"].value == 1
     assert is_open(world) == [5, 7, 8, 20]
     _ = run(48)
-    assert is_open(world) == [5, 20]
+    assert is_open(world) == [5, 8, 20]
 
 
 def test_old_ad_hoc_work_is_closed_or_lost_in_a_queue(world: World, run: Run) -> None:
@@ -395,12 +395,12 @@ def test_unplanned_work_misses_its_sprint_or_moves_a_planned_issue(world: World,
     _ = run(13, publish=False)
     assert run.written == []
     found = run(13)["kinds"]
-    assert (found.state, found.value) == ("ok", 3)
+    assert (found.state, found.value) == ("ok", 4)
     assert items[12]["labels"] == [{"name": "ad-hoc"}] and items[12]["milestone"] is None
     assert run.milestones == [{"title": "Sprint 2", "description": current["description"],
                                "due_on": current["due_on"], "number": 42}]
     assert items[13]["milestone"] == items[16]["milestone"] == run.milestones[0]
-    assert len(run.written) == 4
+    assert len(run.written) == 5
     run.written.clear()
     assert run(13)["kinds"].value == 0
     assert run.written == []
