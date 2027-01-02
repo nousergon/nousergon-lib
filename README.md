@@ -88,6 +88,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `review_request`: The review that a pull request asks for: on which commit, since when, and what the reviewer answered.
 - `success_share` †: The share of each job's runs that finished correctly, reruns included.
 - `work_days` †: Keep daily figures per model in Postgres (tried, merged, paid, and the same tokens at API price) for any period.
+- `workload` †: Measure the longest wait for a review, and what is approved and not merged.
 - `alert_senders` †: Find who can alert a person without the alert log hearing of it.
 - `alert_delivery` †, `alert_transport_probe`: Prove that an alert sent from here arrives.
 - `agent_heartbeat`: Heartbeats and structured log lines for agents.
