@@ -7,8 +7,8 @@ the MEASUREMENT succeeds** — the ladder is written and the process exits
 non-zero unless the gate is met, so nobody reads "not there yet" as "done".
 
 What moved here from `crucible` is the ENGINE — the clause state machine, the
-containment wrapper, the gate reading, the ladder document and its schema, and
-fault exclusion. What did NOT move is any clause definition: those stay in the
+containment wrapper, the gate reading, and the ladder document and its schema.
+What did NOT move is any clause definition: those stay in the
 repository that owns the thing being graded, which is why this package has no
 notion of a phase 0 or of any one system's arcs.
 
@@ -51,10 +51,6 @@ from nousergon_lib.gates.clause import (
     contained,
     unmeasurable,
 )
-from nousergon_lib.gates.faults import (
-    FAULT_OUTCOME_INDUCED,
-    fault_excused_run_ids,
-)
 from nousergon_lib.gates.keys import LADDER_KEY, gate_key, gate_prefix
 from nousergon_lib.gates.ladder import (
     LADDER_CONSOLE_STATE,
@@ -83,7 +79,6 @@ __all__ = [
     "CLAUSE_FUNCTION_PREFIX",
     "CLAUSE_MEMBER_RANK",
     "DocumentRead",
-    "FAULT_OUTCOME_INDUCED",
     "GATE_SCHEMA_VERSION",
     "GateResult",
     "GateStore",
@@ -102,7 +97,6 @@ __all__ = [
     "clause_member_status",
     "contain_clause_exceptions",
     "contained",
-    "fault_excused_run_ids",
     "gate_key",
     "gate_prefix",
     "gate_state_for",

@@ -2,7 +2,7 @@
 
 :func:`org_repos` and :func:`list_org_repos_archived_flags` page
 ``GET /orgs/{org}/repos`` live, so a new repository is covered the moment it exists,
-with no hand-kept list. :func:`gh_json` runs the ``gh`` CLI and raises if it fails.
+with no hand-kept list.
 
 The two listings take an injectable transport (``rest_fn``) so a caller's own patched
 transport reaches the whole call. REST goes through
@@ -12,8 +12,6 @@ transport reaches the whole call. REST goes through
 from __future__ import annotations
 
 import json
-import shutil
-import subprocess
 import urllib.request
 from collections.abc import Iterator, Mapping
 from typing import Protocol, TypedDict, cast
@@ -74,20 +72,3 @@ def list_owner_repos_archived_flags(owner: str, token: str, *, rest_fn: RestGet 
     personal = isinstance(account, dict) and cast("dict[str, object]", account).get("type") == "User"
     return {r["full_name"]: bool(r.get("archived", False))
             for r in _org_repos(owner, token, rest_fn, kind="users" if personal else "orgs")}
-
-
-def gh_json(args: list[str]) -> object:
-    """Run ``gh <args>`` and decode stdout as JSON; raise ``RuntimeError`` on a non-zero exit.
-
-    Not fail-soft: an empty list for a failed read would read as "nothing found".
-    """
-    gh_bin = shutil.which("gh")
-    if gh_bin is None:
-        raise RuntimeError("gh CLI not found on PATH")
-    proc = subprocess.run([gh_bin, *args], capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"`gh {' '.join(args[:4])}` failed (exit {proc.returncode}): "
-            f"{(proc.stderr or '').strip() or '(no stderr)'}")
-    out = proc.stdout.strip()
-    return json.loads(out) if out else []

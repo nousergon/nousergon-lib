@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from nousergon_lib.spend import balance, monitor
-from nousergon_lib.spend.balance import burn_per_day, read_balance, state_deepinfra, state_recorded
+from nousergon_lib.spend.balance import burn_per_day, read_balance, state_measured, state_recorded
 from nousergon_lib.spend.models import (
     BalanceReading,
     BalanceRow,
@@ -48,7 +48,7 @@ def test_burn_needs_a_positive_span_and_at_least_the_shortest_time() -> None:
 
 def test_read_balance_keeps_unknown_since_until_a_burn_is_measured(monkeypatch: pytest.MonkeyPatch) -> None:
     source = DeepInfraBalanceSource.model_validate(CREDIT)
-    answers = iter([(50.0, False), (49.0, False), (48.0, False)])
+    answers = iter([(50.0, False, 0.0), (49.0, False, 1.0), (48.0, False, 2.0)])
     monkeypatch.setattr(balance, "deepinfra_balance", lambda source, secret: next(answers))
     first = read_balance(source, None, NOW, lambda name: "secret")
     assert (first.status, first.error, first.burn_unknown_since) == ("ok", None, NOW)
@@ -71,7 +71,7 @@ def test_a_failed_read_keeps_its_reason_and_the_readings_before_it(monkeypatch: 
         burn_unknown_since=NOW,
     )
 
-    def refuse(source: DeepInfraBalanceSource, secret: object) -> tuple[float, bool]:
+    def refuse(source: DeepInfraBalanceSource, secret: object) -> tuple[float, bool, float]:
         raise SpendError("the key is refused")
 
     monkeypatch.setattr(balance, "deepinfra_balance", refuse)
@@ -85,14 +85,14 @@ def test_a_failed_read_keeps_its_reason_and_the_readings_before_it(monkeypatch: 
 def test_a_reason_keeps_our_own_text_and_hides_another_errors_text(monkeypatch: pytest.MonkeyPatch) -> None:
     source = DeepInfraBalanceSource.model_validate(CREDIT)
 
-    def own(source: DeepInfraBalanceSource, secret: object) -> tuple[float, bool]:
+    def own(source: DeepInfraBalanceSource, secret: object) -> tuple[float, bool, float]:
         raise SpendError("the key is refused")
 
     monkeypatch.setattr(balance, "deepinfra_balance", own)
     row = read_balance(source, None, NOW, lambda name: "secret")
     assert row.error == "the key is refused"
 
-    def other(source: DeepInfraBalanceSource, secret: object) -> tuple[float, bool]:
+    def other(source: DeepInfraBalanceSource, secret: object) -> tuple[float, bool, float]:
         raise ValueError("do-not-publish")
 
     monkeypatch.setattr(balance, "deepinfra_balance", other)
@@ -102,7 +102,7 @@ def test_a_reason_keeps_our_own_text_and_hides_another_errors_text(monkeypatch: 
     assert "do-not-publish" not in row.error
 
 
-def test_state_deepinfra_turns_an_unknown_burn_unknown_after_the_window_but_not_under_the_floor() -> None:
+def test_state_measured_turns_an_unknown_burn_unknown_after_the_window_but_not_under_the_floor() -> None:
     source = DeepInfraBalanceSource.model_validate({**CREDIT, "burn_days": 1.0, "min_burn_hours": 12.0})
     late = NOW + timedelta(days=1, seconds=1)
     row = BalanceRow(
@@ -113,16 +113,16 @@ def test_state_deepinfra_turns_an_unknown_burn_unknown_after_the_window_but_not_
         readings=readings((0, 500.0)),
         burn_unknown_since=NOW,
     )
-    measurement = state_deepinfra(source, row, late)
+    measurement = state_measured(source, row, late)
     assert measurement.state == "unknown"
     assert "has not been since 2031-12-14 15:00 UTC" in measurement.detail
     under_floor = row.model_copy(update={"readings": readings((0, 4.0))})
-    measurement = state_deepinfra(source, under_floor, late)
+    measurement = state_measured(source, under_floor, late)
     assert measurement.state == "attention"
     assert "Top it up" in measurement.detail
 
 
-def test_state_deepinfra_does_not_turn_a_measured_burn_unknown_for_an_old_unknown_stamp() -> None:
+def test_state_measured_does_not_turn_a_measured_burn_unknown_for_an_old_unknown_stamp() -> None:
     source = DeepInfraBalanceSource.model_validate(CREDIT)
     row = BalanceRow(
         key="models-credit",
@@ -132,12 +132,12 @@ def test_state_deepinfra_does_not_turn_a_measured_burn_unknown_for_an_old_unknow
         readings=readings((0, 500.0), (6, 480.0)),
         burn_unknown_since=NOW,
     )
-    measurement = state_deepinfra(source, row, NOW + 8 * 24 * HOUR)
+    measurement = state_measured(source, row, NOW + 8 * 24 * HOUR)
     assert measurement.state == "ok"
     assert "has not been since" not in measurement.detail
 
 
-def test_state_deepinfra_says_when_the_last_reading_failed() -> None:
+def test_state_measured_says_when_the_last_reading_failed() -> None:
     source = DeepInfraBalanceSource.model_validate(CREDIT)
     row = BalanceRow(
         key="models-credit",
@@ -147,10 +147,10 @@ def test_state_deepinfra_says_when_the_last_reading_failed() -> None:
         readings=readings((0, 500.0)),
         burn_unknown_since=NOW,
     )
-    measurement = state_deepinfra(source, row, NOW + HOUR)
+    measurement = state_measured(source, row, NOW + HOUR)
     assert "not read (HTTP 401); at 2031-12-14 15:00 UTC:" in measurement.detail
     good = row.model_copy(update={"status": "ok", "error": None})
-    measurement = state_deepinfra(source, good, NOW + HOUR)
+    measurement = state_measured(source, good, NOW + HOUR)
     assert "not read" not in measurement.detail
 
 
@@ -175,7 +175,7 @@ def test_zero_burn_text_differs_for_measured_and_stated() -> None:
         readings=readings((0, 500.0), (12, 500.0)),
         burn_unknown_since=None,
     )
-    measured = state_deepinfra(source, row, NOW + 12 * HOUR)
+    measured = state_measured(source, row, NOW + 12 * HOUR)
     assert "nothing was spent" in measured.detail
     assert "no burn is expected" not in measured.detail
     recorded = RecordedBalanceSource.model_validate({**RECORDED, "burn_usd_per_day": 0.0})

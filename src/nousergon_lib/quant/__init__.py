@@ -9,7 +9,7 @@ line.
 Modules (import the submodule you need — the package keeps no eager imports so the
 stdlib-only modules stay importable without numpy):
 
-  - ``factor_risk``    — Σ=B·F·Bᵀ+D ex-ante risk + tracking error (**needs numpy**;
+  - ``factor_risk``    — Σ=B·F·Bᵀ+D ex-ante risk (**needs numpy**;
                           install ``nousergon-lib[quant]``)
   - ``transaction_cost`` — √-impact (Almgren-Chriss) cost (stdlib)
 

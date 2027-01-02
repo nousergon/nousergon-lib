@@ -75,12 +75,11 @@ class _Balance(_Model):
 
 
 class _MeasuredBalance(_Balance):
-    """A balance read each run, whose burn is the fall of the stored readings since the last top-up, so a
-    top-up does not count as negative spend."""
+    """A balance read each run, with burn measured from stored readings."""
 
     #: The burn is measured over this many days of stored readings.
     burn_days: Annotated[float, Field(gt=0, le=14)]
-    #: Until the readings since the last top-up span this many hours the burn is not known, and only the floor
+    #: Until the readings since the last top-up or invoice span this many hours the burn is not known, and only the floor
     #: and a suspension count. At most half of ``burn_days``, so a missed or late run cannot keep the burn
     #: unknown. A burn still unknown after ``burn_days`` makes the line unknown, unless the floor or a
     #: suspension makes it attention.
@@ -102,6 +101,7 @@ class DeepInfraBalanceSource(_MeasuredBalance):
     """A prepaid DeepInfra account, read from its billing checklist."""
 
     meter: Literal["deepinfra_balance"]
+    invoice_tax_rate: Annotated[float, Field(ge=0, le=0.5)]
     secret: ParameterName
 
 
@@ -110,22 +110,6 @@ class DeepSeekBalanceSource(_MeasuredBalance):
 
     meter: Literal["deepseek_balance"]
     secret: ParameterName
-
-
-JsonField = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
-
-
-class PublishedBalanceSource(_MeasuredBalance):
-    """A prepaid credit whose balance another job publishes as a JSON object in S3, such as the server's own
-    ledger of a provider credit no key we hold can read. A reading is the document's dollars at its own time,
-    so a publisher that stops leaves the last reading to age into unknown after ``max_unread_hours``."""
-
-    meter: Literal["published_balance"]
-    document: Annotated[str, Field(pattern=r"^s3://[^/]+/.+\.json$")]
-    #: Top-level field with the dollars left: a number.
-    usd_field: JsonField = "available_usd"
-    #: Top-level field with when the publisher read it: an ISO 8601 time with its offset.
-    at_field: JsonField = "generated_at"
 
 
 class RecordedBalanceSource(_Balance):
@@ -143,7 +127,7 @@ class RecordedBalanceSource(_Balance):
     expires_on: Annotated[date | None, Field(strict=False)] = None
 
 
-MeasuredBalanceSource = DeepInfraBalanceSource | DeepSeekBalanceSource | PublishedBalanceSource
+MeasuredBalanceSource = DeepInfraBalanceSource | DeepSeekBalanceSource
 BalanceSource = Annotated[MeasuredBalanceSource | RecordedBalanceSource, Field(discriminator="meter")]
 
 
@@ -173,16 +157,6 @@ class CodexPlanSource(_Model):
     codex_home: Annotated[str, Field(pattern=r"^/")]
     window_minutes: Annotated[int, Field(gt=0)]
     timeout_seconds: Annotated[float, Field(gt=0, le=60)]
-
-
-class ClaudePlanSource(_Model):
-    """Read a Claude plan usage window from a measured snapshot file, without a model call or login."""
-
-    meter: Literal["claude_plan"]
-    #: S3 URI (``s3://bucket/key.json``) or absolute local file path to the measured snapshot JSON.
-    measured: Annotated[str, Field(pattern=r"^(?:s3://[^/]+/.+|/.+)$")]
-    window_minutes: Annotated[int, Field(gt=0)]
-    max_age_minutes: Annotated[int, Field(gt=0)]
 
 
 class ClaudeOAuthSource(_Model):
@@ -216,7 +190,7 @@ class PlanConfig(_Model, CheckSettings):
 
     checks_bucket: Annotated[str, Field(min_length=1)]
     record: Annotated[str, Field(pattern=r"^s3://[^/]+/.+\.json$")]
-    source: Annotated[CodexPlanSource | ClaudePlanSource | ClaudeOAuthSource, Field(discriminator="meter")]
+    source: Annotated[CodexPlanSource | ClaudeOAuthSource, Field(discriminator="meter")]
 
 
 class SpendReading(_Model):
@@ -266,6 +240,7 @@ class BalanceReading(_Model):
     #: Dollars ready to spend. Negative when the account owes.
     usd: Annotated[float, Field(allow_inf_nan=False)]
     suspended: bool
+    unbilled_usd: Usd | None = None
 
 
 class BalanceRow(_Model):

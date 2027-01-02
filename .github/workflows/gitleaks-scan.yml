@@ -62,6 +62,7 @@ jobs:
           sparse-checkout: |
             /.github/actions/gitleaks/
             /src/nousergon_lib/publication.toml
+            /src/nousergon_lib/secret-rules.toml
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: ./.nousergon-gitleaks-action/.github/actions/gitleaks

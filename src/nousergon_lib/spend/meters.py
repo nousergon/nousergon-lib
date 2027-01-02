@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import json
-import math
-import re
 from collections.abc import Callable
-from datetime import datetime, timezone
-from typing import Annotated, cast
+from datetime import datetime
+from typing import Annotated
 
 import requests
 from krepis.http_retry import request_with_retry
@@ -18,16 +15,12 @@ from nousergon_lib.spend.models import (
     DeepInfraBalanceSource,
     DeepInfraSource,
     DeepSeekBalanceSource,
-    PublishedBalanceSource,
     SpendError,
 )
 
 DEEPINFRA_USAGE_URL = "https://api.deepinfra.com/payment/usage"
 DEEPINFRA_CHECKLIST_URL = "https://api.deepinfra.com/payment/checklist"
 DEEPSEEK_ORIGIN = HttpUrl("https://api.deepseek.com/")
-
-#: A time ends in Z or a valid offset: hours 00-23, minutes 00-59.
-_OFFSET = re.compile(r"(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)$")
 
 #: Reads a secret by its full parameter name.
 Secret = Callable[[str], str]
@@ -65,11 +58,10 @@ def _get(url: str, key: str, params: dict[str, str] | None = None) -> bytes:
     return response.content
 
 
-def deepinfra_balance(source: DeepInfraBalanceSource, secret: Secret) -> tuple[float, bool]:
-    """Dollars ready to spend, and whether DeepInfra has suspended the account. The usage since the latest
-    invoice is taken off the credit, because DeepInfra takes it only when it invoices."""
+def deepinfra_balance(source: DeepInfraBalanceSource, secret: Secret) -> tuple[float, bool, float]:
+    """Dollars left after unbilled usage, suspension status and the unbilled usage itself."""
     answer = _DeepInfraChecklist.model_validate_json(_get(DEEPINFRA_CHECKLIST_URL, secret(source.secret)))
-    return round(-answer.stripe_balance - answer.recent, 4), answer.suspended
+    return round(-answer.stripe_balance - answer.recent, 4), answer.suspended, answer.recent
 
 
 def deepseek_balance(source: DeepSeekBalanceSource, secret: Secret) -> tuple[float, bool]:
@@ -87,31 +79,3 @@ def deepinfra(source: DeepInfraSource, now: datetime, secret: Secret) -> float:
     if len(totals) != 1:
         raise SpendError(f"the answer lists {period} {len(totals)} times")
     return totals[0] / 100
-
-
-def published_balance(source: PublishedBalanceSource, fetch: Callable[[str], bytes]) -> tuple[float, datetime]:
-    """The dollars left and when the publisher read them. Anything else than a number and a time with its
-    offset is an error, never zero, and the message names only the field."""
-    try:
-        found: object = json.loads(fetch(source.document))
-    except json.JSONDecodeError as exc:
-        raise SpendError("the published balance is not JSON") from exc
-    if not isinstance(found, dict):
-        raise SpendError("the published balance is not a JSON object")
-    fields = cast("dict[str, object]", found)
-    usd = fields.get(source.usd_field)
-    try:
-        dollars = float(usd) if isinstance(usd, (int, float)) and not isinstance(usd, bool) else math.nan
-    except OverflowError:  # an integer past the float range
-        dollars = math.nan
-    if not math.isfinite(dollars):
-        raise SpendError(f"{source.usd_field} is not a number")
-    at = fields.get(source.at_field)
-    # fromisoformat folds an offset such as +00:60 into +01:00, so the offset's form is checked first.
-    try:
-        when = datetime.fromisoformat(at) if isinstance(at, str) and _OFFSET.search(at) else None
-    except ValueError:
-        when = None
-    if when is None or when.tzinfo is None:
-        raise SpendError(f"{source.at_field} is not a time with its offset")
-    return dollars, when.astimezone(timezone.utc)

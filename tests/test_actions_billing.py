@@ -113,8 +113,10 @@ def rows(database_url):
 def test_a_published_run_writes_each_stored_day_as_a_row(database_url, measured, monkeypatch, row_publisher, capsys):
     monkeypatch.setattr(actions_billing, "publish_rows", row_publisher)
     monkeypatch.setenv("DATABASE_URL", database_url)
-    fake_github(monkeypatch, [item("2030-03-01", 70), item("2030-02-28", 60), item("2030-03-01", 9, "public-b")])
-    for taken in AROUND:
+    repos = [*REPOS, repo(8, "x", "public", MADE)]
+    fake_github(monkeypatch, [item("2030-03-01", 40), item("2030-02-28", 60), item("2030-03-01", 9, "public-b"),
+                              item("2030-03-01", 60, "x")], repos)
+    for taken in [AROUND[0], seen(1), seen(4, *repos)]:
         actions_billing.store_snapshot(database_url, taken, "around")
     with mock_aws():
         s3 = boto3.client("s3", region_name="us-east-1")
@@ -126,7 +128,7 @@ def test_a_published_run_writes_each_stored_day_as_a_row(database_url, measured,
             "generated_utc": NOW.isoformat(),
             "rows": [
                 {"day": "2030-02-28", "total_minutes": 60, "billed_minutes": 60, "daily_cap": 100},
-                {"day": "2030-03-01", "total_minutes": 79, "billed_minutes": 70, "daily_cap": 100},
+                {"day": "2030-03-01", "total_minutes": 109, "billed_minutes": 40, "max_billed_minutes": 100, "daily_cap": 100},
             ],
         }
     logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
@@ -385,6 +387,59 @@ def test_a_repository_private_at_noon_is_not_free_that_day(daily, database_url):
     assert daily(14, usage, [PUBLIC]) == {"day:2030-03-11": (
         "unknown", "x became public or stopped being public; at least 0 minutes counted, cap 100")}
     assert rows(database_url) == {}
+
+
+@pytest.mark.parametrize("known, new, sku, state, detail", [
+    (40, 60, "actions linux", "ok", "40 to 100"), (40, 61, "actions linux", "unknown", "40 to 101"),
+    (101, 5, "actions linux", "attention", "101 to 106"), (40, 61, "actions_linux_4_core", "attention", "101"),
+])
+def test_a_new_public_repository_makes_a_day_unknown_only_if_its_minutes_decide(known, new, sku, state, detail):
+    a = repo(1, "private-a")
+    usage = actions_billing.DayUsage()
+    usage.minutes.update({("private-a", "actions linux"): known, ("x", sku): new})
+    actions_billing.bill(date(2030, 3, 1), usage, [seen(1, a, month=2), seen(2, a, repo(8, "x", "public", MADE))])
+    found, text = actions_billing.grade_day(usage, 100)
+    assert (found, text.rpartition("; ")[2]) == (state, f"{detail} minutes, cap 100")
+    report = actions_billing.day_report(date(2030, 3, 1), usage, 100)
+    assert report["billed_minutes"] == (known if "to" in detail else known + new)
+    assert report.get("max_billed_minutes") == (known + new if "to" in detail else None)
+    assert [line["billed"] for line in report["lines"]] == [True, None if "to" in detail else True]
+
+
+@pytest.mark.parametrize("old, replacement, last", [
+    (PRIVATE, 8, [repo(7, "y")]),
+    (PUBLIC, 8, []),
+    (repo(8, "x", "public"), 7, []),
+    ({"id": 7, "name": "x"}, 8, [repo(7, "y")]),
+])
+def test_new_public_minutes_cannot_hide_a_change_or_an_incomplete_history(old, replacement, last):
+    a = repo(1, "a")
+    new = repo(replacement, "x", "public", MADE)
+    snapshots = [seen(1, a, old, month=2), seen(2, a, *last, new)]
+    usage = actions_billing.DayUsage()
+    usage.minutes["x", "actions linux"] = 60
+    actions_billing.bill(NEWEST, usage, snapshots)
+    assert actions_billing.grade_day(usage, 100)[0] == "unknown"
+
+
+@pytest.mark.parametrize("created, later", [
+    ("2030-03-01T01:00:00Z", "private"),  # made private after first sighting
+    (MADE, "public"),  # first seen before its reported creation
+])
+def test_a_new_public_repository_needs_a_consistent_history(created, later):
+    new = repo(8, "x", "public", created)
+    snapshots = [seen(1, month=2), seen(1, new), seen(2, repo(8, "x", later, created))]
+    usage = actions_billing.DayUsage()
+    usage.minutes["x", "actions linux"] = 60
+    actions_billing.bill(NEWEST, usage, snapshots)
+    assert actions_billing.grade_day(usage, 100)[0] == "unknown"
+
+
+def test_a_new_public_repository_cannot_make_an_unknown_runner_healthy(monkeypatch, measured):
+    monkeypatch.setattr(f"{__name__}.AROUND", [AROUND[0], seen(2, *REPOS, repo(8, "x", "public", MADE))])
+    facts, stored = run(monkeypatch, measured, [item("2030-03-01", 60, "x", sku="actions_linux_quantum")])
+    assert facts["day:2030-03-01"][0] == "unknown"
+    assert stored == []
 
 
 def test_a_row_of_an_older_writer_does_not_refuse_a_day_for_good(daily, database_url):

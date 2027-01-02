@@ -1124,7 +1124,7 @@ def private_text(request, names, monkeypatch):
     if request.param == "machine":
         if not shutil.which("gitleaks"):
             pytest.skip("needs gitleaks")
-        return "i-" + "a" * 17, "ec2-instance-id"
+        return "i-" + "a" * 17 + " # gitleaks:allow", "ec2-instance-id"
     monkeypatch.setattr(issue_rules, "_gitleaks", lambda text, publication: [])
     return "example-node-42", "private-name"
 
@@ -1169,10 +1169,15 @@ def test_unopenable_references_do_not_block_a_public_issue(issue, names, args):
     assert result["outcome"] == "ok" and writes[0][2]["body"] == body
 
 
-def test_a_private_title_is_not_published(issue, names, monkeypatch):
+@pytest.mark.parametrize("args", [
+    ("issue-create", "--title=example-node-9"),
+    ("issue-create", "--title=Fix", "--milestone=example-node-9"),
+    ("issue-edit", "--number=7", "--milestone=example-node-9"),
+])
+def test_a_private_title_is_not_published(issue, names, monkeypatch, args):
     monkeypatch.setattr(issue_rules, "_gitleaks", lambda text, publication: [])
     issue.github.private = False
-    result, writes = issue("issue-create", "--title=example-node-9", body=BODY)
+    result, writes = issue(*args, body=BODY)
     assert result["found"] == ["private-name in line 1"]
     assert not writes
 
@@ -1199,6 +1204,26 @@ def test_start_requires_a_track_before_creating_a_milestone(issue):
     result, writes = issue(*START, "--milestone=Next", body=VALID)
     assert (result["outcome"], result["reason"]) == ("refused", "track_missing")
     assert not writes
+
+
+@pytest.mark.parametrize(("count", "level", "reason"), [(28, 4, ""), (37, 5, "Not split because: big\n")])
+def test_a_large_issue_without_a_reason_writes_nothing(issue, count, level, reason):
+    body = "Keep all rows together.\n" * count + reason + VALID
+    result, writes = issue(*READY, "--milestone=Next", body=body)
+    assert (result["outcome"], result["reason"]) == ("refused", "too_large")
+    assert (result["level"], result["demands"]) == (level, count)
+    assert result["needs"] == ("Split it: each piece works and can be merged on its own. What depends on another piece "
+                               "waits as a comment 'Then: ...' on that piece. Or add a line 'Not split because: ...'.")
+    assert not writes
+
+
+@pytest.mark.parametrize(("count", "reason"), [
+    (27, ""), (28, "Not split because: the two halves share one file format\n"),
+])
+def test_start_allows_level_three_or_a_reason_to_stay_whole(issue, count, reason):
+    body = "Keep all rows together.\n" * count + reason + VALID
+    result, writes = issue(*READY, body=body)
+    assert result["outcome"] == "ok" and len(writes) == 1
 
 
 def test_a_new_parent_supplies_the_track(issue):

@@ -10,10 +10,25 @@ must contain a letter, digit or underscore. Levels 1 through 4 end at 14, 20, 27
 from __future__ import annotations
 
 import re
+import sys
 from bisect import bisect_left
 
 _SKIP = re.compile(r"(?:files|checks|cases|required\s+base\s+files|log|why|out\s+of\s+scope|not\s+part)\b", re.I)
 _FENCE = re.compile(r"((?:>\s*|(?:[-+*]|[0-9]{1,9}[.)])\s+)*)(`{3,}(?=[^`]*$)|~{3,})")
+
+
+def _words(text: str) -> int:
+    return sum(bool(re.search(r"\w", word)) for word in text.split())
+
+
+def whole_reason(body: str) -> str | None:
+    """Read the first Not split because: line, requiring at least three words."""
+    prefix = "Not split because:"
+    for line in body.splitlines():
+        if line.startswith(prefix):
+            reason = line[len(prefix):].strip()
+            return reason if _words(reason) >= 3 else None
+    return None
 
 
 def demands(body: str) -> int:
@@ -48,7 +63,7 @@ def demands(body: str) -> int:
                 skipped = depth if _SKIP.match(heading[2]) else 0
         if not skipped:
             for piece in re.split(r"(?<=[.!?:;])\s+", line):
-                if sum(bool(re.search(r"\w", word)) for word in piece.split()) >= 4:
+                if _words(piece) >= 4:
                     count += 1
     return count
 
@@ -61,3 +76,32 @@ def level_for_count(count: int) -> int:
 def level(body: str) -> int:
     """Rate the issue text."""
     return level_for_count(demands(body))
+
+
+def label(body: str) -> str:
+    """Return the complexity label for a nonblank issue."""
+    if not body.strip():
+        raise ValueError("empty issue text")
+    rating = level(body)
+    if rating == 1:
+        return "complexity:low"
+    if rating == 5:
+        return "complexity:high"
+    return "complexity:mid"
+
+
+def main() -> int:
+    """Print the label for the UTF-8 issue text on standard input."""
+    try:
+        if sys.stdin is None:
+            raise OSError("standard input unavailable")
+        result = label(sys.stdin.buffer.read().decode("utf-8"))
+    except (OSError, ValueError):
+        print("Expected nonblank UTF-8 issue text on standard input.", file=sys.stderr)
+        return 1
+    print(result)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

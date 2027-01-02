@@ -9,7 +9,9 @@ fewer than ``warn_days`` at the burn; for a recorded credit also from ``warn_day
 day included. Unlike a budget threshold, this stays ``attention`` until someone tops the credit up, because the
 condition stands.
 
-* ``deepinfra_balance`` and ``deepseek_balance`` read the account each run. The burn is how far the balance
+* ``deepinfra_balance`` and ``deepseek_balance`` read the account each run. DeepInfra warns within ``warn_days`` of
+  the next UTC month if the projected invoice including tax would take all the credit. Its burn is the rise
+  in unbilled usage since the last invoice. For older readings and DeepSeek the burn is how far the balance
   fell per day over the stored readings of the last ``burn_days``. A rise is a top-up, and earlier readings say
   nothing about the credit now, so the burn uses only readings from the last top-up onward. Until those
   readings span ``min_burn_hours`` the burn is not known, and the detail says so; a balance that has not fallen
@@ -20,9 +22,6 @@ condition stands.
 
   Known limit: a top-up smaller than the spend between two readings shows only as a smaller fall, so balances
   alone cannot see it and the burn reads low for that interval. The floor still catches a credit near empty.
-* ``published_balance`` reads a balance that another job publishes in S3, at the time that job read it, and
-  measures the burn the same way. A publisher that stops leaves its last reading, which turns unknown after
-  ``max_unread_hours``.
 * ``recorded_balance`` is for a credit no key we hold can read. What is left now is the recorded balance less
   the recorded burn since it was read. A record older than ``max_record_days`` needs
   ``attention``. A record more than an hour in the future is a configuration error and gives ``unknown``.
@@ -33,20 +32,22 @@ keeps a credit empty on purpose. The line still shows its state, with the reason
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from calendar import monthrange
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_CEILING, Decimal
+from itertools import pairwise
 from typing import Literal
 
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement
-from nousergon_lib.spend.meters import Secret, deepinfra_balance, deepseek_balance, published_balance
+from nousergon_lib.spend.meters import Secret, deepinfra_balance, deepseek_balance
 from nousergon_lib.spend.models import (
     BalanceReading,
     BalanceRow,
     BalanceSource,
+    DeepInfraBalanceSource,
     DeepSeekBalanceSource,
     MeasuredBalanceSource,
-    PublishedBalanceSource,
     RecordedBalanceSource,
     SpendError,
 )
@@ -60,32 +61,20 @@ def _reason(exc: Exception) -> str:
 
 
 def read_balance(
-    source: MeasuredBalanceSource,
-    before: BalanceRow | None,
-    now: datetime,
-    secret: Secret,
-    fetch: Callable[[str], bytes] | None = None,
+    source: MeasuredBalanceSource, before: BalanceRow | None, now: datetime, secret: Secret
 ) -> BalanceRow:
-    """This run's row: the stored readings of the burn window, and this run's when it could be read. A
-    published balance is read at the publisher's own time, and a reading no newer than the last is not kept
-    again, so a publisher that stopped ages into unknown instead of looking current."""
+    """This run's row: the stored readings of the burn window, and this run's when it could be read."""
     kept = [reading for reading in (before.readings if before else []) if now - reading.at <= source.burn_days * DAY]
     error = None
     try:
-        if isinstance(source, PublishedBalanceSource):
-            if fetch is None:
-                raise SpendError("no S3 reader was given")
-            usd, at = published_balance(source, fetch)
-            if at > now:
-                raise SpendError(f"{source.at_field} is later than this run")
-            if not kept or at > kept[-1].at:
-                kept.append(BalanceReading(at=at, usd=usd, suspended=False))
+        unbilled = None
+        if isinstance(source, DeepSeekBalanceSource):
+            usd, suspended = deepseek_balance(source, secret)
         else:
-            if isinstance(source, DeepSeekBalanceSource):
-                usd, suspended = deepseek_balance(source, secret)
-            else:
-                usd, suspended = deepinfra_balance(source, secret)
-            kept.append(BalanceReading(at=now, usd=usd, suspended=suspended))
+            usd, suspended, unbilled = deepinfra_balance(source, secret)
+        reading = BalanceReading(at=now, usd=usd, suspended=suspended, unbilled_usd=unbilled)
+        if unbilled is None or not kept or kept[-1] != reading:
+            kept.append(reading)
     except Exception as exc:  # noqa: BLE001 - one unreadable balance must not hide another line
         error = _reason(exc)
     since = None
@@ -101,24 +90,51 @@ def read_balance(
     )
 
 
-def burn_per_day(readings: list[BalanceReading], min_hours: float) -> float | None:
-    """Dollars a day by which the balance fell since the last top-up in the readings, or over all of them.
+def _spent(before: BalanceReading, after: BalanceReading) -> float:
+    """A negative interval marks an invoice, or a top-up for balance-only readings."""
+    if before.unbilled_usd is not None and after.unbilled_usd is not None:
+        return after.unbilled_usd - before.unbilled_usd
+    return before.usd - after.usd
 
-    A top-up is a reading higher than the one before. ``None`` while the readings since it span fewer than
-    ``min_hours``, and while the balance has not fallen since it. A top-up smaller than the spend in its
-    interval is a fall, so it lowers the burn: balances alone cannot tell it apart.
-    """
-    first = max((i for i in range(1, len(readings)) if readings[i].usd > readings[i - 1].usd), default=0)
-    since = readings[first:]
-    if len(since) < 2:
+
+def burn_per_day(readings: list[BalanceReading], min_hours: float) -> float | None:
+    """Daily usage since the last reset, once there is enough history to measure it."""
+    if len(readings) < 2:
         return None
-    span = since[-1].at - since[0].at
+    start = readings[0]
+    spent = 0.0
+    for before, after in pairwise(readings):
+        change = _spent(before, after)
+        if change < 0:
+            start, spent = after, 0.0
+        else:
+            spent += change
+    span = readings[-1].at - start.at
     if span <= timedelta(0) or span < timedelta(hours=min_hours):
         return None
-    fallen = since[0].usd - since[-1].usd
-    if first and fallen <= 0:
+    if start is not readings[0] and spent == 0:
         return None
-    return fallen / (span / DAY)
+    return spent / (span / DAY)
+
+
+def _invoice_warning(source: DeepInfraBalanceSource, last: BalanceReading, burn: float, now: datetime) -> str:
+    if last.unbilled_usd is None:
+        return ""
+    at = last.at.astimezone(timezone.utc)
+    end = at.replace(day=monthrange(at.year, at.month)[1], hour=0, minute=0, second=0, microsecond=0) + DAY
+    if (end - now) / DAY > source.warn_days:
+        return ""
+    credit = last.usd + last.unbilled_usd
+    invoice = (last.unbilled_usd + burn * ((end - at) / DAY)) * (1 + source.invoice_tax_rate)
+    # Compare at the checklist balance's precision so a float rounding error cannot hide an exact match.
+    shortfall = round(invoice - credit, 4)
+    if shortfall < 0:
+        return ""
+    top_up = "Top up to keep credit after the invoice"
+    if shortfall:
+        amount = Decimal(str(shortfall)).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+        top_up = f"Top up by ${amount:,.2f} to cover it"
+    return f". The projected invoice on {end:%Y-%m-%d} UTC is ${invoice:,.2f} against ${credit:,.2f} credit. {top_up}"
 
 
 def judge(usd: float, burn: float | None, source: BalanceSource, *, measured: bool = True) -> tuple[State, str]:
@@ -144,10 +160,11 @@ def _quiet(source: MeasuredBalanceSource | RecordedBalanceSource, detail: str, n
     return f"{detail}. Not paging through {source.quiet_until:%Y-%m-%d}: {source.quiet_why}", False
 
 
-def state_deepinfra(source: MeasuredBalanceSource, row: BalanceRow | None, now: datetime) -> Measurement:
+def state_measured(source: MeasuredBalanceSource, row: BalanceRow | None, now: datetime) -> Measurement:
     """The state of a balance read each run."""
     key = f"balance:{source.line}"
-    last = row.readings[-1] if row and row.readings else None
+    readings = row.readings if row else []
+    last = readings[-1] if readings else None
     if last is None:
         error = row.error if row else "not read"
         return Measurement(
@@ -158,8 +175,12 @@ def state_deepinfra(source: MeasuredBalanceSource, row: BalanceRow | None, now: 
             max_age=timedelta(hours=source.max_unread_hours),
             final_at=now,
         )
-    burn = burn_per_day(row.readings if row else [], source.min_burn_hours)
+    burn = burn_per_day(readings, source.min_burn_hours)
     state, detail = judge(last.usd, burn, source)
+    if isinstance(source, DeepInfraBalanceSource) and burn is not None:
+        warning = _invoice_warning(source, last, burn, now)
+        if warning:
+            state, detail = "attention", detail + warning
     since = row.burn_unknown_since if row else None
     if burn is None and state == "ok" and since is not None and now - since > source.burn_days * DAY:
         state = "unknown"
@@ -168,7 +189,15 @@ def state_deepinfra(source: MeasuredBalanceSource, row: BalanceRow | None, now: 
             "The readings are too sparse to measure it: see why the balance is not read each run"
         )
     if last.suspended:
-        state, detail = "attention", f"DeepInfra has suspended the account; {detail}"
+        if (
+            isinstance(source, DeepInfraBalanceSource)
+            and len(readings) >= 2
+            and last.unbilled_usd is not None
+            and readings[-2].unbilled_usd is not None
+            and _spent(readings[-2], last) < 0
+        ):
+            detail = "the invoice took the credit. Top it up to restore service"
+        state, detail = "attention", f"the provider has suspended the account; {detail}"
     if row and row.status == "error":
         detail = f"not read ({row.error}); at {last.at:%Y-%m-%d %H:%M} UTC: {detail}"
     detail, pages = _quiet(source, detail, now)

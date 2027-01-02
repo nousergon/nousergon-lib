@@ -1,8 +1,18 @@
 """The same issue text must always give the same count and level."""
 
+import subprocess
+import sys
+
 import pytest
 
-from nousergon_lib.issue_level import demands, level
+from nousergon_lib.issue_level import demands, level, main, whole_reason
+
+
+def test_only_the_first_reason_line_can_justify_keeping_an_issue_whole() -> None:
+    assert whole_reason("") is None
+    assert whole_reason("Example Not split because: one shared format") is None
+    assert whole_reason("Not split because: two words ...\nNot split because: one shared format") is None
+    assert whole_reason("Title\nNot split because:  one shared format  \nMore text") == "one shared format"
 
 
 def test_code_background_and_footer_inflate_the_list_of_demands() -> None:
@@ -58,3 +68,35 @@ def test_skipped_section_swallows_requests_after_an_empty_heading() -> None:
 @pytest.mark.parametrize(("count", "expected"), [(14, 1), (15, 2), (20, 2), (21, 3), (27, 3), (28, 4), (36, 4), (37, 5)])
 def test_a_limit_moves_to_the_wrong_level(count: int, expected: int) -> None:
     assert level("Keep all rows together\n" * count) == expected
+
+
+def _run_label(body: bytes) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        [sys.executable, "-m", "nousergon_lib.issue_level"], input=body, capture_output=True, check=False
+    )
+
+
+@pytest.mark.parametrize(("count", "expected"), [(14, "low"), (15, "mid"), (21, "mid"), (36, "mid"), (37, "high")])
+def test_wrong_label_at_a_level_boundary(count: int, expected: str) -> None:
+    result = _run_label(b"Keep all rows together\n" * count)
+    assert result.returncode == 0
+    assert result.stdout == f"complexity:{expected}\n".encode()
+    assert result.stderr == b""
+
+
+@pytest.mark.parametrize("body", [b"", b" \t\n", b"private issue text\xff"])
+def test_bad_input_gets_a_label_or_leaks_in_the_error(body: bytes) -> None:
+    result = _run_label(body)
+    assert result.returncode == 1
+    assert result.stdout == b""
+    assert len(result.stderr.splitlines()) == 1
+    assert result.stderr.strip()
+    assert b"private" not in result.stderr
+
+
+def test_closed_stdin_prints_a_traceback(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(sys, "stdin", None)
+    assert main() == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert len(err.splitlines()) == 1

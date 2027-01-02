@@ -200,3 +200,22 @@ def _config(**changes):
 def test_config_refuses_half_a_workflow_or_an_unexplained_exception(changes, match):
     with pytest.raises(ValueError, match=match):
         success_share.Config.model_validate(_config(**changes))
+
+
+@pytest.mark.parametrize(("entry", "start", "named", "due"), [
+    # 23:30 in winter is 07:30 UTC on the day after, so the local day decides which weekday it is.
+    ("cron: '30 23 * * 5'\n      timezone: America/Los_Angeles", T0, "30 23 * * 5 America/Los_Angeles", [0, 1, 0]),
+    # Clocks go forward on 10 March 2030: 16:30 is 00:30 UTC on the day after before, and 23:30 UTC the same day from then on.
+    ("cron: '30 16 * * *'\n      timezone: America/Los_Angeles", datetime(2030, 3, 9, tzinfo=timezone.utc),
+     "30 16 * * * America/Los_Angeles", [1, 2, 1]),
+    ("cron: '30 23 * * *'\n      timezone: America/Los_Angeles", datetime(2030, 3, 9, tzinfo=timezone.utc),
+     "30 23 * * * America/Los_Angeles", [1, 1, 1]),
+    ("cron: '30 23 * * 5'\n      timezone: UTC", T0, "30 23 * * 5", [1, 0, 0]),
+], ids=["the-day-after", "two-in-one-utc-day", "one-a-day-across-summer-time", "utc-is-not-named"])
+def test_a_due_time_is_read_in_the_schedules_timezone_and_counted_on_its_utc_day(monkeypatch, entry, start, named, due):
+    text = f"on:\n  schedule:\n    - {entry}\n"
+    _fake_api(monkeypatch, lambda path: {"encoding": "base64", "content": base64.b64encode(text.encode()).decode()}
+              if "/contents/" in path else {"total_count": 0, "workflow_runs": []})
+    schedule, days = success_share.workflow_days("acme/widgets", "links.yml", start, start + 3 * DAY, "t")
+    assert schedule == named
+    assert [days[day].due for day in sorted(days)] == due

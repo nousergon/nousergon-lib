@@ -9,11 +9,9 @@ import pytest
 np = pytest.importorskip("numpy")
 
 from nousergon_lib.quant.factor_risk import (  # noqa: E402  (after importorskip guard)
-    benchmark_exposure,
     estimate_factor_model,
     ledoit_wolf_cov,
     portfolio_risk,
-    tracking_error,
 )
 
 
@@ -120,26 +118,3 @@ class TestPortfolioRisk:
         r1 = portfolio_risk(model, {"A": 2.0, "B": 2.0, "Z": 5.0})
         r2 = portfolio_risk(model, {"A": 0.5, "B": 0.5})
         assert r1["total_vol"] == pytest.approx(r2["total_vol"], rel=1e-9)
-
-
-class TestTrackingError:
-    def test_zero_when_portfolio_matches_benchmark_exposure_no_idio(self):
-        rng = np.random.RandomState(11)
-        mkt = rng.normal(0, 0.01, 300)
-        f = {"MKT": mkt}
-        model = estimate_factor_model({"A": 1.0 * mkt}, f)  # beta 1, ~0 idio
-        x_b = benchmark_exposure(mkt, f)  # benchmark IS the market → exposure ~1
-        te = tracking_error(model, {"A": 1.0}, x_b)
-        assert te["tracking_error"] == pytest.approx(0.0, abs=1e-5)
-
-    def test_active_tilt_produces_tracking_error(self):
-        f = _factors()
-        # Portfolio loads heavily on momentum; benchmark (market) doesn't.
-        ya = 1.0 * f["MKT"] + 1.5 * f["MOM"]
-        model = estimate_factor_model({"A": ya}, f)
-        x_b = benchmark_exposure(f["MKT"], f)  # ≈ [1, 0, 0]
-        te = tracking_error(model, {"A": 1.0}, x_b)
-        assert te["tracking_error"] > 0
-        # The momentum tilt is the dominant active exposure.
-        assert te["active_exposures"]["MOM"] == pytest.approx(1.5, abs=1e-6)
-        assert abs(te["active_exposures"]["MKT"]) < 1e-6

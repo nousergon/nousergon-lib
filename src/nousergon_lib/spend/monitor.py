@@ -50,7 +50,7 @@ from krepis.aws_region import resolve_region
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
-from nousergon_lib.spend.balance import read_balance, state_deepinfra, state_recorded
+from nousergon_lib.spend.balance import read_balance, state_measured, state_recorded
 from nousergon_lib.spend.meters import Secret, deepinfra
 from nousergon_lib.spend.models import (
     BalanceRow,
@@ -60,7 +60,6 @@ from nousergon_lib.spend.models import (
     Document,
     LastRead,
     MeasuredBalanceSource,
-    PublishedBalanceSource,
     RecordedBalanceSource,
     Row,
     SpendConfig,
@@ -215,7 +214,14 @@ def measure(
         stored = store.load(now)
     except Exception as exc:  # noqa: BLE001 - stated below, beside what the lines say
         unread = f"the stored document could not be read. It is left as it is until someone repairs or deletes it: {_reason(exc)}"
-    if stored is not None and stored.as_of > now and any(s.daily_alert_usd is not None for s in config.sources):
+    if (
+        stored is not None
+        and stored.as_of > now
+        and (
+            any(s.daily_alert_usd is not None for s in config.sources)
+            or any(isinstance(s, DeepInfraBalanceSource) for s in config.balances)
+        )
+    ):
         # An older overlapping run must not trim or replace a history that already contains a newer read.
         stored = None
         unread = "a newer run already wrote the document; it was left as is"
@@ -229,7 +235,7 @@ def measure(
     balances: dict[str, BalanceRow] = {}
     for source in config.balances:
         if isinstance(source, MeasuredBalanceSource):
-            balances[source.line] = read_balance(source, stored_balances.get(source.line), now, secret, store.fetch)
+            balances[source.line] = read_balance(source, stored_balances.get(source.line), now, secret)
             step_log(config.check_id, "read", run_id, balance=source.line, error=balances[source.line].error)
     document = Document(
         period=_period(now),
@@ -263,7 +269,7 @@ def measure(
     credits = [
         state_recorded(source, now)
         if isinstance(source, RecordedBalanceSource)
-        else state_deepinfra(source, balances.get(source.line), now)
+        else state_measured(source, balances.get(source.line), now)
         for source in config.balances
     ]
     return [
@@ -304,7 +310,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                         DeepInfraSource,
                         DeepInfraBalanceSource,
                         DeepSeekBalanceSource,
-                        PublishedBalanceSource,
                         RecordedBalanceSource,
                     ),
                 }

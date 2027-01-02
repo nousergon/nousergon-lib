@@ -133,8 +133,9 @@ def test_the_owner_gets_a_button_that_github_refuses(github: Replies) -> None:
                " && gh run watch 123 --repo acme/widgets --exit-status"
                f" && gh pr merge 1 --repo acme/widgets --match-head-commit {SHA}")
     assert published("rows")["rows"] == [
-        {"kind": "merge", "item": "widgets#1", "url": f"{URL}/pull/1", "title": "Change", "say": SAY, "link": None,
-         "why": "This helps.\n\nMore.", "red_line": 3, "step": "command", "command": command, "since": SINCE}]
+        {"kind": "merge", "item": "widgets#1", "url": f"{URL}/pull/1", "title": "Change", "say": SAY, "holds": None, "link": None,
+         "why": "This helps.\n\nMore.", "red_line": 3, "step": "command", "command": command, "since": SINCE,
+         "starts": None, "done": None}]
     assert published("latest")["findings"] == []
 
 
@@ -205,6 +206,7 @@ def test_a_pull_that_waits_for_the_owners_approval_is_lost_or_a_red_status_is_ca
 
 def test_a_complete_empty_search_keeps_yesterdays_asks(github: Replies) -> None:
     assert pull_asks.main(ARGS) == 0
+    finish(github, 1, 1, "pull", pull_request={"merged_at": None})
     github["/search/issues"] = []
     assert pull_asks.main(ARGS) == 0
     assert published("rows")["rows"] == []
@@ -263,30 +265,38 @@ def add_issue(replies: Replies, number: int, body: str | None = f"Your step: {DE
         "body": body, "created_at": created}
 
 
-def test_an_ask_due_today_disappears_without_a_pull_request(github: Replies) -> None:
+def test_an_ask_of_a_later_day_is_lost_or_looks_due(github: Replies) -> None:
     github["/search/issues"] = []
     add_issue(github, 7)
+    add_issue(github, 8)
     now = datetime.now(UTC)
     today = now.astimezone(ZoneInfo("America/Los_Angeles")).date()
-    put_asks(now, [{**ASK, "due": today.isoformat()}, {**ASK, "number": 8, "due": (today + timedelta(days=1)).isoformat()},
+    tomorrow = today + timedelta(days=1)
+    put_asks(now, [{**ASK, "due": today.isoformat()}, {**ASK, "number": 8, "due": tomorrow.isoformat()},
                    {**ASK, "number": 9, "outcome": "MET"}])
     assert pull_asks.main(WITH_ASKS) == 0
-    assert published("rows")["rows"] == [
-        {"kind": "ask", "item": "widgets#7", "url": f"{URL}/issues/7", "title": "Decide", "say": DECIDE, "link": None,
-         "why": "", "red_line": None, "step": "open", "command": None, "since": "2026-01-02T00:00:00+00:00"}]
-    assert "1 asks, 0 ready" in published("latest")["summary"]
+    row, later = published("rows")["rows"]
+    begins = datetime.fromisoformat(later["starts"])
+    assert (later["item"], later["say"]) == ("widgets#8", DECIDE)
+    assert begins == datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=ZoneInfo("America/Los_Angeles"))
+    assert [row] == [
+        {"kind": "ask", "item": "widgets#7", "url": f"{URL}/issues/7", "title": "Decide", "say": DECIDE, "holds": None, "link": None,
+         "why": "", "red_line": None, "step": "open", "command": None, "since": "2026-01-02T00:00:00+00:00", "starts": None, "done": None}]
+    assert "1 asks, 1 later, 0 ready" in published("latest")["summary"]
 
 
 def test_a_bad_date_hides_an_ask_or_utc_shows_tomorrows_ask_early(github: Replies) -> None:
     now = datetime(2026, 1, 2, 7, 59, tzinfo=UTC)
     add_issue(github, 7)
+    add_issue(github, 8)
     add_issue(github, 10, created="2026-01-02T00:00:01Z")
     put_asks(now - timedelta(hours=1), [{**ASK, "number": 10, "due": "bad"}, ASK, {**ASK, "number": 8, "due": "2026-01-02"}])
     with patch.object(pull_asks, "datetime", wraps=datetime) as clock:
         clock.now.return_value = now
         result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now, "issues")
-    assert result.detail == "2 asks, 1 ready"
-    assert [row["item"] for row in published("rows")["rows"]] == ["widgets#1", "widgets#7", "widgets#10"]
+    assert result.detail == "2 asks, 1 later, 1 ready"
+    assert [(row["item"], row["starts"]) for row in published("rows")["rows"]] == [
+        ("widgets#1", None), ("widgets#7", None), ("widgets#8", "2026-01-02T00:00:00-08:00"), ("widgets#10", None)]
 
 
 @pytest.mark.parametrize(("age", "state"), [
@@ -337,14 +347,113 @@ def test_an_invalid_source_passes_as_an_empty_ask_list(github: Replies, source: 
 def test_an_empty_ask_list_hides_a_ready_merge(github: Replies) -> None:
     put_asks(datetime.now(UTC), [])
     assert pull_asks.main(WITH_ASKS) == 0
-    assert "0 asks, 1 ready" in published("latest")["summary"]
+    assert "0 asks, 0 later, 1 ready" in published("latest")["summary"]
 
 
-def test_a_merge_only_run_reads_the_bucket(github: Replies) -> None:
+def test_a_merge_only_run_reads_another_checks_file(github: Replies) -> None:
     reads: list[str] = []
-    boto3.DEFAULT_SESSION.events.register("before-call.s3.GetObject", lambda **kwargs: reads.append("read"))
+    boto3.DEFAULT_SESSION.events.register("before-call.s3.GetObject", lambda params, **_: reads.append(params["url_path"]))
     assert pull_asks.main(ARGS) == 0
-    assert reads == []
+    assert all(path.endswith("ops/checks/pull-asks/rows.json") for path in reads)
+
+
+def finish(replies: Replies, number: int, hours: float, kind: str = "issues", **changes: object) -> str:
+    """Close an item as GitHub's issues endpoint shows it, and give the moment."""
+    at = (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
+    merge = {"pull_request": {"merged_at": at}} if kind == "pull" else {}
+    replies[f"{REPO}/issues/{number}"] = {**replies.get(f"{REPO}/issues/{number}", {}), "html_url": f"{URL}/{kind}/{number}",
+                                         "state": "closed", "state_reason": "completed", "closed_at": at, **merge, **changes}
+    return at
+
+
+def test_a_finished_step_vanishes_or_still_asks_for_something(github: Replies) -> None:
+    add_issue(github, 7, f"Your step: {DECIDE}\nHolds up: The report stays out.\nYour command: bash keys.sh")
+    put_asks(datetime.now(UTC), [{**ASK, "due": "2999-01-01"}])
+    assert pull_asks.main(WITH_ASKS) == 0
+    github["/search/issues"] = []
+    merged, closed = finish(github, 1, 2, "pull"), finish(github, 7, 1)
+    put_asks(datetime.now(UTC), [])
+    for _ in range(2):  # the second run has the finished rows from the first, without another look at GitHub
+        assert pull_asks.main(WITH_ASKS) == 0
+        ask, merge = published("rows")["rows"]
+        assert (ask["item"], ask["done"], ask["command"], ask["holds"], ask["starts"]) == (
+            "widgets#7", closed, "bash keys.sh", None, None)
+        assert (merge["item"], merge["done"], merge["command"], merge["say"]) == ("widgets#1", merged, None, SAY)
+        assert "0 asks, 0 later, 0 ready" in published("latest")["summary"]
+        github[f"{REPO}/issues/1"] = github[f"{REPO}/issues/7"] = None
+
+
+@pytest.mark.parametrize("end", [
+    {"state_reason": "not_planned"}, {"state_reason": None}, {"state": "open", "closed_at": None, "state_reason": "reopened"},
+    {"pull_request": {"merged_at": None}}, {"hours": 25},
+])
+def test_a_step_that_was_not_finished_since_yesterday_is_called_done(github: Replies, end: Replies) -> None:
+    add_issue(github, 7)
+    put_asks(datetime.now(UTC), [ASK])
+    assert pull_asks.main(WITH_ASKS) == 0
+    finish(github, 7, **{"hours": 1, **end})
+    put_asks(datetime.now(UTC), [])
+    assert pull_asks.main(WITH_ASKS) == 0
+    assert [row["item"] for row in published("rows")["rows"]] == ["widgets#1"]
+
+
+def test_a_finished_step_is_lost_while_github_refuses_to_show_it_or_stops_the_list_for_good(github: Replies) -> None:
+    add_issue(github, 7, body="No sentence")
+    put_asks(datetime.now(UTC), [ASK])
+    assert pull_asks.main(WITH_ASKS) == 3
+    before = published("rows")
+    put_asks(datetime.now(UTC), [])
+    del github[f"{REPO}/issues/7"]
+    assert pull_asks.main(WITH_ASKS) == 1
+    assert published("rows") == before
+    closed = finish(github, 7, 1)
+    assert pull_asks.main(WITH_ASKS) == 0
+    assert [(row["item"], row["done"]) for row in published("rows")["rows"]] == [("widgets#1", None), ("widgets#7", closed)]
+    before["generated_utc"] = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
+    boto3.client("s3").put_object(Bucket=BUCKET, Key="ops/checks/pull-asks/rows.json", Body=json.dumps(before))
+    del github[f"{REPO}/issues/7"]
+    assert pull_asks.main(WITH_ASKS) == 0
+    assert [row["item"] for row in published("rows")["rows"]] == ["widgets#1"]
+
+
+def test_an_ask_that_the_token_never_could_open_stops_the_list_once_it_is_gone(github: Replies) -> None:
+    put_asks(datetime.now(UTC), [ASK])
+    assert pull_asks.main(WITH_ASKS) == 3
+    put_asks(datetime.now(UTC), [])
+    assert pull_asks.main(WITH_ASKS) == 0
+
+
+def test_a_reopened_step_stands_twice_or_old_ones_push_out_the_newest(github: Replies) -> None:
+    numbers = range(11, 18)
+    for number in numbers:
+        add_issue(github, number)
+    put_asks(datetime.now(UTC), [{**ASK, "number": number} for number in numbers])
+    assert pull_asks.main(WITH_ASKS) == 0
+    for number in numbers:
+        finish(github, number, hours=number)
+    put_asks(datetime.now(UTC), [])
+    assert pull_asks.main(WITH_ASKS) == 0
+    assert [row["item"] for row in published("rows")["rows"]] == ["widgets#1", *(f"widgets#{n}" for n in range(11, 16))]
+    add_issue(github, 11)
+    put_asks(datetime.now(UTC), [{**ASK, "number": 11}])
+    assert pull_asks.main(WITH_ASKS) == 0
+    assert [(row["item"], row["done"] is None) for row in published("rows")["rows"]][:3] == [
+        ("widgets#1", True), ("widgets#11", True), ("widgets#12", False)]
+
+
+@pytest.mark.parametrize("content", ["no json", '{"rows": [{"item": "widgets#3"}]}'])
+def test_a_broken_last_list_stops_every_later_run(github: Replies, content: str) -> None:
+    boto3.client("s3").put_object(Bucket=BUCKET, Key="ops/checks/pull-asks/rows.json", Body=content)
+    assert pull_asks.main(ARGS) == 0
+    assert [row["item"] for row in published("rows")["rows"]] == ["widgets#1"]
+
+
+def test_githubs_answer_about_another_item_finishes_a_step(github: Replies) -> None:
+    assert pull_asks.main(ARGS) == 0
+    github["/search/issues"] = []
+    finish(github, 1, 1, "pull", html_url=f"{URL}/pull/2")
+    assert pull_asks.main(ARGS) == 0
+    assert published("rows")["rows"] == []
 
 
 @pytest.mark.parametrize(("own", "closed", "say"), [
@@ -371,6 +480,20 @@ def test_an_ask_loses_its_command_or_its_file(github: Replies) -> None:
     row = published("rows")["rows"][-1]
     assert (row["say"], row["step"], row["command"], row["link"]) == (
         DECIDE, "command", "bash ~/keys.sh", "https://example.com/keys.sh")
+
+
+def test_a_step_that_holds_up_work_looks_like_any_other_or_gets_the_reason_of_another_step(github: Replies) -> None:
+    add_issue(github, 5, f"{MERGE}\nHolds up: Every order waits for it.")
+    add_issue(github, 7, f"Your step: {DECIDE}\r\nHolds up: The report stays out.\r\n")
+    put_asks(datetime.now(UTC), [ASK])
+
+    def holds(own: str) -> list[str | None]:
+        github[PULL]["body"] = own
+        assert pull_asks.main(WITH_ASKS) == 0
+        return [row["holds"] for row in published("rows")["rows"]]
+
+    assert holds("Closes #5") == ["Every order waits for it.", "The report stays out."]
+    assert holds(f"{MERGE}\nCloses #5") == [None, "The report stays out."]
 
 
 @pytest.mark.parametrize(("hours", "status"), [(5, "ok"), (7, "attention")])

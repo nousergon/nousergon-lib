@@ -69,8 +69,6 @@ from .roles import (
     CADENCE_ROLES,
     EXERCISE_ROLES,
     RECOVERY_ROLES,
-    cadence_filter,
-    classify,
 )
 from .work import (
     UndeclaredPipeline,
@@ -126,9 +124,7 @@ __all__ = [
     "SUBSTANTIVE_RESOURCES",
     "VACUITY_SPINE",
     "WAIT_GROUPING",
-    "cadence_filter",
     "classify_work",
-    "classify",
     "entered_states_from_history",
     "read_work_outcome",
     "declared_skip_stages_for",

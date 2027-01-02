@@ -5,21 +5,24 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import boto3
 import pytest
 import requests
+import yaml
 from moto import mock_aws
 from pydantic import ValidationError
 
 from nousergon_lib.run_check import derive
 from nousergon_lib.spend import monitor
-from nousergon_lib.spend.balance import burn_per_day, state_deepinfra, state_recorded
+from nousergon_lib.spend.balance import burn_per_day, state_measured, state_recorded
 from nousergon_lib.spend.meters import DEEPINFRA_CHECKLIST_URL, DEEPSEEK_ORIGIN
 from nousergon_lib.spend.models import (
     BalanceReading,
     BalanceRow,
     DeepInfraBalanceSource,
+    DeepSeekBalanceSource,
     RecordedBalanceSource,
     SpendConfig,
 )
@@ -28,8 +31,7 @@ from nousergon_lib.yaml_strict import safe_load_unique
 
 NOW = datetime(2031, 12, 14, 15, tzinfo=timezone.utc)
 HOUR = timedelta(hours=1)
-CREDIT: dict[str, object] = {
-    "meter": "deepinfra_balance",
+MEASURED: dict[str, object] = {
     "line": "models-credit",
     "label": "Models credit",
     "secret": "/example/models",
@@ -39,6 +41,7 @@ CREDIT: dict[str, object] = {
     "min_burn_hours": 6.0,
     "max_unread_hours": 3.0,
 }
+CREDIT: dict[str, object] = {**MEASURED, "meter": "deepinfra_balance", "invoice_tax_rate": 0.2}
 RECORDED: dict[str, object] = {
     "meter": "recorded_balance",
     "line": "chat-credit",
@@ -128,7 +131,7 @@ def test_a_credit_draining_toward_zero_is_attention_before_it_runs_out(world: Wo
     """The incident: a prepaid credit ran out overnight and nothing said so first."""
     cfg = config(credit=CREDIT)
     for hours, dollars in ((0, 50), (6, 40), (12, 30)):
-        world.credit(dollars)
+        world.credit(dollars, recent=50 - dollars)
         status, findings = world.run(cfg, NOW + hours * HOUR)
     assert status == "attention"
     assert "$30.00 left, about 0.8 days at $40.00 a day" in findings["balance:models-credit"]
@@ -149,9 +152,89 @@ def test_usage_not_yet_invoiced_is_taken_off_the_credit(world: World) -> None:
     assert "$4.00 left; the burn is not measured yet" in findings["balance:models-credit"]
 
 
+@pytest.mark.parametrize("surplus", [-5, 0, 100])
+def test_taxed_invoice_warns_only_inside_the_window_and_when_it_takes_all_credit(world: World, surplus: int) -> None:
+    cfg = config(credit={**CREDIT, "invoice_tax_rate": 0.15})
+    start = datetime(2031, 12, 29, tzinfo=timezone.utc)
+    invoice = 92  # $4 a day brings usage to $80 by January 1, before tax.
+    credit = invoice + surplus
+    for hours, recent in ((-12, 66), (-6, 67), (0, 68)):
+        world.credit(credit - recent, recent=recent)
+        status, findings = world.run(cfg, start + hours * HOUR)
+        if hours < 0 or surplus > 0:
+            assert (status, findings) == ("ok", {})
+        else:
+            assert status == "attention"
+            detail = findings["balance:models-credit"]
+            assert f"invoice on 2032-01-01 UTC is ${invoice:.2f}" in detail
+            assert f"${credit}.00 credit" in detail
+            if surplus == 0:
+                assert "Top up to keep credit" in detail
+            else:
+                assert f"Top up by ${-surplus:.2f}" in detail
+
+
+def test_a_fractional_cent_shortfall_needs_a_whole_cent_to_cover_it(world: World) -> None:
+    cfg = config(credit=CREDIT)
+    world.credit(19.999, recent=100)
+    start = datetime(2031, 12, 30, tzinfo=timezone.utc)
+    world.run(cfg, start)
+    status, findings = world.run(cfg, start + 6 * HOUR)
+    assert status == "attention"
+    assert "Top up by $0.01" in findings["balance:models-credit"]
+
+
+def test_an_older_run_cannot_reorder_invoice_history_without_daily_alerts(world: World) -> None:
+    cfg = config(credit=CREDIT)
+    world.credit(50, recent=10)
+    world.run(cfg, NOW)
+    world.credit(60, recent=0)
+    status, findings = world.run(cfg, NOW - HOUR)
+    assert status == "error" and "a newer run" in findings["document"]
+    stored = DocumentStore(cfg, world.s3).load(NOW)
+    assert stored is not None
+    assert [r.unbilled_usd for r in stored.balances[0].readings] == [10]
+
+
+def test_an_invoice_resets_burn_and_explains_a_suspension(world: World) -> None:
+    cfg = config(credit=CREDIT)
+    world.credit(20, recent=100)
+    world.run(cfg, NOW)
+    world.credit(0, recent=0, suspended=True)
+    status, findings = world.run(cfg, NOW + HOUR)
+    assert status == "attention"
+    detail = findings["balance:models-credit"]
+    assert "suspended" in detail and "invoice took the credit" in detail
+    assert "burn" not in detail and "a day" not in detail
+    assert world.run(cfg, NOW + HOUR) == (status, findings)
+    world.credit(98, recent=2)
+    later = NOW + 13 * HOUR
+    world.run(cfg, later)
+    stored = DocumentStore(cfg, world.s3).load(later)
+    assert stored is not None
+    assert burn_per_day(stored.balances[0].readings, 6) == 4
+
+
+def test_old_readings_still_measure_balance_drops_across_the_upgrade() -> None:
+    row = BalanceRow.model_validate_json(
+        '{"key":"models-credit","label":"Models","status":"ok","error":null,"readings":['
+        '{"at":"2031-12-14T03:00:00Z","usd":50,"suspended":false},'
+        '{"at":"2031-12-14T15:00:00Z","usd":48,"suspended":false}]}'
+    )
+    assert burn_per_day(row.readings, 6) == 4
+    row.readings.append(BalanceReading(at=NOW + 12 * HOUR, usd=46, suspended=False, unbilled_usd=10))
+    assert burn_per_day(row.readings, 6) == 4
+
+
+@pytest.mark.parametrize("rate", [{}, {"invoice_tax_rate": -0.01}, {"invoice_tax_rate": 0.51}])
+def test_config_refuses_missing_or_invalid_invoice_tax_rate(rate: dict[str, float]) -> None:
+    with pytest.raises(ValidationError, match="invoice_tax_rate"):
+        config(credit={**MEASURED, "meter": "deepinfra_balance", **rate})
+
+
 def test_a_low_deepseek_balance_alerts_and_a_refused_key_does_not_hide_deepinfra(world: World) -> None:
     cfg = config(
-        deepseek={**CREDIT, "meter": "deepseek_balance", "line": "deepseek", "secret": "/example/deepseek"},
+        deepseek={**MEASURED, "meter": "deepseek_balance", "line": "deepseek", "secret": "/example/deepseek"},
         credit=CREDIT,
     )
     world.credit(500)
@@ -172,7 +255,7 @@ def test_a_low_deepseek_balance_alerts_and_a_refused_key_does_not_hide_deepinfra
     assert deepseek.status == "error"
     assert deepseek.readings == readings((0, 3.0))
     assert deepinfra.status == "ok"
-    assert deepinfra.readings == readings((0, 500.0), (4, 490.0))
+    assert [(r.at, r.usd, r.unbilled_usd) for r in deepinfra.readings] == [(NOW, 500, 0), (later, 490, 0)]
 
 
 def test_a_suspended_account_is_attention_whatever_its_balance(world: World) -> None:
@@ -180,6 +263,27 @@ def test_a_suspended_account_is_attention_whatever_its_balance(world: World) -> 
     status, findings = world.run(config(credit=CREDIT), NOW)
     assert status == "attention"
     assert "suspended" in findings["balance:models-credit"]
+
+
+def test_a_suspended_account_is_not_blamed_on_another_provider() -> None:
+    """The same words judge every provider, so only the line's own label may name one."""
+    source = DeepSeekBalanceSource.model_validate({**MEASURED, "meter": "deepseek_balance", "label": "DeepSeek credit"})
+    reading = BalanceReading(at=NOW, usd=500, suspended=True)
+    row = BalanceRow(key=source.line, label=source.label, status="ok", error=None, readings=[reading])
+    measurement = state_measured(source, row, NOW)
+    assert measurement.state == "attention"
+    assert measurement.detail.startswith("DeepSeek credit: the provider has suspended the account; $500.00 left")
+
+
+def test_a_config_that_asks_for_the_removed_published_balance_stops_the_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = config(credit=CREDIT).model_dump(mode="json")
+    settings["balances"][0]["meter"] = "published_balance"
+    path = tmp_path / "spend.yaml"
+    path.write_text(yaml.safe_dump(settings), encoding="utf-8")
+    assert monitor.main(["--config", str(path), "--publish"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"step": "config", "error": "balances.0: union_tag_invalid"}
 
 
 def readings(*points: tuple[float, float]) -> list[BalanceReading]:
@@ -202,7 +306,7 @@ def test_a_large_top_up_between_flat_readings_is_an_unknown_burn_not_nothing_spe
     assert burn_per_day(readings(*points), 6.0) is None
     source = DeepInfraBalanceSource.model_validate(CREDIT)
     row = BalanceRow(key="models-credit", label="Models credit", status="ok", error=None, readings=readings(*points))
-    measurement = state_deepinfra(source, row, NOW + 37 * HOUR)
+    measurement = state_measured(source, row, NOW + 37 * HOUR)
     assert "the burn is not measured yet" in measurement.detail
     assert "nothing was spent" not in measurement.detail
     assert burn_per_day(readings((0, 50.0), (12, 50.0), (24, 50.0)), 6.0) == 0.0  # no top-up: nothing spent
@@ -413,7 +517,7 @@ def test_the_burn_history_survives_the_first_of_the_month(world: World) -> None:
         (datetime(2031, 12, 31, 23, tzinfo=timezone.utc), 45),
         (datetime(2032, 1, 1, 5, tzinfo=timezone.utc), 40),
     ):
-        world.credit(dollars)
+        world.credit(dollars, recent=50 - dollars)
         _, findings = world.run(cfg, at)
     assert "$40.00 left, about 1.8 days" in findings["balance:models-credit"]
     january = json.loads(world.s3.get_object(Bucket="example-bucket", Key="spend/2032-01.json")["Body"].read())
@@ -463,7 +567,7 @@ def empty_row() -> BalanceRow:
 def test_a_credit_kept_empty_on_purpose_shows_attention_and_why_without_paging() -> None:
     # Someone stopped topping up a credit on purpose: an hourly page for it would bury every real one.
     source = DeepInfraBalanceSource.model_validate(QUIET)
-    measurement = state_deepinfra(source, empty_row(), NOW + HOUR)
+    measurement = state_measured(source, empty_row(), NOW + HOUR)
     assert measurement.state == "attention"
     assert not measurement.pages
     assert "Not paging through 2031-12-15: kept empty until it is needed" in measurement.detail
@@ -472,8 +576,8 @@ def test_a_credit_kept_empty_on_purpose_shows_attention_and_why_without_paging()
 def test_a_quiet_credit_pages_again_the_day_after_with_no_config_change() -> None:
     # A quiet window nobody remembers to end would hide the credit for good.
     source = DeepInfraBalanceSource.model_validate(QUIET)
-    assert state_deepinfra(source, empty_row(), datetime(2031, 12, 15, 23, 59, tzinfo=timezone.utc)).pages is False
-    measurement = state_deepinfra(source, empty_row(), datetime(2031, 12, 16, tzinfo=timezone.utc))
+    assert state_measured(source, empty_row(), datetime(2031, 12, 15, 23, 59, tzinfo=timezone.utc)).pages is False
+    measurement = state_measured(source, empty_row(), datetime(2031, 12, 16, tzinfo=timezone.utc))
     assert measurement.pages
     assert "Not paging" not in measurement.detail
 

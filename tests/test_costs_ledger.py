@@ -1665,7 +1665,7 @@ def test_main_names_only_the_step_and_the_type(
     path.write_text(json.dumps(settings().model_dump(mode="json", exclude_none=True)))
 
     def boom(*_: object) -> None:
-        raise RuntimeError("secret-looking text postgres://user:pw@host")
+        raise RuntimeError("secret-looking text postgres://user:pw@host")  # kingfisher:ignore
 
     monkeypatch.setattr("nousergon_lib.costs.ledger.run._client", lambda name, _: FakeS3() if name == "s3" else None)
     monkeypatch.setattr("nousergon_lib.costs.ledger.run._account", lambda *_: None)

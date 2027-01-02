@@ -163,5 +163,5 @@ jobs:
   notify-main-failure:
     needs: [test, systemd-live, types]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
-    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@184e4bbd5c11c5fcbf62ef656a5da5049310fba7 # main
+    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@c25f0f48fdc1cf78143cac019cfcb98cec25f5e3 # main
     secrets: inherit
