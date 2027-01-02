@@ -5,7 +5,8 @@
   other provider's line against the provider document it was read from (the spend monitor's snapshot
   or the expense document; see :func:`reconcile`), when that document is not newer
   than the reading. A gap over ``max($1, 2%)`` fails; a reference that cannot be read is
-  ``unavailable``, never a pass.
+  ``unavailable``, never a pass. (c) The page's AWS subtotal against the services of the export, to the
+  cent (:func:`grade_sum`).
 - *Matched cutoffs.* (a) is graded only when the two figures were taken within ``MATCH_WITHIN`` of
   each other, and not on the month's first ``STAND_DOWN_DAYS`` days; otherwise ``not comparable``.
 - *Paging.* An AWS gap pages after ``FAILS_TO_PAGE`` graded failures in a row; no graded check for
@@ -17,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from math import fsum
 from typing import Protocol, cast
 
 from nousergon_lib.costs.ledger.config import LineSpec
@@ -286,6 +288,27 @@ def reconcile(
     return checks, f"{n - bad} of {n} provider lines match {source}'s snapshot" + (f"; {bad} do not" if bad else "")
 
 
+def grade_sum(rows: Sequence[Row], doc: Mapping[str, object]) -> list[Check]:
+    """The page's AWS subtotal against the sum of the services in the billing document it comes from, to the cent.
+
+    They differ when a stored line counts that the document has no more, or has under another name. The
+    document's ``totals`` also hold charges dated in another month, which no service line has, so they
+    can't tell the two apart; the export check grades those."""
+    if not isinstance(doc.get("totals"), Mapping):
+        return []
+    services = cast("list[Mapping[str, object]]", doc.get("services") or [])
+    billed = round(fsum(num(r.get("mtd_usd")) or 0.0 for r in services), 2)
+    row = next((r for r in rows if r.get("line_id") == AWS_SUBTOTAL_ID), None)
+    summed = num(row.get("gross_mtd_usd")) if row is not None else 0.0
+    label, reference = "Sum of the AWS lines", "the services of the billing export"
+    if summed is None:
+        return [compare("aws-sum", label, None, billed, reference)]
+    gap = round(abs(summed - billed), 2)
+    result = "fail" if gap > 0.01 else "pass"
+    why = f"${summed:,.2f} against {reference} ${billed:,.2f}: {'gap' if result == 'fail' else 'within'} ${gap:,.2f}"
+    return [Check("aws-sum", label, summed, billed, reference, result, why)]
+
+
 @dataclass(frozen=True)
 class Track:
     """The AWS check's record across runs: the last graded checks, failures in a row, the clock's start."""
@@ -360,14 +383,14 @@ def health(
     stale = [r for r in lines if r.get("status") == "stale"]
     aws = next((c for c in checks if c.check_id == "aws"), None)
     tr = tracked or Track([], 1 if aws is not None and aws.result == "fail" else 0, now)
-    provider_failed = [c for c in checks if c.check_id != "aws" and c.result == "fail"]
+    others_failed = [c for c in checks if c.check_id != "aws" and c.result == "fail"]
     aws_paged = aws is not None and aws.result == "fail" and tr.fails_in_row >= FAILS_TO_PAGE
     aws_held = aws is not None and aws.result == "fail" and not aws_paged
     ungraded = now - tr.clock_from > UNGRADED_AFTER
     amber = aws is not None and aws.result in ("unavailable", "not comparable")
     conditions = (
         (["stale"] if stale else [])
-        + (["reconciliation-failed"] if aws_paged or provider_failed else [])
+        + (["reconciliation-failed"] if aws_paged or others_failed else [])
         + (["reconciliation-ungraded"] if ungraded else [])
     )
     outbox_age = now - pending_since if pending_since is not None else None
@@ -387,7 +410,7 @@ def health(
             f"{aws.label} disagrees{' twice in a row' if aws_paged else ''}: {aws.why}"
             + ("" if aws_paged else "; paged only if the next AWS figure disagrees too")
         )
-    parts.extend(f"{c.label} disagrees: {c.why}" for c in provider_failed)
+    parts.extend(f"{c.label} disagrees: {c.why}" for c in others_failed)
     if aws is not None and aws.result == "unavailable":
         parts.append(f"Cannot check {aws.label} against AWS's own figure: {aws.why}")
     if aws is not None and aws.result == "not comparable":
@@ -405,7 +428,7 @@ def health(
     if missing:
         parts.append("Total unknown: no figures from " + " or ".join(name for _, name in missing))
     headline = "Every line is fresh and the AWS lines agree with AWS's own figure" if not parts else ". ".join(parts)
-    if aws_paged or provider_failed:
+    if aws_paged or others_failed:
         recon = "fail"
     elif aws_held:
         recon = "fail once"
