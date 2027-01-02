@@ -44,7 +44,7 @@ from nousergon_lib.pull_asks import (
 )
 from nousergon_lib.redline.approval import VOTES, approved, comments_of, reviews_of
 from nousergon_lib.review_request import Get, Name, Sha, review_request
-from nousergon_lib.run_check import CLOCK_SKEW, Measurement, run_check
+from nousergon_lib.run_check import Measurement, run_check
 
 WAIT_HOURS = 6
 UNMERGED_AGE = timedelta(hours=48)
@@ -77,8 +77,8 @@ Result = tuple[float, bool, str]
 
 
 def _past(at: datetime) -> datetime:
-    """The time, if it can be true. What happened while this ran may be later than the start of the run."""
-    if at - datetime.now(UTC) > CLOCK_SKEW:
+    """The time, if it can be true. What happened while this ran is later than the start of the run, but not than now."""
+    if at > datetime.now(UTC):
         raise ValueError("a time in the future")
     return at
 
@@ -91,9 +91,11 @@ def review_wait(get: Get, config: Config, now: datetime) -> Result:
     waiting: list[tuple[timedelta, str]] = []
     for repo, number in _pulls(get, config.owner, f'label:"{config.label}"'):
         request = review_request(get, repo, number, config.label, config.reviewer)
-        if request is None or request.verdict is not None:
+        if request is None:
             continue
-        asked = _past(request.asked)
+        asked, _ = _past(request.asked), _past(request.at)
+        if request.verdict is not None:
+            continue
         # Only the login of an App has brackets, so nobody else can take a request off the count.
         ended = [_past(datetime.fromisoformat(note.created_at)) for note in comments_of(get, repo, number)
                  if note.user is not None and note.user.login.endswith("[bot]") and note.body.startswith(NO_REVIEW)]
