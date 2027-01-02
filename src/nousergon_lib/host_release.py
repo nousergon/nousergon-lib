@@ -200,13 +200,23 @@ def template(unit: str) -> str:
     return re.sub(r"@.+(?=\.)", "@", unit)
 
 
+def worker_files(folder: Path, workers: Sequence[str]) -> dict[str, bytes]:
+    """What systemd makes `workers` from, by path in the unit `folder`: each one's own file, or the
+    template of an instance, and the files of its drop-in folder (`NAME.d`, systemd.unit(5))."""
+    names = {name for unit in workers for name in (unit, template(unit))}
+    files = [file for entry in folder.iterdir() if entry.name in names or entry.name.removesuffix(".d") in names
+             for file in (entry.iterdir() if entry.is_dir() else [entry])]
+    return {str(file.relative_to(folder)): file.read_bytes() for file in files}
+
+
 @dataclass(frozen=True)
 class Reload:
     """How a release that the running workers can take in place is activated: `systemctl reload`
     (their units' `ExecReload`, as nginx and PostgreSQL reload) instead of a restart, so no worker
     drains. `check` exits 0 when the running release, whose configuration file replaces `{origin}` in
     it, may be reloaded to this one; the deployer asks only when both share the virtualenv and the
-    rendered units. A reload is confirmed when the health report names this release's configuration,
+    files that the workers' units are made of (`worker_files`). A change to any other unit, such as
+    the timer of a side job, takes effect without the workers. A reload is confirmed when the health report names this release's configuration,
     within `seconds`, before the health window starts; a refusal or no confirmation rolls it back.
     A reloaded worker may finish its work in hand from the release it started on, so `in_use`, when
     given, prints the release directories the running workers still read, one per line, and prune
@@ -1051,15 +1061,15 @@ class Deployer:
 
     def reloadable(self, origin: Path | None, release: Path) -> bool:
         """Whether the running workers can take `release` in place: it declares a reload, `origin` is
-        another release with the same virtualenv and the same rendered units, every worker is active,
+        another release with the same virtualenv and the same `worker_files`, every worker is active,
         and the release's own check, run here, says the running configuration may be reloaded to it."""
         pin, units = self.pin(release), self.units(release)
         if pin.reload is None or units is None or not units.workers or origin is None:
             return False
         if origin.resolve() == release.resolve() or (origin / "venv").resolve() != (release / "venv").resolve():
             return False
-        rendered = [{f.name: f.read_bytes() for f in (side / "systemd").iterdir()} for side in (origin, release)]
-        if rendered[0] != rendered[1] or any(self.show(w, "ActiveState")[0] != "active" for w in units.workers):
+        before, after = (worker_files(side / "systemd", units.workers) for side in (origin, release))
+        if before != after or any(self.show(w, "ActiveState")[0] != "active" for w in units.workers):
             return False
         try:
             check = [part.replace("{origin}", self.config(origin)) for part in pin.reload.check]
