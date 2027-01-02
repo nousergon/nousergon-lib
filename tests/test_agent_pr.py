@@ -17,6 +17,7 @@ import pytest
 
 from nousergon_lib import agent_pr, github_app, issue_rules
 from nousergon_lib.principles_review import git_command
+from tests.test_merge_policy import dependabots
 
 BODY = "Fixes it.\n"
 APP = """
@@ -162,6 +163,21 @@ def test_green_change_lands_at_the_exact_commit(case):
     assert (result["step"], result["state"]) == ("merge", "merged")
     assert case.github.writes == [
         ("PUT", f"{PULL}/merge-async", {"sha": case.head, "merge_action": "direct_merge", "merge_method": "squash"})]
+
+
+def test_a_small_update_of_dependabot_waits_for_a_review_that_nobody_gives(case, monkeypatch):
+    pull, commit = dependabots("version-update:semver-minor")
+    case.github.pull |= {"user": pull["user"], "commits": 1, "labels": []}
+
+    def api(method, path, token, body=None):
+        if path == f"/repos/acme/app/commits/{case.head}":
+            return {**commit, "sha": case.head}, ""
+        return case.github(method, path, token, body)
+
+    monkeypatch.setattr(agent_pr, "api_json", api)
+    assert case.run("merge")["state"] == "merged"
+    case.github.pull["user"] = _user("somebody")
+    assert case.run("merge")["reason"] == "review_missing"
 
 
 def test_merge_queue_is_given_the_exact_commit(case):

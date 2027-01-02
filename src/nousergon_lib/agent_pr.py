@@ -79,7 +79,7 @@ from nousergon_lib import github_app, github_http
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
 from nousergon_lib.issue_rules import Stopped, check_start, check_text
-from nousergon_lib.merge_policy import Family, complexity_of, may_judge, review_required, reviewed_at, reviewers
+from nousergon_lib.merge_policy import Family, complexity_at, may_judge, review_required, reviewed_at, reviewers
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
@@ -863,7 +863,7 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     labels = [_label_name(row) for row in _rows(pull.get("labels"))]
     if (ASK_LABEL in labels or _operator_hold(repo, args.pull, approver)) and not approved():
         raise Stopped("refused", "person_merges")
-    complexity = complexity_of(labels)
+    complexity = complexity_at(pull, repo.repo)
     log.step("pull", complexity=complexity)
     combined = _obj(repo.repo(f"commits/{head}/status?per_page=100"))
     statuses = _rows(combined.get("statuses"))
