@@ -1,6 +1,9 @@
 """Failures the box-size monitor must surface without exposing response text."""
 
 import json
+import os
+import shutil
+import subprocess
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -239,3 +242,103 @@ def test_a_refused_call_preserves_other_figures_and_hides_error_text(readings, c
     memory = measure_memory(readings, error=error)
     assert (memory.state, memory.value, memory.detail) == ("unknown", None, "ClientError")
     assert "private response" not in capsys.readouterr().out
+
+
+MIB = box_size.MIB
+
+
+def folders_config(tmp_path, listed=("/var", "/opt", "/var/lib")):
+    (tmp_path / "folders").write_text("".join(f"{path}\n" for path in listed))
+    folders = box_size.Folders(paths_file=tmp_path / "folders", sizes_file=tmp_path / "du.tsv",
+                               state_file=tmp_path / "state.json")
+    return config().model_copy(update={"folders": folders})
+
+
+def folders_on(cfg, now, sizes, stored, publish=True, text=None):
+    cfg.folders.sizes_file.write_text(text if text is not None else "".join(f"{b}\t{p}\n" for p, b in sizes.items()))
+    os.utime(cfg.folders.sizes_file, (now.timestamp(), now.timestamp()))
+    with (patch.object(box_size, "live_type", return_value="example1.small"),
+          patch.object(box_size, "store_rows", side_effect=lambda *a, **k: stored.append((a, k)))):
+        return box_size.measure(cfg, now, "example-run", publish)[-1]
+
+
+def test_the_folder_that_fills_the_disk_is_named_with_its_exact_growth_since_the_day_before(tmp_path):
+    cfg, stored = folders_config(tmp_path), []
+    now = datetime.now(timezone.utc)
+    first = folders_on(cfg, now - timedelta(days=1), {"/var": 10 * MIB, "/opt": 5 * MIB, "/var/lib": 4 * MIB}, stored)
+    assert (first.state, first.value) == ("ok", None) and "changes from the next day" in first.detail
+    assert stored[0][1]["name"] == "folders"
+    second = folders_on(cfg, now, {"/var": 10 * MIB + 1, "/opt": 5 * MIB + 2, "/var/lib": 4 * MIB}, stored)
+    assert [(r["folder"], r["change_bytes"]) for r in stored[1][0][1]] == [("/opt", 2), ("/var", 1), ("/var/lib", 0)]
+    assert second.value == 2 / MIB and "/opt +2 bytes, /var +1 bytes" in second.detail
+    again = folders_on(cfg, now, {"/var": 13 * MIB, "/opt": 5 * MIB, "/var/lib": 4 * MIB}, stored)
+    assert stored[2][0][1][0] == {"folder": "/var", "bytes": 13 * MIB, "change_bytes": 3 * MIB,
+                                  "since": (now - timedelta(days=1)).date().isoformat()}
+    assert again.value == 3.0
+    assert oct(cfg.folders.state_file.stat().st_mode & 0o777) == "0o600"
+
+
+def test_a_dry_run_keeps_the_baseline_of_the_next_published_run(tmp_path):
+    cfg, stored = folders_config(tmp_path), []
+    folders_on(cfg, datetime.now(timezone.utc), {"/var": 1, "/opt": 1, "/var/lib": 1}, stored, publish=False)
+    assert stored and not cfg.folders.state_file.exists()
+
+
+def test_the_yaml_config_takes_folder_paths_as_text(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("check_id: example-size\nchecks_bucket: example-checks\n"
+                    "cadence_minutes: 1440\ngrace_minutes: 60\ninstance_type: example1.small\n"
+                    "next_review: 2030-04-05\nreason: review\n"
+                    f"folders: {{paths_file: {tmp_path}/f, sizes_file: {tmp_path}/du.tsv, state_file: {tmp_path}/s.json}}\n")
+    with patch.object(box_size, "run_check", return_value=0) as run:
+        assert box_size.main(["--config", str(path)]) == 0
+    assert run.call_args.kwargs["expected"] == (*box_size.EXPECTED, "folders")
+
+
+@pytest.mark.parametrize("fault", ["stale", "future", "unterminated", "repeated", "unlisted", "missing", "bad_list"])
+def test_a_sizes_file_that_cannot_be_trusted_is_unknown_and_changes_nothing(tmp_path, fault):
+    cfg, stored = folders_config(tmp_path, ("/var", "/etc/x y") if fault == "bad_list" else ("/var", "/opt")), []
+    good = "1\t/var\n2\t/opt\n"
+    text = {"unterminated": "1\t/var\n2\t/o", "repeated": good + "1\t/var\n", "unlisted": good + "3\t/home/person\n",
+            "missing": "1\t/var\n"}.get(fault, good)
+    now = datetime.now(timezone.utc)
+    when = now + {"stale": timedelta(hours=-2), "future": timedelta(seconds=30)}.get(fault, timedelta(0))
+    measured = folders_on(cfg, now, {}, stored, text=text) if fault not in {"stale", "future"} else None
+    if measured is None:
+        cfg.folders.sizes_file.write_text(text)
+        os.utime(cfg.folders.sizes_file, (when.timestamp(), when.timestamp()))
+        with (patch.object(box_size, "live_type", return_value="example1.small"),
+              patch.object(box_size, "store_rows", side_effect=lambda *a, **k: stored.append(a))):
+            measured = box_size.measure(cfg, now, "example-run", True)[-1]
+    assert (measured.state, measured.detail) == ("unknown", "ValueError")
+    assert stored == [] and not cfg.folders.state_file.exists()
+    assert "person" not in measured.detail
+
+
+def test_nested_folders_are_each_sized_whole_by_one_du_per_folder(tmp_path):
+    """One du given /var and /var/lib counts each file once, so a nested folder would read as 0 or miss its child."""
+    root = tmp_path / "disk"
+    (root / "lib").mkdir(parents=True)
+    (root / "lib" / "data").write_bytes(b"x" * 300_000)
+    listed = [str(root), str(root / "lib")]
+    cfg, stored = folders_config(tmp_path, listed), []
+    lines = [subprocess.run([shutil.which("du") or "du", "-sx", "-B1", path], capture_output=True, text=True, check=True).stdout.splitlines()[-1]
+             for path in listed]
+    folders_on(cfg, datetime.now(timezone.utc), {}, stored, text="\n".join(lines) + "\n")
+    sizes = {row["folder"]: row["bytes"] for row in stored[0][0][1]}
+    assert sizes[str(root / "lib")] >= 300_000 and sizes[str(root)] >= sizes[str(root / "lib")]
+
+
+@pytest.mark.parametrize("stored_day, before_day", [(1, None), (0, 0), (0, 1)])
+def test_a_state_dated_out_of_order_is_unknown_and_kept(tmp_path, stored_day, before_day):
+    """After a clock goes back, a baseline from a later day must not pass for today's or be overwritten."""
+    cfg, stored = folders_config(tmp_path, ("/var", "/opt")), []
+    now = datetime.now(timezone.utc)
+    day = lambda shift: (now.date() + timedelta(days=shift)).isoformat()  # noqa: E731
+    state = {"day": day(stored_day), "bytes": {"/var": 1}}
+    if before_day is not None:
+        state["before"] = {"day": day(before_day), "bytes": {"/var": 1}}
+    cfg.folders.state_file.write_text(json.dumps(state))
+    measured = folders_on(cfg, now, {"/var": 2, "/opt": 2}, stored)
+    assert measured.state == "unknown" and stored == []
+    assert json.loads(cfg.folders.state_file.read_text()) == state
