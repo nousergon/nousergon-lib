@@ -56,6 +56,7 @@ Result = Literal["ordinary", "reviewed", "approved", "needs_review", "needs_appr
 
 class _User(BaseModel):
     login: str
+    type: str | None = None
 
 
 class Review(BaseModel):

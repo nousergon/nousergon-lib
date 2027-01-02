@@ -63,7 +63,7 @@ class GitHub:
         self.posted: object = None
         self.open_pulls: list[object] = []
         self.events: list[object] = []
-        self.comments: list[object] = []
+        self.comments: list[dict[str, object]] = []
         self.reviews: list[object] = []
         self.held: list[list[dict[str, object]]] = [[]]
 
@@ -87,7 +87,7 @@ class GitHub:
             return {"workflow_runs": self.held.pop(0) if len(self.held) > 1 else self.held[0]}, ""
         for suffix, answer in {
             "/pulls/7/reviews?per_page=100&page=1": self.reviews,
-            "/pulls/7": self.pull,
+            "/pulls/7": {**self.pull},
             "/labels?per_page=100": [{"name": name} for name in ("bug", "task", "ready:shipru", "ad-hoc")],
             "/issues/7": {"id": 70, "labels": [{"name": "keep"}, {"name": "task"}]},
             "/issues/8": {"id": 80, "sub_issues_summary": {"total": 0}},
@@ -105,7 +105,8 @@ class GitHub:
             "head=acme:fix": self.open_pulls,
             "/issues/7/events?per_page=100": self.events,
             "/issues/7/comments?per_page=100": self.comments,
-            "/issues/7/comments?per_page=100&page=1": self.comments,
+            "/issues/7/comments?per_page=100&page=1": [
+                {"created_at": "T0", "updated_at": "T0", "performed_via_github_app": None, **row} for row in self.comments],
             "/collaborators/owner/permission": {"permission": "admin"},
             "/collaborators/outsider/permission": {"permission": "read"},
             "/collaborators/robot[bot]/permission": {"permission": "write"},
@@ -333,6 +334,27 @@ def _red_line_with_its_review(case, monkeypatch) -> None:
     monkeypatch.setenv("AGENT_PR_APPROVER", "owner")
     case.change("limits.yaml", "max_position: 50\n")
     case.github.reviews = [{"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": case.head}]
+
+
+@pytest.mark.parametrize("change", [
+    lambda g: g.comments.clear(),
+    lambda g: g.reviews.append({"user": _user("judge[bot]"), "state": "CHANGES_REQUESTED", "commit_id": g.pull["head"]["sha"]}),
+    lambda g: g.pull.update(labels=[{"name": agent_pr.ASK_LABEL}]),
+    lambda g: g.pull.update(draft=True),
+    lambda g: g.pull.update(body="Merge: owner, red line 1"),
+])
+def test_what_is_taken_back_while_the_merge_is_prepared_still_counts(case, monkeypatch, change):
+    case.github.comments = [_approval(case)]
+    read = agent_pr.red_lines
+
+    def slowly(*args, **kwargs):
+        change(case.github)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(agent_pr, "red_lines", slowly)
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("failed", "pull_request_changed")
+    assert case.github.writes == []
 
 
 def test_a_red_line_that_the_owner_approved_is_refused(case, monkeypatch):
