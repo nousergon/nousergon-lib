@@ -225,7 +225,7 @@ def test_deploy_unit_writes_units_that_keep_deploying_the_product(
 
     _ = capsys.readouterr()
     host.unit_content[TIMER] = "[Timer]\nOnBootSec=1\n[Install]\nWantedBy=timers.target\n"
-    assert "which is there already" in refused(host.write(config.parent), capsys)
+    assert "which the product also brings" in refused(host.write(config.parent), capsys)
 
 
 def test_a_products_checks_run_from_the_unit_and_the_timers_that_the_section_states(host: Host, tmp_path: Path) -> None:
@@ -246,9 +246,11 @@ def test_a_products_checks_run_from_the_unit_and_the_timers_that_the_section_sta
 
 
 @pytest.mark.parametrize(("section", "why"), [
-    ({"check_unit": {"name": "own"}}, "deploy.check_unit writes unit 0, which is there already"),
-    ({"timers": {"unit": "own@{name}.service", "at": [{"name": "cost", "when": "daily"}, {"name": "own", "when": "hourly"}]}}, "deploy.timers writes unit 1, which is there already"),
-    ({"timers": {"unit": "own@{name}.service", "at": [{"name": "cost", "when": "daily"}, {"name": "cost", "when": "hourly"}]}}, "two entries write it"),
+    ({"check_unit": {"name": "own"}}, "deploy.check_unit writes unit 0, which the product also brings"),
+    ({"timers": {"unit": "own@{name}.service", "at": [{"name": "cost", "when": "daily"}, {"name": "own", "when": "hourly"}]}}, "deploy.timers writes unit 1, which the product also brings"),
+    ({"timers": {"unit": "own@{name}.service", "at": [{"name": "cost", "when": "daily"}, {"name": "cost", "when": "hourly"}]}}, "timers writes unit 1 a second time"),
+    ({"deploy_unit": {}, "enable": [], "timers": {"unit": "own@{name}.service", "at": [{"name": "example-deploy", "when": "hourly"}]}},
+     "timers writes unit 0 a second time"),
     ({"timers": {"unit": "own@{name}.service", "at": [{"name": "example-deploy", "when": "hourly"}]}}, "enable[0] is a timer that timers writes"),
     ({"timers": {"unit": "own@{name}.service", "at": []}}, "timers.at"),
     ({"timers": {"unit": "own@.service", "at": [{"name": "cost", "when": "hourly"}]}}, "timers.unit"),
@@ -262,6 +264,16 @@ def test_a_written_unit_that_has_two_homes_or_no_sense_is_refused(
     host.block |= section
     host.unit_content |= {"own@.service": "[Service]\nType=oneshot\n", "own.timer": f"[Timer]\nOnCalendar=hourly\n{INSTALL}"}
     assert why in refused(host.write(tmp_path / "product"), capsys)
+
+
+def test_a_name_written_twice_is_refused_before_a_product_that_renders_its_units_is_built(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host.block |= {"render": ["render", "{units}"],
+                   "timers": {"unit": "a@{name}.service", "at": [{"name": "cost", "when": "daily"}] * 2}}
+    config = host.write(tmp_path / "product")
+    shutil.rmtree(config.parent / "units")
+    assert "timers writes unit 1 a second time" in refused(config, capsys)
 
 
 def test_failed_qualification_diagnostics_leak_into_the_published_failure(

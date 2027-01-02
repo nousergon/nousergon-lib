@@ -464,6 +464,12 @@ class Deploy(LockSource):
         for number, unit in enumerate(self.enable):
             if self.timers and unit in {f"{timer.name}.timer" for timer in self.timers.at}:
                 raise ValueError(f"enable[{number}] is a timer that timers writes and enables: remove it from enable")
+        seen: set[str] = set()
+        for key, texts in self.written().items():
+            for number, (name, _) in enumerate(texts):
+                if name in seen:
+                    raise ValueError(f"{key} writes unit {number} a second time: each name can stand once")
+                seen.add(name)
         return self
 
     def written(self) -> dict[str, list[tuple[str, str]]]:
@@ -808,10 +814,7 @@ def write_units(block: Deploy, directory: Path) -> None:
         for number, (name, text) in enumerate(texts):
             file = directory / name
             if file.exists():
-                raise Refused(
-                    f"deploy.{key} writes unit {number}, which is there already: "
-                    "the product also brings it, or two entries write it"
-                )
+                raise Refused(f"deploy.{key} writes unit {number}, which the product also brings")
             _ = file.write_text(text, encoding="utf-8")
 
 
