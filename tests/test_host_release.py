@@ -3147,6 +3147,43 @@ def test_a_held_release_pruned_from_releases_is_still_refused(tmp_path: Path) ->
     assert not any("--render" in line for line in host.calls) and not (host.root / "releases" / B).exists()
 
 
+@pytest.mark.parametrize("step", [" fetch ", "pip", "--render", " qualify"])
+def test_a_next_release_that_cannot_be_had_leaves_the_running_one_broken(tmp_path: Path, step: str) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    (host.units_dir / host.timer).unlink()
+    host.commit, host.lock, host.fail = B, b"lock-2", {step}
+    with pytest.raises((ValueError, deploy.CommandFailed), match="exited 1$"):
+        _ = host.deploy()
+    assert (host.units_dir / host.timer).is_symlink() and (host.root / "current").resolve().name == A
+
+    (host.units_dir / host.timer).unlink()
+    host.fail |= {"daemon-reload"}
+    with pytest.raises(deploy.Refused, match=rf"exited 1; {A[:12]} could not be reinstalled: CommandFailed"):
+        _ = host.deploy()
+
+
+def test_an_activation_that_was_cut_short_stays_open_while_the_configuration_cannot_be_fetched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit = B
+
+    def cut_short(*_: object) -> float:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(deploy.Deployer, "prove", cut_short)
+        with pytest.raises(KeyboardInterrupt):
+            _ = host.deploy()
+    assert deploy.Activation.read(host.root) is not None
+    host.fail = {" fetch "}
+    with pytest.raises((ValueError, deploy.CommandFailed), match="exited 1$"):
+        _ = host.deploy()
+    assert deploy.Activation.read(host.root) is None and (host.root / "current").resolve().name == B
+
+
 @pytest.mark.parametrize("busy", [3, 99], ids=["answers in time", "never answers"])
 def test_a_running_worker_too_busy_to_answer_once_fails_the_deploy_job(tmp_path: Path, busy: int) -> None:
     host = Host(tmp_path)

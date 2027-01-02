@@ -1567,8 +1567,27 @@ class Deployer:
             if left is not None:
                 self.report(left)
 
+    def repaired(self, current: Path | None) -> str:
+        """Repairs the release that runs, when no newer one can take its place in this run. What to add to the error."""
+        if current is None:
+            return ""
+        try:
+            problem = self.tend(current)
+        except Exception as failure:
+            problem = reason(failure)
+        return f"; {current.name[:12]} could not be reinstalled: {problem}" if problem else ""
+
+    @contextmanager
+    def or_repair(self, current: Path | None) -> Generator[None]:
+        """What gets the next release. When it fails, so does the run, but not before the release that runs is repaired."""
+        try:
+            yield
+        except Exception as failure:
+            if left := self.repaired(current):
+                raise Refused(f"{reason(failure)}{left}") from failure
+            raise
+
     def reconcile(self) -> tuple[str, str]:
-        head = self.fetch()
         root = self.spec.root
         problem, unfinished = None, Activation.read(root)
         if unfinished and Activation.replaced(root):
@@ -1587,14 +1606,16 @@ class Deployer:
             )
             problem = self.settle(unfinished, resumed=True)
             unfinished = Activation.read(root)
-        release = root / "releases" / head
         current = linked(root / "current")
         incomplete = unsettled(unfinished, problem)
+        settled = None if unfinished else current  # an open record has its own repair
+        with self.or_repair(settled):
+            head = self.fetch()
+        release = root / "releases" / head
         held, deferred = self.held(release), self.deferred(release).exists()
         if held or deferred:
             self.log("release", "deferred" if deferred else "held", release=head)
-            if current and not unfinished and (problem := self.tend(current)):
-                incomplete = f"; {current.name[:12]} could not be reinstalled: {problem}"
+            incomplete = self.repaired(settled) or incomplete
             if held:
                 return "error", f"{head[:12]} held after a failed activation{incomplete}"
             detail = f"{head[:12]} deferred after a host fault"
@@ -1606,12 +1627,14 @@ class Deployer:
             failed = "could not be reinstalled" if unfinished.origin == release else "failed activation"
             return "error", f"{head[:12]} {failed}{incomplete}"
         if current != release or unfinished:
-            if not release.exists():
-                self.build(release)
-            self.refuse_foreign(release)
-            self.qualify(release)
-            if not self.admitted(release):
-                return "error", f"{head[:12]} refused by its preflight{incomplete}"
+            with self.or_repair(settled):
+                if not release.exists():
+                    self.build(release)
+                self.refuse_foreign(release)
+                self.qualify(release)
+                admitted = self.admitted(release)
+            if not admitted:
+                return "error", f"{head[:12]} refused by its preflight{self.repaired(settled) or incomplete}"
             # A superseding record keeps the replaced record's origin, prior and evidence: the
             # predecessor survives a second failure, and a host known faulty is not observed again.
             record = Activation(
