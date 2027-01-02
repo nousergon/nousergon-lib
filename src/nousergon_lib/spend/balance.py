@@ -25,6 +25,9 @@ condition stands.
 * ``recorded_balance`` is for a credit no key we hold can read. What is left now is the recorded balance less
   the recorded burn since it was read. A record older than ``max_record_days`` needs
   ``attention``. A record more than an hour in the future is a configuration error and gives ``unknown``.
+
+Every balance pages when ``attention``, except through ``quiet_until``, set with a ``quiet_why`` while a person
+keeps a credit empty on purpose. The line still shows its state, with the reason; the day after, it pages again.
 """
 
 from __future__ import annotations
@@ -150,6 +153,13 @@ def judge(usd: float, burn: float | None, source: BalanceSource, *, measured: bo
     return "ok", detail
 
 
+def _quiet(source: MeasuredBalanceSource | RecordedBalanceSource, detail: str, now: datetime) -> tuple[str, bool]:
+    """The detail, and whether the line pages: not through ``quiet_until``."""
+    if source.quiet_until is None or now.astimezone(timezone.utc).date() > source.quiet_until:
+        return detail, True
+    return f"{detail}. Not paging through {source.quiet_until:%Y-%m-%d}: {source.quiet_why}", False
+
+
 def state_measured(source: MeasuredBalanceSource, row: BalanceRow | None, now: datetime) -> Measurement:
     """The state of a balance read each run."""
     key = f"balance:{source.line}"
@@ -190,6 +200,7 @@ def state_measured(source: MeasuredBalanceSource, row: BalanceRow | None, now: d
         state, detail = "attention", f"the provider has suspended the account; {detail}"
     if row and row.status == "error":
         detail = f"not read ({row.error}); at {last.at:%Y-%m-%d %H:%M} UTC: {detail}"
+    detail, pages = _quiet(source, detail, now)
     return Measurement(
         key=key,
         state=state,
@@ -197,7 +208,7 @@ def state_measured(source: MeasuredBalanceSource, row: BalanceRow | None, now: d
         observed_at=last.at,
         max_age=timedelta(hours=source.max_unread_hours),
         final_at=last.at,
-        pages=True,
+        pages=pages,
     )
 
 
@@ -225,6 +236,7 @@ def state_recorded(source: RecordedBalanceSource, now: datetime) -> Measurement:
         if source.expires_on is not None and (source.expires_on - now.date()).days <= source.warn_days:
             state = "attention"
             detail += f". The credit expires on {source.expires_on:%Y-%m-%d}"
+    detail, pages = _quiet(source, detail, now)
     # Stated at the run's time: the record's own age is judged above.
     return Measurement(
         key=key,
@@ -233,5 +245,5 @@ def state_recorded(source: RecordedBalanceSource, now: datetime) -> Measurement:
         observed_at=now,
         max_age=timedelta(hours=1),
         final_at=now,
-        pages=True,
+        pages=pages,
     )

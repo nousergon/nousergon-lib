@@ -61,6 +61,17 @@ class _Balance(_Model):
     warn_days: Annotated[int, Field(ge=0)]
     #: Attention when what is left is at or under this, whatever the burn.
     floor_usd: Usd
+    #: Through this day (UTC) the line does not page, because a person keeps the credit empty on purpose. It
+    #: still shows its state and says why; from the next day it pages again with no config change.
+    quiet_until: Annotated[date | None, Field(strict=False)] = None
+    #: Why it is quiet. Required with ``quiet_until``.
+    quiet_why: Annotated[str, Field(min_length=1)] | None = None
+
+    @model_validator(mode="after")
+    def _quiet_says_why(self) -> Self:
+        if (self.quiet_until is None) != (self.quiet_why is None):
+            raise ValueError("quiet_until and quiet_why go together")
+        return self
 
 
 class _MeasuredBalance(_Balance):
