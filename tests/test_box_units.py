@@ -475,6 +475,17 @@ def command(text: str, name: str = "ExecStart") -> str:
     f"-c export GITHUB_TOKEN='{SECRET}'; exec worker",
     f"--url postgresql://app:{SECRET}@db.example/app",
     f"--url=https://api.example/v1?size=9&access_token={SECRET}",
+    # Another parameter behind the value does not excuse it.
+    f"--url=https://api.example/v1?access_token={SECRET}&user=$USER",
+    f"--set=db_password={SECRET},user=$USER",
+    f"-c A_TOKEN={SECRET};USER=$NAME worker",
+    f"--token=-{SECRET}",  # a generated token can begin with a dash
+    f"A_TOKEN=-{SECRET}",
+    f"--env=API_KEY=-{SECRET}",
+    f'-c worker "--token" {SECRET}',
+    f"-c worker '-password' '{SECRET}'",
+    f'--args="--api-key {SECRET}"',
+    f'--command=["worker","--token","{SECRET}"]',
     f"-c first\n\nGITHUB_TOKEN={SECRET} worker",  # an argument with line breaks, printed as it is
 ])
 @pytest.mark.parametrize("name", ["ExecStart", "ExecStopPost"])
@@ -500,6 +511,13 @@ def test_a_credential_on_a_command_line_is_found_and_never_repeated(
     "--token --quiet",
     "--quiet --token",
     "--unit=example-token other",
+    "--url=https://api.example/v1?access_token=none&user=me",
+    "--url=https://api.example/v1?access_token=$API_TOKEN&user=me",
+    "--set=api_token=$API_TOKEN,user=me",
+    "--token - --password=-",  # read from standard input
+    '-c worker "--token" "$API_TOKEN"',
+    '-c worker --token "$(read it)" --password `read` --api-key=""',
+    '--command=["worker","--token","--quiet"]',
     '-c GITHUB_TOKEN=none; CODEX_KEY="sk-$EXAMPLE_API_KEY" DB_PASSWORD="sk-$DB_PASS" worker',
     "-c printf A_TOKEN=%s\\\\nB_TOKEN=%s\\\\n $a $b",
     "--url postgresql://app:${DB_PASS}@db.example/app",
