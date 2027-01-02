@@ -1,8 +1,7 @@
 """Read plan usage and publish one record and check.
 
-Sources: ``codex_plan`` (the Codex app-server), ``claude_plan`` (republishes a measured snapshot file and
-reads no login or token) and ``claude_oauth`` (reads the Claude plan's usage endpoint with a file-backed
-sign-in it refreshes; see :mod:`nousergon_lib.spend.claude_oauth`).
+Sources: ``codex_plan`` (the Codex app-server) and ``claude_oauth`` (reads the Claude plan's usage
+endpoint with a file-backed sign-in it refreshes; see :mod:`nousergon_lib.spend.claude_oauth`).
 
 ``python -m nousergon_lib.spend.plan --config FILE [--publish]`` makes no model call. Without
 ``--publish`` no record is written, and ``claude_oauth`` sends no refresh and writes nothing beside its
@@ -33,7 +32,7 @@ from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.spend import claude_oauth
-from nousergon_lib.spend.models import ClaudeOAuthSource, ClaudePlanSource, CodexPlanSource, PlanConfig, SpendError
+from nousergon_lib.spend.models import ClaudeOAuthSource, CodexPlanSource, PlanConfig, SpendError
 from nousergon_lib.spend.values import code as _code
 from nousergon_lib.spend.values import iso_time
 from nousergon_lib.spend.values import number as _number
@@ -63,18 +62,6 @@ class PlanRecord(TypedDict):
 
 class S3(Protocol):
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...
-
-
-class _S3Body(Protocol):
-    def read(self) -> bytes: ...
-
-
-class _S3Object(TypedDict):
-    Body: _S3Body
-
-
-class S3Reader(Protocol):
-    def get_object(self, *, Bucket: str, Key: str) -> _S3Object: ...
 
 
 def _object(value: object) -> dict[str, object]:
@@ -267,75 +254,6 @@ def build_record(windows: list[dict[str, object]], source: CodexPlanSource, now:
     return None
 
 
-_CLAUDE_MEASURED_STATES = frozenset({"on_pace", "over_pace", "limit_reached"})
-
-
-def read_claude_snapshot(
-    source: ClaudePlanSource, now: datetime, *, s3: S3Reader | None = None
-) -> tuple[PlanRecord, datetime] | None:
-    """Read a measured Claude plan snapshot from S3 or a local file; never reads a login or token."""
-    if source.measured.startswith("s3://"):
-        bucket, _, key = source.measured[len("s3://") :].partition("/")
-        client = s3 or cast(S3Reader, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
-        payload = client.get_object(Bucket=bucket, Key=key)["Body"].read()
-    else:
-        payload = Path(source.measured).read_bytes()
-    doc = _object(json.loads(payload))
-    schema_version = doc.get("schema_version")
-    if isinstance(schema_version, bool) or schema_version != 1:
-        return None
-    generated_at = _aware_iso(doc.get("generated_at"))
-    if generated_at is None:
-        return None
-    age = now - generated_at
-    if not timedelta(0) <= age <= timedelta(minutes=source.max_age_minutes):
-        return None
-    raw_rows = doc.get("rows")
-    if not isinstance(raw_rows, list) or not raw_rows:
-        return None
-    rows: list[dict[str, object]] = []
-    for item in cast(list[object], raw_rows):
-        if not isinstance(item, dict):
-            return None
-        rows.append(cast(dict[str, object], item))
-    weekly_rows = [r for r in rows if isinstance(r.get("meter"), str) and cast(str, r["meter"]).endswith("-weekly")]
-    if len(weekly_rows) != 1:
-        return None
-    row = weekly_rows[0]
-    if row.get("state") not in _CLAUDE_MEASURED_STATES or row.get("error") is not None:
-        return None
-    used = _number(row.get("weekly_pct"))
-    resets = _aware_iso(row.get("weekly_resets_at"))
-    if used is None or not 0 <= used <= 100 or resets is None or resets <= now:
-        return None
-    week_start = resets - timedelta(minutes=source.window_minutes)
-    if not week_start <= generated_at < resets:
-        return None
-    window: dict[str, object] = {
-        "name": "primary",
-        "used_percent": used,
-        "window_minutes": float(source.window_minutes),
-        "resets_at": _utc(resets),
-    }
-    record: PlanRecord = {
-        "schema": "claude-usage/1",
-        "utc": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "weekly": {"used_percent": used, "resets_at": _utc(resets), "week_start": _utc(week_start)},
-        "reason": None,
-        "meter": {
-            "source": "claude last_measured.json",
-            "scope": "account",
-            "model_calls": 0,
-            "confidence": "measured",
-            "observed_at": _utc(generated_at),
-            "age_hours": round(age.total_seconds() / 3600, 6),
-            "stale": False,
-            "windows": [window],
-        },
-    }
-    return record, generated_at
-
-
 def build_claude_record(
     payload: dict[str, object], source: ClaudeOAuthSource, now: datetime, login: claude_oauth.LoginAge | None
 ) -> PlanRecord | None:
@@ -395,10 +313,8 @@ def build_claude_record(
     }
 
 
-def _measurement(
-    key: str, state: Literal["ok", "attention", "unknown"], detail: str, now: datetime, *, max_age: timedelta = _MAX_AGE
-) -> Measurement:
-    return Measurement(key=key, state=state, detail=detail, observed_at=now, final_at=now, max_age=max_age)
+def _measurement(key: str, state: Literal["ok", "attention", "unknown"], detail: str, now: datetime) -> Measurement:
+    return Measurement(key=key, state=state, detail=detail, observed_at=now, final_at=now, max_age=_MAX_AGE)
 
 
 def _write(config: PlanConfig, record: PlanRecord, run_id: str, now: datetime, s3: S3 | None) -> Measurement:
@@ -417,54 +333,6 @@ def _write(config: PlanConfig, record: PlanRecord, run_id: str, now: datetime, s
         result = _measurement("record", "ok", "written", now)
     step_log(config.check_id, "write", run_id, state=result.state)
     return result
-
-
-def _measure_claude(
-    config: PlanConfig,
-    source: ClaudePlanSource,
-    now: datetime,
-    run_id: str,
-    *,
-    publish: bool,
-    s3: S3 | None,
-    s3_read: S3Reader | None,
-) -> list[Measurement]:
-    try:
-        loaded = read_claude_snapshot(source, now, s3=s3_read)
-    except ClientError as exc:
-        code = _code(exc)
-        step_log(config.check_id, "read", run_id, state="unknown", error=f"S3 answered {code}")
-        return [
-            _measurement("plan:claude", "unknown", f"not read (S3 answered {code})", now),
-            _measurement("record", "ok", "nothing to write", now),
-        ]
-    except Exception as exc:  # noqa: BLE001 - never copy file or server text to the check or log
-        step_log(config.check_id, "read", run_id, state="unknown", error=type(exc).__name__)
-        return [
-            _measurement("plan:claude", "unknown", f"not read ({type(exc).__name__})", now),
-            _measurement("record", "ok", "nothing to write", now),
-        ]
-    step_log(config.check_id, "read", run_id, state="ok" if loaded is not None else "unknown")
-    if loaded is None:
-        return [
-            _measurement("plan:claude", "unknown", "no current measured weekly window", now),
-            _measurement("record", "ok", "nothing to write", now),
-        ]
-    record, generated_at = loaded
-    weekly = record["weekly"]
-    plan = _measurement(
-        "plan:claude",
-        "ok",
-        f"{weekly['used_percent']:g}% of the weekly window used; resets {weekly['resets_at']}",
-        generated_at,
-        max_age=timedelta(minutes=source.max_age_minutes),
-    )
-    written = (
-        _write(config, record, run_id, now, s3)
-        if publish
-        else _measurement("record", "ok", "dry run: not written", now)
-    )
-    return [plan, written]
 
 
 def _login_measurement(
@@ -564,9 +432,7 @@ def expected_keys(config: PlanConfig) -> tuple[str, ...]:
     """The measurement keys a run of this config declares, fixed before it measures."""
     if isinstance(config.source, CodexPlanSource):
         return ("plan:codex", "record")
-    if isinstance(config.source, ClaudeOAuthSource):
-        return ("plan:claude", "login", "record")
-    return ("plan:claude", "record")
+    return ("plan:claude", "login", "record")
 
 
 def measure(
@@ -577,7 +443,6 @@ def measure(
     publish: bool,
     read: Callable[[CodexPlanSource, datetime], list[dict[str, object]]] = read_windows,
     s3: S3 | None = None,
-    s3_read: S3Reader | None = None,
     transport: claude_oauth.Transport | None = None,
 ) -> list[Measurement]:
     """Read, validate, and optionally publish; missing data never replaces a good record."""
@@ -591,8 +456,6 @@ def measure(
             s3=s3,
             transport=transport or claude_oauth.urllib_transport,
         )
-    if isinstance(config.source, ClaudePlanSource):
-        return _measure_claude(config, config.source, now, run_id, publish=publish, s3=s3, s3_read=s3_read)
     try:
         windows = read(config.source, now)
         record = build_record(windows, config.source, now)
@@ -635,7 +498,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             json.dumps(
                 {
                     "step": "config",
-                    "error": config_refusal(exc, PlanConfig, CodexPlanSource, ClaudePlanSource, ClaudeOAuthSource),
+                    "error": config_refusal(exc, PlanConfig, CodexPlanSource, ClaudeOAuthSource),
                 }
             ),
             flush=True,

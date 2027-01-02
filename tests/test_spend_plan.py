@@ -11,9 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from botocore.exceptions import ClientError
 
 from nousergon_lib.run_check import Measurement
+from nousergon_lib.spend import plan
 from nousergon_lib.spend.models import CodexPlanSource, PlanConfig
 from nousergon_lib.spend.plan import measure, read_windows
 
@@ -330,3 +332,21 @@ def test_a_dry_run_does_not_write_a_valid_record(tmp_path: Path) -> None:
     assert measured["plan:codex"].state == "ok"
     assert measured["record"].detail == "dry run: not written"
     assert s3.calls == []
+
+
+def test_a_config_that_asks_for_the_removed_snapshot_reader_stops_the_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = config(tmp_path, "/unused").model_dump(mode="json")
+    settings["source"] = {
+        "meter": "claude_plan",
+        "measured": "/measured.json",
+        "window_minutes": WEEK,
+        "max_age_minutes": 60,
+    }
+    path = tmp_path / "plan.yaml"
+    path.write_text(yaml.safe_dump(settings), encoding="utf-8")
+
+    assert plan.main(["--config", str(path), "--publish"]) == 1
+
+    assert json.loads(capsys.readouterr().out) == {"step": "config", "error": "source: union_tag_invalid"}
